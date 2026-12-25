@@ -3,6 +3,7 @@ package com.marrow.mc264.bloodstream;
 import com.marrow.hostcore.BloodstreamStatePacket;
 import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.mc264.MarrowBlock;
 import com.marrow.mc264.RenderpearlWorldBridge;
 import com.marrow.mc264.bloodstream.zip.BloodstreamZipRunner;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -14,6 +15,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.buffers.TransientMemory;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.device.DeviceFeatures;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
@@ -28,8 +30,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
+import java.util.function.Predicate;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.BindGroupLayouts;
@@ -64,8 +68,20 @@ import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.BeaconBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.HalfTransparentBlock;
+import net.minecraft.world.level.block.NetherPortalBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
+import net.minecraft.world.level.block.TripWireBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
+import net.minecraft.world.level.material.WaterFluid;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3fc;
@@ -151,10 +167,29 @@ public final class BloodstreamEngine implements AutoCloseable {
     private volatile int loadedZipPackNum;
     private boolean zipRenderFailed;
 
+    // O(palette) predicates via LevelChunkSection.maybeHas so the split water/glass translucent
+    // pass only runs when both water and non-water translucent terrain are visible in the frame.
+    private static final Predicate<BlockState> IS_WATER_TRANSLUCENT = st ->
+        st.getFluidState().getType() instanceof WaterFluid || st.getBlock() == Blocks.WATER_CAULDRON;
+    private static final Predicate<BlockState> IS_NON_WATER_TRANSLUCENT = st -> {
+        Block b = st.getBlock();
+        return b instanceof HalfTransparentBlock
+            || b == Blocks.GLASS_PANE
+            || b instanceof StainedGlassPaneBlock
+            || b instanceof NetherPortalBlock
+            || b instanceof BeaconBlock
+            || b instanceof TripWireBlock
+            || b == Blocks.REDSTONE_WIRE
+            || b == Blocks.BRITTLE_ICE
+            || b instanceof MarrowBlock;
+    };
+
     // Reusable zero-alloc main-camera terrain batches.
     private final BloodstreamTerrainBatch gbufSolidBatch = new BloodstreamTerrainBatch();
     private final BloodstreamTerrainBatch gbufCutoutBatch = new BloodstreamTerrainBatch();
     private final BloodstreamTerrainBatch transBatch = new BloodstreamTerrainBatch();
+    private boolean transHasWater;
+    private boolean transHasNonWater;
 
     // Render-thread matrix & push-constant scratch.
     private final Matrix4f unjitteredProj = new Matrix4f();
@@ -171,6 +206,8 @@ public final class BloodstreamEngine implements AutoCloseable {
     private final ByteBuffer bloomDownPc = ByteBuffer.allocateDirect(BloodstreamPipelines.BLOOM_DOWN_PC_BYTES)
         .order(ByteOrder.LITTLE_ENDIAN);
     private final ByteBuffer bloomUpPc = ByteBuffer.allocateDirect(BloodstreamPipelines.BLOOM_UP_PC_BYTES)
+        .order(ByteOrder.LITTLE_ENDIAN);
+    private final ByteBuffer waterPc = ByteBuffer.allocateDirect(BloodstreamPipelines.WATER_PC_BYTES)
         .order(ByteOrder.LITTLE_ENDIAN);
     private final BlockPos.MutableBlockPos eyePosScratch = new BlockPos.MutableBlockPos();
 
@@ -985,7 +1022,7 @@ public final class BloodstreamEngine implements AutoCloseable {
         int maxIndirect = device.getDeviceInfo().limits().maxDrawIndirectDrawCount();
         TransientMemory tm = encoder.transientMemory();
 
-        prepareMainTerrainBatches(levelRenderer, opts, tm, useMdi);
+        prepareMainTerrainBatches(level, levelRenderer, opts, tm, useMdi);
         final long tTer1 = DEBUG_CPU ? System.nanoTime() : 0L;
 
         // Ensure sequential quad index buffer is large enough for ALL passes before opening any pass.
@@ -1262,27 +1299,71 @@ public final class BloodstreamEngine implements AutoCloseable {
         encoder.copyTextureToTexture(targets.opaqueDepthTex, mainDepthView.texture(), 0, 0, 0, 0, 0, w, h);
 
         // Pass 6: Forward HDR Translucent -> hdrScene + mainDepth.
-        try (RenderPass pass = encoder.createRenderPass(targets.hdrTranslucentDesc(mainDepthView))) {
-            if (lodRenderer != null) {
+        // In MC 26.4.1, clear glass (force_translucent), stained/tinted glass, ice, slime/honey,
+        // and portals share TRANSLUCENT with water. When both water and non-water translucents are
+        // visible, split into (water depth -> behind-water non-water -> water -> front non-water)
+        // and refresh hdrOpaque between layers so glass behind water is refracted (with its true
+        // depth for Beer-Lambert absorption) and stained/tinted glass in front of water tints the
+        // rendered water instead of overwriting it from the opaque-only snapshot.
+        final RenderPassDescriptor transDesc = targets.hdrTranslucentDesc(mainDepthView);
+        final GpuTextureView halfDepthView = runGi ? targets.giDepthView[curr] : noise.depthDummy();
+        final boolean splitTrans = hasTransTerrain && transHasWater && transHasNonWater;
+        if (splitTrans) {
+            GpuTextureView waterDepthView = targets.ensureWaterDepth(device);
+            GpuTexture mainDepthTex = mainDepthView.texture();
+            encoder.copyTextureToTexture(targets.opaqueDepthTex, targets.waterDepthTex, 0, 0, 0, 0, 0, w, h);
+
+            // 6a-depth: frontmost visible water depth into waterDepthTex (respects waterMask).
+            try (RenderPass pass = encoder.createRenderPass(targets.waterDepthDesc)) {
+                drawTransTerrain(
+                    pass, pipelines.waterDepthOnly, BloodstreamPipelines.TRANS_PASS_WATER_DEPTH,
+                    frameUbo, lightsUbo, matLutView, blockAtlasView, atlasSampler,
+                    targets.opaqueDepthView, cloudCurrView, volFogCurrView, voxelView,
+                    waterMaskView, halfDepthView, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+            }
+
+            // 6a-behind: distant LOD translucents + non-water translucents strictly behind water.
+            try (RenderPass pass = encoder.createRenderPass(transDesc)) {
+                if (lodRenderer != null) {
+                    lodRenderer.renderBloodstreamTranslucent(mc, pass);
+                }
+                drawTransTerrain(
+                    pass, pipelines.water, BloodstreamPipelines.TRANS_PASS_BEHIND_WATER,
+                    frameUbo, lightsUbo, matLutView, blockAtlasView, atlasSampler,
+                    targets.opaqueDepthView, cloudCurrView, volFogCurrView, voxelView,
+                    waterDepthView, halfDepthView, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+            }
+
+            // Snapshot opaque + behind-water translucents (color and depth) for water refraction.
+            encoder.copyTextureToTexture(targets.hdrSceneTex, targets.hdrOpaqueTex, 0, 0, 0, 0, 0, w, h);
+            encoder.copyTextureToTexture(mainDepthTex, targets.waterDepthTex, 0, 0, 0, 0, 0, w, h);
+
+            // 6b: full HDR water shading (opaqueDepth stays untouched for TAA and final.frag).
+            try (RenderPass pass = encoder.createRenderPass(transDesc)) {
+                drawTransTerrain(
+                    pass, pipelines.water, BloodstreamPipelines.TRANS_PASS_WATER,
+                    frameUbo, lightsUbo, matLutView, blockAtlasView, atlasSampler,
+                    waterDepthView, cloudCurrView, volFogCurrView, voxelView,
+                    waterMaskView, halfDepthView, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+            }
+
+            // Snapshot rendered water so front stained/tinted/clear glass refracts and tints it.
+            encoder.copyTextureToTexture(targets.hdrSceneTex, targets.hdrOpaqueTex, 0, 0, 0, 0, 0, w, h);
+        }
+
+        try (RenderPass pass = encoder.createRenderPass(transDesc)) {
+            if (!splitTrans && lodRenderer != null) {
                 lodRenderer.renderBloodstreamTranslucent(mc, pass);
             }
             if (hasTransTerrain) {
-                pass.setPipeline(fluidInCam == 1 ? pipelines.waterNoCull : pipelines.water);
-                pass.setUniform("u0", frameUbo);
-                pass.setUniform("u1", lightsUbo);
-                pass.setUniform("u3", matLutView, targets.nearestClamp);
-                pass.setUniform("u4", blockAtlasView, atlasSampler);
-                pass.setUniform("u5", targets.hdrOpaqueView, targets.linearClamp);
-                pass.setUniform("u6", targets.opaqueDepthView, targets.nearestClamp);
-                pass.setUniform("u7", targets.shadowAtlasView, targets.nearestClamp);
-                pass.setUniform("u8", targets.skyLutView, targets.linearClamp);
-                pass.setUniform("u9", cloudCurrView, targets.linearClamp);
-                pass.setUniform("u10", volFogCurrView, targets.linearClamp);
-                pass.setUniform("u11", voxelView, targets.linearClamp);
-                pass.setUniform("u12", noise.noise(), targets.linearRepeat);
-                pass.setUniform("u13", waterMaskView, targets.nearestClamp);
-                pass.setUniform("u14", runGi ? targets.giDepthView[curr] : noise.depthDummy(), targets.nearestClamp);
-                transBatch.draw(pass, "u2", seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+                int mode = splitTrans
+                    ? BloodstreamPipelines.TRANS_PASS_FRONT_OTHER
+                    : BloodstreamPipelines.TRANS_PASS_ALL;
+                drawTransTerrain(
+                    pass, pipelines.water, mode,
+                    frameUbo, lightsUbo, matLutView, blockAtlasView, atlasSampler,
+                    targets.opaqueDepthView, cloudCurrView, volFogCurrView, voxelView,
+                    waterMaskView, halfDepthView, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
             }
             RenderSystem.bindDefaultUniforms(pass);
             pass.setUniform("WaterMaskSampler", waterMaskView, targets.nearestClamp);
@@ -1521,7 +1602,50 @@ public final class BloodstreamEngine implements AutoCloseable {
             || Math.abs(camY - skyCamY) > 1.0;
     }
 
+    private void drawTransTerrain(
+        RenderPass pass,
+        CompiledRenderPipeline pipeline,
+        int passMode,
+        GpuBufferSlice frameUbo,
+        GpuBufferSlice lightsUbo,
+        GpuTextureView matLutView,
+        GpuTextureView blockAtlasView,
+        GpuSampler atlasSampler,
+        GpuTextureView depthView,
+        GpuTextureView cloudCurrView,
+        GpuTextureView volFogCurrView,
+        GpuTextureView voxelView,
+        GpuTextureView maskOrWaterDepthView,
+        GpuTextureView halfDepthView,
+        GpuBuffer seqIb,
+        IndexType seqIt,
+        int maxIndirect,
+        boolean nonZeroFirstInst
+    ) {
+        pass.setPipeline(pipeline);
+        pass.setUniform("u0", frameUbo);
+        pass.setUniform("u1", lightsUbo);
+        pass.setUniform("u3", matLutView, targets.nearestClamp);
+        pass.setUniform("u4", blockAtlasView, atlasSampler);
+        pass.setUniform("u5", targets.hdrOpaqueView, targets.linearClamp);
+        pass.setUniform("u6", depthView, targets.nearestClamp);
+        pass.setUniform("u7", targets.shadowAtlasView, targets.nearestClamp);
+        pass.setUniform("u8", targets.skyLutView, targets.linearClamp);
+        pass.setUniform("u9", cloudCurrView, targets.linearClamp);
+        pass.setUniform("u10", volFogCurrView, targets.linearClamp);
+        pass.setUniform("u11", voxelView, targets.linearClamp);
+        pass.setUniform("u12", noise.noise(), targets.linearRepeat);
+        pass.setUniform("u13", maskOrWaterDepthView, targets.nearestClamp);
+        pass.setUniform("u14", halfDepthView, targets.nearestClamp);
+        waterPc.clear();
+        waterPc.putInt(passMode).putInt(0).putInt(0).putInt(0);
+        waterPc.flip();
+        pass.pushConstants(waterPc);
+        transBatch.draw(pass, "u2", seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+    }
+
     private void prepareMainTerrainBatches(
+        ClientLevel level,
         LevelRenderer levelRenderer,
         OptionsRenderState opts,
         TransientMemory tm,
@@ -1530,6 +1654,8 @@ public final class BloodstreamEngine implements AutoCloseable {
         gbufSolidBatch.reset();
         gbufCutoutBatch.reset();
         transBatch.reset();
+        transHasWater = false;
+        transHasNonWater = false;
 
         SectionRenderDispatcher dispatcher = levelRenderer.sectionRenderDispatcher();
         ObjectArrayList<RenderSection> visible = levelRenderer.visibleSections();
@@ -1566,6 +1692,11 @@ public final class BloodstreamEngine implements AutoCloseable {
             }
 
             // Back-to-front for TRANSLUCENT (preserving sorted section order and custom index buffers).
+            final ClientChunkCache chunkSource = level != null ? level.getChunkSource() : null;
+            int cachedCx = Integer.MIN_VALUE;
+            int cachedCz = Integer.MIN_VALUE;
+            boolean hasCachedChunk = false;
+            LevelChunk cachedChunk = null;
             for (int i = count - 1; i >= 0; i--) {
                 RenderSection sec = visible.get(i);
                 SectionMesh mesh = sec.getSectionMesh();
@@ -1594,11 +1725,51 @@ public final class BloodstreamEngine implements AutoCloseable {
                     firstIdx = (int) (slice.indexBufferOffset() / it.bytes);
                 }
                 BlockPos origin = sec.getRenderOrigin();
+                int ox = origin.getX();
+                int oy = origin.getY();
+                int oz = origin.getZ();
                 transBatch.add(
                     slice.vertexBuffer(), ib, it,
-                    origin.getX(), origin.getY(), origin.getZ(),
+                    ox, oy, oz,
                     sec.getVisibility(nowMs, fadeMs),
                     faceTex, bakedTex, draw.indexCount(), firstIdx, true);
+
+                if (!transHasWater || !transHasNonWater) {
+                    if (chunkSource == null) {
+                        transHasWater = true;
+                        transHasNonWater = true;
+                    } else {
+                        int sx = ox >> 4;
+                        int sy = oy >> 4;
+                        int sz = oz >> 4;
+                        if (!hasCachedChunk || sx != cachedCx || sz != cachedCz) {
+                            cachedChunk = chunkSource.getChunk(sx, sz, ChunkStatus.FULL, false);
+                            cachedCx = sx;
+                            cachedCz = sz;
+                            hasCachedChunk = true;
+                        }
+                        LevelChunkSection lcs = null;
+                        if (cachedChunk != null) {
+                            int secIdx = level.getSectionIndexFromSectionY(sy);
+                            if (secIdx >= 0 && secIdx < cachedChunk.getSectionsCount()) {
+                                lcs = cachedChunk.getSection(secIdx);
+                            }
+                        }
+                        if (lcs == null || lcs.hasOnlyAir()) {
+                            // Section mesh can briefly lag the chunk snapshot; stay conservative.
+                            transHasWater = true;
+                            transHasNonWater = true;
+                        } else if (lcs.maybeHas(IS_WATER_TRANSLUCENT)) {
+                            transHasWater = true;
+                            if (!transHasNonWater && lcs.maybeHas(IS_NON_WATER_TRANSLUCENT)) {
+                                transHasNonWater = true;
+                            }
+                        } else {
+                            // Section has translucent geometry and no water, so it must be non-water.
+                            transHasNonWater = true;
+                        }
+                    }
+                }
             }
         } finally {
             dispatcher.unlock();
@@ -1753,6 +1924,8 @@ public final class BloodstreamEngine implements AutoCloseable {
         gbufSolidBatch.reset();
         gbufCutoutBatch.reset();
         transBatch.reset();
+        transHasWater = false;
+        transHasNonWater = false;
         shadowPass.invalidateCache();
         profiler.close();
         pipelines.close();

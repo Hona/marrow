@@ -131,6 +131,11 @@ final class BloodstreamTargets implements AutoCloseable {
     // Full-res HDR (RG11B10_FLOAT) & TAA ping-pong (RGBA16_FLOAT).
     GpuTexture hdrOpaqueTex, hdrSceneTex;
     GpuTextureView hdrOpaqueView, hdrSceneView;
+    // Lazy full-res D32_FLOAT scratch depth for mixed water + non-water translucent frames:
+    // holds frontmost water depth in Pass 6a, then opaque + behind-water translucent depth in Pass 6b.
+    GpuTexture waterDepthTex;
+    GpuTextureView waterDepthView;
+    RenderPassDescriptor waterDepthDesc;
     RenderPassDescriptor deferredOpaqueDesc;
     RenderPassDescriptor deferredDirectDesc;
     final GpuTexture[] taaTex = new GpuTexture[2];
@@ -272,7 +277,7 @@ final class BloodstreamTargets implements AutoCloseable {
             taaDesc[i] = tb.build();
         }
 
-        hdrOpaqueTex = device.createTexture("bs_hdr_opaque", RT_SAMPLE_SRC, GpuFormat.RG11B10_FLOAT, w, h, 1, 1);
+        hdrOpaqueTex = device.createTexture("bs_hdr_opaque", RT_SAMPLE_COPY, GpuFormat.RG11B10_FLOAT, w, h, 1, 1);
         hdrOpaqueView = device.createTextureView(hdrOpaqueTex);
         hdrSceneTex = device.createTexture("bs_hdr_scene", RT_SAMPLE_COPY, GpuFormat.RG11B10_FLOAT, w, h, 1, 1);
         hdrSceneView = device.createTextureView(hdrSceneTex);
@@ -354,6 +359,20 @@ final class BloodstreamTargets implements AutoCloseable {
         cb.withAttachment(colorShadowView, CLEAR_COLOR_SHADOW);
         cb.withAttachmentDontStore(colorShadowDepthView, 0.0f);
         colorShadowDesc = cb.build();
+    }
+
+    GpuTextureView ensureWaterDepth(GpuDevice device) {
+        if (waterDepthTex == null) {
+            waterDepthTex = device.createTexture(
+                "bs_water_depth", RT_SAMPLE_COPY, GpuFormat.D32_FLOAT, width, height, 1, 1);
+            waterDepthView = device.createTextureView(waterDepthTex);
+            RenderPassDescriptor.Builder b = RenderPassDescriptor.builder(
+                () -> "bs:water_depth", hdrTranslucentLayout);
+            b.withAttachment(hdrSceneView);
+            b.withAttachment(waterDepthView);
+            waterDepthDesc = b.build();
+        }
+        return waterDepthView;
     }
 
     GpuTexture ensurePrevHdrFallback(GpuDevice device) {
@@ -462,6 +481,8 @@ final class BloodstreamTargets implements AutoCloseable {
         deferredDirectDesc = null;
         hdrOpaqueView = closeView(hdrOpaqueView); hdrOpaqueTex = closeTex(hdrOpaqueTex);
         hdrSceneView = closeView(hdrSceneView); hdrSceneTex = closeTex(hdrSceneTex);
+        waterDepthDesc = null;
+        waterDepthView = closeView(waterDepthView); waterDepthTex = closeTex(waterDepthTex);
         prevHdrFallbackView = closeView(prevHdrFallbackView); prevHdrFallbackTex = closeTex(prevHdrFallbackTex);
         for (int i = 0; i < BLOOM_LEVELS; i++) {
             bloomDownDesc[i] = null; bloomUpDesc[i] = null;

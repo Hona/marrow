@@ -16,7 +16,7 @@ layout(location = 0) out vec4 outTint;
 void main() {
     // Water-only sections are skipped on the CPU (water absorption runs in water.frag/deferred.frag);
     // discard water here too so mixed water + ice/glass sections never create a 16-block tint seam.
-    if (vMatId == MAT_WATER) {
+    if (isWaterMat(vMatId)) {
         discard;
     }
     vec4 tex = texture(u3, vUv);

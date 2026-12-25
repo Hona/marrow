@@ -44,8 +44,16 @@ import net.minecraft.resources.Identifier;
  */
 final class BloodstreamPipelines implements AutoCloseable {
     static final int SHADOW_PC_BYTES = 16;
+    static final int WATER_PC_BYTES = 16;
     static final int BLOOM_DOWN_PC_BYTES = 32;
     static final int BLOOM_UP_PC_BYTES = 16;
+
+    // Matches BS_TRANS_PASS_* in bs_common.glsl (WaterPc.passMode).
+    static final int TRANS_PASS_ALL = 0;
+    static final int TRANS_PASS_WATER_DEPTH = 1;
+    static final int TRANS_PASS_BEHIND_WATER = 2;
+    static final int TRANS_PASS_WATER = 3;
+    static final int TRANS_PASS_FRONT_OTHER = 4;
 
     private static final DepthStencilState DS_NONE = new DepthStencilState(CompareOp.ALWAYS_PASS, false);
     private static final DepthStencilState DS_DEPTH_CLEAR = new DepthStencilState(CompareOp.ALWAYS_PASS, true);
@@ -98,7 +106,7 @@ final class BloodstreamPipelines implements AutoCloseable {
     CompiledRenderPipeline volumetrics;
     CompiledRenderPipeline deferred;
     CompiledRenderPipeline water;
-    CompiledRenderPipeline waterNoCull;
+    CompiledRenderPipeline waterDepthOnly;
     CompiledRenderPipeline taa;
     CompiledRenderPipeline bloomDown;
     CompiledRenderPipeline bloomUp;
@@ -261,19 +269,22 @@ final class BloodstreamPipelines implements AutoCloseable {
                 }
                 byte[] waterVertSpv = BloodstreamSpirv.waterVert();
                 byte[] waterFragSpv = BloodstreamSpirv.waterFrag();
-                // Above water: cull=true skips backward-up shoreline quads & back-facing glass/ice/water.
-                // Underwater (fluidInCam == 1): waterNoCull preserves Snell's window in open ocean.
+                // Vanilla MC 26.4.1 RenderPipelines.terrain always uses cull=true, including underwater:
+                // FluidRenderer emits reversed UP quads whenever shouldRenderBackwardUpFace(pos.above())
+                // holds (open ocean, under glass, etc.) and double-sided quads for water_flow, while
+                // keeping water_overlay (against glass/leaves) and DOWN faces single-sided outward so
+                // they are culled from inside a tank instead of covering adjacent glass walls/floors.
                 water = compile(
                     device, "bs:water",
                     waterVertSpv, waterFragSpv,
                     CHUNK_VBS, CHUNK_ATTRIBS, waterUnis,
-                    0, DS_OPAQUE, true, CT_1_TRANSLUCENT,
+                    WATER_PC_BYTES, DS_OPAQUE, true, CT_1_TRANSLUCENT,
                     PrimitiveTopology.QUADS, targets.hdrTranslucentSubpass);
-                waterNoCull = compile(
-                    device, "bs:water_nocull",
+                waterDepthOnly = compile(
+                    device, "bs:water_depth",
                     waterVertSpv, waterFragSpv,
                     CHUNK_VBS, CHUNK_ATTRIBS, waterUnis,
-                    0, DS_OPAQUE, false, CT_1_TRANSLUCENT,
+                    WATER_PC_BYTES, DS_OPAQUE, true, CT_1_NONE,
                     PrimitiveTopology.QUADS, targets.hdrTranslucentSubpass);
 
                 taa = compileFullscreen(
@@ -880,7 +891,7 @@ final class BloodstreamPipelines implements AutoCloseable {
         volumetrics = closePipe(volumetrics);
         deferred = closePipe(deferred);
         water = closePipe(water);
-        waterNoCull = closePipe(waterNoCull);
+        waterDepthOnly = closePipe(waterDepthOnly);
         taa = closePipe(taa);
         bloomDown = closePipe(bloomDown);
         bloomUp = closePipe(bloomUp);

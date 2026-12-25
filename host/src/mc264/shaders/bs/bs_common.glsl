@@ -81,6 +81,15 @@ const uint MAT_EMISSIVE_ENTITY = 27u;
 const uint MAT_PARTICLE        = 28u;
 const uint MAT_LANTERN_HANG    = 29u;
 const uint MAT_BIOLUM          = 30u;
+const uint MAT_WATER_FLOW      = 31u;
+const uint MAT_WATER_OVERLAY   = 32u;
+
+// Forward HDR translucent pass filter modes (WaterPc.passMode, matches BloodstreamPipelines).
+const uint BS_TRANS_PASS_ALL          = 0u;
+const uint BS_TRANS_PASS_WATER_DEPTH  = 1u;
+const uint BS_TRANS_PASS_BEHIND_WATER = 2u;
+const uint BS_TRANS_PASS_WATER        = 3u;
+const uint BS_TRANS_PASS_FRONT_OTHER  = 4u;
 
 // G-buffer gbuf1.a 2-bit layer mask (RGB10A2_UNORM).
 const float LAYER_SKY     = 0.0;
@@ -320,6 +329,10 @@ bool isFoliageMat(uint m) {
 
 bool isCrossPlantMat(uint m) {
     return m >= MAT_PLANT_SHORT && m <= MAT_VINE_HANGING;
+}
+
+bool isWaterMat(uint m) {
+    return m == MAT_WATER || m == MAT_WATER_FLOW || m == MAT_WATER_OVERLAY;
 }
 
 // Interleaved Gradient Noise (Jimenez 2014) + golden-ratio / R2 temporal animation.

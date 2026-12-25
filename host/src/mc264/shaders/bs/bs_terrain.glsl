@@ -219,7 +219,7 @@ vec3 bsEvalTerrainWave(
     if (camDist > 104.0) return vec3(0.0);
 
     float wind = spWindStrength();
-    if (wind <= 0.001 && matId != MAT_WATER && matId != MAT_LILY_PAD) return vec3(0.0);
+    if (wind <= 0.001 && !isWaterMat(matId) && matId != MAT_LILY_PAD) return vec3(0.0);
 
     float distFade = 1.0 - smoothstep(56.0, 104.0, camDist);
     float t = bsTime();
@@ -228,7 +228,7 @@ vec3 bsEvalTerrainWave(
     vec3 chunkMod = vec3(chunkPos & ivec3(255));
     const float K = BS_TWO_PI / 256.0;
 
-    if (matId == MAT_WATER) {
+    if (isWaterMat(matId)) {
         // Skip vertical water sides and full-height submerged/bottom faces.
         if (abs(geoNormal.y) < 0.7 || bakedPos.y < 0.05 || bakedPos.y > 0.96) return vec3(0.0);
         vec2 wxz = chunkMod.xz + blockBase.xz + bakedPos.xz;
