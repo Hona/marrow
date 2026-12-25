@@ -546,6 +546,8 @@ pub struct AgentServer {
     priv host_diag_json: str
     /// Validated JSON object emitted under `"client"` in `GET /state` (empty when unset).
     priv client_state_json: str
+    /// Cached local player pose parsed from `client_state_json` (`.None` when absent or invalid).
+    priv client_player_pose: Option<bot.BotPose>
     /// Validated JSON object emitted under `"server"` in `GET /state` (empty when unset).
     priv server_state_json: str
     /// Validated inner JSON object members for world-probe fields merged into `GET /state`.
@@ -1559,6 +1561,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         persistence_json: "",
         host_diag_json: "",
         client_state_json: "",
+        client_player_pose: .None,
         server_state_json: "",
         host_screenshot_enabled: false,
         host_synth_input: false,
@@ -2028,33 +2031,52 @@ pub fn set_client_state_json(mut srv: AgentServer, json_obj: str) -> bool {
     let raw: [u8] = trim_json_ws_slice(json_obj)
     if raw.len() == 0u64 {
         srv.client_state_json = ""
+        srv.client_player_pose = .None
         return true
     }
     if raw.len() > MAX_EXTRA_STATE_BYTES || !json_object_is_complete(raw) {
         return false
     }
     srv.client_state_json = copy_slice_to_str(raw)
+    srv.client_player_pose = parse_client_player_pose(srv.client_state_json)
     true
 }
 
-/// Returns where the local player stands and looks from `player` in the host adapter's client telemetry,
-/// or `.None` while there is none. The camera of `wire.HostFrame` is not the player in third person or
-/// after `Gpu.set_camera`.
-pub fn client_player_pose(srv: AgentServer) -> Option<bot.BotPose> {
-    if srv.client_state_json.len() == 0u64 {
+priv fn parse_client_player_pose(json_obj: str) -> Option<bot.BotPose> {
+    if json_obj.len() == 0u64 {
         return .None
     }
     try {
-        let p: std.json.Cursor = std.json.Cursor.new(srv.client_state_json).field("player")?
+        let p: std.json.Cursor = std.json.Cursor.new(json_obj).field("player")?
         let (x, y, z) = parse_vec3_f64(p.field("pos")?)?
-        let yaw: f32 = p.field("yaw")?.as_f64()?.to_f32()
-        let pitch: f32 = p.field("pitch")?.as_f64()?.to_f32()
+        let yaw: f32 = req_finite_f32_field(p, "yaw")?
+        let pitch: f32 = req_finite_f32_field(p, "pitch")?
+        let eye_h: f64 = req_finite_f64_field(p, "eye_height")?
+        let eye_y: f64 = y + eye_h
+        if eye_h < 0.0f64 || !std.f64.is_finite(eye_y) {
+            return .None
+        }
         let pose: bot.BotPose = bot.bot_pose(x, y, z, yaw, pitch)
-        pose.eye_y = y + p.field("eye_height")?.as_f64()?
+        pose.eye_y = eye_y
         .Some(pose)
     } catch {
         std.json.Bad { .. } => .None,
     }
+}
+
+/// Returns where the local player stands and looks from `player` in the host adapter's client telemetry,
+/// or `.None` while there is none or any pose field is non-finite or has a negative `eye_height`.
+/// The camera of `wire.HostFrame` is not the player in third person or after `Gpu.set_camera`.
+@budget(max_heap_allocs: 0)
+pub fn client_player_pose(srv: AgentServer) -> Option<bot.BotPose> {
+    srv.client_player_pose
+}
+
+/// Clears the cached local player pose without discarding the rest of `client` telemetry
+/// (for example on world change or disconnect before the next host telemetry snapshot).
+@budget(max_heap_allocs: 0)
+pub fn clear_client_player_pose(mut srv: AgentServer) {
+    srv.client_player_pose = .None
 }
 
 /// Sets the host adapter's live server telemetry JSON object emitted as `"server"` in `GET /state`.
@@ -2195,6 +2217,7 @@ pub fn clear_extra_state(mut srv: AgentServer) {
     srv.persistence_json = ""
     srv.host_diag_json = ""
     srv.client_state_json = ""
+    srv.client_player_pose = .None
     srv.server_state_json = ""
     srv.world_probe_body = ""
     srv.extra_state_mask = 0u16

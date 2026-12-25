@@ -968,6 +968,71 @@ test "bot_steers_by_the_player_and_not_by_the_camera" {
     }
 }
 
+test "bot_clears_player_pose_on_world_change_and_view_angles_on_disconnect" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        assert bh != 0u64
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 8.5f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, 90.0f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, -10.0f64)
+        wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_YAW, 30.0f32)
+        wire.put_f32_le(mut core.frame.bytes, wire.HF_CAM_PITCH, 30.0f32)
+        sys.SysC.msys_mem_write(f_addr, core.frame.bytes)
+
+        let pose_json: str = "{\"player\":{\"pos\":[-8.5,63.0,-8.5],\"eye_height\":1.62,\"yaw\":5.0,\"pitch\":2.0}}"
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_CLIENT_STATE_JSON.clone(), pose_json.clone()) == 0i32
+        assert agent.client_player_pose(core.agent) is .Some
+        core.view_yaw = 5.0f32
+        core.view_pitch = 2.0f32
+        core.has_view_angles = true
+
+        // With live view angles and a non-zero off-heap frame_addr, HF_CAM_YAW/PITCH stay untouched in raw memory too.
+        let dir: math.V3 = bot.look_direction(90.0f32, 10.0f32)
+        let _look: u32 = bot.enqueue_look(
+            mut core.agent.bot_ctrl,
+            -8.5f64 + dir.x.to_f64() * 16.0f64,
+            64.62f64 + dir.y.to_f64() * 16.0f64,
+            -8.5f64 + dir.z.to_f64() * 16.0f64,
+            0.0f32,
+            10u32,
+        )
+        let _f1: u32 = step_bot_controller(mut core, f_addr)
+        let raw_snap: wire.HostFrame = zero_host_frame()
+        sys.SysC.msys_mem_copy(f_addr, mut raw_snap.bytes)
+        assert wire.get_f32_le(raw_snap.bytes, wire.HF_CAM_YAW) == 30.0f32
+        assert wire.get_f32_le(raw_snap.bytes, wire.HF_CAM_PITCH) == 30.0f32
+        assert std.f32.abs(wire.get_f32_le(raw_snap.bytes, wire.HF_OUT_FREECAM_YAW_PITCH) - 90.0f32) < 0.01f32
+
+        // Switching world_dir clears the cached player pose while leaving live view angles until disconnect.
+        assert apply_config_inner(mut core, 0u64, "world_dir", "world_a") == 0i32
+        assert agent.client_player_pose(core.agent) is .None
+        assert core.has_view_angles
+
+        // Re-publish pose and mirror view angles into HostBridge, then disconnect (world_dir = "").
+        assert apply_config_inner(mut core, 0u64, CFG_AGENT_CLIENT_STATE_JSON.clone(), pose_json.clone()) == 0i32
+        assert agent.client_player_pose(core.agent).is_some()
+        let bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx1)
+        sl1[0u64].view_yaw = 5.0f32
+        sl1[0u64].view_pitch = 2.0f32
+        sl1[0u64].has_view_angles = true
+        rt_box_put<HostBridge>(bh, move bx1)
+
+        assert apply_config_inner(mut core, 0u64, "world_dir", "") == 0i32
+        assert agent.client_player_pose(core.agent).is_none()
+        assert !core.has_view_angles && core.view_yaw == 0.0f32 && core.view_pitch == 0.0f32
+        let bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx2)
+        assert !sl2[0u64].has_view_angles && sl2[0u64].view_yaw == 0.0f32 && sl2[0u64].view_pitch == 0.0f32
+        rt_box_put<HostBridge>(bh, move bx2)
+    }
+}
+
 test "bot_dig_completes_from_world_mirror_with_solid_block_behind" {
     provide { sys.SysC, RtC } {
         let core: RuntimeCore = RuntimeCore.new()

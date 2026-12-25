@@ -9595,9 +9595,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.audio.onWorldClosed();
         ad.bulkNet.onClientDisconnect();
         ad.lossyNet.onClientDisconnect();
+        ad.hasSentActionState = false;
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(false);
             ad.runtime.inputNormalizer().setKeyModsMask(0);
+            if (ad.runtime.isInitialized() && !ad.runtime.isShutdown()) {
+                ad.runtime.publishClientStateJson("");
+            }
         }
         ad.leaveRemoteServer();
         ad.runtime.clearWorldFramePose();
@@ -11737,6 +11741,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ClientLevel prev = ad.lastClientLevel;
         ad.lastClientLevel = newLevel;
         if (newLevel != prev) {
+            ad.hasSentActionState = false;
+            if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized() && !ad.runtime.isShutdown()) {
+                ad.runtime.publishClientStateJson("");
+            }
             ad.syncClientSessionState(mc, newLevel != null);
             if (newLevel == null) {
                 ad.drawerCursorOwned = false;
