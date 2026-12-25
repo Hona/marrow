@@ -7359,12 +7359,13 @@ test "w8_rt_server_events_populate_current_event_and_clear" {
             assert e0.hook_bit == wire.HOOK_BLOCK_PLACE && e0.is_server
             assert e0.ev.hook_id == 20u16 && e0.ev.face == 3u8 && e0.ev.hand == 1u8 && e0.ev.flags == (3u32 | (0x45u32 << 8u32))
             assert e0.ev.x == -18i32 && e0.ev.y == -4i32 && e0.ev.z == 35i32 && e0.ev.cx == -2i32 && e0.ev.cz == 2i32
-            assert e0.ev.dim == -1i32 && e0.ev.player_id == 42u32 && e0.ev.block_state_id == 0x123u32 && e0.ev.meta_id == 0x45u32
+            // HF_COMBAT_LOOT_ACTOR is 0 here, so EV_BLOCK_PLACE stays 0 instead of inheriting HF_LOCAL_PLAYER_ENTITY (42).
+            assert e0.ev.dim == -1i32 && e0.ev.player_id == 0u32 && e0.ev.block_state_id == 0x123u32 && e0.ev.meta_id == 0x45u32
             assert e0.ev.item_hash == 0xCAFE_BABE_1234_5678u64
 
             let e1: W8EventRecord = s1.seen[1u64]
             assert e1.hook_bit == wire.HOOK_BLOCK_INTERACT && e1.ev.hook_id == 22u16
-            assert e1.ev.face == 1u8 && e1.ev.hand == 0u8 && e1.ev.flags == 0u32
+            assert e1.ev.face == 1u8 && e1.ev.hand == 0u8 && e1.ev.flags == 0u32 && e1.ev.player_id == 42u32
             assert e1.ev.x == 10i32 && e1.ev.y == 64i32 && e1.ev.z == -1i32 && e1.ev.block_state_id == 99u32
 
             let e2: W8EventRecord = s1.seen[2u64]
@@ -7377,8 +7378,10 @@ test "w8_rt_server_events_populate_current_event_and_clear" {
             s1.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s1)
 
-            // Direct HOOK_BLOCK_PLACE consumes its matching serverEvent so HOOK_SERVER_TICK does not double-dispatch.
+            // Direct HOOK_BLOCK_PLACE consumes its matching serverEvent so HOOK_SERVER_TICK does not double-dispatch,
+            // and preserves a non-zero staged HF_COMBAT_LOOT_ACTOR (lower 32 bits of generational EntityId).
             let (dx, dyz): (i32, i32) = w8_pack_pos64_pair(5i32, 72i32, 9i32)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 0x0000_0002_0000_002Au64)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 2u16, a: dx, b: dyz, c: 321u32 })
             provide { W8MockEventDyn(sh) } {
                 let _dp: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
@@ -7388,8 +7391,24 @@ test "w8_rt_server_events_populate_current_event_and_clear" {
             assert s2.seen.len() == 1u64
             assert s2.seen[0u64].ev.x == 5i32 && s2.seen[0u64].ev.y == 72i32 && s2.seen[0u64].ev.z == 9i32
             assert s2.seen[0u64].ev.block_state_id == 321u32 && s2.seen[0u64].ev.face == 2u8
+            assert s2.seen[0u64].ev.player_id == 42u32
             s2.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s2)
+
+            // Subsequent non-player HOOK_BLOCK_PLACE (actor 0) overwrites the cached mailbox actor and stays 0
+            // while HF_LOCAL_PLAYER_ENTITY remains 42 on an integrated server (#803).
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 0u64)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16, a: dx, b: dyz, c: 322u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _dp0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+                let _dp1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+            }
+            let s2b: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s2b.seen.len() == 2u64
+            assert s2b.seen[0u64].ev.block_state_id == 322u32 && s2b.seen[0u64].ev.player_id == 0u32
+            assert s2b.seen[1u64].ev.player_id == 0u32
+            s2b.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s2b)
 
             // Direct HOOK_COMBAT_DAMAGE and HOOK_ITEM_ACTION decode combat_loot_mailbox and clear afterward.
             raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 9001u64)
@@ -14421,8 +14440,8 @@ test "mc264_survival_block_actor_held_hash_and_item_action_origin" {
         let wrench_hash: u64 = 0xCAFE_BABE_1234_5678u64
         let block_hash: u64 = 0x0BAD_F00D_DEAD_BEEFu64
 
-        // 1. Block events prefer non-zero HF_COMBAT_LOOT_ACTOR (dedicated server & LAN guest),
-        //    and fall back to HF_LOCAL_PLAYER_ENTITY / player_entity only when actor is 0.
+        // 1. Block events prefer non-zero HF_COMBAT_LOOT_ACTOR (dedicated server & LAN guest).
+        //    When actor is 0, EV_BLOCK_PLACE stays 0 (#803) while EV_BLOCK_INTERACT keeps its fallback.
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_HELD_ITEM_HASH, wrench_hash)
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, (1u64 << 32u64) | 77u64)
@@ -14448,13 +14467,28 @@ test "mc264_survival_block_actor_held_hash_and_item_action_origin" {
         assert cp_lan.player_id == 88u32 && cp_lan.flags == RT_EV_FLAG_CREATIVE && cp_lan.item_hash == wrench_hash
         assert cb_lan.player_id == 88u32 && cb_lan.flags == RT_EV_FLAG_COMMITTED
 
-        // Actor == 0 falls back to HF_LOCAL_PLAYER_ENTITY.
+        // Integrated-server host player placing a block (generational EntityId) keeps player_id == 11.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, (3u64 << 32u64) | 11u64)
+        let cp_host: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 11u64, z_addrs, z_lens, z_gens).1
+        assert cp_host.player_id == 11u32
+
+        // Actor == 0 falls back to HF_LOCAL_PLAYER_ENTITY on EV_BLOCK_INTERACT,
+        // but stays 0 on EV_BLOCK_PLACE / HOOK_BLOCK_PLACE even when HF_LOCAL_PLAYER_ENTITY != 0 (#803).
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 0u64)
         let ci_fb: marrow.EventContext = rt_decode_server_event(ev_i, frame.view_of(), 0u64, z_addrs, z_lens, z_gens).1
         assert ci_fb.player_id == 11u32
+        let cp_zero: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 0u64, z_addrs, z_lens, z_gens).1
+        let cp_zero_fp: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 11u64, z_addrs, z_lens, z_gens).1
+        let short_frame: [u8] = frame.view_of()[0u64..wire.HF_COMBAT_LOOT_ACTOR]
+        let cp_short: marrow.EventContext = rt_decode_server_event(ev_p, short_frame, 11u64, z_addrs, z_lens, z_gens).1
+        assert cp_zero.player_id == 0u32
+        assert cp_zero_fp.player_id == 0u32
+        assert cp_short.player_id == 0u32
+        assert rt_event_from_frame(frame.view_of(), wire.HOOK_BLOCK_PLACE, 11u64).player_id == 0u32
 
-        // Frame-only fallback for HOOK_BLOCK_INTERACT and HOOK_PLAYER_LEAVE also reads non-zero actor.
+        // Frame-only fallback for HOOK_BLOCK_PLACE, HOOK_BLOCK_INTERACT, and HOOK_PLAYER_LEAVE reads non-zero actor.
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 99u64)
+        assert rt_event_from_frame(frame.view_of(), wire.HOOK_BLOCK_PLACE, 11u64).player_id == 99u32
         assert rt_event_from_frame(frame.view_of(), wire.HOOK_BLOCK_INTERACT, 11u64).player_id == 99u32
         assert rt_event_from_frame(frame.view_of(), wire.HOOK_PLAYER_LEAVE, 11u64).player_id == 99u32
 

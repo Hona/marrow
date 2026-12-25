@@ -2501,7 +2501,17 @@ priv fn rt_decode_server_event(
         let (x, y, z): (i32, i32, i32) = rt_unpack_pos64(pos64)
         let face_raw: u8 = (ev.mods & 7u16).to_u8()
         let hand: u8 = ((ev.mods >> 3u16) & 1u16).to_u8()
-        if frame_bytes.len() >= wire.HF_COMBAT_LOOT_ACTOR + 8u64 {
+        if ev.kind == wire.EV_BLOCK_PLACE {
+            // HostCoreRuntime always stages playerEntityId in HF_COMBAT_LOOT_ACTOR (0 for
+            // non-player placements such as /setblock, pistons, dispensers, or set_block).
+            // Never fall back to HF_LOCAL_PLAYER_ENTITY on an integrated server.
+            let actor: u64 = if frame_bytes.len() >= wire.HF_COMBAT_LOOT_ACTOR + 8u64 {
+                wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
+            } else {
+                0u64
+            }
+            ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
+        } else if frame_bytes.len() >= wire.HF_COMBAT_LOOT_ACTOR + 8u64 {
             let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
             if actor != 0u64 {
                 ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
@@ -2825,8 +2835,10 @@ priv fn rt_event_from_frame(
         ctx.flags = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
         ctx.hand = 0u8
         ctx.block_state_id = (wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH) & 0xFFFF_FFFFu64).to_u32()
-    } else if hook_bit == wire.HOOK_BLOCK_PLACE
-        || hook_bit == wire.HOOK_BLOCK_BREAK
+    } else if hook_bit == wire.HOOK_BLOCK_PLACE {
+        // Keep actor 0 for non-player placements instead of inheriting HF_LOCAL_PLAYER_ENTITY.
+        ctx.player_id = (wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR) & 0xFFFF_FFFFu64).to_u32()
+    } else if hook_bit == wire.HOOK_BLOCK_BREAK
         || hook_bit == wire.HOOK_BLOCK_INTERACT
         || hook_bit == wire.HOOK_BLOCK_ATTACK
         || hook_bit == wire.HOOK_PLAYER_JOIN

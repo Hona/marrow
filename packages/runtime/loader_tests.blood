@@ -5804,6 +5804,30 @@ test "loader_command_event_takes_sender_and_level_from_the_mailbox" {
     }
 }
 
+test "loader_block_place_event_takes_actor_from_mailbox_without_local_fallback" {
+    provide { sys.SysC, RtC } {
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(frame_addr)
+        raw_write_u64(frame_addr + wire.HF_LOCAL_PLAYER_ENTITY, 9u64)
+        let hook_id: u16 = loader_hook_bit_id(wire.HOOK_BLOCK_PLACE)
+
+        // Non-player placement (actor 0) stays 0 despite non-zero bridge and frame local player.
+        let non_player: marrow.EventContext = loader_fill_event_from_frame(marrow.event_context_empty(), frame_addr, 0i32, 9u64, hook_id)
+        assert non_player.hook_id == hook_id && non_player.player_id == 0u32
+
+        // Explicit non-zero base player_id is preserved.
+        let preset: marrow.EventContext = marrow.event_context_empty()
+        preset.player_id = 55u32
+        let kept: marrow.EventContext = loader_fill_event_from_frame(preset, frame_addr, 0i32, 9u64, hook_id)
+        assert kept.player_id == 55u32
+
+        // Player placement reads the lower 32 bits of HF_COMBAT_LOOT_ACTOR.
+        raw_write_u64(frame_addr + wire.HF_COMBAT_LOOT_ACTOR, (2u64 << 32u64) | 77u64)
+        let placed: marrow.EventContext = loader_fill_event_from_frame(marrow.event_context_empty(), frame_addr, 0i32, 9u64, hook_id)
+        assert placed.player_id == 77u32
+    }
+}
+
 test "i336_loader_client_command_text_and_event_scoping" {
     provide { sys.SysC, RtC } {
         ensure_slots()
