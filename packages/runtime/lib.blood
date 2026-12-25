@@ -251,6 +251,9 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.mrhi_ui_font_sent = false
     b.mrhi_ui_font_is_unicode = false
     b.mrhi_ui_sprite_created = false
+    b.mrhi_overflow_active = false
+    b.mrhi_overflow_frames = 0u64
+    b.mrhi_overflow_peak = 0u64
     rt_clear_bridge_terrain_state(mut b)
     b.warned_terrain_region_unwired = false
     b.sim.light_draws.clear()

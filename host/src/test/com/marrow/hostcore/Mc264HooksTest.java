@@ -2560,20 +2560,26 @@ public final class Mc264HooksTest {
             "HANDLE_PIPE_VFX_DASH_ALPHA == 0x4000_000C");
         check(Long.valueOf(0x4000_000DL).equals(handles.get("HANDLE_PIPE_VFX_DASH_ADDITIVE")),
             "HANDLE_PIPE_VFX_DASH_ADDITIVE == 0x4000_000D");
+        check(Long.valueOf(0x4000_000EL).equals(handles.get("HANDLE_DYN_INST_VBO")),
+            "HANDLE_DYN_INST_VBO == 0x4000_000E");
 
         Path builtinClass = bridgeClass.resolveSibling("RenderpearlBuiltinPipelines.class");
         check(Files.isRegularFile(builtinClass), "RenderpearlBuiltinPipelines.class compiled alongside bridge");
         ClassModel pm = ClassFile.of().parse(Files.readAllBytes(builtinClass));
         Integer v32PushBytes = null;
+        Integer v32InstStride = null;
         for (FieldModel fm : pm.fields()) {
-            if ("V32_PUSH_BYTES".equals(fm.fieldName().stringValue())) {
+            String fn = fm.fieldName().stringValue();
+            if ("V32_PUSH_BYTES".equals(fn) || "V32_INSTANCE_STRIDE".equals(fn)) {
                 ConstantValueAttribute cv = fm.findAttribute(Attributes.constantValue()).orElse(null);
                 if (cv != null && cv.constant().constantValue() instanceof Integer iv) {
-                    v32PushBytes = iv;
+                    if ("V32_PUSH_BYTES".equals(fn)) v32PushBytes = iv;
+                    else v32InstStride = iv;
                 }
             }
         }
-        check(Integer.valueOf(112).equals(v32PushBytes), "V32_PUSH_BYTES == 112 (got " + v32PushBytes + ")");
+        check(Integer.valueOf(0).equals(v32PushBytes), "V32_PUSH_BYTES == 0 (got " + v32PushBytes + ")");
+        check(Integer.valueOf(112).equals(v32InstStride), "V32_INSTANCE_STRIDE == 112 (got " + v32InstStride + ")");
 
         Set<String> v32PipeFields = Set.of("pipeV32Opaque", "pipeV32Cutout", "pipeV32Translucent",
             "pipeVfxDashAlpha", "pipeVfxDashAdditive");

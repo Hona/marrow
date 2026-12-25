@@ -99,8 +99,16 @@ pub const MRHI_HANDLE_PIPE_VFX_XRAY: u64 = 0x4000_000Bu64
 pub const MRHI_HANDLE_PIPE_VFX_DASH_ALPHA: u64 = 0x4000_000Cu64
 /// Built-in `MRHI` pipeline handle for the hidden parts of additive 24 B VFX, with a dash at every whole number of `uv.x / uv.y`.
 pub const MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE: u64 = 0x4000_000Du64
-/// Push-constant byte size for the built-in `Vertex32` pipelines (`mat4 model + vec4 tint + vec4 uvRect + uvec4 flagsPad`).
-pub const MRHI_V32_PUSH_BYTES: u64 = 112u64
+/// Built-in `MRHI` buffer handle for the 3-frame ring-buffered 1 MiB per-instance `Vertex32` vertex buffer (slot 1).
+pub const MRHI_HANDLE_DYN_INST_VBO: u64 = 0x4000_000Eu64
+/// Per-slot byte capacity of `MRHI_HANDLE_DYN_INST_VBO` (1 MiB).
+pub const MRHI_DYN_INST_VBO_BYTES: u64 = 1_048_576u64
+/// Per-instance vertex-buffer byte stride for the built-in `Vertex32` pipelines (`mat4 model + vec4 tint + vec4 uvRect + uvec4 flagsPad`).
+pub const MRHI_V32_INSTANCE_BYTES: u64 = 112u64
+/// Push-constant byte size for the built-in `Vertex32` pipelines (`0`; instance records live in vertex buffer slot 1).
+pub const MRHI_V32_PUSH_BYTES: u64 = 0u64
+/// Byte offset from the start of a `CMD_WRITE_BUFFER` record to its inline data bytes (8 B header + 24 B `BufferSlice`).
+pub const MRHI_WRITE_BUFFER_PREFIX_BYTES: u64 = 32u64
 /// Push-constant byte size for `MRHI_HANDLE_PIPE_LOOK_GRADE` (two `vec4`s, 8 Look parameters).
 pub const MRHI_LOOK_GRADE_PUSH_BYTES: u64 = 32u64
 /// `CMD_MRHI_RESOURCE` sub-op carrying the inline 512-byte Bloodstream v2 (`BSV2`) state packet.
@@ -304,17 +312,27 @@ pub fn CmdWriter.byte_len(w: CmdWriter) -> u64 {
     w.cursor
 }
 
-/// Records `CMD_WRITE_BUFFER` (`data.len()` must be `<= dst.length`).
+/// Reserves a `CMD_WRITE_BUFFER` record carrying `data_len` bytes (`data_len <= dst.length`) and
+/// returns the byte offset inside `buf` of the `data_len` payload region without modifying those
+/// bytes (callers may pack directly into `buf[w.cursor + MRHI_WRITE_BUFFER_PREFIX_BYTES..]` before
+/// or after calling this). Trailing 8-byte alignment pad bytes are zeroed.
 @budget(max_heap_allocs: 0)
-pub fn CmdWriter.write_buffer(mut w: CmdWriter, mut buf: [u8], dst: BufferSlice, data: [u8]) -> bool {
-    if data.len() > dst.length || data.len() > std.u32.MAX.to_u64() - 24u64 { return false }
-    let .Some(p) = cb_reserve(mut w, mut buf, CMD_WRITE_BUFFER, 24u64 + data.len()) else { return false }
+pub fn CmdWriter.reserve_write_buffer(mut w: CmdWriter, mut buf: [u8], dst: BufferSlice, data_len: u64) -> Option<u64> {
+    if data_len > dst.length || data_len > std.u32.MAX.to_u64() - 24u64 { return .None }
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_WRITE_BUFFER, 24u64 + data_len) else { return .None }
     cb_put_u64(mut buf, p, dst.buffer)
     cb_put_u64(mut buf, p + 8u64, dst.offset)
     cb_put_u64(mut buf, p + 16u64, dst.length)
+    .Some(p + 24u64)
+}
+
+/// Records `CMD_WRITE_BUFFER` (`data.len()` must be `<= dst.length`).
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.write_buffer(mut w: CmdWriter, mut buf: [u8], dst: BufferSlice, data: [u8]) -> bool {
+    let .Some(dst_off) = CmdWriter.reserve_write_buffer(mut w, mut buf, dst, data.len()) else { return false }
     let i: u64 = 0u64
     while i < data.len() {
-        buf[p + 24u64 + i] = data[i]
+        buf[dst_off + i] = data[i]
         i += 1u64
     }
     true
