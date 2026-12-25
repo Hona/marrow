@@ -398,6 +398,8 @@ pub struct AgentServer {
     pub mc_ver: str
     /// `true` when the host services `GET /screenshot` via `Renderpearl` readback (no `gl_api`).
     pub host_screenshot_enabled: bool
+    /// Host support mode for `POST /record/start` (`RECORD_MODE_*`).
+    pub host_record_mode: u8
     /// `true` when the host drives `POST /act` key, mouse, scroll, and typed text through real vanilla input handlers.
     pub host_synth_input: bool
     /// Parked `GET /screenshot` requests awaiting host-side `Renderpearl` PNG readback (max 4).
@@ -1564,6 +1566,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         client_player_pose: .None,
         server_state_json: "",
         host_screenshot_enabled: false,
+        host_record_mode: RECORD_MODE_UNSUPPORTED,
         host_synth_input: false,
         pending_shots: Vec.new<PendingScreenshot>(),
         next_shot_seq: 1u32,
@@ -4748,7 +4751,7 @@ priv fn dispatch_http_bytes(
         .PackLoad(parsed) => validate_and_park_pack_load(mut srv, client_id, now_ns, move parsed),
         .RecordStart(cfg, norm_rel, ts) => {
             if !is_confined_no_symlink(srv.game_dir, "captures", norm_rel) {
-                return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
+                return .Some(record_err_resp(403u16, "forbidden_path", "refusing symlinked or non-regular out_path under .marrow/captures/"))
             }
             .Some(commit_record_start(mut srv, mut frame, cfg, norm_rel, ts))
         },

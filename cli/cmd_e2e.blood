@@ -7551,6 +7551,74 @@ priv fn e2e_format_log_excerpt(text: str, pat: str) -> str {
     bytes_to_str_lossy(out)
 }
 
+priv fn e2e_sanitize_status_excerpt(text: str, max_bytes: u64) -> str {
+    let raw: [u8] = text
+    let start: u64 = 0u64
+    while start < raw.len() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n') {
+        start += 1u64
+    }
+    let end: u64 = raw.len()
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t' || raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    if end <= start {
+        return ""
+    }
+    let trimmed: [u8] = raw[start..end]
+    let limit: u64 = prim.utf8_clamp_boundary(trimmed, max_bytes)
+    let truncated: bool = limit < trimmed.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit + 3u64)
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = trimmed[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    if truncated {
+        out.push_str("...")
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn e2e_format_http_status_mismatch(want_status: u32, got_status: u32, body: str) -> str {
+    let base: str = "expected HTTP ${want_status}, got ${got_status}"
+    if body.len() == 0u64 {
+        return base
+    }
+    if e2e_is_valid_json_object(body) {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        let err_code: str = try { c.str_or("error", "")? } catch { std.json.Bad { .. } => "" }
+        let msg_raw: str = try {
+            match c.opt_str("message")? {
+                .Some(v) => move v,
+                .None => c.str_or("reason", "")?,
+            }
+        } catch {
+            std.json.Bad { .. } => "",
+        }
+        let err_s: str = e2e_sanitize_status_excerpt(err_code, 64u64)
+        let msg_s: str = e2e_sanitize_status_excerpt(msg_raw, 280u64)
+        if err_s.len() > 0u64 && msg_s.len() > 0u64 {
+            return "${base} (${err_s}: ${msg_s})"
+        }
+        if msg_s.len() > 0u64 {
+            return "${base} (${msg_s})"
+        }
+        if err_s.len() > 0u64 {
+            return "${base} (${err_s})"
+        }
+    }
+    let excerpt: str = e2e_sanitize_status_excerpt(body, 240u64)
+    if excerpt.len() > 0u64 {
+        return "${base}: ${excerpt}"
+    }
+    base
+}
+
 priv fn e2e_format_log_match_err(pat: str, seq: u64, mod_id: str, field: str, text: str) -> str {
     let excerpt: str = e2e_format_log_excerpt(text, pat)
     if mod_id.len() > 0u64 {
@@ -9733,7 +9801,7 @@ priv fn e2e_exec_one_step_with_http(
                         st.events_dirty = true
                     }
                     if resp.status != want_status {
-                        detail = "expected HTTP ${want_status}, got ${resp.status}"
+                        detail = e2e_format_http_status_mismatch(want_status, resp.status, body)
                     } else if resp.status != 200u32 {
                         ok = true
                         detail = "HTTP ${resp.status} ok"
@@ -13527,5 +13595,61 @@ test "cli_e2e_record_routes_parse_validate_and_exec" {
         assert e2e_mock_count_prefix(reqs.view_of(), "POST /record/start ") == 1u64
         assert e2e_mock_count_prefix(reqs.view_of(), "GET /record/status ") == 1u64
         assert e2e_mock_count_prefix(reqs.view_of(), "POST /record/stop ") == 1u64
+    }
+
+    // Status mismatches on /record/* surface the agent JSON error and message in step detail.
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2eRecordErrMockRawHttp(0u8) } {
+        let st_err: E2eRunState = e2e_new_run_state("")
+        let r501: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[0u64], 0u64, ctrl, "", 1000u64, mut st_err)
+        assert !r501.ok && r501.status == 501u32
+        assert r501.detail == "expected HTTP 200, got 501 (unsupported_codec: codec 'mp4_h264' is not supported; use 'marrow record')"
+
+        let step_want_501: E2eStep = sc.steps[0u64]
+        step_want_501.expect_status = 501u32
+        let r501_ok: E2eStepResult = e2e_exec_one_step_with_http(sc, step_want_501, 0u64, ctrl, "", 1000u64, mut st_err)
+        assert r501_ok.ok && r501_ok.status == 501u32
+    }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2eRecordErrMockRawHttp(1u8) } {
+        let st_err: E2eRunState = e2e_new_run_state("")
+        let r400: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[0u64], 0u64, ctrl, "", 1000u64, mut st_err)
+        assert !r400.ok && r400.status == 400u32
+        assert r400.detail == "expected HTTP 200, got 400 (bad_record: out_path must be relative to .marrow/captures/)"
+    }
+
+    // Formatter edge cases: empty, error-only, reason fallback, plain text with control bytes, and truncation.
+    assert e2e_format_http_status_mismatch(200u32, 400u32, "") == "expected HTTP 200, got 400"
+    assert e2e_format_http_status_mismatch(200u32, 400u32, "   \r\n") == "expected HTTP 200, got 400"
+    assert e2e_format_http_status_mismatch(200u32, 400u32, "{\"error\":\"bad_record\"}") == "expected HTTP 200, got 400 (bad_record)"
+    assert e2e_format_http_status_mismatch(200u32, 403u32, "{\"error\":\"forbidden\",\"reason\":\"no\\nsymlinks\"}") == "expected HTTP 200, got 403 (forbidden: no symlinks)"
+    assert e2e_format_http_status_mismatch(200u32, 502u32, "bad\r\ngateway") == "expected HTTP 200, got 502: bad  gateway"
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    let li: u64 = 0u64
+    while li < 300u64 {
+        long_b.push_byte('x')
+        li += 1u64
+    }
+    let long_fmt: str = e2e_format_http_status_mismatch(200u32, 500u32, bytes_to_str_lossy(long_b))
+    assert long_fmt.starts_with("expected HTTP 200, got 500: ") && long_fmt.ends_with("...") && long_fmt.len() < 280u64
+}
+
+priv layer E2eRecordErrMockRawHttp(mode: u8): E2eRawHttp {
+    fn exchange(_port: u32, _req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let (status_line, body): (str, str) = if mode == 0u8 {
+            ("501 Not Implemented", "{\"error\":\"unsupported_codec\",\"codec\":\"mp4_h264\",\"message\":\"codec 'mp4_h264' is not supported; use 'marrow record'\"}")
+        } else {
+            ("400 Bad Request", "{\"error\":\"bad_record\",\"message\":\"out_path must be relative to .marrow/captures/\"}")
+        }
+        let raw_body: [u8] = body
+        let wire_s: str = "HTTP/1.1 ${status_line}\r\nContent-Type: application/json\r\nContent-Length: ${raw_body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let wb: [u8] = wire_s
+        if wb.len() > resp_out.len() {
+            return -5i32
+        }
+        let i: u64 = 0u64
+        while i < wb.len() {
+            resp_out[i] = wb[i]
+            i += 1u64
+        }
+        wb.len().to_i64().to_i32()
     }
 }
