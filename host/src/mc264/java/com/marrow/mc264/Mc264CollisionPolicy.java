@@ -134,6 +134,7 @@ public final class Mc264CollisionPolicy {
         blastCount = 0;
         noEntityDestroyCount = 0;
         Mc264DynamicShapes.reset();
+        Mc264EntityCarrier.reset();
         resetRemoteClient();
     }
 
@@ -145,6 +146,7 @@ public final class Mc264CollisionPolicy {
         Mc264BlockExtras.resetRemoteClient();
         Mc264BlockLifecycle.resetRemoteClient();
         Mc264DynamicShapes.resetRemoteClient();
+        Mc264EntityCarrier.resetRemoteClient();
     }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
@@ -155,6 +157,7 @@ public final class Mc264CollisionPolicy {
             case HostCallCodec.HC_BLOCK_POLICY_CLEAR_SLOT -> hcClearSlot(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_FLAG_OVERRIDE -> Mc264BlockLifecycle.hcSetBlockFlagOverride(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_SHAPE -> Mc264DynamicShapes.handleSetBlockShape(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_ENTITY_SET_CARRIER -> Mc264EntityCarrier.hcEntitySetCarrier(ad, in, inLen, out, outCap);
             default -> Mc264FakePlayer.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
@@ -375,6 +378,9 @@ public final class Mc264CollisionPolicy {
             changed = true;
         }
         if (Mc264DynamicShapes.clearSlot(slot)) {
+            changed = true;
+        }
+        if (Mc264EntityCarrier.clearSlot(slot)) {
             changed = true;
         }
         Mc264VirtualRedstone.clearSlot(ad, slot);
@@ -675,7 +681,7 @@ public final class Mc264CollisionPolicy {
         return b;
     }
 
-    private static void sendOne(ServerPlayer player, byte[] frame) {
+    static void sendOne(ServerPlayer player, byte[] frame) {
         player.connection.send(new ClientboundCustomPayloadPacket(
             new MarrowPayload(MarrowPayload.typeFor(HostCallCodec.CHANNEL_BLOCK_SYNC), frame)));
     }
@@ -768,6 +774,7 @@ public final class Mc264CollisionPolicy {
                 Mc264BlockExtras.clearRemoteImitatesBySlot(slot);
                 Mc264BlockLifecycle.clearRemoteFlagOverridesBySlot(slot);
                 Mc264DynamicShapes.clearRemoteBySlot(slot);
+                Mc264EntityCarrier.clearRemoteBySlot(slot);
                 return true;
             }
             case HostCallCodec.MBS1_POLICY_SET -> {
@@ -845,6 +852,9 @@ public final class Mc264CollisionPolicy {
             }
             case HostCallCodec.MBS1_BLOCK_SHAPE_SET -> {
                 return Mc264DynamicShapes.onClientFrame(data, ad != null);
+            }
+            case HostCallCodec.MBS1_CARRIER_SET -> {
+                return Mc264EntityCarrier.applyRemotePayload(data);
             }
             default -> {
                 return false;

@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape; 152..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 entity/world/item/block/fluid queries, 164 entity carrier; 165..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -120,6 +120,7 @@ public final class HostCallCodec {
     public static final int HC_ITEM_TOOLTIP_LINES_SERVER = 161;
     public static final int HC_BLOCK_POSSIBLE_PROPS = 162;
     public static final int HC_FLUID_INFO = 163;
+    public static final int HC_ENTITY_SET_CARRIER = 164;
     public static final int ENTITY_CONTAINER_MAX_PAGE = 64;
     public static final int WORLD_TELEMETRY_NAME_MAX_BYTES = 256;
     public static final int ITEM_COMPONENTS_SNBT_MAX_BYTES = 65_536;
@@ -150,6 +151,16 @@ public final class HostCallCodec {
     public static final int DMG_EX_MAX_LOOTING = 10;
     public static final int ENTITY_TP_KEEP_VELOCITY = 1 << 0;
     public static final int ENTITY_TP_FLAGS_MASK = ENTITY_TP_KEEP_VELOCITY;
+    public static final int CARRIER_FLAG_RELATIVE = 1 << 0;
+    public static final int CARRIER_FLAGS_MASK = CARRIER_FLAG_RELATIVE;
+    public static final int CARRIER_MAX_DURATION_TICKS = 72_000;
+    public static final long CARRIER_MAX_START_DELAY_TICKS = 1_200L;
+    public static final double CARRIER_MAX_STEP_PER_TICK = 16.0;
+    public static final double CARRIER_MAX_XZ = 30_000_000.0;
+    public static final double CARRIER_MAX_Y = 20_000_000.0;
+    public static final int CARRIER_MAX_ACTIVE = 4096;
+    public static final int CARRIER_REQ_BYTES = 76;
+    public static final int CARRIER_HOST_REQ_BYTES = 80;
     public static final int FLUID_PLACE_FORCE_REPLACE = 1 << 0;
     public static final int FLUID_PLACE_SIMULATE = 1 << 1;
     public static final int FLUID_PLACE_DROP_REPLACED = 1 << 2;
@@ -201,6 +212,8 @@ public final class HostCallCodec {
     public static final int MBS1_RESET_ALL = 5;
     public static final int MBS1_BLOCK_FLAG_SET = 6;
     public static final int MBS1_BLOCK_SHAPE_SET = 7;
+    public static final int MBS1_CARRIER_SET = 8;
+    public static final int MBS1_CARRIER_FRAME_BYTES = 84;
 
     /** Returns {@code true} when {@code channel} is the reserved {@link #CHANNEL_BLOCK_SYNC} channel. */
     public static boolean isReservedChannel(String channel) {

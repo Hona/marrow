@@ -99,6 +99,121 @@ public final class Mc264PillarOPr2Test {
         testIssue855RefreshActingPlayerGuards();
         Mc264FakePlayer.reset();
 
+        // --- Issue #833: entity_set_carrier (HC_ENTITY_SET_CARRIER = 164, MBS1_CARRIER_SET = 8) ---
+        check(HostCallCodec.HC_ENTITY_SET_CARRIER == 164, "HC_ENTITY_SET_CARRIER == 164");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_SET_CARRIER), "164 isHostCallOp");
+        check(HostCallCodec.MBS1_CARRIER_SET == 8, "MBS1_CARRIER_SET == 8");
+        check(HostCallCodec.CARRIER_REQ_BYTES == 76, "CARRIER_REQ_BYTES == 76");
+        check(HostCallCodec.CARRIER_HOST_REQ_BYTES == 80, "CARRIER_HOST_REQ_BYTES == 80");
+        check(HostCallCodec.MBS1_CARRIER_FRAME_BYTES == 84, "MBS1_CARRIER_FRAME_BYTES == 84");
+        check(HostCallCodec.CARRIER_FLAGS_MASK == HostCallCodec.CARRIER_FLAG_RELATIVE, "CARRIER_FLAGS_MASK");
+
+        // Argument validation (valid, clear, null, non-finite, OOB, unknown flags, TTL, step, overflow).
+        check(Mc264EntityCarrier.isValidArgs(1L, 0, 64, 0, 10, 80, -5, 100L, 20, 0), "carrier valid locked");
+        check(Mc264EntityCarrier.isValidArgs(1L, 0, 64, 0, 10, 64, 0, 0L, 20, HostCallCodec.CARRIER_FLAG_RELATIVE),
+            "carrier valid relative");
+        check(Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 1000, 0, 0, 0L, 0, 0), "carrier valid clear");
+        check(Mc264EntityCarrier.isValidArgs(1L, 0, 64, 0, 16.0, 64, 0, 10L, 1, 0), "carrier exact max step");
+        check(!Mc264EntityCarrier.isValidArgs(0L, 0, 64, 0, 0, 64, 0, 0L, 10, 0), "carrier reject null entity");
+        check(!Mc264EntityCarrier.isValidArgs(0L, 0, 0, 0, 0, 0, 0, 0L, 0, 0), "carrier reject null clear");
+        check(!Mc264EntityCarrier.isValidArgs(1L, Double.NaN, 0, 0, 0, 0, 0, 0L, 0, 0), "carrier reject NaN start");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, Double.POSITIVE_INFINITY, 0, 0L, 10, 0), "carrier reject Inf end");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 30_000_001, 0, 0, 30_000_001, 0, 0, 0L, 10, 0), "carrier reject OOB X");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, -20_000_001, 0, 0, -20_000_001, 0, 0L, 10, 0), "carrier reject OOB Y");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, 0, 0, 0L, 10, 1 << 1), "carrier reject unknown flag");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, 0, 0, 0L, 0, 1 << 1), "carrier reject unknown flag on clear");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, 0, 0, 0L, HostCallCodec.CARRIER_MAX_DURATION_TICKS + 1, 0),
+            "carrier reject over-max duration");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, 0, 0, 0L, -1, 0), "carrier reject u32 high-bit duration");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 16.01, 0, 0, 0L, 1, 0), "carrier reject over-max step");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, 0, 0, -1L, 10, 0), "carrier reject u64 high-bit startTick");
+        check(!Mc264EntityCarrier.isValidArgs(1L, 0, 0, 0, 0, 0, 0, Long.MAX_VALUE - 5L, 10, 0),
+            "carrier reject endTick overflow");
+
+        // Progress and lerp math.
+        check(Mc264EntityCarrier.progress(100L, 20, 99L, 0.9) == 0.0, "progress before start");
+        check(Mc264EntityCarrier.progress(100L, 20, 100L, 0.0) == 0.0, "progress at start");
+        check(Math.abs(Mc264EntityCarrier.progress(100L, 20, 110L, 0.5) - 0.525) < 1e-12, "progress with partialTick");
+        check(Math.abs(Mc264EntityCarrier.progress(100L, 20, 110L, Double.NaN) - 0.5) < 1e-12, "progress NaN partialTick");
+        check(Mc264EntityCarrier.progress(100L, 20, 120L, 0.0) == 1.0, "progress at end");
+        check(Mc264EntityCarrier.progress(100L, 20, 150L, 0.5) == 1.0, "progress past end");
+        check(Mc264EntityCarrier.lerp(10.0, 30.0, 0.0) == 10.0, "lerp exact 0");
+        check(Mc264EntityCarrier.lerp(10.0, 30.0, 1.0) == 30.0, "lerp exact 1");
+        check(Mc264EntityCarrier.lerp(10.0, 30.0, 0.25) == 15.0, "lerp quarter");
+
+        // HostCall fail-closed checks.
+        check(Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_CARRIER, new byte[76], 76, out, 64)
+            == HostCallCodec.HC_ERR_BAD_ARG, "carrier bad len");
+        check(Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_CARRIER, new byte[80], 80, out, 0)
+            == HostCallCodec.HC_ERR_TOO_SMALL, "carrier out too small");
+        check(Mc264CollisionPolicy.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_CARRIER, new byte[80], 80, out, 64) == 1
+            && out[0] == 0, "carrier null adapter returns false");
+
+        // MBS1_CARRIER_SET encode/decode round-trip + remote client lifecycle.
+        Mc264EntityCarrier.reset();
+        Mc264EntityCarrier.CarrierSpec s1 = new Mc264EntityCarrier.CarrierSpec(
+            3, 42, 0, 0, 1.5, 64.0, -2.5, 11.5, 84.0, 7.5, 500L, 40);
+        Mc264EntityCarrier.CarrierSpec s2 = new Mc264EntityCarrier.CarrierSpec(
+            7, 43, -1, HostCallCodec.CARRIER_FLAG_RELATIVE, 0.0, 70.0, 0.0, 8.0, 70.0, 0.0, 500L, 20);
+        byte[] f1 = Mc264EntityCarrier.encodeMbs1(s1);
+        check(f1.length == 84 && s1.equals(Mc264EntityCarrier.decodeMbs1(f1)), "MBS1_CARRIER_SET round-trip");
+        byte[] bad = f1.clone();
+        HostCallCodec.putLe32(bad, 20, 4);
+        check(!Mc264CollisionPolicy.onClientPayload(null, bad), "MBS1_CARRIER_SET reject bad flags");
+        byte[] badSlot = f1.clone();
+        HostCallCodec.putLe32(badSlot, 8, -1);
+        check(!Mc264CollisionPolicy.onClientPayload(null, badSlot), "MBS1_CARRIER_SET reject neg slot");
+        byte[] trunc = java.util.Arrays.copyOf(f1, 80);
+        check(!Mc264CollisionPolicy.onClientPayload(null, trunc), "MBS1_CARRIER_SET reject truncated");
+
+        check(Mc264CollisionPolicy.onClientPayload(null, f1), "apply MBS1_CARRIER_SET s1");
+        check(Mc264CollisionPolicy.onClientPayload(null, Mc264EntityCarrier.encodeMbs1(s2)), "apply MBS1_CARRIER_SET s2");
+        check(Mc264EntityCarrier.remoteCount() == 2 && s1.equals(Mc264EntityCarrier.clientSpecFor(42)), "remote s1 stored");
+        check(s2.equals(Mc264EntityCarrier.clientSpecFor(43)), "remote s2 stored");
+        long seq0 = Mc264EntityCarrier.clearSeq();
+        check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeClearSlot(3)), "MBS1_CLEAR_SLOT 3");
+        check(Mc264EntityCarrier.clientSpecFor(42) == null && Mc264EntityCarrier.clientSpecFor(43) != null,
+            "MBS1_CLEAR_SLOT isolates slot");
+        check(Mc264EntityCarrier.clearSeq() > seq0, "clearSeq bumped on slot clear");
+        Mc264EntityCarrier.clearRemoteExceptDim(0);
+        check(Mc264EntityCarrier.remoteCount() == 0, "clearRemoteExceptDim drops nether carrier");
+
+        check(Mc264CollisionPolicy.onClientPayload(null, f1), "re-apply s1");
+        byte[] clr1 = Mc264EntityCarrier.encodeMbs1(new Mc264EntityCarrier.CarrierSpec(
+            3, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0L, 0));
+        check(Mc264CollisionPolicy.onClientPayload(null, clr1) && Mc264EntityCarrier.remoteCount() == 0,
+            "MBS1_CARRIER_SET duration=0 clears");
+        check(Mc264CollisionPolicy.onClientPayload(null, f1), "re-apply s1 before reset");
+        check(Mc264CollisionPolicy.onClientPayload(null, Mc264CollisionPolicy.encodeResetAll())
+            && Mc264EntityCarrier.remoteCount() == 0, "MBS1_RESET_ALL clears carriers");
+
+        // Server-side slot isolation, clearSeq, and CARRIER_MAX_ACTIVE cap.
+        check(Mc264EntityCarrier.putServerForTest(s1), "put server s1");
+        check(Mc264EntityCarrier.putServerForTest(s2), "put server s2");
+        check(s1.equals(Mc264EntityCarrier.clientSpecFor(42)), "integrated client reads server spec");
+        check(Mc264EntityCarrier.clearSlot(3) && !Mc264EntityCarrier.clearSlot(3), "clearSlot 3 once");
+        check(Mc264EntityCarrier.serverCount() == 1 && Mc264EntityCarrier.serverSpecFor(43) != null, "s2 preserved");
+        Mc264EntityCarrier.reset();
+        for (int i = 1; i <= HostCallCodec.CARRIER_MAX_ACTIVE; i++) {
+            boolean ok = Mc264EntityCarrier.putServerForTest(
+                new Mc264EntityCarrier.CarrierSpec(1, i, 0, 0, 0, 64, 0, 1, 64, 0, 10L, 20));
+            if (!ok) {
+                throw new AssertionError("[Mc264PillarOPr2Test] failed to insert carrier " + i);
+            }
+        }
+        check(!Mc264EntityCarrier.putServerForTest(
+            new Mc264EntityCarrier.CarrierSpec(1, HostCallCodec.CARRIER_MAX_ACTIVE + 1, 0, 0, 0, 64, 0, 1, 64, 0, 10L, 20)),
+            "CARRIER_MAX_ACTIVE rejects new entry");
+        check(Mc264EntityCarrier.putServerForTest(
+            new Mc264EntityCarrier.CarrierSpec(1, 1, 0, 0, 0, 64, 0, 2, 64, 0, 10L, 20)),
+            "CARRIER_MAX_ACTIVE allows replacing existing entry");
+        Mc264EntityCarrier.reset();
+        check(!Mc264EntityCarrier.hasAny(), "reset clears all carriers");
+
+        // Bytecode check: zero reflection in both carrier classes; zero client refs in Mc264EntityCarrier.
+        verifyCarrierClass("com/marrow/mc264/Mc264EntityCarrier.class", true);
+        verifyCarrierClass("com/marrow/mc264/Mc264EntityCarrierClient.class", false);
+
         System.out.println("[Mc264PillarOPr2Test] PASS (" + checks + " checks)");
     }
 
@@ -264,5 +379,31 @@ public final class Mc264PillarOPr2Test {
         @Override public void acquireFence() { delegate.acquireFence(); }
         @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
         @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
+    }
+
+    private static void verifyCarrierClass(String resource, boolean forbidClient) {
+        try (var in = Mc264PillarOPr2Test.class.getClassLoader().getResourceAsStream(resource)) {
+            check(in != null, "found " + resource);
+            ClassModel model = ClassFile.of().parse(in.readAllBytes());
+            for (var entry : model.constantPool()) {
+                if (entry instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                    String name = ce.asInternalName();
+                    check(!name.startsWith("java/lang/reflect/") && !name.equals("java/lang/invoke/VarHandle"),
+                        resource + " has no reflection: " + name);
+                    if (forbidClient) {
+                        check(!name.startsWith("net/minecraft/client/")
+                            && !name.equals("com/marrow/mc264/Mc264EntityCarrierClient"),
+                            resource + " has no client ref: " + name);
+                    }
+                } else if (entry instanceof java.lang.classfile.constantpool.MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    check(!owner.equals("java/lang/invoke/MethodHandles")
+                        && !(owner.equals("java/lang/Class") && mr.name().stringValue().startsWith("getDeclared")),
+                        resource + " has no reflective lookup: " + owner + "." + mr.name().stringValue());
+                }
+            }
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("[Mc264PillarOPr2Test] read " + resource, ex);
+        }
     }
 }

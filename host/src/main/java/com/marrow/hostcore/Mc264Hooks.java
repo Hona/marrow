@@ -42,6 +42,8 @@ public final class Mc264Hooks {
     public static final String COLLISION_POLICY = "com/marrow/mc264/Mc264CollisionPolicy";
     public static final String VIRTUAL_REDSTONE = "com/marrow/mc264/Mc264VirtualRedstone";
     public static final String BLOCK_LIFECYCLE = "com/marrow/mc264/Mc264BlockLifecycle";
+    public static final String ENTITY_CARRIER = "com/marrow/mc264/Mc264EntityCarrier";
+    public static final String ENTITY_CARRIER_CLIENT = "com/marrow/mc264/Mc264EntityCarrierClient";
     public static final String BLOCK_TINTS_CLIENT = "com/marrow/mc264/Mc264BlockTintsClient";
     public static final String REDSTONE_WIRE = "com/marrow/mc264/Mc264RedstoneWire";
     public static final String BLOCK_ENTITY_NBT = "com/marrow/mc264/Mc264BlockEntityNbt";
@@ -1489,7 +1491,13 @@ public final class Mc264Hooks {
                 "(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V",
                 InvokeMatch.first(CLS_ENTITY, "resetFallDistance", "()V"),
                 BLOCK_LIFECYCLE, "onCheckFallReset",
-                "(Lnet/minecraft/world/entity/Entity;)V")
+                "(Lnet/minecraft/world/entity/Entity;)V"),
+            // Zero gravity for active moving-platform carriers without mutating DATA_NO_GRAVITY or NBT.
+            Hook.headVeto(
+                "getGravity", "()D",
+                ENTITY_CARRIER, "isCarried",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.THIS)
         )),
         Map.entry(CLS_SERVER_ENTITY, List.of(
             Hook.tail(
@@ -1830,7 +1838,21 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/network/protocol/game/ServerboundMovePlayerPacket;)V",
                 ENTITY_TRAITS, "onAfterHandleMovePlayer",
                 "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;)V",
-                Arg.THIS)
+                Arg.THIS),
+            // Keep locked entity_set_carrier riders server-authoritative (rotation only) and prevent
+            // spurious moved-wrongly, moved-too-quickly, and anti-fly kicks while carried.
+            Hook.headVeto(
+                "handlePlayerPositionChange",
+                "(DDDFFZZ)V",
+                ENTITY_CARRIER, "onPlayerPositionChange",
+                "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;DDDFF)Z",
+                Arg.THIS, Arg.dload(1), Arg.dload(3), Arg.dload(5), Arg.fload(7), Arg.fload(8)),
+            Hook.headVeto(
+                "noBlocksAround",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                ENTITY_CARRIER, "isCarriedServer",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(1))
         )),
         Map.entry(CLS_CONNECTION, List.of(
             // Track Connection -> Netty Channel weakly without reflection (Connection.channel is private).
@@ -2544,6 +2566,10 @@ public final class Mc264Hooks {
                 Arg.aload(1))
         )),
         Map.entry(CLS_GAME_RENDERER, List.of(
+            Hook.head("extract", "(Lnet/minecraft/client/DeltaTracker;Z)V",
+                ENTITY_CARRIER_CLIENT, "onBeforeExtract",
+                "(Lnet/minecraft/client/DeltaTracker;Z)V",
+                Arg.aload(1), Arg.iload(2)),
             Hook.head("render", "()V", ADAPTER, "onFrameBegin", "()V"),
             Hook.headVeto("useImprovedTransparency", "()Z", ADAPTER, "shouldSkipVanillaOit", "()Z"),
             Hook.headVeto(
@@ -3450,6 +3476,10 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/entity/MoverType;Lnet/minecraft/world/phys/Vec3;)V",
                 DETACHED_CAM, "shouldVetoLocalPlayerMove",
                 "(Lnet/minecraft/client/player/LocalPlayer;)Z",
+                Arg.THIS),
+            Hook.head("sendChanges", "()V",
+                ENTITY_CARRIER_CLIENT, "onBeforeSendChanges",
+                "(Lnet/minecraft/client/player/LocalPlayer;)V",
                 Arg.THIS)
         )),
         Map.entry(CLS_LIGHTMAP, List.of(

@@ -10061,6 +10061,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_block_flag_override_locked(mut st.block_policy, slot, block_hash, flag_mask, enabled)
         })
     }
+    fn entity_set_carrier(entity: ai.EntityId, dim: i32, start: Vec3d, end: Vec3d, start_tick: u64, duration_ticks: u32, flags: u32) -> bool {
+        if !carrier_args_valid(entity, start, end, start_tick, duration_ticks, flags) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_entity_set_carrier_locked(mut st, slot, entity, dim, start, end, start_tick, duration_ticks, flags)
+        })
+    }
     fn set_block_shape(dim: i32, x: i32, y: i32, z: i32, channel_mask: u8, boxes: [content.QuarterBox], pick_item_hash: u64) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }

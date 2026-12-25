@@ -2061,7 +2061,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_MATCH_STONECUTTING,
             SYNC_OP_CLIPBOARD_GET,
         ]
-        let mut_ops: [u32; 97] = [
+        let mut_ops: [u32; 98] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2145,6 +2145,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_SET_BLOCK_SHAPE,
             HC_FEATURE_SET_BLOCK,
             HC_PLACE_FEATURE,
+            HC_ENTITY_SET_CARRIER,
             SYNC_OP_CLIPBOARD_SET,
             SYNC_OP_EXPLODE,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,
@@ -2348,6 +2349,8 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 rtw_redstone_set_sided(mut b_sl[0u64], 0u32, 0i32, 1i32, 64i32, 2i32, rs6, rs6)
                 rt_notify_mod_item_port(b_sl[0u64], 0i32, 1i32, 64i32, 2i32, 0u8, 1u8)
                 assert !rtw_redstone_wire_set_handler(mut b_sl[0u64], 0u32, marrow.RWE_MODE_ENABLED)
+                let cz: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+                assert !rtw_entity_set_carrier(mut b_sl[0u64], 0u32, ai.EntityId { bits: 1u64 }, 0i32, cz, cz, 0u64, 10u32, 0u32)
 
                 // Pending server flushes stay deferred without dropping queued bits.
                 assert rt_flush_pending_container_unloads(mut b_sl[0u64]) == 0u64
@@ -2497,7 +2500,7 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
             // Zero live host sync calls across every single mutating bridge and flush!
             assert tlt_spy_read(spy_mem).0 == 0u64
             let sup_before_reads: u64 = rt_sim_sink_stats().suppressed
-            assert sup_before_reads == 55u64
+            assert sup_before_reads == 56u64
 
             // 4. Read-only bridges still invoke the live host and decode responses cleanly.
             let oget: [u8; 4] = [0u8; 4]
