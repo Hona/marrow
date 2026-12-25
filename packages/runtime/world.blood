@@ -5762,6 +5762,60 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_block_placement_state(b_sl[0u64], player_id, dim, x, y, z, face, hit_x, hit_y, hit_z, item_hash)
     }
+    fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_port_slot_count(mut b_sl[0u64], dim, x, y, z, face)
+    }
+    fn port_info(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<marrow.PortInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_port_info(mut b_sl[0u64], dim, x, y, z, face)
+    }
+    fn container_info(dim: i32, x: i32, y: i32, z: i32, player_id: u32, mut loot_table_out: [u8]) -> Option<marrow.ContainerInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_container_info(b_sl[0u64], dim, x, y, z, player_id, mut loot_table_out)
+    }
+    fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> marrow.StackHandle {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_container_slot_get(b_sl[0u64], dim, x, y, z, slot)
+    }
+    fn container_slot_name(dim: i32, x: i32, y: i32, z: i32, slot: u16, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_container_slot_name(b_sl[0u64], dim, x, y, z, slot, mut out)
+    }
+    fn block_entity_info(dim: i32, x: i32, y: i32, z: i32, mut text_out: [u8]) -> Option<marrow.BlockEntityInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_entity_info(b_sl[0u64], dim, x, y, z, mut text_out)
+    }
+    fn beacon_level(dim: i32, x: i32, y: i32, z: i32) -> i32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_beacon_level(b_sl[0u64], dim, x, y, z)
+    }
+    fn redstone_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8) {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_redstone_signal(b_sl[0u64], dim, x, y, z, face)
+    }
+    fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [marrow.PortSlotView]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_port_slots_query_static(b_sl[0u64], dim, x, y, z, face, domain, start, mut out).0
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -6776,14 +6830,18 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx68)
         let b_sl68: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx68)
         let owner: u16 = rtw_active_port_owner(b_sl68[0u64])
-        rtw_port_register_for(mut b_sl68[0u64], owner, dim, x, y, z, face, domain, access, capacity)
+        let ok: bool = rtw_port_register_for(mut b_sl68[0u64], owner, dim, x, y, z, face, domain, access, capacity)
+        if ok && domain == marrow.PORT_DOMAIN_ITEM { rt_notify_mod_item_port(b_sl68[0u64], dim, x, y, z, face, 1u8) }
+        ok
     }
     fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64) -> bool {
         let b_bx69: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx69)
         let b_sl69: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx69)
         let owner: u16 = rtw_active_port_owner(b_sl69[0u64])
-        rtw_port_unregister_for(mut b_sl69[0u64], owner, dim, x, y, z, face, domain)
+        let ok: bool = rtw_port_unregister_for(mut b_sl69[0u64], owner, dim, x, y, z, face, domain)
+        if ok && domain == marrow.PORT_DOMAIN_ITEM { rt_notify_mod_item_port(b_sl69[0u64], dim, x, y, z, face, 0u8) }
+        ok
     }
     fn port_insert(
         dim: i32,
@@ -7187,6 +7245,37 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_knockback(mut b_sl[0u64], entity, strength, x, z)
+    }
+    fn storage_transfer_ex(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> marrow.TransferResult {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_storage_transfer_ex(mut b_sl[0u64], dim, x, y, z, face, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
+    }
+    fn redstone_set_sided(dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_redstone_set_sided(mut b_sl[0u64], dim, x, y, z, weak, strong)
+    }
+    fn port_set_flags(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, flags: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let owner: u16 = rtw_active_port_owner(b_sl[0u64])
+        rtw_port_set_flags_for(mut b_sl[0u64], owner, dim, x, y, z, face, domain, flags)
+    }
+    fn port_io_request() -> Option<marrow.PortIoRequest> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_port_io_request(b_sl[0u64])
+    }
+    fn port_io_reply(amount_or_total: i64, slots: [marrow.PortSlotView]) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_port_io_reply(mut b_sl[0u64], amount_or_total, slots)
     }
 }
 

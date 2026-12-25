@@ -641,6 +641,24 @@ pub const OP_WR_USERNAME_FOR_UUID: u32 = 0x0760u32
 pub const OP_WR_PLAYER_FALL_DISTANCE: u32 = 0x0761u32
 /// Generated SDK vtable opcode for `OP_WR_BLOCK_SOUNDS`.
 pub const OP_WR_BLOCK_SOUNDS: u32 = 0x0762u32
+/// Generated SDK vtable opcode for `OP_WR_PORT_SLOT_COUNT`.
+pub const OP_WR_PORT_SLOT_COUNT: u32 = 0x0763u32
+/// Generated SDK vtable opcode for `OP_WR_PORT_INFO`.
+pub const OP_WR_PORT_INFO: u32 = 0x0764u32
+/// Generated SDK vtable opcode for `OP_WR_CONTAINER_INFO`.
+pub const OP_WR_CONTAINER_INFO: u32 = 0x0765u32
+/// Generated SDK vtable opcode for `OP_WR_CONTAINER_SLOT_GET`.
+pub const OP_WR_CONTAINER_SLOT_GET: u32 = 0x0766u32
+/// Generated SDK vtable opcode for `OP_WR_CONTAINER_SLOT_NAME`.
+pub const OP_WR_CONTAINER_SLOT_NAME: u32 = 0x0767u32
+/// Generated SDK vtable opcode for `OP_WR_BLOCK_ENTITY_INFO`.
+pub const OP_WR_BLOCK_ENTITY_INFO: u32 = 0x0768u32
+/// Generated SDK vtable opcode for `OP_WR_BEACON_LEVEL`.
+pub const OP_WR_BEACON_LEVEL: u32 = 0x0769u32
+/// Generated SDK vtable opcode for `OP_WR_REDSTONE_SIGNAL`.
+pub const OP_WR_REDSTONE_SIGNAL: u32 = 0x076Au32
+/// Generated SDK vtable opcode for `OP_WR_PORT_SLOTS_QUERY`.
+pub const OP_WR_PORT_SLOTS_QUERY: u32 = 0x076Bu32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -779,6 +797,16 @@ pub const OP_WW_ENTITY_HEAL: u32 = 0x0843u32
 pub const OP_WW_ENTITY_SET_FIRE: u32 = 0x0844u32
 /// Generated SDK vtable opcode for `OP_WW_ENTITY_KNOCKBACK`.
 pub const OP_WW_ENTITY_KNOCKBACK: u32 = 0x0845u32
+/// Generated SDK vtable opcode for `OP_WW_STORAGE_TRANSFER_EX`.
+pub const OP_WW_STORAGE_TRANSFER_EX: u32 = 0x0846u32
+/// Generated SDK vtable opcode for `OP_WW_REDSTONE_SET_SIDED`.
+pub const OP_WW_REDSTONE_SET_SIDED: u32 = 0x0847u32
+/// Generated SDK vtable opcode for `OP_WW_PORT_SET_FLAGS`.
+pub const OP_WW_PORT_SET_FLAGS: u32 = 0x0848u32
+/// Generated SDK vtable opcode for `OP_WW_PORT_IO_REQUEST`.
+pub const OP_WW_PORT_IO_REQUEST: u32 = 0x0849u32
+/// Generated SDK vtable opcode for `OP_WW_PORT_IO_REPLY`.
+pub const OP_WW_PORT_IO_REPLY: u32 = 0x084Au32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -905,17 +933,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 447u32
+pub const SDK_OP_COUNT: u32 = 461u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x7238320CC1B8F9C1u64
+pub const SDK_SCHEMA_HASH: u64 = 0x112A6D7A8D4407A0u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[28,25,3,18,4,98,45,98,69,5,12,13,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[28,25,3,18,4,98,45,107,74,5,12,13,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x112A6D7A8D4407A0u64 => true,
         0x7238320CC1B8F9C1u64 => true,
         0xC445AA1F434E8AB4u64 => true,
         0xE61D73AF460AEFEBu64 => true,
@@ -993,8 +1022,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 98u32,
         6u32 => 45u32,
-        7u32 => 98u32,
-        8u32 => 69u32,
+        7u32 => 107u32,
+        8u32 => 74u32,
         9u32 => 5u32,
         10u32 => 12u32,
         11u32 => 13u32,

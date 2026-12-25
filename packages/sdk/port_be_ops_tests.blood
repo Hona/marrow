@@ -1,0 +1,148 @@
+namespace marrow
+
+test "port_be_ops_codecs_roundtrip_and_truncation" {
+    let pi: PortInfo = PortInfo {
+        slot_count: 54u16, sided: true, is_multiblock: true,
+        canon_x: -12i32, canon_y: 64i32, canon_z: 99i32, generation: 0x1234_5678_9ABCu64,
+    }
+    let pb: [u8; 24] = [0u8; 24]
+    assert !encode_port_info_reply(mut pb[0u64..23u64], pi)
+    assert encode_port_info_reply(mut pb, pi)
+    assert decode_port_info_reply(pb) == .Some(pi)
+    assert decode_port_info_reply(pb[0u64..23u64]) is .None
+    pb[0u64] = 0u8
+    assert decode_port_info_reply(pb) is .None
+
+    let bi: BlockEntityInfo = BlockEntityInfo {
+        type_hash: 0xAAAAu64, kind: BE_KIND_BREWING_STAND, flags: BE_FLAG_ACTIVE | BE_FLAG_HAS_DETAIL,
+        data: [120i32, 400i32, 18i32, 20i32],
+        extra_hash: 0xBBBBu64, extra_hash2: 0xCCCCu64, extra_meta_id: 7u32,
+        type_id_len: 23u32, detail_len: 5u32, text_len: 29u32,
+    }
+    let bb: [u8; 64] = [0u8; 64]
+    assert !encode_block_entity_info(mut bb[0u64..63u64], bi)
+    assert encode_block_entity_info(mut bb, bi)
+    assert decode_block_entity_info(bb) == .Some(bi)
+    assert decode_block_entity_info(bb[0u64..63u64]) is .None
+
+    let sv: PortSlotView = PortSlotView {
+        resource_hash: 0xDEADu64, amount: 2048i64, capacity: 4096i64, meta_id: 42u32,
+        flags: PORT_FLAG_FILTERED | PORT_FLAG_DYNAMIC,
+    }
+    let sb: [u8; 32] = [0u8; 32]
+    assert encode_port_slot_view(mut sb, sv)
+    assert decode_port_slot_view(sb) == .Some(sv)
+    assert decode_port_slot_view(sb[0u64..31u64]) is .None
+
+    let req: PortIoRequest = PortIoRequest {
+        op: PORT_IO_OP_EXTRACT, face: prim.FACE_NONE, simulate: true, query_face: prim.FACE_DOWN,
+        dim: -1i32, x: 10i32, y: 65i32, z: -20i32, domain: PORT_DOMAIN_ITEM,
+        resource_hash: 0xCAFEu64, meta_id: 9u32, slot_start: 3u32, amount: 16i64,
+    }
+    let rb: [u8; 56] = [0u8; 56]
+    assert encode_port_io_request(mut rb, req)
+    assert decode_port_io_request(rb) == .Some(req)
+    rb[0u64] = 99u8
+    assert decode_port_io_request(rb) is .None
+}
+
+test "port_be_ops_sim_host_container_transfer_redstone_and_port_io" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let sword: u64 = std.hash.xxh64("minecraft:diamond_sword", 0u64)
+
+    // Unopened loot chest stays opaque to port_info, container_slot_get, and storage_transfer_ex.
+    sim_set_container(s, 0i32, 1i32, 64i32, 1i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "minecraft:chests/simple_dungeon")
+    // Normal container with 3 slots (2x iron for keep_per_slot, 1x max_stack=1 slot for enchanted sword).
+    sim_set_container(s, 0i32, 2i32, 64i32, 1i32, 3u32, CONTAINER_FLAG_CAN_OPEN | CONTAINER_FLAG_IS_SIDED, "")
+    sim_set_container_canon(s, 0i32, 2i32, 64i32, 1i32, 2i32, 64i32, 0i32)
+    sim_set_container_slot(s, 0i32, 2i32, 64i32, 1i32, 0u16, StackHandle { key: resource.key_from_bits(iron), amount: 4i64, aux_val: 0u64 }, "Iron Ingot", 64i64, true, true)
+    sim_set_container_slot(s, 0i32, 2i32, 64i32, 1i32, 1u16, StackHandle { key: resource.key_from_bits(iron), amount: 2i64, aux_val: 0u64 }, "Iron Ingot", 64i64, true, true)
+    sim_set_container_slot(s, 0i32, 2i32, 64i32, 1i32, 2u16, stack_handle_empty(), "", 1i64, true, true)
+
+    let bi: BlockEntityInfo = block_entity_info_empty()
+    bi.kind = BE_KIND_SPAWNER
+    bi.flags = BE_FLAG_HAS_DETAIL
+    bi.type_id_len = 21u32
+    bi.detail_len = 16u32
+    bi.text_len = 38u32
+    bi.extra_hash = std.hash.xxh64("minecraft:zombie", 0u64)
+    sim_set_block_entity_info(s, 0i32, 5i32, 64i32, 5i32, bi, "minecraft:mob_spawner\nminecraft:zombie")
+    sim_set_beacon_level(s, 0i32, 6i32, 64i32, 6i32, 4i32)
+
+    provide { SimHost(s) } {
+        let lt: [u8; 64] = [0u8; 64]
+        let ci: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 1i32, 0u32, mut lt) ?? container_info_empty()
+        assert ci.slot_count == 27u32
+        assert (ci.flags & CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32
+        assert std.bytes.eq(lt[0u64..ci.loot_table_len.to_u64()], "minecraft:chests/simple_dungeon")
+        assert WorldRead.port_info(0i32, 1i32, 64i32, 1i32, prim.FACE_NONE) is .None
+        assert WorldWrite.storage_transfer_ex(0i32, 1i32, 64i32, 1i32, prim.FACE_NONE, STORAGE_SLOT_ANY, iron, 0u32, 5i64, 0u16, false).moved == 0i64
+
+        let pi: PortInfo = WorldRead.port_info(0i32, 2i32, 64i32, 1i32, prim.FACE_UP) ?? port_info_empty()
+        assert pi.slot_count == 3u16 && pi.sided && pi.is_multiblock && pi.canon_z == 0i32
+        assert WorldRead.port_slot_count(0i32, 2i32, 64i32, 1i32, prim.FACE_UP) == 3u32
+
+        let nm: [u8; 32] = [0u8; 32]
+        assert WorldRead.container_slot_name(0i32, 2i32, 64i32, 1i32, 0u16, mut nm) == 10i64
+        assert std.bytes.eq(nm[0u64..10u64], "Iron Ingot")
+
+        // keep_per_slot = 1 across [4, 2] extracts 4 total and leaves [1, 1].
+        let sim_ex: TransferResult = WorldWrite.storage_transfer_ex(0i32, 2i32, 64i32, 1i32, prim.FACE_NONE, STORAGE_SLOT_ANY, iron, 0u32, -10i64, 1u16, true)
+        assert sim_ex.moved == -4i64 && sim_ex.remaining == -6i64 && sim_ex.simulated
+        assert WorldRead.container_slot_get(0i32, 2i32, 64i32, 1i32, 0u16).amount == 4i64
+        let ex: TransferResult = WorldWrite.storage_transfer_ex(0i32, 2i32, 64i32, 1i32, prim.FACE_NONE, STORAGE_SLOT_ANY, iron, 0u32, -10i64, 1u16, false)
+        assert ex.moved == -4i64
+        assert WorldRead.container_slot_get(0i32, 2i32, 64i32, 1i32, 0u16).amount == 1i64
+        assert WorldRead.container_slot_get(0i32, 2i32, 64i32, 1i32, 1u16).amount == 1i64
+
+        // meta_id preserved, META_ID_INVALID fails closed, max_stack=1 honored.
+        assert WorldWrite.storage_transfer_ex(0i32, 2i32, 64i32, 1i32, prim.FACE_NONE, 2u16, sword, META_ID_INVALID, 1i64, 0u16, false).moved == 0i64
+        let ins: TransferResult = WorldWrite.storage_transfer_ex(0i32, 2i32, 64i32, 1i32, prim.FACE_NONE, 2u16, sword, 77u32, 5i64, 0u16, false)
+        assert ins.moved == 1i64 && ins.remaining == 4i64
+        assert WorldRead.container_slot_get(0i32, 2i32, 64i32, 1i32, 2u16).aux_val == 77u64
+
+        // BE info & beacon
+        let bt: [u8; 64] = [0u8; 64]
+        let got_bi: BlockEntityInfo = WorldRead.block_entity_info(0i32, 5i32, 64i32, 5i32, mut bt) ?? block_entity_info_empty()
+        assert got_bi.kind == BE_KIND_SPAWNER && got_bi.text_len == 38u32
+        assert std.bytes.eq(bt[22u64..38u64], "minecraft:zombie")
+        assert WorldRead.beacon_level(0i32, 6i32, 64i32, 6i32) == 4i32
+        assert WorldRead.beacon_level(0i32, 9i32, 64i32, 9i32) == -1i32
+
+        // Comparator & sided redstone
+        WorldWrite.comparator_set(0i32, 3i32, 64i32, 3i32, 20u8)
+        redstone_set_ex(0i32, 3i32, 64i32, 3i32, 15u8, 11u8, 0x3Fu8, 1u8 << prim.FACE_UP)
+        assert WorldRead.redstone_signal(0i32, 3i32, 64i32, 3i32, prim.FACE_UP) == (15u8, 11u8)
+        assert WorldRead.redstone_signal(0i32, 3i32, 64i32, 3i32, prim.FACE_NORTH) == (15u8, 0u8)
+        assert WorldRead.redstone_signal(0i32, 3i32, 64i32, 3i32, prim.FACE_NONE) == (15u8, 11u8)
+
+        // PortBus flags + dynamic multi-slot query
+        assert WorldWrite.port_register(0i32, 4i32, 64i32, 4i32, prim.FACE_NONE, PORT_DOMAIN_ITEM, PORT_ACCESS_BOTH, 100i64)
+        assert !WorldWrite.port_set_flags(0i32, 4i32, 64i32, 4i32, prim.FACE_NONE, PORT_DOMAIN_ITEM, 1u32 << 9u32)
+        assert WorldWrite.port_set_flags(0i32, 4i32, 64i32, 4i32, prim.FACE_NONE, PORT_DOMAIN_ITEM, PORT_FLAG_DYNAMIC)
+        assert WorldWrite.port_io_request() is .None
+        assert !port_io_reply_amount(1i64)
+    }
+    assert sim_comparator_get(s, 0i32, 3i32, 64i32, 3i32) == 15u8
+    sim_set_dynamic_port_slots(s, 0i32, 4i32, 64i32, 4i32, prim.FACE_NONE, PORT_DOMAIN_ITEM, [
+        PortSlotView { resource_hash: iron, amount: 500i64, capacity: 2048i64, meta_id: 0u32, flags: PORT_FLAG_DYNAMIC },
+        PortSlotView { resource_hash: sword, amount: 1i64, capacity: 1i64, meta_id: 77u32, flags: PORT_FLAG_DYNAMIC },
+    ])
+    let rq: PortIoRequest = port_io_request_empty()
+    rq.op = PORT_IO_OP_INSERT
+    rq.amount = 5i64
+    sim_set_port_io_request(s, .Some(rq))
+    provide { SimHost(s) } {
+        let page: [PortSlotView; 4] = [port_slot_view_empty(); 4]
+        assert WorldRead.port_slots_query(0i32, 4i32, 64i32, 4i32, prim.FACE_DOWN, PORT_DOMAIN_ITEM, 1u32, mut page) == 2u32
+        assert page[0u64].resource_hash == sword && page[0u64].meta_id == 77u32
+        assert WorldWrite.port_io_request() == .Some(rq)
+        // Over-reporting moved is clamped to req.amount (5).
+        assert port_io_reply_amount(99i64)
+    }
+    let rep: Option<SimPortIoReply> = sim_take_port_io_reply(s)
+    assert rep is .Some(_)
+    if rep is .Some(r) { assert r.amount_or_total == 5i64 }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

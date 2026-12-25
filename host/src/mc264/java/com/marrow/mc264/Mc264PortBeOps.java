@@ -1,0 +1,754 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.ContainerTransfer;
+import com.marrow.hostcore.HostCallCodec;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.PortMirrorContainer;
+import com.marrow.hostcore.Xxh64;
+import java.nio.charset.StandardCharsets;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
+import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.WorldlyContainer;
+import net.minecraft.world.WorldlyContainerHolder;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ResolvableProfile;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
+import net.minecraft.world.level.block.entity.BeaconBlockEntity;
+import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
+import net.minecraft.world.level.block.entity.SkullBlockEntity;
+import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.storage.loot.LootTable;
+
+/**
+ * Server-safe synchronous host-call handlers for vanilla block-entity inspection,
+ * container metadata, atomic {@code storage_transfer_ex}, comparator output,
+ * sided weak/strong redstone, and mod item-port presence tracking.
+ */
+final class Mc264PortBeOps {
+    private static final int MAX_TEXT_BYTES = 2048;
+
+    private Mc264PortBeOps() {}
+
+    static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
+        return switch (op) {
+            case HostCallCodec.HC_PORT_INFO -> hcPortInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_CONTAINER_INFO -> hcContainerInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_CONTAINER_SLOT_GET -> hcContainerSlotGet(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_CONTAINER_SLOT_NAME -> hcContainerSlotName(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_BLOCK_ENTITY_INFO -> hcBlockEntityInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_BEACON_LEVEL -> hcBeaconLevel(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_REDSTONE_SIGNAL -> hcRedstoneSignal(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_STORAGE_TRANSFER_EX -> hcStorageTransferEx(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_REDSTONE_SET_SIDED -> hcRedstoneSetSided(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_MOD_ITEM_PORT_MARK -> hcModItemPortMark(ad, in, inLen, out, outCap);
+            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+        };
+    }
+
+    private record ResolvedContainer(
+        Container container,
+        BlockState state,
+        BlockEntity primaryBe,
+        BlockEntity partnerBe,
+        BlockPos canonPos,
+        boolean isDouble,
+        boolean isSided,
+        String lootTableId
+    ) {
+        boolean hasLootTable() {
+            return lootTableId != null && !lootTableId.isEmpty();
+        }
+    }
+
+    private static ServerLevel serverLevelOnThread(Mc264Adapter ad, int dim) {
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread()) {
+            return null;
+        }
+        return ad.levelForDim(dim);
+    }
+
+    private static BlockPos minPos(BlockPos a, BlockPos b) {
+        if (a.getX() != b.getX()) return a.getX() < b.getX() ? a : b;
+        if (a.getY() != b.getY()) return a.getY() < b.getY() ? a : b;
+        return a.getZ() <= b.getZ() ? a : b;
+    }
+
+    private static String lootTableString(BlockEntity be) {
+        if (be instanceof RandomizableContainer rc) {
+            ResourceKey<LootTable> key = rc.getLootTable();
+            if (key != null) {
+                return key.identifier().toString();
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Resolves a loaded vanilla (non-Marrow) block container without force-loading
+     * neighbor chunks and without ever calling {@code getItem} or {@code unpackLootTable}.
+     */
+    private static ResolvedContainer resolveVanillaContainer(ServerLevel sl, BlockPos pos) {
+        if (sl == null || !sl.isInWorldBounds(pos)) {
+            return null;
+        }
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            return null;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (state == null || state.isAir()) {
+            return null;
+        }
+        Block block = state.getBlock();
+        if (block instanceof MarrowBlockBases.MarrowBlockRef) {
+            return null;
+        }
+        if (Mc264Adapter.isVanillaWorldlyContainerHolder(block)) {
+            WorldlyContainer wc = ((WorldlyContainerHolder) block).getContainer(state, sl, pos);
+            if (wc == null) {
+                return null;
+            }
+            return new ResolvedContainer(wc, state, null, null, pos, false, true, "");
+        }
+        if (!state.hasBlockEntity()) {
+            return null;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof Container container) || be.isRemoved()) {
+            return null;
+        }
+        String lootId = lootTableString(be);
+        if (be instanceof ChestBlockEntity && block instanceof ChestBlock chestBlock) {
+            BlockPos partnerPos = Mc264Adapter.connectedChestPartner(pos, state);
+            if (partnerPos != null) {
+                LevelChunk partnerChunk = sl.getChunkSource().getChunkNow(
+                    partnerPos.getX() >> 4, partnerPos.getZ() >> 4
+                );
+                if (partnerChunk != null && !partnerChunk.isEmpty()) {
+                    BlockEntity partnerBe = partnerChunk.getBlockEntity(
+                        partnerPos, LevelChunk.EntityCreationType.CHECK
+                    );
+                    if (partnerBe instanceof ChestBlockEntity && !partnerBe.isRemoved()) {
+                        if (lootId.isEmpty()) {
+                            lootId = lootTableString(partnerBe);
+                        }
+                        Container combined = ChestBlock.getContainer(chestBlock, state, sl, pos, true);
+                        if (combined != null) {
+                            return new ResolvedContainer(
+                                combined, state, be, partnerBe, minPos(pos, partnerPos),
+                                true, combined instanceof WorldlyContainer, lootId
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return new ResolvedContainer(
+            container, state, be, null, pos, false, container instanceof WorldlyContainer, lootId
+        );
+    }
+
+    static long itemHashOf(Item item) {
+        if (item == null || item == Items.AIR) {
+            return 0L;
+        }
+        Identifier id = BuiltInRegistries.ITEM.getKey(item);
+        return id != null ? Xxh64.hash(id.toString()) : 0L;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, face:u8 (17 B)
+    // out: present:u8@0, slot_count:u16@1, flags:u8@3 (1=sided,2=multiblock),
+    //      canon_x:i32@4, canon_y:i32@8, canon_z:i32@12, gen:u64@16 (24 B)
+    private static int hcPortInfo(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 17) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 24) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int face = in[16] & 0xFF;
+        if (!PortMirrorContainer.isValidSide(face)) {
+            return 1;
+        }
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        ResolvedContainer rc = resolveVanillaContainer(sl, new BlockPos(x, y, z));
+        if (rc == null || rc.hasLootTable()) {
+            return 1;
+        }
+        int slotCount;
+        if (rc.container instanceof WorldlyContainer wc && face != PortMirrorContainer.FACE_NONE) {
+            slotCount = wc.getSlotsForFace(Direction.from3DDataValue(face)).length;
+        } else {
+            slotCount = rc.container.getContainerSize();
+        }
+        if (slotCount < 0) slotCount = 0;
+        if (slotCount > 0xFFFF) slotCount = 0xFFFF;
+        int flags = (rc.isSided ? 1 : 0) | (rc.isDouble ? 2 : 0);
+        out[0] = 1;
+        HostCallCodec.putLe16(out, 1, slotCount);
+        out[3] = (byte) flags;
+        HostCallCodec.putLe32(out, 4, rc.canonPos.getX());
+        HostCallCodec.putLe32(out, 8, rc.canonPos.getY());
+        HostCallCodec.putLe32(out, 12, rc.canonPos.getZ());
+        HostCallCodec.putLe64(out, 16, 0L);
+        return 24;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, player_id:u32 (20 B)
+    // out: present:u8@0, pad:3, slot_count:u32@4, flags:u32@8, loot_len:u32@12, loot_utf8@16..
+    private static int hcContainerInfo(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 20) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 16) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int playerId = HostCallCodec.getLe32(in, 16);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        ResolvedContainer rc = resolveVanillaContainer(sl, new BlockPos(x, y, z));
+        if (rc == null) {
+            return 1;
+        }
+        boolean locked = false;
+        boolean canOpen = true;
+        ServerPlayer sp = playerId != 0 ? Mc264BlockOps.findServerPlayer(sl.getServer(), playerId) : null;
+        if (rc.primaryBe instanceof BaseContainerBlockEntity bc) {
+            if (bc.isLocked()) {
+                locked = true;
+                // In 26.4.1 BaseContainerBlockEntity.canOpen only checks lockKey.canUnlock(player) (silent).
+                canOpen = sp != null && bc.canOpen(sp);
+            }
+        }
+        if (rc.partnerBe instanceof BaseContainerBlockEntity pbc) {
+            if (pbc.isLocked()) {
+                locked = true;
+                canOpen = canOpen && sp != null && pbc.canOpen(sp);
+            }
+        }
+        int flags = 0;
+        if (rc.hasLootTable()) flags |= HostCallCodec.CONTAINER_FLAG_HAS_LOOT_TABLE;
+        if (locked) flags |= HostCallCodec.CONTAINER_FLAG_LOCKED;
+        if (canOpen) flags |= HostCallCodec.CONTAINER_FLAG_CAN_OPEN;
+        if (rc.isDouble) flags |= HostCallCodec.CONTAINER_FLAG_IS_DOUBLE;
+        if (rc.isSided) flags |= HostCallCodec.CONTAINER_FLAG_IS_SIDED;
+
+        int slotCount = Math.max(0, rc.container.getContainerSize());
+        byte[] lootBytes = rc.hasLootTable()
+            ? rc.lootTableId.getBytes(StandardCharsets.UTF_8)
+            : new byte[0];
+        int copyLen = Math.min(lootBytes.length, Math.min(MAX_TEXT_BYTES, outCap - 16));
+        out[0] = 1;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        HostCallCodec.putLe32(out, 4, slotCount);
+        HostCallCodec.putLe32(out, 8, flags);
+        HostCallCodec.putLe32(out, 12, lootBytes.length);
+        if (copyLen > 0) {
+            System.arraycopy(lootBytes, 0, out, 16, copyLen);
+        }
+        return 16 + copyLen;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)
+    // out: item_hash:u64@0, amount:i64@8, aux_val:u64@16 (24 B)
+    private static int hcContainerSlotGet(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 18) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 24) return HostCallCodec.HC_ERR_TOO_SMALL;
+        HostCallCodec.putLe64(out, 0, 0L);
+        HostCallCodec.putLe64(out, 8, 0L);
+        HostCallCodec.putLe64(out, 16, 0L);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int slot = HostCallCodec.getLe16(in, 16);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        ResolvedContainer rc = resolveVanillaContainer(sl, new BlockPos(x, y, z));
+        if (rc == null || rc.hasLootTable()) {
+            return 24;
+        }
+        if (slot < 0 || slot >= rc.container.getContainerSize()) {
+            return 24;
+        }
+        ItemStack stack = rc.container.getItem(slot);
+        if (stack == null || stack.isEmpty()) {
+            return 24;
+        }
+        long hash = itemHashOf(stack.getItem());
+        if (hash == 0L) {
+            return 24;
+        }
+        int metaId = stack.getComponentsPatch().isEmpty()
+            ? ComponentInternBridge.META_ID_EMPTY
+            : ad.internItemStackMeta(stack);
+        HostCallCodec.putLe64(out, 0, hash);
+        HostCallCodec.putLe64(out, 8, stack.getCount());
+        HostCallCodec.putLe64(out, 16, Integer.toUnsignedLong(metaId));
+        return 24;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)
+    // out: total_len:i32@0 (-1 when absent/empty/loot), utf8@4..
+    private static int hcContainerSlotName(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 18) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 4) return HostCallCodec.HC_ERR_TOO_SMALL;
+        HostCallCodec.putLe32(out, 0, -1);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int slot = HostCallCodec.getLe16(in, 16);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        ResolvedContainer rc = resolveVanillaContainer(sl, new BlockPos(x, y, z));
+        if (rc == null || rc.hasLootTable() || slot < 0 || slot >= rc.container.getContainerSize()) {
+            return 4;
+        }
+        ItemStack stack = rc.container.getItem(slot);
+        if (stack == null || stack.isEmpty()) {
+            return 4;
+        }
+        String name = stack.getHoverName().getString();
+        byte[] utf8 = name != null ? name.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        int copyLen = Math.min(utf8.length, Math.min(MAX_TEXT_BYTES, outCap - 4));
+        HostCallCodec.putLe32(out, 0, utf8.length);
+        if (copyLen > 0) {
+            System.arraycopy(utf8, 0, out, 4, copyLen);
+        }
+        return 4 + copyLen;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32 (16 B)
+    // out: present:u8@0, pad:7, BlockEntityInfo(64 B)@8..72, text_utf8@72..
+    private static int hcBlockEntityInfo(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 16) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 72) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        if (sl == null) {
+            return 1;
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!sl.isInWorldBounds(pos)) {
+            return 1;
+        }
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(x >> 4, z >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            return 1;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (be == null || be.isRemoved()) {
+            return 1;
+        }
+        Identifier typeKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
+        String typeId = typeKey != null ? typeKey.toString() : "";
+        long typeHash = typeId.isEmpty() ? 0L : Xxh64.hash(typeId);
+        int kind = HostCallCodec.BE_KIND_OTHER;
+        int flags = 0;
+        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        long extraHash = 0L;
+        long extraHash2 = 0L;
+        int extraMetaId = 0;
+        String detail = "";
+
+        if (be instanceof BrewingStandBlockEntity bs) {
+            kind = HostCallCodec.BE_KIND_BREWING_STAND;
+            CompoundTag tag = bs.saveCustomOnly(sl.registryAccess());
+            d0 = tag.getIntOr("BrewTime", 0);
+            d1 = tag.getIntOr("total_brew_time", 0);
+            d2 = tag.getIntOr("Fuel", 0);
+            d3 = tag.getIntOr("total_fuel", 0);
+            if (d0 > 0) flags |= HostCallCodec.BE_FLAG_ACTIVE;
+        } else if (be instanceof AbstractFurnaceBlockEntity fn) {
+            kind = HostCallCodec.BE_KIND_FURNACE;
+            CompoundTag tag = fn.saveCustomOnly(sl.registryAccess());
+            d0 = tag.getIntOr("lit_time_remaining", 0);
+            d1 = tag.getIntOr("lit_total_time", 0);
+            d2 = tag.getIntOr("cooking_time_spent", 0);
+            d3 = tag.getIntOr("cooking_total_time", 0);
+            if (d0 > 0) flags |= HostCallCodec.BE_FLAG_ACTIVE;
+        } else if (be instanceof SpawnerBlockEntity sp) {
+            kind = HostCallCodec.BE_KIND_SPAWNER;
+            CompoundTag tag = sp.saveCustomOnly(sl.registryAccess());
+            d0 = tag.getShortOr("Delay", (short) 0);
+            d1 = tag.getShortOr("MinSpawnDelay", (short) 0);
+            d2 = tag.getShortOr("MaxSpawnDelay", (short) 0);
+            d3 = tag.getShortOr("SpawnCount", (short) 0);
+            String entId = tag.getCompoundOrEmpty("SpawnData").getCompoundOrEmpty("entity").getStringOr("id", "");
+            if (!entId.isEmpty()) {
+                detail = entId;
+                extraHash = Xxh64.hash(entId);
+            }
+        } else if (be instanceof SkullBlockEntity sk) {
+            kind = HostCallCodec.BE_KIND_SKULL;
+            ResolvableProfile prof = sk.getOwnerProfile();
+            if (prof != null) {
+                detail = prof.name().orElse("");
+            }
+        } else if (be instanceof BeehiveBlockEntity bh) {
+            kind = HostCallCodec.BE_KIND_BEEHIVE;
+            BlockState st = chunk.getBlockState(pos);
+            d0 = bh.getOccupantCount();
+            d1 = BeehiveBlockEntity.getHoneyLevel(st);
+            boolean sedated = bh.isSedated();
+            d2 = sedated ? 1 : 0;
+            if (sedated) flags |= HostCallCodec.BE_FLAG_ACTIVE;
+        } else if (be instanceof JukeboxBlockEntity jb) {
+            kind = HostCallCodec.BE_KIND_JUKEBOX;
+            ItemStack disc = jb.getTheItem();
+            boolean playing = jb.getSongPlayer() != null && jb.getSongPlayer().isPlaying();
+            long ticks = jb.getSongPlayer() != null ? jb.getSongPlayer().getTicksSinceSongStarted() : 0L;
+            d0 = (disc != null && !disc.isEmpty()) ? disc.getCount() : 0;
+            d1 = playing ? 1 : 0;
+            d2 = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, ticks));
+            if (disc != null && !disc.isEmpty()) {
+                extraHash = itemHashOf(disc.getItem());
+                extraMetaId = disc.getComponentsPatch().isEmpty()
+                    ? ComponentInternBridge.META_ID_EMPTY
+                    : ad.internItemStackMeta(disc);
+            }
+            if (playing) flags |= HostCallCodec.BE_FLAG_ACTIVE;
+        } else if (be instanceof BeaconBlockEntity bcn) {
+            kind = HostCallCodec.BE_KIND_BEACON;
+            int sections = bcn.getBeamSections().size();
+            CompoundTag tag = bcn.saveCustomOnly(sl.registryAccess());
+            int rawLevels = Math.max(0, Math.min(4, tag.getIntOr("Levels", 0)));
+            int activeLevel = sections > 0 ? rawLevels : 0;
+            d0 = activeLevel;
+            d1 = rawLevels;
+            d2 = sections;
+            String prim = tag.getStringOr("primary_effect", "");
+            String sec = tag.getStringOr("secondary_effect", "");
+            if (!prim.isEmpty()) extraHash = Xxh64.hash(prim);
+            if (!sec.isEmpty()) extraHash2 = Xxh64.hash(sec);
+            if (sections > 0) flags |= HostCallCodec.BE_FLAG_ACTIVE;
+        }
+
+        byte[] typeBytes = typeId.getBytes(StandardCharsets.UTF_8);
+        byte[] detailBytes = detail.isEmpty() ? new byte[0] : detail.getBytes(StandardCharsets.UTF_8);
+        if (detailBytes.length > 0) {
+            flags |= HostCallCodec.BE_FLAG_HAS_DETAIL;
+        }
+        int totalTextLen = detailBytes.length > 0
+            ? typeBytes.length + 1 + detailBytes.length
+            : typeBytes.length;
+
+        out[0] = 1;
+        for (int i = 1; i < 8; i++) out[i] = 0;
+        HostCallCodec.putLe64(out, 8, typeHash);
+        HostCallCodec.putLe32(out, 16, kind);
+        HostCallCodec.putLe32(out, 20, flags);
+        HostCallCodec.putLe32(out, 24, d0);
+        HostCallCodec.putLe32(out, 28, d1);
+        HostCallCodec.putLe32(out, 32, d2);
+        HostCallCodec.putLe32(out, 36, d3);
+        HostCallCodec.putLe64(out, 40, extraHash);
+        HostCallCodec.putLe64(out, 48, extraHash2);
+        HostCallCodec.putLe32(out, 56, extraMetaId);
+        HostCallCodec.putLe32(out, 60, typeBytes.length);
+        HostCallCodec.putLe32(out, 64, detailBytes.length);
+        HostCallCodec.putLe32(out, 68, totalTextLen);
+
+        int room = Math.min(MAX_TEXT_BYTES, outCap - 72);
+        int written = 0;
+        if (room > 0 && typeBytes.length > 0) {
+            int n = Math.min(room, typeBytes.length);
+            System.arraycopy(typeBytes, 0, out, 72, n);
+            written += n;
+        }
+        if (detailBytes.length > 0 && written < room) {
+            out[72 + written] = (byte) '\n';
+            written++;
+            if (written < room) {
+                int n = Math.min(room - written, detailBytes.length);
+                System.arraycopy(detailBytes, 0, out, 72 + written, n);
+                written += n;
+            }
+        }
+        return 72 + written;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32 (16 B) -> out: level:i32 (-1 if not loaded beacon, 0..4)
+    private static int hcBeaconLevel(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 16) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 4) return HostCallCodec.HC_ERR_TOO_SMALL;
+        HostCallCodec.putLe32(out, 0, -1);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        Level lvl = Mc264BlockOps.resolveLevelForCurrentThread(ad, dim);
+        if (lvl == null) {
+            return 4;
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!lvl.isInWorldBounds(pos) || !lvl.hasChunk(x >> 4, z >> 4)) {
+            return 4;
+        }
+        BlockEntity be = lvl.getBlockEntity(pos);
+        if (!(be instanceof BeaconBlockEntity bcn) || be.isRemoved()) {
+            return 4;
+        }
+        if (bcn.getBeamSections().isEmpty()) {
+            HostCallCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        CompoundTag tag = bcn.saveCustomOnly(lvl.registryAccess());
+        int levels = Math.max(0, Math.min(4, tag.getIntOr("Levels", 0)));
+        HostCallCodec.putLe32(out, 0, levels);
+        return 4;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, face:u8 (17 B) -> out: weak:u8, strong:u8 (2 B)
+    private static int hcRedstoneSignal(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 17) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 2) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
+        out[1] = 0;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int face = in[16] & 0xFF;
+        if (!PortMirrorContainer.isValidSide(face)) {
+            return 2;
+        }
+        Level lvl = Mc264BlockOps.resolveLevelForCurrentThread(ad, dim);
+        if (lvl == null) {
+            return 2;
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!lvl.isInWorldBounds(pos) || !lvl.hasChunk(x >> 4, z >> 4)) {
+            return 2;
+        }
+        int weak = 0;
+        int strong = 0;
+        if (face == PortMirrorContainer.FACE_NONE) {
+            for (Direction d : Direction.values()) {
+                weak = Math.max(weak, lvl.getSignal(pos, d));
+                strong = Math.max(strong, lvl.getDirectSignal(pos, d));
+            }
+        } else {
+            // SignalGetter queries take the direction pointing from the neighbor into pos.
+            Direction queryDir = Direction.from3DDataValue(face).getOpposite();
+            weak = lvl.getSignal(pos, queryDir);
+            strong = lvl.getDirectSignal(pos, queryDir);
+        }
+        out[0] = (byte) Math.max(0, Math.min(15, weak));
+        out[1] = (byte) Math.max(0, Math.min(15, strong));
+        return 2;
+    }
+
+    // in: dim:i32@0, x:i32@4, y:i32@8, z:i32@12, face:u8@16, simulate:u8@17,
+    //     slot:u16@18, keep_per_slot:u16@20, pad:u16@22, item_hash:u64@24,
+    //     meta_id:u32@32, pad2:u32@36, signed_delta:i64@40 (48 B)
+    // out: moved:i64@0 (8 B)
+    private static int hcStorageTransferEx(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 48) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 8) return HostCallCodec.HC_ERR_TOO_SMALL;
+        HostCallCodec.putLe64(out, 0, 0L);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int face = in[16] & 0xFF;
+        boolean simulate = in[17] != 0;
+        int reqSlot = HostCallCodec.getLe16(in, 18);
+        int keepPerSlot = HostCallCodec.getLe16(in, 20);
+        long itemHash = HostCallCodec.getLe64(in, 24);
+        int metaId = HostCallCodec.getLe32(in, 32);
+        long delta = HostCallCodec.getLe64(in, 40);
+        if (delta == 0L || itemHash == 0L || metaId == ComponentInternBridge.META_ID_INVALID
+            || !PortMirrorContainer.isValidSide(face)) {
+            return 8;
+        }
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        BlockPos pos = new BlockPos(x, y, z);
+        ResolvedContainer rc = resolveVanillaContainer(sl, pos);
+        if (rc == null || rc.hasLootTable()) {
+            return 8;
+        }
+        Item item = ad.resolveItemByHash(itemHash);
+        if (item == null || item == Items.AIR) {
+            return 8;
+        }
+        ItemStack template = ad.buildItemStack(item, itemHash, 1, metaId, "STORAGE_TRANSFER_EX_META");
+        if (template == null || template.isEmpty()) {
+            return 8;
+        }
+        Direction dir = face == PortMirrorContainer.FACE_NONE ? null : Direction.from3DDataValue(face);
+        final Container target = rc.container;
+        int[] slots = Mc264Adapter.accessibleSlots(target, dir);
+        if (reqSlot != HostCallCodec.STORAGE_SLOT_ANY) {
+            boolean found = false;
+            for (int s : slots) {
+                if (s == reqSlot) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return 8;
+            }
+            slots = new int[] { reqSlot };
+        }
+        ContainerTransfer.ExternalSlotView view = new ContainerTransfer.ExternalSlotView() {
+            @Override
+            public boolean isEmpty(int slot) {
+                return target.getItem(slot).isEmpty();
+            }
+
+            @Override
+            public boolean matchesTemplate(int slot) {
+                return ItemStack.isSameItemSameComponents(target.getItem(slot), template);
+            }
+
+            @Override
+            public int count(int slot) {
+                return target.getItem(slot).getCount();
+            }
+
+            @Override
+            public int maxStack(int slot) {
+                ItemStack cur = target.getItem(slot);
+                ItemStack ref = cur.isEmpty() ? template : cur;
+                return Math.min(target.getMaxStackSize(ref), ref.getMaxStackSize());
+            }
+
+            @Override
+            public boolean canInsert(int slot) {
+                if (!target.canPlaceItem(slot, template)) {
+                    return false;
+                }
+                if (target instanceof WorldlyContainer wc && dir != null) {
+                    return wc.canPlaceItemThroughFace(slot, template, dir);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean canExtract(int slot) {
+                if (target instanceof WorldlyContainer wc && dir != null) {
+                    return wc.canTakeItemThroughFace(slot, target.getItem(slot), dir);
+                }
+                return true;
+            }
+
+            @Override
+            public void grow(int slot, int amount) {
+                ItemStack cur = target.getItem(slot);
+                cur.grow(amount);
+                target.setItem(slot, cur);
+            }
+
+            @Override
+            public void setTemplate(int slot, int amount) {
+                target.setItem(slot, template.copyWithCount(amount));
+            }
+
+            @Override
+            public int remove(int slot, int amount) {
+                return target.removeItem(slot, amount).getCount();
+            }
+
+            @Override
+            public void markChanged() {
+                target.setChanged();
+            }
+        };
+        long moved = ContainerTransfer.applyDelta(view, slots, delta, keepPerSlot, simulate);
+        if (!simulate && moved != 0L && ad.runtime().isPortMirrorActive()) {
+            ad.markContainerPortDirty(dim, pos, rc.state);
+            ad.reconcilePortMirror(dim, x, y, z, face, dir, target);
+        }
+        HostCallCodec.putLe64(out, 0, moved);
+        return 8;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, weak[6]:u8@16, strong[6]:u8@22 (28 B) -> out: ok:u8 (1 B)
+    private static int hcRedstoneSetSided(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 28) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        long packed = HostCallCodec.packRedstoneSided(in, 16, in, 22);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        if (sl == null) {
+            out[0] = 0;
+            return 1;
+        }
+        HostCoreRuntime rt = ad.runtime();
+        long prev = rt.setEmittedRedstoneSided(dim, x, y, z, packed);
+        BlockPos pos = new BlockPos(x, y, z);
+        if (sl.isInWorldBounds(pos) && sl.hasChunk(x >> 4, z >> 4)) {
+            BlockState bs = sl.getBlockState(pos);
+            if (bs.getBlock() instanceof MarrowBlock mb) {
+                if (packed != 0L) {
+                    mb.markDynamicSignalSource();
+                }
+                if (prev != packed) {
+                    sl.updateNeighborsAt(pos, mb, null);
+                    for (Direction dir : Direction.values()) {
+                        int f = dir.get3DDataValue();
+                        if (HostCallCodec.unpackRedstoneStrong(prev, f)
+                            != HostCallCodec.unpackRedstoneStrong(packed, f)) {
+                            BlockPos nb = pos.relative(dir);
+                            if (sl.hasChunk(nb.getX() >> 4, nb.getZ() >> 4)) {
+                                sl.updateNeighborsAt(nb, mb, null);
+                            }
+                        }
+                    }
+                }
+                rt.publishRedstoneSignal(dim, x, y, z, sl.getBestOwnOrNeighbourSignal(pos));
+            }
+        }
+        out[0] = 1;
+        return 1;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32, face:u8, op:u8 (0=remove, 1=add, 2=clear all) (18 B) -> out: ok:u8
+    private static int hcModItemPortMark(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 18) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (outCap < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int face = in[16] & 0xFF;
+        int op = in[17] & 0xFF;
+        ad.runtime().markModItemPort(dim, x, y, z, face, op);
+        out[0] = 1;
+        return 1;
+    }
+}

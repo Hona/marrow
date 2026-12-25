@@ -93,6 +93,8 @@ pub const BLK_DOUBLE_TALL: u32 = 1u32 << 9u32
 pub const BLK_AIR: u32 = 1u32 << 10u32
 /// Block flag: left-click interacts via `HOOK_BLOCK_ATTACK`; defer local Creative instant-break prediction to the server.
 pub const BLK_ATTACK_INTERACT: u32 = 1u32 << 11u32
+/// Block flag: exposes a redstone comparator (analog output) signal (`0..=15`) driven by `WorldWrite.comparator_set`.
+pub const BLK_HAS_COMPARATOR: u32 = 1u32 << 12u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16

@@ -2740,6 +2740,33 @@ pub shareable service WorldRead {
     /// Queries the `BlockSoundSet` (place/break/step/hit/fall hashes, volume, pitch) for block
     /// `state`. Server-only on live hosts.
     fn block_sounds(state: u32) -> Option<BlockSounds>
+    /// Returns the mirrored vanilla container slot count at `(dim, x, y, z, face)`, or `0` if absent.
+    fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32
+    /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
+    /// Server-only; returns `.None` when unloaded, missing, a Marrow block, or an unopened loot container.
+    fn port_info(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<PortInfo>
+    /// Inspects a loaded vanilla container (slot count, unopened loot table ID, silent lock check for `player_id`)
+    /// without calling `unpackLootTable` or sending lock notifications. Server-only.
+    fn container_info(dim: i32, x: i32, y: i32, z: i32, player_id: u32, mut loot_table_out: [u8]) -> Option<ContainerInfo>
+    /// Reads unsided raw `Container` slot `slot` (including all `WorldlyContainer` and 54-slot double-chest slots),
+    /// interning `meta_id` in `aux_val` low 32 bits. Returns empty for unopened loot containers. Server-only.
+    fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle
+    /// Copies the UTF-8 hover name of unsided raw `Container` slot `slot` into `out`, returning the full byte length
+    /// or `-1` when absent, empty, or an unopened loot container. Server-only.
+    fn container_slot_name(dim: i32, x: i32, y: i32, z: i32, slot: u16, mut out: [u8]) -> i64
+    /// Reads typed metadata for a loaded vanilla `BlockEntity` (brewing stand, furnace, spawner, skull, beehive,
+    /// jukebox, beacon, or generic type ID), writing `"<type_id>"` or `"<type_id>\n<detail>"` into `text_out`. Server-only.
+    fn block_entity_info(dim: i32, x: i32, y: i32, z: i32, mut text_out: [u8]) -> Option<BlockEntityInfo>
+    /// Returns `-1` if `(dim, x, y, z)` is not a loaded `BeaconBlockEntity`, `0` when its beam is blocked/empty,
+    /// or the active pyramid level `0..=4`.
+    fn beacon_level(dim: i32, x: i32, y: i32, z: i32) -> i32
+    /// Synchronously returns `(weak, strong)` redstone signal (`0..=15`) emitted on outward `face` (`0..=5`,
+    /// or `prim.FACE_NONE` for the max across all 6 faces).
+    fn redstone_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8)
+    /// Queries a `PortBus` endpoint's slots starting at `start` (falling back to `prim.FACE_NONE`), copying up to
+    /// `min(out.len(), PORT_IO_MAX_SLOTS)` views and returning the total slot count (`0` when absent).
+    /// Dispatches synchronously to `.PortIo` on server hooks when `PORT_FLAG_DYNAMIC` is set.
+    fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [PortSlotView]) -> u32
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -4089,6 +4116,21 @@ pub shareable service WorldWrite {
     fn entity_set_fire(entity: ai.EntityId, ticks: i32) -> bool
     /// Applies `LivingEntity.knockback` with `strength` (`>= 0`) and horizontal direction `(x, z)`.
     fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool
+    /// Synchronously and atomically inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `(item_hash, meta_id)`
+    /// on a loaded vanilla container, enforcing `canPlaceItem`, `WorldlyContainer` face rules, item `maxStack`,
+    /// optional `slot` (`STORAGE_SLOT_ANY` for any), and `keep_per_slot` on extract. Fails closed on `META_ID_INVALID`
+    /// and unopened loot containers.
+    fn storage_transfer_ex(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> TransferResult
+    /// Sets per-outward-face (`0..=5`) weak and strong (direct) redstone output (`0..=15`) for a `MarrowBlock`.
+    fn redstone_set_sided(dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6])
+    /// Updates `PORT_FLAG_*` bits (`PORT_FLAG_FILTERED`, `PORT_FLAG_LOCKED`, `PORT_FLAG_DYNAMIC`) on a `PortBus`
+    /// endpoint owned by the calling mod. Returns `false` on unknown bits, missing port, or wrong owner.
+    fn port_set_flags(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, flags: u32) -> bool
+    /// Returns the active `PortIoRequest` strictly while executing the `.PortIo` (`on_port_io`) extended hook.
+    fn port_io_request() -> Option<PortIoRequest>
+    /// Submits the reply for the active `.PortIo` (`on_port_io`) request (`moved` for insert/extract, or
+    /// `total_slots` plus `slots` page for query). Clamped to the request bounds; returns `false` outside `on_port_io`.
+    fn port_io_reply(amount_or_total: i64, slots: [PortSlotView]) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

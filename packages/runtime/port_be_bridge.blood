@@ -1,0 +1,1442 @@
+namespace runtime
+
+// Runtime bridge for Pillar E PR 2:
+// - Vanilla container metadata, unsided slot reads, block-entity inspection, beacon level
+// - Sided weak/strong redstone reads and writes, comparator output
+// - Synchronous atomic storage_transfer_ex
+// - Multi-slot and .PortIo (EXT_HOOK_ID_PORT_IO = 5) dynamic PortBus + PIO1 host mailbox
+
+/// Native config key carrying `"<addr>:<len>"` of the reusable 4 KiB `PIO1` v1 port-IO mailbox region.
+pub const CFG_PORT_IO_REGION: str = "marrow.port_io_region"
+
+/// Synchronous host-call opcode: `WorldRead.port_info`.
+pub const HC_PORT_INFO: u32 = 104u32
+/// Synchronous host-call opcode: `WorldRead.container_info`.
+pub const HC_CONTAINER_INFO: u32 = 105u32
+/// Synchronous host-call opcode: `WorldRead.container_slot_get`.
+pub const HC_CONTAINER_SLOT_GET: u32 = 106u32
+/// Synchronous host-call opcode: `WorldRead.container_slot_name`.
+pub const HC_CONTAINER_SLOT_NAME: u32 = 107u32
+/// Synchronous host-call opcode: `WorldRead.block_entity_info`.
+pub const HC_BLOCK_ENTITY_INFO: u32 = 108u32
+/// Synchronous host-call opcode: `WorldRead.beacon_level`.
+pub const HC_BEACON_LEVEL: u32 = 109u32
+/// Synchronous host-call opcode: `WorldRead.redstone_signal`.
+pub const HC_REDSTONE_SIGNAL: u32 = 110u32
+/// Synchronous host-call opcode: `WorldWrite.storage_transfer_ex`.
+pub const HC_STORAGE_TRANSFER_EX: u32 = 111u32
+/// Synchronous host-call opcode: `WorldWrite.redstone_set_sided`.
+pub const HC_REDSTONE_SET_SIDED: u32 = 112u32
+/// Synchronous host-call opcode: update host `modItemPorts` presence map.
+pub const HC_MOD_ITEM_PORT_MARK: u32 = 113u32
+
+priv const PIO1_MAGIC: u32 = 0x314F_4950u32
+priv const PIO1_VERSION: u16 = 1u16
+priv const PIO1_MAILBOX_BYTES: u64 = 4096u64
+priv const PIO1_SLOTS_OFF: u64 = 72u64
+priv const PIO1_STATUS_NO_PORT: u8 = 0u8
+priv const PIO1_STATUS_OK: u8 = 1u8
+priv const PIO1_STATUS_ERR: u8 = 2u8
+priv const PORT_IO_MAX_DEPTH: u32 = 8u32
+
+/// Cached per-slot `.PortIo` dispatch target (read during `mrt_svc_dispatch` without taking `SLOT_CORE`).
+@derive(Copy, Eq)
+pub struct PortIoTarget {
+    /// Dynamic library slot index (`NO_DYN_SLOT` when disabled).
+    pub dyn_slot: u32
+    /// Pre-encoded `BMOD_OP_EXT_HOOK` `a1` argument for `EXT_HOOK_ID_PORT_IO`.
+    pub ext_a1: u64
+    /// `true` when the slot is active, enabled, non-quarantined, and subscribes to `.PortIo`.
+    pub enabled: bool
+    /// `true` when the slot also subscribes to any client-domain hook (requires peer slot lock).
+    pub dual_domain: bool
+}
+
+/// Returns a disabled `PortIoTarget`.
+pub fn port_io_target_empty() -> PortIoTarget {
+    PortIoTarget { dyn_slot: NO_DYN_SLOT, ext_a1: 0u64, enabled: false, dual_domain: false }
+}
+
+/// Runtime `.PortIo` mailbox, cached dispatch targets, and nested re-entrancy state stored on `HostBridge`.
+pub struct PortIoRuntimeState {
+    /// Off-heap address of the 4 KiB `PIO1` v1 mailbox (`0` when unset).
+    pub mailbox_addr: u64
+    /// Cached per-slot targets (empty when no mod subscribes to `.PortIo`, else length `256`).
+    pub targets: Vec<PortIoTarget>
+    /// 256-bit mask of mod slots currently executing `on_port_io` on the server thread.
+    pub in_flight: [u64; 4]
+    /// Current nested `on_port_io` depth (capped at `PORT_IO_MAX_DEPTH`).
+    pub depth: u32
+    /// Active `PortIoRequest` visible to `WorldWrite.port_io_request`.
+    pub active_req: Option<marrow.PortIoRequest>
+    /// `true` when the active `on_port_io` handler called `WorldWrite.port_io_reply`.
+    pub reply_set: bool
+    /// Clamped `amount_or_total` recorded by `WorldWrite.port_io_reply`.
+    pub reply_amount: i64
+    /// Slot page recorded by `WorldWrite.port_io_reply` for `PORT_IO_OP_QUERY`.
+    pub reply_slots: Vec<marrow.PortSlotView>
+    /// Monotonic counter incremented on `storage_transfer_ex` commits for `port_info.generation`.
+    pub transfer_gen: u64
+}
+
+/// Creates an empty `PortIoRuntimeState`.
+pub fn PortIoRuntimeState.new() -> PortIoRuntimeState {
+    PortIoRuntimeState {
+        mailbox_addr: 0u64,
+        targets: Vec.new<PortIoTarget>(),
+        in_flight: [0u64; 4],
+        depth: 0u32,
+        active_req: .None,
+        reply_set: false,
+        reply_amount: 0i64,
+        reply_slots: Vec.new<marrow.PortSlotView>(),
+        transfer_gen: 0u64,
+    }
+}
+
+priv fn rt_pio_reset_on_shutdown(mut st: PortIoRuntimeState) {
+    st.mailbox_addr = 0u64
+    st.targets.clear()
+    st.in_flight = [0u64; 4]
+    st.depth = 0u32
+    st.active_req = .None
+    st.reply_set = false
+    st.reply_amount = 0i64
+    st.reply_slots.clear()
+    st.transfer_gen = 0u64
+}
+
+priv fn rt_pio_is_in_flight(mask: [u64; 4], slot: u32) -> bool {
+    if slot >= MAX_MOD_SLOTS { return true }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    (mask[w] & bit) != 0u64
+}
+
+priv fn rt_pio_set_in_flight(mut mask: [u64; 4], slot: u32, on: bool) {
+    if slot >= MAX_MOD_SLOTS { return }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if on {
+        mask[w] = mask[w] | bit
+    } else {
+        mask[w] = mask[w] & (~bit)
+    }
+}
+
+priv fn rt_apply_port_io_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].port_io.mailbox_addr = 0u64
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 7u64) != 0u64 || len != PIO1_MAILBOX_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].port_io.mailbox_addr = addr
+    true
+}
+
+priv fn rt_sync_port_io_targets(core: RuntimeCore, mut b: HostBridge) {
+    if (core.loader.active_ext_hooks_mask & wire.EXT_HOOK_PORT_IO) == 0u64 {
+        if b.port_io.targets.len() > 0u64 {
+            b.port_io.targets.clear()
+        }
+        return
+    }
+    if b.port_io.targets.len() != MAX_MOD_SLOTS.to_u64() {
+        b.port_io.targets = Vec.filled<PortIoTarget>(MAX_MOD_SLOTS.to_u64(), port_io_target_empty())
+    }
+    let n: u64 = core.loader.slots.len()
+    let i: u64 = 0u64
+    while i < MAX_MOD_SLOTS.to_u64() {
+        if i < n
+            && core.loader.slots[i].active
+            && core.loader.slots[i].enabled
+            && !core.loader.slots[i].quarantined
+            && (core.loader.slots[i].ext_hooks_mask & wire.EXT_HOOK_PORT_IO) != 0u64
+        {
+            let (dslot, a1): (u32, u64) = loader_ext_dispatch_target(core.loader, i.to_u32(), wire.EXT_HOOK_ID_PORT_IO)
+            let dual: bool = (core.loader.slots[i].hooks_mask & RT_HOOK_DOMAIN_CLIENT_MASK) != 0u64
+            b.port_io.targets[i] = PortIoTarget { dyn_slot: dslot, ext_a1: a1, enabled: dslot != NO_DYN_SLOT, dual_domain: dual }
+        } else {
+            b.port_io.targets[i] = port_io_target_empty()
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_notify_mod_item_port(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, face: u8, op: u8) needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 || !rt_bridge_uses_live_world(b) || b.sim_cmd_mode != SIM_CMD_LIVE {
+        return
+    }
+    let req: [u8; 18] = [0u8; 18]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    req[16u64] = face
+    req[17u64] = op
+    let resp: [u8; 1] = [0u8; 1]
+    let _rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_MOD_ITEM_PORT_MARK, req, mut resp)
+}
+
+priv fn rt_resolve_port_bus_endpoint(
+    bus: world_mirror.PortBus,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+) -> Option<world_mirror.PortEndpointView> {
+    if !marrow.port_be_valid_face(face) { return .None }
+    let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
+    let k: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    if world_mirror.PortBus.get_port(bus, k) is .Some(v) {
+        return .Some(v)
+    }
+    if face != prim.FACE_NONE {
+        let k0: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, prim.FACE_NONE, dom)
+        return world_mirror.PortBus.get_port(bus, k0)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic .PortIo synchronous invocation (both host PIO1 and cross-mod)
+// ---------------------------------------------------------------------------
+
+// Returns (ok, amount_or_total, returned_slot_count, trapped_msg).
+// Pre/postcondition: `bh` is PUT (not taken) and caller holds `g_mrt_lock`.
+priv fn rt_invoke_port_io_slot_with_dyn(
+    bh: u64,
+    caller_slot: u32,
+    owner_slot: u32,
+    req: marrow.PortIoRequest,
+    can_release_state_lock: bool,
+    mut out_slots: [marrow.PortSlotView],
+) -> (bool, i64, u32, str) needs { sys.SysC, RtC, LoaderDyn } {
+    if bh == 0u64 || owner_slot >= MAX_MOD_SLOTS || owner_slot == caller_slot {
+        return (false, 0i64, 0u32, "")
+    }
+    let target: PortIoTarget = port_io_target_empty()
+    let prev_req: Option<marrow.PortIoRequest> = .None
+    let prev_reply_set: bool = false
+    let prev_reply_amt: i64 = 0i64
+    let prev_reply_slots: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+    let prev_active_slot: u32 = 0u32
+    let prev_is_srv: bool = false
+    let caller_was_in_flight: bool = false
+    let payload_ptr: u64 = 1u64
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].port_io.depth >= PORT_IO_MAX_DEPTH
+            || rt_pio_is_in_flight(b_sl[0u64].port_io.in_flight, owner_slot)
+            || owner_slot.to_u64() >= b_sl[0u64].port_io.targets.len()
+        {
+            return (false, 0i64, 0u32, "")
+        }
+        target = b_sl[0u64].port_io.targets[owner_slot.to_u64()]
+        if !target.enabled {
+            return (false, 0i64, 0u32, "")
+        }
+        if caller_slot < MAX_MOD_SLOTS {
+            caller_was_in_flight = rt_pio_is_in_flight(b_sl[0u64].port_io.in_flight, caller_slot)
+            rt_pio_set_in_flight(mut b_sl[0u64].port_io.in_flight, caller_slot, true)
+        }
+        rt_pio_set_in_flight(mut b_sl[0u64].port_io.in_flight, owner_slot, true)
+        b_sl[0u64].port_io.depth += 1u32
+        prev_req = b_sl[0u64].port_io.active_req
+        prev_reply_set = b_sl[0u64].port_io.reply_set
+        prev_reply_amt = b_sl[0u64].port_io.reply_amount
+        prev_reply_slots = std.mem.replace<Vec<marrow.PortSlotView>>(mut b_sl[0u64].port_io.reply_slots, Vec.new<marrow.PortSlotView>())
+        prev_active_slot = b_sl[0u64].active_mod_slot
+        prev_is_srv = b_sl[0u64].is_server_hook
+        b_sl[0u64].port_io.active_req = .Some(req)
+        b_sl[0u64].port_io.reply_set = false
+        b_sl[0u64].port_io.reply_amount = 0i64
+        if b_sl[0u64].frame_addr != 0u64 {
+            payload_ptr = b_sl[0u64].frame_addr + wire.HF_COMBAT_LOOT_MAILBOX
+        }
+        b_sl[0u64].active_mod_slot = owner_slot
+        b_sl[0u64].is_server_hook = true
+    }
+
+    let allowed_svc: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_PORT_IO)
+    let prev_caps: u64 = RtC.mrt_slot_caps_get(owner_slot)
+    let side_caps: u64 = prev_caps & allowed_svc
+    let owner_flags: u32 = RtC.mrt_slot_flags_get(owner_slot)
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let invoked: bool = false
+    if (owner_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (owner_flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+        let need_peer_lock: bool = can_release_state_lock && target.dual_domain && RtC.mrt_is_entered() == 0i32
+        if need_peer_lock {
+            let dom: u32 = RtC.mrt_active_domain()
+            RtC.mrt_state_unlock()
+            let got_peer: bool = RtC.mrt_slot_lock_ipc(owner_slot) != 0i32
+            if got_peer {
+                RtC.mrt_state_lock()
+                if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+                    rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+                }
+                let pc2: u64 = RtC.mrt_slot_caps_get(owner_slot)
+                let sc2: u64 = pc2 & allowed_svc
+                if sc2 != pc2 {
+                    RtC.mrt_slot_caps_set(owner_slot, sc2, RtC.mrt_slot_flags_get(owner_slot))
+                }
+                RtC.mrt_state_unlock()
+                let _rc: i64 = LoaderDyn.call(target.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, target.ext_a1, mut trap_buf)
+                invoked = true
+                RtC.mrt_state_lock()
+                if sc2 != pc2 {
+                    RtC.mrt_slot_caps_set(owner_slot, pc2, RtC.mrt_slot_flags_get(owner_slot))
+                }
+                RtC.mrt_state_unlock()
+                RtC.mrt_slot_unlock_ipc(owner_slot)
+            }
+            RtC.mrt_state_lock()
+            if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+                rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+            }
+        } else {
+            if side_caps != prev_caps {
+                RtC.mrt_slot_caps_set(owner_slot, side_caps, owner_flags)
+            }
+            let _rc: i64 = LoaderDyn.call(target.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, target.ext_a1, mut trap_buf)
+            invoked = true
+            if side_caps != prev_caps {
+                RtC.mrt_slot_caps_set(owner_slot, prev_caps, RtC.mrt_slot_flags_get(owner_slot))
+            }
+        }
+    }
+
+    let trapped: bool = trap_buf[0u64] != 0u8
+    let trap_msg: str = if trapped { cbuf_to_str(trap_buf) } else { "" }
+    let ok: bool = false
+    let res_amt: i64 = 0i64
+    let copied: u32 = 0u32
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if invoked && !trapped && b_sl[0u64].port_io.reply_set {
+            ok = true
+            res_amt = b_sl[0u64].port_io.reply_amount
+            if req.op == marrow.PORT_IO_OP_QUERY {
+                let rn: u64 = b_sl[0u64].port_io.reply_slots.len()
+                let cn: u64 = if rn < out_slots.len() { rn } else { out_slots.len() }
+                let i: u64 = 0u64
+                while i < cn {
+                    out_slots[i] = b_sl[0u64].port_io.reply_slots[i]
+                    i += 1u64
+                }
+                copied = cn.to_u32()
+            }
+        }
+        b_sl[0u64].port_io.active_req = prev_req
+        b_sl[0u64].port_io.reply_set = prev_reply_set
+        b_sl[0u64].port_io.reply_amount = prev_reply_amt
+        b_sl[0u64].port_io.reply_slots = move prev_reply_slots
+        b_sl[0u64].active_mod_slot = prev_active_slot
+        b_sl[0u64].is_server_hook = prev_is_srv
+        if b_sl[0u64].port_io.depth > 0u32 {
+            b_sl[0u64].port_io.depth -= 1u32
+        }
+        rt_pio_set_in_flight(mut b_sl[0u64].port_io.in_flight, owner_slot, false)
+        if caller_slot < MAX_MOD_SLOTS && !caller_was_in_flight {
+            rt_pio_set_in_flight(mut b_sl[0u64].port_io.in_flight, caller_slot, false)
+        }
+    }
+    (ok, res_amt, copied, trap_msg)
+}
+
+priv fn rt_port_io_exec_insert_or_extract(
+    bh: u64,
+    caller_slot: u32,
+    op: u8,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+    slot_idx: u32,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    simulate: bool,
+    fallback_face_none: bool,
+    can_release_state_lock: bool,
+) -> (u8, i64, u32, str) needs { sys.SysC, RtC, LoaderDyn } {
+    if amount <= 0i64 || resource_hash == 0u64 || meta_id == marrow.META_ID_INVALID || !marrow.port_be_valid_face(face) {
+        return (PIO1_STATUS_ERR, 0i64, MAX_MOD_SLOTS, "")
+    }
+    let is_insert: bool = op == marrow.PORT_IO_OP_INSERT
+    let view_opt: Option<world_mirror.PortEndpointView> = .None
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        view_opt = if fallback_face_none {
+            rt_resolve_port_bus_endpoint(b_sl[0u64].port_bus, dim, x, y, z, face, domain)
+        } else {
+            let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
+            world_mirror.PortBus.get_port(b_sl[0u64].port_bus, world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom))
+        }
+        let .Some(v) = view_opt else {
+            return (PIO1_STATUS_NO_PORT, 0i64, MAX_MOD_SLOTS, "")
+        }
+        if (v.flags & world_mirror.PORT_SLOT_DYNAMIC) == 0u32 {
+            let moved: i64 = if is_insert {
+                rtw_port_insert(mut b_sl[0u64], dim, x, y, z, v.key.face, domain, resource_hash, meta_id, amount, simulate)
+            } else {
+                rtw_port_extract(mut b_sl[0u64], dim, x, y, z, v.key.face, domain, resource_hash, meta_id, amount, simulate)
+            }
+            return (PIO1_STATUS_OK, moved, MAX_MOD_SLOTS, "")
+        }
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return (PIO1_STATUS_ERR, 0i64, MAX_MOD_SLOTS, "")
+        }
+        if (v.flags & world_mirror.PORT_SLOT_LOCKED) != 0u32 {
+            return (PIO1_STATUS_OK, 0i64, MAX_MOD_SLOTS, "")
+        }
+        if is_insert && !world_mirror.PortAccess.allows_insert(v.access) {
+            return (PIO1_STATUS_OK, 0i64, MAX_MOD_SLOTS, "")
+        }
+        if !is_insert && !world_mirror.PortAccess.allows_extract(v.access) {
+            return (PIO1_STATUS_OK, 0i64, MAX_MOD_SLOTS, "")
+        }
+    }
+    let .Some(v) = view_opt else { return (PIO1_STATUS_NO_PORT, 0i64, MAX_MOD_SLOTS, "") }
+    let req: marrow.PortIoRequest = marrow.PortIoRequest {
+        op: op,
+        face: v.key.face,
+        simulate: simulate,
+        query_face: face,
+        dim, x, y, z,
+        domain,
+        resource_hash,
+        meta_id,
+        slot_start: slot_idx,
+        amount,
+    }
+    let empty: [marrow.PortSlotView; 0] = []
+    let owner: u32 = v.owner_mod_slot.to_u32()
+    let (ok, moved, _cnt, trap_msg): (bool, i64, u32, str) =
+        rt_invoke_port_io_slot_with_dyn(bh, caller_slot, owner, req, can_release_state_lock, mut empty)
+    if !ok {
+        return (PIO1_STATUS_OK, 0i64, owner, trap_msg)
+    }
+    let clamped: i64 = if moved <= 0i64 { 0i64 } else if moved > amount { amount } else { moved }
+    (PIO1_STATUS_OK, clamped, owner, trap_msg)
+}
+
+priv fn rt_handle_host_port_io(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return 0u32 }
+    sync_bridge_from_core(mut core, true, false, frame_addr)
+    let mbox_addr: u64 = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].port_io.mailbox_addr
+    }
+    if mbox_addr == 0u64 { return 0u32 }
+    let hdr: [u8; 72] = [0u8; 72]
+    sys.SysC.msys_mem_copy(mbox_addr, mut hdr)
+    if wire.get_u32_le(hdr, 0u64) != PIO1_MAGIC || wire.get_u16_le(hdr, 4u64) != PIO1_VERSION {
+        return 0u32
+    }
+    let op: u8 = hdr[6u64]
+    let face: u8 = hdr[7u64]
+    let simulate: bool = hdr[8u64] != 0u8
+    let dim: i32 = wire.get_i32_le(hdr, 12u64)
+    let x: i32 = wire.get_i32_le(hdr, 16u64)
+    let y: i32 = wire.get_i32_le(hdr, 20u64)
+    let z: i32 = wire.get_i32_le(hdr, 24u64)
+    let slot_start: u32 = wire.get_u32_le(hdr, 28u64)
+    let res_hash: u64 = wire.get_u64_le(hdr, 32u64)
+    let meta_id: u32 = wire.get_u32_le(hdr, 40u64)
+    let max_slots_raw: u32 = wire.get_u32_le(hdr, 44u64)
+    let max_slots: u64 = if max_slots_raw.to_u64() > marrow.PORT_IO_MAX_SLOTS { marrow.PORT_IO_MAX_SLOTS } else { max_slots_raw.to_u64() }
+    let amount: i64 = wire.get_i64_le(hdr, 48u64)
+
+    let trap_owner: u32 = MAX_MOD_SLOTS
+    let trap_msg: str = ""
+    let ran_dyn: bool = false
+
+    if op == marrow.PORT_IO_OP_QUERY {
+        let view_opt: Option<world_mirror.PortEndpointView> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_resolve_port_bus_endpoint(b_sl[0u64].port_bus, dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM)
+        }
+        if view_opt is .Some(v) {
+            let acc: u8 = if (v.flags & world_mirror.PORT_SLOT_LOCKED) != 0u32 { 0u8 } else { world_mirror.PortAccess.to_u8(v.access) }
+            hdr[9u64] = PIO1_STATUS_OK
+            hdr[10u64] = acc
+            if (v.flags & world_mirror.PORT_SLOT_DYNAMIC) == 0u32 {
+                wire.put_u32_le(mut hdr, 68u64, 1u32)
+                if slot_start == 0u32 && max_slots > 0u64 {
+                    let sv: marrow.PortSlotView = marrow.PortSlotView {
+                        resource_hash: v.resource_hash,
+                        amount: v.amount,
+                        capacity: v.capacity,
+                        meta_id: v.meta_id,
+                        flags: v.flags,
+                    }
+                    let sb: [u8; 32] = [0u8; 32]
+                    let _e: bool = marrow.encode_port_slot_view(mut sb, sv)
+                    sys.SysC.msys_mem_write(mbox_addr + PIO1_SLOTS_OFF, sb)
+                    wire.put_u32_le(mut hdr, 64u64, 1u32)
+                } else {
+                    wire.put_u32_le(mut hdr, 64u64, 0u32)
+                }
+            } else {
+                ran_dyn = true
+                let slots_buf: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+                let req: marrow.PortIoRequest = marrow.PortIoRequest {
+                    op: marrow.PORT_IO_OP_QUERY,
+                    face: v.key.face,
+                    simulate: true,
+                    query_face: face,
+                    dim, x, y, z,
+                    domain: marrow.PORT_DOMAIN_ITEM,
+                    resource_hash: 0u64,
+                    meta_id: 0u32,
+                    slot_start,
+                    amount: max_slots.to_i64(),
+                }
+                let owner: u32 = v.owner_mod_slot.to_u32()
+                let (ok, total, cnt, tm): (bool, i64, u32, str) =
+                    rt_invoke_port_io_slot_with_dyn(bh, MAX_MOD_SLOTS, owner, req, false, mut slots_buf[0u64..max_slots])
+                trap_owner = owner
+                trap_msg = tm
+                if ok {
+                    let tot_u: u32 = if total <= 0i64 { 0u32 } else if total > 65535i64 { 65535u32 } else { total.to_u32() }
+                    let i: u64 = 0u64
+                    while i < cnt.to_u64() {
+                        let sb: [u8; 32] = [0u8; 32]
+                        let _e: bool = marrow.encode_port_slot_view(mut sb, slots_buf[i])
+                        sys.SysC.msys_mem_write(mbox_addr + PIO1_SLOTS_OFF + i * 32u64, sb)
+                        i += 1u64
+                    }
+                    wire.put_u32_le(mut hdr, 64u64, cnt)
+                    wire.put_u32_le(mut hdr, 68u64, tot_u)
+                } else {
+                    wire.put_u32_le(mut hdr, 64u64, 0u32)
+                    wire.put_u32_le(mut hdr, 68u64, 0u32)
+                }
+            }
+        } else {
+            hdr[9u64] = PIO1_STATUS_NO_PORT
+            hdr[10u64] = 0u8
+            wire.put_u32_le(mut hdr, 64u64, 0u32)
+            wire.put_u32_le(mut hdr, 68u64, 0u32)
+        }
+    } else if op == marrow.PORT_IO_OP_INSERT || op == marrow.PORT_IO_OP_EXTRACT {
+        let (st, moved, owner, tm): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+            bh, MAX_MOD_SLOTS, op, dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM,
+            slot_start, res_hash, meta_id, amount, simulate, true, false,
+        )
+        hdr[9u64] = st
+        wire.put_i64_le(mut hdr, 56u64, moved)
+        if owner < MAX_MOD_SLOTS { ran_dyn = true }
+        trap_owner = owner
+        trap_msg = tm
+    } else {
+        hdr[9u64] = PIO1_STATUS_ERR
+    }
+    sys.SysC.msys_mem_write(mbox_addr, hdr)
+
+    if trap_msg.len() > 0u64 && trap_owner < MAX_MOD_SLOTS && trap_owner.to_u64() < core.loader.slots.len() {
+        let now_ns: u64 = std.sys.Clock.now()
+        let mid: str = resolve_dynamic_mod_label(core, trap_owner)
+        core.last_error = trap_msg.clone()
+        let was_q: bool = core.loader.slots[trap_owner.to_u64()].quarantined
+        let newly_q: bool = !was_q && record_slot_trap(mut core.loader, trap_owner, now_ns, trap_msg.clone())
+        agent.note_loader_trap(mut core.agent, trap_owner, mid, trap_msg, newly_q)
+        if newly_q {
+            rt_sync_after_dyn_quarantine(mut core, frame_addr)
+        }
+    }
+    if ran_dyn {
+        return flush_bridge_outputs(mut core, frame_addr)
+    }
+    0u32
+}
+
+priv fn rt_is_dynamic_port_endpoint(bh: u64, dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, fallback_none: bool) -> bool {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let vo: Option<world_mirror.PortEndpointView> = if fallback_none {
+        rt_resolve_port_bus_endpoint(b_sl[0u64].port_bus, dim, x, y, z, face, domain)
+    } else {
+        let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
+        world_mirror.PortBus.get_port(b_sl[0u64].port_bus, world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom))
+    }
+    if vo is .Some(v) {
+        (v.flags & world_mirror.PORT_SLOT_DYNAMIC) != 0u32
+    } else {
+        false
+    }
+}
+
+/// Intercepts cross-mod `PortBus` calls targeting a `PORT_FLAG_DYNAMIC` endpoint inside `mrt_svc_dispatch_inner`.
+/// Returns `.None` when the call should fall through to the normal static `svc_dispatch_with_handles_aux` path.
+priv fn rt_try_svc_dynamic_port_io(
+    bh: u64,
+    svc_id: u32,
+    granted: u64,
+    flags: u32,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+    locked_here: bool,
+) -> Option<i32> needs { sys.SysC, RtC } {
+    if bh == 0u64 { return .None }
+    let is_q: bool = svc_id == abi_vtable.SVC_WORLD_READ && op == marrow.OP_WR_PORT_SLOTS_QUERY
+    let is_in: bool = svc_id == abi_vtable.SVC_WORLD_WRITE && op == marrow.OP_WW_PORT_INSERT
+    let is_ex: bool = svc_id == abi_vtable.SVC_WORLD_WRITE && op == marrow.OP_WW_PORT_EXTRACT
+    let is_tx: bool = svc_id == abi_vtable.SVC_WORLD_WRITE && op == marrow.OP_WW_PORT_TRANSFER
+    if !is_q && !is_in && !is_ex && !is_tx { return .None }
+    if svc_validate_call(svc_id, op, granted, flags, mod_slot, in_ptr, in_len, out_ptr, out_cap) != abi_vtable.SVC_ERR_OK {
+        return .None
+    }
+    if is_q {
+        if in_len.to_u64() != marrow.PORT_SLOTS_QUERY_REQ_WIRE_BYTES || out_cap < 8u32 { return .None }
+        let buf: [u8; 40] = [0u8; 40]
+        sys.SysC.msys_mem_copy(in_ptr, mut buf)
+        let dim: i32 = wire.get_i32_le(buf, 0u64)
+        let x: i32 = wire.get_i32_le(buf, 4u64)
+        let y: i32 = wire.get_i32_le(buf, 8u64)
+        let z: i32 = wire.get_i32_le(buf, 12u64)
+        let face: u8 = buf[16u64]
+        let domain: u64 = wire.get_u64_le(buf, 24u64)
+        let start: u32 = wire.get_u32_le(buf, 32u64)
+        let want_raw: u32 = wire.get_u32_le(buf, 36u64)
+        let view_opt: Option<world_mirror.PortEndpointView> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+                return .None
+            }
+            rt_resolve_port_bus_endpoint(b_sl[0u64].port_bus, dim, x, y, z, face, domain)
+        }
+        let .Some(v) = view_opt else { return .None }
+        if (v.flags & world_mirror.PORT_SLOT_DYNAMIC) == 0u32 { return .None }
+        let fit: u64 = (out_cap.to_u64() - 8u64) / marrow.PORT_SLOT_VIEW_WIRE_BYTES
+        let want0: u64 = if want_raw.to_u64() < marrow.PORT_IO_MAX_SLOTS { want_raw.to_u64() } else { marrow.PORT_IO_MAX_SLOTS }
+        let want: u64 = if want0 < fit { want0 } else { fit }
+        let slots_buf: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+        let req: marrow.PortIoRequest = marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_QUERY,
+            face: v.key.face,
+            simulate: true,
+            query_face: face,
+            dim, x, y, z, domain,
+            resource_hash: 0u64,
+            meta_id: 0u32,
+            slot_start: start,
+            amount: want.to_i64(),
+        }
+        let (ok, total, cnt, _tm): (bool, i64, u32, str) = provide { LiveLoaderDyn } {
+            rt_invoke_port_io_slot_with_dyn(bh, mod_slot, v.owner_mod_slot.to_u32(), req, locked_here, mut slots_buf[0u64..want])
+        }
+        let tot_u: u32 = if !ok || total <= 0i64 { 0u32 } else if total > 65535i64 { 65535u32 } else { total.to_u32() }
+        let cnt_u: u32 = if ok { cnt } else { 0u32 }
+        let hdr: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hdr, 0u64, tot_u)
+        wire.put_u32_le(mut hdr, 4u64, cnt_u)
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        let i: u64 = 0u64
+        while i < cnt_u.to_u64() {
+            let sb: [u8; 32] = [0u8; 32]
+            let _e: bool = marrow.encode_port_slot_view(mut sb, slots_buf[i])
+            sys.SysC.msys_mem_write(out_ptr + 8u64 + i * 32u64, sb)
+            i += 1u64
+        }
+        return .Some((8u64 + cnt_u.to_u64() * 32u64).to_i32())
+    }
+    if is_in || is_ex {
+        if in_len.to_u64() != marrow.PORT_IO_REQ_WIRE_BYTES || in_len > 128u32 { return .None }
+        let buf: [u8; 128] = [0u8; 128]
+        sys.SysC.msys_mem_copy(in_ptr, mut buf[0u64..in_len.to_u64()])
+        let .Some(req) = marrow.decode_port_io_req(buf[0u64..in_len.to_u64()]) else { return .None }
+        if !rt_is_dynamic_port_endpoint(bh, req.key.dim, req.key.x, req.key.y, req.key.z, req.key.face, req.key.domain, false) {
+            return .None
+        }
+        let pio_op: u8 = if is_in { marrow.PORT_IO_OP_INSERT } else { marrow.PORT_IO_OP_EXTRACT }
+        let (_st, moved, _ow, _tm): (u8, i64, u32, str) = provide { LiveLoaderDyn } {
+            rt_port_io_exec_insert_or_extract(
+                bh, mod_slot, pio_op,
+                req.key.dim, req.key.x, req.key.y, req.key.z, req.key.face, req.key.domain,
+                marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, req.amount, req.simulate,
+                false, locked_here,
+            )
+        }
+        return .Some(svc_reply_i64(out_ptr, out_cap, moved))
+    }
+    // is_tx
+    if in_len.to_u64() != marrow.PORT_TRANSFER_REQ_WIRE_BYTES || in_len > 128u32 { return .None }
+    let buf: [u8; 128] = [0u8; 128]
+    sys.SysC.msys_mem_copy(in_ptr, mut buf[0u64..in_len.to_u64()])
+    let .Some(req) = marrow.decode_port_transfer_req(buf[0u64..in_len.to_u64()]) else { return .None }
+    let src_dyn: bool = rt_is_dynamic_port_endpoint(bh, req.src_dim, req.sx, req.sy, req.sz, req.sface, req.domain, false)
+    let dst_dyn: bool = rt_is_dynamic_port_endpoint(bh, req.dst_dim, req.dx, req.dy, req.dz, req.dface, req.domain, false)
+    if !src_dyn && !dst_dyn { return .None }
+    if req.src_dim == req.dst_dim && req.sx == req.dx && req.sy == req.dy && req.sz == req.dz && req.sface == req.dface {
+        return .Some(svc_reply_i64(out_ptr, out_cap, 0i64))
+    }
+    let moved: i64 = provide { LiveLoaderDyn } {
+        let (_s1, can_take, _o1, _t1): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+            bh, mod_slot, marrow.PORT_IO_OP_EXTRACT,
+            req.src_dim, req.sx, req.sy, req.sz, req.sface, req.domain,
+            marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, req.max_amount, true, false, locked_here,
+        )
+        if can_take <= 0i64 {
+            0i64
+        } else {
+            let (_s2, can_put, _o2, _t2): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                bh, mod_slot, marrow.PORT_IO_OP_INSERT,
+                req.dst_dim, req.dx, req.dy, req.dz, req.dface, req.domain,
+                marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, can_take, true, false, locked_here,
+            )
+            if can_put <= 0i64 {
+                0i64
+            } else {
+                let (_s3, taken, _o3, _t3): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                    bh, mod_slot, marrow.PORT_IO_OP_EXTRACT,
+                    req.src_dim, req.sx, req.sy, req.sz, req.sface, req.domain,
+                    marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, can_put, false, false, locked_here,
+                )
+                if taken <= 0i64 {
+                    0i64
+                } else {
+                    let (_s4, put, _o4, _t4): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                        bh, mod_slot, marrow.PORT_IO_OP_INSERT,
+                        req.dst_dim, req.dx, req.dy, req.dz, req.dface, req.domain,
+                        marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, taken, false, false, locked_here,
+                    )
+                    if put < taken {
+                        let _rb: (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                            bh, mod_slot, marrow.PORT_IO_OP_INSERT,
+                            req.src_dim, req.sx, req.sy, req.sz, req.sface, req.domain,
+                            marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, taken - put, false, false, locked_here,
+                        )
+                    }
+                    put
+                }
+            }
+        }
+    }
+    .Some(svc_reply_i64(out_ptr, out_cap, moved))
+}
+
+// ---------------------------------------------------------------------------
+// rtw_* implementations (shared by RuntimeWorldRead/Write and vtable dispatch)
+// ---------------------------------------------------------------------------
+
+priv fn rtw_port_info(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<marrow.PortInfo> needs { sys.SysC } {
+    if !marrow.port_be_valid_face(face) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
+        let _synced: u32 = rt_sync_port_mirror_from_bridge(mut b)
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        let resp: [u8; 24] = [0u8; 24]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_PORT_INFO, req, mut resp)
+        if rc < 24i32 { return .None }
+        let .Some(info) = marrow.decode_port_info_reply(resp) else { return .None }
+        let eff_face: u8 = rtw_resolve_port_face(b.world_mirror.ports, dim, x, y, z, face)
+        let mgen: u64 = world_mirror.port_generation(b.world_mirror.ports, dim, x, y, z, eff_face)
+        info.generation = if mgen != 0u64 { mgen } else { b.port_io.transfer_gen }
+        return .Some(info)
+    }
+    marrow.sim_port_info_locked(b.sim, dim, x, y, z, face)
+}
+
+priv fn rtw_container_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, player_id: u32, mut loot_out: [u8]) -> Option<marrow.ContainerInfo> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, player_id)
+        let want: u64 = if loot_out.len() < marrow.PORT_BE_MAX_TEXT_BYTES { loot_out.len() } else { marrow.PORT_BE_MAX_TEXT_BYTES }
+        if want <= 240u64 {
+            let resp: [u8; 256] = [0u8; 256]
+            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_INFO, req, mut resp[0u64..(16u64 + want)])
+            if rc < 16i32 || resp[0u64] == 0u8 { return .None }
+            let avail: u64 = rc.to_u64() - 16u64
+            let cn: u64 = if avail < loot_out.len() { avail } else { loot_out.len() }
+            let i: u64 = 0u64
+            while i < cn { loot_out[i] = resp[16u64 + i]; i += 1u64 }
+            return .Some(marrow.ContainerInfo {
+                slot_count: wire.get_u32_le(resp, 4u64),
+                flags: wire.get_u32_le(resp, 8u64),
+                loot_table_len: wire.get_u32_le(resp, 12u64),
+            })
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(16u64 + want, 0u8)
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_INFO, req, mut rv.view_of_mut())
+        if rc < 16i32 || rv[0u64] == 0u8 { return .None }
+        let avail: u64 = rc.to_u64() - 16u64
+        let cn: u64 = if avail < loot_out.len() { avail } else { loot_out.len() }
+        let i: u64 = 0u64
+        while i < cn { loot_out[i] = rv[16u64 + i]; i += 1u64 }
+        return .Some(marrow.ContainerInfo {
+            slot_count: wire.get_u32_le(rv.view_of(), 4u64),
+            flags: wire.get_u32_le(rv.view_of(), 8u64),
+            loot_table_len: wire.get_u32_le(rv.view_of(), 12u64),
+        })
+    }
+    marrow.sim_container_info_locked(b.sim, dim, x, y, z, mut loot_out)
+}
+
+priv fn rtw_container_slot_get(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, slot: u16) -> marrow.StackHandle needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return marrow.stack_handle_empty() }
+        let req: [u8; 18] = [0u8; 18]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u16_le(mut req, 16u64, slot)
+        let resp: [u8; 24] = [0u8; 24]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_SLOT_GET, req, mut resp)
+        if rc < 24i32 { return marrow.stack_handle_empty() }
+        return marrow.decode_stack_handle(resp) ?? marrow.stack_handle_empty()
+    }
+    marrow.sim_container_slot_get_locked(b.sim, dim, x, y, z, slot)
+}
+
+priv fn rtw_container_slot_name(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, slot: u16, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return -1i64 }
+        let req: [u8; 18] = [0u8; 18]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u16_le(mut req, 16u64, slot)
+        let want: u64 = if out.len() < marrow.PORT_BE_MAX_TEXT_BYTES { out.len() } else { marrow.PORT_BE_MAX_TEXT_BYTES }
+        if want <= 252u64 {
+            let resp: [u8; 256] = [0u8; 256]
+            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_SLOT_NAME, req, mut resp[0u64..(4u64 + want)])
+            if rc < 4i32 { return -1i64 }
+            let total: i32 = wire.get_i32_le(resp, 0u64)
+            if total < 0i32 { return -1i64 }
+            let avail: u64 = rc.to_u64() - 4u64
+            let cn: u64 = if avail < out.len() { avail } else { out.len() }
+            let i: u64 = 0u64
+            while i < cn { out[i] = resp[4u64 + i]; i += 1u64 }
+            return total.to_i64()
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(4u64 + want, 0u8)
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_SLOT_NAME, req, mut rv.view_of_mut())
+        if rc < 4i32 { return -1i64 }
+        let total: i32 = wire.get_i32_le(rv.view_of(), 0u64)
+        if total < 0i32 { return -1i64 }
+        let avail: u64 = rc.to_u64() - 4u64
+        let cn: u64 = if avail < out.len() { avail } else { out.len() }
+        let i: u64 = 0u64
+        while i < cn { out[i] = rv[4u64 + i]; i += 1u64 }
+        return total.to_i64()
+    }
+    marrow.sim_container_slot_name_locked(b.sim, dim, x, y, z, slot, mut out)
+}
+
+priv fn rtw_block_entity_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, mut text_out: [u8]) -> Option<marrow.BlockEntityInfo> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let want: u64 = if text_out.len() < marrow.PORT_BE_MAX_TEXT_BYTES { text_out.len() } else { marrow.PORT_BE_MAX_TEXT_BYTES }
+        if want <= 184u64 {
+            let resp: [u8; 256] = [0u8; 256]
+            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_ENTITY_INFO, req, mut resp[0u64..(72u64 + want)])
+            if rc < 72i32 || resp[0u64] == 0u8 { return .None }
+            let .Some(info) = marrow.decode_block_entity_info(resp[8u64..72u64]) else { return .None }
+            let avail: u64 = rc.to_u64() - 72u64
+            let cn: u64 = if avail < text_out.len() { avail } else { text_out.len() }
+            let i: u64 = 0u64
+            while i < cn { text_out[i] = resp[72u64 + i]; i += 1u64 }
+            return .Some(info)
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(72u64 + want, 0u8)
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_ENTITY_INFO, req, mut rv.view_of_mut())
+        if rc < 72i32 || rv[0u64] == 0u8 { return .None }
+        let .Some(info) = marrow.decode_block_entity_info(rv.view_of()[8u64..72u64]) else { return .None }
+        let avail: u64 = rc.to_u64() - 72u64
+        let cn: u64 = if avail < text_out.len() { avail } else { text_out.len() }
+        let i: u64 = 0u64
+        while i < cn { text_out[i] = rv[72u64 + i]; i += 1u64 }
+        return .Some(info)
+    }
+    marrow.sim_block_entity_info_locked(b.sim, dim, x, y, z, mut text_out)
+}
+
+priv fn rtw_beacon_level(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> i32 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return -1i32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BEACON_LEVEL, req, mut resp)
+        if rc < 4i32 { return -1i32 }
+        return wire.get_i32_le(resp, 0u64)
+    }
+    marrow.sim_beacon_level_locked(b.sim, dim, x, y, z)
+}
+
+priv fn rtw_redstone_signal(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8) needs { sys.SysC } {
+    if !marrow.port_be_valid_face(face) { return (0u8, 0u8) }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return (0u8, 0u8) }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        let resp: [u8; 2] = [0u8; 2]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_SIGNAL, req, mut resp)
+        if rc < 2i32 { return (0u8, 0u8) }
+        return (resp[0u64], resp[1u64])
+    }
+    marrow.sim_redstone_signal_locked(b.sim, dim, x, y, z, face)
+}
+
+priv fn rtw_port_slots_query_static(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+    start: u32,
+    mut out: [marrow.PortSlotView],
+) -> (u32, u32) {
+    let .Some(v) = rt_resolve_port_bus_endpoint(b.port_bus, dim, x, y, z, face, domain) else {
+        return (0u32, 0u32)
+    }
+    if (v.flags & world_mirror.PORT_SLOT_DYNAMIC) != 0u32 {
+        return (0u32, 0u32)
+    }
+    if start == 0u32 && out.len() > 0u64 {
+        out[0u64] = marrow.PortSlotView {
+            resource_hash: v.resource_hash,
+            amount: v.amount,
+            capacity: v.capacity,
+            meta_id: v.meta_id,
+            flags: v.flags,
+        }
+        return (1u32, 1u32)
+    }
+    (1u32, 0u32)
+}
+
+priv fn rtw_storage_transfer_ex(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    signed_delta: i64,
+    keep_per_slot: u16,
+    simulate: bool,
+) -> marrow.TransferResult needs { sys.SysC } {
+    let fail: marrow.TransferResult = marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    if signed_delta == 0i64 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || !marrow.port_be_valid_face(face) {
+        return fail
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+            return fail
+        }
+        let req: [u8; 48] = [0u8; 48]
+        if !marrow.encode_storage_transfer_ex_req(mut req, dim, x, y, z, face, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate) {
+            return fail
+        }
+        let resp: [u8; 8] = [0u8; 8]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_STORAGE_TRANSFER_EX, req, mut resp)
+        if rc < 8i32 { return fail }
+        let moved: i64 = wire.get_i64_le(resp, 0u64)
+        if !simulate && moved != 0i64 {
+            b.port_io.transfer_gen += 1u64
+            let _synced: u32 = rt_sync_port_mirror_from_bridge(mut b)
+        }
+        return marrow.TransferResult { moved, remaining: signed_delta - moved, simulated: simulate }
+    }
+    marrow.sim_storage_transfer_ex_locked(mut b.sim, dim, x, y, z, face, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
+}
+
+priv fn rtw_redstone_set_sided(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.sim_cmd_mode == SIM_CMD_FORECAST { return }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let mx: u8 = 0u8
+        let f: u64 = 0u64
+        while f < 6u64 {
+            let w: u8 = if weak[f] > 15u8 { 15u8 } else { weak[f] }
+            let s: u8 = if strong[f] > 15u8 { 15u8 } else { strong[f] }
+            req[16u64 + f] = w
+            req[22u64 + f] = s
+            if w > mx { mx = w }
+            if s > mx { mx = s }
+            f += 1u64
+        }
+        let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, mx)
+        if b.host_sync_call_fn != 0u64 && b.sim_cmd_mode == SIM_CMD_LIVE {
+            let resp: [u8; 1] = [0u8; 1]
+            let _rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_SET_SIDED, req, mut resp)
+        }
+        return
+    }
+    marrow.sim_redstone_set_sided_locked(mut b.sim, dim, x, y, z, weak, strong)
+}
+
+/// Updates `PORT_FLAG_*` bits on an existing `PortBus` endpoint owned by `owner_mod_slot`.
+pub fn rtw_port_set_flags_for(
+    mut b: HostBridge,
+    owner_mod_slot: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+    flags: u32,
+) -> bool {
+    if (flags & (~marrow.PORT_FLAG_MASK)) != 0u32 || !marrow.port_be_valid_face(face) {
+        return false
+    }
+    let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    world_mirror.PortBus.set_flags(mut b.port_bus, key, owner_mod_slot, flags)
+}
+
+priv fn rtw_port_io_request(b: HostBridge) -> Option<marrow.PortIoRequest> {
+    if b.port_io.active_req is .Some(r) {
+        return .Some(r)
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return b.sim.port_be.port_io_req
+    }
+    .None
+}
+
+priv fn rtw_port_io_reply(mut b: HostBridge, amount_or_total: i64, slots: [marrow.PortSlotView]) -> bool {
+    if b.port_io.active_req is .Some(req) {
+        if req.op == marrow.PORT_IO_OP_QUERY {
+            let total: i64 = if amount_or_total <= 0i64 { 0i64 } else if amount_or_total > 65535i64 { 65535i64 } else { amount_or_total }
+            let req_max: u64 = if req.amount <= 0i64 { 0u64 } else if req.amount.to_u64() > marrow.PORT_IO_MAX_SLOTS { marrow.PORT_IO_MAX_SLOTS } else { req.amount.to_u64() }
+            let n: u64 = if slots.len() < req_max { slots.len() } else { req_max }
+            b.port_io.reply_slots.clear()
+            let i: u64 = 0u64
+            while i < n {
+                b.port_io.reply_slots.push(slots[i])
+                i += 1u64
+            }
+            b.port_io.reply_amount = total
+            b.port_io.reply_set = true
+            return true
+        }
+        if req.op == marrow.PORT_IO_OP_INSERT || req.op == marrow.PORT_IO_OP_EXTRACT {
+            let moved: i64 = if amount_or_total <= 0i64 { 0i64 } else if amount_or_total > req.amount { req.amount } else { amount_or_total }
+            b.port_io.reply_amount = moved
+            b.port_io.reply_set = true
+            return true
+        }
+        return false
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_port_io_reply_locked(mut b.sim, amount_or_total, slots)
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Vtable dispatchers (WorldRead 0x075B..0x0763, WorldWrite 0x083A..0x083F)
+// ---------------------------------------------------------------------------
+
+priv fn svc_wr_port_be_ops(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WR_PORT_SLOT_COUNT {
+        if in_bytes.len() != 17u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let n: u32 = rtw_port_slot_count(
+            mut b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+        )
+        return svc_reply_u32(out_ptr, out_cap, n)
+    }
+    if op == marrow.OP_WR_PORT_INFO {
+        if in_bytes.len() != 17u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: Option<marrow.PortInfo> = rtw_port_info(
+            mut b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+        )
+        if res is .Some(info) {
+            let out: [u8; 24] = [0u8; 24]
+            let _e: bool = marrow.encode_port_info_reply(mut out, info)
+            return svc_reply_bytes(out_ptr, out_cap, out)
+        }
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if op == marrow.OP_WR_CONTAINER_INFO {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 16u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let room0: u64 = out_cap.to_u64() - 16u64
+        let room: u64 = if room0 < marrow.PORT_BE_MAX_TEXT_BYTES { room0 } else { marrow.PORT_BE_MAX_TEXT_BYTES }
+        let txt: Vec<u8> = Vec.filled<u8>(room, 0u8)
+        let res: Option<marrow.ContainerInfo> = rtw_container_info(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            wire.get_u32_le(in_bytes, 16u64),
+            mut txt.view_of_mut(),
+        )
+        if res is .Some(ci) {
+            let hdr: [u8; 16] = [0u8; 16]
+            hdr[0u64] = 1u8
+            wire.put_u32_le(mut hdr, 4u64, ci.slot_count)
+            wire.put_u32_le(mut hdr, 8u64, ci.flags)
+            wire.put_u32_le(mut hdr, 12u64, ci.loot_table_len)
+            let cn: u64 = if ci.loot_table_len.to_u64() < room { ci.loot_table_len.to_u64() } else { room }
+            return svc_reply_hdr_payload(out_ptr, out_cap, hdr, txt.view_of()[0u64..cn])
+        }
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if op == marrow.OP_WR_CONTAINER_SLOT_GET {
+        if in_bytes.len() != 18u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let sh: marrow.StackHandle = rtw_container_slot_get(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            wire.get_u16_le(in_bytes, 16u64),
+        )
+        let out: [u8; 24] = [0u8; 24]
+        let _e: bool = marrow.encode_stack_handle(mut out, sh)
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WR_CONTAINER_SLOT_NAME {
+        if in_bytes.len() != 18u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let room0: u64 = out_cap.to_u64() - 4u64
+        let room: u64 = if room0 < marrow.PORT_BE_MAX_TEXT_BYTES { room0 } else { marrow.PORT_BE_MAX_TEXT_BYTES }
+        let txt: Vec<u8> = Vec.filled<u8>(room, 0u8)
+        let total: i64 = rtw_container_slot_name(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            wire.get_u16_le(in_bytes, 16u64),
+            mut txt.view_of_mut(),
+        )
+        let hdr: [u8; 4] = [0u8; 4]
+        if total < 0i64 {
+            wire.put_i32_le(mut hdr, 0u64, -1i32)
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        wire.put_i32_le(mut hdr, 0u64, total.to_i32())
+        let cn: u64 = if total.to_u64() < room { total.to_u64() } else { room }
+        return svc_reply_hdr_payload(out_ptr, out_cap, hdr, txt.view_of()[0u64..cn])
+    }
+    if op == marrow.OP_WR_BLOCK_ENTITY_INFO {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 72u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let room0: u64 = out_cap.to_u64() - 72u64
+        let room: u64 = if room0 < marrow.PORT_BE_MAX_TEXT_BYTES { room0 } else { marrow.PORT_BE_MAX_TEXT_BYTES }
+        let txt: Vec<u8> = Vec.filled<u8>(room, 0u8)
+        let res: Option<marrow.BlockEntityInfo> = rtw_block_entity_info(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            mut txt.view_of_mut(),
+        )
+        if res is .Some(info) {
+            let hdr: [u8; 72] = [0u8; 72]
+            hdr[0u64] = 1u8
+            let _e: bool = marrow.encode_block_entity_info(mut hdr[8u64..72u64], info)
+            let cn: u64 = if info.text_len.to_u64() < room { info.text_len.to_u64() } else { room }
+            return svc_reply_hdr_payload(out_ptr, out_cap, hdr, txt.view_of()[0u64..cn])
+        }
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if op == marrow.OP_WR_BEACON_LEVEL {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let lvl: i32 = rtw_beacon_level(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+        )
+        return svc_reply_i32(out_ptr, out_cap, lvl)
+    }
+    if op == marrow.OP_WR_REDSTONE_SIGNAL {
+        if in_bytes.len() != 17u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let (w, s): (u8, u8) = rtw_redstone_signal(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+        )
+        let out: [u8; 2] = [w, s]
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WR_PORT_SLOTS_QUERY {
+        if in_bytes.len() != marrow.PORT_SLOTS_QUERY_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let want_raw: u32 = wire.get_u32_le(in_bytes, 36u64)
+        let can_one: bool = want_raw > 0u32 && out_cap >= 40u32
+        let one: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+        let (tot, cnt): (u32, u32) = rtw_port_slots_query_static(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+            wire.get_u64_le(in_bytes, 24u64),
+            wire.get_u32_le(in_bytes, 32u64),
+            mut one[0u64..(if can_one { 1u64 } else { 0u64 })],
+        )
+        let hdr: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hdr, 0u64, tot)
+        wire.put_u32_le(mut hdr, 4u64, cnt)
+        if cnt == 1u32 {
+            let sb: [u8; 32] = [0u8; 32]
+            let _e: bool = marrow.encode_port_slot_view(mut sb, one[0u64])
+            return svc_reply_hdr_payload(out_ptr, out_cap, hdr, sb)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, hdr)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_ww_port_be_ops(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WW_STORAGE_TRANSFER_EX {
+        if in_bytes.len() != marrow.STORAGE_TRANSFER_EX_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.TRANSFER_RESULT_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: marrow.TransferResult = rtw_storage_transfer_ex(
+            mut b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+            wire.get_u16_le(in_bytes, 18u64),
+            wire.get_u64_le(in_bytes, 24u64),
+            wire.get_u32_le(in_bytes, 32u64),
+            wire.get_i64_le(in_bytes, 40u64),
+            wire.get_u16_le(in_bytes, 20u64),
+            in_bytes[17u64] != 0u8,
+        )
+        let out: [u8; 17] = [0u8; 17]
+        let _e: bool = marrow.encode_transfer_result(mut out, res)
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
+    if op == marrow.OP_WW_REDSTONE_SET_SIDED {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let weak: [u8; 6] = [in_bytes[16u64], in_bytes[17u64], in_bytes[18u64], in_bytes[19u64], in_bytes[20u64], in_bytes[21u64]]
+        let strong: [u8; 6] = [in_bytes[22u64], in_bytes[23u64], in_bytes[24u64], in_bytes[25u64], in_bytes[26u64], in_bytes[27u64]]
+        rtw_redstone_set_sided(
+            mut b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            weak,
+            strong,
+        )
+        return 0i32
+    }
+    if op == marrow.OP_WW_PORT_SET_FLAGS {
+        if in_bytes.len() != marrow.PORT_SET_FLAGS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = rtw_port_set_flags_for(
+            mut b_sl[0u64],
+            mod_slot.to_u16(),
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+            wire.get_u64_le(in_bytes, 20u64),
+            wire.get_u32_le(in_bytes, 28u64),
+        )
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_PORT_IO_REQUEST {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 57u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if rtw_port_io_request(b_sl[0u64]) is .Some(req) {
+            let out: [u8; 57] = [0u8; 57]
+            out[0u64] = 1u8
+            let _e: bool = marrow.encode_port_io_request(mut out[1u64..57u64], req)
+            return svc_reply_bytes(out_ptr, out_cap, out)
+        }
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if op == marrow.OP_WW_PORT_IO_REPLY {
+        if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let amt: i64 = wire.get_i64_le(in_bytes, 0u64)
+        let cnt: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if cnt > marrow.PORT_IO_MAX_SLOTS || 12u64 + cnt * marrow.PORT_SLOT_VIEW_WIRE_BYTES != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let buf: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 12u64 + i * marrow.PORT_SLOT_VIEW_WIRE_BYTES
+            buf[i] = marrow.decode_port_slot_view(in_bytes[off..(off + 32u64)]) ?? marrow.port_slot_view_empty()
+            i += 1u64
+        }
+        let ok: bool = rtw_port_io_reply(mut b_sl[0u64], amt, buf[0u64..cnt])
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

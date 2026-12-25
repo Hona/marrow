@@ -96,6 +96,7 @@ pub fn rt_is_host_only_cfg_key(key: str) -> bool {
         || key == CFG_BLOCK_EXTRA_REGION
         || key == CFG_EVENT_HIT_REGION
         || key == CFG_LOOT_MAILBOX_REGION
+        || key == CFG_PORT_IO_REGION
 }
 
 /// Returns `true` when the raw ABI key slice starts with `"marrow.ctl."`.

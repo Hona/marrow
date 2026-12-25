@@ -700,7 +700,7 @@ test "register_port drops unknown flags and the identity of an empty unfiltered 
     let bus: PortBus = PortBus.new()
     let key: PortEndpointKey = PortEndpointKey.new(0i32, 1i32, 2i32, 3i32, FACE_UP, PortDomain.Item)
     // Bit 31 is the bus's own "already queued" mark; a caller that sets it must not hide the endpoint from the host.
-    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, PBT_RES_IRON, PBT_META_ENCH, 0i64, 64i64, 0xFFFF_FFFCu32)
+    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, PBT_RES_IRON, PBT_META_ENCH, 0i64, 64i64, 0xFFFF_FFECu32)
     let view: PortEndpointView = pbt_expect_view(bus, key)
     assert view.flags == 0u32 && view.resource_hash == 0u64 && view.meta_id == 0u32
     assert PortBus.dirty_len(bus) == 1u64

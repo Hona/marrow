@@ -411,6 +411,9 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the reusable 16 KiB {@code MLM1} v1 loot-modify mailbox region. */
     public static final String CFG_LOOT_MAILBOX_REGION = "marrow.loot_mailbox_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 4 KiB {@code PIO1} v1 port-IO mailbox region. */
+    public static final String CFG_PORT_IO_REGION = "marrow.port_io_region";
+
     /** {@code MTAG} v1 header flag indicating a contiguous UTF-8 tag-name trailer after {@code members}. */
     public static final int MTAG_FLAG_NAMES = 1 << 3;
 
@@ -580,6 +583,9 @@ public final class HostCoreRuntime {
     /** {@code MET1} flag bit 1: tracked entity is a {@code Player}. */
     public static final int ENTITY_TRACK_FLAG_PLAYER = 1 << 1;
     private static final int ENTITY_TRACK_FLAG_MASK = ENTITY_TRACK_FLAG_LIVING | ENTITY_TRACK_FLAG_PLAYER;
+
+    /** 1-based extended hook ID for server-side {@code .PortIo} ({@code on_port_io}) and host {@code PIO1} bridge. */
+    public static final int EXT_HOOK_ID_PORT_IO = 5;
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -1134,7 +1140,9 @@ public final class HostCoreRuntime {
     private final Object blockChangeSeqLock = new Object();
     private long blockChangeSeq;
     private final byte[] blockChangeScratch = new byte[HudBridgeCodec.MBC1_CHANGE_BYTES];
-    private final ConcurrentHashMap<RedstonePos, Integer> emittedRedstone =
+    private final ConcurrentHashMap<RedstonePos, Long> emittedRedstone =
+        new ConcurrentHashMap<RedstonePos, Long>();
+    private final ConcurrentHashMap<RedstonePos, Integer> modItemPorts =
         new ConcurrentHashMap<RedstonePos, Integer>();
     private record ComparatorEntry(int level, int defId) {}
     private final Object comparatorLock = new Object();
@@ -1155,6 +1163,7 @@ public final class HostCoreRuntime {
     private final RetainedRegion blockExtraRegion = new RetainedRegion(CFG_BLOCK_EXTRA_REGION, "BLOCK_EXTRA");
     private final RetainedRegion eventHitRegion = new RetainedRegion(CFG_EVENT_HIT_REGION, "EVENT_HIT");
     private final RetainedRegion lootMailboxRegion = new RetainedRegion(CFG_LOOT_MAILBOX_REGION, "LOOT_MAILBOX");
+    private final RetainedRegion portIoRegion = new RetainedRegion(CFG_PORT_IO_REGION, "PORT_IO");
     private final ThreadLocal<EventHitSnapshot> pendingEventHit = new ThreadLocal<>();
     private final ThreadLocal<Boolean> inHostCall = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private final ThreadLocal<java.util.ArrayDeque<Runnable>> deferredPostDispatch =
@@ -6566,6 +6575,7 @@ public final class HostCoreRuntime {
         emittedRedstone.clear();
         clearEmittedComparator();
         publishedSlots.clearAll();
+        modItemPorts.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -6671,11 +6681,13 @@ public final class HostCoreRuntime {
         emittedRedstone.clear();
         clearEmittedComparator();
         publishedSlots.clearAll();
+        modItemPorts.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
         blockExtraRegion.clearOnShutdown();
         eventHitRegion.clearOnShutdown();
         lootMailboxRegion.clearOnShutdown();
+        portIoRegion.clearOnShutdown();
         blockAppearanceRegion.clearOnShutdown();
         biomeTintsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
@@ -6839,7 +6851,8 @@ public final class HostCoreRuntime {
         return id == EXT_HOOK_ID_PLAYER_DEATH
             || id == EXT_HOOK_ID_PLAYER_RESPAWN
             || id == EXT_HOOK_ID_ENTITY_EVENT
-            || id == EXT_HOOK_ID_ENTITY_TRACK;
+            || id == EXT_HOOK_ID_ENTITY_TRACK
+            || id == EXT_HOOK_ID_PORT_IO;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -14630,24 +14643,166 @@ public final class HostCoreRuntime {
      * {@code (dim, x, y, z)} and returns the previous emitted power ({@code 0} if unset).
      */
     public int setEmittedRedstone(int dim, int x, int y, int z, int power) {
-        int clamped = power < 0 ? 0 : Math.min(15, power);
+        long prev = setEmittedRedstoneSided(dim, x, y, z, HostCallCodec.packRedstoneOmni(power));
+        return HostCallCodec.maxRedstoneNibble(prev);
+    }
+
+    /** Stores or clears ({@code packed == 0}) packed 48-bit sided weak/strong redstone and returns the previous word. */
+    public long setEmittedRedstoneSided(int dim, int x, int y, int z, long packed) {
+        long clean = packed & 0x0000_FFFF_FFFF_FFFFL;
         RedstonePos key = new RedstonePos(dim, x, y, z);
-        Integer prev = clamped == 0 ? emittedRedstone.remove(key) : emittedRedstone.put(key, Integer.valueOf(clamped));
-        return prev != null ? prev.intValue() : 0;
+        Long prev = clean == 0L ? emittedRedstone.remove(key) : emittedRedstone.put(key, Long.valueOf(clean));
+        return prev != null ? prev.longValue() : 0L;
     }
 
-    /** Returns the mod-emitted redstone signal ({@code 0..15}) at {@code (dim, x, y, z)}. */
-    public int getEmittedRedstone(int dim, int x, int y, int z) {
+    /** Returns the packed 48-bit mod-emitted sided redstone word at {@code (dim, x, y, z)}. */
+    public long getEmittedRedstonePacked(int dim, int x, int y, int z) {
         if (emittedRedstone.isEmpty()) {
-            return 0;
+            return 0L;
         }
-        Integer v = emittedRedstone.get(new RedstonePos(dim, x, y, z));
-        return v != null ? v.intValue() : 0;
+        Long v = emittedRedstone.get(new RedstonePos(dim, x, y, z));
+        return v != null ? v.longValue() : 0L;
     }
 
-    /** Clears all stored mod-emitted redstone signals (called on server stop and shutdown). */
+    /** Returns the maximum mod-emitted redstone signal ({@code 0..15}) at {@code (dim, x, y, z)}. */
+    public int getEmittedRedstone(int dim, int x, int y, int z) {
+        return HostCallCodec.maxRedstoneNibble(getEmittedRedstonePacked(dim, x, y, z));
+    }
+
+    /** Returns the mod-emitted weak redstone signal ({@code 0..15}) on outward face {@code 0..5}. */
+    public int getEmittedRedstoneWeak(int dim, int x, int y, int z, int outFace) {
+        return HostCallCodec.unpackRedstoneWeak(getEmittedRedstonePacked(dim, x, y, z), outFace);
+    }
+
+    /** Returns the mod-emitted strong (direct) redstone signal ({@code 0..15}) on outward face {@code 0..5}. */
+    public int getEmittedRedstoneStrong(int dim, int x, int y, int z, int outFace) {
+        return HostCallCodec.unpackRedstoneStrong(getEmittedRedstonePacked(dim, x, y, z), outFace);
+    }
+
+    private static int modItemPortFaceBit(int face) {
+        if (face >= 0 && face <= 5) return 1 << face;
+        if (face == PortMirrorContainer.FACE_NONE) return 1 << 6;
+        return 0;
+    }
+
+    /** Updates the O(1) presence map of registered {@code PORT_DOMAIN_ITEM} mod ports ({@code op}: 0=remove, 1=add, 2=clear all). */
+    public void markModItemPort(int dim, int x, int y, int z, int face, int op) {
+        if (op == 2) {
+            modItemPorts.clear();
+            return;
+        }
+        int bit = modItemPortFaceBit(face);
+        if (bit == 0) return;
+        RedstonePos key = new RedstonePos(dim, x, y, z);
+        if (op == 1) {
+            modItemPorts.compute(key, (_k, cur) -> Integer.valueOf((cur != null ? cur.intValue() : 0) | bit));
+        } else if (op == 0) {
+            modItemPorts.computeIfPresent(key, (_k, cur) -> {
+                int next = cur.intValue() & ~bit;
+                return next == 0 ? null : Integer.valueOf(next);
+            });
+        }
+    }
+
+    /** Returns {@code true} when any {@code PORT_DOMAIN_ITEM} mod port is tracked at {@code (dim, x, y, z)}. */
+    public boolean hasModItemPort(int dim, int x, int y, int z) {
+        return !modItemPorts.isEmpty() && modItemPorts.containsKey(new RedstonePos(dim, x, y, z));
+    }
+
+    /** Clears all stored mod-emitted redstone, comparator signals, and mod item-port presence entries. */
     public void clearEmittedRedstone() {
         emittedRedstone.clear();
+        modItemPorts.clear();
+    }
+
+    private OffHeapRegion ensurePortIoRegionLocked() {
+        OffHeapRegion reg = portIoRegion.current();
+        if (reg == null) {
+            if (!portIoRegion.publish(
+                new byte[HostCallCodec.PORT_IO_MAILBOX_BYTES],
+                HostCallCodec.PORT_IO_MAILBOX_BYTES,
+                HostCallCodec.PORT_IO_MAILBOX_BYTES
+            )) {
+                return null;
+            }
+            reg = portIoRegion.current();
+        }
+        return reg;
+    }
+
+    /** Synchronously queries a mod-owned {@code PORT_DOMAIN_ITEM} {@code PortBus} endpoint via {@code PIO1}. */
+    public HostCallCodec.PortIoQueryResult invokePortIoQuery(
+        int dim, int x, int y, int z, int face, int slotStart, int maxSlots
+    ) {
+        if (shutdownDone || !initialized || isInHostCall() || isInNativeDispatch() || !PortMirrorContainer.isValidSide(face)) {
+            return new HostCallCodec.PortIoQueryResult(HostCallCodec.PORT_IO_STATUS_ERR, 0, 0, HostCallCodec.EMPTY_PORT_SLOTS);
+        }
+        synchronized (eventContextLock) {
+            OffHeapRegion reg = ensurePortIoRegionLocked();
+            if (reg == null) {
+                return new HostCallCodec.PortIoQueryResult(HostCallCodec.PORT_IO_STATUS_ERR, 0, 0, HostCallCodec.EMPTY_PORT_SLOTS);
+            }
+            HostCallCodec.writePortIoRequest(
+                reg, HostCallCodec.PORT_IO_OP_QUERY, dim, x, y, z, face,
+                Math.max(0, slotStart), maxSlots, 0L, 0, 0L, true
+            );
+            try {
+                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_PORT_IO));
+                HostCallCodec.PortIoQueryResult res = HostCallCodec.readPortIoQuery(reg);
+                if (res.status() == HostCallCodec.PORT_IO_STATUS_NO_PORT) {
+                    markModItemPort(dim, x, y, z, face, 0);
+                    if (face != PortMirrorContainer.FACE_NONE) {
+                        markModItemPort(dim, x, y, z, PortMirrorContainer.FACE_NONE, 0);
+                    }
+                }
+                return res;
+            } finally {
+                reg.putIntLE(0L, 0);
+            }
+        }
+    }
+
+    /** Synchronously inserts into or extracts from a mod-owned {@code PORT_DOMAIN_ITEM} {@code PortBus} endpoint via {@code PIO1}. */
+    public long invokePortIoTransfer(
+        int op, int dim, int x, int y, int z, int face, int slotIdx,
+        long itemHash, int metaId, long amount, boolean simulate
+    ) {
+        if (shutdownDone || !initialized || isInHostCall() || isInNativeDispatch()
+            || (op != HostCallCodec.PORT_IO_OP_INSERT && op != HostCallCodec.PORT_IO_OP_EXTRACT)
+            || !PortMirrorContainer.isValidSide(face) || itemHash == 0L || amount <= 0L
+            || metaId == ComponentInternBridge.META_ID_INVALID) {
+            return 0L;
+        }
+        synchronized (eventContextLock) {
+            OffHeapRegion reg = ensurePortIoRegionLocked();
+            if (reg == null) {
+                return 0L;
+            }
+            HostCallCodec.writePortIoRequest(
+                reg, op, dim, x, y, z, face, slotIdx, 0, itemHash, metaId, amount, simulate
+            );
+            try {
+                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_PORT_IO));
+                if (reg.getIntLE(0L) != HostCallCodec.PORT_IO_MAILBOX_MAGIC) {
+                    return 0L;
+                }
+                int status = reg.getByte(9L) & 0xFF;
+                if (status == HostCallCodec.PORT_IO_STATUS_NO_PORT) {
+                    markModItemPort(dim, x, y, z, face, 0);
+                    if (face != PortMirrorContainer.FACE_NONE) {
+                        markModItemPort(dim, x, y, z, PortMirrorContainer.FACE_NONE, 0);
+                    }
+                    return 0L;
+                }
+                if (status != HostCallCodec.PORT_IO_STATUS_OK) {
+                    return 0L;
+                }
+                long moved = reg.getLongLE(56L);
+                return moved <= 0L ? 0L : Math.min(amount, moved);
+            } finally {
+                reg.putIntLE(0L, 0);
+            }
+        }
     }
 
     /** Returns the host-authoritative table of mod-published hopper/dropper container slots. */

@@ -20,8 +20,62 @@ public final class HostCallCodec {
     // --- Synchronous FFM host_call opcodes (Blood -> Java on active dispatch thread) ---
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;
-        public static final int HC_PLACE_BLOCK_AS = 102;
+    public static final int HC_PLACE_BLOCK_AS = 102;
     public static final int HC_BLOCK_TOOL_CHECK = 103;
+    public static final int HC_PORT_INFO = 104;
+    public static final int HC_CONTAINER_INFO = 105;
+    public static final int HC_CONTAINER_SLOT_GET = 106;
+    public static final int HC_CONTAINER_SLOT_NAME = 107;
+    public static final int HC_BLOCK_ENTITY_INFO = 108;
+    public static final int HC_BEACON_LEVEL = 109;
+    public static final int HC_REDSTONE_SIGNAL = 110;
+    public static final int HC_STORAGE_TRANSFER_EX = 111;
+    public static final int HC_REDSTONE_SET_SIDED = 112;
+    public static final int HC_MOD_ITEM_PORT_MARK = 113;
+
+    // --- ContainerInfo flags & storage_transfer_ex sentinel ---
+    public static final int CONTAINER_FLAG_HAS_LOOT_TABLE = 1 << 0;
+    public static final int CONTAINER_FLAG_LOCKED = 1 << 1;
+    public static final int CONTAINER_FLAG_CAN_OPEN = 1 << 2;
+    public static final int CONTAINER_FLAG_IS_DOUBLE = 1 << 3;
+    public static final int CONTAINER_FLAG_IS_SIDED = 1 << 4;
+    public static final int STORAGE_SLOT_ANY = 0xFFFF;
+
+    // --- BlockEntityInfo kinds & flags ---
+    public static final int BE_KIND_OTHER = 0;
+    public static final int BE_KIND_BREWING_STAND = 1;
+    public static final int BE_KIND_FURNACE = 2;
+    public static final int BE_KIND_SPAWNER = 3;
+    public static final int BE_KIND_SKULL = 4;
+    public static final int BE_KIND_BEEHIVE = 5;
+    public static final int BE_KIND_JUKEBOX = 6;
+    public static final int BE_KIND_BEACON = 7;
+    public static final int BE_FLAG_HAS_DETAIL = 1 << 0;
+    public static final int BE_FLAG_ACTIVE = 1 << 1;
+
+    // --- PIO1 v1 off-heap mailbox (Java -> Blood PortBus / .PortIo bridge, 4 KiB) ---
+    public static final int PORT_IO_MAILBOX_MAGIC = 0x314F4950; // "PIO1"
+    public static final int PORT_IO_MAILBOX_VERSION = 1;
+    public static final int PORT_IO_MAILBOX_BYTES = 4096;
+    public static final int PORT_IO_MAX_SLOTS = 64;
+    public static final int PORT_IO_SLOT_BYTES = 32;
+    public static final int PORT_IO_SLOTS_OFF = 72;
+    public static final int PORT_IO_OP_QUERY = 1;
+    public static final int PORT_IO_OP_INSERT = 2;
+    public static final int PORT_IO_OP_EXTRACT = 3;
+    public static final int PORT_IO_STATUS_NO_PORT = 0;
+    public static final int PORT_IO_STATUS_OK = 1;
+    public static final int PORT_IO_STATUS_ERR = 2;
+    public static final int PORT_IO_SLOT_ANY = 0xFFFF_FFFF;
+    public static final int PORT_ACCESS_INSERT = 1;
+    public static final int PORT_ACCESS_EXTRACT = 2;
+
+    /** Snapshot of one {@code PortSlotView} returned in a {@code PIO1} query. */
+    public record PortSlotSnapshot(long resourceHash, long amount, long capacity, int metaId, int flags) {}
+    /** Empty reusable {@link PortSlotSnapshot} array. */
+    public static final PortSlotSnapshot[] EMPTY_PORT_SLOTS = new PortSlotSnapshot[0];
+    /** Decoded {@code PIO1} query response. */
+    public record PortIoQueryResult(int status, int access, int totalSlots, PortSlotSnapshot[] slots) {}
 
     public static final int HC_ERR_UNBOUND = -1;
     public static final int HC_ERR_BAD_ARG = -2;
@@ -370,5 +424,102 @@ public final class HostCallCodec {
     public static void putLe64(byte[] b, int off, long v) {
         putLe32(b, off, (int) v);
         putLe32(b, off + 4, (int) (v >>> 32));
+    }
+
+    /** Writes a {@code PIO1} v1 request header into {@code reg} (4 KiB). */
+    public static void writePortIoRequest(
+        OffHeapRegion reg, int op, int dim, int x, int y, int z, int face,
+        int slotStart, int maxSlots, long resourceHash, int metaId, long amount, boolean simulate
+    ) {
+        reg.putIntLE(0L, PORT_IO_MAILBOX_MAGIC);
+        reg.putShortLE(4L, (short) PORT_IO_MAILBOX_VERSION);
+        reg.putByte(6L, (byte) op);
+        reg.putByte(7L, (byte) face);
+        reg.putByte(8L, simulate ? (byte) 1 : (byte) 0);
+        reg.putByte(9L, (byte) PORT_IO_STATUS_ERR);
+        reg.putByte(10L, (byte) 0);
+        reg.putByte(11L, (byte) 0);
+        reg.putIntLE(12L, dim);
+        reg.putIntLE(16L, x);
+        reg.putIntLE(20L, y);
+        reg.putIntLE(24L, z);
+        reg.putIntLE(28L, slotStart);
+        reg.putLongLE(32L, resourceHash);
+        reg.putIntLE(40L, metaId);
+        reg.putIntLE(44L, Math.max(0, Math.min(PORT_IO_MAX_SLOTS, maxSlots)));
+        reg.putLongLE(48L, amount);
+        reg.putLongLE(56L, 0L);
+        reg.putIntLE(64L, 0);
+        reg.putIntLE(68L, 0);
+    }
+
+    /** Reads a {@code PIO1} v1 query response from {@code reg}. */
+    public static PortIoQueryResult readPortIoQuery(OffHeapRegion reg) {
+        if (reg.getIntLE(0L) != PORT_IO_MAILBOX_MAGIC) {
+            return new PortIoQueryResult(PORT_IO_STATUS_ERR, 0, 0, EMPTY_PORT_SLOTS);
+        }
+        int status = reg.getByte(9L) & 0xFF;
+        int access = reg.getByte(10L) & 0xFF;
+        if (status != PORT_IO_STATUS_OK) {
+            return new PortIoQueryResult(status, 0, 0, EMPTY_PORT_SLOTS);
+        }
+        int returned = reg.getIntLE(64L);
+        int total = Math.max(0, reg.getIntLE(68L));
+        if (returned <= 0 || returned > PORT_IO_MAX_SLOTS) {
+            return new PortIoQueryResult(status, access, total, EMPTY_PORT_SLOTS);
+        }
+        PortSlotSnapshot[] slots = new PortSlotSnapshot[returned];
+        for (int i = 0; i < returned; i++) {
+            long base = PORT_IO_SLOTS_OFF + (long) i * PORT_IO_SLOT_BYTES;
+            slots[i] = new PortSlotSnapshot(
+                reg.getLongLE(base),
+                reg.getLongLE(base + 8L),
+                reg.getLongLE(base + 16L),
+                reg.getIntLE(base + 24L),
+                reg.getIntLE(base + 28L)
+            );
+        }
+        return new PortIoQueryResult(status, access, total, slots);
+    }
+
+    /** Packs 6 outward-face weak and 6 strong redstone levels ({@code 0..15}) into 48 bits. */
+    public static long packRedstoneSided(byte[] weak, int wOff, byte[] strong, int sOff) {
+        long packed = 0L;
+        for (int f = 0; f < 6; f++) {
+            long w = Math.min(15, weak[wOff + f] & 0xFF);
+            long st = Math.min(15, strong[sOff + f] & 0xFF);
+            packed |= (w << (f * 4));
+            packed |= (st << (24 + f * 4));
+        }
+        return packed;
+    }
+
+    /** Packs an omnidirectional {@code 0..15} power into all 6 weak and 6 strong nibbles. */
+    public static long packRedstoneOmni(int power) {
+        long p = power <= 0 ? 0L : Math.min(15, power);
+        if (p == 0L) return 0L;
+        return p * 0x0000_1111_1111_1111L;
+    }
+
+    /** Extracts the weak signal ({@code 0..15}) for outward face {@code 0..5}. */
+    public static int unpackRedstoneWeak(long packed, int face) {
+        if (face < 0 || face > 5) return 0;
+        return (int) ((packed >>> (face * 4)) & 0xFL);
+    }
+
+    /** Extracts the strong (direct) signal ({@code 0..15}) for outward face {@code 0..5}. */
+    public static int unpackRedstoneStrong(long packed, int face) {
+        if (face < 0 || face > 5) return 0;
+        return (int) ((packed >>> (24 + face * 4)) & 0xFL);
+    }
+
+    /** Returns the maximum weak or strong nibble ({@code 0..15}) in a packed 48-bit word. */
+    public static int maxRedstoneNibble(long packed) {
+        int m = 0;
+        for (int i = 0; i < 12; i++) {
+            int v = (int) ((packed >>> (i * 4)) & 0xFL);
+            if (v > m) m = v;
+        }
+        return m;
     }
 }

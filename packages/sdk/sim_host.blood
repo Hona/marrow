@@ -885,7 +885,7 @@ pub struct SimPlayerEffect {
 }
 
 priv const SIM_PORT_BUS_MAX_ENDPOINTS: u64 = 262_144u64
-priv const SIM_PORT_FLAG_MASK: u32 = PORT_FLAG_FILTERED | PORT_FLAG_LOCKED
+priv const SIM_PORT_FLAG_MASK: u32 = PORT_FLAG_FILTERED | PORT_FLAG_LOCKED | PORT_FLAG_DYNAMIC
 priv const SIM_I32_MIN: i32 = -2147483647i32 - 1i32
 priv const SIM_I32_MAX: i32 = 2147483647i32
 
@@ -966,7 +966,7 @@ priv fn spb_can_insert(v: PortView, resource_hash: u64, meta_id: u32, amount: i6
     if amount <= 0i64 || resource_hash == 0u64 {
         return 0i64
     }
-    if (v.access & PORT_ACCESS_INSERT) == 0u8 || (v.flags & PORT_FLAG_LOCKED) != 0u32 {
+    if (v.access & PORT_ACCESS_INSERT) == 0u8 || (v.flags & (PORT_FLAG_LOCKED | PORT_FLAG_DYNAMIC)) != 0u32 {
         return 0i64
     }
     if v.capacity <= 0i64 || v.amount >= v.capacity {
@@ -989,7 +989,7 @@ priv fn spb_can_extract(v: PortView, resource_hash: u64, meta_id: u32, max_amoun
     if max_amount <= 0i64 || resource_hash == 0u64 {
         return 0i64
     }
-    if (v.access & PORT_ACCESS_EXTRACT) == 0u8 || (v.flags & PORT_FLAG_LOCKED) != 0u32 {
+    if (v.access & PORT_ACCESS_EXTRACT) == 0u8 || (v.flags & (PORT_FLAG_LOCKED | PORT_FLAG_DYNAMIC)) != 0u32 {
         return 0i64
     }
     if v.amount <= 0i64 || v.resource_hash != resource_hash || v.meta_id != meta_id {
@@ -1254,6 +1254,25 @@ pub fn SimPortBus.sync_state(
     bus.views[du].resource_hash = if keep_id { resource_hash } else { 0u64 }
     bus.views[du].meta_id = if keep_id { meta_id } else { 0u32 }
     bus.views[du].amount = clamped
+    bus.views[du].generation = bus.next_gen
+    true
+}
+
+/// Updates `PORT_FLAG_*` bits on an existing endpoint owned by `owner_mod_slot`.
+@budget(max_heap_allocs: 0)
+pub fn SimPortBus.set_flags(mut bus: SimPortBus, raw_key: PortEndpointKey, owner_mod_slot: u16, flags: u32) -> bool {
+    if (flags & (~SIM_PORT_FLAG_MASK)) != 0u32 { return false }
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if !spb_valid_face(key.face) || !spb_valid_domain(key.domain) { return false }
+    let .Some(bi) = spb_find_bucket(bus, key) else { return false }
+    let du: u64 = bus.buckets[bi].dense_idx.to_u64()
+    if bus.views[du].owner_mod_slot != owner_mod_slot { return false }
+    bus.views[du].flags = flags
+    if bus.views[du].amount == 0i64 && (flags & PORT_FLAG_FILTERED) == 0u32 {
+        bus.views[du].resource_hash = 0u64
+        bus.views[du].meta_id = 0u32
+    }
+    bus.next_gen = spb_next_gen(bus.next_gen)
     bus.views[du].generation = bus.next_gen
     true
 }
@@ -2110,6 +2129,8 @@ pub struct SimState {
     pub biome_tints: Map<u32, BiomeTint>
     /// Simulated block hit UV, plant/meta facts, loot, placement, and named-tag state.
     pub block_ops: SimBlockOpsState
+    /// Simulated vanilla containers, block entities, comparators, sided redstone, and `.PortIo` state.
+    pub port_be: SimPortBeState
     /// Active deterministic fault-injection schedule for `SimHost` write operations.
     pub faults: SimFaultConfig
     /// Simulated player vitals extensions, game rules, protected boxes, Ender Chests, and write logs.
@@ -2739,6 +2760,7 @@ pub fn SimState.new() -> SimState {
         block_appearances: Map.new<u32, BlockAppearance>()
         biome_tints: Map.new<u32, BiomeTint>()
         block_ops: SimBlockOpsState.new()
+        port_be: SimPortBeState.new()
         faults: SimFaultConfig.none()
         player_ops: SimPlayerOpsState.new()
         xp: SimXpState.new()

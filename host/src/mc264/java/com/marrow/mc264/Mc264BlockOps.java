@@ -1130,7 +1130,7 @@ public final class Mc264BlockOps {
             case HostCallCodec.HC_BLOCK_PLACEMENT_STATE -> hcBlockPlacementState(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_PLACE_BLOCK_AS -> hcPlaceBlockAs(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_TOOL_CHECK -> hcBlockToolCheck(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264PortBeOps.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 
@@ -1321,7 +1321,7 @@ public final class Mc264BlockOps {
         return 4;
     }
 
-    private static Level resolveLevelForCurrentThread(Mc264Adapter ad, int dim) {
+    static Level resolveLevelForCurrentThread(Mc264Adapter ad, int dim) {
         MinecraftServer srv = ad.server();
         if (srv != null && srv.isSameThread()) {
             return ad.levelForDim(dim);
@@ -1347,7 +1347,7 @@ public final class Mc264BlockOps {
         return null;
     }
 
-    private static ServerPlayer findServerPlayer(MinecraftServer srv, int playerId) {
+    static ServerPlayer findServerPlayer(MinecraftServer srv, int playerId) {
         if (srv == null) {
             return null;
         }

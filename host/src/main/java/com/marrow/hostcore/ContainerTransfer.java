@@ -146,6 +146,14 @@ public final class ContainerTransfer {
      * {@code simulate} is {@code true}, {@code view} is never mutated.
      */
     public static long applyDelta(ExternalSlotView view, int[] slots, long signedDelta, boolean simulate) {
+        return applyDelta(view, slots, signedDelta, 0, simulate);
+    }
+
+    /**
+     * Like {@link #applyDelta(ExternalSlotView, int[], long, boolean)}, keeping at least
+     * {@code keepPerSlot} items in every matching slot during extraction ({@code signedDelta < 0}).
+     */
+    public static long applyDelta(ExternalSlotView view, int[] slots, long signedDelta, int keepPerSlot, boolean simulate) {
         Objects.requireNonNull(view, "view");
         Objects.requireNonNull(slots, "slots");
         if (signedDelta == 0L || slots.length == 0) {
@@ -204,7 +212,8 @@ public final class ContainerTransfer {
             if (view.isEmpty(slot) || !view.matchesTemplate(slot) || !view.canExtract(slot)) {
                 continue;
             }
-            int have = view.count(slot);
+            int keep = Math.max(0, keepPerSlot);
+            int have = view.count(slot) - keep;
             if (have <= 0) {
                 continue;
             }

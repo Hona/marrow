@@ -961,12 +961,20 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected int getSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
-        return emittedSignal(level, pos);
+        if (runtime == null || !(level instanceof Level lvl) || pos == null || direction == null) {
+            return 0;
+        }
+        int outFace = direction.getOpposite().get3DDataValue();
+        return runtime.getEmittedRedstoneWeak(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ(), outFace);
     }
 
     @Override
     protected int getDirectSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
-        return emittedSignal(level, pos);
+        if (runtime == null || !(level instanceof Level lvl) || pos == null || direction == null) {
+            return 0;
+        }
+        int outFace = direction.getOpposite().get3DDataValue();
+        return runtime.getEmittedRedstoneStrong(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ(), outFace);
     }
 
     @Override
@@ -1218,7 +1226,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         super.affectNeighborsAfterRemoval(state, level, pos, movedByPiston);
         if (runtime != null) {
             int dim = Mc264Adapter.dimensionId(level);
-            if (runtime.setEmittedRedstone(dim, pos.getX(), pos.getY(), pos.getZ(), 0) != 0) {
+            if (runtime.setEmittedRedstoneSided(dim, pos.getX(), pos.getY(), pos.getZ(), 0L) != 0L) {
                 level.updateNeighborsAt(pos, this, null);
                 for (Direction dir : Direction.values()) {
                     BlockPos nb = pos.relative(dir);
@@ -1286,6 +1294,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (runtime == null || !(level instanceof ServerLevel sl) || pos == null) {
             return null;
         }
-        return Mc264Adapter.getPublishedContainer(sl, pos);
+        WorldlyContainer pub = Mc264Adapter.getPublishedContainer(sl, pos);
+        if (pub != null) {
+            return pub;
+        }
+        return MarrowPortWorldlyContainer.forBlock(runtime, sl, pos);
     }
 }

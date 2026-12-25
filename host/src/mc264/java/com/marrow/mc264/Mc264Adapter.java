@@ -3974,7 +3974,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return toSpawn;
     }
 
-    private static int[] accessibleSlots(Container container, Direction dir) {
+    static int[] accessibleSlots(Container container, Direction dir) {
         if (container instanceof WorldlyContainer wc && dir != null) {
             return wc.getSlotsForFace(dir);
         }
@@ -4002,7 +4002,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private static BlockPos connectedChestPartner(BlockPos pos, BlockState state) {
+    static BlockPos connectedChestPartner(BlockPos pos, BlockState state) {
         if (pos == null || state == null || !(state.getBlock() instanceof ChestBlock)) {
             return null;
         }
@@ -4012,7 +4012,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return pos.relative(ChestBlock.getConnectedDirection(state));
     }
 
-    private void markContainerPortDirty(int dim, BlockPos pos, BlockState state) {
+    void markContainerPortDirty(int dim, BlockPos pos, BlockState state) {
         if (pos == null) {
             return;
         }
@@ -4111,7 +4111,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * hopper interop, so excluding {@link MarrowBlockBases.MarrowBlockRef} keeps mod blocks (such
      * as generated ores) out of the vanilla container port-mirror dirty queue.
      */
-    private static boolean isVanillaWorldlyContainerHolder(Block block) {
+    static boolean isVanillaWorldlyContainerHolder(Block block) {
         return block instanceof WorldlyContainerHolder && !(block instanceof MarrowBlockBases.MarrowBlockRef);
     }
 
@@ -5460,7 +5460,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void reconcilePortMirror(int dim, int x, int y, int z, int face, Direction dir, Container container) {
+    void reconcilePortMirror(int dim, int x, int y, int z, int face, Direction dir, Container container) {
         if (!PortMirrorContainer.isValidSide(face)) {
             return;
         }
@@ -5529,6 +5529,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         Container container = HopperBlockEntity.getContainerAt(lvl, pos);
+        if (container instanceof MarrowPortWorldlyContainer) {
+            container = null;
+        }
         if (container == null && lvl.getBlockEntity(pos) instanceof Container beContainer) {
             container = beContainer;
         }
@@ -6966,6 +6969,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             MarrowBlock mb = MarrowBlock.create(
                 bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bd.stateProps(),
                 props.setId(key), signalSource, outline, collision, blockShapes, runtime);
+            if ((bd.flags() & McntDefs.BLK_HAS_COMPARATOR) != 0) {
+                mb.markDynamicAnalogOutput();
+            }
             blk = registerBlockInstance(bd.defId(), key, mb);
             if (blk.defaultBlockState().isAir()) {
                 hasAnyMarrowAir = true;
@@ -12313,7 +12319,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int power = redstoneActionScratch[17] & 0xFF;
             if (op == HostCoreRuntime.REDSTONE_OP_SET) {
                 int clamped = Math.min(15, power);
-                int prev = runtime.setEmittedRedstone(dim, x, y, z, clamped);
+                long nextPacked = com.marrow.hostcore.HostCallCodec.packRedstoneOmni(clamped);
+                long prevPacked = runtime.setEmittedRedstoneSided(dim, x, y, z, nextPacked);
+                int prev = prevPacked == nextPacked ? clamped : -1;
                 ServerLevel lvl = levelForDim(dim);
                 if (lvl == null) {
                     continue;

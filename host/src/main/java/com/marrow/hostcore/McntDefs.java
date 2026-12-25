@@ -38,6 +38,8 @@ public final class McntDefs {
     public static final int BLK_AIR = 1 << 10;
     /** Block interacts on left-click via {@code HOOK_BLOCK_ATTACK}; defers Creative client break prediction. */
     public static final int BLK_ATTACK_INTERACT = 1 << 11;
+    /** Block provides a redstone comparator (analog output) signal ({@code 0..15}) via {@code comparator_set}. */
+    public static final int BLK_HAS_COMPARATOR = 1 << 12;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;
