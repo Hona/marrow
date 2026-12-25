@@ -546,11 +546,12 @@ priv fn mp_is_post_route(r: str) -> bool {
 }
 
 priv fn mp_valid_act_verbs() -> Vec<str> {
-    let v: Vec<str> = Vec.with_capacity<str>(41u64)
-    // Core 14 verbs from parse_action_bytes in packages/agent/agent/lib.blood.
+    let v: Vec<str> = Vec.with_capacity<str>(42u64)
+    // Core 15 verbs from parse_action_bytes in packages/agent/agent/lib.blood.
     v.push("key")
     v.push("click")
     v.push("mouse_move")
+    v.push("drag")
     v.push("scroll")
     v.push("slider")
     v.push("text")
