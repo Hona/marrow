@@ -69,7 +69,9 @@ final class MarrowOpenAlAudio {
     }
 
     private final HostCoreRuntime runtime;
+    private final Object audioLock = new Object();
     private final HashMap<Integer, StreamState> streams = new HashMap<>();
+    private volatile float cachedVoiceVol = 1.0f;
     private final byte[] cmdBuf = new byte[AudioBridgeCodec.MAU1_MAX_RECORD_BYTES];
     private final byte[] mirrorBuf = new byte[AudioBridgeCodec.MAM1_MAX_RECORD_BYTES];
     private final short[] captureScratch = new short[CAPTURE_CHUNK_SAMPLES];
@@ -115,26 +117,63 @@ final class MarrowOpenAlAudio {
         if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
             return;
         }
+        boolean inWorld = mc.level != null;
         if (!audioBridgeActive()) {
-            if (bridgeActive) {
-                onWorldClosed();
-                hadWorld = mc.level != null;
-                devicesPublished = false;
-                bridgeActive = false;
+            synchronized (audioLock) {
+                if (bridgeActive) {
+                    onWorldClosedLocked();
+                    hadWorld = inWorld;
+                    devicesPublished = false;
+                    bridgeActive = false;
+                }
             }
             return;
         }
-        bridgeActive = true;
+        // Ensure and publish sideband rings outside audioLock so setConfig never nests under it.
         runtime.audioCmdRing();
         runtime.audioMirrorRing();
+        boolean real = allowRealAudio();
+        float voiceVol = real ? readVanillaVoiceVolume(mc) : 0.0f;
+        cachedVoiceVol = voiceVol;
 
-        boolean inWorld = mc.level != null;
-        if (hadWorld && !inWorld) {
-            onWorldClosed();
+        synchronized (audioLock) {
+            bridgeActive = true;
+            if (hadWorld && !inWorld) {
+                onWorldClosedLocked();
+            }
+            hadWorld = inWorld;
+            pollLocked(real, voiceVol, true);
         }
-        hadWorld = inWorld;
+    }
 
-        if (!allowRealAudio()) {
+    /**
+     * Runs on the background {@code marrow-audio-pump} thread while {@code .AudioTick} is active.
+     *
+     * <p>Never touches {@link Minecraft} state; uses the last render-thread snapshot of vanilla
+     * Voice/Speech volume and skips periodic capture-device enumeration so OS audio queries stay on
+     * the render thread. OpenAL Soft exposes a process-current context initialized by
+     * {@code Library.init} via {@code alcMakeContextCurrent} and {@code AL.setCurrentProcess}.
+     */
+    void pumpOffThread() {
+        if (!runtime.isInitialized() || runtime.isDedicatedServer() || !audioBridgeActive()) {
+            return;
+        }
+        if (runtime.audioCmdRingAddress() == 0L || runtime.audioMirrorRingAddress() == 0L) {
+            return;
+        }
+        boolean real = allowRealAudio();
+        float voiceVol = cachedVoiceVol;
+        synchronized (audioLock) {
+            if (!bridgeActive) {
+                return;
+            }
+            pollLocked(real, voiceVol, false);
+            drainLocked(real, voiceVol);
+        }
+    }
+
+    private void pollLocked(boolean real, float voiceVol, boolean allowDeviceEnum) {
+        if (!real) {
             if (!devicesPublished) {
                 publishDevices(Collections.emptyList());
                 devicesPublished = true;
@@ -147,12 +186,13 @@ final class MarrowOpenAlAudio {
         Object ctx = currentAlContext();
         handleContextChange(ctx);
         if (ctx != null) {
-            long now = System.nanoTime();
-            if (!devicesPublished || now - lastDevicePollNanos >= DEVICE_POLL_INTERVAL_NANOS) {
-                lastDevicePollNanos = now;
-                refreshCaptureDevices();
+            if (allowDeviceEnum) {
+                long now = System.nanoTime();
+                if (!devicesPublished || now - lastDevicePollNanos >= DEVICE_POLL_INTERVAL_NANOS) {
+                    lastDevicePollNanos = now;
+                    refreshCaptureDevices();
+                }
             }
-            float voiceVol = readVanillaVoiceVolume(mc);
             boolean volChanged = Math.abs(voiceVol - lastVanillaVoiceVol) > 1.0e-4f;
             if (volChanged) {
                 lastVanillaVoiceVol = voiceVol;
@@ -174,11 +214,18 @@ final class MarrowOpenAlAudio {
             return;
         }
         boolean real = allowRealAudio();
+        float voiceVol = real ? readVanillaVoiceVolume(mc) : 0.0f;
+        cachedVoiceVol = voiceVol;
+        synchronized (audioLock) {
+            drainLocked(real, voiceVol);
+        }
+    }
+
+    private void drainLocked(boolean real, float voiceVol) {
         Object ctx = null;
         boolean ctxChecked = false;
         boolean canSpread = false;
         boolean listenerLoaded = false;
-        float voiceVol = -1.0f;
 
         for (int i = 0; i < MAX_CMDS_PER_DRAIN; i++) {
             int n = runtime.pollAudioCommand(cmdBuf);
@@ -194,7 +241,6 @@ final class MarrowOpenAlAudio {
                 ctx = currentAlContext();
                 handleContextChange(ctx);
                 canSpread = supportsSourceRadius(ctx);
-                voiceVol = readVanillaVoiceVolume(mc);
                 lastVanillaVoiceVol = voiceVol;
                 ctxChecked = true;
             }
@@ -214,6 +260,12 @@ final class MarrowOpenAlAudio {
 
     /** Closes all playback streams and microphone capture when the client leaves a world. */
     void onWorldClosed() {
+        synchronized (audioLock) {
+            onWorldClosedLocked();
+        }
+    }
+
+    private void onWorldClosedLocked() {
         boolean hasCtx = allowRealAudio() && currentAlContext() != null;
         closeAll(hasCtx, "world closed");
         runtime.clearAudioCmdRing();
@@ -225,14 +277,16 @@ final class MarrowOpenAlAudio {
 
     /** Closes all playback streams and microphone capture on adapter teardown or client shutdown. */
     void shutdown() {
-        boolean hasCtx = allowRealAudio() && currentAlContext() != null;
-        closeAll(hasCtx, "shutdown");
-        runtime.clearAudioCmdRing();
-        boundAlContext = null;
-        hadWorld = false;
-        bridgeActive = false;
-        devicesPublished = false;
-        lastDevices = Collections.emptyList();
+        synchronized (audioLock) {
+            boolean hasCtx = allowRealAudio() && currentAlContext() != null;
+            closeAll(hasCtx, "shutdown");
+            runtime.clearAudioCmdRing();
+            boundAlContext = null;
+            hadWorld = false;
+            bridgeActive = false;
+            devicesPublished = false;
+            lastDevices = Collections.emptyList();
+        }
     }
 
     /**

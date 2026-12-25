@@ -267,6 +267,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Mc264CameraOps cameraOps;
     private volatile Mc264WorldItemText worldItemText;
     private final MarrowOpenAlAudio audio;
+    private volatile Connection cachedClientConn;
+    private volatile boolean cachedClientLocalOnly = true;
     private final Mc264StackSerializer stackSerializer;
     private final Mc264ItemComponents itemComponents;
     private final Mc264TooltipBridge tooltipBridge;
@@ -1015,6 +1017,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             runtime.installDefaultNetC2sSender(defaultNetC2sSender);
             Mc264BlockOpsClient.installLookup();
+            runtime.setClientAudioPump(this::pumpClientAudioAndLossyOffThread);
         }
         runtime.setPackSourceWrapper(sources -> {
             runtime.ensureContentLoaded();
@@ -1158,6 +1161,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         physicalMouseButtons = 0;
         hasSentActionState = false;
         runtime.clearDefaultNetS2cSender(defaultNetS2cSender);
+        cachedClientConn = null;
+        cachedClientLocalOnly = true;
+        runtime.setClientAudioConnected(false);
+        runtime.setClientAudioPump(null);
         runtime.clearDefaultNetC2sSender(defaultNetC2sSender);
         runtime.setPackSourceWrapper(null);
         runtime.setHeldItemHashResolver(null);
@@ -7672,6 +7679,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264HudPhases.onClientTick(ad, mc);
         Mc264Keybinds.sync(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
         ad.audio.syncBeforeHooks(mc);
+        ad.syncClientAudioPumpSnapshot(mc);
         ad.syncLodBeforeHooks();
         ad.syncLocalPlayerId(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
@@ -9117,6 +9125,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
         }
+        ad.cachedClientConn = null;
+        ad.cachedClientLocalOnly = true;
+        ad.runtime.setClientAudioConnected(false);
         ad.audio.onWorldClosed();
         ad.bulkNet.onClientDisconnect();
         ad.lossyNet.onClientDisconnect();
@@ -9206,6 +9217,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastMenuInstance = null;
         ad.releaseClientMenuSlotMeta();
         ad.releaseClientPlayerInvMeta();
+        ad.cachedClientConn = null;
+        ad.cachedClientLocalOnly = true;
+        ad.runtime.setClientAudioConnected(false);
+        ad.runtime.setClientAudioPump(null);
         ad.audio.shutdown();
         Mc264EntityPose.detachSink(ad.worldBridge);
         Mc264EntityPose.reset();
@@ -9256,6 +9271,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.syncLogicalInput(ad.client);
                 Mc264Keybinds.sync(ad.client, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
                 ad.audio.syncBeforeHooks(ad.client);
+                ad.syncClientAudioPumpSnapshot(ad.client);
                 ad.syncLodBeforeHooks();
                 ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
                 Mc264CameraOps camOps = ad.cameraOps;
@@ -13298,7 +13314,41 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Connection netConn = conn != null ? conn.getConnection() : null;
             return netConn != null && netConn.isMemoryConnection();
         }
+
+        @Override
+        public boolean canSendOffThread() {
+            if (cachedClientLocalOnly) {
+                return false;
+            }
+            Connection netConn = cachedClientConn;
+            return netConn != null && netConn.isConnected() && !netConn.isMemoryConnection();
+        }
+
+        @Override
+        public boolean sendC2sOffThread(String channel, byte[] payload, int off, int len) {
+            return sendC2sWireOnConnection(cachedClientConn, channel, payload, off, len);
+        }
     };
+
+    private void syncClientAudioPumpSnapshot(Minecraft mc) {
+        if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
+            return;
+        }
+        ClientPacketListener listener = mc.getConnection();
+        Connection netConn = listener != null ? listener.getConnection() : null;
+        boolean localOnly = mc.isLocalServer()
+            || mc.hasSingleplayerServer()
+            || (netConn != null && netConn.isMemoryConnection());
+        cachedClientLocalOnly = localOnly;
+        cachedClientConn = (netConn != null && netConn.isConnected()) ? netConn : null;
+        boolean connected = mc.level != null || (netConn != null && netConn.isConnected());
+        runtime.setClientAudioConnected(connected);
+    }
+
+    private void pumpClientAudioAndLossyOffThread() {
+        audio.pumpOffThread();
+        lossyNet.pumpClientOffThread(cachedClientConn);
+    }
 
     private Connection currentClientConnection() {
         Minecraft mc = this.client;
@@ -13453,7 +13503,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return true;
     }
 
-    private boolean sendC2sWire(String channel, byte[] payload, int off, int len) {
+    private boolean validateC2sSlice(String channel, byte[] payload, int off, int len) {
         if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel)) {
             return false;
         }
@@ -13471,6 +13521,39 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 "Rejected oversized outbound C2S payload channel='" + channel
                     + "' len=" + len + " max=" + MarrowPayload.MAX_C2S_PAYLOAD_BYTES
             );
+            return false;
+        }
+        return true;
+    }
+
+    private boolean sendC2sWireOnConnection(Connection netConn, String channel, byte[] payload, int off, int len) {
+        if (!validateC2sSlice(channel, payload, off, len)) {
+            return false;
+        }
+        if (netConn == null) {
+            runtime.diagnostics().error(
+                "NET_C2S_NO_CONN",
+                "No active client connection for outbound C2S channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        if (!netConn.isConnected()) {
+            runtime.diagnostics().error(
+                "NET_C2S_DISCONNECTED",
+                "Client connection is closed for outbound C2S channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        // Connection.send synchronizes pendingActions (ConcurrentLinkedQueue) and schedules
+        // writeAndFlush onto the Netty channel EventLoop when called off the event loop.
+        netConn.send(new ServerboundCustomPayloadPacket(
+            new MarrowPayload(MarrowPayload.typeFor(channel), copyPayloadSlice(payload, off, len))
+        ));
+        return true;
+    }
+
+    private boolean sendC2sWire(String channel, byte[] payload, int off, int len) {
+        if (!validateC2sSlice(channel, payload, off, len)) {
             return false;
         }
         Minecraft mc = this.client;

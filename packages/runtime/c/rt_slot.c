@@ -20,10 +20,12 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <process.h>
 static SRWLOCK g_mrt_lock = SRWLOCK_INIT;
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
@@ -32,6 +34,10 @@ static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MRT_MOD_SLOTS 256u
 #define MRT_VTABLE_WORDS 25u // 25 * 8 = 200 bytes
 #define MRT_SVC_COUNT 17u
+#define MRT_SVC_CORE 0u
+#define MRT_SVC_NET 3u
+#define MRT_SVC_AUDIO 13u
+#define MRT_SVC_MIC 14u
 #define MRT_SVC_ERR_DENIED (-1)
 #define MRT_SLOT_FLAG_ACTIVE 1u
 #define MRT_SLOT_FLAG_QUARANTINED 2u
@@ -179,23 +185,27 @@ void mrt_cache_drop_all_slots(void) {
 /* Strict total lock order (never invert):
  *   1. g_mrt_domain_locks[0]    (client/render domain: hooks, resize, poll)
  *   2. g_mrt_domain_locks[1]    (server/worldgen domain: hooks)
- *   3. g_mrt_slot_locks[0..255] (per-logical-slot hook lock for dual-domain mods;
+ *   3. g_mrt_domain_locks[2]    (audio-tick domain: BMOD_OP_AUDIO_TICK timer)
+ *   4. g_mrt_slot_locks[0..255] (per-logical-slot hook lock for multi-domain mods;
  *                                at most one held per thread, acquired only while
  *                                g_mrt_lock is NOT held by this thread)
- *   4. g_mrt_lock               (short leaf state mutex guarding SLOT_CORE,
+ *   5. g_mrt_lock               (short leaf state mutex guarding SLOT_CORE,
  *                                SLOT_BRIDGE, SLOT_UI, SLOT_RUNTIME_FLAGS,
  *                                SLOT_GL_AUX, SLOT_CACHE_STORE, chunk-ingest
  *                                drain, and mrt_svc_dispatch; NEVER held across
  *                                domain-dispatched bmod_entry calls)
+ *   6. g_mrt_audio_ctl_lock     (leaf mutex guarding audio timer thread state;
+ *                                NEVER held across join or any lock above)
  *
- * Exclusive lifecycle callers (mrt_lock / mrt_try_enter) acquire 1 -> 2 -> 4.
- * Because g_mrt_slot_locks[s] is only acquired while holding domain 0 or 1,
- * holding both domains excludes every in-flight slot lock automatically. */
-#define MRT_DOMAIN_COUNT 2u
+ * Exclusive lifecycle callers (mrt_lock / mrt_try_enter) acquire 1 -> 2 -> 3 -> 5.
+ * Because g_mrt_slot_locks[s] is only acquired while holding domain 0, 1, or 2,
+ * holding all three domains excludes every in-flight slot lock automatically. */
+#define MRT_DOMAIN_COUNT 3u
+#define MRT_DOMAIN_AUDIO 2u
 #define MRT_DOMAIN_NONE 255u
 
 #ifdef _WIN32
-static SRWLOCK g_mrt_domain_locks[MRT_DOMAIN_COUNT] = { SRWLOCK_INIT, SRWLOCK_INIT };
+static SRWLOCK g_mrt_domain_locks[MRT_DOMAIN_COUNT] = { SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT };
 #define MRT_SLOT_MTX_4   SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT
 #define MRT_SLOT_MTX_16  MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4
 #define MRT_SLOT_MTX_64  MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16
@@ -206,9 +216,11 @@ static SRWLOCK g_mrt_slot_locks[MRT_MOD_SLOTS] = {
 #undef MRT_SLOT_MTX_16
 #undef MRT_SLOT_MTX_4
 static void mrt_raw_lock(SRWLOCK *lk) { AcquireSRWLockExclusive(lk); }
+static int32_t mrt_raw_trylock(SRWLOCK *lk) { return TryAcquireSRWLockExclusive(lk) ? 1 : 0; }
 static void mrt_raw_unlock(SRWLOCK *lk) { ReleaseSRWLockExclusive(lk); }
 #else
 static pthread_mutex_t g_mrt_domain_locks[MRT_DOMAIN_COUNT] = {
+    PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER
 };
@@ -223,10 +235,11 @@ static pthread_mutex_t g_mrt_slot_locks[MRT_MOD_SLOTS] = {
 #undef MRT_SLOT_MTX_16
 #undef MRT_SLOT_MTX_4
 static void mrt_raw_lock(pthread_mutex_t *lk) { (void)pthread_mutex_lock(lk); }
+static int32_t mrt_raw_trylock(pthread_mutex_t *lk) { return pthread_mutex_trylock(lk) == 0 ? 1 : 0; }
 static void mrt_raw_unlock(pthread_mutex_t *lk) { (void)pthread_mutex_unlock(lk); }
 #endif
 
-static MRT_THREAD_LOCAL int32_t g_mrt_domain_entered[MRT_DOMAIN_COUNT] = { 0, 0 };
+static MRT_THREAD_LOCAL int32_t g_mrt_domain_entered[MRT_DOMAIN_COUNT] = { 0, 0, 0 };
 static MRT_THREAD_LOCAL uint32_t g_mrt_active_domain = MRT_DOMAIN_NONE;
 static MRT_THREAD_LOCAL int32_t g_mrt_slot_lock_held = 0;
 static MRT_THREAD_LOCAL uint32_t g_mrt_slot_lock_idx = MRT_MOD_SLOTS;
@@ -237,6 +250,7 @@ static int32_t mrt_any_guard_held(void) {
         || g_mrt_state_entered != 0
         || g_mrt_domain_entered[0] != 0
         || g_mrt_domain_entered[1] != 0
+        || g_mrt_domain_entered[2] != 0
         || g_mrt_slot_lock_held != 0) ? 1 : 0;
 }
 
@@ -245,6 +259,8 @@ void mrt_lock(void) {
     g_mrt_domain_entered[0] = 1;
     mrt_raw_lock(&g_mrt_domain_locks[1]);
     g_mrt_domain_entered[1] = 1;
+    mrt_raw_lock(&g_mrt_domain_locks[2]);
+    g_mrt_domain_entered[2] = 1;
     mrt_raw_lock(&g_mrt_lock);
     g_mrt_state_entered = 1;
     g_mrt_entered = 1;
@@ -256,6 +272,8 @@ void mrt_unlock(void) {
     g_mrt_active_domain = MRT_DOMAIN_NONE;
     g_mrt_state_entered = 0;
     mrt_raw_unlock(&g_mrt_lock);
+    g_mrt_domain_entered[2] = 0;
+    mrt_raw_unlock(&g_mrt_domain_locks[2]);
     g_mrt_domain_entered[1] = 0;
     mrt_raw_unlock(&g_mrt_domain_locks[1]);
     g_mrt_domain_entered[0] = 0;
@@ -299,6 +317,20 @@ int32_t mrt_domain_try_enter(uint32_t domain) {
     return 1;
 }
 
+/* Non-blocking variant of mrt_domain_try_enter (0 = client, 1 = server, 2 = audio).
+ * Returns 1 when acquired, or 0 immediately on invalid domain, re-entry, or contention. */
+int32_t mrt_domain_try_enter_nonblock(uint32_t domain) {
+    if (domain >= MRT_DOMAIN_COUNT || mrt_any_guard_held() != 0) {
+        return 0;
+    }
+    if (mrt_raw_trylock(&g_mrt_domain_locks[domain]) == 0) {
+        return 0;
+    }
+    g_mrt_domain_entered[domain] = 1;
+    g_mrt_active_domain = domain;
+    return 1;
+}
+
 void mrt_domain_leave(uint32_t domain) {
     if (domain >= MRT_DOMAIN_COUNT || g_mrt_entered != 0 || g_mrt_domain_entered[domain] == 0) {
         return;
@@ -317,13 +349,14 @@ int32_t mrt_domain_is_entered(uint32_t domain) {
     return g_mrt_domain_entered[domain];
 }
 
-/* Upgrades a client-domain holder (domain 0) to also hold domain 1 for rare
+/* Upgrades a client-domain holder (domain 0) to also hold domains 1 and 2 for rare
  * exclusive agent reload/config-reload operations. Caller must NOT hold
- * g_mrt_lock or any slot lock (preserves domain 0 -> domain 1 order). */
+ * g_mrt_lock or any slot lock (preserves domain 0 -> domain 1 -> domain 2 order). */
 int32_t mrt_domain_upgrade_server(void) {
     if (g_mrt_entered != 0
         || g_mrt_domain_entered[0] == 0
         || g_mrt_domain_entered[1] != 0
+        || g_mrt_domain_entered[2] != 0
         || g_mrt_active_domain != 0u
         || g_mrt_state_entered != 0
         || g_mrt_slot_lock_held != 0) {
@@ -331,13 +364,19 @@ int32_t mrt_domain_upgrade_server(void) {
     }
     mrt_raw_lock(&g_mrt_domain_locks[1]);
     g_mrt_domain_entered[1] = 1;
+    mrt_raw_lock(&g_mrt_domain_locks[2]);
+    g_mrt_domain_entered[2] = 1;
     return 1;
 }
 
-/* Releases domain 1 after a prior mrt_domain_upgrade_server on the client thread. */
+/* Releases domains 2 and 1 after a prior mrt_domain_upgrade_server on the client thread. */
 void mrt_domain_downgrade_server(void) {
     if (g_mrt_entered != 0 || g_mrt_domain_entered[1] == 0 || g_mrt_active_domain != 0u) {
         return;
+    }
+    if (g_mrt_domain_entered[2] != 0) {
+        g_mrt_domain_entered[2] = 0;
+        mrt_raw_unlock(&g_mrt_domain_locks[2]);
     }
     g_mrt_domain_entered[1] = 0;
     mrt_raw_unlock(&g_mrt_domain_locks[1]);
@@ -512,7 +551,45 @@ typedef int32_t (*mrt_svc_dispatch_fn)(
     uint32_t out_cap
 );
 
+static void mrt_resolve_self_sym(const char *name, void *dst, size_t dst_size) {
+    if (name == NULL || dst == NULL || dst_size == 0u) return;
+    memset(dst, 0, dst_size);
+#ifdef _WIN32
+    HMODULE hm = NULL;
+    if (GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCSTR)(uintptr_t)&mrt_resolve_self_sym,
+        &hm
+    ) && hm != NULL) {
+        FARPROC fp = GetProcAddress(hm, name);
+        if (fp != NULL && dst_size == sizeof(fp)) {
+            memcpy(dst, &fp, sizeof(fp));
+        }
+    }
+#else
+    void *sym = NULL;
+    Dl_info info;
+    if (dladdr((const void *)(uintptr_t)&mrt_resolve_self_sym, &info) != 0 && info.dli_fname != NULL) {
+        void *self = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+        if (self != NULL) {
+            sym = dlsym(self, name);
+            (void)dlclose(self);
+        }
+    }
+    if (sym == NULL) {
+        sym = dlsym(RTLD_DEFAULT, name);
+    }
+    if (sym != NULL && dst_size == sizeof(sym)) {
+        memcpy(dst, &sym, sizeof(sym));
+    }
+#endif
+}
+
 static mrt_atomic_u64 g_mrt_svc_dispatch;
+
+void mrt_set_svc_dispatch_fn(uint64_t fn_addr) {
+    mrt_store_u64_rel(&g_mrt_svc_dispatch, fn_addr);
+}
 
 static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
     uint64_t cached = mrt_load_u64_acq(&g_mrt_svc_dispatch);
@@ -523,35 +600,7 @@ static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
         return fn;
     }
     mrt_svc_dispatch_fn resolved = NULL;
-#ifdef _WIN32
-    HMODULE hm = NULL;
-    if (GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCSTR)(uintptr_t)&mrt_resolve_svc_dispatch,
-        &hm
-    ) && hm != NULL) {
-        FARPROC fp = GetProcAddress(hm, "mrt_svc_dispatch");
-        if (fp != NULL) {
-            memcpy(&resolved, &fp, sizeof(resolved));
-        }
-    }
-#else
-    void *sym = NULL;
-    Dl_info info;
-    if (dladdr((const void *)(uintptr_t)&mrt_resolve_svc_dispatch, &info) != 0 && info.dli_fname != NULL) {
-        void *self = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-        if (self != NULL) {
-            sym = dlsym(self, "mrt_svc_dispatch");
-            (void)dlclose(self);
-        }
-    }
-    if (sym == NULL) {
-        sym = dlsym(RTLD_DEFAULT, "mrt_svc_dispatch");
-    }
-    if (sym != NULL) {
-        memcpy(&resolved, &sym, sizeof(resolved));
-    }
-#endif
+    mrt_resolve_self_sym("mrt_svc_dispatch", &resolved, sizeof(resolved));
     if (resolved != NULL) {
         uintptr_t addr = 0u;
         memcpy(&addr, &resolved, sizeof(addr));
@@ -571,6 +620,13 @@ static int32_t mrt_svc_forward(
     uint32_t out_cap
 ) {
     if (g_mrt_in_job_worker != 0) return MRT_SVC_ERR_DENIED;
+    if (g_mrt_active_domain == MRT_DOMAIN_AUDIO
+        && svc_id != MRT_SVC_CORE
+        && svc_id != MRT_SVC_NET
+        && svc_id != MRT_SVC_AUDIO
+        && svc_id != MRT_SVC_MIC) {
+        return MRT_SVC_ERR_DENIED;
+    }
     mrt_svc_dispatch_fn fn = mrt_resolve_svc_dispatch();
     if (fn == NULL) return MRT_SVC_ERR_DENIED;
     return fn(svc_id, host_ctx, mod_slot, op, in_ptr, in_len, out_ptr, out_cap);
@@ -633,5 +689,549 @@ uint64_t mrt_svc_trampoline_addr(uint32_t svc_id) {
     mrt_svc_call_fn fn = g_mrt_svc_tramps[svc_id];
     memcpy(&addr, &fn, sizeof(addr));
     return (uint64_t)addr;
+}
+
+/* -------------------------------------------------------------------------
+ * Dedicated steady client-side audio-tick timer thread (BMOD_OP_AUDIO_TICK)
+ *
+ * Zero-tax: spawned only when mrt_audio_thread_set_desired(1, ms) is followed
+ * by mrt_audio_thread_reconcile() (i.e. at least one active, enabled,
+ * non-quarantined .AudioTick mod on a connected client).
+ *
+ * Lock order: g_mrt_audio_ctl_lock is a strict leaf (level 6, below g_mrt_lock)
+ * and is NEVER held across thread join, domain locks, slot locks, g_mrt_lock,
+ * or the Blood step callback. The timer thread acquires domain 2 exclusively
+ * via mrt_domain_try_enter_nonblock(MRT_DOMAIN_AUDIO), so callers holding
+ * domain 2 (rt_shutdown, rt_reload_mod) or holding neither g_mrt_lock nor any
+ * slot lock can join a stopping timer thread without deadlock.
+ * ------------------------------------------------------------------------- */
+
+#define MRT_AUDIO_TICK_DEFAULT_MS 20u
+#define MRT_AUDIO_TICK_MIN_MS 10u
+#define MRT_AUDIO_TICK_MAX_MS 20u
+#define MRT_AUDIO_THREAD_STACK_BYTES (4u * 1024u * 1024u)
+#define MRT_NS_PER_MS 1000000ULL
+#define MRT_NS_PER_SEC 1000000000ULL
+
+#if defined(_WIN32) && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+
+typedef int32_t (*mrt_audio_tick_fn)(uint32_t dt_ms);
+typedef int32_t (*mrt_blood_thread_enter_fn)(void);
+typedef void (*mrt_blood_thread_leave_fn)(void);
+
+typedef struct MrtAudioThread {
+    mrt_atomic_u32 stop;
+    int32_t exited;
+    mrt_audio_tick_fn step_fn;
+#ifdef _WIN32
+    HANDLE thread;
+    HANDLE wake_event;
+    HANDLE timer;
+#else
+    pthread_t thread;
+    pthread_cond_t cv;
+    int32_t cv_init;
+#endif
+} MrtAudioThread;
+
+#ifdef _WIN32
+static SRWLOCK g_mrt_audio_ctl_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_mrt_audio_join_cv = CONDITION_VARIABLE_INIT;
+#else
+static pthread_mutex_t g_mrt_audio_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_mrt_audio_join_cv = PTHREAD_COND_INITIALIZER;
+#endif
+
+static MrtAudioThread *g_mrt_at_cur = NULL;
+static int32_t g_mrt_at_joining = 0;
+static uint32_t g_mrt_at_want_run = 0u;
+static uint32_t g_mrt_at_interval_ms = MRT_AUDIO_TICK_DEFAULT_MS;
+static mrt_atomic_u32 g_mrt_at_dirty;
+static mrt_atomic_u32 g_mrt_at_spawn_count;
+static mrt_atomic_u64 g_mrt_audio_tick_fn;
+static MRT_THREAD_LOCAL MrtAudioThread *g_mrt_at_self = NULL;
+
+static uint32_t mrt_at_clamp_ms(uint32_t ms) {
+    if (ms == 0u) return MRT_AUDIO_TICK_DEFAULT_MS;
+    if (ms < MRT_AUDIO_TICK_MIN_MS) return MRT_AUDIO_TICK_MIN_MS;
+    if (ms > MRT_AUDIO_TICK_MAX_MS) return MRT_AUDIO_TICK_MAX_MS;
+    return ms;
+}
+
+static uint64_t mrt_at_mono_ns(void) {
+#ifdef _WIN32
+    static mrt_atomic_u64 s_freq;
+    uint64_t freq = mrt_load_u64_acq(&s_freq);
+    if (freq == 0u) {
+        LARGE_INTEGER f;
+        if (!QueryPerformanceFrequency(&f) || f.QuadPart <= 0) {
+            return (uint64_t)GetTickCount64() * MRT_NS_PER_MS;
+        }
+        freq = (uint64_t)f.QuadPart;
+        mrt_store_u64_rel(&s_freq, freq);
+    }
+    LARGE_INTEGER c;
+    if (!QueryPerformanceCounter(&c) || c.QuadPart <= 0) {
+        return 0u;
+    }
+    uint64_t ticks = (uint64_t)c.QuadPart;
+    uint64_t sec = ticks / freq;
+    uint64_t rem = ticks % freq;
+    return sec * MRT_NS_PER_SEC + (rem * MRT_NS_PER_SEC) / freq;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * MRT_NS_PER_SEC + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void mrt_at_signal_locked(MrtAudioThread *t) {
+    if (t == NULL) return;
+#ifdef _WIN32
+    if (t->wake_event != NULL) {
+        (void)SetEvent(t->wake_event);
+    }
+#else
+    if (t->cv_init != 0) {
+        (void)pthread_cond_signal(&t->cv);
+    }
+#endif
+}
+
+/* Waits up to wait_ns nanoseconds, waking promptly on stop or interval change.
+ * Caller must NOT hold g_mrt_audio_ctl_lock. */
+static void mrt_at_wait_ns(MrtAudioThread *self, uint64_t wait_ns) {
+    if (wait_ns == 0u || mrt_load_u32_acq(&self->stop) != 0u) {
+        return;
+    }
+#ifdef _WIN32
+    if (self->timer != NULL && self->wake_event != NULL) {
+        uint64_t units100 = (wait_ns + 99ULL) / 100ULL;
+        if (units100 == 0ULL) units100 = 1ULL;
+        if (units100 > 10000000ULL) units100 = 10000000ULL; /* cap 1 s */
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)units100;
+        if (SetWaitableTimer(self->timer, &due, 0, NULL, NULL, FALSE)) {
+            HANDLE handles[2];
+            handles[0] = self->wake_event;
+            handles[1] = self->timer;
+            (void)WaitForMultipleObjects(2u, handles, FALSE, 1000u);
+            return;
+        }
+    }
+    DWORD ms = (DWORD)((wait_ns + MRT_NS_PER_MS - 1ULL) / MRT_NS_PER_MS);
+    if (ms == 0u) ms = 1u;
+    if (ms > 1000u) ms = 1000u;
+    if (self->wake_event != NULL) {
+        (void)WaitForSingleObject(self->wake_event, ms);
+    } else {
+        Sleep(ms);
+    }
+#else
+    if (wait_ns > MRT_NS_PER_SEC) wait_ns = MRT_NS_PER_SEC;
+    mrt_raw_lock(&g_mrt_audio_ctl_lock);
+    if (mrt_load_u32_acq(&self->stop) == 0u && self->cv_init != 0) {
+#if defined(__APPLE__)
+        struct timespec rel;
+        rel.tv_sec = (time_t)(wait_ns / MRT_NS_PER_SEC);
+        rel.tv_nsec = (long)(wait_ns % MRT_NS_PER_SEC);
+        (void)pthread_cond_timedwait_relative_np(&self->cv, &g_mrt_audio_ctl_lock, &rel);
+#else
+        struct timespec abs_ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &abs_ts) == 0) {
+            uint64_t nsec = (uint64_t)abs_ts.tv_nsec + (wait_ns % MRT_NS_PER_SEC);
+            abs_ts.tv_sec += (time_t)(wait_ns / MRT_NS_PER_SEC + nsec / MRT_NS_PER_SEC);
+            abs_ts.tv_nsec = (long)(nsec % MRT_NS_PER_SEC);
+            (void)pthread_cond_timedwait(&self->cv, &g_mrt_audio_ctl_lock, &abs_ts);
+        }
+#endif
+    }
+    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+#endif
+}
+
+static void mrt_at_destroy_sync(MrtAudioThread *t) {
+    if (t == NULL) return;
+#ifdef _WIN32
+    if (t->timer != NULL) {
+        (void)CloseHandle(t->timer);
+        t->timer = NULL;
+    }
+    if (t->wake_event != NULL) {
+        (void)CloseHandle(t->wake_event);
+        t->wake_event = NULL;
+    }
+#else
+    if (t->cv_init != 0) {
+        (void)pthread_cond_destroy(&t->cv);
+        t->cv_init = 0;
+    }
+#endif
+}
+
+static void mrt_at_run(MrtAudioThread *self) {
+    g_mrt_at_self = self;
+    mrt_blood_thread_enter_fn enter_fn = NULL;
+    mrt_blood_thread_leave_fn leave_fn = NULL;
+    mrt_resolve_self_sym("blood_thread_enter", &enter_fn, sizeof(enter_fn));
+    mrt_resolve_self_sym("blood_thread_leave", &leave_fn, sizeof(leave_fn));
+    int32_t did_enter = 0;
+    if (enter_fn != NULL && leave_fn != NULL) {
+        if (enter_fn() >= 0) {
+            did_enter = 1;
+        }
+    }
+
+    mrt_raw_lock(&g_mrt_audio_ctl_lock);
+    uint32_t interval_ms = g_mrt_at_interval_ms;
+    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+
+    uint64_t last_tick_ns = mrt_at_mono_ns();
+    uint64_t next_due_ns = last_tick_ns + (uint64_t)interval_ms * MRT_NS_PER_MS;
+
+    if (enter_fn == NULL || leave_fn == NULL || did_enter != 0) {
+        for (;;) {
+            if (mrt_load_u32_acq(&self->stop) != 0u) {
+                break;
+            }
+            mrt_raw_lock(&g_mrt_audio_ctl_lock);
+            uint32_t cur_ms = g_mrt_at_interval_ms;
+            uint32_t want = g_mrt_at_want_run;
+            if (mrt_load_u32_acq(&self->stop) != 0u || want == 0u) {
+                self->exited = 1;
+                mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+                mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+                break;
+            }
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+
+            if (cur_ms != interval_ms) {
+                interval_ms = cur_ms;
+                uint64_t cand = last_tick_ns + (uint64_t)interval_ms * MRT_NS_PER_MS;
+                if (cand < next_due_ns) {
+                    next_due_ns = cand;
+                }
+            }
+
+            uint64_t now_ns = mrt_at_mono_ns();
+            if (now_ns < next_due_ns) {
+                mrt_at_wait_ns(self, next_due_ns - now_ns);
+                continue;
+            }
+
+            uint64_t elapsed_ns = (now_ns > last_tick_ns) ? (now_ns - last_tick_ns) : 0ULL;
+            uint64_t dt_u64 = (elapsed_ns + (MRT_NS_PER_MS / 2ULL)) / MRT_NS_PER_MS;
+            if (dt_u64 == 0ULL) dt_u64 = 1ULL;
+            if (dt_u64 > 1000ULL) dt_u64 = 1000ULL;
+
+            int32_t rc = self->step_fn((uint32_t)dt_u64);
+            if (rc == 0) {
+                /* Domain 2 is briefly held by an exclusive caller (reload/shutdown). */
+                mrt_at_wait_ns(self, MRT_NS_PER_MS);
+                continue;
+            }
+            if (rc < 0) {
+                mrt_raw_lock(&g_mrt_audio_ctl_lock);
+                if (mrt_load_u32_acq(&self->stop) != 0u || g_mrt_at_want_run == 0u) {
+                    self->exited = 1;
+                    mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+                    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+                    break;
+                }
+                mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+                mrt_at_wait_ns(self, MRT_NS_PER_MS);
+                continue;
+            }
+
+            last_tick_ns = now_ns;
+            uint64_t period_ns = (uint64_t)interval_ms * MRT_NS_PER_MS;
+            next_due_ns += period_ns;
+            uint64_t after_ns = mrt_at_mono_ns();
+            if (next_due_ns <= after_ns) {
+                next_due_ns = after_ns + period_ns;
+            }
+        }
+    }
+
+    if (did_enter != 0 && leave_fn != NULL) {
+        leave_fn();
+    }
+    mrt_raw_lock(&g_mrt_audio_ctl_lock);
+    self->exited = 1;
+    mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+    g_mrt_at_self = NULL;
+}
+
+#ifdef _WIN32
+static unsigned __stdcall mrt_at_thread_entry(void *arg) {
+    mrt_at_run((MrtAudioThread *)arg);
+    return 0u;
+}
+#else
+static void *mrt_at_thread_entry(void *arg) {
+    mrt_at_run((MrtAudioThread *)arg);
+    return NULL;
+}
+#endif
+
+void mrt_set_audio_tick_fn(uint64_t fn_addr) {
+    mrt_store_u64_rel(&g_mrt_audio_tick_fn, fn_addr);
+}
+
+static mrt_audio_tick_fn mrt_resolve_audio_tick_fn(void) {
+    uint64_t cached = mrt_load_u64_acq(&g_mrt_audio_tick_fn);
+    if (cached != 0u) {
+        uintptr_t addr = (uintptr_t)cached;
+        mrt_audio_tick_fn fn = NULL;
+        memcpy(&fn, &addr, sizeof(fn));
+        return fn;
+    }
+    mrt_audio_tick_fn resolved = NULL;
+    mrt_resolve_self_sym("mrt_audio_tick_step", &resolved, sizeof(resolved));
+    if (resolved != NULL) {
+        uintptr_t addr = 0u;
+        memcpy(&addr, &resolved, sizeof(addr));
+        mrt_store_u64_rel(&g_mrt_audio_tick_fn, (uint64_t)addr);
+    }
+    return resolved;
+}
+
+/* Non-blocking update of the desired audio-tick timer thread state.
+ * Safe to call while holding any runtime lock (including g_mrt_lock) or from
+ * the audio thread itself. Never joins or spawns; pair with
+ * mrt_audio_thread_reconcile() when safe to join/spawn. */
+void mrt_audio_thread_set_desired(int32_t want_run, uint32_t interval_ms) {
+    uint32_t want = (want_run != 0) ? 1u : 0u;
+    uint32_t ms = mrt_at_clamp_ms(interval_ms);
+    mrt_raw_lock(&g_mrt_audio_ctl_lock);
+    uint32_t prev_ms = g_mrt_at_interval_ms;
+    g_mrt_at_want_run = want;
+    g_mrt_at_interval_ms = ms;
+    if (g_mrt_at_cur != NULL) {
+        if (want == 0u) {
+            mrt_store_u32_rel(&g_mrt_at_cur->stop, 1u);
+            mrt_at_signal_locked(g_mrt_at_cur);
+            mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+        } else if (mrt_load_u32_acq(&g_mrt_at_cur->stop) != 0u || g_mrt_at_cur->exited != 0) {
+            mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+        } else if (ms != prev_ms) {
+            mrt_at_signal_locked(g_mrt_at_cur);
+        }
+    } else if (want != 0u) {
+        mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+    } else if (g_mrt_at_joining == 0) {
+        mrt_store_u32_rel(&g_mrt_at_dirty, 0u);
+    }
+    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+}
+
+int32_t mrt_audio_thread_is_dirty(void) {
+    return mrt_load_u32_acq(&g_mrt_at_dirty) != 0u ? 1 : 0;
+}
+
+int32_t mrt_audio_thread_is_running(void) {
+    mrt_raw_lock(&g_mrt_audio_ctl_lock);
+    int32_t running = (g_mrt_at_cur != NULL
+        && mrt_load_u32_acq(&g_mrt_at_cur->stop) == 0u
+        && g_mrt_at_cur->exited == 0) ? 1 : 0;
+    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+    return running;
+}
+
+int32_t mrt_audio_thread_has_handle(void) {
+    mrt_raw_lock(&g_mrt_audio_ctl_lock);
+    int32_t has = (g_mrt_at_cur != NULL || g_mrt_at_joining != 0) ? 1 : 0;
+    mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+    return has;
+}
+
+uint32_t mrt_audio_thread_spawn_count(void) {
+    return mrt_load_u32_acq(&g_mrt_at_spawn_count);
+}
+
+int32_t mrt_audio_thread_stop_requested(void) {
+    MrtAudioThread *self = g_mrt_at_self;
+    if (self == NULL) return 0;
+    return mrt_load_u32_acq(&self->stop) != 0u ? 1 : 0;
+}
+
+static int32_t mrt_at_can_join_here(void) {
+    if (g_mrt_at_self != NULL) {
+        return 0;
+    }
+    if (g_mrt_domain_entered[MRT_DOMAIN_AUDIO] != 0) {
+        /* Audio thread only acquires domain 2 via non-blocking trylock, so it
+         * cannot be inside domain 2 or blocked waiting on any runtime lock. */
+        return 1;
+    }
+    return (g_mrt_state_entered == 0 && g_mrt_slot_lock_held == 0) ? 1 : 0;
+}
+
+static void mrt_at_join_cv_wait(void) {
+#ifdef _WIN32
+    (void)SleepConditionVariableSRW(&g_mrt_audio_join_cv, &g_mrt_audio_ctl_lock, INFINITE, 0u);
+#else
+    (void)pthread_cond_wait(&g_mrt_audio_join_cv, &g_mrt_audio_ctl_lock);
+#endif
+}
+
+static void mrt_at_join_cv_wake_all(void) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&g_mrt_audio_join_cv);
+#else
+    (void)pthread_cond_broadcast(&g_mrt_audio_join_cv);
+#endif
+}
+
+/* Reconciles the live audio-tick timer thread with the last desired state:
+ * joins any stopped/exited thread (when safe for the caller's held locks) and
+ * spawns a new thread when want_run == 1 and none is running. */
+void mrt_audio_thread_reconcile(void) {
+    int32_t can_join = mrt_at_can_join_here();
+    for (;;) {
+        mrt_raw_lock(&g_mrt_audio_ctl_lock);
+        if (g_mrt_at_joining != 0) {
+            if (!can_join) {
+                mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+                return;
+            }
+            while (g_mrt_at_joining != 0) {
+                mrt_at_join_cv_wait();
+            }
+        }
+        MrtAudioThread *cur = g_mrt_at_cur;
+        if (cur != NULL && (g_mrt_at_want_run == 0u || mrt_load_u32_acq(&cur->stop) != 0u || cur->exited != 0)) {
+            mrt_store_u32_rel(&cur->stop, 1u);
+            mrt_at_signal_locked(cur);
+            if (!can_join) {
+                mrt_store_u32_rel(&g_mrt_at_dirty, 1u);
+                mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+                return;
+            }
+            g_mrt_at_cur = NULL;
+            g_mrt_at_joining = 1;
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+
+#ifdef _WIN32
+            if (cur->thread != NULL) {
+                (void)WaitForSingleObject(cur->thread, INFINITE);
+                (void)CloseHandle(cur->thread);
+                cur->thread = NULL;
+            }
+#else
+            (void)pthread_join(cur->thread, NULL);
+#endif
+            mrt_at_destroy_sync(cur);
+            free(cur);
+
+            mrt_raw_lock(&g_mrt_audio_ctl_lock);
+            g_mrt_at_joining = 0;
+            mrt_at_join_cv_wake_all();
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+            continue;
+        }
+
+        if (cur != NULL || g_mrt_at_want_run == 0u) {
+            mrt_store_u32_rel(&g_mrt_at_dirty, 0u);
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+            return;
+        }
+        mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+
+        mrt_audio_tick_fn step_fn = mrt_resolve_audio_tick_fn();
+        if (step_fn == NULL) {
+            return;
+        }
+        MrtAudioThread *nt = (MrtAudioThread *)calloc(1u, sizeof(MrtAudioThread));
+        if (nt == NULL) {
+            return;
+        }
+        nt->step_fn = step_fn;
+        mrt_store_u32_rel(&nt->stop, 0u);
+#ifdef _WIN32
+        nt->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (nt->wake_event == NULL) {
+            free(nt);
+            return;
+        }
+        nt->timer = CreateWaitableTimerExW(
+            NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+        );
+        if (nt->timer == NULL) {
+            nt->timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+        }
+#else
+        pthread_condattr_t cattr;
+        int32_t cattr_ok = (pthread_condattr_init(&cattr) == 0) ? 1 : 0;
+#if !defined(__APPLE__)
+        if (cattr_ok != 0) {
+            (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+        }
+#endif
+        int cv_rc = pthread_cond_init(&nt->cv, cattr_ok != 0 ? &cattr : NULL);
+        if (cattr_ok != 0) {
+            (void)pthread_condattr_destroy(&cattr);
+        }
+        if (cv_rc != 0) {
+            free(nt);
+            return;
+        }
+        nt->cv_init = 1;
+#endif
+
+        mrt_raw_lock(&g_mrt_audio_ctl_lock);
+        if (g_mrt_at_cur != NULL || g_mrt_at_joining != 0 || g_mrt_at_want_run == 0u) {
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+            mrt_at_destroy_sync(nt);
+            free(nt);
+            continue;
+        }
+#ifdef _WIN32
+        uintptr_t raw = _beginthreadex(
+            NULL,
+            MRT_AUDIO_THREAD_STACK_BYTES,
+            mrt_at_thread_entry,
+            nt,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            NULL
+        );
+        if (raw == 0u) {
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+            mrt_at_destroy_sync(nt);
+            free(nt);
+            return;
+        }
+        nt->thread = (HANDLE)raw;
+#else
+        pthread_attr_t attr;
+        int32_t attr_ok = (pthread_attr_init(&attr) == 0) ? 1 : 0;
+        if (attr_ok != 0) {
+            (void)pthread_attr_setstacksize(&attr, (size_t)MRT_AUDIO_THREAD_STACK_BYTES);
+        }
+        int th_rc = pthread_create(&nt->thread, attr_ok != 0 ? &attr : NULL, mrt_at_thread_entry, nt);
+        if (attr_ok != 0) {
+            (void)pthread_attr_destroy(&attr);
+        }
+        if (th_rc != 0) {
+            mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+            mrt_at_destroy_sync(nt);
+            free(nt);
+            return;
+        }
+#endif
+        g_mrt_at_cur = nt;
+        uint32_t sc = mrt_load_u32_acq(&g_mrt_at_spawn_count);
+        if (sc < UINT32_MAX) {
+            mrt_store_u32_rel(&g_mrt_at_spawn_count, sc + 1u);
+        }
+        mrt_store_u32_rel(&g_mrt_at_dirty, 0u);
+        mrt_raw_unlock(&g_mrt_audio_ctl_lock);
+        return;
+    }
 }
 

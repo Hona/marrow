@@ -364,11 +364,16 @@ test "domain_lock_hook_classification_and_reentry_guards" {
     assert rt_hook_domain(0u64) == MRT_DOMAIN_EXCLUSIVE
     assert rt_hook_domain(wire.HOOK_FRAME_BEGIN | wire.HOOK_SERVER_TICK) == MRT_DOMAIN_EXCLUSIVE
 
-    assert !rt_slot_is_dual_domain(wire.HOOK_SERVER_TICK | wire.HOOK_CHUNK_GEN)
-    assert !rt_slot_is_dual_domain(wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D)
-    assert rt_slot_is_dual_domain(wire.HOOK_SERVER_TICK | wire.HOOK_HUD_2D)
-    // Exclusive-only hooks do not turn a client-only mod into a concurrent dual-domain mod.
-    assert !rt_slot_is_dual_domain(wire.HOOK_HUD_2D | wire.HOOK_INIT | wire.HOOK_WORLD_LOAD)
+    assert !rt_slot_is_multi_domain(wire.HOOK_SERVER_TICK | wire.HOOK_CHUNK_GEN, false)
+    assert !rt_slot_is_multi_domain(wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D, false)
+    assert rt_slot_is_multi_domain(wire.HOOK_SERVER_TICK | wire.HOOK_HUD_2D, false)
+    // Exclusive-only hooks do not turn a client-only mod into a concurrent multi-domain mod.
+    assert !rt_slot_is_multi_domain(wire.HOOK_HUD_2D | wire.HOOK_INIT | wire.HOOK_WORLD_LOAD, false)
+    // .AudioTick turns any client or server slot into a multi-domain slot, but not an audio-only slot.
+    assert !rt_slot_is_multi_domain(0u64, true)
+    assert !rt_slot_is_multi_domain(wire.HOOK_INIT, true)
+    assert rt_slot_is_multi_domain(wire.HOOK_HUD_2D, true)
+    assert rt_slot_is_multi_domain(wire.HOOK_SERVER_TICK, true)
 
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         // Client domain rejects same-thread re-entry, enforces slot/state order, and allows 0 -> 1 upgrade.
@@ -398,23 +403,39 @@ test "domain_lock_hook_classification_and_reentry_guards" {
         RtC.mrt_state_unlock()
         RtC.mrt_slot_unlock(3u32)
 
-        // Upgrade 0 -> 1 succeeds with leaf and slot locks free.
+        // Upgrade 0 -> 1 -> 2 succeeds with leaf and slot locks free.
         assert RtC.mrt_domain_upgrade_server() == 1i32
         assert RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) == 1i32
+        assert RtC.mrt_domain_is_entered(MRT_DOMAIN_AUDIO) == 1i32
         assert RtC.mrt_active_domain() == MRT_DOMAIN_CLIENT
         RtC.mrt_domain_downgrade_server()
+        assert RtC.mrt_domain_is_entered(MRT_DOMAIN_AUDIO) == 0i32
         assert RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) == 0i32
         RtC.mrt_domain_leave(MRT_DOMAIN_CLIENT)
         assert RtC.mrt_active_domain() == 255u32
 
-        // Server domain rejects cross-domain inversion (1 -> 0) and upgrade.
+        // Server domain rejects cross-domain inversion (1 -> 0, 1 -> 2) and upgrade.
         assert RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) == 1i32
         assert RtC.mrt_active_domain() == MRT_DOMAIN_SERVER
         assert RtC.mrt_domain_try_enter(MRT_DOMAIN_CLIENT) == 0i32
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_AUDIO) == 0i32
+        assert RtC.mrt_domain_try_enter_nonblock(MRT_DOMAIN_AUDIO) == 0i32
         assert RtC.mrt_domain_upgrade_server() == 0i32
         assert RtC.mrt_try_enter() == 0i32
         assert RtC.mrt_state_try_enter() == 0i32
         RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
+        assert RtC.mrt_active_domain() == 255u32
+
+        // Audio domain (2) rejects cross-domain inversion (2 -> 0, 2 -> 1), re-entry, and upgrade.
+        assert RtC.mrt_domain_try_enter_nonblock(MRT_DOMAIN_AUDIO) == 1i32
+        assert RtC.mrt_active_domain() == MRT_DOMAIN_AUDIO
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_CLIENT) == 0i32
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) == 0i32
+        assert RtC.mrt_domain_try_enter_nonblock(MRT_DOMAIN_AUDIO) == 0i32
+        assert RtC.mrt_domain_upgrade_server() == 0i32
+        assert RtC.mrt_try_enter() == 0i32
+        assert RtC.mrt_state_try_enter() == 0i32
+        RtC.mrt_domain_leave(MRT_DOMAIN_AUDIO)
         assert RtC.mrt_active_domain() == 255u32
     }
 }

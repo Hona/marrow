@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -536,6 +537,18 @@ public final class HostCoreRuntime {
     /** Additive {@code HostFrame} offset ({@code 0x1FC..0x1FF}) publishing active {@code HostAbi.CAP_*} bits. */
     static final long HF_ACTIVE_CAPS_MASK = 0x1FCL;
 
+    /** Reserved {@code HF_ACTIVE_HOOKS_MASK} bit ({@code 1L << 61}) set on the client when any {@code .AudioTick} mod is active. */
+    public static final long AUDIO_TICK_ACTIVE_BIT = 1L << 61;
+
+    /** Native config key toggling whether the client audio-tick timer thread is connected to a world or server. */
+    public static final String CFG_AUDIO_CONNECTED = "marrow.audio.connected";
+
+    /** Cadence of the zero-tax client {@code marrow-audio-pump} daemon thread ({@code 10 ms}). */
+    private static final long AUDIO_PUMP_INTERVAL_NANOS = 10_000_000L;
+
+    /** Bounded join wait when stopping {@code marrow-audio-pump} ({@code 2000 ms}). */
+    private static final long AUDIO_PUMP_JOIN_TIMEOUT_MS = 2_000L;
+
     /** Reserved {@code HF_ACTIVE_HOOKS_MASK} bit ({@code 1L << 62}) set when any extended hook is subscribed. */
     public static final long EXT_HOOK_ACTIVE_BIT = 1L << 62;
 
@@ -947,6 +960,23 @@ public final class HostCoreRuntime {
         default boolean isLocalOnly() {
             return false;
         }
+
+        /**
+         * Returns {@code true} when {@link #sendC2sOffThread} may safely send directly from the
+         * background {@code marrow-audio-pump} thread without touching render-thread client state
+         * (for example, a snapshotted, connected, non-memory Netty {@code Connection}).
+         */
+        default boolean canSendOffThread() {
+            return false;
+        }
+
+        /**
+         * Sends a custom payload from the background {@code marrow-audio-pump} thread. Only called
+         * when {@link #canSendOffThread()} returned {@code true}.
+         */
+        default boolean sendC2sOffThread(String channel, byte[] payload, int off, int len) {
+            return sendC2s(channel, payload, off, len);
+        }
     }
 
     private final NativeBackend backend;
@@ -974,6 +1004,13 @@ public final class HostCoreRuntime {
         }
     }
     private final Object packetArenaLock = new Object();
+    private final Object c2sDrainLock = new Object();
+    private final Object audioPumpLock = new Object();
+    private volatile Thread audioPumpThread;
+    private volatile AtomicBoolean audioPumpStop;
+    private volatile Runnable clientAudioPump;
+    private volatile boolean clientAudioConnected;
+    private volatile int lastPublishedAudioConnected = -1;
     private volatile OffHeapRegion packetArena;
     private final ArrayDeque<LocalS2cPacket> localS2cQueue = new ArrayDeque<LocalS2cPacket>();
     private volatile boolean pendingS2cNotify;
@@ -1526,7 +1563,7 @@ public final class HostCoreRuntime {
      * {@link #onWorldLoad}, and {@link #shutdown}) take the write lock.
      * Lock order: {@code serverChunkGenLock} -> {@code eventContextLock} / {@code this}
      * -> {@code chunkIngestConsumerLock} (read or write) -> {@code chunkIngestLock}
-     * -> native {@code domain 0 -> domain 1 -> slot_lock -> g_mrt_lock}.
+     * -> native {@code domain 0 -> domain 1 -> domain 2 -> slot_lock -> g_mrt_lock}.
      */
     private final ReentrantReadWriteLock chunkIngestConsumerLock = new ReentrantReadWriteLock();
     private final Object serverChunkGenLock = new Object();
@@ -6525,6 +6562,10 @@ public final class HostCoreRuntime {
             return;
         }
         shutdownDone = true;
+        this.clientAudioConnected = false;
+        this.lastPublishedAudioConnected = -1;
+        syncAudioPumpState();
+        this.clientAudioPump = null;
         synchronized (sessionStateLock) {
             this.publishedSessionState = -1;
         }
@@ -6770,6 +6811,129 @@ public final class HostCoreRuntime {
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
     public boolean hasActiveExtHooks() {
         return (activeHooksMask & EXT_HOOK_ACTIVE_BIT) != 0L;
+    }
+
+    /** Returns {@code true} when at least one active client mod slot subscribes to {@code .AudioTick}. */
+    public boolean hasActiveAudioTick() {
+        return !dedicatedServer && (activeHooksMask & AUDIO_TICK_ACTIVE_BIT) != 0L;
+    }
+
+    /** Returns {@code true} while the background {@code marrow-audio-pump} daemon thread is running. */
+    public boolean isClientAudioPumpRunning() {
+        Thread t = this.audioPumpThread;
+        return t != null && t.isAlive();
+    }
+
+    /**
+     * Installs or clears the client adapter's off-thread audio/mic/lossy-net pump callback invoked
+     * every 10 ms by {@code marrow-audio-pump} while {@code .AudioTick} is active and connected.
+     * The callback must never touch non-thread-safe {@code Minecraft} state or acquire
+     * {@code HostCoreRuntime}'s monitor.
+     */
+    public void setClientAudioPump(Runnable pump) {
+        this.clientAudioPump = pump;
+    }
+
+    /**
+     * Updates whether the client is connected to a world or server for {@code .AudioTick} pumping.
+     *
+     * <p>When {@code false} (disconnect or teardown), pauses the native audio-tick timer thread via
+     * {@value #CFG_AUDIO_CONNECTED} (only if previously published or currently subscribed) and
+     * stops and joins {@code marrow-audio-pump}. Zero-tax when no mod subscribes to
+     * {@code .AudioTick}.
+     */
+    public void setClientAudioConnected(boolean connected) {
+        if (dedicatedServer) {
+            return;
+        }
+        this.clientAudioConnected = connected;
+        int want = connected ? 1 : 0;
+        if (initialized && !shutdownDone && backend.isBound()
+            && (hasActiveAudioTick() || lastPublishedAudioConnected != -1)
+            && lastPublishedAudioConnected != want) {
+            lastPublishedAudioConnected = want;
+            setConfig(CFG_AUDIO_CONNECTED, connected ? "true" : "false");
+        }
+        syncAudioPumpState();
+    }
+
+    private void syncAudioPumpState() {
+        boolean want = !dedicatedServer
+            && !shutdownDone
+            && initialized
+            && clientAudioConnected
+            && (activeHooksMask & AUDIO_TICK_ACTIVE_BIT) != 0L;
+        if (!want && audioPumpThread == null) {
+            return;
+        }
+        Thread toJoin = null;
+        synchronized (audioPumpLock) {
+            want = !dedicatedServer
+                && !shutdownDone
+                && initialized
+                && clientAudioConnected
+                && (activeHooksMask & AUDIO_TICK_ACTIVE_BIT) != 0L;
+            if (want) {
+                if (audioPumpThread == null) {
+                    AtomicBoolean stop = new AtomicBoolean(false);
+                    Thread t = new Thread(() -> runClientAudioPump(stop), "marrow-audio-pump");
+                    t.setDaemon(true);
+                    audioPumpStop = stop;
+                    audioPumpThread = t;
+                    t.start();
+                }
+            } else if (audioPumpThread != null) {
+                toJoin = audioPumpThread;
+                AtomicBoolean stop = audioPumpStop;
+                audioPumpThread = null;
+                audioPumpStop = null;
+                if (stop != null) {
+                    stop.set(true);
+                }
+                LockSupport.unpark(toJoin);
+            }
+        }
+        if (toJoin != null && toJoin != Thread.currentThread()) {
+            try {
+                toJoin.join(AUDIO_PUMP_JOIN_TIMEOUT_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void runClientAudioPump(AtomicBoolean stop) {
+        long nextDue = System.nanoTime() + AUDIO_PUMP_INTERVAL_NANOS;
+        boolean warned = false;
+        while (!stop.get() && !shutdownDone) {
+            long now = System.nanoTime();
+            long rem = nextDue - now;
+            if (rem > 0L) {
+                LockSupport.parkNanos(Math.min(rem, AUDIO_PUMP_INTERVAL_NANOS));
+                continue;
+            }
+            try {
+                Runnable hook = this.clientAudioPump;
+                if (hook != null) {
+                    hook.run();
+                }
+                flushClientC2sOffThread();
+                warned = false;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                if (!warned) {
+                    warned = true;
+                    diagRing.warn("AUDIO_PUMP_FAIL", "Off-thread audio pump error: " + t);
+                }
+            }
+            nextDue += AUDIO_PUMP_INTERVAL_NANOS;
+            long after = System.nanoTime();
+            if (nextDue <= after) {
+                nextDue = after + AUDIO_PUMP_INTERVAL_NANOS;
+            }
+        }
     }
 
     private boolean hookMayDrainChunkIngest(long hookBit) {
@@ -9849,6 +10013,7 @@ public final class HostCoreRuntime {
         if (bridgeInstalled) {
             BridgeAdapter.syncMask(mask);
         }
+        syncAudioPumpState();
     }
 
     /** Executes a two-step {@code marrow_query} probe and copies the returned bytes, or returns {@code null}. */
@@ -16481,7 +16646,36 @@ public final class HostCoreRuntime {
         if (sender.isLocalOnly()) {
             return true;
         }
+        synchronized (c2sDrainLock) {
+            return drainClientC2sLocked(sender, false, null);
+        }
+    }
 
+    /**
+     * Drains queued outbound C2S records from {@code PacketArena} from the background
+     * {@code marrow-audio-pump} thread without waiting for {@code clientCmd} to be drained on the
+     * render thread. Returns the number of records popped (0 when idle, local-only, or when the
+     * installed {@link NetC2sSender} cannot send off-thread).
+     */
+    public int flushClientC2sOffThread() {
+        if (shutdownDone || dedicatedServer || !hasPendingNetC2s()) {
+            return 0;
+        }
+        NetC2sSender sender = this.netC2sSender;
+        if (sender == null || !sender.canSendOffThread()) {
+            return 0;
+        }
+        int[] count = new int[1];
+        synchronized (c2sDrainLock) {
+            if (shutdownDone || !sender.canSendOffThread()) {
+                return 0;
+            }
+            drainClientC2sLocked(sender, true, count);
+        }
+        return count[0];
+    }
+
+    private boolean drainClientC2sLocked(NetC2sSender sender, boolean offThread, int[] drainedOut) {
         long[] meta = new long[3];
         boolean allOk = true;
         int drained = 0;
@@ -16524,7 +16718,9 @@ public final class HostCoreRuntime {
             }
             boolean ok = false;
             try {
-                ok = sender.sendC2s(wireChannel, wireBytes, 0, wireBytes.length);
+                ok = offThread
+                    ? sender.sendC2sOffThread(wireChannel, wireBytes, 0, wireBytes.length)
+                    : sender.sendC2s(wireChannel, wireBytes, 0, wireBytes.length);
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
@@ -16543,6 +16739,9 @@ public final class HostCoreRuntime {
                 );
                 allOk = false;
             }
+        }
+        if (drainedOut != null) {
+            drainedOut[0] = drained;
         }
         return allOk;
     }

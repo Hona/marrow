@@ -1,0 +1,397 @@
+namespace runtime
+
+// Dedicated steady client-side audio-tick dispatcher (`BMOD_OP_AUDIO_TICK = 11`).
+//
+// Runs on the C11 timer thread in `packages/runtime/c/rt_slot.c` under domain 2
+// (`g_mrt_domain_locks[2]`), acquired strictly via `mrt_domain_try_enter_nonblock`
+// so exclusive lifecycle callers (`rt_reload_mod`, `rt_shutdown`) can drain and
+// join without deadlock. Never holds `g_mrt_lock` across `bmod_entry`, serializes
+// each mod slot against its own client/server hooks via `g_mrt_slot_locks[slot]`,
+// restricts service calls to safe `Core`, `Audio`, `Mic`, and client `Net` ops
+// intersected with the slot's granted capabilities, and flushes `MAU1` / drains
+// `MAM1` and `MLN1` on every tick so audio continues while the render thread is frozen.
+
+/// Short config key controlling the `.AudioTick` timer interval in milliseconds (`10..=20`).
+pub const CFG_AUDIO_TICK_MS: str = "audio.tick_ms"
+/// Full config key controlling the `.AudioTick` timer interval in milliseconds (`10..=20`).
+pub const CFG_AUDIO_TICK_MS_FULL: str = "marrow.audio.tick_ms"
+/// Host config key toggling whether the client is connected to a world or server (`"true"`/`"false"`).
+pub const CFG_AUDIO_CONNECTED: str = "marrow.audio.connected"
+
+priv shareable extern service RtAudioTickSym {
+    @c_symbol("mrt_audio_tick_step")
+    fn step_entry() -> std.ffi.CFn<u64>
+    @c_symbol("mrt_svc_dispatch")
+    fn svc_entry() -> std.ffi.CFn<u64>
+}
+
+/// Registers the direct link-time addresses of `mrt_audio_tick_step` and `mrt_svc_dispatch`
+/// with `rt_slot.c` (needed for non-cdylib test binaries where `GetProcAddress`/`dlsym`
+/// cannot see unexported symbols; `--cdylib` builds also resolve both via `GetProcAddress`/`dlsym`).
+priv fn rt_audio_tick_register_syms() needs { RtC, RtAudioTickSym } {
+    RtC.mrt_set_audio_tick_fn(std.ffi.CFn.raw(RtAudioTickSym.step_entry()))
+    RtC.mrt_set_svc_dispatch_fn(std.ffi.CFn.raw(RtAudioTickSym.svc_entry()))
+}
+
+/// Parses and validates an `.AudioTick` interval string in milliseconds (`10..=20`).
+/// Returns `.None` for non-numeric or out-of-range values.
+pub fn rt_audio_tick_parse_ms(raw: str) -> Option<u32> {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = v_opt else {
+        return .None
+    }
+    if v < wire.AUDIO_TICK_MIN_MS.to_u64() || v > wire.AUDIO_TICK_MAX_MS.to_u64() {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Returns `true` when `(svc_id, op)` is allowed inside `on_audio_tick` (`MRT_DOMAIN_AUDIO`).
+///
+/// Permits all `Audio` and `Mic` ops, real-time client `Net` ops (reliable `send_server`/`recv`
+/// and lossy `send_lossy_server`/`recv_lossy`/`lossy_transport`), and safe `Core` ops
+/// (read-only metadata/time/tick/config, logging, `event_context`, and `state_handle_get`/`set`).
+/// Every other service and op (including `WorldRead`, `WorldWrite`, `Ui`, `Gpu`, `Save`, `Admin`,
+/// `Core.cancel_event`, `Core.job_*`, `Core.terrain_preview_config`, server-only `Net.send_*`,
+/// and `Net.bulk_*`) returns `false` (`SVC_ERR_DENIED`).
+@budget(max_heap_allocs: 0)
+pub fn rt_audio_tick_svc_op_allowed(svc_id: u32, op: u32) -> bool {
+    if svc_id == abi_vtable.SVC_AUDIO || svc_id == abi_vtable.SVC_MIC {
+        return true
+    }
+    if svc_id == abi_vtable.SVC_NET {
+        return op == marrow.OP_NET_SEND_SERVER
+            || op == marrow.OP_NET_RECV
+            || op == marrow.OP_NET_SEND_LOSSY_SERVER
+            || op == marrow.OP_NET_RECV_LOSSY
+            || op == marrow.OP_NET_LOSSY_TRANSPORT
+    }
+    if svc_id == abi_vtable.SVC_CORE {
+        return op == BMOD_SVC_CORE_OP_VERSION
+            || op == marrow.OP_CORE_TICK
+            || op == marrow.OP_CORE_DT
+            || op == marrow.OP_CORE_WALL_TIME_NS
+            || op == marrow.OP_CORE_MONOTONIC_NS
+            || op == marrow.OP_CORE_MC_CODE
+            || op == marrow.OP_CORE_HOST_CAPS_MASK
+            || op == marrow.OP_CORE_LOG
+            || op == marrow.OP_CORE_MOD_META
+            || op == marrow.OP_CORE_RNG_SEED
+            || op == marrow.OP_CORE_CFG_GET_STR
+            || op == marrow.OP_CORE_STATE_HANDLE_GET
+            || op == marrow.OP_CORE_STATE_HANDLE_SET
+            || op == marrow.OP_CORE_EVENT_CONTEXT
+    }
+    false
+}
+
+/// Returns `true` when the dedicated client audio-tick timer thread should be running.
+@budget(max_heap_allocs: 0)
+pub fn rt_audio_tick_should_run(core: RuntimeCore) -> bool {
+    core.initialized
+        && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && !core.audio_tick_paused
+        && core.loader.active_audio_tick_count > 0u32
+}
+
+/// Publishes the desired audio-tick timer thread state without blocking or joining.
+/// Safe to call while holding `g_mrt_lock` or any domain lock.
+@budget(max_heap_allocs: 0)
+pub fn rt_audio_tick_sync_desired(core: RuntimeCore) needs { RtC } {
+    let want: i32 = if rt_audio_tick_should_run(core) { 1i32 } else { 0i32 }
+    let ms: u32 = if core.audio_tick_ms == 0u32 { wire.AUDIO_TICK_DEFAULT_MS } else { core.audio_tick_ms }
+    RtC.mrt_audio_thread_set_desired(want, ms)
+}
+
+/// Reconciles the live audio-tick timer thread when `mrt_audio_thread_is_dirty()` is set.
+/// Safe to call with no `g_mrt_lock`/`slot_lock` held, or while holding domain 2 (exclusive).
+pub fn rt_audio_tick_reconcile() needs { RtC } {
+    if RtC.mrt_audio_thread_is_dirty() == 0i32 {
+        return
+    }
+    RtC.mrt_audio_thread_reconcile()
+}
+
+/// Requests the audio-tick timer thread to stop and joins it when lock-safe.
+pub fn rt_audio_tick_stop_and_join() needs { RtC } {
+    RtC.mrt_audio_thread_set_desired(0i32, wire.AUDIO_TICK_DEFAULT_MS)
+    RtC.mrt_audio_thread_reconcile()
+}
+
+@derive(Copy)
+priv struct RtAudioTickSnap {
+    pub run: bool
+    pub count: u64
+    pub frame_addr: u64
+    pub q_before: u32
+}
+
+priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 256]) -> RtAudioTickSnap needs { RtC } {
+    let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    defer rt_box_put<RuntimeCore>(ch, move core_bx)
+    let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+    if !rt_audio_tick_should_run(core_sl[0u64]) {
+        rt_audio_tick_sync_desired(core_sl[0u64])
+        return RtAudioTickSnap { run: false, count: 0u64, frame_addr: 0u64, q_before: 0u32 }
+    }
+    let n: u64 = core_sl[0u64].loader.slots.len()
+    let cap: u64 = if n < 256u64 { n } else { 256u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cap {
+        if core_sl[0u64].loader.slots[i].active
+            && core_sl[0u64].loader.slots[i].enabled
+            && !core_sl[0u64].loader.slots[i].quarantined
+            && core_sl[0u64].loader.slots[i].audio_tick
+        {
+            slots[count] = i.to_u32()
+            count += 1u64
+        }
+        i += 1u64
+    }
+    RtAudioTickSnap {
+        run: count > 0u64,
+        count: count,
+        frame_addr: core_sl[0u64].frame_addr,
+        q_before: core_sl[0u64].loader.quarantined_count,
+    }
+}
+
+priv fn rt_audio_tick_begin_bridge_locked(primary_fa: u64, dt_ms: u32) needs { sys.SysC, RtC } {
+    rt_bridge_begin_domain_boxed(MRT_DOMAIN_AUDIO)
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].is_server_hook = false
+    b_sl[0u64].in_combat_damage = false
+    b_sl[0u64].out_flags = 0u32
+    b_sl[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+    if !std.bytes.eq(b_sl[0u64].active_mod_id, "runtime") {
+        b_sl[0u64].active_mod_id = "runtime"
+    }
+    if primary_fa != 0u64 {
+        b_sl[0u64].frame_addr = primary_fa
+    }
+    b_sl[0u64].current_event = marrow.audio_tick_event_context(dt_ms)
+    let _am: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+    let _ln: u32 = rt_drain_lossy_net_if_bound(mut b_sl[0u64])
+}
+
+priv fn rt_audio_tick_prepare_slot_locked(ch: u64, slot_u: u32) -> (bool, u32, u64) needs { RtC } {
+    let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+    let li: u64 = slot_u.to_u64()
+    let ok: bool = rt_audio_tick_should_run(core_sl[0u64])
+        && li < core_sl[0u64].loader.slots.len()
+        && core_sl[0u64].loader.slots[li].active
+        && core_sl[0u64].loader.slots[li].enabled
+        && !core_sl[0u64].loader.slots[li].quarantined
+        && core_sl[0u64].loader.slots[li].audio_tick
+    if !ok {
+        rt_box_put<RuntimeCore>(ch, move core_bx)
+        return (false, NO_DYN_SLOT, 0u64)
+    }
+    let (dslot, slot_off): (u32, u64) = loader_audio_tick_target(core_sl[0u64].loader, slot_u)
+    let mid: str = resolve_dynamic_mod_label(core_sl[0u64], slot_u)
+    rt_box_put<RuntimeCore>(ch, move core_bx)
+    if dslot == NO_DYN_SLOT {
+        return (false, NO_DYN_SLOT, 0u64)
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].is_server_hook = false
+        b_sl[0u64].active_mod_slot = slot_u
+        b_sl[0u64].active_mod_id = move mid
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    (true, dslot, slot_off)
+}
+
+priv fn rt_audio_tick_finish_slot_locked(
+    ch: u64,
+    slot_u: u32,
+    t1: u64,
+    trap_buf: [u8; 256],
+) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+        if !std.bytes.eq(b_sl[0u64].active_mod_id, "runtime") {
+            b_sl[0u64].active_mod_id = "runtime"
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    if trap_buf[0u64] == 0u8 {
+        return
+    }
+    let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    defer rt_box_put<RuntimeCore>(ch, move core_bx)
+    let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+    let li: u64 = slot_u.to_u64()
+    if li >= core_sl[0u64].loader.slots.len() {
+        return
+    }
+    let mid: str = resolve_dynamic_mod_label(core_sl[0u64], slot_u)
+    let msg: str = cbuf_to_str(trap_buf)
+    core_sl[0u64].last_error = msg.clone()
+    let was_q: bool = core_sl[0u64].loader.slots[li].quarantined
+    let newly_q: bool = !was_q && record_slot_trap(mut core_sl[0u64].loader, slot_u, t1, msg.clone())
+    agent.note_loader_trap(mut core_sl[0u64].agent, slot_u, mid, msg, newly_q)
+    if newly_q {
+        let _d: bool = rt_emit_diag(
+            core_sl[0u64],
+            DIAG_SEV_ERROR,
+            slot_u.to_i16(),
+            "MOD_QUARANTINED",
+            "${mid} quarantined after 3 traps in 60s: ${msg}",
+        )
+    }
+}
+
+priv fn rt_audio_tick_end_locked(ch: u64, primary_fa: u64, q_before: u32) -> bool needs { sys.SysC, RtC } {
+    let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+    if core_sl[0u64].loader.quarantined_count != q_before {
+        rt_sync_after_dyn_quarantine(mut core_sl[0u64], primary_fa)
+    }
+    let still_run: bool = rt_audio_tick_should_run(core_sl[0u64])
+    if !still_run {
+        rt_audio_tick_sync_desired(core_sl[0u64])
+    }
+    rt_box_put<RuntimeCore>(ch, move core_bx)
+
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let _af: u64 = rt_flush_pending_audio(mut b_sl[0u64])
+        let _ln: u32 = rt_drain_lossy_net_if_bound(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    rt_bridge_end_domain_boxed(MRT_DOMAIN_AUDIO)
+    still_run
+}
+
+/// Runs one steady `.AudioTick` pass across all active, enabled, non-quarantined `.AudioTick`
+/// slots on domain 2 (`MRT_DOMAIN_AUDIO`).
+///
+/// Returns `1` when the pass completed and subscribers remain active, `0` when domain 2 was
+/// momentarily held by an exclusive caller (or on same-thread re-entry), and `-1` when the
+/// runtime is uninitialized, paused, dedicated-server, or has no remaining subscribers.
+priv fn rt_audio_tick_step_with(dt_ms: u32) -> i32 needs {
+    sys.SysC,
+    RtC,
+    std.sys.Clock,
+    LoaderDyn,
+} {
+    if RtC.mrt_domain_try_enter_nonblock(MRT_DOMAIN_AUDIO) == 0i32 {
+        return 0i32
+    }
+    defer RtC.mrt_domain_leave(MRT_DOMAIN_AUDIO)
+
+    let eff_dt: u32 = if dt_ms == 0u32 {
+        wire.AUDIO_TICK_DEFAULT_MS
+    } else if dt_ms > 1000u32 {
+        1000u32
+    } else {
+        dt_ms
+    }
+    let slots: [u32; 256] = [0u32; 256]
+    RtC.mrt_state_lock()
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    if ch == 0u64 {
+        RtC.mrt_state_unlock()
+        return -1i32
+    }
+    let snap: RtAudioTickSnap = rt_audio_tick_snapshot_locked(ch, mut slots)
+    if !snap.run {
+        RtC.mrt_state_unlock()
+        return -1i32
+    }
+    rt_audio_tick_begin_bridge_locked(snap.frame_addr, eff_dt)
+
+    let dom_u8: u8 = MRT_DOMAIN_AUDIO.to_u8()
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < snap.count {
+        if RtC.mrt_audio_thread_stop_requested() != 0i32 {
+            break
+        }
+        let slot_u: u32 = slots[i]
+        i += 1u64
+
+        // Acquire per-slot lock strictly with g_mrt_lock released (domain 2 -> slot_lock -> g_mrt_lock).
+        RtC.mrt_state_unlock()
+        let slot_locked: bool = RtC.mrt_slot_lock(slot_u) != 0i32
+        RtC.mrt_state_lock()
+        rt_bridge_mount_domain_boxed(bridge_handle(), dom_u8)
+
+        let (ready, dslot, slot_off): (bool, u32, u64) = if RtC.mrt_audio_thread_stop_requested() != 0i32 {
+            (false, NO_DYN_SLOT, 0u64)
+        } else {
+            rt_audio_tick_prepare_slot_locked(ch, slot_u)
+        }
+        if !ready {
+            if slot_locked {
+                RtC.mrt_slot_unlock(slot_u)
+            }
+            if RtC.mrt_audio_thread_stop_requested() != 0i32 {
+                break
+            }
+            continue
+        }
+
+        trap_buf[0u64] = 0u8
+        // Never hold g_mrt_lock across bmod_entry.
+        RtC.mrt_state_unlock()
+        let _rc: i64 = LoaderDyn.call(
+            dslot,
+            wire.BMOD_OP_AUDIO_TICK,
+            eff_dt.to_u64(),
+            slot_off,
+            mut trap_buf,
+        )
+        let t1: u64 = std.sys.Clock.now()
+        RtC.mrt_state_lock()
+        rt_bridge_mount_domain_boxed(bridge_handle(), dom_u8)
+
+        rt_audio_tick_finish_slot_locked(ch, slot_u, t1, trap_buf)
+        if slot_locked {
+            RtC.mrt_slot_unlock(slot_u)
+        }
+    }
+
+    let still_run: bool = rt_audio_tick_end_locked(ch, snap.frame_addr, snap.q_before)
+    RtC.mrt_state_unlock()
+    if still_run { 1i32 } else { -1i32 }
+}
+
+/// Exported C-ABI entrypoint invoked by the dedicated C11 audio-tick timer thread in `rt_slot.c`.
+@export("mrt_audio_tick_step")
+pub fn mrt_audio_tick_step(dt_ms: u32) -> i32 {
+    provide {
+        sys.SysC,
+        RtC,
+        std.sys.Clock.Live,
+        LiveLoaderDyn,
+    } {
+        rt_audio_tick_step_with(dt_ms)
+    }
+}

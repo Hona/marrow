@@ -2914,3 +2914,64 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
     assert !plain_fused.contains("bmod_dispatch_ext_hook")
     assert !plain_fused.contains("bmod_slot_ext_hooks")
 }
+
+test "AudioTick parses, round-trips, scopes services, and wires BMOD_OP_AUDIO_TICK" {
+    assert hook_from_name("AudioTick") is .None
+    assert ext_hook_from_name("AudioTick") is .None
+    assert is_audio_tick_hook_name("AudioTick")
+    assert is_audio_tick_hook_name(".AudioTick")
+    assert !is_audio_tick_hook_name("ClientTick")
+    assert host_dispatches_audio_tick(wire.MC_26_4_1)
+    assert !host_dispatches_audio_tick(wire.MC_1_21_1)
+    assert SVC_MASK_AUDIO_TICK == (SVC_BIT_CORE | SVC_BIT_AUDIO | SVC_BIT_MIC | SVC_BIT_NET)
+    assert audio_tick_allowed_svc_mask() == SVC_MASK_AUDIO_TICK
+    let wide_caps: u64 = CAP_AUDIO | CAP_MIC | CAP_NET | CAP_WORLD_READ | CAP_WORLD_WRITE | CAP_HUD | CAP_RENDER | CAP_SAVE | CAP_HOST
+    assert caps_to_svc_mask_for_audio_tick(wide_caps) == SVC_MASK_AUDIO_TICK
+    assert caps_to_svc_mask_for_audio_tick(CAP_AUDIO | CAP_WORLD_READ) == (SVC_BIT_CORE | SVC_BIT_AUDIO)
+
+    let voice: ModManifest = parse_manifest(
+        "Mod { id: \"earshot\", version: \"1.0.0\", caps: [.Audio, .Mic, .Net, .WorldRead, .Hud, .Render], hooks: [.AudioTick] }",
+    )?
+    assert voice.hooks_mask == 0u64
+    assert voice.ext_hooks_mask == 0u64
+    assert voice.audio_tick
+    let cloned: ModManifest = clone_manifest(voice)
+    assert cloned.audio_tick
+    let printed: str = format_manifest(voice)
+    assert printed.contains("hooks: [.AudioTick]")
+    let reparsed: ModManifest = parse_manifest(printed)?
+    assert reparsed.audio_tick && reparsed.hooks_mask == 0u64 && reparsed.ext_hooks_mask == 0u64
+    assert format_hooks_with_audio(HOOK_CLIENT_TICK, EXT_HOOK_PLAYER_DEATH, true) == "[.ClientTick, .PlayerDeath, .AudioTick]"
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", hooks: [.Bogus] }").contains(".AudioTick")
+
+    let quiet: ModManifest = parse_manifest(
+        "Mod { id: \"quiet\", version: \"1.0.0\", hooks: [.ClientTick] }",
+    )?
+    let fused: str = emit_fused_bmod_shim("fp", "fp", [clone_manifest(quiet), voice], [0u32, 1u32], ["quiet", "earshot"])
+    assert fused.contains("pub const BMOD_OP_AUDIO_TICK: u64 = 11u64")
+    assert fused.contains("pub const BMOD_SLOT_FEAT_AUDIO_TICK: u64 = 32u64")
+    assert fused.contains("else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() }")
+    assert !fused.contains("bmod_slot_ext_hooks")
+    assert fused.contains("1u64 => BMOD_SLOT_FEAT_AUDIO_TICK,")
+    assert !fused.contains("0u64 => BMOD_SLOT_FEAT_AUDIO_TICK,")
+    assert fused.contains("11u64 => provide { BmodC } { bmod_dispatch_audio_tick(a0, a1) },")
+    assert fused.contains("earshot.on_audio_tick(dt_ms)")
+    assert fused.contains("marrow.BmodAudioLayer(ctx)")
+    assert fused.contains("marrow.BmodMicLayer(ctx)")
+    assert fused.contains("marrow.BmodNetLayer(ctx)")
+    assert !fused.contains("marrow.BmodWorldReadLayer(ctx)")
+    assert !fused.contains("marrow.BmodUiLayer(ctx)")
+    assert !fused.contains("marrow.BmodGpuLayer(ctx)")
+
+    // Combined with has_jobs + terrain_preview + ext hooks in one slot.
+    let combo: ModManifest = parse_manifest(
+        "Mod { id: \"combo\", version: \"1.0.0\", caps: [.Gen, .WorldRead, .Audio], hooks: [.PlayerDeath, .AudioTick], has_jobs: true, terrain_preview: true }",
+    )?
+    let fc: str = emit_fused_bmod_shim("fp", "fp", [combo], [0u32], ["combo"])
+    assert fc.contains("0u64 => BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW | BMOD_SLOT_FEAT_EXT_HOOKS | BMOD_SLOT_FEAT_AUDIO_TICK,")
+    assert fc.contains("11u64 => provide { BmodC } { bmod_dispatch_audio_tick(a0, a1) },")
+
+    // Plain mod omits op 11 and audio-tick dispatcher.
+    let plain_fused: str = emit_fused_bmod_shim("fp", "fp", [quiet], [0u32], ["quiet"])
+    assert !plain_fused.contains("bmod_dispatch_audio_tick")
+}

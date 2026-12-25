@@ -51,6 +51,8 @@ pub struct ModManifest {
     pub hooks_mask: u64
     /// Declared extended hook subscription bitmask (`EXT_HOOK_*`, dispatched via `BMOD_OP_EXT_HOOK`).
     pub ext_hooks_mask: u64 = 0u64
+    /// `true` when `hooks` includes `.AudioTick` (`on_audio_tick(dt_ms: u32)`, dispatched via `BMOD_OP_AUDIO_TICK`).
+    pub audio_tick: bool = false
     /// Required mod dependencies in declaration order.
     pub deps: Vec<DepSpec>
     /// Package classification (defaults to `PkgKind.Mod` when omitted).
@@ -270,6 +272,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         caps_mask: m.caps_mask
         hooks_mask: m.hooks_mask
         ext_hooks_mask: m.ext_hooks_mask
+        audio_tick: m.audio_tick
         deps: clone_dep_vec(m.deps)
         kind: m.kind
         provides: clone_str_vec(m.provides)

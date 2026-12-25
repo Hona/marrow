@@ -1,0 +1,929 @@
+namespace runtime
+
+// End-to-end runtime tests for `.AudioTick` (`BMOD_OP_AUDIO_TICK = 11`, #453):
+// - Config parsing (`marrow.audio.tick_ms` / `audio.tick_ms` in `10..=20`, `marrow.audio.connected`)
+// - Strict service & opcode allowlist (`Core` safe subset, `Audio`, `Mic`, client `Net`)
+// - Zero-tax when unsubscribed and on dedicated servers (`HOST_FLAG_SERVER`)
+// - Real compiled Blood `--cdylib --rt-prefix bmod` invoked by the real C11 timer thread:
+//   * Fires steadily (~7-15 times in ~220 ms at 20 ms default) with NO `HOOK_FRAME_BEGIN`
+//   * Calls `Audio` (flushes `MAU1` directly), `Mic` (drains `MAM1` directly), `Net`
+//     (pushes C2S to `PacketArena` even with no `clientCmd`, pops S2C from `PacketArena`),
+//     and safe `Core` (`monotonic_ns`, `event_context` with `hook_id == 1100`)
+//   * Receives `SVC_ERR_DENIED` (`-1`) on `WorldRead`, `WorldWrite`, `Ui`, `Gpu`, `Save`,
+//     `Admin`, `Input`, `Files`, `Cache`, `Core.cancel_event`, `Core.job_submit`,
+//     `Net.send_player`, `Net.bulk_subscribe`, and ungranted `Mic`/`Net` on a restricted slot
+//   * Keeps firing steadily while a separate slot blocks inside `HOOK_FRAME_BEGIN` (domain 0)
+//     AND while a separate slot blocks inside `HOOK_SERVER_TICK` (domain 1), with zero
+//     `HostBridge` per-domain context cross-talk
+//   * Serializes cleanly against the SAME slot's `HOOK_HUD_2D` via `g_mrt_slot_locks[slot]`
+//   * Stops and joins cleanly on disconnect (`marrow.audio.connected=false`), restarts on
+//     reconnect, drains and stops/restarts cleanly across `rt_reload_mod`, quarantines after
+//     3 traps in 60 s, and stops/joins cleanly on `rt_shutdown` with zero callbacks after exit.
+
+priv const AT_VOICE_CHAN: u64 = 0xEA50_7001_0000_0001u64
+
+// Shared off-heap atomic u64 control block offsets (320 bytes total).
+priv const AT_OFF_TICKS: u64 = 0u64
+priv const AT_OFF_LAST_DT: u64 = 8u64
+priv const AT_OFF_LAST_SLOT_OFF: u64 = 16u64
+priv const AT_OFF_TRAP_MODE: u64 = 24u64
+priv const AT_OFF_STREAM_ID: u64 = 32u64
+priv const AT_OFF_AUDIO_WRITES: u64 = 40u64
+priv const AT_OFF_MIC_OPENED: u64 = 48u64
+priv const AT_OFF_MIC_SAMPLES: u64 = 56u64
+priv const AT_OFF_NET_SENT: u64 = 64u64
+priv const AT_OFF_NET_RECV: u64 = 72u64
+priv const AT_OFF_CORE_OK: u64 = 80u64
+priv const AT_OFF_EV_HOOK_ID: u64 = 88u64
+priv const AT_OFF_DENIED_OK: u64 = 96u64
+priv const AT_OFF_DENIED_FAIL: u64 = 104u64
+priv const AT_OFF_IN_SAME_SLOT: u64 = 112u64
+priv const AT_OFF_SAME_OVERLAP: u64 = 120u64
+priv const AT_OFF_HUD_ENTERED: u64 = 128u64
+priv const AT_OFF_HUD_RELEASE: u64 = 136u64
+priv const AT_OFF_FB_ENTERED: u64 = 144u64
+priv const AT_OFF_FB_RELEASE: u64 = 152u64
+priv const AT_OFF_SRV_ENTERED: u64 = 160u64
+priv const AT_OFF_SRV_RELEASE: u64 = 168u64
+priv const AT_OFF_FB_EV_OK: u64 = 176u64
+priv const AT_OFF_SRV_EV_OK: u64 = 184u64
+priv const AT_OFF_RESTRICT_OK: u64 = 192u64
+priv const AT_OFF_RESTRICT_FAIL: u64 = 200u64
+priv const AT_OFF_MOD_SLOT: u64 = 208u64
+priv const AT_OFF_VTABLE_ADDR: u64 = 216u64
+priv const AT_OFF_RESTRICT_SLOT: u64 = 224u64
+priv const AT_OFF_MIC_TRAMP: u64 = 232u64
+priv const AT_OFF_NET_TRAMP: u64 = 240u64
+priv const AT_OFF_SKIP_IO: u64 = 248u64
+priv const AT_CTL_BYTES: u64 = 320u64
+
+priv const AT_MOD_MANIFEST: str = r#"Package {
+    name: "rtatmod"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bmod_entry", "rtat_*"]
+        common: Link { c_sources: ["c/rtat.c"] }
+        windows: Link { c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN"] }
+        macos: Link { c_flags: ["-std=c11", "-O2"] }
+        linux: Link { c_flags: ["-std=c11", "-O2", "-D_GNU_SOURCE"] }
+    }
+}
+"#
+
+priv const AT_MOD_C: str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+typedef int32_t (*svc_fn_t)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t);
+
+static _Atomic uint64_t g_ctl = 0u;
+static _Atomic uint64_t g_vt = 0u;
+
+static uint64_t ld(uint64_t base, uint64_t off) {
+    return atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)(base + off), memory_order_acquire);
+}
+static void st(uint64_t base, uint64_t off, uint64_t v) {
+    atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)(base + off), v, memory_order_release);
+}
+static uint64_t fa(uint64_t base, uint64_t off, uint64_t d) {
+    return atomic_fetch_add_explicit((_Atomic uint64_t *)(uintptr_t)(base + off), d, memory_order_acq_rel);
+}
+static uint64_t fs(uint64_t base, uint64_t off, uint64_t d) {
+    return atomic_fetch_sub_explicit((_Atomic uint64_t *)(uintptr_t)(base + off), d, memory_order_acq_rel);
+}
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4u); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8u); }
+static uint16_t get_u16(const uint8_t *p) { uint16_t v = 0; memcpy(&v, p, 2u); return v; }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4u); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; memcpy(&v, p, 8u); return v; }
+
+static void sleep_1ms(void) {
+#ifdef _WIN32
+    Sleep(1u);
+#else
+    struct timespec ts = { 0, 1000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static int32_t call_fn(uint64_t fn_addr, uint32_t slot, uint32_t op,
+                       const void *in_p, uint32_t in_n, void *out_p, uint32_t out_n) {
+    if (fn_addr == 0u) return -99;
+    svc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    return fn(0u, slot, op, (uint64_t)(uintptr_t)in_p, in_n, (uint64_t)(uintptr_t)out_p, out_n);
+}
+
+static int32_t call_vt(uint64_t vt, uint32_t svc_id, uint32_t slot, uint32_t op,
+                       const void *in_p, uint32_t in_n, void *out_p, uint32_t out_n) {
+    if (vt == 0u || svc_id >= 17u) return -98;
+    const uint8_t *vp = (const uint8_t *)(uintptr_t)vt;
+    uint64_t fn_addr = get_u64(vp + 64u + 8u * (uint64_t)svc_id);
+    return call_fn(fn_addr, slot, op, in_p, in_n, out_p, out_n);
+}
+
+void rtat_set_ctl(uint64_t ctl) {
+    atomic_store_explicit(&g_ctl, ctl, memory_order_release);
+}
+
+void rtat_init(uint64_t vt_addr) {
+    atomic_store_explicit(&g_vt, vt_addr, memory_order_release);
+}
+
+int64_t rtat_export_hdr(uint64_t dst_addr, uint64_t cap, uint64_t hooks_mask, uint64_t caps_req, uint64_t id_hash) {
+    if (dst_addr == 0u || cap < 88u) return -1;
+    uint8_t *p = (uint8_t *)(uintptr_t)dst_addr;
+    memset(p, 0, 88u);
+    put_u32(p + 0u, 0x4D565431u);
+    put_u32(p + 4u, 4u);
+    put_u32(p + 8u, 88u);
+    put_u32(p + 12u, 0u);
+    put_u64(p + 16u, hooks_mask);
+    put_u64(p + 24u, caps_req);
+    put_u64(p + 32u, id_hash);
+    put_u64(p + 48u, 1u);
+    return 88;
+}
+
+int32_t rtat_on_audio_tick(uint64_t dt_ms, uint64_t slot_off) {
+    uint64_t ctl = atomic_load_explicit(&g_ctl, memory_order_acquire);
+    if (ctl == 0u) return 0;
+    if (fa(ctl, 112u, 1u) != 0u) {
+        fa(ctl, 120u, 1u);
+    }
+    if (ld(ctl, 24u) != 0u) {
+        fs(ctl, 112u, 1u);
+        return 1; // caller traps in Blood
+    }
+    uint64_t vt = atomic_load_explicit(&g_vt, memory_order_acquire);
+    if (vt == 0u) vt = ld(ctl, 216u);
+    uint32_t slot = (uint32_t)ld(ctl, 208u);
+
+    st(ctl, 8u, dt_ms);
+    st(ctl, 16u, slot_off);
+    uint64_t tick_no = fa(ctl, 0u, 1u) + 1u;
+
+    if (vt != 0u && ld(ctl, 248u) == 0u) {
+        // 1. Safe Core ops: monotonic_ns (0x0011) and event_context (0x000C).
+        uint8_t mono_out[8] = {0};
+        uint8_t ev_out[64] = {0};
+        int32_t rc_m = call_vt(vt, 0u, slot, 0x0011u, NULL, 0u, mono_out, 8u);
+        int32_t rc_e = call_vt(vt, 0u, slot, 0x000Cu, NULL, 0u, ev_out, 64u);
+        if (rc_m >= 0 && rc_e == 64) {
+            fa(ctl, 80u, 1u);
+            st(ctl, 88u, (uint64_t)get_u16(ev_out));
+        }
+
+        // 2. Audio: open once (0x0D01), write 4 PCM16 samples (0x0D02).
+        uint32_t sid = (uint32_t)ld(ctl, 32u);
+        if (sid == 0u) {
+            uint8_t s_out[4] = {0};
+            if (call_vt(vt, 13u, slot, 0x0D01u, NULL, 0u, s_out, 4u) == 4) {
+                sid = get_u32(s_out);
+                st(ctl, 32u, (uint64_t)sid);
+            }
+        }
+        if (sid != 0u) {
+            uint8_t w_in[16] = {0};
+            put_u32(w_in + 0u, sid);
+            put_u32(w_in + 4u, 4u);
+            w_in[8u] = (uint8_t)(tick_no & 0xFFu);
+            w_in[10u] = 2u;
+            w_in[12u] = 3u;
+            w_in[14u] = 4u;
+            uint8_t w_out[4] = {0};
+            if (call_vt(vt, 13u, slot, 0x0D02u, w_in, 16u, w_out, 4u) == 4 && get_u32(w_out) == 4u) {
+                fa(ctl, 40u, 1u);
+            }
+        }
+
+        // 3. Mic: open once (0x0E01), read up to 8 samples (0x0E04).
+        if (ld(ctl, 48u) == 0u) {
+            uint8_t mo_in[4] = {0};
+            uint8_t mo_out[1] = {0};
+            if (call_vt(vt, 14u, slot, 0x0E01u, mo_in, 4u, mo_out, 1u) == 1 && mo_out[0] == 1u) {
+                st(ctl, 48u, 1u);
+            }
+        }
+        {
+            uint8_t mr_in[4] = {0};
+            put_u32(mr_in, 8u);
+            uint8_t mr_out[20] = {0};
+            if (call_vt(vt, 14u, slot, 0x0E04u, mr_in, 4u, mr_out, 20u) >= 4) {
+                uint32_t got = get_u32(mr_out);
+                if (got > 0u) fa(ctl, 56u, (uint64_t)got);
+            }
+        }
+
+        // 4. Net: send_server (0x0301) and recv (0x0304).
+        {
+            uint8_t ns_in[16] = {0};
+            put_u64(ns_in + 0u, 0xEA50700100000001ULL);
+            put_u32(ns_in + 8u, 4u);
+            put_u32(ns_in + 12u, (uint32_t)tick_no);
+            uint8_t ns_out[1] = {0};
+            if (call_vt(vt, 3u, slot, 0x0301u, ns_in, 16u, ns_out, 1u) == 1 && ns_out[0] == 1u) {
+                fa(ctl, 64u, 1u);
+            }
+            uint8_t nr_in[12] = {0};
+            put_u64(nr_in + 0u, 0xEA50700100000001ULL);
+            put_u32(nr_in + 8u, 16u);
+            uint8_t nr_out[32] = {0};
+            if (call_vt(vt, 3u, slot, 0x0304u, nr_in, 12u, nr_out, 32u) >= 1 && nr_out[0] == 1u) {
+                fa(ctl, 72u, 1u);
+            }
+        }
+
+        // 5. Denied services and ops MUST all return SVC_ERR_DENIED (-1) even with SVC_ALL_MASK.
+        if (tick_no == 1u) {
+            uint8_t buf[64] = {0};
+            int32_t rcs[13];
+            rcs[0]  = call_vt(vt, 7u,  slot, 0x0701u, buf, 16u, buf, 8u);  // WorldRead
+            rcs[1]  = call_vt(vt, 8u,  slot, 0x0801u, buf, 20u, buf, 8u);  // WorldWrite
+            rcs[2]  = call_vt(vt, 5u,  slot, 0x0501u, NULL, 0u, buf, 16u); // Ui
+            rcs[3]  = call_vt(vt, 6u,  slot, 0x0628u, buf, 4u, buf, 4u);   // Gpu
+            rcs[4]  = call_vt(vt, 9u,  slot, 0x0902u, buf, 4u, buf, 16u);  // Save
+            rcs[5]  = call_vt(vt, 4u,  slot, 0x0404u, buf, 4u, NULL, 0u);  // Admin
+            rcs[6]  = call_vt(vt, 1u,  slot, 0x0101u, buf, 4u, buf, 1u);   // Input
+            rcs[7]  = call_vt(vt, 15u, slot, 0x0F01u, buf, 4u, buf, 16u);  // Files
+            rcs[8]  = call_vt(vt, 16u, slot, 0x1006u, NULL, 0u, buf, 32u); // Cache
+            rcs[9]  = call_vt(vt, 0u,  slot, 0x000Eu, NULL, 0u, NULL, 0u); // Core.cancel_event
+            rcs[10] = call_vt(vt, 0u,  slot, 0x0012u, buf, 16u, buf, 8u);  // Core.job_submit
+            rcs[11] = call_vt(vt, 3u,  slot, 0x0302u, buf, 16u, buf, 1u);  // Net.send_player
+            rcs[12] = call_vt(vt, 3u,  slot, 0x0305u, buf, 16u, buf, 1u);  // Net.bulk_subscribe
+            uint64_t ok_n = 0u, bad_n = 0u;
+            for (int i = 0; i < 13; i++) {
+                if (rcs[i] == -1) ok_n++; else bad_n++;
+            }
+            st(ctl, 96u, ok_n);
+            st(ctl, 104u, bad_n);
+
+            // Restricted slot (Core | Audio only): Mic and Net MUST return -1.
+            uint32_t rslot = (uint32_t)ld(ctl, 224u);
+            uint64_t mic_t = ld(ctl, 232u);
+            uint64_t net_t = ld(ctl, 240u);
+            if (rslot != 0u && mic_t != 0u && net_t != 0u) {
+                int32_t rm = call_fn(mic_t, rslot, 0x0E03u, NULL, 0u, buf, 4u);
+                int32_t rn = call_fn(net_t, rslot, 0x0304u, buf, 12u, buf, 32u);
+                if (rm == -1 && rn == -1) st(ctl, 192u, 1u); else st(ctl, 200u, 1u);
+            }
+        }
+    }
+
+    fs(ctl, 112u, 1u);
+    return 0;
+}
+
+void rtat_on_hud_hold(void) {
+    uint64_t ctl = atomic_load_explicit(&g_ctl, memory_order_acquire);
+    if (ctl == 0u) return;
+    if (fa(ctl, 112u, 1u) != 0u) {
+        fa(ctl, 120u, 1u);
+    }
+    st(ctl, 128u, 1u);
+    int spins = 0;
+    while (ld(ctl, 136u) == 0u && spins < 3000) {
+        sleep_1ms();
+        spins++;
+    }
+    fs(ctl, 112u, 1u);
+}
+"#
+
+priv fn at_make_mod_src(sdk_hash_63: u64, feat_bits: u64, hooks_mask: u64, caps_req: u64, id_hash: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("namespace rtatmod\n\n")
+    b.push_str("priv shareable extern service RtatC {\n")
+    b.push_str("    fn rtat_set_ctl(ctl: u64) = \"rtat_set_ctl\"\n")
+    b.push_str("    fn rtat_init(vt_addr: u64) = \"rtat_init\"\n")
+    b.push_str("    fn rtat_export_hdr(dst: u64, cap: u64, hooks: u64, caps: u64, idh: u64) -> i64 = \"rtat_export_hdr\"\n")
+    b.push_str("    fn rtat_on_audio_tick(dt_ms: u64, slot_off: u64) -> i32 = \"rtat_on_audio_tick\"\n")
+    b.push_str("    fn rtat_on_hud_hold() = \"rtat_on_hud_hold\"\n")
+    b.push_str("}\n\n")
+    b.push_str("@export(\"bmod_entry\")\n")
+    b.push_str("pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {\n")
+    b.push_str("    provide { RtatC } {\n")
+    b.push_str("        if op == 0u64 {\n")
+    b.push_str("            if a0 == 1u64 { return ${sdk_hash_63}i64 }\n")
+    b.push_str("            if a0 == 4u64 { return (0x424D_4631_0000_0000u64 | ${feat_bits}u64).to_i64() }\n")
+    b.push_str("            return 4i64\n")
+    b.push_str("        }\n")
+    b.push_str("        if op == 1u64 {\n")
+    b.push_str("            RtatC.rtat_init(a1)\n")
+    b.push_str("            return 0i64\n")
+    b.push_str("        }\n")
+    b.push_str("        if op == 2u64 { return 0i64 }\n")
+    b.push_str("        if op == 3u64 {\n")
+    b.push_str("            if (a1 & ${wire.HOOK_HUD_2D}u64) != 0u64 { RtatC.rtat_on_hud_hold() }\n")
+    b.push_str("            return 0i64\n")
+    b.push_str("        }\n")
+    b.push_str("        if op == 4u64 { return 0i64 }\n")
+    b.push_str("        if op == 5u64 { return 0i64 }\n")
+    b.push_str("        if op == 6u64 { return ${hooks_mask}i64 }\n")
+    b.push_str("        if op == 7u64 { return RtatC.rtat_export_hdr(a0, a1, ${hooks_mask}u64, ${caps_req}u64, ${id_hash}u64) }\n")
+    b.push_str("        if op == 11u64 {\n")
+    b.push_str("            let should_trap: i32 = RtatC.rtat_on_audio_tick(a0, a1)\n")
+    b.push_str("            assert should_trap == 0i32\n")
+    b.push_str("            return 0i64\n")
+    b.push_str("        }\n")
+    b.push_str("        if op == 99u64 {\n")
+    b.push_str("            RtatC.rtat_set_ctl(a0)\n")
+    b.push_str("            return 0i64\n")
+    b.push_str("        }\n")
+    b.push_str("        -3i64\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn at_build_mod(dir: str, name: str, feat_bits: u64, hooks_mask: u64, caps_req: u64) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process,
+} fails { std.sys.IoError } {
+    let sub: str = "${dir}/${name}"
+    std.sys.Fs.make_dir_all("${sub}/c")?
+    let sdk_hash_63: u64 = marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64
+    let id_hash: u64 = std.hash.xxh64("earshot", 0u64)
+    let src: str = at_make_mod_src(sdk_hash_63, feat_bits, hooks_mask, caps_req, id_hash)
+    std.sys.Fs.write("${sub}/package.blood", std.bytes.of_str(AT_MOD_MANIFEST))?
+    std.sys.Fs.write("${sub}/c/rtat.c", std.bytes.of_str(AT_MOD_C))?
+    std.sys.Fs.write("${sub}/lib.blood", std.bytes.of_str(src))?
+    let lib_path: str = "${sub}/${name}.bmod"
+    let build: std.sys.Command = std.sys.command(std.sys.Env.var("MARROW_BLOOD") ?? "blood")
+    build.args = [
+        "--no-color", "--db", "${sub}/db", "build", "rtatmod.bmod_entry",
+        "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", lib_path.clone(),
+    ]
+    build.cwd = sub.clone()
+    build.stdout = std.sys.Stream.Capture
+    build.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(build)?
+    if out.stderr.len() > 0u64 {
+        dbg(out.stderr)
+    }
+    lib_path
+}
+
+priv fn at_call_reload(slot: u32, dll_path: str, shadow_dir: str) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    let db: [u8] = dll_path
+    let sb: [u8] = shadow_dir
+    let dp: u64 = RtC.mrt_alloc_zero(db.len() + 1u64)
+    let sp: u64 = RtC.mrt_alloc_zero(sb.len() + 1u64)
+    defer RtC.mrt_free(dp)
+    defer RtC.mrt_free(sp)
+    sys.SysC.msys_mem_write(dp, db)
+    sys.SysC.msys_mem_write(sp, sb)
+    rt_reload_mod(slot.to_u64(), dp, db.len(), sp, sb.len())
+}
+
+priv fn at_wait_ge(ctl: u64, off: u64, want: u64, timeout_ns: u64) -> bool needs { sys.SysC, std.sys.Clock } {
+    let t0: u64 = std.sys.Clock.now()
+    while dl_load(ctl, off) < want {
+        let now: u64 = std.sys.Clock.now()
+        if now > t0 && (now - t0) >= timeout_ns {
+            return false
+        }
+        dl_pause_ns(2_000_000u64)
+    }
+    true
+}
+
+priv fn at_push_mam1_mic_pcm(ring_addr: u64, s0: u16, s1: u16, s2: u16) -> bool needs { sys.SysC } {
+    let rec: [u8; 18] = [0u8; 18]
+    wire.put_u32_le(mut rec, 0u64, MAM1_MAGIC)
+    wire.put_u32_le(mut rec, 4u64, MAM1_OP_MIC_PCM)
+    wire.put_u32_le(mut rec, 8u64, 3u32)
+    wire.put_u16_le(mut rec, 12u64, s0)
+    wire.put_u16_le(mut rec, 14u64, s1)
+    wire.put_u16_le(mut rec, 16u64, s2)
+    dual_ring_push(ring_addr, rec)
+}
+
+// Mock LoaderDyn used only for the separate slow FRAME_BEGIN / SERVER_TICK slots in Phase 2,
+// while the real C11 audio thread calls LiveLoaderDyn against the compiled `.bmod`!
+priv layer AtSlowHookDyn(ctl: u64): LoaderDyn needs { sys.SysC, RtC, std.sys.Clock } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op != wire.BMOD_OP_DISPATCH { return 0i64 }
+        if (a1 & wire.HOOK_FRAME_BEGIN) != 0u64 {
+            let (rc0, ev0) = dl_svc_event_ctx(slot)
+            dl_store(ctl, AT_OFF_FB_ENTERED, 1u64)
+            let _ = dl_wait_eq(ctl, AT_OFF_FB_RELEASE, 1u64, 5_000_000_000u64)
+            let (rc1, ev1) = dl_svc_event_ctx(slot)
+            if rc0 == 64i32 && rc1 == 64i32 && ev0.hook_id == ev1.hook_id && ev1.hook_id != wire.AUDIO_TICK_EVENT_ID {
+                dl_store(ctl, AT_OFF_FB_EV_OK, 1u64)
+            }
+            return 0i64
+        }
+        if (a1 & wire.HOOK_SERVER_TICK) != 0u64 {
+            let (rc0, ev0) = dl_svc_event_ctx(slot)
+            dl_store(ctl, AT_OFF_SRV_ENTERED, 1u64)
+            let _ = dl_wait_eq(ctl, AT_OFF_SRV_RELEASE, 1u64, 5_000_000_000u64)
+            let (rc1, ev1) = dl_svc_event_ctx(slot)
+            // Also verify server domain is_server_hook was NOT flipped to false by audio ticks.
+            let out_a: u64 = RtC.mrt_alloc_zero(4u64)
+            defer RtC.mrt_free(out_a)
+            let au_rc: i32 = mrt_svc_dispatch_inner(
+                abi_vtable.SVC_AUDIO, 0u64, slot, marrow.OP_AUDIO_STREAM_OPEN, 0u64, 0u32, out_a, 4u32,
+            )
+            if rc0 == 64i32 && rc1 == 64i32 && ev0.hook_id == ev1.hook_id
+                && ev1.hook_id != wire.AUDIO_TICK_EVENT_ID
+                && au_rc == abi_vtable.SVC_ERR_DENIED
+            {
+                dl_store(ctl, AT_OFF_SRV_EV_OK, 1u64)
+            }
+            return 0i64
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "audio_tick_config_allowlist_and_zero_tax" {
+    assert rt_audio_tick_parse_ms("10") == .Some(10u32)
+    assert rt_audio_tick_parse_ms("20") == .Some(20u32)
+    assert rt_audio_tick_parse_ms(" 15 ") == .Some(15u32)
+    assert rt_audio_tick_parse_ms("") is .None
+    assert rt_audio_tick_parse_ms("0") is .None
+    assert rt_audio_tick_parse_ms("9") is .None
+    assert rt_audio_tick_parse_ms("21") is .None
+    assert rt_audio_tick_parse_ms("abc") is .None
+    assert rt_audio_tick_parse_ms("-10") is .None
+
+    // Allowlist checks.
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_OPEN)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_WRITE)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_MIC, marrow.OP_MIC_READ)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_SEND_SERVER)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_RECV)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_SEND_LOSSY_SERVER)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_RECV_LOSSY)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_LOSSY_TRANSPORT)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_SEND_PLAYER)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_SEND_TRACKING)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_SEND_LOSSY_PLAYER)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_BULK_SUBSCRIBE)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_BULK_SEND_SERVER)
+
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, BMOD_SVC_CORE_OP_VERSION)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_TICK)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_DT)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_WALL_TIME_NS)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_MONOTONIC_NS)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_LOG)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_CFG_GET_STR)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_STATE_HANDLE_GET)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_STATE_HANDLE_SET)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_EVENT_CONTEXT)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_CANCEL_EVENT)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_SUPPRESS_VANILLA_DROPS)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMMAND_TEXT)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMBAT_INFO)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_SUBMIT)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG)
+
+    let denied_svcs: [u32; 13] = [
+        abi_vtable.SVC_INPUT, abi_vtable.SVC_ASSETS, abi_vtable.SVC_ADMIN,
+        abi_vtable.SVC_UI, abi_vtable.SVC_GPU, abi_vtable.SVC_WORLD_READ,
+        abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_SAVE, abi_vtable.SVC_DATA,
+        abi_vtable.SVC_INPUT_WRITE, abi_vtable.SVC_MENU_WRITE, abi_vtable.SVC_FILES,
+        abi_vtable.SVC_CACHE,
+    ]
+    let di: u64 = 0u64
+    while di < denied_svcs.len() {
+        assert !rt_audio_tick_svc_op_allowed(denied_svcs[di], 0u32)
+        assert !rt_audio_tick_svc_op_allowed(denied_svcs[di], 1u32)
+        di += 1u64
+    }
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let spawns_before: u32 = RtC.mrt_audio_thread_spawn_count()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+
+        // Client with zero subscribers: no thread spawned, AUDIO_TICK_ACTIVE_BIT clear.
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        assert RtC.mrt_audio_thread_is_running() == 0i32
+        assert RtC.mrt_audio_thread_has_handle() == 0i32
+        assert RtC.mrt_audio_thread_spawn_count() == spawns_before
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.AUDIO_TICK_ACTIVE_BIT) == 0u64
+        assert test_set_cfg(0u64, "marrow.audio.tick_ms", "15") == 0i32
+        assert test_set_cfg(0u64, "audio.tick_ms", "10") == 0i32
+        assert test_set_cfg(0u64, "marrow.audio.tick_ms", "9") == -2i32
+        assert test_set_cfg(0u64, "marrow.audio.tick_ms", "21") == -2i32
+        assert test_set_cfg(0u64, "marrow.audio.connected", "maybe") == -2i32
+        assert RtC.mrt_audio_thread_spawn_count() == spawns_before
+        rt_shutdown()
+
+        // Dedicated server: even with an active .AudioTick slot, never spawns or advertises bit.
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_SERVER)
+        assert rt_init(f_addr, 0u64) == 0i32
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].enabled = true
+            c_sl[0u64].loader.slots[0u64].audio_tick = true
+            loader_refresh_hooks(mut c_sl[0u64].loader)
+            assert c_sl[0u64].loader.active_audio_tick_count == 1u32
+            assert !rt_audio_tick_should_run(c_sl[0u64])
+            let empty_mods: Vec<ModMeta> = Vec.new<ModMeta>()
+            assert (compute_active_hooks(c_sl[0u64], empty_mods) & wire.AUDIO_TICK_ACTIVE_BIT) == 0u64
+            rt_audio_tick_sync_desired(c_sl[0u64])
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        rt_audio_tick_reconcile()
+        assert RtC.mrt_audio_thread_is_running() == 0i32
+        assert RtC.mrt_audio_thread_has_handle() == 0i32
+        assert RtC.mrt_audio_thread_spawn_count() == spawns_before
+        rt_shutdown()
+    }
+}
+
+test "audio_tick_real_bmod_frozen_render_concurrent_allowlist_reload_quarantine_shutdown" {
+    provide { std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+            std.r#test.TempDir.with_prefix("marrow-rtat")?
+        }
+        let tmp_dir: str = tmp.path().clone()
+        defer {
+            provide { std.sys.SystemFs } {
+                std.r#test.TempDir.close_quiet(move tmp)
+            }
+        }
+        let (v1_path, v2_path): (str, str) = provide {
+            std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess,
+        } {
+            let p1: str = at_build_mod(
+                tmp_dir, "v1", wire.BMOD_SLOT_FEAT_AUDIO_TICK, wire.HOOK_HUD_2D, abi_vtable.SVC_ALL_MASK,
+            )?
+            let p2: str = at_build_mod(
+                tmp_dir, "v2", 0u64, wire.HOOK_HUD_2D, abi_vtable.SVC_ALL_MASK,
+            )?
+            (move p1, move p2)
+        }
+        let shadow_dir: str = "${tmp_dir}/shadow"
+
+        let (f_cli, f_srv, arena, am_addr, ac_addr, ctl): (u64, u64, u64, u64, u64, u64) = provide {
+            sys.SysC, RtC, RtAudioTickSym, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        } {
+            rt_audio_tick_register_syms()
+            let fc: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let fs: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let ar: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+            let ring_cap: u64 = 16384u64
+            let ring_len: u64 = dual_ring_total_bytes(ring_cap)
+            let am: u64 = RtC.mrt_alloc_zero(ring_len)
+            let ac: u64 = RtC.mrt_alloc_zero(ring_len)
+            let ct: u64 = RtC.mrt_alloc_zero(AT_CTL_BYTES)
+            assert fc != 0u64 && fs != 0u64 && ar != 0u64 && am != 0u64 && ac != 0u64 && ct != 0u64
+            assert dual_ring_init(am, ring_cap)
+            assert dual_ring_init(ac, ring_cap)
+
+            // Leave clientCmd = 0 to prove audio-tick Net.send_server never stalls on a full/absent clientCmd!
+            test_init_offheap_frame(fc, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+            raw_write_u32(fc + wire.HF_FB_WIDTH, 1280u32)
+            raw_write_u32(fc + wire.HF_FB_HEIGHT, 720u32)
+            raw_write_f32(fc + wire.HF_GUI_SCALE, 2.0f32)
+            raw_write_u64(fc + wire.HF_PACKET_ARENA_ADDR, ar)
+            raw_write_u64(fc + wire.HF_LOCAL_PLAYER_ENTITY, 42u64)
+            RtC.mrt_mem_copy_raw(fs, fc, wire.HOST_FRAME_BYTES)
+
+            assert rt_init(fc, 0u64) == 0i32
+            assert test_set_cfg(0u64, CFG_AUDIO_MIRROR_RING, "${am}:${ring_len}") == 0i32
+            assert test_set_cfg(0u64, CFG_AUDIO_CMD_RING, "${ac}:${ring_len}") == 0i32
+
+            // Wire PacketArena + local player on HostBridge and push an inbound S2C voice packet.
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].packet_arena_addr = ar
+                b_sl[0u64].local_player_entity_id = 42u64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            let s2c_pkt: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            assert raw_packet_push(ar + wire.PACKET_S2C_OFF, AT_VOICE_CHAN, 0u32, s2c_pkt)
+
+            // Restricted slot 5: Core | Audio only (no Mic, no Net).
+            RtC.mrt_slot_caps_set(5u32, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_AUDIO, BMOD_SLOT_FLAG_ACTIVE)
+            dl_store(ct, AT_OFF_MOD_SLOT, 0u64)
+            dl_store(ct, AT_OFF_VTABLE_ADDR, RtC.mrt_vtable_addr(0u32))
+            dl_store(ct, AT_OFF_RESTRICT_SLOT, 5u64)
+            dl_store(ct, AT_OFF_MIC_TRAMP, RtC.mrt_svc_trampoline_addr(abi_vtable.SVC_MIC))
+            dl_store(ct, AT_OFF_NET_TRAMP, RtC.mrt_svc_trampoline_addr(abi_vtable.SVC_NET))
+
+            // Load v1 into slot 0 via rt_reload_mod path after seeding slot 0 with LiveLoaderDyn.
+            let dyn_slot: u32 = 246u32
+            assert sys.SysC.msys_dyn_load_slot(dyn_slot, v1_path, shadow_dir) == 0i32
+            let tbuf: [u8; 64] = [0u8; 64]
+            assert sys.SysC.msys_dyn_call(dyn_slot, 99u64, ct, 0u64, mut tbuf) == 0i64
+            {
+                let tramps: [u64; 17] = [0u64; 17]
+                let si: u32 = 0u32
+                while si < 17u32 {
+                    tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
+                    si += 1u32
+                }
+                let .Some((_vt, vt_bytes)) = build_slot_vtable(
+                    0u32, abi_vtable.SVC_ALL_MASK, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1, tramps, 0u64, 0u64,
+                ) else {
+                    assert false
+                    return
+                }
+                sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(0u32), vt_bytes)
+                RtC.mrt_slot_caps_set(0u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+                assert sys.SysC.msys_dyn_call(dyn_slot, wire.BMOD_OP_INIT, fc, RtC.mrt_vtable_addr(0u32), mut tbuf) == 0i64
+
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].loader.shadow_dir = shadow_dir.clone()
+                c_sl[0u64].loader.slots[0u64].active = true
+                c_sl[0u64].loader.slots[0u64].enabled = true
+                c_sl[0u64].loader.slots[0u64].dyn_slot = dyn_slot
+                c_sl[0u64].loader.slots[0u64].path = v1_path.clone()
+                c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_HUD_2D
+                c_sl[0u64].loader.slots[0u64].granted_caps = abi_vtable.SVC_ALL_MASK
+                c_sl[0u64].loader.slots[0u64].pack_caps = abi_vtable.SVC_ALL_MASK
+                c_sl[0u64].loader.slots[0u64].mod_id_hash = std.hash.xxh64("earshot", 0u64)
+                c_sl[0u64].loader.slots[0u64].vtable_bytes = vt_bytes
+                let empty_sibs: [FusedSiblingEntry; 0] = []
+                provide { LiveLoaderDyn } {
+                    apply_slot_run_job_features(mut c_sl[0u64].loader, 0u32, 1u32, dyn_slot, empty_sibs)
+                }
+                assert c_sl[0u64].loader.slots[0u64].audio_tick
+
+                // Separate slow client (slot 1) and server (slot 2) slots for Phase 2.
+                c_sl[0u64].loader.slots[1u64].active = true
+                c_sl[0u64].loader.slots[1u64].enabled = true
+                c_sl[0u64].loader.slots[1u64].dyn_slot = 1u32
+                c_sl[0u64].loader.slots[1u64].hooks_mask = wire.HOOK_FRAME_BEGIN
+                c_sl[0u64].loader.slots[1u64].granted_caps = abi_vtable.SVC_BIT_CORE
+                RtC.mrt_slot_caps_set(1u32, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+                c_sl[0u64].loader.slots[2u64].active = true
+                c_sl[0u64].loader.slots[2u64].enabled = true
+                c_sl[0u64].loader.slots[2u64].dyn_slot = 2u32
+                c_sl[0u64].loader.slots[2u64].hooks_mask = wire.HOOK_SERVER_TICK
+                c_sl[0u64].loader.slots[2u64].granted_caps = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_AUDIO
+                RtC.mrt_slot_caps_set(2u32, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_AUDIO, BMOD_SLOT_FLAG_ACTIVE)
+
+                loader_refresh_hooks(mut c_sl[0u64].loader)
+                assert c_sl[0u64].loader.active_audio_tick_count == 1u32
+                sync_clot_mod_tables_locked(mut c_sl[0u64])
+                assert (c_sl[0u64].active_hooks_mask & wire.AUDIO_TICK_ACTIVE_BIT) != 0u64
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            rt_audio_tick_reconcile()
+            assert RtC.mrt_audio_thread_is_running() == 1i32
+
+            // Phase 1: Freeze render thread (zero HOOK_FRAME_BEGIN) for ~220 ms at default 20 ms.
+            // Push MAM1 mic PCM once the first tick opens the mic.
+            assert at_wait_ge(ct, AT_OFF_MIC_OPENED, 1u64, 2_000_000_000u64)
+            assert at_push_mam1_mic_pcm(am, 100u16, 200u16, 300u16)
+            let t_start: u64 = dl_load(ct, AT_OFF_TICKS)
+            let p1_ns0: u64 = std.sys.Clock.now()
+            dl_pause_ns(200_000_000u64)
+            // Under heavy CI CPU contention, allow extra wall time to collect 7 ticks while
+            // still verifying the 20 ms cadence upper bound (never busy-spinning).
+            assert at_wait_ge(ct, AT_OFF_TICKS, t_start + 7u64, 2_000_000_000u64)
+            let p1_ns1: u64 = std.sys.Clock.now()
+            let t_delta: u64 = dl_load(ct, AT_OFF_TICKS) - t_start
+            let p1_ms: u64 = if p1_ns1 > p1_ns0 { (p1_ns1 - p1_ns0) / 1_000_000u64 } else { 0u64 }
+            let max_expected: u64 = (p1_ms / 20u64) + 3u64
+            assert t_delta >= 7u64 && t_delta <= max_expected
+            assert dl_load(ct, AT_OFF_LAST_DT) >= 1u64 && dl_load(ct, AT_OFF_LAST_DT) <= 1000u64
+            assert dl_load(ct, AT_OFF_LAST_SLOT_OFF) == 0u64
+            assert dl_load(ct, AT_OFF_CORE_OK) >= 5u64
+            assert dl_load(ct, AT_OFF_EV_HOOK_ID) == wire.AUDIO_TICK_EVENT_ID.to_u64()
+            assert dl_load(ct, AT_OFF_STREAM_ID) != 0u64
+            assert dl_load(ct, AT_OFF_AUDIO_WRITES) >= 5u64
+            assert dl_load(ct, AT_OFF_MIC_SAMPLES) == 3u64
+            assert dl_load(ct, AT_OFF_NET_SENT) >= 5u64
+            assert dl_load(ct, AT_OFF_NET_RECV) == 1u64
+            assert dl_load(ct, AT_OFF_DENIED_OK) == 13u64
+            assert dl_load(ct, AT_OFF_DENIED_FAIL) == 0u64
+            assert dl_load(ct, AT_OFF_RESTRICT_OK) == 1u64
+            assert dl_load(ct, AT_OFF_RESTRICT_FAIL) == 0u64
+
+            // Verify MAU1 records were flushed directly into CFG_AUDIO_CMD_RING without HOOK_FRAME_BEGIN.
+            let rec_buf: [u8; 64] = [0u8; 64]
+            let saw_open: bool = false
+            let saw_write: bool = false
+            let saw_mic_open: bool = false
+            let popped: u32 = 0u32
+            while popped < 64u32 {
+                let n: i64 = dual_ring_pop(ac, mut rec_buf)
+                if n <= 0i64 { break }
+                if n >= 8i64 && wire.get_u32_le(rec_buf, 0u64) == MAU1_MAGIC {
+                    let mop: u32 = wire.get_u32_le(rec_buf, 4u64)
+                    if mop == MAU1_OP_STREAM_OPEN { saw_open = true }
+                    if mop == MAU1_OP_STREAM_WRITE { saw_write = true }
+                    if mop == MAU1_OP_MIC_OPEN { saw_mic_open = true }
+                }
+                popped += 1u32
+            }
+            assert saw_open && saw_write && saw_mic_open
+
+            // Verify C2S voice packet is in PacketArena C2S.
+            let c2s_out: [u8; 16] = [0u8; 16]
+            let c2s_got = raw_packet_pop_channel(ar + wire.PACKET_C2S_OFF, AT_VOICE_CHAN, mut c2s_out)
+            assert c2s_got is .Some
+
+            (fc, fs, ar, am, ac, ct)
+        }
+        defer {
+            provide { sys.SysC, RtC, std.sys.SystemFs } {
+                rt_shutdown()
+                RtC.mrt_free(ctl)
+                RtC.mrt_free(ac_addr)
+                RtC.mrt_free(am_addr)
+                RtC.mrt_free(arena)
+                RtC.mrt_free(f_srv)
+                RtC.mrt_free(f_cli)
+            }
+        }
+
+        // Phase 2: While separate slow HOOK_FRAME_BEGIN (domain 0) AND HOOK_SERVER_TICK (domain 1)
+        // are blocked, on_audio_tick keeps firing steadily and never corrupts either domain's context.
+        if std.tasks.Tasks.width() >= 2u64 {
+            provide { sys.SysC } { dl_store(ctl, AT_OFF_SKIP_IO, 1u64) }
+            // 2a. Blocked HOOK_FRAME_BEGIN on slot 1.
+            let fb_delta: u64 = scope {
+                let tf = fork {
+                    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+                        provide { AtSlowHookDyn(ctl) } {
+                            let _ = rt_dispatch_inner(f_cli, wire.HOOK_FRAME_BEGIN)
+                        }
+                    }
+                    0u64
+                }
+                let tm = fork {
+                    provide { sys.SysC, std.sys.Clock.Live } {
+                        let ok: bool = dl_wait_eq(ctl, AT_OFF_FB_ENTERED, 1u64, 5_000_000_000u64)
+                        let b0: u64 = dl_load(ctl, AT_OFF_TICKS)
+                        if ok {
+                            let _ = at_wait_ge(ctl, AT_OFF_TICKS, b0 + 7u64, 2_000_000_000u64)
+                        }
+                        let b1: u64 = dl_load(ctl, AT_OFF_TICKS)
+                        dl_store(ctl, AT_OFF_FB_RELEASE, 1u64)
+                        if ok { b1 - b0 } else { 0u64 }
+                    }
+                }
+                let _ = std.tasks.Task.join_ok(move tf)
+                std.tasks.Task.join_ok(move tm)
+            }
+            // 2b. Blocked HOOK_SERVER_TICK on slot 2.
+            let srv_delta: u64 = scope {
+                let ts = fork {
+                    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+                        provide { AtSlowHookDyn(ctl) } {
+                            let _ = rt_dispatch_inner(f_srv, wire.HOOK_SERVER_TICK)
+                        }
+                    }
+                    0u64
+                }
+                let tm = fork {
+                    provide { sys.SysC, std.sys.Clock.Live } {
+                        let ok: bool = dl_wait_eq(ctl, AT_OFF_SRV_ENTERED, 1u64, 5_000_000_000u64)
+                        let b0: u64 = dl_load(ctl, AT_OFF_TICKS)
+                        if ok {
+                            let _ = at_wait_ge(ctl, AT_OFF_TICKS, b0 + 7u64, 2_000_000_000u64)
+                        }
+                        let b1: u64 = dl_load(ctl, AT_OFF_TICKS)
+                        dl_store(ctl, AT_OFF_SRV_RELEASE, 1u64)
+                        if ok { b1 - b0 } else { 0u64 }
+                    }
+                }
+                let _ = std.tasks.Task.join_ok(move ts)
+                std.tasks.Task.join_ok(move tm)
+            }
+            // 2c. Same-slot HOOK_HUD_2D on slot 0 is strictly serialized with on_audio_tick (0 overlap).
+            let hud_ok: bool = scope {
+                let th = fork {
+                    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+                        let _ = rt_dispatch(f_cli, wire.HOOK_HUD_2D)
+                    }
+                    0u64
+                }
+                let tm = fork {
+                    provide { sys.SysC, std.sys.Clock.Live } {
+                        let ok: bool = dl_wait_eq(ctl, AT_OFF_HUD_ENTERED, 1u64, 5_000_000_000u64)
+                        if ok { dl_pause_ns(60_000_000u64) }
+                        dl_store(ctl, AT_OFF_HUD_RELEASE, 1u64)
+                        ok
+                    }
+                }
+                let _ = std.tasks.Task.join_ok(move th)
+                std.tasks.Task.join_ok(move tm)
+            }
+            provide { sys.SysC } {
+                assert fb_delta >= 7u64
+                assert srv_delta >= 7u64
+                assert dl_load(ctl, AT_OFF_FB_EV_OK) == 1u64
+                assert dl_load(ctl, AT_OFF_SRV_EV_OK) == 1u64
+                assert hud_ok
+                assert dl_load(ctl, AT_OFF_SAME_OVERLAP) == 0u64
+            }
+        }
+
+        provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+            dl_store(ctl, AT_OFF_SKIP_IO, 1u64)
+
+            // Phase 3: Disconnect stops and joins cleanly; reconnect restarts; 10 ms cadence applies.
+            assert test_set_cfg(0u64, CFG_AUDIO_CONNECTED, "false") == 0i32
+            assert RtC.mrt_audio_thread_is_running() == 0i32
+            assert RtC.mrt_audio_thread_has_handle() == 0i32
+            let paused_ticks: u64 = dl_load(ctl, AT_OFF_TICKS)
+            dl_pause_ns(60_000_000u64)
+            assert dl_load(ctl, AT_OFF_TICKS) == paused_ticks
+
+            assert test_set_cfg(0u64, CFG_AUDIO_TICK_MS_FULL, "10") == 0i32
+            assert test_set_cfg(0u64, CFG_AUDIO_CONNECTED, "true") == 0i32
+            assert RtC.mrt_audio_thread_is_running() == 1i32
+            assert at_wait_ge(ctl, AT_OFF_TICKS, paused_ticks + 3u64, 2_000_000_000u64)
+
+            // Phase 4: rt_reload_mod to v2 (no .AudioTick) drains, stops, and joins cleanly.
+            assert at_call_reload(0u32, v2_path, shadow_dir) == 0i32
+            assert RtC.mrt_audio_thread_is_running() == 0i32
+            assert RtC.mrt_audio_thread_has_handle() == 0i32
+            assert (raw_read_u64(f_cli + wire.HF_ACTIVE_HOOKS_MASK) & wire.AUDIO_TICK_ACTIVE_BIT) == 0u64
+            let after_v2: u64 = dl_load(ctl, AT_OFF_TICKS)
+            dl_pause_ns(50_000_000u64)
+            assert dl_load(ctl, AT_OFF_TICKS) == after_v2
+
+            // Reload back to v1 (with .AudioTick): restarts timer thread cleanly.
+            assert at_call_reload(0u32, v1_path, shadow_dir) == 0i32
+            assert (raw_read_u64(f_cli + wire.HF_ACTIVE_HOOKS_MASK) & wire.AUDIO_TICK_ACTIVE_BIT) != 0u64
+            assert RtC.mrt_audio_thread_is_running() == 1i32
+            let new_ds: u32 = {
+                RtC.mrt_state_lock()
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                let ds: u32 = c_sl[0u64].loader.slots[0u64].dyn_slot
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+                RtC.mrt_state_unlock()
+                ds
+            }
+            let tbuf: [u8; 64] = [0u8; 64]
+            assert sys.SysC.msys_dyn_call(new_ds, 99u64, ctl, 0u64, mut tbuf) == 0i64
+            assert at_wait_ge(ctl, AT_OFF_TICKS, after_v2 + 3u64, 2_000_000_000u64)
+
+            // Phase 5: Trap isolation and 3-in-60s quarantine stops the audio thread cleanly.
+            dl_store(ctl, AT_OFF_TRAP_MODE, 1u64)
+            let qt0: u64 = std.sys.Clock.now()
+            let quarantined: bool = false
+            while !quarantined && (std.sys.Clock.now() - qt0) < 3_000_000_000u64 {
+                RtC.mrt_state_lock()
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                quarantined = c_sl[0u64].loader.slots[0u64].quarantined
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+                RtC.mrt_state_unlock()
+                if !quarantined { dl_pause_ns(5_000_000u64) }
+            }
+            assert quarantined
+            assert (raw_read_u64(f_cli + wire.HF_ACTIVE_HOOKS_MASK) & wire.AUDIO_TICK_ACTIVE_BIT) == 0u64
+            rt_audio_tick_reconcile()
+            assert RtC.mrt_audio_thread_is_running() == 0i32
+            assert RtC.mrt_audio_thread_has_handle() == 0i32
+
+            // Phase 6: Reload v1 to recover from quarantine, verify active ticking, then rt_shutdown joins cleanly.
+            dl_store(ctl, AT_OFF_TRAP_MODE, 0u64)
+            assert at_call_reload(0u32, v1_path, shadow_dir) == 0i32
+            let rec_ds: u32 = {
+                RtC.mrt_state_lock()
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                let ds: u32 = c_sl[0u64].loader.slots[0u64].dyn_slot
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+                RtC.mrt_state_unlock()
+                ds
+            }
+            assert sys.SysC.msys_dyn_call(rec_ds, 99u64, ctl, 0u64, mut tbuf) == 0i64
+            let before_shut: u64 = dl_load(ctl, AT_OFF_TICKS)
+            assert at_wait_ge(ctl, AT_OFF_TICKS, before_shut + 2u64, 2_000_000_000u64)
+            assert RtC.mrt_audio_thread_is_running() == 1i32
+
+            rt_shutdown()
+            assert RtC.mrt_audio_thread_is_running() == 0i32
+            assert RtC.mrt_audio_thread_has_handle() == 0i32
+            let after_shut: u64 = dl_load(ctl, AT_OFF_TICKS)
+            dl_pause_ns(60_000_000u64)
+            assert dl_load(ctl, AT_OFF_TICKS) == after_shut
+        }
+    }
+}

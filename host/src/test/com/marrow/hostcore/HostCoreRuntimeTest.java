@@ -89,6 +89,7 @@ public final class HostCoreRuntimeTest {
             testIssue476EntityEventHookAndDamageLimit(tmp);
             testHudPhaseAndStateRegions(tmp);
             testDebugKeyHook(tmp);
+            testIssue453AudioTickPumpAndOffThreadC2s(tmp);
             testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testServerEventMailboxAndXpOrbHook(tmp);
             testKeybindCodecMcntAndGating(tmp);
@@ -3520,6 +3521,124 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testIssue453AudioTickPumpAndOffThreadC2s(Path tmp) throws Exception {
+        checkEq(1L << 61, HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT, "i453: AUDIO_TICK_ACTIVE_BIT");
+        checkEq(0L, HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT & HostCoreRuntime.EXT_HOOK_ACTIVE_BIT,
+            "i453: disjoint from EXT_HOOK_ACTIVE_BIT");
+        checkEq(0L, HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT & ((1L << HostAbi.HOOK_ACTIVE_COUNT) - 1L),
+            "i453: disjoint from canonical HOOK_* bits");
+
+        // Dedicated server never spawns the client audio pump.
+        MockBackend srvBe = new MockBackend();
+        HostCoreRuntime srv = new HostCoreRuntime(
+            srvBe, tmp.resolve("i453-srv"), HostAbi.MC_26_4_1, true, false, true
+        );
+        check(srv.init(0L), "i453: srv init");
+        try {
+            srv.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT);
+            srv.syncHooksMask();
+            srv.setClientAudioConnected(true);
+            check(!srv.hasActiveAudioTick(), "i453: dedicated server ignores AUDIO_TICK_ACTIVE_BIT");
+            check(!srv.isClientAudioPumpRunning(), "i453: dedicated server never starts pump");
+        } finally {
+            srv.shutdown();
+        }
+
+        // Client: zero-tax when unsubscribed, pumps callback + C2S while no drainClientCommands runs,
+        // skips C2S when local-only/cannot send off-thread, and stops/joins on disconnect, unsubscribe, shutdown.
+        MockBackend cliBe = new MockBackend();
+        HostCoreRuntime cli = new HostCoreRuntime(
+            cliBe, tmp.resolve("i453-cli"), HostAbi.MC_26_4_1, true, false, false
+        );
+        check(cli.init(0L), "i453: cli init");
+        try {
+            java.util.concurrent.atomic.AtomicInteger pumpTicks = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicBoolean allowOffThread = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.CopyOnWriteArrayList<byte[]> sent = new java.util.concurrent.CopyOnWriteArrayList<>();
+            cli.setClientAudioPump(pumpTicks::incrementAndGet);
+            cli.installDefaultNetC2sSender(new HostCoreRuntime.NetC2sSender() {
+                @Override
+                public boolean sendC2s(String channel, byte[] payload, int off, int len) {
+                    throw new AssertionError("i453: render-thread sendC2s must not be called off-thread");
+                }
+
+                @Override
+                public boolean canSendOffThread() {
+                    return allowOffThread.get();
+                }
+
+                @Override
+                public boolean sendC2sOffThread(String channel, byte[] payload, int off, int len) {
+                    sent.add(java.util.Arrays.copyOfRange(payload, off, off + len));
+                    return true;
+                }
+            });
+
+            // Unsubscribed: zero setConfig traffic and zero pump thread.
+            cli.setClientAudioConnected(true);
+            check(!cli.hasActiveAudioTick(), "i453: inactive when unsubscribed");
+            check(!cli.isClientAudioPumpRunning(), "i453: no pump when unsubscribed");
+            check(!cliBe.configs.containsKey(HostCoreRuntime.CFG_AUDIO_CONNECTED),
+                "i453: no config write when unsubscribed");
+
+            // Subscribe and connect: pump runs without any HOOK_FRAME_BEGIN or drainClientCommands.
+            cliBe.hooksMask = HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT;
+            cli.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, cliBe.hooksMask);
+            cli.syncHooksMask();
+            cli.setClientAudioConnected(true);
+            check(cli.hasActiveAudioTick(), "i453: active after sync");
+            check(cli.isClientAudioPumpRunning(), "i453: pump started");
+            check("true".equals(cliBe.configs.get(HostCoreRuntime.CFG_AUDIO_CONNECTED)),
+                "i453: published connected=true");
+
+            // While canSendOffThread is false (e.g. singleplayer/connecting), C2S stays in PacketArena.
+            byte[] p1 = new byte[] { 1, 2, 3, 4 };
+            byte[] p2 = new byte[] { 5, 6, 7 };
+            check(cli.pushNetC2s(7L, "earshot:voice", p1, 0, p1.length), "i453: push p1");
+            check(cli.pushNetC2s(7L, "earshot:voice", p2, 0, p2.length), "i453: push p2");
+            long deadline = System.nanoTime() + 1_000_000_000L;
+            while (pumpTicks.get() < 3 && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            check(pumpTicks.get() >= 3, "i453: pump ticked steadily (got " + pumpTicks.get() + ")");
+            checkEq(0, sent.size(), "i453: C2S not drained when canSendOffThread=false");
+            check(cli.hasPendingNetC2s(), "i453: C2S retained in PacketArena");
+
+            // Enable off-thread remote send: pump drains both packets in FIFO order with no render tick.
+            allowOffThread.set(true);
+            deadline = System.nanoTime() + 1_000_000_000L;
+            while (sent.size() < 2 && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            checkEq(2, sent.size(), "i453: both C2S packets flushed off-thread");
+            check(!cli.hasPendingNetC2s(), "i453: PacketArena C2S drained");
+            checkEq((int) HostAbi.PACKET_HEADER_BYTES + 4, sent.get(0).length, "i453: p1 FIFO order");
+            checkEq((int) HostAbi.PACKET_HEADER_BYTES + 3, sent.get(1).length, "i453: p2 FIFO order");
+
+            // Disconnect stops and joins pump and publishes connected=false.
+            cli.setClientAudioConnected(false);
+            check(!cli.isClientAudioPumpRunning(), "i453: pump stopped on disconnect");
+            check("false".equals(cliBe.configs.get(HostCoreRuntime.CFG_AUDIO_CONNECTED)),
+                "i453: published connected=false");
+
+            // Reconnect, then unsubscribe -> pump stops and joins.
+            cli.setClientAudioConnected(true);
+            check(cli.isClientAudioPumpRunning(), "i453: pump restarted on reconnect");
+            cliBe.hooksMask = 0L;
+            cli.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+            cli.syncHooksMask();
+            check(!cli.isClientAudioPumpRunning(), "i453: pump stopped on unsubscribe");
+
+            // Restart and verify shutdown stops and joins cleanly.
+            cliBe.hooksMask = HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT;
+            cli.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, cliBe.hooksMask);
+            cli.syncHooksMask();
+            check(cli.isClientAudioPumpRunning(), "i453: pump restarted before shutdown");
+        } finally {
+            cli.shutdown();
+        }
+        check(!cli.isClientAudioPumpRunning(), "i453: pump stopped on shutdown");
+    }
     private static void testIssue454PlayerDeathAndRespawnExtHooks(Path tmp) throws Exception {
         checkEq(54, HostAbi.HOOK_ACTIVE_COUNT, "i454: HOOK_ACTIVE_COUNT");
         checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT, "i454: EXT_HOOK_ACTIVE_BIT");

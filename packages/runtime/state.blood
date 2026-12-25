@@ -439,17 +439,19 @@ pub shareable extern service RtC {
     fn mrt_leave() = "mrt_leave"
     /// Returns `1` when the calling thread currently holds the runtime entry guard, else `0`.
     fn mrt_is_entered() -> i32 = "mrt_is_entered"
-    /// Acquires the per-side domain lock (`0` client, `1` server); returns `0` on same-thread re-entry or invalid domain.
+    /// Acquires the per-side domain lock (`0` client, `1` server, `2` audio); returns `0` on same-thread re-entry or invalid domain.
     fn mrt_domain_try_enter(domain: u32) -> i32 = "mrt_domain_try_enter"
-    /// Releases the per-side domain lock (`0` client, `1` server) when held by the calling thread.
+    /// Non-blocking variant of `mrt_domain_try_enter`; returns `0` immediately on contention, re-entry, or invalid domain.
+    fn mrt_domain_try_enter_nonblock(domain: u32) -> i32 = "mrt_domain_try_enter_nonblock"
+    /// Releases the per-side domain lock (`0` client, `1` server, `2` audio) when held by the calling thread.
     fn mrt_domain_leave(domain: u32) = "mrt_domain_leave"
     /// Returns `1` when the calling thread currently holds the per-side domain lock, else `0`.
     fn mrt_domain_is_entered(domain: u32) -> i32 = "mrt_domain_is_entered"
-    /// Upgrades a client-domain (`0`) holder to also hold server domain (`1`) while the leaf state lock is free.
+    /// Upgrades a client-domain (`0`) holder to also hold server (`1`) and audio (`2`) domains while the leaf state lock is free.
     fn mrt_domain_upgrade_server() -> i32 = "mrt_domain_upgrade_server"
-    /// Releases server domain (`1`) acquired via `mrt_domain_upgrade_server`.
+    /// Releases audio (`2`) and server (`1`) domains acquired via `mrt_domain_upgrade_server`.
     fn mrt_domain_downgrade_server() = "mrt_domain_downgrade_server"
-    /// Returns the calling thread's active dispatch domain (`0` client, `1` server, `255` none).
+    /// Returns the calling thread's active dispatch domain (`0` client, `1` server, `2` audio, `255` none).
     fn mrt_active_domain() -> u32 = "mrt_active_domain"
     /// Acquires the short leaf state mutex (`g_mrt_lock`); no-op if already held by this thread.
     fn mrt_state_lock() = "mrt_state_lock"
@@ -509,6 +511,24 @@ pub shareable extern service RtC {
     fn mrt_cache_drop_slot(slot: u32) = "mrt_cache_drop_slot"
     /// Drops unclaimed `Cache.take` buffers and unpolled completions across all mod slots.
     fn mrt_cache_drop_all_slots() = "mrt_cache_drop_all_slots"
+    /// Registers the direct link-time address of `mrt_svc_dispatch` (for non-cdylib test binaries).
+    fn mrt_set_svc_dispatch_fn(fn_addr: u64) = "mrt_set_svc_dispatch_fn"
+    /// Registers the direct link-time address of `mrt_audio_tick_step` (for non-cdylib test binaries).
+    fn mrt_set_audio_tick_fn(fn_addr: u64) = "mrt_set_audio_tick_fn"
+    /// Updates the desired audio-tick timer thread state without blocking or joining.
+    fn mrt_audio_thread_set_desired(want_run: i32, interval_ms: u32) = "mrt_audio_thread_set_desired"
+    /// Joins any stopped audio-tick thread (when lock-safe) and spawns one when desired.
+    fn mrt_audio_thread_reconcile() = "mrt_audio_thread_reconcile"
+    /// Returns `1` when the audio-tick timer thread needs `mrt_audio_thread_reconcile`.
+    fn mrt_audio_thread_is_dirty() -> i32 = "mrt_audio_thread_is_dirty"
+    /// Returns `1` when the audio-tick timer thread is currently live and not stopping.
+    fn mrt_audio_thread_is_running() -> i32 = "mrt_audio_thread_is_running"
+    /// Returns `1` when an audio-tick timer thread handle is still unjoined or joining.
+    fn mrt_audio_thread_has_handle() -> i32 = "mrt_audio_thread_has_handle"
+    /// Returns the monotonic count of audio-tick timer threads spawned in this process.
+    fn mrt_audio_thread_spawn_count() -> u32 = "mrt_audio_thread_spawn_count"
+    /// Returns `1` when called on an audio-tick timer thread whose stop has been requested.
+    fn mrt_audio_thread_stop_requested() -> i32 = "mrt_audio_thread_stop_requested"
 }
 
 /// Compact per-mod metadata snapshot exposed to `marrow.Core` and `QUERY_MOD_LIST_JSON`.
@@ -1150,20 +1170,24 @@ pub struct HostBridge {
     pub fuzz_fault_count: u16
     /// Cached canonical `item_hash -> max_stack` map for plain (`meta_id == 0`) items only.
     pub known_item_max_stack: Map<u64, u16>
-    /// Domain (`0` client, `1` server) whose per-call dispatch fields are currently live on `HostBridge`.
+    /// Domain (`0` client, `1` server, `2` audio) whose per-call dispatch fields are currently live on `HostBridge`.
     pub ctx_domain: u8
-    /// Bitmask of concurrently active dispatch domains (`1` client, `2` server) guarded by `g_mrt_lock`.
+    /// Bitmask of concurrently active dispatch domains (`1` client, `2` server, `4` audio) guarded by `g_mrt_lock`.
     pub domain_active_mask: u8
-    /// Parked per-call dispatch context for the non-mounted domain during overlapping client/server hooks.
-    pub alt_ctx: DomainCallCtx
+    /// `true` once the audio domain has emitted one coalesced `CMD_NET_SEND` doorbell since the last client flush.
+    pub audio_c2s_bell_pending: bool
+    /// Parked per-call dispatch contexts indexed by domain (`0` client, `1` server, `2` audio).
+    pub parked_ctx: [DomainCallCtx; 3]
 }
 
 /// Client/render runtime dispatch domain index (`g_mrt_domain_locks[0]`).
 pub const MRT_DOMAIN_CLIENT: u32 = 0u32
 /// Server/worldgen runtime dispatch domain index (`g_mrt_domain_locks[1]`).
 pub const MRT_DOMAIN_SERVER: u32 = 1u32
-/// Exclusive lifecycle dispatch sentinel (acquires domain `0`, domain `1`, and `g_mrt_lock`).
-pub const MRT_DOMAIN_EXCLUSIVE: u32 = 2u32
+/// Dedicated steady audio-tick runtime dispatch domain index (`g_mrt_domain_locks[2]`).
+pub const MRT_DOMAIN_AUDIO: u32 = 2u32
+/// Exclusive lifecycle dispatch sentinel (acquires domains `0`, `1`, `2`, and `g_mrt_lock`).
+pub const MRT_DOMAIN_EXCLUSIVE: u32 = 3u32
 
 /// Per-domain dispatch context swapped into and out of `HostBridge` under `g_mrt_lock`
 /// with zero heap allocation so overlapping client and server hooks never cross-talk.
@@ -1212,31 +1236,51 @@ pub fn DomainCallCtx.new() -> DomainCallCtx {
     }
 }
 
-/// Swaps `b`'s live per-call dispatch fields with `b.alt_ctx` so `want` (`0` or `1`) is mounted.
-/// Caller must hold `g_mrt_lock`. Zero heap allocations.
+@inline
+priv fn rt_bridge_swap_parked_ctx(mut b: HostBridge, idx: u64) {
+    std.mem.swap<bool>(mut b.is_server_hook, mut b.parked_ctx[idx].is_server_hook)
+    std.mem.swap<u32>(mut b.active_mod_slot, mut b.parked_ctx[idx].active_mod_slot)
+    std.mem.swap<str>(mut b.active_mod_id, mut b.parked_ctx[idx].active_mod_id)
+    std.mem.swap<marrow.EventContext>(mut b.current_event, mut b.parked_ctx[idx].current_event)
+    std.mem.swap<str>(mut b.current_command_text, mut b.parked_ctx[idx].current_command_text)
+    std.mem.swap<bool>(mut b.in_combat_damage, mut b.parked_ctx[idx].in_combat_damage)
+    std.mem.swap<marrow.CombatEventInfo>(mut b.current_combat_info, mut b.parked_ctx[idx].current_combat_info)
+    std.mem.swap<Option<marrow.XpOrbEvent>>(mut b.current_xp_orb_event, mut b.parked_ctx[idx].current_xp_orb_event)
+    std.mem.swap<u32>(mut b.out_flags, mut b.parked_ctx[idx].out_flags)
+    std.mem.swap<i32>(mut b.dim, mut b.parked_ctx[idx].dim)
+    std.mem.swap<u64>(mut b.frame_addr, mut b.parked_ctx[idx].frame_addr)
+    std.mem.swap<u64>(mut b.cmd_ring_addr, mut b.parked_ctx[idx].cmd_ring_addr)
+}
+
+/// Resets all three parked domain contexts and marks domain `0` mounted (caller holds `g_mrt_lock`).
+priv fn rt_bridge_reset_domains(mut b: HostBridge) needs { RtC } {
+    b.ctx_domain = 0u8
+    b.domain_active_mask = 0u8
+    b.audio_c2s_bell_pending = false
+    b.parked_ctx[0u64] = DomainCallCtx.new()
+    b.parked_ctx[1u64] = DomainCallCtx.new()
+    b.parked_ctx[2u64] = DomainCallCtx.new()
+    RtC.mrt_mounted_domain_set(0u32)
+}
+
+/// Parks `b`'s live per-call dispatch fields into `b.parked_ctx[b.ctx_domain]` and mounts
+/// `want` (`0` client, `1` server, `2` audio). Caller must hold `g_mrt_lock`. Zero heap allocations.
 @inline
 priv fn rt_bridge_mount_domain(mut b: HostBridge, want: u8) needs { RtC } {
-    if want > 1u8 || b.ctx_domain == want {
+    if want > 2u8 || b.ctx_domain == want {
         return
     }
-    std.mem.swap<bool>(mut b.is_server_hook, mut b.alt_ctx.is_server_hook)
-    std.mem.swap<u32>(mut b.active_mod_slot, mut b.alt_ctx.active_mod_slot)
-    std.mem.swap<str>(mut b.active_mod_id, mut b.alt_ctx.active_mod_id)
-    std.mem.swap<marrow.EventContext>(mut b.current_event, mut b.alt_ctx.current_event)
-    std.mem.swap<str>(mut b.current_command_text, mut b.alt_ctx.current_command_text)
-    std.mem.swap<bool>(mut b.in_combat_damage, mut b.alt_ctx.in_combat_damage)
-    std.mem.swap<marrow.CombatEventInfo>(mut b.current_combat_info, mut b.alt_ctx.current_combat_info)
-    std.mem.swap<Option<marrow.XpOrbEvent>>(mut b.current_xp_orb_event, mut b.alt_ctx.current_xp_orb_event)
-    std.mem.swap<u32>(mut b.out_flags, mut b.alt_ctx.out_flags)
-    std.mem.swap<i32>(mut b.dim, mut b.alt_ctx.dim)
-    std.mem.swap<u64>(mut b.frame_addr, mut b.alt_ctx.frame_addr)
-    std.mem.swap<u64>(mut b.cmd_ring_addr, mut b.alt_ctx.cmd_ring_addr)
+    let cur: u64 = b.ctx_domain.to_u64()
+    if cur < 3u64 {
+        rt_bridge_swap_parked_ctx(mut b, cur)
+    }
+    rt_bridge_swap_parked_ctx(mut b, want.to_u64())
     b.ctx_domain = want
     RtC.mrt_mounted_domain_set(want.to_u32())
 }
 
 priv fn rt_bridge_mount_domain_boxed(bh: u64, want: u8) needs { RtC } {
-    if bh == 0u64 || want > 1u8 || RtC.mrt_mounted_domain_get() == want.to_u32() {
+    if bh == 0u64 || want > 2u8 || RtC.mrt_mounted_domain_get() == want.to_u32() {
         return
     }
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -1265,7 +1309,7 @@ priv fn rt_bridge_reset_alt_ctx(mut ctx: DomainCallCtx, is_srv: bool, dim: i32, 
 }
 
 priv fn rt_bridge_begin_domain_boxed(domain: u32) needs { RtC } {
-    if domain > 1u32 {
+    if domain > 2u32 {
         return
     }
     let bh: u64 = bridge_handle()
@@ -1273,28 +1317,33 @@ priv fn rt_bridge_begin_domain_boxed(domain: u32) needs { RtC } {
         return
     }
     let d: u8 = domain.to_u8()
-    let other: u8 = 1u8 - d
+    let dbit: u8 = 1u8 << d
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-    if (b_sl[0u64].domain_active_mask & (1u8 << other)) == 0u8 {
+    let others: u8 = b_sl[0u64].domain_active_mask & (~dbit)
+    if others == 0u8 && d != 2u8 {
         b_sl[0u64].ctx_domain = d
         RtC.mrt_mounted_domain_set(domain)
     } else {
-        if b_sl[0u64].ctx_domain != other {
-            rt_bridge_mount_domain(mut b_sl[0u64], other)
+        // Always park idle client/server fields when entering the audio domain (2)
+        // so background audio ticks never overwrite resting HostBridge context.
+        if others == 0u8 {
+            b_sl[0u64].ctx_domain = 0u8
         }
         let seed_dim: i32 = b_sl[0u64].dim
         let seed_fa: u64 = b_sl[0u64].frame_addr
         let seed_cr: u64 = b_sl[0u64].cmd_ring_addr
-        rt_bridge_reset_alt_ctx(mut b_sl[0u64].alt_ctx, d == 1u8, seed_dim, seed_fa, seed_cr)
-        rt_bridge_mount_domain(mut b_sl[0u64], d)
+        if b_sl[0u64].ctx_domain != d {
+            rt_bridge_reset_alt_ctx(mut b_sl[0u64].parked_ctx[d.to_u64()], d == 1u8, seed_dim, seed_fa, seed_cr)
+            rt_bridge_mount_domain(mut b_sl[0u64], d)
+        }
     }
-    b_sl[0u64].domain_active_mask = b_sl[0u64].domain_active_mask | (1u8 << d)
+    b_sl[0u64].domain_active_mask = b_sl[0u64].domain_active_mask | dbit
     rt_box_put<HostBridge>(bh, move b_bx)
 }
 
 priv fn rt_bridge_end_domain_boxed(domain: u32) needs { RtC } {
-    if domain > 1u32 {
+    if domain > 2u32 {
         return
     }
     let bh: u64 = bridge_handle()
@@ -1302,13 +1351,19 @@ priv fn rt_bridge_end_domain_boxed(domain: u32) needs { RtC } {
         return
     }
     let d: u8 = domain.to_u8()
-    let other: u8 = 1u8 - d
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     b_sl[0u64].domain_active_mask = b_sl[0u64].domain_active_mask & (~(1u8 << d))
-    if (b_sl[0u64].domain_active_mask & (1u8 << other)) != 0u8 {
-        rt_bridge_mount_domain(mut b_sl[0u64], other)
-        rt_bridge_reset_alt_ctx(mut b_sl[0u64].alt_ctx, false, 0i32, 0u64, 0u64)
+    let rem: u8 = b_sl[0u64].domain_active_mask
+    if rem != 0u8 {
+        if b_sl[0u64].ctx_domain == d {
+            let next_d: u8 = if (rem & 1u8) != 0u8 { 0u8 } else if (rem & 2u8) != 0u8 { 1u8 } else { 2u8 }
+            rt_bridge_mount_domain(mut b_sl[0u64], next_d)
+        }
+        rt_bridge_reset_alt_ctx(mut b_sl[0u64].parked_ctx[d.to_u64()], false, 0i32, 0u64, 0u64)
+    } else if d == 2u8 {
+        rt_bridge_mount_domain(mut b_sl[0u64], 0u8)
+        rt_bridge_reset_alt_ctx(mut b_sl[0u64].parked_ctx[2u64], false, 0i32, 0u64, 0u64)
     }
     rt_box_put<HostBridge>(bh, move b_bx)
 }
@@ -1596,6 +1651,10 @@ pub struct RuntimeCore {
     pub pending_cfg_reload: bool
     /// Monotonic counter incremented whenever `rt_rebuild_active_dyn_slots` rebuilds `active_dyn_labels`.
     pub active_dyn_labels_gen: u64
+    /// Configured `.AudioTick` timer interval in milliseconds (`10..=20`, default `20`).
+    pub audio_tick_ms: u32
+    /// `true` when the client audio-tick timer thread is paused while disconnected from a world/server.
+    pub audio_tick_paused: bool
     /// Host-frame or monotonic nanosecond timestamp of the last executed `poll_control_inner` poll.
     pub last_control_poll_ns: u64
     /// `true` once `poll_control_inner` has executed at least one poll since `rt_init`.
@@ -1971,7 +2030,8 @@ pub fn HostBridge.new() -> HostBridge {
         known_item_max_stack: Map.new<u64, u16>(),
         ctx_domain: 0u8,
         domain_active_mask: 0u8,
-        alt_ctx: DomainCallCtx.new(),
+        audio_c2s_bell_pending: false,
+        parked_ctx: [DomainCallCtx.new(), DomainCallCtx.new(), DomainCallCtx.new()],
     }
 }
 
@@ -2872,6 +2932,8 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         deferred_agent_reload: false,
         pending_cfg_reload: false,
         active_dyn_labels_gen: 0u64,
+        audio_tick_ms: wire.AUDIO_TICK_DEFAULT_MS,
+        audio_tick_paused: false,
         last_control_poll_ns: 0u64,
         has_polled_control: false,
         shader_host: gpu.ShaderHostState.new(),
@@ -9984,6 +10046,9 @@ pub fn compute_active_hooks(
     }
     if eff_ext != 0u64 {
         mask = mask | wire.EXT_HOOK_ACTIVE_BIT
+    }
+    if is_client && core.loader.active_audio_tick_count > 0u32 {
+        mask = mask | wire.AUDIO_TICK_ACTIVE_BIT
     }
     if (compute_active_caps(core, mods_meta) & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
         mask = mask | wire.HOOK_SERVER_TICK

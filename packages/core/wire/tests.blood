@@ -1803,3 +1803,19 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
     assert compute_abi_schema_hash(s) == 0xC71B16CA7CAEF953u64
     assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
 }
+
+test "BMOD_OP_AUDIO_TICK and BMF1 audio-tick constants consume zero HOOK_* bits" {
+    assert BMOD_OP_AUDIO_TICK == 11u64
+    assert BMOD_SLOT_FEAT_AUDIO_TICK == 32u64
+    let prior_feats: u64 = BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW | BMOD_SLOT_FEAT_EXT_HOOKS
+    assert (BMOD_SLOT_FEAT_AUDIO_TICK & prior_feats) == 0u64
+    assert AUDIO_TICK_ACTIVE_BIT == (1u64 << 61u64)
+    assert (AUDIO_TICK_ACTIVE_BIT & EXT_HOOK_ACTIVE_BIT) == 0u64
+    assert (AUDIO_TICK_ACTIVE_BIT & ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)) == 0u64
+    assert !is_ext_hook_dispatch(AUDIO_TICK_ACTIVE_BIT)
+    assert AUDIO_TICK_MIN_MS == 10u32 && AUDIO_TICK_MAX_MS == 20u32 && AUDIO_TICK_DEFAULT_MS == 20u32
+    assert AUDIO_TICK_EVENT_ID == 1100u16 && AUDIO_TICK_EVENT_ID > EXT_HOOK_EVENT_ID_BASE + 64u16
+    let s: AbiSchema = canonical_abi_schema()
+    assert s.hooks.len() == HOOK_ACTIVE_COUNT
+    assert compute_abi_schema_hash(s) == ABI_SCHEMA_HASH
+}
