@@ -4959,6 +4959,90 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if n == 0u64 { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_TERRAIN_SET_BINDINGS, req[0u64..n])
     }
+    fn spawn_client_particle(particle_hash: u64, pos: Vec3d, vel: Vec3d, extra: u64, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU)
+            || !client_particle_flags_valid(flags)
+            || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+            || !std.f64.is_finite(vel.x) || !std.f64.is_finite(vel.y) || !std.f64.is_finite(vel.z)
+            || (particle_hash == 0u64 && (flags & (PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK)) == 0u32)
+        {
+            return false
+        }
+        let req: [u8; 72] = [0u8; 72]
+        wire.put_u64_le(mut req, 0u64, particle_hash)
+        wire.put_u64_le(mut req, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut req, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
+        wire.put_u64_le(mut req, 32u64, vel.x.to_bits())
+        wire.put_u64_le(mut req, 40u64, vel.y.to_bits())
+        wire.put_u64_le(mut req, 48u64, vel.z.to_bits())
+        wire.put_u64_le(mut req, 56u64, extra)
+        wire.put_u32_le(mut req, 64u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SPAWN_CLIENT_PARTICLE, req)
+    }
+    fn set_particle_filter(particle_hashes: [u64], mode: u8, scope_flags: u8, source_type_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU)
+            || !particle_filter_args_ok(particle_hashes, mode, scope_flags)
+        {
+            return false
+        }
+        let cnt: u64 = if mode == PARTICLE_FILTER_OFF { 0u64 } else { particle_hashes.len() }
+        let req: Vec<u8> = Vec.filled<u8>(16u64 + cnt * 8u64, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        rm[0u64] = mode
+        rm[1u64] = scope_flags
+        wire.put_u16_le(mut rm, 2u64, cnt.to_u16())
+        wire.put_u64_le(mut rm, 8u64, source_type_hash)
+        let i: u64 = 0u64
+        while i < cnt {
+            wire.put_u64_le(mut rm, 16u64 + i * 8u64, particle_hashes[i])
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_PARTICLE_FILTER, req.view_of())
+    }
+    fn poll_intercepted_particles(mut out: [InterceptedParticle]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || out.is_empty() { return 0u32 }
+        let want: u64 = if out.len() < INTERCEPT_POLL_MAX { out.len() } else { INTERCEPT_POLL_MAX }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + want * INTERCEPTED_PARTICLE_WIRE_BYTES, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let .Some(nbytes) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_POLL_INTERCEPTED_PARTICLES, req, mut rm) else {
+            return 0u32
+        }
+        if nbytes < 4u64 { return 0u32 }
+        let rv: [u8] = resp.view_of()
+        let cnt: u64 = wire.get_u32_le(rv, 0u64).to_u64()
+        let avail: u64 = (nbytes - 4u64) / INTERCEPTED_PARTICLE_WIRE_BYTES
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * INTERCEPTED_PARTICLE_WIRE_BYTES
+            if decode_intercepted_particle(rv[off..(off + INTERCEPTED_PARTICLE_WIRE_BYTES)]) is .Some(p) {
+                out[i] = p
+            }
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU)
+            || instances_32b.is_empty()
+            || (instances_32b.len() % 32u64) != 0u64
+        {
+            return false
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + instances_32b.len())
+        w.push_u8(blend)
+        w.push_u8(0u8)
+        w.push_u16_le(0u16)
+        w.push_u32_le(tex_id)
+        w.push_u32_le(instances_32b.len().to_u32())
+        w.push_bytes(instances_32b)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_PARTICLES_DRAW_TEXTURED, req.view_of())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6673,6 +6757,136 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_BORDER, req, mut resp) else { return .None }
         if n < 81u64 || resp[0u64] != 1u8 { return .None }
         decode_world_border(resp[1u64..81u64])
+    }
+    fn heightmap_y(dim: i32, kind: u8, x: i32, z: i32) -> Option<i32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || kind > HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES {
+            return .None
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, z)
+        req[12u64] = kind
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_HEIGHTMAP_Y, req, mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] != 1u8 { return .None }
+        .Some(wire.get_i32_le(resp, 1u64))
+    }
+    fn biome_climate_at(dim: i32, x: i32, y: i32, z: i32) -> Option<BiomeClimate> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 41] = [0u8; 41]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BIOME_CLIMATE_AT, req, mut resp) else {
+            return .None
+        }
+        if n < 41u64 || resp[0u64] != 1u8 { return .None }
+        decode_biome_climate(resp[1u64..41u64])
+    }
+    fn block_tint_at(dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || state_id == 0u32 { return .None }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, state_id)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        req[20u64] = tint_index
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_TINT_AT, req, mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] != 1u8 { return .None }
+        .Some(wire.get_u32_le(resp, 1u64))
+    }
+    fn entity_visual_meta(entity: ai.EntityId) -> Option<EntityVisualMeta> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_VISUAL_META, req, mut resp) else {
+            return .None
+        }
+        if n < 17u64 || resp[0u64] != 1u8 { return .None }
+        decode_entity_visual_meta(resp[1u64..17u64])
+    }
+    fn item_attribute_modifier(item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ)
+            || item_hash == 0u64 || attr_hash == 0u64 || meta_id == META_ID_INVALID || !item_attr_slot_valid(slot)
+        {
+            return .None
+        }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        req[12u64] = slot
+        wire.put_u64_le(mut req, 16u64, attr_hash)
+        let resp: [u8; 9] = [0u8; 9]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_ATTRIBUTE_MODIFIER, req, mut resp) else {
+            return .None
+        }
+        if n < 9u64 || resp[0u64] != 1u8 { return .None }
+        let v: f64 = f64.from_bits(wire.get_u64_le(resp, 1u64))
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    }
+    fn client_damage_events(after_seq: u64, mut out: [ClientDamageEvent]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.is_empty() { return 0u32 }
+        let want: u64 = if out.len() < CLIENT_DMG_POLL_MAX { out.len() } else { CLIENT_DMG_POLL_MAX }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + want * CLIENT_DMG_EVENT_WIRE_BYTES, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let .Some(nbytes) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CLIENT_DAMAGE_EVENTS, req, mut rm) else {
+            return 0u32
+        }
+        if nbytes < 4u64 { return 0u32 }
+        let rv: [u8] = resp.view_of()
+        let cnt: u64 = wire.get_u32_le(rv, 0u64).to_u64()
+        let avail: u64 = (nbytes - 4u64) / CLIENT_DMG_EVENT_WIRE_BYTES
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * CLIENT_DMG_EVENT_WIRE_BYTES
+            if decode_client_damage_event(rv[off..(off + CLIENT_DMG_EVENT_WIRE_BYTES)]) is .Some(ev) {
+                out[i] = ev
+            }
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn client_block_events(after_seq: u64, mut out: [ClientBlockEvent]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.is_empty() { return 0u32 }
+        let want: u64 = if out.len() < CLIENT_BLK_POLL_MAX { out.len() } else { CLIENT_BLK_POLL_MAX }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + want * CLIENT_BLK_EVENT_WIRE_BYTES, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let .Some(nbytes) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CLIENT_BLOCK_EVENTS, req, mut rm) else {
+            return 0u32
+        }
+        if nbytes < 4u64 { return 0u32 }
+        let rv: [u8] = resp.view_of()
+        let cnt: u64 = wire.get_u32_le(rv, 0u64).to_u64()
+        let avail: u64 = (nbytes - 4u64) / CLIENT_BLK_EVENT_WIRE_BYTES
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * CLIENT_BLK_EVENT_WIRE_BYTES
+            if decode_client_block_event(rv[off..(off + CLIENT_BLK_EVENT_WIRE_BYTES)]) is .Some(ev) {
+                out[i] = ev
+            }
+            i += 1u64
+        }
+        n.to_u32()
     }
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 { return 0.0f32 }

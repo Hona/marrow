@@ -310,6 +310,12 @@ final class Mc264BlockFacts {
             if (state.canOcclude()) {
                 flags |= BlockFactsCodec.BLOCK_OCCLUDES;
             }
+            if (state.isSolidRender()) {
+                flags |= BlockFactsCodec.BLOCK_SOLID_RENDER;
+            }
+            if (state.isAir()) {
+                flags |= BlockFactsCodec.BLOCK_AIR;
+            }
             if (Block.isExceptionForConnection(state)) {
                 flags |= BlockFactsCodec.BLOCK_CONNECT_EXCEPTION;
             }

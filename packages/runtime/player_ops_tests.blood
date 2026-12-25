@@ -174,11 +174,32 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
         wire.put_u32_le(mut req_cont, 4u64, 1u32)
         sys.SysC.msys_mem_write(in_addr, req_cont)
         assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_COMPONENT_SET_CONTAINER, in_addr, 8u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Pillar J PR 2: client-only Gpu/WorldRead cap denial & server-hook denial.
+        let req_sp: [u8; 72] = [0u8; 72]
+        wire.put_u64_le(mut req_sp, 0u64, 123u64)
+        sys.SysC.msys_mem_write(in_addr, req_sp)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_GPU_SPAWN_CLIENT_PARTICLE, in_addr, 72u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, flags, 0u64, 0u32, marrow.OP_GPU_SPAWN_CLIENT_PARTICLE, in_addr, 72u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        let req_ev: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_write(in_addr, req_ev)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_DAMAGE_EVENTS, in_addr, 12u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_BLOCK_EVENTS, in_addr, 12u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        let req_bt: [u8; 24] = [0u8; 24]
+        wire.put_u32_le(mut req_bt, 4u64, 1u32)
+        sys.SysC.msys_mem_write(in_addr, req_bt)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_TINT_AT, in_addr, 24u32, out_addr, 5u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
     }
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 58] = [
+    let ops: [u32; 69] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -241,6 +262,18 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_DEBUG_TARGET,
         SYNC_OP_CLIENT_OPTION_INT_GET,
         SYNC_OP_CLIENT_OPTION_INT_SET,
+        // 400..499: client VFX, particles, climate, heightmap, and client event rings
+        SYNC_OP_SPAWN_CLIENT_PARTICLE,
+        SYNC_OP_SET_PARTICLE_FILTER,
+        SYNC_OP_POLL_INTERCEPTED_PARTICLES,
+        SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT,
+        SYNC_OP_BLOCK_TINT_AT,
+        SYNC_OP_CLIENT_DAMAGE_EVENTS,
+        SYNC_OP_CLIENT_BLOCK_EVENTS,
+        SYNC_OP_HEIGHTMAP_Y,
+        SYNC_OP_BIOME_CLIMATE_AT,
+        SYNC_OP_ENTITY_VISUAL_META,
+        SYNC_OP_ITEM_ATTRIBUTE_MODIFIER,
     ]
     for i in 0u64..ops.len() {
         assert ops[i] > 0u32

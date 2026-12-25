@@ -963,6 +963,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_world_query_close_slot(mut b, slot)
     rt_sb_close_slot(mut b, slot)
     rt_wearables_clear_slot(mut b, slot)
+    rt_client_vfx_clear_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
     rt_screen_meta_clear_slot(mut b, slot)
@@ -6525,7 +6526,7 @@ priv fn svc_dispatch_gpu(
         let copied: Vec<u8> = svc_copy_vec_from_slice(raw)
         let b_bx47: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl47: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx47)
-        b_sl47[0u64].sim.particle_draws.push(marrow.ParticleDrawBatch { blend: blend, instances_32b: move copied })
+        b_sl47[0u64].sim.particle_draws.push(marrow.ParticleDrawBatch { blend: blend, tex_id: 0u32, instances_32b: move copied })
         rt_box_put<HostBridge>(bh, move b_bx47)
         svc_reply_bool(out_ptr, out_cap, true)
     } else if op == marrow.OP_GPU_SET_CAMERA {
@@ -6904,6 +6905,8 @@ priv fn svc_dispatch_gpu(
         rt_svc_dispatch_gpu_stream(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_SET_TERRAIN_SUBDIVISION {
         rt_svc_dispatch_gpu_terrain_subdiv(bh, mod_slot, in_bytes, out_ptr, out_cap)
+    } else if rt_is_gpu_client_vfx_op(op) {
+        rt_dispatch_gpu_client_vfx(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7655,6 +7658,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_craft_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_wr_wearables_op(op) {
         rt_dispatch_wr_wearables(bh, op, in_bytes, out_ptr, out_cap)
+    } else if rt_is_wr_client_vfx_op(op) {
+        rt_dispatch_wr_client_vfx(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

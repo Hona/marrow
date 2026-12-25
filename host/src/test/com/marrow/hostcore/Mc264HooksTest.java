@@ -3635,6 +3635,9 @@ public final class Mc264HooksTest {
                 c.labelBinding(no).iconst_0().ireturn();
             });
             ClassDesc cdVec3 = ClassDesc.of("net.minecraft.world.phys.Vec3");
+            cb.withMethodBody("hurtClient",
+                MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/damagesource/DamageSource;)Z"), pub, c ->
+                    c.iconst_0().ireturn());
             cb.withMethodBody("collide", MethodTypeDesc.of(cdVec3, cdVec3), ClassFile.ACC_PRIVATE, c ->
                 c.aload(1).areturn());
         }));
@@ -7309,13 +7312,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 75, "expected 75 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 143,
-            "expected 143 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 144,
+            "expected 144 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 144,
-            "expected 144 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 145,
+            "expected 145 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 145, "expected 145 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 146, "expected 146 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, false, false, false),
             "base client targets ModelBlockRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, true),
@@ -7463,6 +7466,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_LIVING_ENTITY_RENDERER,
             Mc264Hooks.CLS_AVATAR_RENDERER,
             Mc264Hooks.CLS_FIRST_PERSON_HANDS_STATE,
+            Mc264Hooks.CLS_LEAVES_BLOCK,
             Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER
@@ -7611,6 +7615,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264DebugScreen: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.WEARABLES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264Wearables: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.CLIENT_PARTICLES.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264ClientParticles: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.FLUIDS_CLIENT.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264FluidsClient: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.TERRAIN_MATERIAL.equals(h.targetOwner()),
@@ -7775,8 +7781,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 7,
-            "ClientLevel has 7 client hooks (incl. block-ack prediction and mimic particle hooks)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 12,
+            "ClientLevel has 12 client hooks (incl. block-ack prediction, mimic particle, and particle-filter hooks)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
             "dedicated server has 0 ClientLevel hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");

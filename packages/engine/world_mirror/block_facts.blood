@@ -87,6 +87,10 @@ pub const BLOCK_SUPPORT_CENTER_DOWN: u32 = 1u32 << 21u32
 pub const BLOCK_SUPPORT_CENTER_UP: u32 = 1u32 << 22u32
 /// `BlockFacts.flags` bit 23: `Block.isExceptionForConnection(state)` is `true`.
 pub const BLOCK_CONNECT_EXCEPTION: u32 = 1u32 << 23u32
+/// `BlockFacts.flags` bit 24: `BlockState.isSolidRender()` is `true`.
+pub const BLOCK_SOLID_RENDER: u32 = 1u32 << 24u32
+/// `BlockFacts.flags` bit 25: `BlockState.isAir()` is `true`.
+pub const BLOCK_AIR: u32 = 1u32 << 25u32
 
 /// Sentinel block-state ID written by `get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32

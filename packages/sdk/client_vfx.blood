@@ -1,0 +1,972 @@
+namespace marrow
+
+// Client particles, per-mod particle filter/intercept, textured particle draw,
+// heightmap & biome climate, block tint, entity visual metadata, item attribute
+// modifier reads, and bounded client damage/block event rings (Pillar J PR 2).
+
+// ---------------------------------------------------------------------------
+// `Gpu.spawn_client_particle` flags (bits 0..2 match `entity_inspect.blood`)
+// ---------------------------------------------------------------------------
+
+/// `Gpu.spawn_client_particle` flag bit 1 (alias of `PARTICLE_FLAG_FORCE`): pass `overrideLimiter = true` to `ClientLevel.addParticle`.
+pub const PARTICLE_FLAG_OVERRIDE_LIMITER: u32 = PARTICLE_FLAG_FORCE
+/// `Gpu.spawn_client_particle` flag bit 3: `extra` low 32 bits carry `0xRRGGBBAA` tint for `ColorParticleOption` (`tinted_leaves`, `entity_effect`, `flash`) or `DustParticleOptions` (`dust`).
+pub const PARTICLE_FLAG_TINT: u32 = 1u32 << 3u32
+/// `Gpu.spawn_client_particle` flag bit 4: pass `alwaysShow = true` to `ClientLevel.addParticle`.
+pub const PARTICLE_FLAG_ALWAYS_SHOW: u32 = 1u32 << 4u32
+/// Bitmask of all valid `Gpu.spawn_client_particle` flags.
+pub const CLIENT_PARTICLE_FLAG_MASK: u32 =
+    PARTICLE_FLAG_ITEM
+    | PARTICLE_FLAG_OVERRIDE_LIMITER
+    | PARTICLE_FLAG_BLOCK
+    | PARTICLE_FLAG_TINT
+    | PARTICLE_FLAG_ALWAYS_SHOW
+/// Maximum client particles accepted per client tick across `Gpu.spawn_client_particle`.
+pub const CLIENT_PARTICLE_MAX_PER_TICK: u32 = 1024u32
+/// Fixed wire byte length of an `OP_GPU_SPAWN_CLIENT_PARTICLE` request (`72` bytes).
+pub const SPAWN_CLIENT_PARTICLE_REQ_BYTES: u64 = 72u64
+
+/// Returns `true` when `flags` contains only valid, mutually compatible `Gpu.spawn_client_particle` bits.
+@budget(max_heap_allocs: 0)
+pub fn client_particle_flags_valid(flags: u32) -> bool {
+    if (flags & (~CLIENT_PARTICLE_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    let kind_bits: u32 = flags & (PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK | PARTICLE_FLAG_TINT)
+    if kind_bits == 0u32 {
+        return true
+    }
+    (kind_bits & (kind_bits - 1u32)) == 0u32
+}
+
+/// Converts a packed `0xAARRGGBB` color (such as `WorldRead.block_tint_at`) to `0xRRGGBBAA` for `PARTICLE_FLAG_TINT`.
+@budget(max_heap_allocs: 0)
+pub fn argb_to_rgba(argb: u32) -> u32 {
+    ((argb & 0x00FF_FFFFu32) << 8u32) | ((argb >> 24u32) & 0xFFu32)
+}
+
+/// Converts a packed `0xRRGGBBAA` color to `0xAARRGGBB`.
+@budget(max_heap_allocs: 0)
+pub fn rgba_to_argb(rgba: u32) -> u32 {
+    ((rgba & 0xFFu32) << 24u32) | ((rgba >> 8u32) & 0x00FF_FFFFu32)
+}
+
+// ---------------------------------------------------------------------------
+// `Gpu.set_particle_filter` / `Gpu.poll_intercepted_particles`
+// ---------------------------------------------------------------------------
+
+/// `Gpu.set_particle_filter` mode: clear the calling mod's filter.
+pub const PARTICLE_FILTER_OFF: u8 = 0u8
+/// `Gpu.set_particle_filter` mode: suppress matching vanilla particles silently.
+pub const PARTICLE_FILTER_SUPPRESS: u8 = 1u8
+/// `Gpu.set_particle_filter` mode: suppress matching vanilla particles and enqueue them for `Gpu.poll_intercepted_particles`.
+pub const PARTICLE_FILTER_INTERCEPT: u8 = 2u8
+
+/// `Gpu.set_particle_filter` scope: match all non-mod-spawned `ClientLevel.doAddParticle` emissions.
+pub const PARTICLE_FILTER_SCOPE_ALL: u8 = 0u8
+/// `Gpu.set_particle_filter` scope bit 0: match only inside `ClientLevel.animateTick` (leaves `/particle` and server packets untouched).
+pub const PARTICLE_FILTER_SCOPE_ANIMATE_TICK: u8 = 1u8 << 0u8
+/// `Gpu.set_particle_filter` scope bit 1: match only while an entity ticks in `ClientLevel.tickNonPassenger`.
+pub const PARTICLE_FILTER_SCOPE_ENTITY_TICK: u8 = 1u8 << 1u8
+/// Bitmask of all valid `PARTICLE_FILTER_SCOPE_*` bits.
+pub const PARTICLE_FILTER_SCOPE_MASK: u8 = PARTICLE_FILTER_SCOPE_ANIMATE_TICK | PARTICLE_FILTER_SCOPE_ENTITY_TICK
+
+/// `InterceptedParticle.source_kind`: emission outside `animateTick` and entity ticking.
+pub const PARTICLE_SRC_OTHER: u8 = 0u8
+/// `InterceptedParticle.source_kind`: emission inside `ClientLevel.animateTick`.
+pub const PARTICLE_SRC_ANIMATE_TICK: u8 = 1u8
+/// `InterceptedParticle.source_kind`: emission inside `ClientLevel.tickNonPassenger`.
+pub const PARTICLE_SRC_ENTITY_TICK: u8 = 2u8
+
+/// Maximum particle hashes accepted in one `Gpu.set_particle_filter` call.
+pub const PARTICLE_FILTER_MAX_HASHES: u64 = 128u64
+/// Per-mod-slot bounded queue capacity for `PARTICLE_FILTER_INTERCEPT`.
+pub const INTERCEPT_RING_CAP: u64 = 256u64
+/// Maximum `InterceptedParticle` entries returned in one `Gpu.poll_intercepted_particles` call.
+pub const INTERCEPT_POLL_MAX: u64 = 64u64
+/// Fixed little-endian wire size of one `InterceptedParticle` (`96` bytes).
+pub const INTERCEPTED_PARTICLE_WIRE_BYTES: u64 = 96u64
+
+/// One vanilla particle emission captured and suppressed by `PARTICLE_FILTER_INTERCEPT`.
+@derive(Copy)
+pub struct InterceptedParticle {
+    /// Monotonic capture sequence number.
+    pub seq: u64
+    /// Canonical `xxh64("ns:path", 0)` of the suppressed `ParticleType`.
+    pub particle_hash: u64
+    /// Currently ticking source entity when `source_kind == PARTICLE_SRC_ENTITY_TICK`, else `ai.ENTITY_NULL`.
+    pub source_entity: ai.EntityId
+    /// Canonical `xxh64("ns:path", 0)` of the source `EntityType`, or `0`.
+    pub source_type_hash: u64
+    /// `AbstractCubeMob.getSize()` for slimes and magma cubes, else `0`.
+    pub source_size: i32
+    /// `Block.getId(state)` when the particle was a `BlockParticleOption`, else `0`.
+    pub block_state_id: u32
+    /// Packed `0xRRGGBBAA` tint when the particle was a `ColorParticleOption`, else `0`.
+    pub tint_rgba: u32
+    /// `PARTICLE_SRC_*` emission scope.
+    pub source_kind: u8
+    /// World-space spawn position.
+    pub pos: Vec3d
+    /// Spawn velocity.
+    pub vel: Vec3d
+}
+
+/// Returns a zeroed `InterceptedParticle`.
+@budget(max_heap_allocs: 0)
+pub fn intercepted_particle_empty() -> InterceptedParticle {
+    InterceptedParticle {
+        seq: 0u64,
+        particle_hash: 0u64,
+        source_entity: ai.ENTITY_NULL,
+        source_type_hash: 0u64,
+        source_size: 0i32,
+        block_state_id: 0u32,
+        tint_rgba: 0u32,
+        source_kind: PARTICLE_SRC_OTHER,
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        vel: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+    }
+}
+
+/// Encodes `p` into `dst[0..96]` in little-endian order; returns `false` if `dst.len() < 96`.
+@budget(max_heap_allocs: 0)
+pub fn encode_intercepted_particle(p: InterceptedParticle, mut dst: [u8]) -> bool {
+    if dst.len() < INTERCEPTED_PARTICLE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, p.seq)
+    wire.put_u64_le(mut dst, 8u64, p.particle_hash)
+    wire.put_u64_le(mut dst, 16u64, p.source_entity.bits)
+    wire.put_u64_le(mut dst, 24u64, p.source_type_hash)
+    wire.put_i32_le(mut dst, 32u64, p.source_size)
+    wire.put_u32_le(mut dst, 36u64, p.block_state_id)
+    wire.put_u32_le(mut dst, 40u64, p.tint_rgba)
+    dst[44u64] = p.source_kind
+    dst[45u64] = 0u8
+    dst[46u64] = 0u8
+    dst[47u64] = 0u8
+    wire.put_u64_le(mut dst, 48u64, cv_safe_f64(p.pos.x).to_bits())
+    wire.put_u64_le(mut dst, 56u64, cv_safe_f64(p.pos.y).to_bits())
+    wire.put_u64_le(mut dst, 64u64, cv_safe_f64(p.pos.z).to_bits())
+    wire.put_u64_le(mut dst, 72u64, cv_safe_f64(p.vel.x).to_bits())
+    wire.put_u64_le(mut dst, 80u64, cv_safe_f64(p.vel.y).to_bits())
+    wire.put_u64_le(mut dst, 88u64, cv_safe_f64(p.vel.z).to_bits())
+    true
+}
+
+/// Decodes one 96-byte `InterceptedParticle` from `src[0..96]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_intercepted_particle(src: [u8]) -> Option<InterceptedParticle> {
+    if src.len() < INTERCEPTED_PARTICLE_WIRE_BYTES {
+        return .None
+    }
+    .Some(InterceptedParticle {
+        seq: wire.get_u64_le(src, 0u64),
+        particle_hash: wire.get_u64_le(src, 8u64),
+        source_entity: ai.EntityId { bits: wire.get_u64_le(src, 16u64) },
+        source_type_hash: wire.get_u64_le(src, 24u64),
+        source_size: wire.get_i32_le(src, 32u64),
+        block_state_id: wire.get_u32_le(src, 36u64),
+        tint_rgba: wire.get_u32_le(src, 40u64),
+        source_kind: src[44u64],
+        pos: Vec3d {
+            x: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 48u64))),
+            y: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 56u64))),
+            z: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 64u64))),
+        },
+        vel: Vec3d {
+            x: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 72u64))),
+            y: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 80u64))),
+            z: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 88u64))),
+        },
+    })
+}
+
+/// Validates `Gpu.set_particle_filter` arguments with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn particle_filter_args_ok(particle_hashes: [u64], mode: u8, scope_flags: u8) -> bool {
+    if mode > PARTICLE_FILTER_INTERCEPT || (scope_flags & (~PARTICLE_FILTER_SCOPE_MASK)) != 0u8 {
+        return false
+    }
+    if mode == PARTICLE_FILTER_OFF || particle_hashes.is_empty() {
+        return true
+    }
+    if particle_hashes.len() > PARTICLE_FILTER_MAX_HASHES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < particle_hashes.len() {
+        if particle_hashes[i] == 0u64 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `WorldRead.heightmap_y` & `WorldRead.biome_climate_at`
+// ---------------------------------------------------------------------------
+
+/// `WorldRead.heightmap_y` kind matching `Heightmap.Types.WORLD_SURFACE`.
+pub const HEIGHTMAP_WORLD_SURFACE: u8 = 0u8
+/// `WorldRead.heightmap_y` kind matching `Heightmap.Types.OCEAN_FLOOR`.
+pub const HEIGHTMAP_OCEAN_FLOOR: u8 = 1u8
+/// `WorldRead.heightmap_y` kind matching `Heightmap.Types.MOTION_BLOCKING`.
+pub const HEIGHTMAP_MOTION_BLOCKING: u8 = 2u8
+/// `WorldRead.heightmap_y` kind matching `Heightmap.Types.MOTION_BLOCKING_NO_LEAVES`.
+pub const HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES: u8 = 3u8
+
+/// `BiomeClimate.precipitation` value matching `Biome.Precipitation.NONE`.
+pub const PRECIP_NONE: u8 = 0u8
+/// `BiomeClimate.precipitation` value matching `Biome.Precipitation.RAIN`.
+pub const PRECIP_RAIN: u8 = 1u8
+/// `BiomeClimate.precipitation` value matching `Biome.Precipitation.SNOW`.
+pub const PRECIP_SNOW: u8 = 2u8
+
+/// `BiomeClimate.flags` bit 0: `Biome.warmEnoughToRain(pos, sea_level)` is `true`.
+pub const CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN: u8 = 1u8 << 0u8
+/// `BiomeClimate.flags` bit 1: `Biome.hasPrecipitation()` is `true`.
+pub const CLIMATE_FLAG_HAS_PRECIPITATION: u8 = 1u8 << 1u8
+/// `BiomeClimate.flags` bit 2: `Level.isRainingAt(pos)` is `true`.
+pub const CLIMATE_FLAG_IS_RAINING_AT: u8 = 1u8 << 2u8
+/// `BiomeClimate.flags` bit 3: `Level.canHaveWeather()` is `true`.
+pub const CLIMATE_FLAG_CAN_HAVE_WEATHER: u8 = 1u8 << 3u8
+/// `BiomeClimate.flags` bit 4: RGB tints were blended via client `BiomeColors.getAverage*Color`.
+pub const CLIMATE_FLAG_BLENDED_TINTS: u8 = 1u8 << 4u8
+/// Fixed little-endian wire size of `BiomeClimate` (`40` bytes).
+pub const BIOME_CLIMATE_WIRE_BYTES: u64 = 40u64
+
+/// Biome precipitation, temperature, sea level, and (on client) blended biome tint colors at a block position.
+@derive(Copy)
+pub struct BiomeClimate {
+    /// `PRECIP_NONE`, `PRECIP_RAIN`, or `PRECIP_SNOW` from `Biome.getPrecipitationAt(pos, sea_level)`.
+    pub precipitation: u8
+    /// Bitmask of `CLIMATE_FLAG_*` bits.
+    pub flags: u8
+    /// `Biome.getBaseTemperature()`.
+    pub base_temp: f32
+    /// `Level.getSeaLevel()`.
+    pub sea_level: i32
+    /// Packed `0x00RRGGBB` water color (blended on client, unblended on server).
+    pub water_rgb: u32
+    /// Packed `0x00RRGGBB` foliage color (blended on client, unblended on server).
+    pub foliage_rgb: u32
+    /// Packed `0x00RRGGBB` grass color (blended on client, unblended on server).
+    pub grass_rgb: u32
+    /// Packed `0x00RRGGBB` dry-foliage color (blended on client, unblended on server).
+    pub dry_foliage_rgb: u32
+    /// Canonical `xxh64("ns:path", 0)` of the zoomed `Level.getBiome(pos)` registry key (`0` if unbound).
+    pub biome_hash: u64
+}
+
+/// Returns a default temperate `BiomeClimate`.
+@budget(max_heap_allocs: 0)
+pub fn biome_climate_empty() -> BiomeClimate {
+    BiomeClimate {
+        precipitation: PRECIP_NONE,
+        flags: 0u8,
+        base_temp: 0.0f32,
+        sea_level: 63i32,
+        water_rgb: 0u32,
+        foliage_rgb: 0u32,
+        grass_rgb: 0u32,
+        dry_foliage_rgb: 0u32,
+        biome_hash: 0u64,
+    }
+}
+
+/// Encodes `c` into `dst[0..40]` in little-endian order; returns `false` if `dst.len() < 40`.
+@budget(max_heap_allocs: 0)
+pub fn encode_biome_climate(c: BiomeClimate, mut dst: [u8]) -> bool {
+    if dst.len() < BIOME_CLIMATE_WIRE_BYTES {
+        return false
+    }
+    dst[0u64] = c.precipitation
+    dst[1u64] = c.flags
+    dst[2u64] = 0u8
+    dst[3u64] = 0u8
+    wire.put_u32_le(mut dst, 4u64, cv_safe_f32(c.base_temp).to_bits())
+    wire.put_i32_le(mut dst, 8u64, c.sea_level)
+    wire.put_u32_le(mut dst, 12u64, c.water_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 16u64, c.foliage_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 20u64, c.grass_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 24u64, c.dry_foliage_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 28u64, 0u32)
+    wire.put_u64_le(mut dst, 32u64, c.biome_hash)
+    true
+}
+
+/// Decodes one 40-byte `BiomeClimate` from `src[0..40]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_biome_climate(src: [u8]) -> Option<BiomeClimate> {
+    if src.len() < BIOME_CLIMATE_WIRE_BYTES {
+        return .None
+    }
+    .Some(BiomeClimate {
+        precipitation: src[0u64],
+        flags: src[1u64],
+        base_temp: cv_safe_f32(f32.from_bits(wire.get_u32_le(src, 4u64))),
+        sea_level: wire.get_i32_le(src, 8u64),
+        water_rgb: wire.get_u32_le(src, 12u64) & 0x00FF_FFFFu32,
+        foliage_rgb: wire.get_u32_le(src, 16u64) & 0x00FF_FFFFu32,
+        grass_rgb: wire.get_u32_le(src, 20u64) & 0x00FF_FFFFu32,
+        dry_foliage_rgb: wire.get_u32_le(src, 24u64) & 0x00FF_FFFFu32,
+        biome_hash: wire.get_u64_le(src, 32u64),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `WorldRead.entity_visual_meta` & `WorldRead.item_attribute_modifier`
+// ---------------------------------------------------------------------------
+
+/// Fixed little-endian wire size of `EntityVisualMeta` (`16` bytes).
+pub const ENTITY_VISUAL_META_WIRE_BYTES: u64 = 16u64
+/// `WorldRead.item_attribute_modifier` slot wildcard matching any `EquipmentSlotGroup`.
+pub const ITEM_ATTR_SLOT_ANY: u8 = 255u8
+
+/// Client- and server-readable synced entity variant, cube-mob size, and extra `ENTITY_FLAG_*` bits.
+@derive(Copy, Eq)
+pub struct EntityVisualMeta {
+    /// Canonical `xxh64("ns:path", 0)` of the entity's synced variant (for example `minecraft:cold` for a cold chicken), or `0`.
+    pub variant_hash: u64
+    /// `AbstractCubeMob.getSize()` for slimes and magma cubes (`1`, `2`, `4`, ...), else `0`.
+    pub size: i32
+    /// Extra `ENTITY_FLAG_*` bits (`11..=20`, including `BABY`, `POWERED`, `IN_WATER`, `IN_LAVA`, `UNDER_WATER`).
+    pub flags: u32
+}
+
+/// Encodes `m` into `dst[0..16]` in little-endian order; returns `false` if `dst.len() < 16`.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_visual_meta(m: EntityVisualMeta, mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_VISUAL_META_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, m.variant_hash)
+    wire.put_i32_le(mut dst, 8u64, m.size)
+    wire.put_u32_le(mut dst, 12u64, m.flags)
+    true
+}
+
+/// Decodes one 16-byte `EntityVisualMeta` from `src[0..16]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_visual_meta(src: [u8]) -> Option<EntityVisualMeta> {
+    if src.len() < ENTITY_VISUAL_META_WIRE_BYTES {
+        return .None
+    }
+    .Some(EntityVisualMeta {
+        variant_hash: wire.get_u64_le(src, 0u64),
+        size: wire.get_i32_le(src, 8u64),
+        flags: wire.get_u32_le(src, 12u64),
+    })
+}
+
+/// Returns `true` when `slot` is a valid `WorldRead.item_attribute_modifier` slot (`0..=7` or `ITEM_ATTR_SLOT_ANY`).
+@budget(max_heap_allocs: 0)
+pub fn item_attr_slot_valid(slot: u8) -> bool {
+    slot <= ENTITY_SADDLE || slot == ITEM_ATTR_SLOT_ANY
+}
+
+// ---------------------------------------------------------------------------
+// `WorldRead.client_damage_events` (bounded 128-entry cursor ring)
+// ---------------------------------------------------------------------------
+
+/// `ClientDamageEvent.kind`: client-predicted `Entity.hurtClient(DamageSource)`.
+pub const CLIENT_DMG_KIND_HURT_CLIENT: u8 = 1u8
+/// `ClientDamageEvent.kind`: server-confirmed `LivingEntity.handleDamageEvent(DamageSource)`.
+pub const CLIENT_DMG_KIND_DAMAGE_EVENT: u8 = 2u8
+
+/// `ClientDamageEvent.flags` bit 0: target is a `LivingEntity`.
+pub const CLIENT_DMG_FLAG_TARGET_LIVING: u32 = 1u32 << 0u32
+/// `ClientDamageEvent.flags` bit 1: target `isAlive()` at the time of the event.
+pub const CLIENT_DMG_FLAG_TARGET_ALIVE: u32 = 1u32 << 1u32
+/// `ClientDamageEvent.flags` bit 2: attacker (`source.getEntity()`) is a `LivingEntity`.
+pub const CLIENT_DMG_FLAG_ATTACKER_LIVING: u32 = 1u32 << 2u32
+/// `ClientDamageEvent.flags` bit 3: `DamageSource.isDirect()` is `true`.
+pub const CLIENT_DMG_FLAG_DIRECT: u32 = 1u32 << 3u32
+/// `ClientDamageEvent.flags` bit 4: `DamageSource.is(DamageTypeTags.IS_PROJECTILE)` is `true`.
+pub const CLIENT_DMG_FLAG_PROJECTILE: u32 = 1u32 << 4u32
+/// `ClientDamageEvent.flags` bit 5: `weapon_attack_damage` came from a present `minecraft:attack_damage` modifier.
+pub const CLIENT_DMG_FLAG_HAS_WEAPON_DMG: u32 = 1u32 << 5u32
+
+/// Capacity of the host's bounded `ClientDamageEvent` ring.
+pub const CLIENT_DMG_RING_CAP: u64 = 128u64
+/// Maximum `ClientDamageEvent` entries returned in one `WorldRead.client_damage_events` call.
+pub const CLIENT_DMG_POLL_MAX: u64 = 64u64
+/// Fixed little-endian wire size of one `ClientDamageEvent` (`104` bytes).
+pub const CLIENT_DMG_EVENT_WIRE_BYTES: u64 = 104u64
+
+/// Client-side entity hurt or damage event read via `WorldRead.client_damage_events`.
+@derive(Copy)
+pub struct ClientDamageEvent {
+    /// Strictly monotonic sequence number (pass the last seen `seq` as `after_seq`).
+    pub seq: u64
+    /// `CLIENT_DMG_KIND_HURT_CLIENT` or `CLIENT_DMG_KIND_DAMAGE_EVENT`.
+    pub kind: u8
+    /// Bitmask of `CLIENT_DMG_FLAG_*` bits.
+    pub flags: u32
+    /// Damaged target entity ID.
+    pub target: ai.EntityId
+    /// Canonical `xxh64("ns:path", 0)` of the target `EntityType`.
+    pub target_type_hash: u64
+    /// Canonical `xxh64("ns:path", 0)` of the target's synced variant (`0` if none).
+    pub target_variant_hash: u64
+    /// Target world position at the time of the event.
+    pub target_pos: Vec3d
+    /// Target bounding-box height (`Entity.getBbHeight()`).
+    pub target_bb_height: f32
+    /// Effective `minecraft:attack_damage` modifier on the weapon (`0.0` when absent).
+    pub weapon_attack_damage: f32
+    /// Causing entity (`source.getEntity()`), or `ai.ENTITY_NULL`.
+    pub attacker: ai.EntityId
+    /// Direct entity (`source.getDirectEntity()`), or `ai.ENTITY_NULL`.
+    pub direct: ai.EntityId
+    /// Canonical `xxh64("ns:path", 0)` of the `DamageType` registry key (`0` if unbound).
+    pub damage_type_hash: u64
+    /// Canonical `xxh64("ns:path", 0)` of `source.getWeaponItem()` or attacker main-hand item (`0` if empty).
+    pub weapon_hash: u64
+}
+
+/// Returns a zeroed `ClientDamageEvent`.
+@budget(max_heap_allocs: 0)
+pub fn client_damage_event_empty() -> ClientDamageEvent {
+    ClientDamageEvent {
+        seq: 0u64,
+        kind: 0u8,
+        flags: 0u32,
+        target: ai.ENTITY_NULL,
+        target_type_hash: 0u64,
+        target_variant_hash: 0u64,
+        target_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        target_bb_height: 0.0f32,
+        weapon_attack_damage: 0.0f32,
+        attacker: ai.ENTITY_NULL,
+        direct: ai.ENTITY_NULL,
+        damage_type_hash: 0u64,
+        weapon_hash: 0u64,
+    }
+}
+
+/// Encodes `e` into `dst[0..104]` in little-endian order; returns `false` if `dst.len() < 104`.
+@budget(max_heap_allocs: 0)
+pub fn encode_client_damage_event(e: ClientDamageEvent, mut dst: [u8]) -> bool {
+    if dst.len() < CLIENT_DMG_EVENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, e.seq)
+    dst[8u64] = e.kind
+    dst[9u64] = 0u8
+    dst[10u64] = 0u8
+    dst[11u64] = 0u8
+    wire.put_u32_le(mut dst, 12u64, e.flags)
+    wire.put_u64_le(mut dst, 16u64, e.target.bits)
+    wire.put_u64_le(mut dst, 24u64, e.target_type_hash)
+    wire.put_u64_le(mut dst, 32u64, e.target_variant_hash)
+    wire.put_u64_le(mut dst, 40u64, cv_safe_f64(e.target_pos.x).to_bits())
+    wire.put_u64_le(mut dst, 48u64, cv_safe_f64(e.target_pos.y).to_bits())
+    wire.put_u64_le(mut dst, 56u64, cv_safe_f64(e.target_pos.z).to_bits())
+    wire.put_u32_le(mut dst, 64u64, cv_safe_f32(e.target_bb_height).to_bits())
+    wire.put_u32_le(mut dst, 68u64, cv_safe_f32(e.weapon_attack_damage).to_bits())
+    wire.put_u64_le(mut dst, 72u64, e.attacker.bits)
+    wire.put_u64_le(mut dst, 80u64, e.direct.bits)
+    wire.put_u64_le(mut dst, 88u64, e.damage_type_hash)
+    wire.put_u64_le(mut dst, 96u64, e.weapon_hash)
+    true
+}
+
+/// Decodes one 104-byte `ClientDamageEvent` from `src[0..104]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_client_damage_event(src: [u8]) -> Option<ClientDamageEvent> {
+    if src.len() < CLIENT_DMG_EVENT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ClientDamageEvent {
+        seq: wire.get_u64_le(src, 0u64),
+        kind: src[8u64],
+        flags: wire.get_u32_le(src, 12u64),
+        target: ai.EntityId { bits: wire.get_u64_le(src, 16u64) },
+        target_type_hash: wire.get_u64_le(src, 24u64),
+        target_variant_hash: wire.get_u64_le(src, 32u64),
+        target_pos: Vec3d {
+            x: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 40u64))),
+            y: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 48u64))),
+            z: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 56u64))),
+        },
+        target_bb_height: cv_safe_f32(f32.from_bits(wire.get_u32_le(src, 64u64))),
+        weapon_attack_damage: cv_safe_f32(f32.from_bits(wire.get_u32_le(src, 68u64))),
+        attacker: ai.EntityId { bits: wire.get_u64_le(src, 72u64) },
+        direct: ai.EntityId { bits: wire.get_u64_le(src, 80u64) },
+        damage_type_hash: wire.get_u64_le(src, 88u64),
+        weapon_hash: wire.get_u64_le(src, 96u64),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `WorldRead.client_block_events` (bounded 256-entry cursor ring)
+// ---------------------------------------------------------------------------
+
+/// `ClientBlockEvent.kind`: `MultiPlayerGameMode.startDestroyBlock` HEAD (before instant-break).
+pub const CLIENT_BLK_EV_ATTACK_START: u8 = 1u8
+/// `ClientBlockEvent.kind`: integrated-server `LeavesBlock.randomTick` decay before `removeBlock` (within 64 blocks).
+pub const CLIENT_BLK_EV_LEAF_DECAY: u8 = 2u8
+/// `ClientBlockEvent.kind`: non-deferred `MultiPlayerGameMode.destroyBlock` HEAD.
+pub const CLIENT_BLK_EV_DESTROY_LOCAL: u8 = 3u8
+
+/// `ClientBlockEvent.flags` bit 0: acting local player has `instabuild` (Creative).
+pub const CLIENT_BLK_FLAG_CREATIVE: u16 = 1u16 << 0u16
+/// `ClientBlockEvent.flags` bit 1: acting local player is sneaking.
+pub const CLIENT_BLK_FLAG_SNEAKING: u16 = 1u16 << 1u16
+
+/// Capacity of the host's bounded `ClientBlockEvent` ring.
+pub const CLIENT_BLK_RING_CAP: u64 = 256u64
+/// Maximum `ClientBlockEvent` entries returned in one `WorldRead.client_block_events` call.
+pub const CLIENT_BLK_POLL_MAX: u64 = 128u64
+/// Fixed little-endian wire size of one `ClientBlockEvent` (`32` bytes).
+pub const CLIENT_BLK_EVENT_WIRE_BYTES: u64 = 32u64
+
+/// Client-side block attack, local destroy, or leaf-decay event carrying the pre-removal `state_id`.
+@derive(Copy, Eq)
+pub struct ClientBlockEvent {
+    /// Strictly monotonic sequence number (pass the last seen `seq` as `after_seq`).
+    pub seq: u64
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Numeric `BlockState` ID immediately before break or removal.
+    pub state_id: u32
+    /// `CLIENT_BLK_EV_*` discriminant.
+    pub kind: u8
+    /// Hit face (`0..=5`) for `CLIENT_BLK_EV_ATTACK_START`, `255` otherwise.
+    pub face: u8
+    /// Bitmask of `CLIENT_BLK_FLAG_*` bits.
+    pub flags: u16
+}
+
+/// Returns a zeroed `ClientBlockEvent`.
+@budget(max_heap_allocs: 0)
+pub fn client_block_event_empty() -> ClientBlockEvent {
+    ClientBlockEvent {
+        seq: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+        state_id: 0u32, kind: 0u8, face: 255u8, flags: 0u16,
+    }
+}
+
+/// Encodes `e` into `dst[0..32]` in little-endian order; returns `false` if `dst.len() < 32`.
+@budget(max_heap_allocs: 0)
+pub fn encode_client_block_event(e: ClientBlockEvent, mut dst: [u8]) -> bool {
+    if dst.len() < CLIENT_BLK_EVENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, e.seq)
+    wire.put_i32_le(mut dst, 8u64, e.dim)
+    wire.put_i32_le(mut dst, 12u64, e.x)
+    wire.put_i32_le(mut dst, 16u64, e.y)
+    wire.put_i32_le(mut dst, 20u64, e.z)
+    wire.put_u32_le(mut dst, 24u64, e.state_id)
+    dst[28u64] = e.kind
+    dst[29u64] = e.face
+    wire.put_u16_le(mut dst, 30u64, e.flags)
+    true
+}
+
+/// Decodes one 32-byte `ClientBlockEvent` from `src[0..32]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_client_block_event(src: [u8]) -> Option<ClientBlockEvent> {
+    if src.len() < CLIENT_BLK_EVENT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ClientBlockEvent {
+        seq: wire.get_u64_le(src, 0u64),
+        dim: wire.get_i32_le(src, 8u64),
+        x: wire.get_i32_le(src, 12u64),
+        y: wire.get_i32_le(src, 16u64),
+        z: wire.get_i32_le(src, 20u64),
+        state_id: wire.get_u32_le(src, 24u64),
+        kind: src[28u64],
+        face: src[29u64],
+        flags: wire.get_u16_le(src, 30u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_safe_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_safe_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+// ---------------------------------------------------------------------------
+// `SimHost` state & helpers
+// ---------------------------------------------------------------------------
+
+/// Recorded `Gpu.spawn_client_particle` call inside `SimHost`.
+@derive(Copy)
+pub struct SimClientParticle {
+    /// Particle type `xxh64` hash (`0` allowed with `PARTICLE_FLAG_ITEM` or `PARTICLE_FLAG_BLOCK`).
+    pub particle_hash: u64
+    /// World-space spawn position.
+    pub pos: Vec3d
+    /// Spawn velocity.
+    pub vel: Vec3d
+    /// Extra payload (`item_hash`, `state_id`, or `0xRRGGBBAA` tint).
+    pub extra: u64
+    /// `PARTICLE_FLAG_*` mask.
+    pub flags: u32
+}
+
+/// Active simulated per-mod particle filter inside `SimHost`.
+pub struct SimParticleFilter {
+    /// `PARTICLE_FILTER_SUPPRESS` or `PARTICLE_FILTER_INTERCEPT`.
+    pub mode: u8
+    /// `PARTICLE_FILTER_SCOPE_*` mask.
+    pub scope_flags: u8
+    /// Optional source `EntityType` hash (`0` = any).
+    pub source_type_hash: u64
+    /// Filtered `ParticleType` hashes.
+    pub hashes: Vec<u64>
+    /// Queued intercepted particles for this slot.
+    pub queue: Vec<InterceptedParticle>
+}
+
+/// Deterministic in-memory state backing Pillar J PR 2 `Gpu` and `WorldRead` methods in `SimHost`.
+pub struct SimClientVfxState {
+    /// Recorded `Gpu.spawn_client_particle` calls.
+    pub spawned: Vec<SimClientParticle>
+    /// Active per-mod-slot particle filters.
+    pub filters: Map<u32, SimParticleFilter>
+    /// Simulated heightmap Y values keyed by mixed `(dim, kind, x, z)`.
+    pub heightmaps: Map<u64, i32>
+    /// Simulated `BiomeClimate` values keyed by mixed `(dim, x, y, z)`.
+    pub climates: Map<u64, BiomeClimate>
+    /// Simulated `block_tint_at` values keyed by mixed `(dim, state_id, x, y, z, tint_index)`.
+    pub block_tints: Map<u64, u32>
+    /// Simulated `EntityVisualMeta` values keyed by `EntityId.bits`.
+    pub entity_meta: Map<u64, EntityVisualMeta>
+    /// Simulated `item_attribute_modifier` values keyed by mixed `(item_hash, meta_id, attr_hash, slot)`.
+    pub item_attrs: Map<u64, f64>
+    /// Bounded simulated `ClientDamageEvent` ring (up to 128 entries).
+    pub damage_events: Vec<ClientDamageEvent>
+    /// Next sequence number assigned by `sim_push_client_damage_event`.
+    pub next_dmg_seq: u64
+    /// Bounded simulated `ClientBlockEvent` ring (up to 256 entries).
+    pub block_events: Vec<ClientBlockEvent>
+    /// Next sequence number assigned by `sim_push_client_block_event`.
+    pub next_blk_seq: u64
+    /// Next sequence number assigned by `sim_push_intercepted_particle`.
+    pub next_intercept_seq: u64
+}
+
+/// Constructs an empty `SimClientVfxState`.
+pub fn sim_client_vfx_state_new() -> SimClientVfxState {
+    SimClientVfxState {
+        spawned: Vec.new<SimClientParticle>(),
+        filters: Map.new<u32, SimParticleFilter>(),
+        heightmaps: Map.new<u64, i32>(),
+        climates: Map.new<u64, BiomeClimate>(),
+        block_tints: Map.new<u64, u32>(),
+        entity_meta: Map.new<u64, EntityVisualMeta>(),
+        item_attrs: Map.new<u64, f64>(),
+        damage_events: Vec.new<ClientDamageEvent>(),
+        next_dmg_seq: 1u64,
+        block_events: Vec.new<ClientBlockEvent>(),
+        next_blk_seq: 1u64,
+        next_intercept_seq: 1u64,
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cv_mix(h: u64, v: u64) -> u64 {
+    let x: u64 = (h ^ v) * 0x9E37_79B9_7F4A_7C15u64
+    x ^ (x >> 30u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_i32_bits(v: i32) -> u64 {
+    let b: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut b, 0u64, v)
+    wire.get_u32_le(b, 0u64).to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_hm_key(dim: i32, kind: u8, x: i32, z: i32) -> u64 {
+    cv_mix(cv_mix(cv_mix(cv_i32_bits(dim), kind.to_u64()), cv_i32_bits(x)), cv_i32_bits(z))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_pos_key(dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    cv_mix(cv_mix(cv_mix(cv_i32_bits(dim), cv_i32_bits(x)), cv_i32_bits(y)), cv_i32_bits(z))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_tint_key(dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> u64 {
+    cv_mix(cv_mix(cv_pos_key(dim, x, y, z), state_id.to_u64()), tint_index.to_u64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cv_attr_key(item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> u64 {
+    cv_mix(cv_mix(cv_mix(item_hash, meta_id.to_u64()), attr_hash), slot.to_u64())
+}
+
+/// Returns a copy of all `Gpu.spawn_client_particle` calls recorded on `SimHost`.
+pub fn sim_spawned_client_particles(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimClientParticle> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimClientParticle>>(s, |mut st: SimState| -> Vec<SimClientParticle> {
+        let out: Vec<SimClientParticle> = Vec.with_capacity<SimClientParticle>(st.client_vfx.spawned.len())
+        let i: u64 = 0u64
+        while i < st.client_vfx.spawned.len() {
+            out.push(st.client_vfx.spawned[i])
+            i += 1u64
+        }
+        out
+    })
+}
+
+/// Enqueues a simulated `InterceptedParticle` onto `slot`'s active `PARTICLE_FILTER_INTERCEPT` filter.
+pub fn sim_push_intercepted_particle(s: std.sync.Shared<std.sync.Mutex<SimState>>, slot: u32, p: InterceptedParticle) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let .Some(f) = st.client_vfx.filters.remove(slot) else {
+            return false
+        }
+        let rec: InterceptedParticle = p
+        rec.seq = st.client_vfx.next_intercept_seq
+        st.client_vfx.next_intercept_seq += 1u64
+        if f.queue.len() >= INTERCEPT_RING_CAP {
+            let _ = try { let _d = f.queue.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+        }
+        f.queue.push(rec)
+        st.client_vfx.filters.insert(slot, move f)
+        true
+    })
+}
+
+/// Sets a simulated `WorldRead.heightmap_y` entry on `SimHost`.
+pub fn sim_set_heightmap_y(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, kind: u8, x: i32, z: i32, y: i32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_vfx.heightmaps.insert(cv_hm_key(dim, kind, x, z), y)
+    })
+}
+
+/// Sets a simulated `WorldRead.biome_climate_at` entry on `SimHost`.
+pub fn sim_set_biome_climate(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, c: BiomeClimate) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_vfx.climates.insert(cv_pos_key(dim, x, y, z), c)
+    })
+}
+
+/// Sets a simulated `WorldRead.block_tint_at` entry on `SimHost`.
+pub fn sim_set_block_tint(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8, color: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_vfx.block_tints.insert(cv_tint_key(dim, state_id, x, y, z, tint_index), color)
+    })
+}
+
+/// Sets a simulated `WorldRead.entity_visual_meta` entry on `SimHost`.
+pub fn sim_set_entity_visual_meta(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, meta: EntityVisualMeta) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_vfx.entity_meta.insert(entity.bits, meta)
+    })
+}
+
+/// Sets a simulated `WorldRead.item_attribute_modifier` entry on `SimHost`.
+pub fn sim_set_item_attribute_modifier(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8, val: f64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_vfx.item_attrs.insert(cv_attr_key(item_hash, meta_id, attr_hash, slot), val)
+    })
+}
+
+/// Appends a simulated `ClientDamageEvent` (assigning a monotonic `seq`) and returns its `seq`.
+pub fn sim_push_client_damage_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: ClientDamageEvent) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let rec: ClientDamageEvent = ev
+        let seq: u64 = st.client_vfx.next_dmg_seq
+        st.client_vfx.next_dmg_seq = seq + 1u64
+        rec.seq = seq
+        if st.client_vfx.damage_events.len() >= CLIENT_DMG_RING_CAP {
+            let _ = try { let _d = st.client_vfx.damage_events.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+        }
+        st.client_vfx.damage_events.push(rec)
+        seq
+    })
+}
+
+/// Appends a simulated `ClientBlockEvent` (assigning a monotonic `seq`) and returns its `seq`.
+pub fn sim_push_client_block_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: ClientBlockEvent) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let rec: ClientBlockEvent = ev
+        let seq: u64 = st.client_vfx.next_blk_seq
+        st.client_vfx.next_blk_seq = seq + 1u64
+        rec.seq = seq
+        if st.client_vfx.block_events.len() >= CLIENT_BLK_RING_CAP {
+            let _ = try { let _d = st.client_vfx.block_events.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+        }
+        st.client_vfx.block_events.push(rec)
+        seq
+    })
+}
+
+/// Locked `SimState` implementation of `Gpu.spawn_client_particle`.
+pub fn sim_spawn_client_particle_locked(
+    mut st: SimState,
+    particle_hash: u64,
+    pos: Vec3d,
+    vel: Vec3d,
+    extra: u64,
+    flags: u32,
+) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64
+        || !client_particle_flags_valid(flags)
+        || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !std.f64.is_finite(vel.x) || !std.f64.is_finite(vel.y) || !std.f64.is_finite(vel.z)
+        || (particle_hash == 0u64 && (flags & (PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK)) == 0u32)
+    {
+        return false
+    }
+    st.client_vfx.spawned.push(SimClientParticle { particle_hash, pos, vel, extra, flags })
+    true
+}
+
+/// Locked `SimState` implementation of `Gpu.set_particle_filter`.
+pub fn sim_set_particle_filter_locked(
+    mut st: SimState,
+    slot: u32,
+    particle_hashes: [u64],
+    mode: u8,
+    scope_flags: u8,
+    source_type_hash: u64,
+) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64
+        || !particle_filter_args_ok(particle_hashes, mode, scope_flags)
+    {
+        return false
+    }
+    if mode == PARTICLE_FILTER_OFF || particle_hashes.is_empty() {
+        let _r: Option<SimParticleFilter> = st.client_vfx.filters.remove(slot)
+        return true
+    }
+    let hs: Vec<u64> = Vec.with_capacity<u64>(particle_hashes.len())
+    let i: u64 = 0u64
+    while i < particle_hashes.len() {
+        hs.push(particle_hashes[i])
+        i += 1u64
+    }
+    st.client_vfx.filters.insert(slot, SimParticleFilter {
+        mode,
+        scope_flags,
+        source_type_hash,
+        hashes: move hs,
+        queue: Vec.new<InterceptedParticle>(),
+    })
+    true
+}
+
+/// Locked `SimState` implementation of `Gpu.poll_intercepted_particles`.
+pub fn sim_poll_intercepted_particles_locked(mut st: SimState, slot: u32, max_n: u64) -> Vec<InterceptedParticle> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 || max_n == 0u64 {
+        return Vec.new<InterceptedParticle>()
+    }
+    let .Some(f) = st.client_vfx.filters.remove(slot) else {
+        return Vec.new<InterceptedParticle>()
+    }
+    let cap: u64 = if max_n < INTERCEPT_POLL_MAX { max_n } else { INTERCEPT_POLL_MAX }
+    let n: u64 = if f.queue.len() < cap { f.queue.len() } else { cap }
+    let out: Vec<InterceptedParticle> = Vec.with_capacity<InterceptedParticle>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(f.queue[i])
+        i += 1u64
+    }
+    let rem: Vec<InterceptedParticle> = Vec.with_capacity<InterceptedParticle>(f.queue.len() - n)
+    let j: u64 = n
+    while j < f.queue.len() {
+        rem.push(f.queue[j])
+        j += 1u64
+    }
+    f.queue = move rem
+    st.client_vfx.filters.insert(slot, move f)
+    out
+}
+
+/// Locked `SimState` implementation of `WorldRead.heightmap_y`.
+pub fn sim_heightmap_y_locked(st: SimState, dim: i32, kind: u8, x: i32, z: i32) -> Option<i32> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || kind > HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES {
+        return .None
+    }
+    st.client_vfx.heightmaps.lookup(cv_hm_key(dim, kind, x, z))
+}
+
+/// Locked `SimState` implementation of `WorldRead.biome_climate_at`.
+pub fn sim_biome_climate_at_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<BiomeClimate> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+        return .None
+    }
+    st.client_vfx.climates.lookup(cv_pos_key(dim, x, y, z))
+}
+
+/// Locked `SimState` implementation of `WorldRead.block_tint_at`.
+pub fn sim_block_tint_at_locked(st: SimState, dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || state_id == 0u32 {
+        return .None
+    }
+    st.client_vfx.block_tints.lookup(cv_tint_key(dim, state_id, x, y, z, tint_index))
+}
+
+/// Locked `SimState` implementation of `WorldRead.entity_visual_meta`.
+pub fn sim_entity_visual_meta_locked(st: SimState, entity: ai.EntityId) -> Option<EntityVisualMeta> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || ai.EntityId.is_null(entity) {
+        return .None
+    }
+    st.client_vfx.entity_meta.lookup(entity.bits)
+}
+
+/// Locked `SimState` implementation of `WorldRead.item_attribute_modifier`.
+pub fn sim_item_attribute_modifier_locked(st: SimState, item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64
+        || item_hash == 0u64 || attr_hash == 0u64 || meta_id == META_ID_INVALID || !item_attr_slot_valid(slot)
+    {
+        return .None
+    }
+    st.client_vfx.item_attrs.lookup(cv_attr_key(item_hash, meta_id, attr_hash, slot))
+}
+
+/// Locked `SimState` implementation of `WorldRead.client_damage_events`.
+pub fn sim_client_damage_events_locked(st: SimState, after_seq: u64, max_n: u64) -> Vec<ClientDamageEvent> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || max_n == 0u64 {
+        return Vec.new<ClientDamageEvent>()
+    }
+    let cap: u64 = if max_n < CLIENT_DMG_POLL_MAX { max_n } else { CLIENT_DMG_POLL_MAX }
+    let out: Vec<ClientDamageEvent> = Vec.new<ClientDamageEvent>()
+    let i: u64 = 0u64
+    while i < st.client_vfx.damage_events.len() && out.len() < cap {
+        if st.client_vfx.damage_events[i].seq > after_seq {
+            out.push(st.client_vfx.damage_events[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Locked `SimState` implementation of `WorldRead.client_block_events`.
+pub fn sim_client_block_events_locked(st: SimState, after_seq: u64, max_n: u64) -> Vec<ClientBlockEvent> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || max_n == 0u64 {
+        return Vec.new<ClientBlockEvent>()
+    }
+    let cap: u64 = if max_n < CLIENT_BLK_POLL_MAX { max_n } else { CLIENT_BLK_POLL_MAX }
+    let out: Vec<ClientBlockEvent> = Vec.new<ClientBlockEvent>()
+    let i: u64 = 0u64
+    while i < st.client_vfx.block_events.len() && out.len() < cap {
+        if st.client_vfx.block_events[i].seq > after_seq {
+            out.push(st.client_vfx.block_events[i])
+        }
+        i += 1u64
+    }
+    out
+}

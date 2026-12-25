@@ -1,0 +1,680 @@
+namespace runtime
+
+// Runtime bridge for Pillar J PR 2 (`ClientVfxCodec` sync ops `400..499`):
+//   - Client (`Gpu`, `.Render`): `spawn_client_particle`, `set_particle_filter`,
+//     `poll_intercepted_particles`, `particles_draw_textured` (no `.WorldWrite`!).
+//   - Client (`WorldRead`): `block_tint_at`, `client_damage_events`, `client_block_events`.
+//   - Common (`WorldRead`): `heightmap_y`, `biome_climate_at`, `entity_visual_meta`,
+//     `item_attribute_modifier`.
+//   - Automatic per-slot particle filter cleanup on quarantine/disable/unload via 1024-bit mask.
+
+/// Host sync opcode: spawn one client-only particle via `ClientLevel.addParticle`.
+pub const SYNC_OP_SPAWN_CLIENT_PARTICLE: u32 = 400u32
+/// Host sync opcode: set or clear one mod slot's client particle filter.
+pub const SYNC_OP_SET_PARTICLE_FILTER: u32 = 401u32
+/// Host sync opcode: drain intercepted particles queued for one mod slot.
+pub const SYNC_OP_POLL_INTERCEPTED_PARTICLES: u32 = 402u32
+/// Host sync opcode: thread-safely clear one mod slot's particle filter on unload/quarantine.
+pub const SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT: u32 = 403u32
+/// Host sync opcode: query `BlockColors.getTintSource(state, idx).colorInWorld`.
+pub const SYNC_OP_BLOCK_TINT_AT: u32 = 404u32
+/// Host sync opcode: read bounded client-side entity damage events after `after_seq`.
+pub const SYNC_OP_CLIENT_DAMAGE_EVENTS: u32 = 405u32
+/// Host sync opcode: read bounded client-side block events after `after_seq`.
+pub const SYNC_OP_CLIENT_BLOCK_EVENTS: u32 = 406u32
+/// Host sync opcode: query a loaded chunk's `Heightmap.Types` Y coordinate.
+pub const SYNC_OP_HEIGHTMAP_Y: u32 = 410u32
+/// Host sync opcode: query biome climate and (on client) blended `BiomeColors`.
+pub const SYNC_OP_BIOME_CLIMATE_AT: u32 = 411u32
+/// Host sync opcode: query entity variant hash, cube-mob size, and extra `ENTITY_FLAG_*` bits.
+pub const SYNC_OP_ENTITY_VISUAL_META: u32 = 412u32
+/// Host sync opcode: query an item's effective `DataComponents.ATTRIBUTE_MODIFIERS` value.
+pub const SYNC_OP_ITEM_ATTRIBUTE_MODIFIER: u32 = 413u32
+
+priv const CVFX_SLOT_WORDS: u64 = 16u64
+priv const CVFX_MAX_SLOTS: u32 = 1024u32
+
+/// Compact 1024-bit slot-ownership tracking for automatic particle-filter cleanup.
+@derive(Copy, Eq)
+pub struct ClientVfxBridgeState {
+    /// 1024-bit mask of mod slots with an active client particle filter.
+    pub active_filters: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT`.
+    pub pending_clear_filters: [u64; 16]
+}
+
+/// Returns an empty `ClientVfxBridgeState`.
+@budget(max_heap_allocs: 0)
+pub fn client_vfx_bridge_state_new() -> ClientVfxBridgeState {
+    ClientVfxBridgeState {
+        active_filters: [0u64; 16],
+        pending_clear_filters: [0u64; 16],
+    }
+}
+
+/// Schedules host-side cleanup of `slot`'s client particle filter when `slot` is reset, disabled, or quarantined.
+@budget(max_heap_allocs: 0)
+pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= CVFX_MAX_SLOTS {
+        return
+    }
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if (b.client_vfx.active_filters[w] & bit) != 0u64 {
+        b.client_vfx.active_filters[w] = b.client_vfx.active_filters[w] & (~bit)
+        b.client_vfx.pending_clear_filters[w] = b.client_vfx.pending_clear_filters[w] | bit
+    }
+}
+
+/// Flushes pending quarantined/unloaded particle-filter clears (host handler is thread-safe).
+@budget(max_heap_allocs: 0)
+pub fn rt_client_vfx_flush_pending(mut b: HostBridge) needs { sys.SysC } {
+    let fn_addr: u64 = b.host_sync_call_fn
+    if fn_addr == 0u64 {
+        return
+    }
+    let req: [u8; 4] = [0u8; 4]
+    let out: [u8; 1] = [0u8; 1]
+    let w: u64 = 0u64
+    while w < CVFX_SLOT_WORDS {
+        let mask: u64 = b.client_vfx.pending_clear_filters[w]
+        if mask != 0u64 {
+            let k: u64 = 0u64
+            while k < 64u64 {
+                if (mask & (1u64 << k)) != 0u64 {
+                    wire.put_u32_le(mut req, 0u64, (w * 64u64 + k).to_u32())
+                    let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT, req, mut out)
+                }
+                k += 1u64
+            }
+            b.client_vfx.pending_clear_filters[w] = 0u64
+        }
+        w += 1u64
+    }
+}
+
+/// Returns `true` when `op` is one of the Pillar J PR 2 `Gpu` opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_gpu_client_vfx_op(op: u32) -> bool {
+    op >= marrow.OP_GPU_SPAWN_CLIENT_PARTICLE && op <= marrow.OP_GPU_PARTICLES_DRAW_TEXTURED
+}
+
+/// Returns `true` when `op` is one of the Pillar J PR 2 `WorldRead` opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_wr_client_vfx_op(op: u32) -> bool {
+    op >= marrow.OP_WR_HEIGHTMAP_Y && op <= marrow.OP_WR_CLIENT_BLOCK_EVENTS
+}
+
+/// Runtime implementation of `WorldRead.heightmap_y`.
+pub fn rtw_heightmap_y(b: HostBridge, dim: i32, kind: u8, x: i32, z: i32) -> Option<i32> needs { sys.SysC } {
+    if kind > marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES {
+        return .None
+    }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, z)
+        req[12u64] = kind
+        let resp: [u8; 5] = [0u8; 5]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_HEIGHTMAP_Y, req, mut resp)
+        if rc == 5i32 && resp[0u64] == 1u8 {
+            return .Some(wire.get_i32_le(resp, 1u64))
+        }
+        return .None
+    }
+    marrow.sim_heightmap_y_locked(b.sim, dim, kind, x, z)
+}
+
+/// Runtime implementation of `WorldRead.biome_climate_at`.
+pub fn rtw_biome_climate_at(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.BiomeClimate> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 41] = [0u8; 41]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BIOME_CLIMATE_AT, req, mut resp)
+        if rc == 41i32 && resp[0u64] == 1u8 {
+            return marrow.decode_biome_climate(resp[1u64..41u64])
+        }
+        return .None
+    }
+    marrow.sim_biome_climate_at_locked(b.sim, dim, x, y, z)
+}
+
+/// Runtime implementation of `WorldRead.block_tint_at` (client-only on live hosts).
+pub fn rtw_block_tint_at(b: HostBridge, dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32> needs { sys.SysC } {
+    if state_id == 0u32 { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.is_server_hook || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, state_id)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        req[20u64] = tint_index
+        let resp: [u8; 5] = [0u8; 5]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BLOCK_TINT_AT, req, mut resp)
+        if rc == 5i32 && resp[0u64] == 1u8 {
+            return .Some(wire.get_u32_le(resp, 1u64))
+        }
+        return .None
+    }
+    marrow.sim_block_tint_at_locked(b.sim, dim, state_id, x, y, z, tint_index)
+}
+
+/// Runtime implementation of `WorldRead.entity_visual_meta`.
+pub fn rtw_entity_visual_meta(b: HostBridge, entity: ai.EntityId) -> Option<marrow.EntityVisualMeta> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 17] = [0u8; 17]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_VISUAL_META, req, mut resp)
+        if rc == 17i32 && resp[0u64] == 1u8 {
+            return marrow.decode_entity_visual_meta(resp[1u64..17u64])
+        }
+        return .None
+    }
+    marrow.sim_entity_visual_meta_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.item_attribute_modifier`.
+pub fn rtw_item_attribute_modifier(b: HostBridge, item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> needs { sys.SysC } {
+    if item_hash == 0u64 || attr_hash == 0u64 || meta_id == marrow.META_ID_INVALID || !marrow.item_attr_slot_valid(slot) {
+        return .None
+    }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        req[12u64] = slot
+        wire.put_u64_le(mut req, 16u64, attr_hash)
+        let resp: [u8; 9] = [0u8; 9]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ITEM_ATTRIBUTE_MODIFIER, req, mut resp)
+        if rc == 9i32 && resp[0u64] == 1u8 {
+            let v: f64 = f64.from_bits(wire.get_u64_le(resp, 1u64))
+            if std.f64.is_finite(v) { return .Some(v) }
+        }
+        return .None
+    }
+    marrow.sim_item_attribute_modifier_locked(b.sim, item_hash, meta_id, attr_hash, slot)
+}
+
+/// Runtime implementation of `WorldRead.client_damage_events` (client-only on live hosts).
+pub fn rtw_client_damage_events(b: HostBridge, after_seq: u64, mut out: [marrow.ClientDamageEvent]) -> u32 needs { sys.SysC } {
+    if out.is_empty() { return 0u32 }
+    let want: u64 = if out.len() < marrow.CLIENT_DMG_POLL_MAX { out.len() } else { marrow.CLIENT_DMG_POLL_MAX }
+    if rt_bridge_uses_live_world(b) {
+        if b.is_server_hook || b.host_sync_call_fn == 0u64 { return 0u32 }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_DMG_EVENT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_CLIENT_DAMAGE_EVENTS, req, mut bm)
+        if rc < 4i32 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(buf.view_of(), 0u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 4u64) / marrow.CLIENT_DMG_EVENT_WIRE_BYTES
+        let n: u64 = if cnt < avail { cnt } else { avail }
+        let lim: u64 = if n < want { n } else { want }
+        let i: u64 = 0u64
+        while i < lim {
+            let off: u64 = 4u64 + i * marrow.CLIENT_DMG_EVENT_WIRE_BYTES
+            if marrow.decode_client_damage_event(buf.view_of()[off..(off + marrow.CLIENT_DMG_EVENT_WIRE_BYTES)]) is .Some(ev) {
+                out[i] = ev
+            }
+            i += 1u64
+        }
+        return lim.to_u32()
+    }
+    let items: Vec<marrow.ClientDamageEvent> = marrow.sim_client_damage_events_locked(b.sim, after_seq, want)
+    let i: u64 = 0u64
+    while i < items.len() && i < out.len() {
+        out[i] = items[i]
+        i += 1u64
+    }
+    items.len().to_u32()
+}
+
+/// Runtime implementation of `WorldRead.client_block_events` (client-only on live hosts).
+pub fn rtw_client_block_events(b: HostBridge, after_seq: u64, mut out: [marrow.ClientBlockEvent]) -> u32 needs { sys.SysC } {
+    if out.is_empty() { return 0u32 }
+    let want: u64 = if out.len() < marrow.CLIENT_BLK_POLL_MAX { out.len() } else { marrow.CLIENT_BLK_POLL_MAX }
+    if rt_bridge_uses_live_world(b) {
+        if b.is_server_hook || b.host_sync_call_fn == 0u64 { return 0u32 }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_BLK_EVENT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_CLIENT_BLOCK_EVENTS, req, mut bm)
+        if rc < 4i32 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(buf.view_of(), 0u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 4u64) / marrow.CLIENT_BLK_EVENT_WIRE_BYTES
+        let n: u64 = if cnt < avail { cnt } else { avail }
+        let lim: u64 = if n < want { n } else { want }
+        let i: u64 = 0u64
+        while i < lim {
+            let off: u64 = 4u64 + i * marrow.CLIENT_BLK_EVENT_WIRE_BYTES
+            if marrow.decode_client_block_event(buf.view_of()[off..(off + marrow.CLIENT_BLK_EVENT_WIRE_BYTES)]) is .Some(ev) {
+                out[i] = ev
+            }
+            i += 1u64
+        }
+        return lim.to_u32()
+    }
+    let items: Vec<marrow.ClientBlockEvent> = marrow.sim_client_block_events_locked(b.sim, after_seq, want)
+    let i: u64 = 0u64
+    while i < items.len() && i < out.len() {
+        out[i] = items[i]
+        i += 1u64
+    }
+    items.len().to_u32()
+}
+
+/// Vtable dispatcher for Pillar J PR 2 `Gpu` opcodes (client-only, `.Render`).
+priv fn rt_dispatch_gpu_client_vfx(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_GPU_SPAWN_CLIENT_PARTICLE {
+        if in_bytes.len() != marrow.SPAWN_CLIENT_PARTICLE_REQ_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if wire.get_u32_le(in_bytes, 68u64) != 0u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let part_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let pos: marrow.Vec3d = marrow.Vec3d {
+            x: f64.from_bits(wire.get_u64_le(in_bytes, 8u64)),
+            y: f64.from_bits(wire.get_u64_le(in_bytes, 16u64)),
+            z: f64.from_bits(wire.get_u64_le(in_bytes, 24u64)),
+        }
+        let vel: marrow.Vec3d = marrow.Vec3d {
+            x: f64.from_bits(wire.get_u64_le(in_bytes, 32u64)),
+            y: f64.from_bits(wire.get_u64_le(in_bytes, 40u64)),
+            z: f64.from_bits(wire.get_u64_le(in_bytes, 48u64)),
+        }
+        let extra: u64 = wire.get_u64_le(in_bytes, 56u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 64u64)
+        if !marrow.client_particle_flags_valid(flags)
+            || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+            || !std.f64.is_finite(vel.x) || !std.f64.is_finite(vel.y) || !std.f64.is_finite(vel.z)
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if b_sl[0u64].is_server_hook {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+            if fn_addr == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
+            let resp: [u8; 1] = [0u8; 1]
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_SPAWN_CLIENT_PARTICLE, in_bytes, mut resp)
+            return svc_reply_bool(out_ptr, out_cap, rc == 1i32 && resp[0u64] == 1u8)
+        }
+        let ok: bool = marrow.sim_spawn_client_particle_locked(mut b_sl[0u64].sim, part_hash, pos, vel, extra, flags)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_PARTICLE_FILTER {
+        if in_bytes.len() < 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let mode: u8 = in_bytes[0u64]
+        let scope: u8 = in_bytes[1u64]
+        let cnt: u64 = wire.get_u16_le(in_bytes, 2u64).to_u64()
+        let pad: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let src_type: u64 = wire.get_u64_le(in_bytes, 8u64)
+        if pad != 0u32 || cnt > marrow.PARTICLE_FILTER_MAX_HASHES || 16u64 + cnt * 8u64 != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hashes: Vec<u64> = Vec.with_capacity<u64>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            hashes.push(wire.get_u64_le(in_bytes, 16u64 + i * 8u64))
+            i += 1u64
+        }
+        if !marrow.particle_filter_args_ok(hashes.view_of(), mode, scope) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if b_sl[0u64].is_server_hook {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            if fn_addr == 0u64 {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            let req: Vec<u8> = Vec.filled<u8>(4u64 + in_bytes.len(), 0u8)
+            let rm: [u8] = req.view_of_mut()
+            wire.put_u32_le(mut rm, 0u64, mod_slot)
+            rtx_copy_bytes(in_bytes, mut rm, 4u64)
+            let resp: [u8; 1] = [0u8; 1]
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_SET_PARTICLE_FILTER, req.view_of(), mut resp)
+            let ok: bool = rc == 1i32 && resp[0u64] == 1u8
+            if ok && mod_slot < CVFX_MAX_SLOTS {
+                let w: u64 = (mod_slot / 64u32).to_u64()
+                let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+                if mode == marrow.PARTICLE_FILTER_OFF || cnt == 0u64 {
+                    b_sl[0u64].client_vfx.active_filters[w] = b_sl[0u64].client_vfx.active_filters[w] & (~bit)
+                } else {
+                    b_sl[0u64].client_vfx.active_filters[w] = b_sl[0u64].client_vfx.active_filters[w] | bit
+                    b_sl[0u64].client_vfx.pending_clear_filters[w] = b_sl[0u64].client_vfx.pending_clear_filters[w] & (~bit)
+                }
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_bool(out_ptr, out_cap, ok)
+        }
+        let ok: bool = marrow.sim_set_particle_filter_locked(mut b_sl[0u64].sim, mod_slot, hashes.view_of(), mode, scope, src_type)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_POLL_INTERCEPTED_PARTICLES {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req_n: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.INTERCEPTED_PARTICLE_WIRE_BYTES
+        let want0: u64 = if req_n < marrow.INTERCEPT_POLL_MAX { req_n } else { marrow.INTERCEPT_POLL_MAX }
+        let want: u64 = if want0 < fit { want0 } else { fit }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if b_sl[0u64].is_server_hook {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+            if fn_addr == 0u64 || want == 0u64 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            let req: [u8; 8] = [0u8; 8]
+            wire.put_u32_le(mut req, 0u64, mod_slot)
+            wire.put_u32_le(mut req, 4u64, want.to_u32())
+            let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.INTERCEPTED_PARTICLE_WIRE_BYTES, 0u8)
+            let bm: [u8] = buf.view_of_mut()
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_POLL_INTERCEPTED_PARTICLES, req, mut bm)
+            if rc < 4i32 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            return svc_reply_bytes(out_ptr, out_cap, buf.view_of()[0u64..rc.to_u64()])
+        }
+        let items: Vec<marrow.InterceptedParticle> = marrow.sim_poll_intercepted_particles_locked(mut b_sl[0u64].sim, mod_slot, want)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + items.len() * marrow.INTERCEPTED_PARTICLE_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, items.len().to_u32())
+        let tmp: [u8; 96] = [0u8; 96]
+        let i: u64 = 0u64
+        while i < items.len() {
+            let _ = marrow.encode_intercepted_particle(items[i], mut tmp)
+            rtx_copy_bytes(tmp, mut bm, 4u64 + i * marrow.INTERCEPTED_PARTICLE_WIRE_BYTES)
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+    } else if op == marrow.OP_GPU_PARTICLES_DRAW_TEXTURED {
+        if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[1u64] != 0u8 || wire.get_u16_le(in_bytes, 2u64) != 0u16 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let blend: u8 = in_bytes[0u64]
+        let tex_id: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let len: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if 12u64 + len != in_bytes.len() { return abi_vtable.SVC_ERR_BAD_ARG }
+        if len == 0u64 || (len % gpu.PARTICLE_INSTANCE_BYTES) != 0u64 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let copied: Vec<u8> = svc_copy_vec_from_slice(in_bytes[12u64..(12u64 + len)])
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        b_sl[0u64].sim.particle_draws.push(marrow.ParticleDrawBatch { blend, tex_id, instances_32b: move copied })
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, true)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Vtable dispatcher for Pillar J PR 2 `WorldRead` opcodes (`.WorldRead`).
+priv fn rt_dispatch_wr_client_vfx(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WR_HEIGHTMAP_Y {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[13u64] != 0u8 || in_bytes[14u64] != 0u8 || in_bytes[15u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let kind: u8 = in_bytes[12u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<i32> = rtw_heightmap_y(b_sl[0u64], dim, kind, x, z)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 5] = [0u8; 5]
+        if res is .Some(y) {
+            resp[0u64] = 1u8
+            wire.put_i32_le(mut resp, 1u64, y)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    } else if op == marrow.OP_WR_BIOME_CLIMATE_AT {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 41u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<marrow.BiomeClimate> = rtw_biome_climate_at(b_sl[0u64], dim, x, y, z)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 41] = [0u8; 41]
+        if res is .Some(c) {
+            let tmp: [u8; 40] = [0u8; 40]
+            let _ = marrow.encode_biome_climate(c, mut tmp)
+            resp[0u64] = 1u8
+            rtx_copy_bytes(tmp, mut resp, 1u64)
+            return svc_reply_bytes(out_ptr, out_cap, resp)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
+    } else if op == marrow.OP_WR_BLOCK_TINT_AT {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[21u64] != 0u8 || in_bytes[22u64] != 0u8 || in_bytes[23u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let state_id: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let idx: u8 = in_bytes[20u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: Option<u32> = rtw_block_tint_at(b_sl[0u64], dim, state_id, x, y, z, idx)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 5] = [0u8; 5]
+        if res is .Some(col) {
+            resp[0u64] = 1u8
+            wire.put_u32_le(mut resp, 1u64, col)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    } else if op == marrow.OP_WR_ENTITY_VISUAL_META {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 17u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<marrow.EntityVisualMeta> = rtw_entity_visual_meta(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 17] = [0u8; 17]
+        if res is .Some(m) {
+            let tmp: [u8; 16] = [0u8; 16]
+            let _ = marrow.encode_entity_visual_meta(m, mut tmp)
+            resp[0u64] = 1u8
+            rtx_copy_bytes(tmp, mut resp, 1u64)
+            return svc_reply_bytes(out_ptr, out_cap, resp)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
+    } else if op == marrow.OP_WR_ITEM_ATTRIBUTE_MODIFIER {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 9u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[13u64] != 0u8 || in_bytes[14u64] != 0u8 || in_bytes[15u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let slot: u8 = in_bytes[12u64]
+        let attr_hash: u64 = wire.get_u64_le(in_bytes, 16u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<f64> = rtw_item_attribute_modifier(b_sl[0u64], item_hash, meta_id, attr_hash, slot)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 9] = [0u8; 9]
+        if res is .Some(v) {
+            resp[0u64] = 1u8
+            wire.put_u64_le(mut resp, 1u64, v.to_bits())
+            return svc_reply_bytes(out_ptr, out_cap, resp)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
+    } else if op == marrow.OP_WR_CLIENT_DAMAGE_EVENTS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let after_seq: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let req_n: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.CLIENT_DMG_EVENT_WIRE_BYTES
+        let want0: u64 = if req_n < marrow.CLIENT_DMG_POLL_MAX { req_n } else { marrow.CLIENT_DMG_POLL_MAX }
+        let want: u64 = if want0 < fit { want0 } else { fit }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if b_sl[0u64].is_server_hook {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+            if fn_addr == 0u64 || want == 0u64 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            let req: [u8; 12] = [0u8; 12]
+            wire.put_u64_le(mut req, 0u64, after_seq)
+            wire.put_u32_le(mut req, 8u64, want.to_u32())
+            let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_DMG_EVENT_WIRE_BYTES, 0u8)
+            let bm: [u8] = buf.view_of_mut()
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_DAMAGE_EVENTS, req, mut bm)
+            if rc < 4i32 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            return svc_reply_bytes(out_ptr, out_cap, buf.view_of()[0u64..rc.to_u64()])
+        }
+        let items: Vec<marrow.ClientDamageEvent> = marrow.sim_client_damage_events_locked(b_sl[0u64].sim, after_seq, want)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + items.len() * marrow.CLIENT_DMG_EVENT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, items.len().to_u32())
+        let tmp: [u8; 104] = [0u8; 104]
+        let i: u64 = 0u64
+        while i < items.len() {
+            let _ = marrow.encode_client_damage_event(items[i], mut tmp)
+            rtx_copy_bytes(tmp, mut bm, 4u64 + i * marrow.CLIENT_DMG_EVENT_WIRE_BYTES)
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+    } else if op == marrow.OP_WR_CLIENT_BLOCK_EVENTS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let after_seq: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let req_n: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.CLIENT_BLK_EVENT_WIRE_BYTES
+        let want0: u64 = if req_n < marrow.CLIENT_BLK_POLL_MAX { req_n } else { marrow.CLIENT_BLK_POLL_MAX }
+        let want: u64 = if want0 < fit { want0 } else { fit }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if b_sl[0u64].is_server_hook {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+            if fn_addr == 0u64 || want == 0u64 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            let req: [u8; 12] = [0u8; 12]
+            wire.put_u64_le(mut req, 0u64, after_seq)
+            wire.put_u32_le(mut req, 8u64, want.to_u32())
+            let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_BLK_EVENT_WIRE_BYTES, 0u8)
+            let bm: [u8] = buf.view_of_mut()
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_BLOCK_EVENTS, req, mut bm)
+            if rc < 4i32 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            return svc_reply_bytes(out_ptr, out_cap, buf.view_of()[0u64..rc.to_u64()])
+        }
+        let items: Vec<marrow.ClientBlockEvent> = marrow.sim_client_block_events_locked(b_sl[0u64].sim, after_seq, want)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + items.len() * marrow.CLIENT_BLK_EVENT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, items.len().to_u32())
+        let tmp: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < items.len() {
+            let _ = marrow.encode_client_block_event(items[i], mut tmp)
+            rtx_copy_bytes(tmp, mut bm, 4u64 + i * marrow.CLIENT_BLK_EVENT_WIRE_BYTES)
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+test "client_vfx_bridge slot cleanup bitmask and sync op predicates" {
+    let b: HostBridge = HostBridge.new()
+    b.client_vfx.active_filters[1u64] = 1u64 << 3u64
+    rt_client_vfx_clear_slot(mut b, 67u32)
+    assert b.client_vfx.active_filters[1u64] == 0u64
+    assert b.client_vfx.pending_clear_filters[1u64] == (1u64 << 3u64)
+    rt_client_vfx_clear_slot(mut b, 9999u32)
+    assert rt_is_gpu_client_vfx_op(marrow.OP_GPU_SPAWN_CLIENT_PARTICLE)
+    assert rt_is_gpu_client_vfx_op(marrow.OP_GPU_PARTICLES_DRAW_TEXTURED)
+    assert !rt_is_gpu_client_vfx_op(marrow.OP_GPU_RESOURCE_LOOKUP)
+    assert rt_is_wr_client_vfx_op(marrow.OP_WR_HEIGHTMAP_Y)
+    assert rt_is_wr_client_vfx_op(marrow.OP_WR_CLIENT_BLOCK_EVENTS)
+    assert !rt_is_wr_client_vfx_op(marrow.OP_WR_PLAYER_ITEM_COOLDOWN)
+}

@@ -93,16 +93,19 @@ public final class Mc264BlockOpsClient {
                 return true;
             }
         }
-        if (!creative) {
-            return false;
+        boolean defer = creative
+            && (block instanceof MarrowBlockBases.MarrowBlockRef)
+            && (ad.isAttackInteractBlock(block)
+                || (ad.runtime().activeHooksMask() & HostAbi.HOOK_BLOCK_ATTACK) != 0L);
+        if (!defer && !state.isAir() && !player.isSpectator() && ad.runtime().isWorldReadActive()) {
+            int bfl = (creative ? com.marrow.hostcore.ClientVfxCodec.CLIENT_BLK_FLAG_CREATIVE : 0)
+                | (player.isShiftKeyDown() ? com.marrow.hostcore.ClientVfxCodec.CLIENT_BLK_FLAG_SNEAKING : 0);
+            Mc264BiomeClimate.pushBlockEvent(
+                Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
+                Block.getId(state), com.marrow.hostcore.ClientVfxCodec.CLIENT_BLK_EV_DESTROY_LOCAL, 255, bfl
+            );
         }
-        if (!(block instanceof MarrowBlockBases.MarrowBlockRef)) {
-            return false;
-        }
-        if (ad.isAttackInteractBlock(block)) {
-            return true;
-        }
-        return (ad.runtime().activeHooksMask() & HostAbi.HOOK_BLOCK_ATTACK) != 0L;
+        return defer;
     }
 
     /**

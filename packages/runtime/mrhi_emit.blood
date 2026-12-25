@@ -1195,7 +1195,7 @@ priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marr
             }
             // ParticleDrawBatch.blend: 0 = alpha, 1 = additive, 2 = cutout.
             let mat: u32 = if batches[bi].blend == 1u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
-            let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
+            let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, batches[bi].tex_id, vv.view_of(), iv.view_of())
         }
         bi += 1u64
     }
