@@ -1444,6 +1444,8 @@ public final class HostCoreRuntime {
     public static final String PROP_DEV = "marrow.dev";
     /** Startup-only system property skipping the per-session workbench agent confirmation prompt. */
     public static final String PROP_DEV_AUTO_CONFIRM = "marrow.dev.auto_confirm";
+    /** Startup-only opt-in system property enabling remote {@code .marrow} source-mod sync (off by default). */
+    public static final String PROP_ALLOW_SOURCE_MODS = "marrow.allow-source-mods";
     /** Native runtime return code when {@code mrt_try_enter()} detects re-entry (mirrors {@code RT_ERR_REENTRANT}). */
     private static final int RT_ERR_REENTRANT = -8;
     /** Config key used to report a completed {@code POST /assets/reload} outcome back to the agent. */
@@ -1823,6 +1825,7 @@ public final class HostCoreRuntime {
     private final List<String> forwardedConfigKeys = new ArrayList<String>();
 
     private final boolean devMode;
+    private final boolean allowSourceMods;
     private final boolean devAutoConfirm;
     private final AtomicLong packEpoch = new AtomicLong(0L);
     private volatile Path nativeLibraryPath;
@@ -2242,6 +2245,7 @@ public final class HostCoreRuntime {
         this.chunkMirrorMaxSections = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer);
         this.devMode = parseBoolProperty(System.getProperty(PROP_DEV));
         this.devAutoConfirm = parseBoolProperty(System.getProperty(PROP_DEV_AUTO_CONFIRM));
+        this.allowSourceMods = parseStrictTrueProperty(System.getProperty(PROP_ALLOW_SOURCE_MODS));
         this.diagRing = Objects.requireNonNull(diagRing, "diagRing");
         this.startNs = System.nanoTime();
 
@@ -3262,7 +3266,7 @@ public final class HostCoreRuntime {
 
     private static final Set<String> KNOWN_HOST_ONLY_PROPERTIES = Set.of(
         "marrow.abi.strict",
-        "marrow.allow-source-mods",
+        PROP_ALLOW_SOURCE_MODS,
         "marrow.allowWorldDowngrade",
         "marrow.backend",
         PROP_CLI,
@@ -3825,6 +3829,162 @@ public final class HostCoreRuntime {
 
     private static boolean isUsableCliBinary(Path candidate, boolean isWindows) {
         return Files.isRegularFile(candidate) && (isWindows || Files.isExecutable(candidate));
+    }
+
+    /**
+     * Parses an opt-in security boolean property strictly: returns {@code true} only when
+     * {@code raw} trims to {@code "true"} (case-insensitive). Rejects {@code "1"}, {@code "yes"},
+     * empty, and {@code null}.
+     */
+    public static boolean parseStrictTrueProperty(String raw) {
+        return raw != null && "true".equalsIgnoreCase(raw.trim());
+    }
+
+    /**
+     * Resolves a local {@code blood} compiler binary for opt-in Path B source-mod sync without
+     * spawning a subprocess and without ever selecting a binary inside {@code gameDir}.
+     */
+    public Path resolveBloodToolchain() {
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        return resolveBloodToolchain(
+            System.getenv("MARROW_BLOOD"),
+            System.getenv("BLOOD_BIN"),
+            System.getenv("PATH"),
+            System.getenv("HOME"),
+            System.getenv("LOCALAPPDATA"),
+            this.gameDir,
+            isWindows
+        );
+    }
+
+    /**
+     * Resolves a local {@code blood} compiler binary strictly from {@code MARROW_BLOOD},
+     * {@code BLOOD_BIN}, absolute {@code PATH} entries, or standard user install directories.
+     *
+     * <p>If {@code MARROW_BLOOD} or {@code BLOOD_BIN} is non-blank and unusable (relative,
+     * missing, non-executable, or inside {@code gameDir}), returns {@code null} immediately
+     * without falling back.
+     */
+    public static Path resolveBloodToolchain(
+        String marrowBloodEnv,
+        String bloodBinEnv,
+        String pathEnv,
+        String userHome,
+        String localAppData,
+        Path gameDir,
+        boolean isWindows
+    ) {
+        Path normGameDir = normalizeRealOrAbs(gameDir);
+        if (marrowBloodEnv != null && !marrowBloodEnv.trim().isEmpty()) {
+            return validateExplicitBloodBinary(marrowBloodEnv.trim(), normGameDir, isWindows);
+        }
+        if (bloodBinEnv != null && !bloodBinEnv.trim().isEmpty()) {
+            return validateExplicitBloodBinary(bloodBinEnv.trim(), normGameDir, isWindows);
+        }
+        String exeName = isWindows ? "blood.exe" : "blood";
+        if (pathEnv != null && !pathEnv.isEmpty()) {
+            String sep = isWindows ? ";" : ":";
+            int start = 0;
+            int len = pathEnv.length();
+            while (start <= len) {
+                int idx = pathEnv.indexOf(sep, start);
+                String entry = (idx < 0 ? pathEnv.substring(start) : pathEnv.substring(start, idx)).trim();
+                if (isWindows && entry.length() >= 2 && entry.startsWith("\"") && entry.endsWith("\"")) {
+                    entry = entry.substring(1, entry.length() - 1).trim();
+                }
+                if (!entry.isEmpty()) {
+                    Path dir = tryParseAbsolutePath(entry);
+                    if (dir != null) {
+                        Path cand = dir.resolve(exeName).normalize();
+                        if (isUsableBloodBinary(cand, normGameDir, isWindows)) {
+                            return cand;
+                        }
+                    }
+                }
+                if (idx < 0) {
+                    break;
+                }
+                start = idx + 1;
+            }
+        }
+        if (isWindows) {
+            Path la = tryParseAbsolutePath(localAppData);
+            if (la != null) {
+                Path cand = la.resolve("Programs").resolve("Blood").resolve("bin").resolve("blood.exe").normalize();
+                if (isUsableBloodBinary(cand, normGameDir, true)) {
+                    return cand;
+                }
+            }
+        } else {
+            Path home = tryParseAbsolutePath(userHome);
+            if (home != null) {
+                Path c1 = home.resolve(".blood").resolve("bin").resolve("blood").normalize();
+                if (isUsableBloodBinary(c1, normGameDir, false)) {
+                    return c1;
+                }
+                Path c2 = home.resolve(".local").resolve("blood").resolve("blood").normalize();
+                if (isUsableBloodBinary(c2, normGameDir, false)) {
+                    return c2;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Path validateExplicitBloodBinary(String raw, Path normGameDir, boolean isWindows) {
+        Path p = tryParseAbsolutePath(raw);
+        if (p == null) {
+            return null;
+        }
+        return isUsableBloodBinary(p, normGameDir, isWindows) ? p : null;
+    }
+
+    private static Path tryParseAbsolutePath(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty() || s.indexOf('\0') >= 0) {
+            return null;
+        }
+        try {
+            Path p = Paths.get(s);
+            return p.isAbsolute() ? p.normalize() : null;
+        } catch (InvalidPathException e) {
+            return null;
+        }
+    }
+
+    private static Path normalizeRealOrAbs(Path p) {
+        if (p == null) {
+            return null;
+        }
+        Path abs = p.toAbsolutePath().normalize();
+        try {
+            return abs.toRealPath();
+        } catch (IOException e) {
+            return abs;
+        }
+    }
+
+    private static boolean isUsableBloodBinary(Path candidate, Path normGameDir, boolean isWindows) {
+        if (!isUsableCliBinary(candidate, isWindows)) {
+            return false;
+        }
+        try {
+            if (Files.size(candidate) <= 0L) {
+                return false;
+            }
+        } catch (IOException e) {
+            return false;
+        }
+        if (normGameDir != null) {
+            Path realCand = normalizeRealOrAbs(candidate);
+            if (realCand.startsWith(normGameDir) || candidate.toAbsolutePath().normalize().startsWith(normGameDir)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean sendConfig(long flags, String key, String val) {
@@ -13665,6 +13825,8 @@ public final class HostCoreRuntime {
     public boolean isDedicatedServer() { return dedicatedServer; }
     /** Returns the immutable startup {@code -Dmarrow.dev} flag (captured once at construction). */
     public boolean isDevMode() { return devMode; }
+    /** Returns {@code true} only when {@code -Dmarrow.allow-source-mods=true} was set at startup. */
+    public boolean isAllowSourceMods() { return allowSourceMods; }
     /** Returns the immutable startup {@code -Dmarrow.dev.auto_confirm} flag (captured once at construction). */
     public boolean isDevAutoConfirm() { return devAutoConfirm; }
     /** Returns the immutable list of {@code .clot} paths recorded on the first {@link #mountClots} call. */

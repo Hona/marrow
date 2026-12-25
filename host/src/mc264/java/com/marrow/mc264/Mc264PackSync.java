@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -70,8 +71,96 @@ public final class Mc264PackSync {
     public static final String PROP_REGISTRY = "marrow.registry";
     /** Optional headless-only JVM property ({@code accept|accept-sensitive|decline}) for E2E tests. */
     public static final String PROP_AUTO_CONSENT = "marrow.packsync.auto";
+    /** Startup-only opt-in JVM property enabling remote {@code .marrow} source-mod sync (off by default). */
+    public static final String PROP_ALLOW_SOURCE_MODS = HostCoreRuntime.PROP_ALLOW_SOURCE_MODS;
+    /** Optional server directory holding {@code .marrow} (and optional {@code assets.zip}) archives for Path B. */
+    public static final String SOURCE_MODS_DIR_NAME = "marrow-sources";
+    private static final int MAX_SOURCE_DIR_SCAN_FILES = 512;
 
     public static final String LOCK_FILE_NAME = "marrow.lock.json";
+
+    /** Headless {@code -Dmarrow.packsync.auto} resolution (never auto-accepts remote source mods). */
+    public enum AutoConsentAction {
+        PROMPT,
+        ACCEPT,
+        ACCEPT_SENSITIVE,
+        DECLINE,
+        REFUSE_SOURCE
+    }
+
+    /**
+     * Computes the {@code MPS1} {@code HELLO.client_flags} bitmask. Advertises
+     * {@link PackSyncCodec#HELLO_FLAG_ALLOW_SOURCE_MODS} strictly when
+     * {@code -Dmarrow.allow-source-mods=true} was set AND a local {@code blood} binary exists.
+     */
+    public static int computeClientHelloFlags(boolean allowSourceMods, Path bloodExe) {
+        int flags = PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY;
+        if (allowSourceMods && bloodExe != null) {
+            flags |= PackSyncCodec.HELLO_FLAG_ALLOW_SOURCE_MODS;
+        }
+        return flags;
+    }
+
+    /**
+     * Fail-closed client gate for offers containing {@link PackSyncCodec#ENTRY_KIND_SOURCE}.
+     * Returns {@code null} when permitted, or a user-facing rejection reason otherwise.
+     */
+    public static String checkSourceOfferGate(
+        PackSyncCodec.OfferManifest manifest,
+        boolean allowSourceMods,
+        Path bloodExe
+    ) {
+        if (manifest == null || !manifest.hasSourceEntries()) {
+            return null;
+        }
+        if (!allowSourceMods) {
+            return "Server offered remote source mods, which are disabled by default. "
+                + "Only for servers you trust, restart with -Dmarrow.allow-source-mods=true.";
+        }
+        if (bloodExe == null) {
+            return "Server offered remote source mods, but no local Blood toolchain was found. "
+                + "Install Blood or set MARROW_BLOOD to an absolute blood binary path.";
+        }
+        return null;
+    }
+
+    /**
+     * Resolves {@code -Dmarrow.packsync.auto} in headless mode. Any offer containing remote
+     * {@code source} mods is <b>never</b> auto-accepted under {@code accept},
+     * {@code accept-sensitive}, or any other auto-accept value; it returns
+     * {@link AutoConsentAction#REFUSE_SOURCE} so callers fail closed and require explicit
+     * interactive consent on {@code MarrowPackConsentScreen}.
+     */
+    public static AutoConsentAction resolveHeadlessAutoConsent(
+        boolean headless,
+        String rawProp,
+        boolean hasSensitiveCaps,
+        boolean hasSourceMods
+    ) {
+        if (!headless || rawProp == null) {
+            return AutoConsentAction.PROMPT;
+        }
+        String auto = rawProp.trim().toLowerCase(Locale.ROOT);
+        if (auto.isEmpty()) {
+            return AutoConsentAction.PROMPT;
+        }
+        if ("decline".equals(auto)) {
+            return AutoConsentAction.DECLINE;
+        }
+        if (hasSourceMods) {
+            if (auto.startsWith("accept") || "true".equals(auto) || "yes".equals(auto) || "1".equals(auto) || "all".equals(auto)) {
+                return AutoConsentAction.REFUSE_SOURCE;
+            }
+            return AutoConsentAction.PROMPT;
+        }
+        if ("accept".equals(auto) && !hasSensitiveCaps) {
+            return AutoConsentAction.ACCEPT;
+        }
+        if ("accept-sensitive".equals(auto)) {
+            return hasSensitiveCaps ? AutoConsentAction.ACCEPT_SENSITIVE : AutoConsentAction.ACCEPT;
+        }
+        return AutoConsentAction.PROMPT;
+    }
     public static final int MAX_LOCK_FILE_BYTES = 4 * 1024 * 1024;
     public static final int MAX_CONCURRENT_TASKS = 512;
     public static final int MAX_CLOT_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;
@@ -170,7 +259,7 @@ public final class Mc264PackSync {
         }
     }
 
-    /** Immutable server-side {@code OFFER} snapshot and its servable Path A.5 {@code data_only} files. */
+    /** Immutable server-side {@code OFFER} snapshot and its servable Path A.5 / Path B files. */
     public record ServerOfferSpec(
         int mcCode,
         int bmodAbi,
@@ -182,7 +271,8 @@ public final class Mc264PackSync {
         PackSyncCodec.OfferManifest manifest,
         Map<Integer, Mc264DataClotTransfer.ServerDataEntry> dataEntries,
         Set<String> serverModIds,
-        boolean requiresMarrow
+        boolean requiresMarrow,
+        Map<Integer, Mc264DataClotTransfer.ServerDataEntry> sourceEntries
     ) {
         public ServerOfferSpec {
             Objects.requireNonNull(manifestJson, "manifestJson");
@@ -193,6 +283,33 @@ public final class Mc264PackSync {
             serverModIds = serverModIds != null
                 ? Collections.unmodifiableSet(new LinkedHashSet<>(serverModIds))
                 : Set.of();
+            sourceEntries = sourceEntries != null
+                ? Collections.unmodifiableMap(new LinkedHashMap<>(sourceEntries))
+                : Map.of();
+        }
+
+        public ServerOfferSpec(
+            int mcCode,
+            int bmodAbi,
+            long requiredPackHash,
+            long canonicalContentHash,
+            long registryIdDigest,
+            long sdkSchemaHash,
+            String manifestJson,
+            PackSyncCodec.OfferManifest manifest,
+            Map<Integer, Mc264DataClotTransfer.ServerDataEntry> dataEntries,
+            Set<String> serverModIds,
+            boolean requiresMarrow
+        ) {
+            this(
+                mcCode, bmodAbi, requiredPackHash, canonicalContentHash, registryIdDigest,
+                sdkSchemaHash, manifestJson, manifest, dataEntries, serverModIds, requiresMarrow, Map.of()
+            );
+        }
+
+        /** Returns {@code true} when this offer includes any Path B {@code source} entry. */
+        public boolean hasSourceEntries() {
+            return !sourceEntries.isEmpty() || manifest.hasSourceEntries();
         }
     }
 
@@ -289,6 +406,16 @@ public final class Mc264PackSync {
             return false;
         }
 
+        /** Returns {@code true} when any mod in this result is a Path B {@code source} entry. */
+        public boolean hasSourceMods() {
+            for (SyncModReport m : mods) {
+                if (PackSyncCodec.ENTRY_KIND_SOURCE.equals(m.kind())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public List<String> allSensitiveCaps() {
             LinkedHashSet<String> out = new LinkedHashSet<>();
             for (SyncModReport m : mods) {
@@ -330,8 +457,13 @@ public final class Mc264PackSync {
         Path path,
         Long allowedSvcMask,
         boolean isServer,
-        boolean dataOnly
-    ) {}
+        boolean dataOnly,
+        boolean isSource
+    ) {
+        public SwapSlotSpec(int slot, Path path, Long allowedSvcMask, boolean isServer, boolean dataOnly) {
+            this(slot, path, allowedSvcMask, isServer, dataOnly, false);
+        }
+    }
 
     /** Snapshot of {@code QUERY_PACK_SWAP_STATUS_JSON} fields used by the client swap driver. */
     public record SwapStatus(boolean staging, int activeSlots, String lastError) {}
@@ -815,13 +947,16 @@ public final class Mc264PackSync {
         }
         long canonicalHash = Mc264RegistrySwap.computeCanonicalContentHash(collectBothMods(summaries), mergedMcnt);
         LinkedHashMap<Integer, Mc264DataClotTransfer.ServerDataEntry> dataEntries = new LinkedHashMap<>();
+        LinkedHashMap<Integer, Mc264DataClotTransfer.ServerDataEntry> sourceEntries = new LinkedHashMap<>();
         boolean isOverride = overrideManifestPath != null && !overrideManifestPath.trim().isEmpty();
         final PackSyncCodec.OfferManifest manifest;
         if (isOverride) {
-            manifest = loadOverrideManifest(Path.of(overrideManifestPath.trim()), summaries, dataEntries);
+            manifest = loadOverrideManifest(
+                Path.of(overrideManifestPath.trim()), serverDir, summaries, dataEntries, sourceEntries
+            );
         } else {
             Map<String, LockedMod> locked = readLockfile(serverDir, diag);
-            manifest = buildAutoManifest(rawServerName, summaries, locked, dataEntries, diag);
+            manifest = buildAutoManifest(rawServerName, serverDir, summaries, locked, dataEntries, sourceEntries, diag);
         }
         String manifestJson = PackSyncCodec.encodeManifestJson(manifest);
         // Re-parse to guarantee strict wire-codec conformance (zero URL/registry keys, bounds).
@@ -841,17 +976,21 @@ public final class Mc264PackSync {
             validated,
             dataEntries,
             serverModIds,
-            requiresMarrow
+            requiresMarrow,
+            sourceEntries
         );
     }
 
     private static PackSyncCodec.OfferManifest loadOverrideManifest(
         Path path,
+        Path serverDir,
         List<ClotSummary> mountedSummaries,
-        Map<Integer, Mc264DataClotTransfer.ServerDataEntry> dataEntriesOut
+        Map<Integer, Mc264DataClotTransfer.ServerDataEntry> dataEntriesOut,
+        Map<Integer, Mc264DataClotTransfer.ServerDataEntry> sourceEntriesOut
     ) {
+        Path absManifest = path.toAbsolutePath().normalize();
         String raw = MarrowServerConfigSync.readRegularUtf8Bounded(
-            path.toAbsolutePath().normalize(),
+            absManifest,
             PackSyncCodec.MPS1_MAX_MANIFEST_JSON_BYTES
         );
         if (raw == null) {
@@ -860,9 +999,43 @@ public final class Mc264PackSync {
         PackSyncCodec.OfferManifest parsed = PackSyncCodec.parseManifestJson(raw);
         // Lazily hash mounted eligible data_only .clots only when the override lists data_only entries.
         Map<String, ClotSummary> byBlake3 = null;
+        List<Path> sourceSearchDirs = null;
         List<PackSyncCodec.ManifestEntry> entries = parsed.entries();
         for (int i = 0; i < entries.size(); i++) {
             PackSyncCodec.ManifestEntry e = entries.get(i);
+            if (PackSyncCodec.ENTRY_KIND_SOURCE.equals(e.kind())) {
+                if (sourceSearchDirs == null) {
+                    sourceSearchDirs = collectSourceSearchDirs(absManifest.getParent(), serverDir);
+                }
+                String wantSrc = e.blake3().toLowerCase(Locale.ROOT);
+                Path srcMatch = findRegularArchiveByDigest(sourceSearchDirs, ".marrow", e.size(), wantSrc);
+                if (srcMatch == null) {
+                    throw new IllegalArgumentException(
+                        "Override manifest source entry '" + e.id()
+                            + "' (" + wantSrc + ", " + e.size() + " B) does not match any local .marrow archive"
+                    );
+                }
+                sourceEntriesOut.put(
+                    Integer.valueOf(i),
+                    new Mc264DataClotTransfer.ServerDataEntry(i, e.id(), srcMatch, wantSrc, e.size())
+                );
+                if (e.hasAssets()) {
+                    String wantAssets = e.assetsBlake3().toLowerCase(Locale.ROOT);
+                    Path assetsMatch = findRegularArchiveByDigest(sourceSearchDirs, ".zip", e.assetsSize(), wantAssets);
+                    if (assetsMatch == null) {
+                        throw new IllegalArgumentException(
+                            "Override manifest source assets for '" + e.id()
+                                + "' (" + wantAssets + ", " + e.assetsSize() + " B) does not match any local .zip archive"
+                        );
+                    }
+                    int aIdx = PackSyncCodec.sourceAssetsEntryIdx(i);
+                    sourceEntriesOut.put(
+                        Integer.valueOf(aIdx),
+                        new Mc264DataClotTransfer.ServerDataEntry(aIdx, e.id(), assetsMatch, wantAssets, e.assetsSize())
+                    );
+                }
+                continue;
+            }
             if (!PackSyncCodec.ENTRY_KIND_DATA_ONLY.equals(e.kind())) {
                 continue;
             }
@@ -895,13 +1068,139 @@ public final class Mc264PackSync {
         return parsed;
     }
 
+    private static List<Path> collectSourceSearchDirs(Path manifestDir, Path serverDir) {
+        LinkedHashSet<Path> dirs = new LinkedHashSet<>();
+        if (manifestDir != null) {
+            dirs.add(manifestDir.toAbsolutePath().normalize());
+        }
+        if (serverDir != null) {
+            Path sd = serverDir.toAbsolutePath().normalize();
+            dirs.add(sd.resolve(SOURCE_MODS_DIR_NAME));
+            dirs.add(sd.resolve(".marrow").resolve("sources"));
+            dirs.add(sd.resolve("mods"));
+        }
+        return List.copyOf(dirs);
+    }
+
+    private static Path findRegularArchiveByDigest(List<Path> dirs, String extLower, int expectedSize, String wantBlake3) {
+        int scanned = 0;
+        for (Path dir : dirs) {
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
+                for (Path cand : ds) {
+                    if (++scanned > MAX_SOURCE_DIR_SCAN_FILES) {
+                        return null;
+                    }
+                    Path fn = cand.getFileName();
+                    if (fn == null || !fn.toString().toLowerCase(Locale.ROOT).endsWith(extLower)) {
+                        continue;
+                    }
+                    if (!Files.isRegularFile(cand, LinkOption.NOFOLLOW_LINKS)) {
+                        continue;
+                    }
+                    if (Files.size(cand) != expectedSize) {
+                        continue;
+                    }
+                    String got = computeFileBlake3Hex(cand, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+                    if (wantBlake3.equals(got)) {
+                        return cand.toAbsolutePath().normalize();
+                    }
+                }
+            } catch (IOException ignored) {
+                // Skip unreadable candidate directory.
+            }
+        }
+        return null;
+    }
+
+    private static Path findAutoSourceArchive(Path sourceDir, String id, String ver) {
+        if (sourceDir == null || !Files.isDirectory(sourceDir, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        for (String name : List.of(id + "-" + ver + ".marrow", id + ".marrow")) {
+            Path cand = sourceDir.resolve(name).normalize();
+            if (cand.startsWith(sourceDir) && Files.isRegularFile(cand, LinkOption.NOFOLLOW_LINKS)) {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    private static Path findAutoSourceAssetsArchive(Path sourceDir, String id, String ver) {
+        if (sourceDir == null || !Files.isDirectory(sourceDir, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        for (String name : List.of(id + "-" + ver + "-assets.zip", id + "-assets.zip")) {
+            Path cand = sourceDir.resolve(name).normalize();
+            if (cand.startsWith(sourceDir) && Files.isRegularFile(cand, LinkOption.NOFOLLOW_LINKS)) {
+                return cand;
+            }
+        }
+        String prefix = id + "-assets-";
+        Path matched = null;
+        int scanned = 0;
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(sourceDir)) {
+            for (Path cand : ds) {
+                if (++scanned > MAX_SOURCE_DIR_SCAN_FILES) {
+                    return null;
+                }
+                Path fn = cand.getFileName();
+                if (fn == null) {
+                    continue;
+                }
+                String nm = fn.toString();
+                if (nm.startsWith(prefix) && nm.endsWith(".zip")
+                    && nm.length() == prefix.length() + 8 + 4
+                    && Files.isRegularFile(cand, LinkOption.NOFOLLOW_LINKS)) {
+                    if (matched != null) {
+                        // Ambiguous multiple content-hashed assets archives; require explicit manifest.
+                        return null;
+                    }
+                    matched = cand.normalize();
+                }
+            }
+        } catch (IOException ignored) {
+            return null;
+        }
+        return matched;
+    }
+
+    /** Formats a sandbox-eligible capability mask into canonical PascalCase names (or {@code null} if disallowed). */
+    static List<String> formatSourceCapsList(long capsMask) {
+        long forbidden = TrustedServersStore.CAP_MIC | TrustedServersStore.CAP_FILES;
+        if (TrustedServersStore.hasRemoteDeniedOrUnknownBits(capsMask) || (capsMask & forbidden) != 0L) {
+            return null;
+        }
+        List<String> out = new ArrayList<>();
+        if ((capsMask & (1L << 0)) != 0L) out.add("Render");
+        if ((capsMask & (1L << 1)) != 0L) out.add("WorldRead");
+        if ((capsMask & (1L << 2)) != 0L) out.add("WorldWrite");
+        if ((capsMask & (1L << 3)) != 0L) out.add("Input");
+        if ((capsMask & (1L << 4)) != 0L) out.add("Hud");
+        if ((capsMask & (1L << 5)) != 0L) out.add("Assets");
+        if ((capsMask & (1L << 6)) != 0L) out.add("Net");
+        if ((capsMask & (1L << 7)) != 0L) out.add("Gen");
+        if ((capsMask & (1L << 8)) != 0L) out.add("Machine");
+        if ((capsMask & (1L << 10)) != 0L) out.add("InputWrite");
+        if ((capsMask & (1L << 11)) != 0L) out.add("MenuWrite");
+        if ((capsMask & (1L << 12)) != 0L) out.add("Save");
+        if ((capsMask & (1L << 13)) != 0L) out.add("Audio");
+        if ((capsMask & (1L << 19)) != 0L) out.add("Cache");
+        return List.copyOf(out);
+    }
+
     private static PackSyncCodec.OfferManifest buildAutoManifest(
         String rawServerName,
+        Path serverDir,
         List<ClotSummary> summaries,
         Map<String, LockedMod> locked,
         Map<Integer, Mc264DataClotTransfer.ServerDataEntry> dataEntriesOut,
+        Map<Integer, Mc264DataClotTransfer.ServerDataEntry> sourceEntriesOut,
         HostDiagRing diag
     ) {
+        Path sourceDir = serverDir != null ? serverDir.toAbsolutePath().normalize().resolve(SOURCE_MODS_DIR_NAME) : null;
         List<PackSyncCodec.ManifestEntry> entries = new ArrayList<>();
         HashSet<String> seenIds = new HashSet<>();
         long totalDataBytes = 0L;
@@ -948,16 +1247,65 @@ public final class Mc264PackSync {
                 totalDataBytes += sz;
                 seenIds.add(id);
             } else {
-                long req = s.meta() != null ? s.meta().requiredPackHash() : 0L;
-                if (s.isEligibleDataOnly() && diag != null) {
-                    diag.warn("PACK_SYNC_DATA_CAP",
-                        "Mounted data_only .clot " + s.path().getFileName()
-                            + " exceeds 64 MiB total cap; advertising as unlisted_binary.");
+                PackSyncCodec.ManifestEntry srcEntry = null;
+                if (!s.isEligibleDataOnly() && !s.hasClassPatches() && !s.hasShaderCache()
+                    && s.mods().size() == 1 && !PackSyncCodec.isReservedRemoteModId(id)) {
+                    List<String> srcCaps = formatSourceCapsList(s.unionCapsMask());
+                    Path srcPath = srcCaps != null ? findAutoSourceArchive(sourceDir, id, ver) : null;
+                    if (srcPath != null) {
+                        Path assetsPath = findAutoSourceAssetsArchive(sourceDir, id, ver);
+                        try {
+                            long srcSz = Files.size(srcPath);
+                            long assetsSz = assetsPath != null ? Files.size(assetsPath) : 0L;
+                            boolean sizesOk = srcSz > 0L && srcSz <= Mc264DataClotTransfer.MAX_ENTRY_BYTES
+                                && (assetsPath == null || (assetsSz > 0L && assetsSz <= Mc264DataClotTransfer.MAX_ENTRY_BYTES))
+                                && srcSz <= Mc264DataClotTransfer.MAX_TOTAL_BYTES - totalDataBytes
+                                && assetsSz <= Mc264DataClotTransfer.MAX_TOTAL_BYTES - totalDataBytes - srcSz;
+                            if (sizesOk) {
+                                String srcB3 = computeFileBlake3Hex(srcPath, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+                                String assetsB3 = assetsPath != null
+                                    ? computeFileBlake3Hex(assetsPath, Mc264DataClotTransfer.MAX_ENTRY_BYTES)
+                                    : null;
+                                int idx = entries.size();
+                                srcEntry = PackSyncCodec.ManifestEntry.source(
+                                    id, ver, srcB3, (int) srcSz, assetsB3, (int) assetsSz, srcCaps
+                                );
+                                sourceEntriesOut.put(
+                                    Integer.valueOf(idx),
+                                    new Mc264DataClotTransfer.ServerDataEntry(idx, id, srcPath, srcB3, (int) srcSz)
+                                );
+                                if (assetsPath != null) {
+                                    int aIdx = PackSyncCodec.sourceAssetsEntryIdx(idx);
+                                    sourceEntriesOut.put(
+                                        Integer.valueOf(aIdx),
+                                        new Mc264DataClotTransfer.ServerDataEntry(aIdx, id, assetsPath, assetsB3, (int) assetsSz)
+                                    );
+                                }
+                                totalDataBytes += srcSz + assetsSz;
+                            } else if (diag != null) {
+                                diag.warn("PACK_SYNC_SOURCE_CAP",
+                                    "Source archive for '" + id + "' exceeds transfer size cap; advertising as unlisted_binary.");
+                            }
+                        } catch (IOException e) {
+                            throw new IllegalStateException("Failed hashing source archive " + srcPath, e);
+                        }
+                    }
                 }
-                entries.add(PackSyncCodec.ManifestEntry.unlistedBinary(
-                    id, ver, String.format(Locale.ROOT, "%016x", req)
-                ));
-                seenIds.add(id);
+                if (srcEntry != null) {
+                    entries.add(srcEntry);
+                    seenIds.add(id);
+                } else {
+                    long req = s.meta() != null ? s.meta().requiredPackHash() : 0L;
+                    if (s.isEligibleDataOnly() && diag != null) {
+                        diag.warn("PACK_SYNC_DATA_CAP",
+                            "Mounted data_only .clot " + s.path().getFileName()
+                                + " exceeds 64 MiB total cap; advertising as unlisted_binary.");
+                    }
+                    entries.add(PackSyncCodec.ManifestEntry.unlistedBinary(
+                        id, ver, String.format(Locale.ROOT, "%016x", req)
+                    ));
+                    seenIds.add(id);
+                }
             }
         }
         return new PackSyncCodec.OfferManifest(
@@ -1495,6 +1843,22 @@ public final class Mc264PackSync {
         Path instanceDir,
         List<Path> localClots
     ) {
+        return buildSyncCommand(cliExe, manifestFile, apply, registryOverride, instanceDir, localClots, false);
+    }
+
+    /**
+     * Builds the argv-only command for {@code marrow sync --server-manifest}, appending
+     * {@code --allow-source-mods} strictly when {@code allowSourceMods} is {@code true}.
+     */
+    public static List<String> buildSyncCommand(
+        Path cliExe,
+        Path manifestFile,
+        boolean apply,
+        String registryOverride,
+        Path instanceDir,
+        List<Path> localClots,
+        boolean allowSourceMods
+    ) {
         Objects.requireNonNull(cliExe, "cliExe");
         Objects.requireNonNull(manifestFile, "manifestFile");
         List<String> argv = new ArrayList<>();
@@ -1504,6 +1868,9 @@ public final class Mc264PackSync {
         argv.add(manifestFile.toAbsolutePath().normalize().toString());
         argv.add(apply ? "--apply" : "--plan");
         argv.add("--strict-remote");
+        if (allowSourceMods) {
+            argv.add("--allow-source-mods");
+        }
         if (registryOverride != null && !registryOverride.trim().isEmpty()) {
             argv.add("--registry");
             argv.add(registryOverride.trim());
@@ -1553,6 +1920,14 @@ public final class Mc264PackSync {
 
     /** Strictly parses and policy-checks the final NDJSON {@code result} from {@code marrow sync}. */
     public static SyncResult parseSyncResult(String stdout, int exitCode, String expectedMode) {
+        return parseSyncResult(stdout, exitCode, expectedMode, false);
+    }
+
+    /**
+     * Strictly parses and policy-checks the final NDJSON {@code result} from {@code marrow sync}.
+     * Rejects {@link PackSyncCodec#ENTRY_KIND_SOURCE} entries unless {@code allowSourceMods} is {@code true}.
+     */
+    public static SyncResult parseSyncResult(String stdout, int exitCode, String expectedMode, boolean allowSourceMods) {
         JsonObject obj = Mc264DataClotTransfer.findLastResultEvent(stdout);
         if (obj == null) {
             return SyncResult.fail(
@@ -1664,6 +2039,30 @@ public final class Mc264PackSync {
                 if (!Mc264DataClotTransfer.isLowerHex64(b3)) {
                     return SyncResult.fail(expectedMode, "data_only mod '" + id + "' has invalid blake3 digest.", true);
                 }
+            } else if (PackSyncCodec.ENTRY_KIND_SOURCE.equals(kind)) {
+                if (!allowSourceMods) {
+                    return SyncResult.fail(
+                        expectedMode,
+                        "Remote source mod '" + id + "' rejected: -Dmarrow.allow-source-mods=true is not enabled.",
+                        true
+                    );
+                }
+                if (PackSyncCodec.isReservedRemoteModId(id)) {
+                    return SyncResult.fail(expectedMode, "Remote source mod '" + id + "' uses a reserved mod id.", true);
+                }
+                if ((capsMask & (TrustedServersStore.CAP_MIC | TrustedServersStore.CAP_FILES)) != 0L
+                    || (sensSvc & (TrustedServersStore.SVC_BIT_MIC | TrustedServersStore.SVC_BIT_FILES)) != 0L) {
+                    return SyncResult.fail(expectedMode, "Remote source mod '" + id + "' declares forbidden Mic or Files capability.", true);
+                }
+                if (size <= 0L || size > PackSyncCodec.MPS1_MAX_DATA_TOTAL_BYTES) {
+                    return SyncResult.fail(expectedMode, "source mod '" + id + "' size out of range.", true);
+                }
+                if (!Mc264DataClotTransfer.isLowerHex64(b3)) {
+                    return SyncResult.fail(expectedMode, "source mod '" + id + "' has invalid blake3 digest.", true);
+                }
+                if (localMatch) {
+                    return SyncResult.fail(expectedMode, "source mod '" + id + "' must never report local_match=true.", true);
+                }
             } else if (!PackSyncCodec.ENTRY_KIND_UNLISTED_BINARY.equals(kind)) {
                 return SyncResult.fail(expectedMode, "Unsupported mod kind '" + kind + "' for '" + id + "'.", true);
             }
@@ -1701,6 +2100,27 @@ public final class Mc264PackSync {
         boolean keepClientOnlyMods,
         List<Path> localBaselineClots
     ) throws IOException {
+        return buildRemoteSwapPlan(
+            appliedMods, verifiedDataPaths, Map.of(), sensitiveConsented, keepClientOnlyMods, localBaselineClots, false
+        );
+    }
+
+    /**
+     * Resolves a remote {@link RemoteSwapPlan}, permitting {@link PackSyncCodec#ENTRY_KIND_SOURCE}
+     * entries strictly when {@code allowSourceMods} is {@code true} (both
+     * {@code -Dmarrow.allow-source-mods=true} and explicit per-join interactive consent).
+     * Server-sent {@code source} mods are <b>never</b> added to {@code local_mod_ids}, even if
+     * their compiled {@code .clot} matches a local baseline {@code .clot} byte-for-byte.
+     */
+    public static RemoteSwapPlan buildRemoteSwapPlan(
+        List<SyncModReport> appliedMods,
+        Map<Integer, Path> verifiedDataPaths,
+        Map<Integer, Mc264DataClotTransfer.SourceCompileResult> compiledSources,
+        boolean sensitiveConsented,
+        boolean keepClientOnlyMods,
+        List<Path> localBaselineClots,
+        boolean allowSourceMods
+    ) throws IOException {
         List<SwapSlotSpec> slots = new ArrayList<>();
         List<Path> slotPaths = new ArrayList<>();
         List<ClotSummary> serverSummaries = new ArrayList<>();
@@ -1735,8 +2155,23 @@ public final class Mc264PackSync {
         for (int i = 0; i < appliedMods.size(); i++) {
             SyncModReport mod = appliedMods.get(i);
             boolean dataOnly = PackSyncCodec.ENTRY_KIND_DATA_ONLY.equals(mod.kind());
+            boolean isSource = PackSyncCodec.ENTRY_KIND_SOURCE.equals(mod.kind());
+            if (isSource && !allowSourceMods) {
+                throw new IllegalArgumentException(
+                    "Remote source mod '" + mod.id() + "' rejected: source mods are disabled or not consented."
+                );
+            }
+            Mc264DataClotTransfer.SourceCompileResult compiled =
+                (isSource && compiledSources != null) ? compiledSources.get(Integer.valueOf(i)) : null;
             final Path path;
             if (dataOnly && verifiedDataPaths != null && verifiedDataPaths.containsKey(Integer.valueOf(i))) {
+                path = verifiedDataPaths.get(Integer.valueOf(i)).toAbsolutePath().normalize();
+            } else if (isSource && compiled != null) {
+                if (!compiled.ok() || compiled.storePath() == null) {
+                    throw new IllegalArgumentException("Source mod '" + mod.id() + "' failed compilation.");
+                }
+                path = compiled.storePath().toAbsolutePath().normalize();
+            } else if (isSource && verifiedDataPaths != null && verifiedDataPaths.containsKey(Integer.valueOf(i))) {
                 path = verifiedDataPaths.get(Integer.valueOf(i)).toAbsolutePath().normalize();
             } else {
                 if (!mod.cached() || mod.clotPath().isEmpty()) {
@@ -1753,6 +2188,11 @@ public final class Mc264PackSync {
                 }
             }
             if (!seenServerPaths.add(path)) {
+                if (isSource) {
+                    throw new IllegalArgumentException(
+                        "Remote source mod '" + mod.id() + "' cannot share a .clot path with another server slot."
+                    );
+                }
                 // Two unlisted_binary entries may share one fused local .clot; mount it once.
                 continue;
             }
@@ -1777,6 +2217,42 @@ public final class Mc264PackSync {
                     unmatchedServerModIds.add(e.id());
                 }
             } else {
+                if (isSource) {
+                    if (summary.hasShaderCache()) {
+                        throw new IllegalArgumentException(
+                            "Remote source .clot '" + mod.id() + "' contains forbidden SECT_SHADER_CACHE."
+                        );
+                    }
+                    if (summary.mods().isEmpty()) {
+                        throw new IllegalArgumentException(
+                            "Remote source .clot '" + mod.id() + "' has an empty SECT_MOD_TABLE."
+                        );
+                    }
+                    long srcForbidden = TrustedServersStore.CAP_MIC | TrustedServersStore.CAP_FILES;
+                    if ((summary.unionCapsMask() & srcForbidden) != 0L) {
+                        throw new IllegalArgumentException(
+                            "Remote source .clot '" + mod.id() + "' declares forbidden Mic or Files capability."
+                        );
+                    }
+                    boolean foundTarget = false;
+                    for (ClotModEntry e : summary.mods()) {
+                        if (mod.id().equals(e.id()) && mod.version().equals(e.version())) {
+                            foundTarget = true;
+                            break;
+                        }
+                    }
+                    if (!foundTarget) {
+                        throw new IllegalArgumentException(
+                            "Remote source .clot '" + mod.id() + "' does not match expected id/version."
+                        );
+                    }
+                    long srcSens = summary.unionCapsMask() & TrustedServersStore.CAP_SENSITIVE_MASK;
+                    if (srcSens != 0L && (!sensitiveConsented || (srcSens & ~mod.capsMask()) != 0L)) {
+                        throw new IllegalArgumentException(
+                            "Remote source .clot '" + mod.id() + "' declares undeclared or unconsented sensitive capabilities."
+                        );
+                    }
+                }
                 if (summary.hasAnyBmod() && summary.mods().isEmpty()) {
                     throw new IllegalArgumentException(
                         "Remote .clot '" + mod.id() + "' with .bmod has an empty SECT_MOD_TABLE."
@@ -1792,7 +2268,9 @@ public final class Mc264PackSync {
                         "Remote .clot '" + mod.id() + "' requires unconsented sensitive capabilities."
                     );
                 }
-                boolean isLocalBaselineMatch = matchesLocalBaselineClot(
+                // Server-sent source mods are ALWAYS excluded from local_mod_ids (never read/write
+                // local config/<mod_id>.bcfg), even if their compiled .clot matches a baseline file.
+                boolean isLocalBaselineMatch = !isSource && matchesLocalBaselineClot(
                     path, summary.fileSize(), baselinePaths, baselineBySize, blake3Cache);
                 for (ClotModEntry e : summary.mods()) {
                     if (!MarrowServerConfigSync.isValidModCfgId(e.id())) {
@@ -1800,7 +2278,8 @@ public final class Mc264PackSync {
                             "Remote .clot '" + mod.id() + "' contains invalid mod_id '" + e.id() + "'."
                         );
                     }
-                    if (MarrowServerConfigSync.isDeniedOverlayModId(e.id())) {
+                    if (MarrowServerConfigSync.isDeniedOverlayModId(e.id())
+                        || (isSource && PackSyncCodec.isReservedRemoteModId(e.id()))) {
                         throw new IllegalArgumentException(
                             "Remote .clot '" + mod.id() + "' declares reserved mod_id '" + e.id() + "'."
                         );
@@ -1821,8 +2300,25 @@ public final class Mc264PackSync {
                 throw new IllegalArgumentException("Remote pack exceeds " + MAX_MOD_SLOTS + " server_mod_ids.");
             }
             int slot = slots.size();
-            long svcMask = mod.effectiveAllowedSvcMask(sensitiveConsented);
-            slots.add(new SwapSlotSpec(slot, path, Long.valueOf(svcMask), true, dataOnly));
+            final long svcMask;
+            if (isSource && compiled != null) {
+                long base = compiled.allowedSvcMask()
+                    & ~TrustedServersStore.SVC_BIT_ADMIN
+                    & ~TrustedServersStore.SVC_REMOTE_SENSITIVE_MASK;
+                if (sensitiveConsented && (mod.capsMask() & TrustedServersStore.CAP_SENSITIVE_MASK) != 0L) {
+                    long allowedIw = TrustedServersStore.SVC_BIT_INPUT_WRITE | TrustedServersStore.SVC_BIT_MENU_WRITE;
+                    base |= (compiled.sensitiveSvcMask() & mod.sensitiveSvcMask() & allowedIw);
+                }
+                svcMask = base;
+            } else if (isSource) {
+                long deniedSrcSvc = TrustedServersStore.SVC_BIT_ADMIN
+                    | TrustedServersStore.SVC_BIT_MIC
+                    | TrustedServersStore.SVC_BIT_FILES;
+                svcMask = mod.effectiveAllowedSvcMask(sensitiveConsented) & ~deniedSrcSvc;
+            } else {
+                svcMask = mod.effectiveAllowedSvcMask(sensitiveConsented);
+            }
+            slots.add(new SwapSlotSpec(slot, path, Long.valueOf(svcMask), true, dataOnly, isSource));
             slotPaths.add(path);
             serverSummaries.add(summary);
         }
@@ -2073,6 +2569,9 @@ public final class Mc264PackSync {
                 }
                 so.addProperty("is_server", remote && s.isServer());
                 so.addProperty("data_only", s.dataOnly());
+                if (remote && s.isSource()) {
+                    so.addProperty("is_source", true);
+                }
                 slotsArr.add(so);
             }
         }
@@ -2150,6 +2649,10 @@ public final class Mc264PackSync {
             || lower.contains("capabilit")
             || lower.contains("class_patches")
             || lower.contains("unlisted_binary")
+            || lower.contains("source mod")
+            || lower.contains("allow-source-mods")
+            || lower.contains("sandbox")
+            || lower.contains("blood toolchain")
             || lower.contains("url")
             || lower.contains("untrusted");
     }

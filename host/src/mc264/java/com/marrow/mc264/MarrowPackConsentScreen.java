@@ -54,6 +54,12 @@ public final class MarrowPackConsentScreen extends Screen {
     private static final int PROGRESS_BAR_H = 12;
     private static final String ALWAYS_TRUST_TOOLTIP_TEXT =
         "Auto-join this server when the exact registry pack and permissions match.";
+    static final String SOURCE_WARNING_LINE_1 =
+        "WARNING: Server-sent source compiles and runs native code on this PC.";
+    static final String SOURCE_WARNING_LINE_2 =
+        "Pre-alpha Blood is NOT a hard sandbox. Join only if you trust this server.";
+    static final String SOURCE_CONSENT_LABEL =
+        "I trust this server to compile and run native code (this join only)";
 
     /** Screen lifecycle mode. */
     public enum Mode {
@@ -79,11 +85,40 @@ public final class MarrowPackConsentScreen extends Screen {
         boolean showsButtonTooltips(boolean actionDispatched, boolean overlayActive) {
             return !overlayActive && this == PROMPT && !actionDispatched;
         }
+
+        /** Returns {@code true} when the Join button may be enabled for the current consent state. */
+        boolean canJoin(
+            boolean actionDispatched,
+            boolean hasSensitive,
+            boolean sensitiveConsented,
+            boolean hasSource,
+            boolean sourceConsented
+        ) {
+            return this == PROMPT
+                && !actionDispatched
+                && (!hasSensitive || sensitiveConsented)
+                && (!hasSource || sourceConsented);
+        }
+
+        /** Returns {@code true} when {@code Always Trust} may be shown (never for sensitive or source offers). */
+        boolean canShowAlwaysTrust(boolean allowAlwaysTrust, boolean hasSensitive, boolean hasSource) {
+            return this != ERROR && allowAlwaysTrust && !hasSensitive && !hasSource;
+        }
+
+        /** Returns {@code true} when {@code Always Trust} may be clicked (never for sensitive or source offers). */
+        boolean canAlwaysTrust(
+            boolean actionDispatched,
+            boolean allowAlwaysTrust,
+            boolean hasSensitive,
+            boolean hasSource
+        ) {
+            return this == PROMPT && !actionDispatched && allowAlwaysTrust && !hasSensitive && !hasSource;
+        }
     }
 
     /** User-action callbacks dispatched on the client main thread. */
     public interface Callbacks {
-        void onJoin(boolean keepClientOnlyMods, boolean sensitiveConsented, boolean alwaysTrust);
+        void onJoin(boolean keepClientOnlyMods, boolean sensitiveConsented, boolean sourceConsented, boolean alwaysTrust);
         void onCancel();
     }
 
@@ -98,6 +133,8 @@ public final class MarrowPackConsentScreen extends Screen {
     private boolean allowAlwaysTrust;
     private int retainableClientOnlyCount;
     private boolean keepClientOnlyMods = true;
+    private boolean hasSourceMods;
+    private boolean sourceConsented;
     private boolean sensitiveConsented;
     private String statusText = "Checking server modpack...";
     private int progressPct;
@@ -122,6 +159,7 @@ public final class MarrowPackConsentScreen extends Screen {
 
     private ModList modList;
     private Checkbox keepClientCheckbox;
+    private Checkbox sourceCheckbox;
     private Checkbox sensitiveCheckbox;
     private Button joinButton;
     private Button alwaysTrustButton;
@@ -153,8 +191,10 @@ public final class MarrowPackConsentScreen extends Screen {
         this.sensitiveCaps = plan.allSensitiveCaps();
         this.totalDownloadBytes = plan.totalDownloadBytes();
         this.totalSizeBytes = plan.totalSizeBytes();
-        this.allowAlwaysTrust = allowAlwaysTrust && this.sensitiveCaps.isEmpty();
+        this.hasSourceMods = plan.hasSourceMods();
+        this.allowAlwaysTrust = allowAlwaysTrust && this.sensitiveCaps.isEmpty() && !this.hasSourceMods;
         this.retainableClientOnlyCount = Math.max(0, retainableClientOnlyCount);
+        this.sourceConsented = false;
         this.sensitiveConsented = false;
         this.actionDispatched = false;
         this.errorText = "";
@@ -190,7 +230,8 @@ public final class MarrowPackConsentScreen extends Screen {
     @Override
     protected void init() {
         this.panelW = Math.max(260, Math.min(420, this.width - 24));
-        this.panelH = Math.max(190, Math.min(310, this.height - 20));
+        int maxPanelH = this.hasSourceMods ? 344 : 310;
+        this.panelH = Math.max(190, Math.min(maxPanelH, this.height - 20));
         this.panelX = (this.width - this.panelW) / 2;
         this.panelY = (this.height - this.panelH) / 2;
 
@@ -199,10 +240,23 @@ public final class MarrowPackConsentScreen extends Screen {
         int headerH = 34;
 
         boolean hasSensitive = !sensitiveCaps.isEmpty();
-        this.warnH = mode == Mode.ERROR ? 26 : (hasSensitive ? 22 : 0);
+        boolean hasSource = this.hasSourceMods;
+        if (mode == Mode.ERROR) {
+            this.warnH = 26;
+        } else if (hasSource && hasSensitive) {
+            this.warnH = 26 + 3 + 18;
+        } else if (hasSource) {
+            this.warnH = 26;
+        } else if (hasSensitive) {
+            this.warnH = 22;
+        } else {
+            this.warnH = 0;
+        }
         int checkboxH = Checkbox.getBoxSize(this.font);
         int checkboxRowH = Math.max(16, checkboxH + 2);
-        int checkboxesH = checkboxRowH + (hasSensitive ? checkboxRowH + 2 : 0);
+        int checkboxesH = checkboxRowH
+            + (hasSource ? checkboxRowH + 2 : 0)
+            + (hasSensitive ? checkboxRowH + 2 : 0);
         int progressBlockH = 24;
         int footerH = BTN_HEIGHT + 4;
 
@@ -227,6 +281,25 @@ public final class MarrowPackConsentScreen extends Screen {
             this.modList.addMod(mods.get(i), i);
         }
         this.addRenderableWidget(this.modList);
+
+        // Explicit per-join remote source-mod native-code consent checkbox (default OFF).
+        this.sourceCheckbox = null;
+        if (hasSource) {
+            this.sourceCheckbox = Checkbox.builder(
+                    Component.literal(SOURCE_CONSENT_LABEL),
+                    this.font
+                )
+                .pos(innerX, cursorY)
+                .maxWidth(innerW)
+                .selected(this.sourceConsented)
+                .onValueChange((cb, selected) -> {
+                    this.sourceConsented = selected;
+                    syncWidgetStates();
+                })
+                .build();
+            this.addRenderableWidget(this.sourceCheckbox);
+            cursorY += checkboxRowH + 2;
+        }
 
         // Explicit per-join sensitive capability consent checkbox (default OFF).
         this.sensitiveCheckbox = null;
@@ -274,12 +347,13 @@ public final class MarrowPackConsentScreen extends Screen {
                 .build();
             this.addRenderableWidget(this.cancelButton);
         } else {
-            boolean showTrust = this.allowAlwaysTrust && !hasSensitive;
+            boolean showTrust = mode.canShowAlwaysTrust(this.allowAlwaysTrust, hasSensitive, hasSource);
             int btnCount = showTrust ? 3 : 2;
             int btnW = (innerW - BTN_GAP * (btnCount - 1)) / btnCount;
             int bx = innerX;
 
-            this.joinButton = Button.builder(Component.literal("Join"), btn -> triggerJoin(false))
+            String joinLabel = hasSource ? "Compile & Join" : "Join";
+            this.joinButton = Button.builder(Component.literal(joinLabel), btn -> triggerJoin(false))
                 .bounds(bx, btnY, btnW, BTN_HEIGHT)
                 .build();
             this.addRenderableWidget(this.joinButton);
@@ -308,16 +382,20 @@ public final class MarrowPackConsentScreen extends Screen {
     private void syncWidgetStates() {
         boolean isPrompt = mode == Mode.PROMPT && !actionDispatched;
         boolean hasSensitive = !sensitiveCaps.isEmpty();
+        boolean hasSource = this.hasSourceMods;
         if (joinButton != null) {
-            joinButton.active = isPrompt && (!hasSensitive || sensitiveConsented);
+            joinButton.active = mode.canJoin(actionDispatched, hasSensitive, sensitiveConsented, hasSource, sourceConsented);
             joinButton.setVisible(mode != Mode.ERROR);
         }
         if (alwaysTrustButton != null) {
-            alwaysTrustButton.active = isPrompt && allowAlwaysTrust && !hasSensitive;
-            alwaysTrustButton.setVisible(allowAlwaysTrust && !hasSensitive && mode != Mode.ERROR);
+            alwaysTrustButton.active = mode.canAlwaysTrust(actionDispatched, allowAlwaysTrust, hasSensitive, hasSource);
+            alwaysTrustButton.setVisible(mode.canShowAlwaysTrust(allowAlwaysTrust, hasSensitive, hasSource));
         }
         if (keepClientCheckbox != null) {
             keepClientCheckbox.active = isPrompt;
+        }
+        if (sourceCheckbox != null) {
+            sourceCheckbox.active = isPrompt;
         }
         if (sensitiveCheckbox != null) {
             sensitiveCheckbox.active = isPrompt;
@@ -342,19 +420,25 @@ public final class MarrowPackConsentScreen extends Screen {
     }
 
     private void triggerJoin(boolean alwaysTrust) {
-        if (mode != Mode.PROMPT || actionDispatched || cancelDispatched) {
+        if (cancelDispatched) {
             return;
         }
         boolean hasSensitive = !sensitiveCaps.isEmpty();
-        if (hasSensitive && !sensitiveConsented) {
+        boolean hasSource = this.hasSourceMods;
+        if (!mode.canJoin(actionDispatched, hasSensitive, sensitiveConsented, hasSource, sourceConsented)) {
             return;
         }
-        if (alwaysTrust && (!allowAlwaysTrust || hasSensitive)) {
+        if (alwaysTrust && !mode.canAlwaysTrust(actionDispatched, allowAlwaysTrust, hasSensitive, hasSource)) {
             return;
         }
         actionDispatched = true;
         syncWidgetStates();
-        callbacks.onJoin(keepClientOnlyMods, hasSensitive && sensitiveConsented, alwaysTrust);
+        callbacks.onJoin(
+            keepClientOnlyMods,
+            hasSensitive && sensitiveConsented,
+            hasSource && sourceConsented,
+            alwaysTrust
+        );
     }
 
     private void triggerCancel() {
@@ -401,16 +485,27 @@ public final class MarrowPackConsentScreen extends Screen {
         // 3. Recessed well outer 1px bevel (ModList draws inside [wellX+1, wellY+1, wellW-2, wellH-2]).
         drawRecessedBox(g, wellX, wellY, wellW, wellH, COL_WELL);
 
-        // 4. Sensitive-capability warning strip or error banner.
+        // 4. Error banner, remote source-mod native-code warning, and/or sensitive-capability strip.
         if (mode == Mode.ERROR && warnH > 0) {
             drawBorderedStrip(g, wellX, warnY, wellW, warnH, COL_ERR_BG, COL_ERR);
             String msg = ellipsize(errorText, wellW - 10);
             g.text(this.font, msg, wellX + 5, warnY + (warnH - this.font.lineHeight) / 2, COL_ERR, true);
-        } else if (!sensitiveCaps.isEmpty() && warnH > 0) {
-            drawBorderedStrip(g, wellX, warnY, wellW, warnH, COL_WARN_BG, COL_WARN);
-            String warn = "Sensitive access requested: " + String.join(", ", sensitiveCaps);
-            g.text(this.font, ellipsize(warn, wellW - 10), wellX + 5,
-                warnY + (warnH - this.font.lineHeight) / 2, COL_WARN, true);
+        } else if (warnH > 0) {
+            int wy = warnY;
+            if (hasSourceMods) {
+                int srcH = 26;
+                drawBorderedStrip(g, wellX, wy, wellW, srcH, COL_ERR_BG, COL_ERR);
+                g.text(this.font, ellipsize(SOURCE_WARNING_LINE_1, wellW - 10), wellX + 5, wy + 3, COL_ERR, true);
+                g.text(this.font, ellipsize(SOURCE_WARNING_LINE_2, wellW - 10), wellX + 5, wy + 14, COL_WARN, true);
+                wy += srcH + 3;
+            }
+            if (!sensitiveCaps.isEmpty()) {
+                int sensH = hasSourceMods ? 18 : warnH;
+                drawBorderedStrip(g, wellX, wy, wellW, sensH, COL_WARN_BG, COL_WARN);
+                String warn = "Sensitive access requested: " + String.join(", ", sensitiveCaps);
+                g.text(this.font, ellipsize(warn, wellW - 10), wellX + 5,
+                    wy + (sensH - this.font.lineHeight) / 2, COL_WARN, true);
+            }
         }
 
         boolean overlayActive = hasActiveOverlay(this.minecraft);
@@ -445,10 +540,21 @@ public final class MarrowPackConsentScreen extends Screen {
                 }
             }
         } else if (mode == Mode.PROMPT) {
-            String note = (!sensitiveCaps.isEmpty() && !sensitiveConsented)
-                ? "Check the box above to approve sensitive permissions before joining."
-                : "Mods swap in memory with no restart and revert when you disconnect.";
-            int noteColor = (!sensitiveCaps.isEmpty() && !sensitiveConsented) ? COL_WARN : COL_INK_MUTED;
+            final String note;
+            final int noteColor;
+            if (hasSourceMods && !sourceConsented) {
+                note = "Check the box above to approve compiling and running server source.";
+                noteColor = COL_ERR;
+            } else if (!sensitiveCaps.isEmpty() && !sensitiveConsented) {
+                note = "Check the box above to approve sensitive permissions before joining.";
+                noteColor = COL_WARN;
+            } else if (hasSourceMods) {
+                note = "Source mods require approval every join and cannot use Always Trust.";
+                noteColor = COL_WARN;
+            } else {
+                note = "Mods swap in memory with no restart and revert when you disconnect.";
+                noteColor = COL_INK_MUTED;
+            }
             g.text(this.font, ellipsize(note, wellW), wellX, progressY + 6, noteColor, true);
         }
 
@@ -608,19 +714,22 @@ public final class MarrowPackConsentScreen extends Screen {
                 g.fill(rx - 2, ry - 1, rx + rw + 2, ry + rh + 1, COL_ROW_ALT);
             }
 
+            boolean isSource = PackSyncCodec.ENTRY_KIND_SOURCE.equals(mod.kind());
             String kindTag = switch (mod.kind()) {
                 case PackSyncCodec.ENTRY_KIND_REGISTRY -> "[REGISTRY]";
                 case PackSyncCodec.ENTRY_KIND_DATA_ONLY -> "[DATA ONLY]";
                 case PackSyncCodec.ENTRY_KIND_UNLISTED_BINARY -> "[LOCAL]";
+                case PackSyncCodec.ENTRY_KIND_SOURCE -> "[SOURCE]";
                 default -> "[" + mod.kind() + "]";
             };
             String sizeTag = mod.cached() ? "cached" : Mc264PackSync.formatBytes(mod.size());
             int sizeColor = mod.cached() ? COL_OK : COL_INK_SEC;
+            int kindColor = isSource ? COL_ERR : COL_INK_MUTED;
             int sizeW = font.width(sizeTag);
             int kindW = font.width(kindTag);
             int rightX = rx + rw - 2;
             g.text(font, sizeTag, rightX - sizeW, ry + 1, sizeColor, true);
-            g.text(font, kindTag, rightX - sizeW - 6 - kindW, ry + 1, COL_INK_MUTED, true);
+            g.text(font, kindTag, rightX - sizeW - 6 - kindW, ry + 1, kindColor, true);
 
             int leftMax = Math.max(24, rw - sizeW - kindW - 14);
             String title = mod.name() + " v" + mod.version();
@@ -649,6 +758,11 @@ public final class MarrowPackConsentScreen extends Screen {
                         g.text(font, ellipsize(" | " + rest, line2Max - sw), rx + 2 + sw, line2Y, COL_INK_MUTED, true);
                     }
                 }
+            } else if (isSource) {
+                String srcLine = mod.caps().isEmpty()
+                    ? "Compiles native code locally (server-sent source)"
+                    : ("Compiles native code | Caps: " + String.join(", ", mod.caps()));
+                g.text(font, ellipsize(srcLine, line2Max), rx + 2, line2Y, COL_WARN, true);
             } else if (mod.caps().isEmpty()) {
                 g.text(font, "Caps: none", rx + 2, line2Y, COL_INK_MUTED, true);
             } else {

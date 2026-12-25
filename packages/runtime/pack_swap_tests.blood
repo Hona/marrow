@@ -2986,8 +2986,26 @@ test "pack_swap_client_config_partial_overlap_and_spoof_rejection" {
             let j_dup_slot: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_dup)},\"is_server\":true,\"data_only\":false}]}"
             assert rt_pack_swap_begin_with(mut c_sl[0u64], j_dup_slot, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
 
-            // Partial-overlap swap: arcana is locally matched, evil is server-pushed.
-            let j_rem: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\",\"evil\"],\"local_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_evil)},\"is_server\":true,\"data_only\":false}]}"
+            // Path B source-mod slots (is_source: true) are strictly excluded from local_mod_ids,
+            // disallowed in baseline / non-server / data_only slots, reject duplicate is_source,
+            // and reject MIC / FILES service bits.
+            let j_src_local: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false,\"is_source\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_local, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_src_base: str = "{\"mode\":\"baseline\",\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":false,\"data_only\":false,\"is_source\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_base, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_src_nonsrv: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":false,\"data_only\":false,\"is_source\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_nonsrv, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_src_do: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":true,\"is_source\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_do, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_src_dup: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false,\"is_source\":true,\"is_source\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_dup, pst_ample_budget()) == CTL_ERR_INVALID
+            let j_src_mic: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"allowed_svc_mask_hex\":\"0x4000\",\"is_server\":true,\"data_only\":false,\"is_source\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_mic, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_src_files: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"allowed_svc_mask_hex\":\"0x8000\",\"is_server\":true,\"data_only\":false,\"is_source\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_src_files, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+
+            // Partial-overlap swap: arcana is locally matched, evil is a server-sent source mod (isolated from config/evil.bcfg).
+            let j_rem: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\",\"evil\"],\"local_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_evil)},\"is_server\":true,\"data_only\":false,\"is_source\":true}]}"
             assert rt_pack_swap_begin_with(mut c_sl[0u64], j_rem, pst_ample_budget()) == CTL_OK
 
             // Queued MCS1 SNAPSHOT applied between swap_begin and swap_commit skips arcana.reduce_flashes

@@ -6581,7 +6581,14 @@ priv fn emit_and_build_fused_bmod(
     let abs_out: str = pjoin_os(abs_ws, out_name)
     let cache_root: str = fuse_cache_root()
 
-    let abs_blood: str = fuse_cache_resolve_tool(find_blood_exe())
+    let abs_blood: str = if sandbox {
+        match sync_resolve_blood_exe() {
+            .Ok { value } => move value,
+            .Err { .. } => fuse_cache_resolve_tool(find_blood_exe()),
+        }
+    } else {
+        fuse_cache_resolve_tool(find_blood_exe())
+    }
     let owns_db: bool = db_dir.len() == 0u64
     let db: str = if owns_db {
         let salt: u64 = std.hash.xxh64(abs_ws, prim.CANONICAL_SEED) ^ std.sys.Clock.now()

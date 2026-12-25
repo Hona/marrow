@@ -78,6 +78,12 @@ public final class PackSyncCodec {
 
     public static final int MPS1_MAX_MANIFEST_JSON_BYTES = 262_144;
     public static final int MPS1_MAX_ENTRIES = 256;
+    /** Offset added to a {@code source} manifest entry index ({@code 0..255}) to address its optional {@code assets.zip} in {@code DATA_REQ}/{@code DATA_CHUNK}. */
+    public static final int MPS1_SOURCE_ASSETS_ENTRY_OFFSET = MPS1_MAX_ENTRIES;
+    /** Exclusive upper bound for {@code DATA_REQ}/{@code DATA_CHUNK} {@code entry_idx} ({@code 0..255} primary, {@code 256..511} source assets). */
+    public static final int MPS1_MAX_DATA_SLOTS = MPS1_MAX_ENTRIES * 2;
+    /** Maximum number of capability names in a {@code source} manifest entry's optional {@code caps} array. */
+    public static final int MPS1_MAX_SOURCE_CAPS = 32;
     public static final int MPS1_MAX_TARGET_BYTES = 255;
     public static final int MPS1_MAX_TARGETS_PER_ENTRY = 32;
     public static final int MPS1_MAX_SERVER_NAME_CHARS = 128;
@@ -114,6 +120,48 @@ public final class PackSyncCodec {
     public static final String ENTRY_KIND_REGISTRY = "registry";
     public static final String ENTRY_KIND_DATA_ONLY = "data_only";
     public static final String ENTRY_KIND_UNLISTED_BINARY = "unlisted_binary";
+    public static final String ENTRY_KIND_SOURCE = "source";
+
+    private static final Set<String> SOURCE_ALLOWED_CAP_NAMES = Set.of(
+        "Render", "WorldRead", "WorldWrite", "Input", "Hud", "Assets", "Net",
+        "Gen", "Machine", "Save", "Audio", "Cache", "InputWrite", "MenuWrite"
+    );
+    private static final Set<String> RESERVED_REMOTE_MOD_IDS = Set.of(
+        "marrow", "marrow-server-sync", "ui", "shader", "hud", "agent",
+        "bloodstream", "vessel", "dev", "fuzz", "runtime", "host",
+        "game_dir", "world_dir", "clot_path"
+    );
+    private static final Set<String> WINDOWS_RESERVED_NAMES = Set.of(
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+    );
+
+    /** Maps a {@code source} manifest entry index ({@code 0..255}) to its companion {@code assets.zip} {@code DATA_REQ} slot ({@code 256..511}). */
+    public static int sourceAssetsEntryIdx(int manifestEntryIdx) {
+        if (manifestEntryIdx < 0 || manifestEntryIdx >= MPS1_MAX_ENTRIES) {
+            throw new IllegalArgumentException("Manifest entry index out of range: " + manifestEntryIdx);
+        }
+        return manifestEntryIdx + MPS1_SOURCE_ASSETS_ENTRY_OFFSET;
+    }
+
+    /** Returns {@code true} when {@code dataEntryIdx} addresses a {@code source} entry's companion {@code assets.zip}. */
+    public static boolean isSourceAssetsEntryIdx(int dataEntryIdx) {
+        return dataEntryIdx >= MPS1_SOURCE_ASSETS_ENTRY_OFFSET && dataEntryIdx < MPS1_MAX_DATA_SLOTS;
+    }
+
+    /** Returns {@code true} when {@code id} is a reserved or client-owned namespace denied to remote source mods. */
+    public static boolean isReservedRemoteModId(String id) {
+        if (id == null) {
+            return true;
+        }
+        return RESERVED_REMOTE_MOD_IDS.contains(id) || id.startsWith("clot_path");
+    }
+
+    /** Returns {@code true} when {@code capName} is a canonical capability permitted on a {@code source} entry. */
+    public static boolean isAllowedSourceCapName(String capName) {
+        return capName != null && SOURCE_ALLOWED_CAP_NAMES.contains(capName);
+    }
 
     // --- MCS1 (marrow:cfg_sync) ---
     // Prefixed MCS1_CFG_* to mirror wire/lib.blood and stay distinct from ChunkSnapshotCodec
@@ -209,7 +257,11 @@ public final class PackSyncCodec {
         Map<String, String> targetBlake3,
         String blake3,
         int size,
-        String requiredPackHash
+        String requiredPackHash,
+        String assetsBlake3,
+        int assetsSize,
+        boolean hasCaps,
+        List<String> caps
     ) {
         public ManifestEntry {
             Objects.requireNonNull(kind, "kind");
@@ -220,6 +272,19 @@ public final class PackSyncCodec {
             } else {
                 targetBlake3 = Collections.unmodifiableMap(new LinkedHashMap<>(targetBlake3));
             }
+            caps = (caps == null || caps.isEmpty()) ? List.of() : List.copyOf(caps);
+        }
+
+        public ManifestEntry(
+            String kind,
+            String id,
+            String version,
+            Map<String, String> targetBlake3,
+            String blake3,
+            int size,
+            String requiredPackHash
+        ) {
+            this(kind, id, version, targetBlake3, blake3, size, requiredPackHash, null, 0, false, List.of());
         }
 
         public static ManifestEntry registry(String id, String version, Map<String, String> targetBlake3) {
@@ -232,6 +297,41 @@ public final class PackSyncCodec {
 
         public static ManifestEntry unlistedBinary(String id, String version, String requiredPackHash) {
             return new ManifestEntry(ENTRY_KIND_UNLISTED_BINARY, id, version, Map.of(), null, 0, requiredPackHash);
+        }
+
+        /** Creates a Path B {@code source} entry without a companion {@code assets.zip} or explicit {@code caps}. */
+        public static ManifestEntry source(String id, String version, String blake3, int size) {
+            return new ManifestEntry(ENTRY_KIND_SOURCE, id, version, Map.of(), blake3, size, null, null, 0, false, List.of());
+        }
+
+        /**
+         * Creates a Path B {@code source} entry with optional companion {@code assets.zip}
+         * ({@code assetsBlake3}/{@code assetsSize}) and optional declared {@code caps}
+         * ({@code null} means omitted; an empty list declares strictly zero capabilities).
+         */
+        public static ManifestEntry source(
+            String id,
+            String version,
+            String blake3,
+            int size,
+            String assetsBlake3,
+            int assetsSize,
+            List<String> caps
+        ) {
+            return new ManifestEntry(
+                ENTRY_KIND_SOURCE, id, version, Map.of(), blake3, size, null,
+                assetsBlake3, assetsSize, caps != null, caps != null ? caps : List.of()
+            );
+        }
+
+        /** Returns {@code true} when this {@code source} entry declares a companion {@code assets.zip}. */
+        public boolean hasAssets() {
+            return assetsBlake3 != null && !assetsBlake3.isEmpty() && assetsSize > 0;
+        }
+
+        /** Returns the total streamed byte length ({@code size} plus optional {@code assetsSize}). */
+        public long totalTransferBytes() {
+            return (long) size + (hasAssets() ? (long) assetsSize : 0L);
         }
     }
 
@@ -248,6 +348,16 @@ public final class PackSyncCodec {
             packId = packId != null ? packId : "";
             packVersion = packVersion != null ? packVersion : "";
             entries = entries != null ? List.copyOf(entries) : List.of();
+        }
+
+        /** Returns {@code true} when any entry in this manifest has kind {@link #ENTRY_KIND_SOURCE}. */
+        public boolean hasSourceEntries() {
+            for (ManifestEntry e : entries) {
+                if (ENTRY_KIND_SOURCE.equals(e.kind())) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -585,7 +695,7 @@ public final class PackSyncCodec {
 
     /** Encodes a C2S {@code MPS1} {@code DATA_REQ} frame (18 B). */
     public static byte[] encodeDataReq(int nonce, int entryIdx, int offset) {
-        if (entryIdx < 0 || entryIdx >= MPS1_MAX_ENTRIES) {
+        if (entryIdx < 0 || entryIdx >= MPS1_MAX_DATA_SLOTS) {
             throw new IllegalArgumentException("MPS1 DATA_REQ entryIdx out of range: " + entryIdx);
         }
         if (offset < 0 || offset >= MPS1_MAX_DATA_ENTRY_BYTES) {
@@ -602,7 +712,7 @@ public final class PackSyncCodec {
 
     /** Encodes an S2C {@code MPS1} {@code DATA_CHUNK} frame. */
     public static byte[] encodeDataChunk(int nonce, int entryIdx, int offset, int totalSize, byte[] src, int srcOff, int chunkLen) {
-        if (entryIdx < 0 || entryIdx >= MPS1_MAX_ENTRIES) {
+        if (entryIdx < 0 || entryIdx >= MPS1_MAX_DATA_SLOTS) {
             throw new IllegalArgumentException("MPS1 DATA_CHUNK entryIdx out of range: " + entryIdx);
         }
         if (totalSize < 1 || totalSize > MPS1_MAX_DATA_ENTRY_BYTES) {
@@ -811,7 +921,7 @@ public final class PackSyncCodec {
         int nonce = bb.getInt(8);
         int entryIdx = Short.toUnsignedInt(bb.getShort(12));
         long offset = Integer.toUnsignedLong(bb.getInt(14));
-        if (entryIdx >= MPS1_MAX_ENTRIES) {
+        if (entryIdx >= MPS1_MAX_DATA_SLOTS) {
             throw new IllegalArgumentException("MPS1 DATA_REQ entry_idx out of range: " + entryIdx);
         }
         if (offset >= MPS1_MAX_DATA_ENTRY_BYTES) {
@@ -829,7 +939,7 @@ public final class PackSyncCodec {
         long offset = Integer.toUnsignedLong(bb.getInt(14));
         long totalSize = Integer.toUnsignedLong(bb.getInt(18));
         long chunkLen = Integer.toUnsignedLong(bb.getInt(22));
-        if (entryIdx >= MPS1_MAX_ENTRIES) {
+        if (entryIdx >= MPS1_MAX_DATA_SLOTS) {
             throw new IllegalArgumentException("MPS1 DATA_CHUNK entry_idx out of range: " + entryIdx);
         }
         if (totalSize < 1L || totalSize > MPS1_MAX_DATA_ENTRY_BYTES) {
@@ -1136,6 +1246,83 @@ public final class PackSyncCodec {
                     }
                     entries.add(ManifestEntry.unlistedBinary(id, version, reqHash.toLowerCase(Locale.ROOT)));
                 }
+                case ENTRY_KIND_SOURCE -> {
+                    if (isReservedRemoteModId(id) || WINDOWS_RESERVED_NAMES.contains(id)) {
+                        throw new IllegalArgumentException("Reserved or forbidden source entry id: " + id);
+                    }
+                    for (Object k : em.keySet()) {
+                        String key = (String) k;
+                        if ("needs_pc_access".equals(key)) {
+                            throw new IllegalArgumentException("Forbidden source entry key: needs_pc_access");
+                        }
+                        if (!"kind".equals(key) && !"id".equals(key) && !"version".equals(key)
+                            && !"blake3".equals(key) && !"size".equals(key)
+                            && !"assets_blake3".equals(key) && !"assets_size".equals(key)
+                            && !"caps".equals(key)) {
+                            throw new IllegalArgumentException("Unknown source entry key: " + key);
+                        }
+                    }
+                    String blake3 = requireString(em, "blake3");
+                    if (!isHexOfLength(blake3, 64)) {
+                        throw new IllegalArgumentException("Invalid source blake3 for '" + id + "'");
+                    }
+                    long size = requireLong(em, "size");
+                    if (size < 1L || size > MPS1_MAX_DATA_ENTRY_BYTES) {
+                        throw new IllegalArgumentException("source size out of range for '" + id + "': " + size);
+                    }
+                    if (size > MPS1_MAX_DATA_TOTAL_BYTES - totalDataBytes) {
+                        throw new IllegalArgumentException("Total streamed data_only/source size exceeds " + MPS1_MAX_DATA_TOTAL_BYTES + " bytes");
+                    }
+                    totalDataBytes += size;
+                    boolean hasAb3 = em.containsKey("assets_blake3");
+                    boolean hasAsz = em.containsKey("assets_size");
+                    if (hasAb3 != hasAsz) {
+                        throw new IllegalArgumentException("source entry '" + id + "' must provide assets_blake3 and assets_size together");
+                    }
+                    String assetsB3 = null;
+                    int assetsSz = 0;
+                    if (hasAb3) {
+                        String rawAb3 = requireString(em, "assets_blake3");
+                        if (!isHexOfLength(rawAb3, 64)) {
+                            throw new IllegalArgumentException("Invalid source assets_blake3 for '" + id + "'");
+                        }
+                        long rawAsz = requireLong(em, "assets_size");
+                        if (rawAsz < 1L || rawAsz > MPS1_MAX_DATA_ENTRY_BYTES) {
+                            throw new IllegalArgumentException("source assets_size out of range for '" + id + "': " + rawAsz);
+                        }
+                        if (rawAsz > MPS1_MAX_DATA_TOTAL_BYTES - totalDataBytes) {
+                            throw new IllegalArgumentException("Total streamed data_only/source size exceeds " + MPS1_MAX_DATA_TOTAL_BYTES + " bytes");
+                        }
+                        totalDataBytes += rawAsz;
+                        assetsB3 = rawAb3.toLowerCase(Locale.ROOT);
+                        assetsSz = (int) rawAsz;
+                    }
+                    List<String> caps = null;
+                    if (em.containsKey("caps")) {
+                        Object rawCaps = em.get("caps");
+                        if (!(rawCaps instanceof List<?> cl)) {
+                            throw new IllegalArgumentException("source caps must be an array for '" + id + "'");
+                        }
+                        if (cl.size() > MPS1_MAX_SOURCE_CAPS) {
+                            throw new IllegalArgumentException("source caps exceeds " + MPS1_MAX_SOURCE_CAPS + " entries for '" + id + "'");
+                        }
+                        ArrayList<String> parsedCaps = new ArrayList<>(cl.size());
+                        HashSet<String> seenCaps = new HashSet<>(cl.size() * 2 + 1);
+                        for (Object ce : cl) {
+                            if (!(ce instanceof String cs) || !isAllowedSourceCapName(cs)) {
+                                throw new IllegalArgumentException("Forbidden or unknown source capability for '" + id + "'");
+                            }
+                            if (!seenCaps.add(cs)) {
+                                throw new IllegalArgumentException("Duplicate source capability '" + cs + "' for '" + id + "'");
+                            }
+                            parsedCaps.add(cs);
+                        }
+                        caps = parsedCaps;
+                    }
+                    entries.add(ManifestEntry.source(
+                        id, version, blake3.toLowerCase(Locale.ROOT), (int) size, assetsB3, assetsSz, caps
+                    ));
+                }
                 default -> throw new IllegalArgumentException("Unsupported manifest entry kind: " + kind);
             }
         }
@@ -1197,6 +1384,26 @@ public final class PackSyncCodec {
                 case ENTRY_KIND_UNLISTED_BINARY -> {
                     sb.append(",\"required_pack_hash\":");
                     appendJsonString(sb, e.requiredPackHash());
+                }
+                case ENTRY_KIND_SOURCE -> {
+                    sb.append(",\"blake3\":");
+                    appendJsonString(sb, e.blake3());
+                    sb.append(",\"size\":").append(e.size());
+                    if ((e.assetsBlake3() != null && !e.assetsBlake3().isEmpty()) || e.assetsSize() != 0) {
+                        sb.append(",\"assets_blake3\":");
+                        appendJsonString(sb, e.assetsBlake3());
+                        sb.append(",\"assets_size\":").append(e.assetsSize());
+                    }
+                    if (e.hasCaps()) {
+                        sb.append(",\"caps\":[");
+                        for (int ci = 0; ci < e.caps().size(); ci++) {
+                            if (ci > 0) {
+                                sb.append(',');
+                            }
+                            appendJsonString(sb, e.caps().get(ci));
+                        }
+                        sb.append(']');
+                    }
                 }
                 default -> throw new IllegalArgumentException("Unsupported manifest entry kind: " + e.kind());
             }

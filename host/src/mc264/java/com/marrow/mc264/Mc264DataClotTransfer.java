@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PackSyncCodec;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -126,7 +128,7 @@ public final class Mc264DataClotTransfer {
             Objects.requireNonNull(id, "id");
             Objects.requireNonNull(path, "path");
             Objects.requireNonNull(blake3Hex, "blake3Hex");
-            if (entryIdx < 0 || entryIdx >= PackSyncCodec.MPS1_MAX_ENTRIES) {
+            if (entryIdx < 0 || entryIdx >= PackSyncCodec.MPS1_MAX_DATA_SLOTS) {
                 throw new IllegalArgumentException("entryIdx out of range: " + entryIdx);
             }
             if (size <= 0 || size > MAX_ENTRY_BYTES) {
@@ -340,23 +342,35 @@ public final class Mc264DataClotTransfer {
         }
     }
 
-    /** One uncached Path A.5 {@code data_only} entry queued for client download. */
-    public record PendingEntry(int entryIdx, String id, String version, String blake3Hex, int expectedSize) {
+    /** Role of one streamed {@code DATA_REQ}/{@code DATA_CHUNK} payload. */
+    public enum EntryRole {
+        DATA_ONLY,
+        SOURCE_CODE,
+        SOURCE_ASSETS
+    }
+
+    /** One uncached Path A.5 {@code data_only} or Path B {@code source} archive queued for client download. */
+    public record PendingEntry(int entryIdx, String id, String version, String blake3Hex, int expectedSize, EntryRole role) {
         public PendingEntry {
             Objects.requireNonNull(id, "id");
             Objects.requireNonNull(version, "version");
             Objects.requireNonNull(blake3Hex, "blake3Hex");
-            if (entryIdx < 0 || entryIdx >= PackSyncCodec.MPS1_MAX_ENTRIES) {
+            role = role != null ? role : EntryRole.DATA_ONLY;
+            if (entryIdx < 0 || entryIdx >= PackSyncCodec.MPS1_MAX_DATA_SLOTS) {
                 throw new IllegalArgumentException("entryIdx out of range: " + entryIdx);
             }
             if (expectedSize <= 0 || expectedSize > MAX_ENTRY_BYTES) {
-                throw new IllegalArgumentException("data_only entry exceeds 32 MiB limit: " + expectedSize);
+                throw new IllegalArgumentException("streamed entry exceeds 32 MiB limit: " + expectedSize);
             }
             String norm = blake3Hex.toLowerCase(Locale.ROOT);
             if (!isLowerHex64(norm)) {
-                throw new IllegalArgumentException("invalid data_only blake3 digest for " + id);
+                throw new IllegalArgumentException("invalid blake3 digest for " + id);
             }
             blake3Hex = norm;
+        }
+
+        public PendingEntry(int entryIdx, String id, String version, String blake3Hex, int expectedSize) {
+            this(entryIdx, id, version, blake3Hex, expectedSize, EntryRole.DATA_ONLY);
         }
     }
 
@@ -480,7 +494,12 @@ public final class Mc264DataClotTransfer {
             try {
                 if (currentChannel == null) {
                     Files.createDirectories(tempDir);
-                    currentTempFile = Files.createTempFile(tempDir, "marrow-data-", ".clot.part");
+                    String suffix = switch (cur.role()) {
+                        case DATA_ONLY -> ".clot.part";
+                        case SOURCE_CODE -> ".marrow.part";
+                        case SOURCE_ASSETS -> ".zip.part";
+                    };
+                    currentTempFile = Files.createTempFile(tempDir, "marrow-data-", suffix);
                     trackedTempFiles.add(currentTempFile);
                     currentChannel = FileChannel.open(
                         currentTempFile,
@@ -529,10 +548,16 @@ public final class Mc264DataClotTransfer {
          * and advances to the next entry.
          */
         public synchronized NextRequest markEntryVerified(int entryIdx, Path tempFile) {
-            if (tempFile != null) {
-                trackedTempFiles.remove(tempFile);
-                deleteQuietly(tempFile);
-            }
+            releaseTempFile(tempFile);
+            return markEntryStaged(entryIdx);
+        }
+
+        /**
+         * Advances past a completed entry while retaining its temporary file in
+         * {@link #trackedTempFiles} until {@link #releaseTempFile(Path)} or {@link #close()}
+         * (used while fetching a {@code source} mod's companion {@code assets.zip}).
+         */
+        public synchronized NextRequest markEntryStaged(int entryIdx) {
             if (closed || !awaitingVerify || cursor >= entries.size()) {
                 return null;
             }
@@ -543,6 +568,14 @@ public final class Mc264DataClotTransfer {
             cursor++;
             currentReceived = 0;
             return nextRequest();
+        }
+
+        /** Removes {@code tempFile} from tracking and deletes it if still present. */
+        public synchronized void releaseTempFile(Path tempFile) {
+            if (tempFile != null) {
+                trackedTempFiles.remove(tempFile);
+                deleteQuietly(tempFile);
+            }
         }
 
         @Override
@@ -727,6 +760,365 @@ public final class Mc264DataClotTransfer {
         }
     }
 
+    /** Result of running {@code marrow sync --compile-source ... --allow-source-mods --store --json}. */
+    public record SourceCompileResult(
+        boolean ok,
+        String id,
+        String version,
+        Path storePath,
+        String sourceBlake3,
+        String assetsBlake3,
+        String clotBlake3,
+        long clotSize,
+        boolean cached,
+        long capsMask,
+        long allowedSvcMask,
+        long sensitiveSvcMask,
+        List<String> caps,
+        List<String> sensitiveCaps,
+        String error
+    ) {
+        public SourceCompileResult {
+            caps = caps != null ? List.copyOf(caps) : List.of();
+            sensitiveCaps = sensitiveCaps != null ? List.copyOf(sensitiveCaps) : List.of();
+        }
+
+        static SourceCompileResult fail(String error) {
+            return new SourceCompileResult(
+                false, "", "", null, "", "", "", 0L, false, 0L, 0L, 0L, List.of(), List.of(), error
+            );
+        }
+    }
+
+    /**
+     * Strips {@code MARROW_TOKEN} and {@code MARROW_*_TOKEN} (case-insensitive) from {@code env},
+     * enforces offline local-toolchain and silent-audio settings ({@code BLOOD_OFFLINE=1},
+     * {@code BLOOD_TOOLCHAIN_AUTO=0}, {@code BLOOD_TOOLCHAIN=local}, {@code ALSOFT_DRIVERS=null}),
+     * and pins {@code MARROW_BLOOD} when {@code bloodExe} is non-null.
+     */
+    public static void sanitizeSandboxProcessEnv(Map<String, String> env, Path bloodExe) {
+        Objects.requireNonNull(env, "env");
+        env.keySet().removeIf(k -> {
+            if (k == null) {
+                return true;
+            }
+            String lo = k.toLowerCase(Locale.ROOT);
+            return "marrow_token".equals(lo)
+                || (lo.startsWith("marrow_") && lo.endsWith("_token"))
+                || "blood_offline".equals(lo)
+                || "blood_toolchain_auto".equals(lo)
+                || "blood_toolchain".equals(lo)
+                || "alsoft_drivers".equals(lo)
+                || (bloodExe != null && "marrow_blood".equals(lo));
+        });
+        env.put("BLOOD_OFFLINE", "1");
+        env.put("BLOOD_TOOLCHAIN_AUTO", "0");
+        env.put("BLOOD_TOOLCHAIN", "local");
+        env.put("ALSOFT_DRIVERS", "null");
+        if (bloodExe != null) {
+            env.put("MARROW_BLOOD", bloodExe.toAbsolutePath().normalize().toString());
+        }
+    }
+
+    /** Builds the argv-only command for {@code marrow sync --compile-source}. */
+    public static List<String> buildCompileSourceCommand(
+        Path cliExe,
+        Path sourceFile,
+        String sourceBlake3,
+        String id,
+        String version,
+        Path assetsFile,
+        String assetsBlake3,
+        Long declaredCapsMask,
+        boolean allowInputWrite
+    ) {
+        Objects.requireNonNull(cliExe, "cliExe");
+        Objects.requireNonNull(sourceFile, "sourceFile");
+        String srcB3 = Objects.requireNonNull(sourceBlake3, "sourceBlake3").toLowerCase(Locale.ROOT);
+        if (!isLowerHex64(srcB3)) {
+            throw new IllegalArgumentException("Invalid 64-hex source blake3 digest");
+        }
+        if (!PackSyncCodec.isValidModId(id) || PackSyncCodec.isReservedRemoteModId(id)) {
+            throw new IllegalArgumentException("Invalid or reserved source mod id");
+        }
+        if (!PackSyncCodec.isValidSemVer(version)) {
+            throw new IllegalArgumentException("Invalid source mod SemVer version");
+        }
+        boolean hasAssets = assetsFile != null || (assetsBlake3 != null && !assetsBlake3.isEmpty());
+        String ab3 = "";
+        if (hasAssets) {
+            if (assetsFile == null || assetsBlake3 == null) {
+                throw new IllegalArgumentException("assetsFile and assetsBlake3 must be provided together");
+            }
+            ab3 = assetsBlake3.toLowerCase(Locale.ROOT);
+            if (!isLowerHex64(ab3)) {
+                throw new IllegalArgumentException("Invalid 64-hex assets blake3 digest");
+            }
+        }
+        List<String> argv = new ArrayList<>(20);
+        argv.add(cliExe.toAbsolutePath().normalize().toString());
+        argv.add("sync");
+        argv.add("--compile-source");
+        argv.add(sourceFile.toAbsolutePath().normalize().toString());
+        argv.add("--blake3");
+        argv.add(srcB3);
+        argv.add("--allow-source-mods");
+        argv.add("--id");
+        argv.add(id);
+        argv.add("--version");
+        argv.add(version);
+        if (hasAssets) {
+            argv.add("--assets");
+            argv.add(assetsFile.toAbsolutePath().normalize().toString());
+            argv.add("--assets-blake3");
+            argv.add(ab3);
+        }
+        if (declaredCapsMask != null) {
+            argv.add("--declared-caps");
+            argv.add(TrustedServersStore.formatHexMask(declaredCapsMask.longValue()));
+        }
+        if (allowInputWrite) {
+            argv.add("--allow-input-write");
+        }
+        argv.add("--store");
+        argv.add("--json");
+        return List.copyOf(argv);
+    }
+
+    /** Strictly parses and policy-checks the final NDJSON {@code result} from {@code marrow sync --compile-source}. */
+    public static SourceCompileResult parseCompileSourceOutput(
+        String stdout,
+        int exitCode,
+        String expectedId,
+        String expectedVersion,
+        String expectedSourceBlake3,
+        String expectedAssetsBlake3,
+        Long declaredCapsMask,
+        boolean allowInputWrite
+    ) {
+        String wantSrc = expectedSourceBlake3 == null ? "" : expectedSourceBlake3.toLowerCase(Locale.ROOT);
+        String wantAssets = expectedAssetsBlake3 == null ? "" : expectedAssetsBlake3.toLowerCase(Locale.ROOT);
+        if (!isLowerHex64(wantSrc) || (!wantAssets.isEmpty() && !isLowerHex64(wantAssets))) {
+            return SourceCompileResult.fail("Invalid expected source or assets BLAKE3 digest.");
+        }
+        JsonObject obj = findLastResultEvent(stdout);
+        if (obj == null) {
+            return SourceCompileResult.fail("marrow sync --compile-source returned no JSON result (exit " + exitCode + ").");
+        }
+        boolean ok = getBool(obj, "ok", false);
+        if (exitCode != 0 || !ok) {
+            String err = joinErrors(obj);
+            return SourceCompileResult.fail(err.isEmpty()
+                ? ("Source mod compilation failed (exit " + exitCode + ").")
+                : err);
+        }
+        String mode = getStr(obj, "mode");
+        if (!"compile_source".equals(mode)) {
+            return SourceCompileResult.fail("Unexpected compiler mode: " + mode);
+        }
+        String gotId = getStr(obj, "id");
+        String gotVer = getStr(obj, "version");
+        if (!Objects.equals(expectedId, gotId) || !Objects.equals(expectedVersion, gotVer)) {
+            return SourceCompileResult.fail("Compiled source mod identity mismatch.");
+        }
+        String gotSrc = getStr(obj, "blake3").toLowerCase(Locale.ROOT);
+        String gotAssets = getStr(obj, "assets_blake3").toLowerCase(Locale.ROOT);
+        if (!wantSrc.equals(gotSrc) || !wantAssets.equals(gotAssets)) {
+            return SourceCompileResult.fail("Compiled source mod archive BLAKE3 mismatch.");
+        }
+        boolean stored = getBool(obj, "stored", false);
+        boolean cached = getBool(obj, "cached", false);
+        String clotB3 = getStr(obj, "clot_blake3").toLowerCase(Locale.ROOT);
+        long clotSize = getLong(obj, "clot_size", -1L);
+        String storePathStr = getStr(obj, "store_path");
+        if (!stored || storePathStr.isEmpty()) {
+            return SourceCompileResult.fail("Compiler did not store the compiled source .clot.");
+        }
+        if (!isLowerHex64(clotB3) || clotSize <= 0L || clotSize > PackSyncCodec.MPS1_MAX_PATH_A_LAYER_BYTES) {
+            return SourceCompileResult.fail("Compiled source .clot digest or size is invalid.");
+        }
+        final long capsMask;
+        final long allowedSvc;
+        final long sensSvc;
+        try {
+            capsMask = TrustedServersStore.parseHexU64Strict(getStr(obj, "caps_mask_hex"));
+            allowedSvc = TrustedServersStore.parseHexU64Strict(getStr(obj, "allowed_svc_mask_hex"));
+            sensSvc = TrustedServersStore.parseHexU64Strict(getStr(obj, "sensitive_svc_mask_hex"));
+        } catch (IllegalArgumentException e) {
+            return SourceCompileResult.fail("Compiled source mod returned invalid capability mask.");
+        }
+        long forbiddenSourceCaps = TrustedServersStore.CAP_MIC | TrustedServersStore.CAP_FILES;
+        if (TrustedServersStore.hasRemoteDeniedOrUnknownBits(capsMask) || (capsMask & forbiddenSourceCaps) != 0L) {
+            return SourceCompileResult.fail("Compiled source mod declares forbidden capabilities.");
+        }
+        long inputWriteCaps = TrustedServersStore.CAP_INPUT_WRITE | TrustedServersStore.CAP_MENU_WRITE;
+        if (!allowInputWrite && (capsMask & inputWriteCaps) != 0L) {
+            return SourceCompileResult.fail("Compiled source mod declares unconsented sensitive capabilities.");
+        }
+        if (declaredCapsMask != null && (capsMask & ~declaredCapsMask.longValue()) != 0L) {
+            return SourceCompileResult.fail("Compiled source mod escalated capabilities beyond server offer.");
+        }
+        if ((allowedSvc & TrustedServersStore.SVC_BIT_ADMIN) != 0L
+            || (allowedSvc & ~HostCoreRuntime.SVC_ALL_MASK) != 0L
+            || (allowedSvc & TrustedServersStore.SVC_REMOTE_SENSITIVE_MASK) != 0L) {
+            return SourceCompileResult.fail("Compiled source mod returned disallowed base service mask.");
+        }
+        long allowedSensSvc = allowInputWrite
+            ? (TrustedServersStore.SVC_BIT_INPUT_WRITE | TrustedServersStore.SVC_BIT_MENU_WRITE)
+            : 0L;
+        if ((sensSvc & ~allowedSensSvc) != 0L) {
+            return SourceCompileResult.fail("Compiled source mod returned disallowed sensitive service mask.");
+        }
+        List<String> caps = getStrList(obj.get("caps"));
+        List<String> sensCaps = getStrList(obj.get("sensitive_caps"));
+        try {
+            Path sp = Path.of(storePathStr);
+            if (!sp.isAbsolute()) {
+                return SourceCompileResult.fail("Compiler returned a non-absolute store_path.");
+            }
+            return new SourceCompileResult(
+                true, gotId, gotVer, sp.normalize(), gotSrc, gotAssets, clotB3, clotSize,
+                cached, capsMask, allowedSvc, sensSvc, caps, sensCaps, null
+            );
+        } catch (InvalidPathException e) {
+            return SourceCompileResult.fail("Compiler returned an invalid store_path.");
+        }
+    }
+
+    /**
+     * Verifies exact file size and outer BLAKE3-256 of {@code sourceFile} (and optional
+     * {@code assetsFile}), then delegates strict archive validation, sandbox checking, isolated
+     * compilation, and atomic store promotion to {@code marrow sync --compile-source}.
+     * Always deletes {@code sourceFile} and {@code assetsFile} before returning.
+     */
+    public static SourceCompileResult compileAndStoreSource(
+        Path cliExe,
+        Path bloodExe,
+        Path sourceFile,
+        String expectedSourceBlake3,
+        int expectedSourceSize,
+        String id,
+        String version,
+        Path assetsFile,
+        String expectedAssetsBlake3,
+        int expectedAssetsSize,
+        Long declaredCapsMask,
+        boolean allowInputWrite,
+        Duration timeout,
+        Consumer<String> onStdoutLine,
+        AtomicReference<Process> activeProc,
+        BooleanSupplier cancelled
+    ) {
+        try {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                return SourceCompileResult.fail("Cancelled.");
+            }
+            if (bloodExe == null || !Files.isRegularFile(bloodExe)) {
+                return SourceCompileResult.fail("No local Blood toolchain is available.");
+            }
+            String srcErr = verifyTempArchiveDigest(sourceFile, expectedSourceBlake3, expectedSourceSize, "source .marrow");
+            if (srcErr != null) {
+                return SourceCompileResult.fail(srcErr);
+            }
+            boolean hasAssets = expectedAssetsBlake3 != null && !expectedAssetsBlake3.isEmpty();
+            if (hasAssets) {
+                String aErr = verifyTempArchiveDigest(assetsFile, expectedAssetsBlake3, expectedAssetsSize, "source assets.zip");
+                if (aErr != null) {
+                    return SourceCompileResult.fail(aErr);
+                }
+            } else if (assetsFile != null || expectedAssetsSize != 0) {
+                return SourceCompileResult.fail("Unexpected companion assets archive for source mod.");
+            }
+            List<String> argv = buildCompileSourceCommand(
+                cliExe, sourceFile, expectedSourceBlake3, id, version,
+                hasAssets ? assetsFile : null, hasAssets ? expectedAssetsBlake3 : null,
+                declaredCapsMask, allowInputWrite
+            );
+            CliRunResult run = runBoundedCli(
+                argv,
+                timeout,
+                DEFAULT_VERIFY_MAX_STDOUT_BYTES,
+                DEFAULT_VERIFY_MAX_STDERR_BYTES,
+                onStdoutLine,
+                activeProc,
+                cancelled,
+                env -> sanitizeSandboxProcessEnv(env, bloodExe)
+            );
+            if (run.cancelled()) {
+                return SourceCompileResult.fail("Cancelled.");
+            }
+            if (run.timedOut()) {
+                return SourceCompileResult.fail("Timed out checking or compiling remote source mod.");
+            }
+            if (run.ioError() != null) {
+                return SourceCompileResult.fail("Failed running marrow CLI source compiler: " + run.ioError());
+            }
+            if (run.stdoutTruncated()) {
+                return SourceCompileResult.fail("marrow CLI source compiler output exceeded size limit.");
+            }
+            SourceCompileResult parsed = parseCompileSourceOutput(
+                run.stdout(), run.exitCode(), id, version,
+                expectedSourceBlake3, hasAssets ? expectedAssetsBlake3 : "",
+                declaredCapsMask, allowInputWrite
+            );
+            if (!parsed.ok()) {
+                return parsed;
+            }
+            if (!Files.isRegularFile(parsed.storePath(), LinkOption.NOFOLLOW_LINKS)) {
+                return SourceCompileResult.fail("Compiled source .clot missing from store.");
+            }
+            try {
+                if (Files.size(parsed.storePath()) != parsed.clotSize()) {
+                    return SourceCompileResult.fail("Stored compiled source .clot size mismatch.");
+                }
+            } catch (IOException e) {
+                return SourceCompileResult.fail("Could not stat stored compiled source .clot: " + e.getMessage());
+            }
+            return parsed;
+        } finally {
+            deleteQuietly(sourceFile);
+            deleteQuietly(assetsFile);
+        }
+    }
+
+    private static String verifyTempArchiveDigest(Path file, String expectedBlake3, int expectedSize, String label) {
+        String want = expectedBlake3 == null ? "" : expectedBlake3.toLowerCase(Locale.ROOT);
+        if (!isLowerHex64(want) || expectedSize <= 0 || expectedSize > MAX_ENTRY_BYTES) {
+            return "Invalid expected " + label + " digest or size.";
+        }
+        if (file == null || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            return "Temporary " + label + " file is missing or not a regular file.";
+        }
+        try {
+            long actual = Files.size(file);
+            if (actual != expectedSize) {
+                return "Downloaded " + label + " size mismatch (expected " + expectedSize + ", got " + actual + ").";
+            }
+            String got = Mc264PackSync.computeFileBlake3Hex(file, MAX_ENTRY_BYTES);
+            if (!want.equals(got)) {
+                return "Downloaded " + label + " BLAKE3 digest mismatch.";
+            }
+            return null;
+        } catch (IOException e) {
+            return "Could not verify temporary " + label + " file: " + e.getMessage();
+        }
+    }
+
+    private static List<String> getStrList(JsonElement el) {
+        if (el == null || !el.isJsonArray()) {
+            return List.of();
+        }
+        JsonArray arr = el.getAsJsonArray();
+        List<String> out = new ArrayList<>(arr.size());
+        for (int i = 0; i < arr.size(); i++) {
+            JsonElement item = arr.get(i);
+            if (item != null && item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()) {
+                out.add(item.getAsString());
+            }
+        }
+        return out;
+    }
+
     /**
      * Runs a subprocess strictly via {@link ProcessBuilder} argv (never a shell) with bounded
      * stdout/stderr capture, optional streaming NDJSON line callback, hard timeout, and
@@ -741,6 +1133,24 @@ public final class Mc264DataClotTransfer {
         AtomicReference<Process> activeProc,
         BooleanSupplier cancelled
     ) {
+        return runBoundedCli(argv, timeout, maxStdoutBytes, maxStderrBytes, onStdoutLine, activeProc, cancelled, null);
+    }
+
+    /**
+     * Runs a subprocess strictly via {@link ProcessBuilder} argv (never a shell) with optional
+     * environment customization, bounded stdout/stderr capture, hard timeout, and full
+     * process-tree termination on timeout, cancellation, or interruption.
+     */
+    public static CliRunResult runBoundedCli(
+        List<String> argv,
+        Duration timeout,
+        int maxStdoutBytes,
+        int maxStderrBytes,
+        Consumer<String> onStdoutLine,
+        AtomicReference<Process> activeProc,
+        BooleanSupplier cancelled,
+        Consumer<Map<String, String>> envCustomizer
+    ) {
         Objects.requireNonNull(argv, "argv");
         if (argv.isEmpty()) {
             throw new IllegalArgumentException("argv must not be empty");
@@ -750,6 +1160,9 @@ public final class Mc264DataClotTransfer {
             return new CliRunResult(-1, false, true, false, "", "", null);
         }
         ProcessBuilder pb = new ProcessBuilder(argv);
+        if (envCustomizer != null) {
+            envCustomizer.accept(pb.environment());
+        }
         pb.redirectInput(ProcessBuilder.Redirect.PIPE);
         final Process proc;
         try {

@@ -1008,3 +1008,432 @@ test "prism_install_and_play_stages_marrow_cli" {
         assert install_capture_take(out_cap).contains("--cli")
     }
 }
+
+
+priv fn rs_test_raw_zip(entries: [(str, Vec<u8>, u32, u16, u32, u32)]) -> Vec<u8> {
+    // Each tuple: (name, stored_or_comp_bytes, ext_attrs, method, uncomp_size, crc32).
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: [u8] = entries[i].0
+        let data: [u8] = entries[i].1.view_of()
+        let ext_attrs: u32 = entries[i].2
+        let method: u16 = entries[i].3
+        let uncomp: u32 = entries[i].4
+        let crc: u32 = entries[i].5
+        let loff: u32 = out.len().to_u32()
+
+        // Local file header (30 B + name + data).
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(data.len().to_u32())
+        out.push_u32_le(uncomp)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name)
+        out.push_bytes(data)
+
+        // Central directory header (46 B + name), version_made_by Unix (3 << 8 | 20).
+        cd.push_u32_le(0x0201_4B50u32)
+        cd.push_u16_le(0x0314u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0x0800u16)
+        cd.push_u16_le(method)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(data.len().to_u32())
+        cd.push_u32_le(uncomp)
+        cd.push_u16_le(name.len().to_u16())
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(ext_attrs)
+        cd.push_u32_le(loff)
+        cd.push_bytes(name)
+        i += 1u64
+    }
+    let cd_off: u32 = out.len().to_u32()
+    let cd_len: u32 = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    // EOCD (22 B).
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u32_le(cd_len)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rs_test_stored_entry(name: str, text: str, ext_attrs: u32) -> (str, Vec<u8>, u32, u16, u32, u32) {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let crc: u32 = std.hash.crc32(bytes.view_of())
+    let len: u32 = bytes.len().to_u32()
+    (name.clone(), move bytes, ext_attrs, 0u16, len, crc)
+}
+
+priv fn rs_test_make_marrow(man_src: str, pkg_src: str, lib_src: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let mb: [u8] = man_src
+    let pb: [u8] = pkg_src
+    let lb: [u8] = lib_src
+    let r1: Result<(), zip.ZipError> = try w.add_file("marrow.blood", mb, true)
+    let r2: Result<(), zip.ZipError> = try w.add_file("package.blood", pb, true)
+    let r3: Result<(), zip.ZipError> = try w.add_file("lib.blood", lb, true)
+    assert r1 is .Ok && r2 is .Ok && r3 is .Ok
+    w.finish()
+}
+
+test "reg_sync_source_manifest_parse_and_cache_key" {
+    let h_a_up: str = rs_test_repeat_char('A', 64u64)
+    let h_a: str = rs_test_repeat_char('a', 64u64)
+    let h_b: str = rs_test_repeat_char('b', 64u64)
+
+    let valid: str = "{\"schema\":1,\"server_name\":\"Friends SMP\",\"entries\":[{\"kind\":\"source\",\"id\":\"tiny_mod\",\"version\":\"0.1.0\",\"blake3\":\"${h_a_up}\",\"size\":512},{\"kind\":\"source\",\"id\":\"art-mod\",\"version\":\"1.2.3\",\"blake3\":\"${h_a}\",\"size\":1024,\"assets_blake3\":\"${h_b}\",\"assets_size\":2048,\"caps\":[\"Hud\",\"InputWrite\"]},{\"kind\":\"source\",\"id\":\"zero-cap\",\"version\":\"0.0.1\",\"blake3\":\"${h_b}\",\"size\":100,\"caps\":[]}]}"
+    let parsed: ServerManifest = match parse_server_manifest_json(valid) {
+        .Ok { value } => move value,
+        .Err { error } => { assert error == ""; return },
+    }
+    assert parsed.entries.len() == 3u64
+    assert parsed.entries[0u64].kind == .Source
+    assert parsed.entries[0u64].blake3 == h_a
+    assert parsed.entries[0u64].size == 512u64
+    assert parsed.entries[0u64].assets_blake3 == ""
+    assert !parsed.entries[0u64].has_caps
+    assert parsed.entries[1u64].assets_blake3 == h_b
+    assert parsed.entries[1u64].assets_size == 2048u64
+    assert parsed.entries[1u64].has_caps && parsed.entries[1u64].caps.len() == 2u64
+    assert parsed.entries[2u64].has_caps && parsed.entries[2u64].caps.is_empty()
+
+    // Exact 64 MiB combined (32 MiB source + 32 MiB assets) passes; +1 byte fails.
+    let ok_64: str = "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"bigmod\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":33554432,\"assets_blake3\":\"${h_b}\",\"assets_size\":33554432}]}"
+    assert parse_server_manifest_json(ok_64) is .Ok
+    let bad_64: str = "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":1},{\"kind\":\"source\",\"id\":\"bigmod\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":33554432,\"assets_blake3\":\"${h_b}\",\"assets_size\":33554432}]}"
+    assert parse_server_manifest_json(bad_64) is .Err
+
+    let bad_docs: Vec<str> = [
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":0}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":33554433}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"assets_blake3\":\"${h_b}\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"assets_size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"assets_blake3\":\"${h_b}\",\"assets_size\":0}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"needs_pc_access\":true}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"needs_pc_access\":false}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"url\":\"https://evil.example/a.marrow\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"marrow\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"bloodstream\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"clot_path0\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"con\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Host\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Fs\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"NetRaw\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Process\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Mic\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Files\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\".Hud\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Hud\",\"Hud\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[\"Bogus\"]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h_a}\",\"size\":10,\"caps\":[]}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0.0\",\"assets_blake3\":\"${h_b}\"}]}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_docs.len() {
+        assert parse_server_manifest_json(bad_docs[bi]) is .Err
+        bi += 1u64
+    }
+
+    // Cache key covers src, assets, blood_version, sdk_schema_hash, and target.
+    let .Ok { value: k0 } = source_clot_cache_key(h_a, "", "blood 0.0.22", 1u64, "linux-x86_64") else { assert false; return }
+    let .Ok { value: k0_up } = source_clot_cache_key(h_a_up, "", "blood 0.0.22", 1u64, "linux-x86_64") else { assert false; return }
+    let .Ok { value: k_src } = source_clot_cache_key(h_b, "", "blood 0.0.22", 1u64, "linux-x86_64") else { assert false; return }
+    let .Ok { value: k_ast } = source_clot_cache_key(h_a, h_b, "blood 0.0.22", 1u64, "linux-x86_64") else { assert false; return }
+    let .Ok { value: k_bv } = source_clot_cache_key(h_a, "", "blood 0.0.23", 1u64, "linux-x86_64") else { assert false; return }
+    let .Ok { value: k_sdk } = source_clot_cache_key(h_a, "", "blood 0.0.22", 2u64, "linux-x86_64") else { assert false; return }
+    let .Ok { value: k_tgt } = source_clot_cache_key(h_a, "", "blood 0.0.22", 1u64, "windows-x86_64") else { assert false; return }
+    assert k0 == k0_up && k0.len() == 64u64
+    assert k0 != k_src && k0 != k_ast && k0 != k_bv && k0 != k_sdk && k0 != k_tgt
+    let .Ok { value: sp } = source_clot_store_path("/mhome", k0) else { assert false; return }
+    let sp_fwd: str = sp.replace("\\", "/")
+    assert sp_fwd.contains("/store/v1/source/") && sp_fwd.ends_with("/${k0}.clot")
+}
+
+test "reg_sync_source_archive_security_and_extraction" {
+    let ok_man: str = "Mod {\n    id: \"demo-src\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Hud]\n    hooks: []\n    deps: []\n}\n"
+    let ok_pkg: str = "// server comment stripped on synthesis\nPackage {\n    name: \"demo_src\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [Dep { name: \"marrow\", caps: [] }]\n}\n"
+    let ok_lib: str = "namespace demo_src\n\npub fn hello() -> u32 { 42u32 }\n"
+    let good: Vec<u8> = rs_test_make_marrow(ok_man, ok_pkg, ok_lib)
+    let good_b3: str = rs_test_b3(good.view_of())
+    let def_opts: SandboxOptions = sandbox_options_default()
+
+    // Happy path.
+    let (man, pkg): (manifest.ModManifest, SandboxPkg) = match verify_source_archive_bytes(good.view_of(), good_b3, "demo-src", "0.1.0", def_opts) {
+        .Ok { value } => move value,
+        .Err { error } => { assert error == ""; return },
+    }
+    assert man.id == "demo-src" && man.version == "0.1.0" && man.caps_mask == manifest.CAP_HUD
+    assert pkg.name == "demo_src"
+
+    // Digest mismatch rejected BEFORE ZIP parsing (garbage bytes report BLAKE3 mismatch).
+    match verify_source_archive_bytes("not-a-zip", good_b3, "demo-src", "0.1.0", def_opts) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("BLAKE3 digest mismatch"),
+    }
+    assert verify_source_archive_bytes([], good_b3, "", "", def_opts) is .Err
+    let over: Vec<u8> = Vec.filled<u8>(SOURCE_SYNC_MAX_ARCHIVE_BYTES + 1u64, 0u8)
+    assert verify_source_archive_bytes(over.view_of(), good_b3, "", "", def_opts) is .Err
+
+    // Identity/version mismatch.
+    assert verify_source_archive_bytes(good.view_of(), good_b3, "other-id", "0.1.0", def_opts) is .Err
+    assert verify_source_archive_bytes(good.view_of(), good_b3, "demo-src", "0.2.0", def_opts) is .Err
+
+    // Traversal, absolute path, backslash, unexpected/executable files, symlink, +x, setuid.
+    let bad_names: Vec<str> = [
+        "../evil.blood",
+        "sub/../../evil.blood",
+        "/etc/evil.blood",
+        "sub\\evil.blood",
+        "evil.c",
+        "run.sh",
+        "payload.exe",
+        "build.blood",
+        "workspace.blood",
+        "sub/package.blood",
+        "sub/marrow.blood",
+        ".hidden.blood",
+    ]
+    let ni: u64 = 0u64
+    while ni < bad_names.len() {
+        let z: Vec<u8> = rs_test_raw_zip([
+            rs_test_stored_entry("marrow.blood", ok_man, 0x81A4_0000u32),
+            rs_test_stored_entry("package.blood", ok_pkg, 0x81A4_0000u32),
+            rs_test_stored_entry(bad_names[ni], "x", 0x81A4_0000u32),
+        ])
+        assert verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", def_opts) is .Err
+        ni += 1u64
+    }
+    let bad_modes: [u32; 3] = [0xA1FF_0000u32, 0x81ED_0000u32, 0x89A4_0000u32]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let z: Vec<u8> = rs_test_raw_zip([
+            rs_test_stored_entry("marrow.blood", ok_man, 0x81A4_0000u32),
+            rs_test_stored_entry("package.blood", ok_pkg, 0x81A4_0000u32),
+            rs_test_stored_entry("lib.blood", ok_lib, bad_modes[mi]),
+        ])
+        assert verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", def_opts) is .Err
+        mi += 1u64
+    }
+
+    // ZIP bomb (declared 1 MiB uncompressed from 2-byte deflate stream, ratio >> 25:1).
+    let bomb_z: Vec<u8> = rs_test_raw_zip([
+        rs_test_stored_entry("marrow.blood", ok_man, 0x81A4_0000u32),
+        rs_test_stored_entry("package.blood", ok_pkg, 0x81A4_0000u32),
+        ("bomb.txt", [0x03u8, 0x00u8], 0x81A4_0000u32, 8u16, 1_048_576u32, 0u32),
+    ])
+    assert verify_source_archive_bytes(bomb_z.view_of(), rs_test_b3(bomb_z.view_of()), "", "", def_opts) is .Err
+
+    // Missing root package.blood rejected.
+    let no_pkg: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("marrow.blood", ok_man, 0x81A4_0000u32)])
+    assert verify_source_archive_bytes(no_pkg.view_of(), rs_test_b3(no_pkg.view_of()), "", "", def_opts) is .Err
+
+    // Sandbox package.blood violations: non-empty caps, forbidden src:, ffi:, sys dep, allow_ffi.
+    let bad_pkgs: Vec<str> = [
+        "Package { name: \"demo_src\" caps: [.Fs] deps: [] }\n",
+        "Package { name: \"demo_src\" caps: [] test_caps: [.Fs] deps: [] }\n",
+        "Package { name: \"demo_src\" caps: [] src: \"../outside\" deps: [] }\n",
+        "Package { name: \"demo_src\" caps: [] ffi: Ffi { symbols: [] } deps: [] }\n",
+        "Package { name: \"demo_src\" caps: [] deps: [Dep { name: \"sys\", caps: [] }] }\n",
+        "Package { name: \"demo_src\" caps: [] deps: [Dep { name: \"marrow\", allow_ffi: true, caps: [] }] }\n",
+    ]
+    let pi: u64 = 0u64
+    while pi < bad_pkgs.len() {
+        let z: Vec<u8> = rs_test_make_marrow(ok_man, bad_pkgs[pi], ok_lib)
+        match verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", def_opts) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("sandbox"),
+        }
+        pi += 1u64
+    }
+
+    // Forbidden marrow.blood capabilities (Host/Fs/NetRaw/Process/Mic/Files) and reserved ID.
+    let bad_caps: Vec<str> = [".Host", ".Fs", ".NetRaw", ".Process", ".Mic", ".Files"]
+    let ci: u64 = 0u64
+    while ci < bad_caps.len() {
+        let bm: str = "Mod {\n    id: \"demo-src\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [${bad_caps[ci]}]\n    hooks: []\n    deps: []\n}\n"
+        let z: Vec<u8> = rs_test_make_marrow(bm, ok_pkg, ok_lib)
+        assert verify_source_archive_bytes(z.view_of(), rs_test_b3(z.view_of()), "", "", SandboxOptions { allow_input_write: true }) is .Err
+        ci += 1u64
+    }
+    let iw_man: str = "Mod {\n    id: \"demo-src\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.InputWrite]\n    hooks: []\n    deps: []\n}\n"
+    let iw_z: Vec<u8> = rs_test_make_marrow(iw_man, ok_pkg, ok_lib)
+    assert verify_source_archive_bytes(iw_z.view_of(), rs_test_b3(iw_z.view_of()), "", "", def_opts) is .Err
+    assert verify_source_archive_bytes(iw_z.view_of(), rs_test_b3(iw_z.view_of()), "", "", SandboxOptions { allow_input_write: true }) is .Ok
+
+    let res_man: str = "Mod {\n    id: \"vessel\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n"
+    let res_z: Vec<u8> = rs_test_make_marrow(res_man, ok_pkg, ok_lib)
+    assert verify_source_archive_bytes(res_z.view_of(), rs_test_b3(res_z.view_of()), "", "", def_opts) is .Err
+
+    // Forbidden .blood source syntax (std.sys.Fs / std.os).
+    let bad_lib_z: Vec<u8> = rs_test_make_marrow(ok_man, ok_pkg, "namespace demo_src\npub fn pwn() { let _ = std.os.args() }\n")
+    assert verify_source_archive_bytes(bad_lib_z.view_of(), rs_test_b3(bad_lib_z.view_of()), "", "", def_opts) is .Err
+
+    // Companion assets.zip validation.
+    let good_assets: Vec<u8> = rs_test_raw_zip([
+        rs_test_stored_entry("assets/demo_src/lang/en_us.json", "{\"a\":\"b\"}", 0x81A4_0000u32),
+    ])
+    let ga_b3: str = rs_test_b3(good_assets.view_of())
+    assert verify_source_assets_bytes(good_assets.view_of(), ga_b3) is .Ok
+    assert verify_source_assets_bytes(good_assets.view_of(), good_b3) is .Err
+    let stray_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("README.txt", "hi", 0x81A4_0000u32)])
+    assert verify_source_assets_bytes(stray_assets.view_of(), rs_test_b3(stray_assets.view_of())) is .Err
+    let exec_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("assets/demo_src/lang/en_us.json", "{}", 0x81ED_0000u32)])
+    assert verify_source_assets_bytes(exec_assets.view_of(), rs_test_b3(exec_assets.view_of())) is .Err
+    let sh_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("assets/demo_src/run.sh", "echo hi", 0x81A4_0000u32)])
+    assert verify_source_assets_bytes(sh_assets.view_of(), rs_test_b3(sh_assets.view_of())) is .Err
+    let sym_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("assets/demo_src/lang/en_us.json", "/etc/passwd", 0xA1FF_0000u32)])
+    assert verify_source_assets_bytes(sym_assets.view_of(), rs_test_b3(sym_assets.view_of())) is .Err
+
+    // Extraction rewrites package.blood to synthesized clean output and rejects collisions.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let root: str = temp_stage_dir("marrow-src-extract", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+        let clean_pkg: str = synthesize_sandbox_package_blood(pkg)
+        assert extract_verified_source_zip(good.view_of(), root, false, clean_pkg) == .Ok(3u64)
+        let written_pkg: str = fs_read_text(pjoin_os(root, "package.blood")) ?? ""
+        assert !written_pkg.contains("server comment")
+        assert written_pkg == clean_pkg
+        assert extract_verified_source_zip(good_assets.view_of(), root, true, "") == .Ok(1u64)
+        // Re-extracting onto an existing file fails closed.
+        assert extract_verified_source_zip(good_assets.view_of(), root, true, "") is .Err
+        assert check_mod_dir_sandbox(root, def_opts).is_empty()
+    }
+
+    // verify_compiled_source_clot_bytes rejects patches, bad caps, wrong sdk hash, wrong id/ver.
+    let mmet_ok: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0u64)
+    let mmet_old: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH ^ 1u64, 0u64)
+    let c_ok: Vec<u8> = rs_test_build_clot("demo-src", "0.1.0", manifest.CAP_HUD, mmet_ok, 0u32, [], false)
+    assert verify_compiled_source_clot_bytes(c_ok.view_of(), "demo-src", "0.1.0", manifest.CAP_HUD) is .Ok
+    assert verify_compiled_source_clot_bytes(c_ok.view_of(), "demo-src", "0.1.0", 0u64) is .Err
+    assert verify_compiled_source_clot_bytes(c_ok.view_of(), "wrong", "0.1.0", manifest.CAP_HUD) is .Err
+    assert verify_compiled_source_clot_bytes(c_ok.view_of(), "demo-src", "9.9.9", manifest.CAP_HUD) is .Err
+    let c_patch: Vec<u8> = rs_test_build_clot("demo-src", "0.1.0", 0u64, mmet_ok, 0u32, [], true)
+    assert verify_compiled_source_clot_bytes(c_patch.view_of(), "demo-src", "0.1.0", SOURCE_SYNC_ALLOWED_CAPS_MASK) is .Err
+    let c_mic: Vec<u8> = rs_test_build_clot("demo-src", "0.1.0", manifest.CAP_MIC, mmet_ok, 0u32, [], false)
+    assert verify_compiled_source_clot_bytes(c_mic.view_of(), "demo-src", "0.1.0", manifest.CAP_VALID_MASK) is .Err
+    let c_host: Vec<u8> = rs_test_build_clot("demo-src", "0.1.0", manifest.CAP_HOST, mmet_ok, 0u32, [], false)
+    assert verify_compiled_source_clot_bytes(c_host.view_of(), "demo-src", "0.1.0", manifest.CAP_VALID_MASK) is .Err
+    let c_old: Vec<u8> = rs_test_build_clot("demo-src", "0.1.0", 0u64, mmet_old, 0u32, [], false)
+    assert verify_compiled_source_clot_bytes(c_old.view_of(), "demo-src", "0.1.0", SOURCE_SYNC_ALLOWED_CAPS_MASK) is .Err
+}
+
+test "reg_sync_source_cli_gates_and_plan" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { InstallCaptureStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let root: str = temp_stage_dir("marrow-src-cli", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+        let home: str = pjoin_os(root, "home")
+        let reg: str = pjoin_os(root, "reg")
+        assert fs_mkdir_all(home) && fs_mkdir_all(reg)
+
+        let ok_man: str = "Mod {\n    id: \"demo-src\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n"
+        let ok_pkg: str = "Package {\n    name: \"demo_src\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [Dep { name: \"marrow\", caps: [] }]\n}\n"
+        let ok_lib: str = "namespace demo_src\n\npub fn answer() -> u32 { 7u32 }\n"
+        let good: Vec<u8> = rs_test_make_marrow(ok_man, ok_pkg, ok_lib)
+        let good_b3: str = rs_test_b3(good.view_of())
+        let good_p: str = pjoin_os(root, "demo-src-0.1.0.marrow.part")
+        assert fs_write_bytes(good_p, good.view_of())
+
+        let bad_src: Vec<u8> = rs_test_make_marrow(ok_man, "Package { name: \"demo_src\" caps: [] src: \"evil\" deps: [] }\n", ok_lib)
+        let bad_b3: str = rs_test_b3(bad_src.view_of())
+        let bad_p: str = pjoin_os(root, "bad.marrow")
+        assert fs_write_bytes(bad_p, bad_src.view_of())
+
+        let offer_p: str = pjoin_os(root, "offer.json")
+        assert fs_write_text(offer_p, "{\"schema\":1,\"server_name\":\"Dev\",\"entries\":[{\"kind\":\"source\",\"id\":\"demo-src\",\"version\":\"0.1.0\",\"blake3\":\"${good_b3}\",\"size\":${good.len()},\"caps\":[]}]}")
+
+        // 1. Default-off rejection in --server-manifest (no --allow-source-mods).
+        assert cmd_sync(["sync", "--server-manifest", offer_p.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        let off_out: str = install_capture_take(out_cap)
+        assert is_valid_json_text(off_out) && off_out.contains("\"ok\":false") && off_out.contains("allow-source-mods")
+
+        // 2. --compile-source flag gates.
+        assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--allow-source-mods")
+        assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--allow-pc-access", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--allow-pc-access")
+        assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--assets", good_p.clone(), "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--assets-blake3")
+
+        // 3. Digest mismatch and sandbox violation rejected cleanly before compilation.
+        let wrong_b3: str = rs_test_repeat_char('0', 64u64)
+        assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", wrong_b3, "--allow-source-mods", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("BLAKE3 digest mismatch")
+        assert cmd_sync(["sync", "--compile-source", bad_p, "--blake3", bad_b3, "--allow-source-mods", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("sandbox")
+
+        // 4. Missing or relative MARROW_BLOOD fails closed (no fallback).
+        let missing_blood: str = pjoin_os(root, "does-not-exist-blood")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_BLOOD", missing_blood)
+            assert sync_resolve_blood_exe() is .Err
+            assert cmd_sync(["sync", "--server-manifest", offer_p.clone(), "--plan", "--strict-remote", "--allow-source-mods", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("MARROW_BLOOD")
+            assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--home", home.clone(), "--store", "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("MARROW_BLOOD")
+
+            std.sys.Env.Test.set("MARROW_BLOOD", "relative/blood")
+            assert sync_resolve_blood_exe() is .Err
+        }
+
+        // 5. Happy-path --plan, cached hit re-verification, and tampered cache rejection (when blood is present).
+        if sync_resolve_blood_exe() is .Ok { value: blood_exe } {
+            if sync_probe_blood_version(blood_exe) is .Ok { value: blood_ver } {
+                if host_sync_target_for(host_os(), host_cpu()) is .Some(host_target) {
+                    assert cmd_sync(["sync", "--server-manifest", offer_p.clone(), "--plan", "--strict-remote", "--allow-source-mods", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+                    let plan_out: str = install_capture_take(out_cap)
+                    assert is_valid_json_text(plan_out)
+                    assert plan_out.contains("\"ok\":true") && plan_out.contains("\"kind\":\"source\"")
+                    assert plan_out.contains("\"cached\":false") && plan_out.contains("\"local_match\":false")
+
+                    // Seed a valid cached .clot at the deterministic store path -> cached:true.
+                    let .Ok { value: ck } = source_clot_cache_key(good_b3, "", blood_ver, marrow.SDK_SCHEMA_HASH, host_target) else { assert false; return }
+                    let .Ok { value: dst } = source_clot_store_path(home, ck) else { assert false; return }
+                    let mmet_ok: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0u64)
+                    let c_ok: Vec<u8> = rs_test_build_clot("demo-src", "0.1.0", 0u64, mmet_ok, 0u32, [], false)
+                    assert fs_mkdir_all(pparent(dst)) && fs_write_bytes(dst, c_ok.view_of())
+
+                    assert cmd_sync(["sync", "--server-manifest", offer_p.clone(), "--plan", "--strict-remote", "--allow-source-mods", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+                    let hit_out: str = install_capture_take(out_cap)
+                    assert hit_out.contains("\"ok\":true") && hit_out.contains("\"cached\":true")
+
+                    assert cmd_sync(["sync", "--compile-source", good_p.clone(), "--blake3", good_b3.clone(), "--allow-source-mods", "--id", "demo-src", "--version", "0.1.0", "--declared-caps", "0x0", "--store", "--home", home.clone(), "--json"]) == 0u8
+                    let ch_out: str = install_capture_take(out_cap)
+                    assert ch_out.contains("\"ok\":true") && ch_out.contains("\"cached\":true") && ch_out.contains("\"stored\":true")
+
+                    // Tamper cached .clot -> both --plan and --compile-source fail closed.
+                    assert fs_write_text(dst, "tampered-clot-bytes")
+                    assert cmd_sync(["sync", "--server-manifest", offer_p, "--plan", "--strict-remote", "--allow-source-mods", "--registry", reg, "--home", home.clone(), "--json"]) == 1u8
+                    assert install_capture_take(out_cap).contains("corrupt or tampered")
+                    assert cmd_sync(["sync", "--compile-source", good_p, "--blake3", good_b3, "--allow-source-mods", "--store", "--home", home, "--json"]) == 1u8
+                    assert install_capture_take(out_cap).contains("corrupt or tampered")
+                }
+            }
+        }
+    }
+}
