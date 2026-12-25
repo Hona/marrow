@@ -16,6 +16,60 @@ import { Link } from "../lib/router";
 
 type QuickTab = "cli" | "agent";
 type AgentSub = "prompt" | "mcp";
+type LauncherTarget = "windows-x86_64" | "macos-arm64" | "linux-x86_64";
+
+interface LauncherPlatform {
+  os: OsId;
+  target: LauncherTarget;
+  label: string;
+  cta: string;
+}
+
+interface LauncherRelease {
+  version: string;
+  sizes: Partial<Record<LauncherTarget, number>>;
+}
+
+const LAUNCHER_FEED_URL = "https://update.marrowmc.com/release/marrow/desktop/stable.json";
+const LAUNCHER_DOWNLOAD_BASE = "https://update.marrowmc.com/download";
+const LAUNCHER_RELEASES_URL = "https://github.com/MarrowMC/launcher/releases";
+const LAUNCHER_FALLBACK_META = "Windows, macOS (Apple Silicon), and Linux";
+const LAUNCHER_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const MAX_LAUNCHER_BYTES = 10 * 1024 * 1024 * 1024;
+
+const LAUNCHER_PLATFORMS: readonly LauncherPlatform[] = [
+  { os: "win", target: "windows-x86_64", label: "Windows", cta: "Download for Windows" },
+  { os: "mac", target: "macos-arm64", label: "macOS", cta: "Download for macOS" },
+  { os: "linux", target: "linux-x86_64", label: "Linux", cta: "Download for Linux" },
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseLauncherRelease(payload: unknown): LauncherRelease | null {
+  if (!isRecord(payload) || !isRecord(payload.release)) return null;
+  const { version, downloads } = payload.release;
+  if (typeof version !== "string" || version.length > 32 || !LAUNCHER_VERSION_RE.test(version)) {
+    return null;
+  }
+  if (!isRecord(downloads)) return null;
+  const sizes: Partial<Record<LauncherTarget, number>> = {};
+  for (const platform of LAUNCHER_PLATFORMS) {
+    if (!Object.prototype.hasOwnProperty.call(downloads, platform.target)) continue;
+    const entry = downloads[platform.target];
+    if (!isRecord(entry)) continue;
+    const size = entry.size;
+    if (typeof size === "number" && Number.isFinite(size) && size > 0 && size <= MAX_LAUNCHER_BYTES) {
+      sizes[platform.target] = size;
+    }
+  }
+  return { version, sizes };
+}
+
+function formatSizeMb(bytes: number): string {
+  return Math.max(0.1, bytes / (1024 * 1024)).toFixed(1);
+}
 
 const QUICK_TABS: readonly { id: QuickTab; label: string }[] = [
   { id: "cli", label: "CLI" },
@@ -69,6 +123,7 @@ export function DownloadPage() {
   const [tab, setTab] = useState<QuickTab>("cli");
   const [os, setOs] = useState<OsId>("win");
   const [agentSub, setAgentSub] = useState<AgentSub>("prompt");
+  const [launcherRelease, setLauncherRelease] = useState<LauncherRelease | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const subRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -78,6 +133,29 @@ export function DownloadPage() {
     else if (ua.includes("linux")) setOs("linux");
     else setOs("win");
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(LAUNCHER_FEED_URL, { signal: controller.signal, credentials: "omit" })
+      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
+      .then((data) => {
+        if (controller.signal.aborted || data === null) return;
+        const parsed = parseLauncherRelease(data);
+        if (parsed) setLauncherRelease(parsed);
+      })
+      .catch(() => {
+        // Keep fallback text silently when offline or unavailable.
+      });
+    return () => controller.abort();
+  }, []);
+
+  const activeLauncher = LAUNCHER_PLATFORMS.find((p) => p.os === os) ?? LAUNCHER_PLATFORMS[0];
+  const otherLaunchers = LAUNCHER_PLATFORMS.filter((p) => p.os !== activeLauncher.os);
+  const activeSize = launcherRelease?.sizes[activeLauncher.target];
+  const launcherMeta =
+    launcherRelease && activeSize !== undefined
+      ? `v${launcherRelease.version} · ${formatSizeMb(activeSize)} MB`
+      : LAUNCHER_FALLBACK_META;
 
   const mc = LATEST_STABLE?.mc ?? RUNTIME_MC;
   const cmd = useMemo(() => quickCmd(tab, os, agentSub, mc), [tab, os, agentSub, mc]);
@@ -113,20 +191,53 @@ export function DownloadPage() {
           <p className="cat-sub">For Minecraft {mc} only</p>
         </header>
 
-        {/* Launcher placeholder */}
-        <section className="mc-panel dl-launcher" aria-labelledby={`${uid}-launcher-h`}>
-          <div className="mc-well dl-launcher-slot" aria-hidden="true">
-            <LogoMark size={26} />
+        {/* Marrow Launcher */}
+        <section aria-labelledby={`${uid}-launcher-h`}>
+          <div className="mc-panel dl-launcher">
+            <div className="mc-well dl-launcher-slot" aria-hidden="true">
+              <LogoMark size={26} />
+            </div>
+            <div className="dl-launcher-copy">
+              <h2 id={`${uid}-launcher-h`} className="dl-launcher-title">
+                Marrow Launcher
+              </h2>
+              <p className="dl-launcher-desc">Desktop app for mods, packs, and shaders. Updates itself.</p>
+            </div>
+            <a
+              className="mc-btn mc-btn-primary mc-btn-sm dl-launcher-btn"
+              href={`${LAUNCHER_DOWNLOAD_BASE}/${activeLauncher.target}`}
+            >
+              {activeLauncher.cta}
+            </a>
           </div>
-          <div className="dl-launcher-copy">
-            <h2 id={`${uid}-launcher-h`} className="dl-launcher-title">
-              Marrow Launcher
-            </h2>
-            <p className="dl-launcher-desc">Desktop app for mods, packs, and shaders.</p>
+          <div className="dl-qs-foot dl-launcher-foot">
+            <span className="dl-qs-note dl-launcher-meta">{launcherMeta}</span>
+            <span className="dl-launcher-links">
+              {otherLaunchers.map((p) => (
+                <a
+                  key={p.target}
+                  className="dl-text-link"
+                  href={`${LAUNCHER_DOWNLOAD_BASE}/${p.target}`}
+                >
+                  {p.label}
+                </a>
+              ))}
+              <a
+                className="dl-text-link"
+                href={LAUNCHER_RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Releases
+              </a>
+            </span>
           </div>
-          <button type="button" className="mc-btn mc-btn-sm dl-launcher-btn" disabled>
-            Coming soon
-          </button>
+          {os === "mac" ? (
+            <p className="dl-launcher-note">
+              macOS 15+, Apple Silicon (.app.zip). Unsigned preview: open via Privacy &amp; Security, or run:{" "}
+              <code>xattr -dr com.apple.quarantine /Applications/Marrow.app</code>
+            </p>
+          ) : null}
         </section>
 
         {/* CLI & Agent quickstart */}

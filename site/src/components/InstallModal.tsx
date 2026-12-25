@@ -24,6 +24,14 @@ export function InstallModal({
 }) {
   const [launched, setLaunched] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [isMac, setIsMac] = useState(false);
+
+  useEffect(() => {
+    const ua = navigator.userAgent;
+    if (/macintosh|mac os x/i.test(ua) && !/iphone|ipad|ipod/i.test(ua)) {
+      setIsMac(true);
+    }
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -50,7 +58,9 @@ export function InstallModal({
       ? target.subtitle
       : target.kind === "shader"
       ? "Adds to your shared Bloodstream library for every pack."
-      : "Run the CLI command below to install for Minecraft 26.4.1 (PrismLauncher). Standalone launcher coming soon.";
+      : isMac
+        ? "For Minecraft 26.4.1 (Marrow Launcher or PrismLauncher)."
+        : "Open in Marrow Launcher, or run the CLI command below for Minecraft 26.4.1 (PrismLauncher).";
 
   return (
     <div
@@ -111,13 +121,19 @@ export function InstallModal({
           </div>
         )}
 
-        <a
-          href={target.deepLink}
-          className="mc-btn mc-btn-primary"
-          onClick={() => setLaunched(true)}
-        >
-          {launched ? "Open Marrow again" : "Open in Marrow (preview)"}
-        </a>
+        {isMac ? (
+          <p className="mc-modal-note">
+            On macOS, add it from Browse inside Marrow Launcher, or run the CLI command below.
+          </p>
+        ) : (
+          <a
+            href={target.deepLink}
+            className="mc-btn mc-btn-primary"
+            onClick={() => setLaunched(true)}
+          >
+            {launched ? "Open Marrow again" : "Open in Marrow"}
+          </a>
+        )}
 
         <div className="mc-cmd-slot">
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
