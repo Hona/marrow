@@ -54,6 +54,7 @@ public final class DedicatedServerTest {
         "HudCacheBridge",
         "LightPass",
         "LightShaders",
+        "MarrowPackConsentScreen",
         "MarrowScreen",
         "Mc264AgentDriver",
         "Mc264Atmosphere",
@@ -66,6 +67,7 @@ public final class DedicatedServerTest {
         "Mc264HudPhases",
         "Mc264ItemTooltips",
         "Mc264LodRenderer",
+        "Mc264PackSyncClient",
         "Mc264Particles",
         "Mc264PlayerTab",
         "Mc264ScreenFlags",
@@ -195,8 +197,10 @@ public final class DedicatedServerTest {
         }
         if (!serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE)
             || !serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER)
-            || !serverTargets.contains(Mc264Hooks.CLS_CONNECTION)) {
-            throw new AssertionError("Mc264Hooks must target ServerPlayerGameMode, ServerPlayer, and Connection on dedicated server");
+            || !serverTargets.contains(Mc264Hooks.CLS_CONNECTION)
+            || !serverTargets.contains(Mc264Hooks.CLS_SERVER_CONFIG_NET)
+            || serverTargets.contains(Mc264Hooks.CLS_CLIENT_CONFIG_NET)) {
+            throw new AssertionError("Mc264Hooks must target ServerPlayerGameMode, ServerPlayer, Connection, and ServerConfigurationPacketListenerImpl (and skip ClientConfigurationPacketListenerImpl) on dedicated server");
         }
         for (String containerCls : List.of(
             Mc264Hooks.CLS_BLOCK_ENTITY,

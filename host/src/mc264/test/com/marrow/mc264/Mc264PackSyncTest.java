@@ -1,0 +1,1261 @@
+package com.marrow.mc264;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.marrow.hostcore.Blake3;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.PackSyncCodec;
+import com.marrow.hostcore.VersionPolicy;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.ClientboundPingPacket;
+import net.minecraft.server.network.ConfigurationTask;
+
+/**
+ * Unit and contract tests for {@link TrustedServersStore}, {@link Mc264PackSync},
+ * {@link Mc264DataClotTransfer}, {@link MarrowPackSyncTask}, {@link MarrowServerConfigSync},
+ * and {@link HostCoreRuntime#syncMountedClotsAfterPackSwap}.
+ *
+ * <p>All pure tests run unconditionally on the 18-JAR compile-only {@code MARROW_MC264_CP}.
+ * The real-packet {@link MarrowPackSyncTask#start} check runs when {@code MARROW_MC264_RUNTIME_CP}
+ * provides Netty codec and logging classes, and reports {@code SKIPPED} otherwise.
+ */
+public final class Mc264PackSyncTest {
+    private static final String[] REQUIRED_NET_RESOURCES = {
+        "io/netty/handler/codec/EncoderException.class",
+        "io/netty/handler/codec/DecoderException.class",
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class"
+    };
+
+    private static int passed;
+
+    private Mc264PackSyncTest() {}
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+        passed++;
+    }
+
+    private static void checkThrows(Class<? extends Throwable> type, ThrowingRunnable r, String msg) {
+        try {
+            r.run();
+        } catch (Throwable t) {
+            if (type.isInstance(t)) {
+                passed++;
+                return;
+            }
+            throw new AssertionError("FAIL: " + msg + " (expected " + type.getSimpleName() + ", got " + t + ")", t);
+        }
+        throw new AssertionError("FAIL: " + msg + " (did not throw " + type.getSimpleName() + ")");
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-pack-sync-test-");
+        try {
+            testTrustedServersStore(tmp.resolve("trust"));
+            testClotInspectionAndRetention(tmp.resolve("clots"));
+            testServerOfferBuilder(tmp.resolve("offer"));
+            testSyncCliParsingAndSwapPlan(tmp.resolve("plan"));
+            testDataClotTransfer(tmp.resolve("data"));
+            testPackSyncTaskStateMachine(tmp.resolve("task"));
+            testServerConfigSync(tmp.resolve("cfg"));
+            testHostCoreRuntimeSwapSync(tmp.resolve("hcr"));
+            if (hasResources(REQUIRED_NET_RESOURCES)) {
+                testRealPacketSink(tmp.resolve("pkt"));
+            } else {
+                System.out.println("[Mc264PackSyncTest] real packet sink: SKIPPED (compile-only classpath)");
+            }
+        } finally {
+            deleteTree(tmp);
+        }
+        System.out.println("[Mc264PackSyncTest] OK: " + passed + " checks passed");
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. TrustedServersStore
+    // -------------------------------------------------------------------------
+
+    private static void testTrustedServersStore(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        check("example.com:25565".equals(TrustedServersStore.normalizeServerKey("Example.COM.")),
+            "normalize default port + lowercase + trailing dot");
+        check("play.example.com:25570".equals(TrustedServersStore.normalizeServerKey("  PLAY.example.com:25570 ")),
+            "normalize explicit port");
+        check("[::1]:25565".equals(TrustedServersStore.normalizeServerKey("::1")),
+            "normalize bare IPv6");
+        check("[::1]:25566".equals(TrustedServersStore.normalizeServerKey("[::1]:25566")),
+            "normalize bracketed IPv6");
+        check("[2001:db8::1]:25565".equals(TrustedServersStore.normalizeServerKey("2001:DB8::1", 25565)),
+            "normalize host+port IPv6");
+        check(TrustedServersStore.normalizeServerKey("") == null, "reject empty host");
+        check(TrustedServersStore.normalizeServerKey("example.com:0") == null, "reject port 0");
+        check(TrustedServersStore.normalizeServerKey("example.com:65536") == null, "reject port 65536");
+        check(TrustedServersStore.normalizeServerKey("https://example.com") == null, "reject URL");
+        check(TrustedServersStore.normalizeServerKey("bad host:25565") == null, "reject whitespace");
+        check(TrustedServersStore.normalizeServerKey("bad\nhost") == null, "reject control char");
+
+        var cleanMod = new TrustedServersStore.PlannedModCaps(
+            "enderio", "registry", 0x0003L, List.of("Render", "WorldRead"), List.of());
+        var dataMod = new TrustedServersStore.PlannedModCaps(
+            "smp-decor", "data_only", 0L, List.of(), List.of());
+        var unlistedMod = new TrustedServersStore.PlannedModCaps(
+            "priv-mod", "unlisted_binary", 0x0001L, List.of("Render"), List.of());
+        var micMod = new TrustedServersStore.PlannedModCaps(
+            "voice", "registry", TrustedServersStore.CAP_MIC, List.of("Mic"), List.of("Mic"));
+        var micNameOnly = new TrustedServersStore.PlannedModCaps(
+            "voice", "registry", 0x0001L, List.of("Render"), List.of("Mic"));
+        var hostMod = new TrustedServersStore.PlannedModCaps(
+            "evil", "registry", TrustedServersStore.CAP_HOST, List.of("Host"), List.of("Host"));
+        var fsMod = new TrustedServersStore.PlannedModCaps(
+            "evil", "registry", TrustedServersStore.CAP_FS, List.of("Fs"), List.of());
+        var unknownBitMod = new TrustedServersStore.PlannedModCaps(
+            "evil", "registry", 1L << 40, List.of(), List.of());
+
+        check(TrustedServersStore.canOfferAlwaysTrust(List.of(cleanMod)), "clean Path A eligible");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(cleanMod, dataMod)), "data_only blocks Always Trust");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(unlistedMod)), "unlisted_binary blocks Always Trust");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(micMod)), "CAP_MIC blocks Always Trust");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(micNameOnly)), "sensitive cap name blocks Always Trust");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(hostMod)), "CAP_HOST blocks Always Trust");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(fsMod)), "CAP_FS blocks Always Trust");
+        check(!TrustedServersStore.canOfferAlwaysTrust(List.of(unknownBitMod)), "unknown cap bit blocks Always Trust");
+
+        TrustedServersStore store = new TrustedServersStore(dir, null);
+        check(!store.evaluateAutoTrust("smp.example.com", 0x11L, 0x22L, List.of(cleanMod)).trusted(),
+            "untrusted before putTrust");
+        checkThrows(IllegalArgumentException.class,
+            () -> store.putTrust("smp.example.com", 0x11L, 0x22L, List.of(micMod), true),
+            "putTrust rejects sensitive cap");
+        checkThrows(IllegalArgumentException.class,
+            () -> store.putTrust("smp.example.com", 0x11L, 0x22L, List.of(dataMod), true),
+            "putTrust rejects data_only");
+
+        store.putTrust("SMP.Example.COM", 0x11L, 0x22L, List.of(cleanMod), false);
+        check(Files.isRegularFile(store.filePath()), "trusted-servers.json created");
+
+        // Reload from a fresh instance to verify atomic persistence.
+        TrustedServersStore reloaded = new TrustedServersStore(dir, null);
+        var okDec = reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(cleanMod));
+        check(okDec.trusted() && !okDec.keepClientOnlyMods(), "exact match auto-trusted with saved keepClientOnlyMods");
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x99L, 0x22L, List.of(cleanMod)).trusted(),
+            "changed requiredPackHash re-prompts");
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x99L, List.of(cleanMod)).trusted(),
+            "changed canonicalContentHash re-prompts");
+        var escalated = new TrustedServersStore.PlannedModCaps(
+            "enderio", "registry", 0x0007L, List.of("Render", "WorldRead", "WorldWrite"), List.of());
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(escalated)).trusted(),
+            "per-mod cap escalation re-prompts");
+        var added = new TrustedServersStore.PlannedModCaps(
+            "laserio", "registry", 0x0001L, List.of("Render"), List.of());
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(cleanMod, added)).trusted(),
+            "newly added mod re-prompts");
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(cleanMod, micMod)).trusted(),
+            "newly added sensitive cap never auto-approved");
+
+        // Tampered file containing CAP_MIC must fail closed.
+        String tampered = Files.readString(store.filePath(), StandardCharsets.UTF_8)
+            .replace("\"0x3\"", "\"0x4003\"");
+        Files.writeString(store.filePath(), tampered, StandardCharsets.UTF_8);
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(cleanMod)).trusted(),
+            "tampered stored CAP_MIC fails closed");
+
+        // Corrupt JSON fails closed.
+        Files.writeString(store.filePath(), "{not valid json", StandardCharsets.UTF_8);
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(cleanMod)).trusted(),
+            "corrupt JSON fails closed");
+
+        // Non-integer schema (1.5, 1.0, 1e0) fails closed.
+        String b3a = "1".repeat(64);
+        String b3b = "2".repeat(64);
+        var pinned = new TrustedServersStore.PlannedModCaps(
+            "enderio", "registry", 0x0003L, List.of("Render", "WorldRead"), List.of(), "0.0.5", b3a);
+        store.putTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(pinned), true);
+        check(reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(pinned)).trusted(),
+            "pinned version+blake3 matches");
+        var verDrift = new TrustedServersStore.PlannedModCaps(
+            "enderio", "registry", 0x0003L, List.of("Render", "WorldRead"), List.of(), "0.0.6", b3a);
+        var b3Drift = new TrustedServersStore.PlannedModCaps(
+            "enderio", "registry", 0x0003L, List.of("Render", "WorldRead"), List.of(), "0.0.5", b3b);
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(verDrift)).trusted(),
+            "pinned version drift re-prompts");
+        check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(b3Drift)).trusted(),
+            "pinned blake3 drift re-prompts");
+        String validJson = Files.readString(store.filePath(), StandardCharsets.UTF_8);
+        for (String badSchema : List.of("1.5", "1.0", "1e0", "\"1\"")) {
+            Files.writeString(store.filePath(),
+                validJson.replace("\"schema\": 1", "\"schema\": " + badSchema), StandardCharsets.UTF_8);
+            check(!reloaded.evaluateAutoTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(pinned)).trusted(),
+                "non-integer schema " + badSchema + " fails closed");
+        }
+
+        // Re-write and remove.
+        store.putTrust("smp.example.com:25565", 0x11L, 0x22L, List.of(cleanMod), true);
+        check(store.remove("smp.example.com"), "remove returns true");
+        check(store.get("smp.example.com:25565") == null, "removed record is absent");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. .clot inspection & client-only retention
+    // -------------------------------------------------------------------------
+
+    private static void testClotInspectionAndRetention(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        Path bs = writeClot(dir.resolve("bloodstream.clot"), 0L,
+            List.of(new ModSpec("bloodstream", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0x01L)),
+            VersionPolicy.FOURCC_BWIN, false, true, null);
+        Path vessel = writeClot(dir.resolve("vessel.clot"), 0L,
+            List.of(new ModSpec("vessel", "0.1.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0x01L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path clientWithMcnt = writeClot(dir.resolve("client-mcnt.clot"), 0L,
+            List.of(new ModSpec("cblocks", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0x00L)),
+            0, false, false, new byte[] { 1, 2, 3, 4 }); // Non-empty/unrecognized MCNT -> fail closed.
+        Path clientWithReq = writeClot(dir.resolve("client-req.clot"), 0x42L,
+            List.of(new ModSpec("creq", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0x00L)),
+            0, false, false, null);
+        Path clientWithPatch = writeClot(dir.resolve("client-patch.clot"), 0L,
+            List.of(new ModSpec("cpatch", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0x00L)),
+            0, true, false, null);
+        Path mixed = writeClot(dir.resolve("mixed.clot"), 0L,
+            List.of(
+                new ModSpec("purec", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L),
+                new ModSpec("bothm", "0.1.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)
+            ),
+            VersionPolicy.FOURCC_BLNX, false, false, null);
+
+        var bsSum = Mc264PackSync.inspectClot(bs);
+        check(bsSum.hasAnyBmod() && bsSum.hasShaderCache() && !bsSum.hasClassPatches() && !bsSum.hasNonEmptyMcnt(),
+            "bloodstream summary flags");
+        check(Mc264PackSync.isRetainableClientOnly(bsSum, Set.of("enderio")), "bloodstream retained");
+        check(!Mc264PackSync.isRetainableClientOnly(bsSum, Set.of("bloodstream")), "colliding client mod skipped");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(vessel), Set.of()),
+            "side .Both vessel excluded");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientWithMcnt), Set.of()),
+            "client mod with MCNT excluded");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientWithReq), Set.of()),
+            "client mod with non-zero requiredPackHash excluded");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientWithPatch), Set.of()),
+            "client mod with SECT_CLASS_PATCHES excluded");
+        check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(mixed), Set.of()),
+            "mixed .Client+.Both fused clot excluded");
+
+        check("windows-x86_64".equals(Mc264PackSync.detectHostTarget("Windows 11", "amd64")), "target win x64");
+        check("linux-x86_64".equals(Mc264PackSync.detectHostTarget("Linux", "x86_64")), "target linux x64");
+        check("macos-arm64".equals(Mc264PackSync.detectHostTarget("Mac OS X", "aarch64")), "target macos arm64");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Server manifest builder
+    // -------------------------------------------------------------------------
+
+    private static void testServerOfferBuilder(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        String winB3 = "a".repeat(64);
+        String lnxB3 = "b".repeat(64);
+        String lockJson = """
+            {
+              "schema": 1,
+              "mc": "26.4.1",
+              "mods": [
+                {
+                  "id": "enderio",
+                  "version": "0.0.5",
+                  "needs_pc_access": false,
+                  "layers": [
+                    {"kind": "clot-windows-x86_64", "blake3": "%s", "size": 1024, "urls": ["https://evil.example/a.clot"]},
+                    {"kind": "clot-linux-x86_64", "blake3": "%s", "size": 1024, "urls": ["https://evil.example/b.clot"]},
+                    {"kind": "assets", "blake3": "%s", "size": 10, "urls": ["https://evil.example/c.zip"]}
+                  ]
+                },
+                {
+                  "id": "pcmod",
+                  "version": "1.0.0",
+                  "needs_pc_access": true,
+                  "layers": []
+                }
+              ]
+            }
+            """.formatted(winB3, lnxB3, "c".repeat(64));
+        Files.writeString(dir.resolve("marrow.lock.json"), lockJson, StandardCharsets.UTF_8);
+
+        Path enderio = writeClot(dir.resolve("enderio.clot"), 0x1111L,
+            List.of(new ModSpec("enderio", "0.0.5", Mc264PackSync.SIDE_BOTH, 0x03L, 0x01L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path decor = writeClot(dir.resolve("smp-decor.clot"), 0x2222L,
+            List.of(new ModSpec("smp-decor", "1.0.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0, false, false, null);
+        Path privMod = writeClot(dir.resolve("priv-mod.clot"), 0x3333L,
+            List.of(new ModSpec("priv-mod", "0.2.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BMAC, false, false, null);
+        Path shaderData = writeClot(dir.resolve("shader-data.clot"), 0x4444L,
+            List.of(new ModSpec("shader-data", "0.1.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0, false, true, null);
+        Path pcMod = writeClot(dir.resolve("pcmod.clot"), 0x5555L,
+            List.of(new ModSpec("pcmod", "1.0.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BMOD, false, false, null);
+        Path srvOnly = writeClot(dir.resolve("srv-only.clot"), 0L,
+            List.of(new ModSpec("srv-only", "1.0.0", Mc264PackSync.SIDE_SERVER, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BLNX, false, false, null);
+        Path cliOnly = writeClot(dir.resolve("cli-only.clot"), 0L,
+            List.of(new ModSpec("bloodstream", "1.0.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+
+        var offer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1,
+            dir,
+            "\u00A7aExample SMP\nhttps://example.com",
+            List.of(enderio, decor, privMod, shaderData, pcMod, srvOnly, cliOnly),
+            new byte[] { 10, 20, 30 },
+            0xABCDEFL,
+            0x998877L,
+            null,
+            null
+        );
+        check(offer.requiresMarrow(), "modded server requires Marrow");
+        check(!offer.manifestJson().contains("://")
+            && !offer.manifestJson().contains("http")
+            && !offer.manifestJson().contains("evil.example"), "manifest never contains URLs");
+        check(!offer.manifestJson().contains("\"url"), "manifest never contains url/urls keys");
+        check(!offer.manifestJson().contains("\"registry\":"), "manifest never contains registry key");
+        check(offer.manifest().entries().size() == 5, "5 advertised entries (side-only skipped)");
+        check("registry".equals(offer.manifest().entries().get(0).kind()), "enderio is registry");
+        check(winB3.equals(offer.manifest().entries().get(0).targetBlake3().get("windows-x86_64")),
+            "enderio target_blake3 win");
+        check(lnxB3.equals(offer.manifest().entries().get(0).targetBlake3().get("linux-x86_64")),
+            "enderio target_blake3 linux");
+        check("data_only".equals(offer.manifest().entries().get(1).kind()), "smp-decor is data_only");
+        check(offer.dataEntries().containsKey(1), "dataEntries contains index 1");
+        check("unlisted_binary".equals(offer.manifest().entries().get(2).kind()), "priv-mod is unlisted_binary");
+        check("0000000000003333".equals(offer.manifest().entries().get(2).requiredPackHash()), "priv-mod req hash");
+        check("unlisted_binary".equals(offer.manifest().entries().get(3).kind()),
+            "shader-cache clot is NOT advertised as data_only");
+        check("unlisted_binary".equals(offer.manifest().entries().get(4).kind()),
+            "needs_pc_access mod is NOT advertised as registry");
+        check(offer.serverModIds().contains("enderio") && !offer.serverModIds().contains("smp-decor")
+            && !offer.serverModIds().contains("srv-only") && !offer.serverModIds().contains("bloodstream"),
+            "serverModIds excludes data_only and side-only mods");
+
+        // Empty server does not require Marrow.
+        var emptyOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "Vanilla+", List.of(srvOnly), new byte[0], 0L, 0L, null, null);
+        check(!emptyOffer.requiresMarrow() && emptyOffer.manifest().entries().isEmpty(),
+            "server with only server-only mod allows vanilla");
+
+        // Override manifest: valid with mounted data_only, rejected with URL or unmounted data_only.
+        String decorB3 = Mc264PackSync.computeFileBlake3Hex(decor, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        long decorSz = Files.size(decor);
+        Path goodOverride = dir.resolve("override-ok.json");
+        Files.writeString(goodOverride,
+            "{\"schema\":1,\"server_name\":\"Custom\",\"entries\":[{\"kind\":\"data_only\",\"id\":\"smp-decor\","
+                + "\"version\":\"1.0.0\",\"blake3\":\"" + decorB3 + "\",\"size\":" + decorSz + "}]}",
+            StandardCharsets.UTF_8);
+        var ov = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "X", List.of(decor), new byte[0], 0L, 1L, goodOverride.toString(), null);
+        check(ov.dataEntries().size() == 1 && ov.dataEntries().get(0).size() == decorSz,
+            "override manifest binds mounted data_only clot");
+
+        Path urlOverride = dir.resolve("override-url.json");
+        Files.writeString(urlOverride,
+            "{\"schema\":1,\"registry\":\"https://evil.example\",\"entries\":[]}", StandardCharsets.UTF_8);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildServerOffer(
+                HostAbi.MC_26_4_1, dir, "X", List.of(), new byte[0], 0L, 0L, urlOverride.toString(), null),
+            "override manifest rejects registry URL key");
+
+        Path unmountedOverride = dir.resolve("override-missing.json");
+        Files.writeString(unmountedOverride,
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"ghost\",\"version\":\"1.0.0\","
+                + "\"blake3\":\"" + "f".repeat(64) + "\",\"size\":320}]}",
+            StandardCharsets.UTF_8);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildServerOffer(
+                HostAbi.MC_26_4_1, dir, "X", List.of(decor), new byte[0], 0L, 0L, unmountedOverride.toString(), null),
+            "override manifest rejects unmounted data_only clot");
+
+        // Fused vs multi-.clot canonicalContentHash parity.
+        Path fused = writeClot(dir.resolve("fused.clot"), 0x1L,
+            List.of(
+                new ModSpec("alpha", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L),
+                new ModSpec("beta", "2.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)
+            ), 0, false, false, null);
+        Path a = writeClot(dir.resolve("a.clot"), 0x1L,
+            List.of(new ModSpec("alpha", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)), 0, false, false, null);
+        Path b = writeClot(dir.resolve("b.clot"), 0x1L,
+            List.of(new ModSpec("beta", "2.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)), 0, false, false, null);
+        byte[] mcnt = { 1, 2, 3, 4, 5 };
+        long hFused = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "S", List.of(fused), mcnt, 1L, 2L, null, null).canonicalContentHash();
+        long hSplit = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "S", List.of(b, a), mcnt, 1L, 2L, null, null).canonicalContentHash();
+        check(hFused != 0L && hFused == hSplit, "fused and split .clots share canonicalContentHash");
+
+        // Fused server .clot with SIDE_BOTH + SIDE_SERVER + SIDE_CLIENT puts ONLY SIDE_BOTH in serverModIds.
+        Path fusedMixed = writeClot(dir.resolve("fused-mixed.clot"), 0x77L,
+            List.of(
+                new ModSpec("sharedmod", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L),
+                new ModSpec("srvsecret", "1.0.0", Mc264PackSync.SIDE_SERVER, 1L, 0L),
+                new ModSpec("clihud", "1.0.0", Mc264PackSync.SIDE_CLIENT, 1L, 0L)
+            ), VersionPolicy.FOURCC_BWIN, false, false, null);
+        var fmOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "S", List.of(fusedMixed), new byte[0], 0x77L, 0L, null, null);
+        check(fmOffer.serverModIds().equals(Set.of("sharedmod")),
+            "serverModIds contains only SIDE_BOTH sub-mods of fused server .clot");
+
+        // Override manifest aligns serverModIds strictly with advertised non-data_only entries.
+        Path subsetOverride = dir.resolve("override-subset.json");
+        Files.writeString(subsetOverride,
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"alpha\",\"version\":\"1.0.0\"}]}",
+            StandardCharsets.UTF_8);
+        var subOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "S", List.of(a, b, decor), new byte[0], 1L, 0L, subsetOverride.toString(), null);
+        check(subOffer.serverModIds().equals(Set.of("alpha")),
+            "override manifest restricts serverModIds to advertised non-data_only entries");
+        check(ov.serverModIds().isEmpty(), "data_only-only override manifest has empty serverModIds");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. CLI parsing, argv, and RemoteSwapPlan
+    // -------------------------------------------------------------------------
+
+    private static void testSyncCliParsingAndSwapPlan(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        Path cli = dir.resolve("marrow.exe");
+        Path mf = dir.resolve("offer.json");
+        List<String> noReg = Mc264PackSync.buildSyncCommand(cli, mf, false, null, dir, List.of());
+        check(!noReg.contains("--registry") && noReg.contains("--plan") && noReg.contains("--strict-remote"),
+            "buildSyncCommand omits --registry when unset");
+        List<String> withReg = Mc264PackSync.buildSyncCommand(cli, mf, true, "  /tmp/reg ", dir, List.of(mf));
+        check(withReg.contains("--registry") && withReg.contains("/tmp/reg") && withReg.contains("--apply")
+            && withReg.contains("--local-clot"),
+            "buildSyncCommand includes explicit --registry and --local-clot");
+
+        // NDJSON progress + apply result (total_download_bytes stays at pre-apply total, per-mod resets to 0).
+        String b3 = "d".repeat(64);
+        String ndjson = "{\"event\":\"progress\",\"id\":\"voice\",\"phase\":\"download\",\"done_bytes\":500,\"total_bytes\":1000}\n"
+            + "{\"event\":\"result\",\"ok\":true,\"mode\":\"apply\",\"server_name\":\"SMP\",\"pack_id\":\"\","
+            + "\"pack_version\":\"\",\"total_download_bytes\":1000,\"total_size_bytes\":1000,\"total_data_bytes\":0,"
+            + "\"mods\":[{\"id\":\"voice\",\"version\":\"1.0.0\",\"name\":\"Voice\",\"kind\":\"registry\","
+            + "\"cached\":true,\"size\":1000,\"download_bytes\":0,\"blake3\":\"" + b3 + "\","
+            + "\"clot_path\":\"" + dir.resolve("voice.clot").toString().replace("\\", "/") + "\","
+            + "\"caps\":[\"Render\",\"Mic\",\"Cache\"],\"caps_mask_hex\":\"0x84001\","
+            + "\"sensitive_caps\":[\"Mic\"],\"allowed_svc_mask_hex\":\"0x127ef\","
+            + "\"sensitive_svc_mask_hex\":\"0x4000\",\"required_pack_hash\":\"\",\"local_match\":false}],\"errors\":[]}\n";
+        var ev = Mc264PackSync.parseProgressLine(ndjson.split("\n")[0]);
+        check(ev != null && "voice".equals(ev.id()) && ev.doneBytes() == 500L, "parseProgressLine");
+        var res = Mc264PackSync.parseSyncResult(ndjson, 0, "apply");
+        check(res.ok() && res.hasSensitiveCaps() && res.allSensitiveCaps().equals(List.of("Mic")),
+            "parseSyncResult parses PascalCase sensitive caps");
+        var vm = res.mods().get(0);
+        check(vm.effectiveAllowedSvcMask(false) == 0x127efL, "unconsented excludes SVC_BIT_MIC, keeps SVC_BIT_CACHE");
+        check(vm.effectiveAllowedSvcMask(true) == 0x167efL, "consented ORs SVC_BIT_MIC");
+
+        // Reject SVC_BIT_ADMIN and unconsented sensitive bit inside allowed_svc_mask_hex.
+        var badAdmin = Mc264PackSync.parseSyncResult(ndjson.replace("0x127ef", "0x127ff"), 0, "apply");
+        check(!badAdmin.ok() && badAdmin.policyRejected(), "reject SVC_BIT_ADMIN in allowed_svc_mask_hex");
+        var badSens = Mc264PackSync.parseSyncResult(ndjson.replace("0x127ef", "0x167ef"), 0, "apply");
+        check(!badSens.ok() && badSens.policyRejected(), "reject sensitive bit leaked in allowed_svc_mask_hex");
+        var badCap = Mc264PackSync.parseSyncResult(ndjson.replace("0x84001", "0x10001"), 0, "apply");
+        check(!badCap.ok() && badCap.policyRejected(), "reject CAP_FS in caps_mask_hex");
+
+        // buildRemoteSwapPlan: fused server sub-mods, data_only, retained bloodstream, colliding + vessel skipped.
+        Path fusedSrv = writeClot(dir.resolve("fused-srv.clot"), 0x10L,
+            List.of(
+                new ModSpec("alpha", "1.0.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L),
+                new ModSpec("alpha_sub", "1.0.0", Mc264PackSync.SIDE_BOTH, 0x02L, 0L)
+            ), VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path dataSrv = writeClot(dir.resolve("decor.clot"), 0L,
+            List.of(new ModSpec("decor", "1.0.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0, false, false, null);
+        Path localBs = writeClot(dir.resolve("bloodstream.clot"), 0L,
+            List.of(new ModSpec("bloodstream", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, true, null);
+        Path localCollide = writeClot(dir.resolve("alpha-sub-local.clot"), 0L,
+            List.of(new ModSpec("alpha_sub", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            0, false, false, null);
+        Path localDecorCollide = writeClot(dir.resolve("decor-local.clot"), 0L,
+            List.of(new ModSpec("decor", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0x01L, 0L)),
+            0, false, false, null);
+        Path localVessel = writeClot(dir.resolve("vessel.clot"), 0L,
+            List.of(new ModSpec("vessel", "0.1.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+
+        var rAlpha = new Mc264PackSync.SyncModReport(
+            "alpha", "1.0.0", "Alpha", "registry", true, Files.size(fusedSrv), 0L, b3,
+            fusedSrv.toString(), List.of("Render"), 0x03L, List.of(), 0x127efL, 0L, "", false);
+        var rDecor = new Mc264PackSync.SyncModReport(
+            "decor", "1.0.0", "Decor", "data_only", false, Files.size(dataSrv), Files.size(dataSrv), b3,
+            "", List.of(), 0L, List.of(), 0L, 0L, "", false);
+
+        var plan = Mc264PackSync.buildRemoteSwapPlan(
+            List.of(rAlpha, rDecor),
+            Map.of(1, dataSrv),
+            false,
+            true,
+            List.of(localBs, localCollide, localDecorCollide, localVessel)
+        );
+        check(plan.serverModIds().equals(List.of("alpha", "alpha_sub")),
+            "server_mod_ids includes every fused sub-mod and excludes data_only + retained local");
+        check(plan.retainedClientOnlyCount() == 1 && plan.slots().size() == 3,
+            "only non-colliding bloodstream retained");
+        check(!plan.slots().get(2).isServer() && plan.slots().get(2).allowedSvcMask() == null,
+            "retained slot is !is_server and omits allowed_svc_mask_hex");
+
+        String json = Mc264PackSync.buildSwapBeginJson(true, dir.resolve("rcfg"), plan.serverModIds(), plan.slots());
+        JsonObject parsed = JsonParser.parseString(json).getAsJsonObject();
+        check("remote".equals(parsed.get("mode").getAsString()), "swap_begin mode=remote");
+        JsonArray slots = parsed.getAsJsonArray("slots");
+        check("0x127ef".equals(slots.get(0).getAsJsonObject().get("allowed_svc_mask_hex").getAsString()),
+            "slot 0 mask hex");
+        check("0x0".equals(slots.get(1).getAsJsonObject().get("allowed_svc_mask_hex").getAsString()),
+            "data_only slot mask is 0x0");
+        check(!slots.get(2).getAsJsonObject().has("allowed_svc_mask_hex"),
+            "retained local slot omits allowed_svc_mask_hex");
+
+        // Reject data_only with shader cache or non-zero caps, and server mod with reserved id.
+        Path badData = writeClot(dir.resolve("bad-data.clot"), 0L,
+            List.of(new ModSpec("decor", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            0, false, false, null);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildRemoteSwapPlan(List.of(rDecor), Map.of(0, badData), false, false, List.of()),
+            "reject data_only with non-zero caps_mask");
+        Path reservedSrv = writeClot(dir.resolve("res-srv.clot"), 0x1L,
+            List.of(new ModSpec("bloodstream", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        var rRes = new Mc264PackSync.SyncModReport(
+            "bloodstream", "1.0.0", "BS", "registry", true, Files.size(reservedSrv), 0L, b3,
+            reservedSrv.toString(), List.of("Render"), 1L, List.of(), 0x127efL, 0L, "", false);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildRemoteSwapPlan(List.of(rRes), Map.of(), false, false, List.of()),
+            "reject server .clot with reserved mod_id");
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Mc264DataClotTransfer
+    // -------------------------------------------------------------------------
+
+    private static void testDataClotTransfer(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        int size = Mc264DataClotTransfer.CHUNK_BYTES * 2 + 1234;
+        byte[] payload = new byte[size];
+        for (int i = 0; i < size; i++) {
+            payload[i] = (byte) ((i * 31 + 7) ^ (i >>> 5));
+        }
+        Path src = dir.resolve("big-decor.clot");
+        Files.write(src, payload);
+        String b3 = Blake3.toHex(Blake3.hash(payload));
+
+        var srvEntry = new Mc264DataClotTransfer.ServerDataEntry(2, "big-decor", src, b3, size);
+        var limiter = new Mc264DataClotTransfer.ServerLimiter(2, 2, 20, size * 4L);
+        Path tmpDir = dir.resolve("dl-tmp");
+        var pending = new Mc264DataClotTransfer.PendingEntry(2, "big-decor", "1.0.0", b3, size);
+
+        // Full 3-chunk transfer round-trip.
+        try (var dl = new Mc264DataClotTransfer.ClientDownload(tmpDir, List.of(pending))) {
+            Path completed = null;
+            int chunks = 0;
+            while (true) {
+                var nr = dl.nextRequest();
+                check(nr != null, "nextRequest present before complete");
+                limiter.onTick();
+                var sr = limiter.submit(77, new PackSyncCodec.DataReq(77, nr.entryIdx(), nr.offset()), srvEntry);
+                check(sr.status() == Mc264DataClotTransfer.ServeStatus.SENT, "chunk served");
+                var decoded = (PackSyncCodec.DataChunk) PackSyncCodec.decodeMps1(sr.encodedChunk(), false);
+                var out = dl.acceptChunk(decoded);
+                chunks++;
+                if (out.status() == Mc264DataClotTransfer.ChunkStatus.ENTRY_COMPLETE) {
+                    completed = out.tempFile();
+                    break;
+                }
+                check(out.status() == Mc264DataClotTransfer.ChunkStatus.NEED_MORE, "chunk accepted");
+            }
+            check(chunks == 3, "expected 3 chunks for 1 MiB + 1234 B");
+            check(Arrays.equals(payload, Files.readAllBytes(completed)), "downloaded bytes exact match");
+            check(dl.markEntryVerified(2, completed) == null && dl.isDone(), "download done after verify");
+            check(!Files.exists(completed), "temp file deleted after markEntryVerified");
+        }
+
+        // ServerLimiter validation & rate limiting.
+        limiter.onTick();
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, 128), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.INVALID, "reject unaligned offset");
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, size), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.INVALID, "reject offset >= size");
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 9, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.INVALID, "reject wrong entryIdx");
+        // 2 immediate + 2 queued + 5th -> ABUSE.
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.SENT, "burst 1 sent");
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.SENT, "burst 2 sent");
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.QUEUED, "burst 3 queued");
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.QUEUED, "burst 4 queued");
+        check(limiter.submit(77, new PackSyncCodec.DataReq(77, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.ABUSE, "burst 5 rejected as abuse");
+        limiter.onTick();
+        AtomicInteger drained = new AtomicInteger();
+        check(limiter.drain(77, f -> drained.incrementAndGet()) == null && drained.get() == 2,
+            "queued chunks drain on next tick");
+
+        // ClientDownload deletes temp file on bad chunk & enforces 32/64 MiB caps.
+        checkThrows(IllegalArgumentException.class,
+            () -> new Mc264DataClotTransfer.PendingEntry(0, "x", "1.0.0", b3, Mc264DataClotTransfer.MAX_ENTRY_BYTES + 1),
+            "reject >32 MiB entry");
+        var e32a = new Mc264DataClotTransfer.PendingEntry(0, "a", "1.0.0", b3, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        var e32b = new Mc264DataClotTransfer.PendingEntry(1, "b", "1.0.0", b3, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        var e1 = new Mc264DataClotTransfer.PendingEntry(2, "c", "1.0.0", b3, 1);
+        checkThrows(IllegalArgumentException.class,
+            () -> {
+                try (var _ = new Mc264DataClotTransfer.ClientDownload(tmpDir, List.of(e32a, e32b, e1))) {
+                    // unreachable
+                }
+            },
+            "reject >64 MiB total");
+
+        Path errTmpDir = dir.resolve("err-tmp");
+        try (var dl = new Mc264DataClotTransfer.ClientDownload(errTmpDir, List.of(pending))) {
+            byte[] c0 = Arrays.copyOfRange(payload, 0, Mc264DataClotTransfer.CHUNK_BYTES);
+            check(dl.acceptChunk(new PackSyncCodec.DataChunk(1, 2, 0, size, c0)).status()
+                == Mc264DataClotTransfer.ChunkStatus.NEED_MORE, "first chunk written");
+            // Wrong offset must fail and delete temp file.
+            check(dl.acceptChunk(new PackSyncCodec.DataChunk(1, 2, 0, size, c0)).status()
+                == Mc264DataClotTransfer.ChunkStatus.ERROR, "duplicate offset rejected");
+        }
+        try (Stream<Path> s = Files.list(errTmpDir)) {
+            check(s.findAny().isEmpty(), "temp file cleaned up on chunk error");
+        }
+
+        // parseVerifyOutput checks.
+        Path absStore = dir.resolve("stored.clot").toAbsolutePath().normalize();
+        String okOut = "{\"event\":\"result\",\"ok\":true,\"mode\":\"verify_data_clot\",\"blake3\":\"" + b3
+            + "\",\"size\":320,\"mc_code\":260401,\"assets\":1,\"stored\":true,\"clot_path\":\""
+            + absStore.toString().replace("\\", "/") + "\",\"store_path\":\""
+            + absStore.toString().replace("\\", "/") + "\",\"errors\":[]}\n";
+        check(Mc264DataClotTransfer.parseVerifyOutput(okOut, 0, b3, 320).ok(), "parseVerifyOutput ok");
+        check(!Mc264DataClotTransfer.parseVerifyOutput(okOut, 1, b3, 320).ok(), "parseVerifyOutput rejects exit 1");
+        check(!Mc264DataClotTransfer.parseVerifyOutput(okOut, 0, b3, 321).ok(), "parseVerifyOutput rejects size mismatch");
+        check(!Mc264DataClotTransfer.parseVerifyOutput(okOut.replace("\"stored\":true", "\"stored\":false"), 0, b3, 320).ok(),
+            "parseVerifyOutput rejects stored=false");
+
+        // verifyAndStore deletes temp file even when size mismatch / missing CLI fails.
+        Path badTmp = dir.resolve("orphan.clot.part");
+        Files.write(badTmp, new byte[10]);
+        var vr = Mc264DataClotTransfer.verifyAndStore(
+            dir.resolve("missing-marrow"), badTmp, b3, 999, Duration.ofSeconds(2), new AtomicReference<>(), () -> false);
+        check(!vr.ok() && !Files.exists(badTmp), "verifyAndStore deletes temp file on failure");
+
+        // Shared GlobalBudget throttles across concurrent connections and drains cleanly on next 50 ms window.
+        long[] clock = { 1_000_000_000L };
+        var sharedBudget = new Mc264DataClotTransfer.GlobalBudget(
+            2, Mc264DataClotTransfer.CHUNK_BYTES * 2L, Mc264DataClotTransfer.GLOBAL_WINDOW_NANOS, () -> clock[0]);
+        var limA = new Mc264DataClotTransfer.ServerLimiter(4, 4, 20, size * 4L, sharedBudget);
+        var limB = new Mc264DataClotTransfer.ServerLimiter(4, 4, 20, size * 4L, sharedBudget);
+        check(limA.submit(1, new PackSyncCodec.DataReq(1, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.SENT, "global budget chunk 1 (conn A) sent");
+        check(limB.submit(2, new PackSyncCodec.DataReq(2, 2, 0), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.SENT, "global budget chunk 2 (conn B) sent");
+        check(limB.submit(2, new PackSyncCodec.DataReq(2, 2, Mc264DataClotTransfer.CHUNK_BYTES), srvEntry).status()
+            == Mc264DataClotTransfer.ServeStatus.QUEUED, "global budget chunk 3 deferred cleanly");
+        AtomicInteger deferredDrain = new AtomicInteger();
+        check(limB.drain(2, f -> deferredDrain.incrementAndGet()) == null && deferredDrain.get() == 0
+            && limB.pendingCount() == 1, "drain stays deferred within same 50 ms window");
+        clock[0] += Mc264DataClotTransfer.GLOBAL_WINDOW_NANOS;
+        limB.onTick();
+        check(limB.drain(2, f -> deferredDrain.incrementAndGet()) == null && deferredDrain.get() == 1
+            && limB.pendingCount() == 0, "deferred chunk drains after 50 ms window resets");
+
+        // IO_ERROR returns generic client-safe error without leaking server filesystem paths.
+        Path missingPath = dir.resolve("secret-internal-subdir").resolve("gone.clot");
+        var missingEntry = new Mc264DataClotTransfer.ServerDataEntry(0, "gone", missingPath, b3, 320);
+        var missRes = limA.submit(1, new PackSyncCodec.DataReq(1, 0, 0), missingEntry);
+        check(missRes.status() == Mc264DataClotTransfer.ServeStatus.IO_ERROR
+            && !missRes.error().contains("secret-internal-subdir")
+            && !missRes.error().contains("gone.clot")
+            && missRes.internalDetail() != null && missRes.internalDetail().contains("gone.clot"),
+            "IO_ERROR hides server path from client error while preserving internalDetail");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. MarrowPackSyncTask state machine
+    // -------------------------------------------------------------------------
+
+    private static final class RecordingSink implements MarrowPackSyncTask.Sink {
+        final List<String> order = new ArrayList<>();
+        final List<byte[]> packSync = new ArrayList<>();
+        final List<byte[]> cfgSync = new ArrayList<>();
+        String disconnected;
+
+        @Override public void sendPackSync(byte[] p) { order.add("PACK"); packSync.add(p); }
+        @Override public void sendHandshake(byte[] p) { order.add("MHS1"); }
+        @Override public void sendCfgSync(byte[] p) { order.add("CFG"); cfgSync.add(p); }
+        @Override public void sendPing(int id) { order.add("PING:" + id); }
+        @Override public void disconnect(String reason) { order.add("DISC"); disconnected = reason; }
+    }
+
+    private static void testPackSyncTaskStateMachine(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        var emptyOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "Empty", List.of(), new byte[0], 0L, 0L, null, null);
+        Path modClot = writeClot(dir.resolve("alpha.clot"), 0xAA11L,
+            List.of(new ModSpec("alpha", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        var moddedOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "Modded", List.of(modClot), new byte[] { 7 }, 0xAA11L, 0xBB22L, null, null);
+
+        // prependTask keeps MarrowPackSyncTask strictly first.
+        Queue<ConfigurationTask> q = new ArrayDeque<>();
+        ConfigurationTask dummy = new ConfigurationTask() {
+            @Override public void start(java.util.function.Consumer<Packet<?>> s) {}
+            @Override public Type type() { return new Type("minecraft:synchronize_registries"); }
+        };
+        q.add(dummy);
+        var firstTask = new MarrowPackSyncTask(null, 42, emptyOffer, null, null, null, null);
+        Mc264PackSync.prependTask(q, firstTask);
+        check(q.peek() == firstTask && q.size() == 2, "prependTask inserts before SynchronizeRegistriesTask");
+
+        // Vanilla on empty server -> 1-RTT DONE.
+        RecordingSink s1 = new RecordingSink();
+        firstTask.startWithSink(s1);
+        check(s1.order.equals(List.of("PACK", "MHS1", "PING:42")), "1-RTT probe order OFFER, MHS1, PING");
+        firstTask.handlePong(42);
+        check(firstTask.state() == MarrowPackSyncTask.State.DONE && firstTask.tick() && s1.disconnected == null,
+            "vanilla joins empty server in 1 RTT");
+
+        // Vanilla on modded server -> 1-RTT clean disconnect.
+        RecordingSink s2 = new RecordingSink();
+        var t2 = new MarrowPackSyncTask(null, 43, moddedOffer, null, null, null, null);
+        t2.startWithSink(s2);
+        t2.handlePong(999); // Wrong nonce ignored.
+        check(t2.state() == MarrowPackSyncTask.State.AWAITING_HELLO, "wrong pong nonce ignored");
+        t2.handlePong(43);
+        check(t2.state() == MarrowPackSyncTask.State.FAILED && !t2.tick()
+            && s2.disconnected != null && s2.disconnected.contains("https://marrowmc.com"),
+            "vanilla rejected cleanly on modded server");
+
+        // Legacy 0.3.6 client: mismatch -> update message; match -> DONE.
+        RecordingSink s3 = new RecordingSink();
+        var t3 = new MarrowPackSyncTask(null, 44, moddedOffer, null, null, null, null);
+        t3.startWithSink(s3);
+        t3.handleLegacyHandshake(new VersionPolicy.Handshake(
+            VersionPolicy.NET_ABI_VERSION, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION, 0L));
+        check(t3.state() == MarrowPackSyncTask.State.AWAITING_HELLO, "MHS1 waits for PONG or HELLO");
+        t3.handlePong(44);
+        check(t3.state() == MarrowPackSyncTask.State.FAILED && s3.disconnected.contains("0.3.6"),
+            "legacy 0.3.6 mismatched client gets update message");
+
+        RecordingSink s4 = new RecordingSink();
+        var t4 = new MarrowPackSyncTask(null, 45, moddedOffer, null, null, null, null);
+        t4.startWithSink(s4);
+        t4.handleLegacyHandshake(new VersionPolicy.Handshake(
+            VersionPolicy.NET_ABI_VERSION, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION, 0xAA11L));
+        t4.handlePong(45);
+        check(t4.state() == MarrowPackSyncTask.State.DONE && t4.tick(), "legacy 0.3.6 matching pack allowed");
+
+        // Full MPS1 happy path: READY before HELLO ignored, HELLO -> PROGRESS resets idle -> READY sends CFG SNAPSHOT.
+        byte[] snap = PackSyncCodec.encodeMcs1(
+            PackSyncCodec.MCS1_CFG_MSG_SNAPSHOT, PackSyncCodec.MCS1_CFG_FLAG_FIRE_RELOAD, 1,
+            List.of(new PackSyncCodec.Mcs1Entry("alpha.rate", "2")), List.of());
+        AtomicInteger finished = new AtomicInteger();
+        RecordingSink s5 = new RecordingSink();
+        var t5 = new MarrowPackSyncTask(
+            null, 50, moddedOffer, () -> snap, null, finished::incrementAndGet, null,
+            5, 4, 10, new Mc264DataClotTransfer.ServerLimiter());
+        t5.startWithSink(s5);
+        t5.handleMessage(new PackSyncCodec.Ready(50, 0xAA11L, moddedOffer.canonicalContentHash(), 0xBB22L));
+        check(t5.state() == MarrowPackSyncTask.State.AWAITING_HELLO, "READY before HELLO ignored");
+        t5.handleLegacyHandshake(new VersionPolicy.Handshake(1, HostAbi.MC_26_4_1, 4, 0L));
+        t5.handleMessage(new PackSyncCodec.Hello(
+            50, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY, "windows-x86_64"));
+        check(t5.state() == MarrowPackSyncTask.State.AWAITING_SYNC, "HELLO transitions to AWAITING_SYNC");
+        t5.handlePong(50);
+        check(t5.state() == MarrowPackSyncTask.State.AWAITING_SYNC, "PONG ignored after HELLO");
+        for (int i = 0; i < 3; i++) {
+            check(!t5.tick(), "not done yet");
+        }
+        t5.handleMessage(new PackSyncCodec.Progress(50, PackSyncCodec.PHASE_DOWNLOADING, 50));
+        for (int i = 0; i < 3; i++) {
+            check(!t5.tick(), "PROGRESS refreshed idle timeout past 4 ticks");
+        }
+        t5.handleMessage(new PackSyncCodec.Ready(50, 0xAA11L, moddedOffer.canonicalContentHash(), 0xBB22L));
+        check(t5.state() == MarrowPackSyncTask.State.DONE && s5.cfgSync.size() == 1 && t5.tick() && finished.get() == 1,
+            "READY sends MCS1 SNAPSHOT and finishes once");
+
+        // Hard cap triggers even with continuous PROGRESS heartbeats.
+        RecordingSink s6 = new RecordingSink();
+        var t6 = new MarrowPackSyncTask(
+            null, 51, moddedOffer, null, null, null, null,
+            5, 4, 8, new Mc264DataClotTransfer.ServerLimiter());
+        t6.startWithSink(s6);
+        t6.handleMessage(new PackSyncCodec.Hello(51, HostAbi.MC_26_4_1, 4, 1, "linux-x86_64"));
+        for (int i = 0; i < 10; i++) {
+            t6.handleMessage(new PackSyncCodec.Progress(51, PackSyncCodec.PHASE_DOWNLOADING, i));
+            t6.tick();
+        }
+        check(t6.state() == MarrowPackSyncTask.State.FAILED && s6.disconnected.contains("maximum"),
+            "hard cap stops infinite PROGRESS heartbeat");
+
+        // READY with mismatched registryIdDigest disconnects.
+        RecordingSink s7 = new RecordingSink();
+        var t7 = new MarrowPackSyncTask(null, 52, moddedOffer, null, null, null, null);
+        t7.startWithSink(s7);
+        t7.handleMessage(new PackSyncCodec.Hello(52, HostAbi.MC_26_4_1, 4, 1, "macos-arm64"));
+        t7.handleMessage(new PackSyncCodec.Ready(52, 0xAA11L, moddedOffer.canonicalContentHash(), 0xDEADL));
+        check(t7.state() == MarrowPackSyncTask.State.FAILED && s7.disconnected.contains("Registry ID digest"),
+            "READY registryIdDigest mismatch rejected");
+
+        // DECLINE sanitizes control chars and section sign; Netty backpressure cap works.
+        RecordingSink s8 = new RecordingSink();
+        var t8 = new MarrowPackSyncTask(null, 53, moddedOffer, null, null, null, null);
+        t8.startWithSink(s8);
+        for (int i = 0; i < MarrowPackSyncTask.MAX_QUEUED_NETTY_DATA_REQS; i++) {
+            check(t8.tryReserveNettySlot(true), "reserve data slot " + i);
+        }
+        check(!t8.tryReserveNettySlot(true), "data slot cap enforced");
+        t8.releaseNettySlot(true);
+        check(t8.tryReserveNettySlot(true), "released data slot reusable");
+        t8.handleMessage(new PackSyncCodec.Decline(53, PackSyncCodec.DECLINE_POLICY_REJECT, "bad\n\u00A74cap"));
+        check(t8.state() == MarrowPackSyncTask.State.FAILED
+            && !s8.disconnected.contains("\n") && !s8.disconnected.contains("\u00A7"),
+            "DECLINE reason sanitized");
+
+        // Split-.clot client joining fused-.clot server: PLAY-phase MHS1 matches READY-reported requiredPackHash.
+        HostCoreRuntime hsRt = new HostCoreRuntime(
+            NativeBackend.create(), dir, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            Mc264PackSync coord = new Mc264PackSync(hsRt);
+            Object connKey = new Object();
+            long fusedServerHash = 0xAA11L;
+            long splitClientHash = 0x5566L;
+            RecordingSink s9 = new RecordingSink();
+            var t9 = new MarrowPackSyncTask(
+                null, 60, moddedOffer, null,
+                rh -> coord.recordReadyPackHash(connKey, rh),
+                null, null, null, new Mc264DataClotTransfer.GlobalBudget());
+            t9.startWithSink(s9);
+            t9.handleMessage(new PackSyncCodec.Hello(60, HostAbi.MC_26_4_1, 4, 1, "windows-x86_64"));
+            t9.handleMessage(new PackSyncCodec.Ready(60, splitClientHash, moddedOffer.canonicalContentHash(), 0xBB22L));
+            check(t9.state() == MarrowPackSyncTask.State.DONE, "split-clot READY accepted on matching canonical hash");
+            var okPlay = coord.verifyPlayHandshakeForConnection(
+                connKey, HostAbi.MC_26_4_1, fusedServerHash,
+                new VersionPolicy.Handshake(VersionPolicy.NET_ABI_VERSION, HostAbi.MC_26_4_1, 4, splitClientHash));
+            check(okPlay.ok(), "PLAY MHS1 accepts READY-reported split-clot requiredPackHash");
+            // Entry was consumed on join completion; a second call falls back to server hash.
+            var afterConsume = coord.verifyPlayHandshakeForConnection(
+                connKey, HostAbi.MC_26_4_1, fusedServerHash,
+                new VersionPolicy.Handshake(VersionPolicy.NET_ABI_VERSION, HostAbi.MC_26_4_1, 4, splitClientHash));
+            check(!afterConsume.ok(), "READY pack hash cleared after PLAY MHS1 verification");
+
+            // Still rejects mismatched mcCode, netAbi, or non-matching requiredPackHash (including 0L).
+            coord.recordReadyPackHash(connKey, splitClientHash);
+            check(!coord.verifyPlayHandshakeForConnection(
+                connKey, HostAbi.MC_26_4_1, fusedServerHash,
+                new VersionPolicy.Handshake(99, HostAbi.MC_26_4_1, 4, splitClientHash)).ok(),
+                "PLAY MHS1 still rejects wrong netAbi");
+            coord.recordReadyPackHash(connKey, splitClientHash);
+            check(!coord.verifyPlayHandshakeForConnection(
+                connKey, HostAbi.MC_26_4_1, fusedServerHash,
+                new VersionPolicy.Handshake(1, HostAbi.MC_26_1_2, 4, splitClientHash)).ok(),
+                "PLAY MHS1 still rejects wrong mcCode");
+            coord.recordReadyPackHash(connKey, 0L);
+            check(!coord.verifyPlayHandshakeForConnection(
+                connKey, HostAbi.MC_26_4_1, fusedServerHash,
+                new VersionPolicy.Handshake(1, HostAbi.MC_26_4_1, 4, 0x1234L)).ok(),
+                "PLAY MHS1 strictly matches READY hash even when 0L");
+            coord.recordReadyPackHash(connKey, splitClientHash);
+            coord.onServerStop();
+            check(!coord.verifyPlayHandshakeForConnection(
+                connKey, HostAbi.MC_26_4_1, fusedServerHash,
+                new VersionPolicy.Handshake(1, HostAbi.MC_26_4_1, 4, splitClientHash)).ok(),
+                "onServerStop clears recorded READY pack hashes");
+        } finally {
+            hsRt.shutdown();
+        }
+
+        // Client S2C queue bounds and connecting-screen helper.
+        AtomicInteger qf = new AtomicInteger();
+        AtomicInteger qb = new AtomicInteger();
+        check(Mc264PackSyncClient.tryReserveFramesAndBytes(qf, qb, 2, 100, 60), "S2C reserve 1");
+        check(!Mc264PackSyncClient.tryReserveFramesAndBytes(qf, qb, 2, 100, 50), "S2C byte cap blocks reserve 2");
+        check(qf.get() == 1 && qb.get() == 60, "failed byte reserve rolls back frame count");
+        check(Mc264PackSyncClient.tryReserveFramesAndBytes(qf, qb, 2, 100, 40), "S2C reserve 2 fits");
+        check(!Mc264PackSyncClient.tryReserveFramesAndBytes(qf, qb, 2, 100, 0), "S2C frame cap enforced");
+        Mc264PackSyncClient.releaseFramesAndBytes(qf, qb, 60);
+        Mc264PackSyncClient.releaseFramesAndBytes(qf, qb, 40);
+        check(qf.get() == 0 && qb.get() == 0, "S2C queue released cleanly");
+        check(Mc264PackSyncClient.isActiveConnectingScreen(null, true), "null screen with overlay stays connecting");
+        check(!Mc264PackSyncClient.isActiveConnectingScreen(null, false), "null screen without overlay aborts transfer");
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. MarrowServerConfigSync
+    // -------------------------------------------------------------------------
+
+    private static void testServerConfigSync(Path dir) throws Exception {
+        Path cfgDir = dir.resolve("config");
+        Files.createDirectories(cfgDir);
+        Files.writeString(cfgDir.resolve("enderio.bcfg"), """
+            # Comment
+            rate = 10 # inline
+            color = #FF00AA
+            label = "hello\\nworld"
+            api_key = "super-secret"
+            __ephemeral = 1
+            [machine]
+            speed = 2
+            password = "nope"
+            """, StandardCharsets.UTF_8);
+        Files.writeString(cfgDir.resolve("jei.bcfg"), """
+            search = "diamond"
+            columns = 9
+            """, StandardCharsets.UTF_8);
+        Files.writeString(cfgDir.resolve("bloodstream.bcfg"), "exposure = 99\n", StandardCharsets.UTF_8);
+        Files.writeString(cfgDir.resolve("marrow.bcfg"), "dev = 1\n", StandardCharsets.UTF_8);
+        Files.writeString(cfgDir.resolve("unmounted.bcfg"), "foo = bar\n", StandardCharsets.UTF_8);
+
+        Set<String> srvMods = Set.of("enderio", "jei", "bloodstream", "marrow", "clot_path_1");
+        MarrowServerConfigSync sync = new MarrowServerConfigSync();
+        byte[] snapRaw = sync.buildSnapshotFrame(dir, srvMods, true);
+        var snap = PackSyncCodec.decodeMcs1(snapRaw);
+        check(snap.msgType() == PackSyncCodec.MCS1_CFG_MSG_SNAPSHOT && snap.fireReload() && snap.gen() == 1,
+            "snapshot header");
+        Map<String, String> cur = sync.currentSnapshot();
+        check("10".equals(cur.get("enderio.rate")), "inline comment stripped");
+        check("#FF00AA".equals(cur.get("enderio.color")), "hex color preserved");
+        check("hello\nworld".equals(cur.get("enderio.label")), "quoted escape decoded");
+        check("2".equals(cur.get("enderio.machine.speed")), "section flattened");
+        check("9".equals(cur.get("jei.columns")), "jei.columns allowed");
+        check(!cur.containsKey("enderio.api_key") && !cur.containsKey("enderio.machine.password"),
+            "secrets excluded by default");
+        check(!cur.containsKey("enderio.__ephemeral") && !cur.containsKey("jei.search"),
+            "ephemeral keys excluded");
+        check(!cur.containsKey("bloodstream.exposure") && !cur.containsKey("marrow.dev")
+            && !cur.containsKey("unmounted.foo"),
+            "denied and unmounted mod IDs excluded");
+
+        // Unchanged reload emits 0 delta frames.
+        var r0 = sync.reload(dir, srvMods);
+        check(r0.deltaFrames().isEmpty() && r0.generation() == 1, "unchanged reload emits no delta");
+
+        // Add explicit allowlist: only enderio.rate and jei.* (excluding jei.columns -> 0 jei keys).
+        Files.writeString(cfgDir.resolve(MarrowServerConfigSync.ALLOWLIST_FILE_NAME), """
+            enderio.rate = true
+            enderio.bogus = maybe
+            bloodstream.exposure = true
+            [jei]
+            * = true
+            columns = false
+            """, StandardCharsets.UTF_8);
+        Files.writeString(cfgDir.resolve("enderio.bcfg"), "rate = 25\ncolor = #000000\n", StandardCharsets.UTF_8);
+        var r1 = sync.reload(dir, srvMods);
+        check(r1.generation() == 2 && r1.setCount() == 1 && r1.unsetCount() == 4 && r1.deltaFrames().size() == 1,
+            "allowlist reload produces exact delta (1 set, 4 unsets)");
+        var d1 = PackSyncCodec.decodeMcs1(r1.deltaFrames().get(0));
+        check(d1.msgType() == PackSyncCodec.MCS1_CFG_MSG_DELTA && d1.fireReload(), "delta has FIRE_RELOAD");
+        check(sync.currentSnapshot().equals(Map.of("enderio.rate", "25")), "only allowlisted key remains");
+
+        // Tightened secret filter (camelCase, hyphen/underscore/dot normalization, path/dir suffixes).
+        for (String sec : List.of(
+            "api-key", "api_key", "apiKey", "private-key", "privatekey", "privkey",
+            "botToken", "apiToken", "accessToken", "authToken", "refreshToken", "sessionToken",
+            "passphrase", "pwd", "db_pass", "dbPass", "signing_key", "encryption_key",
+            "master_key", "hmac_key", "license_key", "keystore", "dsn", "jdbc",
+            "database_url", "db_url", "connection_string", "oauth", "tls.pem", "salt",
+            "seed", "worldSeed", "log_path", "data_dir", "cachePath", "backupDir", "export-path"
+        )) {
+            check(MarrowServerConfigSync.isSecretSubkey(sec), "secret filter blocks: " + sec);
+        }
+        for (String ok : List.of("rate", "direction", "direct_mode", "empathy", "seeder", "columns", "machine.speed")) {
+            check(!MarrowServerConfigSync.isSecretSubkey(ok), "secret filter allows: " + ok);
+        }
+
+        // Fail-closed allowlist parser: invalid enabled boolean & invalid [section] header.
+        var badEnabled = MarrowServerConfigSync.parseAllowlist("enabled = flase\nenderio.rate = true\n");
+        check(!badEnabled.enabled() && !badEnabled.allows("enderio", "rate"),
+            "invalid enabled=flase fails closed");
+        var badSec = MarrowServerConfigSync.parseAllowlist(
+            "[enderio]\nrate = true\n[bad section\nspeed = true\n[jei]\ncolumns = true\n");
+        check(badSec.allows("enderio", "rate"), "key before invalid section allowed");
+        check(!badSec.allows("enderio", "speed"), "key after invalid section ignored (not attached to prior section)");
+        check(badSec.allows("jei", "columns"), "key after next valid section allowed");
+
+        // Oversized delta (> 256 KiB) splits into <= 256 KiB frames with FIRE_RELOAD only on the last.
+        String bigVal = "x".repeat(16_000);
+        List<PackSyncCodec.Mcs1Entry> bigSets = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            bigSets.add(new PackSyncCodec.Mcs1Entry("enderio.k" + i, bigVal));
+        }
+        List<byte[]> frames = MarrowServerConfigSync.encodeDeltaFrames(3, bigSets, List.of("enderio.old"));
+        check(frames.size() >= 2, "320 KB delta splits across multiple frames");
+        for (int i = 0; i < frames.size(); i++) {
+            check(frames.get(i).length <= PackSyncCodec.MCS1_CFG_MAX_DELTA_BYTES, "delta frame <= 256 KiB");
+            var df = PackSyncCodec.decodeMcs1(frames.get(i));
+            check(df.fireReload() == (i == frames.size() - 1), "FIRE_RELOAD only on final delta frame");
+            if (i == 0) {
+                check(df.unsets().equals(List.of("enderio.old")), "unsets emitted in first delta frame");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. HostCoreRuntime.syncMountedClotsAfterPackSwap
+    // -------------------------------------------------------------------------
+
+    private static void testHostCoreRuntimeSwapSync(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        Path base = writeClot(dir.resolve("base.clot"), 0x100L,
+            List.of(new ModSpec("base", "1.0.0", Mc264PackSync.SIDE_CLIENT, 1L, 0L)),
+            0, false, false, null);
+        Path remoteNoMcnt = writeClot(dir.resolve("remote.clot"), 0x200L,
+            List.of(new ModSpec("remote", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            0, false, false, null);
+        Path remoteWithMcnt = writeClot(dir.resolve("remote-mcnt.clot"), 0x300L,
+            List.of(new ModSpec("rmcnt", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            0, false, false, new byte[] { 'M', 'C', 'N', 'T', 1, 0, 0, 0 });
+
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), dir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            rt.mountClots(List.of(base));
+            check(rt.localBaselineClots().equals(List.of(base.toAbsolutePath())), "baseline recorded");
+            check(rt.requiredPackHash() == 0x100L, "baseline reqHash");
+
+            // Swap to remote (no MCNT) preserves localBaselineClots and updates requiredPackHash.
+            rt.getVirtualPack().clear();
+            byte[] merged = rt.syncMountedClotsAfterPackSwap(List.of(remoteNoMcnt));
+            check(merged.length == 0, "empty merged MCNT when no slot has SECT_CONTENT_DEFS");
+            check(rt.requiredPackHash() == 0x200L, "swapped reqHash updated");
+            check(rt.mountedClotPaths().equals(List.of(remoteNoMcnt.toAbsolutePath().normalize())),
+                "mountedClotPaths updated");
+            check(rt.localBaselineClots().equals(List.of(base.toAbsolutePath())),
+                "localBaselineClots preserved across swap");
+
+            // Pre-teardown clear + remountVirtualPackViews keeps mountedClotPaths and reqHash.
+            rt.getVirtualPack().clear();
+            rt.remountVirtualPackViews();
+            check(rt.requiredPackHash() == 0x200L, "remountVirtualPackViews preserves reqHash");
+
+            // Fail closed when a slot has SECT_CONTENT_DEFS and native QUERY_CLOT_SECTION is unavailable.
+            checkThrows(IllegalStateException.class,
+                () -> rt.syncMountedClotsAfterPackSwap(List.of(remoteWithMcnt)),
+                "syncMountedClotsAfterPackSwap fails closed without native merged MCNT");
+            check(rt.mountedClotPaths().isEmpty() && rt.requiredPackHash() == 0L,
+                "failed syncMountedClotsAfterPackSwap clears Java slot state");
+            check(rt.countMappedNativeClotSlots() == 0, "countMappedNativeClotSlots returns 0 when unbound");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Optional real-packet sink check (requires MARROW_MC264_RUNTIME_CP)
+    // -------------------------------------------------------------------------
+
+    private static void testRealPacketSink(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        var offer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "RealPkt", List.of(), new byte[0], 0L, 0L, null, null);
+        List<Packet<?>> sent = new ArrayList<>();
+        var task = new MarrowPackSyncTask(null, 12345, offer, null, r -> {}, null, null);
+        task.start(sent::add);
+        check(sent.size() == 3, "start() sends 3 real packets");
+        check(sent.get(0) instanceof ClientboundCustomPayloadPacket p0
+            && p0.payload() instanceof MarrowPayload mp0
+            && PackSyncCodec.CHANNEL_PACK_SYNC.equals(mp0.type().id().toString()),
+            "packet 0 is marrow:pack_sync OFFER");
+        check(sent.get(1) instanceof ClientboundCustomPayloadPacket p1
+            && p1.payload() instanceof MarrowPayload mp1
+            && VersionPolicy.HANDSHAKE_CHANNEL.equals(mp1.type().id().toString()),
+            "packet 1 is marrow:handshake MHS1");
+        check(sent.get(2) instanceof ClientboundPingPacket ping && ping.getId() == 12345,
+            "packet 2 is ClientboundPingPacket(nonce)");
+    }
+
+    // -------------------------------------------------------------------------
+    // Synthetic valid CLOTIMG1 v1 fixture writer (with real BLAKE3-256 digest)
+    // -------------------------------------------------------------------------
+
+    private record ModSpec(String id, String version, int side, long capsMask, long hooksMask) {}
+
+    private static Path writeClot(
+        Path out,
+        long requiredPackHash,
+        List<ModSpec> mods,
+        int bmodFourcc,
+        boolean withClassPatches,
+        boolean withShaderCache,
+        byte[] mcntBytes
+    ) throws IOException {
+        ByteArrayOutputStream arena = new ByteArrayOutputStream();
+        ByteBuffer mt = ByteBuffer.allocate(mods.size() * 32).order(ByteOrder.LITTLE_ENDIAN);
+        for (ModSpec m : mods) {
+            byte[] idb = m.id().getBytes(StandardCharsets.UTF_8);
+            int idOff = arena.size();
+            arena.write(idb);
+            byte[] vb = m.version().getBytes(StandardCharsets.UTF_8);
+            int vOff = arena.size();
+            arena.write(vb);
+            mt.putInt(idOff);
+            mt.putShort((short) idb.length);
+            mt.put((byte) m.side());
+            mt.put((byte) 0);
+            mt.putInt(vOff);
+            mt.putInt(vb.length);
+            mt.putLong(m.capsMask());
+            mt.putLong(m.hooksMask());
+        }
+        byte[] arenaBytes = arena.toByteArray();
+        byte[] mtBytes = mt.array();
+
+        // MMET v1 (48 B header + version string).
+        byte[] mver = VersionPolicy.MARROW_VERSION.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer mmet = ByteBuffer.allocate(48 + mver.length).order(ByteOrder.LITTLE_ENDIAN);
+        mmet.putInt(VersionPolicy.FOURCC_MMET);
+        mmet.putInt(VersionPolicy.MMET_FORMAT_VERSION);
+        mmet.putInt(HostAbi.MC_26_4_1);
+        mmet.putInt(VersionPolicy.BMOD_ABI_VERSION);
+        mmet.putInt(3);
+        mmet.putInt(VersionPolicy.NET_ABI_VERSION);
+        mmet.putLong(VersionPolicy.SDK_SCHEMA_HASH);
+        mmet.putLong(requiredPackHash);
+        mmet.putInt(5141);
+        mmet.putInt(mver.length);
+        mmet.put(mver);
+        byte[] mmetBytes = mmet.array();
+
+        int subCount = bmodFourcc != 0 ? 2 : 1;
+        int dirBytes = 16 + subCount * 16;
+        byte[] bmodStub = bmodFourcc != 0 ? new byte[] { 0x7F, 'B', 'M', 'D' } : new byte[0];
+        ByteBuffer bin = ByteBuffer.allocate(dirBytes + mmetBytes.length + bmodStub.length)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        bin.putInt(subCount);
+        bin.putInt(0);
+        bin.putLong(0L);
+        bin.putInt(VersionPolicy.FOURCC_MMET);
+        bin.putInt(dirBytes);
+        bin.putInt(mmetBytes.length);
+        bin.putInt(0);
+        if (bmodFourcc != 0) {
+            bin.putInt(bmodFourcc);
+            bin.putInt(dirBytes + mmetBytes.length);
+            bin.putInt(bmodStub.length);
+            bin.putInt(0);
+        }
+        bin.put(mmetBytes);
+        bin.put(bmodStub);
+        byte[] binBytes = bin.array();
+
+        byte[] hdr = new byte[320];
+        ByteBuffer hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+        hb.put("CLOTIMG1".getBytes(StandardCharsets.US_ASCII));
+        hb.putInt(8, 1); // version
+        hb.putInt(12, 1); // flags (LE, align64)
+        int sectCount = mcntBytes != null ? 11 : 10;
+        hb.putInt(28, sectCount);
+
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        putSection(hb, body, 0, mods.size(), mtBytes);
+        putSection(hb, body, 5, subCount, binBytes);
+        if (withClassPatches) {
+            putSection(hb, body, 6, 1, new byte[28]);
+        }
+        if (withShaderCache) {
+            putSection(hb, body, 8, 1, new byte[28]);
+        }
+        putSection(hb, body, 9, arenaBytes.length, arenaBytes);
+        if (mcntBytes != null) {
+            putSection(hb, body, 10, 0, mcntBytes);
+        }
+
+        byte[] bodyBytes = body.toByteArray();
+        long total = 320L + bodyBytes.length;
+        hb.putLong(16, total);
+
+        Blake3.Hasher hasher = new Blake3.Hasher();
+        hasher.update(hdr, 0, 32);
+        hasher.update(hdr, 64, 320 - 64);
+        hasher.update(bodyBytes, 0, bodyBytes.length);
+        byte[] digest = hasher.digest();
+        System.arraycopy(digest, 0, hdr, 32, 32);
+
+        byte[] full = new byte[(int) total];
+        System.arraycopy(hdr, 0, full, 0, 320);
+        System.arraycopy(bodyBytes, 0, full, 320, bodyBytes.length);
+        Files.write(out, full);
+        return out;
+    }
+
+    private static void putSection(ByteBuffer hb, ByteArrayOutputStream body, int idx, int elemCount, byte[] data)
+        throws IOException {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        int off = 320 + body.size();
+        int base = 64 + idx * 16;
+        hb.putInt(base, off >>> 6);
+        hb.putInt(base + 4, elemCount);
+        hb.putLong(base + 8, data.length);
+        body.write(data);
+        int pad = (64 - (data.length & 63)) & 63;
+        if (pad > 0) {
+            body.write(new byte[pad]);
+        }
+    }
+
+    private static boolean hasResources(String[] resources) {
+        ClassLoader cl = Mc264PackSyncTest.class.getClassLoader();
+        for (String r : resources) {
+            if (cl.getResource(r) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void deleteTree(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(root)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup.
+                }
+            });
+        } catch (IOException ignored) {
+            // Best-effort cleanup.
+        }
+    }
+}

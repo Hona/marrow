@@ -4137,6 +4137,222 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Synchronizes Java-side mounted-slot state, zero-copy {@link VirtualPackV2} views,
+     * {@code requiredPackHash}, and decoded {@code MCNT} definitions after a successful native
+     * {@code marrow.ctl.pack.swap_begin} (which already mounted and verified {@code slotPaths} in
+     * slots {@code 0..N-1} without calling {@link NativeBackend#mmapClot} again).
+     *
+     * <p>Fails closed with {@link IllegalStateException} if any slot's metadata, mapped digest, or
+     * merged native {@code QUERY_CLOT_SECTION(SECT_CONTENT_DEFS)} query is invalid; never falls
+     * back to the unsorted per-file Java {@code MCNT} concatenation.
+     *
+     * @return the merged native {@code SECT_CONTENT_DEFS} bytes (empty array when no slot has
+     *         {@code SECT_CONTENT_DEFS}).
+     */
+    public synchronized byte[] syncMountedClotsAfterPackSwap(List<Path> slotPaths) {
+        List<Path> paths = slotPaths != null ? slotPaths : List.of();
+        if (paths.size() > MAX_CLOT_SLOTS) {
+            throw new IllegalStateException("Pack swap exceeds " + MAX_CLOT_SLOTS + " .clot slots: " + paths.size());
+        }
+        if (localBaselineClots == null) {
+            int baseCount = backend.isBound() ? mountedClotCount : discoveredClotCount;
+            Path[] baseSrc = backend.isBound() ? mountedClots : discoveredClots;
+            localBaselineClots = baseCount == 0
+                ? List.of()
+                : List.copyOf(Arrays.asList(Arrays.copyOf(baseSrc, baseCount)));
+        }
+        Arrays.fill(mountedClots, null);
+        Arrays.fill(discoveredClots, null);
+        mountedClotCount = 0;
+        discoveredClotCount = 0;
+        requiredPackHash = 0L;
+        nativeClotsWithoutMcnt = Collections.emptySet();
+        clearContentDefs();
+        virtualPack.clear();
+
+        boolean nativeVerifiesDigest = backend.isBound() && backend.verifiesClotDigest();
+        long[] reqHashes = new long[paths.size()];
+        int reqHashCount = 0;
+        Set<Path> noMcnt = null;
+        boolean anyHasMcnt = false;
+        try {
+            for (int slot = 0; slot < paths.size(); slot++) {
+                Path p = paths.get(slot);
+                if (p == null) {
+                    throw new IllegalStateException("Null .clot path for swap slot " + slot);
+                }
+                Path abs = p.toAbsolutePath().normalize();
+                if (!Files.isRegularFile(abs)) {
+                    throw new IllegalStateException("Missing .clot file for swap slot " + slot + ": " + abs);
+                }
+                final ClotReader.ClotCompatInfo info;
+                try {
+                    info = ClotReader.inspectCompat(abs, !nativeVerifiesDigest);
+                } catch (IOException | IllegalArgumentException e) {
+                    throw new IllegalStateException("Failed inspecting swapped .clot slot " + slot + ": " + e.getMessage(), e);
+                }
+                VersionPolicy.ClotMeta meta = VersionPolicy.decodeMmet(info.mmetRaw());
+                String fn = abs.getFileName() != null ? abs.getFileName().toString() : abs.toString();
+                VersionPolicy.Verdict v = VersionPolicy.checkClotCompat(fn, meta, this.mcVersion, info.hasBmod());
+                if (!v.ok()) {
+                    throw new IllegalStateException(v.message());
+                }
+                if (info.hasContentDefs()) {
+                    anyHasMcnt = true;
+                } else {
+                    if (noMcnt == null) {
+                        noMcnt = new HashSet<Path>();
+                    }
+                    noMcnt.add(abs);
+                }
+                if (backend.isBound()) {
+                    final NativeBackend.ClotSlotView view;
+                    try {
+                        view = backend.openClotSlotView(slot);
+                    } catch (IllegalArgumentException e) {
+                        throw new IllegalStateException(
+                            "Failed opening native clot span view for swap slot " + slot + ": " + e.getMessage(), e
+                        );
+                    }
+                    if (view != null) {
+                        if (!digestMatches(info.headerDigest(), view.digest())) {
+                            view.close();
+                            throw new IllegalStateException(
+                                "Digest mismatch on swapped .clot slot " + slot + " (" + fn + ")"
+                            );
+                        }
+                        mountVirtualPackSlotFromView(slot, abs, view);
+                    } else {
+                        mountVirtualPackSlot(slot, abs);
+                    }
+                } else {
+                    mountVirtualPackSlot(slot, abs);
+                }
+                mountedClots[slot] = abs;
+                discoveredClots[slot] = abs;
+                if (meta.requiredPackHash() != 0L) {
+                    reqHashes[reqHashCount++] = meta.requiredPackHash();
+                }
+            }
+            nativeClotsWithoutMcnt = noMcnt == null ? Collections.emptySet() : Collections.unmodifiableSet(noMcnt);
+            requiredPackHash = combineRequiredPackHashes(reqHashes, reqHashCount);
+            virtualPack.setRequiredPackHash(requiredPackHash);
+            mountedClotCount = backend.isBound() ? paths.size() : 0;
+            discoveredClotCount = paths.size();
+
+            byte[] mergedMcnt;
+            if (anyHasMcnt) {
+                byte[] raw = queryBytes(HostAbi.QUERY_CLOT_SECTION, SECT_CONTENT_DEFS);
+                if (raw == null || raw.length < ItemDef88.MCNT_HEADER_BYTES
+                    || Xxh64.le32(raw, 0) != ItemDef88.MCNT_MAGIC) {
+                    throw new IllegalStateException(
+                        "Native merged SECT_CONTENT_DEFS query failed after pack swap"
+                    );
+                }
+                loadContentDefs(raw, 0);
+                syncProxyFactories();
+                mergedMcnt = raw;
+            } else {
+                this.hasContentDefs = false;
+                this.contentLoaded = true;
+                mergedMcnt = new byte[0];
+            }
+            invalidatePublishedSessionCaches();
+            if (backend.isBound()) {
+                drainNativeDiag();
+                publishDiagnostics();
+            }
+            return mergedMcnt;
+        } catch (RuntimeException e) {
+            virtualPack.clear();
+            clearContentDefs();
+            Arrays.fill(mountedClots, null);
+            Arrays.fill(discoveredClots, null);
+            mountedClotCount = 0;
+            discoveredClotCount = 0;
+            requiredPackHash = 0L;
+            nativeClotsWithoutMcnt = Collections.emptySet();
+            throw e;
+        }
+    }
+
+    /**
+     * Probes how many of the currently recorded {@code mountedClots[0..mountedClotCount)} still
+     * have a live native {@code msys_mmap} mapping via {@link #QUERY_CLOT_SLOT_SPANS}.
+     *
+     * <p>Unlike {@code QUERY_PACK_SWAP_STATUS_JSON.active_slots} (which counts only active
+     * non-quarantined {@code .bmod} slots), this also detects teardown of {@code data_only} and
+     * all-quarantined packs. Returns {@code 0} when unbound or when no slots are recorded.
+     */
+    public synchronized int countMappedNativeClotSlots() {
+        if (!backend.isBound() || mountedClotCount <= 0) {
+            return 0;
+        }
+        int mapped = 0;
+        synchronized (queryLock) {
+            for (int slot = 0; slot < mountedClotCount; slot++) {
+                if (mountedClots[slot] == null) {
+                    continue;
+                }
+                long need = backend.query(QUERY_CLOT_SLOT_SPANS, slot, 0L, 0L);
+                if (need == CLOT_SLOT_SPANS_BYTES) {
+                    mapped++;
+                }
+            }
+        }
+        return mapped;
+    }
+
+    /**
+     * Re-attaches {@link VirtualPackV2} views for the currently recorded mounted {@code .clot}
+     * slots after a pre-teardown {@code marrow.ctl.pack.swap_begin} rejection (where the caller
+     * cleared {@link VirtualPackV2} beforehand, and native left the prior mappings intact).
+     */
+    public synchronized void remountVirtualPackViews() {
+        virtualPack.clear();
+        boolean bound = backend.isBound();
+        int count = bound ? mountedClotCount : discoveredClotCount;
+        Path[] src = bound ? mountedClots : discoveredClots;
+        for (int slot = 0; slot < count; slot++) {
+            Path abs = src[slot];
+            if (abs == null) {
+                continue;
+            }
+            if (bound) {
+                NativeBackend.ClotSlotView view = null;
+                boolean viewFailed = false;
+                try {
+                    view = backend.openClotSlotView(slot);
+                } catch (IllegalArgumentException e) {
+                    viewFailed = true;
+                    diagRing.warn("VPACK_MOUNT_FAIL",
+                        "Failed reopening native clot span view for slot " + slot + ": " + e.getMessage());
+                }
+                if (view != null) {
+                    mountVirtualPackSlotFromView(slot, abs, view);
+                } else if (!viewFailed) {
+                    mountVirtualPackSlot(slot, abs);
+                }
+            } else {
+                mountVirtualPackSlot(slot, abs);
+            }
+        }
+        virtualPack.setRequiredPackHash(requiredPackHash);
+    }
+
+    /**
+     * Clears cached {@code publishedSessionState} and {@code publishedHostSvcCapsMask} after a
+     * native {@code marrow.ctl.pack.*} or {@code marrow.ctl.cfg.server_clear} call mutates them
+     * directly inside the runtime.
+     */
+    public void invalidatePublishedSessionCaches() {
+        this.publishedHostSvcCapsMask = -1L;
+        synchronized (sessionStateLock) {
+            this.publishedSessionState = -1;
+        }
+    }
+
+    /**
      * Combines non-zero per-{@code .clot} {@code required_pack_hash} values independently of mount
      * order by sorting {@code hashes[0..count)} with {@link Long#compareUnsigned(long, long)}
      * before folding. Preserves the exact value for a single {@code .clot} and never folds a
@@ -4269,6 +4485,26 @@ public final class HostCoreRuntime {
         List<Path> out = new ArrayList<Path>(n);
         for (int i = 0; i < n; i++) {
             out.add(discoveredClots[i]);
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /**
+     * Returns an immutable list of actively mounted {@code .clot} paths in slot order
+     * (native-mounted slots when the backend is bound, otherwise discovered slots).
+     */
+    public synchronized List<Path> mountedClotPaths() {
+        boolean bound = backend.isBound();
+        int n = bound ? mountedClotCount : discoveredClotCount;
+        if (n == 0) {
+            return Collections.emptyList();
+        }
+        Path[] src = bound ? mountedClots : discoveredClots;
+        List<Path> out = new ArrayList<Path>(n);
+        for (int i = 0; i < n; i++) {
+            if (src[i] != null) {
+                out.add(src[i]);
+            }
         }
         return Collections.unmodifiableList(out);
     }
