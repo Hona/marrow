@@ -261,9 +261,11 @@ public class MarrowItem extends Item {
         LivingEntity target,
         InteractionHand hand
     ) {
-        if (runtime != null && player != null && !player.level().isClientSide()
-            && Mc264EntityInspect.onItemInteractLivingEntity(stack, player, target, hand)) {
-            return InteractionResult.SUCCESS;
+        if (runtime != null && player != null && !player.level().isClientSide()) {
+            InteractionResult res = Mc264EntityInspect.onItemInteractLivingEntity(stack, player, target, hand);
+            if (res != null) {
+                return res;
+            }
         }
         return super.interactLivingEntity(stack, player, target, hand);
     }

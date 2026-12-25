@@ -380,15 +380,7 @@ public final class MarrowEntity extends PathfinderMob {
             return InteractionResult.CONSUME;
         }
         if (Mc264Adapter.onEntityInteract(this, player, hand)) {
-            InteractionHand useHand = hand != null ? hand : InteractionHand.MAIN_HAND;
-            runtime.recordHandledItemUseOn(player.getId(), useHand.ordinal(), gameTime);
-            if (useHand == InteractionHand.MAIN_HAND) {
-                runtime.recordSuppressedOffhandUse(player.getId(), gameTime);
-            }
-            if (player.inventoryMenu != null) {
-                player.inventoryMenu.sendAllDataToRemote();
-            }
-            return InteractionResult.SUCCESS_SERVER;
+            return Mc264EntityInspect.recordHandledEntityInteract(runtime, player, hand, gameTime);
         }
         return super.mobInteract(player, hand);
     }
