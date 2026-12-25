@@ -104,7 +104,7 @@ try {
   # Opt-in nightly channel: build from main HEAD
   $git = Get-Command git -ErrorAction SilentlyContinue
   $blood = Get-Command blood -ErrorAction SilentlyContinue
-  if (-not $git -or -not $blood) { throw "Both 'git' and 'blood' (>= 0.0.22) are required for -Channel nightly." }
+  if (-not $git -or -not $blood) { throw "Both 'git' and 'blood' (>= 0.0.23) are required for -Channel nightly." }
   $repo = Join-Path $tmp "marrow"
   $db = Join-Path $tmp "db"
   $rtDir = Join-Path $runtimesDir "nightly"

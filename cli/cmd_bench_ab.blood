@@ -8700,7 +8700,7 @@ priv fn bab_probe_local_host(machine: BenchAbMachine, java_exe: str) -> BenchAbH
         .None => profile.java_version,
     }
     let blood_ver: Option<str> = .None
-    let br: CmdResult = run_cmd_capture(find_blood_exe(), ["--version"], "")
+    let br: CmdResult = run_cmd_capture(find_blood_exe(), ["--no-color", "--version"], "")
     if br.code == 0u8 {
         let lines: Vec<str> = doc_split_lines(br.stdout.trim().clone())
         if lines.len() > 0u64 && lines[0u64].len() > 0u64 {

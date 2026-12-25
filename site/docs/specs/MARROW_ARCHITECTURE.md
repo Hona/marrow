@@ -9,16 +9,16 @@ Companion canonical specs:
 
 ---
 
-## 0. Builder Rules (`blood 0.0.22` Portability Contract)
+## 0. Builder Rules (`blood 0.0.23` Portability Contract)
 
-Every Blood file in this repository must compile cleanly on **`blood 0.0.22`** across Windows (`x86_64`), macOS (`arm64`), and Linux (`x86_64`) (official archives from `anomalyco/blood`).
+Every Blood file in this repository must compile cleanly on **`blood 0.0.23`** across Windows (`x86_64`), macOS (`arm64`), and Linux (`x86_64`) (official archives from `anomalyco/blood`).
 
 - **Toolchain:** `.toolchain\blood-win\bin\blood.exe` on Windows, `.toolchain/blood/bin/blood` on macOS/Linux, or `blood` on `PATH`. Set `BLOOD_STD_STORE=<toolchain>/share/blood/std-store` when using a local unpack.
 - **Cross-package `priv` fields:** Reading another package's `priv` struct field fails with `sealed_field_read`. Expose a `pub fn` accessor instead.
-- **Private `--db`:** Always pass a unique `--db` path under your temp directory on concurrent `blood` runs. Never share `--db` across concurrent processes or checkouts.
+- **Private `--db`:** Always pass a unique `--db` path under your temp directory on concurrent `blood` runs. Never share `--db` across concurrent processes or checkouts. Without `--db`, Blood `0.0.23` writes default stores under `<cache>/v1/ws/<key>/f36/` (override with `BLOOD_CACHE_DIR` outside the checkout, `chmod 700` on POSIX); clean up temp caches when deleting temporary worktrees.
 - **Zero symlinks:** Never create symlinks or directory junctions inside the workspace; `blood` rejects symlinked workspace members.
 
-| Forbidden (fails on `blood 0.0.22` or runtime) | Mandatory Idiom |
+| Forbidden (fails on `blood 0.0.23` or runtime) | Mandatory Idiom |
 |---|---|
 | `let mut x = 0` | `let x: u64 = 0` (`let` is mutable by default) |
 | `/* block comments */` | `//` line comments and `///` doc comments directly above `pub` items (no blank line) |

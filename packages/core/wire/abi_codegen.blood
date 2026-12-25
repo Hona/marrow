@@ -472,7 +472,7 @@ priv fn as_cg_push_java_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
 // Blood ABI emitter
 // ---------------------------------------------------------------------------
 
-/// Emits a deterministic, valid Blood 0.0.22 source module containing all
+/// Emits a deterministic, valid Blood 0.0.23 source module containing all
 /// ABI constants, `///` docs, `ABI_SCHEMA_HASH`, `hook_required_caps`, `hook_name`,
 /// `hook_fn_name`, `hook_const_name`, `hook_domain_code`, `cmd_required_cap`, and
 /// `cmd_min_payload_bytes` for `schema`.

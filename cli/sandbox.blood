@@ -3,7 +3,7 @@ namespace cli
 // Strict mod sandbox gate for `marrow check --sandbox` and `marrow fuse --sandbox`.
 //
 // Defense-in-depth static gate (not a substitute for a hardware/Wasm sandbox on
-// pre-alpha Blood 0.0.22):
+// pre-alpha Blood 0.0.23):
 //   1. Strict allowlist parser and clean synthesizer for `package.blood`.
 //   2. Capability policy check on `marrow.blood` (`CAP_REMOTE_DENY_MASK`,
 //      `CAP_WORKBENCH_DEFAULT_MASK`, and opt-in `--allow-input-write` / `--allow-files`).
@@ -1325,7 +1325,7 @@ priv fn sb_is_build_output_root_dir(name: str) -> bool {
 }
 
 /// Walks a root `build/`, `target/`, or `dist/` directory (case-insensitive) to
-/// reject symlinks/junctions and any `.blood` file, because `blood 0.0.22` still
+/// reject symlinks/junctions and any `.blood` file, because `blood` still
 /// compiles `.blood` files under those directories during unstaged checks.
 priv fn sb_walk_build_output_dir(
     root_dir: str,

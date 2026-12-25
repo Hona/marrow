@@ -912,7 +912,7 @@ priv fn tt_run_tier1(
         }
     }
 
-    let blood_args: Vec<str> = ["--db", shared_db.clone(), "test", ""]
+    let blood_args: Vec<str> = ["--no-color", "--db", shared_db.clone(), "test", ""]
     let pi: u64 = 0u64
     while pi < all_pkgs.len() {
         let rel: str = all_pkgs[pi].rel.clone()
@@ -935,7 +935,7 @@ priv fn tt_run_tier1(
             pi += 1u64
             continue
         }
-        blood_args[3u64] = rel.clone()
+        blood_args[4u64] = rel.clone()
         let (res, elapsed) = tt_run_cmd_env(blood_exe, blood_args, repo_root, std_store)
         let combined: str = "${res.stdout}\n${res.stderr}".trim().clone()
         let iso_note: str = ""
@@ -958,7 +958,7 @@ priv fn tt_run_tier1(
                     mi += 1u64
                 }
                 let _ww: bool = write_workspace_blood(iso_dir, members)
-                let (iso_res, iso_ms) = tt_run_cmd_env(blood_exe, ["--db", pjoin(iso_dir, "db"), "test", rel.clone()], iso_dir, std_store)
+                let (iso_res, iso_ms) = tt_run_cmd_env(blood_exe, ["--no-color", "--db", pjoin(iso_dir, "db"), "test", rel.clone()], iso_dir, std_store)
                 res = move iso_res
                 elapsed = iso_ms
                 combined = "${res.stdout}\n${res.stderr}".trim().clone()

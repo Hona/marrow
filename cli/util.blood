@@ -394,13 +394,25 @@ priv fn find_blood_exe() -> str needs { std.sys.Env, std.sys.Fs } {
             .None => "blood.exe",
         }
     } else {
+        let local_ub: str = ".toolchain/blood/bin/blood"
+        if fs_exists(local_ub) {
+            return local_ub
+        }
         let local_u: str = ".toolchain/blood/blood"
         if fs_exists(local_u) {
             return local_u
         }
+        let up_ub: str = "../.toolchain/blood/bin/blood"
+        if fs_exists(up_ub) {
+            return up_ub
+        }
         let up_u: str = "../.toolchain/blood/blood"
         if fs_exists(up_u) {
             return up_u
+        }
+        let up2_ub: str = "../../.toolchain/blood/bin/blood"
+        if fs_exists(up2_ub) {
+            return up2_ub
         }
         let up2_u: str = "../../.toolchain/blood/blood"
         if fs_exists(up2_u) {
