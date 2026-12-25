@@ -1,0 +1,1147 @@
+{
+  "version": 1,
+  "id": "09_live_mod_workbench",
+  "title": "Live /mod Workbench (0xFF01), Consent, Tabs, F1, and Escape",
+  "description": "Launch in unpublished singleplayer with -Dmarrow.dev=true. Verifies the 401/403 loopback auth and Origin firewall, opening the native 0xFF01 Mod Workbench via /mod typed in ChatScreen (1-tick deferred), mod:marrow/wb.* /tree nodes on the Mods and Build tabs, F1 keeping the modal 0xFF01 screen visible so the cursor is never trapped, the session-scoped Allow Agent confirmation plate, Escape blur-then-close on wb.prompt, and closing with wb.close while keeping a placed enderio:alloy_smelter intact. Note: end-to-end /mod new, /mod edit, APPEND_ONLY item registration, auto-rollback on trap, and --sandbox rejection pair this session with the companion process `marrow dev --workbench --mock-agent-run`; direct /mod/* and /pack/* HTTP 401/403 checks and remote-server read-only checks (wb.readonly badge; only /mod, /mod list, /mod status, and /mod help permitted; mutating /mod/* and /pack/* routes return 403 outside local dev singleplayer) run in the companion live harness because marrow e2e only dispatches the core agent HTTP routes.",
+  "mods": [
+    "enderio"
+  ],
+  "mc_versions": [
+    "26.4.1"
+  ],
+  "strict_input": true,
+  "strict_logs": true,
+  "allow_log_patterns": [
+    "Failed to fetch user properties",
+    "Failed to fetch Realms feature flags",
+    "loader_get_json: Failed to open JSON file",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
+    "Command failed (result=0): /gamerule send_command_feedback false",
+    "Command failed (result=0): /gamerule command_block_output false",
+    "Command failed (result=0): /gamerule show_advancement_messages false",
+    "Command failed (result=0): /gamerule advance_time false",
+    "Command failed (result=0): /gamerule advance_weather false",
+    "Command failed (result=0): /gamerule spawn_mobs false",
+    "Command failed (result=0): /gamerule spawn_phantoms false",
+    "Command failed (result=0): /gamerule spawn_wandering_traders false",
+    "Command failed (result=0): /gamerule spawn_patrols false",
+    "Command failed (result=0): /gamerule immediate_respawn true",
+    "Command failed (result=0): /gamerule block_drops true",
+    "Command failed (result=0): /time set 6000",
+    "Command failed (result=0): /difficulty peaceful",
+    "Command failed (result=0): /clear @p",
+    "Command failed (result=0): /kill @e[type=!minecraft:player]",
+    "Command failed (result=0): /kill @e[type=minecraft:item]",
+    "Command failed (result=0): fill -16 63 -16 16 63 16 minecraft:smooth_stone",
+    "Command failed (result=0): fill -16 64 -16 16 76 16 minecraft:air"
+  ],
+  "seed": "0x6D6172726F77",
+  "seed_u64": 120265299357559,
+  "viewport": [
+    1280,
+    720
+  ],
+  "gui_scale": 2,
+  "env": {
+    "ALSOFT_DRIVERS": "null"
+  },
+  "options": {
+    "tutorialStep": "none",
+    "narrator": 0,
+    "soundCategory_master": 0,
+    "guiScale": 2,
+    "overrideWidth": 1280,
+    "overrideHeight": 720,
+    "renderClouds": "false",
+    "graphicsMode": 1,
+    "bobView": false,
+    "fov": 70,
+    "gamma": 0.5,
+    "pauseOnLostFocus": false
+  },
+  "world": {
+    "name": "marrow_playtest",
+    "preset": "superflat",
+    "mode": "creative",
+    "cheats": true,
+    "time": 6000,
+    "weather": "clear"
+  },
+  "preamble": [
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule send_command_feedback false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule command_block_output false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule show_advancement_messages false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_time false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_weather false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_mobs false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_phantoms false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_wandering_traders false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_patrols false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule immediate_respawn true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule block_drops true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/time set 6000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/weather clear 1000000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty peaceful"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamemode creative @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=!minecraft:player]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -16,
+          63,
+          -16
+        ],
+        "max": [
+          16,
+          63,
+          16
+        ],
+        "id": "minecraft:smooth_stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -16,
+          64,
+          -16
+        ],
+        "max": [
+          16,
+          76,
+          16
+        ],
+        "id": "minecraft:air"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          0.5
+        ],
+        "yaw": 0,
+        "pitch": 15,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    }
+  ],
+  "steps": [
+    {
+      "phase": "auth_firewall",
+      "method": "GET",
+      "path": "/state",
+      "auth": false,
+      "expect_status": 401,
+      "note": "Unauthenticated GET /state must return 401."
+    },
+    {
+      "phase": "auth_firewall",
+      "method": "GET",
+      "path": "/state",
+      "auth": true,
+      "headers": {
+        "Origin": "https://example.invalid"
+      },
+      "expect_status": 403,
+      "note": "Cross-origin GET /state must return 403."
+    },
+    {
+      "phase": "auth_firewall",
+      "method": "POST",
+      "path": "/config",
+      "auth": false,
+      "body": {
+        "key": "marrow.xray",
+        "value": "off"
+      },
+      "expect_status": 401,
+      "note": "Unauthenticated POST /config must return 401."
+    },
+    {
+      "phase": "auth_firewall",
+      "method": "POST",
+      "path": "/config",
+      "auth": true,
+      "headers": {
+        "Origin": "https://example.invalid"
+      },
+      "body": {
+        "key": "marrow.xray",
+        "value": "off"
+      },
+      "expect_status": 403,
+      "note": "Cross-origin POST /config must return 403."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 15000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "enderio:alloy_smelter",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "enderio:alloy_smelter"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
+      },
+      "phase": "open_workbench",
+      "note": "Type /mod directly in ChatScreen to open 0xFF01."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.ChatScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "/mod"
+      },
+      "phase": "open_workbench"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "open_workbench"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Enter",
+        "action": "tap"
+      },
+      "phase": "open_workbench"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "open_workbench"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "open_workbench"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      },
+      "phase": "open_workbench"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "open_workbench"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.close",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.tab.mods",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.tab.build",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.filter",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.reload",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.rollback",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.toggle",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.edit_mode",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.budget",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.detail",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.status",
+      "nonzero_bounds": true
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "09_workbench_mods.png",
+      "phase": "open_workbench",
+      "note": "0xFF01 Mod Workbench Mods tab."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "09_workbench_mods.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F1",
+        "action": "tap"
+      },
+      "phase": "f1_modal",
+      "note": "Press F1 while modal 0xFF01 is open."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      },
+      "phase": "f1_modal"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "GET",
+      "path": "/state",
+      "auth": true,
+      "expect_status": 200,
+      "phase": "f1_modal"
+    },
+    {
+      "type": "state_eq",
+      "field": "client.marrow_screen_open",
+      "value": true
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "f1_modal"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F1",
+        "action": "tap"
+      },
+      "phase": "f1_modal",
+      "note": "Restore HUD flag with second F1."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      },
+      "phase": "f1_modal"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "type": "click_node",
+      "id": "mod:marrow/wb.tab.build",
+      "button": "left",
+      "phase": "build_tab"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      },
+      "phase": "build_tab"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "build_tab"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.edit_mode",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.prompt",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.submit",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.cancel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.phases",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.log",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.confirm_agent",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.confirm_cancel",
+      "nonzero_bounds": true
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "09_workbench_confirm.png",
+      "phase": "build_tab",
+      "note": "Build tab showing session-scoped Allow Agent confirmation plate."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "09_workbench_confirm.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:marrow/wb.confirm_agent",
+      "button": "left",
+      "phase": "build_tab"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      },
+      "phase": "build_tab"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "build_tab"
+    },
+    {
+      "type": "tree_absent",
+      "id": "mod:marrow/wb.confirm_agent"
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "09_workbench_build.png",
+      "phase": "build_tab",
+      "note": "Build tab after granting session-scoped Allow Agent consent."
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "09_workbench_build.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:marrow/wb.prompt",
+      "button": "left",
+      "phase": "escape_blur_close"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "escape_blur_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "compass hud"
+      },
+      "phase": "escape_blur_close"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "escape_blur_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "escape_blur_close",
+      "note": "First Escape blurs wb.prompt without closing 0xFF01."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      },
+      "phase": "escape_blur_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "GET",
+      "path": "/state",
+      "auth": true,
+      "expect_status": 200,
+      "phase": "escape_blur_close"
+    },
+    {
+      "type": "state_eq",
+      "field": "client.marrow_screen_open",
+      "value": true
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "escape_blur_close"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "escape_blur_close",
+      "note": "Second Escape closes 0xFF01."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      },
+      "phase": "escape_blur_close"
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "escape_blur_close"
+    },
+    {
+      "type": "tree_absent",
+      "id": "mod:marrow/wb.panel"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
+      },
+      "phase": "reopen_close",
+      "note": "Open ChatScreen to send /mod."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.ChatScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "/mod"
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Enter",
+        "action": "tap"
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:marrow/wb.tab.mods",
+      "button": "left",
+      "phase": "reopen_close"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      },
+      "phase": "reopen_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "GET",
+      "path": "/tree",
+      "expect_status": 200,
+      "phase": "reopen_close"
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:marrow/wb.filter",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:marrow/wb.close",
+      "button": "left",
+      "phase": "reopen_close"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "enderio:alloy_smelter"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "quit"
+      },
+      "phase": "quit",
+      "expect_exit_code": 0,
+      "max_exit_ms": 15000
+    }
+  ],
+  "assertions": [
+    {
+      "type": "http_status",
+      "phase": "auth_firewall",
+      "path": "/state",
+      "auth": false,
+      "expected": 401
+    },
+    {
+      "type": "http_status",
+      "phase": "auth_firewall",
+      "path": "/state",
+      "header_origin": "https://example.invalid",
+      "expected": 403
+    },
+    {
+      "type": "http_status",
+      "phase": "auth_firewall",
+      "path": "/config",
+      "auth": false,
+      "expected": 401
+    },
+    {
+      "type": "http_status",
+      "phase": "auth_firewall",
+      "path": "/config",
+      "header_origin": "https://example.invalid",
+      "expected": 403
+    },
+    {
+      "type": "state_eq",
+      "field": "trap_count",
+      "value": 0
+    },
+    {
+      "type": "state_eq",
+      "field": "quarantined_count",
+      "value": 0
+    }
+  ]
+}

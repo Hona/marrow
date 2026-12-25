@@ -117,8 +117,12 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
   Persist per-world and per-player binary data with marrow/save: MTLV v1 tagged envelopes, BLAKE3 BlobFrame snapshots, torn-write WalLog replay, SchemaPlan migrations, and zero NBT chunk limits.
 - [Multiplayer sync](first-multiplayer-sync.md)
   Sync a kiln counter and container clicks between server and client with BitWriter/BitReader, ChunkTracker, and ScreenTable anti-dupe checks, and reject spoofed out-of-range clicks.
+- [Server pack sync](server-sync.md)
+  Join modded servers without manual installs using registry-attested and data-only .clot sync, consent prompts, client-only mod retention, and live config overlays.
+- [Factory X-Ray & timeline](xray-and-timeline.md)
+  Inspect live PortBus flows through walls with F8, preview or simulate offline factory ticks, and rewind snapshots with /marrow timeline.
 - [Multi-tier packages](multi-tier-packages.md)
-  How Marrow's 67-package strict DAG (258 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
+  How Marrow's 68-package strict DAG (270 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
 :::
 
 ## Test & ship
@@ -128,6 +132,8 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
   Store items, fluids, chemicals, energy, and heat in one 16-byte stack using exact i64 base units and zero lossy conversions.
 - [Scripting, video & MCP](agents.md)
   Drive a real Minecraft client headlessly with deterministic seeds, record frame-locked .mp4 or .mvid clips, diff PNGs, and connect MCP agents.
+- [Conservation fuzzing](fuzzing.md)
+  Catch item dupes, voids, stack-cap overflows, and lost metadata in compiled .clot mods with marrow fuzz, ddmin shrinking, cold-worker replay, and marrow prop.
 - [Bundling & kits](sharing-and-kits.md)
   Author mods, reusable libraries, UI kits, and modpacks with SemVer ranges, a non-transitive capability firewall, and the source-only .marrow verification format.
 - [Architecture](architecture.md)

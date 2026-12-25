@@ -2774,15 +2774,27 @@ priv fn e2e_parse_meta_id_preserved(obj: std.json.Cursor, is_assertion: bool, ct
         .Ok(_) => (),
         .Err(msg) => return .Err(msg.clone()),
     }
-    let mid: u64 = match e2e_opt_u64_field(obj, "meta_id", ctx) {
-        .Ok(.Some(v)) => v,
-        .Ok(.None) => return .Err("${ctx}: meta_id_preserved requires integer 'meta_id'"),
+    let mid_opt: Option<u64> = match e2e_opt_u64_field(obj, "meta_id", ctx) {
+        .Ok(v) => v,
         .Err(msg) => return .Err(msg.clone()),
     }
-    match e2e_opt_u64_field(obj, "damage", ctx) {
-        .Ok(_) => (),
+    let req_nonzero: bool = match e2e_opt_bool_field(obj, "require_nonzero_meta", ctx) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
         .Err(msg) => return .Err(msg.clone()),
     }
+    if req_nonzero {
+        if mid_opt is .Some(mv) {
+            if mv == 0u64 || mv >= storage.META_ID_INVALID.to_u64() {
+                return .Err("${ctx}: meta_id_preserved cannot combine require_nonzero_meta=true with meta_id=${mv}")
+            }
+        }
+    }
+    let dmg_opt: Option<u64> = match e2e_opt_u64_field(obj, "damage", ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let has_enchants: bool = false
     let eo: Option<std.json.Cursor> = try {
         obj.opt_field("enchantments")?
     } catch {
@@ -2822,14 +2834,22 @@ priv fn e2e_parse_meta_id_preserved(obj: std.json.Cursor, is_assertion: bool, ct
                 if lvl == 0u64 {
                     return .Err("${ctx}.enchantments.${ekey}: level must be >= 1")
                 }
+                has_enchants = true
             }
         }
+    }
+    if mid_opt is .None && dmg_opt is .None && !has_enchants && !req_nonzero {
+        return .Err("${ctx}: meta_id_preserved requires 'meta_id', 'damage', non-empty 'enchantments', or 'require_nonzero_meta': true")
     }
     let raw: str = match e2e_raw_cursor_str(obj, ctx) {
         .Ok(s) => move s,
         .Err(msg) => return .Err(msg.clone()),
     }
-    let step: E2eStep = e2e_make_step(.MetaIdPreserved, is_assertion, "meta_id_preserved ${item}#${mid}")
+    let label: str = match mid_opt {
+        .Some(mid) => "meta_id_preserved ${item}#${mid}",
+        .None => if req_nonzero { "meta_id_preserved ${item}#nonzero" } else { "meta_id_preserved ${item}" },
+    }
+    let step: E2eStep = e2e_make_step(.MetaIdPreserved, is_assertion, label)
     step.spec_json = move raw
     .Ok(move step)
 }
@@ -3482,13 +3502,18 @@ priv fn e2e_parse_item_total_eq(obj: std.json.Cursor, is_assertion: bool, ctx: s
     let .Some(expected) = e2e_opt_u64_field(obj, "expected", ctx)? else {
         return .Err("${ctx}: item_total_eq missing required non-negative integer 'expected'")
     }
+    let meta_opt: Option<u64> = e2e_opt_u64_field(obj, "meta_id", ctx)?
     let _pfx: Option<str> = e2e_opt_str_field(obj, "include_tree_prefix", ctx)?
     let _ids: Vec<str> = e2e_parse_opt_str_list(obj, "include_tree_ids", 256u64, ctx)?
     let _inv: Option<bool> = e2e_opt_bool_field(obj, "include_inventory", ctx)?
     let _car: Option<bool> = e2e_opt_bool_field(obj, "include_carried", ctx)?
     let _drp: Option<bool> = e2e_opt_bool_field(obj, "include_dropped", ctx)?
     let raw: str = e2e_raw_cursor_str(obj, ctx)?
-    let step: E2eStep = e2e_make_step(.ItemTotalEq, is_assertion, "item_total_eq ${item} == ${expected}")
+    let label: str = match meta_opt {
+        .Some(mid) => "item_total_eq ${item}#${mid} == ${expected}",
+        .None => "item_total_eq ${item} == ${expected}",
+    }
+    let step: E2eStep = e2e_make_step(.ItemTotalEq, is_assertion, label)
     step.spec_json = move raw
     .Ok(move step)
 }
@@ -3649,7 +3674,7 @@ priv fn e2e_try_parse_assertion_kind(
     } else if kind_str == "inventory_check" {
         e2e_check_typed_keys(obj, ["pos", "target", "contains", "excludes", "empty"], disc_key, kind_str, ctx)
     } else if kind_str == "meta_id_preserved" {
-        e2e_check_typed_keys(obj, ["item", "id", "meta_id", "damage", "enchantments"], disc_key, kind_str, ctx)
+        e2e_check_typed_keys(obj, ["item", "id", "meta_id", "require_nonzero_meta", "damage", "enchantments"], disc_key, kind_str, ctx)
     } else if kind_str == "process_exit" {
         e2e_check_typed_keys(obj, ["code", "expected", "exit_code", "max_ms", "max_exit_ms"], disc_key, kind_str, ctx)
     } else if kind_str == "capbank_cluster" {
@@ -3677,7 +3702,7 @@ priv fn e2e_try_parse_assertion_kind(
     } else if kind_str == "state_near" {
         e2e_check_typed_keys(obj, ["field", "expected", "value", "epsilon"], disc_key, kind_str, ctx)
     } else if kind_str == "item_total_eq" {
-        e2e_check_typed_keys(obj, ["item", "expected", "include_tree_prefix", "include_tree_ids", "include_inventory", "include_carried", "include_dropped"], disc_key, kind_str, ctx)
+        e2e_check_typed_keys(obj, ["item", "expected", "meta_id", "include_tree_prefix", "include_tree_ids", "include_inventory", "include_carried", "include_dropped"], disc_key, kind_str, ctx)
     } else if kind_str == "pixel_sanity" {
         e2e_check_typed_keys(obj, ["file", "actual", "screenshot", "roi", "max_checker_edges", "max_magenta_px", "max_white_ratio", "max_flat_neutral_ratio", "reject_blank"], disc_key, kind_str, ctx)
     } else if kind_str == "image_compare" {
@@ -6341,7 +6366,125 @@ priv fn e2e_inv_check_contains(items_cur: std.json.Cursor, cont_raw: str, loc_lb
     .Ok(())
 }
 
-priv fn e2e_scan_items_for_meta_id(items_raw: str, want_meta: u64) -> Option<str> {
+priv struct E2eMetaSpec {
+    priv want_item: str
+    priv want_meta: Option<u64>
+    priv require_nonzero_meta: bool
+    priv want_damage: Option<u64>
+    priv want_ench_raw: Option<str>
+}
+
+priv fn e2e_json_object_nonempty(raw: str) -> bool {
+    if !e2e_is_valid_json_object(raw) {
+        return false
+    }
+    let it: std.json.Cursor = std.json.Cursor.new(raw)
+    let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => .None }
+    fo is .Some(_)
+}
+
+priv fn e2e_meta_match_entry(
+    entry_raw: str,
+    key_meta: Option<u64>,
+    spec: E2eMetaSpec,
+    mut last_err: str,
+) -> Option<u64> {
+    if !e2e_is_valid_json_object(entry_raw) {
+        if spec.want_meta is .Some(wm) && key_meta == .Some(wm) {
+            last_err = "meta_id_preserved: meta_id=${wm} entry is not a JSON object"
+        }
+        return .None
+    }
+    let ec: std.json.Cursor = std.json.Cursor.new(entry_raw)
+    if e2e_opt_i64_field(ec, "count", "meta") is .Ok(.Some(cnt)) {
+        if cnt <= 0i64 {
+            return .None
+        }
+    }
+    let act_meta: Option<u64> = match e2e_opt_u64_field(ec, "meta_id", "meta") {
+        .Ok(.Some(v)) => .Some(v),
+        .Ok(.None) => key_meta,
+        .Err(msg) => {
+            last_err = "meta_id_preserved: ${msg}"
+            return .None
+        },
+    }
+    let act_item: str = match e2e_opt_str_field(ec, "item", "meta") {
+        .Ok(.Some(s)) => s.clone(),
+        _ => match e2e_opt_str_field(ec, "id", "meta") {
+            .Ok(.Some(s2)) => s2.clone(),
+            _ => "",
+        },
+    }
+    let tag: str = match spec.want_meta {
+        .Some(wm) => {
+            if act_meta != .Some(wm) {
+                return .None
+            }
+            if act_item.len() > 0u64 && act_item != spec.want_item {
+                last_err = "meta_id_preserved: meta_id=${wm} expected item '${spec.want_item}', got '${act_item}'"
+                return .None
+            }
+            "meta_id=${wm}"
+        },
+        .None => {
+            if act_item != spec.want_item {
+                return .None
+            }
+            match act_meta {
+                .Some(am) => "item '${spec.want_item}' (meta_id=${am})",
+                .None => "item '${spec.want_item}'",
+            }
+        },
+    }
+    if spec.require_nonzero_meta {
+        match act_meta {
+            .Some(am) => {
+                if am == 0u64 || am >= storage.META_ID_INVALID.to_u64() {
+                    last_err = "meta_id_preserved: ${tag} expected valid non-zero u32 meta_id, got ${am}"
+                    return .None
+                }
+            },
+            .None => {
+                last_err = "meta_id_preserved: ${tag} missing 'meta_id' field (require_nonzero_meta=true)"
+                return .None
+            },
+        }
+    }
+    if spec.want_damage is .Some(wdmg) {
+        match e2e_opt_u64_field(ec, "damage", "meta") {
+            .Ok(.Some(admg)) => {
+                if admg != wdmg {
+                    last_err = "meta_id_preserved: ${tag} expected damage=${wdmg}, got ${admg}"
+                    return .None
+                }
+            },
+            _ => {
+                last_err = "meta_id_preserved: ${tag} missing 'damage' field (expected ${wdmg})"
+                return .None
+            },
+        }
+    }
+    if spec.want_ench_raw is .Some(we_raw) {
+        let ae_raw: str = match e2e_extract_object_field_raw(entry_raw, "enchantments") {
+            .Ok(.Some(v)) => move v,
+            _ => {
+                last_err = "meta_id_preserved: ${tag} missing 'enchantments' field"
+                return .None
+            },
+        }
+        match e2e_eval_json_subset(ae_raw, we_raw, 0u32) {
+            .Ok(_) => (),
+            .Err(msg) => {
+                last_err = "meta_id_preserved: ${tag} enchantments: ${msg}"
+                return .None
+            },
+        }
+    }
+    .Some(act_meta ?? 0u64)
+}
+
+priv fn e2e_scan_items_for_meta_spec(items_raw: str, spec: E2eMetaSpec, mut last_err: str) -> Option<u64> {
     let cur: std.json.Cursor = std.json.Cursor.new(items_raw)
     let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
     if k != .Array {
@@ -6351,16 +6494,18 @@ priv fn e2e_scan_items_for_meta_id(items_raw: str, want_meta: u64) -> Option<str
     while true {
         let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
         let .Some(el) = eo else { break }
-        if e2e_opt_u64_field(el, "meta_id", "item") is .Ok(.Some(mid)) && mid == want_meta {
-            if e2e_raw_cursor_str(el, "item") is .Ok(raw) {
-                return .Some(move raw)
+        if e2e_raw_cursor_str(el, "item") is .Ok(raw) {
+            if e2e_meta_match_entry(raw, .None, spec, mut last_err) is .Some(mid) {
+                return .Some(mid)
             }
         }
     }
     .None
 }
 
-/// Evaluates a `meta_id_preserved` assertion against `/state` (`.meta_items`, `.items`, or `.inventories`).
+/// Evaluates a `meta_id_preserved` assertion against `/state` (`.meta_items`, `.items`,
+/// `.inventories`, and `server.player.inventory`/`carried`/`server.dropped_items`).
+/// `meta_id` is optional when `damage`, non-empty `enchantments`, or `require_nonzero_meta: true` is set.
 pub fn eval_e2e_meta_id_preserved(state_json: str, spec_json: str) -> Result<str, str> {
     if !e2e_is_valid_json_object(spec_json) {
         return .Err("meta_id_preserved: invalid assertion spec")
@@ -6373,100 +6518,138 @@ pub fn eval_e2e_meta_id_preserved(state_json: str, spec_json: str) -> Result<str
             _ => return .Err("meta_id_preserved: missing 'item'"),
         },
     }
-    let want_meta: u64 = match e2e_opt_u64_field(sc, "meta_id", "meta_id_preserved") {
-        .Ok(.Some(v)) => v,
-        _ => return .Err("meta_id_preserved: missing 'meta_id'"),
+    let want_meta: Option<u64> = e2e_opt_u64_field(sc, "meta_id", "meta_id_preserved")?
+    let req_nonzero: bool = e2e_opt_bool_field(sc, "require_nonzero_meta", "meta_id_preserved")? ?? false
+    if req_nonzero {
+        if want_meta is .Some(mv) {
+            if mv == 0u64 || mv >= storage.META_ID_INVALID.to_u64() {
+                return .Err("meta_id_preserved: cannot combine require_nonzero_meta=true with meta_id=${mv}")
+            }
+        }
     }
-    let found_opt: Option<str> = .None
+    let want_damage: Option<u64> = e2e_opt_u64_field(sc, "damage", "meta_id_preserved")?
+    let want_ench_raw: Option<str> = match e2e_extract_object_field_raw(spec_json, "enchantments") {
+        .Ok(.Some(we_raw)) => if e2e_is_valid_json_object(we_raw) { .Some(move we_raw) } else { .None },
+        _ => .None,
+    }
+    let has_enchants: bool = match want_ench_raw {
+        .Some(ref_raw) => e2e_json_object_nonempty(ref_raw),
+        .None => false,
+    }
+    if want_meta is .None && want_damage is .None && !has_enchants && !req_nonzero {
+        return .Err("meta_id_preserved: missing 'meta_id' (or 'damage', non-empty 'enchantments', or 'require_nonzero_meta': true)")
+    }
+    let spec: E2eMetaSpec = E2eMetaSpec {
+        want_item: want_item.clone(),
+        want_meta: want_meta,
+        require_nonzero_meta: req_nonzero,
+        want_damage: want_damage,
+        want_ench_raw: move want_ench_raw,
+    }
+    let matched_meta: Option<u64> = .None
+    let last_err: str = ""
     if state_json.len() > 0u64 {
         if e2e_extract_object_field_raw(state_json, "meta_items") is .Ok(.Some(mi_raw)) {
             let mc: std.json.Cursor = std.json.Cursor.new(mi_raw)
             let mk: std.json.Kind = try { mc.kind()? } catch { std.json.Bad { .. } => .Null }
             if mk == .Object {
-                if e2e_extract_object_field_raw(mi_raw, "${want_meta}") is .Ok(.Some(v)) {
-                    found_opt = .Some(move v)
+                match want_meta {
+                    .Some(wm) => {
+                        if e2e_extract_object_field_raw(mi_raw, "${wm}") is .Ok(.Some(v)) {
+                            matched_meta = e2e_meta_match_entry(v, .Some(wm), spec, mut last_err)
+                        }
+                    },
+                    .None => {
+                        let it: std.json.Cursor = mc
+                        while matched_meta is .None {
+                            let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+                            let .Some(f) = fo else { break }
+                            let kmeta: Option<u64> = try {
+                                let ks: str = f.key_str()?
+                                .Some(std.num.parse_u64(ks)?)
+                            } catch {
+                                std.json.Bad { .. } => .None,
+                                std.Malformed { .. } => .None,
+                                std.Overflow { .. } => .None,
+                            }
+                            if e2e_raw_cursor_str(f.value, "meta_item") is .Ok(vraw) {
+                                matched_meta = e2e_meta_match_entry(vraw, kmeta, spec, mut last_err)
+                            }
+                        }
+                    },
                 }
             } else if mk == .Array {
-                found_opt = e2e_scan_items_for_meta_id(mi_raw, want_meta)
+                matched_meta = e2e_scan_items_for_meta_spec(mi_raw, spec, mut last_err)
             }
         }
-        if found_opt is .None {
+        if matched_meta is .None {
             if e2e_extract_object_field_raw(state_json, "items") is .Ok(.Some(it_raw)) {
-                found_opt = e2e_scan_items_for_meta_id(it_raw, want_meta)
+                matched_meta = e2e_scan_items_for_meta_spec(it_raw, spec, mut last_err)
             }
         }
-        if found_opt is .None {
+        if matched_meta is .None {
             if e2e_extract_object_field_raw(state_json, "inventories") is .Ok(.Some(invs_raw)) {
                 let ic: std.json.Cursor = std.json.Cursor.new(invs_raw)
                 let ik: std.json.Kind = try { ic.kind()? } catch { std.json.Bad { .. } => .Null }
                 if ik == .Array {
                     let it: std.json.Cursor = ic
-                    while true {
+                    while matched_meta is .None {
                         let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
                         let .Some(el) = eo else { break }
                         if e2e_raw_cursor_str(el, "inv") is .Ok(eraw) {
                             if e2e_inv_extract_items_array(eraw) is .Some(arr) {
-                                found_opt = e2e_scan_items_for_meta_id(arr, want_meta)
-                                if found_opt is .Some(_) { break }
+                                matched_meta = e2e_scan_items_for_meta_spec(arr, spec, mut last_err)
                             }
                         }
                     }
                 } else if ik == .Object {
                     let it: std.json.Cursor = ic
-                    while true {
+                    while matched_meta is .None {
                         let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
                         let .Some(f) = fo else { break }
                         if e2e_raw_cursor_str(f.value, "inv") is .Ok(eraw) {
                             if e2e_inv_extract_items_array(eraw) is .Some(arr) {
-                                found_opt = e2e_scan_items_for_meta_id(arr, want_meta)
-                                if found_opt is .Some(_) { break }
+                                matched_meta = e2e_scan_items_for_meta_spec(arr, spec, mut last_err)
                             }
                         }
                     }
                 }
             }
         }
-    }
-    let .Some(entry_raw) = found_opt else {
-        return .Err("meta_id_preserved: item '${want_item}' with meta_id=${want_meta} not exposed by /state")
-    }
-    if !e2e_is_valid_json_object(entry_raw) {
-        return .Err("meta_id_preserved: meta_id=${want_meta} entry is not a JSON object")
-    }
-    let ec: std.json.Cursor = std.json.Cursor.new(entry_raw)
-    let act_item: str = match e2e_opt_str_field(ec, "item", "meta") {
-        .Ok(.Some(s)) => s.clone(),
-        _ => match e2e_opt_str_field(ec, "id", "meta") {
-            .Ok(.Some(s2)) => s2.clone(),
-            _ => "",
-        },
-    }
-    if act_item.len() > 0u64 && act_item != want_item {
-        return .Err("meta_id_preserved: meta_id=${want_meta} expected item '${want_item}', got '${act_item}'")
-    }
-    if e2e_opt_u64_field(sc, "damage", "meta_id_preserved") is .Ok(.Some(wdmg)) {
-        match e2e_opt_u64_field(ec, "damage", "meta") {
-            .Ok(.Some(admg)) => {
-                if admg != wdmg {
-                    return .Err("meta_id_preserved: meta_id=${want_meta} expected damage=${wdmg}, got ${admg}")
+        if matched_meta is .None {
+            if e2e_extract_path_raw(state_json, "server") is .Some(srv_raw) {
+                if e2e_is_valid_json_object(srv_raw) {
+                    if e2e_extract_path_raw(srv_raw, "player") is .Some(pl_raw) {
+                        if e2e_is_valid_json_object(pl_raw) {
+                            if e2e_extract_path_raw(pl_raw, "inventory") is .Some(inv_raw) {
+                                matched_meta = e2e_scan_items_for_meta_spec(inv_raw, spec, mut last_err)
+                            }
+                            if matched_meta is .None {
+                                if e2e_extract_path_raw(pl_raw, "carried") is .Some(car_raw) {
+                                    matched_meta = e2e_meta_match_entry(car_raw, .None, spec, mut last_err)
+                                }
+                            }
+                        }
+                    }
+                    if matched_meta is .None {
+                        if e2e_extract_path_raw(srv_raw, "dropped_items") is .Some(drp_raw) {
+                            matched_meta = e2e_scan_items_for_meta_spec(drp_raw, spec, mut last_err)
+                        }
+                    }
                 }
-            },
-            _ => return .Err("meta_id_preserved: meta_id=${want_meta} missing 'damage' field (expected ${wdmg})"),
-        }
-    }
-    if e2e_extract_object_field_raw(spec_json, "enchantments") is .Ok(.Some(we_raw)) {
-        if e2e_is_valid_json_object(we_raw) {
-            let ae_raw: str = match e2e_extract_object_field_raw(entry_raw, "enchantments") {
-                .Ok(.Some(v)) => move v,
-                _ => return .Err("meta_id_preserved: meta_id=${want_meta} missing 'enchantments' field"),
-            }
-            match e2e_eval_json_subset(ae_raw, we_raw, 0u32) {
-                .Ok(_) => (),
-                .Err(msg) => return .Err("meta_id_preserved: meta_id=${want_meta} enchantments: ${msg}"),
             }
         }
     }
-    .Ok("meta_id_preserved ${want_item}#${want_meta} ok")
+    if matched_meta is .Some(mid) {
+        return .Ok("meta_id_preserved ${want_item}#${mid} ok")
+    }
+    if last_err.len() > 0u64 {
+        return .Err(move last_err)
+    }
+    match want_meta {
+        .Some(wm) => .Err("meta_id_preserved: item '${want_item}' with meta_id=${wm} not exposed by /state"),
+        .None => .Err("meta_id_preserved: item '${want_item}' not exposed by /state"),
+    }
 }
 
 /// Evaluates a `process_exit` assertion using an observed exit code/duration or `/state`/`/events`.
@@ -7943,29 +8126,35 @@ pub fn eval_e2e_tree_absent(tree_json: str, spec_json: str) -> Result<str, str> 
     .Ok("tree_absent (${desc}) ok (${checked} nodes checked)")
 }
 
-priv fn e2e_stack_count_matching(el: std.json.Cursor, want_item: str) -> u64 {
+priv fn e2e_stack_count_matching(el: std.json.Cursor, want_item: str, want_meta: Option<u64>, ctx: str) -> Result<u64, str> {
     let is_obj: bool = try { el.kind()? == .Object } catch { std.json.Bad { .. } => false }
     if !is_obj {
-        return 0u64
+        return .Ok(0u64)
     }
-    let id: str = match e2e_opt_str_field(el, "id", "stack") {
+    let id: str = match e2e_opt_str_field(el, "id", ctx) {
         .Ok(.Some(s)) => move s,
         _ => "",
     }
     if id.len() == 0u64 || id == "minecraft:air" {
-        return 0u64
+        return .Ok(0u64)
     }
     if want_item != "*" && id != want_item {
-        return 0u64
+        return .Ok(0u64)
     }
-    let cnt: i64 = match e2e_opt_i64_field(el, "count", "stack") {
+    if want_meta is .Some(wm) {
+        let sm: Option<u64> = e2e_opt_u64_field(el, "meta_id", ctx)?
+        if sm != .Some(wm) {
+            return .Ok(0u64)
+        }
+    }
+    let cnt: i64 = match e2e_opt_i64_field(el, "count", ctx) {
         .Ok(.Some(v)) => v,
         _ => 0i64,
     }
-    if cnt > 0i64 { cnt.to_u64() } else { 0u64 }
+    .Ok(if cnt > 0i64 { cnt.to_u64() } else { 0u64 })
 }
 
-priv fn e2e_sum_stack_array(arr_raw: str, want_item: str, ctx: str) -> Result<u64, str> {
+priv fn e2e_sum_stack_array(arr_raw: str, want_item: str, want_meta: Option<u64>, ctx: str) -> Result<u64, str> {
     let cur: std.json.Cursor = std.json.Cursor.new(arr_raw)
     let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed JSON") }
     if k == .Null {
@@ -7979,13 +8168,14 @@ priv fn e2e_sum_stack_array(arr_raw: str, want_item: str, ctx: str) -> Result<u6
     while true {
         let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed element") }
         let .Some(el) = eo else { break }
-        sum += e2e_stack_count_matching(el, want_item)
+        sum += e2e_stack_count_matching(el, want_item, want_meta, ctx)?
     }
     .Ok(sum)
 }
 
 /// Evaluates an `item_total_eq` conservation assertion across `server.player.inventory`,
-/// `server.player.carried`, `server.dropped_items`, and optional `/tree` slot nodes.
+/// `server.player.carried`, `server.dropped_items`, and optional `/tree` slot nodes,
+/// with an optional exact `meta_id` filter.
 pub fn eval_e2e_item_total_eq(state_json: str, tree_json: str, spec_json: str) -> Result<str, str> {
     if state_json.len() == 0u64 || !e2e_is_valid_json_object(state_json) {
         return .Err("item_total_eq: /state response is not a valid JSON object")
@@ -7998,6 +8188,7 @@ pub fn eval_e2e_item_total_eq(state_json: str, tree_json: str, spec_json: str) -
     let .Some(expected) = e2e_opt_u64_field(sc, "expected", "item_total_eq")? else {
         return .Err("item_total_eq: missing 'expected'")
     }
+    let want_meta: Option<u64> = e2e_opt_u64_field(sc, "meta_id", "item_total_eq")?
     let tree_prefix: str = e2e_opt_str_field(sc, "include_tree_prefix", "item_total_eq")? ?? ""
     let tree_ids: Vec<str> = e2e_parse_opt_str_list(sc, "include_tree_ids", 256u64, "item_total_eq")?
     let inc_inv: bool = e2e_opt_bool_field(sc, "include_inventory", "item_total_eq")? ?? true
@@ -8027,17 +8218,17 @@ pub fn eval_e2e_item_total_eq(state_json: str, tree_json: str, spec_json: str) -
             let .Some(inv_raw) = e2e_extract_path_raw(pl_raw, "inventory") else {
                 return .Err("item_total_eq: /state.server.player missing 'inventory'")
             }
-            inv_sum = e2e_sum_stack_array(inv_raw, want_item, "server.player.inventory")?
+            inv_sum = e2e_sum_stack_array(inv_raw, want_item, want_meta, "server.player.inventory")?
         }
         if inc_car {
             if e2e_extract_path_raw(pl_raw, "carried") is .Some(car_raw) {
-                car_sum = e2e_stack_count_matching(std.json.Cursor.new(car_raw), want_item)
+                car_sum = e2e_stack_count_matching(std.json.Cursor.new(car_raw), want_item, want_meta, "server.player.carried")?
             }
         }
     }
     if inc_drp {
         if e2e_extract_path_raw(srv_raw, "dropped_items") is .Some(drp_raw) {
-            drp_sum = e2e_sum_stack_array(drp_raw, want_item, "server.dropped_items")?
+            drp_sum = e2e_sum_stack_array(drp_raw, want_item, want_meta, "server.dropped_items")?
         }
     }
     if tree_prefix.len() > 0u64 || tree_ids.len() > 0u64 {
@@ -8068,6 +8259,12 @@ pub fn eval_e2e_item_total_eq(state_json: str, tree_json: str, spec_json: str) -
             if want_item != "*" && clabel.len() > 0u64 && clabel != want_item {
                 continue
             }
+            if want_meta is .Some(wm) {
+                let nm: Option<u64> = e2e_opt_u64_field(nc, "meta_id", "/tree.node")?
+                if nm != .Some(wm) {
+                    continue
+                }
+            }
             let vf: f64 = try { nc.f64_or("value", 0.0f64)? } catch { std.json.Bad { .. } => 0.0f64 }
             if std.f64.is_finite(vf) && vf > 0.0f64 {
                 tree_sum += std.f64.floor(vf + 0.5f64).to_u64()
@@ -8076,11 +8273,15 @@ pub fn eval_e2e_item_total_eq(state_json: str, tree_json: str, spec_json: str) -
     }
 
     let total: u64 = inv_sum + car_sum + drp_sum + tree_sum
+    let item_tag: str = match want_meta {
+        .Some(wm) => "${want_item}#${wm}",
+        .None => want_item.clone(),
+    }
     let breakdown: str = "inv=${inv_sum} carried=${car_sum} dropped=${drp_sum} tree=${tree_sum}"
     if total == expected {
-        .Ok("item_total(${want_item}) == ${total} (${breakdown})")
+        .Ok("item_total(${item_tag}) == ${total} (${breakdown})")
     } else {
-        .Err("item_total(${want_item}) expected ${expected}, got ${total} (${breakdown})")
+        .Err("item_total(${item_tag}) expected ${expected}, got ${total} (${breakdown})")
     }
 }
 
@@ -11636,7 +11837,7 @@ test "cli_e2e_validate_all_repo_scenarios_and_strict_wiring" {
                     let pt_rc: i32 = cmd_e2e(["e2e", "--dir", "tests/e2e/scenarios/playtest", "--validate", "--strict-input", "--json"])
                     let pt_out: str = e2e_test_take(cap)
                     std.r#test.assert_msg(pt_rc == 0i32, "playtest validate failed: ${pt_out}")
-                    assert pt_out.contains("\"total_scenarios\":5")
+                    assert pt_out.contains("\"total_scenarios\":9")
                     assert pt_out.contains("\"failed\":0")
                 }
                 if fs_exists("tests/e2e/parity_cases.json") {
@@ -12660,7 +12861,7 @@ test "cli_e2e_rejects_unknown_step_and_assertion_keys" {
         ("region_pixel_delta", "\"type\":\"region_pixel_delta\",\"a\":\"a.png\",\"b\":\"b.png\",\"region\":[0,0,4,4],\"crop\":[0,0,4,4],\"metric\":\"d80\",\"min_mae\":0.0,\"max_mae\":1.0,\"min_mae_pct\":0.0,\"max_mae_pct\":100.0,\"min_pixels\":0,\"max_pixels\":10"),
         ("block_state", "\"type\":\"block_state\",\"pos\":[0,64,0],\"dim\":0,\"block\":\"minecraft:stone\",\"props\":{\"facing\":\"north\"}"),
         ("inventory_check", "\"type\":\"inventory_check\",\"pos\":[0,64,0],\"target\":\"player\",\"contains\":[{\"id\":\"minecraft:stone\",\"count\":1,\"min_count\":1,\"meta_id\":0}],\"excludes\":[\"minecraft:dirt\"],\"empty\":false"),
-        ("meta_id_preserved", "\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"id\":\"minecraft:diamond_pickaxe\",\"meta_id\":1,\"damage\":2,\"enchantments\":{\"minecraft:unbreaking\":3}"),
+        ("meta_id_preserved", "\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"id\":\"minecraft:diamond_pickaxe\",\"meta_id\":1,\"require_nonzero_meta\":true,\"damage\":2,\"enchantments\":{\"minecraft:unbreaking\":3}"),
         ("process_exit", "\"type\":\"process_exit\",\"code\":0,\"expected\":0,\"exit_code\":0,\"max_ms\":5000,\"max_exit_ms\":5000"),
         ("capbank_cluster", "\"type\":\"capbank_cluster\",\"surviving_pos\":[0,64,0],\"before_break_size\":2,\"after_break_size\":1"),
         ("entity_roundtrip", "\"type\":\"entity_roundtrip\",\"entity\":\"minecraft:cow\",\"near_pos\":[0,64,0],\"radius\":4.0"),
@@ -12674,7 +12875,7 @@ test "cli_e2e_rejects_unknown_step_and_assertion_keys" {
         ("tree_absent", "\"type\":\"tree_absent\",\"id\":\"mod:a/b\",\"id_prefix\":\"mod:a/\",\"id_suffix\":\"/b\",\"owner_mod\":\"a\""),
         ("wait_state", "\"type\":\"wait_state\",\"field\":\"client.ready\",\"path\":\"client.ready\",\"op\":\"==\",\"value\":true,\"expected\":true,\"timeout_ms\":1000,\"poll_ms\":10"),
         ("state_near", "\"type\":\"state_near\",\"field\":\"x\",\"expected\":1.0,\"value\":1.0,\"epsilon\":0.1"),
-        ("item_total_eq", "\"type\":\"item_total_eq\",\"item\":\"minecraft:iron_ingot\",\"expected\":4,\"include_tree_prefix\":\"mod:a/\",\"include_tree_ids\":[\"mod:a/s0\"],\"include_inventory\":true,\"include_carried\":true,\"include_dropped\":true"),
+        ("item_total_eq", "\"type\":\"item_total_eq\",\"item\":\"minecraft:iron_ingot\",\"expected\":4,\"meta_id\":0,\"include_tree_prefix\":\"mod:a/\",\"include_tree_ids\":[\"mod:a/s0\"],\"include_inventory\":true,\"include_carried\":true,\"include_dropped\":true"),
         ("pixel_sanity", "\"type\":\"pixel_sanity\",\"file\":\"a.png\",\"actual\":\"a.png\",\"screenshot\":\"a.png\",\"roi\":[0,0,4,4],\"max_checker_edges\":0,\"max_magenta_px\":0,\"max_white_ratio\":0.5,\"max_flat_neutral_ratio\":0.5,\"reject_blank\":true"),
         ("image_compare", "\"type\":\"image_compare\",\"a\":\"a.png\",\"b\":\"b.png\",\"roi\":[0,0,4,4],\"roi_a\":[0,0,4,4],\"roi_b\":[0,0,4,4],\"min_delta_e\":0.0,\"max_delta_e\":1.0,\"min_changed_pct\":0.0,\"max_changed_pct\":100.0,\"min_ssim\":0.0,\"max_ssim\":1.0,\"diff_out\":\"d.png\""),
     ]
@@ -12966,4 +13167,106 @@ test "cli_e2e_hover_node_matching_errors_and_mock_http" {
         let still_one: bool = std.sync.Shared.with_mutex(mock) { s => s.act_bodies.len() == 1u64 }
         assert still_one
     }
+}
+
+priv fn e2e_test_wrap_assertion(a: str) -> str {
+    "{\"id\":\"m\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[${a}]}"
+}
+
+test "cli_e2e_meta_id_preserved_optional_and_item_total_meta_filter" {
+    // Schema validation for meta_id_preserved: optional meta_id when damage, enchantments,
+    // or require_nonzero_meta=true is given; rejects bare item, empty enchantments, and 0/invalid with require_nonzero_meta.
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"damage\":42}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"enchantments\":{\"minecraft:efficiency\":5}}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":7,\"require_nonzero_meta\":true}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\"}")) is .Err
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":false}")) is .Err
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"enchantments\":{}}")) is .Err
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"require_nonzero_meta\":true}")) is .Err
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":4294967295,\"require_nonzero_meta\":true}")) is .Err
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":\"yes\"}")) is .Err
+
+    // Schema validation for item_total_eq optional meta_id filter.
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"item_total_eq\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"expected\":1}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"item_total_eq\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":1}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"item_total_eq\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":-1,\"expected\":1}")) is .Err
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"item_total_eq\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":\"42\",\"expected\":1}")) is .Err
+
+    // Evaluation: multiple diamond_pickaxe entries (plain meta_id=0 + stateful meta_id=77).
+    let mixed_meta: str = "{\"meta_items\":[{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"damage\":0},{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":77,\"damage\":120,\"enchantments\":{\"minecraft:efficiency\":5,\"minecraft:unbreaking\":3}}]}"
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}") is .Ok
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":120,\"enchantments\":{\"minecraft:efficiency\":5}}") is .Ok
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"damage\":120}") is .Ok
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"enchantments\":{\"minecraft:unbreaking\":3}}") is .Ok
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":0}") is .Err
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"damage\":999}") is .Err
+    assert eval_e2e_meta_id_preserved(mixed_meta, "{\"item\":\"minecraft:diamond_pickaxe\"}") is .Err
+
+    // Evaluation: meta_items object map uses numeric key as meta_id when omitted from value.
+    let map_meta: str = "{\"meta_items\":{\"0\":{\"item\":\"minecraft:diamond_pickaxe\",\"damage\":0},\"88\":{\"item\":\"minecraft:diamond_pickaxe\",\"damage\":55}}}"
+    assert eval_e2e_meta_id_preserved(map_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":55}") is .Ok
+    assert eval_e2e_meta_id_preserved(map_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":0}") is .Err
+
+    // Evaluation: require_nonzero_meta fails closed on meta_id=0, META_ID_INVALID, missing meta_id, and count=0.
+    let zero_only: str = "{\"meta_items\":[{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"damage\":10}]}"
+    let inv_only: str = "{\"meta_items\":[{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":4294967295,\"damage\":10}]}"
+    let no_meta: str = "{\"server\":{\"player\":{\"inventory\":[{\"slot\":0,\"id\":\"minecraft:diamond_pickaxe\",\"count\":1}]}}}"
+    let zero_cnt: str = "{\"server\":{\"player\":{\"inventory\":[{\"slot\":0,\"id\":\"minecraft:diamond_pickaxe\",\"count\":0,\"meta_id\":9}]}}}"
+    assert eval_e2e_meta_id_preserved(zero_only, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}") is .Err
+    assert eval_e2e_meta_id_preserved(inv_only, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}") is .Err
+    assert eval_e2e_meta_id_preserved(no_meta, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}") is .Err
+    assert eval_e2e_meta_id_preserved(zero_cnt, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}") is .Err
+    assert eval_e2e_meta_id_preserved(zero_only, "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"require_nonzero_meta\":true}") is .Err
+
+    // Evaluation: server.player.inventory / carried / dropped_items fallback and item_total_eq meta_id filter.
+    let srv_state: str = """
+    {
+      "server": {
+        "player": {
+          "carried": { "id": "minecraft:diamond_pickaxe", "count": 1, "meta_id": 42, "damage": 12 },
+          "inventory": [
+            { "slot": 0, "id": "minecraft:diamond_pickaxe", "count": 1, "meta_id": 0 },
+            { "slot": 1, "id": "minecraft:diamond_pickaxe", "count": 1, "meta_id": 42, "damage": 12 },
+            { "slot": 2, "id": "minecraft:diamond_pickaxe", "count": 1 }
+          ]
+        },
+        "dropped_items": [
+          { "id": "minecraft:diamond_pickaxe", "count": 1, "meta_id": 99, "damage": 300, "enchantments": { "minecraft:silk_touch": 1 } }
+        ]
+      }
+    }
+    """
+    let srv_tree: str = """
+    {
+      "nodes": [
+        { "id": "mod:enderio/eio.alloy.slot_1", "role": "Slot", "label": "minecraft:diamond_pickaxe", "value": 1, "meta_id": 42, "visible": true, "bounds": { "x": 10, "y": 10, "w": 18, "h": 18 } },
+        { "id": "mod:enderio/eio.alloy.slot_2", "role": "Slot", "label": "minecraft:diamond_pickaxe", "value": 1, "visible": true, "bounds": { "x": 30, "y": 10, "w": 18, "h": 18 } }
+      ]
+    }
+    """
+    assert eval_e2e_meta_id_preserved(srv_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":300,\"enchantments\":{\"minecraft:silk_touch\":1}}") is .Ok
+    // Without meta_id filter: inv(3) + carried(1) + dropped(1) = 5.
+    assert eval_e2e_item_total_eq(srv_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"expected\":5}") is .Ok
+    // With meta_id=0: only slot 0 matches (slot 2 omits meta_id, so it does not match).
+    assert eval_e2e_item_total_eq(srv_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"expected\":1}") is .Ok
+    // With meta_id=42: slot 1 (1) + carried (1) = 2; + tree slot_1 (1) = 3 (slot_2 omits meta_id).
+    assert eval_e2e_item_total_eq(srv_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":2}") is .Ok
+    assert eval_e2e_item_total_eq(srv_state, srv_tree, "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":3,\"include_tree_prefix\":\"mod:enderio/eio.alloy.\"}") is .Ok
+    // With meta_id=99: only dropped (1).
+    assert eval_e2e_item_total_eq(srv_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":99,\"expected\":1}") is .Ok
+    assert eval_e2e_item_total_eq(srv_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":99,\"expected\":2}") is .Err
+
+    // Reject meta_id > 0xFFFFFFFF under require_nonzero_meta, and fail on malformed meta_id fields.
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":4294967296,\"require_nonzero_meta\":true}")) is .Err
+    let over_u32: str = "{\"meta_items\":[{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":4294967296,\"damage\":10}]}"
+    assert eval_e2e_meta_id_preserved(over_u32, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true}") is .Err
+    assert eval_e2e_meta_id_preserved(over_u32, "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":4294967296,\"require_nonzero_meta\":true}") is .Err
+    let bad_meta_in_map: str = "{\"meta_items\":{\"88\":{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":\"bad\",\"damage\":55}}}"
+    assert eval_e2e_meta_id_preserved(bad_meta_in_map, "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":88,\"damage\":55}") is .Err
+    assert eval_e2e_meta_id_preserved(bad_meta_in_map, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":55}") is .Err
+    let bad_stack_meta: str = "{\"server\":{\"player\":{\"carried\":{\"id\":\"minecraft:air\",\"count\":0},\"inventory\":[{\"slot\":0,\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":\"bad\"}]}}}"
+    assert eval_e2e_item_total_eq(bad_stack_meta, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":0}") is .Err
+    let bad_carried_meta: str = "{\"server\":{\"player\":{\"carried\":{\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":-1},\"inventory\":[]}}}"
+    assert eval_e2e_item_total_eq(bad_carried_meta, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":0}") is .Err
 }

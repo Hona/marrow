@@ -1642,7 +1642,7 @@ test "cli_mc_driver_parses_all_repo_scenarios" {
             all_files.push(pt_files[j].clone())
             j += 1u64
         }
-        assert all_files.len() == 9u64
+        assert all_files.len() == 13u64
 
         let fi: u64 = 0u64
         while fi < all_files.len() {

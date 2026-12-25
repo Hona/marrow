@@ -3,7 +3,7 @@ title: Live reload on save
 description: Edit code, press save, and reload mod logic live via marrow dev without closing Minecraft. Crashing mods are quarantined automatically.
 ---
 
-Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds the mod, and swaps its logic live while your world stays open. Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.
+Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds the mod, and swaps its logic live while your world stays open. In unpublished singleplayer with `-Dmarrow.dev=true`, live single-mod `.clot` loads can also append new items and blocks in `APPEND_ONLY` mode without restarting; removing or changing existing registry entries (such as `state_bits`) still reports `needs_restart`.
 
 ## 1. Start the watcher {#run-dev}
 
@@ -134,3 +134,55 @@ Every native call runs behind Blood's automatic trap boundary. An out-of-bounds 
 > On the first or second trap, Marrow records the report in `GET /logs` and finishes the frame normally. Three traps inside 60 seconds quarantine just that mod slot so your frame rate stays smooth. Fix the bug, hit save, and the next live reload brings the slot straight back online.
 
 Each `GET /logs` entry includes `trap_msg` (non-empty for runtime traps) and `quarantined` (`true` when the entry moves a slot into quarantine). `marrow dev` (including `--json` `{"event":"trap",...}` output, which also includes `quarantined`) reports a trap only from those two fields, never by matching words inside `msg`.
+
+## 7. Live `/mod` Workbench {#workbench}
+
+Launch Minecraft with `-Dmarrow.dev=true` and type `/mod` in chat to open the native **Mod Workbench** screen (`0xFF01`, opened one tick after `ChatScreen` closes). It has two tabs: **Mods** (filter, inspect, reload, rollback, enable/disable, edit, and view the loaded-library budget) and **Build** (prompt box capped at `4,096 B` UTF-8, phase bar, and streaming log). Pressing `F1` keeps `0xFF01` visible so your cursor is never trapped. Pressing `Escape` blurs a focused text box first, then closes the screen on the second press.
+
+`/mod` is strictly client-only and is never sent over the network. Mod-synthesized chat commands cannot invoke `/mod` or `/marrow`. Outside unpublished singleplayer with `-Dmarrow.dev=true` (including on remote servers), the Workbench is read-only and allows only `/mod`, `/mod list`, `/mod status`, and `/mod help`.
+
+```text title="In-game chat"
+/mod
+/mod list | status | help
+/mod allow [on|off]
+/mod new <prompt>
+/mod edit <id> <prompt>
+/mod reload [id]
+/mod load <rel.clot|id>
+/mod rollback <id> [rev]
+/mod unload <id>
+/mod enable <id> | disable <id>
+/mod cancel [job_id]
+```
+
+### Start the companion runner {#workbench-runner}
+
+To keep process-spawning and environment access out of the runtime, builds and agent runs execute in a separate companion process that polls `<game-dir>/.marrow/control.json` over authenticated loopback HTTP:
+
+```sh title=Terminal
+marrow dev --workbench --game-dir ./run --agent opencode
+```
+
+| Flag / env | Purpose |
+|---|---|
+| `--agent <bin\|opencode\|none>` | Agent runner to invoke (falls back to `MARROW_MOD_AGENT`, then `opencode` on `PATH`). |
+| `--agent-arg <tok>` | Extra argv token (repeatable; or set `MARROW_MOD_AGENT_ARGS` to a JSON string array). Supports whole-token `{mod_dir}`, `{prompt_file}`, `{guide_file}`, `{mode}`, and `{mod_id}`. |
+| `--sdk <dir>`, `--db <dir>` | SDK root and persistent Blood store directory. |
+| `--port <n>`, `--token-file <path>` | Override loopback port or token file from `control.json`. |
+| `--max-retries <0..5>` | Retry count on check/compile failure (default `2`). |
+| `--agent-timeout-sec <n>` | Per-run agent timeout in seconds (default `180`; alias `--timeout-s`). |
+| `--verify-ticks <n>` | Ticks to watch `/logs` and `/bench` after loading (default `20`). |
+| `--verify-shot` | Capture a verification screenshot after load. |
+| `--allow-input-write` | Permit both `.InputWrite` and `.MenuWrite` in the sandbox check and `POST /pack/load` (`.Host`, `.Mic`, `.Files`, and OS host caps stay denied). |
+| `--mock-agent <mode>`, `--mock-agent-run [mode\|dir]`, `--mock-fixture-dir <dir>` | Deterministic offline runner for local testing and E2E (no network or external agent). |
+| `--once`, `--max-jobs <n>`, `--poll-ms <n>`, `--json` | Run-loop bounds, poll interval (default `500` ms), and JSON output. |
+
+`marrow dev --workbench` spawns the configured external agent directly (argv-only, no shell interpolation, and **no OS filesystem sandbox**), with its working directory and prompt instructions scoped to `<game-dir>/.marrow/dev/<mod_id>/`. Before the first agent job in a session, click **Allow Agent** on the Build tab (or run `/mod allow on`) to give session-only consent to invoke that local agent. Marrow then validates the generated mod directory with `marrow check --sandbox` before compiling and loading it.
+
+### Sandbox, `APPEND_ONLY` loads, and auto-rollback {#workbench-safety}
+
+Each job moves through `queued -> scaffolding -> generating -> checking -> compiling -> loading -> verifying -> ready | failed | cancelled`:
+
+- **Sandbox gate (`marrow check --sandbox`):** Before compiling, Marrow checks `package.blood` against a strict allowlist, always denies `.Host`, `.Mic`, `.Files`, and OS host capabilities (`.Fs`, `.NetRaw`, `.Process`), denies `.InputWrite` and `.MenuWrite` unless `--allow-input-write` is set, rejects symlinks and disallowed extensions, scans `.blood` tokens for forbidden syntax (`union`, `extern`, `@export`, `@c_fn`, `@intrinsic`, `@c_symbol`, `@indirect`, `@target_feature`, `@objc*`, `std.Unsafe`, `std.rt`, `std.ffi`, `std.os`, `std.sys`, `std.test.TrapChild`), and runs `blood` offline (`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_TOOLCHAIN=local`) with bounded timeouts (`60 s` check/build, `10 s` content exporter). This is defense in depth for local dev, not a substitute for a Wasm or OS sandbox on untrusted code.
+- **`APPEND_ONLY` live items and blocks:** New mods and edits (such as the `examples/grapple` grappling hook example) compile to `<game-dir>/.marrow/dev/revs/<mod_id>/r<N>.clot` and load via `POST /pack/load`. Existing mods keep their in-memory `def_id`s and placed-block contents untouched.
+- **Auto-rollback:** Marrow retains up to `8` revisions per mod. If an edited build traps during the `--verify-ticks` window, the companion rolls back automatically to the previous working revision. You can also roll back manually from the Mods tab or `/mod rollback`.

@@ -1030,14 +1030,14 @@ priv fn prop_manifest_roundtrip_one(m: manifest.ModManifest) -> Option<str> {
 }
 
 priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
-    // Exhaustively check all 54 hooks (0..53) individually on case 0 so even
+    // Exhaustively check all 56 hooks (0..55) individually on case 0 so even
     // small `--cases` runs cover every single hook bit.
     if c == 0u64 {
-        if manifest.HOOK_COUNT != 55u32 {
-            return .Some("expected HOOK_COUNT == 55")
+        if manifest.HOOK_COUNT != 56u32 {
+            return .Some("expected HOOK_COUNT == 56")
         }
-        if manifest.hook_name(55u32).len() != 0u64 {
-            return .Some("hook_name(55) should be empty")
+        if manifest.hook_name(56u32).len() != 0u64 {
+            return .Some("hook_name(56) should be empty")
         }
         if manifest.hook_from_name("NoSuchHook") is .Some(_) {
             return .Some("hook_from_name accepted unknown hook")
