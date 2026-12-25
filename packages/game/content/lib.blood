@@ -567,10 +567,14 @@ pub const POI_MAX_RANGE: u16 = 128u16
 
 /// Little-endian 4-byte magic word (`"MVPR"`, `0x5250564D`) for the `MEXT` `VillagerProfession` sub-table.
 pub const VILLAGER_PROF_MAGIC: u32 = 0x5250_564Du32
-/// Binary format version of the `MVPR` sub-table (`1`).
+/// Binary format version of the `MVPR` v1 sub-table (`1`).
 pub const VILLAGER_PROF_VERSION: u32 = 1u32
-/// Fixed byte stride of one `MVPR` record (`48` bytes).
+/// Binary format version of the `MVPR` v2 sub-table (`2`, adds optional `hero_gift_loot_table`).
+pub const VILLAGER_PROF_VERSION_V2: u32 = 2u32
+/// Fixed byte stride of one `MVPR` v1 record (`48` bytes).
 pub const STRIDE_VILLAGER_PROF: u32 = 48u32
+/// Fixed byte stride of one `MVPR` v2 record (`56` bytes).
+pub const STRIDE_VILLAGER_PROF_V2: u32 = 56u32
 /// Maximum `MVPR` records in one sub-table (`2048`).
 pub const VILLAGER_PROF_MAX_COUNT: u64 = 2048u64
 

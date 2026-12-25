@@ -403,7 +403,11 @@ public final class ItemExtras {
         return true;
     }
 
-    private static boolean isValidNsId(String s) {
+    /** Validates a lowercase Minecraft {@code "namespace:path"} identifier with non-empty namespace and path. */
+    static boolean isValidNsId(String s) {
+        if (s == null) {
+            return false;
+        }
         int colon = s.indexOf(':');
         if (colon <= 0 || colon >= s.length() - 1 || s.indexOf(':', colon + 1) >= 0) {
             return false;

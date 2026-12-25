@@ -400,6 +400,7 @@ public final class Mc264Hooks {
     public static final String CLS_MATCH_TOOL = "net/minecraft/world/level/storage/loot/predicates/MatchTool";
     public static final String CLS_SERVER_EXPLOSION = "net/minecraft/world/level/ServerExplosion";
     public static final String CLS_POI_TYPES = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    public static final String CLS_GIVE_GIFT_TO_HERO = "net/minecraft/world/entity/ai/behavior/GiveGiftToHero";
     public static final String CLS_TOOLTIP_FLAG = "net/minecraft/world/item/TooltipFlag";
     public static final String DESC_ADD_DETAILS_TO_TOOLTIP =
         "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/item/component/TooltipDisplay;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;Ljava/util/function/Consumer;)V";
@@ -2616,6 +2617,15 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
                 VILLAGER_POI, "filterHasPoi",
                 "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(0))
+        )),
+        // MEXT/MVPR v2 zero-reflection Hero of the Village gift loot table lookup.
+        Map.entry(CLS_GIVE_GIFT_TO_HERO, List.of(
+            Hook.tailFilterReturn(
+                "getLootTableToThrow",
+                "(Lnet/minecraft/world/entity/npc/villager/Villager;)Lnet/minecraft/resources/ResourceKey;",
+                VILLAGER_POI, "filterHeroGiftLootTable",
+                "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/world/entity/npc/villager/Villager;)Lnet/minecraft/resources/ResourceKey;",
                 Arg.aload(0))
         ))
     );

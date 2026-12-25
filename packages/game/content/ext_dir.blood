@@ -375,6 +375,7 @@ priv fn append_mseg_subtable(
 priv fn append_mext_tables(
     mut b: ContentPackBuilder,
     spans: Vec<StrSpan>,
+    pool_view: [u8],
     mut out: std.bytes.Bytes,
 ) -> Result<u32, ContentError> {
     let recs: Vec<MextDirRec> = Vec.new<MextDirRec>()
@@ -438,7 +439,7 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
-    match append_mvpr_subtable(mut b, spans, mut out) {
+    match append_mvpr_subtable(mut b, spans, pool_view, mut out) {
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
@@ -719,8 +720,10 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Ok { value } => { spans.has_mpoi = true; spans.mpoi = value },
                 }
             } else if tag == VILLAGER_PROF_MAGIC {
-                if e_ver.to_u32() != VILLAGER_PROF_VERSION { return .Err(.BadVersion) }
-                match validate_fixed_subtable_header(raw, e_off, e_len, VILLAGER_PROF_MAGIC, STRIDE_VILLAGER_PROF, VILLAGER_PROF_VERSION, VILLAGER_PROF_MAX_COUNT) {
+                let vv: u32 = e_ver.to_u32()
+                if vv != VILLAGER_PROF_VERSION && vv != VILLAGER_PROF_VERSION_V2 { return .Err(.BadVersion) }
+                let vs: u32 = if vv == VILLAGER_PROF_VERSION_V2 { STRIDE_VILLAGER_PROF_V2 } else { STRIDE_VILLAGER_PROF }
+                match validate_fixed_subtable_header(raw, e_off, e_len, VILLAGER_PROF_MAGIC, vs, vv, VILLAGER_PROF_MAX_COUNT) {
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_mvpr = true; spans.mvpr = value },
                 }

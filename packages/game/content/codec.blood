@@ -3048,7 +3048,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         .Ok { value } => value,
     }
     // 3p. Append optional trailing MEXT chained extension directory (TBL_KEYBIND dir +12).
-    let mext_off: u32 = match append_mext_tables(mut b, spans, mut out) {
+    let mext_off: u32 = match append_mext_tables(mut b, spans, pool_buf.view_of(), mut out) {
         .Err { error } => return .Err(error),
         .Ok { value } => value,
     }

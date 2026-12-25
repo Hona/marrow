@@ -21,21 +21,28 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.npc.villager.VillagerData;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.item.trading.TradeSet;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.storage.loot.LootTable;
 
 /**
  * Dedicated-server-safe pre-freeze registration for {@code MEXT}/{@code MPOI} ({@link PoiType})
  * and {@code MEXT}/{@code MVPR} ({@link VillagerProfession}), plus zero-reflection
- * {@link PoiTypes#forState} / {@link PoiTypes#hasPoi} tail filters.
+ * {@link PoiTypes#forState}, {@link PoiTypes#hasPoi}, and {@code GiveGiftToHero.getLootTableToThrow}
+ * tail filters.
  */
 public final class Mc264VillagerPoi {
     private static final ConcurrentHashMap<BlockState, Holder<PoiType>> CUSTOM_POI_BY_STATE =
         new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ResourceKey<VillagerProfession>, ResourceKey<LootTable>>
+        CUSTOM_HERO_GIFTS = new ConcurrentHashMap<>();
     private static volatile boolean hasCustomPoi;
+    private static volatile boolean hasCustomGifts;
 
     private Mc264VillagerPoi() {}
 
@@ -54,6 +61,73 @@ public final class Mc264VillagerPoi {
             return orig;
         }
         return CUSTOM_POI_BY_STATE.containsKey(state);
+    }
+
+    /** {@code tailFilterReturn} on {@code GiveGiftToHero.getLootTableToThrow(Villager)}. */
+    public static ResourceKey<LootTable> filterHeroGiftLootTable(
+        ResourceKey<LootTable> orig, Villager villager
+    ) {
+        if (!hasCustomGifts || villager == null || villager.isBaby()) {
+            return orig;
+        }
+        VillagerData data = villager.getVillagerData();
+        if (data == null || data.profession() == null) {
+            return orig;
+        }
+        Optional<ResourceKey<VillagerProfession>> profKey = data.profession().unwrapKey();
+        if (profKey.isEmpty()) {
+            return orig;
+        }
+        return resolveHeroGiftLootTable(orig, false, profKey.get());
+    }
+
+    /** Resolves a registered custom Hero of the Village gift loot table for an adult villager profession. */
+    static ResourceKey<LootTable> resolveHeroGiftLootTable(
+        ResourceKey<LootTable> orig, boolean baby, ResourceKey<VillagerProfession> profKey
+    ) {
+        if (!hasCustomGifts || baby || profKey == null) {
+            return orig;
+        }
+        ResourceKey<LootTable> custom = CUSTOM_HERO_GIFTS.get(profKey);
+        return custom != null ? custom : orig;
+    }
+
+    /** Validates and records an optional {@code MVPR} v2 Hero of the Village gift loot table ID. */
+    static boolean registerHeroGift(
+        ResourceKey<VillagerProfession> profKey, String profId, String lootTableId, HostDiagRing diag
+    ) {
+        if (lootTableId == null || lootTableId.isEmpty()) {
+            return false;
+        }
+        int colon = lootTableId.indexOf(':');
+        if (colon <= 0 || colon >= lootTableId.length() - 1 || lootTableId.indexOf(':', colon + 1) >= 0) {
+            if (diag != null) {
+                diag.warn("MVPR_GIFT", "Profession " + profId + " has invalid hero_gift_loot_table: " + lootTableId);
+            }
+            return false;
+        }
+        Identifier giftId = Identifier.tryParse(lootTableId);
+        if (giftId == null) {
+            if (diag != null) {
+                diag.warn("MVPR_GIFT", "Profession " + profId + " has invalid hero_gift_loot_table: " + lootTableId);
+            }
+            return false;
+        }
+        if (profKey == null) {
+            return false;
+        }
+        CUSTOM_HERO_GIFTS.put(profKey, ResourceKey.create(Registries.LOOT_TABLE, giftId));
+        hasCustomGifts = true;
+        return true;
+    }
+
+    static boolean hasCustomHeroGifts() {
+        return hasCustomGifts;
+    }
+
+    static void resetHeroGiftsForTest() {
+        hasCustomGifts = false;
+        CUSTOM_HERO_GIFTS.clear();
     }
 
     /** Registers {@code MEXT}/{@code MPOI} {@link PoiType} entries before {@code BuiltInRegistries} freeze. */
@@ -168,6 +242,7 @@ public final class Mc264VillagerPoi {
                     ImmutableSet.of(),
                     workSound,
                     trades));
+            registerHeroGift(key, def.id(), def.heroGiftLootTable(), diag);
             count++;
         }
         return count;
