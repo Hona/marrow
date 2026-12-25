@@ -514,6 +514,80 @@ test "svc_cache caps, vtable compat, NoWorld, CRUD, restart, torn tail, corrupt,
             }
         }
 
+        // Overwriting an existing key at quota succeeds; a refused overwrite keeps the old value.
+        let gkeep: u64 = 0u64
+        let gother: u64 = 0u64
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.put(1u64, 1u64, "abcdefgh") != 0u64
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 1u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK
+                assert marrow.Cache.put(1u64, 1u64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") != 0u64
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 1u32
+                assert done[0u64].status == marrow.CACHE_STATUS_QUOTA
+                gkeep = marrow.Cache.get(1u64, 1u64)
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 1u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK && done[0u64].len == 8u32
+                let bkeep: [u8; 8] = [0u8; 8]
+                assert marrow.Cache.take(gkeep, mut bkeep) == 8i64
+                assert bkeep[0u64] == 'a' && bkeep[7u64] == 'h'
+            }
+        }
+
+        // A put that stays over quota after crediting and compacting also keeps the old value.
+        rct_set_world(bh, wid2, false, 0u32)
+        assert sys.SysC.msys_cache_set_quota(ch, "beta", 128u64) == 0i32
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.put(10u64, 1u64, "12345678") != 0u64
+                assert marrow.Cache.put(10u64, 2u64, "ABCDEFGH") != 0u64
+                assert marrow.Cache.put(10u64, 1u64, "abcdefgh") != 0u64
+                assert marrow.Cache.put(10u64, 1u64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") != 0u64
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 4u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK
+                assert done[1u64].status == marrow.CACHE_STATUS_OK
+                assert done[2u64].status == marrow.CACHE_STATUS_OK
+                assert done[3u64].status == marrow.CACHE_STATUS_QUOTA
+                gkeep = marrow.Cache.get(10u64, 1u64)
+                gother = marrow.Cache.get(10u64, 2u64)
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 2u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK && done[0u64].len == 8u32
+                assert done[1u64].status == marrow.CACHE_STATUS_OK && done[1u64].len == 8u32
+                let bkeep: [u8; 8] = [0u8; 8]
+                let bother: [u8; 8] = [0u8; 8]
+                assert marrow.Cache.take(gkeep, mut bkeep) == 8i64
+                assert marrow.Cache.take(gother, mut bother) == 8i64
+                assert bkeep[0u64] == 'a' && bkeep[7u64] == 'h'
+                assert bother[0u64] == 'A' && bother[7u64] == 'H'
+            }
+        }
+        rct_set_world(bh, wid1, false, 0u32)
+
         // DiskLow triggered by raising min_free_bytes above any real disk.
         assert sys.SysC.msys_cache_set_min_free_bytes(ch, std.u64.MAX) == 0i32
         provide { RctMrtInvoker } {

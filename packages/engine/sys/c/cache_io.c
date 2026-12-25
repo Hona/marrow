@@ -2425,6 +2425,23 @@ static uint8_t mc_exec_get(McStore *s, const McReq *req, uint8_t **out_data, uin
     return MC_STATUS_OK;
 }
 
+// True when this put would pass a quota. The record it replaces does not count.
+static int mc_put_over_quota(McStore *s, McBucket *b, McShard *sh, const McReq *req,
+                             uint64_t rec_bytes, uint64_t mod_quota, uint64_t total_quota) {
+    mc_mutex_lock(&s->lock);
+    uint64_t used = b->used_bytes;
+    uint64_t total = b->root ? b->root->total_bytes : used;
+    mc_mutex_unlock(&s->lock);
+    McIdxEntry *old = mc_shard_find(sh, req->ns, req->key);
+    if (old) {
+        uint64_t old_bytes = (uint64_t)MC_REC_HDR_BYTES + (uint64_t)old->val_len;
+        used = mc_sat_sub(used, old_bytes);
+        total = mc_sat_sub(total, old_bytes);
+    }
+    return used > mod_quota || mod_quota - used < rec_bytes
+        || total > total_quota || total_quota - total < rec_bytes;
+}
+
 static uint8_t mc_exec_put(McStore *s, const McReq *req) {
     if (req->data_len > MC_MAX_ENTRY_BYTES) return MC_STATUS_QUOTA;
     uint64_t rec_bytes = (uint64_t)MC_REC_HDR_BYTES + (uint64_t)req->data_len;
@@ -2470,25 +2487,13 @@ static uint8_t mc_exec_put(McStore *s, const McReq *req) {
     }
     McShard *sh = &b->shards[si];
 
-    // Check quotas; if tight and this shard has dead bytes, compact it once first.
-    uint64_t cur_used = 0u;
-    uint64_t cur_total = 0u;
-    mc_mutex_lock(&s->lock);
-    cur_used = b->used_bytes;
-    cur_total = b->root ? b->root->total_bytes : cur_used;
-    mc_mutex_unlock(&s->lock);
-
-    if ((cur_used > mod_quota || mod_quota - cur_used < rec_bytes
-         || cur_total > total_quota || total_quota - cur_total < rec_bytes)
-        && sh->dead_bytes > 0u) {
+    // If a quota is tight and this shard has dead bytes, compact it once first.
+    int over = mc_put_over_quota(s, b, sh, req, rec_bytes, mod_quota, total_quota);
+    if (over && sh->dead_bytes > 0u) {
         (void)mc_worker_compact_shard(s, b, &wd, si);
-        mc_mutex_lock(&s->lock);
-        cur_used = b->used_bytes;
-        cur_total = b->root ? b->root->total_bytes : cur_used;
-        mc_mutex_unlock(&s->lock);
+        over = mc_put_over_quota(s, b, sh, req, rec_bytes, mod_quota, total_quota);
     }
-    if (cur_used > mod_quota || mod_quota - cur_used < rec_bytes
-        || cur_total > total_quota || total_quota - cur_total < rec_bytes) {
+    if (over) {
         mc_dir_close(&wd);
         return MC_STATUS_QUOTA;
     }

@@ -156,6 +156,17 @@ test "SimHost Cache covers NoWorld, CRUD, take -1/-4, clear(ns/all), quotas, dis
         assert Cache.poll(mut done) == 2u32
         assert done[0u64].status == CACHE_STATUS_OK
         assert done[1u64].status == CACHE_STATUS_QUOTA
+
+        // Overwriting the same key at quota succeeds; a refused overwrite keeps the old value.
+        let _up: u64 = Cache.put(1u64, 1u64, "abcdefgh")
+        assert Cache.poll(mut done) == 1u32 && done[0u64].status == CACHE_STATUS_OK
+        let _big: u64 = Cache.put(1u64, 1u64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        assert Cache.poll(mut done) == 1u32 && done[0u64].status == CACHE_STATUS_QUOTA
+        let gkeep: u64 = Cache.get(1u64, 1u64)
+        assert Cache.poll(mut done) == 1u32 && done[0u64].status == CACHE_STATUS_OK
+        let bkeep: [u8; 8] = [0u8; 8]
+        assert Cache.take(gkeep, mut bkeep) == 8i64
+        assert bkeep[0u64] == 'a' && bkeep[7u64] == 'h'
     }
     sim_cache_set_disk_low(s, true)
     provide { SimHost(s) } {
