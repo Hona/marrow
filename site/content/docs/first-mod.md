@@ -116,7 +116,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 497 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 502 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords
@@ -225,6 +225,13 @@ pub fn on_init() needs { marrow.Core, marrow.Assets } {
 ```
 
 The hash input is the full packed path `assets/<mod_id>/...`, not a bare file name. One `read_asset` reply carries at most `BMOD_MAX_RESP_BYTES - 12` bytes (`16,777,204`); a zero-length probe returns the total length so you can allocate once. In tests without a game, insert the same file bytes into `marrow.SimState.assets` keyed by the same hash and call `read_asset` under `provide { marrow.SimHost(s) }`.
+
+For packed assets larger than 16 MiB (for example large data tables or quantized model weights), probe the full byte length with `marrow.Assets.read_asset(h, mut empty)` and stream slices with `marrow.Assets.read_asset_range(h, offset, mut chunk)`. Each call copies up to `min(chunk.len(), BMOD_MAX_RESP_BYTES - 12)` bytes directly from the mapped `.clot` with zero runtime heap allocation, returning bytes copied, `0` at EOF (`offset >= total`), or `-1` when missing or stale.
+
+### Domain-scoped state and stateful background jobs {#state-and-jobs}
+
+- **Separate client and server state (`.Both` mods):** `marrow.Core.state_handle_get`/`set` stays shared across a slot for compatibility. To keep separate, side-gated `std.hot` boxes, use `marrow.state_claim_client` and `marrow.state_claim_server` (backed by `Core.state_handle_get_domain` / `state_handle_set_domain` with `STATE_DOMAIN_SHARED = 0`, `STATE_DOMAIN_CLIENT = 1`, `STATE_DOMAIN_SERVER = 2`), release with `marrow.state_release`, and drop with `state_drop_client` / `state_drop_server`. Client state is denied on server hooks and dedicated servers; server state is denied on client and `.AudioTick` hooks; exclusive lifecycle hooks (`on_init`, `on_shutdown`, `on_state_save`, `on_state_load`, `on_config_reload`) can access both on integrated clients. Marrow still serializes a multi-domain mod's own client, server, and `.AudioTick` hooks with a per-slot lock so existing shared-state `.Both` mods do not race.
+- **Read-only assets and persistent state in `on_job`:** Mods with `has_jobs: true` can declare `needs { marrow.JobCtx, marrow.Core, marrow.Assets }` on `on_job(kind: u32, input: [u8]) -> Vec<u8>` (`.Assets` is required in `caps` for `marrow.Assets`). Inside `on_job`, only read-only `Assets` (`read_asset`, `read_asset_range`, `asset_exists`, `localize`) and the mod's own `Core.job_state_take` / `Core.job_state_put` are allowed; every other service and `Core` op returns `SVC_ERR_DENIED`. Use `marrow.job_state_claim` and `marrow.job_state_release` (with `marrow.JOB_FLAG_SERIAL` on `Core.job_submit` to queue one stateful job per mod at a time without `.Busy`) to keep parsed data resident across jobs. The runtime clears the job-state handle on world unload or change, mod reload, disable, quarantine, unload, and shutdown.
 
 ## 6. Capture a screenshot headlessly {#capture}
 

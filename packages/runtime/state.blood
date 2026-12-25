@@ -591,6 +591,36 @@ pub shareable extern service RtC {
     fn mrt_is_in_job_worker() -> i32 = "mrt_is_in_job_worker"
     /// Returns the raw C function pointer address of `mrt_set_in_job_worker`.
     fn mrt_in_job_worker_setter_addr() -> u64 = "mrt_in_job_worker_setter_addr"
+    /// Sets (`entering != 0`) or clears (`0`) the calling job-worker thread's active per-job context,
+    /// releasing and clearing any leaked `job_state` lease on exit.
+    fn mrt_set_job_worker_ctx(entering: i32, mod_slot: u32, op: u64, dyn_gen: u32) = "mrt_set_job_worker_ctx"
+    /// Returns the raw C function pointer address of `mrt_set_job_worker_ctx`.
+    fn mrt_job_worker_ctx_fn_addr() -> u64 = "mrt_job_worker_ctx_fn_addr"
+    /// Records the active bound `dyn_gen` (`0` = unbound/unchecked) for `slot`'s job-state guard.
+    fn mrt_job_state_bind_gen(slot: u32, dyn_gen: u32) = "mrt_job_state_bind_gen"
+    /// Marks (`draining != 0`) or clears (`0`) global job-pool shutdown draining so workers fail closed immediately.
+    fn mrt_job_state_set_draining(draining: i32) = "mrt_job_state_set_draining"
+    /// Clears `slot`'s persistent `on_job` state handle and bumps `state_epoch` (keeping `svc_epoch`).
+    fn mrt_job_state_clear_slot(slot: u32) = "mrt_job_state_clear_slot"
+    /// Clears every slot's persistent `on_job` state handle and bumps `state_epoch` (world unload/change).
+    fn mrt_job_state_clear_all() = "mrt_job_state_clear_all"
+    /// Clears `slot`'s persistent `on_job` state handle and bumps both `state_epoch` and `svc_epoch`.
+    fn mrt_job_state_invalidate_slot(slot: u32) = "mrt_job_state_invalidate_slot"
+    /// Clears every slot's persistent `on_job` state handle, `dyn_gen`, and bumps both epochs.
+    fn mrt_job_state_invalidate_all() = "mrt_job_state_invalidate_all"
+    /// Reads `slot`'s currently stored persistent `on_job` state handle without acquiring a lease.
+    fn mrt_job_state_peek(slot: u32) -> u64 = "mrt_job_state_peek"
+    /// Returns `1` when the calling thread is an active `BMOD_OP_JOB` worker targeting its own `slot` (even if epoch became stale).
+    fn mrt_job_worker_is_own_slot(slot: u32) -> i32 = "mrt_job_worker_is_own_slot"
+    /// Returns `1` when the calling thread is an active, current-epoch `BMOD_OP_JOB` worker for `slot`.
+    fn mrt_job_worker_is_current(slot: u32) -> i32 = "mrt_job_worker_is_current"
+    /// Exclusively leases `slot`'s persistent `on_job` state handle into `out_handle`. Returns `1` on success, `0` if busy/stale/denied.
+    fn mrt_job_state_take(slot: u32, mut out_handle: u64) -> i32 = "mrt_job_state_take"
+    /// Releases the calling worker's exclusive `on_job` state lease and stores `handle`. Returns `1` if committed, else `0`.
+    fn mrt_job_state_put(slot: u32, handle: u64) -> i32 = "mrt_job_state_put"
+    /// Acquires `g_mrt_lock` for an active `BMOD_OP_JOB` worker without blocking on purge/shutdown.
+    /// Returns `1` when newly locked, `0` when already held on this thread, or `-1` when stale/draining.
+    fn mrt_state_lock_for_job(slot: u32) -> i32 = "mrt_state_lock_for_job"
     /// Registers `msys_jp_purge_slot` so `RtC`-only quarantine/retire paths can cancel slot jobs.
     fn mrt_set_job_purge_fn(fn_addr: u64) = "mrt_set_job_purge_fn"
     /// Cancels and purges all background jobs for `slot` when a job pool is active in slot `2`.
@@ -927,6 +957,10 @@ pub struct HostBridge {
     pub warned_entity_mirror_unwired: bool
     /// Per-mod-slot in-memory `u64` state handles indexed by `0..MAX_MOD_SLOTS` (`0` when unset or reset).
     pub state_handles: Vec<u64>
+    /// Per-mod-slot `STATE_DOMAIN_CLIENT` in-memory `u64` state handles indexed by `0..MAX_MOD_SLOTS`.
+    pub client_state_handles: Vec<u64>
+    /// Per-mod-slot `STATE_DOMAIN_SERVER` in-memory `u64` state handles indexed by `0..MAX_MOD_SLOTS`.
+    pub server_state_handles: Vec<u64>
     /// Per-mod-slot `SVC_BIT_*` mask of services that were denied, shifted left by 32 once logged.
     pub denied_svcs: Vec<u64>
     /// `true` while `denied_svcs` holds a service that is not in the log yet.
@@ -1982,6 +2016,8 @@ pub fn HostBridge.new() -> HostBridge {
         world_borrowed: false,
         warned_entity_mirror_unwired: false,
         state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
+        client_state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
+        server_state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         denied_svcs: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         has_unlogged_denials: false,
         mod_ids: empty_slot_mod_ids(),
@@ -2218,17 +2254,110 @@ pub fn rt_state_handle_set(mut b: HostBridge, slot: u32, handle: u64) {
     }
 }
 
-/// Resets the per-mod-slot state handle for `slot` back to `0` (no-op if out of range).
-pub fn rt_state_handle_reset(mut b: HostBridge, slot: u32) {
-    rt_state_handle_set(mut b, slot, 0u64)
+/// Returns `true` when `req_domain` (`marrow.STATE_DOMAIN_*`) may be accessed under the
+/// active dispatch domain (`active_dom`: `0` client, `1` server, `2` audio, `>= 3` exclusive/none).
+/// `STATE_DOMAIN_SHARED` is always allowed on hook threads. `STATE_DOMAIN_CLIENT` is denied on
+/// server hooks and dedicated servers. `STATE_DOMAIN_SERVER` is denied on non-exclusive client
+/// and `.AudioTick` hooks. Exclusive lifecycle hooks (`on_init`, `on_shutdown`, `on_state_save`,
+/// `on_state_load`, `on_config_reload`) allow both (except `CLIENT` on dedicated servers).
+@budget(max_heap_allocs: 0)
+pub fn rt_state_domain_allowed(
+    active_dom: u32,
+    is_exclusive: bool,
+    is_server_hook: bool,
+    host_flags: u32,
+    req_domain: u32,
+) -> bool {
+    if req_domain == marrow.STATE_DOMAIN_SHARED {
+        return true
+    }
+    if req_domain == marrow.STATE_DOMAIN_CLIENT {
+        if (host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            return false
+        }
+        if is_server_hook || (!is_exclusive && active_dom == MRT_DOMAIN_SERVER) {
+            return false
+        }
+        return true
+    }
+    if req_domain == marrow.STATE_DOMAIN_SERVER {
+        if !is_exclusive && (active_dom == MRT_DOMAIN_CLIENT || active_dom == MRT_DOMAIN_AUDIO) {
+            return false
+        }
+        return true
+    }
+    false
 }
 
-/// Resets every per-mod-slot state handle in `b` back to `0`.
+/// Returns the per-mod-slot `u64` state handle stored for `(slot, domain)`, or `0` if unset or out of range.
+@budget(max_heap_allocs: 0)
+pub fn rt_state_handle_get_domain(b: HostBridge, slot: u32, domain: u32) -> u64 {
+    let idx: u64 = slot.to_u64()
+    if domain == marrow.STATE_DOMAIN_SHARED {
+        if idx < b.state_handles.len() { b.state_handles[idx] } else { 0u64 }
+    } else if domain == marrow.STATE_DOMAIN_CLIENT {
+        if idx < b.client_state_handles.len() { b.client_state_handles[idx] } else { 0u64 }
+    } else if domain == marrow.STATE_DOMAIN_SERVER {
+        if idx < b.server_state_handles.len() { b.server_state_handles[idx] } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Stores `handle` in the per-mod-slot state handle slot for `(slot, domain)`.
+/// Returns `true` when stored, or `false` if `slot` or `domain` is out of range.
+@budget(max_heap_allocs: 0)
+pub fn rt_state_handle_set_domain(mut b: HostBridge, slot: u32, domain: u32, handle: u64) -> bool {
+    let idx: u64 = slot.to_u64()
+    if domain == marrow.STATE_DOMAIN_SHARED {
+        if idx < b.state_handles.len() {
+            b.state_handles[idx] = handle
+            return true
+        }
+    } else if domain == marrow.STATE_DOMAIN_CLIENT {
+        if idx < b.client_state_handles.len() {
+            b.client_state_handles[idx] = handle
+            return true
+        }
+    } else if domain == marrow.STATE_DOMAIN_SERVER {
+        if idx < b.server_state_handles.len() {
+            b.server_state_handles[idx] = handle
+            return true
+        }
+    }
+    false
+}
+
+/// Resets all per-mod-slot state handles (shared, client, and server) for `slot` back to `0` (no-op if out of range).
+pub fn rt_state_handle_reset(mut b: HostBridge, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    if idx < b.state_handles.len() {
+        b.state_handles[idx] = 0u64
+    }
+    if idx < b.client_state_handles.len() {
+        b.client_state_handles[idx] = 0u64
+    }
+    if idx < b.server_state_handles.len() {
+        b.server_state_handles[idx] = 0u64
+    }
+}
+
+/// Resets every per-mod-slot state handle (shared, client, and server) in `b` back to `0`.
 pub fn rt_state_handles_reset_all(mut b: HostBridge) {
     let i: u64 = 0u64
     while i < b.state_handles.len() {
         b.state_handles[i] = 0u64
         i += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < b.client_state_handles.len() {
+        b.client_state_handles[ci] = 0u64
+        ci += 1u64
+    }
+    let si: u64 = 0u64
+    while si < b.server_state_handles.len() {
+        b.server_state_handles[si] = 0u64
+        si += 1u64
     }
 }
 
@@ -6414,14 +6543,21 @@ priv fn clot_copy_locale_slot_mmap_tag(
     CLOT_COPY_MISS
 }
 
-priv fn clot_slots_copy_asset_to(
+@derive(Copy, Eq)
+priv enum ClotAssetLoc {
+    Mmap { pub slot: u32, pub gen: u64, pub off: u64, pub dlen: u64 }
+    Raw { pub src: u64, pub dlen: u64 }
+    Miss
+    Stale
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clot_slots_locate_asset_info(
     addrs: [u64],
     lens: [u64],
     gens: [u64],
     path_hash: u64,
-    dst_addr: u64,
-    dst_cap: u64,
-) -> i64 needs { sys.SysC } {
+) -> ClotAssetLoc needs { sys.SysC } {
     let slot_n: u64 = rt_clot_slice_len3(addrs, lens, gens)
     let s: u64 = 0u64
     while s < slot_n {
@@ -6431,43 +6567,105 @@ priv fn clot_slots_copy_asset_to(
         if gen != 0u64 {
             let slot: u32 = s.to_u32()
             if sys.SysC.msys_mmap_gen(slot) != gen {
-                return CLOT_COPY_STALE
+                return .Stale
             }
             if clot_locate_asset(addr, len, path_hash) is .Some((src, dlen)) {
                 if sys.SysC.msys_mmap_gen(slot) != gen || src < addr {
-                    return CLOT_COPY_STALE
+                    return .Stale
                 }
                 let off: u64 = src - addr
-                let n: u64 = if dlen < dst_cap { dlen } else { dst_cap }
-                if n > 0u64 {
-                    if sys.SysC.msys_mmap_copy_to(slot, gen, off, dst_addr, n) != n.to_i64() {
-                        return CLOT_COPY_STALE
-                    }
-                } else if sys.SysC.msys_mmap_copy_to(slot, gen, off + dlen, 0u64, 0u64) != 0i64 {
-                    return CLOT_COPY_STALE
+                if dlen > len || off > len - dlen {
+                    return .Stale
                 }
-                return dlen.to_i64()
+                return .Mmap { slot, gen, off, dlen }
             }
             if sys.SysC.msys_mmap_gen(slot) != gen {
-                return CLOT_COPY_STALE
+                return .Stale
             }
         } else if addr != 0u64 && len != 0u64 {
             if clot_locate_asset(addr, len, path_hash) is .Some((src, dlen)) {
-                let n: u64 = if dlen < dst_cap { dlen } else { dst_cap }
-                let chunk: [u8; 1024] = [0u8; 1024]
-                let off: u64 = 0u64
-                while off < n {
-                    let take: u64 = if n - off < 1024u64 { n - off } else { 1024u64 }
-                    sys.SysC.msys_mem_copy(src + off, mut chunk[0u64..take])
-                    sys.SysC.msys_mem_write(dst_addr + off, chunk[0u64..take])
-                    off += take
+                if src < addr || dlen > len || src - addr > len - dlen {
+                    return .Miss
                 }
-                return dlen.to_i64()
+                return .Raw { src, dlen }
             }
         }
         s += 1u64
     }
-    CLOT_COPY_MISS
+    .Miss
+}
+
+// Copies up to `dst_cap` bytes starting at `asset_off` from a resolved `ClotAssetLoc`
+// using overflow-safe arithmetic. Returns full asset byte length (`dlen`) on hit,
+// `CLOT_COPY_MISS` when absent, or `CLOT_COPY_STALE` when a mapped slot is stale.
+@budget(max_heap_allocs: 0)
+priv fn clot_copy_asset_loc_range_to(
+    loc: ClotAssetLoc,
+    asset_off: u64,
+    dst_addr: u64,
+    dst_cap: u64,
+) -> i64 needs { sys.SysC } {
+    match loc {
+        .Mmap { slot, gen, off, dlen } => {
+            if dlen > std.u64.MAX - off || dlen > 0x7FFF_FFFF_FFFF_FFFFu64 {
+                return CLOT_COPY_STALE
+            }
+            let rem: u64 = if asset_off >= dlen { 0u64 } else { dlen - asset_off }
+            let n: u64 = if rem < dst_cap { rem } else { dst_cap }
+            if n > 0u64 {
+                if sys.SysC.msys_mmap_copy_to(slot, gen, off + asset_off, dst_addr, n) != n.to_i64() {
+                    return CLOT_COPY_STALE
+                }
+            } else if sys.SysC.msys_mmap_copy_to(slot, gen, off + dlen, 0u64, 0u64) != 0i64 {
+                return CLOT_COPY_STALE
+            }
+            dlen.to_i64()
+        },
+        .Raw { src, dlen } => {
+            if dlen > std.u64.MAX - src || dlen > 0x7FFF_FFFF_FFFF_FFFFu64 {
+                return CLOT_COPY_MISS
+            }
+            let rem: u64 = if asset_off >= dlen { 0u64 } else { dlen - asset_off }
+            let n: u64 = if rem < dst_cap { rem } else { dst_cap }
+            let chunk: [u8; 1024] = [0u8; 1024]
+            let copied: u64 = 0u64
+            while copied < n {
+                let take: u64 = if n - copied < 1024u64 { n - copied } else { 1024u64 }
+                sys.SysC.msys_mem_copy(src + asset_off + copied, mut chunk[0u64..take])
+                sys.SysC.msys_mem_write(dst_addr + copied, chunk[0u64..take])
+                copied += take
+            }
+            dlen.to_i64()
+        },
+        .Miss => CLOT_COPY_MISS,
+        .Stale => CLOT_COPY_STALE,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clot_slots_copy_asset_range_to(
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
+    path_hash: u64,
+    asset_off: u64,
+    dst_addr: u64,
+    dst_cap: u64,
+) -> i64 needs { sys.SysC } {
+    let loc: ClotAssetLoc = clot_slots_locate_asset_info(addrs, lens, gens, path_hash)
+    clot_copy_asset_loc_range_to(loc, asset_off, dst_addr, dst_cap)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clot_slots_copy_asset_to(
+    addrs: [u64],
+    lens: [u64],
+    gens: [u64],
+    path_hash: u64,
+    dst_addr: u64,
+    dst_cap: u64,
+) -> i64 needs { sys.SysC } {
+    clot_slots_copy_asset_range_to(addrs, lens, gens, path_hash, 0u64, dst_addr, dst_cap)
 }
 
 /// Scans mounted `.clot` slots `0..1023` in order and copies asset `path_hash` into `out`.

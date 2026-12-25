@@ -1827,6 +1827,44 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         let req: Vec<u8> = w.into_vec()
         bmod_call_read_i64_req(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_UPDATE_INFO, req.view_of(), mut out, max_bytes, 0u64)
     }
+    fn state_handle_get_domain(domain: u32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || domain >= STATE_DOMAIN_COUNT {
+            return 0u64
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, domain)
+        bmod_call_u64(ctx, abi_vtable.SVC_CORE, OP_CORE_STATE_HANDLE_GET_DOMAIN, req)
+    }
+    fn state_handle_set_domain(domain: u32, handle: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || domain >= STATE_DOMAIN_COUNT {
+            return false
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, domain)
+        wire.put_u64_le(mut req, 4u64, handle)
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_STATE_HANDLE_SET_DOMAIN, req)
+    }
+    fn job_state_take() -> Option<u64> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return .None
+        }
+        let out: [u8; 9] = [0u8; 9]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_STATE_TAKE, "", mut out) else {
+            return .None
+        }
+        if n != JOB_STATE_TAKE_RESP_WIRE_BYTES || out[0u64] != 1u8 {
+            return .None
+        }
+        .Some(wire.get_u64_le(out, 1u64))
+    }
+    fn job_state_put(handle: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, handle)
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_STATE_PUT, req)
+    }
 }
 
 priv fn bmod_call_service_io(
@@ -2299,6 +2337,47 @@ pub layer BmodAssetsLayer(ctx: VtableCallCtx): Assets needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_ASSETS, OP_ASSETS_ASSET_EXISTS, req)
     }
+    fn read_asset_range(path_hash: u64, offset: u64, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_ASSETS) {
+            return -1i64
+        }
+        let max_bytes: u64 = bmod_clamp_items(out.len(), 12u64, 1u64)
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, path_hash)
+        wire.put_u64_le(mut req, 8u64, offset)
+        wire.put_u32_le(mut req, 16u64, max_bytes.to_u32())
+        let need: u64 = 12u64 + max_bytes
+        if max_bytes <= 256u64 {
+            let resp: [u8; 268] = [0u8; 268]
+            bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_ASSETS, OP_ASSETS_READ_ASSET_RANGE, req, mut resp[0u64..need]) else {
+                return -1i64
+            }
+            return bmod_decode_read_range_slice(resp[0u64..n], mut out, max_bytes)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        bmod_poison_read_i64_hdr(mut resp.view_of_mut())
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_ASSETS, OP_ASSETS_READ_ASSET_RANGE, req, mut resp.view_of_mut()) else {
+            return -1i64
+        }
+        bmod_decode_read_range_slice(resp.view_of()[0u64..n], mut out, max_bytes)
+    }
+}
+
+priv fn bmod_decode_read_range_slice(src: [u8], mut out: [u8], max_bytes: u64) -> i64 {
+    let .Some(rc) = prim.read_i64_le(src, 0u64) else { return -1i64 }
+    let .Some(copied_u32) = prim.read_u32_le(src, 8u64) else { return -1i64 }
+    if rc < 0i64 {
+        return -1i64
+    }
+    let c: u64 = copied_u32.to_u64()
+    if rc.to_u64() != c || c > max_bytes || c > out.len() || c > src.len() - 12u64 {
+        return -1i64
+    }
+    if c > 0u64 {
+        let _w: u64 = copy_bytes_into(src[12u64..(12u64 + c)], mut out)
+    }
+    rc
 }
 
 // ---------------------------------------------------------------------------

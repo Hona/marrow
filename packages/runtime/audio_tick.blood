@@ -89,6 +89,8 @@ pub fn rt_audio_tick_svc_op_allowed(svc_id: u32, op: u32) -> bool {
             || op == marrow.OP_CORE_CFG_GET_STR
             || op == marrow.OP_CORE_STATE_HANDLE_GET
             || op == marrow.OP_CORE_STATE_HANDLE_SET
+            || op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN
+            || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN
             || op == marrow.OP_CORE_EVENT_CONTEXT
     }
     false

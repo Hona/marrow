@@ -631,11 +631,30 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
                 if sigs[sidx].param_count != 2u32 {
                     return .Err("${file_ref}:${line}: 'on_job' must take 2 arguments: (kind: u32, input: [u8]) -> Vec<u8>")
                 }
+                let allowed_job: u64 = manifest.job_allowed_svc_mask()
                 let ni: u64 = 0u64
                 while ni < sigs[sidx].needs_svcs.len() {
                     let svc: str = sigs[sidx].needs_svcs[ni]
-                    if svc != "marrow.JobCtx" {
-                        return .Err("${file_ref}:${line}: 'on_job' needs '${svc}', which is not available on background job worker threads (only 'marrow.JobCtx' is provided)")
+                    if svc == "marrow.JobCtx" {
+                        ni += 1u64
+                        continue
+                    }
+                    if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
+                        return .Err("${file_ref}:${line}: 'on_job' uses legacy service '${svc}'; ${hint}")
+                    }
+                    match manifest.svc_bit_from_name(svc) {
+                        .Some(sbit) => {
+                            if (allowed_job & sbit) == 0u64 {
+                                return .Err("${file_ref}:${line}: 'on_job' needs '${svc}', which is not available on background job worker threads (only 'marrow.JobCtx', 'marrow.Core' job_state_take/job_state_put, and read-only 'marrow.Assets' are provided)")
+                            }
+                            if (granted & sbit) == 0u64 {
+                                let cap_hint: str = manifest.svc_required_caps_hint(sbit)
+                                return .Err("${file_ref}:${line}: 'on_job' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
+                            }
+                        },
+                        .None => {
+                            return .Err("${file_ref}:${line}: 'on_job' needs '${svc}', which is not available on background job worker threads (only 'marrow.JobCtx', 'marrow.Core' job_state_take/job_state_put, and read-only 'marrow.Assets' are provided)")
+                        },
                     }
                     ni += 1u64
                 }
@@ -959,12 +978,23 @@ test "cli_mod_preflight_hook_caps_and_examples" {
             .Err { error } => assert error.contains("must take 2 arguments"),
         }
         let d_j_svc: str = pjoin(base, "jobs-bad-svc")
-        mpf_write_case(d_j_svc, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.Core, marrow.JobCtx } { [] }\n")
-        assert fs_write_text(pjoin(d_j_svc, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        mpf_write_case(d_j_svc, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.WorldRead, marrow.JobCtx } { [] }\n")
+        assert fs_write_text(pjoin(d_j_svc, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.WorldRead]\n    has_jobs: true\n}\n")
         match check_mod_dir_manifest_hooks(d_j_svc) {
             .Ok { .. } => assert false,
-            .Err { error } => assert error.contains("marrow.Core") && error.contains("marrow.JobCtx"),
+            .Err { error } => assert error.contains("marrow.WorldRead") && error.contains("marrow.JobCtx"),
         }
+        let d_j_assets_nocap: str = pjoin(base, "jobs-assets-nocap")
+        mpf_write_case(d_j_assets_nocap, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.Assets } { [] }\n")
+        assert fs_write_text(pjoin(d_j_assets_nocap, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_j_assets_nocap) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("marrow.Assets") && error.contains(".Assets"),
+        }
+        let d_j_stateful: str = pjoin(base, "jobs-stateful-ok")
+        mpf_write_case(d_j_stateful, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.JobCtx, marrow.Core, marrow.Assets } { [] }\n")
+        assert fs_write_text(pjoin(d_j_stateful, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Assets]\n    has_jobs: true\n}\n")
+        assert check_mod_dir_manifest_hooks(d_j_stateful) is .Ok
         let d_j_ok: str = pjoin(base, "jobs-ok")
         mpf_write_case(d_j_ok, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.JobCtx } { [] }\n")
         assert fs_write_text(pjoin(d_j_ok, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")

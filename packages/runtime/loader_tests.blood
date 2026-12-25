@@ -651,8 +651,19 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
                 } else {
                     cap_bit
                 }
-                RtC.mrt_slot_caps_set(slot, grant_mask, BMOD_SLOT_FLAG_ACTIVE)
-                let live_rc: i32 = mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32)
+                let live_rc: i32 = if op == marrow.OP_CORE_JOB_STATE_TAKE || op == marrow.OP_CORE_JOB_STATE_PUT {
+                    // Strictly denied outside an active BMOD_OP_JOB worker; allowed inside for own HAS_JOBS slot.
+                    RtC.mrt_slot_caps_set(slot, grant_mask, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+                    assert mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
+                    RtC.mrt_set_in_job_worker(1i32)
+                    RtC.mrt_set_job_worker_ctx(1i32, slot, wire.BMOD_OP_JOB, 0u32)
+                    let jrc: i32 = mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32)
+                    RtC.mrt_set_in_job_worker(0i32)
+                    jrc
+                } else {
+                    RtC.mrt_slot_caps_set(slot, grant_mask, BMOD_SLOT_FLAG_ACTIVE)
+                    mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32)
+                }
                 assert live_rc != abi_vtable.SVC_ERR_UNKNOWN_OP
                 assert live_rc != abi_vtable.SVC_ERR_DENIED
 
@@ -673,9 +684,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 497u32
+        assert total_ops == 502u32
 
-        // Contiguous Core opcodes through OP_CORE_SERVICE_EMIT (0x001C) and bounds check at 0x001D.
+        // Contiguous Core opcodes through OP_CORE_JOB_STATE_PUT (0x0027) and bounds check at 0x0028.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
         assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_STATS) == core_bit
         assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG) == core_bit
@@ -684,7 +695,16 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_SERVICE_EMIT) == core_bit
         assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_MOD_COUNT) == core_bit
         assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_MOD_UPDATE_INFO) == core_bit
-        assert required_cap_for_op(abi_vtable.SVC_CORE, 0x0024u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN) == core_bit
+        assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN) == core_bit
+        assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_STATE_TAKE) == core_bit
+        assert required_cap_for_op(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_STATE_PUT) == core_bit
+        assert required_cap_for_op(abi_vtable.SVC_CORE, 0x0028u32) == 0u64
+
+        // Contiguous Assets opcodes through OP_ASSETS_READ_ASSET_RANGE (0x0204) and bounds check at 0x0205.
+        let assets_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_ASSETS)
+        assert required_cap_for_op(abi_vtable.SVC_ASSETS, marrow.OP_ASSETS_READ_ASSET_RANGE) == assets_bit
+        assert required_cap_for_op(abi_vtable.SVC_ASSETS, 0x0205u32) == 0u64
 
         // Contiguous Data opcodes through OP_DATA_READ_RESOURCE (0x0A0C) and bounds check at 0x0A0D.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)

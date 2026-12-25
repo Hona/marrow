@@ -2808,6 +2808,94 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         rc
     }
+    fn state_handle_get_domain(domain: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let slot_key: u64 = st.active_mod_slot.to_u64()
+            if domain == STATE_DOMAIN_SHARED {
+                st.state_handles.lookup(slot_key) ?? 0u64
+            } else if domain == STATE_DOMAIN_CLIENT {
+                if st.active_state_domain == STATE_DOMAIN_SERVER {
+                    0u64
+                } else {
+                    st.client_state_handles.lookup(slot_key) ?? 0u64
+                }
+            } else if domain == STATE_DOMAIN_SERVER {
+                if st.active_state_domain == STATE_DOMAIN_CLIENT {
+                    0u64
+                } else {
+                    st.server_state_handles.lookup(slot_key) ?? 0u64
+                }
+            } else {
+                0u64
+            }
+        })
+    }
+    fn state_handle_set_domain(domain: u32, handle: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot_key: u64 = st.active_mod_slot.to_u64()
+            if domain == STATE_DOMAIN_SHARED {
+                if handle == 0u64 {
+                    let _: Option<u64> = st.state_handles.remove(slot_key)
+                } else {
+                    st.state_handles.insert(slot_key, handle)
+                }
+                true
+            } else if domain == STATE_DOMAIN_CLIENT {
+                if st.active_state_domain == STATE_DOMAIN_SERVER {
+                    return false
+                }
+                if handle == 0u64 {
+                    let _: Option<u64> = st.client_state_handles.remove(slot_key)
+                } else {
+                    st.client_state_handles.insert(slot_key, handle)
+                }
+                true
+            } else if domain == STATE_DOMAIN_SERVER {
+                if st.active_state_domain == STATE_DOMAIN_CLIENT {
+                    return false
+                }
+                if handle == 0u64 {
+                    let _: Option<u64> = st.server_state_handles.remove(slot_key)
+                } else {
+                    st.server_state_handles.insert(slot_key, handle)
+                }
+                true
+            } else {
+                false
+            }
+        })
+    }
+    fn job_state_take() -> Option<u64> {
+        std.sync.Shared.with_mutex<SimState, Option<u64>>(s, |mut st: SimState| -> Option<u64> {
+            if !st.jobs.enabled {
+                return .None
+            }
+            let slot_key: u64 = st.active_mod_slot.to_u64()
+            if st.job_state_held.lookup(slot_key) ?? false {
+                return .None
+            }
+            st.job_state_held.insert(slot_key, true)
+            .Some(st.job_state_handles.lookup(slot_key) ?? 0u64)
+        })
+    }
+    fn job_state_put(handle: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if !st.jobs.enabled {
+                return false
+            }
+            let slot_key: u64 = st.active_mod_slot.to_u64()
+            if !(st.job_state_held.lookup(slot_key) ?? false) {
+                return false
+            }
+            let _: Option<bool> = st.job_state_held.remove(slot_key)
+            if handle == 0u64 {
+                let _: Option<u64> = st.job_state_handles.remove(slot_key)
+            } else {
+                st.job_state_handles.insert(slot_key, handle)
+            }
+            true
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -3082,6 +3170,24 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.assets.get_view(path_hash) is .Some(_)
         })
+    }
+    fn read_asset_range(path_hash: u64, offset: u64, mut out: [u8]) -> i64 {
+        let cap: u64 = bmod_clamp_items(out.len(), 12u64, 1u64)
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
+            if st.assets.get_view(path_hash) is .Some(data) {
+                let dlen: u64 = data.len()
+                if offset >= dlen || cap == 0u64 {
+                    sim_stage_bytes("", 0u64)
+                } else {
+                    let rem: u64 = dlen - offset
+                    let take: u64 = if rem < cap { rem } else { cap }
+                    sim_stage_bytes(data.view_of()[offset..(offset + take)], take)
+                }
+            } else {
+                SimBytesBuf.Missing
+            }
+        })
+        sim_finish_bytes_i64(move staged, mut out)
     }
 
     // --- 3: Net ---
@@ -10561,10 +10667,41 @@ pub fn sim_set_active_mod_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod
     })
 }
 
-/// Resets the in-memory state handle for `mod_slot` back to `0` (simulating mod unload or reset).
+/// Resets all in-memory state handles (shared, client, server, and job) for `mod_slot` back to `0`
+/// (simulating mod unload or reset).
 pub fn sim_reset_state_handle(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod_slot: u16) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        let _: Option<u64> = st.state_handles.remove(mod_slot.to_u64())
+        let k: u64 = mod_slot.to_u64()
+        let _: Option<u64> = st.state_handles.remove(k)
+        let _: Option<u64> = st.client_state_handles.remove(k)
+        let _: Option<u64> = st.server_state_handles.remove(k)
+        let _: Option<u64> = st.job_state_handles.remove(k)
+        let _: Option<bool> = st.job_state_held.remove(k)
+    })
+}
+
+/// Sets `SimState.active_state_domain` (`STATE_DOMAIN_SHARED` for unrestricted lifecycle,
+/// `STATE_DOMAIN_CLIENT` to deny server state, or `STATE_DOMAIN_SERVER` to deny client state).
+pub fn sim_set_active_state_domain(s: std.sync.Shared<std.sync.Mutex<SimState>>, domain: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.active_state_domain = if domain < STATE_DOMAIN_COUNT { domain } else { STATE_DOMAIN_SHARED }
+    })
+}
+
+/// Clears the persistent `on_job` state handle and any active lease for `mod_slot` on `SimHost`.
+pub fn sim_reset_job_state(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod_slot: u16) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let k: u64 = mod_slot.to_u64()
+        let _: Option<u64> = st.job_state_handles.remove(k)
+        let _: Option<bool> = st.job_state_held.remove(k)
+    })
+}
+
+/// Clears all persistent `on_job` state handles and active leases across every slot on `SimHost`.
+pub fn sim_reset_all_job_states(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.job_state_handles.clear()
+        st.job_state_held.clear()
     })
 }
 

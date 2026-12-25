@@ -731,3 +731,127 @@ test "domain_lock_concurrent_dispatch_isolation_and_lifecycle" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn dl_dom_set_call(slot: u32, dom: u32, handle: u64, in_a: u64, out_a: u64) -> i32 needs { sys.SysC, RtC } {
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut req, 0u64, dom)
+    wire.put_u64_le(mut req, 4u64, handle)
+    sys.SysC.msys_mem_write(in_a, req)
+    mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN, in_a, 12u32, out_a, 1u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dl_dom_get_call(slot: u32, dom: u32, in_a: u64, out_a: u64) -> (i32, u64) needs { sys.SysC, RtC } {
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, dom)
+    sys.SysC.msys_mem_write(in_a, req)
+    let rc: i32 = mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN, in_a, 4u32, out_a, 8u32)
+    let resp: [u8; 8] = [0u8; 8]
+    if rc == 8i32 {
+        sys.SysC.msys_mem_copy(out_a, mut resp)
+    }
+    (rc, wire.get_u64_le(resp, 0u64))
+}
+
+test "rt_domain_scoped_state_handles_gating_isolation_and_reset" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer { let _ = rt_shutdown() }
+
+        let in_a: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_a: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(in_a)
+        defer RtC.mrt_free(out_a)
+
+        // Use a high slot (> 256) to verify heap-backed Vec sizing tracks MAX_MOD_SLOTS (1024).
+        let slot: u32 = 700u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+
+        // Exclusive/lifecycle context (no active domain): SHARED, CLIENT, SERVER all allowed and isolated.
+        assert dl_dom_set_call(slot, marrow.STATE_DOMAIN_SHARED, 0x111u64, in_a, out_a) == 1i32
+        assert dl_dom_set_call(slot, marrow.STATE_DOMAIN_CLIENT, 0x222u64, in_a, out_a) == 1i32
+        assert dl_dom_set_call(slot, marrow.STATE_DOMAIN_SERVER, 0x333u64, in_a, out_a) == 1i32
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SHARED, in_a, out_a) == (8i32, 0x111u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_CLIENT, in_a, out_a) == (8i32, 0x222u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SERVER, in_a, out_a) == (8i32, 0x333u64)
+        // SHARED aliases legacy OP_CORE_STATE_HANDLE_GET.
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_STATE_HANDLE_GET, 0u64, 0u32, out_a, 8u32) == 8i32
+        let leg: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(out_a, mut leg)
+        assert wire.get_u64_le(leg, 0u64) == 0x111u64
+        // Invalid domain -> SVC_ERR_BAD_ARG.
+        assert dl_dom_get_call(slot, 3u32, in_a, out_a).0 == abi_vtable.SVC_ERR_BAD_ARG
+        assert dl_dom_set_call(slot, 3u32, 1u64, in_a, out_a) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Client domain: SHARED + CLIENT allowed, SERVER denied; upgraded 0->1 allows SERVER too.
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_CLIENT) == 1i32
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SHARED, in_a, out_a) == (8i32, 0x111u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_CLIENT, in_a, out_a) == (8i32, 0x222u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SERVER, in_a, out_a).0 == abi_vtable.SVC_ERR_DENIED
+        assert dl_dom_set_call(slot, marrow.STATE_DOMAIN_SERVER, 0x999u64, in_a, out_a) == abi_vtable.SVC_ERR_DENIED
+        assert RtC.mrt_domain_upgrade_server() == 1i32
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SERVER, in_a, out_a) == (8i32, 0x333u64)
+        RtC.mrt_domain_downgrade_server()
+        RtC.mrt_domain_leave(MRT_DOMAIN_CLIENT)
+
+        // Server domain: SHARED + SERVER allowed, CLIENT denied.
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) == 1i32
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SHARED, in_a, out_a) == (8i32, 0x111u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SERVER, in_a, out_a) == (8i32, 0x333u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_CLIENT, in_a, out_a).0 == abi_vtable.SVC_ERR_DENIED
+        assert dl_dom_set_call(slot, marrow.STATE_DOMAIN_CLIENT, 0x888u64, in_a, out_a) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
+
+        // Audio domain: SHARED + CLIENT allowed, SERVER denied.
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_AUDIO) == 1i32
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SHARED, in_a, out_a) == (8i32, 0x111u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_CLIENT, in_a, out_a) == (8i32, 0x222u64)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SERVER, in_a, out_a).0 == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_domain_leave(MRT_DOMAIN_AUDIO)
+
+        // Exclusive server hook (is_server_hook = true) and dedicated server (HOST_FLAG_SERVER) deny CLIENT.
+        let bh: u64 = bridge_handle()
+        let b1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b1s: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b1)
+        b1s[0u64].is_server_hook = true
+        rt_box_put<HostBridge>(bh, move b1)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_CLIENT, in_a, out_a).0 == abi_vtable.SVC_ERR_DENIED
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SERVER, in_a, out_a) == (8i32, 0x333u64)
+        let b2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b2s: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b2)
+        b2s[0u64].is_server_hook = false
+        b2s[0u64].host_flags = wire.HOST_FLAG_SERVER
+        rt_box_put<HostBridge>(bh, move b2)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_CLIENT, in_a, out_a).0 == abi_vtable.SVC_ERR_DENIED
+        let b3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b3s: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b3)
+        b3s[0u64].host_flags = 0u32
+        rt_box_put<HostBridge>(bh, move b3)
+
+        // Denied on BMOD_OP_JOB worker threads.
+        RtC.mrt_set_in_job_worker(1i32)
+        RtC.mrt_set_job_worker_ctx(1i32, slot, wire.BMOD_OP_JOB, 0u32)
+        assert dl_dom_get_call(slot, marrow.STATE_DOMAIN_SHARED, in_a, out_a).0 == abi_vtable.SVC_ERR_DENIED
+        assert dl_dom_set_call(slot, marrow.STATE_DOMAIN_CLIENT, 1u64, in_a, out_a) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_set_in_job_worker(0i32)
+
+        // unload_bmod_slot clears all three domains for slot 700.
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+        assert unload_bmod_slot(mut c_sl[0u64].loader, slot)
+        rt_box_put<RuntimeCore>(ch, move c_bx)
+        let b4: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b4s: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b4)
+        assert rt_state_handle_get_domain(b4s[0u64], slot, marrow.STATE_DOMAIN_SHARED) == 0u64
+        assert rt_state_handle_get_domain(b4s[0u64], slot, marrow.STATE_DOMAIN_CLIENT) == 0u64
+        assert rt_state_handle_get_domain(b4s[0u64], slot, marrow.STATE_DOMAIN_SERVER) == 0u64
+        rt_box_put<HostBridge>(bh, move b4)
+    }
+}

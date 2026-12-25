@@ -323,3 +323,154 @@ test "sdk_jobs_bmod_core_layer_small_and_large_paths" {
         }
     }
 }
+
+priv layer Jt592bMockInvoker: VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id == abi_vtable.SVC_CORE && op == OP_CORE_STATE_HANDLE_GET_DOMAIN {
+            if in_bytes.len() != 4u64 || out_buf.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let dom: u32 = wire.get_u32_le(in_bytes, 0u64)
+            wire.put_u64_le(mut out_buf, 0u64, 0x1000u64 + dom.to_u64())
+            return 8i32
+        }
+        if svc_id == abi_vtable.SVC_CORE && op == OP_CORE_STATE_HANDLE_SET_DOMAIN {
+            if in_bytes.len() != 12u64 || out_buf.len() < 1u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let dom: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let h: u64 = wire.get_u64_le(in_bytes, 4u64)
+            out_buf[0u64] = if dom == STATE_DOMAIN_CLIENT && h == 0xCAFEu64 { 1u8 } else { 0u8 }
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_CORE && op == OP_CORE_JOB_STATE_TAKE {
+            if in_bytes.len() != 0u64 || out_buf.len() < 9u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = 1u8
+            wire.put_u64_le(mut out_buf, 1u64, 0xABCD_0001u64)
+            return 9i32
+        }
+        if svc_id == abi_vtable.SVC_CORE && op == OP_CORE_JOB_STATE_PUT {
+            if in_bytes.len() != 8u64 || out_buf.len() < 1u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = if wire.get_u64_le(in_bytes, 0u64) == 0xABCD_0001u64 { 1u8 } else { 0u8 }
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_ASSETS && op == OP_ASSETS_READ_ASSET_RANGE {
+            if in_bytes.len() != 20u64 || out_buf.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let key: u64 = wire.get_u64_le(in_bytes, 0u64)
+            let off: u64 = wire.get_u64_le(in_bytes, 8u64)
+            let max_b: u32 = wire.get_u32_le(in_bytes, 16u64)
+            if key == 999u64 {
+                // Malformed reply: rc != copied must fail closed with -1.
+                wire.put_i64_le(mut out_buf, 0u64, 50i64)
+                wire.put_u32_le(mut out_buf, 8u64, 4u32)
+                return 16i32
+            }
+            if key != 42u64 {
+                wire.put_i64_le(mut out_buf, 0u64, -1i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            let total: u64 = 100u64
+            let rem: u64 = if off >= total { 0u64 } else { total - off }
+            let n: u64 = if rem < max_b.to_u64() { rem } else { max_b.to_u64() }
+            wire.put_i64_le(mut out_buf, 0u64, n.to_i64())
+            wire.put_u32_le(mut out_buf, 8u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                out_buf[12u64 + i] = ((off + i) & 0xFFu64).to_u8()
+                i += 1u64
+            }
+            return (12u64 + n).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "sdk_job_flag_serial_range_assets_and_bmod_layers_592b" {
+    assert JOB_FLAG_SERIAL == 4u32 && JOB_FLAG_VALID_MASK == 7u32
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // SimHost serial scheduling skips second serial job while first is running, runs parallel job.
+    let s1: u64 = 0u64
+    let s2: u64 = 0u64
+    let p1: u64 = 0u64
+    provide { SimHost(s) } {
+        assert Core.job_submit(1u32, 0u8, 8u32, "") == 0u64
+        s1 = Core.job_submit(1u32, 0u8, JOB_FLAG_SERIAL, "a")
+        s2 = Core.job_submit(2u32, 0u8, JOB_FLAG_SERIAL, "b")
+        p1 = Core.job_submit(3u32, 100u8, 0u32, "c")
+    }
+    let .Some(j1) = sim_pop_queued_job(s) else { assert false; return }
+    assert j1.id == s1
+    let .Some(j2) = sim_pop_queued_job(s) else { assert false; return }
+    assert j2.id == p1
+    assert sim_pop_queued_job(s) is .None
+    assert sim_complete_job(s, s1, JOB_STATUS_OK, "", 1u32)
+    let .Some(j3) = sim_pop_queued_job(s) else { assert false; return }
+    assert j3.id == s2
+    assert sim_complete_job(s, p1, JOB_STATUS_OK, "", 1u32)
+    assert sim_complete_job(s, s2, JOB_STATUS_OK, "", 1u32)
+
+    // SimHost Assets.read_asset_range parity: slice, tail, EOF, u64.MAX, empty probe, missing.
+    let k: u64 = std.hash.xxh64("assets/demo/weights.bin", 0u64)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.assets.insert(k, std.bytes.of_str("0123456789"))
+    })
+    provide { SimHost(s) } {
+        let empty: [u8; 0] = []
+        assert Assets.read_asset(k, mut empty) == 10i64
+        assert Assets.read_asset_range(k, 0u64, mut empty) == 0i64
+        assert Assets.read_asset_range(k, 10u64, mut empty) == 0i64
+        assert Assets.read_asset_range(k ^ 1u64, 0u64, mut empty) == -1i64
+        let buf: [u8; 4] = [0u8; 4]
+        assert Assets.read_asset_range(k, 3u64, mut buf) == 4i64 && std.slice.eq<u8>(buf, "3456")
+        assert Assets.read_asset_range(k, 8u64, mut buf) == 2i64 && std.slice.eq<u8>(buf[0u64..2u64], "89")
+        assert Assets.read_asset_range(k, 10u64, mut buf) == 0i64
+        assert Assets.read_asset_range(k, std.u64.MAX, mut buf) == 0i64
+        assert Assets.read_asset_range(k ^ 1u64, 0u64, mut buf) == -1i64
+    }
+
+    // BmodCoreLayer + BmodAssetsLayer wire encoding/decoding.
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64
+        host_ctx: 0u64
+        mod_slot: 0u32
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_ASSETS
+    }
+    provide { VtableInvoker = Jt592bMockInvoker } {
+        provide { Core = BmodCoreLayer(ctx), Assets = BmodAssetsLayer(ctx) } {
+            assert Core.state_handle_get_domain(STATE_DOMAIN_CLIENT) == 0x1001u64
+            assert Core.state_handle_get_domain(STATE_DOMAIN_SERVER) == 0x1002u64
+            assert Core.state_handle_get_domain(STATE_DOMAIN_COUNT) == 0u64
+            assert Core.state_handle_set_domain(STATE_DOMAIN_CLIENT, 0xCAFEu64)
+            assert !Core.state_handle_set_domain(STATE_DOMAIN_SERVER, 0xCAFEu64)
+            assert !Core.state_handle_set_domain(STATE_DOMAIN_COUNT, 0xCAFEu64)
+            assert Core.job_state_take() == .Some(0xABCD_0001u64)
+            assert Core.job_state_put(0xABCD_0001u64)
+            assert !Core.job_state_put(0x1u64)
+
+            let small: [u8; 4] = [0xFFu8; 4]
+            assert Assets.read_asset_range(42u64, 97u64, mut small) == 3i64
+            assert small[0u64] == 97u8 && small[1u64] == 98u8 && small[2u64] == 99u8
+            assert Assets.read_asset_range(42u64, 100u64, mut small) == 0i64
+            assert Assets.read_asset_range(42u64, std.u64.MAX, mut small) == 0i64
+            assert Assets.read_asset_range(7u64, 0u64, mut small) == -1i64
+            // Malformed reply (rc != copied) rejected without overwriting out.
+            let guard: [u8; 8] = [0xEEu8; 8]
+            assert Assets.read_asset_range(999u64, 0u64, mut guard) == -1i64
+            assert guard[0u64] == 0xEEu8
+            // Heap-spill path (> 256 B out).
+            let big: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+            assert Assets.read_asset_range(42u64, 10u64, mut big.view_of_mut()) == 90i64
+            assert big[0u64] == 10u8 && big[89u64] == 99u8
+        }
+        let no_assets: VtableCallCtx = VtableCallCtx {
+            vtable_addr: 0x1000u64
+            host_ctx: 0u64
+            mod_slot: 0u32
+            granted_caps: abi_vtable.SVC_BIT_CORE
+        }
+        provide { Assets = BmodAssetsLayer(no_assets) } {
+            let b: [u8; 4] = [0u8; 4]
+            assert Assets.read_asset_range(42u64, 0u64, mut b) == -1i64
+        }
+    }
+}

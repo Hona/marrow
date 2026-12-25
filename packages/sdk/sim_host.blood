@@ -1956,6 +1956,17 @@ pub struct SimState {
     pub senses: Map<u32, Senses>
     /// Per-mod-slot in-memory `u64` state handles keyed by `active_mod_slot.to_u64()` (`0` when unset).
     pub state_handles: Map<u64, u64>
+    /// Per-mod-slot `STATE_DOMAIN_CLIENT` in-memory `u64` state handles keyed by `active_mod_slot.to_u64()`.
+    pub client_state_handles: Map<u64, u64>
+    /// Per-mod-slot `STATE_DOMAIN_SERVER` in-memory `u64` state handles keyed by `active_mod_slot.to_u64()`.
+    pub server_state_handles: Map<u64, u64>
+    /// Active simulated state-handle domain gate (`STATE_DOMAIN_SHARED` = unrestricted lifecycle,
+    /// `STATE_DOMAIN_CLIENT` = denies server domain, `STATE_DOMAIN_SERVER` = denies client domain).
+    pub active_state_domain: u32
+    /// Per-mod-slot persistent `on_job` `u64` state handles keyed by `active_mod_slot.to_u64()`.
+    pub job_state_handles: Map<u64, u64>
+    /// Per-mod-slot active `Core.job_state_take` exclusive lease flag keyed by `active_mod_slot.to_u64()`.
+    pub job_state_held: Map<u64, bool>
     /// Active lifecycle or interaction event snapshot returned by `Core.event_context`.
     pub current_event: EventContext
     /// True when a simulated Minecraft or Marrow GUI screen is open (`Core.gui_screen_open`).
@@ -2678,6 +2689,11 @@ pub fn SimState.new() -> SimState {
         acts: Vec.new<SimAct>()
         senses: Map.new<u32, Senses>()
         state_handles: Map.new<u64, u64>()
+        client_state_handles: Map.new<u64, u64>()
+        server_state_handles: Map.new<u64, u64>()
+        active_state_domain: STATE_DOMAIN_SHARED
+        job_state_handles: Map.new<u64, u64>()
+        job_state_held: Map.new<u64, bool>()
         current_event: event_context_empty()
         gui_screen_open: false
         gui_screen_id: 0u32

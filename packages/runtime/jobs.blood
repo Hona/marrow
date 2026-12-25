@@ -129,12 +129,14 @@ pub fn job_pool_handle() -> u64 needs { RtC } {
 /// Registers the `rt_slot.c` worker TLS guard and quarantine purge hook.
 pub fn job_pool_init(thread_count: u32) -> bool needs { sys.SysC, RtC } {
     let _det: u32 = job_pool_shutdown(JOB_POOL_RELOAD_WAIT_MS)
+    RtC.mrt_job_state_set_draining(0i32)
     RtC.mrt_set_job_purge_fn(sys.SysC.msys_jp_purge_slot_fn_addr())
     let guard_fn: u64 = RtC.mrt_in_job_worker_setter_addr()
     let h: u64 = sys.SysC.msys_jp_create(job_pool_clamp_threads(thread_count), guard_fn)
     if h == 0u64 {
         return false
     }
+    sys.SysC.msys_jp_set_job_ctx_fn(h, RtC.mrt_job_worker_ctx_fn_addr())
     RtC.mrt_slot_set(SLOT_JOB_POOL, h)
     true
 }
@@ -153,10 +155,19 @@ pub fn job_pool_set_threads(thread_count: u32) -> u32 needs { sys.SysC, RtC } {
 pub fn job_pool_shutdown(wait_ms: u32) -> u32 needs { sys.SysC, RtC } {
     let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
     if h == 0u64 {
+        RtC.mrt_job_state_invalidate_all()
         return 0u32
     }
+    // Mark draining and invalidate all epochs before waiting so any worker
+    // calling Assets or job_state_* fails closed immediately instead of stalling
+    // on g_mrt_lock during msys_jp_destroy.
+    RtC.mrt_job_state_set_draining(1i32)
+    RtC.mrt_job_state_invalidate_all()
     RtC.mrt_slot_set(SLOT_JOB_POOL, 0u64)
-    sys.SysC.msys_jp_destroy(h, wait_ms)
+    let detached: u32 = sys.SysC.msys_jp_destroy(h, wait_ms)
+    RtC.mrt_job_state_invalidate_all()
+    RtC.mrt_job_state_set_draining(0i32)
+    detached
 }
 
 /// Binds `mod_slot` to `(dyn_slot, dyn_gen, slot_off)` on the singleton job pool.
@@ -165,6 +176,7 @@ pub fn job_pool_bind_slot(mod_slot: u32, dyn_slot: u32, dyn_gen: u32, slot_off: 
     if h == 0u64 {
         return
     }
+    RtC.mrt_job_state_bind_gen(mod_slot, dyn_gen)
     sys.SysC.msys_jp_bind_slot(h, mod_slot, dyn_slot, dyn_gen, slot_off)
 }
 
@@ -175,15 +187,17 @@ pub fn job_pool_unbind_slot(mod_slot: u32) needs { sys.SysC, RtC } {
         return
     }
     sys.SysC.msys_jp_unbind_slot(h, mod_slot)
+    RtC.mrt_job_state_bind_gen(mod_slot, 0u32)
 }
 
-/// Cancels and discards all queued, running, done, and unclaimed jobs for `mod_slot`.
+/// Cancels and discards all queued, running, done, and unclaimed jobs for `mod_slot`,
+/// and clears/invalidates its persistent `on_job` state handle.
 pub fn job_pool_purge_slot(mod_slot: u32) needs { sys.SysC, RtC } {
     let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
-    if h == 0u64 {
-        return
+    if h != 0u64 {
+        sys.SysC.msys_jp_purge_slot(h, mod_slot)
     }
-    sys.SysC.msys_jp_purge_slot(h, mod_slot)
+    RtC.mrt_job_state_invalidate_slot(mod_slot)
 }
 
 /// Sets the per-slot concurrent worker cap (`0` unlimited, `1..=32`) on the singleton pool.
@@ -260,14 +274,18 @@ pub fn job_pool_observe_dim(dim: i32) -> u32 needs { sys.SysC, RtC } {
     sys.SysC.msys_jp_observe_dim(h, dim)
 }
 
-/// Cancels `JOB_FLAG_CANCEL_ON_WORLD | JOB_FLAG_CANCEL_ON_DIM` jobs and resets tracked dimension.
+/// Cancels `JOB_FLAG_CANCEL_ON_WORLD | JOB_FLAG_CANCEL_ON_DIM` jobs, resets tracked dimension,
+/// and clears every slot's persistent `on_job` state handle (bumping `state_epoch`).
 @budget(max_heap_allocs: 0)
 pub fn job_pool_on_world_change() -> u32 needs { sys.SysC, RtC } {
     let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
-    if h == 0u64 {
-        return 0u32
+    let cancelled: u32 = if h != 0u64 {
+        sys.SysC.msys_jp_on_world_change(h)
+    } else {
+        0u32
     }
-    sys.SysC.msys_jp_on_world_change(h)
+    RtC.mrt_job_state_clear_all()
+    cancelled
 }
 
 /// Cancels all jobs across all slots matching any bit in `flag_mask`.
@@ -284,6 +302,185 @@ pub fn job_pool_cancel_by_flags(flag_mask: u32) -> u32 needs { sys.SysC, RtC } {
 @budget(max_heap_allocs: 0)
 priv fn rt_jobs_is_core_job_op(op: u32) -> bool {
     op >= marrow.OP_CORE_JOB_SUBMIT && op <= marrow.OP_CORE_JOB_STATS
+}
+
+/// Returns `true` when `(svc_id, op)` is permitted inside an active `BMOD_OP_JOB` worker.
+///
+/// Permits only read-only `Assets` (`read_asset`, `localize`, `asset_exists`, `read_asset_range`,
+/// further intersected with the slot's granted `.Assets` capability) and the slot's own
+/// persistent worker state lease ops (`Core.job_state_take`, `Core.job_state_put`).
+/// Every other service and `Core` opcode returns `false` (`SVC_ERR_DENIED`).
+@budget(max_heap_allocs: 0)
+pub fn rt_job_worker_svc_op_allowed(svc_id: u32, op: u32) -> bool {
+    if svc_id == abi_vtable.SVC_ASSETS {
+        return op == marrow.OP_ASSETS_READ_ASSET
+            || op == marrow.OP_ASSETS_LOCALIZE
+            || op == marrow.OP_ASSETS_ASSET_EXISTS
+            || op == marrow.OP_ASSETS_READ_ASSET_RANGE
+    }
+    if svc_id == abi_vtable.SVC_CORE {
+        return op == marrow.OP_CORE_JOB_STATE_TAKE
+            || op == marrow.OP_CORE_JOB_STATE_PUT
+    }
+    false
+}
+
+/// Dispatches an allowlisted vtable call originating on a background job worker thread.
+/// `Core.job_state_take`/`put` use only the C leaf lock `g_mrt_job_state_lock` (never `g_mrt_lock`).
+/// Read-only `Assets` acquires `g_mrt_lock` via `mrt_state_lock_for_job` (aborting immediately on
+/// purge/reload/shutdown) and releases `g_mrt_lock` before `msys_mmap_copy_to` on mapped `.clot` hits.
+priv fn rt_jobs_dispatch_worker_svc(
+    svc_id: u32,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC, RtC } {
+    if !rt_job_worker_svc_op_allowed(svc_id, op) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if RtC.mrt_job_worker_is_own_slot(mod_slot) == 0i32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
+    if (flags & BMOD_SLOT_FLAG_HAS_JOBS) == 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let granted: u64 = RtC.mrt_slot_caps_get(mod_slot) & manifest.SVC_MASK_JOB
+    let vrc: i32 = svc_validate_call(svc_id, op, granted, flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    if vrc != abi_vtable.SVC_ERR_OK {
+        return vrc
+    }
+    if svc_id == abi_vtable.SVC_CORE {
+        if op == marrow.OP_CORE_JOB_STATE_TAKE {
+            if in_len != 0u32 {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if out_cap.to_u64() < marrow.JOB_STATE_TAKE_RESP_WIRE_BYTES {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            let handle: u64 = 0u64
+            let ok: i32 = RtC.mrt_job_state_take(mod_slot, mut handle)
+            let resp: [u8; 9] = [0u8; 9]
+            resp[0u64] = if ok != 0i32 { 1u8 } else { 0u8 }
+            wire.put_u64_le(mut resp, 1u64, if ok != 0i32 { handle } else { 0u64 })
+            sys.SysC.msys_mem_write(out_ptr, resp)
+            return 9i32
+        }
+        if op == marrow.OP_CORE_JOB_STATE_PUT {
+            if in_len != 8u32 {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if out_cap < 1u32 {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            let req: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_copy(in_ptr, mut req)
+            let handle: u64 = wire.get_u64_le(req, 0u64)
+            let ok: bool = RtC.mrt_job_state_put(mod_slot, handle) != 0i32
+            return svc_reply_bool(out_ptr, out_cap, ok)
+        }
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    // Read-only SVC_ASSETS: every request is <= 20 bytes.
+    if in_len > 20u32 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let req_buf: [u8; 20] = [0u8; 20]
+    let rn: u64 = in_len.to_u64()
+    if rn > 0u64 {
+        sys.SysC.msys_mem_copy(in_ptr, mut req_buf[0u64..rn])
+    }
+    let is_range: bool = op == marrow.OP_ASSETS_READ_ASSET_RANGE
+    let is_read: bool = op == marrow.OP_ASSETS_READ_ASSET || is_range
+    if is_read {
+        let want_in: u64 = if is_range { marrow.ASSET_RANGE_REQ_WIRE_BYTES } else { 12u64 }
+        if rn != want_in {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 12u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if out_ptr == 0u64 || out_ptr > std.u64.MAX - out_cap.to_u64() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+    }
+    let lock_rc: i32 = RtC.mrt_state_lock_for_job(mod_slot)
+    if lock_rc < 0i32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let flags2: u32 = RtC.mrt_slot_flags_get(mod_slot)
+    let granted2: u64 = RtC.mrt_slot_caps_get(mod_slot) & manifest.SVC_MASK_JOB
+    if (flags2 & BMOD_SLOT_FLAG_ACTIVE) == 0u32
+        || (flags2 & BMOD_SLOT_FLAG_QUARANTINED) != 0u32
+        || (flags2 & BMOD_SLOT_FLAG_HAS_JOBS) == 0u32
+        || (granted2 & abi_vtable.SVC_BIT_ASSETS) == 0u64
+    {
+        if lock_rc == 1i32 {
+            RtC.mrt_state_unlock()
+        }
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        if lock_rc == 1i32 {
+            RtC.mrt_state_unlock()
+        }
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if is_read {
+        let path_hash: u64 = wire.get_u64_le(req_buf, 0u64)
+        let asset_off: u64 = if is_range { wire.get_u64_le(req_buf, 8u64) } else { 0u64 }
+        let max_u32: u32 = if is_range { wire.get_u32_le(req_buf, 16u64) } else { wire.get_u32_le(req_buf, 8u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let loc: ClotAssetLoc = clot_slots_locate_asset_info(
+            b_sl[0u64].clot_addrs.view_of(),
+            b_sl[0u64].clot_lens.view_of(),
+            b_sl[0u64].clot_gens.view_of(),
+            path_hash,
+        )
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if loc is .Mmap { slot, gen, off, dlen } {
+            // Release g_mrt_lock before copying payload bytes so cold mmap page
+            // faults on a worker never block the render or server thread.
+            if lock_rc == 1i32 {
+                RtC.mrt_state_unlock()
+            }
+            let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
+            let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+            let rem: u64 = if asset_off >= dlen { 0u64 } else { dlen - asset_off }
+            let want: u64 = if rem < rm { rem } else { rm }
+            if out_cap.to_u64() < 12u64 + want {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            let copied_rc: i64 = clot_copy_asset_loc_range_to(
+                .Mmap { slot, gen, off, dlen },
+                asset_off,
+                out_ptr + 12u64,
+                want,
+            )
+            let hdr: [u8; 12] = [0u8; 12]
+            if copied_rc < 0i64 {
+                wire.put_i64_le(mut hdr, 0u64, -1i64)
+                wire.put_u32_le(mut hdr, 8u64, 0u32)
+                sys.SysC.msys_mem_write(out_ptr, hdr)
+                return 12i32
+            }
+            let status_val: i64 = if is_range { want.to_i64() } else { copied_rc }
+            wire.put_i64_le(mut hdr, 0u64, status_val)
+            wire.put_u32_le(mut hdr, 8u64, want.to_u32())
+            sys.SysC.msys_mem_write(out_ptr, hdr)
+            return (12u64 + want).to_i32()
+        }
+    }
+    let rc: i32 = svc_dispatch_assets(bh, op, req_buf[0u64..rn], out_ptr, out_cap)
+    if lock_rc == 1i32 {
+        RtC.mrt_state_unlock()
+    }
+    rc
 }
 
 /// Rejects a staged `.bmod` when any slot advertises `BMOD_SLOT_FEAT_GEN_PREVIEW` (`BMF1` bit `8`)

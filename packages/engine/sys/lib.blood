@@ -447,6 +447,11 @@ pub shareable extern service SysC {
     /// with `1` on worker entry and `0` on worker exit. Workers spawn lazily on first submit.
     fn msys_jp_create(thread_count: u32, worker_guard_fn: u64) -> u64 = "msys_jp_create"
 
+    /// Registers an optional per-job `void (*)(int32_t entering, uint32_t mod_slot, uint64_t op, uint32_t dyn_gen)`
+    /// callback invoked around each job execution on worker threads. Entry runs under the pool lock,
+    /// so the callback may acquire only a strict leaf lock and must never call back into `msys_jp_*`.
+    fn msys_jp_set_job_ctx_fn(h: u64, fn_addr: u64) = "msys_jp_set_job_ctx_fn"
+
     /// Updates the target worker count (`0` auto, else `1..=32`) without cancelling jobs.
     fn msys_jp_set_thread_count(h: u64, thread_count: u32) -> u32 = "msys_jp_set_thread_count"
 
