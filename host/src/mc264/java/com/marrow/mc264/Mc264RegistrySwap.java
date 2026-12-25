@@ -2073,7 +2073,7 @@ public final class Mc264RegistrySwap {
         return new McntDefs.BlockDef(
             newDefId, bd.id(), bd.idHash(), bd.hardness(), bd.blastRes(), bd.lightLevel(),
             bd.minToolTier(), bd.renderLayer(), bd.toolKindMask(), bd.stateBits(), bd.flags(),
-            bd.modelId(), bd.lootTableId(), bd.mapColor(), bd.base(), bd.stateProps()
+            bd.modelId(), bd.lootTableId(), bd.mapColor(), bd.base(), bd.stateProps(), bd.sound()
         );
     }
 

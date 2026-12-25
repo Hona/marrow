@@ -559,7 +559,7 @@ pub fn BlockBase.of_id(base: BlockBase) -> str {
     }
 }
 
-/// Pairs a `BlockDef` with an optional vanilla `BlockBase` and `BLOCK_BASE_FLAG_*` options.
+/// Pairs a `BlockDef` with an optional vanilla `BlockBase`, `BLOCK_BASE_FLAG_*` options, and `BlockSound`.
 pub struct BlockWithBase {
     /// Core 48-byte `BlockDef` record (must have `state_bits == 0` when `base` is not `.None`).
     pub def: BlockDef
@@ -567,6 +567,8 @@ pub struct BlockWithBase {
     pub base: BlockBase
     /// Bitmask of `BLOCK_BASE_FLAG_*` options.
     pub base_flags: u8
+    /// Vanilla `BlockSoundSets` preset stored at `TBL_BLOCK` offset `27` (defaults to `.Stone`).
+    pub sound_set: BlockSound
 }
 
 /// Attaches a vanilla `BlockBase` to `def` with default `minecraft:*` tag membership enabled.
@@ -575,7 +577,30 @@ pub fn BlockDef.with_base(def: BlockDef, move base: BlockBase) -> BlockWithBase 
         def: def
         base: move base
         base_flags: 0u8
+        sound_set: .Stone
     }
+}
+
+/// Attaches a vanilla `BlockSound` preset to `def` for registration with `ContentPackBuilder.add_block_spec`.
+pub fn BlockDef.sound(def: BlockDef, sound: BlockSound) -> BlockWithBase {
+    BlockWithBase {
+        def: def
+        base: .None
+        base_flags: 0u8
+        sound_set: sound
+    }
+}
+
+/// Sets the vanilla `BlockBase` on `spec`, preserving its `sound_set` and `base_flags`.
+pub fn BlockWithBase.with_base(move spec: BlockWithBase, move base: BlockBase) -> BlockWithBase {
+    spec.base = move base
+    move spec
+}
+
+/// Sets the vanilla `BlockSound` preset on `spec`, preserving its `base` and `base_flags`.
+pub fn BlockWithBase.sound(move spec: BlockWithBase, sound: BlockSound) -> BlockWithBase {
+    spec.sound_set = sound
+    move spec
 }
 
 /// Opts this block out of automatically joining the default `minecraft:*` tags for its `BlockBase`.

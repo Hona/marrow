@@ -61,6 +61,15 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
 }
 ```
 
+Blocks default to `content.BlockSound.Stone` (`0`, matching vanilla `BlockSoundSets.STONE`). To pick any vanilla `26.4.1` `BlockSoundSets` preset (such as `.Wood`, `.Glass`, `.Wool`, `.Metal`, or `.CherryWood`) without changing `BlockDef`, register with `add_block_with_sound`, call `set_block_sound` after adding the block, or chain `.sound(...)` with `add_block_spec`:
+
+```blood
+pack.add_block_with_sound("ember", "crate", crate_def(), .Wood)
+pack.add_block_spec("ember", "oak_slab", slab_def().with_base(.Slab).sound(.Wood))
+// Or update a block already added with add_block / add_block_with_shape:
+let _ = pack.set_block_sound("ember", "pedestal", .Deepslate)
+```
+
 :::details Show manifest, package.blood, model, blockstate & lang JSON
 ```text title="ember/marrow.blood, package.blood & assets/ember/ JSON files"
 // ember/marrow.blood

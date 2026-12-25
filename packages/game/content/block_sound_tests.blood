@@ -1,0 +1,207 @@
+namespace content
+
+priv fn bs_plain_def() -> BlockDef {
+    BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 2.0f32
+        blast_res: 3.0f32
+        light_level: 0u8
+        min_tool_tier: 0u8
+        tool_kind_mask: TOOL_AXE
+        render_layer: RENDER_SOLID
+        flags: BLK_OPAQUE | BLK_TICKLESS
+        state_bits: 0u16
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: 0xFF8F7748u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_view_lookup_no_alloc(v: ContentPackView, raw: [u8], idx: u32) -> BlockSound {
+    v.block_sound(raw, idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_hash_lookup_no_alloc(raw: [u8], hash: u64) -> Option<BlockSound> {
+    find_block_sound(raw, hash)
+}
+
+test "BlockSound wire IDs round-trip across 0..=BLOCK_SOUND_MAX and reject unknown bytes" {
+    assert BLOCK_SOUND_STONE == 0u8
+    assert BLOCK_SOUND_OFFSET == 27u64
+    assert BLOCK_SOUND_MAX == 137u8
+    assert BlockSound.id(.Stone) == 0u8
+    assert BlockSound.id(.Wood) == 1u8
+    assert BlockSound.id(.Metal) == 5u8
+    assert BlockSound.id(.Glass) == 6u8
+    assert BlockSound.id(.Wool) == 7u8
+    assert BlockSound.id(.ChiseledSoulshale) == BLOCK_SOUND_MAX
+
+    let i: u32 = 0u32
+    while i <= 255u32 {
+        let b: u8 = i.to_u8()
+        if b <= BLOCK_SOUND_MAX {
+            let .Some(s) = BlockSound.from_id(b) else {
+                assert false
+                return
+            }
+            assert BlockSound.id(s) == b
+        } else {
+            assert BlockSound.from_id(b).is_none()
+        }
+        i += 1u32
+    }
+}
+
+test "BlockSound default Stone and reset to Stone produce byte-identical MCNT" {
+    let b_plain: ContentPackBuilder = ContentPackBuilder.new()
+    b_plain.add_block("demo", "rock", bs_plain_def())
+    let raw_plain: Vec<u8> = b_plain.finish_checked().unwrap_or(Vec.new<u8>())
+    assert raw_plain.len() > 0u64
+    assert wire.get_u32_le(raw_plain.view_of(), 8u64) == CONTENT_FLAG_BLAKE3
+    assert wire.get_u32_le(raw_plain.view_of(), CONTENT_HEADER_BYTES + 8u64) == STRIDE_BLOCK
+
+    let b_explicit: ContentPackBuilder = ContentPackBuilder.new()
+    b_explicit.add_block_with_sound("demo", "rock", bs_plain_def(), .Stone)
+    let raw_explicit: Vec<u8> = b_explicit.finish_checked().unwrap_or(Vec.new<u8>())
+    assert std.bytes.eq(raw_plain.view_of(), raw_explicit.view_of())
+
+    let b_spec: ContentPackBuilder = ContentPackBuilder.new()
+    b_spec.add_block_spec("demo", "rock", bs_plain_def().sound(.Stone))
+    let raw_spec: Vec<u8> = b_spec.finish_checked().unwrap_or(Vec.new<u8>())
+    assert std.bytes.eq(raw_plain.view_of(), raw_spec.view_of())
+
+    let b_reset: ContentPackBuilder = ContentPackBuilder.new()
+    b_reset.add_block_with_sound("demo", "rock", bs_plain_def(), .Wood)
+    assert b_reset.set_block_sound("demo", "rock", .Stone)
+    assert !b_reset.set_block_sound("demo", "missing", .Wood)
+    let raw_reset: Vec<u8> = b_reset.finish_checked().unwrap_or(Vec.new<u8>())
+    assert std.bytes.eq(raw_plain.view_of(), raw_reset.view_of())
+
+    let blk_off: u64 = wire.get_u32_le(raw_plain.view_of(), CONTENT_HEADER_BYTES).to_u64()
+    assert raw_plain[blk_off + BLOCK_SOUND_OFFSET] == BLOCK_SOUND_STONE
+    assert find_block_sound(raw_plain.view_of(), id_hash("demo", "rock")) == .Some(.Stone)
+}
+
+test "BlockSound round-trip, spec chaining, determinism, and zero-alloc lookup" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_block_with_sound("demo", "drawer", bs_plain_def(), .Wood)
+    b.add_block_spec("demo", "window", bs_plain_def().sound(.Glass))
+    b.add_block_spec("demo", "cherry_slab", bs_plain_def().with_base(.Slab).sound(.CherryWood))
+    b.add_block_spec("demo", "copper_door", bs_plain_def().sound(.Copper).with_base(.Door).without_default_tags())
+    b.add_block_with_shape("demo", "cushion", bs_plain_def(), BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 8u8, 16u8))
+    assert b.set_block_sound("demo", "cushion", .Wool)
+    b.add_block_with_sound("demo", "casing", bs_plain_def(), .Metal)
+    b.add_block_with_sound("demo", "soulshale", bs_plain_def(), .ChiseledSoulshale)
+    b.add_block("demo", "stone_default", bs_plain_def())
+    let raw: Vec<u8> = match b.finish_checked() {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    let sl: [u8] = raw.view_of()
+
+    // Reverse insertion order produces identical bytes.
+    let rev: ContentPackBuilder = ContentPackBuilder.new()
+    rev.add_block("demo", "stone_default", bs_plain_def())
+    rev.add_block_with_sound("demo", "soulshale", bs_plain_def(), .ChiseledSoulshale)
+    rev.add_block_with_sound("demo", "casing", bs_plain_def(), .Metal)
+    rev.add_block_with_shape("demo", "cushion", bs_plain_def(), BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 8u8, 16u8))
+    assert rev.set_block_sound("demo", "cushion", .Wool)
+    rev.add_block_spec("demo", "copper_door", bs_plain_def().with_base(.Door).without_default_tags().sound(.Copper))
+    rev.add_block_spec("demo", "cherry_slab", bs_plain_def().sound(.CherryWood).with_base(.Slab))
+    rev.add_block_spec("demo", "window", bs_plain_def().sound(.Glass))
+    rev.add_block_with_sound("demo", "drawer", bs_plain_def(), .Wood)
+    let raw_rev: Vec<u8> = match rev.finish_checked() {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert std.bytes.eq(sl, raw_rev.view_of())
+
+    let v: ContentPackView = match ContentPackView.open(sl) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert v.count(TBL_BLOCK) == 8u32
+    assert v.block_base_count() == 2u32
+
+    let names: [str; 8] = [
+        "drawer", "window", "cherry_slab", "copper_door",
+        "cushion", "casing", "soulshale", "stone_default",
+    ]
+    let want: [BlockSound; 8] = [
+        .Wood, .Glass, .CherryWood, .Copper,
+        .Wool, .Metal, .ChiseledSoulshale, .Stone,
+    ]
+    let blk_off: u64 = v.tab_off[TBL_BLOCK].to_u64()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let h: u64 = id_hash("demo", names[i])
+        let .Some(idx) = find_index(sl, TBL_BLOCK, h) else {
+            assert false
+            return
+        }
+        assert sl[blk_off + idx.to_u64() * STRIDE_BLOCK.to_u64() + BLOCK_SOUND_OFFSET] == BlockSound.id(want[i])
+        assert bs_view_lookup_no_alloc(v, sl, idx) == want[i]
+        assert bs_hash_lookup_no_alloc(sl, h) == .Some(want[i])
+        assert block_sound_at(sl, idx) == .Some(want[i])
+        i += 1u64
+    }
+    assert bs_view_lookup_no_alloc(v, sl, 99u32) == .Stone
+    assert block_sound_at(sl, 99u32).is_none()
+    assert bs_hash_lookup_no_alloc(sl, id_hash("demo", "absent")).is_none()
+}
+
+test "BlockSound rejects unknown wire IDs in TBL_BLOCK byte 27" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_block_with_sound("demo", "plank", bs_plain_def(), .Wood)
+    let ok_raw: Vec<u8> = b.finish_checked().unwrap_or(Vec.new<u8>())
+    let blk_off: u64 = wire.get_u32_le(ok_raw.view_of(), CONTENT_HEADER_BYTES).to_u64()
+
+    let bad_next: Vec<u8> = ok_raw.clone()
+    bad_next[blk_off + BLOCK_SOUND_OFFSET] = BLOCK_SOUND_MAX + 1u8
+    assert ContentPackView.open_fast(bad_next.view_of()) is .Err(.MalformedPacket)
+    assert verify_header(bad_next.view_of()) is .Err(.MalformedPacket)
+    assert block_sound_at(bad_next.view_of(), 0u32).is_none()
+    assert find_block_sound(bad_next.view_of(), id_hash("demo", "plank")).is_none()
+
+    let bad_max: Vec<u8> = ok_raw.clone()
+    bad_max[blk_off + BLOCK_SOUND_OFFSET] = 255u8
+    assert ContentPackView.open_fast(bad_max.view_of()) is .Err(.MalformedPacket)
+    assert block_sound_at(bad_max.view_of(), 0u32).is_none()
+}
+
+test "BlockSound survives multi-pack merge_content_packs_strict and keep_first" {
+    let ba: ContentPackBuilder = ContentPackBuilder.new()
+    ba.add_block_with_sound("moda", "crate", bs_plain_def(), .Wood)
+    ba.add_block("moda", "brick", bs_plain_def())
+    let ra: Vec<u8> = ba.finish_checked().unwrap_or(Vec.new<u8>())
+
+    let bb: ContentPackBuilder = ContentPackBuilder.new()
+    bb.add_block_spec("modb", "pane", bs_plain_def().with_base(.Pane).sound(.Glass))
+    bb.add_block_with_sound("modb", "anvil_pad", bs_plain_def(), .Anvil)
+    let rb: Vec<u8> = bb.finish_checked().unwrap_or(Vec.new<u8>())
+
+    let blobs: [Vec<u8>; 2] = [ra.clone(), rb.clone()]
+    let merged: Vec<u8> = match merge_content_packs_strict(blobs) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    let msl: [u8] = merged.view_of()
+    assert find_block_sound(msl, id_hash("moda", "crate")) == .Some(.Wood)
+    assert find_block_sound(msl, id_hash("moda", "brick")) == .Some(.Stone)
+    assert find_block_sound(msl, id_hash("modb", "pane")) == .Some(.Glass)
+    assert find_block_sound(msl, id_hash("modb", "anvil_pad")) == .Some(.Anvil)
+
+    let bc: ContentPackBuilder = ContentPackBuilder.new()
+    bc.add_block_with_sound("moda", "crate", bs_plain_def(), .Metal)
+    let rc: Vec<u8> = bc.finish_checked().unwrap_or(Vec.new<u8>())
+    let kf_blobs: [Vec<u8>; 2] = [ra, rc]
+    let kf: Vec<u8> = match merge_content_packs_keep_first(kf_blobs) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert find_block_sound(kf.view_of(), id_hash("moda", "crate")) == .Some(.Wood)
+}

@@ -259,6 +259,50 @@ public final class Mc264HooksTest {
         check(d.stateBits() == 4 && d.flags() == expectedFlags, "block flags");
         check(d.modelId() == 7 && d.lootTableId() == 8 && d.mapColor() == 0xFF884422, "block ids/color");
         check(d.base().isNone(), "legacy MCNT without MBLB defaults to BlockBase.NONE");
+        check(d.sound() == McntDefs.BLOCK_SOUND_STONE, "legacy MCNT byte 27 = 0 defaults to BLOCK_SOUND_STONE");
+
+        // BlockSound byte 27 decoding across valid boundaries and rejection of unknown IDs.
+        check(McntDefs.BLOCK_SOUND_OFFSET == 27, "BLOCK_SOUND_OFFSET == 27");
+        check(McntDefs.BLOCK_SOUND_STONE == 0 && McntDefs.BLOCK_SOUND_WOOD == 1, "STONE=0, WOOD=1");
+        check(McntDefs.BLOCK_SOUND_MAX == 137, "BLOCK_SOUND_MAX == 137");
+        for (int sid : new int[] {
+            McntDefs.BLOCK_SOUND_STONE,
+            McntDefs.BLOCK_SOUND_WOOD,
+            McntDefs.BLOCK_SOUND_METAL,
+            McntDefs.BLOCK_SOUND_GLASS,
+            McntDefs.BLOCK_SOUND_WOOL,
+            McntDefs.BLOCK_SOUND_CHERRY_WOOD,
+            McntDefs.BLOCK_SOUND_MAX
+        }) {
+            byte[] withSound = buf.array().clone();
+            withSound[blkOff + McntDefs.BLOCK_SOUND_OFFSET] = (byte) sid;
+            McntDefs.BlockDef[] sd = McntDefs.decodeBlocksFromMcnt(withSound, 0);
+            check(sd[0].sound() == sid, "decoded block sound " + sid);
+            check(sd[0].withBase(new McntDefs.BlockBase(McntDefs.BLOCK_BASE_SLAB, 0, "")).sound() == sid,
+                "withBase preserves sound " + sid);
+            check(sd[0].withStateProps(java.util.List.of()).sound() == sid,
+                "withStateProps preserves sound " + sid);
+        }
+        for (int bad : new int[] { McntDefs.BLOCK_SOUND_MAX + 1, 200, 255 }) {
+            byte[] badSound = buf.array().clone();
+            badSound[blkOff + McntDefs.BLOCK_SOUND_OFFSET] = (byte) bad;
+            boolean threw = false;
+            try {
+                McntDefs.decodeBlocksFromMcnt(badSound, 0);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            check(threw, "decodeBlocksFromMcnt rejects unknown sound ID " + bad);
+        }
+        boolean negThrew = false;
+        try {
+            new McntDefs.BlockDef(
+                0, "ember:bad", 1L, 1.0f, 1.0f, 0, 0, McntDefs.RENDER_SOLID, 0, 0, 0, 0, 0, 0,
+                McntDefs.BlockBase.NONE, java.util.List.of(), -1);
+        } catch (IllegalArgumentException expected) {
+            negThrew = true;
+        }
+        check(negThrew, "BlockDef constructor rejects negative sound ID");
         testDecodeBlockBasesFromMcnt();
     }
 

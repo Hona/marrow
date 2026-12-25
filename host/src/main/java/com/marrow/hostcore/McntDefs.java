@@ -125,6 +125,155 @@ public final class McntDefs {
     /** Bitmask of all defined {@code MBLB} flags. */
     public static final int BLOCK_BASE_FLAGS_MASK = BLOCK_BASE_FLAG_NO_DEFAULT_TAGS;
 
+    /** Byte offset of the {@code BlockSound} preset ID inside a 48-byte {@code TBL_BLOCK} record. */
+    public static final int BLOCK_SOUND_OFFSET = 27;
+    /** Vanilla {@code BlockSoundSets} wire IDs matching {@code packages/game/content/block_sound.blood}. */
+    public static final int BLOCK_SOUND_STONE = 0;
+    public static final int BLOCK_SOUND_WOOD = 1;
+    public static final int BLOCK_SOUND_GRAVEL = 2;
+    public static final int BLOCK_SOUND_GRASS = 3;
+    public static final int BLOCK_SOUND_LILY_PAD = 4;
+    public static final int BLOCK_SOUND_METAL = 5;
+    public static final int BLOCK_SOUND_GLASS = 6;
+    public static final int BLOCK_SOUND_WOOL = 7;
+    public static final int BLOCK_SOUND_FIRE = 8;
+    public static final int BLOCK_SOUND_SAND = 9;
+    public static final int BLOCK_SOUND_SNOW = 10;
+    public static final int BLOCK_SOUND_POWDER_SNOW = 11;
+    public static final int BLOCK_SOUND_LADDER = 12;
+    public static final int BLOCK_SOUND_ANVIL = 13;
+    public static final int BLOCK_SOUND_SLIME_BLOCK = 14;
+    public static final int BLOCK_SOUND_HONEY_BLOCK = 15;
+    public static final int BLOCK_SOUND_WET_GRASS = 16;
+    public static final int BLOCK_SOUND_CORAL_BLOCK = 17;
+    public static final int BLOCK_SOUND_BAMBOO = 18;
+    public static final int BLOCK_SOUND_BAMBOO_SAPLING = 19;
+    public static final int BLOCK_SOUND_SCAFFOLDING = 20;
+    public static final int BLOCK_SOUND_SWEET_BERRY_BUSH = 21;
+    public static final int BLOCK_SOUND_CROP = 22;
+    public static final int BLOCK_SOUND_HARD_CROP = 23;
+    public static final int BLOCK_SOUND_VINE = 24;
+    public static final int BLOCK_SOUND_NETHER_WART = 25;
+    public static final int BLOCK_SOUND_LANTERN = 26;
+    public static final int BLOCK_SOUND_STEM = 27;
+    public static final int BLOCK_SOUND_NYLIUM = 28;
+    public static final int BLOCK_SOUND_FUNGUS = 29;
+    public static final int BLOCK_SOUND_ROOTS = 30;
+    public static final int BLOCK_SOUND_SHROOMLIGHT = 31;
+    public static final int BLOCK_SOUND_WEEPING_VINES = 32;
+    public static final int BLOCK_SOUND_SOUL_SAND = 33;
+    public static final int BLOCK_SOUND_SOUL_SOIL = 34;
+    public static final int BLOCK_SOUND_BASALT = 35;
+    public static final int BLOCK_SOUND_WART_BLOCK = 36;
+    public static final int BLOCK_SOUND_NETHERRACK = 37;
+    public static final int BLOCK_SOUND_NETHER_BRICKS = 38;
+    public static final int BLOCK_SOUND_NETHER_SPROUTS = 39;
+    public static final int BLOCK_SOUND_NETHER_ORE = 40;
+    public static final int BLOCK_SOUND_BONE_BLOCK = 41;
+    public static final int BLOCK_SOUND_NETHERITE_BLOCK = 42;
+    public static final int BLOCK_SOUND_ANCIENT_DEBRIS = 43;
+    public static final int BLOCK_SOUND_LODESTONE = 44;
+    public static final int BLOCK_SOUND_CHAIN = 45;
+    public static final int BLOCK_SOUND_NETHER_GOLD_ORE = 46;
+    public static final int BLOCK_SOUND_GILDED_BLACKSTONE = 47;
+    public static final int BLOCK_SOUND_CANDLE = 48;
+    public static final int BLOCK_SOUND_AMETHYST_BLOCK = 49;
+    public static final int BLOCK_SOUND_AMETHYST_CLUSTER = 50;
+    public static final int BLOCK_SOUND_SMALL_AMETHYST_BUD = 51;
+    public static final int BLOCK_SOUND_MEDIUM_AMETHYST_BUD = 52;
+    public static final int BLOCK_SOUND_LARGE_AMETHYST_BUD = 53;
+    public static final int BLOCK_SOUND_TUFF = 54;
+    public static final int BLOCK_SOUND_TUFF_BRICKS = 55;
+    public static final int BLOCK_SOUND_POLISHED_TUFF = 56;
+    public static final int BLOCK_SOUND_CALCITE = 57;
+    public static final int BLOCK_SOUND_DRIPSTONE_BLOCK = 58;
+    public static final int BLOCK_SOUND_POINTED_DRIPSTONE = 59;
+    public static final int BLOCK_SOUND_COPPER = 60;
+    public static final int BLOCK_SOUND_COPPER_BULB = 61;
+    public static final int BLOCK_SOUND_COPPER_GRATE = 62;
+    public static final int BLOCK_SOUND_COPPER_GOLEM_STATUE = 63;
+    public static final int BLOCK_SOUND_CAVE_VINES = 64;
+    public static final int BLOCK_SOUND_SPORE_BLOSSOM = 65;
+    public static final int BLOCK_SOUND_CACTUS_FLOWER = 66;
+    public static final int BLOCK_SOUND_AZALEA = 67;
+    public static final int BLOCK_SOUND_FLOWERING_AZALEA = 68;
+    public static final int BLOCK_SOUND_MOSS_CARPET = 69;
+    public static final int BLOCK_SOUND_PINK_PETALS = 70;
+    public static final int BLOCK_SOUND_LEAF_LITTER = 71;
+    public static final int BLOCK_SOUND_MOSS = 72;
+    public static final int BLOCK_SOUND_BIG_DRIPLEAF = 73;
+    public static final int BLOCK_SOUND_SMALL_DRIPLEAF = 74;
+    public static final int BLOCK_SOUND_ROOTED_DIRT = 75;
+    public static final int BLOCK_SOUND_HANGING_ROOTS = 76;
+    public static final int BLOCK_SOUND_AZALEA_LEAVES = 77;
+    public static final int BLOCK_SOUND_SCULK_SENSOR = 78;
+    public static final int BLOCK_SOUND_SCULK_CATALYST = 79;
+    public static final int BLOCK_SOUND_SCULK = 80;
+    public static final int BLOCK_SOUND_SCULK_VEIN = 81;
+    public static final int BLOCK_SOUND_SCULK_SHRIEKER = 82;
+    public static final int BLOCK_SOUND_GLOW_LICHEN = 83;
+    public static final int BLOCK_SOUND_DEEPSLATE = 84;
+    public static final int BLOCK_SOUND_DEEPSLATE_BRICKS = 85;
+    public static final int BLOCK_SOUND_DEEPSLATE_TILES = 86;
+    public static final int BLOCK_SOUND_POLISHED_DEEPSLATE = 87;
+    public static final int BLOCK_SOUND_FROGLIGHT = 88;
+    public static final int BLOCK_SOUND_FROGSPAWN = 89;
+    public static final int BLOCK_SOUND_MANGROVE_ROOTS = 90;
+    public static final int BLOCK_SOUND_MUDDY_MANGROVE_ROOTS = 91;
+    public static final int BLOCK_SOUND_MUD = 92;
+    public static final int BLOCK_SOUND_MUD_BRICKS = 93;
+    public static final int BLOCK_SOUND_PACKED_MUD = 94;
+    public static final int BLOCK_SOUND_HANGING_SIGN = 95;
+    public static final int BLOCK_SOUND_NETHER_WOOD_HANGING_SIGN = 96;
+    public static final int BLOCK_SOUND_BAMBOO_WOOD_HANGING_SIGN = 97;
+    public static final int BLOCK_SOUND_BAMBOO_WOOD = 98;
+    public static final int BLOCK_SOUND_NETHER_WOOD = 99;
+    public static final int BLOCK_SOUND_CHERRY_WOOD = 100;
+    public static final int BLOCK_SOUND_CHERRY_SAPLING = 101;
+    public static final int BLOCK_SOUND_CHERRY_LEAVES = 102;
+    public static final int BLOCK_SOUND_CHERRY_WOOD_HANGING_SIGN = 103;
+    public static final int BLOCK_SOUND_CHISELED_BOOKSHELF = 104;
+    public static final int BLOCK_SOUND_SHELF = 105;
+    public static final int BLOCK_SOUND_SUSPICIOUS_SAND = 106;
+    public static final int BLOCK_SOUND_SUSPICIOUS_GRAVEL = 107;
+    public static final int BLOCK_SOUND_DECORATED_POT = 108;
+    public static final int BLOCK_SOUND_DECORATED_POT_CRACKED = 109;
+    public static final int BLOCK_SOUND_TRIAL_SPAWNER = 110;
+    public static final int BLOCK_SOUND_SPONGE = 111;
+    public static final int BLOCK_SOUND_WET_SPONGE = 112;
+    public static final int BLOCK_SOUND_VAULT = 113;
+    public static final int BLOCK_SOUND_CREAKING_HEART = 114;
+    public static final int BLOCK_SOUND_HEAVY_CORE = 115;
+    public static final int BLOCK_SOUND_COBWEB = 116;
+    public static final int BLOCK_SOUND_SPAWNER = 117;
+    public static final int BLOCK_SOUND_RESIN = 118;
+    public static final int BLOCK_SOUND_RESIN_BRICKS = 119;
+    public static final int BLOCK_SOUND_IRON = 120;
+    public static final int BLOCK_SOUND_DRIED_GHAST = 121;
+    public static final int BLOCK_SOUND_SULFUR = 122;
+    public static final int BLOCK_SOUND_POTENT_SULFUR = 123;
+    public static final int BLOCK_SOUND_SULFUR_SPIKE = 124;
+    public static final int BLOCK_SOUND_CINNABAR = 125;
+    public static final int BLOCK_SOUND_SHELF_MUSHROOM = 126;
+    public static final int BLOCK_SOUND_POPLAR_LEAVES = 127;
+    public static final int BLOCK_SOUND_STRAW_BED = 128;
+    public static final int BLOCK_SOUND_RED_SHRUB = 129;
+    public static final int BLOCK_SOUND_ICE = 130;
+    public static final int BLOCK_SOUND_BLUE_ICE = 131;
+    public static final int BLOCK_SOUND_BRITTLE_ICE = 132;
+    public static final int BLOCK_SOUND_FROSTED_ICE = 133;
+    public static final int BLOCK_SOUND_PACKED_ICE = 134;
+    public static final int BLOCK_SOUND_ICE_CRYSTAL = 135;
+    public static final int BLOCK_SOUND_ICICLE = 136;
+    public static final int BLOCK_SOUND_CHISELED_SOULSHALE = 137;
+    /** Highest valid {@code BlockSound} wire ID ({@code 137}). */
+    public static final int BLOCK_SOUND_MAX = 137;
+
+    /** Returns {@code true} when {@code soundId} is a valid {@code BlockSound} wire ID ({@code 0..=BLOCK_SOUND_MAX}). */
+    public static boolean isValidBlockSound(int soundId) {
+        return soundId >= BLOCK_SOUND_STONE && soundId <= BLOCK_SOUND_MAX;
+    }
+
     private static final int MAX_BLOCKS = 1_000_000;
 
     /** Optional vanilla block behaviour attached to a {@link BlockDef} via trailing {@code MBLB}. */
@@ -330,11 +479,15 @@ public final class McntDefs {
         int lootTableId,
         int mapColor,
         BlockBase base,
-        List<StatePropDef> stateProps
+        List<StatePropDef> stateProps,
+        int sound
     ) {
         public BlockDef {
             base = base == null ? BlockBase.NONE : base;
             stateProps = stateProps == null ? List.of() : List.copyOf(stateProps);
+            if (!isValidBlockSound(sound)) {
+                throw new IllegalArgumentException("unknown TBL_BLOCK sound ID " + sound + " for block '" + id + "'");
+            }
         }
 
         public BlockDef(
@@ -355,7 +508,7 @@ public final class McntDefs {
         ) {
             this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
-                BlockBase.NONE, List.of());
+                BlockBase.NONE, List.of(), BLOCK_SOUND_STONE);
         }
 
         public BlockDef(
@@ -377,7 +530,30 @@ public final class McntDefs {
         ) {
             this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
-                base, List.of());
+                base, List.of(), BLOCK_SOUND_STONE);
+        }
+
+        public BlockDef(
+            int defId,
+            String id,
+            long idHash,
+            float hardness,
+            float blastRes,
+            int lightLevel,
+            int minToolTier,
+            int renderLayer,
+            int toolKindMask,
+            int stateBits,
+            int flags,
+            int modelId,
+            int lootTableId,
+            int mapColor,
+            BlockBase base,
+            List<StatePropDef> stateProps
+        ) {
+            this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                base, stateProps, BLOCK_SOUND_STONE);
         }
 
         /** Returns {@code true} when the block is axe-effective and not pickaxe-effective (wood-like). */
@@ -389,7 +565,7 @@ public final class McntDefs {
             return new BlockDef(
                 defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
-                newBase, stateProps
+                newBase, stateProps, sound
             );
         }
 
@@ -397,7 +573,7 @@ public final class McntDefs {
             return new BlockDef(
                 defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
-                base, newProps
+                base, newProps, sound
             );
         }
     }
@@ -405,7 +581,7 @@ public final class McntDefs {
     /**
      * Decodes {@code TBL_BLOCK} records and any optional trailing {@code MBLB} block-base table
      * from a raw {@code MCNT} v1 section, assigning {@code defId = baseDefIndex + i}. Rejects
-     * malformed headers, strides, bounds, unknown base kinds/flags, invalid/missing/self
+     * malformed headers, strides, bounds, unknown sound IDs, unknown base kinds/flags, invalid/missing/self
      * {@code Stairs} targets, and non-zero {@code stateBits} on vanilla-base blocks.
      */
     public static BlockDef[] decodeBlocksFromMcnt(byte[] mcnt, int baseDefIndex) {
@@ -477,6 +653,10 @@ public final class McntDefs {
             int lightLevel = mcnt[at + 24] & 0xFF;
             int minToolTier = mcnt[at + 25] & 0xFF;
             int renderLayer = mcnt[at + 26] & 0xFF;
+            int sound = mcnt[at + BLOCK_SOUND_OFFSET] & 0xFF;
+            if (!isValidBlockSound(sound)) {
+                throw new IllegalArgumentException("unknown TBL_BLOCK sound ID " + sound + " for block '" + id + "'");
+            }
             int toolKindMask = (mcnt[at + 28] & 0xFF) | ((mcnt[at + 29] & 0xFF) << 8);
             int stateBits = (mcnt[at + 30] & 0xFF) | ((mcnt[at + 31] & 0xFF) << 8);
             int flags = Xxh64.le32(mcnt, at + 32);
@@ -485,7 +665,8 @@ public final class McntDefs {
             int mapColor = Xxh64.le32(mcnt, at + 44);
             out[i] = new BlockDef(
                 baseDefIndex + i, id, idHash, hardness, blastRes, lightLevel, minToolTier,
-                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                BlockBase.NONE, List.of(), sound
             );
         }
         if ((hdrFlags & MCNT_FLAG_BLOCK_STATE_PROPS) != 0) {

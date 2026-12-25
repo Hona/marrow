@@ -63,6 +63,8 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.sounds.BlockSoundSet;
+import net.minecraft.world.level.block.sounds.BlockSoundSets;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -817,6 +819,74 @@ public final class Mc264RegistrySwapTest {
                     new McntDefs.BlockDef[] { mbspHuge }, null, null, null, null, null, true),
                 List.of(), null, reloadableLookup);
             check(!failHuge.ok() && failHuge.needsRestart(), "MBSP overflow caught by palette-bit guard");
+
+            // 9d2. BlockSound 1:1 parity with vanilla 26.4.1 BlockSoundSets, buildBlockProperties,
+            // rebaseBlockDef preservation, and BlockSetType door override.
+            java.util.Set<ResourceKey<?>> vanillaSounds = new java.util.LinkedHashSet<>();
+            for (java.lang.reflect.Field f : BlockSoundSets.class.getFields()) {
+                int mod = f.getModifiers();
+                if (java.lang.reflect.Modifier.isStatic(mod) && java.lang.reflect.Modifier.isFinal(mod)
+                        && f.getType() == ResourceKey.class) {
+                    vanillaSounds.add((ResourceKey<?>) f.get(null));
+                }
+            }
+            java.util.Set<ResourceKey<BlockSoundSet>> mappedSounds = new java.util.LinkedHashSet<>();
+            for (int sid = McntDefs.BLOCK_SOUND_STONE; sid <= McntDefs.BLOCK_SOUND_MAX; sid++) {
+                ResourceKey<BlockSoundSet> rk = Mc264Adapter.resolveBlockSound(sid);
+                check(rk != null, "resolveBlockSound non-null for " + sid);
+                check(mappedSounds.add(rk), "resolveBlockSound unique for " + sid);
+            }
+            checkEq(vanillaSounds.size(), mappedSounds.size(),
+                "BlockSound covers every vanilla 26.4.1 BlockSoundSets constant");
+            check(vanillaSounds.equals(mappedSounds),
+                "BlockSound matches vanilla 26.4.1 BlockSoundSets 1:1");
+            check(Mc264Adapter.resolveBlockSound(McntDefs.BLOCK_SOUND_STONE) == BlockSoundSets.STONE,
+                "BLOCK_SOUND_STONE -> BlockSoundSets.STONE");
+            check(Mc264Adapter.resolveBlockSound(McntDefs.BLOCK_SOUND_WOOD) == BlockSoundSets.WOOD,
+                "BLOCK_SOUND_WOOD -> BlockSoundSets.WOOD");
+            check(Mc264Adapter.resolveBlockSound(McntDefs.BLOCK_SOUND_GLASS) == BlockSoundSets.GLASS,
+                "BLOCK_SOUND_GLASS -> BlockSoundSets.GLASS");
+            boolean badResolveThrew = false;
+            try {
+                Mc264Adapter.resolveBlockSound(McntDefs.BLOCK_SOUND_MAX + 1);
+            } catch (IllegalArgumentException expected) {
+                badResolveThrew = true;
+            }
+            check(badResolveThrew, "resolveBlockSound rejects BLOCK_SOUND_MAX + 1");
+
+            McntDefs.BlockDef woodBlkDef = new McntDefs.BlockDef(
+                0, "ext:oak_drawer", Xxh64.hash("ext:oak_drawer"), 2.0f, 3.0f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, McntDefs.BLK_OPAQUE, 0, 0, 0,
+                McntDefs.BlockBase.NONE, List.of(), McntDefs.BLOCK_SOUND_WOOD);
+            McntDefs.BlockDef cherryDoorDef = new McntDefs.BlockDef(
+                1, "ext:cherry_door", Xxh64.hash("ext:cherry_door"), 3.0f, 3.0f, 0, 0,
+                McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                McntDefs.BLOCK_SOUND_CHERRY_WOOD);
+            McntDefs.BlockDef defaultWoodDoorDef = new McntDefs.BlockDef(
+                2, "ext:plain_wood_door", Xxh64.hash("ext:plain_wood_door"), 3.0f, 3.0f, 0, 0,
+                McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                McntDefs.BLOCK_SOUND_STONE);
+            Mc264RegistrySwap.AppendResult appSounds = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { woodBlkDef, cherryDoorDef, defaultWoodDoorDef },
+                    null, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(appSounds.ok() && appSounds.addedBlocks() == 3,
+                "BlockSound blocks append succeeded: " + appSounds.reason());
+            check(waystoneBlk.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.STONE)),
+                "default block keeps BlockSoundSets.STONE");
+            check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:oak_drawer"))
+                    .defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.WOOD)),
+                "rebased wood block uses BlockSoundSets.WOOD");
+            check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:cherry_door"))
+                    .defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.CHERRY_WOOD)),
+                "door with explicit sound overrides BlockSetType sound to CHERRY_WOOD");
+            check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:plain_wood_door"))
+                    .defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.WOOD)),
+                "wood-like door with default sound keeps BlockSetType.DEFAULT_WOOD sound");
 
             // 9e. MITM item metadata parsed by parseMcnt and applied in appendContent.
             byte[] mitmPack = new McntBuilder()
