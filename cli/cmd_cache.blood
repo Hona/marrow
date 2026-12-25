@@ -270,10 +270,11 @@ priv fn cache_cli_read_list(game_dir: str) -> Result<Vec<CacheListEntry>, str> n
 }
 
 priv fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, sys.SysC } {
+    let want_json_err: bool = args.contains("--json")
     let opts: CacheCliOptions = match parse_cache_args(args, default_game_dir()) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(want_json_err, error)
             return 2u8
         },
     }
