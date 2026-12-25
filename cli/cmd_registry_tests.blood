@@ -55,6 +55,37 @@ test "registry_marrow_home_resolution" {
     }
 }
 
+test "gc removes nothing when the lock of an instance cannot be read" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { E2eCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-gc-lock") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+        let home: str = pjoin_os(root, "home")
+        let hash: str = "1111111111111111111111111111111111111111111111111111111111111111"
+        let layer: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "layers"), "11"), hash)
+        assert fs_write_text(layer, "layer")
+
+        assert cmd_gc(["gc", "--apply", "--home", home.clone(), "--instance", pjoin_os(root, "typo"), "--json"]) == 1u8
+        assert e2e_test_take(cap).contains("\"ok\":false")
+        assert fs_exists(layer)
+
+        let inst: str = pjoin_os(pjoin_os(home, "instances"), "mine")
+        assert fs_write_text(pjoin_os(inst, STORE_LOCK_FILENAME), "{\"schema\":2}")
+        assert cmd_gc(["gc", "--apply", "--home", home.clone(), "--json"]) == 1u8
+        assert e2e_test_take(cap).contains(STORE_LOCK_FILENAME)
+        assert fs_exists(layer)
+
+        fs_remove_quiet(pjoin_os(inst, STORE_LOCK_FILENAME))
+        assert cmd_gc(["gc", "--apply", "--home", home.clone(), "--json"]) == 0u8
+        assert !fs_exists(layer)
+    }
+}
+
 test "registry_pack_install_reuse_update_and_gc" {
     let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
     defer { std.sync.Shared.release_mutex(move cap) }
