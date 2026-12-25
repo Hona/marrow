@@ -1271,7 +1271,7 @@ public final class VirtualPackV2 {
             }
             RegistryJsonScan scan = scanRegistryJson(
                 bytes, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
-                mcVersion, null, null, VANILLA_26_4_1_FEATURE_TYPES, VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES
+                mcVersion, null, null, null, VANILLA_26_4_1_FEATURE_TYPES, VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES
             );
             return !scan.invalid && !scan.hasCustomCodec;
         }
@@ -1437,6 +1437,7 @@ public final class VirtualPackV2 {
         Set<String> contentItems = extractContentItemIds(mcnt, source);
         Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
         Set<String> contentEntities = extractContentEntityIds(mcnt, source);
+        Set<String> contentParticles = extractContentParticleIds(mcnt, source);
         Set<String> contentTriggers = extractContentTriggerIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
@@ -1447,7 +1448,7 @@ public final class VirtualPackV2 {
         if (assetVfs == null || assetVfs.byteSize() == 0L) {
             installSlot(slot, new ByteArraySlot(
                 EMPTY_BYTES, EMPTY_BYTES, 0,
-                contentItems, contentBlocks, contentEntities,
+                contentItems, contentBlocks, contentEntities, contentParticles,
                 contentEnchantments, contentBlockBases, contentBlockDefs
             ).withTriggers(contentTriggers));
             if (onClose != null) {
@@ -1475,7 +1476,7 @@ public final class VirtualPackV2 {
         int count = (int) (vfsLen / ASSET_ENTRY_STRIDE);
         Slot mounted = new OffHeapSlot(
             assetVfs, dataArena, count,
-            contentItems, contentBlocks, contentEntities,
+            contentItems, contentBlocks, contentEntities, contentParticles,
             contentEnchantments, contentBlockBases, contentBlockDefs,
             onClose
         );
@@ -1508,6 +1509,7 @@ public final class VirtualPackV2 {
         Set<String> contentItems = extractContentItemIds(mcnt, source);
         Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
         Set<String> contentEntities = extractContentEntityIds(mcnt, source);
+        Set<String> contentParticles = extractContentParticleIds(mcnt, source);
         Set<String> contentTriggers = extractContentTriggerIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
@@ -1516,13 +1518,13 @@ public final class VirtualPackV2 {
         McntDefs.BlockDef[] contentBlockBases =
             isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
         if (vfsSpan == null) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs).withTriggers(contentTriggers));
+            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentParticles, contentEnchantments, contentBlockBases, contentBlockDefs).withTriggers(contentTriggers));
             return;
         }
         validateVfsAndArenaSpans(vfsSpan, arenaSpan);
         byte[] vfs = Arrays.copyOfRange(clotBytes, (int) vfsSpan.offset, (int) (vfsSpan.offset + vfsSpan.byteLen));
         byte[] arena = Arrays.copyOfRange(clotBytes, (int) arenaSpan.offset, (int) (arenaSpan.offset + arenaSpan.byteLen));
-        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs);
+        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEntities, contentParticles, contentEnchantments, contentBlockBases, contentBlockDefs);
         mounted.withTriggers(contentTriggers);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
@@ -1570,6 +1572,7 @@ public final class VirtualPackV2 {
             Set<String> contentItems = extractContentItemIds(mcnt, source);
             Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
             Set<String> contentEntities = extractContentEntityIds(mcnt, source);
+            Set<String> contentParticles = extractContentParticleIds(mcnt, source);
             Set<String> contentTriggers = extractContentTriggerIds(mcnt);
             McntDefs.EnchantmentDef[] contentEnchantments =
                 isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
@@ -1578,13 +1581,13 @@ public final class VirtualPackV2 {
             McntDefs.BlockDef[] contentBlockBases =
                 isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
             if (vfsSpan == null) {
-                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs).withTriggers(contentTriggers));
+                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentParticles, contentEnchantments, contentBlockBases, contentBlockDefs).withTriggers(contentTriggers));
                 return;
             }
             validateVfsAndArenaSpans(vfsSpan, arenaSpan);
             byte[] vfs = readFullyAt(raf, vfsSpan.offset, (int) vfsSpan.byteLen);
             byte[] arena = readFullyAt(raf, arenaSpan.offset, (int) arenaSpan.byteLen);
-            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs);
+            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEntities, contentParticles, contentEnchantments, contentBlockBases, contentBlockDefs);
             mounted.withTriggers(contentTriggers);
             mounted.verifySortedHashes();
             installSlot(slot, mounted);
@@ -3773,6 +3776,7 @@ public final class VirtualPackV2 {
             Set<String> knownItemNamespaces = null;
             Set<String> knownBlockIds = null;
             Set<String> knownEntityIds = null;
+            Set<String> knownParticleIds = null;
             for (int mi = 0; mi < mounted.length; mi++) {
                 Slot s = snap[mounted[mi]];
                 if (s == null) {
@@ -3802,6 +3806,12 @@ public final class VirtualPackV2 {
                         knownEntityIds = new HashSet<String>(Math.max(16, s.contentEntityIds.size() * 2));
                     }
                     knownEntityIds.addAll(s.contentEntityIds);
+                }
+                if (s.contentParticleIds != null && !s.contentParticleIds.isEmpty()) {
+                    if (knownParticleIds == null) {
+                        knownParticleIds = new HashSet<String>(Math.max(16, s.contentParticleIds.size() * 2));
+                    }
+                    knownParticleIds.addAll(s.contentParticleIds);
                 }
             }
             Map<String, Integer> tagFirstSlot = null;
@@ -4127,7 +4137,7 @@ public final class VirtualPackV2 {
                         }
                         RegistryJsonScan scan = scanRegistryJson(
                             payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
-                            mcVersion, knownBlockIds, knownEntityIds, featTypes264, pmTypes264
+                            mcVersion, knownBlockIds, knownEntityIds, knownParticleIds, featTypes264, pmTypes264
                         );
                         if (scan.invalid || scan.hasCustomCodec) {
                             relIt.remove();
@@ -6503,6 +6513,41 @@ public final class VirtualPackV2 {
         return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
     }
 
+    private static Set<String> extractContentParticleIds(byte[] mcnt, Supplier<String> source) {
+        if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
+            return null;
+        }
+        // Non-MCNT payloads (including valid MTAG v1) carry no particle table; block table reports invalid headers.
+        if (Xxh64.le32(mcnt, 0) != McntDefs.MCNT_MAGIC) {
+            return null;
+        }
+        int dirBase = McntDefs.MCNT_HEADER_BYTES
+            + McntDefs.TBL_PARTICLE * McntDefs.MCNT_DIR_ENTRY_BYTES;
+        if (Xxh64.le32(mcnt, dirBase) == 0
+            && Xxh64.le32(mcnt, dirBase + 4) == 0
+            && Xxh64.le32(mcnt, dirBase + 8) == 0) {
+            return null;
+        }
+        McntDefs.ParticleDef[] defs;
+        try {
+            defs = McntDefs.parseParticles(mcnt);
+        } catch (IllegalArgumentException e) {
+            warnMalformedMcnt("particle table", source, e.getMessage());
+            return null;
+        }
+        if (defs.length == 0) {
+            return null;
+        }
+        HashSet<String> ids = new HashSet<String>(defs.length * 2);
+        for (int i = 0; i < defs.length; i++) {
+            String id = defs[i].id();
+            if (id != null && id.indexOf(':') > 0 && isValidMcResourceLocation(id)) {
+                ids.add(id);
+            }
+        }
+        return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
+    }
+
     private static Set<String> extractContentBlockIds(byte[] mcnt, Supplier<String> source) {
         // Valid MTAG v1 tables carry tags only (no MCNT block catalog); leave knownBlockIds unknown.
         if (mcnt == null || HostCoreRuntime.isValidMtagV1(mcnt)) {
@@ -7592,6 +7637,7 @@ public final class VirtualPackV2 {
         int mcVersion,
         Set<String> knownBlockIds,
         Set<String> knownEntityIds,
+        Set<String> knownParticleIds,
         Set<String> featureTypes264,
         Set<String> placementModifierTypes264
     ) {
@@ -7605,7 +7651,8 @@ public final class VirtualPackV2 {
         boolean needSchemaCheck = checkEnchantmentMaps || wgKind != WG_KIND_NONE;
         boolean checkLoaderKeys = needSchemaCheck || is264;
         new JsonCodecScanner(
-            text, checkEnchantmentMaps, checkLoaderKeys, needSchemaCheck, is264, regKind, knownEntityIds, out
+            text, checkEnchantmentMaps, checkLoaderKeys, needSchemaCheck, is264, regKind,
+            knownEntityIds, knownParticleIds, out
         ).scan();
         if (needSchemaCheck && !out.invalid && !out.hasCustomCodec) {
             JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
@@ -10666,9 +10713,12 @@ public final class VirtualPackV2 {
         private final boolean is264;
         private final int regKind;
         private final Set<String> knownEntityIds;
+        private final Set<String> knownParticleIds;
         private final RegistryJsonScan out;
         private int pos;
         private int deferDepth;
+        private int ambientParticlesAttrDepth = -1;
+        private int ambientParticleMemberDepth = -1;
 
         JsonCodecScanner(
             String s,
@@ -10678,6 +10728,7 @@ public final class VirtualPackV2 {
             boolean is264,
             int regKind,
             Set<String> knownEntityIds,
+            Set<String> knownParticleIds,
             RegistryJsonScan out
         ) {
             this.s = s;
@@ -10688,7 +10739,17 @@ public final class VirtualPackV2 {
             this.is264 = is264;
             this.regKind = regKind;
             this.knownEntityIds = knownEntityIds;
+            this.knownParticleIds = knownParticleIds;
             this.out = out;
+        }
+
+        private static boolean isAmbientParticlesKey(String key) {
+            return "minecraft:visual/ambient_particles".equals(key)
+                || "visual/ambient_particles".equals(key);
+        }
+
+        private boolean isAmbientParticleType(String ownerKey, boolean ownerFromArray, int depth) {
+            return is264 && !ownerFromArray && depth == ambientParticleMemberDepth && "particle".equals(ownerKey);
         }
 
         void scan() {
@@ -10754,6 +10815,11 @@ public final class VirtualPackV2 {
                 if (ownerFromArray && ("spawns".equals(ownerKey) || "spawns_by_category".equals(grandParentKey))) {
                     return knownEntityIds != null && knownEntityIds.contains(val);
                 }
+                // AmbientParticle.particle.type in attributes["minecraft:visual/ambient_particles"]
+                // (direct list or modifier argument list) is ParticleType<?> (allow MCNT-registered particles).
+                if (isAmbientParticleType(ownerKey, ownerFromArray, depth)) {
+                    return knownParticleIds != null && knownParticleIds.contains(val);
+                }
                 return false;
             }
             if ("function".equals(memberKey)) {
@@ -10815,7 +10881,18 @@ public final class VirtualPackV2 {
                     if (depth == 1 && "feature".equals(memberKey)) {
                         out.topLevelFeature = val;
                     }
-                    if (isCodecTypeKey(memberKey)
+                    if ("type".equals(memberKey)
+                        && isAmbientParticleType(ownerKey, fromArray, depth)
+                        && !isValidMcResourceLocation(val)) {
+                        if (deferDepth == 0) {
+                            out.invalid = true;
+                            return null;
+                        }
+                        if (!out.hasCustomCodec) {
+                            out.hasCustomCodec = true;
+                            out.customCodecDetail = "type='" + sanitizeShortLabel(val) + "'";
+                        }
+                    } else if (isCodecTypeKey(memberKey)
                         && !(checkEnchantmentMaps && "function".equals(memberKey))
                         && isNonMinecraftNamespaced(val)
                         && !isAllowedNonMcRef264(memberKey, val, ownerKey, grandParentKey, fromArray, depth)) {
@@ -10898,7 +10975,23 @@ public final class VirtualPackV2 {
                     out.customCodecDetail = null;
                     deferDepth++;
                 }
+                int prevAmbientAttrDepth = ambientParticlesAttrDepth;
+                int prevAmbientMemberDepth = ambientParticleMemberDepth;
+                if (is264 && !childOpaque && pos < len) {
+                    char nextCh = s.charAt(pos);
+                    if (!fromArray && "attributes".equals(parentKey) && isAmbientParticlesKey(key)
+                        && (nextCh == '[' || nextCh == '{')) {
+                        ambientParticlesAttrDepth = depth + 1;
+                    } else if (ambientParticlesAttrDepth >= 0 && fromArray && "particle".equals(key) && nextCh == '{'
+                        && ((depth == ambientParticlesAttrDepth + 1 && isAmbientParticlesKey(parentKey))
+                            || (depth == ambientParticlesAttrDepth + 2 && "argument".equals(parentKey)
+                                && isAmbientParticlesKey(grandParentKey)))) {
+                        ambientParticleMemberDepth = depth + 2;
+                    }
+                }
                 String strVal = parseValue(key, parentKey, grandParentKey, fromArray, depth + 1, childOpaque);
+                ambientParticlesAttrDepth = prevAmbientAttrDepth;
+                ambientParticleMemberDepth = prevAmbientMemberDepth;
                 if (deferNbt) {
                     deferDepth--;
                 }
@@ -16587,6 +16680,7 @@ public final class VirtualPackV2 {
         final Set<String> contentItemIds;
         final Set<String> contentBlockIds;
         final Set<String> contentEntityIds;
+        final Set<String> contentParticleIds;
         Set<String> contentTriggerIds;
         final McntDefs.EnchantmentDef[] contentEnchantments;
         final McntDefs.BlockDef[] contentBlockBases;
@@ -16599,6 +16693,7 @@ public final class VirtualPackV2 {
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
             Set<String> contentEntityIds,
+            Set<String> contentParticleIds,
             McntDefs.EnchantmentDef[] contentEnchantments,
             McntDefs.BlockDef[] contentBlockBases,
             Map<String, McntDefs.BlockDef> contentBlockDefs
@@ -16612,6 +16707,7 @@ public final class VirtualPackV2 {
             this.contentItemIds = contentItemIds;
             this.contentBlockIds = contentBlockIds;
             this.contentEntityIds = contentEntityIds;
+            this.contentParticleIds = contentParticleIds;
             this.contentEnchantments = contentEnchantments;
             this.contentBlockBases = contentBlockBases;
             this.contentBlockDefs = contentBlockDefs;
@@ -16811,7 +16907,7 @@ public final class VirtualPackV2 {
         private final byte[] arena;
 
         ByteArraySlot(byte[] vfs, byte[] arena, int count) {
-            this(vfs, arena, count, null, null, null, null, null, null);
+            this(vfs, arena, count, null, null, null, null, null, null, null);
         }
 
         ByteArraySlot(
@@ -16821,11 +16917,12 @@ public final class VirtualPackV2 {
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
             Set<String> contentEntityIds,
+            Set<String> contentParticleIds,
             McntDefs.EnchantmentDef[] contentEnchantments,
             McntDefs.BlockDef[] contentBlockBases,
             Map<String, McntDefs.BlockDef> contentBlockDefs
         ) {
-            super(count, contentItemIds, contentBlockIds, contentEntityIds, contentEnchantments, contentBlockBases, contentBlockDefs);
+            super(count, contentItemIds, contentBlockIds, contentEntityIds, contentParticleIds, contentEnchantments, contentBlockBases, contentBlockDefs);
             this.vfs = vfs;
             this.arena = arena;
         }
@@ -16899,12 +16996,13 @@ public final class VirtualPackV2 {
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
             Set<String> contentEntityIds,
+            Set<String> contentParticleIds,
             McntDefs.EnchantmentDef[] contentEnchantments,
             McntDefs.BlockDef[] contentBlockBases,
             Map<String, McntDefs.BlockDef> contentBlockDefs,
             Runnable onClose
         ) {
-            super(count, contentItemIds, contentBlockIds, contentEntityIds, contentEnchantments, contentBlockBases, contentBlockDefs);
+            super(count, contentItemIds, contentBlockIds, contentEntityIds, contentParticleIds, contentEnchantments, contentBlockBases, contentBlockDefs);
             this.vfs = vfs;
             this.arena = arena;
             this.onClose = onClose;

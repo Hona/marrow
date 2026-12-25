@@ -94,6 +94,7 @@ public final class VirtualPackV2Test {
             testBuiltinResourcePacks();
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
             testIssue725MtagSlot10AndMalformedMcntSourceLabels();
+            testIssue815BiomeAmbientParticles();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -10247,6 +10248,442 @@ public final class VirtualPackV2Test {
         } finally {
             deleteTreeQuiet(tmpDir);
         }
+    }
+
+    private static void testIssue815BiomeAmbientParticles() throws Exception {
+        String spore = "regions_unexplored:mycotoxic_spore";
+        String sparkle = "regions_unexplored:prismarite_sparkle";
+        String chip = "regions_unexplored:prismarite_chip";
+        String biomeTail = ",\"carvers\":[],\"downfall\":0.4,\"effects\":{\"water_color\":\"#3f76e4\"},"
+            + "\"features\":[],\"has_precipitation\":true,\"temperature\":0.8}";
+
+        String directBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01}]}" + biomeTail;
+        String appendBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":{\"modifier\":\"append\","
+            + "\"argument\":[{\"particle\":{\"type\":\"" + sparkle + "\"},\"probability\":0.005}]}}" + biomeTail;
+        String overrideBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":{\"modifier\":\"override\","
+            + "\"argument\":[{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.02},"
+            + "{\"particle\":{\"type\":\"minecraft:white_ash\"},\"probability\":0.01}]}}" + biomeTail;
+        String unprefixedAttrBiome = "{\"attributes\":{\"visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01}]}" + biomeTail;
+        String unprefixedAppendBiome = "{\"attributes\":{\"visual/ambient_particles\":{\"modifier\":\"append\","
+            + "\"argument\":[{\"particle\":{\"type\":\"" + sparkle + "\"},\"probability\":0.01}]}}" + biomeTail;
+        String blockStateBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"" + chip + "\",\"block_state\":\"minecraft:stone\"},\"probability\":0.01}]}"
+            + biomeTail;
+        String vanillaBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"minecraft:white_ash\"},\"probability\":0.05},"
+            + "{\"particle\":{\"type\":\"ash\"},\"probability\":0.01}]}" + biomeTail;
+        String dimTypeOk = "{\"ambient_light\":0.0,\"coordinate_scale\":1.0,\"has_ceiling\":true,"
+            + "\"has_skylight\":false,\"height\":256,\"logical_height\":256,\"min_y\":0,"
+            + "\"infiniburn\":\"#minecraft:infiniburn_overworld\",\"monster_spawn_block_light_limit\":0,"
+            + "\"monster_spawn_light_level\":0,\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01}]}}";
+        String nbtDeferredOk = "{\"tag\":{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"BadNs:nbt\"}}]}},\"type\":\"minecraft:set_custom_data\"}";
+
+        String unregBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"regions_unexplored:unknown_spore\"},\"probability\":0.01}]}" + biomeTail;
+        String unregAppendBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":{\"modifier\":\"append\","
+            + "\"argument\":[{\"particle\":{\"type\":\"regions_unexplored:unknown_spore\"},\"probability\":0.01}]}}"
+            + biomeTail;
+        String mixedBadBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01},"
+            + "{\"particle\":{\"type\":\"regions_unexplored:unknown_spore\"},\"probability\":0.01}]}" + biomeTail;
+        String badUpperPathBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"regions_unexplored:BadUpper\"},\"probability\":0.01}]}" + biomeTail;
+        String badColonBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"regions_unexplored:a:b\"},\"probability\":0.01}]}" + biomeTail;
+        String badEmptyPathBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"regions_unexplored:\"},\"probability\":0.01}]}" + biomeTail;
+        String badUpperNsBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"BadNs:spore\"},\"probability\":0.01}]}" + biomeTail;
+        String badLeadColonBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\":spore\"},\"probability\":0.01}]}" + biomeTail;
+        String badEmptyBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"\"},\"probability\":0.01}]}" + biomeTail;
+        String badMcUpperBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"minecraft:BadUpper\"},\"probability\":0.01}]}" + biomeTail;
+        String loaderNsBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"neoforge:spore\"},\"probability\":0.01}]}" + biomeTail;
+        String particleArrayBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":[{\"type\":\"" + spore + "\"}],\"probability\":0.01}]}" + biomeTail;
+        String nonListAttrBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":"
+            + "{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01}}" + biomeTail;
+        String nonListArgBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":{\"modifier\":\"append\","
+            + "\"argument\":{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01}}}" + biomeTail;
+        String nestedArgBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"argument\":[{\"particle\":{\"type\":\"" + spore + "\"}}]}]}}";
+        String missingWrapperBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"type\":\"" + spore + "\",\"probability\":0.01}]}" + biomeTail;
+        String nestedParticleBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"" + spore + "\",\"particle\":{\"type\":\"" + spore + "\"}},"
+            + "\"probability\":0.01}]}" + biomeTail;
+        String wrongAttrBiome = "{\"attributes\":{\"minecraft:visual/other\":{\"modifier\":\"append\","
+            + "\"argument\":[{\"particle\":{\"type\":\"" + spore + "\"},\"probability\":0.01}]}}" + biomeTail;
+        String legacyEffectsBiome = "{\"effects\":{\"water_color\":\"#3f76e4\","
+            + "\"particle\":{\"type\":\"" + spore + "\"}}}";
+        String particleAsEntityBiome = "{\"attributes\":{\"minecraft:gameplay/natural_mob_spawns\":{\"argument\":{"
+            + "\"spawn_costs\":{},\"spawns_by_category\":{\"monster\":[{\"type\":\"" + spore
+            + "\",\"count\":1,\"weight\":10}]}},\"modifier\":\"overlay\"}}" + biomeTail;
+        String entityAsParticleBiome = "{\"attributes\":{\"minecraft:visual/ambient_particles\":["
+            + "{\"particle\":{\"type\":\"regions_unexplored:wisp\"},\"probability\":0.01}]}" + biomeTail;
+        String enchWithParticle = "{\"anvil_cost\":1,\"description\":{\"translate\":\"enchantment.ru.spore\"},"
+            + "\"max_cost\":{\"base\":10,\"per_level_above_first\":5},\"max_level\":1,"
+            + "\"min_cost\":{\"base\":1,\"per_level_above_first\":5},\"slots\":[\"feet\"],"
+            + "\"supported_items\":\"#minecraft:enchantable/foot_armor\",\"weight\":1,"
+            + "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:spawn_particles\","
+            + "\"particle\":{\"type\":\"" + spore + "\"},\"horizontal_position\":{\"type\":\"in_bounding_box\"},"
+            + "\"vertical_position\":{\"type\":\"in_bounding_box\"},\"horizontal_velocity\":{},"
+            + "\"vertical_velocity\":{},\"speed\":0.0}}]}}";
+        String dimTypeBad = dimTypeOk.replace(spore, "regions_unexplored:unknown_spore");
+
+        // 1. Static isSafeVanillaServerData has no MCNT context: rejects modded, keeps vanilla.
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/regions_unexplored/worldgen/biome/mycotoxic_undergrowth.json",
+            directBiome.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i815: static isSafeVanillaServerData rejects modded ambient_particles without MCNT");
+        check(VirtualPackV2.isSafeVanillaServerData(
+            "data/regions_unexplored/worldgen/biome/vanilla.json",
+            vanillaBiome.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "i815: static isSafeVanillaServerData accepts vanilla ambient_particles");
+
+        // 2. Include invalid and loader-namespaced IDs in TBL_PARTICLE to prove they are still rejected.
+        byte[] partMcnt = buildMcntWithParticles(
+            new String[] {
+                spore, sparkle, chip,
+                "regions_unexplored:BadUpper",
+                "regions_unexplored:a:b",
+                "regions_unexplored:",
+                "BadNs:spore",
+                "neoforge:spore"
+            },
+            new int[] { 0, 0, McntDefs.PART_FLAG_BLOCK_STATE, 0, 0, 0, 0, 0 }
+        );
+        byte[] entMcnt = buildMcntWithEntities("regions_unexplored:wisp");
+
+        String[][] goodLayer0 = new String[][] {
+            { "data/regions_unexplored/worldgen/biome/mycotoxic_undergrowth.json", directBiome },
+            { "data/regions_unexplored/worldgen/biome/prismachasm.json", appendBiome },
+            { "data/regions_unexplored/worldgen/biome/override_mix.json", overrideBiome },
+            { "data/regions_unexplored/worldgen/biome/unprefixed_direct.json", unprefixedAttrBiome },
+            { "data/regions_unexplored/worldgen/biome/unprefixed_append.json", unprefixedAppendBiome },
+            { "data/regions_unexplored/worldgen/biome/block_state_part.json", blockStateBiome },
+            { "data/regions_unexplored/worldgen/biome/vanilla_part.json", vanillaBiome },
+            { "data/minecraft/worldgen/biome/basalt_deltas.json", appendBiome },
+            { "data/regions_unexplored/dimension_type/caverns.json", dimTypeOk },
+            { "data/regions_unexplored/item_modifier/nbt_tag.json", nbtDeferredOk }
+        };
+        String[][] badLayer0 = new String[][] {
+            { "data/regions_unexplored/worldgen/biome/unreg.json", unregBiome },
+            { "data/regions_unexplored/worldgen/biome/unreg_append.json", unregAppendBiome },
+            { "data/regions_unexplored/worldgen/biome/mixed_bad.json", mixedBadBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_upper_path.json", badUpperPathBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_colon.json", badColonBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_empty_path.json", badEmptyPathBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_upper_ns.json", badUpperNsBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_lead_colon.json", badLeadColonBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_empty.json", badEmptyBiome },
+            { "data/regions_unexplored/worldgen/biome/bad_mc_upper.json", badMcUpperBiome },
+            { "data/regions_unexplored/worldgen/biome/loader_ns.json", loaderNsBiome },
+            { "data/regions_unexplored/worldgen/biome/particle_array.json", particleArrayBiome },
+            { "data/regions_unexplored/worldgen/biome/non_list_attr.json", nonListAttrBiome },
+            { "data/regions_unexplored/worldgen/biome/non_list_arg.json", nonListArgBiome },
+            { "data/regions_unexplored/worldgen/biome/nested_arg.json", nestedArgBiome },
+            { "data/regions_unexplored/worldgen/biome/missing_wrapper.json", missingWrapperBiome },
+            { "data/regions_unexplored/worldgen/biome/nested_particle.json", nestedParticleBiome },
+            { "data/regions_unexplored/worldgen/biome/wrong_attr.json", wrongAttrBiome },
+            { "data/regions_unexplored/worldgen/biome/legacy_effects.json", legacyEffectsBiome },
+            { "data/regions_unexplored/worldgen/biome/particle_as_entity.json", particleAsEntityBiome },
+            { "data/regions_unexplored/worldgen/biome/entity_as_particle.json", entityAsParticleBiome },
+            { "data/minecraft/worldgen/biome/crimson_forest.json", unregBiome },
+            { "data/regions_unexplored/dimension_type/caverns_bad.json", dimTypeBad },
+            { "data/regions_unexplored/enchantment/spore_walk.json", enchWithParticle }
+        };
+
+        List<RawEntry> allEntries = new ArrayList<RawEntry>();
+        for (String[] e : goodLayer0) {
+            allEntries.add(entry(e[0], e[1]));
+        }
+        for (String[] e : badLayer0) {
+            allEntries.add(entry(e[0], e[1]));
+        }
+        // Stacked marrow_layers/<k> entries (accepted, rejected, bad override of valid layer 0, trimmed layer 2).
+        allEntries.add(entry("marrow_layers/1/data/regions_unexplored/worldgen/biome/layer_direct.json", directBiome));
+        allEntries.add(entry("marrow_layers/1/data/regions_unexplored/worldgen/biome/layer_append.json", appendBiome));
+        allEntries.add(entry("marrow_layers/1/data/regions_unexplored/worldgen/biome/layer_unreg.json", unregBiome));
+        allEntries.add(entry("marrow_layers/1/data/regions_unexplored/worldgen/biome/layer_bad_id.json", badUpperNsBiome));
+        allEntries.add(entry("marrow_layers/1/data/regions_unexplored/worldgen/biome/mycotoxic_undergrowth.json", unregBiome));
+        allEntries.add(entry("marrow_layers/2/data/regions_unexplored/worldgen/biome/only_unreg.json", unregAppendBiome));
+        VfsSection vfs = buildVfsList(allEntries);
+
+        byte[] sameSlotClot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, partMcnt);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        String mountLog = captureStdout(() -> {
+            vp.mountClotImage(0, sameSlotClot, true);
+            vp.mountClotImage(1, buildMcntOnlyClotImage(entMcnt), true);
+        });
+        check(!mountLog.contains("particle table"), "i815: valid TBL_PARTICLE emits no warning: " + mountLog);
+
+        Map<String, String> unloaded = vp.unloadedServerData();
+        for (String[] e : goodLayer0) {
+            String rest = e[0].substring("data/".length());
+            int slash = rest.indexOf('/');
+            checkStr(e[1], vp.getResource(true, rest.substring(0, slash), rest.substring(slash + 1)),
+                "i815: accepts " + e[0] + " (unloaded=" + unloaded.get(e[0]) + ")");
+            check(!unloaded.containsKey(e[0]), "i815: not in unloadedServerData: " + e[0]);
+        }
+        for (String[] e : badLayer0) {
+            String rest = e[0].substring("data/".length());
+            int slash = rest.indexOf('/');
+            check(!vp.resourceExists(true, rest.substring(0, slash), rest.substring(slash + 1)),
+                "i815: rejects " + e[0]);
+            check(unloaded.containsKey(e[0]), "i815: records unloaded reason for " + e[0]);
+            check(vp.getRaw(e[0]) != null, "i815: getRaw retains " + e[0]);
+        }
+        check(unloaded.get("data/regions_unexplored/worldgen/biome/unreg.json")
+            .contains("type='regions_unexplored:unknown_spore'"),
+            "i815: unregistered particle reports codec detail");
+        check(unloaded.get("data/regions_unexplored/enchantment/spore_walk.json")
+            .contains("uses custom non-vanilla codec"),
+            "i815: enchantment spawn_particles keeps custom-codec rejection");
+        checkEq("invalid JSON or unsupported registry schema",
+            unloaded.get("data/regions_unexplored/worldgen/biome/bad_upper_ns.json"),
+            "i815: invalid particle identifier reports invalid schema");
+
+        // Verify stacked marrow_layers/<k>.
+        checkEq(1, vp.extraDataLayerCount(), "i815: trailing empty layer 2 trimmed");
+        checkEq(
+            Arrays.asList("worldgen/biome/layer_append.json", "worldgen/biome/layer_direct.json"),
+            vp.listExtraDataLayerPaths(1, "regions_unexplored", "worldgen/biome"),
+            "i815: layer 1 lists only accepted ambient_particles biomes"
+        );
+        checkStr(directBiome,
+            vp.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/layer_direct.json"),
+            "i815: layer 1 serves direct-list biome");
+        checkStr(appendBiome,
+            vp.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/layer_append.json"),
+            "i815: layer 1 serves modifier-append biome");
+        check(vp.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/layer_unreg.json") == null,
+            "i815: layer 1 blocks unregistered particle biome");
+        check(vp.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/layer_bad_id.json") == null,
+            "i815: layer 1 blocks invalid particle ID biome");
+        check(vp.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json") == null,
+            "i815: layer 1 blocks bad override while layer 0 stays valid");
+        check(vp.getExtraDataLayerResource(2, "regions_unexplored", "worldgen/biome/only_unreg.json") == null,
+            "i815: layer 2 blocks unregistered particle biome");
+        check(unloaded.containsKey("marrow_layers/1/data/regions_unexplored/worldgen/biome/layer_unreg.json"),
+            "i815: unloadedServerData records rejected layer 1 biome");
+        check(unloaded.containsKey("marrow_layers/2/data/regions_unexplored/worldgen/biome/only_unreg.json"),
+            "i815: unloadedServerData records rejected layer 2 biome");
+
+        // 3. Cross-slot MCNT-only mount, mountClotFile, off-heap mountSlot, unmountSlot, MTAG v1,
+        //    empty TBL_PARTICLE (including non-zero dir+12 MCRT slot), and malformed warnings.
+        VfsSection biomeOnlyVfs = buildVfs(
+            entry("data/regions_unexplored/worldgen/biome/mycotoxic_undergrowth.json", directBiome),
+            entry("data/minecraft/worldgen/biome/basalt_deltas.json", directBiome),
+            entry("marrow_layers/1/data/regions_unexplored/worldgen/biome/prismachasm.json", appendBiome)
+        );
+        byte[] cleanPartMcnt = buildMcntWithParticles(spore, sparkle);
+        byte[] emptyPartMcnt = buildMcntWithParticles();
+        byte[] mcrtReservedOnlyMcnt = buildMcntWithBlocks();
+        int prtDir = McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_PARTICLE * McntDefs.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcrtReservedOnlyMcnt, prtDir + 12, 0x1234);
+
+        Map<Long, long[]> largeTags = new LinkedHashMap<>();
+        Map<Long, String> largeNames = new LinkedHashMap<>();
+        for (int t = 0; t < 6; t++) {
+            String name = "tagonly:part_" + t;
+            long th = Xxh64.hash(name);
+            long[] members = new long[18];
+            for (int m = 0; m < members.length; m++) {
+                members[m] = Xxh64.hash("minecraft:stone_" + t + "_" + m);
+            }
+            largeTags.put(th, members);
+            largeNames.put(th, name);
+        }
+        byte[] largeMtag = HostCoreRuntime.encodeMtagV1Named(largeTags, null, null, null, null, largeNames);
+        check(largeMtag.length > McntDefs.MCNT_HEADER_AND_DIR_BYTES && HostCoreRuntime.isValidMtagV1(largeMtag),
+            "i815: large MTAG v1 exceeds 320 B");
+
+        Path tmpDir = Files.createTempDirectory("marrow-vpack-i815-");
+        try {
+            byte[] partOnlyImg = buildClotImageWithModsAndContent(new String[] { "regionsunexplored" }, cleanPartMcnt);
+            Path partOnlyFile = tmpDir.resolve("regionsunexplored-0.0.1.clot");
+            Files.write(partOnlyFile, partOnlyImg);
+            Path partWithVfsFile = tmpDir.resolve("regionsunexplored-full.clot");
+            Files.write(partWithVfsFile, buildClotImageWithMcnt(
+                biomeOnlyVfs.vfs, biomeOnlyVfs.count, biomeOnlyVfs.arena, cleanPartMcnt));
+
+            // mountClotImage cross-slot + MTAG v1 + empty TBL_PARTICLE + unmountSlot invalidation.
+            VirtualPackV2 vpCross = new VirtualPackV2(HostAbi.MC_26_4_1);
+            String cleanLog = captureStdout(() -> {
+                vpCross.mountSlot(0, biomeOnlyVfs.vfs, biomeOnlyVfs.arena);
+                vpCross.mountClotImage(1, buildClotImageWithModsAndContent(new String[] { "tagonly" }, largeMtag), true);
+                vpCross.mountClotImage(2, buildMcntOnlyClotImage(emptyPartMcnt), true);
+                vpCross.mountClotImage(3, buildMcntOnlyClotImage(mcrtReservedOnlyMcnt), true);
+            });
+            checkEq("", cleanLog, "i815: MTAG v1 and empty TBL_PARTICLE emit zero warnings");
+            check(vpCross.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json") == null,
+                "i815: MTAG-only and empty TBL_PARTICLE reject modded particle");
+            String addLog = captureStdout(() -> vpCross.mountClotImage(4, partOnlyImg, true));
+            checkEq("", addLog, "i815: clean particle-only MCNT emits zero warnings");
+            checkStr(directBiome,
+                vpCross.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json"),
+                "i815: cross-slot mountClotImage unlocks layer 0 biome alongside MTAG v1");
+            checkStr(appendBiome,
+                vpCross.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/prismachasm.json"),
+                "i815: cross-slot mountClotImage unlocks layer 1 biome");
+            vpCross.unmountSlot(4);
+            check(vpCross.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json") == null,
+                "i815: unmounting particle slot rejects biome again");
+            check(vpCross.getExtraDataLayerResource(1, "regions_unexplored", "worldgen/biome/prismachasm.json") == null,
+                "i815: unmounting particle slot rejects layer 1 biome again");
+
+            // mountClotFile (MCNT-only and combined with VFS).
+            VirtualPackV2 vpFileOnly = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vpFileOnly.mountClotFile(0, partOnlyFile);
+            vpFileOnly.mountSlot(1, biomeOnlyVfs.vfs, biomeOnlyVfs.arena);
+            checkStr(directBiome,
+                vpFileOnly.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json"),
+                "i815: mountClotFile MCNT-only registers particles");
+            VirtualPackV2 vpFileFull = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vpFileFull.mountClotFile(0, partWithVfsFile);
+            checkStr(directBiome,
+                vpFileFull.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json"),
+                "i815: mountClotFile with VFS registers particles");
+
+            // Off-heap mountSlot (MCNT-only and combined with VFS).
+            try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+                java.lang.foreign.MemorySegment mcntSeg = backing.allocate(cleanPartMcnt.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    cleanPartMcnt, 0, mcntSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, cleanPartMcnt.length);
+                java.lang.foreign.MemorySegment vfsSeg = backing.allocate(biomeOnlyVfs.vfs.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    biomeOnlyVfs.vfs, 0, vfsSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, biomeOnlyVfs.vfs.length);
+                java.lang.foreign.MemorySegment arenaSeg = backing.allocate(biomeOnlyVfs.arena.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    biomeOnlyVfs.arena, 0, arenaSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L,
+                    biomeOnlyVfs.arena.length);
+                OffHeapRegion mcntReg = FfmNativeBackend.wrapReadOnly(mcntSeg.address(), cleanPartMcnt.length, backing);
+                OffHeapRegion vfsReg = FfmNativeBackend.wrapReadOnly(vfsSeg.address(), biomeOnlyVfs.vfs.length, backing);
+                OffHeapRegion arenaReg = FfmNativeBackend.wrapReadOnly(
+                    arenaSeg.address(), biomeOnlyVfs.arena.length, backing);
+
+                VirtualPackV2 vpOffOnly = new VirtualPackV2(HostAbi.MC_26_4_1);
+                vpOffOnly.mountSlot(0, null, null, mcntReg, null, partOnlyFile);
+                vpOffOnly.mountSlot(1, biomeOnlyVfs.vfs, biomeOnlyVfs.arena);
+                checkStr(directBiome,
+                    vpOffOnly.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json"),
+                    "i815: off-heap mountSlot MCNT-only registers particles");
+                vpOffOnly.close();
+
+                VirtualPackV2 vpOffFull = new VirtualPackV2(HostAbi.MC_26_4_1);
+                vpOffFull.mountSlot(0, vfsReg, arenaReg, mcntReg, null, partOnlyFile);
+                checkStr(directBiome,
+                    vpOffFull.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json"),
+                    "i815: off-heap mountSlot with VFS registers particles");
+                vpOffFull.close();
+
+                // Malformed TBL_PARTICLE warnings follow #736 slot/mod/file label convention and fail closed.
+                byte[] badStride = buildMcntWithParticles(spore);
+                Xxh64.putLe32(badStride, prtDir + 8, 999);
+                byte[] badSize = buildMcntWithParticles(spore);
+                Xxh64.putLe32(badSize, McntDefs.MCNT_HEADER_AND_DIR_BYTES + 20, Float.floatToRawIntBits(-0.5f));
+                byte[] badGrav = buildMcntWithParticles(spore);
+                Xxh64.putLe32(badGrav, McntDefs.MCNT_HEADER_AND_DIR_BYTES + 24, Float.floatToRawIntBits(Float.NaN));
+
+                Path badFile = tmpDir.resolve("badpart-0.1.0.clot");
+                Files.write(badFile, buildClotImageWithModsAndContent(new String[] { "badpart" }, badSize));
+                java.lang.foreign.MemorySegment badGravSeg = backing.allocate(badGrav.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    badGrav, 0, badGravSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, badGrav.length);
+                OffHeapRegion badGravReg = FfmNativeBackend.wrapReadOnly(badGravSeg.address(), badGrav.length, backing);
+
+                VirtualPackV2 vpBad = new VirtualPackV2(HostAbi.MC_26_4_1);
+                String badLog = captureStdout(() -> {
+                    vpBad.mountClotImage(
+                        3, buildClotImageWithModsAndContent(new String[] { "alpha", "beta" }, badStride), true);
+                    vpBad.mountClotFile(5, badFile);
+                    vpBad.mountSlot(7, null, null, badGravReg, null, badFile);
+                    vpBad.mountSlot(9, biomeOnlyVfs.vfs, biomeOnlyVfs.arena);
+                });
+                check(badLog.contains("ignoring malformed MCNT particle table (slot 3, mods [alpha, beta]):"),
+                    "i815: bad stride warning names slot and fused mods: " + badLog);
+                check(badLog.contains("ignoring malformed MCNT particle table (slot 5, mod badpart, badpart-0.1.0.clot):"),
+                    "i815: bad size warning names slot, mod, and file: " + badLog);
+                check(badLog.contains("ignoring malformed MCNT particle table (slot 7, mod badpart, badpart-0.1.0.clot):"),
+                    "i815: off-heap NaN gravity warning names slot, mod, and file: " + badLog);
+                check(!badLog.contains(tmpDir.toString()),
+                    "i815: warning logs basename only, not parent path: " + badLog);
+                check(vpBad.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json") == null,
+                    "i815: malformed TBL_PARTICLE fails closed");
+                vpBad.close();
+            }
+
+            // 4. Pre-26.4.1 versions still reject custom ambient_particles even with TBL_PARTICLE mounted.
+            for (int oldVer : new int[] { HostAbi.MC_1_21_1, HostAbi.MC_26_1_2 }) {
+                VirtualPackV2 vpOld = new VirtualPackV2(oldVer);
+                vpOld.mountClotImage(0, partOnlyImg, true);
+                vpOld.mountSlot(1, biomeOnlyVfs.vfs, biomeOnlyVfs.arena);
+                check(vpOld.getResource(true, "regions_unexplored", "worldgen/biome/mycotoxic_undergrowth.json") == null,
+                    "i815: pre-26.4.1 (" + oldVer + ") rejects modded biome");
+                check(vpOld.getResource(true, "minecraft", "worldgen/biome/basalt_deltas.json") == null,
+                    "i815: pre-26.4.1 (" + oldVer + ") rejects minecraft biome with custom particle");
+            }
+        } finally {
+            deleteTreeQuiet(tmpDir);
+        }
+    }
+
+    private static byte[] buildMcntWithParticles(String... particleIds) {
+        return buildMcntWithParticles(particleIds, null);
+    }
+
+    private static byte[] buildMcntWithParticles(String[] particleIds, int[] flags) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[particleIds.length];
+        int[] lens = new int[particleIds.length];
+        for (int i = 0; i < particleIds.length; i++) {
+            byte[] b = particleIds[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int prtOff = McntDefs.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = prtOff + particleIds.length * McntDefs.STRIDE_PARTICLE;
+        int total = poolOff + poolBytes.length;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, McntDefs.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, McntDefs.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 12, McntDefs.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int blkDir = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, blkDir + 8, McntDefs.STRIDE_BLOCK);
+        int itemDir = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, itemDir + 8, ItemDef88.STRIDE);
+        int prtDir = McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_PARTICLE * McntDefs.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, prtDir, particleIds.length == 0 ? 0 : prtOff);
+        Xxh64.putLe32(mcnt, prtDir + 4, particleIds.length);
+        Xxh64.putLe32(mcnt, prtDir + 8, McntDefs.STRIDE_PARTICLE);
+        for (int i = 0; i < particleIds.length; i++) {
+            int rec = prtOff + i * McntDefs.STRIDE_PARTICLE;
+            HostCoreRuntime.putLe64(mcnt, rec, Xxh64.hash(particleIds[i]));
+            Xxh64.putLe32(mcnt, rec + 8, offs[i]);
+            Xxh64.putLe32(mcnt, rec + 12, lens[i]);
+            Xxh64.putLe32(mcnt, rec + 16, 0xFFFFFFFF);
+            Xxh64.putLe32(mcnt, rec + 20, Float.floatToRawIntBits(0.2f));
+            Xxh64.putLe32(mcnt, rec + 24, Float.floatToRawIntBits(-0.01f));
+            mcnt[rec + 28] = 40;
+            mcnt[rec + 29] = 0;
+            Xxh64.putLe32(mcnt, rec + 32, 0);
+            Xxh64.putLe32(mcnt, rec + 36, flags != null ? flags[i] : 0);
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        return mcnt;
     }
 
     @FunctionalInterface
