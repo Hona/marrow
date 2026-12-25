@@ -136,6 +136,21 @@ priv const FH_MEM1_FLAG_COMMIT_PLAYERS: u16 = 1u16 << 1u16
 priv const FH_PLAYER_UUID_HI: u64 = 0x6D61_7272_6F77_4675u64
 priv const FH_PLAYER_UUID_LO: u64 = 0x8000_0000_0000_0001u64
 
+// Reusable 256-byte `MSE1` off-heap server-event mailbox (matches `HostCoreRuntime` /
+// `ServerEventCodec` / `packages/runtime/state.blood` / `packages/sdk/entity_inspect.blood`).
+priv const FH_CFG_SERVER_EVENT_REGION: str = "marrow.server_event_region"
+priv const FH_MSE1_MAGIC: u32 = 0x3145_534Du32
+priv const FH_MSE1_HEADER_BYTES: u64 = 16u64
+priv const FH_MSE1_MAILBOX_BYTES: u64 = 256u64
+priv const FH_MSE1_MAX_PAYLOAD_BYTES: u64 = 240u64
+priv const FH_MSE1_KIND_LIVING_DEATH: u32 = 2u32
+priv const FH_LIVING_DEATH_EVENT_BYTES: u64 = 88u64
+priv const FH_LIVING_DEATH_EV_TOTEM_CHECK: u8 = 1u8
+priv const FH_LIVING_DEATH_EV_DEATH: u8 = 2u8
+priv const FH_LIVING_DEATH_EV_RESPAWN: u8 = 3u8
+priv const FH_LIVING_DEATH_FLAG_IS_PLAYER: u32 = 1u32 << 0u32
+priv const FH_LIVING_DEATH_FLAG_MASK: u32 = 0x03FFu32
+
 priv const FH_ING_WRAP_MARKER: u32 = 0xFFFF_FFFFu32
 priv const FH_ING_OP_UNIFORM: u8 = 0u8
 priv const FH_ING_FLAG_COLUMN_END: u16 = 1u16 << 15u16
@@ -3645,6 +3660,7 @@ pub struct FuzzHost {
     priv chunk_ingest: u64
     priv packet_arena: u64
     priv player_inv: u64
+    priv server_event_mailbox: u64
     priv game_dir: str
     priv world_root: str
     priv world_seq: u64
@@ -3730,6 +3746,7 @@ pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
         let _cp: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.port_mirror_ring", "")
         let _ce: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.entity_mirror_ring", "")
         let _cd: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.component_delta_ring", "")
+        let _cs: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, FH_CFG_SERVER_EVENT_REGION, "")
         sys.SysC.msys_rt_shutdown(h.rt)
         h.initialized = false
     } else if h.frame != 0u64 {
@@ -3752,6 +3769,7 @@ pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
     fh_free_if_nonzero(h.chunk_ingest)
     fh_free_if_nonzero(h.packet_arena)
     fh_free_if_nonzero(h.player_inv)
+    fh_free_if_nonzero(h.server_event_mailbox)
     h.frame = 0u64
     h.client_event = 0u64
     h.server_event = 0u64
@@ -3765,6 +3783,7 @@ pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
     h.chunk_ingest = 0u64
     h.packet_arena = 0u64
     h.player_inv = 0u64
+    h.server_event_mailbox = 0u64
 }
 
 /// Loads `dll_path`, allocates `HostFrame` + dual SPSC rings, mounts `clot_paths`,
@@ -3809,6 +3828,7 @@ pub fn FuzzHost.open(
         chunk_ingest: 0u64,
         packet_arena: 0u64,
         player_inv: 0u64,
+        server_event_mailbox: 0u64,
         game_dir: game_dir.clone(),
         world_root: move world_root,
         world_seq: 0u64,
@@ -3877,12 +3897,14 @@ pub fn FuzzHost.open(
     h.chunk_ingest = sys.SysC.msys_mem_alloc_zero(chunk_bytes)
     h.packet_arena = sys.SysC.msys_mem_alloc_zero(wire.PACKET_ARENA_BYTES)
     h.player_inv = sys.SysC.msys_mem_alloc_zero(FH_MIRROR_BYTES)
+    h.server_event_mailbox = sys.SysC.msys_mem_alloc_zero(FH_MSE1_MAILBOX_BYTES)
 
     if h.frame == 0u64 || h.client_event == 0u64 || h.server_event == 0u64
         || h.client_cmd == 0u64 || h.server_cmd == 0u64 || h.diag == 0u64
         || h.item_details == 0u64 || h.port_mirror == 0u64
         || h.entity_mirror == 0u64 || h.component_delta == 0u64
         || h.chunk_ingest == 0u64 || h.packet_arena == 0u64 || h.player_inv == 0u64
+        || h.server_event_mailbox == 0u64
     {
         FuzzHost.close(mut h)
         return .Err("failed to allocate off-heap HostFrame and SPSC rings")
@@ -3971,6 +3993,11 @@ pub fn FuzzHost.open(
     if cd_rc < 0i32 {
         FuzzHost.close(mut h)
         return .Err("marrow_set_config(marrow.component_delta_ring) failed (rc=${cd_rc})")
+    }
+    let se_rc: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, FH_CFG_SERVER_EVENT_REGION, "${h.server_event_mailbox}:${FH_MSE1_MAILBOX_BYTES}")
+    if se_rc < 0i32 {
+        FuzzHost.close(mut h)
+        return .Err("marrow_set_config(marrow.server_event_region) failed (rc=${se_rc})")
     }
     sys.SysC.msys_rt_on_resize(rt, h.frame, FH_FB_W, FH_FB_H)
 
@@ -4453,6 +4480,199 @@ priv fn fh_clear_mailbox(frame: u64) needs { sys.SysC } {
     fh_mem_write_u8(frame + wire.HF_COMBAT_LOOT_DROP_COUNT, 0u8)
     fh_mem_write_u32(frame + wire.HF_COMBAT_LOOT_DROPS, 0u32)
     fh_mem_write_u32(frame + wire.HF_INTERACT_FLAGS, 0u32)
+}
+
+/// Encodes an 88-byte little-endian `LivingDeathEvent` payload matching
+/// `ServerEventCodec.encodeLivingDeathEvent` and `marrow.encode_living_death_event`.
+@budget(max_heap_allocs: 0)
+priv fn fh_encode_living_death_event(
+    kind: u8,
+    flags: u32,
+    dim: i32,
+    from_dim: i32,
+    player_id: u32,
+    old_player_id: u32,
+    entity_id: u64,
+    attacker_id: u64,
+    direct_id: u64,
+    damage_type_hash: u64,
+    entity_type_hash: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    mut dst: [u8],
+) -> bool {
+    if dst.len() < FH_LIVING_DEATH_EVENT_BYTES
+        || kind < FH_LIVING_DEATH_EV_TOTEM_CHECK
+        || kind > FH_LIVING_DEATH_EV_RESPAWN
+    {
+        return false
+    }
+    let sx: f64 = if std.f64.is_finite(x) { x } else { 0.0f64 }
+    let sy: f64 = if std.f64.is_finite(y) { y } else { 0.0f64 }
+    let sz: f64 = if std.f64.is_finite(z) { z } else { 0.0f64 }
+    dst[0u64] = kind
+    dst[1u64] = 0u8
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_u32_le(mut dst, 4u64, flags & FH_LIVING_DEATH_FLAG_MASK)
+    wire.put_i32_le(mut dst, 8u64, dim)
+    wire.put_i32_le(mut dst, 12u64, from_dim)
+    wire.put_u32_le(mut dst, 16u64, player_id)
+    wire.put_u32_le(mut dst, 20u64, old_player_id)
+    wire.put_u64_le(mut dst, 24u64, entity_id)
+    wire.put_u64_le(mut dst, 32u64, attacker_id)
+    wire.put_u64_le(mut dst, 40u64, direct_id)
+    wire.put_u64_le(mut dst, 48u64, damage_type_hash)
+    wire.put_u64_le(mut dst, 56u64, entity_type_hash)
+    wire.put_f64_le(mut dst, 64u64, sx)
+    wire.put_f64_le(mut dst, 72u64, sy)
+    wire.put_f64_le(mut dst, 80u64, sz)
+    true
+}
+
+/// Encodes a teardown `DEATH` or `RESPAWN` `LivingDeathEvent` for the local fake-JVM player
+/// (`IS_PLAYER` only, `keepInventory = false`, `respawnAlive = false`). Rejects `TOTEM_CHECK`
+/// so teardown never consumes death-protection totems.
+@budget(max_heap_allocs: 0)
+priv fn fh_encode_player_living_death_payload(ev_kind: u8, mut dst: [u8]) -> bool {
+    if ev_kind != FH_LIVING_DEATH_EV_DEATH && ev_kind != FH_LIVING_DEATH_EV_RESPAWN {
+        return false
+    }
+    let pid: u32 = (FUZZ_PLAYER_EID & 0xFFFF_FFFFu64).to_u32()
+    let old_pid: u32 = if ev_kind == FH_LIVING_DEATH_EV_RESPAWN { pid } else { 0u32 }
+    let dmg_hash: u64 = if ev_kind == FH_LIVING_DEATH_EV_DEATH {
+        prim.id_hash_full("minecraft:generic")
+    } else {
+        0u64
+    }
+    let player_type_hash: u64 = prim.id_hash_full("minecraft:player")
+    fh_encode_living_death_event(
+        ev_kind,
+        FH_LIVING_DEATH_FLAG_IS_PLAYER,
+        0i32,
+        0i32,
+        pid,
+        old_pid,
+        FUZZ_PLAYER_EID,
+        0u64,
+        0u64,
+        dmg_hash,
+        player_type_hash,
+        0.5f64,
+        64.0f64,
+        0.5f64,
+        mut dst,
+    )
+}
+
+/// Writes an `MSE1` header and payload into the 256-byte off-heap `server_event_mailbox`,
+/// publishing `magic` last (matching `HostCoreRuntime.dispatchServerEvent`).
+priv fn fh_write_mse1_mailbox(mailbox: u64, kind: u32, payload: [u8]) -> bool needs { sys.SysC } {
+    if mailbox == 0u64 || kind == 0u32 || payload.len() > FH_MSE1_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    fh_mem_write_u32(mailbox + 4u64, kind)
+    fh_mem_write_u32(mailbox + 8u64, payload.len().to_u32())
+    fh_mem_write_u32(mailbox + 12u64, 0u32)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(mailbox + FH_MSE1_HEADER_BYTES, payload)
+    }
+    fh_mem_write_u32(mailbox, FH_MSE1_MAGIC)
+    true
+}
+
+/// Clears `magic` first, then zeroes the remaining `MSE1` header and `payload_len` bytes
+/// (matching `HostCoreRuntime.dispatchServerEvent`).
+priv fn fh_clear_mse1_mailbox(mailbox: u64, payload_len: u64) needs { sys.SysC } {
+    if mailbox == 0u64 { return }
+    let clamped: u64 = if payload_len > FH_MSE1_MAX_PAYLOAD_BYTES { FH_MSE1_MAX_PAYLOAD_BYTES } else { payload_len }
+    fh_mem_write_u32(mailbox, 0u32)
+    let zeros: [u8; 252] = [0u8; 252]
+    let tail_len: u64 = FH_MSE1_HEADER_BYTES - 4u64 + clamped
+    sys.SysC.msys_mem_write(mailbox + 4u64, zeros[0u64..tail_len])
+}
+
+/// Dispatches a serialized server-domain hook carrying a typed `MSE1` payload through
+/// `h.server_event_mailbox`, restoring `HF_DIMENSION_ID` and `HF_PLAYER_BLOCK_POS` and
+/// clearing the mailbox afterward (matching `HostCoreRuntime.dispatchServerEvent`).
+priv fn fh_dispatch_server_event(
+    mut h: FuzzHost,
+    hook_bit: u64,
+    kind: u32,
+    payload: [u8],
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> u32 needs { sys.SysC } {
+    if !h.initialized || h.frame == 0u64 || h.server_event_mailbox == 0u64 {
+        return 0u32
+    }
+    let active: u64 = fh_mem_read_u64(h.frame + wire.HF_ACTIVE_HOOKS_MASK)
+    if (active & hook_bit) == 0u64 {
+        return 0u32
+    }
+    if !fh_write_mse1_mailbox(h.server_event_mailbox, kind, payload) {
+        return 0u32
+    }
+    let prev_dim: u32 = fh_mem_read_u32(h.frame + wire.HF_DIMENSION_ID)
+    let prev_x: u32 = fh_mem_read_u32(h.frame + wire.HF_PLAYER_BLOCK_POS)
+    let prev_y: u32 = fh_mem_read_u32(h.frame + wire.HF_PLAYER_BLOCK_POS + 4u64)
+    let prev_z: u32 = fh_mem_read_u32(h.frame + wire.HF_PLAYER_BLOCK_POS + 8u64)
+    fh_mem_write_i32(h.frame + wire.HF_DIMENSION_ID, dim)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_BLOCK_POS, bx)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_BLOCK_POS + 4u64, by)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_BLOCK_POS + 8u64, bz)
+    let out: u32 = fh_dispatch(mut h, hook_bit)
+    fh_mem_write_u32(h.frame + wire.HF_DIMENSION_ID, prev_dim)
+    fh_mem_write_u32(h.frame + wire.HF_PLAYER_BLOCK_POS, prev_x)
+    fh_mem_write_u32(h.frame + wire.HF_PLAYER_BLOCK_POS + 4u64, prev_y)
+    fh_mem_write_u32(h.frame + wire.HF_PLAYER_BLOCK_POS + 8u64, prev_z)
+    fh_clear_mse1_mailbox(h.server_event_mailbox, payload.len())
+    out
+}
+
+/// Dispatches `HOOK_LIVING_DEATH` (`DEATH` or `RESPAWN`) for the local fake-JVM player,
+/// matching `Mc264EntityInspect.onServerPlayerDeath` and `onPlayerRespawn`.
+priv fn fh_dispatch_player_living_death(mut h: FuzzHost, ev_kind: u8) -> u32 needs { sys.SysC } {
+    let payload: [u8; 88] = [0u8; 88]
+    if !fh_encode_player_living_death_payload(ev_kind, mut payload) {
+        return 0u32
+    }
+    fh_dispatch_server_event(
+        mut h,
+        wire.HOOK_LIVING_DEATH,
+        FH_MSE1_KIND_LIVING_DEATH,
+        payload,
+        0i32,
+        0i32,
+        64i32,
+        0i32,
+    )
+}
+
+/// Returns `true` when teardown should drain mod-owned per-player death-dropped slots via
+/// `HOOK_LIVING_DEATH`: only outside `.NoDupe`, when a mod subscribes to `HOOK_LIVING_DEATH`,
+/// the `MSE1` mailbox is registered, the player is joined, no `OverMaxStack` or `Dupe` is
+/// already present, and `outside_canary_ledger` still reports `.Void`.
+priv fn fh_should_drain_living_death(
+    v: FuzzValidator,
+    mode: FuzzOracleMode,
+    active_hooks: u64,
+    has_mailbox: bool,
+    port_bus: [FuzzPortBusEntry],
+) -> bool {
+    if mode == .NoDupe
+        || !has_mailbox
+        || !v.player_joined
+        || v.saw_over_max_stack
+        || (active_hooks & wire.HOOK_LIVING_DEATH) == 0u64
+    {
+        return false
+    }
+    let pre_out: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, port_bus)
+    let pre_rep: storage.ConservationReport = storage.MassLedger.check_eq(v.start_canaries, pre_out)
+    pre_rep.kind == .Void
 }
 
 priv fn fh_render_hud_and_refresh_tree(mut h: FuzzHost) needs { sys.SysC } {
@@ -4981,6 +5201,7 @@ priv fn fh_load_fresh_empty_world(mut h: FuzzHost) -> bool needs { sys.SysC, std
 
     fh_clear_input_frame(h.frame)
     fh_clear_mailbox(h.frame)
+    fh_clear_mse1_mailbox(h.server_event_mailbox, FH_MSE1_MAX_PAYLOAD_BYTES)
     fh_ring_discard_all(h.client_event)
     fh_ring_discard_all(h.server_event)
     fh_ring_discard_all(h.client_cmd)
@@ -6034,6 +6255,24 @@ pub fn FuzzHost.run_episode(
     }
 
     fh_dispatch_server_ticks(mut h, FUZZ_TEARDOWN_TICKS, true)
+
+    // Drain mod-owned per-player wearable/death-dropped slots (e.g. accessories EntityHolder)
+    // only when canaries are still missing after normal teardown ticks and a mod subscribes to
+    // HOOK_LIVING_DEATH. Skip TOTEM_CHECK (so totems are not consumed) and EXT_HOOK_PLAYER_DEATH
+    // (so grave mods do not capture drops into an unbroken grave).
+    let death_drained: bool = false
+    let active_hooks: u64 = fh_mem_read_u64(h.frame + wire.HF_ACTIVE_HOOKS_MASK)
+    let empty_pb_ld: [FuzzPortBusEntry; 0] = []
+    if fh_should_drain_living_death(h.val, mode, active_hooks, h.server_event_mailbox != 0u64, empty_pb_ld) {
+        let pre_pb: Vec<FuzzPortBusEntry> = fh_query_port_bus(mut h)
+        if fh_should_drain_living_death(h.val, mode, active_hooks, h.server_event_mailbox != 0u64, pre_pb.view_of()) {
+            let _dd: u32 = fh_dispatch_player_living_death(mut h, FH_LIVING_DEATH_EV_DEATH)
+            fh_drain_rings(mut h)
+            fh_dispatch_server_ticks(mut h, FUZZ_TEARDOWN_TICKS, true)
+            death_drained = true
+        }
+    }
+
     let _sv: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_SAVE)
     fh_drain_rings(mut h)
 
@@ -6064,13 +6303,31 @@ pub fn FuzzHost.run_episode(
     }
     let (kind, deltas): (storage.ViolationKind, Vec<FuzzDeltaRow>) =
         FuzzValidator.check_final(h.val, mode, pb.view_of())
+    let rejs: Vec<str> = fh_clone_strs(h.val.rejections.view_of())
+    if death_drained && h.val.player_joined {
+        // Clear per-player dead state (e.g. accessories was_dead = false) after check_final so
+        // intentional respawn-only grants (e.g. modernindustrialization respawn_with_guidebook)
+        // cannot turn a genuine .Void or clean death-drop drain into a spurious .Dupe.
+        let _dr: u32 = fh_dispatch_player_living_death(mut h, FH_LIVING_DEATH_EV_RESPAWN)
+        fh_drain_rings(mut h)
+        if fh_check_trapped(mut h) {
+            return FuzzEpisodeOutcome {
+                kind: .Trap,
+                fail_step: .None,
+                steps_executed: ep.steps.len(),
+                trapped: true,
+                deltas: Vec.new<FuzzDeltaRow>(),
+                host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+            }
+        }
+    }
     FuzzEpisodeOutcome {
         kind,
         fail_step: .None,
         steps_executed: ep.steps.len(),
         trapped: false,
         deltas: move deltas,
-        host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+        host_rejections: move rejs,
     }
 }
 

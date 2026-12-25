@@ -1643,3 +1643,237 @@ test "cmd_fuzz_first_join_starter_grant_classification_and_budget" {
     assert storage.MassLedger.get(v.first_join_budget, note, 0u32) == 1i64
     assert storage.MassLedger.total_for_item(v.start_canaries, note) == 1i64
 }
+
+test "cmd_fuzz_mse1_living_death_encoding_and_mailbox" {
+    assert FH_CFG_SERVER_EVENT_REGION == "marrow.server_event_region"
+    assert FH_MSE1_MAILBOX_BYTES == 256u64
+    assert FH_MSE1_HEADER_BYTES == 16u64
+    assert FH_MSE1_MAX_PAYLOAD_BYTES == 240u64
+    assert FH_LIVING_DEATH_EVENT_BYTES == 88u64
+    assert FH_MSE1_HEADER_BYTES + FH_LIVING_DEATH_EVENT_BYTES == 104u64
+
+    // Reject short buffers and out-of-range kinds (matches ServerEventCodec.encodeLivingDeathEvent).
+    let short87: [u8; 87] = [0u8; 87]
+    assert !fh_encode_living_death_event(
+        FH_LIVING_DEATH_EV_DEATH, 0u32, 0i32, 0i32, 1u32, 0u32,
+        1u64, 0u64, 0u64, 0u64, 0u64, 0.0f64, 0.0f64, 0.0f64, mut short87,
+    )
+    let buf: [u8; 88] = [0xAAu8; 88]
+    assert !fh_encode_living_death_event(
+        0u8, 0u32, 0i32, 0i32, 1u32, 0u32,
+        1u64, 0u64, 0u64, 0u64, 0u64, 0.0f64, 0.0f64, 0.0f64, mut buf,
+    )
+    assert !fh_encode_living_death_event(
+        4u8, 0u32, 0i32, 0i32, 1u32, 0u32,
+        1u64, 0u64, 0u64, 0u64, 0u64, 0.0f64, 0.0f64, 0.0f64, mut buf,
+    )
+
+    // Exact 88-byte wire layout, padding zeroing, flag masking, and non-finite coordinate sanitization.
+    let nan_raw: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut nan_raw, 0u64, 0x7FF8_0000_0000_0001u64)
+    let nan_v: f64 = wire.get_f64_le(nan_raw, 0u64)
+    let inf_raw: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut inf_raw, 0u64, 0x7FF0_0000_0000_0000u64)
+    let inf_v: f64 = wire.get_f64_le(inf_raw, 0u64)
+    assert fh_encode_living_death_event(
+        FH_LIVING_DEATH_EV_DEATH,
+        0xFFFFu32,
+        -1i32,
+        1i32,
+        42u32,
+        41u32,
+        0x1_0000_002Au64,
+        0x1_0000_0009u64,
+        0x1_0000_000Au64,
+        0x1122_3344_5566_7788u64,
+        0x8877_6655_4433_2211u64,
+        1.5f64,
+        nan_v,
+        inf_v,
+        mut buf,
+    )
+    assert buf[0u64] == FH_LIVING_DEATH_EV_DEATH
+    assert buf[1u64] == 0u8 && wire.get_u16_le(buf, 2u64) == 0u16
+    assert wire.get_u32_le(buf, 4u64) == 0x03FFu32
+    assert wire.get_i32_le(buf, 8u64) == -1i32
+    assert wire.get_i32_le(buf, 12u64) == 1i32
+    assert wire.get_u32_le(buf, 16u64) == 42u32
+    assert wire.get_u32_le(buf, 20u64) == 41u32
+    assert wire.get_u64_le(buf, 24u64) == 0x1_0000_002Au64
+    assert wire.get_u64_le(buf, 32u64) == 0x1_0000_0009u64
+    assert wire.get_u64_le(buf, 40u64) == 0x1_0000_000Au64
+    assert wire.get_u64_le(buf, 48u64) == 0x1122_3344_5566_7788u64
+    assert wire.get_u64_le(buf, 56u64) == 0x8877_6655_4433_2211u64
+    assert wire.get_f64_le(buf, 64u64) == 1.5f64
+    assert wire.get_u64_le(buf, 72u64) == 0u64
+    assert wire.get_u64_le(buf, 80u64) == 0u64
+
+    // Teardown player helper rejects TOTEM_CHECK and emits DEATH / RESPAWN with keepInventory = false.
+    let death_p: [u8; 88] = [0xCCu8; 88]
+    assert !fh_encode_player_living_death_payload(FH_LIVING_DEATH_EV_TOTEM_CHECK, mut death_p)
+    assert fh_encode_player_living_death_payload(FH_LIVING_DEATH_EV_DEATH, mut death_p)
+    assert death_p[0u64] == 2u8
+    assert wire.get_u32_le(death_p, 4u64) == FH_LIVING_DEATH_FLAG_IS_PLAYER
+    assert (wire.get_u32_le(death_p, 4u64) & (1u32 << 8u32)) == 0u32
+    assert (wire.get_u32_le(death_p, 4u64) & (1u32 << 9u32)) == 0u32
+    assert wire.get_i32_le(death_p, 8u64) == 0i32 && wire.get_i32_le(death_p, 12u64) == 0i32
+    assert wire.get_u32_le(death_p, 16u64) == 1u32 && wire.get_u32_le(death_p, 20u64) == 0u32
+    assert wire.get_u64_le(death_p, 24u64) == FUZZ_PLAYER_EID
+    assert wire.get_u64_le(death_p, 32u64) == 0u64 && wire.get_u64_le(death_p, 40u64) == 0u64
+    assert wire.get_u64_le(death_p, 48u64) == prim.id_hash_full("minecraft:generic")
+    assert wire.get_u64_le(death_p, 56u64) == prim.id_hash_full("minecraft:player")
+    assert wire.get_f64_le(death_p, 64u64) == 0.5f64
+    assert wire.get_f64_le(death_p, 72u64) == 64.0f64
+    assert wire.get_f64_le(death_p, 80u64) == 0.5f64
+
+    let resp_p: [u8; 88] = [0xCCu8; 88]
+    assert fh_encode_player_living_death_payload(FH_LIVING_DEATH_EV_RESPAWN, mut resp_p)
+    assert resp_p[0u64] == 3u8
+    assert wire.get_u32_le(resp_p, 4u64) == FH_LIVING_DEATH_FLAG_IS_PLAYER
+    assert wire.get_u32_le(resp_p, 16u64) == 1u32 && wire.get_u32_le(resp_p, 20u64) == 1u32
+    assert wire.get_u64_le(resp_p, 48u64) == 0u64
+    assert wire.get_u64_le(resp_p, 56u64) == prim.id_hash_full("minecraft:player")
+
+    // Off-heap 256-byte MSE1 mailbox alignment, bounds, write, and clear.
+    provide { sys.SysC } {
+        let mb: u64 = sys.SysC.msys_mem_alloc_zero(FH_MSE1_MAILBOX_BYTES)
+        assert mb != 0u64
+        defer sys.SysC.msys_mem_free(mb)
+        assert (mb & 3u64) == 0u64
+
+        let too_big: [u8; 241] = [0u8; 241]
+        assert !fh_write_mse1_mailbox(0u64, FH_MSE1_KIND_LIVING_DEATH, death_p)
+        assert !fh_write_mse1_mailbox(mb, 0u32, death_p)
+        assert !fh_write_mse1_mailbox(mb, FH_MSE1_KIND_LIVING_DEATH, too_big)
+        assert fh_mem_read_u32(mb) == 0u32
+
+        fh_mem_write_u8(mb + 104u64, 0x5Au8)
+        fh_mem_write_u8(mb + 255u64, 0x7Eu8)
+        assert fh_write_mse1_mailbox(mb, FH_MSE1_KIND_LIVING_DEATH, death_p)
+
+        let snap: [u8; 256] = [0u8; 256]
+        sys.SysC.msys_mem_copy(mb, mut snap)
+        assert wire.get_u32_le(snap, 0u64) == 0x3145_534Du32
+        assert wire.get_u32_le(snap, 4u64) == 2u32
+        assert wire.get_u32_le(snap, 8u64) == 88u32
+        assert wire.get_u32_le(snap, 12u64) == 0u32
+        let i: u64 = 0u64
+        while i < 88u64 {
+            assert snap[16u64 + i] == death_p[i]
+            i += 1u64
+        }
+        assert snap[104u64] == 0x5Au8 && snap[255u64] == 0x7Eu8
+
+        // Clearing 88 bytes zeroes header + payload (0..104) without touching byte 104.
+        fh_clear_mse1_mailbox(mb, 88u64)
+        sys.SysC.msys_mem_copy(mb, mut snap)
+        let ci: u64 = 0u64
+        while ci < 104u64 {
+            assert snap[ci] == 0u8
+            ci += 1u64
+        }
+        assert snap[104u64] == 0x5Au8 && snap[255u64] == 0x7Eu8
+
+        // Oversized clear length clamps safely to the 256-byte mailbox.
+        fh_clear_mse1_mailbox(mb, 999u64)
+        sys.SysC.msys_mem_copy(mb, mut snap)
+        assert snap[104u64] == 0u8 && snap[255u64] == 0u8
+    }
+}
+
+test "cmd_fuzz_teardown_living_death_drain_gate_and_oracle" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let wearable: u64 = prim.id_hash_full("artifacts:cloud_in_a_bottle")
+    let book: u64 = prim.id_hash_full("demo:guidebook")
+    let iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    FuzzValidator.register_item(mut v, "artifacts:cloud_in_a_bottle", wearable, 1i32, true)
+    FuzzValidator.register_item(mut v, "demo:guidebook", book, 1i32, true)
+    let empty_sh: [u64; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let sub_mask: u64 = wire.HOOK_SERVER_TICK | wire.HOOK_LIVING_DEATH
+    let inv_w: [FuzzInvEntry; 1] = [FuzzInvEntry {
+        slot: 8u8,
+        item: "artifacts:cloud_in_a_bottle",
+        item_hash: wearable,
+        count: 1i32,
+        max_stack: 1i32,
+        meta_id: 0u32,
+    }]
+
+    // 1. Clean episode (no missing canary): never fires HOOK_LIVING_DEATH drain.
+    FuzzValidator.reset_episode(mut v, inv_w, empty_sh)
+    assert !fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    assert !fh_should_drain_living_death(v, .Strict, sub_mask, true, empty_pb)
+    assert !fh_should_drain_living_death(v, .NoDupe, sub_mask, true, empty_pb)
+
+    // 2. Quick-equip removes wearable from slot 8 into mod-owned EntityHolder: gate checks.
+    v.slots[8u64] = FuzzSlot.empty()
+    assert fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    assert fh_should_drain_living_death(v, .Strict, sub_mask, true, empty_pb)
+    assert !fh_should_drain_living_death(v, .NoDupe, sub_mask, true, empty_pb)
+    assert !fh_should_drain_living_death(v, .Auto, wire.HOOK_SERVER_TICK, true, empty_pb)
+    assert !fh_should_drain_living_death(v, .Auto, sub_mask, false, empty_pb)
+    v.player_joined = false
+    assert !fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    v.player_joined = true
+    v.saw_over_max_stack = true
+    assert !fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    v.saw_over_max_stack = false
+
+    // External (non-target) PortBus holding the missing canary skips the drain; target_a does not.
+    let ext_pb: [FuzzPortBusEntry; 1] = [FuzzPortBusEntry {
+        dim: 0i32, x: 10i32, y: 64i32, z: 10i32,
+        access: 3u8, resource_hash: wearable, meta_id: 0u32, amount: 1i64,
+    }]
+    assert !fh_should_drain_living_death(v, .Auto, sub_mask, true, ext_pb)
+    let tgt_pb: [FuzzPortBusEntry; 1] = [FuzzPortBusEntry {
+        dim: 0i32, x: FH_TARGET_A_X, y: FH_TARGET_A_Y, z: FH_TARGET_A_Z,
+        access: 3u8, resource_hash: wearable, meta_id: 0u32, amount: 1i64,
+    }]
+    assert fh_should_drain_living_death(v, .Auto, sub_mask, true, tgt_pb)
+
+    // 3. Genuine Void (mod deletes the item and drops nothing on death) still fails as .Void.
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Void
+
+    // 4. Conserving death-drop via PLAYER_OP_DROP_ITEM_EX resolves to .Ok in Auto and Strict.
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(wearable, 1i64, 0u64))
+    let k_ok_auto: storage.ViolationKind = FuzzValidator.check_final(v, .Auto, empty_pb).0
+    let k_ok_strict: storage.ViolationKind = FuzzValidator.check_final(v, .Strict, empty_pb).0
+    assert k_ok_auto == .Ok && k_ok_strict == .Ok
+    // Post-check_final RESPAWN item grant does not leak into the next episode after reset_episode.
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(book, 1i64, 0u64))
+    FuzzValidator.reset_episode(mut v, inv_w, empty_sh)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+
+    // 5. Death-drop dupe (mod drops 2x wearable) is caught as .Dupe across all oracle modes.
+    v.slots[8u64] = FuzzSlot.empty()
+    assert fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(wearable, 2i64, 0u64))
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Dupe
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Dupe
+    assert FuzzValidator.check_final(v, .NoDupe, empty_pb).0 == .Dupe
+
+    // 6. Pre-existing Dupe on another item while wearable is missing skips drain and stays .Dupe.
+    FuzzValidator.reset_episode(mut v, inv_w, empty_sh)
+    v.slots[8u64] = FuzzSlot.empty()
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 1i64, 0u64))
+    assert !fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Dupe
+
+    // 7. Death-drop stripping host-seeded meta_id (1 -> 0) is still caught as .MetaLoss.
+    let inv_meta: [FuzzInvEntry; 1] = [FuzzInvEntry {
+        slot: 8u8,
+        item: "artifacts:cloud_in_a_bottle",
+        item_hash: wearable,
+        count: 1i32,
+        max_stack: 1i32,
+        meta_id: FH_META_PICK_DMG,
+    }]
+    FuzzValidator.reset_episode(mut v, inv_meta, empty_sh)
+    v.slots[8u64] = FuzzSlot.empty()
+    assert fh_should_drain_living_death(v, .Auto, sub_mask, true, empty_pb)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(wearable, 1i64, 0u64))
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .MetaLoss
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .MetaLoss
+}
