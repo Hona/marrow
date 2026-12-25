@@ -118,6 +118,27 @@ pub struct Dig {
     pub flags: u32 = 0u32
 }
 
+/// Monsters that have nothing better to do come and look.
+pub const NOISE_LURE: u32 = 1u32 << 0u32
+/// Farm and wild animals run away. Pets and what is on a lead stay.
+pub const NOISE_SCARE: u32 = 1u32 << 1u32
+
+/// A sound that creatures hear, for `Act.noise`. It plays nothing to the players.
+@derive(Copy)
+pub struct Noise {
+    /// Number for `Senses.news`, `0` for none.
+    pub id: u32 = 0u32
+    /// Where it comes from.
+    pub at: [f64; 3]
+    /// How far `NOISE_LURE` and `NOISE_SCARE` go, in blocks (at most `64`).
+    pub reach: f32 = 16.0f32
+    /// What sculk sensors and wardens feel: `prim.id_hash_full` of a vanilla game event, or `0` for
+    /// none. The event decides how far it goes and what a calibrated sensor tells it apart by.
+    pub event: u64 = 0u64
+    /// `NOISE_*` flags.
+    pub flags: u32 = 0u32
+}
+
 /// One deed for `WorldWrite.act`. Make it with the functions below.
 ///
 /// All kinds share these fields; what they mean depends on `kind`, and only the host reads them.
@@ -153,6 +174,8 @@ pub const ACT_BLINK: u32 = 6u32
 pub const ACT_TAKE: u32 = 7u32
 /// `Act.kind` of `Act.slow`.
 pub const ACT_SLOW: u32 = 8u32
+/// `Act.kind` of `Act.noise`.
+pub const ACT_NOISE: u32 = 9u32
 
 /// What `WorldWrite.act` says at once. How the deed went comes later, in `Senses.news`.
 @derive(Copy, Eq)
@@ -284,13 +307,26 @@ pub fn Act.slow(id: u32, rate: f32, seconds: f32) -> Act {
     a
 }
 
+/// Lets the creatures around `at` hear something: monsters that come to look, animals that run, and
+/// the sculk and wardens that feel it. Good for alarms, decoys, instruments and loud machines.
+/// `Senses.news` tells how many moved.
+pub fn Act.noise(n: Noise) -> Act {
+    let a: Act = act_of(ACT_NOISE)
+    a.id = n.id
+    a.at = n.at
+    a.num[0u64] = n.reach
+    a.int = [(n.event & 0xFFFF_FFFFu64).to_u32(), (n.event >> 32u64).to_u32(), n.flags, 0u32]
+    a
+}
+
+priv const NOISE_FLAGS_MASK: u32 = NOISE_LURE | NOISE_SCARE
 priv const STRIKE_FLAGS_MASK: u32 = STRIKE_SELF | STRIKE_FOES | STRIKE_FAST | STRIKE_ITEMS | STRIKE_SET | STRIKE_LOOSE
 priv const DIG_FLAGS_MASK: u32 = DIG_DROPS | DIG_ORES | DIG_CRUST_ONLY | DIG_SPARE
 
 /// Whether `a` is of a known kind, has valid shape/flag/count fields, and all its numbers are finite.
 @budget(max_heap_allocs: 0)
 pub fn act_is_valid(a: Act) -> bool {
-    if a.kind < ACT_STRIKE || a.kind > ACT_SLOW {
+    if a.kind < ACT_STRIKE || a.kind > ACT_NOISE {
         return false
     }
     for i in 0u64..3u64 {
@@ -311,6 +347,9 @@ pub fn act_is_valid(a: Act) -> bool {
     }
     if a.kind == ACT_TAKE {
         return a.int[2u64] > 0u32
+    }
+    if a.kind == ACT_NOISE {
+        return (a.int[2u64] & (~NOISE_FLAGS_MASK)) == 0u32
     }
     true
 }
@@ -602,7 +641,7 @@ test "acts round trip and bad ones are refused" {
     assert encode_act(mut raw, a)
     wire.put_u64_le(mut raw, 8u64, std.f64.INFINITY.to_bits())
     assert decode_act(raw) is .None
-    assert !act_is_valid(act_of(0u32)) && !act_is_valid(act_of(9u32)) && act_is_valid(act_of(8u32))
+    assert !act_is_valid(act_of(0u32)) && !act_is_valid(act_of(10u32)) && act_is_valid(act_of(9u32))
     assert !act_is_valid(Act.take(1u32, 42u64, 0u32)) && act_is_valid(Act.take(1u32, 42u64, 1u32))
     let bad_strike: Act = act_of(ACT_STRIKE)
     bad_strike.int[0u64] = 3u32
@@ -615,6 +654,11 @@ test "acts round trip and bad ones are refused" {
     bad_dig.int = [0u32, 1u32 << 4u32, 0u32, 0u32]
     assert !act_is_valid(bad_dig)
     assert Act.take(1u32, 0x1234_5678_9ABC_DEF0u64, 3u32).int == [0x9ABC_DEF0u32, 0x1234_5678u32, 3u32, 0u32]
+    let noise: Act = Act.noise(Noise { at: [1.0, 2.0, 3.0], reach: 20.0f32, event: 0x1234_5678_9ABC_DEF0u64, flags: NOISE_LURE | NOISE_SCARE })
+    assert encode_act(mut raw, noise) && decode_act(raw) is .Some(back) && back.num[0u64] == 20.0f32
+    assert noise.int == [0x9ABC_DEF0u32, 0x1234_5678u32, 3u32, 0u32]
+    noise.int[2u64] = 4u32
+    assert !act_is_valid(noise)
     for id in 0u8..5u8 {
         assert act_reply_id(act_reply_of(id)) == id
     }

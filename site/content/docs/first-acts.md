@@ -77,6 +77,7 @@ pub fn on_net_c2s() needs { marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
 | `Act.blink(id, to)` | Puts the player at a place, or at the nearest one before it with room |
 | `Act.take(id, item, count)` | Takes items out of the player's hands |
 | `Act.slow(id, rate, seconds)` | Slows time for up to 3 seconds, when nobody else is online |
+| `Act.noise(Noise { ... })` | Lets creatures hear something: monsters come to look, animals run, sculk and wardens feel it |
 
 `act` answers at once: `.Queued`, `.NoPlayer`, `.Invalid` (a number that is not finite), `.Full` (no room for more commands now) or `.Denied` (called from a client hook).
 

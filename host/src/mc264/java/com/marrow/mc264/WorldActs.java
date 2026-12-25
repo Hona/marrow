@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
@@ -16,6 +17,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.server.MinecraftServer;
@@ -34,11 +36,16 @@ import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.ai.util.DefaultRandomPos;
+import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -68,6 +75,8 @@ final class WorldActs {
     private static final int MAX_OWNER = 256;
     private static final int STRIKE_FLAGS_MASK = 0x3F;
     private static final int DIG_FLAGS_MASK = 0x0F;
+    private static final int NOISE_LURE = 1;
+    private static final int NOISE_SCARE = 2;
 
     /** Time that all digs together may take in one tick. */
     private static final long DIG_NANOS = 9_000_000L;
@@ -77,6 +86,9 @@ final class WorldActs {
     private static final int MOST_CASTERS = 512;
     private static final int MOST_STRIKE_TARGETS = 4096;
     private static final double REACH = 256.0;
+    private static final double NOISE_REACH = 64.0;
+    /** Creatures that may look for a way in one tick, over all noises: a path costs up to a millisecond. */
+    private static final int MOST_PATHS_PER_TICK = 24;
     /** Maximum velocity (blocks/tick) produced by {@code nudge} or {@code strike}. */
     private static final double MAX_SPEED_PER_TICK = 10.0;
     private static final int WARN_TICKS = 1200;
@@ -96,7 +108,7 @@ final class WorldActs {
         }
 
         boolean isValid() {
-            if (kind < 1 || kind > 8) {
+            if (kind < 1 || kind > 9) {
                 return false;
             }
             if (!Double.isFinite(at.x) || !Double.isFinite(at.y) || !Double.isFinite(at.z)
@@ -116,6 +128,9 @@ final class WorldActs {
             }
             if (kind == 7) {
                 return ints[2] > 0;
+            }
+            if (kind == 9) {
+                return (ints[2] & ~(NOISE_LURE | NOISE_SCARE)) == 0;
             }
             return true;
         }
@@ -167,6 +182,7 @@ final class WorldActs {
     private Striking currentStrike;
     private Digging currentDig;
     private int actsThisTick;
+    private int pathsThisTick;
     private int ticks;
     private float restoreRate;
     private int slowNumber;
@@ -285,6 +301,7 @@ final class WorldActs {
         }
         ticks++;
         actsThisTick = 0;
+        pathsThisTick = 0;
         if (restoreRate > 0.0f && (server.getPlayerCount() != 1 || System.nanoTime() >= slowUntilNanos)) {
             restoreSlow(server);
         }
@@ -510,7 +527,7 @@ final class WorldActs {
         if (player.isDeadOrDying() || player.isSpectator() || player.isRemoved()) {
             return No.DEAD;
         }
-        boolean placed = a.kind == 1 || a.kind == 2 || a.kind == 3 || a.kind == 6;
+        boolean placed = a.kind == 1 || a.kind == 2 || a.kind == 3 || a.kind == 6 || a.kind == 9;
         if (placed) {
             double distSq = a.at.distanceToSqr(player.position());
             if (!Double.isFinite(distSq) || distSq > REACH * REACH || !level.getWorldBorder().isWithinBounds(a.at)) {
@@ -575,6 +592,9 @@ final class WorldActs {
             }
             case 8 -> {
                 return slow(a, owner, player, server);
+            }
+            case 9 -> {
+                return noise(a, player, level);
             }
             default -> {
                 return No.NONE;
@@ -641,6 +661,86 @@ final class WorldActs {
             }
         });
         return No.NONE;
+    }
+
+    private No noise(Act a, ServerPlayer player, ServerLevel level) {
+        if (level.getChunkSource().getChunkNow(Mth.floor(a.at.x) >> 4, Mth.floor(a.at.z) >> 4) == null) {
+            return No.TOO_FAR;
+        }
+        long event = (a.ints[0] & 0xFFFF_FFFFL) | ((long) a.ints[1] << 32);
+        if (event != 0L) {
+            Holder<GameEvent> holder = gameEvent(event);
+            if (holder == null) {
+                return No.MISSING;
+            }
+            level.gameEvent(holder, a.at, GameEvent.Context.of(player));
+        }
+        double reach = Math.clamp(a.num[0], 0.0, NOISE_REACH);
+        int moved = 0;
+        if (reach > 0.0 && a.ints[2] != 0) {
+            boolean lure = (a.ints[2] & NOISE_LURE) != 0;
+            boolean scare = (a.ints[2] & NOISE_SCARE) != 0;
+            List<PathfinderMob> near = level.getEntitiesOfClass(
+                PathfinderMob.class,
+                AABB.ofSize(a.at, reach * 2.0, reach * 2.0, reach * 2.0),
+                mob -> mob.distanceToSqr(a.at) <= reach * reach && (lure && comes(mob) || scare && runs(mob))
+            );
+            near.sort(Comparator.comparingDouble(mob -> mob.distanceToSqr(a.at)));
+            for (PathfinderMob mob : near) {
+                if (mob instanceof Enemy ? come(mob, a.at) : run(mob, a.at)) {
+                    moved++;
+                }
+            }
+        }
+        tell(player, a.id, DONE, No.NONE, moved, 0, 0.0f, a.at);
+        return No.NONE;
+    }
+
+    private static Holder<GameEvent> gameEvent(long want) {
+        for (GameEvent e : BuiltInRegistries.GAME_EVENT) {
+            if (Xxh64.hash(BuiltInRegistries.GAME_EVENT.getKey(e).toString()) == want) {
+                return BuiltInRegistries.GAME_EVENT.wrapAsHolder(e);
+            }
+        }
+        return null;
+    }
+
+    private static boolean free(PathfinderMob mob) {
+        return mob.isAlive() && !mob.isNoAi() && !mob.isPassenger() && !mob.isLeashed() && !mob.isSleeping()
+            && !(mob instanceof OwnableEntity pet && pet.getOwnerReference() != null);
+    }
+
+    /** One that is after somebody already does not let a noise distract it. */
+    private static boolean comes(PathfinderMob mob) {
+        return mob instanceof Enemy && mob.getTarget() == null && free(mob);
+    }
+
+    private static boolean runs(PathfinderMob mob) {
+        return mob instanceof Animal && !(mob instanceof Enemy) && mob.getTarget() == null && free(mob);
+    }
+
+    private boolean come(PathfinderMob mob, Vec3 at) {
+        mob.getLookControl().setLookAt(at);
+        PathNavigation nav = mob.getNavigation();
+        BlockPos goal = nav.getTargetPos();
+        // A sound that goes on for a while should not make everyone search again each time.
+        if (mob.distanceToSqr(at) < 4.0 || !nav.isDone() && goal != null && goal.distToCenterSqr(at) < 9.0) {
+            return true;
+        }
+        return pathsThisTick++ < MOST_PATHS_PER_TICK && nav.moveTo(at.x, at.y, at.z, 1.0);
+    }
+
+    private boolean run(PathfinderMob mob, Vec3 from) {
+        PathNavigation nav = mob.getNavigation();
+        BlockPos goal = nav.getTargetPos();
+        if (!nav.isDone() && goal != null && goal.distToCenterSqr(from) > mob.distanceToSqr(from) + 9.0) {
+            return true;
+        }
+        if (pathsThisTick++ >= MOST_PATHS_PER_TICK) {
+            return false;
+        }
+        Vec3 to = DefaultRandomPos.getPosAway(mob, 16, 7, from);
+        return to != null && nav.moveTo(to.x, to.y, to.z, 1.5);
     }
 
     /** Whether a guard or a soft landing keeps this damage off. */
