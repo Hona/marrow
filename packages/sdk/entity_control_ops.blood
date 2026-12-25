@@ -18,8 +18,8 @@ pub const ENTITY_SAVE_STRIP_INVENTORY: u32 = 1u32 << 3u32
 pub const ENTITY_SAVE_STRIP_EFFECTS: u32 = 1u32 << 4u32
 /// Bitmask of all valid `ENTITY_SAVE_STRIP_*` flags.
 pub const ENTITY_SAVE_FLAGS_MASK: u32 = (1u32 << 5u32) - 1u32
-/// Maximum UTF-8 SNBT byte length returned by `WorldRead.entity_save_nbt` (`65536`).
-/// Note: `WorldWrite.spawn_entity_nbt` currently accepts up to `SNBT_MAX_BYTES` (`16384`).
+/// Maximum UTF-8 SNBT byte length returned by `WorldRead.entity_save_nbt` and accepted by
+/// `WorldWrite.spawn_entity_nbt` (`65536`).
 pub const ENTITY_SAVE_SNBT_MAX_BYTES: u64 = 65_536u64
 
 /// Maximum extra `BlockEntityTicker` ticks executed by a single `WorldWrite.tick_block_entity` call (`256`).

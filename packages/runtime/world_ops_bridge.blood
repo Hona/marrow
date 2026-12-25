@@ -5,7 +5,7 @@ namespace runtime
 //   - `WorldWrite`: `spawn_entity_nbt`, `component_intern_snbt`, `player_set_item_cooldown`,
 //     `item_set_runtime_props`, `item_crafted_set_meta`, `item_set_default_components`,
 //     `block_set_shape_override`
-// Internal `CFG_HOST_SYNC_CALL` IDs 20..29 live in `PlayerOpsCodec`'s reserved 1..49 range.
+// Internal `CFG_HOST_SYNC_CALL` IDs 20..30 and 32 live in `PlayerOpsCodec`'s reserved 1..49 range.
 
 /// Synchronous host upcall opcode: read active death-event text (plain, JSON, or `msgId`).
 pub const SYNC_OP_DEATH_EVENT_TEXT: u32 = 20u32
@@ -29,6 +29,8 @@ pub const SYNC_OP_OPEN_VANILLA_MENU: u32 = 28u32
 pub const SYNC_OP_COMPONENT_SET_CONTAINER: u32 = 29u32
 /// Synchronous host upcall opcode: query vanilla scoreboard `PlayerTeam` for a UUID (server + client).
 pub const SYNC_OP_PLAYER_TEAM: u32 = 30u32
+/// Synchronous host upcall opcode: spawn a summonable `EntityType` with SNBT up to `ENTITY_SAVE_SNBT_MAX_BYTES` (64 KiB).
+pub const SYNC_OP_SPAWN_ENTITY_NBT: u32 = 32u32
 
 /// `CMD_PLAYER_OP` sub-op: spawn an arbitrary summonable `EntityType` with bounded SNBT.
 priv const RT_PLAYER_OP_SPAWN_ENTITY_NBT: u16 = 22u16
@@ -132,8 +134,9 @@ pub fn rtw_spawn_entity_nbt(
     type_hash: u64,
     snbt: str,
 ) -> ai.EntityId needs { sys.SysC } {
-    if type_hash == 0u64 || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
-        || !marrow.snbt_lexical_bounds_ok(snbt) {
+    if type_hash == 0u64 || marrow.is_forbidden_spawn_entity_hash(type_hash)
+        || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !marrow.entity_snbt_lexical_bounds_ok(snbt) {
         return ai.ENTITY_NULL
     }
     if b.sim_cmd_mode != SIM_CMD_LIVE {
@@ -145,6 +148,28 @@ pub fn rtw_spawn_entity_nbt(
             return ai.ENTITY_NULL
         }
         let sb: [u8] = snbt
+        if sb.len() > marrow.SNBT_MAX_BYTES {
+            if !rt_host_sync_mut_allowed(b) {
+                return ai.ENTITY_NULL
+            }
+            let stotal: u64 = 40u64 + sb.len()
+            let sbuf: Vec<u8> = Vec.filled<u8>(stotal, 0u8)
+            let sm: [u8] = sbuf.view_of_mut()
+            wire.put_i32_le(mut sm, 0u64, dim)
+            wire.put_u32_le(mut sm, 4u64, sb.len().to_u32())
+            wire.put_u64_le(mut sm, 8u64, pos.x.to_bits())
+            wire.put_u64_le(mut sm, 16u64, pos.y.to_bits())
+            wire.put_u64_le(mut sm, 24u64, pos.z.to_bits())
+            wire.put_u64_le(mut sm, 32u64, type_hash)
+            rtx_copy_bytes(sb, mut sm, 40u64)
+            let resp: [u8; 8] = [0u8; 8]
+            let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_SPAWN_ENTITY_NBT, sbuf.view_of(), mut resp)
+            if rc != 8i32 {
+                return ai.ENTITY_NULL
+            }
+            let bits: u64 = wire.get_u64_le(resp, 0u64)
+            return if bits == 0u64 { ai.ENTITY_NULL } else { ai.EntityId { bits: bits } }
+        }
         let total: u64 = 56u64 + sb.len()
         let tid: ai.EntityId = rt_next_transient_entity_id(mut b)
         let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
@@ -536,7 +561,7 @@ priv fn svc_ww_world_ops(
         if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
         let slen: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
-        if slen > marrow.SNBT_MAX_BYTES || 40u64 + slen != in_bytes.len() {
+        if slen > marrow.ENTITY_SAVE_SNBT_MAX_BYTES || 40u64 + slen != in_bytes.len() {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let pos: marrow.Vec3d = marrow.Vec3d {

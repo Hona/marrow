@@ -9986,8 +9986,9 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
     }
     fn spawn_entity_nbt(dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || type_hash == 0u64
+            || is_forbidden_spawn_entity_hash(type_hash)
             || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
-            || !snbt_lexical_bounds_ok(snbt) {
+            || !entity_snbt_lexical_bounds_ok(snbt) {
             return ai.ENTITY_NULL
         }
         let sb: [u8] = snbt

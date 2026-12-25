@@ -3608,7 +3608,7 @@ pub shareable service WorldRead {
     /// into bounded UTF-8 SNBT (`<= ENTITY_SAVE_SNBT_MAX_BYTES` = `65536`). `flags` is a bitmask of
     /// `ENTITY_SAVE_STRIP_*`. Probe-then-read: copies `min(total, out.len())` bytes and returns total
     /// UTF-8 byte length, or `-1` when missing, removed, a `Player`, forbidden, non-saveable, or oversized.
-    /// Note: `WorldWrite.spawn_entity_nbt` currently accepts up to `SNBT_MAX_BYTES` (`16384`). Server-only.
+    /// Matches the `ENTITY_SAVE_SNBT_MAX_BYTES` (`65536`) input cap of `WorldWrite.spawn_entity_nbt`. Server-only.
     fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64
     /// Returns `LivingEntity.getExperienceReward(level, attacker)` (using a synthetic player when
     /// `as_player` is `true`), or `-1` when missing, removed, or not a `LivingEntity`. Server-only.
@@ -5110,9 +5110,12 @@ pub shareable service WorldWrite {
     fn player_menu_permute(player_id: u32, container_id: i32, pairs: [u16]) -> i32
     /// Collects, stack-fills, or transfers items between `src_slots` and `dst_slots` of `player_id`'s menu via `Slot.safeInsert`, preserving full `DataComponentPatch`. Returns total items moved (`>= 0`) or `MENU_OP_ERR_*`.
     fn player_menu_move(player_id: u32, container_id: i32, src_slots: [u16], dst_slots: [u16], flags: u32, validate_threshold: u32) -> i32
-    /// Queues spawning an arbitrary summonable `EntityType` (`type_hash = xxh64("ns:path", 0)`) with optional
-    /// bounded SNBT (empty = default spawn + `finalizeSpawn`; max `SNBT_MAX_BYTES`, depth `SNBT_MAX_DEPTH`,
-    /// `SNBT_MAX_NODES`, `SNBT_MAX_PASSENGERS_TOTAL`). Rejects `player`, `command_block_minecart`, and
+    /// Spawns an arbitrary summonable `EntityType` (`type_hash = xxh64("ns:path", 0)`) with optional
+    /// bounded SNBT (empty = default spawn + `finalizeSpawn`; max `ENTITY_SAVE_SNBT_MAX_BYTES` = `65536`,
+    /// depth `SNBT_MAX_DEPTH`, `ENTITY_SPAWN_SNBT_MAX_NODES`, `SNBT_MAX_PASSENGERS_TOTAL`).
+    /// Payloads `<= SNBT_MAX_BYTES` (`16384`) queue on `serverCmd` and return a transient `EntityId`;
+    /// larger payloads up to `65536` bytes spawn synchronously on the server thread and return the live
+    /// `EntityId` (or `ENTITY_NULL` on refusal). Rejects `player`, `command_block_minecart`, and
     /// `spawner_minecart` (including inside `Passengers`), and assigns fresh UUIDs at `pos`.
     fn spawn_entity_nbt(dim: i32, pos: Vec3d, type_hash: u64, snbt: str) -> ai.EntityId
     /// Synchronously parses bounded SNBT (`SNBT_ITEM_CUSTOM_DATA` or `SNBT_ITEM_COMPONENTS`), validates
