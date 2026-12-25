@@ -6800,6 +6800,37 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static void testTerrainStrandSubdividerClass(Path clsPath) throws Exception {
+        check(Files.isRegularFile(clsPath), "compiled TerrainStrandSubdivider.class exists: " + clsPath);
+        var cm = java.lang.classfile.ClassFile.of().parse(Files.readAllBytes(clsPath));
+        Set<String> pubStatic = new java.util.HashSet<>();
+        for (var mm : cm.methods()) {
+            int f = mm.flags().flagsMask();
+            if ((f & java.lang.classfile.ClassFile.ACC_PUBLIC) != 0
+                && (f & java.lang.classfile.ClassFile.ACC_STATIC) != 0) {
+                pubStatic.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+            }
+        }
+        for (String req : List.of(
+            "tryAddSubdivided(Lcom/mojang/blaze3d/vertex/SectionBufferBuilder;FFF"
+                + "Lnet/minecraft/client/resources/model/geometry/BakedQuad;"
+                + "Lcom/mojang/blaze3d/vertex/QuadInstance;)Z",
+            "stampAux(J)V",
+            "clearCache()V",
+            "reset()V",
+            "applyResourcePacket(Ljava/nio/ByteBuffer;Lnet/minecraft/client/Minecraft;)Z"
+        )) {
+            check(pubStatic.contains(req), "TerrainStrandSubdivider exports public static " + req);
+        }
+        for (var entry : cm.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                String name = ce.asInternalName();
+                check(!name.startsWith("java/lang/reflect/"),
+                    "TerrainStrandSubdivider must not use reflection: " + name);
+            }
+        }
+    }
+
     /**
      * Executes {@link Mc264Hooks}-patched synthetic {@code ModelBlockRenderer} and
      * {@code SectionBufferBuilder} bytecode (no Minecraft jar required) to verify thread-local
@@ -6819,14 +6850,16 @@ public final class Mc264HooksTest {
         var cdState = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/level/block/state/BlockState");
         var cdModel = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/client/renderer/block/dispatch/BlockStateModel");
         var cdQuad = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/client/resources/model/geometry/BakedQuad");
+        var cdQi = java.lang.constant.ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/QuadInstance");
         var cdBuf = java.lang.constant.ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/ByteBufferBuilder");
         var cdMat = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.TERRAIN_MATERIAL);
+        var cdSub = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.TERRAIN_SUBDIV);
         var cdMbr = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER);
         var cdSbb = java.lang.constant.ClassDesc.ofInternalName(Mc264Hooks.CLS_SECTION_BUFFER_BUILDER);
         var cdIse = java.lang.constant.ClassDesc.ofInternalName("java/lang/IllegalStateException");
 
         Map<String, byte[]> map = new java.util.HashMap<>();
-        for (var cd : List.of(cdOut, cdGetter, cdPos, cdState, cdModel, cdQuad)) {
+        for (var cd : List.of(cdOut, cdGetter, cdPos, cdState, cdModel, cdQuad, cdQi)) {
             String bin = cd.packageName() + "." + cd.displayName();
             map.put(bin, cf.build(cd, cb -> {
                 cb.withFlags(pub);
@@ -7018,7 +7051,55 @@ public final class Mc264HooksTest {
             });
         });
 
-        // SectionBufferBuilder stub with private addQuad(BakedQuad,FFFIIJ)V and public addFluidQuad.
+        // TerrainStrandSubdivider stub tracking tryAddSubdivided veto/args and stampAux calls.
+        var trySubDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lcom/mojang/blaze3d/vertex/SectionBufferBuilder;FFF"
+                + "Lnet/minecraft/client/resources/model/geometry/BakedQuad;"
+                + "Lcom/mojang/blaze3d/vertex/QuadInstance;)Z");
+        map.put("com.marrow.mc264.TerrainStrandSubdivider", cf.build(cdSub, cb -> {
+            cb.withFlags(pub);
+            cb.withField("veto", java.lang.constant.ConstantDescs.CD_boolean, pubStatic);
+            cb.withField("tryCalls", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastBuilder", cdObj, pubStatic);
+            cb.withField("lastQuad", cdObj, pubStatic);
+            cb.withField("lastInstance", cdObj, pubStatic);
+            cb.withField("lastX", java.lang.constant.ConstantDescs.CD_float, pubStatic);
+            cb.withField("lastAuxPtr", java.lang.constant.ConstantDescs.CD_long, pubStatic);
+            cb.withField("auxCalls", java.lang.constant.ConstantDescs.CD_int, pubStatic);
+            cb.withField("matPtrAtAux", java.lang.constant.ConstantDescs.CD_long, pubStatic);
+            cb.withMethodBody("tryAddSubdivided", trySubDesc, pubStatic, code -> {
+                code.getstatic(cdSub, "tryCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.iconst_1();
+                code.iadd();
+                code.putstatic(cdSub, "tryCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.aload(0);
+                code.putstatic(cdSub, "lastBuilder", cdObj);
+                code.fload(1);
+                code.putstatic(cdSub, "lastX", java.lang.constant.ConstantDescs.CD_float);
+                code.aload(4);
+                code.putstatic(cdSub, "lastQuad", cdObj);
+                code.aload(5);
+                code.putstatic(cdSub, "lastInstance", cdObj);
+                code.getstatic(cdSub, "veto", java.lang.constant.ConstantDescs.CD_boolean);
+                code.ireturn();
+            });
+            cb.withMethodBody("stampAux", java.lang.constant.MethodTypeDesc.ofDescriptor("(J)V"), pubStatic, code -> {
+                code.lload(0);
+                code.putstatic(cdSub, "lastAuxPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.getstatic(cdMat, "lastPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.putstatic(cdSub, "matPtrAtAux", java.lang.constant.ConstantDescs.CD_long);
+                code.getstatic(cdSub, "auxCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.iconst_1();
+                code.iadd();
+                code.putstatic(cdSub, "auxCalls", java.lang.constant.ConstantDescs.CD_int);
+                code.return_();
+            });
+        }));
+
+        // SectionBufferBuilder stub with public addQuad, private addQuad(BakedQuad,FFFIIJ)V, and public addFluidQuad.
+        String pubAddQuadDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;"
+            + "Lcom/mojang/blaze3d/vertex/QuadInstance;)V";
+        var mtdPubAddQuad = java.lang.constant.MethodTypeDesc.ofDescriptor(pubAddQuadDesc);
         String addQuadDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V";
         String addFluidDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;III)V";
         var mtdAddQuad = java.lang.constant.MethodTypeDesc.ofDescriptor(addQuadDesc);
@@ -7041,6 +7122,18 @@ public final class Mc264HooksTest {
                 code.aload(0);
                 code.lload(9);
                 code.putfield(cdSbb, "storedPtr", java.lang.constant.ConstantDescs.CD_long);
+                code.return_();
+            });
+            cb.withMethodBody("addQuad", mtdPubAddQuad, pub, code -> {
+                code.aload(0);
+                code.aload(4);
+                code.fload(1);
+                code.fload(2);
+                code.fload(3);
+                code.iconst_0();
+                code.iconst_0();
+                code.lconst_0();
+                code.invokevirtual(cdSbb, "addQuad", mtdAddQuad);
                 code.return_();
             });
             cb.withMethodBody("emitBlockQuad",
@@ -7181,6 +7274,35 @@ public final class Mc264HooksTest {
         }
         check(fluidCaught && matCls.getField("active").getInt(null) == 0x8000_0007,
             "addFluidQuad restores outer active tag when reserve throws");
+
+        // Verify stampAux runs immediately after stampFace with exact facePtr, and public addQuad
+        // forwards arguments to tryAddSubdivided and returns early when vetoed.
+        Class<?> subCls = cl.loadClass("com.marrow.mc264.TerrainStrandSubdivider");
+        Class<?> qiCls = cl.loadClass("com.mojang.blaze3d.vertex.QuadInstance");
+        check(subCls.getField("auxCalls").getInt(null) == 2
+                && subCls.getField("lastAuxPtr").getLong(null) == 0x1020L
+                && subCls.getField("matPtrAtAux").getLong(null) == 0x1020L,
+            "stampAux runs after stampFace on both block and fluid quads with exact facePtr");
+        bufCls.getField("fail").setBoolean(buf, false);
+        Object qi = qiCls.getConstructor().newInstance();
+        var pubAdd = sbbCls.getMethod("addQuad", float.class, float.class, float.class, quadCls, qiCls);
+        subCls.getField("veto").setBoolean(null, false);
+        pubAdd.invoke(sbb, 3.5f, 1.0f, 2.0f, q1, qi);
+        check(subCls.getField("tryCalls").getInt(null) == 1
+                && subCls.getField("lastBuilder").get(null) == sbb
+                && subCls.getField("lastX").getFloat(null) == 3.5f
+                && subCls.getField("lastQuad").get(null) == q1
+                && subCls.getField("lastInstance").get(null) == qi
+                && subCls.getField("lastAuxPtr").getLong(null) == 0x1040L
+                && subCls.getField("auxCalls").getInt(null) == 3,
+            "public addQuad passes through to private addQuad when tryAddSubdivided returns false");
+        subCls.getField("veto").setBoolean(null, true);
+        pubAdd.invoke(sbb, 7.0f, 1.0f, 2.0f, q2, qi);
+        check(subCls.getField("tryCalls").getInt(null) == 2
+                && subCls.getField("lastQuad").get(null) == q2
+                && subCls.getField("auxCalls").getInt(null) == 3
+                && bufCls.getField("nextPtr").getLong(buf) == 0x1060L,
+            "public addQuad returns early without reserving when tryAddSubdivided returns true");
     }
 
     public static void main(String[] args) throws Exception {
@@ -7493,6 +7615,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264FluidsClient: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.TERRAIN_MATERIAL.equals(h.targetOwner()),
                     "dedicated server hook must not target TerrainMaterialClassifier: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.TERRAIN_SUBDIV.equals(h.targetOwner()),
+                    "dedicated server hook must not target TerrainStrandSubdivider: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -8514,11 +8638,18 @@ public final class Mc264HooksTest {
                         }
                         check(mbrThrew, "ModelBlockRenderer missing tesselateBlock fails closed");
                     } else if (Mc264Hooks.CLS_SECTION_BUFFER_BUILDER.equals(internal)) {
+                        String pubAddQuadDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;"
+                            + "Lcom/mojang/blaze3d/vertex/QuadInstance;)V";
                         String addQuadDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V";
                         String addFluidDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;III)V";
+                        var paqInv = methodInvokes(patched, "addQuad", pubAddQuadDesc);
+                        check(paqInv.contains(Mc264Hooks.TERRAIN_SUBDIV + ".tryAddSubdivided"),
+                            "patched 26.4.1 SectionBufferBuilder public addQuad calls tryAddSubdivided: " + paqInv);
                         var aqInv = methodInvokes(patched, "addQuad", addQuadDesc);
                         check(aqInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".stampFace"),
                             "patched 26.4.1 SectionBufferBuilder.addQuad calls stampFace: " + aqInv);
+                        check(aqInv.contains(Mc264Hooks.TERRAIN_SUBDIV + ".stampAux"),
+                            "patched 26.4.1 SectionBufferBuilder.addQuad calls stampAux: " + aqInv);
                         var afInv = methodInvokes(patched, "addFluidQuad", addFluidDesc);
                         check(afInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".beginRigid")
                                 && afInv.contains(Mc264Hooks.TERRAIN_MATERIAL + ".endBlock"),
@@ -8541,9 +8672,14 @@ public final class Mc264HooksTest {
                         check(chained != null && sbbChainErrs.isEmpty(),
                             "SectionBufferBuilder chains cleanly with Mc264TerrainHooks: " + sbbChainErrs);
                         check(methodInvokes(chained, "addQuad", addQuadDesc)
-                                .contains(Mc264Hooks.TERRAIN_MATERIAL + ".stampFace"),
-                            "chained SectionBufferBuilder retains stampFace");
+                                .contains(Mc264Hooks.TERRAIN_MATERIAL + ".stampFace")
+                                && methodInvokes(chained, "addQuad", addQuadDesc)
+                                .contains(Mc264Hooks.TERRAIN_SUBDIV + ".stampAux")
+                                && methodInvokes(chained, "addQuad", pubAddQuadDesc)
+                                .contains(Mc264Hooks.TERRAIN_SUBDIV + ".tryAddSubdivided"),
+                            "chained SectionBufferBuilder retains stampFace, stampAux, and tryAddSubdivided");
                         for (String[] missing : new String[][] {
+                            { "addQuad", pubAddQuadDesc },
                             { "addQuad", addQuadDesc },
                             { "addFluidQuad", addFluidDesc }
                         }) {
@@ -9219,6 +9355,7 @@ public final class Mc264HooksTest {
             check(helperCallsBoot, "Mc264Adapter.verifyMc264Hooks delegates to Boot.requireMc264HooksHealthy");
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
             testTerrainMaterialClassifierClass(adapterClass.resolveSibling("TerrainMaterialClassifier.class"));
+            testTerrainStrandSubdividerClass(adapterClass.resolveSibling("TerrainStrandSubdivider.class"));
             testMetalPrimitiveTopology(
                 adapterClass.resolveSibling("metal").resolve("MetalBackend$MetalDeviceBackend.class"));
         }

@@ -1098,6 +1098,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_menu_actions_clear(mut b_sl7[0u64])
     rt_audio_close_all(mut b_sl7[0u64], true)
     rt_lod_clear_all(mut b_sl7[0u64], true)
+    rt_terrain_subdiv_clear_all(mut b_sl7[0u64].lod.terrain_subdiv, true)
     rt_gpu_stream_clear_all(mut b_sl7[0u64], true)
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_hud_phase_clear_all_controls(mut b_sl7[0u64])
@@ -6897,6 +6898,8 @@ priv fn svc_dispatch_gpu(
         rt_dispatch_gpu_wearables(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_gpu_stream_op(op) {
         rt_svc_dispatch_gpu_stream(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_GPU_SET_TERRAIN_SUBDIVISION {
+        rt_svc_dispatch_gpu_terrain_subdiv(bh, mod_slot, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

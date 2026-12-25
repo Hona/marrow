@@ -47,6 +47,7 @@ public final class Mc264Hooks {
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String MIMIC_MODELS = "com/marrow/mc264/Mc264MimicModels";
     public static final String TERRAIN_MATERIAL = "com/marrow/mc264/TerrainMaterialClassifier";
+    public static final String TERRAIN_SUBDIV = "com/marrow/mc264/TerrainStrandSubdivider";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
@@ -4008,37 +4009,82 @@ public final class Mc264Hooks {
     }
 
     /**
-     * Stamps {@code packedData2.z} ({@code facePtr + 24}) inside
-     * {@code SectionBufferBuilder.addQuad(BakedQuad, float, float, float, int, int, long)} right
-     * after {@code ByteBufferBuilder.reserve(int)}, and scopes {@code addFluidQuad} to
-     * {@code TAG_RIGID} so fluid and other direct non-block faces never inherit stale memory or
-     * an active block tag. Leaves {@code packedData2.w} ({@code facePtr + 28}) untouched.
+     * Hooks {@code SectionBufferBuilder} for per-face terrain metadata and opt-in quad subdivision:
+     * <ul>
+     *   <li>Head of {@code public addQuad(float, float, float, BakedQuad, QuadInstance)} calls
+     *       {@code TerrainStrandSubdivider.tryAddSubdivided} and returns early when subdivided.</li>
+     *   <li>Inside {@code private addQuad(BakedQuad, float, float, float, int, int, long)} right
+     *       after {@code ByteBufferBuilder.reserve(int)}, stamps {@code packedData2.z}
+     *       ({@code facePtr + 24}) via {@code TerrainMaterialClassifier.stampFace} and then calls
+     *       {@code TerrainStrandSubdivider.stampAux} (no-op when disabled; writes {@code auxBits}
+     *       or {@code 0} to {@code packedData2.w} at {@code facePtr + 28} while enabled).</li>
+     *   <li>Scopes {@code addFluidQuad} to {@code TAG_RIGID} so fluid and other direct non-block
+     *       faces never inherit stale memory or an active block tag.</li>
+     * </ul>
      */
     private static byte[] patchSectionBufferBuilderMaterial(byte[] classBytes, ClassHierarchyResolver resolver) {
+        String pubAddQuadDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;"
+            + "Lcom/mojang/blaze3d/vertex/QuadInstance;)V";
         String addQuadDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V";
         String addFluidDesc = "(FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;III)V";
-        boolean addQuadDone = methodCalls(classBytes, "addQuad", addQuadDesc, TERRAIN_MATERIAL, "stampFace");
+        boolean pubAddQuadDone = methodCalls(classBytes, "addQuad", pubAddQuadDesc, TERRAIN_SUBDIV, "tryAddSubdivided");
+        boolean stampFaceDone = methodCalls(classBytes, "addQuad", addQuadDesc, TERRAIN_MATERIAL, "stampFace");
+        boolean stampAuxDone = methodCalls(classBytes, "addQuad", addQuadDesc, TERRAIN_SUBDIV, "stampAux");
+        boolean addQuadDone = stampFaceDone && stampAuxDone;
         boolean addFluidDone = methodCalls(classBytes, "addFluidQuad", addFluidDesc, TERRAIN_MATERIAL, "beginRigid");
-        if (addQuadDone && addFluidDone) {
+        if (pubAddQuadDone && addQuadDone && addFluidDone) {
             return null;
         }
         var cdMat = java.lang.constant.ClassDesc.ofInternalName(TERRAIN_MATERIAL);
+        var cdSub = java.lang.constant.ClassDesc.ofInternalName(TERRAIN_SUBDIV);
+        var trySubdivDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lcom/mojang/blaze3d/vertex/SectionBufferBuilder;FFF"
+                + "Lnet/minecraft/client/resources/model/geometry/BakedQuad;"
+                + "Lcom/mojang/blaze3d/vertex/QuadInstance;)Z");
         var stampDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
             "(JLnet/minecraft/client/resources/model/geometry/BakedQuad;)V");
+        var stampAuxDesc = java.lang.constant.MethodTypeDesc.ofDescriptor("(J)V");
         var beginRigidDesc = java.lang.constant.MethodTypeDesc.ofDescriptor("()I");
         ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
         var cf = java.lang.classfile.ClassFile.of(
             java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
         var model = cf.parse(classBytes);
-        boolean[] matched = { addQuadDone, addQuadDone, addFluidDone };
+        boolean[] matched = { addQuadDone, addQuadDone, addFluidDone, pubAddQuadDone };
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof java.lang.classfile.MethodModel mm && mm.code().isPresent()) {
                 String name = mm.methodName().stringValue();
                 String desc = mm.methodType().stringValue();
+                if (!pubAddQuadDone && "addQuad".equals(name) && pubAddQuadDesc.equals(desc)) {
+                    matched[3] = true;
+                    cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                        new java.lang.classfile.CodeTransform() {
+                            @Override
+                            public void atStart(java.lang.classfile.CodeBuilder code) {
+                                var cont = code.newLabel();
+                                code.aload(0);
+                                code.fload(1);
+                                code.fload(2);
+                                code.fload(3);
+                                code.aload(4);
+                                code.aload(5);
+                                code.invokestatic(cdSub, "tryAddSubdivided", trySubdivDesc);
+                                code.ifeq(cont);
+                                code.return_();
+                                code.labelBinding(cont);
+                            }
+
+                            @Override
+                            public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                    return;
+                }
                 if (!addQuadDone && "addQuad".equals(name) && addQuadDesc.equals(desc)) {
                     matched[0] = true;
                     cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode((code, el) -> {
                         if (!matched[1]
+                            && !stampFaceDone
                             && el instanceof java.lang.classfile.instruction.InvokeInstruction inv
                             && "com/mojang/blaze3d/vertex/ByteBufferBuilder".equals(inv.owner().asInternalName())
                             && "reserve".equals(inv.name().stringValue())
@@ -4048,6 +4094,22 @@ public final class Mc264Hooks {
                             code.dup2();
                             code.aload(1);
                             code.invokestatic(cdMat, "stampFace", stampDesc);
+                            if (!stampAuxDone) {
+                                code.dup2();
+                                code.invokestatic(cdSub, "stampAux", stampAuxDesc);
+                            }
+                            return;
+                        }
+                        if (!matched[1]
+                            && stampFaceDone
+                            && !stampAuxDone
+                            && el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && TERRAIN_MATERIAL.equals(inv.owner().asInternalName())
+                            && "stampFace".equals(inv.name().stringValue())) {
+                            matched[1] = true;
+                            code.with(el);
+                            code.dup2();
+                            code.invokestatic(cdSub, "stampAux", stampAuxDesc);
                             return;
                         }
                         code.with(el);
@@ -4063,10 +4125,11 @@ public final class Mc264Hooks {
             }
             cb.with(ce);
         });
-        if (!matched[0] || !matched[1] || !matched[2]) {
+        if (!matched[0] || !matched[1] || !matched[2] || !matched[3]) {
             throw new IllegalStateException(
                 "Mc264Hooks: missing anchor in " + CLS_SECTION_BUFFER_BUILDER
-                    + " (addQuad=" + matched[0] + ", reserve=" + matched[1] + ", addFluidQuad=" + matched[2] + ")");
+                    + " (addQuad=" + matched[0] + ", reserve=" + matched[1]
+                    + ", addFluidQuad=" + matched[2] + ", pubAddQuad=" + matched[3] + ")");
         }
         return out;
     }

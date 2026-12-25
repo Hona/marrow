@@ -171,6 +171,8 @@ pub struct LodBridgeState {
     pub pose: EntityPoseBridgeState
     /// Per-slot mimic/material override ownership and pending-clear tracking.
     pub mimic: MimicBridgeState
+    /// Per-slot opt-in terrain quad subdivision class masks (`MRHI_RES_TERRAIN_SUBDIV`).
+    pub terrain_subdiv: TerrainSubdivBridgeState
 }
 
 /// Creates an empty `LodBridgeState` with zero heap allocations.
@@ -212,6 +214,7 @@ pub fn rt_lod_state_new() -> LodBridgeState {
         wr_budget: rt_world_render_budget_new(),
         pose: rt_pose_state_new(),
         mimic: rt_mimic_state_new(),
+        terrain_subdiv: rt_terrain_subdiv_state_new(),
     }
 }
 
@@ -722,6 +725,7 @@ pub fn rt_lod_clear_slot(mut b: HostBridge, slot: u32) -> u32 {
     rt_cam_clear_slot(mut b, slot)
     rt_pose_clear_slot(mut b, slot)
     rt_mimic_clear_slot(mut b.lod.mimic, slot)
+    rt_terrain_subdiv_clear_slot(mut b.lod.terrain_subdiv, slot)
     removed
 }
 
@@ -762,7 +766,7 @@ pub fn rt_lod_clear_all(mut b: HostBridge, emit_host_clear: bool) {
 /// Flushes any pending `MLD1_OP_CLEAR_ALL` / `MLD1_OP_CLEAR_MOD` records onto `marrow.lod_cmd_ring`.
 /// Returns the number of records pushed.
 pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
-    let pushed: u64 = rt_flush_pending_atmo(mut b) + rt_flush_pending_cam(mut b) + rt_flush_pending_pose(mut b) + rt_flush_pending_mimic(mut b) + rt_flush_pending_gpu_stream_deletes(mut b)
+    let pushed: u64 = rt_flush_pending_atmo(mut b) + rt_flush_pending_cam(mut b) + rt_flush_pending_pose(mut b) + rt_flush_pending_mimic(mut b) + rt_flush_pending_gpu_stream_deletes(mut b) + rt_flush_pending_terrain_subdiv(mut b)
     if !lod_has_pending_clears(b.lod) && !b.lod.pending_seam_sync {
         return pushed
     }

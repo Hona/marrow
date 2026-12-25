@@ -1,0 +1,154 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ts_check_valid_no_alloc(mask: u32) -> bool {
+    terrain_subdiv_mask_valid(mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ts_check_effective_no_alloc(st: SimTerrainSubdiv) -> u32 {
+    sim_terrain_subdiv_effective(st)
+}
+
+test "terrain_subdiv constants match TerrainMaterialClassifier and reject rigid/leaves/ground_cover" {
+    assert TERRAIN_SUBDIV_NONE == 0u32
+    assert TERRAIN_SUBDIV_GRASS_FOLIAGE == 2u32
+    assert TERRAIN_SUBDIV_FLOWER == 4u32
+    assert TERRAIN_SUBDIV_TALL_PLANT == 8u32
+    assert TERRAIN_SUBDIV_CROP == 16u32
+    assert TERRAIN_SUBDIV_SAPLING == 32u32
+    assert TERRAIN_SUBDIV_POTTED_PLANT == 64u32
+    assert TERRAIN_SUBDIV_HANGING == 256u32
+    assert TERRAIN_SUBDIV_UNDERWATER == 1024u32
+    assert (TERRAIN_SUBDIV_MULTI_BLADE & TERRAIN_SUBDIV_SINGLE_STEM) == 0u32
+    assert TERRAIN_SUBDIV_FOLIAGE == 0x057Eu32
+    assert TERRAIN_SUBDIV_VALID_MASK == 0x057Eu32
+
+    assert ts_check_valid_no_alloc(TERRAIN_SUBDIV_NONE)
+    assert ts_check_valid_no_alloc(TERRAIN_SUBDIV_FOLIAGE)
+    assert ts_check_valid_no_alloc(TERRAIN_SUBDIV_GRASS_FOLIAGE | TERRAIN_SUBDIV_FLOWER)
+    // MAT_RIGID (0), MAT_LEAVES (7), MAT_GROUND_COVER (9), and reserved bits (11..31) are rejected.
+    assert !ts_check_valid_no_alloc(1u32 << 0u32)
+    assert !ts_check_valid_no_alloc(1u32 << 7u32)
+    assert !ts_check_valid_no_alloc(1u32 << 9u32)
+    assert !ts_check_valid_no_alloc(1u32 << 11u32)
+    assert !ts_check_valid_no_alloc(1u32 << 31u32)
+    assert !ts_check_valid_no_alloc(TERRAIN_SUBDIV_FOLIAGE | (1u32 << 7u32))
+}
+
+test "SimHost OR-composes Gpu.set_terrain_subdivision per slot and tracks rebuilds" {
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+
+    provide { SimHost(sh) } {
+        // Invalid masks fail closed without mutating state or triggering a rebuild.
+        assert !Gpu.set_terrain_subdivision(1u32 << 0u32)
+        assert !Gpu.set_terrain_subdivision(1u32 << 7u32)
+        assert !Gpu.set_terrain_subdivision(1u32 << 9u32)
+        assert !Gpu.set_terrain_subdivision(0xFFFF_FFFFu32)
+        // Setting 0 when already 0 succeeds with no rebuild.
+        assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_NONE)
+        assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_GRASS_FOLIAGE | TERRAIN_SUBDIV_CROP)
+        // Repeating the same mask is a no-op (no extra rebuild).
+        assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_GRASS_FOLIAGE | TERRAIN_SUBDIV_CROP)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.terrain_subdiv_mask == (TERRAIN_SUBDIV_GRASS_FOLIAGE | TERRAIN_SUBDIV_CROP)
+        assert ts_check_effective_no_alloc(st.terrain_subdiv) == st.terrain_subdiv_mask
+        assert st.terrain_subdiv_rebuilds == 1u32
+        st.active_mod_slot = 3u16
+    })
+
+    provide { SimHost(sh) } {
+        // Overlapping subset from slot 3 does not change the effective mask.
+        assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_CROP)
+        // Adding FLOWER changes the effective mask.
+        assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_CROP | TERRAIN_SUBDIV_FLOWER)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        let want: u32 = TERRAIN_SUBDIV_GRASS_FOLIAGE | TERRAIN_SUBDIV_CROP | TERRAIN_SUBDIV_FLOWER
+        assert st.terrain_subdiv_mask == want
+        assert st.terrain_subdiv_rebuilds == 2u32
+        // Resetting slot 0 keeps slot 3's CROP | FLOWER active.
+        sim_terrain_subdiv_reset_slot(mut st, 0u32)
+        assert st.terrain_subdiv_mask == (TERRAIN_SUBDIV_CROP | TERRAIN_SUBDIV_FLOWER)
+        assert st.terrain_subdiv_rebuilds == 3u32
+        // Resetting untouched slot 9 is a no-op.
+        sim_terrain_subdiv_reset_slot(mut st, 9u32)
+        assert st.terrain_subdiv_rebuilds == 3u32
+        // Out-of-range slot fails closed.
+        assert !sim_terrain_subdiv_set(mut st.terrain_subdiv, abi_vtable.BMOD_MAX_MOD_SLOTS, TERRAIN_SUBDIV_FOLIAGE)
+    })
+
+    provide { SimHost(sh) } {
+        assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_NONE)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.terrain_subdiv_mask == 0u32
+        assert st.terrain_subdiv.slots.is_empty()
+        assert st.terrain_subdiv_rebuilds == 4u32
+    })
+}
+
+priv struct TerrainSubdivMockState {
+    priv calls: u32
+    priv last_mask: u32
+    priv deny: bool
+}
+
+priv layer TerrainSubdivMockInvoker(ms: std.sync.Shared<std.sync.Mutex<TerrainSubdivMockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU || op != OP_GPU_SET_TERRAIN_SUBDIVISION {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if in_bytes.len() != SET_TERRAIN_SUBDIV_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let mask: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let denied: bool = std.sync.Shared.with_mutex<TerrainSubdivMockState, bool>(ms, |mut st: TerrainSubdivMockState| -> bool {
+            st.calls += 1u32
+            st.last_mask = mask
+            st.deny
+        })
+        if denied {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        out_buf[0u64] = 1u8
+        1i32
+    }
+}
+
+test "BmodGpuLayer.set_terrain_subdivision gates on SVC_BIT_GPU and validates mask" {
+    let ctx_ok: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms = std.sync.Shared.new_mutex<TerrainSubdivMockState>(TerrainSubdivMockState {
+        calls: 0u32,
+        last_mask: 0xFFFF_FFFFu32,
+        deny: false,
+    })
+    defer std.sync.Shared.release_mutex<TerrainSubdivMockState>(move ms)
+
+    provide { VtableInvoker = TerrainSubdivMockInvoker(ms) } {
+        provide { Gpu = BmodGpuLayer(ctx_no) } {
+            assert !Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_FOLIAGE)
+        }
+        std.sync.Shared.with_mutex<TerrainSubdivMockState, ()>(ms, |mut st: TerrainSubdivMockState| {
+            assert st.calls == 0u32
+        })
+        provide { Gpu = BmodGpuLayer(ctx_ok) } {
+            assert !Gpu.set_terrain_subdivision(1u32 << 0u32)
+            assert !Gpu.set_terrain_subdivision(1u32 << 7u32)
+            assert !Gpu.set_terrain_subdivision(1u32 << 9u32)
+            assert Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_FOLIAGE)
+        }
+        std.sync.Shared.with_mutex<TerrainSubdivMockState, ()>(ms, |mut st: TerrainSubdivMockState| {
+            assert st.calls == 1u32
+            assert st.last_mask == TERRAIN_SUBDIV_FOLIAGE
+            st.deny = true
+        })
+        provide { Gpu = BmodGpuLayer(ctx_ok) } {
+            assert !Gpu.set_terrain_subdivision(TERRAIN_SUBDIV_NONE)
+        }
+    }
+}

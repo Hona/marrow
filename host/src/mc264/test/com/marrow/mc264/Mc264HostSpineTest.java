@@ -115,6 +115,7 @@ public final class Mc264HostSpineTest {
 
     public static void main(String[] args) throws Exception {
         TerrainMaterialPureChecks.runAll();
+        TerrainSubdivPureChecks.runAll();
         if (!hasRuntimeResources(REQUIRED_NET_RESOURCES)) {
             System.out.println(
                 "[Mc264HostSpineTest] SKIPPED runtime checks (" + passed + " pure checks passed): compile-only MARROW_MC264_CP (set MARROW_MC264_RUNTIME_CP for netty-codec/logging)"
@@ -993,6 +994,533 @@ public final class Mc264HostSpineTest {
                 }
             }
             return n;
+        }
+    }
+
+    /** Compile-only-safe checks for {@link TerrainStrandSubdivider} (no Netty/SLF4J/LWJGL/Bootstrap). */
+    private static final class TerrainSubdivPureChecks {
+        private TerrainSubdivPureChecks() {}
+
+        static void runAll() throws Exception {
+            TerrainStrandSubdivider.reset();
+            try {
+                testConstantsAndAuxLayout();
+                testQuantizationAndTangents();
+                testClassificationAndHorizontalSkip();
+                testValleyDetection();
+                testBuildSubQuadsAndFrontBackStability();
+                testInterpolationAndDisabledFastPath();
+                testBoundedCacheAndSinkLifecycle();
+            } finally {
+                TerrainStrandSubdivider.reset();
+            }
+        }
+
+        private static void testConstantsAndAuxLayout() {
+            check(TerrainStrandSubdivider.AUX_FORMAT_VERSION == 1, "AUX_FORMAT_VERSION == 1");
+            check(TerrainStrandSubdivider.FACE_AUX_OFFSET == 28L, "subdiv FACE_AUX_OFFSET == 28");
+            check(TerrainStrandSubdivider.VALID_CLASS_MASK == 0x057E, "VALID_CLASS_MASK == 0x057E");
+            check((TerrainStrandSubdivider.VALID_CLASS_MASK & (1 << TerrainMaterialClassifier.MAT_RIGID)) == 0,
+                "VALID_CLASS_MASK excludes MAT_RIGID");
+            check((TerrainStrandSubdivider.VALID_CLASS_MASK & (1 << TerrainMaterialClassifier.MAT_LEAVES)) == 0,
+                "VALID_CLASS_MASK excludes MAT_LEAVES");
+            check((TerrainStrandSubdivider.VALID_CLASS_MASK & (1 << TerrainMaterialClassifier.MAT_GROUND_COVER)) == 0,
+                "VALID_CLASS_MASK excludes MAT_GROUND_COVER");
+            check(!TerrainStrandSubdivider.hasStrand(0), "0 has no FLAG_HAS_STRAND");
+            check(!TerrainStrandSubdivider.hasStrand(0x7FFF_FFFF), "0x7FFFFFFF has no FLAG_HAS_STRAND");
+
+            int[] masks = {
+                TerrainStrandSubdivider.CENTER_X_MASK,
+                TerrainStrandSubdivider.CENTER_Z_MASK,
+                TerrainStrandSubdivider.TANGENT_MASK,
+                TerrainStrandSubdivider.STRAND_IDX_MASK,
+                TerrainStrandSubdivider.U_MIN_MASK,
+                TerrainStrandSubdivider.U_MAX_MASK,
+                TerrainStrandSubdivider.TOP_ROW_MASK,
+                TerrainStrandSubdivider.FLAG_SUBDIVIDED_VERT,
+                TerrainStrandSubdivider.FLAG_OPEN_EDGES,
+                TerrainStrandSubdivider.FLAG_MULTI_STRAND,
+                TerrainStrandSubdivider.FLAG_HAS_STRAND
+            };
+            int union = 0;
+            for (int i = 0; i < masks.length; i++) {
+                check(masks[i] != 0, "aux mask " + i + " non-zero");
+                check((union & masks[i]) == 0, "aux mask " + i + " disjoint from prior masks");
+                union |= masks[i];
+            }
+            check(union == 0xFFFF_FFFF, "aux masks cover all 32 bits exactly: 0x" + Integer.toHexString(union));
+
+            int full = TerrainStrandSubdivider.packAux(31, 31, 7, 7, 0, 16, 15,
+                TerrainStrandSubdivider.ALL_FLAGS_MASK);
+            check(TerrainStrandSubdivider.hasStrand(full), "full hasStrand");
+            check(TerrainStrandSubdivider.unpackCenterX(full) == 31, "full centerX");
+            check(TerrainStrandSubdivider.unpackCenterZ(full) == 31, "full centerZ");
+            check(TerrainStrandSubdivider.unpackTangentIdx(full) == 7, "full tangentIdx");
+            check(TerrainStrandSubdivider.unpackStrandIdx(full) == 7, "full strandIdx");
+            check(TerrainStrandSubdivider.unpackUMin(full) == 0, "full uMin");
+            check(TerrainStrandSubdivider.unpackUMax(full) == 16, "full uMax");
+            check(TerrainStrandSubdivider.unpackTopRow(full) == 15, "full topRow");
+            check(TerrainStrandSubdivider.unpackFlags(full) == TerrainStrandSubdivider.ALL_FLAGS_MASK, "full flags");
+
+            int sample = TerrainStrandSubdivider.packAux(5, 23, 2, 4, 3, 11, 6,
+                TerrainStrandSubdivider.FLAG_MULTI_STRAND | TerrainStrandSubdivider.FLAG_OPEN_EDGES);
+            check(TerrainStrandSubdivider.unpackCenterX(sample) == 5
+                    && TerrainStrandSubdivider.unpackCenterZ(sample) == 23
+                    && TerrainStrandSubdivider.unpackTangentIdx(sample) == 2
+                    && TerrainStrandSubdivider.unpackStrandIdx(sample) == 4
+                    && TerrainStrandSubdivider.unpackUMin(sample) == 3
+                    && TerrainStrandSubdivider.unpackUMax(sample) == 11
+                    && TerrainStrandSubdivider.unpackTopRow(sample) == 6
+                    && TerrainStrandSubdivider.unpackFlags(sample)
+                        == (TerrainStrandSubdivider.FLAG_MULTI_STRAND | TerrainStrandSubdivider.FLAG_OPEN_EDGES),
+                "sample auxBits round-trip");
+
+            // Clamping and unknown flag stripping (including uMax <= uMin -> uMin + 1).
+            int clamped = TerrainStrandSubdivider.packAux(-4, 99, 10, 12, 15, 10, 99, 0x0FFF_FFFF);
+            check(TerrainStrandSubdivider.unpackCenterX(clamped) == 0
+                    && TerrainStrandSubdivider.unpackCenterZ(clamped) == 31
+                    && TerrainStrandSubdivider.unpackTangentIdx(clamped) == 2
+                    && TerrainStrandSubdivider.unpackStrandIdx(clamped) == 7
+                    && TerrainStrandSubdivider.unpackUMin(clamped) == 15
+                    && TerrainStrandSubdivider.unpackUMax(clamped) == 16
+                    && TerrainStrandSubdivider.unpackTopRow(clamped) == 15
+                    && TerrainStrandSubdivider.unpackFlags(clamped) == 0,
+                "clamped auxBits and stripped unknown flags");
+        }
+
+        private static void testQuantizationAndTangents() {
+            check(TerrainStrandSubdivider.quantizeCenter(0.0f) == 0, "qCenter 0");
+            check(TerrainStrandSubdivider.quantizeCenter(1.0f) == 31, "qCenter 1");
+            check(TerrainStrandSubdivider.quantizeCenter(-0.5f) == 0, "qCenter neg");
+            check(TerrainStrandSubdivider.quantizeCenter(2.5f) == 31, "qCenter >1");
+            check(TerrainStrandSubdivider.quantizeCenter(Float.NaN) == 0, "qCenter NaN");
+            check(TerrainStrandSubdivider.quantizeCenter(Float.POSITIVE_INFINITY) == 0, "qCenter Inf");
+
+            for (int k = 0; k < 8; k++) {
+                double ang = k * (Math.PI / 8.0);
+                float tx = (float) Math.cos(ang);
+                float tz = (float) Math.sin(ang);
+                int fwd = TerrainStrandSubdivider.quantizeTangent(tx, tz);
+                int rev = TerrainStrandSubdivider.quantizeTangent(-tx, -tz);
+                check(fwd == k && rev == k, "tangent " + k + " fwd=" + fwd + " rev=" + rev);
+                boolean ff = TerrainStrandSubdivider.isCanonicalTangentFlipped(tx, tz, fwd);
+                boolean fr = TerrainStrandSubdivider.isCanonicalTangentFlipped(-tx, -tz, rev);
+                check(!ff && fr, "tangent " + k + " opposite flip parity");
+            }
+            // Near-pi wraparound around +X / -X must still agree and have opposite flip parity.
+            int w1 = TerrainStrandSubdivider.quantizeTangent(-1.0f, 1.0e-3f);
+            int w2 = TerrainStrandSubdivider.quantizeTangent(1.0f, -1.0e-3f);
+            check(w1 == 0 && w2 == 0, "near-pi tangent wraps to 0");
+            check(TerrainStrandSubdivider.isCanonicalTangentFlipped(-1.0f, 1.0e-3f, w1)
+                    != TerrainStrandSubdivider.isCanonicalTangentFlipped(1.0f, -1.0e-3f, w2),
+                "near-pi wrap keeps opposite flip parity");
+        }
+
+        private static void testClassificationAndHorizontalSkip() {
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_FLOWER, "minecraft", "block/poppy"),
+                "MAT_FLOWER single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_SAPLING, "minecraft", "block/oak_sapling"),
+                "MAT_SAPLING single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_POTTED_PLANT, "minecraft", "block/short_grass"),
+                "MAT_POTTED_PLANT single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_GRASS_FOLIAGE, "minecraft", "block/fern"),
+                "fern single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_TALL_PLANT, "minecraft", "block/large_fern_top"),
+                "large_fern_top single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_GRASS_FOLIAGE, "mymod", "block/giant_fern"),
+                "modded *_fern single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_TALL_PLANT, "minecraft", "block/sunflower_top"),
+                "sunflower single-stem");
+            check(TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_GRASS_FOLIAGE, "minecraft", "block/red_mushroom"),
+                "mushroom single-stem");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_GRASS_FOLIAGE, "minecraft", "block/short_grass"),
+                "short_grass multi-blade");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_CROP, "minecraft", "block/wheat_stage7"),
+                "wheat multi-blade");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_TALL_PLANT, "minecraft", "block/sugar_cane"),
+                "sugar_cane multi-blade");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_UNDERWATER, "minecraft", "block/seagrass"),
+                "seagrass multi-blade");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_UNDERWATER, "minecraft", "block/kelp"),
+                "kelp multi-blade");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_HANGING, "minecraft", "block/vine"),
+                "vine multi-blade");
+            check(!TerrainStrandSubdivider.isSingleStem(TerrainMaterialClassifier.MAT_GRASS_FOLIAGE, "mymod", "block/meadow_grass"),
+                "modded grass multi-blade");
+
+            // Note: Direction.<clinit> loads commons-lang3 (absent on 18-jar compile-only CP);
+            // Direction.UP/DOWN/SOUTH enum checks run in BootstrapRunner (4d/4e).
+            var flatNorth = makeUvQuad(0, 0.5f, 0, 0, 0.5f, 1, 1, 0.5f, 1, 1, 0.5f, 0, 0, 0, 0, 1, 1, 1, 1, 0,
+                null, null);
+            var shallowTilt = makeUvQuad(0, 0.2f, 0, 0, 0.0f, 1, 1, 0.0f, 1, 1, 0.2f, 0, 0, 0, 0, 1, 1, 1, 1, 0,
+                null, null);
+            var degen = makeUvQuad(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0,
+                null, null);
+            var vert = makeUvQuad(0, 1, 0.5f, 0, 0, 0.5f, 1, 0, 0.5f, 1, 1, 0.5f, 0, 0, 0, 1, 1, 1, 1, 0,
+                null, null);
+            var diag = makeUvQuad(0.05f, 1, 0.05f, 0.05f, 0, 0.05f, 0.95f, 0, 0.95f, 0.95f, 1, 0.95f,
+                0, 0, 0, 1, 1, 1, 1, 0, null, null);
+            check(TerrainStrandSubdivider.isHorizontalQuad(null), "null isHorizontal");
+            check(TerrainStrandSubdivider.isHorizontalQuad(flatNorth), "flat |ny| skipped");
+            check(TerrainStrandSubdivider.isHorizontalQuad(shallowTilt), "shallow |ny|-dominant skipped");
+            check(TerrainStrandSubdivider.isHorizontalQuad(degen), "degenerate skipped");
+            check(!TerrainStrandSubdivider.isHorizontalQuad(vert), "vertical SOUTH kept");
+            check(!TerrainStrandSubdivider.isHorizontalQuad(diag), "45-deg diagonal kept");
+        }
+
+        private static void testValleyDetection() {
+            int[] empty = new int[16];
+            check(TerrainStrandSubdivider.detectStrands(empty, 0, 16, 0, 16, false, false).length == 0,
+                "all-transparent -> 0 strands");
+
+            // 3 blades separated by 100% transparent columns: [1,4), [6,9), [12,15).
+            int[] three = new int[16];
+            int bits3 = cols(1, 4) | cols(6, 9) | cols(12, 15);
+            java.util.Arrays.fill(three, bits3);
+            int[] s3 = TerrainStrandSubdivider.detectStrands(three, 0, 16, 0, 16, false, false);
+            check(s3.length == 3
+                    && spanEq(s3[0], 1, 4) && spanEq(s3[1], 6, 9) && spanEq(s3[2], 12, 15),
+                "3 transparent-gap blades exact");
+            int[] s3Stem = TerrainStrandSubdivider.detectStrands(three, 0, 16, 0, 16, true, false);
+            check(s3Stem.length == 1 && spanEq(s3Stem[0], 1, 15), "singleStem keeps 1 span [1,15)");
+
+            // Sugar-cane-like 4 stalks with non-adjacent 1px leaf nubs (zero-adjacency seams at 4, 8, 12).
+            int[] cane = new int[16];
+            int stalks = cols(1, 3) | cols(5, 7) | cols(9, 11) | cols(13, 15);
+            java.util.Arrays.fill(cane, stalks);
+            cane[2] |= (1 << 0) | (1 << 3) | (1 << 7) | (1 << 11) | (1 << 15);
+            cane[10] |= (1 << 4) | (1 << 8) | (1 << 12);
+            int[] sc = TerrainStrandSubdivider.detectStrands(cane, 0, 16, 0, 16, false, false);
+            check(sc.length == 4
+                    && spanEq(sc[0], 0, 4) && spanEq(sc[1], 4, 8)
+                    && spanEq(sc[2], 8, 12) && spanEq(sc[3], 12, 16),
+                "sugar-cane zero-seam split -> 4 exact stalks");
+
+            // Grounded clump touching in bottom 4 root rows (12..15), split by valley at col 8 in upper 12 rows.
+            int[] grounded = new int[16];
+            for (int r = 0; r < 12; r++) {
+                grounded[r] = cols(1, 7) | cols(9, 15);
+            }
+            for (int r = 12; r < 16; r++) {
+                grounded[r] = cols(1, 15);
+            }
+            int[] sg = TerrainStrandSubdivider.detectStrands(grounded, 0, 16, 0, 16, false, false);
+            check(sg.length == 2 && (sg[0] & 0xFF) == 1 && ((sg[1] >>> 8) & 0xFF) == 15,
+                "grounded tip-valley split -> 2 strands, got " + sg.length);
+
+            // Hanging clump touching in top 4 anchor rows (0..3), split in bottom 12 rows.
+            int[] hanging = new int[16];
+            for (int r = 0; r < 4; r++) {
+                hanging[r] = cols(1, 15);
+            }
+            for (int r = 4; r < 16; r++) {
+                hanging[r] = cols(1, 7) | cols(9, 15);
+            }
+            int[] sh = TerrainStrandSubdivider.detectStrands(hanging, 0, 16, 0, 16, false, true);
+            check(sh.length == 2, "hanging tip-valley split -> 2 strands, got " + sh.length);
+
+            // 8 alternating 1px blades stays <= MAX_STRANDS (8).
+            int[] alt = new int[16];
+            java.util.Arrays.fill(alt, 0x5555);
+            int[] sa = TerrainStrandSubdivider.detectStrands(alt, 0, 16, 0, 16, false, false);
+            check(sa.length == 8 && sa.length <= TerrainStrandSubdivider.MAX_STRANDS,
+                "alternating 1px blades capped at <= 8, got " + sa.length);
+        }
+
+        private static void testBuildSubQuadsAndFrontBackStability() {
+            // Blade A: cols [1, 5), rows [0, 16) (tall -> 3 tiers, open edges).
+            // Blade B: cols [10, 16), rows [12, 16) (short -> 1 tier, 2 upper transparent cells culled, touches col 15 -> not open).
+            int[] mask = new int[16];
+            for (int r = 0; r < 16; r++) mask[r] |= cols(1, 5);
+            for (int r = 12; r < 16; r++) mask[r] |= cols(10, 16);
+
+            // Vanilla FaceBakery order (TL, BL, BR, TR -> a is vertical, b is horizontal), atlas sub-rect [0.25, 0.5] x [0.5, 0.75].
+            var front = makeUvQuad(
+                0f, 1f, 0.25f, 0f, 0f, 0.25f, 1f, 0f, 0.25f, 1f, 1f, 0.25f,
+                0.25f, 0.5f, 0.25f, 0.75f, 0.5f, 0.75f, 0.5f, 0.5f,
+                null, null);
+            var subs = TerrainStrandSubdivider.buildSubQuadsFromMask(
+                front, 0.25f, 0.5f, 0.5f, 0.75f, mask, false, false);
+            check(subs.length == 4, "tall(3) + short(1) with 2 culled transparent cells = 4, got " + subs.length);
+            int tallCount = 0, shortCount = 0;
+            for (var sq : subs) {
+                int aux = sq.auxBits;
+                check(TerrainStrandSubdivider.hasStrand(aux), "sub hasStrand");
+                check((aux & TerrainStrandSubdivider.FLAG_MULTI_STRAND) != 0, "sub MULTI_STRAND");
+                check(TerrainStrandSubdivider.unpackTangentIdx(aux) == 0, "SOUTH quad tangentIdx == 0 (+X)");
+                check(quadNormalZ(sq.quad) > 0.0f, "front sub-quad preserves +Z CCW winding");
+                check(sq.quad.direction() == null, "sub preserves direction");
+                if (TerrainStrandSubdivider.unpackStrandIdx(aux) == 0) {
+                    tallCount++;
+                    check(TerrainStrandSubdivider.unpackUMin(aux) == 1
+                            && TerrainStrandSubdivider.unpackUMax(aux) == 5
+                            && TerrainStrandSubdivider.unpackTopRow(aux) == 0
+                            && (aux & TerrainStrandSubdivider.FLAG_OPEN_EDGES) != 0
+                            && (aux & TerrainStrandSubdivider.FLAG_SUBDIVIDED_VERT) != 0,
+                        "tall blade auxBits exact");
+                } else {
+                    shortCount++;
+                    check(TerrainStrandSubdivider.unpackStrandIdx(aux) == 1
+                            && TerrainStrandSubdivider.unpackUMin(aux) == 10
+                            && TerrainStrandSubdivider.unpackUMax(aux) == 16
+                            && TerrainStrandSubdivider.unpackTopRow(aux) == 12
+                            && (aux & TerrainStrandSubdivider.FLAG_OPEN_EDGES) == 0
+                            && (aux & TerrainStrandSubdivider.FLAG_SUBDIVIDED_VERT) == 0,
+                        "short blade auxBits exact (closed right edge, 1 tier)");
+                }
+            }
+            check(tallCount == 3 && shortCount == 1, "tall=3 short=1");
+            // Adjacent vertical tiers of blade A share exact seam vertices (zero cracks).
+            check(subs[0].quad.position1().equals(subs[1].quad.position0())
+                    && subs[0].quad.position2().equals(subs[1].quad.position3())
+                    && subs[1].quad.position1().equals(subs[2].quad.position0())
+                    && subs[0].quad.packedUV1() == subs[1].quad.packedUV0(),
+                "adjacent vertical tiers share bit-identical seam positions and UVs");
+
+            // Back face on the same plane (crop.json style: x 1->0, u 0.5->0.25, opposite normal -Z).
+            var back = makeUvQuad(
+                1f, 1f, 0.25f, 1f, 0f, 0.25f, 0f, 0f, 0.25f, 0f, 1f, 0.25f,
+                0.5f, 0.5f, 0.5f, 0.75f, 0.25f, 0.75f, 0.25f, 0.5f,
+                null, null);
+            var backSubs = TerrainStrandSubdivider.buildSubQuadsFromMask(
+                back, 0.25f, 0.5f, 0.5f, 0.75f, mask, false, false);
+            check(backSubs.length == subs.length, "back face emits same sub-quad count");
+            for (int i = 0; i < subs.length; i++) {
+                check(backSubs[i].auxBits == subs[i].auxBits,
+                    "front/back auxBits bit-identical at " + i + ": 0x"
+                        + Integer.toHexString(subs[i].auxBits) + " vs 0x"
+                        + Integer.toHexString(backSubs[i].auxBits));
+                check(quadNormalZ(backSubs[i].quad) < 0.0f, "back sub-quad preserves -Z winding");
+            }
+
+            // 45-degree diagonal front/back stability (both +X+Z and -X+Z planes).
+            var diagF = makeUvQuad(
+                0.05f, 1f, 0.05f, 0.05f, 0f, 0.05f, 0.95f, 0f, 0.95f, 0.95f, 1f, 0.95f,
+                0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, null, null);
+            var diagB = makeUvQuad(
+                0.95f, 1f, 0.95f, 0.95f, 0f, 0.95f, 0.05f, 0f, 0.05f, 0.05f, 1f, 0.05f,
+                1f, 0f, 1f, 1f, 0f, 1f, 0f, 0f, null, null);
+            var df = TerrainStrandSubdivider.buildSubQuadsFromMask(diagF, 0f, 1f, 0f, 1f, mask, false, false);
+            var db = TerrainStrandSubdivider.buildSubQuadsFromMask(diagB, 0f, 1f, 0f, 1f, mask, false, false);
+            check(df.length == 4 && db.length == 4, "diagonal front/back counts == 4");
+            for (int i = 0; i < 4; i++) {
+                check(df[i].auxBits == db[i].auxBits
+                        && TerrainStrandSubdivider.unpackTangentIdx(df[i].auxBits) == 2,
+                    "diagonal +X+Z front/back auxBits match (tangentIdx=2)");
+            }
+
+            // Alternate vertex order (BL, BR, TR, TL -> aIsHoriz == true).
+            var altOrder = makeUvQuad(
+                0f, 0f, 0.5f, 1f, 0f, 0.5f, 1f, 1f, 0.5f, 0f, 1f, 0.5f,
+                0f, 1f, 1f, 1f, 1f, 0f, 0f, 0f, null, null);
+            var altSubs = TerrainStrandSubdivider.buildSubQuadsFromMask(altOrder, 0f, 1f, 0f, 1f, mask, false, false);
+            check(altSubs.length == 4 && quadNormalZ(altSubs[0].quad) > 0.0f,
+                "aIsHoriz vertex order subdivides and preserves winding");
+
+            // Single-stem vertical-only: full horizontal [0, 1] preserved, 3 tiers for 16 rows, 2 tiers for 8 rows, 0 (NO_SPLIT) for 3 rows.
+            var stem3 = TerrainStrandSubdivider.buildSubQuadsFromMask(front, 0.25f, 0.5f, 0.5f, 0.75f, mask, true, false);
+            check(stem3.length == 3, "single-stem 16 rows -> 3 vertical tiers");
+            for (var sq : stem3) {
+                float mnX = Math.min(Math.min(sq.quad.position0().x(), sq.quad.position1().x()),
+                    Math.min(sq.quad.position2().x(), sq.quad.position3().x()));
+                float mxX = Math.max(Math.max(sq.quad.position0().x(), sq.quad.position1().x()),
+                    Math.max(sq.quad.position2().x(), sq.quad.position3().x()));
+                check(mnX == 0.0f && mxX == 1.0f, "single-stem keeps full horizontal [0,1]");
+                check((sq.auxBits & TerrainStrandSubdivider.FLAG_MULTI_STRAND) == 0
+                        && (sq.auxBits & TerrainStrandSubdivider.FLAG_SUBDIVIDED_VERT) != 0,
+                    "single-stem flags vertical-only");
+            }
+            int[] mid8 = new int[16];
+            for (int r = 8; r < 16; r++) mid8[r] = cols(5, 11);
+            var stem2 = TerrainStrandSubdivider.buildSubQuadsFromMask(front, 0.25f, 0.5f, 0.5f, 0.75f, mid8, true, false);
+            check(stem2.length == 2
+                    && TerrainStrandSubdivider.unpackUMin(stem2[0].auxBits) == 5
+                    && TerrainStrandSubdivider.unpackUMax(stem2[0].auxBits) == 11
+                    && TerrainStrandSubdivider.unpackTopRow(stem2[0].auxBits) == 8
+                    && (stem2[0].auxBits & TerrainStrandSubdivider.FLAG_OPEN_EDGES) != 0,
+                "single-stem 8 rows -> 2 tiers with tight [5,11) and OPEN_EDGES");
+            int[] tiny3 = new int[16];
+            for (int r = 13; r < 16; r++) tiny3[r] = cols(6, 10);
+            check(TerrainStrandSubdivider.buildSubQuadsFromMask(front, 0.25f, 0.5f, 0.5f, 0.75f, tiny3, true, false).length == 0,
+                "single-stem 3 rows -> NO_SPLIT");
+
+            // Fail-closed cases: all-transparent, 90-deg rotated UV, OOB UV, zero-span sprite, horizontal.
+            check(TerrainStrandSubdivider.buildSubQuadsFromMask(front, 0.25f, 0.5f, 0.5f, 0.75f, new int[16], false, false).length == 0,
+                "all-transparent -> NO_SPLIT");
+            var rotUv = makeUvQuad(
+                0f, 1f, 0.5f, 0f, 0f, 0.5f, 1f, 0f, 0.5f, 1f, 1f, 0.5f,
+                0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f, null, null);
+            check(TerrainStrandSubdivider.buildSubQuadsFromMask(rotUv, 0f, 1f, 0f, 1f, mask, false, false).length == 0,
+                "90-deg rotated UV -> NO_SPLIT");
+            check(TerrainStrandSubdivider.buildSubQuadsFromMask(front, 0f, 0.1f, 0f, 0.1f, mask, false, false).length == 0,
+                "out-of-bounds UV -> NO_SPLIT");
+            check(TerrainStrandSubdivider.buildSubQuadsFromMask(front, 0.25f, 0.25f, 0.5f, 0.75f, mask, false, false).length == 0,
+                "zero-span sprite UV -> NO_SPLIT");
+            var horiz = makeUvQuad(0, 0.5f, 0, 0, 0.5f, 1, 1, 0.5f, 1, 1, 0.5f, 0,
+                0, 0, 0, 1, 1, 1, 1, 0, null, null);
+            check(TerrainStrandSubdivider.buildSubQuadsFromMask(horiz, 0f, 1f, 0f, 1f, mask, false, false).length == 0,
+                "horizontal quad -> NO_SPLIT");
+
+            // Partial-UV quad [2/16, 14/16] x [4/16, 16/16] stays strictly inside parent bounds.
+            var partial = makeUvQuad(
+                0.125f, 0.75f, 0.5f, 0.125f, 0f, 0.5f, 0.875f, 0f, 0.5f, 0.875f, 0.75f, 0.5f,
+                2f / 16f, 4f / 16f, 2f / 16f, 1f, 14f / 16f, 1f, 14f / 16f, 4f / 16f,
+                null, null);
+            var pSubs = TerrainStrandSubdivider.buildSubQuadsFromMask(partial, 0f, 1f, 0f, 1f, mask, false, false);
+            check(pSubs.length > 0, "partial-UV quad subdivides");
+            for (var sq : pSubs) {
+                for (int c = 0; c < 4; c++) {
+                    float px = sq.quad.position(c).x();
+                    float py = sq.quad.position(c).y();
+                    float pu = net.minecraft.client.model.geom.builders.UVPair.unpackU(sq.quad.packedUV(c));
+                    float pv = net.minecraft.client.model.geom.builders.UVPair.unpackV(sq.quad.packedUV(c));
+                    check(px >= 0.125f - 1e-5f && px <= 0.875f + 1e-5f
+                            && py >= -1e-5f && py <= 0.75f + 1e-5f
+                            && pu >= 2f / 16f - 1e-5f && pu <= 14f / 16f + 1e-5f
+                            && pv >= 4f / 16f - 1e-5f && pv <= 1f + 1e-5f,
+                        "partial-UV sub-quad stays inside parent bounds");
+                }
+            }
+        }
+
+        private static void testInterpolationAndDisabledFastPath() {
+            check(TerrainStrandSubdivider.interpolateBrightness(100, 200, 200, 100, 0.0f, 0.0f) == 100, "br (0,0)");
+            check(TerrainStrandSubdivider.interpolateBrightness(100, 200, 200, 100, 1.0f, 0.0f) == 200, "br (1,0)");
+            check(TerrainStrandSubdivider.interpolateBrightness(100, 200, 200, 100, 0.5f, 0.5f) == 150, "br (0.5,0.5)");
+            int lc0 = 0 | (240 << 16);
+            int lc1 = 160 | (80 << 16);
+            int lc2 = 160 | (80 << 16);
+            int lc3 = 0 | (240 << 16);
+            int mid = TerrainStrandSubdivider.interpolateLightCoords(lc0, lc1, lc2, lc3, 0.5f, 0.25f);
+            check((mid & 0xFF) == 80 && ((mid >>> 16) & 0xFF) == 160, "lightCoords block/sky interpolated independently");
+
+            // Disabled fast path: stampAux(0L) must not even touch MemoryUtil or dereference 0L.
+            check(!TerrainStrandSubdivider.isEnabled() && TerrainStrandSubdivider.effectiveMask() == 0, "default disabled");
+            TerrainStrandSubdivider.stampAux(0L);
+            check(!TerrainStrandSubdivider.tryAddSubdivided(null, 0f, 0f, 0f, null, null), "disabled tryAddSubdivided false");
+            // Mask sanitization excludes rigid/leaves/ground cover.
+            int invalidOnly = (1 << TerrainMaterialClassifier.MAT_RIGID)
+                | (1 << TerrainMaterialClassifier.MAT_LEAVES)
+                | (1 << TerrainMaterialClassifier.MAT_GROUND_COVER)
+                | (1 << 31);
+            check(!TerrainStrandSubdivider.setEffectiveMask(invalidOnly, null)
+                    && TerrainStrandSubdivider.effectiveMask() == 0,
+                "invalid-only mask stays 0");
+            check(TerrainStrandSubdivider.setEffectiveMask(0xFFFF_FFFF, null)
+                    && TerrainStrandSubdivider.effectiveMask() == 0x057E,
+                "setEffectiveMask sanitizes to 0x057E");
+            check(!TerrainStrandSubdivider.setEffectiveMask(0x057E, null), "unchanged mask returns false");
+            check(TerrainStrandSubdivider.setEffectiveMask(0, null)
+                    && TerrainStrandSubdivider.effectiveMask() == 0,
+                "reset mask to 0 returns true");
+        }
+
+        private static void testBoundedCacheAndSinkLifecycle() throws Exception {
+            int[] mask = new int[16];
+            java.util.Arrays.fill(mask, cols(1, 5) | cols(10, 14));
+            var q0 = makeUvQuad(0, 1, 0.5f, 0, 0, 0.5f, 1, 0, 0.5f, 1, 1, 0.5f,
+                0, 0, 0, 1, 1, 1, 1, 0, null, null);
+            var first = TerrainStrandSubdivider.getOrBuildCachedForTest(q0, 0, mask);
+            var second = TerrainStrandSubdivider.getOrBuildCachedForTest(q0, 0, mask);
+            check(first == second && first[0].quad == second[0].quad, "cache hit returns identical SubQuad/BakedQuad refs");
+            var diffMode = TerrainStrandSubdivider.getOrBuildCachedForTest(q0, 1, mask);
+            check(diffMode != first && diffMode.length == 3 && first.length == 6, "mode bit separates single-stem vs multi-blade");
+
+            // Exceed MAX_CACHE_ENTRIES (4096) concurrently across 4 threads.
+            int threads = 4;
+            int perThread = 1100; // 4400 > 4096
+            Thread[] ts = new Thread[threads];
+            java.util.concurrent.atomic.AtomicReference<Throwable> err = new java.util.concurrent.atomic.AtomicReference<>();
+            for (int t = 0; t < threads; t++) {
+                ts[t] = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < perThread; i++) {
+                            var q = makeUvQuad(0, 1, 0.5f, 0, 0, 0.5f, 1, 0, 0.5f, 1, 1, 0.5f,
+                                0, 0, 0, 1, 1, 1, 1, 0, null, null);
+                            TerrainStrandSubdivider.getOrBuildCachedForTest(q, 0, mask);
+                            if (TerrainStrandSubdivider.cacheSize() > TerrainStrandSubdivider.MAX_CACHE_ENTRIES) {
+                                throw new AssertionError("cache exceeded cap: " + TerrainStrandSubdivider.cacheSize());
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        err.compareAndSet(null, ex);
+                    }
+                });
+                ts[t].start();
+            }
+            for (Thread th : ts) th.join();
+            check(err.get() == null, "concurrent cache fill error-free: " + err.get());
+            check(TerrainStrandSubdivider.cacheSize() == TerrainStrandSubdivider.MAX_CACHE_ENTRIES,
+                "cache capped strictly at " + TerrainStrandSubdivider.MAX_CACHE_ENTRIES
+                    + ", got " + TerrainStrandSubdivider.cacheSize());
+
+            // Direct clearCache() clears the cache (Mc264BlockAppearance reload hooks run in BootstrapRunner
+            // because Mc264BlockAppearance.<clinit> loads Direction -> commons-lang3).
+            TerrainStrandSubdivider.clearCache();
+            check(TerrainStrandSubdivider.cacheSize() == 0, "clearCache clears sub-quad cache");
+
+            // RenderpearlWorldBridge immediate RES_TERRAIN_SUBDIV dispatch + disable clears cache.
+            RenderpearlWorldBridge bridge = new RenderpearlWorldBridge();
+            try {
+                TerrainStrandSubdivider.installSink(bridge, () -> null);
+                byte[] pkt = new byte[com.marrow.hostcore.LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV_BYTES];
+                check(com.marrow.hostcore.LodBridgeCodec.encodeTerrainSubdiv(pkt, 0, 0x057E) == 16, "encode pkt");
+                bridge.enqueueResourceCommand(pkt);
+                check(TerrainStrandSubdivider.effectiveMask() == 0x057E, "worldBridge sink applies 0x057E");
+                TerrainStrandSubdivider.getOrBuildCachedForTest(q0, 0, mask);
+                // Malformed packet (invalid bit) is ignored without clearing active mask.
+                byte[] bad = pkt.clone();
+                bad[4] = 1;
+                bridge.enqueueResourceCommand(bad);
+                check(TerrainStrandSubdivider.effectiveMask() == 0x057E, "malformed packet ignored");
+                // Zero packet disables and clears cache.
+                check(com.marrow.hostcore.LodBridgeCodec.encodeTerrainSubdiv(pkt, 0, 0) == 16, "encode 0 pkt");
+                bridge.enqueueResourceCommand(pkt);
+                check(TerrainStrandSubdivider.effectiveMask() == 0 && TerrainStrandSubdivider.cacheSize() == 0,
+                    "zero packet disables and clears cache");
+                TerrainStrandSubdivider.detachSink(bridge);
+            } finally {
+                bridge.close();
+            }
+        }
+
+        private static int cols(int lo, int hi) {
+            return ((1 << (hi - lo)) - 1) << lo;
+        }
+
+        private static boolean spanEq(int packed, int lo, int hi) {
+            return (packed & 0xFF) == lo && ((packed >>> 8) & 0xFF) == hi;
+        }
+
+        private static float quadNormalZ(net.minecraft.client.resources.model.geometry.BakedQuad q) {
+            var p0 = q.position0();
+            var p1 = q.position1();
+            var p2 = q.position2();
+            var p3 = q.position3();
+            float d1x = p2.x() - p0.x(), d1y = p2.y() - p0.y();
+            float d2x = p3.x() - p1.x(), d2y = p3.y() - p1.y();
+            return d1x * d2y - d1y * d2x;
+        }
+
+        private static net.minecraft.client.resources.model.geometry.BakedQuad makeUvQuad(
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            float x3, float y3, float z3,
+            float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3,
+            net.minecraft.core.Direction dir,
+            net.minecraft.client.resources.model.geometry.BakedQuad.MaterialInfo info
+        ) {
+            return new net.minecraft.client.resources.model.geometry.BakedQuad(
+                new org.joml.Vector3f(x0, y0, z0),
+                new org.joml.Vector3f(x1, y1, z1),
+                new org.joml.Vector3f(x2, y2, z2),
+                new org.joml.Vector3f(x3, y3, z3),
+                net.minecraft.client.model.geom.builders.UVPair.pack(u0, v0),
+                net.minecraft.client.model.geom.builders.UVPair.pack(u1, v1),
+                net.minecraft.client.model.geom.builders.UVPair.pack(u2, v2),
+                net.minecraft.client.model.geom.builders.UVPair.pack(u3, v3),
+                dir, info);
         }
     }
 
@@ -1901,6 +2429,22 @@ public final class Mc264HostSpineTest {
                         if (resolve) resolveClass(c);
                         return c;
                     }
+                    if ("com.marrow.mc264.TerrainStrandSubdivider".equals(name)
+                        || name.startsWith("com.marrow.mc264.TerrainStrandSubdivider$")) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            String res = name.replace('.', '/') + ".class";
+                            try (var in = Mc264HostSpineTest.class.getClassLoader().getResourceAsStream(res)) {
+                                if (in == null) throw new ClassNotFoundException(name);
+                                byte[] bytes = in.readAllBytes();
+                                c = defineClass(name, bytes, 0, bytes.length);
+                            } catch (java.io.IOException ioe) {
+                                throw new ClassNotFoundException(name, ioe);
+                            }
+                        }
+                        if (resolve) resolveClass(c);
+                        return c;
+                    }
                     return super.loadClass(name, resolve);
                 }
             };
@@ -2064,6 +2608,419 @@ public final class Mc264HostSpineTest {
                 TerrainShaderAccel.compactQuadActive = oldCompact;
                 RenderpearlTerrainAccel.terrainRebuildEnabled = oldRebuild;
                 RenderpearlTerrainAccel.terrainDrawEnabled = oldDraw;
+            }
+
+            // 4d. Real NativeImage + SpriteContents alpha-mask projection (RGBA, 32x32, 24x24, 8x8, animated, closed, non-RGBA, oversized).
+            // Direction enum checks (requires commons-lang3 on runtime CP).
+            var dirUp = TerrainSubdivPureChecks.makeUvQuad(0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0,
+                0, 0, 0, 1, 1, 1, 1, 0, net.minecraft.core.Direction.UP, null);
+            var dirDown = TerrainSubdivPureChecks.makeUvQuad(0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0,
+                0, 0, 0, 1, 1, 1, 1, 0, net.minecraft.core.Direction.DOWN, null);
+            var dirSouth = TerrainSubdivPureChecks.makeUvQuad(0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0,
+                0, 0, 0, 1, 1, 1, 1, 0, net.minecraft.core.Direction.SOUTH, matInfo);
+            check(TerrainStrandSubdivider.isHorizontalQuad(dirUp), "Direction.UP skipped");
+            check(TerrainStrandSubdivider.isHorizontalQuad(dirDown), "Direction.DOWN skipped");
+            check(!TerrainStrandSubdivider.isHorizontalQuad(dirSouth), "Direction.SOUTH kept");
+            int[] dirMask = new int[16];
+            java.util.Arrays.fill(dirMask, TerrainSubdivPureChecks.cols(2, 6));
+            var dirSubs = TerrainStrandSubdivider.buildSubQuadsFromMask(dirSouth, 0f, 1f, 0f, 1f, dirMask, true, false);
+            check(dirSubs.length == 3 && dirSubs[0].quad.direction() == net.minecraft.core.Direction.SOUTH
+                    && dirSubs[0].quad.materialInfo() == matInfo,
+                "sub-quad preserves Direction.SOUTH and MaterialInfo reference");
+            // Resource reload hooks on Mc264BlockAppearance clear the sub-quad cache.
+            TerrainStrandSubdivider.getOrBuildCachedForTest(dirSouth, 0, dirMask);
+            check(TerrainStrandSubdivider.cacheSize() == 1, "cache populated before onModelManagerApply");
+            Mc264BlockAppearance.onModelManagerApply(null);
+            check(TerrainStrandSubdivider.cacheSize() == 0, "onModelManagerApply clears sub-quad cache");
+            TerrainStrandSubdivider.getOrBuildCachedForTest(dirSouth, 0, dirMask);
+            check(TerrainStrandSubdivider.cacheSize() == 1, "cache populated before onResourceLoadFinished");
+            Mc264BlockAppearance.onResourceLoadFinished(null);
+            check(TerrainStrandSubdivider.cacheSize() == 0, "onResourceLoadFinished clears sub-quad cache");
+            check(TerrainStrandSubdivider.readSpriteAlphaMask(null) == null, "null SpriteContents -> null");
+            var atlasId = net.minecraft.resources.Identifier.withDefaultNamespace("textures/atlas/blocks.png");
+            try (var img32 = new com.mojang.blaze3d.platform.NativeImage(32, 32, true);
+                 var sc32 = new net.minecraft.client.renderer.texture.SpriteContents(
+                     net.minecraft.resources.Identifier.withDefaultNamespace("block/test_32"),
+                     new net.minecraft.client.resources.metadata.animation.FrameSize(32, 32), img32)) {
+                img32.setPixel(5, 7, 0xFF00FF00); // canonical (2, 3)
+                int[] m32 = TerrainStrandSubdivider.readSpriteAlphaMask(sc32);
+                check(m32 != null && m32[3] == (1 << 2) && m32[0] == 0, "32x32 RGBA projects conservatively to 16x16");
+            }
+            try (var img24 = new com.mojang.blaze3d.platform.NativeImage(24, 24, true);
+                 var sc24 = new net.minecraft.client.renderer.texture.SpriteContents(
+                     net.minecraft.resources.Identifier.withDefaultNamespace("block/test_24"),
+                     new net.minecraft.client.resources.metadata.animation.FrameSize(24, 24), img24)) {
+                img24.setPixel(1, 0, 0xFF00FF00); // straddles cx=0 and cx=1
+                int[] m24 = TerrainStrandSubdivider.readSpriteAlphaMask(sc24);
+                check(m24 != null && (m24[0] & 0x3) == 0x3, "24x24 RGBA straddling texel sets both canonical cells");
+            }
+            try (var img8 = new com.mojang.blaze3d.platform.NativeImage(8, 8, true);
+                 var sc8 = new net.minecraft.client.renderer.texture.SpriteContents(
+                     net.minecraft.resources.Identifier.withDefaultNamespace("block/test_8"),
+                     new net.minecraft.client.resources.metadata.animation.FrameSize(8, 8), img8)) {
+                img8.setPixel(0, 0, 0xFF00FF00);
+                int[] m8 = TerrainStrandSubdivider.readSpriteAlphaMask(sc8);
+                check(m8 != null && (m8[0] & 0x3) == 0x3 && (m8[1] & 0x3) == 0x3, "8x8 RGBA upscales to 16x16");
+            }
+            try (var imgAnim = new com.mojang.blaze3d.platform.NativeImage(16, 32, true)) {
+                imgAnim.setPixel(2, 4, 0xFF00FF00);  // frame 0
+                imgAnim.setPixel(13, 20, 0xFF00FF00); // frame 1 (y = 16 + 4)
+                var animMeta = new net.minecraft.client.resources.metadata.animation.AnimationMetadataSection(
+                    java.util.Optional.of(List.of(
+                        new net.minecraft.client.resources.metadata.animation.AnimationFrame(0),
+                        new net.minecraft.client.resources.metadata.animation.AnimationFrame(1))),
+                    java.util.Optional.of(16), java.util.Optional.of(16), 2, false);
+                try (var scAnim = new net.minecraft.client.renderer.texture.SpriteContents(
+                    net.minecraft.resources.Identifier.withDefaultNamespace("block/test_anim"),
+                    new net.minecraft.client.resources.metadata.animation.FrameSize(16, 16),
+                    imgAnim, java.util.Optional.of(animMeta), List.of(), java.util.Optional.empty())) {
+                    int[] ma = TerrainStrandSubdivider.readSpriteAlphaMask(scAnim);
+                    check(ma != null && ma[4] == ((1 << 2) | (1 << 13)),
+                        "animated SpriteContents unions all unique frames");
+                }
+            }
+            try (var imgRgb = new com.mojang.blaze3d.platform.NativeImage(
+                    com.mojang.blaze3d.platform.NativeImage.Format.RGB, 16, 16, true);
+                 var scRgb = new net.minecraft.client.renderer.texture.SpriteContents(
+                     net.minecraft.resources.Identifier.withDefaultNamespace("block/test_rgb"),
+                     new net.minecraft.client.resources.metadata.animation.FrameSize(16, 16), imgRgb)) {
+                check(TerrainStrandSubdivider.readSpriteAlphaMask(scRgb) == null,
+                    "non-RGBA SpriteContents fails closed to null");
+            }
+            try (var imgBig = new com.mojang.blaze3d.platform.NativeImage(257, 16, true);
+                 var scBig = new net.minecraft.client.renderer.texture.SpriteContents(
+                     net.minecraft.resources.Identifier.withDefaultNamespace("block/test_big"),
+                     new net.minecraft.client.resources.metadata.animation.FrameSize(257, 16), imgBig)) {
+                check(TerrainStrandSubdivider.readSpriteAlphaMask(scBig) == null,
+                    "oversized 257x16 SpriteContents fails closed to null");
+            }
+            {
+                var imgClosed = new com.mojang.blaze3d.platform.NativeImage(16, 16, true);
+                var scClosed = new net.minecraft.client.renderer.texture.SpriteContents(
+                    net.minecraft.resources.Identifier.withDefaultNamespace("block/test_closed"),
+                    new net.minecraft.client.resources.metadata.animation.FrameSize(16, 16), imgClosed);
+                scClosed.close();
+                check(TerrainStrandSubdivider.readSpriteAlphaMask(scClosed) == null,
+                    "closed SpriteContents fails closed to null");
+            }
+
+            // 4e. Execute REAL patched 26.4.1 SectionBufferBuilder with TerrainStrandSubdivider ENABLED.
+            Class<?> subCls = sbbCl.loadClass("com.marrow.mc264.TerrainStrandSubdivider");
+            var setMask = subCls.getMethod("setEffectiveMask", int.class, net.minecraft.client.Minecraft.class);
+            var resetSub = subCls.getMethod("reset");
+            var isEmitting = subCls.getDeclaredMethod("isEmittingOnCurrentThread");
+            isEmitting.setAccessible(true);
+            try (var imgGrass = new com.mojang.blaze3d.platform.NativeImage(16, 16, true);
+                 var imgFern = new com.mojang.blaze3d.platform.NativeImage(16, 16, true);
+                 var imgMiss = new com.mojang.blaze3d.platform.NativeImage(16, 16, true)) {
+                for (int r = 0; r < 16; r++) {
+                    for (int c = 1; c < 5; c++) {
+                        imgGrass.setPixel(c, r, 0xFF00FF00);
+                        imgFern.setPixel(c, r, 0xFF00FF00);
+                        imgMiss.setPixel(c, r, 0xFFFF00FF);
+                    }
+                }
+                for (int r = 12; r < 16; r++) {
+                    for (int c = 10; c < 14; c++) {
+                        imgGrass.setPixel(c, r, 0xFF00FF00);
+                        imgFern.setPixel(c, r, 0xFF00FF00);
+                        imgMiss.setPixel(c, r, 0xFFFF00FF);
+                    }
+                }
+                var scGrass = new net.minecraft.client.renderer.texture.SpriteContents(
+                    net.minecraft.resources.Identifier.withDefaultNamespace("block/short_grass"),
+                    new net.minecraft.client.resources.metadata.animation.FrameSize(16, 16), imgGrass);
+                var scFern = new net.minecraft.client.renderer.texture.SpriteContents(
+                    net.minecraft.resources.Identifier.withDefaultNamespace("block/fern"),
+                    new net.minecraft.client.resources.metadata.animation.FrameSize(16, 16), imgFern);
+                var scMiss = new net.minecraft.client.renderer.texture.SpriteContents(
+                    net.minecraft.resources.Identifier.withDefaultNamespace("missingno"),
+                    new net.minecraft.client.resources.metadata.animation.FrameSize(16, 16), imgMiss);
+                var spGrass = new TestAtlasSprite(atlasId, scGrass, 16, 16);
+                var spFern = new TestAtlasSprite(atlasId, scFern, 16, 16);
+                var spMiss = new TestAtlasSprite(atlasId, scMiss, 16, 16);
+                var miGrass = new net.minecraft.client.resources.model.geometry.BakedQuad.MaterialInfo(
+                    spGrass, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT, null, null, null, 0, null, 0);
+                var miFern = new net.minecraft.client.resources.model.geometry.BakedQuad.MaterialInfo(
+                    spFern, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT, null, null, null, 0, null, 0);
+                var miMiss = new net.minecraft.client.resources.model.geometry.BakedQuad.MaterialInfo(
+                    spMiss, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT, null, null, null, -1, null, 0);
+
+                var qGrass = TerrainSubdivPureChecks.makeUvQuad(
+                    0f, 1f, 0.5f, 0f, 0f, 0.5f, 1f, 0f, 0.5f, 1f, 1f, 0.5f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.SOUTH, miGrass);
+                var qFern = TerrainSubdivPureChecks.makeUvQuad(
+                    0f, 1f, 0.5f, 0f, 0f, 0.5f, 1f, 0f, 0.5f, 1f, 1f, 0.5f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.SOUTH, miFern);
+                var qMiss = TerrainSubdivPureChecks.makeUvQuad(
+                    0f, 1f, 0.5f, 0f, 0f, 0.5f, 1f, 0f, 0.5f, 1f, 1f, 0.5f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.SOUTH, miMiss);
+                var qHoriz = TerrainSubdivPureChecks.makeUvQuad(
+                    0f, 0.5f, 0f, 0f, 0.5f, 1f, 1f, 0.5f, 1f, 1f, 0.5f, 0f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.UP, miGrass);
+                var qPotWall = TerrainSubdivPureChecks.makeUvQuad(
+                    0.3f, 0.375f, 0.3f, 0.3f, 0f, 0.3f, 0.7f, 0f, 0.3f, 0.7f, 0.375f, 0.3f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.SOUTH, miGrass);
+                // Low potted plant (y = 0.25..0.50) whose bottom tier (rows 10..16) has maxY < 0.375 (6/16).
+                var qPotPlant = TerrainSubdivPureChecks.makeUvQuad(
+                    0.2f, 0.5f, 0.5f, 0.2f, 0.25f, 0.5f, 0.8f, 0.25f, 0.5f, 0.8f, 0.5f, 0.5f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.SOUTH, miGrass);
+
+                setMask.invoke(null, TerrainStrandSubdivider.VALID_CLASS_MASK, null);
+                try (var bbb = new com.mojang.blaze3d.vertex.ByteBufferBuilder(8192)) {
+                    int expectedFaces = 4 + 3 + 3 + 1 + 3 + 1 + 1 + 1 + 1 + 1 + 1; // 20 faces
+                    long seed = bbb.reserve(expectedFaces * 32);
+                    for (int i = 0; i < expectedFaces; i++) {
+                        org.lwjgl.system.MemoryUtil.memPutInt(seed + i * 32L + 24L, 0xDEAD_0000 | i);
+                        org.lwjgl.system.MemoryUtil.memPutInt(seed + i * 32L + 28L, 0xCAFE_0000 | i);
+                    }
+                    try (var sr = bbb.build()) {
+                        check(sr != null, "4e seed build non-null");
+                    }
+                    Object sbb = sbbCls.getConstructor(
+                        com.mojang.blaze3d.vertex.ByteBufferBuilder.class,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.class,
+                        net.minecraft.client.renderer.chunk.ChunkSectionLayer.class
+                    ).newInstance(
+                        bbb,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                        net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT
+                    );
+                    var addQuad = sbbCls.getMethod("addQuad",
+                        float.class, float.class, float.class,
+                        net.minecraft.client.resources.model.geometry.BakedQuad.class,
+                        com.mojang.blaze3d.vertex.QuadInstance.class);
+                    var addFluid = sbbCls.getMethod("addFluidQuad",
+                        float.class, float.class, float.class,
+                        net.minecraft.client.resources.model.geometry.BakedQuad.class,
+                        int.class, int.class, int.class);
+                    // Non-uniform brightness (top=200, bottom=100) and lightmap (top sky=240, bottom sky=0).
+                    var qi = new com.mojang.blaze3d.vertex.QuadInstance();
+                    qi.setColor(0xFF88CC44);
+                    qi.setBrightness(0, (short) 200);
+                    qi.setBrightness(1, (short) 100);
+                    qi.setBrightness(2, (short) 100);
+                    qi.setBrightness(3, (short) 200);
+                    qi.setLightCoords(0, 240 << 16);
+                    qi.setLightCoords(1, 160);
+                    qi.setLightCoords(2, 160);
+                    qi.setLightCoords(3, 240 << 16);
+
+                    int grassTag, fernTag, poppyTag, pottedTag;
+                    int p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO,
+                        net.minecraft.world.level.block.Blocks.SHORT_GRASS.defaultBlockState());
+                    try {
+                        grassTag = TerrainMaterialClassifier.currentTag();
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qGrass, qi); // [0..4)
+                    } finally { TerrainMaterialClassifier.endBlock(p); }
+
+                    p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO,
+                        net.minecraft.world.level.block.Blocks.FERN.defaultBlockState());
+                    try {
+                        fernTag = TerrainMaterialClassifier.currentTag();
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qFern, qi); // [4..7)
+                    } finally { TerrainMaterialClassifier.endBlock(p); }
+
+                    p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO,
+                        net.minecraft.world.level.block.Blocks.POPPY.defaultBlockState());
+                    try {
+                        poppyTag = TerrainMaterialClassifier.currentTag();
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qGrass, qi); // [7..10)
+                    } finally { TerrainMaterialClassifier.endBlock(p); }
+
+                    p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO,
+                        net.minecraft.world.level.block.Blocks.POTTED_POPPY.defaultBlockState());
+                    try {
+                        pottedTag = TerrainMaterialClassifier.currentTag();
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qPotWall, qi);  // [10]
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qPotPlant, qi); // [11..14)
+                    } finally { TerrainMaterialClassifier.endBlock(p); }
+
+                    for (var blk : List.of(
+                        net.minecraft.world.level.block.Blocks.STONE,
+                        net.minecraft.world.level.block.Blocks.OAK_LEAVES,
+                        net.minecraft.world.level.block.Blocks.MOSS_CARPET
+                    )) {
+                        p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO, blk.defaultBlockState());
+                        try { addQuad.invoke(sbb, 1f, 2f, 3f, qGrass, qi); } // [14], [15], [16]
+                        finally { TerrainMaterialClassifier.endBlock(p); }
+                    }
+
+                    p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO,
+                        net.minecraft.world.level.block.Blocks.SHORT_GRASS.defaultBlockState());
+                    try {
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qHoriz, qi); // [17]
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qMiss, qi);  // [18]
+                        addFluid.invoke(sbb, 1f, 2f, 3f, qGrass, 0xFFFFFFFF, 255, 0); // [19]
+                    } finally { TerrainMaterialClassifier.endBlock(p); }
+
+                    check(!(Boolean) isEmitting.invoke(null), "emitting flag cleared after normal emission");
+
+                    try (var mesh = (com.mojang.blaze3d.vertex.MeshData) sbbCls.getMethod("build").invoke(sbb)) {
+                        int gotFaces = mesh.drawState().vertexCount() >>> 2;
+                        check(gotFaces == expectedFaces, "4e face count expected " + expectedFaces + ", got " + gotFaces);
+                        long base = org.lwjgl.system.MemoryUtil.memAddress(mesh.vertexBuffer());
+                        check(base == seed, "4e reused seeded ByteBufferBuilder memory");
+                        for (int i = 0; i < 4; i++) {
+                            int z = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 24L);
+                            int w = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 28L);
+                            check(z == grassTag && TerrainStrandSubdivider.hasStrand(w)
+                                    && (w & TerrainStrandSubdivider.FLAG_MULTI_STRAND) != 0,
+                                "4e grass sub-quad " + i + " stamped z+w");
+                        }
+                        // Check bilinear brightness interpolation on top tier of tall grass blade (a0=0, a1=5/16 -> 200 and ~169).
+                        int brPack0 = org.lwjgl.system.MemoryUtil.memGetInt(base + 8L);
+                        int brTop = brPack0 & 0xFF;
+                        int brMid = (brPack0 >>> 8) & 0xFF;
+                        check(brTop == 200 && brMid == Math.round(200f - 100f * (5f / 16f)),
+                            "4e top-tier brightness interpolated: top=" + brTop + " mid=" + brMid);
+                        for (int i = 4; i < 7; i++) {
+                            int z = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 24L);
+                            int w = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 28L);
+                            check(z == fernTag && (w & TerrainStrandSubdivider.FLAG_MULTI_STRAND) == 0
+                                    && (w & TerrainStrandSubdivider.FLAG_SUBDIVIDED_VERT) != 0,
+                                "4e fern vertical-only " + i);
+                        }
+                        for (int i = 7; i < 10; i++) {
+                            int z = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 24L);
+                            int w = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 28L);
+                            check(z == poppyTag && (w & TerrainStrandSubdivider.FLAG_MULTI_STRAND) == 0
+                                    && (w & TerrainStrandSubdivider.FLAG_SUBDIVIDED_VERT) != 0,
+                                "4e poppy vertical-only " + i);
+                        }
+                        check(org.lwjgl.system.MemoryUtil.memGetInt(base + 10 * 32L + 24L) == TerrainMaterialClassifier.TAG_RIGID
+                                && org.lwjgl.system.MemoryUtil.memGetInt(base + 10 * 32L + 28L) == 0,
+                            "4e potted pot wall skipped and stale +28 cleared to 0");
+                        for (int i = 11; i < 14; i++) {
+                            int z = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 24L);
+                            int w = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 28L);
+                            check(z == pottedTag && TerrainStrandSubdivider.hasStrand(w)
+                                    && (w & TerrainStrandSubdivider.FLAG_MULTI_STRAND) == 0,
+                                "4e potted plant tier " + i + " preserves MAT_POTTED_PLANT (even below y=6/16)");
+                        }
+                        for (int i = 14; i < 20; i++) {
+                            int w = org.lwjgl.system.MemoryUtil.memGetInt(base + i * 32L + 28L);
+                            check(w == 0, "4e skipped/rigid/leaves/ground/horiz/missing/fluid face " + i + " clears stale +28 to 0");
+                        }
+                        check(org.lwjgl.system.MemoryUtil.memGetInt(base + 19 * 32L + 24L) == TerrainMaterialClassifier.TAG_RIGID,
+                            "4e fluid face stays TAG_RIGID");
+                    }
+
+                    // Exception safety: calling addQuad on already-built sbb throws, must reset emitting & auxBits.
+                    p = TerrainMaterialClassifier.beginBlock(empty, net.minecraft.core.BlockPos.ZERO,
+                        net.minecraft.world.level.block.Blocks.SHORT_GRASS.defaultBlockState());
+                    boolean threwNotBuilding = false;
+                    try {
+                        addQuad.invoke(sbb, 1f, 2f, 3f, qGrass, qi);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        threwNotBuilding = ite.getCause() instanceof IllegalStateException;
+                    } finally {
+                        TerrainMaterialClassifier.endBlock(p);
+                    }
+                    check(threwNotBuilding && !(Boolean) isEmitting.invoke(null),
+                        "4e emitting flag cleared when builder.addQuad throws");
+                    org.lwjgl.system.MemoryUtil.memPutInt(probeAddr + 28L, 0xCAFE_BABE);
+                    subCls.getMethod("stampAux", long.class).invoke(null, probeAddr);
+                    check(org.lwjgl.system.MemoryUtil.memGetInt(probeAddr + 28L) == 0,
+                        "4e auxBits reset to 0 after builder.addQuad throws");
+                } finally {
+                    resetSub.invoke(null);
+                }
+            }
+
+            // 4f. RenderpearlTerrainAccel: cached sub-quad identity dedup + >= 0xFFFF compact-index sentinel.
+            boolean prevCompact = TerrainShaderAccel.compactQuadActive;
+            boolean prevRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+            boolean prevDraw = RenderpearlTerrainAccel.terrainDrawEnabled;
+            try {
+                int[] m = new int[16];
+                java.util.Arrays.fill(m, TerrainSubdivPureChecks.cols(1, 5) | TerrainSubdivPureChecks.cols(10, 14));
+                var parent = TerrainSubdivPureChecks.makeUvQuad(
+                    0f, 1f, 0.5f, 0f, 0f, 0.5f, 1f, 0f, 0.5f, 1f, 1f, 0.5f,
+                    0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f, net.minecraft.core.Direction.SOUTH, matInfo);
+                var sA = TerrainStrandSubdivider.getOrBuildCachedForTest(parent, 0, m);
+                var sB = TerrainStrandSubdivider.getOrBuildCachedForTest(parent, 0, m);
+                RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+                try (var bbb = new com.mojang.blaze3d.vertex.ByteBufferBuilder(4096)) {
+                    var sbb = new MetaSectionBufferBuilder(
+                        bbb,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                        net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT);
+                    ArrayList<net.minecraft.client.resources.model.geometry.BakedQuad> reg = new ArrayList<>();
+                    for (int i = 0; i < sA.length; i++) {
+                        int idx = RenderpearlTerrainAccel.tryGetOrRegisterBakedQuad(
+                            sbb, sA[i].quad, reg, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT);
+                        check(idx == i, "4f first register idx == " + i + ", got " + idx);
+                    }
+                    for (int i = 0; i < sB.length; i++) {
+                        int idx = RenderpearlTerrainAccel.tryGetOrRegisterBakedQuad(
+                            sbb, sB[i].quad, reg, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT);
+                        check(idx == i, "4f cached sub-quad identity dedup hit idx == " + i + ", got " + idx);
+                    }
+                    check(reg.size() == sA.length, "4f no duplicate BakedQuad entries registered");
+                    RenderpearlTerrainAccel.onSectionBufferBuilt(
+                        null, sbb, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS, reg);
+                }
+
+                // >= 65,535 unique quad index writes 0xFFFF sentinel in +3/+4 and keeps full 32-bit +20, +24, +28.
+                TerrainShaderAccel.compactQuadActive = true;
+                RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+                RenderpearlTerrainAccel.terrainDrawEnabled = false;
+                try (var bbb = new com.mojang.blaze3d.vertex.ByteBufferBuilder(4096)) {
+                    var sbb = new MetaSectionBufferBuilder(
+                        bbb,
+                        com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                        net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT);
+                    var qi = new com.mojang.blaze3d.vertex.QuadInstance();
+                    qi.setColor(0xFFFFFFFF);
+                    qi.setBrightness((short) 255);
+                    sbb.addQuad(1f, 1f, 1f, sA[0].quad, qi);
+                    sbb.addQuad(1f, 1f, 1f, sA[1].quad, qi);
+                    sbb.addQuad(1f, 1f, 1f, sA[2].quad, qi);
+                    RenderpearlTerrainAccel.onSectionBufferBuildStart(sbb);
+                    try (var mesh = sbb.build()) {
+                        long base = org.lwjgl.system.MemoryUtil.memAddress(mesh.vertexBuffer());
+                        int[] bigIdx = { 0xFFFE, 0xFFFF, 0x10005 };
+                        for (int i = 0; i < 3; i++) {
+                            long fp = base + i * 32L;
+                            org.lwjgl.system.MemoryUtil.memPutInt(fp + 20L, bigIdx[i]);
+                            org.lwjgl.system.MemoryUtil.memPutInt(fp + 24L, 0x8000_0001);
+                            org.lwjgl.system.MemoryUtil.memPutInt(fp + 28L, sA[i].auxBits);
+                        }
+                        RenderpearlTerrainAccel.onSectionBufferBuilt(
+                            mesh, sbb, net.minecraft.client.renderer.chunk.ChunkSectionLayer.CUTOUT,
+                            com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS,
+                            new ArrayList<>(List.of(sA[0].quad, sA[1].quad, sA[2].quad)));
+                        int[] wantShort = { 0xFFFE, 0xFFFF, 0xFFFF };
+                        for (int i = 0; i < 3; i++) {
+                            long fp = base + i * 32L;
+                            int gotShort = (org.lwjgl.system.MemoryUtil.memGetByte(fp + 3L) & 0xFF)
+                                | ((org.lwjgl.system.MemoryUtil.memGetByte(fp + 4L) & 0xFF) << 8);
+                            check(gotShort == wantShort[i]
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 20L) == bigIdx[i]
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 24L) == 0x8000_0001
+                                    && org.lwjgl.system.MemoryUtil.memGetInt(fp + 28L) == sA[i].auxBits,
+                                "4f compact index sentinel for 0x" + Integer.toHexString(bigIdx[i])
+                                    + " got 0x" + Integer.toHexString(gotShort));
+                        }
+                    }
+                }
+            } finally {
+                TerrainStrandSubdivider.reset();
+                TerrainShaderAccel.compactQuadActive = prevCompact;
+                RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
+                RenderpearlTerrainAccel.terrainDrawEnabled = prevDraw;
+            }
+        }
+
+        private static final class TestAtlasSprite extends net.minecraft.client.renderer.texture.TextureAtlasSprite {
+            TestAtlasSprite(
+                net.minecraft.resources.Identifier atlas,
+                net.minecraft.client.renderer.texture.SpriteContents contents,
+                int w, int h
+            ) {
+                super(atlas, contents, w, h, 0, 0, 0);
             }
         }
 

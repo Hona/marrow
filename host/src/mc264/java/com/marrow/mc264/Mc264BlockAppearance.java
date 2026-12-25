@@ -227,6 +227,7 @@ public final class Mc264BlockAppearance {
 
     /** Tail hook on {@code ModelManager.apply(ModelManager$ReloadState)}. */
     public static void onModelManagerApply(ModelManager modelManager) {
+        TerrainStrandSubdivider.clearCache();
         Mc264MimicModels.onModelsReloaded(modelManager);
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         if (ad == null || modelManager == null) {
@@ -249,6 +250,7 @@ public final class Mc264BlockAppearance {
 
     /** Tail hook on {@code Minecraft.onResourceLoadFinished(GameLoadCookie)}. */
     public static void onResourceLoadFinished(Minecraft mc) {
+        TerrainStrandSubdivider.clearCache();
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         if (ad == null || mc == null) {
             synchronized (LOCK) {

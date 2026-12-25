@@ -1,0 +1,145 @@
+namespace runtime
+
+// Runtime bridge for `Gpu.set_terrain_subdivision` (`OP_GPU_SET_TERRAIN_SUBDIVISION`).
+//
+// Tracks each live mod slot's requested `TerrainMaterialClassifier` class bitmask,
+// OR-composes the effective mask, and sends `MRHI_RES_TERRAIN_SUBDIV` (`33`, 16 B)
+// over `CMD_MRHI_RESOURCE` whenever the effective mask changes.
+// Zero `HostAbi` / `ABI_SCHEMA_HASH` impact. Auto-cleared on mod disable, reload,
+// unload, quarantine, pack swap, and runtime shutdown.
+
+/// `CMD_MRHI_RESOURCE` sub-op: composed terrain quad subdivision class mask (`16` bytes).
+pub const MRHI_RES_TERRAIN_SUBDIV: u32 = 33u32
+/// Exact byte size of an `MRHI_RES_TERRAIN_SUBDIV` payload.
+pub const MRHI_RES_TERRAIN_SUBDIV_BYTES: u64 = 16u64
+
+/// Per-slot terrain subdivision accumulator and dirty-flush state stored on `LodBridgeState`.
+pub struct TerrainSubdivBridgeState {
+    /// Per-slot non-zero terrain subdivision class masks.
+    pub ctrl: marrow.SimTerrainSubdiv
+    /// Last OR-composed effective class mask.
+    pub active_mask: u32
+    /// `true` when an `MRHI_RES_TERRAIN_SUBDIV` packet must be pushed onto `clientCmd`.
+    pub pending: bool
+}
+
+/// Creates an empty `TerrainSubdivBridgeState` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_terrain_subdiv_state_new() -> TerrainSubdivBridgeState {
+    TerrainSubdivBridgeState {
+        ctrl: marrow.sim_terrain_subdiv_new(),
+        active_mask: 0u32,
+        pending: false,
+    }
+}
+
+/// Encodes a 16-byte `CMD_MRHI_RESOURCE` `MRHI_RES_TERRAIN_SUBDIV` (`33`) payload into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_terrain_subdiv(mut out: [u8], class_mask: u32) -> bool {
+    if out.len() < MRHI_RES_TERRAIN_SUBDIV_BYTES || !marrow.terrain_subdiv_mask_valid(class_mask) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_TERRAIN_SUBDIV)
+    wire.put_u32_le(mut out, 4u64, class_mask)
+    wire.put_u32_le(mut out, 8u64, 0u32)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn terrain_subdiv_recompute(mut st: TerrainSubdivBridgeState) {
+    let next: u32 = marrow.sim_terrain_subdiv_effective(st.ctrl)
+    if next != st.active_mask {
+        st.active_mask = next
+        st.pending = true
+    }
+}
+
+/// Clears `slot`'s terrain subdivision mask and marks a host update pending if the OR-ed mask changed.
+/// Safe to call from pure slot-reset paths without `sys.SysC`.
+@budget(max_heap_allocs: 0)
+pub fn rt_terrain_subdiv_clear_slot(mut st: TerrainSubdivBridgeState, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    if marrow.sim_terrain_subdiv_clear_slot(mut st.ctrl, slot) {
+        terrain_subdiv_recompute(mut st)
+    }
+}
+
+/// Clears terrain subdivision masks across every mod slot (unload-all, pack swap, or shutdown).
+@budget(max_heap_allocs: 0)
+pub fn rt_terrain_subdiv_clear_all(mut st: TerrainSubdivBridgeState, emit_host_clear: bool) {
+    let had: bool = st.active_mask != 0u32 || !st.ctrl.slots.is_empty() || st.pending
+    marrow.sim_terrain_subdiv_clear_all(mut st.ctrl)
+    st.active_mask = 0u32
+    if emit_host_clear && had {
+        st.pending = true
+    } else if !emit_host_clear {
+        st.pending = false
+    }
+}
+
+/// Flushes a dirty `MRHI_RES_TERRAIN_SUBDIV` (`33`) packet onto `clientCmd`. Returns `1` if pushed, else `0`.
+pub fn rt_flush_pending_terrain_subdiv(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.lod.terrain_subdiv.pending {
+        return 0u64
+    }
+    let rec: [u8; 16] = [0u8; 16]
+    if !rt_mrhi_encode_terrain_subdiv(mut rec, b.lod.terrain_subdiv.active_mask) {
+        return 0u64
+    }
+    if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+        b.lod.terrain_subdiv.pending = false
+        return 1u64
+    }
+    0u64
+}
+
+/// Sets `mod_slot`'s terrain subdivision class mask and flushes `MRHI_RES_TERRAIN_SUBDIV` when the
+/// OR-composed effective mask changes.
+pub fn rt_terrain_subdiv_set(mut b: HostBridge, mod_slot: u32, class_mask: u32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.terrain_subdiv_mask_valid(class_mask) {
+        return false
+    }
+    if !marrow.sim_terrain_subdiv_set(mut b.lod.terrain_subdiv.ctrl, mod_slot, class_mask) {
+        return false
+    }
+    terrain_subdiv_recompute(mut b.lod.terrain_subdiv)
+    let _fl: u64 = rt_flush_pending_terrain_subdiv(mut b)
+    true
+}
+
+/// Dispatches `OP_GPU_SET_TERRAIN_SUBDIVISION` for `mod_slot` (client-only, `.Render`-gated).
+pub fn rt_svc_dispatch_gpu_terrain_subdiv(
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if mod_slot >= MAX_MOD_SLOTS {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if in_bytes.len() != marrow.SET_TERRAIN_SUBDIV_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let class_mask: u32 = wire.get_u32_le(in_bytes, 0u64)
+    if !marrow.terrain_subdiv_mask_valid(class_mask) {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let ok: bool = rt_terrain_subdiv_set(mut b_sl[0u64], mod_slot, class_mask)
+    svc_reply_bool(out_ptr, out_cap, ok)
+}

@@ -89,6 +89,18 @@ public final class LodBridgeCodec {
     /** Bitmask of all recognized {@link #MRHI_RES_ENTITY_POSE} flags. */
     public static final int ENTITY_POSE_FLAG_VALID_MASK = ENTITY_POSE_FLAG_CLEAR;
 
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed opt-in terrain quad subdivision class mask ({@code 16} bytes). */
+    public static final int MRHI_RES_TERRAIN_SUBDIV = 33;
+    /** Exact byte size of {@link #MRHI_RES_TERRAIN_SUBDIV}. */
+    public static final int MRHI_RES_TERRAIN_SUBDIV_BYTES = 16;
+    /**
+     * Bitmask of valid {@code TerrainMaterialClassifier} classes accepted by
+     * {@code Gpu.set_terrain_subdivision} ({@code 0x057E}: bits 1..6, 8, 10; excludes
+     * {@code MAT_RIGID}=0, {@code MAT_LEAVES}=7, and {@code MAT_GROUND_COVER}=9).
+     */
+    public static final int TERRAIN_SUBDIV_VALID_MASK =
+        (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10);
+
     /** Canonical {@code Gpu.entity_pose_offset} body-part indices (mirrors {@code packages/sdk/entity_pose.blood}). */
     public static final int POSE_PART_HEAD = 0;
     public static final int POSE_PART_BODY = 1;
@@ -818,6 +830,63 @@ public final class LodBridgeCodec {
             return null;
         }
         return new CameraStateSnapshot(fov, opt, hud, ct, src[p + 13] & CAMERA_FLAG_VALID_MASK);
+    }
+
+    /** Encodes a 16-byte {@link #MRHI_RES_TERRAIN_SUBDIV} payload, returning {@code 16} or {@code -1}. */
+    public static int encodeTerrainSubdiv(byte[] dst, int off, int classMask) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_TERRAIN_SUBDIV_BYTES
+            || (classMask & ~TERRAIN_SUBDIV_VALID_MASK) != 0) {
+            return -1;
+        }
+        putIntLE(dst, off, MRHI_RES_TERRAIN_SUBDIV);
+        putIntLE(dst, off + 4, classMask);
+        putIntLE(dst, off + 8, 0);
+        putIntLE(dst, off + 12, 0);
+        return MRHI_RES_TERRAIN_SUBDIV_BYTES;
+    }
+
+    /**
+     * Decodes a 16-byte {@link #MRHI_RES_TERRAIN_SUBDIV} payload, returning the validated
+     * {@code classMask} ({@code >= 0}) or {@code -1} when malformed or containing unknown bits.
+     */
+    public static int decodeTerrainSubdivMask(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MRHI_RES_TERRAIN_SUBDIV_BYTES || off > src.length - len) {
+            return -1;
+        }
+        if (getIntLE(src, off) != MRHI_RES_TERRAIN_SUBDIV) {
+            return -1;
+        }
+        int mask = getIntLE(src, off + 4);
+        if ((mask & ~TERRAIN_SUBDIV_VALID_MASK) != 0) {
+            return -1;
+        }
+        if (getIntLE(src, off + 8) != 0 || getIntLE(src, off + 12) != 0) {
+            return -1;
+        }
+        return mask;
+    }
+
+    /**
+     * Decodes a 16-byte {@link #MRHI_RES_TERRAIN_SUBDIV} payload from {@code bb} without mutating
+     * its position or byte order, returning {@code classMask} ({@code >= 0}) or {@code -1}.
+     */
+    public static int decodeTerrainSubdivMask(java.nio.ByteBuffer bb) {
+        if (bb == null || bb.remaining() != MRHI_RES_TERRAIN_SUBDIV_BYTES) {
+            return -1;
+        }
+        java.nio.ByteBuffer dup = bb.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int pos = dup.position();
+        if (dup.getInt(pos) != MRHI_RES_TERRAIN_SUBDIV) {
+            return -1;
+        }
+        int mask = dup.getInt(pos + 4);
+        if ((mask & ~TERRAIN_SUBDIV_VALID_MASK) != 0) {
+            return -1;
+        }
+        if (dup.getInt(pos + 8) != 0 || dup.getInt(pos + 12) != 0) {
+            return -1;
+        }
+        return mask;
     }
 
     /** Encodes a 16-byte {@link #MRHI_RES_CAMERA_CTRL} payload, returning {@code 16} or {@code -1}. */

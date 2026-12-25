@@ -4945,6 +4945,12 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !encode_gpu_resource_lookup_req(mut req, key, kind) { return 0u32 }
         bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_RESOURCE_LOOKUP, req)
     }
+    fn set_terrain_subdivision(class_mask: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !terrain_subdiv_mask_valid(class_mask) { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, class_mask)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_TERRAIN_SUBDIVISION, req)
+    }
 }
 
 // ---------------------------------------------------------------------------

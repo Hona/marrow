@@ -4578,6 +4578,21 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn world_text_draw_outlined(cmds: [WorldTextCmd], utf8_pool: [u8], outlines_rgba: [u32]) -> u32 {
         sim_record_world_text(s, cmds, utf8_pool, outlines_rgba, true)
     }
+    fn set_terrain_subdivision(class_mask: u32) -> bool {
+        if !terrain_subdiv_mask_valid(class_mask) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if !sim_terrain_subdiv_set(mut st.terrain_subdiv, slot, class_mask) {
+                return false
+            }
+            let next: u32 = sim_terrain_subdiv_effective(st.terrain_subdiv)
+            if next != st.terrain_subdiv_mask {
+                st.terrain_subdiv_mask = next
+                st.terrain_subdiv_rebuilds += 1u32
+            }
+            true
+        })
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
