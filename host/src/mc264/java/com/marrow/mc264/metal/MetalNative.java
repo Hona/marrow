@@ -91,6 +91,7 @@ public final class MetalNative {
         static final MethodHandle COPY_TEX_TO_BUF = fn("msys_mtl_copy_texture_to_buffer", FunctionDescriptor.of(I32, I64, I64, I64, I32, I32, I32, I32, I32));
         static final MethodHandle COPY_BUF_TO_TEX = fn("msys_mtl_copy_buffer_to_texture", FunctionDescriptor.of(I32, I64, I64, I32, I64, I32, I32, I32, I32, I32, I32));
         static final MethodHandle COPY_TEX_TO_TEX = fn("msys_mtl_copy_texture_to_texture", FunctionDescriptor.of(I32, I64, I64, I32, I32, I32, I32, I32, I32, I32));
+        static final MethodHandle GENERATE_MIPMAPS = optFn("msys_mtl_generate_mipmaps", FunctionDescriptor.of(I32, I64));
 
         // Libraries and pipelines (heavy; never critical).
         static final MethodHandle CREATE_LIB = fn("msys_mtl_create_msl_library", FunctionDescriptor.of(I32, PTR, I64, PTR));
@@ -388,6 +389,29 @@ public final class MetalNative {
     }
     public void copyTextureToTexture(long srcId, long dstId, int mip, int sx, int sy, int dx, int dy, int w, int h) {
         try { check((int) Handles.COPY_TEX_TO_TEX.invokeExact(srcId, dstId, mip, sx, sy, dx, dy, w, h), "copy_texture_to_texture"); } catch (Throwable t) { throw wrap(t); }
+    }
+
+    /**
+     * Generates the full mip chain of {@code texId} on the Metal blit encoder.
+     * Returns {@code false} on older dylibs without {@code msys_mtl_generate_mipmaps} or when the
+     * pixel format does not support hardware mipmap generation. Throws on real errors such as an
+     * active render pass or invalid handle.
+     */
+    public boolean tryGenerateMipmaps(long texId) {
+        MethodHandle mh = Handles.GENERATE_MIPMAPS;
+        if (mh == null) {
+            return false;
+        }
+        try {
+            int rc = (int) mh.invokeExact(texId);
+            if (rc == ERR_UNSUPPORTED) {
+                return false;
+            }
+            check(rc, "generate_mipmaps");
+            return true;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
     }
 
     public long createSampler(int addrU, int addrV, int minF, int magF, int maxAniso, boolean hasMaxLod, float maxLod) {

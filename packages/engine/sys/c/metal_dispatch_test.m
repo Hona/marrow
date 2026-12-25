@@ -687,6 +687,131 @@ int main(void) {
         printf("[metal_test] OK stage-mask replay + set*BufferOffset + 16-slot TB LRU + deferred destroy\n");
     }
 
+    // 6b. Hardware mipmap generation (msys_mtl_generate_mipmaps): RGBA8_UNORM, RGBA16_FLOAT,
+    //     clear-before-mipgen, 1-mip no-op, invalid handle, active render pass, depth/int rejection.
+    {
+        const uint32_t rt_usage = MSYS_MTL_TEX_RENDER_ATTACHMENT | MSYS_MTL_TEX_BINDING
+            | MSYS_MTL_TEX_COPY_SRC | MSYS_MTL_TEX_COPY_DST;
+
+        // Invalid handles.
+        assert(msys_mtl_generate_mipmaps(0u) == MSYS_MTL_ERR_INVALID_HANDLE);
+        assert(msys_mtl_generate_mipmaps(0xDEADBEEFULL) == MSYS_MTL_ERR_INVALID_HANDLE);
+
+        // 4x4 RGBA8_UNORM (3 mips): 4 solid 2x2 quadrants -> exact mip 1 & averaged mip 2.
+        MsysMtlTextureDesc d8 = { rt_usage, MSYS_MTL_FMT_RGBA8_UNORM, 4, 4, 1, 3 };
+        uint64_t t8 = 0;
+        assert(msys_mtl_create_texture(&d8, &t8) == MSYS_MTL_OK);
+        uint8_t src8[4 * 4 * 4];
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                uint8_t *p = &src8[(y * 4 + x) * 4];
+                if (x < 2 && y < 2)      { p[0] = 255; p[1] = 0;   p[2] = 0;   p[3] = 255; }
+                else if (x >= 2 && y < 2){ p[0] = 0;   p[1] = 255; p[2] = 0;   p[3] = 255; }
+                else if (x < 2)          { p[0] = 0;   p[1] = 0;   p[2] = 255; p[3] = 255; }
+                else                     { p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255; }
+            }
+        }
+        assert(msys_mtl_write_texture(t8, 0, 0, 0, 0, 4, 4, src8, sizeof(src8)) == MSYS_MTL_OK);
+        assert(msys_mtl_generate_mipmaps(t8) == MSYS_MTL_OK);
+        uint8_t m1[2 * 2 * 4] = {0};
+        uint8_t m2[4] = {0};
+        assert(msys_mtl_read_texture(t8, 1, 0, 0, 0, 2, 2, m1, sizeof(m1)) == MSYS_MTL_OK);
+        assert(msys_mtl_read_texture(t8, 2, 0, 0, 0, 1, 1, m2, sizeof(m2)) == MSYS_MTL_OK);
+        assert(m1[0] == 255 && m1[1] == 0   && m1[2] == 0   && m1[3] == 255);
+        assert(m1[4] == 0   && m1[5] == 255 && m1[6] == 0   && m1[7] == 255);
+        assert(m1[8] == 0   && m1[9] == 0   && m1[10] == 255 && m1[11] == 255);
+        assert(m1[12] == 255 && m1[13] == 255 && m1[14] == 255 && m1[15] == 255);
+        assert(m2[0] >= 126 && m2[0] <= 129);
+        assert(m2[1] >= 126 && m2[1] <= 129);
+        assert(m2[2] >= 126 && m2[2] <= 129);
+        assert(m2[3] == 255);
+
+        // Clear before mipgen propagates clear color into mip 1 and mip 2.
+        assert(msys_mtl_clear_color_texture(t8, 0.25f, 0.5f, 0.75f, 1.0f) == MSYS_MTL_OK);
+        assert(msys_mtl_generate_mipmaps(t8) == MSYS_MTL_OK);
+        memset(m1, 0, sizeof(m1));
+        memset(m2, 0, sizeof(m2));
+        assert(msys_mtl_read_texture(t8, 1, 0, 0, 0, 2, 2, m1, sizeof(m1)) == MSYS_MTL_OK);
+        assert(msys_mtl_read_texture(t8, 2, 0, 0, 0, 1, 1, m2, sizeof(m2)) == MSYS_MTL_OK);
+        assert(m1[0] >= 62 && m1[0] <= 65 && m1[1] >= 126 && m1[1] <= 129 && m1[2] >= 190 && m1[2] <= 193 && m1[3] == 255);
+        assert(m2[0] >= 62 && m2[0] <= 65 && m2[1] >= 126 && m2[1] <= 129 && m2[2] >= 190 && m2[2] <= 193 && m2[3] == 255);
+
+        // Active render pass must fail with MSYS_MTL_ERR_PASS_ACTIVE.
+        MsysMtlColorAtt mca = { view, 0, 0, { 0, 0, 0, 1 } };
+        assert(msys_mtl_begin_render_pass(&rpd, &mca, 1) == MSYS_MTL_OK);
+        assert(msys_mtl_generate_mipmaps(t8) == MSYS_MTL_ERR_PASS_ACTIVE);
+        assert(msys_mtl_end_render_pass() == MSYS_MTL_OK);
+
+        // 4x4 RGBA16_FLOAT (3 mips): quadrants 1.0, 3.0, 0.0, 4.0 -> mip 2 == 2.0 (0x4000).
+        MsysMtlTextureDesc d16 = { rt_usage, MSYS_MTL_FMT_RGBA16_FLOAT, 4, 4, 1, 3 };
+        uint64_t t16 = 0;
+        assert(msys_mtl_create_texture(&d16, &t16) == MSYS_MTL_OK);
+        uint16_t src16[4 * 4 * 4];
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                uint16_t hv = (x < 2 && y < 2) ? 0x3C00u
+                    : (x >= 2 && y < 2) ? 0x4200u
+                    : (x < 2) ? 0x0000u : 0x4400u;
+                uint16_t *p = &src16[(y * 4 + x) * 4];
+                p[0] = hv; p[1] = hv; p[2] = hv; p[3] = 0x3C00u;
+            }
+        }
+        assert(msys_mtl_write_texture(t16, 0, 0, 0, 0, 4, 4, src16, sizeof(src16)) == MSYS_MTL_OK);
+        assert(msys_mtl_generate_mipmaps(t16) == MSYS_MTL_OK);
+        uint16_t h1[2 * 2 * 4] = {0};
+        uint16_t h2[4] = {0};
+        assert(msys_mtl_read_texture(t16, 1, 0, 0, 0, 2, 2, h1, sizeof(h1)) == MSYS_MTL_OK);
+        assert(msys_mtl_read_texture(t16, 2, 0, 0, 0, 1, 1, h2, sizeof(h2)) == MSYS_MTL_OK);
+        assert(h1[0] == 0x3C00u && h1[4] == 0x4200u && h1[8] == 0x0000u && h1[12] == 0x4400u);
+        assert(h2[0] == 0x4000u && h2[1] == 0x4000u && h2[2] == 0x4000u && h2[3] == 0x3C00u);
+
+        // Additional filterable color formats (RG11B10_FLOAT, RGBA8_SNORM, RGBA16_UNORM).
+        const uint32_t ok_fmts[3] = {
+            MSYS_MTL_FMT_RG11B10_FLOAT, MSYS_MTL_FMT_RGBA8_SNORM, MSYS_MTL_FMT_RGBA16_UNORM
+        };
+        for (int i = 0; i < 3; i++) {
+            MsysMtlTextureDesc df = { rt_usage, ok_fmts[i], 4, 4, 1, 3 };
+            uint64_t tf = 0;
+            assert(msys_mtl_create_texture(&df, &tf) == MSYS_MTL_OK);
+            assert(msys_mtl_generate_mipmaps(tf) == MSYS_MTL_OK);
+            assert(msys_mtl_destroy_texture(tf) == MSYS_MTL_OK);
+        }
+
+        // mips == 1 is a no-op and preserves a deferred pending clear without opening a blit encoder.
+        MsysMtlTextureDesc d1 = { rt_usage, MSYS_MTL_FMT_RGBA8_UNORM, 4, 4, 1, 1 };
+        uint64_t t1 = 0;
+        assert(msys_mtl_create_texture(&d1, &t1) == MSYS_MTL_OK);
+        assert(msys_mtl_clear_color_texture(t1, 1.0f, 0.0f, 0.5f, 1.0f) == MSYS_MTL_OK);
+        uint64_t be0 = 0, ce0 = 0, ca0 = 0, be1 = 0, ce1 = 0, ca1 = 0;
+        msys_mtl_debug_counters(&be0, &ce0, &ca0);
+        assert(msys_mtl_generate_mipmaps(t1) == MSYS_MTL_OK);
+        msys_mtl_debug_counters(&be1, &ce1, &ca1);
+        assert(be1 == be0 && ce1 == ce0);
+        uint8_t p1[4] = {0};
+        assert(msys_mtl_read_texture(t1, 0, 0, 0, 0, 1, 1, p1, sizeof(p1)) == MSYS_MTL_OK);
+        assert(p1[0] == 255 && p1[1] == 0 && p1[2] >= 126 && p1[2] <= 129 && p1[3] == 255);
+
+        // Depth and integer formats return MSYS_MTL_ERR_UNSUPPORTED.
+        const uint32_t bad_fmts[4] = {
+            MSYS_MTL_FMT_D32_FLOAT, MSYS_MTL_FMT_RGBA8_UINT,
+            MSYS_MTL_FMT_R32_SINT, MSYS_MTL_FMT_RGB10A2_UINT
+        };
+        for (int i = 0; i < 4; i++) {
+            MsysMtlTextureDesc db = { rt_usage, bad_fmts[i], 4, 4, 1, 3 };
+            uint64_t tb = 0;
+            assert(msys_mtl_create_texture(&db, &tb) == MSYS_MTL_OK);
+            assert(msys_mtl_generate_mipmaps(tb) == MSYS_MTL_ERR_UNSUPPORTED);
+            assert(msys_mtl_destroy_texture(tb) == MSYS_MTL_OK);
+        }
+
+        assert(msys_mtl_destroy_texture(t1) == MSYS_MTL_OK);
+        assert(msys_mtl_destroy_texture(t16) == MSYS_MTL_OK);
+        assert(msys_mtl_destroy_texture(t8) == MSYS_MTL_OK);
+        assert(msys_mtl_generate_mipmaps(t8) == MSYS_MTL_ERR_INVALID_HANDLE);
+        submit_and_wait();
+        printf("[metal_test] OK msys_mtl_generate_mipmaps (RGBA8, RGBA16F, clear, 1-mip, errors, depth/int)\n");
+    }
+
     // 7. GPU stats reset/get API sanity.
     {
         uint64_t gn = 0;
