@@ -2,13 +2,18 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.BlockFactsCodec;
 import com.marrow.hostcore.ClientVfxCodec;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.RegistryIdsCodec;
 import com.marrow.hostcore.WearablesCodec;
+import com.marrow.hostcore.WorldGenCodec;
 import com.marrow.hostcore.Xxh64;
+import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
@@ -17,8 +22,19 @@ import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.TypeCheckInstruction;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * Unit tests for Pillar J PR 2: {@link ClientVfxCodec}, per-mod zero-tax particle filtering and
@@ -203,6 +219,9 @@ public final class Mc264PillarJPr2Test {
         check(b3 > b2, "blk seq stays monotonic across clearRings");
         Mc264BiomeClimate.clearRings();
 
+        // 6. Issue #923: compile-only contract & invalid-input checks for heightmap_y / biome_climate_at.
+        checkBiomeClimateChunkGenContract();
+
         boolean booted = false;
         if (hasBootstrapDeps()) {
             BootstrapChecks.run();
@@ -274,6 +293,160 @@ public final class Mc264PillarJPr2Test {
         check(streamJoinedSkipsSynth, "Mc264Adapter.streamJoinedPlayer skips synthetic players");
     }
 
+    private static byte[] heightmapReq(int dim, int x, int z, int kind) {
+        byte[] in = new byte[16];
+        PlayerOpsCodec.putLe32(in, 0, dim);
+        PlayerOpsCodec.putLe32(in, 4, x);
+        PlayerOpsCodec.putLe32(in, 8, z);
+        in[12] = (byte) kind;
+        return in;
+    }
+
+    private static byte[] biomeClimateReq(int dim, int x, int y, int z) {
+        byte[] in = new byte[16];
+        PlayerOpsCodec.putLe32(in, 0, dim);
+        PlayerOpsCodec.putLe32(in, 4, x);
+        PlayerOpsCodec.putLe32(in, 8, y);
+        PlayerOpsCodec.putLe32(in, 12, z);
+        return in;
+    }
+
+    /**
+     * Issue #923 compile-only contract: runs unconditionally on the 18-JAR {@code MARROW_MC264_CP}
+     * without initializing {@code Heightmap} or {@code Bootstrap}.
+     */
+    private static void checkBiomeClimateChunkGenContract() {
+        check(!Mc264BiomeClimate.isChunkLoaded(null, 0, 0), "i923: isChunkLoaded(null) false");
+        check(Mc264BiomeClimate.resolveLoadedChunkForRead(null, null, false, 0, 0) == null,
+            "i923: resolveLoadedChunkForRead(null) null");
+
+        byte[] hmOut = new byte[5];
+        byte[] hmIn = heightmapReq(0, 0, 0, ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE);
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, null, 16, hmOut, 5),
+            "i923: heightmap null in");
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, hmIn, 15, hmOut, 5),
+            "i923: heightmap short in");
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, hmIn, 16, null, 5),
+            "i923: heightmap null out");
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, hmIn, 16, hmOut, 4),
+            "i923: heightmap short out");
+
+        for (int padIdx = 13; padIdx <= 15; padIdx++) {
+            byte[] badPad = heightmapReq(0, 0, 0, ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE);
+            badPad[padIdx] = 1;
+            hmOut[0] = 1;
+            checkEq(5, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, badPad, 16, hmOut, 5),
+                "i923: heightmap pad " + padIdx + " rc");
+            checkEq(0, hmOut[0], "i923: heightmap pad " + padIdx + " returns None");
+        }
+        // *_WG (4, 5) belong to WorldGenCodec.sample_gen_columns only and must return None here.
+        for (int badKind : new int[] {
+            WorldGenCodec.HEIGHTMAP_WORLD_SURFACE_WG,
+            WorldGenCodec.HEIGHTMAP_OCEAN_FLOOR_WG,
+            99,
+            255
+        }) {
+            byte[] bad = heightmapReq(0, 0, 0, badKind);
+            hmOut[0] = 1;
+            checkEq(5, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, bad, 16, hmOut, 5),
+                "i923: heightmap bad kind " + badKind + " rc");
+            checkEq(0, hmOut[0], "i923: heightmap bad kind " + badKind + " returns None");
+        }
+
+        byte[] bcOut = new byte[1 + ClientVfxCodec.BIOME_CLIMATE_BYTES];
+        byte[] bcIn = biomeClimateReq(0, 0, 64, 0);
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT, null, 16, bcOut, bcOut.length),
+            "i923: biome null in");
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT, bcIn, 15, bcOut, bcOut.length),
+            "i923: biome short in");
+        checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT, bcIn, 16, bcOut, bcOut.length - 1),
+            "i923: biome short out");
+
+        ClassModel cm = readClassModel("com/marrow/mc264/Mc264BiomeClimate.class");
+        Set<String> checked = Set.of(
+            "resolveLoadedChunkForRead",
+            "readChunkHeight",
+            "syncHeightmapY",
+            "syncBiomeClimateAt"
+        );
+        Set<String> levelOwners = Set.of(
+            "net/minecraft/world/level/Level",
+            "net/minecraft/server/level/ServerLevel",
+            "net/minecraft/world/level/LevelReader",
+            "net/minecraft/world/level/LevelAccessor",
+            "net/minecraft/world/level/chunk/ChunkSource",
+            "net/minecraft/server/level/ServerChunkCache"
+        );
+        Set<String> forbidden = Set.of(
+            "getChunk",
+            "getChunkAt",
+            "hasChunk",
+            "hasChunkAt",
+            "getHeight",
+            "getHeightmapPos",
+            "getBiome",
+            "isRainingAt",
+            "precipitationAt"
+        );
+        boolean resolveChecksTarget = false;
+        boolean resolveCallsGetChunkNow = false;
+        boolean readCallsChunkGetHeight = false;
+        boolean readFlushesStaged = false;
+        boolean hmUsesResolve = false;
+        boolean hmUsesRead = false;
+        boolean bcUsesResolve = false;
+        boolean bcCallsChunkGetBiome = false;
+        boolean bcUsesRead = false;
+        for (MethodModel mm : cm.methods()) {
+            String mn = mm.methodName().stringValue();
+            if (!checked.contains(mn) || mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (!(ce instanceof InvokeInstruction inv)) {
+                    continue;
+                }
+                String owner = inv.owner().asInternalName();
+                String name = inv.name().stringValue();
+                if (levelOwners.contains(owner)) {
+                    check(!forbidden.contains(name),
+                        "i923: Mc264BiomeClimate." + mn + " must not call " + owner + "." + name);
+                }
+                if ("resolveLoadedChunkForRead".equals(mn)) {
+                    if ("com/marrow/mc264/Mc264Adapter".equals(owner) && "activeChunkGenTarget".equals(name)) {
+                        resolveChecksTarget = true;
+                    } else if ("getChunkNow".equals(name)) {
+                        resolveCallsGetChunkNow = true;
+                    }
+                } else if ("readChunkHeight".equals(mn)) {
+                    if ("net/minecraft/world/level/chunk/LevelChunk".equals(owner) && "getHeight".equals(name)) {
+                        readCallsChunkGetHeight = true;
+                    } else if ("com/marrow/mc264/Mc264StagedChunkGen".equals(owner)
+                        && "finishFullChunkGen".equals(name)) {
+                        readFlushesStaged = true;
+                    }
+                } else if ("syncHeightmapY".equals(mn)) {
+                    if ("resolveLoadedChunkForRead".equals(name)) hmUsesResolve = true;
+                    if ("readChunkHeight".equals(name)) hmUsesRead = true;
+                } else if ("syncBiomeClimateAt".equals(mn)) {
+                    if ("resolveLoadedChunkForRead".equals(name)) bcUsesResolve = true;
+                    if ("net/minecraft/world/level/chunk/LevelChunk".equals(owner) && "getBiome".equals(name)) {
+                        bcCallsChunkGetBiome = true;
+                    }
+                    if ("readChunkHeight".equals(name)) bcUsesRead = true;
+                }
+            }
+        }
+        check(resolveChecksTarget && resolveCallsGetChunkNow,
+            "i923: resolveLoadedChunkForRead checks activeChunkGenTarget and getChunkNow");
+        check(readCallsChunkGetHeight && readFlushesStaged,
+            "i923: readChunkHeight calls LevelChunk.getHeight and flushes deferred staged priming");
+        check(hmUsesResolve && hmUsesRead,
+            "i923: syncHeightmapY uses resolveLoadedChunkForRead and readChunkHeight");
+        check(bcUsesResolve && bcCallsChunkGetBiome && bcUsesRead,
+            "i923: syncBiomeClimateAt uses resolveLoadedChunkForRead, LevelChunk.getBiome, and readChunkHeight");
+    }
+
     private static boolean hasBootstrapDeps() {
         try {
             Class.forName("com.mojang.logging.LogUtils");
@@ -319,6 +492,577 @@ public final class Mc264PillarJPr2Test {
             net.minecraft.world.item.ItemStack stick = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK);
             check(Double.isNaN(Mc264BiomeClimate.computeItemAttributeModifier(stick, atkHash, ClientVfxCodec.ITEM_ATTR_SLOT_ANY)),
                 "stick has no attack_damage");
+
+            try {
+                testIssue923ChunkGenHeightmapAndBiome(worldLookup);
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264PillarJPr2Test] i923 runtime check failed", e);
+            }
+        }
+
+        private static final class StubChunkCache extends net.minecraft.server.level.ServerChunkCache {
+            Map<Long, net.minecraft.world.level.chunk.LevelChunk> loaded;
+            boolean allowSyncGetChunk;
+
+            StubChunkCache() {
+                super(null, null, null, null, null, null, 0, 0, false, null);
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkNow(int cx, int cz) {
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public boolean hasChunk(int cx, int cz) {
+                if (!allowSyncGetChunk) {
+                    throw new AssertionError("i923: unexpected hasChunk(" + cx + ", " + cz + ")");
+                }
+                return loaded.containsKey(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunk(
+                int cx,
+                int cz,
+                net.minecraft.world.level.chunk.status.ChunkStatus status,
+                boolean load
+            ) {
+                if (!allowSyncGetChunk) {
+                    throw new AssertionError("i923: unexpected synchronous getChunk(" + cx + ", " + cz + ")");
+                }
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+        }
+
+        private static final class StubServerLevel extends net.minecraft.server.level.ServerLevel {
+            net.minecraft.server.MinecraftServer srv;
+            StubChunkCache cache;
+            net.minecraft.world.level.chunk.PalettedContainerFactory pcf;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+            int minY;
+            int height;
+            int seaLevel;
+            boolean raining;
+            boolean skyVisible;
+            boolean weatherEnabled;
+            boolean allowVanillaGetHeight;
+
+            StubServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override
+            public net.minecraft.server.MinecraftServer getServer() {
+                return srv;
+            }
+
+            @Override
+            public net.minecraft.server.level.ServerChunkCache getChunkSource() {
+                return cache;
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.PalettedContainerFactory palettedContainerFactory() {
+                return pcf;
+            }
+
+            @Override
+            public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() {
+                return dimKey;
+            }
+
+            @Override
+            public int getMinY() {
+                return minY;
+            }
+
+            @Override
+            public int getHeight() {
+                return height;
+            }
+
+            @Override
+            public int getSeaLevel() {
+                return seaLevel;
+            }
+
+            @Override
+            public boolean isRaining() {
+                return raining;
+            }
+
+            @Override
+            public boolean canSeeSky(net.minecraft.core.BlockPos pos) {
+                return skyVisible;
+            }
+
+            @Override
+            public boolean canHaveWeather() {
+                return weatherEnabled;
+            }
+
+            @Override
+            public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types type, int x, int z) {
+                if (!allowVanillaGetHeight) {
+                    throw new AssertionError("i923: unexpected Level.getHeight(" + type + ", " + x + ", " + z + ")");
+                }
+                return super.getHeight(type, x, z);
+            }
+
+            @Override
+            public net.minecraft.core.BlockPos getHeightmapPos(
+                net.minecraft.world.level.levelgen.Heightmap.Types type,
+                net.minecraft.core.BlockPos pos
+            ) {
+                throw new AssertionError("i923: unexpected Level.getHeightmapPos(" + type + ", " + pos + ")");
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkAt(net.minecraft.core.BlockPos pos) {
+                throw new AssertionError("i923: unexpected Level.getChunkAt(" + pos + ")");
+            }
+
+            @Override
+            public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> getBiome(int x, int y, int z) {
+                throw new AssertionError("i923: unexpected Level.getBiome(" + x + ", " + y + ", " + z + ")");
+            }
+
+            @Override
+            public boolean isRainingAt(net.minecraft.core.BlockPos pos) {
+                throw new AssertionError("i923: unexpected Level.isRainingAt(" + pos + ")");
+            }
+
+            @Override
+            public net.minecraft.world.level.biome.Biome.Precipitation precipitationAt(net.minecraft.core.BlockPos pos) {
+                throw new AssertionError("i923: unexpected Level.precipitationAt(" + pos + ")");
+            }
+        }
+
+        private static final class EmptyStubChunk extends net.minecraft.world.level.chunk.LevelChunk {
+            EmptyStubChunk(net.minecraft.world.level.Level lvl, net.minecraft.world.level.ChunkPos pos) {
+                super(lvl, pos);
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return true;
+            }
+        }
+
+        private static void setHeightmapValues(
+            net.minecraft.world.level.chunk.ChunkAccess chunk,
+            net.minecraft.world.level.levelgen.Heightmap.Types type,
+            int... lxLzFirstAvail
+        ) {
+            int bits = net.minecraft.util.Mth.ceillog2(chunk.getHeight() + 1);
+            net.minecraft.util.SimpleBitStorage storage = new net.minecraft.util.SimpleBitStorage(bits, 256);
+            int minY = chunk.getMinY();
+            for (int i = 0; i < lxLzFirstAvail.length; i += 3) {
+                int lx = lxLzFirstAvail[i];
+                int lz = lxLzFirstAvail[i + 1];
+                int firstAvail = lxLzFirstAvail[i + 2];
+                storage.set(lx + lz * 16, firstAvail - minY);
+            }
+            chunk.setHeightmap(type, storage.getRaw());
+        }
+
+        private static void assertHeightmapSome(
+            net.minecraft.server.MinecraftServer srv,
+            Mc264Adapter ad,
+            int dim,
+            int x,
+            int z,
+            int kind,
+            int expectedY,
+            String msg
+        ) {
+            byte[] out = new byte[5];
+            int rc = Mc264BiomeClimate.handleSyncCall(
+                srv, ad, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, heightmapReq(dim, x, z, kind), 16, out, 5);
+            checkEq(5, rc, msg + " rc");
+            checkEq(1, out[0] & 0xFF, msg + " present");
+            checkEq(expectedY, PlayerOpsCodec.le32(out, 1), msg + " y");
+        }
+
+        private static void assertHeightmapNone(
+            net.minecraft.server.MinecraftServer srv,
+            Mc264Adapter ad,
+            int dim,
+            int x,
+            int z,
+            int kind,
+            String msg
+        ) {
+            byte[] out = new byte[5];
+            out[0] = 1;
+            int rc = Mc264BiomeClimate.handleSyncCall(
+                srv, ad, ClientVfxCodec.SYNC_OP_HEIGHTMAP_Y, heightmapReq(dim, x, z, kind), 16, out, 5);
+            checkEq(5, rc, msg + " rc");
+            checkEq(0, out[0] & 0xFF, msg + " absent");
+            checkEq(0, PlayerOpsCodec.le32(out, 1), msg + " zeroed y");
+        }
+
+        private static void deleteRecursive(Path root) {
+            if (root == null || !Files.exists(root)) return;
+            try (Stream<Path> walk = Files.walk(root)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            } catch (IOException ignored) {}
+        }
+
+        private static void testIssue923ChunkGenHeightmapAndBiome(
+            net.minecraft.core.HolderLookup.Provider worldLookup
+        ) throws Exception {
+            var biomeLookup = worldLookup.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+            var biomeReg = new net.minecraft.core.MappedRegistry<net.minecraft.world.level.biome.Biome>(
+                net.minecraft.core.registries.Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+            var plains = biomeReg.register(
+                net.minecraft.world.level.biome.Biomes.PLAINS,
+                biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS).value(),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+            var forest = biomeReg.register(
+                net.minecraft.world.level.biome.Biomes.FOREST,
+                biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.FOREST).value(),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+            var snowy = biomeReg.register(
+                net.minecraft.world.level.biome.Biomes.SNOWY_PLAINS,
+                biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.SNOWY_PLAINS).value(),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+            var desert = biomeReg.register(
+                net.minecraft.world.level.biome.Biomes.DESERT,
+                biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.DESERT).value(),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+            biomeReg.freeze();
+            var pcf = net.minecraft.world.level.chunk.PalettedContainerFactory.create(biomeReg);
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-i923-hm-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            Field serverField = Mc264Adapter.class.getDeclaredField("server");
+            serverField.setAccessible(true);
+            Field targetField = Mc264Adapter.class.getDeclaredField("activeChunkGenTarget");
+            targetField.setAccessible(true);
+            Field clientLookupField = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+            clientLookupField.setAccessible(true);
+            Object prevClientLookup = clientLookupField.get(null);
+            Field fullModField = Mc264StagedChunkGen.class.getDeclaredField("FULL_CHUNK_MODIFIED");
+            fullModField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            ThreadLocal<Boolean> fullChunkModified = (ThreadLocal<Boolean>) fullModField.get(null);
+            try {
+                Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                Field unsafeField = unsafeCls.getDeclaredField("theUnsafe");
+                unsafeField.setAccessible(true);
+                Object unsafe = unsafeField.get(null);
+                Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+
+                var server = (net.minecraft.server.MinecraftServer)
+                    alloc.invoke(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+                Field threadField = net.minecraft.server.MinecraftServer.class.getDeclaredField("serverThread");
+                threadField.setAccessible(true);
+                threadField.set(server, Thread.currentThread());
+
+                StubChunkCache owCache = (StubChunkCache) alloc.invoke(unsafe, StubChunkCache.class);
+                owCache.loaded = new HashMap<>();
+                StubServerLevel overworld = (StubServerLevel) alloc.invoke(unsafe, StubServerLevel.class);
+                overworld.srv = server;
+                overworld.cache = owCache;
+                overworld.pcf = pcf;
+                overworld.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+                overworld.minY = -64;
+                overworld.height = 384;
+                overworld.seaLevel = 63;
+                overworld.weatherEnabled = true;
+
+                StubChunkCache netherCache = (StubChunkCache) alloc.invoke(unsafe, StubChunkCache.class);
+                netherCache.loaded = new HashMap<>();
+                StubServerLevel nether = (StubServerLevel) alloc.invoke(unsafe, StubServerLevel.class);
+                nether.srv = server;
+                nether.cache = netherCache;
+                nether.pcf = pcf;
+                nether.dimKey = net.minecraft.world.level.Level.NETHER;
+                nether.minY = 0;
+                nether.height = 256;
+                nether.seaLevel = 32;
+
+                Map<Object, Object> levels = new LinkedHashMap<>();
+                levels.put(net.minecraft.world.level.Level.OVERWORLD, overworld);
+                levels.put(net.minecraft.world.level.Level.NETHER, nether);
+                Field levelsField = net.minecraft.server.MinecraftServer.class.getDeclaredField("levels");
+                levelsField.setAccessible(true);
+                levelsField.set(server, levels);
+                serverField.set(adapter, server);
+
+                // Promote a real ProtoChunk -> LevelChunk at negative coords (-3, -1): x in [-48,-33], z in [-16,-1].
+                var cp = new net.minecraft.world.level.ChunkPos(-3, -1);
+                var proto = new net.minecraft.world.level.chunk.ProtoChunk(
+                    cp, net.minecraft.world.level.chunk.UpgradeData.EMPTY, overworld, pcf, null);
+                var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+                proto.getSection(proto.getSectionIndex(63)).setBlockState(15, 63 & 15, 15, stone, false);
+                proto.getSection(proto.getSectionIndex(70)).setBlockState(0, 70 & 15, 0, stone, false);
+                net.minecraft.world.level.levelgen.Heightmap.primeHeightmaps(
+                    proto, EnumSet.of(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE));
+                // Set distinct primed values for the other 3 FINAL_HEIGHTMAPS (independent of unbound block tags).
+                setHeightmapValues(proto, net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR,
+                    15, 15, 58, 0, 0, 66);
+                setHeightmapValues(proto, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING,
+                    15, 15, 64, 0, 0, 75);
+                setHeightmapValues(proto, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                    15, 15, 61, 0, 0, 69);
+                proto.fillBiomes((bx, by, bz) -> {
+                    if (bx == -33 && bz == -1) return forest;
+                    if (bx == -48 && bz == -16) return snowy;
+                    if (bx == -40 && bz == -8) return desert;
+                    return plains;
+                });
+
+                var promoting = new net.minecraft.world.level.chunk.LevelChunk(overworld, proto, null);
+                for (var t : new net.minecraft.world.level.levelgen.Heightmap.Types[] {
+                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES
+                }) {
+                    check(promoting.hasPrimedHeightmap(t), "i923: promoted LevelChunk has primed " + t);
+                }
+                check(!promoting.hasPrimedHeightmap(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG),
+                    "i923: promoted LevelChunk drops WORLD_SURFACE_WG");
+                check(!promoting.hasPrimedHeightmap(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG),
+                    "i923: promoted LevelChunk drops OCEAN_FLOOR_WG");
+
+                // 1. Before activeChunkGenTarget is set, promoting chunk is invisible to getChunkNow -> None.
+                assertHeightmapNone(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, "i923: unloaded before HOOK_CHUNK_GEN");
+
+                // 2. During HOOK_CHUNK_GEN (absent from getChunkNow): all 4 FINAL_HEIGHTMAPS + negative local coords.
+                targetField.set(adapter, promoting);
+                assertHeightmapSome(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 64, "i923: (-33,-1) WORLD_SURFACE");
+                assertHeightmapSome(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_OCEAN_FLOOR, 58, "i923: (-33,-1) OCEAN_FLOOR");
+                assertHeightmapSome(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING, 64, "i923: (-33,-1) MOTION_BLOCKING");
+                assertHeightmapSome(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, 61, "i923: (-33,-1) MOTION_BLOCKING_NO_LEAVES");
+                assertHeightmapSome(server, adapter, 0, -48, -16,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 71, "i923: (-48,-16) WORLD_SURFACE");
+                assertHeightmapSome(server, adapter, 0, -48, -16,
+                    ClientVfxCodec.HEIGHTMAP_OCEAN_FLOOR, 66, "i923: (-48,-16) OCEAN_FLOOR");
+                assertHeightmapSome(server, adapter, 0, -48, -16,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING, 75, "i923: (-48,-16) MOTION_BLOCKING");
+                assertHeightmapSome(server, adapter, 0, -48, -16,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, 69, "i923: (-48,-16) MOTION_BLOCKING_NO_LEAVES");
+                // All-air column returns minY (-64), matching Level.getHeight (getHeight == -65, +1 == -64).
+                assertHeightmapSome(server, adapter, 0, -40, -8,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, -64, "i923: empty column returns minY");
+                // *_WG kinds still return None during HOOK_CHUNK_GEN.
+                assertHeightmapNone(server, adapter, 0, -33, -1,
+                    WorldGenCodec.HEIGHTMAP_WORLD_SURFACE_WG, "i923: WORLD_SURFACE_WG rejected");
+                assertHeightmapNone(server, adapter, 0, -33, -1,
+                    WorldGenCodec.HEIGHTMAP_OCEAN_FLOOR_WG, "i923: OCEAN_FLOOR_WG rejected");
+
+                // 3. Unloaded neighbor, loaded neighbor, and same (cx, cz) in a different dimension.
+                assertHeightmapNone(server, adapter, 0, -32, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, "i923: unloaded neighbor (-2,-1)");
+                assertHeightmapNone(server, adapter, -1, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, "i923: different dim same chunk");
+
+                var neighborPos = new net.minecraft.world.level.ChunkPos(-2, -1);
+                var neighbor = new net.minecraft.world.level.chunk.LevelChunk(overworld, neighborPos);
+                setHeightmapValues(neighbor, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                    0, 15, 92);
+                owCache.loaded.put(neighborPos.pack(), neighbor);
+                assertHeightmapSome(server, adapter, 0, -32, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 92, "i923: loaded neighbor (-2,-1)");
+
+                // 4. MAX_LEVEL_SIZE boundary matches Level.getHeight (seaLevel + 1).
+                int edgeX = net.minecraft.world.level.Level.MAX_LEVEL_SIZE;
+                var edgePos = new net.minecraft.world.level.ChunkPos(edgeX >> 4, 0);
+                var edgeChunk = new net.minecraft.world.level.chunk.LevelChunk(overworld, edgePos);
+                setHeightmapValues(edgeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                    0, 0, 120);
+                owCache.loaded.put(edgePos.pack(), edgeChunk);
+                assertHeightmapSome(server, adapter, 0, edgeX, 0,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 64, "i923: +MAX_LEVEL_SIZE returns seaLevel+1");
+                int negEdgeX = -net.minecraft.world.level.Level.MAX_LEVEL_SIZE - 1;
+                var negEdgePos = new net.minecraft.world.level.ChunkPos(negEdgeX >> 4, 0);
+                var negEdgeChunk = new net.minecraft.world.level.chunk.LevelChunk(overworld, negEdgePos);
+                owCache.loaded.put(negEdgePos.pack(), negEdgeChunk);
+                assertHeightmapSome(server, adapter, 0, negEdgeX, 0,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 64, "i923: -MAX_LEVEL_SIZE-1 returns seaLevel+1");
+
+                // 5. Empty LevelChunk is treated as unloaded (both in getChunkNow and as target).
+                var emptyPos = new net.minecraft.world.level.ChunkPos(5, 5);
+                var emptyChunk = new EmptyStubChunk(overworld, emptyPos);
+                owCache.loaded.put(emptyPos.pack(), emptyChunk);
+                assertHeightmapNone(server, adapter, 0, 80, 80,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, "i923: empty loaded chunk -> None");
+                targetField.set(adapter, emptyChunk);
+                assertHeightmapNone(server, adapter, 0, 80, 80,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, "i923: empty active target -> None");
+                targetField.set(adapter, promoting);
+
+                // 6. syncBiomeClimateAt on activeChunkGenTarget (no Level.getBiome / isRainingAt / getHeight).
+                byte[] bcOut = new byte[1 + ClientVfxCodec.BIOME_CLIMATE_BYTES];
+                overworld.raining = true;
+                overworld.skyVisible = true;
+                // MOTION_BLOCKING at (-33, -1) is 64: y=64 is raining, y=63 is sheltered.
+                int rc = Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, -33, 64, -1), 16, bcOut, bcOut.length);
+                checkEq(bcOut.length, rc, "i923: biome forest y=64 rc");
+                checkEq(1, bcOut[0] & 0xFF, "i923: biome forest y=64 present");
+                checkEq(ClientVfxCodec.PRECIP_RAIN, bcOut[1] & 0xFF, "i923: biome forest precip RAIN");
+                int expectedFlags = ClientVfxCodec.CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN
+                    | ClientVfxCodec.CLIMATE_FLAG_HAS_PRECIPITATION
+                    | ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT
+                    | ClientVfxCodec.CLIMATE_FLAG_CAN_HAVE_WEATHER;
+                checkEq(expectedFlags, bcOut[2] & 0xFF, "i923: biome forest y=64 flags");
+                checkEq(63, PlayerOpsCodec.le32(bcOut, 1 + 8), "i923: biome forest seaLevel");
+                checkEq(Xxh64.hash("minecraft:forest"), PlayerOpsCodec.le64(bcOut, 1 + 32),
+                    "i923: biome forest hash");
+
+                rc = Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, -33, 63, -1), 16, bcOut, bcOut.length);
+                checkEq(bcOut.length, rc, "i923: biome forest y=63 rc");
+                check((bcOut[2] & ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT) == 0,
+                    "i923: below MOTION_BLOCKING is not raining");
+
+                overworld.skyVisible = false;
+                Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, -33, 64, -1), 16, bcOut, bcOut.length);
+                check((bcOut[2] & ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT) == 0,
+                    "i923: !canSeeSky is not raining");
+
+                overworld.skyVisible = true;
+                overworld.raining = false;
+                Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, -33, 64, -1), 16, bcOut, bcOut.length);
+                check((bcOut[2] & ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT) == 0,
+                    "i923: !isRaining is not raining");
+
+                overworld.raining = true;
+                Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, -48, 100, -16), 16, bcOut, bcOut.length);
+                checkEq(ClientVfxCodec.PRECIP_SNOW, bcOut[1] & 0xFF, "i923: snowy_plains precip SNOW");
+                check((bcOut[2] & ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT) == 0,
+                    "i923: snowy_plains is not raining");
+                checkEq(Xxh64.hash("minecraft:snowy_plains"), PlayerOpsCodec.le64(bcOut, 1 + 32),
+                    "i923: snowy_plains hash");
+
+                Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, -40, 100, -8), 16, bcOut, bcOut.length);
+                checkEq(ClientVfxCodec.PRECIP_NONE, bcOut[1] & 0xFF, "i923: desert precip NONE");
+                check((bcOut[2] & ClientVfxCodec.CLIMATE_FLAG_IS_RAINING_AT) == 0,
+                    "i923: desert is not raining");
+
+                // Out-of-build-height Y clamps cleanly inside ChunkAccess.getBiome.
+                for (int oobY : new int[] { -100, 500 }) {
+                    rc = Mc264BiomeClimate.handleSyncCall(
+                        server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                        biomeClimateReq(0, -33, oobY, -1), 16, bcOut, bcOut.length);
+                    checkEq(bcOut.length, rc, "i923: biome oobY=" + oobY + " rc");
+                    checkEq(Xxh64.hash("minecraft:forest"), PlayerOpsCodec.le64(bcOut, 1 + 32),
+                        "i923: biome oobY=" + oobY + " clamped");
+                }
+                // Unloaded and cross-dimension biome_climate_at return None.
+                checkEq(1, Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(0, 160, 64, 0), 16, bcOut, bcOut.length), "i923: biome unloaded rc");
+                checkEq(0, bcOut[0], "i923: biome unloaded None");
+                checkEq(1, Mc264BiomeClimate.handleSyncCall(
+                    server, adapter, ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT,
+                    biomeClimateReq(-1, -33, 64, -1), 16, bcOut, bcOut.length), "i923: biome other dim rc");
+                checkEq(0, bcOut[0], "i923: biome other dim None");
+
+                // 7. Client-thread caller never reads server's activeChunkGenTarget.
+                StubChunkCache clientCache = (StubChunkCache) alloc.invoke(unsafe, StubChunkCache.class);
+                clientCache.loaded = new HashMap<>();
+                StubServerLevel clientLvl = (StubServerLevel) alloc.invoke(unsafe, StubServerLevel.class);
+                clientLvl.cache = clientCache;
+                clientLvl.pcf = pcf;
+                clientLvl.minY = -64;
+                clientLvl.height = 384;
+                clientLvl.seaLevel = 63;
+                threadField.set(server, new Thread("other-server-thread"));
+                Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                    @Override public boolean isClientThread() { return true; }
+                    @Override public net.minecraft.world.level.Level clientLevelForDim(int d) {
+                        return d == 0 ? overworld : clientLvl;
+                    }
+                    @Override public net.minecraft.world.entity.Entity clientEntityById(int id) { return null; }
+                    @Override public int[] sampleBlendedBiomeColors(int d, net.minecraft.core.BlockPos p) {
+                        return null;
+                    }
+                    @Override public boolean isNearLocalPlayer(int d, int x, int y, int z, double r2) {
+                        return false;
+                    }
+                });
+                // Even when clientLevelForDim returns the same Level reference, isClient=true ignores activeChunkGenTarget.
+                assertHeightmapNone(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, "i923: client thread ignores activeChunkGenTarget");
+                assertHeightmapSome(server, adapter, 0, -32, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 92, "i923: client thread reads loaded chunk");
+                threadField.set(server, Thread.currentThread());
+
+                // 8. Exact parity with vanilla Level.getHeight once the chunk is published to getChunkNow.
+                targetField.set(adapter, null);
+                owCache.loaded.put(cp.pack(), promoting);
+                owCache.allowSyncGetChunk = true;
+                overworld.allowVanillaGetHeight = true;
+                int[] kinds = {
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE,
+                    ClientVfxCodec.HEIGHTMAP_OCEAN_FLOOR,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING,
+                    ClientVfxCodec.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES
+                };
+                var types = new net.minecraft.world.level.levelgen.Heightmap.Types[] {
+                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES
+                };
+                for (int i = 0; i < kinds.length; i++) {
+                    int vanillaY = overworld.getHeight(types[i], -33, -1);
+                    overworld.allowVanillaGetHeight = false;
+                    owCache.allowSyncGetChunk = false;
+                    assertHeightmapSome(server, adapter, 0, -33, -1, kinds[i], vanillaY,
+                        "i923: parity with Level.getHeight for " + types[i]);
+                    overworld.allowVanillaGetHeight = true;
+                    owCache.allowSyncGetChunk = true;
+                }
+                int vanillaEmpty = overworld.getHeight(types[0], -40, -8);
+                checkEq(-64, vanillaEmpty, "i923: vanilla empty column is -64");
+                int vanillaEdge = overworld.getHeight(types[0], edgeX, 0);
+                checkEq(64, vanillaEdge, "i923: vanilla +MAX_LEVEL_SIZE is seaLevel+1");
+                overworld.allowVanillaGetHeight = false;
+                owCache.allowSyncGetChunk = false;
+
+                // 9. Deferred write_chunk_section heightmap priming flushes before reading activeChunkGenTarget.
+                owCache.loaded.remove(cp.pack());
+                targetField.set(adapter, promoting);
+                promoting.getSection(promoting.getSectionIndex(80)).setBlockState(15, 80 & 15, 15, stone, false);
+                fullChunkModified.set(Boolean.TRUE);
+                assertHeightmapSome(server, adapter, 0, -33, -1,
+                    ClientVfxCodec.HEIGHTMAP_WORLD_SURFACE, 81, "i923: flushes deferred FULL_CHUNK_MODIFIED");
+                check(!Boolean.TRUE.equals(fullChunkModified.get()),
+                    "i923: FULL_CHUNK_MODIFIED cleared after flush");
+            } finally {
+                fullChunkModified.set(Boolean.FALSE);
+                clientLookupField.set(null, prevClientLookup);
+                targetField.set(adapter, null);
+                serverField.set(adapter, null);
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
         }
     }
 }
