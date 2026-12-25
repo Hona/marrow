@@ -1069,6 +1069,19 @@ public final class HostCoreRuntime {
     private int hudStateResetSeq;
     private final RetainedRegion serverEventRegion = new RetainedRegion(CFG_SERVER_EVENT_REGION, "SERVER_EVENT");
     private final ThreadLocal<int[]> serverEventGuard = ThreadLocal.withInitial(() -> new int[1]);
+    /**
+     * Per-instance, per-thread nesting counter incremented strictly around {@code backend.dispatch}.
+     * Event dispatchers check {@link #isInNativeDispatch()} before acquiring {@code eventContextLock},
+     * {@code serverChunkGenLock}, or {@code chunkIngestConsumerLock} so a same-thread callback cannot
+     * invert {@code chunkIngestConsumerLock} / native slot locks with {@code eventContextLock} (native
+     * already rejects same-thread re-entry with {@code RT_*_REENTRANT}).
+     */
+    private final ThreadLocal<int[]> nativeDispatchDepth = ThreadLocal.withInitial(() -> new int[1]);
+    /** Diagnostic code emitted once per event kind (bounded) when a same-thread re-entrant dispatch is skipped. */
+    public static final String DIAG_HOOK_REENTRY_SKIPPED = "HOOK_REENTRY_SKIPPED";
+    private static final int MAX_WARNED_REENTRY_KINDS = 64;
+    private final Set<String> warnedReentryKinds =
+        Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
@@ -1673,6 +1686,15 @@ public final class HostCoreRuntime {
             Object heldStack,
             int eventFlags
         ) {
+            if (hookBit != 0L && isInNativeDispatch()) {
+                if ((activeHooksMask & hookBit) != 0L) {
+                    warnReentrySkipped("blockEvent:" + eventKind);
+                }
+                if (eventKind == HostAbi.EV_BLOCK_BREAK) {
+                    lastBlockBreakSuppressVanillaDrops.set(false);
+                }
+                return 0;
+            }
             int interactFlags = WorldEventGate.packEventFlags(eventKind, handOrdinal, sneaking, eventFlags);
             int mods = WorldEventGate.packInteractMods(face, handOrdinal, sneaking);
             if (eventKind == HostAbi.EV_BLOCK_BREAK
@@ -1774,7 +1796,11 @@ public final class HostCoreRuntime {
             if (eventKind == HostAbi.EV_BLOCK_BREAK) {
                 lastBlockBreakSuppressVanillaDrops.set(false);
             }
-            setServerDimension(dimId);
+            if (isInNativeDispatch()) {
+                serverDimensionId = dimId;
+            } else {
+                setServerDimension(dimId);
+            }
             return 0;
         }
     };
@@ -4990,6 +5016,10 @@ public final class HostCoreRuntime {
      * dimension to {@code HF_DIMENSION_ID} when no server event dispatch is active.
      */
     public void setServerDimension(int dimId) {
+        if (isInNativeDispatch()) {
+            this.serverDimensionId = dimId;
+            return;
+        }
         synchronized (eventContextLock) {
             this.serverDimensionId = dimId;
             if (dedicatedServer && !serverDimensionDispatchActive) {
@@ -5038,6 +5068,10 @@ public final class HostCoreRuntime {
         if ((activeHooksMask & hookBit) == 0L) {
             return 0;
         }
+        if (isInNativeDispatch()) {
+            warnReentrySkipped("hook:0x" + Long.toHexString(hookBit));
+            return 0;
+        }
         synchronized (eventContextLock) {
             if (clientDimensionSet) {
                 hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
@@ -5048,6 +5082,9 @@ public final class HostCoreRuntime {
 
     /** Runs one fixed-rate client game tick on the client thread. */
     public int onClientTick(Object mc, int versionTag) {
+        if (skipIfInNativeDispatch("HOOK_CLIENT_TICK", HostAbi.HOOK_CLIENT_TICK)) {
+            return 0;
+        }
         if (mc != null) {
             boolean changed = (this.lastClientInstance != mc);
             this.lastClientInstance = mc;
@@ -5098,6 +5135,9 @@ public final class HostCoreRuntime {
 
     /** Runs one fixed-rate server tick on the server thread. */
     public int onServerTick(Object server) {
+        if (skipIfInNativeDispatch("HOOK_SERVER_TICK", HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_ENTITY_TICK)) {
+            return 0;
+        }
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
@@ -5169,6 +5209,9 @@ public final class HostCoreRuntime {
 
     /** Runs the start-of-frame render hook on the client/render thread. */
     public int onFrameBegin(Object mc) {
+        if (skipIfInNativeDispatch("HOOK_FRAME_BEGIN", HostAbi.HOOK_FRAME_BEGIN)) {
+            return 0;
+        }
         if (mc != null) {
             boolean changed = (this.lastClientInstance != mc);
             this.lastClientInstance = mc;
@@ -5227,7 +5270,8 @@ public final class HostCoreRuntime {
      * {@link #flushRenderToHostFrame()} when the caller just flushed the current camera state.
      */
     public int onWorldPost(boolean flushRender) {
-        if ((activeHooksMask & HostAbi.HOOK_WORLD_POST) == 0L) {
+        if ((activeHooksMask & HostAbi.HOOK_WORLD_POST) == 0L
+                || skipIfInNativeDispatch("HOOK_WORLD_POST", HostAbi.HOOK_WORLD_POST)) {
             return 0;
         }
         if (flushRender) {
@@ -5245,6 +5289,9 @@ public final class HostCoreRuntime {
 
     /** Runs the 2D HUD render hook on the client/render thread. */
     public int onHud2d(Object target, float partialTick, int versionTag) {
+        if (skipIfInNativeDispatch("HOOK_HUD_2D", HostAbi.HOOK_HUD_2D)) {
+            return 0;
+        }
         renderFrameSync.setPartialTick(partialTick);
         hostFrame.putFloat(HostAbi.HF_PARTIAL_TICK, partialTick);
         if ((activeHooksMask & HostAbi.HOOK_HUD_2D) == 0L) {
@@ -5269,7 +5316,8 @@ public final class HostCoreRuntime {
 
     /** Runs the end-of-frame render hook on the client/render thread. */
     public int onFrameEnd(Object mc) {
-        if ((activeHooksMask & HostAbi.HOOK_FRAME_END) == 0L) {
+        if ((activeHooksMask & HostAbi.HOOK_FRAME_END) == 0L
+                || skipIfInNativeDispatch("HOOK_FRAME_END", HostAbi.HOOK_FRAME_END)) {
             return 0;
         }
         int out = dispatchIfActive(HostAbi.HOOK_FRAME_END);
@@ -5468,6 +5516,9 @@ public final class HostCoreRuntime {
 
     /** Handles world load and dispatches {@code HOOK_WORLD_LOAD}. */
     public int onWorldLoad(Path newWorldDir) {
+        if (skipIfInNativeDispatch("HOOK_WORLD_LOAD", HostAbi.HOOK_WORLD_LOAD)) {
+            return 0;
+        }
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
@@ -5600,6 +5651,7 @@ public final class HostCoreRuntime {
         } finally {
             wlLock.unlock();
         }
+        drainDeferredPostDispatch();
         drainServerCommands();
         return out;
     }
@@ -5611,6 +5663,9 @@ public final class HostCoreRuntime {
 
     /** Handles world save and dispatches {@code HOOK_WORLD_SAVE}. */
     public int onWorldSave(Path targetWorldDir) {
+        if (skipIfInNativeDispatch("HOOK_WORLD_SAVE", HostAbi.HOOK_WORLD_SAVE)) {
+            return 0;
+        }
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
@@ -5941,6 +5996,7 @@ public final class HostCoreRuntime {
         activeCapsMask = 0L;
         warnedUnhandledServerOpcodes = 0L;
         warnedUnhandledClientOpcodes = 0L;
+        warnedReentryKinds.clear();
         hudActive = false;
         lastHudPollNanos = 0L;
         framebufferMinimized = false;
@@ -6003,6 +6059,13 @@ public final class HostCoreRuntime {
 
     /** Dispatches one hook bit directly if the runtime is initialized. */
     public int dispatch(long hookBit) {
+        if (isInNativeDispatch()) {
+            if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                pendingItemActionSnapshot.remove();
+            }
+            warnReentrySkipped("hook:0x" + Long.toHexString(hookBit));
+            return 0;
+        }
         if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
             ItemActionSnapshot snap = pendingItemActionSnapshot.get();
             if (snap != null) {
@@ -6076,8 +6139,45 @@ public final class HostCoreRuntime {
         return dispatchCoreWithFrame(hookBit, null);
     }
 
+    boolean isInNativeDispatch() {
+        return nativeDispatchDepth.get()[0] > 0;
+    }
+
+    private void warnReentrySkipped(String kind) {
+        if (warnedReentryKinds.size() < MAX_WARNED_REENTRY_KINDS && warnedReentryKinds.add(kind)) {
+            diagRing.warn(
+                DIAG_HOOK_REENTRY_SKIPPED,
+                "Skipped re-entrant " + kind + " dispatch while native dispatch is active on the same thread"
+            );
+        }
+    }
+
+    private boolean skipIfInNativeDispatch(String kind, long hookBit) {
+        if (!isInNativeDispatch()) {
+            return false;
+        }
+        if (hookBit == 0L || (activeHooksMask & hookBit) != 0L) {
+            warnReentrySkipped(kind);
+        }
+        return true;
+    }
+
+    private int invokeBackendDispatch(long frameAddr, long hookBit) {
+        int[] depth = nativeDispatchDepth.get();
+        depth[0]++;
+        try {
+            return backend.dispatch(frameAddr, hookBit);
+        } finally {
+            depth[0]--;
+        }
+    }
+
     private int dispatchCoreWithFrame(long hookBit, OffHeapRegion frameOverride) {
         if (!initialized) {
+            return 0;
+        }
+        if (isInNativeDispatch()) {
+            warnReentrySkipped("hook:0x" + Long.toHexString(hookBit));
             return 0;
         }
         boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
@@ -6180,12 +6280,12 @@ public final class HostCoreRuntime {
                         primaryFrame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR)
                     );
                 }
-                out = backend.dispatch(targetFrame.address(), hookBit);
+                out = invokeBackendDispatch(targetFrame.address(), hookBit);
             } finally {
                 ingestLock.unlock();
             }
         } else {
-            out = backend.dispatch(targetFrame.address(), hookBit);
+            out = invokeBackendDispatch(targetFrame.address(), hookBit);
         }
         if (out < 0) {
             int trap = backend.lastTrap();
@@ -6202,6 +6302,15 @@ public final class HostCoreRuntime {
 
     /** Dispatches {@code hookBit} only when set in {@code activeHooksMask}. */
     public int dispatchIfActive(long hookBit) {
+        if (isInNativeDispatch()) {
+            if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                pendingItemActionSnapshot.remove();
+            }
+            if ((activeHooksMask & hookBit) != 0L) {
+                warnReentrySkipped("hook:0x" + Long.toHexString(hookBit));
+            }
+            return 0;
+        }
         if (hookBit == HostAbi.HOOK_REGISTER_CONTENT) {
             ensureContentLoaded();
             if (dedicatedServer && !initialized) {
@@ -6236,7 +6345,7 @@ public final class HostCoreRuntime {
     }
 
     int dispatchCommandExecRaw(long senderEntityId, int permissionLevel, String rawCommand) {
-        if (shutdownDone) {
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_COMMAND_EXEC", HostAbi.HOOK_COMMAND_EXEC)) {
             return 0;
         }
         if (dedicatedServer && !initialized) {
@@ -6316,8 +6425,10 @@ public final class HostCoreRuntime {
     }
 
     int dispatchClientCommandRaw(String command) {
-        if (shutdownDone || dedicatedServer || !initialized || command == null || command.isEmpty()
-            || (activeHooksMask & HostAbi.HOOK_CLIENT_COMMAND) == 0L) {
+        if (shutdownDone || dedicatedServer || !initialized
+            || command == null || command.isEmpty()
+            || (activeHooksMask & HostAbi.HOOK_CLIENT_COMMAND) == 0L
+            || skipIfInNativeDispatch("HOOK_CLIENT_COMMAND", HostAbi.HOOK_CLIENT_COMMAND)) {
             return 0;
         }
         int[] depth = clientCommandGuard.get();
@@ -6418,7 +6529,8 @@ public final class HostCoreRuntime {
     ) {
         if (shutdownDone || dedicatedServer || !initialized
             || !MenuScreenCodec.isValidKind(kind) || button < -1 || button > 31
-            || (activeHooksMask & HostAbi.HOOK_SCREEN_MOUSE) == 0L) {
+            || (activeHooksMask & HostAbi.HOOK_SCREEN_MOUSE) == 0L
+            || skipIfInNativeDispatch("HOOK_SCREEN_MOUSE", HostAbi.HOOK_SCREEN_MOUSE)) {
             return 0;
         }
         int[] depth = screenMouseGuard.get();
@@ -6618,7 +6730,8 @@ public final class HostCoreRuntime {
     public int dispatchHudPhase(byte[] ctx56, HudPhaseStreamConsumer consumer) {
         if (shutdownDone || dedicatedServer || !initialized
             || ctx56 == null || ctx56.length < HudPhaseCodec.HUD_PHASE_CONTEXT_BYTES
-            || (activeHooksMask & HostAbi.HOOK_HUD_PHASE) == 0L) {
+            || (activeHooksMask & HostAbi.HOOK_HUD_PHASE) == 0L
+            || skipIfInNativeDispatch("HOOK_HUD_PHASE", HostAbi.HOOK_HUD_PHASE)) {
             return 0;
         }
         int[] depth = hudPhaseGuard.get();
@@ -6698,6 +6811,10 @@ public final class HostCoreRuntime {
         if (shutdownDone || !initialized || kind <= 0 || payload == null
             || len < 0 || len > payload.length || len > ServerEventCodec.MSE1_MAX_PAYLOAD_BYTES
             || (activeHooksMask & hookBit) == 0L) {
+            return 0;
+        }
+        if (isInNativeDispatch()) {
+            warnReentrySkipped("dispatchServerEvent:" + kind);
             return 0;
         }
         int[] depth = serverEventGuard.get();
@@ -6810,7 +6927,7 @@ public final class HostCoreRuntime {
         int flags
     ) {
         float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
-        if (shutdownDone) {
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_COMBAT_DAMAGE", HostAbi.HOOK_COMBAT_DAMAGE)) {
             return safeAmount;
         }
         if (dedicatedServer && !initialized) {
@@ -6859,7 +6976,7 @@ public final class HostCoreRuntime {
      *     {@link #endEntityEventHit(long)} in a {@code finally} block
      */
     public boolean beginEntityEventHit() {
-        if (shutdownDone) {
+        if (shutdownDone || isInNativeDispatch()) {
             return false;
         }
         if (dedicatedServer && !initialized) {
@@ -6916,6 +7033,12 @@ public final class HostCoreRuntime {
         boolean isDeath = kind == ENTITY_EVENT_DEATH;
         float safeAmount = isHurt && Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
         if (kind < ENTITY_EVENT_HURT || kind > ENTITY_EVENT_LOADED || shutdownDone) {
+            return safeAmount;
+        }
+        if (isInNativeDispatch()) {
+            if ((activeHooksMask & EXT_HOOK_ACTIVE_BIT) != 0L) {
+                warnReentrySkipped("dispatchEntityEvent:" + kind);
+            }
             return safeAmount;
         }
         if (dedicatedServer && !initialized) {
@@ -7095,7 +7218,7 @@ public final class HostCoreRuntime {
         int dim,
         long pos64
     ) {
-        if (shutdownDone) {
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_EFFECT_TICK", HostAbi.HOOK_EFFECT_TICK)) {
             return false;
         }
         if (dedicatedServer && !initialized) {
@@ -7219,6 +7342,12 @@ public final class HostCoreRuntime {
         if (shutdownDone) {
             return 0;
         }
+        if (isInNativeDispatch()) {
+            if ((activeHooksMask & EXT_HOOK_ACTIVE_BIT) != 0L) {
+                warnReentrySkipped("dispatchPlayerLife:" + extHookId);
+            }
+            return 0;
+        }
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
@@ -7282,7 +7411,7 @@ public final class HostCoreRuntime {
         float amount,
         int flags
     ) {
-        if (shutdownDone) {
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_COMBAT_DAMAGE", HostAbi.HOOK_COMBAT_DAMAGE)) {
             return 0;
         }
         if (dedicatedServer && !initialized) {
@@ -7348,7 +7477,7 @@ public final class HostCoreRuntime {
         long heldItemHash,
         int entityDefId
     ) {
-        if (shutdownDone) {
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_ITEM_ACTION:entity", HostAbi.HOOK_ITEM_ACTION)) {
             return 0;
         }
         if (dedicatedServer && !initialized) {
@@ -7408,6 +7537,10 @@ public final class HostCoreRuntime {
         if ((activeHooksMask & hookBit) == 0L) {
             return;
         }
+        if (isInNativeDispatch()) {
+            warnReentrySkipped(loaded ? "HOOK_CHUNK_LOAD" : "HOOK_CHUNK_UNLOAD");
+            return;
+        }
         int evKind = loaded ? HostAbi.EV_CHUNK_LOAD : HostAbi.EV_CHUNK_UNLOAD;
         byte[] rec = new byte[serverEventScratch.length];
         encodeEventRecord(rec, 0, evKind, 0, cx, cz, dimId);
@@ -7450,7 +7583,8 @@ public final class HostCoreRuntime {
      * @return {@code HostAbi.OUT_*} flags returned by native dispatch, or {@code 0} when skipped.
      */
     public int dispatchChunkGen(int dimId, int cx, int cz) {
-        if (shutdownDone || !initialized || (activeHooksMask & HostAbi.HOOK_CHUNK_GEN) == 0L) {
+        if (shutdownDone || !initialized || (activeHooksMask & HostAbi.HOOK_CHUNK_GEN) == 0L
+                || skipIfInNativeDispatch("HOOK_CHUNK_GEN", HostAbi.HOOK_CHUNK_GEN)) {
             return 0;
         }
         long packedChunkPos = (cx & 0xFFFF_FFFFL) | ((cz & 0xFFFF_FFFFL) << 32);
@@ -7509,6 +7643,9 @@ public final class HostCoreRuntime {
     }
 
     private int dispatchChunkGenOnPrimaryFrame(int dimId, long packedChunkPos) {
+        if (isInNativeDispatch()) {
+            return 0;
+        }
         synchronized (eventContextLock) {
             OffHeapRegion frame = this.hostFrame;
             if (frame == null || shutdownDone) {
@@ -7633,7 +7770,7 @@ public final class HostCoreRuntime {
         long targetBlockHash,
         int extraFlags
     ) {
-        if (shutdownDone) {
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_ITEM_ACTION", HostAbi.HOOK_ITEM_ACTION)) {
             return false;
         }
         if (dedicatedServer && !initialized) {
@@ -7732,7 +7869,7 @@ public final class HostCoreRuntime {
         int remainingTicks
     ) {
         int sub = lifecycleFlag & EV_FLAG_ITEM_USE_MASK;
-        if (shutdownDone || sub == 0) {
+        if (shutdownDone || sub == 0 || skipIfInNativeDispatch("HOOK_ITEM_ACTION:use", HostAbi.HOOK_ITEM_ACTION)) {
             return false;
         }
         if (dedicatedServer && !initialized) {
@@ -13877,7 +14014,7 @@ public final class HostCoreRuntime {
     }
 
     private void drainDeferredPostDispatch() {
-        if (isInHostCall()) {
+        if (isInHostCall() || isInNativeDispatch() || chunkIngestConsumerLock.isWriteLockedByCurrentThread()) {
             return;
         }
         java.util.ArrayDeque<Runnable> q = deferredPostDispatch.get();
@@ -13903,7 +14040,9 @@ public final class HostCoreRuntime {
         HostCallCodec.LootContextHeader hdr,
         List<HostCallCodec.LootStackEntry> stacks
     ) {
-        if (shutdownDone || hdr == null || (activeHooksMask & HostAbi.HOOK_LOOT_MODIFY) == 0L || isInHostCall()) {
+        if (shutdownDone || hdr == null || (activeHooksMask & HostAbi.HOOK_LOOT_MODIFY) == 0L
+                || isInHostCall()
+                || skipIfInNativeDispatch("HOOK_LOOT_MODIFY", HostAbi.HOOK_LOOT_MODIFY)) {
             return List.of();
         }
         if (dedicatedServer && !initialized) {
