@@ -50,6 +50,10 @@ import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -92,6 +96,7 @@ public final class Mc264PillarHPr3Test {
             testFourWayRotateMirror();
             testBlockExtrasDescKeyAndClientLanguage();
             testBlockExtrasOffsetTypeDynamicShape();
+            testBlockExtrasSkylightDampenWhenActive();
             check(!net.minecraft.world.entity.LivingEntity.class.isAssignableFrom(MarrowPlainEntity.class),
                 "MarrowPlainEntity must not extend LivingEntity");
             System.out.println("[Mc264PillarHPr3Test] PASS (" + checks + " checks, including bootstrap)");
@@ -563,6 +568,206 @@ public final class Mc264PillarHPr3Test {
                 threw = expected.getMessage() != null && expected.getMessage().contains("dynamicShape");
             }
             check(threw, "26.4.1 initCache rejects colliding OFFSET_XZ without dynamicShape");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static McntDefs.BlockDef skylightBlockDef(
+        int defId, String id, int stateBits, int blockFlags, int mblxFlags,
+        List<McntDefs.StatePropDef> stateProps
+    ) {
+        McntDefs.BlockExtras ex = new McntDefs.BlockExtras(
+            mblxFlags, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "");
+        return new McntDefs.BlockDef(
+            defId, id, Xxh64.hash(id),
+            1.5f, 6.0f, 0, 0, 0, 0, stateBits, blockFlags, 0, 0, 0,
+            McntDefs.BlockBase.NONE, stateProps, 0, ex);
+    }
+
+    private static BooleanProperty requireBoolProp(Block block, String name, String label) {
+        Property<?> prop = block.getStateDefinition().getProperty(name);
+        check(prop instanceof BooleanProperty, label + " exposes BooleanProperty " + name);
+        return (BooleanProperty) prop;
+    }
+
+    private static void checkLightState(
+        MarrowBlock block, BlockState state, boolean expectSkylight, int expectDampen, String label
+    ) {
+        check(state.propagatesSkylightDown() == expectSkylight,
+            label + " cached propagatesSkylightDown expected " + expectSkylight
+                + " got " + state.propagatesSkylightDown());
+        check(state.getLightDampening() == expectDampen,
+            label + " cached getLightDampening expected " + expectDampen
+                + " got " + state.getLightDampening());
+        check(block.propagatesSkylightDown(state) == expectSkylight,
+            label + " direct propagatesSkylightDown expected " + expectSkylight
+                + " got " + block.propagatesSkylightDown(state));
+        check(block.getLightDampening(state) == expectDampen,
+            label + " direct getLightDampening expected " + expectDampen
+                + " got " + block.getLightDampening(state));
+    }
+
+    /** Regression test for #832: propagatesSkylightDown must return false when MBLX_LIGHT_DAMPEN_WHEN_ACTIVE is active/opaque. */
+    private static void testBlockExtrasSkylightDampenWhenActive() throws Exception {
+        // BuiltInRegistries.BLOCK was unfrozen by testBlockExtrasDescKeyAndClientLanguage().
+        BlockState tinted = Blocks.TINTED_GLASS.defaultBlockState();
+        check(!tinted.propagatesSkylightDown() && tinted.getLightDampening() == 15,
+            "vanilla TINTED_GLASS baseline blocks skylight with dampening 15");
+
+        int bothFlags = McntDefs.MBLX_PROPAGATES_SKYLIGHT | McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE;
+        McntDefs.StatePropDef opaqueDef = new McntDefs.StatePropDef(
+            0, "sky_test:opaque", "opaque", Xxh64.hash("sky_test:opaque"),
+            McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), Files.createTempDirectory("mc264-sky-dampen"),
+            HostAbi.MC_26_4_1, true, false, true
+        );
+        try {
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            Map<String, Block> local = new LinkedHashMap<>();
+
+            // 1. Translucent/non-opaque full cube with opaque bool prop.
+            McntDefs.BlockDef shieldDef = skylightBlockDef(
+                100, "sky_test:shield_translucent", 0, McntDefs.BLK_TICKLESS, bothFlags, List.of(opaqueDef));
+            MarrowBlock shield = (MarrowBlock) adapter.registerBlockDef(
+                shieldDef, Identifier.parse(shieldDef.id()), null, local);
+            BooleanProperty shieldOpaque = requireBoolProp(shield, "opaque", "shield_translucent");
+            BlockState shieldClear = shield.defaultBlockState().setValue(shieldOpaque, Boolean.FALSE);
+            BlockState shieldDark = shield.defaultBlockState().setValue(shieldOpaque, Boolean.TRUE);
+            checkLightState(shield, shieldClear, true, 0, "shield_translucent opaque=false");
+            checkLightState(shield, shieldDark, false, 15, "shield_translucent opaque=true");
+            check(LightEngine.hasDifferentLightProperties(shieldClear, shieldDark),
+                "shield_translucent toggle changes LightEngine light properties");
+
+            // 2. BLK_OPAQUE full cube (e.g. shielding_solid) with opaque bool prop.
+            McntDefs.BlockDef solidDef = skylightBlockDef(
+                101, "sky_test:shield_solid", 0, McntDefs.BLK_OPAQUE | McntDefs.BLK_TICKLESS,
+                bothFlags, List.of(opaqueDef));
+            MarrowBlock solid = (MarrowBlock) adapter.registerBlockDef(
+                solidDef, Identifier.parse(solidDef.id()), null, local);
+            BooleanProperty solidOpaque = requireBoolProp(solid, "opaque", "shield_solid");
+            checkLightState(solid, solid.defaultBlockState().setValue(solidOpaque, Boolean.FALSE),
+                true, 0, "shield_solid opaque=false");
+            checkLightState(solid, solid.defaultBlockState().setValue(solidOpaque, Boolean.TRUE),
+                false, 15, "shield_solid opaque=true");
+
+            // 3. STATE_ACTIVE toggle with both flags.
+            McntDefs.BlockDef activeDef = skylightBlockDef(
+                102, "sky_test:dark_glass_active", McntDefs.STATE_ACTIVE, McntDefs.BLK_TICKLESS,
+                bothFlags, List.of());
+            MarrowBlock activeBlk = (MarrowBlock) adapter.registerBlockDef(
+                activeDef, Identifier.parse(activeDef.id()), null, local);
+            checkLightState(activeBlk, activeBlk.defaultBlockState().setValue(MarrowBlock.ACTIVE, Boolean.FALSE),
+                true, 0, "dark_glass_active active=false");
+            checkLightState(activeBlk, activeBlk.defaultBlockState().setValue(MarrowBlock.ACTIVE, Boolean.TRUE),
+                false, 15, "dark_glass_active active=true");
+
+            // 4. Both STATE_ACTIVE and opaque bool prop: either true blocks skylight.
+            McntDefs.BlockDef dualDef = skylightBlockDef(
+                103, "sky_test:shield_dual", McntDefs.STATE_ACTIVE, McntDefs.BLK_TICKLESS,
+                bothFlags, List.of(opaqueDef));
+            MarrowBlock dual = (MarrowBlock) adapter.registerBlockDef(
+                dualDef, Identifier.parse(dualDef.id()), null, local);
+            BooleanProperty dualOpaque = requireBoolProp(dual, "opaque", "shield_dual");
+            checkLightState(dual, dual.defaultBlockState()
+                .setValue(MarrowBlock.ACTIVE, Boolean.FALSE).setValue(dualOpaque, Boolean.FALSE),
+                true, 0, "shield_dual active=false,opaque=false");
+            checkLightState(dual, dual.defaultBlockState()
+                .setValue(MarrowBlock.ACTIVE, Boolean.TRUE).setValue(dualOpaque, Boolean.FALSE),
+                false, 15, "shield_dual active=true,opaque=false");
+            checkLightState(dual, dual.defaultBlockState()
+                .setValue(MarrowBlock.ACTIVE, Boolean.FALSE).setValue(dualOpaque, Boolean.TRUE),
+                false, 15, "shield_dual active=false,opaque=true");
+            checkLightState(dual, dual.defaultBlockState()
+                .setValue(MarrowBlock.ACTIVE, Boolean.TRUE).setValue(dualOpaque, Boolean.TRUE),
+                false, 15, "shield_dual active=true,opaque=true");
+
+            // 5. Waterlogged subclass: waterlogged blocks skylight even when opaque=false.
+            McntDefs.BlockDef wlDef = skylightBlockDef(
+                104, "sky_test:shield_waterlogged", McntDefs.STATE_WATERLOGGED, McntDefs.BLK_TICKLESS,
+                bothFlags, List.of(opaqueDef));
+            MarrowBlock wl = (MarrowBlock) adapter.registerBlockDef(
+                wlDef, Identifier.parse(wlDef.id()), null, local);
+            BooleanProperty wlOpaque = requireBoolProp(wl, "opaque", "shield_waterlogged");
+            checkLightState(wl, wl.defaultBlockState()
+                .setValue(wlOpaque, Boolean.FALSE).setValue(BlockStateProperties.WATERLOGGED, Boolean.FALSE),
+                true, 0, "shield_waterlogged opaque=false,wl=false");
+            checkLightState(wl, wl.defaultBlockState()
+                .setValue(wlOpaque, Boolean.FALSE).setValue(BlockStateProperties.WATERLOGGED, Boolean.TRUE),
+                false, 0, "shield_waterlogged opaque=false,wl=true");
+            checkLightState(wl, wl.defaultBlockState()
+                .setValue(wlOpaque, Boolean.TRUE).setValue(BlockStateProperties.WATERLOGGED, Boolean.FALSE),
+                false, 15, "shield_waterlogged opaque=true,wl=false");
+            checkLightState(wl, wl.defaultBlockState()
+                .setValue(wlOpaque, Boolean.TRUE).setValue(BlockStateProperties.WATERLOGGED, Boolean.TRUE),
+                false, 15, "shield_waterlogged opaque=true,wl=true");
+
+            // 6. MBLX_LIGHT_DAMPEN_WHEN_ACTIVE without MBLX_PROPAGATES_SKYLIGHT:
+            //    non-full-cube, BLK_AIR, and full-cube variants.
+            McntDefs.BlockDef partialDef = skylightBlockDef(
+                105, "sky_test:partial_dampen", McntDefs.STATE_ACTIVE, McntDefs.BLK_TICKLESS,
+                McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE, List.of());
+            MarrowBlock partial = (MarrowBlock) adapter.registerBlockDef(
+                partialDef, Identifier.parse(partialDef.id()), buildSpikeMsh2(105, true), local);
+            checkLightState(partial, partial.defaultBlockState().setValue(MarrowBlock.ACTIVE, Boolean.FALSE),
+                true, 0, "partial_dampen active=false");
+            checkLightState(partial, partial.defaultBlockState().setValue(MarrowBlock.ACTIVE, Boolean.TRUE),
+                false, 15, "partial_dampen active=true");
+
+            McntDefs.BlockDef airDef = skylightBlockDef(
+                106, "sky_test:air_dampen", McntDefs.STATE_ACTIVE,
+                McntDefs.BLK_AIR | McntDefs.BLK_TICKLESS,
+                McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE, List.of());
+            MarrowBlock airBlk = (MarrowBlock) adapter.registerBlockDef(
+                airDef, Identifier.parse(airDef.id()), null, local);
+            checkLightState(airBlk, airBlk.defaultBlockState().setValue(MarrowBlock.ACTIVE, Boolean.FALSE),
+                true, 0, "air_dampen active=false");
+            checkLightState(airBlk, airBlk.defaultBlockState().setValue(MarrowBlock.ACTIVE, Boolean.TRUE),
+                false, 15, "air_dampen active=true");
+
+            McntDefs.BlockDef fullOnlyDef = skylightBlockDef(
+                107, "sky_test:full_dampen_only", 0, McntDefs.BLK_TICKLESS,
+                McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE, List.of(opaqueDef));
+            MarrowBlock fullOnly = (MarrowBlock) adapter.registerBlockDef(
+                fullOnlyDef, Identifier.parse(fullOnlyDef.id()), null, local);
+            BooleanProperty fullOpaque = requireBoolProp(fullOnly, "opaque", "full_dampen_only");
+            checkLightState(fullOnly, fullOnly.defaultBlockState().setValue(fullOpaque, Boolean.FALSE),
+                false, 0, "full_dampen_only opaque=false");
+            checkLightState(fullOnly, fullOnly.defaultBlockState().setValue(fullOpaque, Boolean.TRUE),
+                false, 15, "full_dampen_only opaque=true");
+
+            // 7. MBLX_PROPAGATES_SKYLIGHT alone: initCache() still caches skylight=true and dampening=0
+            //    even when active=true and opaque=true.
+            McntDefs.BlockDef clearOnlyDef = skylightBlockDef(
+                108, "sky_test:clear_only", McntDefs.STATE_ACTIVE, McntDefs.BLK_TICKLESS,
+                McntDefs.MBLX_PROPAGATES_SKYLIGHT, List.of(opaqueDef));
+            MarrowBlock clearOnly = (MarrowBlock) adapter.registerBlockDef(
+                clearOnlyDef, Identifier.parse(clearOnlyDef.id()), null, local);
+            BooleanProperty clearOpaque = requireBoolProp(clearOnly, "opaque", "clear_only");
+            checkLightState(clearOnly, clearOnly.defaultBlockState()
+                .setValue(MarrowBlock.ACTIVE, Boolean.FALSE).setValue(clearOpaque, Boolean.FALSE),
+                true, 0, "clear_only active=false,opaque=false");
+            checkLightState(clearOnly, clearOnly.defaultBlockState()
+                .setValue(MarrowBlock.ACTIVE, Boolean.TRUE).setValue(clearOpaque, Boolean.TRUE),
+                true, 0, "clear_only active=true,opaque=true");
+
+            // 8. Non-boolean "opaque" property is ignored cleanly.
+            McntDefs.StatePropDef intOpaqueDef = new McntDefs.StatePropDef(
+                0, "sky_test:opaque_int", "opaque", Xxh64.hash("sky_test:opaque_int"),
+                McntDefs.PROP_INT, 1, 2, 0, 0, List.of());
+            McntDefs.BlockDef intDef = skylightBlockDef(
+                109, "sky_test:int_opaque", 0, McntDefs.BLK_TICKLESS, bothFlags, List.of(intOpaqueDef));
+            MarrowBlock intBlk = (MarrowBlock) adapter.registerBlockDef(
+                intDef, Identifier.parse(intDef.id()), null, local);
+            Property<?> rawInt = intBlk.getStateDefinition().getProperty("opaque");
+            check(rawInt instanceof IntegerProperty, "int_opaque exposes IntegerProperty opaque");
+            IntegerProperty intOpaque = (IntegerProperty) rawInt;
+            checkLightState(intBlk, intBlk.defaultBlockState().setValue(intOpaque, 0),
+                true, 0, "int_opaque opaque=0");
+            checkLightState(intBlk, intBlk.defaultBlockState().setValue(intOpaque, 1),
+                true, 0, "int_opaque opaque=1");
         } finally {
             rt.shutdown();
         }
