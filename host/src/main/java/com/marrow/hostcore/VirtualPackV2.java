@@ -3511,9 +3511,19 @@ public final class VirtualPackV2 {
                         }
                         String ns = key.substring(dataStart + PFX_DATA.length(), sep);
                         String rel = key.substring(sep + 1);
-                        if (!isSafeNamespace(ns) || !isSafePath(rel)
-                            || isUnconditionallyExcludedServerData(ns, rel)
-                            || isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments, mcVersion, regDirs264)) {
+                        if (!isSafeNamespace(ns) || !isSafePath(rel)) {
+                            continue;
+                        }
+                        if (isUnconditionallyExcludedServerData(ns, rel)) {
+                            if (classifyServerDataEntry(ns, rel) == SD_KIND_ADVANCEMENT) {
+                                String advId = extractAdvancementId(ns, rel);
+                                if (advId != null) {
+                                    excludedAdvancements.add(advId);
+                                }
+                            }
+                            continue;
+                        }
+                        if (isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments, mcVersion, regDirs264)) {
                             continue;
                         }
                         if (extraDataLayerMaps == null) {
@@ -3955,166 +3965,110 @@ public final class VirtualPackV2 {
             boolean adapt264 = mcVersion >= HostAbi.MC_26_4_1;
             Set<String> keptRecipeIds = adapt264 ? new HashSet<String>() : null;
             List<AdvancementRecipeRef> advRecipeRefs = adapt264 ? new ArrayList<AdvancementRecipeRef>() : null;
+            int sdMaxLayer = extraDataLayerMaps != null ? maxExtraDataLayer : 0;
+            // Count kept copies per advancement ID when stacked marrow_layers/<k> exist so a
+            // rejected or cascaded override on one layer cannot poison a valid copy on another.
+            Map<String, Integer> keptAdvancementCounts =
+                sdMaxLayer > 0 ? new HashMap<String, Integer>() : null;
 
-            // Evaluate recipe/advancement/loot_table JSON payloads against the winning slot (root load conditions only for minecraft recipes).
-            Iterator<Map.Entry<String, TreeSet<String>>> nsIt = serverMap.entrySet().iterator();
-            while (nsIt.hasNext()) {
-                Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
-                String ns = nsEntry.getKey();
-                TreeSet<String> rels = nsEntry.getValue();
-                Iterator<String> relIt = rels.iterator();
-                while (relIt.hasNext()) {
-                    String rel = relIt.next();
-                    int kind = classifyServerDataEntry(ns, rel);
-                    if (kind == SD_KIND_NONE) {
-                        continue;
-                    }
-                    String fullKey = PFX_DATA + ns + "/" + rel;
-                    byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
-                    String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
-                    byte[][] outRewritten =
-                        (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE)) ? new byte[1][] : null;
-                    List<String> outAdvRecipes = (adapt264 && kind == SD_KIND_ADVANCEMENT) ? new ArrayList<String>(1) : null;
-                    String skipReason = serverDataSkipReason(
-                        kind, payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, vfsItemTags,
-                        snap, outAdvParent, outRewritten, outAdvRecipes
-                    );
-                    if (skipReason != null) {
-                        if (kind == SD_KIND_RECIPE && allowCustomEnchantments && rel.startsWith(PFX_RECIPE)) {
-                            byte[] synthesized = VanillaRecipeSynthesizer.trySynthesizeVanilla(fullKey, payload, mcVersion);
-                            if (synthesized != null
-                                && serverDataSkipReason(SD_KIND_RECIPE, synthesized, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null) == null) {
-                                if (synthesizedServerData == null) {
-                                    synthesizedServerData = new HashMap<String, byte[]>();
-                                }
-                                synthesizedServerData.put(fullKey, synthesized.clone());
-                                if (keptRecipeIds != null) {
-                                    String recId = extractRegistryId(ns, rel, PFX_RECIPE);
-                                    if (recId != null) {
-                                        keptRecipeIds.add(recId);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                        relIt.remove();
-                        excludedServerKeys.add(fullKey);
-                        unloadedReasons.put(fullKey, skipReason);
-                        if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
-                            deferredRecipe++;
-                        } else if (kind == SD_KIND_ADVANCEMENT) {
-                            deferredAdvancement++;
-                            String advId = extractAdvancementId(ns, rel);
-                            if (advId != null) {
-                                excludedAdvancements.add(advId);
-                            }
-                        } else {
-                            deferredLoot++;
-                        }
-                    } else {
-                        if (keptRecipeIds != null && kind == SD_KIND_RECIPE && rel.startsWith(PFX_RECIPE)) {
-                            String recId = extractRegistryId(ns, rel, PFX_RECIPE);
-                            if (recId != null) {
-                                keptRecipeIds.add(recId);
-                            }
-                        }
-                        byte[] rewritten = null;
-                        if (outRewritten != null) {
-                            rewritten = outRewritten[0];
-                        } else if (kind == SD_KIND_RECIPE && mcVersion >= HostAbi.MC_26_4_1) {
-                            rewritten = addCookingTimeFor264(payload);
-                        }
-                        if (rewritten != null) {
-                            if (synthesizedServerData == null) {
-                                synthesizedServerData = new HashMap<String, byte[]>();
-                            }
-                            synthesizedServerData.put(fullKey, rewritten);
-                        }
-                        if (outAdvRecipes != null && !outAdvRecipes.isEmpty()) {
-                            String advId = extractAdvancementId(ns, rel);
-                            advRecipeRefs.add(new AdvancementRecipeRef(ns, rel, fullKey, advId, outAdvRecipes));
-                        }
-                        if (outAdvParent != null && outAdvParent[0] != null) {
-                            String parentId = normalizeResourceId(outAdvParent[0]);
-                            if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
-                                String advId = extractAdvancementId(ns, rel);
-                                if (advId != null) {
-                                    keptAdvancements.add(new AdvancementRef(ns, rel, fullKey, advId, parentId));
-                                }
-                            }
-                        }
-                    }
+            // Evaluate recipe/advancement/loot_table JSON payloads against the winning slot across
+            // layer 0 and stacked marrow_layers/<k> (root load conditions only for minecraft recipes).
+            for (int layer = 0; layer <= sdMaxLayer; layer++) {
+                Map<String, TreeSet<String>> layerMap =
+                    layer == 0 ? serverMap : extraDataLayerMaps.get(Integer.valueOf(layer));
+                if (layerMap == null || layerMap.isEmpty()) {
+                    continue;
                 }
-                if (rels.isEmpty()) {
-                    nsIt.remove();
-                }
-            }
-
-            // Filter and apply 26.4+ rewrites to recipe/advancement/loot_table entries in stacked
-            // marrow_layers/<k> without poisoning excludedAdvancements for a valid layer-0 entry.
-            if (extraDataLayerMaps != null && maxExtraDataLayer > 0) {
-                for (int layer = 1; layer <= maxExtraDataLayer; layer++) {
-                    Map<String, TreeSet<String>> lm = extraDataLayerMaps.get(Integer.valueOf(layer));
-                    if (lm == null || lm.isEmpty()) {
-                        continue;
-                    }
-                    String layerPrefix = PFX_DATA_LAYERS + layer + "/" + PFX_DATA;
-                    Iterator<Map.Entry<String, TreeSet<String>>> lNsIt = lm.entrySet().iterator();
-                    while (lNsIt.hasNext()) {
-                        Map.Entry<String, TreeSet<String>> nsEntry = lNsIt.next();
-                        String ns = nsEntry.getKey();
-                        TreeSet<String> rels = nsEntry.getValue();
-                        Iterator<String> relIt = rels.iterator();
-                        while (relIt.hasNext()) {
-                            String rel = relIt.next();
-                            int kind = classifyServerDataEntry(ns, rel);
-                            if (kind == SD_KIND_NONE) {
-                                continue;
-                            }
-                            String fullKey = layerPrefix + ns + "/" + rel;
-                            byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
-                            byte[][] outRewritten =
-                                (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE))
-                                    ? new byte[1][] : null;
-                            String skipReason = serverDataSkipReason(
-                                kind, payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds,
-                                vfsItemTags, snap, null, outRewritten, null
-                            );
-                            if (skipReason != null) {
-                                relIt.remove();
-                                excludedServerKeys.add(fullKey);
-                                unloadedReasons.put(fullKey, skipReason);
-                                if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
-                                    deferredRecipe++;
-                                } else if (kind == SD_KIND_ADVANCEMENT) {
-                                    deferredAdvancement++;
-                                } else {
-                                    deferredLoot++;
-                                }
-                            } else {
-                                if (keptRecipeIds != null && kind == SD_KIND_RECIPE && rel.startsWith(PFX_RECIPE)) {
-                                    String recId = extractRegistryId(ns, rel, PFX_RECIPE);
-                                    if (recId != null) {
-                                        keptRecipeIds.add(recId);
-                                    }
-                                }
-                                byte[] rewritten = null;
-                                if (outRewritten != null) {
-                                    rewritten = outRewritten[0];
-                                } else if (kind == SD_KIND_RECIPE && adapt264) {
-                                    rewritten = addCookingTimeFor264(payload);
-                                }
-                                if (rewritten != null) {
+                String keyPrefix = layer == 0 ? PFX_DATA : (PFX_DATA_LAYERS + layer + "/" + PFX_DATA);
+                Iterator<Map.Entry<String, TreeSet<String>>> nsIt = layerMap.entrySet().iterator();
+                while (nsIt.hasNext()) {
+                    Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
+                    String ns = nsEntry.getKey();
+                    TreeSet<String> rels = nsEntry.getValue();
+                    Iterator<String> relIt = rels.iterator();
+                    while (relIt.hasNext()) {
+                        String rel = relIt.next();
+                        int kind = classifyServerDataEntry(ns, rel);
+                        if (kind == SD_KIND_NONE) {
+                            continue;
+                        }
+                        String fullKey = keyPrefix + ns + "/" + rel;
+                        byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                        String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
+                        byte[][] outRewritten =
+                            (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE)) ? new byte[1][] : null;
+                        List<String> outAdvRecipes = (adapt264 && kind == SD_KIND_ADVANCEMENT) ? new ArrayList<String>(1) : null;
+                        String skipReason = serverDataSkipReason(
+                            kind, payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, vfsItemTags,
+                            snap, outAdvParent, outRewritten, outAdvRecipes
+                        );
+                        if (skipReason != null) {
+                            if (layer == 0 && kind == SD_KIND_RECIPE && allowCustomEnchantments && rel.startsWith(PFX_RECIPE)) {
+                                byte[] synthesized = VanillaRecipeSynthesizer.trySynthesizeVanilla(fullKey, payload, mcVersion);
+                                if (synthesized != null
+                                    && serverDataSkipReason(SD_KIND_RECIPE, synthesized, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null) == null) {
                                     if (synthesizedServerData == null) {
                                         synthesizedServerData = new HashMap<String, byte[]>();
                                     }
-                                    synthesizedServerData.put(fullKey, rewritten);
+                                    synthesizedServerData.put(fullKey, synthesized.clone());
+                                    if (keptRecipeIds != null) {
+                                        String recId = extractRegistryId(ns, rel, PFX_RECIPE);
+                                        if (recId != null) {
+                                            keptRecipeIds.add(recId);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            relIt.remove();
+                            excludedServerKeys.add(fullKey);
+                            unloadedReasons.put(fullKey, skipReason);
+                            if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
+                                deferredRecipe++;
+                            } else if (kind == SD_KIND_ADVANCEMENT) {
+                                deferredAdvancement++;
+                                recordExcludedAdvancement(
+                                    keptAdvancementCounts, excludedAdvancements, extractAdvancementId(ns, rel), false
+                                );
+                            } else {
+                                deferredLoot++;
+                            }
+                        } else {
+                            if (keptRecipeIds != null && kind == SD_KIND_RECIPE && rel.startsWith(PFX_RECIPE)) {
+                                String recId = extractRegistryId(ns, rel, PFX_RECIPE);
+                                if (recId != null) {
+                                    keptRecipeIds.add(recId);
+                                }
+                            }
+                            byte[] rewritten = null;
+                            if (outRewritten != null) {
+                                rewritten = outRewritten[0];
+                            } else if (kind == SD_KIND_RECIPE && adapt264) {
+                                rewritten = addCookingTimeFor264(payload);
+                            }
+                            if (rewritten != null) {
+                                if (synthesizedServerData == null) {
+                                    synthesizedServerData = new HashMap<String, byte[]>();
+                                }
+                                synthesizedServerData.put(fullKey, rewritten);
+                            }
+                            if (kind == SD_KIND_ADVANCEMENT) {
+                                String advId = extractAdvancementId(ns, rel);
+                                recordKeptAdvancement(keptAdvancementCounts, excludedAdvancements, advId);
+                                if (outAdvRecipes != null && !outAdvRecipes.isEmpty()) {
+                                    advRecipeRefs.add(new AdvancementRecipeRef(layer, ns, rel, fullKey, advId, outAdvRecipes));
+                                }
+                                if (outAdvParent != null && outAdvParent[0] != null && advId != null) {
+                                    String parentId = normalizeResourceId(outAdvParent[0]);
+                                    if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
+                                        keptAdvancements.add(new AdvancementRef(layer, ns, rel, fullKey, advId, parentId));
+                                    }
                                 }
                             }
                         }
-                        if (rels.isEmpty()) {
-                            lNsIt.remove();
-                        }
+                    }
+                    if (rels.isEmpty()) {
+                        nsIt.remove();
                     }
                 }
             }
@@ -4195,47 +4149,48 @@ public final class VirtualPackV2 {
                     if (missing == null) {
                         continue;
                     }
-                    if (ref.id != null) {
-                        excludedAdvancements.add(ref.id);
-                    }
                     if (synthesizedServerData != null) {
                         synthesizedServerData.remove(ref.fullKey);
                     }
-                    TreeSet<String> rels = serverMap.get(ref.namespace);
-                    if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
-                        serverMap.remove(ref.namespace);
-                    }
+                    removeLayerPath(serverMap, extraDataLayerMaps, ref.layer, ref.namespace, ref.rel);
                     if (excludedServerKeys.add(ref.fullKey)) {
+                        recordExcludedAdvancement(keptAdvancementCounts, excludedAdvancements, ref.id, true);
                         unloadedReasons.put(ref.fullKey, "references unloaded recipe '" + missing + "'");
                         deferredAdvancement++;
                     }
                 }
             }
 
-            // Cascade-defer non-minecraft advancements whose transitive non-minecraft parent was deferred.
+            // Cascade-defer non-minecraft advancements whose transitive non-minecraft parent was deferred
+            // across layer 0 and stacked marrow_layers/<k>.
             if (!excludedAdvancements.isEmpty() && !keptAdvancements.isEmpty()) {
                 boolean progressed = true;
                 while (progressed) {
                     progressed = false;
                     for (int i = 0; i < keptAdvancements.size(); i++) {
                         AdvancementRef ref = keptAdvancements.get(i);
-                        if (ref == null || !excludedAdvancements.contains(ref.parentId)) {
+                        if (ref == null) {
+                            continue;
+                        }
+                        if (excludedServerKeys.contains(ref.fullKey)) {
+                            keptAdvancements.set(i, null);
+                            continue;
+                        }
+                        if (!excludedAdvancements.contains(ref.parentId)) {
                             continue;
                         }
                         keptAdvancements.set(i, null);
-                        excludedAdvancements.add(ref.id);
                         if (synthesizedServerData != null) {
                             synthesizedServerData.remove(ref.fullKey);
                         }
-                        TreeSet<String> rels = serverMap.get(ref.namespace);
-                        if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
-                            serverMap.remove(ref.namespace);
-                        }
+                        removeLayerPath(serverMap, extraDataLayerMaps, ref.layer, ref.namespace, ref.rel);
                         if (excludedServerKeys.add(ref.fullKey)) {
+                            if (recordExcludedAdvancement(keptAdvancementCounts, excludedAdvancements, ref.id, true)) {
+                                progressed = true;
+                            }
                             unloadedReasons.put(ref.fullKey, "parent advancement '" + ref.parentId + "' was not loaded");
                             deferredAdvancement++;
                         }
-                        progressed = true;
                     }
                 }
             }
@@ -4884,6 +4839,23 @@ public final class VirtualPackV2 {
             map.put(ns, set);
         }
         set.add(rel);
+    }
+
+    private static void removeLayerPath(
+        Map<String, TreeSet<String>> serverMap,
+        Map<Integer, Map<String, TreeSet<String>>> extraDataLayerMaps,
+        int layer,
+        String namespace,
+        String rel
+    ) {
+        Map<String, TreeSet<String>> ownerMap =
+            layer == 0 ? serverMap : (extraDataLayerMaps != null ? extraDataLayerMaps.get(Integer.valueOf(layer)) : null);
+        if (ownerMap != null) {
+            TreeSet<String> rels = ownerMap.get(namespace);
+            if (rels != null && rels.remove(rel) && rels.isEmpty()) {
+                ownerMap.remove(namespace);
+            }
+        }
     }
 
     private static Map<String, String[]> freezePathMap(Map<String, TreeSet<String>> src) {
@@ -6318,6 +6290,44 @@ public final class VirtualPackV2 {
             return extractRegistryId(namespace, rel, PFX_ADVANCEMENTS);
         }
         return null;
+    }
+
+    private static void recordKeptAdvancement(
+        Map<String, Integer> keptCounts,
+        Set<String> excluded,
+        String advId
+    ) {
+        if (advId == null || keptCounts == null) {
+            return;
+        }
+        Integer prev = keptCounts.get(advId);
+        keptCounts.put(advId, Integer.valueOf(prev == null ? 1 : prev.intValue() + 1));
+        excluded.remove(advId);
+    }
+
+    private static boolean recordExcludedAdvancement(
+        Map<String, Integer> keptCounts,
+        Set<String> excluded,
+        String advId,
+        boolean wasKept
+    ) {
+        if (advId == null) {
+            return false;
+        }
+        if (keptCounts != null) {
+            Integer prev = keptCounts.get(advId);
+            if (wasKept && prev != null) {
+                int next = prev.intValue() - 1;
+                if (next > 0) {
+                    keptCounts.put(advId, Integer.valueOf(next));
+                    return false;
+                }
+                keptCounts.remove(advId);
+            } else if (prev != null && prev.intValue() > 0) {
+                return false;
+            }
+        }
+        return excluded.add(advId);
     }
 
     private static boolean shouldDeferServerDataEntry(
@@ -9157,13 +9167,15 @@ public final class VirtualPackV2 {
     }
 
     private static final class AdvancementRef {
+        final int layer;
         final String namespace;
         final String rel;
         final String fullKey;
         final String id;
         final String parentId;
 
-        AdvancementRef(String namespace, String rel, String fullKey, String id, String parentId) {
+        AdvancementRef(int layer, String namespace, String rel, String fullKey, String id, String parentId) {
+            this.layer = layer;
             this.namespace = namespace;
             this.rel = rel;
             this.fullKey = fullKey;
@@ -9173,13 +9185,15 @@ public final class VirtualPackV2 {
     }
 
     private static final class AdvancementRecipeRef {
+        final int layer;
         final String namespace;
         final String rel;
         final String fullKey;
         final String id;
         final List<String> recipeIds;
 
-        AdvancementRecipeRef(String namespace, String rel, String fullKey, String id, List<String> recipeIds) {
+        AdvancementRecipeRef(int layer, String namespace, String rel, String fullKey, String id, List<String> recipeIds) {
+            this.layer = layer;
             this.namespace = namespace;
             this.rel = rel;
             this.fullKey = fullKey;
