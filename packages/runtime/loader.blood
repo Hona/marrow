@@ -7348,6 +7348,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_LIVING_DEATH_EVENT && op <= marrow.OP_WR_BLOCK_SOUNDS {
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_PORT_SLOT_COUNT && op <= marrow.OP_WR_PORT_SLOTS_QUERY {
+        svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8033,6 +8035,9 @@ priv fn svc_dispatch_world_write(
             req.access,
             req.capacity,
         )
+        if ok && req.key.domain == marrow.PORT_DOMAIN_ITEM {
+            rt_notify_mod_item_port(b_sl69[0u64], req.key.dim, req.key.x, req.key.y, req.key.z, req.key.face, 1u8)
+        }
         rt_box_put<HostBridge>(bh, move b_bx69)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_PORT_UNREGISTER {
@@ -8043,6 +8048,9 @@ priv fn svc_dispatch_world_write(
         let b_bx70: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl70: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx70)
         let ok: bool = rtw_port_unregister_for(mut b_sl70[0u64], mod_slot.to_u16(), k.dim, k.x, k.y, k.z, k.face, k.domain)
+        if ok && k.domain == marrow.PORT_DOMAIN_ITEM {
+            rt_notify_mod_item_port(b_sl70[0u64], k.dim, k.x, k.y, k.z, k.face, 0u8)
+        }
         rt_box_put<HostBridge>(bh, move b_bx70)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_PORT_INSERT {
@@ -8317,6 +8325,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_stack_click(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_SPAWN_PARTICLE && op <= marrow.OP_WW_ENTITY_KNOCKBACK {
         svc_ww_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WW_STORAGE_TRANSFER_EX && op <= marrow.OP_WW_PORT_IO_REPLY {
+        svc_ww_port_be_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -10952,6 +10962,9 @@ priv fn mrt_svc_dispatch_inner(
         return provide { LoaderDyn = LiveLoaderDyn } {
             rt_sb_dispatch_with_dyn(bh, dom, locked_here, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
         }
+    }
+    if rt_try_svc_dynamic_port_io(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(drc) {
+        return drc
     }
     let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
         rt_gl_aux_ensure_slot()

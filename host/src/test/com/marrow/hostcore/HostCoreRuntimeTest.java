@@ -4653,6 +4653,47 @@ public final class HostCoreRuntimeTest {
             checkEq(0, srvRt.getEmittedRedstone(-1, 1, 64, 2), "emitted redstone is dimension-scoped");
             checkEq(15, srvRt.setEmittedRedstone(0, 1, 64, 2, 0), "clearing returns prev 15");
             checkEq(0, srvRt.getEmittedRedstone(0, 1, 64, 2), "cleared redstone reads 0");
+            // Pillar E PR 2: sided weak/strong redstone, comparator, modItemPorts, keepPerSlot, PIO1.
+            check(McntDefs.BLK_HAS_COMPARATOR == (1 << 12) && (McntDefs.BLK_HAS_COMPARATOR & McntDefs.BLK_ATTACK_INTERACT) == 0,
+                "BLK_HAS_COMPARATOR bit 12 disjoint");
+            byte[] wk = new byte[] { 15, 15, 15, 15, 15, 15 };
+            byte[] st = new byte[] { 0, 12, 0, 0, 0, 0 };
+            long pk = HostCallCodec.packRedstoneSided(wk, 0, st, 0);
+            checkEq(0L, srvRt.setEmittedRedstoneSided(0, 2, 64, 3, pk), "sided first set prev 0");
+            checkEq(15, srvRt.getEmittedRedstoneWeak(0, 2, 64, 3, 0), "sided weak DOWN=15");
+            checkEq(0, srvRt.getEmittedRedstoneStrong(0, 2, 64, 3, 0), "sided strong DOWN=0");
+            checkEq(12, srvRt.getEmittedRedstoneStrong(0, 2, 64, 3, 1), "sided strong UP=12");
+            checkEq(15, srvRt.getEmittedRedstone(0, 2, 64, 3), "sided max=15");
+            check(!srvRt.hasModItemPort(0, 2, 64, 3), "modItemPort initially absent");
+            srvRt.markModItemPort(0, 2, 64, 3, 1, 1);
+            srvRt.markModItemPort(0, 2, 64, 3, PortMirrorContainer.FACE_NONE, 1);
+            check(srvRt.hasModItemPort(0, 2, 64, 3), "modItemPort present after add");
+            srvRt.markModItemPort(0, 2, 64, 3, 1, 0);
+            check(srvRt.hasModItemPort(0, 2, 64, 3), "modItemPort stays while FACE_NONE remains");
+            srvRt.markModItemPort(0, 2, 64, 3, PortMirrorContainer.FACE_NONE, 0);
+            check(!srvRt.hasModItemPort(0, 2, 64, 3), "modItemPort removed when mask empty");
+            srvRt.markModItemPort(0, 2, 64, 3, 0, 1);
+            srvRt.clearEmittedRedstone();
+            checkEq(0, srvRt.getEmittedRedstone(0, 2, 64, 3), "clearEmittedRedstone clears sided");
+            check(!srvRt.hasModItemPort(0, 2, 64, 3), "clearEmittedRedstone clears modItemPorts");
+            int[] kCounts = new int[] { 3, 2, 1 };
+            ContainerTransfer.ExternalSlotView kView = new ContainerTransfer.ExternalSlotView() {
+                @Override public boolean isEmpty(int sl) { return kCounts[sl] <= 0; }
+                @Override public boolean matchesTemplate(int sl) { return true; }
+                @Override public int count(int sl) { return kCounts[sl]; }
+                @Override public int maxStack(int sl) { return 64; }
+                @Override public boolean canInsert(int sl) { return true; }
+                @Override public boolean canExtract(int sl) { return true; }
+                @Override public void grow(int sl, int a) { kCounts[sl] += a; }
+                @Override public void setTemplate(int sl, int a) { kCounts[sl] = a; }
+                @Override public int remove(int sl, int a) { int t = Math.min(kCounts[sl], a); kCounts[sl] -= t; return t; }
+                @Override public void markChanged() {}
+            };
+            checkEq(-3L, ContainerTransfer.applyDelta(kView, new int[] { 0, 1, 2 }, -10L, 1, true), "keepPerSlot sim leaves 1/slot");
+            checkEq(3, kCounts[0], "keepPerSlot sim did not mutate");
+            checkEq(-3L, ContainerTransfer.applyDelta(kView, new int[] { 0, 1, 2 }, -10L, 1, false), "keepPerSlot commit leaves 1/slot");
+            check(kCounts[0] == 1 && kCounts[1] == 1 && kCounts[2] == 1, "keepPerSlot left exactly 1 in each slot");
+            checkEq(5, HostCoreRuntime.EXT_HOOK_ID_PORT_IO, "EXT_HOOK_ID_PORT_IO == 5");
 
             OffHeapRegion mirrorReg = srvRt.redstoneMirrorRing();
             OffHeapRegion actionReg = srvRt.redstoneActionRing();

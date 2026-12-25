@@ -4167,6 +4167,9 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].host_flags = core.host_flags
     b_sl21[0u64].sim.host_caps_mask = core.host_svc_caps_mask
     b_sl21[0u64].host_sync_call_fn = core.host_sync_call_fn
+    if is_server {
+        rt_sync_port_io_targets(core, mut b_sl21[0u64])
+    }
     b_sl21[0u64].sim.rng_seed = core.world_seed
     if core.world_seed_explicit {
         b_sl21[0u64].sim.seed = core.world_seed
@@ -5667,6 +5670,7 @@ priv fn drain_agent_actions(
             && ck != CFG_BLOCK_EXTRA_REGION
             && ck != CFG_EVENT_HIT_REGION
             && ck != CFG_LOOT_MAILBOX_REGION
+            && ck != CFG_PORT_IO_REGION
             && ck != CFG_BLOCK_APPEARANCE_REGION
             && ck != CFG_BIOME_TINTS_REGION
             && ck != CFG_TOOL_TABLE_REGION
@@ -6489,6 +6493,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_BLOCK_EXTRA_REGION
         || key == CFG_EVENT_HIT_REGION
         || key == CFG_LOOT_MAILBOX_REGION
+        || key == CFG_PORT_IO_REGION
     {
         return false
     }
@@ -7685,6 +7690,9 @@ priv fn rt_dispatch_ext_hook_with_core(
     ext_id: u32,
     ext_bit: u64,
 ) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    if ext_id == wire.EXT_HOOK_ID_PORT_IO {
+        return rt_handle_host_port_io(mut core, frame_addr)
+    }
     if (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
         return 0u32
     }
@@ -10857,6 +10865,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].current_event_hit = .None
     b_sl62[0u64].loot_mailbox_addr = 0u64
     b_sl62[0u64].in_loot_modify = false
+    rt_pio_reset_on_shutdown(mut b_sl62[0u64].port_io)
     b_sl62[0u64].screen_open = false
     b_sl62[0u64].marrow_screen_open = false
     b_sl62[0u64].marrow_screen_host_acked = false
@@ -11067,7 +11076,7 @@ priv fn rt_dispatch_pre_core(
         let extra_bits: u64 = hook_bit & (~(wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_MASK))
         let ext_id: u32 = (hook_bit & wire.EXT_HOOK_ID_MASK).to_u32()
         let ext_bit: u64 = if extra_bits == 0u64 { wire.ext_hook_bit_for_id(ext_id) } else { 0u64 }
-        if ext_bit == 0u64 || (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
+        if ext_bit == 0u64 || (ext_id != wire.EXT_HOOK_ID_PORT_IO && (core.loader.active_ext_hooks_mask & ext_bit) == 0u64) {
             early.early_flags = if core.agent.quit_requested { wire.OUT_QUIT } else { 0u32 }
             return early
         }
@@ -14120,6 +14129,8 @@ priv fn apply_config_inner(
         return if rt_apply_event_hit_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_LOOT_MAILBOX_REGION {
         return if rt_apply_loot_mailbox_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_PORT_IO_REGION {
+        return if rt_apply_port_io_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOCK_APPEARANCE_REGION {
         return if rt_apply_block_appearance_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_BIOME_TINTS_REGION {
@@ -14743,6 +14754,7 @@ priv fn rt_set_config_apply_locked(
         && key != CFG_BLOCK_EXTRA_REGION
         && key != CFG_EVENT_HIT_REGION
         && key != CFG_LOOT_MAILBOX_REGION
+        && key != CFG_PORT_IO_REGION
         && key != CFG_BLOCK_APPEARANCE_REGION
         && key != CFG_BIOME_TINTS_REGION
         && key != CFG_TOOL_TABLE_REGION

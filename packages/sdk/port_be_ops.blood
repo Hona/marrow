@@ -1,0 +1,1207 @@
+namespace marrow
+
+// Vanilla block-entity inspection, container metadata, atomic storage_transfer_ex,
+// comparator and sided weak/strong redstone, and multi-slot / .PortIo dynamic PortBus
+// types, zero-allocation wire codecs, and SimHost state.
+
+/// `PortView.flags` / `PortSlotView.flags`: endpoint delegates `port_slots_query`,
+/// `port_insert`, `port_extract`, `port_transfer`, and vanilla hopper/dropper I/O
+/// synchronously to the owning mod's `.PortIo` (`on_port_io`) extended hook.
+pub const PORT_FLAG_DYNAMIC: u32 = 1u32 << 4u32
+
+/// Bitmask of all valid public `PortView.flags` / `port_set_flags` bits.
+pub const PORT_FLAG_MASK: u32 = PORT_FLAG_FILTERED | PORT_FLAG_LOCKED | PORT_FLAG_DYNAMIC
+
+/// Sentinel `slot` value for `WorldWrite.storage_transfer_ex` targeting any accessible slot.
+pub const STORAGE_SLOT_ANY: u16 = 0xFFFFu16
+
+/// `ContainerInfo.flags`: container (or either half of a double chest) has an unopened loot table.
+pub const CONTAINER_FLAG_HAS_LOOT_TABLE: u32 = 1u32 << 0u32
+/// `ContainerInfo.flags`: container (or either half of a double chest) has a non-empty `LockCode`.
+pub const CONTAINER_FLAG_LOCKED: u32 = 1u32 << 1u32
+/// `ContainerInfo.flags`: queried `player_id` can unlock/open the container (silent check).
+pub const CONTAINER_FLAG_CAN_OPEN: u32 = 1u32 << 2u32
+/// `ContainerInfo.flags`: container is a connected, loaded double chest (54 slots).
+pub const CONTAINER_FLAG_IS_DOUBLE: u32 = 1u32 << 3u32
+/// `ContainerInfo.flags`: container implements `WorldlyContainer` (per-face slot filtering).
+pub const CONTAINER_FLAG_IS_SIDED: u32 = 1u32 << 4u32
+
+/// `BlockEntityInfo.kind`: generic block entity (only `type_hash` and `type_id` text populated).
+pub const BE_KIND_OTHER: u32 = 0u32
+/// `BlockEntityInfo.kind`: `BrewingStandBlockEntity`; `data = [brew_time, total_brew_time, fuel, total_fuel]`.
+pub const BE_KIND_BREWING_STAND: u32 = 1u32
+/// `BlockEntityInfo.kind`: `AbstractFurnaceBlockEntity`; `data = [lit_time_remaining, lit_total_time, cooking_time_spent, cooking_total_time]`.
+pub const BE_KIND_FURNACE: u32 = 2u32
+/// `BlockEntityInfo.kind`: `SpawnerBlockEntity`; `data = [delay, min_spawn_delay, max_spawn_delay, spawn_count]`, `extra_hash` = entity type hash, detail = entity type ID.
+pub const BE_KIND_SPAWNER: u32 = 3u32
+/// `BlockEntityInfo.kind`: `SkullBlockEntity`; detail = owner profile name when present.
+pub const BE_KIND_SKULL: u32 = 4u32
+/// `BlockEntityInfo.kind`: `BeehiveBlockEntity`; `data = [occupant_count, honey_level, is_sedated, 0]`.
+pub const BE_KIND_BEEHIVE: u32 = 5u32
+/// `BlockEntityInfo.kind`: `JukeboxBlockEntity`; `data = [disc_count, is_playing, ticks_since_started, 0]`, `extra_hash` = disc item hash, `extra_meta_id` = disc `meta_id`.
+pub const BE_KIND_JUKEBOX: u32 = 6u32
+/// `BlockEntityInfo.kind`: `BeaconBlockEntity`; `data = [active_level, raw_levels, beam_section_count, 0]`, `extra_hash` = primary effect hash, `extra_hash2` = secondary effect hash.
+pub const BE_KIND_BEACON: u32 = 7u32
+
+/// `BlockEntityInfo.flags`: `text_out` contains `"<type_id>\n<detail>"` (`detail_len > 0`).
+pub const BE_FLAG_HAS_DETAIL: u32 = 1u32 << 0u32
+/// `BlockEntityInfo.flags`: kind-specific active bit (brewing, lit furnace, sedated hive, playing jukebox, active beacon beam).
+pub const BE_FLAG_ACTIVE: u32 = 1u32 << 1u32
+
+/// `PortIoRequest.op`: query total slot count and a page of `PortSlotView`s starting at `slot_start`.
+pub const PORT_IO_OP_QUERY: u8 = 1u8
+/// `PortIoRequest.op`: insert up to `amount` of `(resource_hash, meta_id)`.
+pub const PORT_IO_OP_INSERT: u8 = 2u8
+/// `PortIoRequest.op`: extract up to `amount` of `(resource_hash, meta_id)`.
+pub const PORT_IO_OP_EXTRACT: u8 = 3u8
+
+/// Sentinel `PortIoRequest.slot_start` indicating any slot for `INSERT` / `EXTRACT`.
+pub const PORT_IO_SLOT_ANY: u32 = 0xFFFF_FFFFu32
+
+/// Maximum `PortSlotView` entries transferred in one `port_slots_query` or `port_io_reply` call.
+pub const PORT_IO_MAX_SLOTS: u64 = 64u64
+
+/// Fixed wire size of a `PortInfo` payload (excluding 1-byte presence tag).
+pub const PORT_INFO_WIRE_BYTES: u64 = 24u64
+/// Fixed wire size of a `ContainerInfo` header (including 1-byte presence tag + 3-byte pad).
+pub const CONTAINER_INFO_HDR_WIRE_BYTES: u64 = 16u64
+/// Fixed wire size of a `BlockEntityInfo` payload (excluding 8-byte presence prefix).
+pub const BLOCK_ENTITY_INFO_WIRE_BYTES: u64 = 64u64
+/// Fixed wire size of a `BlockEntityInfo` reply header (8-byte prefix + 64-byte payload).
+pub const BLOCK_ENTITY_INFO_HDR_WIRE_BYTES: u64 = 72u64
+/// Fixed wire size of one `PortSlotView` record.
+pub const PORT_SLOT_VIEW_WIRE_BYTES: u64 = 32u64
+/// Fixed wire size of one `PortIoRequest` record.
+pub const PORT_IO_REQUEST_WIRE_BYTES: u64 = 56u64
+/// Fixed wire size of a `WorldWrite.storage_transfer_ex` request.
+pub const STORAGE_TRANSFER_EX_REQ_WIRE_BYTES: u64 = 48u64
+/// Fixed wire size of a `WorldRead.port_slots_query` request.
+pub const PORT_SLOTS_QUERY_REQ_WIRE_BYTES: u64 = 40u64
+/// Fixed wire size of a `WorldWrite.port_set_flags` request.
+pub const PORT_SET_FLAGS_REQ_WIRE_BYTES: u64 = 32u64
+/// Maximum UTF-8 bytes copied in one `container_info`, `container_slot_name`, or `block_entity_info` call.
+pub const PORT_BE_MAX_TEXT_BYTES: u64 = 2048u64
+
+/// Metadata for a vanilla container port returned by `WorldRead.port_info`.
+@derive(Copy, Eq)
+pub struct PortInfo {
+    /// Accessible slot count on the queried face (including empty slots).
+    pub slot_count: u16
+    /// `true` when the container implements `WorldlyContainer`.
+    pub sided: bool
+    /// `true` when the container is a connected, loaded double chest.
+    pub is_multiblock: bool
+    /// Canonical block X coordinate (lexicographically smaller half for double chests).
+    pub canon_x: i32
+    /// Canonical block Y coordinate.
+    pub canon_y: i32
+    /// Canonical block Z coordinate.
+    pub canon_z: i32
+    /// Monotonic mirror generation when tracked (`0` if untracked).
+    pub generation: u64
+}
+
+/// Returns a zeroed `PortInfo`.
+pub fn port_info_empty() -> PortInfo {
+    PortInfo { slot_count: 0u16, sided: false, is_multiblock: false, canon_x: 0i32, canon_y: 0i32, canon_z: 0i32, generation: 0u64 }
+}
+
+/// Metadata for a vanilla block container returned by `WorldRead.container_info` without unpacking loot.
+@derive(Copy, Eq)
+pub struct ContainerInfo {
+    /// Total unsided container slot count (including empty slots; `54` for a loaded double chest).
+    pub slot_count: u32
+    /// Bitmask of `CONTAINER_FLAG_*` bits.
+    pub flags: u32
+    /// Full UTF-8 byte length of the unopened loot table ID (`0` when none).
+    pub loot_table_len: u32
+}
+
+/// Returns a zeroed `ContainerInfo`.
+pub fn container_info_empty() -> ContainerInfo {
+    ContainerInfo { slot_count: 0u32, flags: 0u32, loot_table_len: 0u32 }
+}
+
+/// Typed snapshot of a loaded vanilla `BlockEntity` returned by `WorldRead.block_entity_info`.
+@derive(Copy, Eq)
+pub struct BlockEntityInfo {
+    /// `xxh64(type_id, 0)` of the `BuiltInRegistries.BLOCK_ENTITY_TYPE` key.
+    pub type_hash: u64
+    /// `BE_KIND_*` discriminant.
+    pub kind: u32
+    /// Bitmask of `BE_FLAG_*` bits.
+    pub flags: u32
+    /// Kind-specific scalar fields (see `BE_KIND_*` docs).
+    pub data: [i32; 4]
+    /// Kind-specific primary hash (spawner entity type, jukebox disc item, beacon primary effect).
+    pub extra_hash: u64
+    /// Kind-specific secondary hash (beacon secondary effect).
+    pub extra_hash2: u64
+    /// Kind-specific interned `meta_id` (jukebox disc).
+    pub extra_meta_id: u32
+    /// UTF-8 byte length of the BE registry ID prefix in `text_out`.
+    pub type_id_len: u32
+    /// UTF-8 byte length of the detail string after `type_id + '\n'` (skull owner or spawner entity ID).
+    pub detail_len: u32
+    /// Total UTF-8 byte length of `"<type_id>"` or `"<type_id>\n<detail>"`.
+    pub text_len: u32
+}
+
+/// Returns a zeroed `BlockEntityInfo`.
+pub fn block_entity_info_empty() -> BlockEntityInfo {
+    BlockEntityInfo {
+        type_hash: 0u64,
+        kind: BE_KIND_OTHER,
+        flags: 0u32,
+        data: [0i32; 4],
+        extra_hash: 0u64,
+        extra_hash2: 0u64,
+        extra_meta_id: 0u32,
+        type_id_len: 0u32,
+        detail_len: 0u32,
+        text_len: 0u32,
+    }
+}
+
+/// Snapshot of one slot exposed by a `PortBus` endpoint (`WorldRead.port_slots_query` / `port_io_reply`).
+@derive(Copy, Eq)
+pub struct PortSlotView {
+    /// Canonical `xxh64` resource hash (`0` when empty and unfiltered).
+    pub resource_hash: u64
+    /// Stored quantity (`>= 0`).
+    pub amount: i64
+    /// Maximum slot capacity (`>= 0`).
+    pub capacity: i64
+    /// Interned `MCP1` component metadata ID (`0` when plain).
+    pub meta_id: u32
+    /// Slot flag bitmask (`PORT_FLAG_*`).
+    pub flags: u32
+}
+
+/// Returns an empty `PortSlotView`.
+pub fn port_slot_view_empty() -> PortSlotView {
+    PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }
+}
+
+/// Active synchronous request observed inside a mod's `.PortIo` (`on_port_io`) extended hook.
+@derive(Copy, Eq)
+pub struct PortIoRequest {
+    /// Operation (`PORT_IO_OP_QUERY`, `PORT_IO_OP_INSERT`, or `PORT_IO_OP_EXTRACT`).
+    pub op: u8
+    /// Registered endpoint face (`0..=5` or `prim.FACE_NONE`).
+    pub face: u8
+    /// `true` when `INSERT` / `EXTRACT` is a dry run that must not mutate state.
+    pub simulate: bool
+    /// Original face requested by the caller (`0..=5` or `prim.FACE_NONE`).
+    pub query_face: u8
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// `PORT_DOMAIN_*` resource domain.
+    pub domain: u64
+    /// Resource hash for `INSERT` / `EXTRACT` (`0` for `QUERY`).
+    pub resource_hash: u64
+    /// Interned component `meta_id` for `INSERT` / `EXTRACT` (`0` for `QUERY`).
+    pub meta_id: u32
+    /// First slot index for `QUERY`, or target slot (`PORT_IO_SLOT_ANY` for any) for `INSERT` / `EXTRACT`.
+    pub slot_start: u32
+    /// Requested quantity (`> 0`) for `INSERT` / `EXTRACT`, or max slots (`0..=64`) for `QUERY`.
+    pub amount: i64
+}
+
+/// Returns a zeroed `PortIoRequest`.
+pub fn port_io_request_empty() -> PortIoRequest {
+    PortIoRequest {
+        op: 0u8,
+        face: prim.FACE_NONE,
+        simulate: false,
+        query_face: prim.FACE_NONE,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        domain: PORT_DOMAIN_ITEM,
+        resource_hash: 0u64,
+        meta_id: 0u32,
+        slot_start: PORT_IO_SLOT_ANY,
+        amount: 0i64,
+    }
+}
+
+/// Convenience helper calling `WorldWrite.redstone_set_sided` from scalar weak/strong powers and 6-bit face masks.
+pub fn redstone_set_ex(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    weak_power: u8,
+    strong_power: u8,
+    weak_face_mask: u8,
+    strong_face_mask: u8,
+) needs { WorldWrite } {
+    let wp: u8 = if weak_power > 15u8 { 15u8 } else { weak_power }
+    let sp: u8 = if strong_power > 15u8 { 15u8 } else { strong_power }
+    let weak: [u8; 6] = [0u8; 6]
+    let strong: [u8; 6] = [0u8; 6]
+    let f: u64 = 0u64
+    while f < 6u64 {
+        let bit: u8 = 1u8 << f.to_u8()
+        if (weak_face_mask & bit) != 0u8 { weak[f] = wp }
+        if (strong_face_mask & bit) != 0u8 { strong[f] = sp }
+        f += 1u64
+    }
+    WorldWrite.redstone_set_sided(dim, x, y, z, weak, strong)
+}
+
+/// Replies to an active `PORT_IO_OP_INSERT` or `PORT_IO_OP_EXTRACT` request inside `on_port_io`.
+pub fn port_io_reply_amount(moved: i64) -> bool needs { WorldWrite } {
+    let empty: [PortSlotView; 0] = []
+    WorldWrite.port_io_reply(moved, empty)
+}
+
+/// Replies to an active `PORT_IO_OP_QUERY` request inside `on_port_io` with `total_slots` and the requested page.
+pub fn port_io_reply_slots(total_slots: u32, slots: [PortSlotView]) -> bool needs { WorldWrite } {
+    WorldWrite.port_io_reply(total_slots.to_i64(), slots)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation wire codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes `info` into a 24-byte buffer (`present:u8@0 = 1`, `slot_count:u16@1`, `flags:u8@3`, `canon:3*i32@4`, `gen:u64@16`).
+@budget(max_heap_allocs: 0)
+pub fn encode_port_info_reply(mut out: [u8], info: PortInfo) -> bool {
+    if out.len() < PORT_INFO_WIRE_BYTES { return false }
+    out[0u64] = 1u8
+    wire.put_u16_le(mut out, 1u64, info.slot_count)
+    out[3u64] = (if info.sided { 1u8 } else { 0u8 }) | (if info.is_multiblock { 2u8 } else { 0u8 })
+    wire.put_i32_le(mut out, 4u64, info.canon_x)
+    wire.put_i32_le(mut out, 8u64, info.canon_y)
+    wire.put_i32_le(mut out, 12u64, info.canon_z)
+    wire.put_u64_le(mut out, 16u64, info.generation)
+    true
+}
+
+/// Decodes a `PortInfo` from a 24-byte reply buffer; returns `.None` when absent or truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_port_info_reply(src: [u8]) -> Option<PortInfo> {
+    if src.len() < PORT_INFO_WIRE_BYTES || src[0u64] == 0u8 { return .None }
+    let fl: u8 = src[3u64]
+    .Some(PortInfo {
+        slot_count: wire.get_u16_le(src, 1u64),
+        sided: (fl & 1u8) != 0u8,
+        is_multiblock: (fl & 2u8) != 0u8,
+        canon_x: wire.get_i32_le(src, 4u64),
+        canon_y: wire.get_i32_le(src, 8u64),
+        canon_z: wire.get_i32_le(src, 12u64),
+        generation: wire.get_u64_le(src, 16u64),
+    })
+}
+
+/// Encodes `info` into `out` (`64` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_block_entity_info(mut out: [u8], info: BlockEntityInfo) -> bool {
+    if out.len() < BLOCK_ENTITY_INFO_WIRE_BYTES { return false }
+    wire.put_u64_le(mut out, 0u64, info.type_hash)
+    wire.put_u32_le(mut out, 8u64, info.kind)
+    wire.put_u32_le(mut out, 12u64, info.flags)
+    wire.put_i32_le(mut out, 16u64, info.data[0u64])
+    wire.put_i32_le(mut out, 20u64, info.data[1u64])
+    wire.put_i32_le(mut out, 24u64, info.data[2u64])
+    wire.put_i32_le(mut out, 28u64, info.data[3u64])
+    wire.put_u64_le(mut out, 32u64, info.extra_hash)
+    wire.put_u64_le(mut out, 40u64, info.extra_hash2)
+    wire.put_u32_le(mut out, 48u64, info.extra_meta_id)
+    wire.put_u32_le(mut out, 52u64, info.type_id_len)
+    wire.put_u32_le(mut out, 56u64, info.detail_len)
+    wire.put_u32_le(mut out, 60u64, info.text_len)
+    true
+}
+
+/// Decodes a `BlockEntityInfo` from `src` (`64` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_block_entity_info(src: [u8]) -> Option<BlockEntityInfo> {
+    if src.len() < BLOCK_ENTITY_INFO_WIRE_BYTES { return .None }
+    .Some(BlockEntityInfo {
+        type_hash: wire.get_u64_le(src, 0u64),
+        kind: wire.get_u32_le(src, 8u64),
+        flags: wire.get_u32_le(src, 12u64),
+        data: [
+            wire.get_i32_le(src, 16u64),
+            wire.get_i32_le(src, 20u64),
+            wire.get_i32_le(src, 24u64),
+            wire.get_i32_le(src, 28u64),
+        ],
+        extra_hash: wire.get_u64_le(src, 32u64),
+        extra_hash2: wire.get_u64_le(src, 40u64),
+        extra_meta_id: wire.get_u32_le(src, 48u64),
+        type_id_len: wire.get_u32_le(src, 52u64),
+        detail_len: wire.get_u32_le(src, 56u64),
+        text_len: wire.get_u32_le(src, 60u64),
+    })
+}
+
+/// Encodes `v` into `out` (`32` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_port_slot_view(mut out: [u8], v: PortSlotView) -> bool {
+    if out.len() < PORT_SLOT_VIEW_WIRE_BYTES { return false }
+    wire.put_u64_le(mut out, 0u64, v.resource_hash)
+    wire.put_i64_le(mut out, 8u64, v.amount)
+    wire.put_i64_le(mut out, 16u64, v.capacity)
+    wire.put_u32_le(mut out, 24u64, v.meta_id)
+    wire.put_u32_le(mut out, 28u64, v.flags)
+    true
+}
+
+/// Decodes a `PortSlotView` from `src` (`32` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_port_slot_view(src: [u8]) -> Option<PortSlotView> {
+    if src.len() < PORT_SLOT_VIEW_WIRE_BYTES { return .None }
+    .Some(PortSlotView {
+        resource_hash: wire.get_u64_le(src, 0u64),
+        amount: wire.get_i64_le(src, 8u64),
+        capacity: wire.get_i64_le(src, 16u64),
+        meta_id: wire.get_u32_le(src, 24u64),
+        flags: wire.get_u32_le(src, 28u64),
+    })
+}
+
+/// Encodes `req` into `out` (`56` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_port_io_request(mut out: [u8], req: PortIoRequest) -> bool {
+    if out.len() < PORT_IO_REQUEST_WIRE_BYTES { return false }
+    out[0u64] = req.op
+    out[1u64] = req.face
+    out[2u64] = if req.simulate { 1u8 } else { 0u8 }
+    out[3u64] = req.query_face
+    wire.put_i32_le(mut out, 4u64, req.dim)
+    wire.put_i32_le(mut out, 8u64, req.x)
+    wire.put_i32_le(mut out, 12u64, req.y)
+    wire.put_i32_le(mut out, 16u64, req.z)
+    wire.put_u64_le(mut out, 20u64, req.domain)
+    wire.put_u64_le(mut out, 28u64, req.resource_hash)
+    wire.put_u32_le(mut out, 36u64, req.meta_id)
+    wire.put_u32_le(mut out, 40u64, req.slot_start)
+    wire.put_u32_le(mut out, 44u64, 0u32)
+    wire.put_i64_le(mut out, 48u64, req.amount)
+    true
+}
+
+/// Decodes a `PortIoRequest` from `src` (`56` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_port_io_request(src: [u8]) -> Option<PortIoRequest> {
+    if src.len() < PORT_IO_REQUEST_WIRE_BYTES { return .None }
+    let op: u8 = src[0u64]
+    if op < PORT_IO_OP_QUERY || op > PORT_IO_OP_EXTRACT { return .None }
+    .Some(PortIoRequest {
+        op: op,
+        face: src[1u64],
+        simulate: src[2u64] != 0u8,
+        query_face: src[3u64],
+        dim: wire.get_i32_le(src, 4u64),
+        x: wire.get_i32_le(src, 8u64),
+        y: wire.get_i32_le(src, 12u64),
+        z: wire.get_i32_le(src, 16u64),
+        domain: wire.get_u64_le(src, 20u64),
+        resource_hash: wire.get_u64_le(src, 28u64),
+        meta_id: wire.get_u32_le(src, 36u64),
+        slot_start: wire.get_u32_le(src, 40u64),
+        amount: wire.get_i64_le(src, 48u64),
+    })
+}
+
+/// Encodes a `storage_transfer_ex` request into `out` (`48` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_storage_transfer_ex_req(
+    mut out: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    signed_delta: i64,
+    keep_per_slot: u16,
+    simulate: bool,
+) -> bool {
+    if out.len() < STORAGE_TRANSFER_EX_REQ_WIRE_BYTES { return false }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    out[16u64] = face
+    out[17u64] = if simulate { 1u8 } else { 0u8 }
+    wire.put_u16_le(mut out, 18u64, slot)
+    wire.put_u16_le(mut out, 20u64, keep_per_slot)
+    wire.put_u16_le(mut out, 22u64, 0u16)
+    wire.put_u64_le(mut out, 24u64, item_hash)
+    wire.put_u32_le(mut out, 32u64, meta_id)
+    wire.put_u32_le(mut out, 36u64, 0u32)
+    wire.put_i64_le(mut out, 40u64, signed_delta)
+    true
+}
+
+/// Returns `true` when `face` is `0..=5` or `prim.FACE_NONE`.
+@budget(max_heap_allocs: 0)
+pub fn port_be_valid_face(face: u8) -> bool {
+    face <= 5u8 || face == prim.FACE_NONE
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state and helpers
+// ---------------------------------------------------------------------------
+
+/// One simulated vanilla container slot used by `SimHost` (`container_slot_get`, `storage_transfer_ex`).
+pub struct SimContainerSlot {
+    /// Stored item stack (`key.bits` = `item_hash`, `aux_val` low 32 = `meta_id`).
+    pub stack: StackHandle
+    /// Optional hover name returned by `WorldRead.container_slot_name`.
+    pub hover_name: str
+    /// Maximum stack size accepted in this slot (`1..=64`, default `64`).
+    pub max_stack: i64
+    /// Whether inserts are permitted into this slot (`canPlaceItem`).
+    pub can_insert: bool
+    /// Whether extracts are permitted from this slot.
+    pub can_extract: bool
+}
+
+/// One simulated vanilla container entry at `(dim, x, y, z)`.
+pub struct SimContainerEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// `CONTAINER_FLAG_*` bitmask.
+    pub flags: u32
+    /// Unopened loot table identifier (empty when none).
+    pub loot_table: str
+    /// Canonical X coordinate (for double chests).
+    pub canon_x: i32
+    /// Canonical Y coordinate.
+    pub canon_y: i32
+    /// Canonical Z coordinate.
+    pub canon_z: i32
+    /// Monotonic generation incremented on each committed mutation.
+    pub generation: u64
+    /// Unsided slot array.
+    pub slots: Vec<SimContainerSlot>
+}
+
+/// One simulated `BlockEntityInfo` entry at `(dim, x, y, z)`.
+pub struct SimBlockEntityEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Typed block-entity metadata.
+    pub info: BlockEntityInfo
+    /// UTF-8 text payload (`"<type_id>"` or `"<type_id>\n<detail>"`).
+    pub text: str
+}
+
+/// One simulated sided redstone signal record at `(dim, x, y, z)`.
+@derive(Copy, Eq)
+pub struct SimRedstoneSidedEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Weak signal (`0..=15`) per outward face `0..5`.
+    pub weak: [u8; 6]
+    /// Strong signal (`0..=15`) per outward face `0..5`.
+    pub strong: [u8; 6]
+}
+
+/// One simulated scalar block-position entry (comparator or beacon level).
+@derive(Copy, Eq)
+pub struct SimPosI32Entry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Stored integer value.
+    pub val: i32
+}
+
+/// One simulated multi-slot backing store for a `PORT_FLAG_DYNAMIC` `PortBus` endpoint in `SimHost`.
+pub struct SimDynamicPortEntry {
+    /// Endpoint key.
+    pub key: PortEndpointKey
+    /// Backing slot views.
+    pub slots: Vec<PortSlotView>
+}
+
+/// Captured reply from `WorldWrite.port_io_reply` inside `SimHost`.
+pub struct SimPortIoReply {
+    /// `amount_or_total` (clamped to the active request).
+    pub amount_or_total: i64
+    /// Returned `PortSlotView` page for `PORT_IO_OP_QUERY`.
+    pub slots: Vec<PortSlotView>
+}
+
+/// Simulated container, block-entity, comparator, sided-redstone, and `.PortIo` state on `SimState`.
+pub struct SimPortBeState {
+    /// Simulated vanilla containers.
+    pub containers: Vec<SimContainerEntry>
+    /// Simulated block entities.
+    pub block_entities: Vec<SimBlockEntityEntry>
+    /// Simulated beacon active levels (`0..=4`).
+    pub beacons: Vec<SimPosI32Entry>
+    /// Simulated sided weak/strong redstone signals (emitted and read).
+    pub redstone_sided: Vec<SimRedstoneSidedEntry>
+    /// Simulated multi-slot backing stores for `PORT_FLAG_DYNAMIC` endpoints.
+    pub dynamic_ports: Vec<SimDynamicPortEntry>
+    /// Active `PortIoRequest` for unit-testing `on_port_io` under `SimHost`.
+    pub port_io_req: Option<PortIoRequest>
+    /// Most recent `SimPortIoReply` produced by `WorldWrite.port_io_reply`.
+    pub port_io_reply: Option<SimPortIoReply>
+}
+
+/// Creates an empty `SimPortBeState`.
+pub fn SimPortBeState.new() -> SimPortBeState {
+    SimPortBeState {
+        containers: Vec.new<SimContainerEntry>(),
+        block_entities: Vec.new<SimBlockEntityEntry>(),
+        beacons: Vec.new<SimPosI32Entry>(),
+        redstone_sided: Vec.new<SimRedstoneSidedEntry>(),
+        dynamic_ports: Vec.new<SimDynamicPortEntry>(),
+        port_io_req: .None,
+        port_io_reply: .None,
+    }
+}
+
+priv fn spbe_find_container(st: SimPortBeState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.containers.len() {
+        if st.containers[i].dim == dim && st.containers[i].x == x && st.containers[i].y == y && st.containers[i].z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spbe_find_pos_i32(list: Vec<SimPosI32Entry>, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let e: SimPosI32Entry = list[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spbe_set_pos_i32(mut list: Vec<SimPosI32Entry>, dim: i32, x: i32, y: i32, z: i32, val: i32) {
+    if spbe_find_pos_i32(list, dim, x, y, z) is .Some(i) {
+        list[i].val = val
+    } else {
+        list.push(SimPosI32Entry { dim, x, y, z, val })
+    }
+}
+
+priv fn spbe_find_rs(st: SimPortBeState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.redstone_sided.len() {
+        let e: SimRedstoneSidedEntry = st.redstone_sided[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spbe_find_dyn_port(st: SimPortBeState, key: PortEndpointKey) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.dynamic_ports.len() {
+        if st.dynamic_ports[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spbe_copy_bytes(src: [u8], mut dst: [u8]) -> u64 {
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    n
+}
+
+/// Registers or replaces a simulated vanilla container at `(dim, x, y, z)` with `slot_count` empty slots.
+pub fn sim_set_container(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot_count: u32,
+    flags: u32,
+    loot_table: str,
+) {
+    let lt: str = loot_table.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let slots: Vec<SimContainerSlot> = Vec.with_capacity<SimContainerSlot>(slot_count.to_u64())
+        let i: u32 = 0u32
+        while i < slot_count {
+            slots.push(SimContainerSlot {
+                stack: stack_handle_empty(),
+                hover_name: "",
+                max_stack: 64i64,
+                can_insert: true,
+                can_extract: true,
+            })
+            i += 1u32
+        }
+        let eff_flags: u32 = if lt.len() > 0u64 { flags | CONTAINER_FLAG_HAS_LOOT_TABLE } else { flags }
+        let entry: SimContainerEntry = SimContainerEntry {
+            dim, x, y, z,
+            flags: eff_flags,
+            loot_table: lt.clone(),
+            canon_x: x, canon_y: y, canon_z: z,
+            generation: 1u64,
+            slots: move slots,
+        }
+        if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+            st.port_be.containers[idx] = move entry
+        } else {
+            st.port_be.containers.push(move entry)
+        }
+    })
+}
+
+/// Sets the canonical position of a simulated container (for double-chest tests).
+pub fn sim_set_container_canon(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    canon_x: i32,
+    canon_y: i32,
+    canon_z: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+            st.port_be.containers[idx].canon_x = canon_x
+            st.port_be.containers[idx].canon_y = canon_y
+            st.port_be.containers[idx].canon_z = canon_z
+            st.port_be.containers[idx].flags = st.port_be.containers[idx].flags | CONTAINER_FLAG_IS_DOUBLE
+        }
+    })
+}
+
+/// Sets one slot on a simulated vanilla container created via `sim_set_container`.
+pub fn sim_set_container_slot(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+    stack: StackHandle,
+    hover_name: str,
+    max_stack: i64,
+    can_insert: bool,
+    can_extract: bool,
+) {
+    let nm: str = hover_name.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+            let si: u64 = slot.to_u64()
+            if si < st.port_be.containers[idx].slots.len() {
+                st.port_be.containers[idx].slots[si] = SimContainerSlot {
+                    stack,
+                    hover_name: nm.clone(),
+                    max_stack: if max_stack < 0i64 { 0i64 } else { max_stack },
+                    can_insert,
+                    can_extract,
+                }
+                st.port_be.containers[idx].generation += 1u64
+            }
+        }
+    })
+}
+
+/// Sets a simulated `BlockEntityInfo` and UTF-8 text payload at `(dim, x, y, z)`.
+pub fn sim_set_block_entity_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    info: BlockEntityInfo,
+    text: str,
+) {
+    let tx: str = text.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.port_be.block_entities.len() {
+            if st.port_be.block_entities[i].dim == dim
+                && st.port_be.block_entities[i].x == x
+                && st.port_be.block_entities[i].y == y
+                && st.port_be.block_entities[i].z == z
+            {
+                st.port_be.block_entities[i].info = info
+                st.port_be.block_entities[i].text = tx.clone()
+                return
+            }
+            i += 1u64
+        }
+        st.port_be.block_entities.push(SimBlockEntityEntry { dim, x, y, z, info, text: tx.clone() })
+    })
+}
+
+/// Sets the simulated active beacon level at `(dim, x, y, z)` (`-1` removes, else clamped `0..=4`).
+pub fn sim_set_beacon_level(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    level: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let v: i32 = if level < 0i32 { -1i32 } else if level > 4i32 { 4i32 } else { level }
+        spbe_set_pos_i32(mut st.port_be.beacons, dim, x, y, z, v)
+    })
+}
+
+/// Sets the simulated `(weak, strong)` redstone signal emitted on outward `face` (`0..=5`) at `(dim, x, y, z)`.
+pub fn sim_set_redstone_signal(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    weak: u8,
+    strong: u8,
+) {
+    if face > 5u8 { return }
+    let w: u8 = if weak > 15u8 { 15u8 } else { weak }
+    let sr: u8 = if strong > 15u8 { 15u8 } else { strong }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_rs(st.port_be, dim, x, y, z) is .Some(i) {
+            st.port_be.redstone_sided[i].weak[face.to_u64()] = w
+            st.port_be.redstone_sided[i].strong[face.to_u64()] = sr
+        } else {
+            let wa: [u8; 6] = [0u8; 6]
+            let sa: [u8; 6] = [0u8; 6]
+            wa[face.to_u64()] = w
+            sa[face.to_u64()] = sr
+            st.port_be.redstone_sided.push(SimRedstoneSidedEntry { dim, x, y, z, weak: wa, strong: sa })
+        }
+    })
+}
+
+/// Returns the simulated `(weak, strong)` 6-face redstone arrays at `(dim, x, y, z)`.
+pub fn sim_get_redstone_sided(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> ([u8; 6], [u8; 6]) {
+    std.sync.Shared.with_mutex<SimState, ([u8; 6], [u8; 6])>(s, |mut st: SimState| -> ([u8; 6], [u8; 6]) {
+        if spbe_find_rs(st.port_be, dim, x, y, z) is .Some(i) {
+            (st.port_be.redstone_sided[i].weak, st.port_be.redstone_sided[i].strong)
+        } else {
+            ([0u8; 6], [0u8; 6])
+        }
+    })
+}
+
+/// Sets the simulated multi-slot backing array for a `PORT_FLAG_DYNAMIC` `PortBus` endpoint.
+pub fn sim_set_dynamic_port_slots(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+    slots: [PortSlotView],
+) {
+    let key: PortEndpointKey = port_endpoint_key(dim, x, y, z, face, domain)
+    let copy: Vec<PortSlotView> = Vec.with_capacity<PortSlotView>(slots.len())
+    let i: u64 = 0u64
+    while i < slots.len() {
+        copy.push(slots[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let owned: Vec<PortSlotView> = copy.clone()
+        if spbe_find_dyn_port(st.port_be, key) is .Some(idx) {
+            st.port_be.dynamic_ports[idx].slots = move owned
+        } else {
+            st.port_be.dynamic_ports.push(SimDynamicPortEntry { key, slots: move owned })
+        }
+    })
+}
+
+/// Stages (or clears with `.None`) the active `PortIoRequest` for unit-testing `on_port_io` under `SimHost`.
+pub fn sim_set_port_io_request(s: std.sync.Shared<std.sync.Mutex<SimState>>, req: Option<PortIoRequest>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.port_be.port_io_req = req
+        st.port_be.port_io_reply = .None
+    })
+}
+
+/// Takes and clears the most recent `SimPortIoReply` recorded by `WorldWrite.port_io_reply`.
+pub fn sim_take_port_io_reply(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<SimPortIoReply> {
+    std.sync.Shared.with_mutex<SimState, Option<SimPortIoReply>>(s, |mut st: SimState| -> Option<SimPortIoReply> {
+        std.mem.take<Option<SimPortIoReply>>(mut st.port_be.port_io_reply)
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.port_info`.
+pub fn sim_port_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<PortInfo> {
+    if !port_be_valid_face(face) { return .None }
+    if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+        if (st.port_be.containers[idx].flags & CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32 {
+            return .None
+        }
+        let n: u64 = st.port_be.containers[idx].slots.len()
+        let sc: u16 = if n > 65535u64 { 65535u16 } else { n.to_u16() }
+        return .Some(PortInfo {
+            slot_count: sc,
+            sided: (st.port_be.containers[idx].flags & CONTAINER_FLAG_IS_SIDED) != 0u32,
+            is_multiblock: (st.port_be.containers[idx].flags & CONTAINER_FLAG_IS_DOUBLE) != 0u32,
+            canon_x: st.port_be.containers[idx].canon_x,
+            canon_y: st.port_be.containers[idx].canon_y,
+            canon_z: st.port_be.containers[idx].canon_z,
+            generation: st.port_be.containers[idx].generation,
+        })
+    }
+    let .Some(pidx) = find_port_idx(st, dim, x, y, z, face) else { return .None }
+    let n: u64 = resource.Inventory.slot_count(st.storage_ports[pidx].inv)
+    .Some(PortInfo {
+        slot_count: if n > 65535u64 { 65535u16 } else { n.to_u16() },
+        sided: st.storage_ports[pidx].face_mask != 0x3Fu8,
+        is_multiblock: false,
+        canon_x: x,
+        canon_y: y,
+        canon_z: z,
+        generation: 1u64,
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.container_info`.
+pub fn sim_container_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, mut loot_out: [u8]) -> Option<ContainerInfo> {
+    if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+        let lt_len: u64 = st.port_be.containers[idx].loot_table.len()
+        let _c: u64 = spbe_copy_bytes(st.port_be.containers[idx].loot_table, mut loot_out)
+        return .Some(ContainerInfo {
+            slot_count: st.port_be.containers[idx].slots.len().to_u32(),
+            flags: st.port_be.containers[idx].flags,
+            loot_table_len: lt_len.to_u32(),
+        })
+    }
+    let .Some(pidx) = find_port_idx(st, dim, x, y, z, prim.FACE_NONE) else { return .None }
+    let n: u64 = resource.Inventory.slot_count(st.storage_ports[pidx].inv)
+    let fl: u32 = CONTAINER_FLAG_CAN_OPEN | (if st.storage_ports[pidx].face_mask != 0x3Fu8 { CONTAINER_FLAG_IS_SIDED } else { 0u32 })
+    .Some(ContainerInfo { slot_count: n.to_u32(), flags: fl, loot_table_len: 0u32 })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.container_slot_get`.
+pub fn sim_container_slot_get_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle {
+    if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+        if (st.port_be.containers[idx].flags & CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32 {
+            return stack_handle_empty()
+        }
+        let si: u64 = slot.to_u64()
+        if si >= st.port_be.containers[idx].slots.len() { return stack_handle_empty() }
+        return st.port_be.containers[idx].slots[si].stack
+    }
+    let .Some(pidx) = find_port_idx(st, dim, x, y, z, prim.FACE_NONE) else { return stack_handle_empty() }
+    let si: u64 = slot.to_u64()
+    if si >= resource.Inventory.slot_count(st.storage_ports[pidx].inv) { return stack_handle_empty() }
+    let rs: resource.ResourceStack = resource.Inventory.get(st.storage_ports[pidx].inv, si)
+    StackHandle { key: rs.key, amount: rs.amount, aux_val: 0u64 }
+}
+
+/// Locked `SimHost` implementation of `WorldRead.container_slot_name`.
+pub fn sim_container_slot_name_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, slot: u16, mut out: [u8]) -> i64 {
+    let .Some(idx) = spbe_find_container(st.port_be, dim, x, y, z) else { return -1i64 }
+    if (st.port_be.containers[idx].flags & CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32 { return -1i64 }
+    let si: u64 = slot.to_u64()
+    if si >= st.port_be.containers[idx].slots.len() { return -1i64 }
+    if stack_handle_is_empty(st.port_be.containers[idx].slots[si].stack) { return -1i64 }
+    let len: u64 = st.port_be.containers[idx].slots[si].hover_name.len()
+    let _c: u64 = spbe_copy_bytes(st.port_be.containers[idx].slots[si].hover_name, mut out)
+    len.to_i64()
+}
+
+/// Locked `SimHost` implementation of `WorldRead.block_entity_info`.
+pub fn sim_block_entity_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, mut text_out: [u8]) -> Option<BlockEntityInfo> {
+    let i: u64 = 0u64
+    while i < st.port_be.block_entities.len() {
+        if st.port_be.block_entities[i].dim == dim
+            && st.port_be.block_entities[i].x == x
+            && st.port_be.block_entities[i].y == y
+            && st.port_be.block_entities[i].z == z
+        {
+            let _c: u64 = spbe_copy_bytes(st.port_be.block_entities[i].text, mut text_out)
+            let info: BlockEntityInfo = st.port_be.block_entities[i].info
+            if info.text_len == 0u32 && st.port_be.block_entities[i].text.len() > 0u64 {
+                info.text_len = st.port_be.block_entities[i].text.len().to_u32()
+            }
+            return .Some(info)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimHost` implementation of `WorldRead.beacon_level`.
+pub fn sim_beacon_level_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> i32 {
+    if spbe_find_pos_i32(st.port_be.beacons, dim, x, y, z) is .Some(i) {
+        return st.port_be.beacons[i].val
+    }
+    -1i32
+}
+
+/// Locked `SimHost` implementation of `WorldRead.redstone_signal`.
+pub fn sim_redstone_signal_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8) {
+    if !port_be_valid_face(face) { return (0u8, 0u8) }
+    if spbe_find_rs(st.port_be, dim, x, y, z) is .Some(i) {
+        let e: SimRedstoneSidedEntry = st.port_be.redstone_sided[i]
+        if face == prim.FACE_NONE {
+            let mw: u8 = 0u8
+            let ms: u8 = 0u8
+            let f: u64 = 0u64
+            while f < 6u64 {
+                if e.weak[f] > mw { mw = e.weak[f] }
+                if e.strong[f] > ms { ms = e.strong[f] }
+                f += 1u64
+            }
+            return (mw, ms)
+        }
+        return (e.weak[face.to_u64()], e.strong[face.to_u64()])
+    }
+    if find_dim_idx(st, dim) is .Some(di) {
+        let v: u8 = st.dims[di].redstone.lookup(pack_block_pos(x, y, z)) ?? 0u8
+        return (v, v)
+    }
+    (0u8, 0u8)
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.storage_transfer_ex`.
+pub fn sim_storage_transfer_ex_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    signed_delta: i64,
+    keep_per_slot: u16,
+    simulate: bool,
+) -> TransferResult {
+    let fail: TransferResult = TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    if signed_delta == 0i64 || item_hash == 0u64 || meta_id == META_ID_INVALID || !port_be_valid_face(face) {
+        return fail
+    }
+    let .Some(idx) = spbe_find_container(st.port_be, dim, x, y, z) else { return fail }
+    if (st.port_be.containers[idx].flags & CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32 { return fail }
+    let n: u64 = st.port_be.containers[idx].slots.len()
+    let start_i: u64 = if slot == STORAGE_SLOT_ANY { 0u64 } else { slot.to_u64() }
+    let end_i: u64 = if slot == STORAGE_SLOT_ANY { n } else { slot.to_u64() + 1u64 }
+    if start_i >= n || end_i > n { return fail }
+
+    if signed_delta > 0i64 {
+        let want: i64 = signed_delta
+        let moved: i64 = 0i64
+        // Pass 1: merge into matching stacks.
+        let i: u64 = start_i
+        while i < end_i && moved < want {
+            let cur: StackHandle = st.port_be.containers[idx].slots[i].stack
+            let can_in: bool = st.port_be.containers[idx].slots[i].can_insert
+            let cap: i64 = st.port_be.containers[idx].slots[i].max_stack
+            let cur_meta: u32 = (cur.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if can_in && !stack_handle_is_empty(cur) && cur.key.bits == item_hash && cur_meta == meta_id {
+                let room: i64 = cap - cur.amount
+                if room > 0i64 {
+                    let take: i64 = if want - moved < room { want - moved } else { room }
+                    if !simulate {
+                        st.port_be.containers[idx].slots[i].stack.amount = cur.amount + take
+                    }
+                    moved += take
+                }
+            }
+            i += 1u64
+        }
+        // Pass 2: fill empty slots.
+        let j: u64 = start_i
+        while j < end_i && moved < want {
+            let cur: StackHandle = st.port_be.containers[idx].slots[j].stack
+            let can_in: bool = st.port_be.containers[idx].slots[j].can_insert
+            let cap: i64 = st.port_be.containers[idx].slots[j].max_stack
+            if can_in && stack_handle_is_empty(cur) && cap > 0i64 {
+                let take: i64 = if want - moved < cap { want - moved } else { cap }
+                if !simulate {
+                    st.port_be.containers[idx].slots[j].stack = StackHandle {
+                        key: resource.key_from_bits(item_hash),
+                        amount: take,
+                        aux_val: meta_id.to_u64(),
+                    }
+                }
+                moved += take
+            }
+            j += 1u64
+        }
+        if !simulate && moved > 0i64 {
+            st.port_be.containers[idx].generation += 1u64
+        }
+        return TransferResult { moved, remaining: signed_delta - moved, simulated: simulate }
+    }
+
+    let want: i64 = if signed_delta == (-9223372036854775807i64 - 1i64) { 9223372036854775807i64 } else { -signed_delta }
+    let keep: i64 = keep_per_slot.to_i64()
+    let moved: i64 = 0i64
+    let i: u64 = start_i
+    while i < end_i && moved < want {
+        let cur: StackHandle = st.port_be.containers[idx].slots[i].stack
+        let can_out: bool = st.port_be.containers[idx].slots[i].can_extract
+        let cur_meta: u32 = (cur.aux_val & 0xFFFF_FFFFu64).to_u32()
+        if can_out && !stack_handle_is_empty(cur) && cur.key.bits == item_hash && cur_meta == meta_id {
+            let avail: i64 = cur.amount - keep
+            if avail > 0i64 {
+                let take: i64 = if want - moved < avail { want - moved } else { avail }
+                if !simulate {
+                    let next_amt: i64 = cur.amount - take
+                    if next_amt <= 0i64 {
+                        st.port_be.containers[idx].slots[i].stack = stack_handle_empty()
+                    } else {
+                        st.port_be.containers[idx].slots[i].stack.amount = next_amt
+                    }
+                }
+                moved += take
+            }
+        }
+        i += 1u64
+    }
+    if !simulate && moved > 0i64 {
+        st.port_be.containers[idx].generation += 1u64
+    }
+    let sm: i64 = -moved
+    TransferResult { moved: sm, remaining: signed_delta - sm, simulated: simulate }
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.redstone_set_sided`.
+pub fn sim_redstone_set_sided_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) {
+    let wa: [u8; 6] = [0u8; 6]
+    let sa: [u8; 6] = [0u8; 6]
+    let mx: u8 = 0u8
+    let f: u64 = 0u64
+    while f < 6u64 {
+        wa[f] = if weak[f] > 15u8 { 15u8 } else { weak[f] }
+        sa[f] = if strong[f] > 15u8 { 15u8 } else { strong[f] }
+        if wa[f] > mx { mx = wa[f] }
+        if sa[f] > mx { mx = sa[f] }
+        f += 1u64
+    }
+    if spbe_find_rs(st.port_be, dim, x, y, z) is .Some(i) {
+        st.port_be.redstone_sided[i].weak = wa
+        st.port_be.redstone_sided[i].strong = sa
+    } else {
+        st.port_be.redstone_sided.push(SimRedstoneSidedEntry { dim, x, y, z, weak: wa, strong: sa })
+    }
+    let di: u64 = ensure_dim_idx(mut st, dim)
+    st.dims[di].redstone.insert(pack_block_pos(x, y, z), mx)
+}
+
+/// Locked `SimHost` implementation of `WorldRead.port_slots_query`.
+pub fn sim_port_slots_query_locked(
+    st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u64,
+    start: u32,
+    mut out: [PortSlotView],
+) -> u32 {
+    if !port_be_valid_face(face) { return 0u32 }
+    let key: PortEndpointKey = port_endpoint_key(dim, x, y, z, face, domain)
+    let view_opt: Option<PortView> = SimPortBus.get(st.port_bus, key)
+    let eff_key: PortEndpointKey = key
+    if view_opt is .None && face != prim.FACE_NONE {
+        eff_key = port_endpoint_key(dim, x, y, z, prim.FACE_NONE, domain)
+        view_opt = SimPortBus.get(st.port_bus, eff_key)
+    }
+    let .Some(v) = view_opt else { return 0u32 }
+    if (v.flags & PORT_FLAG_DYNAMIC) != 0u32 {
+        let .Some(di) = spbe_find_dyn_port(st.port_be, eff_key) else { return 0u32 }
+        let total: u64 = st.port_be.dynamic_ports[di].slots.len()
+        let s0: u64 = start.to_u64()
+        let i: u64 = 0u64
+        while s0 + i < total && i < out.len() && i < PORT_IO_MAX_SLOTS {
+            out[i] = st.port_be.dynamic_ports[di].slots[s0 + i]
+            i += 1u64
+        }
+        return total.to_u32()
+    }
+    if start == 0u32 && out.len() > 0u64 {
+        out[0u64] = PortSlotView {
+            resource_hash: v.resource_hash,
+            amount: v.amount,
+            capacity: v.capacity,
+            meta_id: v.meta_id,
+            flags: v.flags,
+        }
+    }
+    1u32
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.port_io_reply`.
+pub fn sim_port_io_reply_locked(mut st: SimState, amount_or_total: i64, slots: [PortSlotView]) -> bool {
+    let .Some(req) = st.port_be.port_io_req else { return false }
+    if req.op == PORT_IO_OP_QUERY {
+        let total: i64 = if amount_or_total <= 0i64 { 0i64 } else if amount_or_total > 65535i64 { 65535i64 } else { amount_or_total }
+        let req_max: u64 = if req.amount <= 0i64 { 0u64 } else if req.amount.to_u64() > PORT_IO_MAX_SLOTS { PORT_IO_MAX_SLOTS } else { req.amount.to_u64() }
+        let n: u64 = if slots.len() < req_max { slots.len() } else { req_max }
+        let out: Vec<PortSlotView> = Vec.with_capacity<PortSlotView>(n)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(slots[i])
+            i += 1u64
+        }
+        st.port_be.port_io_reply = .Some(SimPortIoReply { amount_or_total: total, slots: move out })
+        return true
+    }
+    if req.op == PORT_IO_OP_INSERT || req.op == PORT_IO_OP_EXTRACT {
+        let moved: i64 = if amount_or_total <= 0i64 { 0i64 } else if amount_or_total > req.amount { req.amount } else { amount_or_total }
+        st.port_be.port_io_reply = .Some(SimPortIoReply { amount_or_total: moved, slots: Vec.new<PortSlotView>() })
+        return true
+    }
+    false
+}

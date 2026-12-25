@@ -1234,14 +1234,13 @@ priv fn push_bmod_ext_hook_fns(
     b.push_str("}\n\n")
 
     b.push_str("priv fn bmod_dispatch_ext_hook(ext_arg: u64, payload_ptr: u64) -> i64 needs { BmodC } {\n")
-    b.push_str("    if payload_ptr == 0u64 {\n")
-    b.push_str("        return BMOD_ERR_BAD_ARG.to_i64()\n")
-    b.push_str("    }\n")
+    b.push_str("    let _payload_ptr: u64 = payload_ptr\n")
     b.push_str("    let filter_slot: bool = (ext_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64\n")
     b.push_str("    let target_slot: u64 = (ext_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64\n")
     b.push_str("    let ext_id: u64 = ext_arg & 0xFFFF_FFFFu64\n")
     if (union_ext_hooks & EXT_HOOK_PLAYER_DEATH) != 0u64 {
         b.push_str("    if ext_id == 1u64 {\n")
+        b.push_str("        if payload_ptr == 0u64 { return BMOD_ERR_BAD_ARG.to_i64() }\n")
         b.push_str("        let raw: [u8; 72] = [0u8; 72]\n")
         b.push_str("        BmodC.mbmod_mem_read(payload_ptr, mut raw)\n")
         b.push_str("        let .Some(ev) = marrow.decode_player_death_event(raw) else {\n")
@@ -1256,6 +1255,7 @@ priv fn push_bmod_ext_hook_fns(
     }
     if (union_ext_hooks & EXT_HOOK_PLAYER_RESPAWN) != 0u64 {
         b.push_str("    if ext_id == 2u64 {\n")
+        b.push_str("        if payload_ptr == 0u64 { return BMOD_ERR_BAD_ARG.to_i64() }\n")
         b.push_str("        let raw: [u8; 72] = [0u8; 72]\n")
         b.push_str("        BmodC.mbmod_mem_read(payload_ptr, mut raw)\n")
         b.push_str("        let .Some(ev) = marrow.decode_player_respawn_event(raw) else {\n")
@@ -1279,6 +1279,7 @@ priv fn push_bmod_ext_hook_fns(
     }
     if (union_ext_hooks & EXT_HOOK_ENTITY_TRACK) != 0u64 {
         b.push_str("    if ext_id == 4u64 {\n")
+        b.push_str("        if payload_ptr == 0u64 { return BMOD_ERR_BAD_ARG.to_i64() }\n")
         b.push_str("        let raw: [u8; 72] = [0u8; 72]\n")
         b.push_str("        BmodC.mbmod_mem_read(payload_ptr, mut raw)\n")
         b.push_str("        let .Some(ev) = marrow.decode_entity_track_event(raw) else {\n")
@@ -1287,6 +1288,15 @@ priv fn push_bmod_ext_hook_fns(
         b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
         b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
         push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 3u32)
+        b.push_str("        }\n")
+        b.push_str("        return 0i64\n")
+        b.push_str("    }\n")
+    }
+    if (union_ext_hooks & EXT_HOOK_PORT_IO) != 0u64 {
+        b.push_str("    if ext_id == 5u64 {\n")
+        b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+        b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+        push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 4u32)
         b.push_str("        }\n")
         b.push_str("        return 0i64\n")
         b.push_str("    }\n")

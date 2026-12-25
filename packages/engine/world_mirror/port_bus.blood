@@ -23,7 +23,7 @@ pub const DEFAULT_PORT_BUS_CAP: u64 = DEFAULT_PORT_CAP
 pub const MAX_PORT_BUS_ENDPOINTS: u64 = MAX_PORTS * 4u64
 
 /// Mask of `PortSlotDesc.flags` bits honored by `PortBus` (`PORT_SLOT_FILTERED | PORT_SLOT_LOCKED`).
-priv const PB_ALLOWED_FLAGS: u32 = PORT_SLOT_FILTERED | PORT_SLOT_LOCKED
+priv const PB_ALLOWED_FLAGS: u32 = PORT_SLOT_FILTERED | PORT_SLOT_LOCKED | PORT_SLOT_DYNAMIC
 
 /// Internal bit stored in `PortEndpointRecord.flags` while the key is queued in `dirty_keys`.
 priv const PB_FLAG_DIRTY: u32 = 1u32 << 31u32
@@ -877,7 +877,7 @@ priv fn pb_can_insert_amount(
     if amount <= 0i64 || resource_hash == 0u64 {
         return 0i64
     }
-    if !PortAccess.allows_insert(r.access) || (r.flags & PORT_SLOT_LOCKED) != 0u32 {
+    if !PortAccess.allows_insert(r.access) || (r.flags & (PORT_SLOT_LOCKED | PORT_SLOT_DYNAMIC)) != 0u32 {
         return 0i64
     }
     if r.capacity <= 0i64 || r.amount >= r.capacity {
@@ -905,7 +905,7 @@ priv fn pb_can_extract_amount(
     if max_amount <= 0i64 || resource_hash == 0u64 {
         return 0i64
     }
-    if !PortAccess.allows_extract(r.access) || (r.flags & PORT_SLOT_LOCKED) != 0u32 {
+    if !PortAccess.allows_extract(r.access) || (r.flags & (PORT_SLOT_LOCKED | PORT_SLOT_DYNAMIC)) != 0u32 {
         return 0i64
     }
     if r.amount <= 0i64 || r.resource_hash != resource_hash || r.meta_id != meta_id {
@@ -1060,6 +1060,37 @@ pub fn PortBus.declare_port(
         }
     }
     PortBus.register_port(mut bus, key, owner_mod_slot, access, 0u64, 0u32, 0i64, capacity, 0u32)
+}
+
+/// Updates the public `PORT_SLOT_*` flags on an existing endpoint owned by `owner_mod_slot`.
+/// Preserves internal dirty/handover bits and clears stored identity when empty and unfiltered.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.set_flags(mut bus: PortBus, key: PortEndpointKey, owner_mod_slot: u16, flags: u32) -> bool {
+    if !port_valid_side(key.face) {
+        return false
+    }
+    let .Some(ii) = pb_find_index(bus, key) else {
+        return false
+    }
+    let du: u64 = bus.index[ii].dense_idx.to_u64()
+    if bus.endpoints[du].owner_mod_slot != owner_mod_slot {
+        return false
+    }
+    let clean: u32 = flags & PB_ALLOWED_FLAGS
+    let cur_pub: u32 = bus.endpoints[du].flags & PB_ALLOWED_FLAGS
+    if cur_pub == clean {
+        return true
+    }
+    let internal: u32 = bus.endpoints[du].flags & (~PB_ALLOWED_FLAGS)
+    bus.endpoints[du].flags = clean | internal
+    if bus.endpoints[du].amount == 0i64 && (clean & PORT_SLOT_FILTERED) == 0u32 {
+        bus.endpoints[du].resource_hash = 0u64
+        bus.endpoints[du].meta_id = 0u32
+    }
+    bus.next_gen = pb_next_gen(bus.next_gen)
+    bus.endpoints[du].generation = bus.next_gen
+    pb_mark_dirty_live(mut bus, du)
+    true
 }
 
 /// Unregisters the endpoint at `key` and queues `key` for dirty-endpoint sync

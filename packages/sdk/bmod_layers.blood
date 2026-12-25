@@ -5598,6 +5598,164 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < 5u64 || out[0u64] == 0u8 { return .None }
         .Some(wire.get_u32_le(out, 1u64))
     }
+    fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !port_be_valid_face(face) { return 0u32 }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PORT_SLOT_COUNT, req)
+    }
+    fn port_info(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<PortInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !port_be_valid_face(face) { return .None }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        let out: [u8; 24] = [0u8; 24]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PORT_INFO, req, mut out) else { return .None }
+        if n < 24u64 { return .None }
+        decode_port_info_reply(out)
+    }
+    fn container_info(dim: i32, x: i32, y: i32, z: i32, player_id: u32, mut loot_table_out: [u8]) -> Option<ContainerInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, player_id)
+        let want: u64 = if loot_table_out.len() < PORT_BE_MAX_TEXT_BYTES { loot_table_out.len() } else { PORT_BE_MAX_TEXT_BYTES }
+        if want <= 240u64 {
+            let resp: [u8; 256] = [0u8; 256]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CONTAINER_INFO, req, mut resp[0u64..(16u64 + want)]) else { return .None }
+            if n < 16u64 || resp[0u64] == 0u8 { return .None }
+            let avail: u64 = n - 16u64
+            let cn: u64 = if avail < loot_table_out.len() { avail } else { loot_table_out.len() }
+            let i: u64 = 0u64
+            while i < cn { loot_table_out[i] = resp[16u64 + i]; i += 1u64 }
+            return .Some(ContainerInfo { slot_count: wire.get_u32_le(resp, 4u64), flags: wire.get_u32_le(resp, 8u64), loot_table_len: wire.get_u32_le(resp, 12u64) })
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(16u64 + want, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CONTAINER_INFO, req, mut rv.view_of_mut()) else { return .None }
+        if n < 16u64 || rv[0u64] == 0u8 { return .None }
+        let avail: u64 = n - 16u64
+        let cn: u64 = if avail < loot_table_out.len() { avail } else { loot_table_out.len() }
+        let i: u64 = 0u64
+        while i < cn { loot_table_out[i] = rv[16u64 + i]; i += 1u64 }
+        .Some(ContainerInfo { slot_count: wire.get_u32_le(rv.view_of(), 4u64), flags: wire.get_u32_le(rv.view_of(), 8u64), loot_table_len: wire.get_u32_le(rv.view_of(), 12u64) })
+    }
+    fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return stack_handle_empty() }
+        let req: [u8; 18] = [0u8; 18]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u16_le(mut req, 16u64, slot)
+        bmod_call_stack_handle(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CONTAINER_SLOT_GET, req)
+    }
+    fn container_slot_name(dim: i32, x: i32, y: i32, z: i32, slot: u16, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i64 }
+        let req: [u8; 18] = [0u8; 18]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u16_le(mut req, 16u64, slot)
+        let want: u64 = if out.len() < PORT_BE_MAX_TEXT_BYTES { out.len() } else { PORT_BE_MAX_TEXT_BYTES }
+        if want <= 252u64 {
+            let resp: [u8; 256] = [0u8; 256]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CONTAINER_SLOT_NAME, req, mut resp[0u64..(4u64 + want)]) else { return -1i64 }
+            if n < 4u64 { return -1i64 }
+            let tot: i32 = wire.get_i32_le(resp, 0u64)
+            if tot < 0i32 { return -1i64 }
+            let avail: u64 = n - 4u64
+            let cn: u64 = if avail < out.len() { avail } else { out.len() }
+            let i: u64 = 0u64
+            while i < cn { out[i] = resp[4u64 + i]; i += 1u64 }
+            return tot.to_i64()
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(4u64 + want, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CONTAINER_SLOT_NAME, req, mut rv.view_of_mut()) else { return -1i64 }
+        if n < 4u64 { return -1i64 }
+        let tot: i32 = wire.get_i32_le(rv.view_of(), 0u64)
+        if tot < 0i32 { return -1i64 }
+        let avail: u64 = n - 4u64
+        let cn: u64 = if avail < out.len() { avail } else { out.len() }
+        let i: u64 = 0u64
+        while i < cn { out[i] = rv[4u64 + i]; i += 1u64 }
+        tot.to_i64()
+    }
+    fn block_entity_info(dim: i32, x: i32, y: i32, z: i32, mut text_out: [u8]) -> Option<BlockEntityInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        let want: u64 = if text_out.len() < PORT_BE_MAX_TEXT_BYTES { text_out.len() } else { PORT_BE_MAX_TEXT_BYTES }
+        if want <= 184u64 {
+            let resp: [u8; 256] = [0u8; 256]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ENTITY_INFO, req, mut resp[0u64..(72u64 + want)]) else { return .None }
+            if n < 72u64 || resp[0u64] == 0u8 { return .None }
+            let .Some(info) = decode_block_entity_info(resp[8u64..72u64]) else { return .None }
+            let avail: u64 = n - 72u64
+            let cn: u64 = if avail < text_out.len() { avail } else { text_out.len() }
+            let i: u64 = 0u64
+            while i < cn { text_out[i] = resp[72u64 + i]; i += 1u64 }
+            return .Some(info)
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(72u64 + want, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ENTITY_INFO, req, mut rv.view_of_mut()) else { return .None }
+        if n < 72u64 || rv[0u64] == 0u8 { return .None }
+        let .Some(info) = decode_block_entity_info(rv.view_of()[8u64..72u64]) else { return .None }
+        let avail: u64 = n - 72u64
+        let cn: u64 = if avail < text_out.len() { avail } else { text_out.len() }
+        let i: u64 = 0u64
+        while i < cn { text_out[i] = rv[72u64 + i]; i += 1u64 }
+        .Some(info)
+    }
+    fn beacon_level(dim: i32, x: i32, y: i32, z: i32) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i32 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        let out: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BEACON_LEVEL, req, mut out) else { return -1i32 }
+        if n < 4u64 { return -1i32 }
+        wire.get_i32_le(out, 0u64)
+    }
+    fn redstone_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !port_be_valid_face(face) { return (0u8, 0u8) }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        let out: [u8; 2] = [0u8; 2]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_REDSTONE_SIGNAL, req, mut out) else { return (0u8, 0u8) }
+        if n < 2u64 { return (0u8, 0u8) }
+        (out[0u64], out[1u64])
+    }
+    fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [PortSlotView]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !port_be_valid_face(face) { return 0u32 }
+        let want: u64 = if out.len() < PORT_IO_MAX_SLOTS { out.len() } else { PORT_IO_MAX_SLOTS }
+        let req: [u8; 40] = [0u8; 40]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        wire.put_u64_le(mut req, 24u64, domain)
+        wire.put_u32_le(mut req, 32u64, start)
+        wire.put_u32_le(mut req, 36u64, want.to_u32())
+        let resp: [u8; 2056] = [0u8; 2056]
+        let rcap: u64 = 8u64 + want * PORT_SLOT_VIEW_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PORT_SLOTS_QUERY, req, mut resp[0u64..rcap]) else { return 0u32 }
+        if n < 8u64 { return 0u32 }
+        let tot: u32 = wire.get_u32_le(resp, 0u64)
+        let cnt: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        let avail: u64 = (n - 8u64) / PORT_SLOT_VIEW_WIRE_BYTES
+        let cn0: u64 = if cnt < avail { cnt } else { avail }
+        let cn: u64 = if cn0 < out.len() { cn0 } else { out.len() }
+        let i: u64 = 0u64
+        while i < cn {
+            let off: u64 = 8u64 + i * PORT_SLOT_VIEW_WIRE_BYTES
+            out[i] = decode_port_slot_view(resp[off..(off + 32u64)]) ?? port_slot_view_empty()
+            i += 1u64
+        }
+        tot
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -7608,6 +7766,64 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         if !encode_item_stack_click_result(mut req, r) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_STACK_CLICK_SET_RESULT, req)
+    }
+    fn storage_transfer_ex(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> TransferResult {
+        let fail: TransferResult = TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || signed_delta == 0i64 || item_hash == 0u64 || meta_id == META_ID_INVALID || !port_be_valid_face(face) {
+            return fail
+        }
+        let req: [u8; 48] = [0u8; 48]
+        if !encode_storage_transfer_ex_req(mut req, dim, x, y, z, face, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate) { return fail }
+        let out: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_STORAGE_TRANSFER_EX, req, mut out) else { return fail }
+        if n < 17u64 { return fail }
+        decode_transfer_result(out) ?? fail
+    }
+    fn redstone_set_sided(dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        let f: u64 = 0u64
+        while f < 6u64 { req[16u64 + f] = weak[f]; req[22u64 + f] = strong[f]; f += 1u64 }
+        bmod_call_void(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_REDSTONE_SET_SIDED, req)
+    }
+    fn port_set_flags(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !port_be_valid_face(face) || (flags & (~PORT_FLAG_MASK)) != 0u32 { return false }
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_i32_le(mut req, 0u64, dim); wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y); wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        wire.put_u64_le(mut req, 20u64, domain)
+        wire.put_u32_le(mut req, 28u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_SET_FLAGS, req)
+    }
+    fn port_io_request() -> Option<PortIoRequest> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let out: [u8; 57] = [0u8; 57]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_IO_REQUEST, "", mut out) else { return .None }
+        if n < 57u64 || out[0u64] == 0u8 { return .None }
+        decode_port_io_request(out[1u64..57u64])
+    }
+    fn port_io_reply(amount_or_total: i64, slots: [PortSlotView]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let cnt: u64 = if slots.len() < PORT_IO_MAX_SLOTS { slots.len() } else { PORT_IO_MAX_SLOTS }
+        if cnt == 0u64 {
+            let req: [u8; 12] = [0u8; 12]
+            wire.put_i64_le(mut req, 0u64, amount_or_total)
+            wire.put_u32_le(mut req, 8u64, 0u32)
+            return bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_IO_REPLY, req)
+        }
+        let req: [u8; 2060] = [0u8; 2060]
+        wire.put_i64_le(mut req, 0u64, amount_or_total)
+        wire.put_u32_le(mut req, 8u64, cnt.to_u32())
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 12u64 + i * PORT_SLOT_VIEW_WIRE_BYTES
+            let _e: bool = encode_port_slot_view(mut req[off..(off + 32u64)], slots[i])
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_IO_REPLY, req[0u64..(12u64 + cnt * 32u64)])
     }
 }
 

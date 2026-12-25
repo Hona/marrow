@@ -93,6 +93,9 @@ pub const PORT_FILTER_ALLOW_EXTRACT: u8 = 1u8 << 2u8
 /// Mask of all defined `MPF1` verdict flag bits.
 pub const PORT_FILTER_VERDICT_MASK: u8 = PORT_FILTER_ALLOW_INSERT | PORT_FILTER_ALLOW_MERGE | PORT_FILTER_ALLOW_EXTRACT
 
+/// `PortSlotDesc.flags`: endpoint delegates I/O synchronously to its owner's `.PortIo` extended hook.
+pub const PORT_SLOT_DYNAMIC: u32 = 1u32 << 4u32
+
 /// `PortDesc.flags`: port changed since the host last synchronized comparator/container state.
 pub const PORT_FLAG_DIRTY: u8 = 1u8 << 0u8
 
@@ -1243,6 +1246,16 @@ pub fn port_slot_count(arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32,
         d.slot_count.to_u32()
     } else {
         0u32
+    }
+}
+
+/// Returns the mirrored generation for `(dim, x, y, z, side)`, or `0` if absent.
+@budget(max_heap_allocs: 0)
+pub fn port_generation(arena: PortMirrorArena, dim: i32, x: i32, y: i32, z: i32, side: u8) -> u64 {
+    if get_port(arena, dim, x, y, z, side) is .Some(d) {
+        d.generation.to_u64()
+    } else {
+        0u64
     }
 }
 

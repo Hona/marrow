@@ -1,0 +1,148 @@
+namespace runtime
+
+priv struct PbeMockState {
+    pub pooled_ingots: i64
+    pub calls: u32
+    pub reenter_blocked: bool
+    pub bh: u64
+}
+
+priv const PBE_INGOT: u64 = 0x1111_0001u64
+priv const PBE_BLOCK: u64 = 0x1111_0009u64
+
+// Mock compacting-drawer owner (slot 1): 1 block == 9 ingots sharing ONE pooled_ingots counter!
+priv layer PbeMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _p: [u8], _s: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if a0 == 0u64 || op != wire.BMOD_OP_EXT_HOOK || (a1 & wire.EXT_HOOK_ID_MASK) != wire.EXT_HOOK_ID_PORT_IO.to_u64() {
+            return 0i64
+        }
+        let st: PbeMockState = std.hot.box_take<PbeMockState>(sh)
+        st.calls += 1u32
+        let bh: u64 = st.bh
+        let req_opt: Option<marrow.PortIoRequest> = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.port_io_request()
+        }
+        if req_opt is .Some(req) {
+            if req.op == marrow.PORT_IO_OP_QUERY {
+                let slots: [marrow.PortSlotView; 2] = [
+                    marrow.PortSlotView { resource_hash: PBE_BLOCK, amount: st.pooled_ingots / 9i64, capacity: 64i64, meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC },
+                    marrow.PortSlotView { resource_hash: PBE_INGOT, amount: st.pooled_ingots, capacity: 576i64, meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC },
+                ]
+                let _ok: bool = provide { RuntimeWorldWrite(bh) } {
+                    marrow.port_io_reply_slots(2u32, slots)
+                }
+            } else if req.op == marrow.PORT_IO_OP_EXTRACT {
+                let unit: i64 = if req.resource_hash == PBE_BLOCK { 9i64 } else if req.resource_hash == PBE_INGOT { 1i64 } else { 0i64 }
+                let moved: i64 = if unit > 0i64 {
+                    let avail: i64 = st.pooled_ingots / unit
+                    let take: i64 = if req.amount < avail { req.amount } else { avail }
+                    if !req.simulate { st.pooled_ingots -= take * unit }
+                    take
+                } else { 0i64 }
+                let _ok: bool = provide { RuntimeWorldWrite(bh) } {
+                    marrow.port_io_reply_amount(moved)
+                }
+            } else if req.op == marrow.PORT_IO_OP_INSERT {
+                let unit: i64 = if req.resource_hash == PBE_BLOCK { 9i64 } else if req.resource_hash == PBE_INGOT { 1i64 } else { 0i64 }
+                let moved: i64 = if unit > 0i64 {
+                    let room: i64 = (576i64 - st.pooled_ingots) / unit
+                    let put: i64 = if req.amount < room { req.amount } else { room }
+                    if !req.simulate { st.pooled_ingots += put * unit }
+                    put
+                } else { 0i64 }
+                let _ok: bool = provide { RuntimeWorldWrite(bh) } {
+                    marrow.port_io_reply_amount(moved)
+                }
+            }
+        }
+        std.hot.box_put<PbeMockState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "port_be_bridge_dynamic_compacting_no_dupe_reentrancy_and_cfg_guard" {
+    assert rt_is_host_only_cfg_key(CFG_PORT_IO_REGION)
+    provide { sys.SysC, RtC } {
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            assert rtw_port_register_for(mut b_sl[0u64], 1u16, 0i32, 0i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 576i64)
+            // Wrong owner cannot set flags; owner can set PORT_FLAG_DYNAMIC.
+            assert !rtw_port_set_flags_for(mut b_sl[0u64], 2u16, 0i32, 0i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
+            assert rtw_port_set_flags_for(mut b_sl[0u64], 1u16, 0i32, 0i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
+            // Static PortBus.insert must refuse to touch a PORT_SLOT_DYNAMIC dummy bucket.
+            assert rtw_port_insert(mut b_sl[0u64], 0i32, 0i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, PBE_INGOT, 0u32, 5i64, false) == 0i64
+            b_sl[0u64].port_io.targets = Vec.filled<PortIoTarget>(MAX_MOD_SLOTS.to_u64(), port_io_target_empty())
+            b_sl[0u64].port_io.targets[1u64] = PortIoTarget {
+                dyn_slot: 1u32,
+                ext_a1: abi_vtable.encode_per_slot_ext_hook_arg(1u32, wire.EXT_HOOK_ID_PORT_IO),
+                enabled: true,
+                dual_domain: false,
+            }
+        }
+        let prev_caps: u64 = RtC.mrt_slot_caps_get(1u32)
+        let prev_flags: u32 = RtC.mrt_slot_flags_get(1u32)
+        RtC.mrt_slot_caps_set(1u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        let sh: u64 = std.hot.box_new<PbeMockState>(PbeMockState { pooled_ingots: 9i64, calls: 0u32, reenter_blocked: false, bh })
+        provide { PbeMockDyn(sh) } {
+            // Self-call (caller_slot == owner_slot == 1) is blocked by re-entrancy guard.
+            let (_s0, m0, _o0, _t0): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                bh, 1u32, marrow.PORT_IO_OP_EXTRACT, 0i32, 0i32, 64i32, 0i32, prim.FACE_DOWN,
+                marrow.PORT_DOMAIN_ITEM, marrow.PORT_IO_SLOT_ANY, PBE_BLOCK, 0u32, 1i64, false, true, false,
+            )
+            assert m0 == 0i64
+            // Caller slot 2 queries 2 tiers (1 block, 9 ingots).
+            let qbuf: [marrow.PortSlotView; 4] = [marrow.port_slot_view_empty(); 4]
+            let qreq: marrow.PortIoRequest = marrow.port_io_request_empty()
+            qreq.op = marrow.PORT_IO_OP_QUERY
+            qreq.y = 64i32
+            qreq.amount = 4i64
+            let (qok, qtot, qcnt, _qt): (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bh, 2u32, 1u32, qreq, false, mut qbuf)
+            assert qok && qtot == 2i64 && qcnt == 2u32
+            assert qbuf[0u64].amount == 1i64 && qbuf[1u64].amount == 9i64
+            // Extract 1 block (9 ingots) -> subsequent extract of 9 ingots in the same tick yields 0 (zero cross-tier dupe!).
+            let (_s1, m1, _o1, _t1): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                bh, 2u32, marrow.PORT_IO_OP_EXTRACT, 0i32, 0i32, 64i32, 0i32, prim.FACE_DOWN,
+                marrow.PORT_DOMAIN_ITEM, marrow.PORT_IO_SLOT_ANY, PBE_BLOCK, 0u32, 1i64, false, true, false,
+            )
+            assert m1 == 1i64
+            let (_s2, m2, _o2, _t2): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                bh, 2u32, marrow.PORT_IO_OP_EXTRACT, 0i32, 0i32, 64i32, 0i32, prim.FACE_DOWN,
+                marrow.PORT_DOMAIN_ITEM, marrow.PORT_IO_SLOT_ANY, PBE_INGOT, 0u32, 9i64, false, true, false,
+            )
+            assert m2 == 0i64
+            // Insert 18 ingots via simulate=true (no change), then commit.
+            let (_s3, m3, _o3, _t3): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                bh, 2u32, marrow.PORT_IO_OP_INSERT, 0i32, 0i32, 64i32, 0i32, prim.FACE_UP,
+                marrow.PORT_DOMAIN_ITEM, marrow.PORT_IO_SLOT_ANY, PBE_INGOT, 0u32, 18i64, true, true, false,
+            )
+            assert m3 == 18i64
+            let (_s4, m4, _o4, _t4): (u8, i64, u32, str) = rt_port_io_exec_insert_or_extract(
+                bh, 2u32, marrow.PORT_IO_OP_INSERT, 0i32, 0i32, 64i32, 0i32, prim.FACE_UP,
+                marrow.PORT_DOMAIN_ITEM, marrow.PORT_IO_SLOT_ANY, PBE_INGOT, 0u32, 18i64, false, true, false,
+            )
+            assert m4 == 18i64
+        }
+        let end_st: PbeMockState = std.hot.box_take<PbeMockState>(sh)
+        assert end_st.pooled_ingots == 18i64
+        std.hot.box_put<PbeMockState>(sh, move end_st)
+        let _ds: bool = std.hot.try_box_drop<PbeMockState>(sh)
+        RtC.mrt_slot_caps_set(1u32, prev_caps, prev_flags)
+        let _db: bool = std.hot.try_box_drop<std.Box<HostBridge>>(bh)
+        // Nested IPC slot lock rejects self-lock and duplicate lock on server domain.
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) == 1i32
+        assert RtC.mrt_slot_lock(3u32) == 1i32
+        assert RtC.mrt_slot_lock_ipc(3u32) == 0i32
+        assert RtC.mrt_slot_lock_ipc(5u32) == 1i32
+        assert RtC.mrt_slot_lock_ipc(5u32) == 0i32
+        RtC.mrt_slot_unlock_ipc(5u32)
+        RtC.mrt_slot_unlock(3u32)
+        RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
+    }
+}

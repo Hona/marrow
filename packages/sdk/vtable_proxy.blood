@@ -5611,6 +5611,87 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
 
+    fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if sim_port_info_locked(st, dim, x, y, z, face) is .Some(pi) { pi.slot_count.to_u32() } else { 0u32 }
+        })
+    }
+    fn port_info(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<PortInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<PortInfo>>(s, |mut st: SimState| -> Option<PortInfo> {
+            sim_port_info_locked(st, dim, x, y, z, face)
+        })
+    }
+    fn container_info(dim: i32, x: i32, y: i32, z: i32, _player_id: u32, mut loot_table_out: [u8]) -> Option<ContainerInfo> {
+        let cap: u64 = loot_table_out.len()
+        let (res, tmp): (Option<ContainerInfo>, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (Option<ContainerInfo>, Vec<u8>)>(s, |mut st: SimState| -> (Option<ContainerInfo>, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let ci: Option<ContainerInfo> = sim_container_info_locked(st, dim, x, y, z, mut buf.view_of_mut())
+            (ci, move buf)
+        })
+        if res is .Some(ci) {
+            let cn: u64 = if ci.loot_table_len.to_u64() < cap { ci.loot_table_len.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn { loot_table_out[i] = tmp[i]; i += 1u64 }
+        }
+        res
+    }
+    fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            sim_container_slot_get_locked(st, dim, x, y, z, slot)
+        })
+    }
+    fn container_slot_name(dim: i32, x: i32, y: i32, z: i32, slot: u16, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (tot, tmp): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let n: i64 = sim_container_slot_name_locked(st, dim, x, y, z, slot, mut buf.view_of_mut())
+            (n, move buf)
+        })
+        if tot > 0i64 {
+            let cn: u64 = if tot.to_u64() < cap { tot.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn { out[i] = tmp[i]; i += 1u64 }
+        }
+        tot
+    }
+    fn block_entity_info(dim: i32, x: i32, y: i32, z: i32, mut text_out: [u8]) -> Option<BlockEntityInfo> {
+        let cap: u64 = text_out.len()
+        let (res, tmp): (Option<BlockEntityInfo>, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (Option<BlockEntityInfo>, Vec<u8>)>(s, |mut st: SimState| -> (Option<BlockEntityInfo>, Vec<u8>) {
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let bi: Option<BlockEntityInfo> = sim_block_entity_info_locked(st, dim, x, y, z, mut buf.view_of_mut())
+            (bi, move buf)
+        })
+        if res is .Some(bi) {
+            let cn: u64 = if bi.text_len.to_u64() < cap { bi.text_len.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn { text_out[i] = tmp[i]; i += 1u64 }
+        }
+        res
+    }
+    fn beacon_level(dim: i32, x: i32, y: i32, z: i32) -> i32 {
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            sim_beacon_level_locked(st, dim, x, y, z)
+        })
+    }
+    fn redstone_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8) {
+        std.sync.Shared.with_mutex<SimState, (u8, u8)>(s, |mut st: SimState| -> (u8, u8) {
+            sim_redstone_signal_locked(st, dim, x, y, z, face)
+        })
+    }
+    fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [PortSlotView]) -> u32 {
+        let cap: u64 = if out.len() < PORT_IO_MAX_SLOTS { out.len() } else { PORT_IO_MAX_SLOTS }
+        let (tot, tmp): (u32, Vec<PortSlotView>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<PortSlotView>)>(s, |mut st: SimState| -> (u32, Vec<PortSlotView>) {
+            let buf: Vec<PortSlotView> = Vec.filled<PortSlotView>(cap, port_slot_view_empty())
+            let t: u32 = sim_port_slots_query_locked(st, dim, x, y, z, face, domain, start, mut buf.view_of_mut())
+            (t, move buf)
+        })
+        let rem: u64 = if tot > start { (tot - start).to_u64() } else { 0u64 }
+        let cn: u64 = if rem < cap { rem } else { cap }
+        let i: u64 = 0u64
+        while i < cn { out[i] = tmp[i]; i += 1u64 }
+        tot
+    }
+
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -7581,6 +7662,37 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_entity_knockback_locked(mut st, entity, strength, x, z)
+        })
+    }
+
+    fn storage_transfer_ex(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> TransferResult {
+        std.sync.Shared.with_mutex<SimState, TransferResult>(s, |mut st: SimState| -> TransferResult {
+            sim_storage_transfer_ex_locked(mut st, dim, x, y, z, face, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
+        })
+    }
+    fn redstone_set_sided(dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            sim_redstone_set_sided_locked(mut st, dim, x, y, z, weak, strong)
+        })
+    }
+    fn port_set_flags(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, flags: u32) -> bool {
+        let key: PortEndpointKey = port_endpoint_key(dim, x, y, z, face, domain)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u16 = st.active_mod_slot
+            SimPortBus.set_flags(mut st.port_bus, key, owner, flags)
+        })
+    }
+    fn port_io_request() -> Option<PortIoRequest> {
+        std.sync.Shared.with_mutex<SimState, Option<PortIoRequest>>(s, |mut st: SimState| -> Option<PortIoRequest> {
+            st.port_be.port_io_req
+        })
+    }
+    fn port_io_reply(amount_or_total: i64, slots: [PortSlotView]) -> bool {
+        let copy: Vec<PortSlotView> = Vec.with_capacity<PortSlotView>(slots.len())
+        let i: u64 = 0u64
+        while i < slots.len() { copy.push(slots[i]); i += 1u64 }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_port_io_reply_locked(mut st, amount_or_total, copy.view_of())
         })
     }
 
