@@ -1,13 +1,16 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.ItemDisplay;
 import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
@@ -42,10 +45,14 @@ import net.minecraft.world.item.component.Tool;
 import net.minecraft.world.item.component.UseRemainder;
 import net.minecraft.world.item.component.Weapon;
 import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.item.enchantment.Repairable;
 import net.minecraft.world.item.equipment.EquipmentAssets;
 import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.loot.providers.number.floats.ContextFloatProviders;
 import net.minecraft.world.level.storage.loot.providers.number.floats.ResolvableFloat;
 import net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders;
@@ -69,6 +76,48 @@ public final class Mc264ItemProps {
     private static final float SWORD_COBWEB_SPEED = 15.0f;
 
     private Mc264ItemProps() {
+    }
+
+    static final class DoubleHighMarrowBlockItem extends MarrowBlockItem {
+        DoubleHighMarrowBlockItem(
+            int defId,
+            int itemFlags,
+            Block block,
+            Item.Properties properties,
+            HostCoreRuntime runtime,
+            boolean canNestInContainers,
+            int continuousUseTicks,
+            ItemUseAnimation useAnimOverride,
+            ItemDisplay.BarDef barDef
+        ) {
+            super(defId, itemFlags, block, properties, runtime, canNestInContainers, continuousUseTicks, useAnimOverride, barDef);
+        }
+
+        @Override
+        protected boolean placeBlock(BlockPlaceContext ctx, BlockState state) {
+            Level level = ctx.getLevel();
+            BlockPos above = ctx.getClickedPos().above();
+            BlockState upper = level.isWaterAt(above) ? Blocks.WATER.defaultBlockState() : Blocks.AIR.defaultBlockState();
+            level.setBlock(above, upper, 27);
+            return super.placeBlock(ctx, state);
+        }
+    }
+
+    static MarrowBlockItem createDoubleHighBlockItem(
+        ItemDef88 it,
+        Block paired,
+        Item.Properties props,
+        HostCoreRuntime runtime
+    ) {
+        ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
+        boolean canNest = (it.flags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0
+            && !ex.hasFlag(ItemExtras.FLAG_NO_CONTAINER_NEST);
+        int contTicks = Math.max(0, ex.continuousUseTicks);
+        ItemUseAnimation animOverride = (contTicks > 0 && ex.useAnim != ItemExtras.USE_ANIM_NONE)
+            ? resolveUseAnimation(ex.useAnim) : null;
+        ItemDisplay.BarDef bar = it.display != null ? it.display.bar : null;
+        return new DoubleHighMarrowBlockItem(
+            it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar);
     }
 
     /** Resolves the paired {@link Block} for {@code it} (including {@code MITX.block_id}) and registers the item. */
@@ -118,7 +167,7 @@ public final class Mc264ItemProps {
             boolean doubleHigh = paired instanceof net.minecraft.world.level.block.DoorBlock
                 || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
             net.minecraft.world.item.BlockItem bi = doubleHigh
-                ? new net.minecraft.world.item.DoubleHighBlockItem(paired, props)
+                ? new DoubleHighMarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar)
                 : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar);
             net.minecraft.world.item.BlockItem reg = net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, bi);
             // Do not overwrite an existing primary Block -> Item mapping when a secondary item aliases a block.

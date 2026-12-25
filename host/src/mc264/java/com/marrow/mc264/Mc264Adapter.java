@@ -6537,11 +6537,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     ) {
         Item.Properties props = Mc264ItemProps.buildItemProperties(it, meta, runtime.diagnostics());
         Item regItem;
-        if (paired instanceof net.minecraft.world.level.block.DoorBlock) {
+        if (paired != null && (paired instanceof net.minecraft.world.level.block.DoorBlock
+            || (it.extras != null && it.extras.hasFlag(com.marrow.hostcore.ItemExtras.FLAG_DOUBLE_HIGH)))) {
             ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
-            net.minecraft.world.item.DoubleHighBlockItem doorItem =
-                new net.minecraft.world.item.DoubleHighBlockItem(paired, props.setId(key).useBlockDescriptionPrefix());
-            net.minecraft.world.item.DoubleHighBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
+            MarrowBlockItem doorItem = Mc264ItemProps.createDoubleHighBlockItem(
+                it, paired, props.setId(key).useBlockDescriptionPrefix(), runtime);
+            MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
             reg.registerBlocks(Item.BY_BLOCK, reg);
             registeredItemsByDefId.put(it.defId, reg);
             regItem = reg;
