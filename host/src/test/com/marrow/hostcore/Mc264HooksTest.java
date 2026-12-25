@@ -5457,6 +5457,8 @@ public final class Mc264HooksTest {
             ChunkIngestBridge.unpackStatesU32(rec, unpacked32);
             check(java.util.Arrays.equals(states32, unpacked32), "u32 direct round-trip bpe=" + dc[1]);
         }
+        // SectionEncoder.encodePalettedAndWriteIfFits byte-identity against encodeAndWriteIfFits(int[]) (#992).
+        testEncodePalettedByteIdentity(backend, sky, blk, biomes);
         check(ChunkIngestBridge.dropped(ring) == 0L, "zero drops on encoder round-trips");
 
         // hasSpace wrap-around and full-ring backpressure without incrementing dropped.
@@ -8162,6 +8164,383 @@ public final class Mc264HooksTest {
             "public addQuad returns early without reserving when tryAddSubdivided returns true");
     }
 
+    private static void assertPalettedMatchesRef(
+        ChunkIngestBridge.SectionEncoder enc,
+        OffHeapRegion refRing,
+        OffHeapRegion gotRing,
+        int[] srcPalette,
+        int srcPalLen,
+        int[] srcIndices4096,
+        int srcBits,
+        boolean dirtyPadding,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int gen,
+        boolean playerEdit,
+        int skyFill,
+        int blockFill,
+        byte[] sky,
+        byte[] blk,
+        int[] biomes,
+        int extraFlags,
+        String label
+    ) {
+        int epl = 64 / srcBits;
+        int longCount = ChunkIngestBridge.requiredLongCount(srcBits);
+        long[] raw = new long[longCount];
+        int[] refStates = new int[ChunkIngestBridge.SECTION_VOLUME];
+        long mask = (1L << srcBits) - 1L;
+        for (int i = 0; i < ChunkIngestBridge.SECTION_VOLUME; i++) {
+            int sp = srcIndices4096[i];
+            refStates[i] = srcPalette[sp];
+            int wi = i / epl;
+            int shift = (i - wi * epl) * srcBits;
+            raw[wi] |= (sp & mask) << shift;
+        }
+        if (dirtyPadding) {
+            int validBits = epl * srcBits;
+            if (validBits < 64) {
+                long junk = ~((1L << validBits) - 1L);
+                for (int wi = 0; wi < longCount; wi++) {
+                    raw[wi] |= junk;
+                }
+            }
+            int fullWords = ChunkIngestBridge.SECTION_VOLUME / epl;
+            int tailLanes = ChunkIngestBridge.SECTION_VOLUME - fullWords * epl;
+            if (tailLanes > 0) {
+                raw[fullWords] |= ~((1L << (tailLanes * srcBits)) - 1L);
+            }
+        }
+        ChunkIngestBridge.initRing(refRing, refRing.byteSize() - ChunkIngestBridge.RING_HEADER_BYTES);
+        ChunkIngestBridge.initRing(gotRing, gotRing.byteSize() - ChunkIngestBridge.RING_HEADER_BYTES);
+        // Poison payload region so missing zero-padding cannot sneak past comparison.
+        refRing.putLong(ChunkIngestBridge.RING_HEADER_BYTES + 32L, 0xA5A5_A5A5_A5A5_A5A5L);
+        gotRing.putLong(ChunkIngestBridge.RING_HEADER_BYTES + 32L, 0x5A5A_5A5A_5A5A_5A5AL);
+
+        check(enc.encodeAndWriteIfFits(
+                refRing, dim, sx, sy, sz, gen, playerEdit, refStates,
+                skyFill, blockFill, sky, blk, biomes, extraFlags),
+            "i992 ref encode: " + label);
+        int res = enc.encodePalettedAndWriteIfFits(
+            gotRing, dim, sx, sy, sz, gen, playerEdit,
+            srcPalette, srcPalLen, raw, srcBits,
+            skyFill, blockFill, sky, blk, biomes, extraFlags);
+        check(res == ChunkIngestBridge.SectionEncoder.ENCODE_WRITTEN,
+            "i992 paletted encode written (" + res + "): " + label);
+
+        long refHead = refRing.getLong(ChunkIngestBridge.RING_OFF_HEAD);
+        long gotHead = gotRing.getLong(ChunkIngestBridge.RING_OFF_HEAD);
+        check(refHead == gotHead && refHead > 0L,
+            "i992 record length match (" + refHead + " vs " + gotHead + "): " + label);
+        byte[] refBytes = new byte[(int) refHead];
+        byte[] gotBytes = new byte[(int) gotHead];
+        refRing.getBytes(ChunkIngestBridge.RING_HEADER_BYTES, refBytes, 0, refBytes.length);
+        gotRing.getBytes(ChunkIngestBridge.RING_HEADER_BYTES, gotBytes, 0, gotBytes.length);
+        int mismatch = java.util.Arrays.mismatch(refBytes, gotBytes);
+        check(mismatch == -1, "i992 byte-identical (first diff=" + mismatch + "): " + label);
+    }
+
+    private static void testEncodePalettedByteIdentity(
+        FfmNativeBackend backend,
+        byte[] sky,
+        byte[] blk,
+        int[] biomes
+    ) {
+        ChunkIngestBridge.SectionEncoder enc = new ChunkIngestBridge.SectionEncoder();
+        OffHeapRegion refRing = ChunkIngestBridge.allocateRing(backend, 65536L);
+        OffHeapRegion gotRing = ChunkIngestBridge.allocateRing(backend, 65536L);
+        int[] idx = new int[ChunkIngestBridge.SECTION_VOLUME];
+        java.util.SplittableRandom rng = new java.util.SplittableRandom(0x992_2641L);
+
+        // 1. All srcBits 1..8: identity order (with dirty unused top/tail bits), reversed, and random.
+        for (int srcBits = 1; srcBits <= 8; srcBits++) {
+            int cap = 1 << srcBits;
+            int[] pal = new int[cap];
+            for (int p = 0; p < cap; p++) {
+                pal[p] = p == 0 ? 0 : (0x4000 + p * 37);
+            }
+            // Identity order: every index 0..cap-1 first seen in ascending order.
+            for (int i = 0; i < idx.length; i++) {
+                idx[i] = i < cap ? i : (i * 13 + 7) % cap;
+            }
+            assertPalettedMatchesRef(enc, refRing, gotRing, pal, cap, idx, srcBits, true,
+                0, srcBits, -2, 5, 100 + srcBits, (srcBits & 1) == 0,
+                0, 0, sky, blk, biomes, ChunkIngestBridge.FLAG_COLUMN_END,
+                "identity+dirty srcBits=" + srcBits);
+
+            // Identity order where the final entry (cap - 1) first appears at voxel 4095 (last word / tail lane).
+            for (int i = 0; i < idx.length; i++) {
+                idx[i] = i < cap - 1 ? i : (i % (cap - 1));
+            }
+            idx[idx.length - 1] = cap - 1;
+            assertPalettedMatchesRef(enc, refRing, gotRing, pal, cap, idx, srcBits, true,
+                0, srcBits, -2, 5, 120 + srcBits, false,
+                15, 0, null, null, null, 0,
+                "identity-last-voxel srcBits=" + srcBits);
+
+            // Partial identity (cap - 1 entries, never hits scanSeenSrc == srcCap).
+            idx[idx.length - 1] = 0;
+            assertPalettedMatchesRef(enc, refRing, gotRing, pal, cap - 1, idx, srcBits, true,
+                0, srcBits, -2, 5, 140 + srcBits, false,
+                15, 0, null, null, null, 0,
+                "identity-partial srcBits=" + srcBits);
+
+            // Reversed order (non-identity, same bpe) with u32 IDs > 65535.
+            int[] palU32 = new int[cap];
+            for (int p = 0; p < cap; p++) {
+                palU32[p] = switch (p) {
+                    case 0 -> 65536;
+                    case 1 -> 0x8000_0001;
+                    default -> (p == cap - 1) ? 0xFFFF_FFFF : (70000 + p * 97);
+                };
+            }
+            for (int i = 0; i < idx.length; i++) {
+                idx[i] = (cap - 1) - (i % cap);
+            }
+            assertPalettedMatchesRef(enc, refRing, gotRing, palU32, cap, idx, srcBits, true,
+                -1, -3, 4, 9, 200 + srcBits, true,
+                15, 3, null, null, null, 0,
+                "reversed-u32 srcBits=" + srcBits);
+
+            // Random subset (bpe < srcBits, unused entries including > 65535 that must NOT widen).
+            int used = Math.max(1, cap / 2);
+            int[] palUnusedWide = new int[cap];
+            for (int p = 0; p < cap; p++) {
+                palUnusedWide[p] = p < used ? (p * 11) : (131072 + p);
+            }
+            for (int i = 0; i < idx.length; i++) {
+                idx[i] = rng.nextInt(used);
+            }
+            assertPalettedMatchesRef(enc, refRing, gotRing, palUnusedWide, cap, idx, srcBits, false,
+                1, 0, 0, 0, 300 + srcBits, false,
+                7, 0, null, blk, biomes, ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY,
+                "unused-wide srcBits=" + srcBits);
+        }
+
+        // 2. Duplicate mapped state IDs: all-zero collapse to OP_UNIFORM, all-u32 collapse to OP_UNIFORM_U32,
+        // and duplicates right across the palLen 16 -> 17 linear-to-hash transition and at 256 entries.
+        int[] allZero = { 0, 0, 0, 0 };
+        for (int i = 0; i < idx.length; i++) {
+            idx[i] = i & 3;
+        }
+        assertPalettedMatchesRef(enc, refRing, gotRing, allZero, 4, idx, 4, false,
+            0, 1, 2, 3, 401, false, 15, 0, null, null, biomes, 0, "dup-all-zero-uniform");
+
+        int[] allWide = { 70000, 70000, 999999 };
+        for (int i = 0; i < idx.length; i++) {
+            idx[i] = i & 1; // index 2 unused
+        }
+        assertPalettedMatchesRef(enc, refRing, gotRing, allWide, 3, idx, 4, false,
+            0, 1, 2, 3, 402, false, 14, 2, null, null, null, 0, "dup-all-u32-uniform");
+
+        // 16, 17, 18, 32, and 256 entries with repeated IDs across the linear/hash cutoff (including 0 and u32).
+        for (int distinct : new int[] { 2, 15, 16, 17, 18, 31, 64, 128, 255 }) {
+            int[] palDup = new int[256];
+            for (int p = 0; p < 256; p++) {
+                int k = p % distinct;
+                palDup[p] = k == 0 ? 0 : (k == distinct - 1 ? 67088 : (k * 53));
+            }
+            for (int i = 0; i < idx.length; i++) {
+                idx[i] = rng.nextInt(256);
+            }
+            assertPalettedMatchesRef(enc, refRing, gotRing, palDup, 256, idx, 8, false,
+                0, 2, 3, 4, 500 + distinct, true, 0, 0, sky, blk, biomes, 0,
+                "dup-cutoff distinct=" + distinct);
+        }
+
+        // 3. ENCODE_PALETTE_MISS leaves ring HEAD and DROPPED untouched (len=0, full word, tail word).
+        ChunkIngestBridge.initRing(gotRing, 65536L);
+        long[] raw5 = new long[ChunkIngestBridge.requiredLongCount(5)]; // 342 longs, 4 tail lanes
+        int[] smallPal = { 0, 1, 2 };
+        check(enc.encodePalettedAndWriteIfFits(
+                gotRing, 0, 0, 0, 0, 1, false, smallPal, 0, raw5, 5, 15, 0, null, null, null, 0)
+                == ChunkIngestBridge.SectionEncoder.ENCODE_PALETTE_MISS,
+            "i992 palette miss on srcPaletteLen=0");
+        raw5[10] = 3L << 5; // lane 1 has index 3 >= srcPaletteLen (3)
+        check(enc.encodePalettedAndWriteIfFits(
+                gotRing, 0, 0, 0, 0, 1, false, smallPal, 3, raw5, 5, 15, 0, null, null, null, 0)
+                == ChunkIngestBridge.SectionEncoder.ENCODE_PALETTE_MISS,
+            "i992 palette miss in full word");
+        raw5[10] = 0L;
+        raw5[341] = 31L << 15; // tail lane 3 (voxel 4095) has index 31 >= 3
+        check(enc.encodePalettedAndWriteIfFits(
+                gotRing, 0, 0, 0, 0, 1, false, smallPal, 3, raw5, 5, 15, 0, null, null, null, 0)
+                == ChunkIngestBridge.SectionEncoder.ENCODE_PALETTE_MISS,
+            "i992 palette miss in tail lane");
+        check(gotRing.getLong(ChunkIngestBridge.RING_OFF_HEAD) == 0L
+                && ChunkIngestBridge.dropped(gotRing) == 0L,
+            "i992 palette miss does not touch ring head or dropped");
+
+        // 4. ENCODE_RING_FULL for both uniform and indirect without incrementing dropped.
+        OffHeapRegion tiny64 = ChunkIngestBridge.allocateRing(backend, 64L);
+        long[] raw4 = new long[ChunkIngestBridge.requiredLongCount(4)];
+        raw4[0] = 1L; // 2 distinct states -> 32 + 8 + 512 = 552 B > 64 B
+        check(enc.encodePalettedAndWriteIfFits(
+                tiny64, 0, 0, 0, 0, 1, false, smallPal, 3, raw4, 4, 15, 0, null, null, null, 0)
+                == ChunkIngestBridge.SectionEncoder.ENCODE_RING_FULL,
+            "i992 ring full indirect");
+        raw4[0] = 0L; // uniform -> 40 B fits once, second 40 B does not fit in 64 B
+        check(enc.encodePalettedAndWriteIfFits(
+                tiny64, 0, 0, 0, 0, 1, false, smallPal, 3, raw4, 4, 15, 0, null, null, null, 0)
+                == ChunkIngestBridge.SectionEncoder.ENCODE_WRITTEN,
+            "i992 uniform fits in 64 B");
+        check(enc.encodePalettedAndWriteIfFits(
+                tiny64, 0, 0, 0, 0, 2, false, smallPal, 3, raw4, 4, 15, 0, null, null, null, 0)
+                == ChunkIngestBridge.SectionEncoder.ENCODE_RING_FULL,
+            "i992 ring full uniform");
+        check(ChunkIngestBridge.dropped(tiny64) == 0L, "i992 ring full does not increment dropped");
+
+        // 5. Argument validation fails loudly.
+        expectIae(() -> enc.encodePalettedAndWriteIfFits(
+            gotRing, 0, 0, 0, 0, 1, false, smallPal, 1, raw4, 0, 0, 0, null, null, null, 0),
+            "i992 reject srcBits=0");
+        expectIae(() -> enc.encodePalettedAndWriteIfFits(
+            gotRing, 0, 0, 0, 0, 1, false, smallPal, 1, raw4, 9, 0, 0, null, null, null, 0),
+            "i992 reject srcBits=9");
+        expectIae(() -> enc.encodePalettedAndWriteIfFits(
+            gotRing, 0, 0, 0, 0, 1, false, new int[4], 3, raw4, 1, 0, 0, null, null, null, 0),
+            "i992 reject srcPaletteLen > 1<<srcBits");
+        expectIae(() -> enc.encodePalettedAndWriteIfFits(
+            gotRing, 0, 0, 0, 0, 1, false, smallPal, 2, new long[10], 4, 0, 0, null, null, null, 0),
+            "i992 reject short rawLongs");
+    }
+
+    private static int countDataGetfields(byte[] classBytes) {
+        ClassModel cm = ClassFile.of().parse(classBytes);
+        int count = 0;
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if ("marrow$snapshotData".equals(mm.methodName().stringValue())
+                && "([Ljava/lang/Object;)V".equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                    if (el instanceof java.lang.classfile.instruction.FieldInstruction fi
+                        && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                        && "data".equals(fi.name().stringValue())) {
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    private static void testPalettedContainerAccessSynthetic() throws Exception {
+        ClassFile cf = ClassFile.of();
+        String palInt = "net/minecraft/world/level/chunk/Palette";
+        String bsInt = "net/minecraft/util/BitStorage";
+        String dataInt = "net/minecraft/world/level/chunk/PalettedContainer$Data";
+        String pcInt = Mc264Hooks.CLS_PALETTED_CONTAINER;
+        ClassDesc cdPal = ClassDesc.ofInternalName(palInt);
+        ClassDesc cdBs = ClassDesc.ofInternalName(bsInt);
+        ClassDesc cdData = ClassDesc.ofInternalName(dataInt);
+        ClassDesc cdPc = ClassDesc.ofInternalName(pcInt);
+
+        byte[] palBytes = cf.build(cdPal, cb ->
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT));
+        byte[] bsBytes = cf.build(cdBs, cb ->
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT));
+        byte[] dataBytes = cf.build(cdData, cb -> {
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER);
+            cb.withField("palette", cdPal, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withField("storage", cdBs, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody(ConstantDescs.INIT_NAME,
+                MethodTypeDesc.of(ConstantDescs.CD_void, cdPal, cdBs),
+                ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void)
+                    .aload(0).aload(1).putfield(cdData, "palette", cdPal)
+                    .aload(0).aload(2).putfield(cdData, "storage", cdBs)
+                    .return_());
+            cb.withMethodBody("palette", MethodTypeDesc.of(cdPal), ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).getfield(cdData, "palette", cdPal).areturn());
+            cb.withMethodBody("storage", MethodTypeDesc.of(cdBs), ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).getfield(cdData, "storage", cdBs).areturn());
+        });
+        byte[] pcRaw = cf.build(cdPc, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
+            cb.withField("data", cdData, ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE);
+            cb.withMethodBody(ConstantDescs.INIT_NAME, ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void)
+                    .return_());
+            cb.withMethodBody("setData",
+                MethodTypeDesc.of(ConstantDescs.CD_void, cdPal, cdBs),
+                ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).new_(cdData).dup().aload(1).aload(2)
+                    .invokespecial(cdData, ConstantDescs.INIT_NAME,
+                        MethodTypeDesc.of(ConstantDescs.CD_void, cdPal, cdBs))
+                    .putfield(cdPc, "data", cdData)
+                    .return_());
+        });
+        byte[] pcStaticData = cf.build(cdPc, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
+            cb.withField("data", cdData, ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC);
+        });
+
+        Map<String, byte[]> classes = new HashMap<>();
+        classes.put(palInt.replace('/', '.'), palBytes);
+        classes.put(bsInt.replace('/', '.'), bsBytes);
+        classes.put(dataInt.replace('/', '.'), dataBytes);
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(
+            ClassHierarchyResolver.ofResourceParsing(cd -> {
+                String desc = cd.descriptorString();
+                if (desc.length() > 2 && desc.charAt(0) == 'L' && desc.charAt(desc.length() - 1) == ';') {
+                    byte[] b = classes.get(desc.substring(1, desc.length() - 1).replace('/', '.'));
+                    return b != null ? new java.io.ByteArrayInputStream(b) : null;
+                }
+                return null;
+            }));
+
+        expectIae(() -> Mc264Hooks.patchClass(pcInt, buildEmptyStub(pcInt), false, resolver),
+            "i992 PalettedContainer missing data field fails closed");
+        expectIae(() -> Mc264Hooks.patchClass(pcInt, pcStaticData, true, resolver),
+            "i992 PalettedContainer static data field fails closed");
+
+        for (boolean dedicated : new boolean[] { false, true }) {
+            byte[] patched = Mc264Hooks.patchClass(pcInt, pcRaw, dedicated, resolver);
+            check(patched != null && patched.length > 0, "i992 synthetic PalettedContainer patched ded=" + dedicated);
+            check(Mc264Hooks.patchClass(pcInt, patched, dedicated, resolver) == null,
+                "i992 synthetic PalettedContainer patch idempotent ded=" + dedicated);
+            check(countDataGetfields(patched) == 1,
+                "i992 synthetic marrow$snapshotData performs exactly 1 getfield data ded=" + dedicated);
+            check(ClassFileHooker.verify(patched, resolver).isEmpty(),
+                "i992 synthetic PalettedContainer verifies cleanly ded=" + dedicated);
+
+            Map<String, byte[]> runMap = new HashMap<>(classes);
+            runMap.put(pcInt.replace('/', '.'), patched);
+            ClassLoader cl = new ClassLoader(Mc264HooksTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    byte[] b = runMap.get(name);
+                    if (b != null) {
+                        return defineClass(name, b, 0, b.length);
+                    }
+                    throw new ClassNotFoundException(name);
+                }
+            };
+            Class<?> palCls = cl.loadClass(palInt.replace('/', '.'));
+            Class<?> bsCls = cl.loadClass(bsInt.replace('/', '.'));
+            Class<?> pcCls = cl.loadClass(pcInt.replace('/', '.'));
+            Object p1 = Proxy.newProxyInstance(cl, new Class<?>[] { palCls }, (pr, m, a) -> null);
+            Object s1 = Proxy.newProxyInstance(cl, new Class<?>[] { bsCls }, (pr, m, a) -> null);
+            Object p2 = Proxy.newProxyInstance(cl, new Class<?>[] { palCls }, (pr, m, a) -> null);
+            Object s2 = Proxy.newProxyInstance(cl, new Class<?>[] { bsCls }, (pr, m, a) -> null);
+            Object inst = pcCls.getDeclaredConstructor().newInstance();
+            check(inst instanceof com.marrow.bridge.MarrowPalettedContainerAccess,
+                "i992 synthetic instance implements MarrowPalettedContainerAccess ded=" + dedicated);
+            Method setData = pcCls.getMethod("setData", palCls, bsCls);
+            com.marrow.bridge.MarrowPalettedContainerAccess acc =
+                (com.marrow.bridge.MarrowPalettedContainerAccess) inst;
+            Object[] out = new Object[2];
+            setData.invoke(inst, p1, s1);
+            acc.marrow$snapshotData(out);
+            check(out[0] == p1 && out[1] == s1, "i992 snapshot pair 1 matches ded=" + dedicated);
+            setData.invoke(inst, p2, s2);
+            acc.marrow$snapshotData(out);
+            check(out[0] == p2 && out[1] == s2, "i992 snapshot pair 2 matches after swap ded=" + dedicated);
+        }
+    }
+
     private static void testWorldDimensionsBakeHookSynthetic() throws Exception {
         ClassFile cf = ClassFile.of();
         ClassDesc cdWd = ClassDesc.ofInternalName(Mc264Hooks.CLS_WORLD_DIMENSIONS);
@@ -8540,17 +8919,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 148, "expected 148 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 149, "expected 149 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 241,
-            "expected 241 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 242,
+            "expected 242 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 242,
-            "expected 242 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 243,
+            "expected 243 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 243, "expected 243 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 244, "expected 244 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -8749,6 +9128,9 @@ public final class Mc264HooksTest {
             check(Mc264Hooks.isTargetClass(swapCls, false, false, false), "base client targets " + swapCls);
         }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOOD_DATA, true), "server targets FoodData");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, true), "server targets PalettedContainer");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, false, false, false),
+            "base client targets PalettedContainer");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPERIENCE_ORB, true), "server targets ExperienceOrb");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_EXPERIENCE_ORB, true).size() == 4, "ExperienceOrb has 4 hooks");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS, true).stream().anyMatch(h ->
@@ -9353,6 +9735,7 @@ public final class Mc264HooksTest {
         testMc264ClassTransformerSynthetic();
         testNonSaveableMountHooksSynthetic();
         testWorldDimensionsBakeHookSynthetic();
+        testPalettedContainerAccessSynthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
         HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
         try {
@@ -9760,6 +10143,14 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 LecternBlockEntity.getPageCount calls Mc264Lectern.filterGetPageCount");
                         check(ClassFile.of().parse(patched).interfaces().stream().anyMatch(ie -> Mc264Hooks.LECTERN_ACCESS.equals(ie.asInternalName())),
                             "patched 26.4.1 LecternBlockEntity implements LecternAccess");
+                    } else if (Mc264Hooks.CLS_PALETTED_CONTAINER.equals(internal)) {
+                        check(ClassFile.of().parse(patched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_PALETTED_CONTAINER_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 PalettedContainer implements MarrowPalettedContainerAccess");
+                        check(countDataGetfields(patched) == 1,
+                            "patched 26.4.1 PalettedContainer.marrow$snapshotData reads data once");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "PalettedContainer patch is idempotent");
                     } else if (Mc264Hooks.CLS_ANVIL_SCREEN.equals(internal)) {
                         check(ClassFile.of().parse(patched).interfaces().stream().anyMatch(ie -> Mc264Hooks.ANVIL_SCREEN_ACCESS.equals(ie.asInternalName())),
                             "patched 26.4.1 AnvilScreen implements AnvilScreenAccess");
@@ -11162,7 +11553,8 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_ID_MAPPER.equals(internal)
                         || Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS.equals(internal)
                         || Mc264Hooks.CLS_STAT_TYPE.equals(internal)
-                        || Mc264Hooks.CLS_CREATIVE_MODE_TABS.equals(internal)) {
+                        || Mc264Hooks.CLS_CREATIVE_MODE_TABS.equals(internal)
+                        || Mc264Hooks.CLS_PALETTED_CONTAINER.equals(internal)) {
                         byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
                         check(srvPatched != null && srvPatched.length > 0, "server-patched " + internal);
                         List<VerifyError> srvErrs = ClassFileHooker.verify(srvPatched, resolver).stream()

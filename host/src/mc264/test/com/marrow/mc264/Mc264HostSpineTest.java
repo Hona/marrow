@@ -481,6 +481,7 @@ public final class Mc264HostSpineTest {
                     McntDefs.KNOWN_PACK_NAMESPACE, McntDefs.KNOWN_PACK_ID, MarrowPackResources.knownPackVersion(vp)
                 ))
             );
+            Registry<net.minecraft.world.level.biome.Biome> i992BiomeReg = null;
             try (MultiPackResourceManager rm = new MultiPackResourceManager(
                 PackType.SERVER_DATA,
                 List.of(ServerPacksSource.createVanillaPackSource().fullResources(), new MarrowPackResources(loc, vp))
@@ -495,6 +496,7 @@ public final class Mc264HostSpineTest {
                     .join();
                 layers = layers.replaceFrom(RegistryLayer.WORLD, worldRegs);
 
+                i992BiomeReg = worldRegs.lookupOrThrow(Registries.BIOME);
                 check(worldRegs.lookupOrThrow(Registries.BIOME).containsKey(Identifier.fromNamespaceAndPath("testgen", "skylands")),
                     "RegistryDataLoader froze testgen:skylands biome");
                 check(worldRegs.lookupOrThrow(Registries.DENSITY_FUNCTION)
@@ -547,6 +549,7 @@ public final class Mc264HostSpineTest {
                 TerrainMaterialBootstrapChecks.runAll(staticTags, staticAccess);
             }
             Runner.testPublishedWorldlyContainerWithRealHopper();
+            Issue992SectionCopyChecks.runAll(i992BiomeReg);
         }
 
         private static void testModDimensionStability(
@@ -907,6 +910,633 @@ public final class Mc264HostSpineTest {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Issue #992: verifies the real 26.4.1 {@code PalettedContainer} woven accessor and
+     * byte-identical bulk section/biome encoding against the reference block-by-block loop.
+     */
+    private static final class Issue992SectionCopyChecks {
+        private static final java.lang.reflect.Field PC_DATA_FIELD;
+        private static final java.lang.reflect.Method DATA_PALETTE_METHOD;
+        private static final java.lang.reflect.Method DATA_STORAGE_METHOD;
+
+        static {
+            try {
+                PC_DATA_FIELD = net.minecraft.world.level.chunk.PalettedContainer.class.getDeclaredField("data");
+                PC_DATA_FIELD.setAccessible(true);
+                Class<?> dataCls = Class.forName("net.minecraft.world.level.chunk.PalettedContainer$Data");
+                DATA_PALETTE_METHOD = dataCls.getDeclaredMethod("palette");
+                DATA_PALETTE_METHOD.setAccessible(true);
+                DATA_STORAGE_METHOD = dataCls.getDeclaredMethod("storage");
+                DATA_STORAGE_METHOD.setAccessible(true);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        private Issue992SectionCopyChecks() {}
+
+        /** Test-only wrapper exposing {@code MarrowPalettedContainerAccess} without {@code -javaagent}. */
+        private static final class WovenContainer<T>
+            extends net.minecraft.world.level.chunk.PalettedContainer<T>
+            implements com.marrow.bridge.MarrowPalettedContainerAccess {
+            int snapshotCalls;
+            int staleAttemptsRemaining;
+            net.minecraft.world.level.chunk.Palette<?> stalePalette;
+
+            WovenContainer(T initial, net.minecraft.world.level.chunk.Strategy<T> strategy) {
+                super(initial, strategy);
+            }
+
+            @Override
+            public void marrow$snapshotData(Object[] out) {
+                snapshotCalls++;
+                try {
+                    Object d = PC_DATA_FIELD.get(this);
+                    out[0] = DATA_PALETTE_METHOD.invoke(d);
+                    out[1] = DATA_STORAGE_METHOD.invoke(d);
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                }
+                if (staleAttemptsRemaining > 0 && stalePalette != null) {
+                    staleAttemptsRemaining--;
+                    out[0] = stalePalette;
+                }
+            }
+        }
+
+        static void runAll(Registry<net.minecraft.world.level.biome.Biome> biomeReg) throws Exception {
+            check(biomeReg != null, "i992: loaded 26.4.1 biome registry available");
+            testRealPatchedPalettedContainerClass();
+            testSectionStatesByteIdentity(biomeReg);
+            testSectionBiomesIdentity(biomeReg);
+        }
+
+        private static void testRealPatchedPalettedContainerClass() throws Exception {
+            ClassLoader parent = Mc264HostSpineTest.class.getClassLoader();
+            byte[] pcRaw;
+            byte[] dataRaw;
+            try (java.io.InputStream in = parent.getResourceAsStream(Mc264Hooks.CLS_PALETTED_CONTAINER + ".class");
+                 java.io.InputStream din = parent.getResourceAsStream(
+                     Mc264Hooks.CLS_PALETTED_CONTAINER + "$Data.class")) {
+                check(in != null && din != null, "i992: real 26.4.1 PalettedContainer class bytes readable");
+                pcRaw = in.readAllBytes();
+                dataRaw = din.readAllBytes();
+            }
+            java.lang.classfile.ClassHierarchyResolver resolver = ClassFileHooker.resolverFor(parent);
+            List<net.minecraft.world.level.block.state.BlockState> sampleStates = collectDistinctNonAirStates(260);
+            String chunkPkg = "net.minecraft.world.level.chunk.";
+            String pcName = chunkPkg + "PalettedContainer";
+            String dataName = pcName + "$Data";
+            String stratName = chunkPkg + "Strategy";
+            String cfgName = chunkPkg + "Configuration";
+
+            for (boolean dedicated : new boolean[] { false, true }) {
+                byte[] patched = Mc264Hooks.patchClass(
+                    Mc264Hooks.CLS_PALETTED_CONTAINER, pcRaw, dedicated, resolver);
+                check(patched != null && ClassFileHooker.verify(patched, resolver).isEmpty(),
+                    "i992: real 26.4.1 PalettedContainer patches and verifies ded=" + dedicated);
+                check(Mc264Hooks.patchClass(Mc264Hooks.CLS_PALETTED_CONTAINER, patched, dedicated, resolver) == null,
+                    "i992: real 26.4.1 PalettedContainer patch is idempotent ded=" + dedicated);
+
+                ClassLoader patchedCl = new ClassLoader(parent) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        boolean local = name.startsWith(pcName) || name.startsWith(stratName) || name.startsWith(cfgName);
+                        if (local) {
+                            synchronized (getClassLoadingLock(name)) {
+                                Class<?> loaded = findLoadedClass(name);
+                                if (loaded == null) {
+                                    byte[] b;
+                                    if (pcName.equals(name)) {
+                                        b = patched;
+                                    } else if (dataName.equals(name)) {
+                                        b = dataRaw;
+                                    } else {
+                                        try (java.io.InputStream in = parent.getResourceAsStream(
+                                                name.replace('.', '/') + ".class")) {
+                                            if (in == null) {
+                                                throw new ClassNotFoundException(name);
+                                            }
+                                            b = in.readAllBytes();
+                                        } catch (IOException e) {
+                                            throw new ClassNotFoundException(name, e);
+                                        }
+                                    }
+                                    loaded = defineClass(name, b, 0, b.length);
+                                }
+                                if (resolve) {
+                                    resolveClass(loaded);
+                                }
+                                return loaded;
+                            }
+                        }
+                        return super.loadClass(name, resolve);
+                    }
+                };
+                Class<?> stratCls = patchedCl.loadClass(stratName);
+                Object strategy = stratCls.getMethod("createForBlockStates", net.minecraft.core.IdMap.class)
+                    .invoke(null, net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+                Class<?> pcCls = patchedCl.loadClass(pcName);
+                Object pc = pcCls.getConstructor(Object.class, stratCls)
+                    .newInstance(sampleStates.get(0), strategy);
+                check(pc instanceof com.marrow.bridge.MarrowPalettedContainerAccess,
+                    "i992: real patched PalettedContainer implements MarrowPalettedContainerAccess ded=" + dedicated);
+                var acc = (com.marrow.bridge.MarrowPalettedContainerAccess) pc;
+                java.lang.reflect.Method set = pcCls.getMethod("set", int.class, int.class, int.class, Object.class);
+                Object[] snap = new Object[2];
+
+                // SingleValuePalette + ZeroBitStorage
+                acc.marrow$snapshotData(snap);
+                check(snap[0] instanceof net.minecraft.world.level.chunk.SingleValuePalette<?>
+                        && snap[1] instanceof net.minecraft.util.ZeroBitStorage,
+                    "i992: real patched snapshot SingleValue/ZeroBit ded=" + dedicated);
+                check(((net.minecraft.world.level.chunk.Palette<?>) snap[0]).valueFor(0) == sampleStates.get(0),
+                    "i992: real patched snapshot initial value ded=" + dedicated);
+
+                // LinearPalette + SimpleBitStorage (4 bits)
+                set.invoke(pc, 1, 0, 0, sampleStates.get(1));
+                acc.marrow$snapshotData(snap);
+                check(snap[0] instanceof net.minecraft.world.level.chunk.LinearPalette<?>
+                        && snap[1] instanceof net.minecraft.util.SimpleBitStorage
+                        && ((net.minecraft.util.BitStorage) snap[1]).getBits() == 4,
+                    "i992: real patched snapshot Linear/4-bit ded=" + dedicated);
+
+                // HashMapPalette + SimpleBitStorage (5 bits)
+                for (int i = 2; i < 20; i++) {
+                    set.invoke(pc, i & 15, (i >> 8) & 15, (i >> 4) & 15, sampleStates.get(i));
+                }
+                acc.marrow$snapshotData(snap);
+                check(snap[0] instanceof net.minecraft.world.level.chunk.HashMapPalette<?>
+                        && ((net.minecraft.util.BitStorage) snap[1]).getBits() == 5
+                        && ((net.minecraft.world.level.chunk.Palette<?>) snap[0]).getSize() == 20,
+                    "i992: real patched snapshot HashMap/5-bit ded=" + dedicated);
+
+                // GlobalPalette + SimpleBitStorage (> 8 bits)
+                for (int i = 20; i < 260; i++) {
+                    set.invoke(pc, i & 15, (i >> 8) & 15, (i >> 4) & 15, sampleStates.get(i));
+                }
+                acc.marrow$snapshotData(snap);
+                check(snap[0] instanceof net.minecraft.world.level.chunk.GlobalPalette<?>
+                        && ((net.minecraft.util.BitStorage) snap[1]).getBits() > 8,
+                    "i992: real patched snapshot Global ded=" + dedicated);
+            }
+        }
+
+        private static List<net.minecraft.world.level.block.state.BlockState> collectDistinctNonAirStates(int count) {
+            List<net.minecraft.world.level.block.state.BlockState> out = new ArrayList<>(count);
+            for (net.minecraft.world.level.block.state.BlockState st
+                    : net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY) {
+                if (st != null && !st.isAir()) {
+                    out.add(st);
+                    if (out.size() == count) {
+                        break;
+                    }
+                }
+            }
+            check(out.size() == count, "i992: collected " + count + " distinct non-air BlockStates");
+            return out;
+        }
+
+        private static void assertSectionByteIdentical(
+            com.marrow.hostcore.ChunkIngestBridge.SectionEncoder enc,
+            OffHeapRegion refRing,
+            OffHeapRegion gotRing,
+            net.minecraft.world.level.chunk.LevelChunkSection section,
+            boolean checkMarrowAir,
+            int skyFill,
+            int blockFill,
+            byte[] skyArr,
+            byte[] blockArr,
+            int[] biomes,
+            int extraFlags,
+            int[] statesScratch,
+            int[] paletteScratch,
+            Object[] snapScratch,
+            String label
+        ) {
+            long cap = refRing.byteSize() - com.marrow.hostcore.ChunkIngestBridge.RING_HEADER_BYTES;
+            com.marrow.hostcore.ChunkIngestBridge.initRing(refRing, cap);
+            com.marrow.hostcore.ChunkIngestBridge.initRing(gotRing, cap);
+
+            // Reference block-by-block loop from original Mc264Adapter.writeChunkSection.
+            boolean refOk;
+            if (section.hasOnlyAir() && !(checkMarrowAir && section.maybeHas(
+                st -> st != null && st.isAir() && st.getBlock() instanceof MarrowBlockBases.MarrowBlockRef))) {
+                refOk = enc.writeUniformIfFits(
+                    refRing, 0, -3, 2, 7, 42, true, 0,
+                    skyFill, blockFill, skyArr, blockArr, biomes, extraFlags);
+            } else {
+                var states = section.getStates();
+                net.minecraft.world.level.block.state.BlockState lastState = null;
+                int lastId = 0;
+                int idx = 0;
+                for (int y = 0; y < 16; y++) {
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            var st = states.get(x, y, z);
+                            if (st != lastState) {
+                                lastState = st;
+                                lastId = Mc264Adapter.encodeMirrorStateId(st);
+                            }
+                            statesScratch[idx++] = lastId;
+                        }
+                    }
+                }
+                refOk = enc.encodeAndWriteIfFits(
+                    refRing, 0, -3, 2, 7, 42, true, statesScratch,
+                    skyFill, blockFill, skyArr, blockArr, biomes, extraFlags);
+            }
+
+            Arrays.fill(statesScratch, -1);
+            Arrays.fill(paletteScratch, -1);
+            boolean gotOk = Mc264Adapter.encodeSectionStatesIfFits(
+                enc, gotRing, section, checkMarrowAir,
+                0, -3, 2, 7, 42, true,
+                skyFill, blockFill, skyArr, blockArr, biomes, extraFlags,
+                statesScratch, paletteScratch, snapScratch);
+            check(refOk && gotOk, "i992: both encoded: " + label);
+            check(snapScratch[0] == null && snapScratch[1] == null, "i992: snapScratch cleared: " + label);
+
+            long refHead = refRing.getLong(com.marrow.hostcore.ChunkIngestBridge.RING_OFF_HEAD);
+            long gotHead = gotRing.getLong(com.marrow.hostcore.ChunkIngestBridge.RING_OFF_HEAD);
+            check(refHead == gotHead && refHead > 0L,
+                "i992: length match (" + refHead + " vs " + gotHead + "): " + label);
+            byte[] refBytes = new byte[(int) refHead];
+            byte[] gotBytes = new byte[(int) gotHead];
+            refRing.getBytes(com.marrow.hostcore.ChunkIngestBridge.RING_HEADER_BYTES, refBytes, 0, refBytes.length);
+            gotRing.getBytes(com.marrow.hostcore.ChunkIngestBridge.RING_HEADER_BYTES, gotBytes, 0, gotBytes.length);
+            int diff = Arrays.mismatch(refBytes, gotBytes);
+            check(diff == -1, "i992: byte-identical (diff=" + diff + "): " + label);
+        }
+
+        private static net.minecraft.world.level.chunk.LevelChunkSection makeSection(
+            net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states,
+            net.minecraft.world.level.chunk.PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>> biomes
+        ) {
+            return new net.minecraft.world.level.chunk.LevelChunkSection(states, biomes);
+        }
+
+        private static void testSectionStatesByteIdentity(
+            Registry<net.minecraft.world.level.biome.Biome> biomeReg
+        ) throws Exception {
+            var blockReg = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY;
+            var blockStrat = net.minecraft.world.level.chunk.Strategy.createForBlockStates(blockReg);
+            var biomeStrat = net.minecraft.world.level.chunk.Strategy.createForNoiseBiomes(biomeReg.asHolderIdMap());
+            Holder<net.minecraft.world.level.biome.Biome> plains =
+                biomeReg.getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+            var defaultBiomes = new WovenContainer<>(plains, biomeStrat);
+
+            var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+            var caveAir = net.minecraft.world.level.block.Blocks.CAVE_AIR.defaultBlockState();
+            var voidAir = net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
+            var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+            var deepslate = net.minecraft.world.level.block.Blocks.DEEPSLATE.defaultBlockState();
+            List<net.minecraft.world.level.block.state.BlockState> pool = collectDistinctNonAirStates(512);
+
+            NativeBackend backend = NativeBackend.create();
+            OffHeapRegion refRing = com.marrow.hostcore.ChunkIngestBridge.allocateRing(backend, 65536L);
+            OffHeapRegion gotRing = com.marrow.hostcore.ChunkIngestBridge.allocateRing(backend, 65536L);
+            var enc = new com.marrow.hostcore.ChunkIngestBridge.SectionEncoder();
+            int[] statesScratch = new int[com.marrow.hostcore.ChunkIngestBridge.SECTION_VOLUME];
+            int[] paletteScratch = new int[com.marrow.hostcore.ChunkIngestBridge.MAX_INDIRECT_PALETTE_LEN];
+            Object[] snapScratch = new Object[2];
+            byte[] sky = new byte[com.marrow.hostcore.ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+            byte[] blk = new byte[com.marrow.hostcore.ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+            int[] biomes = new int[com.marrow.hostcore.ChunkIngestBridge.BIOME_COUNT];
+            for (int i = 0; i < sky.length; i++) {
+                sky[i] = (byte) ((i * 7 + 3) & 0xFF);
+                blk[i] = (byte) ((i * 11 + 1) & 0xFF);
+            }
+            for (int i = 0; i < biomes.length; i++) {
+                biomes[i] = i % 5;
+            }
+            java.util.SplittableRandom rng = new java.util.SplittableRandom(992L);
+
+            // 1. Empty/air and cave_air/void_air only.
+            var airSec = makeSection(new WovenContainer<>(air, blockStrat), defaultBiomes);
+            assertSectionByteIdentical(enc, refRing, gotRing, airSec, false, 15, 0, null, null, biomes, 0,
+                statesScratch, paletteScratch, snapScratch, "all-air");
+            var mixedAir = new WovenContainer<>(air, blockStrat);
+            mixedAir.set(0, 0, 0, caveAir);
+            mixedAir.set(5, 3, 2, voidAir);
+            var mixedAirSec = makeSection(mixedAir, defaultBiomes);
+            assertSectionByteIdentical(enc, refRing, gotRing, mixedAirSec, true, 15, 0, null, null, biomes, 0,
+                statesScratch, paletteScratch, snapScratch, "mixed-air-only");
+
+            // 2. SingleValuePalette (non-air solid stone and deepslate).
+            var stonePc = new WovenContainer<>(stone, blockStrat);
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(stonePc, defaultBiomes), false,
+                0, 0, null, null, biomes, com.marrow.hostcore.ChunkIngestBridge.FLAG_COLUMN_END,
+                statesScratch, paletteScratch, snapScratch, "single-stone");
+            check(stonePc.snapshotCalls == 1, "i992: single-stone took woven snapshot path");
+            var deepPc = new WovenContainer<>(deepslate, blockStrat);
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(deepPc, defaultBiomes), false,
+                0, 0, sky, blk, biomes, 0, statesScratch, paletteScratch, snapScratch, "single-deepslate");
+
+            // 3. LinearPalette (2..16 states) and HashMapPalette (17..256 states), including air variants & unused entries.
+            for (int n : new int[] { 2, 3, 5, 8, 9, 16, 17, 32, 33, 64, 128, 256 }) {
+                var pc = new WovenContainer<>(pool.get(0), blockStrat);
+                // Populate in reverse-ish order so palette order differs from first-seen YZX order.
+                for (int k = 1; k < n; k++) {
+                    pc.set(15 - (k & 15), 15 - ((k >> 8) & 15), 15 - ((k >> 4) & 15), pool.get(k));
+                }
+                for (int i = 0; i < 4096; i++) {
+                    int pick = rng.nextInt(n);
+                    pc.set(i & 15, (i >> 8) & 15, (i >> 4) & 15, pool.get(pick));
+                }
+                pc.marrow$snapshotData(snapScratch);
+                boolean expectedKind = n <= 16
+                    ? snapScratch[0] instanceof net.minecraft.world.level.chunk.LinearPalette<?>
+                    : snapScratch[0] instanceof net.minecraft.world.level.chunk.HashMapPalette<?>;
+                snapScratch[0] = null;
+                snapScratch[1] = null;
+                check(expectedKind, "i992: expected palette kind for n=" + n);
+                pc.snapshotCalls = 0;
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(pc, defaultBiomes), false,
+                    0, 0, sky, blk, biomes, 0, statesScratch, paletteScratch, snapScratch, "indirect-n=" + n);
+                check(pc.snapshotCalls == 1, "i992: indirect-n=" + n + " took single snapshot");
+            }
+
+            // 4. LinearPalette & HashMapPalette with air + cave_air + void_air + unused removed entry.
+            var cavePc = new WovenContainer<>(stone, blockStrat);
+            cavePc.set(0, 0, 0, caveAir);
+            cavePc.set(1, 0, 0, voidAir);
+            cavePc.set(2, 0, 0, air);
+            cavePc.set(3, 0, 0, deepslate);
+            cavePc.set(3, 0, 0, stone); // deepslate remains in palette as an unused entry
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(cavePc, defaultBiomes), false,
+                12, 4, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "linear-air-variants-unused");
+
+            var hashCavePc = new WovenContainer<>(air, blockStrat);
+            for (int k = 0; k < 24; k++) {
+                hashCavePc.set(k & 15, 1, (k >> 4) & 15, pool.get(k));
+            }
+            hashCavePc.set(0, 0, 0, caveAir);
+            hashCavePc.set(1, 0, 0, voidAir);
+            hashCavePc.set(2, 0, 0, air);
+            // Overwrite one state so it becomes unused in HashMapPalette.
+            hashCavePc.set(0, 1, 0, stone);
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(hashCavePc, defaultBiomes), false,
+                0, 0, sky, null, biomes, 0, statesScratch, paletteScratch, snapScratch, "hashmap-air-variants-unused");
+
+            // 5. Duplicate palette entries injected via PalettedContainer.read(FriendlyByteBuf),
+            // plus dirty unused high bits in 5-bit SimpleBitStorage.
+            for (int bits : new int[] { 4, 5 }) {
+                var dupPc = new WovenContainer<>(air, blockStrat);
+                int stoneId = net.minecraft.world.level.block.Block.getId(stone);
+                int deepId = net.minecraft.world.level.block.Block.getId(deepslate);
+                int caveId = net.minecraft.world.level.block.Block.getId(caveAir);
+                int voidId = net.minecraft.world.level.block.Block.getId(voidAir);
+                int[] wirePal = { stoneId, caveId, stoneId, voidId, deepId, deepId };
+                int epl = 64 / bits;
+                int lc = com.marrow.hostcore.ChunkIngestBridge.requiredLongCount(bits);
+                long[] raw = new long[lc];
+                for (int i = 0; i < 4096; i++) {
+                    int sp = (i * 5 + 1) % wirePal.length;
+                    int wi = i / epl;
+                    raw[wi] |= ((long) sp) << ((i - wi * epl) * bits);
+                }
+                if (bits == 5) {
+                    raw[0] |= 0xFL << 60;
+                    raw[lc - 1] |= ~((1L << 20) - 1L);
+                }
+                ByteBuf rawBuf = Unpooled.buffer();
+                try {
+                    FriendlyByteBuf fbuf = new FriendlyByteBuf(rawBuf);
+                    fbuf.writeByte(bits);
+                    fbuf.writeVarInt(wirePal.length);
+                    for (int id : wirePal) {
+                        fbuf.writeVarInt(id);
+                    }
+                    for (long w : raw) {
+                        fbuf.writeLong(w);
+                    }
+                    dupPc.read(fbuf);
+                } finally {
+                    rawBuf.release();
+                }
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(dupPc, defaultBiomes), false,
+                    15, 0, null, blk, biomes, 0, statesScratch, paletteScratch, snapScratch,
+                    "wire-dup-palette-bits=" + bits);
+            }
+
+            // 6. GlobalPalette (257, 300, 512 distinct states, plus shrunk back to <= 256 and to 1).
+            for (int n : new int[] { 257, 300, 512 }) {
+                var gpc = new WovenContainer<>(air, blockStrat);
+                for (int i = 0; i < 4096; i++) {
+                    var st = (i == 0) ? caveAir : (i == 1 ? voidAir : pool.get(i % n));
+                    gpc.set(i & 15, (i >> 8) & 15, (i >> 4) & 15, st);
+                }
+                gpc.marrow$snapshotData(snapScratch);
+                check(snapScratch[0] instanceof net.minecraft.world.level.chunk.GlobalPalette<?>,
+                    "i992: expected GlobalPalette for n=" + n);
+                snapScratch[0] = null;
+                snapScratch[1] = null;
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(gpc, defaultBiomes), false,
+                    0, 0, sky, blk, biomes, 0, statesScratch, paletteScratch, snapScratch, "global-n=" + n);
+                if (n == 257) {
+                    // Shrink back to 4 distinct states while container stays on GlobalPalette.
+                    for (int i = 0; i < 4096; i++) {
+                        gpc.set(i & 15, (i >> 8) & 15, (i >> 4) & 15, pool.get(i & 3));
+                    }
+                    assertSectionByteIdentical(enc, refRing, gotRing, makeSection(gpc, defaultBiomes), false,
+                        0, 0, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "global-shrunk-4");
+                    // Shrink back to 1 distinct state.
+                    for (int i = 0; i < 4096; i++) {
+                        gpc.set(i & 15, (i >> 8) & 15, (i >> 4) & 15, stone);
+                    }
+                    assertSectionByteIdentical(enc, refRing, gotRing, makeSection(gpc, defaultBiomes), false,
+                        0, 0, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "global-shrunk-1");
+                }
+            }
+
+            // 7. ENCODE_PALETTE_MISS retry (1 stale -> retry succeeds; 2 stale -> block-by-block fallback).
+            var retryPc = new WovenContainer<>(stone, blockStrat);
+            retryPc.set(1, 0, 0, deepslate);
+            retryPc.stalePalette = new net.minecraft.world.level.chunk.SingleValuePalette<>(List.of(stone));
+            retryPc.staleAttemptsRemaining = 1;
+            retryPc.snapshotCalls = 0;
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(retryPc, defaultBiomes), false,
+                15, 0, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "retry-once");
+            check(retryPc.snapshotCalls == 2, "i992: retry-once took 2 snapshots, got " + retryPc.snapshotCalls);
+
+            retryPc.staleAttemptsRemaining = 2;
+            retryPc.snapshotCalls = 0;
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(retryPc, defaultBiomes), false,
+                15, 0, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "retry-fallback");
+            check(retryPc.snapshotCalls == 2, "i992: retry-fallback stopped after 2 snapshots");
+
+            // 8. Unpatched PalettedContainer fallback and RING_FULL backpressure.
+            var plainPc = new net.minecraft.world.level.chunk.PalettedContainer<>(stone, blockStrat);
+            plainPc.set(2, 3, 4, deepslate);
+            plainPc.set(5, 6, 7, caveAir);
+            assertSectionByteIdentical(enc, refRing, gotRing, makeSection(plainPc, defaultBiomes), false,
+                15, 0, null, null, biomes, 0, statesScratch, paletteScratch, snapScratch, "unpatched-fallback");
+
+            OffHeapRegion tiny = com.marrow.hostcore.ChunkIngestBridge.allocateRing(backend, 64L);
+            retryPc.staleAttemptsRemaining = 0;
+            check(!Mc264Adapter.encodeSectionStatesIfFits(
+                    enc, tiny, makeSection(retryPc, defaultBiomes), false,
+                    0, 0, 0, 0, 1, false, 15, 0, null, null, null, 0,
+                    statesScratch, paletteScratch, snapScratch),
+                "i992: RING_FULL returns false");
+            check(com.marrow.hostcore.ChunkIngestBridge.dropped(tiny) == 0L,
+                "i992: RING_FULL does not increment dropped");
+
+            // 9. u32 BlockState IDs > 65535 (#707) across single, linear, hashmap, and global palettes.
+            var hi0 = net.minecraft.world.level.block.Blocks.GOLD_BLOCK.defaultBlockState();
+            var hi1 = net.minecraft.world.level.block.Blocks.DIAMOND_BLOCK.defaultBlockState();
+            var hi2 = net.minecraft.world.level.block.Blocks.EMERALD_BLOCK.defaultBlockState();
+            int orig0 = blockReg.getId(hi0);
+            int orig1 = blockReg.getId(hi1);
+            int orig2 = blockReg.getId(hi2);
+            java.lang.reflect.Field nextIdF = net.minecraft.core.IdMapper.class.getDeclaredField("nextId");
+            java.lang.reflect.Field idToTF = net.minecraft.core.IdMapper.class.getDeclaredField("idToT");
+            java.lang.reflect.Field tToIdF = net.minecraft.core.IdMapper.class.getDeclaredField("tToId");
+            nextIdF.setAccessible(true);
+            idToTF.setAccessible(true);
+            tToIdF.setAccessible(true);
+            int origNextId = nextIdF.getInt(blockReg);
+            @SuppressWarnings("unchecked")
+            List<Object> idToT = (List<Object>) idToTF.get(blockReg);
+            @SuppressWarnings("unchecked")
+            it.unimi.dsi.fastutil.objects.Reference2IntMap<Object> tToId =
+                (it.unimi.dsi.fastutil.objects.Reference2IntMap<Object>) tToIdF.get(blockReg);
+            int origListSize = idToT.size();
+            try {
+                blockReg.addMapping(hi0, 65536);
+                blockReg.addMapping(hi1, 70000);
+                blockReg.addMapping(hi2, 131072);
+                net.minecraft.core.IdMap<net.minecraft.world.level.block.state.BlockState> wideMap =
+                    new net.minecraft.core.IdMap<>() {
+                        @Override
+                        public int getId(net.minecraft.world.level.block.state.BlockState v) {
+                            return blockReg.getId(v);
+                        }
+
+                        @Override
+                        public net.minecraft.world.level.block.state.BlockState byId(int id) {
+                            return blockReg.byId(id);
+                        }
+
+                        @Override
+                        public int size() {
+                            return 131073;
+                        }
+
+                        @Override
+                        public java.util.Iterator<net.minecraft.world.level.block.state.BlockState> iterator() {
+                            return blockReg.iterator();
+                        }
+                    };
+                var wideStrat = net.minecraft.world.level.chunk.Strategy.createForBlockStates(wideMap);
+
+                var u32Single = new WovenContainer<>(hi1, wideStrat);
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(u32Single, defaultBiomes), false,
+                    15, 0, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "u32-single");
+
+                var u32Lin = new WovenContainer<>(stone, wideStrat);
+                u32Lin.set(0, 0, 0, hi0);
+                u32Lin.set(1, 0, 0, hi1);
+                u32Lin.set(2, 0, 0, caveAir);
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(u32Lin, defaultBiomes), false,
+                    0, 0, sky, blk, biomes, 0, statesScratch, paletteScratch, snapScratch, "u32-linear");
+
+                // Unused > 65535 entry must stay compact OP_INDIRECT_PALETTED.
+                u32Lin.set(0, 0, 0, stone);
+                u32Lin.set(1, 0, 0, deepslate);
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(u32Lin, defaultBiomes), false,
+                    15, 0, null, null, null, 0, statesScratch, paletteScratch, snapScratch, "u32-linear-unused");
+                check((gotRing.getByte(com.marrow.hostcore.ChunkIngestBridge.RING_HEADER_BYTES
+                        + com.marrow.hostcore.ChunkIngestBridge.REC_OFF_OP_MODE) & 0xFF)
+                        == com.marrow.hostcore.ChunkIngestBridge.OP_INDIRECT_PALETTED,
+                    "i992: unused >65535 palette entry stays OP_INDIRECT_PALETTED");
+
+                var u32Hash = new WovenContainer<>(hi0, wideStrat);
+                for (int k = 0; k < 24; k++) {
+                    u32Hash.set(k & 15, 0, (k >> 4) & 15, pool.get(k));
+                }
+                u32Hash.set(15, 15, 15, hi2);
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(u32Hash, defaultBiomes), false,
+                    0, 0, null, null, biomes, 0, statesScratch, paletteScratch, snapScratch, "u32-hashmap");
+
+                var u32Global = new WovenContainer<>(air, wideStrat);
+                for (int i = 0; i < 300; i++) {
+                    u32Global.set(i & 15, (i >> 8) & 15, (i >> 4) & 15, pool.get(i));
+                }
+                u32Global.set(15, 15, 15, hi2);
+                u32Global.set(14, 15, 15, hi0);
+                assertSectionByteIdentical(enc, refRing, gotRing, makeSection(u32Global, defaultBiomes), false,
+                    0, 0, null, null, biomes, 0, statesScratch, paletteScratch, snapScratch, "u32-global");
+            } finally {
+                tToId.put(hi0, orig0);
+                tToId.put(hi1, orig1);
+                tToId.put(hi2, orig2);
+                idToT.subList(origListSize, idToT.size()).clear();
+                nextIdF.setInt(blockReg, origNextId);
+            }
+        }
+
+        private static void assertBiomesMatchRef(
+            net.minecraft.world.level.chunk.LevelChunkSection section,
+            Registry<net.minecraft.world.level.biome.Biome> biomeReg,
+            String label
+        ) {
+            int[] ref = new int[com.marrow.hostcore.ChunkIngestBridge.BIOME_COUNT];
+            int bi = 0;
+            for (int by = 0; by < 4; by++) {
+                for (int bz = 0; bz < 4; bz++) {
+                    for (int bx = 0; bx < 4; bx++) {
+                        Holder<net.minecraft.world.level.biome.Biome> h = section.getBiome(bx, by, bz);
+                        int id = (h != null && h.isBound()) ? biomeReg.getId(h.value()) : -1;
+                        ref[bi++] = id >= 0 ? id : 0;
+                    }
+                }
+            }
+            int[] got = new int[com.marrow.hostcore.ChunkIngestBridge.BIOME_COUNT];
+            Arrays.fill(got, -99);
+            Object[] snap = new Object[2];
+            Mc264Adapter.copySectionBiomes(section, biomeReg, got, snap);
+            check(snap[0] == null && snap[1] == null, "i992: biome snapScratch cleared: " + label);
+            check(Arrays.equals(ref, got), "i992: biomes match reference: " + label);
+        }
+
+        private static void testSectionBiomesIdentity(Registry<net.minecraft.world.level.biome.Biome> biomeReg) {
+            var blockStrat = net.minecraft.world.level.chunk.Strategy.createForBlockStates(
+                net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+            var biomeStrat = net.minecraft.world.level.chunk.Strategy.createForNoiseBiomes(biomeReg.asHolderIdMap());
+            var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+            List<Holder.Reference<net.minecraft.world.level.biome.Biome>> all = biomeReg.listElements().toList();
+            check(all.size() >= 10, "i992: at least 10 biomes in 26.4.1 registry");
+
+            // Single biome (ZeroBitStorage).
+            var single = new WovenContainer<Holder<net.minecraft.world.level.biome.Biome>>(all.get(3), biomeStrat);
+            assertBiomesMatchRef(makeSection(new WovenContainer<>(air, blockStrat), single), biomeReg, "single-biome");
+            check(single.snapshotCalls == 1, "i992: single-biome took woven snapshot");
+
+            // Multi-biome (2, 4, 10 biomes, spanning linear and global biome strategies).
+            for (int n : new int[] { 2, 4, 10 }) {
+                var multi = new WovenContainer<Holder<net.minecraft.world.level.biome.Biome>>(all.get(0), biomeStrat);
+                for (int by = 0; by < 4; by++) {
+                    for (int bz = 0; bz < 4; bz++) {
+                        for (int bx = 0; bx < 4; bx++) {
+                            multi.set(bx, by, bz, all.get((by * 16 + bz * 4 + bx) % n));
+                        }
+                    }
+                }
+                assertBiomesMatchRef(makeSection(new WovenContainer<>(air, blockStrat), multi),
+                    biomeReg, "multi-biome-n=" + n);
+            }
+
+            // Unpatched fallback.
+            var plain = new net.minecraft.world.level.chunk.PalettedContainer<Holder<net.minecraft.world.level.biome.Biome>>(
+                all.get(1), biomeStrat);
+            plain.set(3, 2, 1, all.get(5));
+            assertBiomesMatchRef(makeSection(new WovenContainer<>(air, blockStrat), plain),
+                biomeReg, "unpatched-biome");
         }
     }
 

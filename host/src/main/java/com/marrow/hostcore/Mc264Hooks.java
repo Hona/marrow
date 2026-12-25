@@ -94,6 +94,7 @@ public final class Mc264Hooks {
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
+    public static final String IFACE_PALETTED_CONTAINER_ACCESS = "com/marrow/bridge/MarrowPalettedContainerAccess";
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
     public static final String CREATIVE_VARIANTS = "com/marrow/mc264/Mc264CreativeVariants";
     public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
@@ -352,6 +353,7 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
     public static final String CLS_ABSTRACT_HORSE = "net/minecraft/world/entity/animal/equine/AbstractHorse";
+    public static final String CLS_PALETTED_CONTAINER = "net/minecraft/world/level/chunk/PalettedContainer";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
     public static final String CLS_ANVIL_MENU = "net/minecraft/world/inventory/AnvilMenu";
@@ -4174,6 +4176,7 @@ public final class Mc264Hooks {
         srv.add(CLS_CREATIVE_MODE_TABS);
         srv.add(CLS_FOOD_DATA);
         srv.add(CLS_ABSTRACT_HORSE);
+        srv.add(CLS_PALETTED_CONTAINER);
         srv.add(CLS_ANVIL_MENU);
         srv.add(CLS_VILLAGE_SIEGE);
         SERVER_TARGETS = Set.copyOf(srv);
@@ -4413,6 +4416,9 @@ public final class Mc264Hooks {
                     "inventory", "Lnet/minecraft/world/SimpleContainer;", "marrow$getInventory", null)),
                 resolver
             );
+        }
+        if (CLS_PALETTED_CONTAINER.equals(internalName)) {
+            return patchPalettedContainer(classBytes, resolver);
         }
         List<Hook> hooks = hooksFor(internalName, dedicatedServer, agentEnabled, headless);
         if (hooks.isEmpty()) {
@@ -6008,6 +6014,55 @@ public final class Mc264Hooks {
         );
         return ClassFileHooker.apply(
             classBytes, aliasHooks, List.of(), List.of(IFACE_REGISTRY_RESET), methods,
+            ClassFileHooker.offlineResolver(resolver));
+    }
+
+    /**
+     * Injects {@code MarrowPalettedContainerAccess} onto
+     * {@code net.minecraft.world.level.chunk.PalettedContainer} so chunk-mirror encoding can
+     * snapshot {@code data.palette()} and {@code data.storage()} from one volatile read of
+     * {@code data} with zero reflection and zero allocation.
+     */
+    static byte[] patchPalettedContainer(byte[] classBytes, ClassHierarchyResolver resolver) {
+        java.lang.classfile.ClassModel model = parseAndRequireFields(
+            classBytes, resolver,
+            "data", "Lnet/minecraft/world/level/chunk/PalettedContainer$Data;"
+        );
+        for (java.lang.classfile.FieldModel fm : model.fields()) {
+            if ("data".equals(fm.fieldName().stringValue())
+                && "Lnet/minecraft/world/level/chunk/PalettedContainer$Data;".equals(fm.fieldType().stringValue())
+                && fm.flags().has(java.lang.reflect.AccessFlag.STATIC)) {
+                throw new IllegalArgumentException(
+                    "Expected instance field " + CLS_PALETTED_CONTAINER + ".data");
+            }
+        }
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_PALETTED_CONTAINER);
+        var cdData = java.lang.constant.ClassDesc.ofInternalName(
+            "net/minecraft/world/level/chunk/PalettedContainer$Data");
+        var mtdPalette = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "()Lnet/minecraft/world/level/chunk/Palette;");
+        var mtdStorage = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "()Lnet/minecraft/util/BitStorage;");
+        List<ClassFileHooker.MethodSpec> methods = List.of(
+            new ClassFileHooker.MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$snapshotData", "([Ljava/lang/Object;)V", cb -> {
+                cb.aload(0);
+                cb.getfield(cdSelf, "data", cdData);
+                cb.astore(2);
+                cb.aload(1);
+                cb.iconst_0();
+                cb.aload(2);
+                cb.invokevirtual(cdData, "palette", mtdPalette);
+                cb.aastore();
+                cb.aload(1);
+                cb.iconst_1();
+                cb.aload(2);
+                cb.invokevirtual(cdData, "storage", mtdStorage);
+                cb.aastore();
+                cb.return_();
+            })
+        );
+        return ClassFileHooker.apply(
+            classBytes, List.of(), List.of(), List.of(IFACE_PALETTED_CONTAINER_ACCESS), methods,
             ClassFileHooker.offlineResolver(resolver));
     }
 

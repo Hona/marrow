@@ -937,14 +937,25 @@ public final class ChunkIngestBridge {
      * access to both the encoder and the single-producer ring.
      */
     public static final class SectionEncoder {
+        /** Return code from {@link #encodePalettedAndWriteIfFits}: record written to {@code ring}. */
+        public static final int ENCODE_WRITTEN = 1;
+        /** Return code from {@link #encodePalettedAndWriteIfFits}: {@code ring} lacked contiguous space. */
+        public static final int ENCODE_RING_FULL = 0;
+        /** Return code from {@link #encodePalettedAndWriteIfFits}: a packed index was {@code >= srcPaletteLen}. */
+        public static final int ENCODE_PALETTE_MISS = -1;
+
         private static final int HASH_SIZE = 512;
         private static final int HASH_MASK = HASH_SIZE - 1;
 
         private final short[] palette = new short[MAX_INDIRECT_PALETTE_LEN];
         private final int[] paletteU32 = new int[MAX_INDIRECT_PALETTE_LEN];
+        private final int[] srcRemap = new int[MAX_INDIRECT_PALETTE_LEN];
         private final int[] hashTable = new int[HASH_SIZE];
         private final byte[] indices = new byte[SECTION_VOLUME];
         private final long[] longs = new long[MAX_DIRECT_LONG_COUNT];
+        private int scanOrAll;
+        private int scanSeenSrc;
+        private boolean scanIdentity;
 
         /** Creates a preallocated reusable section encoder. */
         public SectionEncoder() {}
@@ -1136,17 +1147,7 @@ public final class ChunkIngestBridge {
                 if (!hasSpace(ring, totalBytes)) {
                     return false;
                 }
-                int epl = 64 / bpe;
-                int idx = 0;
-                for (int wi = 0; wi < longCount; wi++) {
-                    long word = 0L;
-                    int shift = 0;
-                    for (int lane = 0; lane < epl && idx < SECTION_VOLUME; lane++) {
-                        word |= (idxBuf[idx++] & 0xFFL) << shift;
-                        shift += bpe;
-                    }
-                    words[wi] = word;
-                }
+                packIndices(idxBuf, bpe, words, longCount);
                 return writeSection(
                     ring, OP_INDIRECT_PALETTED, bpe, flags, dim, sx, sy, sz, generation,
                     pal, palLen, words, longCount, skyLight2048, blockLight2048, biomes64
@@ -1301,17 +1302,7 @@ public final class ChunkIngestBridge {
                 if (!hasSpace(ring, totalBytes)) {
                     return false;
                 }
-                int epl = 64 / bpe;
-                int idx = 0;
-                for (int wi = 0; wi < longCount; wi++) {
-                    long word = 0L;
-                    int shift = 0;
-                    for (int lane = 0; lane < epl && idx < SECTION_VOLUME; lane++) {
-                        word |= (idxBuf[idx++] & 0xFFL) << shift;
-                        shift += bpe;
-                    }
-                    words[wi] = word;
-                }
+                packIndices(idxBuf, bpe, words, longCount);
                 return writeSectionU32(
                     ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
                     pal, palLen, words, longCount, skyLight2048, blockLight2048, biomes64
@@ -1362,6 +1353,347 @@ public final class ChunkIngestBridge {
                 ring, OP_DIRECT_GLOBAL, bpe, flags, dim, sx, sy, sz, generation,
                 null, 0, words, longCount, skyLight2048, blockLight2048, biomes64
             );
+        }
+
+        /**
+         * Encodes a 4,096-voxel section directly from a non-spanning {@code SimpleBitStorage}-packed
+         * {@code long[]} ({@code srcBits} in {@code 1..8}, canonical {@code YZX} order) and its
+         * pre-resolved unsigned {@code u32} source palette {@code srcPalette[0..srcPaletteLen)}.
+         *
+         * <p>Produces output byte-identical to unpacking all 4,096 entries into {@code int[4096]}
+         * and calling {@link #encodeAndWriteIfFits(OffHeapRegion, int, int, int, int, int, boolean,
+         * int[], int, int, byte[], byte[], int[], int)}: unused source palette entries are dropped,
+         * duplicate mapped state IDs merge at their first-seen {@code YZX} position, single-state
+         * sections emit {@link #OP_UNIFORM} or {@link #OP_UNIFORM_U32}, {@code u32} widening checks
+         * only used states, and {@code bpe} is minimized for the distinct used count.
+         *
+         * @return {@link #ENCODE_WRITTEN}, {@link #ENCODE_RING_FULL} (without incrementing
+         *     {@link #RING_OFF_DROPPED}), or {@link #ENCODE_PALETTE_MISS} when any packed index is
+         *     {@code >= srcPaletteLen} (nothing is written to {@code ring}).
+         */
+        public int encodePalettedAndWriteIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            int[] srcPalette,
+            int srcPaletteLen,
+            long[] rawLongs,
+            int srcBits,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64,
+            int extraFlags
+        ) {
+            if (srcBits < 1 || srcBits > MAX_INDIRECT_BPE) {
+                throw new IllegalArgumentException("srcBits must be in 1.." + MAX_INDIRECT_BPE + ": " + srcBits);
+            }
+            int srcCap = 1 << srcBits;
+            if (srcPalette == null || srcPaletteLen < 0 || srcPaletteLen > srcCap || srcPalette.length < srcPaletteLen) {
+                throw new IllegalArgumentException(
+                    "Invalid srcPalette/srcPaletteLen: len=" + srcPaletteLen + " cap=" + srcCap);
+            }
+            int srcLongCount = requiredLongCount(srcBits);
+            if (rawLongs == null || rawLongs.length < srcLongCount) {
+                throw new IllegalArgumentException("rawLongs must have length >= " + srcLongCount);
+            }
+            int flags = packFlags(
+                playerEdit,
+                skyLight2048 != null,
+                blockLight2048 != null,
+                skyFill,
+                blockFill,
+                biomes64 != null,
+                extraFlags
+            );
+            if (srcPaletteLen == 0) {
+                return ENCODE_PALETTE_MISS;
+            }
+
+            int[] remap = this.srcRemap;
+            Arrays.fill(remap, 0, srcCap, -1);
+            int[] pal = this.paletteU32;
+            byte[] idxBuf = this.indices;
+            long[] words = this.longs;
+
+            int srcEpl = 64 / srcBits;
+            int fullWords = SECTION_VOLUME / srcEpl;
+            int tailLanes = SECTION_VOLUME - fullWords * srcEpl;
+            int mask = srcCap - 1;
+            int validBits = srcEpl * srcBits;
+            long fullWordMask = validBits == 64 ? -1L : ((1L << validBits) - 1L);
+
+            this.scanOrAll = 0;
+            this.scanSeenSrc = 0;
+            this.scanIdentity = true;
+            int palLen = 0;
+            boolean identity = true;
+            int idx = 0;
+            // Keep the per-lane unpack loop branchless and call-free so C2 treats it as an
+            // innermost loop; only words introducing a previously unseen source index (at most
+            // srcPaletteLen words per section) call remapWordSlow on the same loaded long.
+            if (srcBits == 4) {
+                for (int wi = 0; wi < 256; wi++) {
+                    long w = rawLongs[wi];
+                    if (identity) {
+                        words[wi] = w;
+                    }
+                    long t = w;
+                    int neg = 0;
+                    for (int lane = 0; lane < 16; lane++) {
+                        int dp = remap[(int) t & 0xF];
+                        neg |= dp;
+                        idxBuf[idx + lane] = (byte) dp;
+                        t >>>= 4;
+                    }
+                    if (neg < 0) {
+                        palLen = remapWordSlow(w, 16, 4, 0xF, srcPalette, srcPaletteLen, idx, palLen);
+                        if (palLen < 0) {
+                            return ENCODE_PALETTE_MISS;
+                        }
+                        identity = this.scanIdentity;
+                        if (identity && this.scanSeenSrc == 16) {
+                            int rem = 255 - wi;
+                            if (rem > 0) {
+                                System.arraycopy(rawLongs, wi + 1, words, wi + 1, rem);
+                            }
+                            break;
+                        }
+                    }
+                    idx += 16;
+                }
+            } else {
+                boolean copiedIdentityTail = false;
+                for (int wi = 0; wi < fullWords; wi++) {
+                    long w = rawLongs[wi];
+                    if (identity) {
+                        words[wi] = w & fullWordMask;
+                    }
+                    long t = w;
+                    int neg = 0;
+                    for (int lane = 0; lane < srcEpl; lane++) {
+                        int dp = remap[(int) t & mask];
+                        neg |= dp;
+                        idxBuf[idx + lane] = (byte) dp;
+                        t >>>= srcBits;
+                    }
+                    if (neg < 0) {
+                        palLen = remapWordSlow(w, srcEpl, srcBits, mask, srcPalette, srcPaletteLen, idx, palLen);
+                        if (palLen < 0) {
+                            return ENCODE_PALETTE_MISS;
+                        }
+                        identity = this.scanIdentity;
+                        if (identity && this.scanSeenSrc == srcCap) {
+                            for (int r = wi + 1; r < fullWords; r++) {
+                                words[r] = rawLongs[r] & fullWordMask;
+                            }
+                            if (tailLanes > 0) {
+                                words[fullWords] = rawLongs[fullWords] & ((1L << (tailLanes * srcBits)) - 1L);
+                            }
+                            copiedIdentityTail = true;
+                            break;
+                        }
+                    }
+                    idx += srcEpl;
+                }
+                if (tailLanes > 0 && !copiedIdentityTail) {
+                    long w = rawLongs[fullWords];
+                    if (identity) {
+                        words[fullWords] = w & ((1L << (tailLanes * srcBits)) - 1L);
+                    }
+                    palLen = remapWordSlow(w, tailLanes, srcBits, mask, srcPalette, srcPaletteLen, idx, palLen);
+                    if (palLen < 0) {
+                        return ENCODE_PALETTE_MISS;
+                    }
+                    identity = this.scanIdentity;
+                }
+            }
+            int orAll = this.scanOrAll;
+
+            if (palLen == 1) {
+                int st0 = pal[0];
+                int opMode = (st0 & ~MAX_U16) == 0 ? OP_UNIFORM : OP_UNIFORM_U32;
+                int totalBytes = computeRecordBytes(opMode, 1, 0, flags);
+                if (!hasSpace(ring, totalBytes)) {
+                    return ENCODE_RING_FULL;
+                }
+                return writeUniform(
+                    ring, dim, sx, sy, sz, generation, playerEdit, st0,
+                    skyFill, blockFill, skyLight2048, blockLight2048, biomes64, extraFlags
+                ) ? ENCODE_WRITTEN : ENCODE_RING_FULL;
+            }
+
+            int bpe = 32 - Integer.numberOfLeadingZeros(palLen - 1);
+            int longCount = requiredLongCount(bpe);
+            int opMode = (orAll & ~MAX_U16) == 0 ? OP_INDIRECT_PALETTED : OP_INDIRECT_PALETTED_U32;
+            int totalBytes = computeRecordBytes(opMode, palLen, longCount, flags);
+            if (!hasSpace(ring, totalBytes)) {
+                return ENCODE_RING_FULL;
+            }
+            if (!(identity && bpe == srcBits)) {
+                packIndices(idxBuf, bpe, words, longCount);
+            }
+            return writeSectionU32(
+                ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
+                pal, palLen, words, longCount, skyLight2048, blockLight2048, biomes64
+            ) ? ENCODE_WRITTEN : ENCODE_RING_FULL;
+        }
+
+        /**
+         * Cold path for a single {@code SimpleBitStorage} word containing at least one unseen
+         * source palette index (or the final partial tail word). Assigns destination indices in
+         * strict ascending lane ({@code YZX}) order and returns the updated {@code palLen}, or
+         * {@code -1} if any lane holds an index {@code >= srcPaletteLen}.
+         */
+        private int remapWordSlow(
+            long w,
+            int lanes,
+            int srcBits,
+            int mask,
+            int[] srcPalette,
+            int srcPaletteLen,
+            int baseIdx,
+            int palLen
+        ) {
+            int[] remap = this.srcRemap;
+            byte[] idxBuf = this.indices;
+            for (int lane = 0; lane < lanes; lane++) {
+                int sp = (int) w & mask;
+                w >>>= srcBits;
+                int dp = remap[sp];
+                if (dp < 0) {
+                    if (sp >= srcPaletteLen) {
+                        return -1;
+                    }
+                    int st = srcPalette[sp];
+                    dp = assignPaletteIndex(st, palLen);
+                    if (dp == palLen) {
+                        palLen++;
+                        this.scanOrAll |= st;
+                    }
+                    remap[sp] = dp;
+                    this.scanSeenSrc++;
+                    if (dp != sp) {
+                        this.scanIdentity = false;
+                    }
+                }
+                idxBuf[baseIdx + lane] = (byte) dp;
+            }
+            return palLen;
+        }
+
+        /**
+         * Finds or inserts {@code st} in {@link #paletteU32}{@code [0..palLen)}. Caller guarantees
+         * {@code palLen < MAX_INDIRECT_PALETTE_LEN}. Uses a linear scan up to 16 entries so typical
+         * sections avoid clearing {@link #hashTable}, and populates {@link #hashTable} lazily when
+         * the 17th distinct entry is inserted.
+         */
+        private int assignPaletteIndex(int st, int palLen) {
+            int[] pal = this.paletteU32;
+            if (palLen <= 16) {
+                for (int k = 0; k < palLen; k++) {
+                    if (pal[k] == st) {
+                        return k;
+                    }
+                }
+                pal[palLen] = st;
+                if (palLen == 16) {
+                    int[] ht = this.hashTable;
+                    Arrays.fill(ht, -1);
+                    for (int k = 0; k <= 16; k++) {
+                        int slot = (pal[k] * 0x9E3779B1) >>> 23;
+                        while (ht[slot] >= 0) {
+                            slot = (slot + 1) & HASH_MASK;
+                        }
+                        ht[slot] = k;
+                    }
+                }
+                return palLen;
+            }
+            int[] ht = this.hashTable;
+            int slot = (st * 0x9E3779B1) >>> 23;
+            for (;;) {
+                int entry = ht[slot];
+                if (entry < 0) {
+                    pal[palLen] = st;
+                    ht[slot] = palLen;
+                    return palLen;
+                }
+                if (pal[entry] == st) {
+                    return entry;
+                }
+                slot = (slot + 1) & HASH_MASK;
+            }
+        }
+
+        private static void packIndices(byte[] idxBuf, int bpe, long[] words, int longCount) {
+            switch (bpe) {
+                case 4 -> {
+                    int idx = 0;
+                    for (int wi = 0; wi < 256; wi++) {
+                        long lo = (idxBuf[idx] & 0xFL)
+                            | ((idxBuf[idx + 1] & 0xFL) << 4)
+                            | ((idxBuf[idx + 2] & 0xFL) << 8)
+                            | ((idxBuf[idx + 3] & 0xFL) << 12)
+                            | ((idxBuf[idx + 4] & 0xFL) << 16)
+                            | ((idxBuf[idx + 5] & 0xFL) << 20)
+                            | ((idxBuf[idx + 6] & 0xFL) << 24)
+                            | ((idxBuf[idx + 7] & 0xFL) << 28);
+                        long hi = (idxBuf[idx + 8] & 0xFL)
+                            | ((idxBuf[idx + 9] & 0xFL) << 4)
+                            | ((idxBuf[idx + 10] & 0xFL) << 8)
+                            | ((idxBuf[idx + 11] & 0xFL) << 12)
+                            | ((idxBuf[idx + 12] & 0xFL) << 16)
+                            | ((idxBuf[idx + 13] & 0xFL) << 20)
+                            | ((idxBuf[idx + 14] & 0xFL) << 24)
+                            | ((idxBuf[idx + 15] & 0xFL) << 28);
+                        words[wi] = lo | (hi << 32);
+                        idx += 16;
+                    }
+                }
+                case 8 -> {
+                    int idx = 0;
+                    for (int wi = 0; wi < 512; wi++) {
+                        words[wi] = (idxBuf[idx] & 0xFFL)
+                            | ((idxBuf[idx + 1] & 0xFFL) << 8)
+                            | ((idxBuf[idx + 2] & 0xFFL) << 16)
+                            | ((idxBuf[idx + 3] & 0xFFL) << 24)
+                            | ((idxBuf[idx + 4] & 0xFFL) << 32)
+                            | ((idxBuf[idx + 5] & 0xFFL) << 40)
+                            | ((idxBuf[idx + 6] & 0xFFL) << 48)
+                            | ((idxBuf[idx + 7] & 0xFFL) << 56);
+                        idx += 8;
+                    }
+                }
+                default -> {
+                    int epl = 64 / bpe;
+                    int fullWords = SECTION_VOLUME / epl;
+                    int idx = 0;
+                    for (int wi = 0; wi < fullWords; wi++) {
+                        long word = 0L;
+                        int shift = 0;
+                        for (int lane = 0; lane < epl; lane++) {
+                            word |= (idxBuf[idx++] & 0xFFL) << shift;
+                            shift += bpe;
+                        }
+                        words[wi] = word;
+                    }
+                    if (fullWords < longCount) {
+                        long word = 0L;
+                        int shift = 0;
+                        while (idx < SECTION_VOLUME) {
+                            word |= (idxBuf[idx++] & 0xFFL) << shift;
+                            shift += bpe;
+                        }
+                        words[fullWords] = word;
+                    }
+                }
+            }
         }
     }
 
