@@ -748,6 +748,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int SDL_SCANCODE_LIMIT = 512;
 
     private volatile boolean marrowScreenOpen;
+    private volatile boolean suspendedForVanillaChild;
+    private volatile int pendingOpenScreenFlags;
     private boolean closingMarrowScreen;
     /** True on the client thread while {@link #onClientSendCommand(String)} is dispatching. */
     private boolean inClientSendCommand;
@@ -1048,7 +1050,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setClientCommandListener(new HostCoreRuntime.ClientCommandListener() {
             @Override
             public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
-                handleOpenScreen(open);
+                handleOpenScreen(open, open ? HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN : 0);
+            }
+
+            @Override
+            public void onOpenScreenEx(int player, int screenId, int dim, long pos64, boolean open, int flags) {
+                handleOpenScreen(open, flags);
             }
 
             @Override
@@ -1225,10 +1232,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ItemTooltips.reset();
             Mc264BlockAppearance.reset();
             Mc264EntityPose.reset();
+            Mc264ScreenHooks.reset();
         }
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
         marrowScreenOpen = false;
+        suspendedForVanillaChild = false;
         inClientSendCommand = false;
         drawerCursorOwned = false;
         textInputOwned = false;
@@ -1342,12 +1351,50 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return out;
     }
 
-    private void handleOpenScreen(boolean open) {
+    void openMarrowScreenFromMenuButton(Minecraft mc, int flags) {
+        this.marrowScreenOpen = true;
+        this.suspendedForVanillaChild = false;
+        this.pendingOpenScreenFlags = flags;
+        applyOpenScreen(mc, true, flags);
+    }
+
+    void onMarrowScreenReplacedSync(Minecraft mc) {
+        this.marrowScreenOpen = true;
+        this.suspendedForVanillaChild = false;
+        drawerCursorOwned = false;
+        releaseModHolds(mc, false);
+        physicalMouseButtons = 0;
+        OffHeapRegion frame = runtime.hostFrame();
+        if (frame != null && frame.address() != 0L) {
+            frame.putInt(HostAbi.HF_MOUSE_BUTTONS, 0);
+        }
+        if (textInputOwned && mc != null) {
+            mc.textInputManager().onTextInputFocusChange(this, false);
+        }
+        textInputOwned = false;
+        syncScreenOpenFlag(mc);
+    }
+
+    boolean isClosingMarrowScreen() { return closingMarrowScreen; }
+    boolean isSuspendedForVanillaChild() { return suspendedForVanillaChild; }
+    void beginSuspendForVanillaChild() { suspendedForVanillaChild = true; }
+    void clearSuspendedMarrowScreen(Minecraft mc) {
+        suspendedForVanillaChild = false;
+        marrowScreenOpen = false;
+        Mc264ScreenHooks.resetForScreenClosed();
+        syncScreenOpenFlag(mc);
+    }
+
+    private void handleOpenScreen(boolean open, int flags) {
         this.marrowScreenOpen = open;
+        if (open) {
+            this.suspendedForVanillaChild = false;
+            this.pendingOpenScreenFlags = flags;
+        }
         Minecraft mc = this.client;
         if (mc != null && mc.getRunningThread() != null && Thread.currentThread() != mc.getRunningThread()) {
             syncScreenOpenFlag(mc);
-            mc.execute(() -> applyOpenScreen(mc, this.marrowScreenOpen));
+            mc.execute(() -> applyOpenScreen(mc, this.marrowScreenOpen, this.pendingOpenScreenFlags));
             return;
         }
         if (open && inClientSendCommand && mc != null) {
@@ -1355,13 +1402,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             // ExitReason.DONE and calling gui.setScreen(null), avoiding both screen clobber
             // and saving the submitted command as an interrupted draft.
             syncScreenOpenFlag(mc);
-            mc.schedule(() -> applyOpenScreen(mc, this.marrowScreenOpen));
+            mc.schedule(() -> applyOpenScreen(mc, this.marrowScreenOpen, this.pendingOpenScreenFlags));
             return;
         }
-        applyOpenScreen(mc, open);
+        applyOpenScreen(mc, open, flags);
     }
 
-    private void applyOpenScreen(Minecraft mc, boolean open) {
+    private void applyOpenScreen(Minecraft mc, boolean open, int flags) {
         if (open) {
             drawerCursorOwned = false;
             releaseModHolds(mc, false);
@@ -1372,20 +1419,35 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (frame != null && frame.address() != 0L) {
                 frame.putInt(HostAbi.HF_MOUSE_BUTTONS, 0);
             }
-            if (mc != null && mc.gui != null && mc.level != null) {
-                if (!MarrowScreen.isInstance(mc.gui.screen())) {
+            if (mc != null && mc.gui != null) {
+                Screen prev = mc.gui.screen();
+                if (!MarrowScreen.isInstance(prev)) {
+                    boolean wasGrabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+                    boolean allowOver = (flags & HostCoreRuntime.OPEN_SCREEN_FLAG_ALLOW_OVER_MENU) != 0;
+                    boolean pauses = (flags & HostCoreRuntime.OPEN_SCREEN_FLAG_PAUSE) != 0;
+                    boolean menuBg = (flags & HostCoreRuntime.OPEN_SCREEN_FLAG_MENU_BG) != 0;
+                    Screen parent = (allowOver || mc.level == null) && Mc264ScreenHooks.isAllowOverMenuScreen(prev)
+                        ? prev : null;
+                    if (prev != null && allowOver && parent == null) {
+                        // Never hijack DeathScreen, ConfirmLinkScreen, or ChatScreen.
+                        marrowScreenOpen = false;
+                        syncScreenOpenFlag(mc);
+                        return;
+                    }
                     if (textInputOwned) {
                         mc.textInputManager().onTextInputFocusChange(this, false);
                     }
                     textInputOwned = false;
-                    MarrowScreen.open(mc, this);
-                    Window win = mc.getWindow();
-                    if (win != null && win.getScreenWidth() > 0 && win.getScreenHeight() > 0) {
-                        InputDpiNormalizer.MousePos pos = runtime.inputNormalizer()
-                            .updateGlfwMouse(win.getScreenWidth() / 2.0, win.getScreenHeight() / 2.0);
-                        if (frame != null && frame.address() != 0L) {
-                            frame.putFloat(HostAbi.HF_MOUSE_X, pos.x);
-                            frame.putFloat(HostAbi.HF_MOUSE_Y, pos.y);
+                    MarrowScreen.open(mc, this, parent, pauses, menuBg);
+                    if (wasGrabbed && prev == null) {
+                        Window win = mc.getWindow();
+                        if (win != null && win.getScreenWidth() > 0 && win.getScreenHeight() > 0) {
+                            InputDpiNormalizer.MousePos pos = runtime.inputNormalizer()
+                                .updateGlfwMouse(win.getScreenWidth() / 2.0, win.getScreenHeight() / 2.0);
+                            if (frame != null && frame.address() != 0L) {
+                                frame.putFloat(HostAbi.HF_MOUSE_X, pos.x);
+                                frame.putFloat(HostAbi.HF_MOUSE_Y, pos.y);
+                            }
                         }
                     }
                 }
@@ -1393,17 +1455,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 mc.mouseHandler.releaseMouse();
             }
         } else if (mc != null) {
+            suspendedForVanillaChild = false;
+            Mc264ScreenHooks.resetForScreenClosed();
             if (mc.gui != null && MarrowScreen.isInstance(mc.gui.screen())) {
                 textInputOwned = false;
-                if (mc.level != null) {
-                    closingMarrowScreen = true;
-                    try {
-                        MarrowScreen.close(mc);
-                    } finally {
-                        closingMarrowScreen = false;
-                    }
+                closingMarrowScreen = true;
+                try {
+                    MarrowScreen.close(mc);
+                } finally {
+                    closingMarrowScreen = false;
                 }
-            } else if (mc.mouseHandler != null && (mc.gui == null || mc.gui.screen() == null)) {
+            } else if (mc.level != null && mc.mouseHandler != null && (mc.gui == null || mc.gui.screen() == null)) {
                 mc.mouseHandler.grabMouse();
             }
         }
@@ -1435,11 +1497,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return drainMenuActions(mc, maxActions);
     }
 
+    void onMarrowScreenAdded() {
+        if (suspendedForVanillaChild) {
+            suspendedForVanillaChild = false;
+            marrowScreenOpen = true;
+        }
+        syncScreenOpenFlag(this.client);
+    }
+
     void onMarrowScreenRemoved() {
         textInputOwned = false;
         Mc264ContainerScreen.resetMarrowScreenDrag();
+        if (suspendedForVanillaChild) {
+            syncScreenOpenFlag(this.client);
+            return;
+        }
         if (!closingMarrowScreen) {
             marrowScreenOpen = false;
+            Mc264ScreenHooks.resetForScreenClosed();
             syncScreenOpenFlag(this.client);
         }
     }
@@ -1508,8 +1583,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     screenButton(screen, HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN) != null,
                     screenButton(screen, HostCoreRuntime.OPEN_SCREEN_FLAG_LEAVE_BED) != null)
                 : 0;
+            int extraBits = (onClientThread && vanillaOpen && !marrowOpen && Mc264ScreenHooks.isAllowOverMenuScreen(screen))
+                ? HostCoreRuntime.MC_SCREEN_ALLOW_OVER_MENU : 0;
+            if (marrowOpen && suspendedForVanillaChild) {
+                extraBits |= HostCoreRuntime.MC_SCREEN_MARROW_SUSPENDED;
+            }
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN,
-                HostCoreRuntime.screenOpenWord(vanillaOpen, containerOpen, marrowOpen) | buttonBits);
+                HostCoreRuntime.screenOpenWord(vanillaOpen, containerOpen, marrowOpen) | buttonBits | extraBits);
             int grabbed = (mc != null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) ? 1 : 0;
             frame.putInt(HostAbi.HF_CURSOR_GRABBED, grabbed);
         }
@@ -7630,6 +7710,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
             Mc264Keybinds.sync(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
+            Mc264ScreenHooks.onClientInit(mc, ad);
             ad.runtime.setConfig(com.marrow.mc264.bloodstream.BloodstreamEngine.CFG_V2_HOST, "1");
         }
         if (ad.runtime.isAgentEnabled()) {
@@ -7826,6 +7907,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.applyModInput(mc);
         Mc264Keybinds.drainActions(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
+        Mc264ModMeta.syncPackOverlays(mc, ad.runtime);
+        Mc264ScreenHooks.drainActions(mc, ad, true);
         ad.drainMenuActions(mc);
         if (Mc264ScreenText.drain(mc, ad.runtime, ad.marrowScreenOpen) > 0) {
             ad.syncScreenOpenFlag(mc);
@@ -9104,6 +9187,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, 0L);
         }
         ad.marrowScreenOpen = false;
+        ad.suspendedForVanillaChild = false;
+        MarrowScreen.clearParent(mc);
+        Mc264ScreenHooks.resetForScreenClosed();
         ad.pendingScreenPresses.set(0);
         if (ad.textInputOwned && mc != null) {
             mc.textInputManager().onTextInputFocusChange(ad, false);
@@ -9885,7 +9971,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Minecraft mc = ad.client;
         ad.publishHudHidden(hudHidden);
         boolean containerOpen = renderGui && Mc264ContainerScreen.isContainerScreenOpen(mc);
-        if (wantHud && ((renderLevel && !hudHidden) || (renderGui && (ad.marrowScreenOpen || containerOpen)))) {
+        if (wantHud && !ad.suspendedForVanillaChild && ((renderLevel && !hudHidden) || (renderGui && (ad.marrowScreenOpen || containerOpen)))) {
             ad.syncViewport(mc);
             ad.syncScreenOpenFlag(mc);
             Mc264HudPhases.onBeforeHud2d(ad, mc, gui);
@@ -9909,6 +9995,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.syncCursorGrab(mc, flags);
             }
             Mc264Keybinds.drainActions(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
+            Mc264ScreenHooks.drainActions(mc, ad, true);
         } else {
             Mc264ItemTooltips.onHudSkipped(ad.runtime);
             ad.syncTextInput(mc, false);
@@ -10020,6 +10107,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         applyModInput(client);
         Mc264Keybinds.drainActions(client, runtime, marrowScreenOpen, heldGlfwMouseButtons());
+        Mc264ScreenHooks.drainActions(client, this, true);
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
@@ -11247,6 +11335,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BlockAppearance.onClientLevelChanged(ad, newLevel);
         }
         if (newLevel == null) {
+            MarrowScreen.clearParent(mc);
+            ad.suspendedForVanillaChild = false;
             if (ad.clientRecipes != null) {
                 ad.clientRecipes.clear(ad.runtime);
             }

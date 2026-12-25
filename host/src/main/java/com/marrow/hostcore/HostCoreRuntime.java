@@ -486,6 +486,18 @@ public final class HostCoreRuntime {
     public static final long KEYBIND_STATE_RING_CAPACITY = 64L * 1024L;
     /** Circular data capacity of {@link #CFG_KEYBIND_ACTION_RING} (64 KiB). */
     public static final long KEYBIND_ACTION_RING_CAPACITY = 64L * 1024L;
+    /** Native config key carrying {@code "<addr>:<len>"} of the 64-byte {@code MSL1} screen-lifecycle mailbox. */
+    public static final String CFG_SCREEN_EVENT_REGION = "marrow.screen_event_region";
+    /** Native config key carrying {@code "<addr>:<len>"} of the {@code MSA1} native-to-JVM screen action ring. */
+    public static final String CFG_SCREEN_ACTION_RING = "marrow.screen_action_ring";
+    /** Native config key carrying {@code "<addr>:<len>"} of the {@code MSN1} JVM-to-native screen notify ring. */
+    public static final String CFG_SCREEN_NOTIFY_RING = "marrow.screen_notify_ring";
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MUP1} cached mod-update region. */
+    public static final String CFG_MOD_UPDATES_REGION = "marrow.mod_updates_region";
+    /** Circular data capacity of {@link #CFG_SCREEN_ACTION_RING} (64 KiB). */
+    public static final long SCREEN_ACTION_RING_CAPACITY = 64L * 1024L;
+    /** Circular data capacity of {@link #CFG_SCREEN_NOTIFY_RING} (16 KiB). */
+    public static final long SCREEN_NOTIFY_RING_CAPACITY = 16L * 1024L;
 
     /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
     public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
@@ -730,7 +742,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0x8D5A2F43AB740E28L;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0x85489C13272F9C82L;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -756,6 +768,16 @@ public final class HostCoreRuntime {
     public static final int OPEN_SCREEN_FLAG_TEXT = 1 << 4;
     /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: trigger {@code LocalPlayer.displayItemActivation}. */
     public static final int OPEN_SCREEN_FLAG_ITEM_ACTIVATION = 1 << 5;
+    /** {@code CMD_OPEN_SCREEN} flag (with {@link #OPEN_SCREEN_FLAG_OPEN}): allow opening over an eligible menu screen. */
+    public static final int OPEN_SCREEN_FLAG_ALLOW_OVER_MENU = 1 << 6;
+    /** {@code CMD_OPEN_SCREEN} flag (with {@link #OPEN_SCREEN_FLAG_OPEN}): pause singleplayer while open. */
+    public static final int OPEN_SCREEN_FLAG_PAUSE = 1 << 7;
+    /** {@code CMD_OPEN_SCREEN} flag (with {@link #OPEN_SCREEN_FLAG_OPEN}): draw vanilla menu panorama/blur background. */
+    public static final int OPEN_SCREEN_FLAG_MENU_BG = 1 << 8;
+    /** {@link HostAbi#HF_MC_SCREEN_OPEN} bit 5: active vanilla screen permits {@code SCREEN_FLAG_ALLOW_OVER_MENU}. */
+    public static final int MC_SCREEN_ALLOW_OVER_MENU = 1 << 5;
+    /** {@link HostAbi#HF_MC_SCREEN_OPEN} bit 6: {@code MarrowScreen} is suspended behind a vanilla child screen. */
+    public static final int MC_SCREEN_MARROW_SUSPENDED = 1 << 6;
 
     /** Returns the screen button flags a {@link HostAbi#CMD_OPEN_SCREEN} asks to press, or {@code 0}. */
     public static int pressedScreenButtons(int flags) {
@@ -875,6 +897,10 @@ public final class HostCoreRuntime {
          * @param open     {@code true} when opening ({@code (flags & 1) != 0}), {@code false} when closing.
          */
         default void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {}
+        /** Extended {@link #onOpenScreen} carrying raw {@code CMD_OPEN_SCREEN} {@code flags}. */
+        default void onOpenScreenEx(int player, int screenId, int dim, long pos64, boolean open, int flags) {
+            onOpenScreen(player, screenId, dim, pos64, open);
+        }
 
         /**
          * Called for client-domain commands not handled internally by {@link HostCoreRuntime}.
@@ -1127,6 +1153,10 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_KEYBIND_STATE_RING, "KEYBIND_STATE", KEYBIND_STATE_RING_CAPACITY);
     private final SidebandRing keybindAction =
         new SidebandRing(CFG_KEYBIND_ACTION_RING, "KEYBIND_ACTION", KEYBIND_ACTION_RING_CAPACITY);
+    private final SidebandRing screenAction =
+        new SidebandRing(CFG_SCREEN_ACTION_RING, "SCREEN_ACTION", SCREEN_ACTION_RING_CAPACITY);
+    private final SidebandRing screenNotify =
+        new SidebandRing(CFG_SCREEN_NOTIFY_RING, "SCREEN_NOTIFY", SCREEN_NOTIFY_RING_CAPACITY);
     private final AtomicLong worldQueryResetEpoch = new AtomicLong();
     private volatile WorldQueryCodec.Policy worldQueryPolicy =
         WorldQueryCodec.Policy.fromProperties(System.getProperties(), null);
@@ -1178,6 +1208,10 @@ public final class HostCoreRuntime {
     private final ThreadLocal<int[]> screenMouseGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final ThreadLocal<int[]> itemTooltipGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final byte[] screenMouseScratch = new byte[SCREEN_MOUSE_MAILBOX_BYTES];
+    private final RetainedRegion screenEventRegion = new RetainedRegion(CFG_SCREEN_EVENT_REGION, "SCREEN_EVENT");
+    private final ThreadLocal<int[]> screenEventGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private final byte[] screenEventScratch = new byte[ScreenMetaCodec.MSL1_MAILBOX_BYTES];
+    private final RetainedRegion modUpdatesRegion = new RetainedRegion(CFG_MOD_UPDATES_REGION, "MOD_UPDATES");
     private final RetainedRegion hudStateRegion = new RetainedRegion(CFG_HUD_STATE_REGION, "HUD_STATE");
     private final RetainedRegion hudPhaseRegion = new RetainedRegion(CFG_HUD_PHASE_REGION, "HUD_PHASE");
     private final ThreadLocal<int[]> hudPhaseGuard = ThreadLocal.withInitial(() -> new int[1]);
@@ -2561,6 +2595,10 @@ public final class HostCoreRuntime {
             if (kbsRb > 0) { reboundAny = true; } else if (kbsRb < 0) { allNonZero = false; }
             int kbaRb = keybindAction.rebindIfZeroLocked();
             if (kbaRb > 0) { reboundAny = true; } else if (kbaRb < 0) { allNonZero = false; }
+            int saRb = screenAction.rebindIfZeroLocked();
+            if (saRb > 0) { reboundAny = true; } else if (saRb < 0) { allNonZero = false; }
+            int snRb = screenNotify.rebindIfZeroLocked();
+            if (snRb > 0) { reboundAny = true; } else if (snRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -2657,6 +2695,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && keybindAction.isAllocated()) {
             keybindAction.publishIfNeeded();
+        }
+        if (initialized && screenAction.isAllocated()) {
+            screenAction.publishIfNeeded();
+        }
+        if (initialized && screenNotify.isAllocated()) {
+            screenNotify.publishIfNeeded();
         }
         if (initialized && worldQueryResp.isAllocated()) {
             worldQueryResp.publishIfNeeded();
@@ -2938,6 +2982,12 @@ public final class HostCoreRuntime {
         }
         if (keybindAction.isAllocated()) {
             keybindAction.publishIfNeeded();
+        }
+        if (screenAction.isAllocated()) {
+            screenAction.publishIfNeeded();
+        }
+        if (screenNotify.isAllocated()) {
+            screenNotify.publishIfNeeded();
         }
         if (worldQueryResp.isAllocated()) {
             worldQueryResp.publishIfNeeded();
@@ -6332,6 +6382,12 @@ public final class HostCoreRuntime {
             if (keybindAction.isAllocated()) {
                 keybindAction.publishIfNeeded();
             }
+            if (screenAction.isAllocated()) {
+                screenAction.publishIfNeeded();
+            }
+            if (screenNotify.isAllocated()) {
+                screenNotify.publishIfNeeded();
+            }
             if (worldQueryResp.isAllocated()) {
                 worldQueryResp.publishIfNeeded();
             }
@@ -6678,6 +6734,8 @@ public final class HostCoreRuntime {
         worldQueryResp.clearOnShutdown();
         keybindState.clearOnShutdown();
         keybindAction.clearOnShutdown();
+        screenAction.clearOnShutdown();
+        screenNotify.clearOnShutdown();
         emittedRedstone.clear();
         clearEmittedComparator();
         publishedSlots.clearAll();
@@ -6703,6 +6761,8 @@ public final class HostCoreRuntime {
         hostLocaleRegion.clearOnShutdown();
         hostSpritesRegion.clearOnShutdown();
         keybindsRegion.clearOnShutdown();
+        screenEventRegion.clearOnShutdown();
+        modUpdatesRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         Lock shutIngestLock = chunkIngestConsumerLock.writeLock();
@@ -7116,6 +7176,12 @@ public final class HostCoreRuntime {
         }
         if (keybindAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             keybindAction.publishIfNeeded();
+        }
+        if (screenAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            screenAction.publishIfNeeded();
+        }
+        if (screenNotify.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            screenNotify.publishIfNeeded();
         }
         if (worldQueryResp.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             worldQueryResp.publishIfNeeded();
@@ -9875,7 +9941,7 @@ public final class HostCoreRuntime {
         }
         ClientCommandListener listener = clientCommandListener;
         if (listener != null) {
-            listener.onOpenScreen(player, screenId, dim, pos64, open);
+            listener.onOpenScreenEx(player, screenId, dim, pos64, open, flags);
             // Also forward to legacy onClientCommand handlers that predate onOpenScreen.
             listener.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
         }
@@ -15696,6 +15762,151 @@ public final class HostCoreRuntime {
     /** Discards all unread {@code MKA1} records from {@value #CFG_KEYBIND_ACTION_RING}. */
     public void clearKeybindActionRing() {
         keybindAction.clear();
+    }
+
+    /**
+     * Dispatches client-only {@link HostAbi#HOOK_SCREEN_LIFECYCLE} using the dedicated 64-byte
+     * {@code MSL1} off-heap mailbox ({@value #CFG_SCREEN_EVENT_REGION}).
+     */
+    public ScreenMetaCodec.LifecycleResult dispatchScreenLifecycle(
+        int kind,
+        int screenKind,
+        int flags,
+        int width,
+        int height,
+        long classHash,
+        long parentClassHash,
+        long targetModHash
+    ) {
+        if (shutdownDone || dedicatedServer || !initialized
+            || !ScreenMetaCodec.isValidEventKind(kind)
+            || (activeHooksMask & HostAbi.HOOK_SCREEN_LIFECYCLE) == 0L
+            || skipIfInNativeDispatch("HOOK_SCREEN_LIFECYCLE", HostAbi.HOOK_SCREEN_LIFECYCLE)) {
+            return ScreenMetaCodec.LifecycleResult.NONE;
+        }
+        int[] depth = screenEventGuard.get();
+        if (depth[0] > 0) {
+            return ScreenMetaCodec.LifecycleResult.NONE;
+        }
+        depth[0]++;
+        try {
+            synchronized (eventContextLock) {
+                if (shutdownDone || !initialized || this.hostFrame == null
+                    || (activeHooksMask & HostAbi.HOOK_SCREEN_LIFECYCLE) == 0L) {
+                    return ScreenMetaCodec.LifecycleResult.NONE;
+                }
+                OffHeapRegion mailbox = ensureScreenEventRegion();
+                if (mailbox == null) {
+                    return ScreenMetaCodec.LifecycleResult.NONE;
+                }
+                if (!ScreenMetaCodec.encodeLifecycleMailbox(
+                    screenEventScratch, kind, screenKind, flags, width, height,
+                    classHash, parentClassHash, targetModHash
+                )) {
+                    return ScreenMetaCodec.LifecycleResult.NONE;
+                }
+                try {
+                    mailbox.putBytes(4L, screenEventScratch, 4, ScreenMetaCodec.MSL1_MAILBOX_BYTES - 4);
+                    backend.releaseFence();
+                    mailbox.putInt(0L, ScreenMetaCodec.MSL1_MAGIC);
+                    backend.releaseFence();
+                    if (clientDimensionSet) {
+                        hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+                    }
+                    int outFlags = dispatchIfActive(HostAbi.HOOK_SCREEN_LIFECYCLE);
+                    backend.acquireFence();
+                    int repId = mailbox.getInt(ScreenMetaCodec.MSL1_OFF_REPLACE_ID);
+                    int repFlags = mailbox.getInt(ScreenMetaCodec.MSL1_OFF_REPLACE_FLAGS) & ScreenMetaCodec.REPLACE_VALID_MASK;
+                    int repOwner = mailbox.getInt(ScreenMetaCodec.MSL1_OFF_REPLACE_OWNER);
+                    if (kind != ScreenMetaCodec.EVENT_OPEN_PRE || repId <= 0 || repId >= 0xFF00) {
+                        repId = 0;
+                        repFlags = 0;
+                        repOwner = -1;
+                    }
+                    return new ScreenMetaCodec.LifecycleResult(outFlags, repId, repFlags, repOwner);
+                } finally {
+                    mailbox.putInt(0L, 0);
+                    mailbox.fillZero(4L, ScreenMetaCodec.MSL1_MAILBOX_BYTES - 4);
+                    backend.releaseFence();
+                }
+            }
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    private OffHeapRegion ensureScreenEventRegion() {
+        OffHeapRegion existing = screenEventRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!screenEventRegion.publish(
+            new byte[ScreenMetaCodec.MSL1_MAILBOX_BYTES],
+            ScreenMetaCodec.MSL1_MAILBOX_BYTES,
+            ScreenMetaCodec.MSL1_MAILBOX_BYTES
+        )) {
+            return null;
+        }
+        return screenEventRegion.current();
+    }
+
+    OffHeapRegion screenEventRegionForTest() {
+        return screenEventRegion.current();
+    }
+
+    /** Lazily allocates and publishes the {@code MSA1} native-to-JVM screen action ring. */
+    public OffHeapRegion screenActionRing() {
+        if (shutdownDone || isDedicatedServer()) {
+            return null;
+        }
+        DualSpscRing ring = screenAction.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            screenAction.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of {@value #CFG_SCREEN_ACTION_RING}, or {@code 0L} when unallocated. */
+    public long screenActionRingAddress() {
+        return screenAction.address();
+    }
+
+    /** Pops one raw {@code MSA1} record from {@value #CFG_SCREEN_ACTION_RING}, or {@code -1} when empty. */
+    public int pollScreenAction(byte[] dst) {
+        return screenAction.poll(dst);
+    }
+
+    /** Lazily allocates and publishes the {@code MSN1} JVM-to-native screen notify ring. */
+    public OffHeapRegion screenNotifyRing() {
+        if (shutdownDone || isDedicatedServer()) {
+            return null;
+        }
+        DualSpscRing ring = screenNotify.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            screenNotify.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Pushes one {@code MSN1} notification record into {@value #CFG_SCREEN_NOTIFY_RING}. */
+    public boolean pushScreenNotify(byte[] buf, int off, int len) {
+        if (shutdownDone || isDedicatedServer() || buf == null || len <= 0) {
+            return false;
+        }
+        return screenNotify.push(buf, off, len);
+    }
+
+    /** Publishes a validated {@code MUP1} v1 cached mod-update blob to {@value #CFG_MOD_UPDATES_REGION}. */
+    public boolean publishModUpdates(byte[] mup1Bytes) {
+        if (shutdownDone || mup1Bytes == null) {
+            return false;
+        }
+        return modUpdatesRegion.publish(mup1Bytes, ScreenMetaCodec.MUP1_HEADER_BYTES, ScreenMetaCodec.MUP1_MAX_BYTES);
+    }
+
+    /** Clears the retained {@code MUP1} cached mod-update region. */
+    public void clearModUpdates() {
+        modUpdatesRegion.clearOnShutdown();
     }
 
     /** Returns {@code true} while a client recipe book ({@code MRB1}) region is currently retained. */

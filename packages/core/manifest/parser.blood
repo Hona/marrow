@@ -341,6 +341,254 @@ priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32, collect: bool, m
     (mask, ext_mask, audio_tick)
 }
 
+priv fn is_valid_manifest_badge(name: str) -> bool {
+    name == "library" || name == "deprecated" || name == "modpack"
+}
+
+priv fn parse_badges_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> Vec<str> fails { ManifestError } {
+    let start_line: u32 = line
+    let raw: Vec<str> = parse_str_list(src, mut pos, mut line)?
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if !is_valid_manifest_badge(raw[i]) {
+            if collect {
+                detail = "unknown badge '${raw[i]}' at line ${start_line} (valid: library, deprecated, modpack)"
+            }
+            fail ManifestError.Syntax { line: start_line }
+        }
+        i += 1u64
+    }
+    raw
+}
+
+priv fn parse_parent_struct(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> ParentMeta fails { ManifestError } {
+    let p_line: u32 = line
+    let head: str = read_ident(src, mut pos)
+    if head != "Parent" {
+        if collect {
+            detail = "unexpected parent entry '${head}' at line ${p_line} (expected Parent { ... } or quoted id)"
+        }
+        fail ManifestError.Syntax { line: p_line }
+    }
+    skip_trivia(src, mut pos, mut line)
+    expect_byte(src, mut pos, line, '{')?
+    let pid: str = ""
+    let pname: str = ""
+    let pdesc: str = ""
+    let picon: str = ""
+    let pbadges: Vec<str> = []
+    let has_id: bool = false
+    let has_name: bool = false
+    let has_desc: bool = false
+    let has_icon: bool = false
+    let has_badges: bool = false
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        if src.byte(pos) == '}' { pos += 1u64; break }
+        let kl: u32 = line
+        let k: str = read_ident(src, mut pos)
+        if k.len() == 0u64 { fail ManifestError.Syntax { line: kl } }
+        skip_trivia(src, mut pos, mut line)
+        expect_byte(src, mut pos, line, ':')?
+        skip_trivia(src, mut pos, mut line)
+        if k == "id" {
+            if has_id { fail_dup_field(collect, mut detail, "Parent", "id", kl)? }
+            pid = read_string(src, mut pos, line)?
+            has_id = true
+        } else if k == "name" {
+            if has_name { fail_dup_field(collect, mut detail, "Parent", "name", kl)? }
+            pname = read_string(src, mut pos, line)?
+            has_name = true
+        } else if k == "description" {
+            if has_desc { fail_dup_field(collect, mut detail, "Parent", "description", kl)? }
+            pdesc = read_string(src, mut pos, line)?
+            has_desc = true
+        } else if k == "icon" {
+            if has_icon { fail_dup_field(collect, mut detail, "Parent", "icon", kl)? }
+            picon = read_string(src, mut pos, line)?
+            has_icon = true
+        } else if k == "badges" {
+            if has_badges { fail_dup_field(collect, mut detail, "Parent", "badges", kl)? }
+            pbadges = parse_badges_list(src, mut pos, mut line, collect, mut detail)?
+            has_badges = true
+        } else {
+            if collect {
+                detail = "unknown Parent field '${k}' at line ${kl} (valid: id, name, description, icon, badges)"
+            }
+            fail ManifestError.Syntax { line: kl }
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    if !has_id || pid.len() == 0u64 {
+        if collect { detail = "missing required Parent field 'id' at line ${p_line}" }
+        fail ManifestError.MissingField { line: p_line }
+    }
+    if !is_safe_pkg_id(pid) {
+        if collect { detail = format_bad_pkg_id("parent", pid, p_line) }
+        fail ManifestError.Syntax { line: p_line }
+    }
+    if pname.len() == 0u64 { pname = pid.clone() }
+    ParentMeta { id: move pid, name: move pname, description: move pdesc, icon: move picon, badges: move pbadges }
+}
+
+priv fn parse_links_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> Vec<ModLinkSpec> fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let out: Vec<ModLinkSpec> = []
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        let c: u8 = src.byte(pos)
+        if c == ']' {
+            pos += 1u64
+            break
+        } else if c == '(' {
+            let il: u32 = line
+            pos += 1u64
+            skip_trivia(src, mut pos, mut line)
+            let lk: str = read_string(src, mut pos, line)?
+            skip_trivia(src, mut pos, mut line)
+            expect_byte(src, mut pos, line, ',')?
+            skip_trivia(src, mut pos, mut line)
+            let lu: str = read_string(src, mut pos, line)?
+            skip_trivia(src, mut pos, mut line)
+            consume_opt_comma(src, mut pos, mut line)
+            skip_trivia(src, mut pos, mut line)
+            expect_byte(src, mut pos, line, ')')?
+            if lk.len() == 0u64 || lu.len() == 0u64 {
+                if collect { detail = "empty link key or url at line ${il}" }
+                fail ManifestError.MissingField { line: il }
+            }
+            out.push(ModLinkSpec { key: move lk, url: move lu })
+        } else {
+            let il: u32 = line
+            if c != '{' {
+                let head: str = read_ident(src, mut pos)
+                if head != "Link" {
+                    if collect { detail = "unexpected link entry '${head}' at line ${il} (expected Link { key, url } or (\"key\", \"url\"))" }
+                    fail ManifestError.Syntax { line: il }
+                }
+                skip_trivia(src, mut pos, mut line)
+            }
+            expect_byte(src, mut pos, line, '{')?
+            let lk: str = ""
+            let lu: str = ""
+            let has_k: bool = false
+            let has_u: bool = false
+            loop {
+                skip_trivia(src, mut pos, mut line)
+                if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+                if src.byte(pos) == '}' { pos += 1u64; break }
+                let kl: u32 = line
+                let k: str = read_ident(src, mut pos)
+                skip_trivia(src, mut pos, mut line)
+                expect_byte(src, mut pos, line, ':')?
+                skip_trivia(src, mut pos, mut line)
+                if k == "key" {
+                    if has_k { fail_dup_field(collect, mut detail, "Link", "key", kl)? }
+                    lk = read_string(src, mut pos, line)?
+                    has_k = true
+                } else if k == "url" {
+                    if has_u { fail_dup_field(collect, mut detail, "Link", "url", kl)? }
+                    lu = read_string(src, mut pos, line)?
+                    has_u = true
+                } else {
+                    if collect { detail = "unknown Link field '${k}' at line ${kl} (valid: key, url)" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                consume_opt_comma(src, mut pos, mut line)
+            }
+            if !has_k || lk.len() == 0u64 || !has_u || lu.len() == 0u64 {
+                if collect { detail = "Link requires non-empty 'key' and 'url' at line ${il}" }
+                fail ManifestError.MissingField { line: il }
+            }
+            out.push(ModLinkSpec { key: move lk, url: move lu })
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    out
+}
+
+priv fn parse_credits_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> Vec<CreditSpec> fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let out: Vec<CreditSpec> = []
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        let c: u8 = src.byte(pos)
+        if c == ']' {
+            pos += 1u64
+            break
+        } else if c == '"' {
+            let il: u32 = line
+            let nm: str = read_string(src, mut pos, il)?
+            if nm.len() == 0u64 {
+                if collect { detail = "empty contributor name at line ${il}" }
+                fail ManifestError.MissingField { line: il }
+            }
+            out.push(CreditSpec { name: move nm, role: "Contributor", email: "", homepage: "" })
+        } else {
+            let il: u32 = line
+            if c != '{' {
+                let head: str = read_ident(src, mut pos)
+                if head != "Credit" {
+                    if collect { detail = "unexpected contributor entry '${head}' at line ${il} (expected Credit { ... } or quoted name)" }
+                    fail ManifestError.Syntax { line: il }
+                }
+                skip_trivia(src, mut pos, mut line)
+            }
+            expect_byte(src, mut pos, line, '{')?
+            let nm: str = ""
+            let role: str = "Contributor"
+            let email: str = ""
+            let home: str = ""
+            let has_nm: bool = false
+            let has_role: bool = false
+            let has_email: bool = false
+            let has_home: bool = false
+            loop {
+                skip_trivia(src, mut pos, mut line)
+                if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+                if src.byte(pos) == '}' { pos += 1u64; break }
+                let kl: u32 = line
+                let k: str = read_ident(src, mut pos)
+                skip_trivia(src, mut pos, mut line)
+                expect_byte(src, mut pos, line, ':')?
+                skip_trivia(src, mut pos, mut line)
+                if k == "name" {
+                    if has_nm { fail_dup_field(collect, mut detail, "Credit", "name", kl)? }
+                    nm = read_string(src, mut pos, line)?
+                    has_nm = true
+                } else if k == "role" {
+                    if has_role { fail_dup_field(collect, mut detail, "Credit", "role", kl)? }
+                    role = read_string(src, mut pos, line)?
+                    has_role = true
+                } else if k == "email" {
+                    if has_email { fail_dup_field(collect, mut detail, "Credit", "email", kl)? }
+                    email = read_string(src, mut pos, line)?
+                    has_email = true
+                } else if k == "homepage" {
+                    if has_home { fail_dup_field(collect, mut detail, "Credit", "homepage", kl)? }
+                    home = read_string(src, mut pos, line)?
+                    has_home = true
+                } else {
+                    if collect { detail = "unknown Credit field '${k}' at line ${kl} (valid: name, role, email, homepage)" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                consume_opt_comma(src, mut pos, mut line)
+            }
+            if !has_nm || nm.len() == 0u64 {
+                if collect { detail = "missing required Credit field 'name' at line ${il}" }
+                fail ManifestError.MissingField { line: il }
+            }
+            if role.len() == 0u64 { role = "Contributor" }
+            out.push(CreditSpec { name: move nm, role: move role, email: move email, homepage: move home })
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    out
+}
+
 priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> DepSpec fails { ManifestError } {
     let dep_line: u32 = line
     let head: str = read_ident(src, mut pos)
@@ -527,6 +775,19 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let terrain_preview: bool = false
     let has_services: bool = false
     let sdk_req: str = ""
+    let description: str = ""
+    let icon: str = ""
+    let homepage: str = ""
+    let issues: str = ""
+    let parent: str = ""
+    let parent_meta: Option<ParentMeta> = .None
+    let badges: Vec<str> = []
+    let links: Vec<ModLinkSpec> = []
+    let contributors: Vec<CreditSpec> = []
+    let update_checker: bool = true
+    let has_config_screen: bool = false
+    let provides_config_for: Vec<str> = []
+    let namespaces: Vec<str> = []
 
     let has_id: bool = false
     let has_name: bool = false
@@ -550,7 +811,20 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_terrain_preview: bool = false
     let has_has_services: bool = false
     let has_sdk: bool = false
+    let has_description: bool = false
+    let has_icon: bool = false
+    let has_homepage: bool = false
+    let has_issues: bool = false
+    let has_parent: bool = false
+    let has_badges: bool = false
+    let has_links: bool = false
+    let has_contributors: bool = false
+    let has_update_checker: bool = false
+    let has_has_config_screen: bool = false
+    let has_provides_config_for: bool = false
+    let has_namespaces: bool = false
     let terrain_preview_line: u32 = start_line
+    let config_screen_line: u32 = start_line
 
     let id_line: u32 = start_line
     let version_line: u32 = start_line
@@ -748,6 +1022,95 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             }
             has_services = word == "true"
             has_has_services = true
+        } else if key == "description" {
+            if has_description { fail_dup_field(collect, mut detail, head, "description", field_line)? }
+            description = read_string(src, mut pos, line)?
+            has_description = true
+        } else if key == "icon" {
+            if has_icon { fail_dup_field(collect, mut detail, head, "icon", field_line)? }
+            icon = read_string(src, mut pos, line)?
+            has_icon = true
+        } else if key == "homepage" {
+            if has_homepage { fail_dup_field(collect, mut detail, head, "homepage", field_line)? }
+            homepage = read_string(src, mut pos, line)?
+            has_homepage = true
+        } else if key == "issues" {
+            if has_issues { fail_dup_field(collect, mut detail, head, "issues", field_line)? }
+            issues = read_string(src, mut pos, line)?
+            has_issues = true
+        } else if key == "parent" {
+            if has_parent { fail_dup_field(collect, mut detail, head, "parent", field_line)? }
+            if pos < src.len() && src.byte(pos) == '"' {
+                let pid: str = read_string(src, mut pos, line)?
+                if pid.len() > 0u64 && !is_safe_pkg_id(pid) {
+                    if collect { detail = format_bad_pkg_id("parent", pid, field_line) }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                parent = move pid
+            } else {
+                let pm: ParentMeta = parse_parent_struct(src, mut pos, mut line, collect, mut detail)?
+                parent = pm.id.clone()
+                parent_meta = .Some(move pm)
+            }
+            has_parent = true
+        } else if key == "badges" {
+            if has_badges { fail_dup_field(collect, mut detail, head, "badges", field_line)? }
+            badges = parse_badges_list(src, mut pos, mut line, collect, mut detail)?
+            has_badges = true
+        } else if key == "links" {
+            if has_links { fail_dup_field(collect, mut detail, head, "links", field_line)? }
+            links = parse_links_list(src, mut pos, mut line, collect, mut detail)?
+            has_links = true
+        } else if key == "contributors" {
+            if has_contributors { fail_dup_field(collect, mut detail, head, "contributors", field_line)? }
+            contributors = parse_credits_list(src, mut pos, mut line, collect, mut detail)?
+            has_contributors = true
+        } else if key == "update_checker" {
+            let word: str = read_ident(src, mut pos)
+            if has_update_checker { fail_dup_field(collect, mut detail, head, "update_checker", field_line)? }
+            if word != "true" && word != "false" {
+                if collect { detail = "invalid update_checker value at line ${field_line} (expected true or false)" }
+                fail ManifestError.Syntax { line: field_line }
+            }
+            update_checker = word == "true"
+            has_update_checker = true
+        } else if key == "has_config_screen" {
+            let word: str = read_ident(src, mut pos)
+            if has_has_config_screen { fail_dup_field(collect, mut detail, head, "has_config_screen", field_line)? }
+            if word != "true" && word != "false" {
+                if collect { detail = "invalid has_config_screen value at line ${field_line} (expected true or false)" }
+                fail ManifestError.Syntax { line: field_line }
+            }
+            has_config_screen = word == "true"
+            has_has_config_screen = true
+            config_screen_line = field_line
+        } else if key == "provides_config_for" {
+            if has_provides_config_for { fail_dup_field(collect, mut detail, head, "provides_config_for", field_line)? }
+            let raw_pcf: Vec<str> = parse_str_list(src, mut pos, mut line)?
+            let pi: u64 = 0u64
+            while pi < raw_pcf.len() {
+                if raw_pcf[pi].len() == 0u64 || !is_safe_pkg_id(raw_pcf[pi]) {
+                    if collect { detail = format_bad_pkg_id("provides_config_for", raw_pcf[pi], field_line) }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                pi += 1u64
+            }
+            provides_config_for = move raw_pcf
+            has_provides_config_for = true
+            if config_screen_line == start_line { config_screen_line = field_line }
+        } else if key == "namespaces" {
+            if has_namespaces { fail_dup_field(collect, mut detail, head, "namespaces", field_line)? }
+            let raw_ns: Vec<str> = parse_str_list(src, mut pos, mut line)?
+            let ni: u64 = 0u64
+            while ni < raw_ns.len() {
+                if raw_ns[ni].len() == 0u64 || has_ctrl_or_ws(raw_ns[ni]) {
+                    if collect { detail = "invalid namespace '${raw_ns[ni]}' at line ${field_line}" }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                ni += 1u64
+            }
+            namespaces = move raw_ns
+            has_namespaces = true
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -821,6 +1184,16 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         }
         fail ManifestError.Syntax { line: terrain_preview_line }
     }
+    if has_config_screen || provides_config_for.len() > 0u64 {
+        if side is Side.Server {
+            if collect { detail = "has_config_screen / provides_config_for cannot be declared on side: .Server at line ${config_screen_line}" }
+            fail ManifestError.Syntax { line: config_screen_line }
+        }
+        if (caps_mask & CAP_HUD) == 0u64 || (hooks_mask & HOOK_SCREEN_LIFECYCLE) == 0u64 {
+            if collect { detail = "has_config_screen / provides_config_for requires .Hud in caps and .ScreenLifecycle in hooks at line ${config_screen_line}" }
+            fail ManifestError.Syntax { line: config_screen_line }
+        }
+    }
     if !has_name {
         name = id.clone()
     }
@@ -850,6 +1223,19 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         terrain_preview: terrain_preview
         has_services: has_services
         sdk: move sdk_req
+        description: move description
+        icon: move icon
+        homepage: move homepage
+        issues: move issues
+        parent: move parent
+        parent_meta: move parent_meta
+        badges: move badges
+        links: move links
+        contributors: move contributors
+        update_checker: update_checker
+        has_config_screen: has_config_screen
+        provides_config_for: move provides_config_for
+        namespaces: move namespaces
     }
 }
 
@@ -932,7 +1318,7 @@ priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
 priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

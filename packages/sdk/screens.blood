@@ -1,0 +1,668 @@
+namespace marrow
+
+// ---------------------------------------------------------------------------
+// Screen lifecycle events, local screen stack, vanilla menu buttons,
+// safe user-confirmed host actions, cursor hints, and cached mod update info.
+// ---------------------------------------------------------------------------
+
+/// `HOOK_SCREEN_LIFECYCLE` sub-event: fired at `Gui.setScreen` head before opening a vanilla screen.
+pub const SCREEN_EVENT_OPEN_PRE: u32 = 1u32
+/// `HOOK_SCREEN_LIFECYCLE` sub-event: fired after a vanilla `Screen.init(width, height)` finishes.
+pub const SCREEN_EVENT_INIT_POST: u32 = 2u32
+/// `HOOK_SCREEN_LIFECYCLE` sub-event: targeted dispatch asking a mod to open a config screen.
+/// `Core.command_text()` carries the target mod ID and `target_mod_hash` carries `xxh64(id, 0)`.
+pub const SCREEN_EVENT_OPEN_CONFIG: u32 = 3u32
+/// `HOOK_SCREEN_LIFECYCLE` sub-event: fired when a screen is closed or replaced.
+pub const SCREEN_EVENT_CLOSE: u32 = 4u32
+
+/// Canonical `ScreenLifecycleEvent.screen_kind`: unclassified screen.
+pub const SCREEN_KIND_OTHER: u32 = 0u32
+/// Canonical `screen_kind`: vanilla `TitleScreen`.
+pub const SCREEN_KIND_TITLE: u32 = 1u32
+/// Canonical `screen_kind`: vanilla `PauseScreen`.
+pub const SCREEN_KIND_PAUSE: u32 = 2u32
+/// Canonical `screen_kind`: vanilla `OptionsScreen`.
+pub const SCREEN_KIND_OPTIONS: u32 = 3u32
+/// Canonical `screen_kind`: vanilla `ControlsScreen`.
+pub const SCREEN_KIND_CONTROLS: u32 = 4u32
+/// Canonical `screen_kind`: vanilla `KeyBindsScreen`.
+pub const SCREEN_KIND_KEY_BINDS: u32 = 5u32
+/// Canonical `screen_kind`: vanilla `VideoSettingsScreen`.
+pub const SCREEN_KIND_VIDEO_SETTINGS: u32 = 6u32
+/// Canonical `screen_kind`: vanilla `AdvancementsScreen`.
+pub const SCREEN_KIND_ADVANCEMENTS: u32 = 7u32
+/// Canonical `screen_kind`: vanilla `SelectWorldScreen`.
+pub const SCREEN_KIND_SELECT_WORLD: u32 = 8u32
+/// Canonical `screen_kind`: vanilla `JoinMultiplayerScreen`.
+pub const SCREEN_KIND_MULTIPLAYER: u32 = 9u32
+/// Canonical `screen_kind`: vanilla `LanguageSelectScreen`.
+pub const SCREEN_KIND_LANGUAGE: u32 = 10u32
+/// Canonical `screen_kind`: vanilla `PackSelectionScreen`.
+pub const SCREEN_KIND_PACK_SELECTION: u32 = 11u32
+/// Canonical `screen_kind`: vanilla `CreditsAndAttributionScreen`.
+pub const SCREEN_KIND_CREDITS: u32 = 12u32
+/// Canonical `screen_kind`: Marrow-owned `MarrowScreen`.
+pub const SCREEN_KIND_MARROW: u32 = 13u32
+
+/// `ScreenLifecycleEvent.flags`: a parent/previous screen exists.
+pub const SCREEN_EV_HAS_PARENT: u32 = 1u32 << 0u32
+/// `ScreenLifecycleEvent.flags`: a client world is currently loaded (`mc.level != null`).
+pub const SCREEN_EV_IN_WORLD: u32 = 1u32 << 1u32
+/// `ScreenLifecycleEvent.flags`: the screen reports `isPauseScreen() == true`.
+pub const SCREEN_EV_PAUSES: u32 = 1u32 << 2u32
+/// `ScreenLifecycleEvent.flags`: the screen's runtime class is the exact canonical class (not a subclass).
+pub const SCREEN_EV_EXACT_CLASS: u32 = 1u32 << 3u32
+
+/// `Ui.open_local_screen_ex` flag: allow opening over `TitleScreen`, `PauseScreen`, `OptionsScreen`, or `ControlsScreen`.
+pub const SCREEN_FLAG_ALLOW_OVER_MENU: u32 = 1u32 << 0u32
+/// `Ui.open_local_screen_ex` flag: pause singleplayer while the `MarrowScreen` is open.
+pub const SCREEN_FLAG_PAUSE: u32 = 1u32 << 1u32
+/// `Ui.open_local_screen_ex` flag: render vanilla's menu panorama/blur background behind `PIPE_UI48`.
+pub const SCREEN_FLAG_MENU_BG: u32 = 1u32 << 2u32
+/// Bitmask of all valid `Ui.open_local_screen_ex` flags.
+pub const SCREEN_FLAG_VALID_MASK: u32 = SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG
+
+/// `Ui.replace_opening_screen` flag: restore `OptionsSubScreen.lastScreen` (or prior `gui.screen()`) on close.
+pub const SCREEN_REPLACE_RETURN_TO_PARENT: u32 = 1u32 << 0u32
+/// `Ui.replace_opening_screen` flag: pause singleplayer while the replacement `MarrowScreen` is open.
+pub const SCREEN_REPLACE_PAUSE: u32 = 1u32 << 1u32
+/// `Ui.replace_opening_screen` flag: render vanilla's menu panorama/blur background behind `PIPE_UI48`.
+pub const SCREEN_REPLACE_MENU_BG: u32 = 1u32 << 2u32
+/// Bitmask of all valid `Ui.replace_opening_screen` flags.
+pub const SCREEN_REPLACE_VALID_MASK: u32 = SCREEN_REPLACE_RETURN_TO_PARENT | SCREEN_REPLACE_PAUSE | SCREEN_REPLACE_MENU_BG
+
+/// Maximum depth of the nested local Marrow screen stack.
+pub const MAX_SCREEN_STACK_DEPTH: u64 = 8u64
+
+/// `Ui.last_config_open_status`: no `open_mod_config` call has been made yet.
+pub const CONFIG_OPEN_NONE: i32 = -1i32
+/// `Ui.open_mod_config` / `last_config_open_status`: opened (or accepted for end-of-hook dispatch).
+pub const CONFIG_OPEN_OK: i32 = 0i32
+/// `Ui.open_mod_config`: target mod has no own or provided config screen.
+pub const CONFIG_OPEN_NO_CONFIG_SCREEN: i32 = 1i32
+/// `Ui.open_mod_config`: target or provider mod is disabled or quarantined.
+pub const CONFIG_OPEN_DISABLED_OR_QUARANTINED: i32 = 2i32
+/// `Ui.open_mod_config` / `last_config_open_status`: target trapped or did not open a screen.
+pub const CONFIG_OPEN_FAILED_OR_TRAPPED: i32 = 3i32
+/// `Ui.open_mod_config`: denied (server hook, bad argument, or screen stack depth limit reached).
+pub const CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT: i32 = 4i32
+/// `Ui.open_mod_config`: no loaded mod matches `mod_id`.
+pub const CONFIG_OPEN_UNKNOWN_MOD: i32 = 5i32
+/// `Ui.last_config_open_status`: queued and awaiting end-of-hook dispatch.
+pub const CONFIG_OPEN_PENDING: i32 = 6i32
+
+/// `MenuButtonSpec.target`: vanilla `TitleScreen`.
+pub const MENU_TARGET_TITLE: u8 = 0u8
+/// `MenuButtonSpec.target`: vanilla `PauseScreen`.
+pub const MENU_TARGET_PAUSE: u8 = 1u8
+
+/// `MenuButtonSpec.placement`: `20x20` icon button inside the centered icon row (`TitleScreen` or `PauseScreen`).
+pub const MENU_PLACE_ICON_ROW: u8 = 0u8
+/// `MenuButtonSpec.placement`: `204x20` full-width row inserted after `PauseScreen`'s icon row.
+pub const MENU_PLACE_FULL_ROW_AFTER_ICONS: u8 = 1u8
+/// `MenuButtonSpec.placement`: `200x20` button below `anchor_key` on `TitleScreen`, shifting surrounding rows by `+-12px`.
+pub const MENU_PLACE_CLASSIC_SHIFT_AFTER_KEY: u8 = 2u8
+/// `MenuButtonSpec.placement`: replaces the `TitleScreen` button matching `anchor_key`.
+pub const MENU_PLACE_REPLACE_BY_KEY: u8 = 3u8
+/// `MenuButtonSpec.placement`: shrinks `anchor_key` to `98px` and inserts a `98x20` button at `width / 2 + 2`.
+pub const MENU_PLACE_SPLIT_RIGHT_OF_KEY: u8 = 4u8
+
+/// Maximum UTF-8 bytes allowed for `Ui.set_title_version_suffix`.
+pub const MAX_TITLE_VERSION_SUFFIX_BYTES: u64 = 128u64
+/// Maximum UTF-8 bytes allowed for any single string field in `MenuButtonSpec`.
+pub const MAX_MENU_BUTTON_STR_BYTES: u64 = 256u64
+/// Maximum UTF-8 bytes allowed for `Ui.confirm_open_url`.
+pub const MAX_CONFIRM_URL_BYTES: u64 = 2048u64
+/// Maximum UTF-8 bytes allowed for a `mod_id` argument to `Ui.open_mod_config` / `Core.mod_update_info`.
+pub const MAX_MOD_ID_ARG_BYTES: u64 = 256u64
+
+/// `Ui.open_known_folder`: `<gameDir>/mods`.
+pub const KNOWN_FOLDER_MODS: u8 = 0u8
+/// `Ui.open_known_folder`: `<gameDir>/config`.
+pub const KNOWN_FOLDER_CONFIG: u8 = 1u8
+/// `Ui.open_known_folder`: `<gameDir>/resourcepacks`.
+pub const KNOWN_FOLDER_RESOURCEPACKS: u8 = 2u8
+/// `Ui.open_known_folder`: `<gameDir>/shaderpacks`.
+pub const KNOWN_FOLDER_SHADERPACKS: u8 = 3u8
+/// `Ui.open_known_folder`: `<gameDir>/screenshots`.
+pub const KNOWN_FOLDER_SCREENSHOTS: u8 = 4u8
+/// Number of `KNOWN_FOLDER_*` variants.
+pub const KNOWN_FOLDER_COUNT: u8 = 5u8
+
+/// `Ui.open_vanilla_screen`: vanilla `OptionsScreen`.
+pub const VANILLA_SCREEN_OPTIONS: u8 = 0u8
+/// `Ui.open_vanilla_screen`: vanilla `CreditsAndAttributionScreen`.
+pub const VANILLA_SCREEN_CREDITS: u8 = 1u8
+/// `Ui.open_vanilla_screen`: vanilla `KeyBindsScreen`.
+pub const VANILLA_SCREEN_KEY_BINDS: u8 = 2u8
+/// Number of `VANILLA_SCREEN_*` variants.
+pub const VANILLA_SCREEN_COUNT: u8 = 3u8
+
+/// `Ui.request_cursor`: default arrow cursor.
+pub const CURSOR_DEFAULT: u8 = 0u8
+/// `Ui.request_cursor`: pointing hand cursor (links and clickable controls).
+pub const CURSOR_POINTING_HAND: u8 = 1u8
+/// `Ui.request_cursor`: not-allowed cursor (disabled controls).
+pub const CURSOR_NOT_ALLOWED: u8 = 2u8
+/// `Ui.request_cursor`: text I-beam cursor.
+pub const CURSOR_IBEAM: u8 = 3u8
+/// `Ui.request_cursor`: crosshair cursor.
+pub const CURSOR_CROSSHAIR: u8 = 4u8
+/// `Ui.request_cursor`: vertical resize cursor.
+pub const CURSOR_RESIZE_NS: u8 = 5u8
+/// `Ui.request_cursor`: horizontal resize cursor.
+pub const CURSOR_RESIZE_EW: u8 = 6u8
+/// `Ui.request_cursor`: omnidirectional resize cursor.
+pub const CURSOR_RESIZE_ALL: u8 = 7u8
+/// Number of `CURSOR_*` variants.
+pub const CURSOR_COUNT: u8 = 8u8
+
+/// `Core.mod_update_info` channel: alpha (`0`).
+pub const UPDATE_CHANNEL_ALPHA: u8 = 0u8
+/// `Core.mod_update_info` channel: beta (`1`).
+pub const UPDATE_CHANNEL_BETA: u8 = 1u8
+/// `Core.mod_update_info` channel: release (`2`).
+pub const UPDATE_CHANNEL_RELEASE: u8 = 2u8
+
+/// Fixed wire size of `ScreenLifecycleEvent` (40 bytes).
+pub const SCREEN_EVENT_WIRE_BYTES: u64 = 40u64
+
+/// Payload returned by `Ui.screen_event()` during `HOOK_SCREEN_LIFECYCLE`.
+@derive(Copy, Eq)
+pub struct ScreenLifecycleEvent {
+    /// Sub-event discriminant (`SCREEN_EVENT_*`).
+    pub kind: u32
+    /// Canonical vanilla/Marrow screen kind (`SCREEN_KIND_*`).
+    pub screen_kind: u32
+    /// `SCREEN_EV_*` bitmask.
+    pub flags: u32
+    /// Scaled GUI width (`INIT_POST`, else `0`).
+    pub width: u16
+    /// Scaled GUI height (`INIT_POST`, else `0`).
+    pub height: u16
+    /// `xxh64(screen.getClass().getName(), 0)` (`0` for `OPEN_CONFIG`).
+    pub class_hash: u64
+    /// `xxh64(parent.getClass().getName(), 0)` (`0` when absent).
+    pub parent_class_hash: u64
+    /// `xxh64(target_mod_id, 0)` for `OPEN_CONFIG` (`0` otherwise).
+    pub target_mod_hash: u64
+}
+
+/// Declarative vanilla `TitleScreen` / `PauseScreen` button specification for `Ui.set_menu_button`.
+pub struct MenuButtonSpec {
+    /// Stable caller-chosen button key (for example `prim.id_hash_full("modmenu:mods")`).
+    pub id_hash: u64
+    /// Target vanilla screen (`MENU_TARGET_TITLE` or `MENU_TARGET_PAUSE`).
+    pub target: u8
+    /// Layout placement (`MENU_PLACE_*`).
+    pub placement: u8
+    /// When `true`, draws an `8x8` `minecraft:icon/trial_available` badge at full alpha.
+    pub show_badge: bool = false
+    /// Optional local Marrow `screen_id` opened immediately on click (`0` for action-only).
+    pub open_screen_id: u16 = 0u16
+    /// Optional action token pushed for `Ui.poll_menu_action()` on click (`0` omits queueing).
+    pub action_id: u32 = 0u32
+    /// Vanilla translation key anchor (for example `"menu.online"`).
+    pub anchor_key: str = ""
+    /// Button label (also used for narration on icon-only buttons).
+    pub label: str = ""
+    /// Optional hover tooltip text.
+    pub tooltip: str = ""
+    /// Optional GUI sprite identifier when enabled (empty selects a plain text button).
+    pub sprite_enabled: str = ""
+    /// Optional GUI sprite identifier when disabled.
+    pub sprite_disabled: str = ""
+    /// Optional GUI sprite identifier when enabled and focused/hovered.
+    pub sprite_focused: str = ""
+}
+
+/// Decoded cached update metadata returned by `Core.mod_update_info`.
+pub struct ModUpdateInfo {
+    /// `true` when an update is available.
+    pub available: bool
+    /// Release channel (`UPDATE_CHANNEL_*`).
+    pub channel: u8
+    /// Available version string.
+    pub version: str
+    /// Source display name (for example `"Marrow Registry"`).
+    pub source_name: str
+    /// Validated `https://` or `http://` download or release URL.
+    pub download_url: str
+}
+
+/// Deep-clones a `MenuButtonSpec`.
+pub fn clone_menu_button_spec(s: MenuButtonSpec) -> MenuButtonSpec {
+    MenuButtonSpec {
+        id_hash: s.id_hash,
+        target: s.target,
+        placement: s.placement,
+        show_badge: s.show_badge,
+        open_screen_id: s.open_screen_id,
+        action_id: s.action_id,
+        anchor_key: s.anchor_key.clone(),
+        label: s.label.clone(),
+        tooltip: s.tooltip.clone(),
+        sprite_enabled: s.sprite_enabled.clone(),
+        sprite_disabled: s.sprite_disabled.clone(),
+        sprite_focused: s.sprite_focused.clone(),
+    }
+}
+
+/// Validates a `MenuButtonSpec` before sending it across the SDK vtable or registering it.
+pub fn is_valid_menu_button_spec(s: MenuButtonSpec) -> bool {
+    if s.id_hash == 0u64 {
+        return false
+    }
+    if s.target == MENU_TARGET_TITLE {
+        if s.placement != MENU_PLACE_ICON_ROW
+            && s.placement != MENU_PLACE_CLASSIC_SHIFT_AFTER_KEY
+            && s.placement != MENU_PLACE_REPLACE_BY_KEY
+            && s.placement != MENU_PLACE_SPLIT_RIGHT_OF_KEY
+        {
+            return false
+        }
+    } else if s.target == MENU_TARGET_PAUSE {
+        if s.placement != MENU_PLACE_ICON_ROW && s.placement != MENU_PLACE_FULL_ROW_AFTER_ICONS {
+            return false
+        }
+    } else {
+        return false
+    }
+    if s.open_screen_id >= 0xFF00u16 {
+        return false
+    }
+    if s.open_screen_id == 0u16 && s.action_id == 0u32 {
+        return false
+    }
+    if (s.placement == MENU_PLACE_CLASSIC_SHIFT_AFTER_KEY
+        || s.placement == MENU_PLACE_REPLACE_BY_KEY
+        || s.placement == MENU_PLACE_SPLIT_RIGHT_OF_KEY)
+        && s.anchor_key.len() == 0u64
+    {
+        return false
+    }
+    s.anchor_key.len() <= MAX_MENU_BUTTON_STR_BYTES
+        && s.label.len() <= MAX_MENU_BUTTON_STR_BYTES
+        && s.tooltip.len() <= MAX_MENU_BUTTON_STR_BYTES
+        && s.sprite_enabled.len() <= MAX_MENU_BUTTON_STR_BYTES
+        && s.sprite_disabled.len() <= MAX_MENU_BUTTON_STR_BYTES
+        && s.sprite_focused.len() <= MAX_MENU_BUTTON_STR_BYTES
+}
+
+/// Validates a URL string for `Ui.confirm_open_url` (strict `https://`, `http://`, or `mailto:`,
+/// no whitespace, control bytes, backslashes, or `http(s)` userinfo `@`, max 2048 bytes).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_confirm_url(url: str) -> bool {
+    let raw: [u8] = url
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_CONFIRM_URL_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c <= 0x20u8 || c == 0x7Fu8 || c == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    let is_https: bool = scr_starts_with_ascii_ci(raw, "https://")
+    let is_http: bool = scr_starts_with_ascii_ci(raw, "http://")
+    if is_https || is_http {
+        let start: u64 = if is_https { 8u64 } else { 7u64 }
+        if start >= n {
+            return false
+        }
+        let j: u64 = start
+        let host_len: u64 = 0u64
+        while j < n {
+            let c: u8 = raw[j]
+            if c == '/' || c == '?' || c == '#' {
+                break
+            }
+            if c == '@' {
+                return false
+            }
+            host_len += 1u64
+            j += 1u64
+        }
+        return host_len > 0u64
+    }
+    if scr_starts_with_ascii_ci(raw, "mailto:") {
+        let start: u64 = 7u64
+        if start + 2u64 >= n {
+            return false
+        }
+        // Require a single `@` in the recipient before any `?` query and no leading `//`.
+        if raw[start] == '/' {
+            return false
+        }
+        let at_count: u32 = 0u32
+        let at_pos: u64 = 0u64
+        let j: u64 = start
+        while j < n && raw[j] != '?' {
+            if raw[j] == '@' {
+                at_count += 1u32
+                at_pos = j
+            }
+            j += 1u64
+        }
+        return at_count == 1u32 && at_pos > start && at_pos + 1u64 < j
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scr_starts_with_ascii_ci(raw: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if raw.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        let a: u8 = raw[i]
+        let la: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        if la != p[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes `ev` into `out[0..40]` (little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_screen_event(mut out: [u8], ev: ScreenLifecycleEvent) -> bool {
+    if out.len() < SCREEN_EVENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, ev.kind)
+    wire.put_u32_le(mut out, 4u64, ev.screen_kind)
+    wire.put_u32_le(mut out, 8u64, ev.flags)
+    wire.put_u16_le(mut out, 12u64, ev.width)
+    wire.put_u16_le(mut out, 14u64, ev.height)
+    wire.put_u64_le(mut out, 16u64, ev.class_hash)
+    wire.put_u64_le(mut out, 24u64, ev.parent_class_hash)
+    wire.put_u64_le(mut out, 32u64, ev.target_mod_hash)
+    true
+}
+
+/// Decodes a 40-byte `ScreenLifecycleEvent` (returns `.None` on wrong length or unknown `kind`).
+@budget(max_heap_allocs: 0)
+pub fn decode_screen_event(raw: [u8]) -> Option<ScreenLifecycleEvent> {
+    if raw.len() != SCREEN_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let kind: u32 = wire.get_u32_le(raw, 0u64)
+    if kind < SCREEN_EVENT_OPEN_PRE || kind > SCREEN_EVENT_CLOSE {
+        return .None
+    }
+    .Some(ScreenLifecycleEvent {
+        kind: kind,
+        screen_kind: wire.get_u32_le(raw, 4u64),
+        flags: wire.get_u32_le(raw, 8u64),
+        width: wire.get_u16_le(raw, 12u64),
+        height: wire.get_u16_le(raw, 14u64),
+        class_hash: wire.get_u64_le(raw, 16u64),
+        parent_class_hash: wire.get_u64_le(raw, 24u64),
+        target_mod_hash: wire.get_u64_le(raw, 32u64),
+    })
+}
+
+priv fn scr_w_str(mut w: prim.ByteWriter, s: str) {
+    let b: [u8] = s
+    w.push_u32_le(b.len().to_u32())
+    if b.len() > 0u64 {
+        w.push_bytes(b)
+    }
+}
+
+priv fn scr_r_str(mut r: prim.ByteReader, max_len: u64) -> Option<str> {
+    let .Some(n_u32) = r.read_u32_le() else { return .None }
+    let n: u64 = n_u32.to_u64()
+    if n > max_len {
+        return .None
+    }
+    let .Some(sl) = r.take(n) else { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(sl)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Encodes a validated `MenuButtonSpec` into its vtable request bytes.
+pub fn encode_menu_button_spec(s: MenuButtonSpec) -> Vec<u8> {
+    let cap: u64 = 44u64 + s.anchor_key.len() + s.label.len() + s.tooltip.len()
+        + s.sprite_enabled.len() + s.sprite_disabled.len() + s.sprite_focused.len()
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(cap)
+    w.push_u64_le(s.id_hash)
+    w.push_u8(s.target)
+    w.push_u8(s.placement)
+    w.push_u8(if s.show_badge { 1u8 } else { 0u8 })
+    w.push_u8(0u8)
+    w.push_u16_le(s.open_screen_id)
+    w.push_u16_le(0u16)
+    w.push_u32_le(s.action_id)
+    scr_w_str(mut w, s.anchor_key)
+    scr_w_str(mut w, s.label)
+    scr_w_str(mut w, s.tooltip)
+    scr_w_str(mut w, s.sprite_enabled)
+    scr_w_str(mut w, s.sprite_disabled)
+    scr_w_str(mut w, s.sprite_focused)
+    w.into_vec()
+}
+
+/// Strictly decodes and validates a `MenuButtonSpec` vtable request.
+pub fn decode_menu_button_spec(raw: [u8]) -> Option<MenuButtonSpec> {
+    if raw.len() < 44u64 || raw.len() > 44u64 + 6u64 * MAX_MENU_BUTTON_STR_BYTES {
+        return .None
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(id_hash) = r.read_u64_le() else { return .None }
+    let .Some(target) = r.read_u8() else { return .None }
+    let .Some(placement) = r.read_u8() else { return .None }
+    let .Some(badge_b) = r.read_u8() else { return .None }
+    let .Some(_pad0) = r.read_u8() else { return .None }
+    let .Some(open_screen_id) = r.read_u16_le() else { return .None }
+    let .Some(_pad1) = r.read_u16_le() else { return .None }
+    let .Some(action_id) = r.read_u32_le() else { return .None }
+    if badge_b > 1u8 {
+        return .None
+    }
+    let .Some(anchor_key) = scr_r_str(mut r, MAX_MENU_BUTTON_STR_BYTES) else { return .None }
+    let .Some(label) = scr_r_str(mut r, MAX_MENU_BUTTON_STR_BYTES) else { return .None }
+    let .Some(tooltip) = scr_r_str(mut r, MAX_MENU_BUTTON_STR_BYTES) else { return .None }
+    let .Some(sprite_enabled) = scr_r_str(mut r, MAX_MENU_BUTTON_STR_BYTES) else { return .None }
+    let .Some(sprite_disabled) = scr_r_str(mut r, MAX_MENU_BUTTON_STR_BYTES) else { return .None }
+    let .Some(sprite_focused) = scr_r_str(mut r, MAX_MENU_BUTTON_STR_BYTES) else { return .None }
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    let spec: MenuButtonSpec = MenuButtonSpec {
+        id_hash: id_hash,
+        target: target,
+        placement: placement,
+        show_badge: badge_b != 0u8,
+        open_screen_id: open_screen_id,
+        action_id: action_id,
+        anchor_key: move anchor_key,
+        label: move label,
+        tooltip: move tooltip,
+        sprite_enabled: move sprite_enabled,
+        sprite_disabled: move sprite_disabled,
+        sprite_focused: move sprite_focused,
+    }
+    if !is_valid_menu_button_spec(spec) {
+        return .None
+    }
+    .Some(move spec)
+}
+
+/// Encodes a `ModUpdateInfo` into the binary payload returned by `Core.mod_update_info`.
+pub fn encode_mod_update_info(info: ModUpdateInfo) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(
+        16u64 + info.version.len() + info.source_name.len() + info.download_url.len()
+    )
+    w.push_u8(if info.available { 1u8 } else { 0u8 })
+    w.push_u8(info.channel)
+    w.push_u16_le(0u16)
+    scr_w_str(mut w, info.version)
+    scr_w_str(mut w, info.source_name)
+    scr_w_str(mut w, info.download_url)
+    w.into_vec()
+}
+
+/// Decodes a `ModUpdateInfo` payload returned by `Core.mod_update_info`.
+pub fn decode_mod_update_info(raw: [u8]) -> Option<ModUpdateInfo> {
+    if raw.len() < 16u64 || raw.len() > 8192u64 {
+        return .None
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(avail) = r.read_u8() else { return .None }
+    let .Some(channel) = r.read_u8() else { return .None }
+    let .Some(_rsv) = r.read_u16_le() else { return .None }
+    if avail > 1u8 || channel > UPDATE_CHANNEL_RELEASE {
+        return .None
+    }
+    let .Some(version) = scr_r_str(mut r, 256u64) else { return .None }
+    let .Some(source_name) = scr_r_str(mut r, 256u64) else { return .None }
+    let .Some(download_url) = scr_r_str(mut r, MAX_CONFIRM_URL_BYTES) else { return .None }
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    .Some(ModUpdateInfo {
+        available: avail != 0u8,
+        channel: channel,
+        version: move version,
+        source_name: move source_name,
+        download_url: move download_url,
+    })
+}
+
+/// `SimHost` state backing PR 2 mod-metadata, screen-lifecycle, menu-button, and safe host-action ops.
+pub struct SimScreenMetaState {
+    /// Simulated calling mod slot returned by `Core.self_mod_slot()`.
+    pub self_slot: u32
+    /// Optional explicit mod count override (`0` falls back to `mod_ids.len()` / `mods.len()`).
+    pub mod_count_override: u32
+    /// Raw `MMET` v1 payload returned by `Core.mod_catalog`.
+    pub mod_catalog_bytes: Vec<u8>
+    /// Per-slot mod IDs returned by `Core.mod_id(slot)`.
+    pub mod_ids: Map<u32, str>
+    /// Per-slot mod display names returned by `Core.mod_name(slot)`.
+    pub mod_names: Map<u32, str>
+    /// Namespace-to-display-name table for `Core.mod_name_for_namespace`.
+    pub namespace_names: Map<str, str>
+    /// Cached update entries keyed by `mod_id` for `Core.mod_update_info`.
+    pub mod_updates: Map<str, ModUpdateInfo>
+    /// Active `HOOK_SCREEN_LIFECYCLE` event returned by `Ui.screen_event()`.
+    pub current_screen_event: Option<ScreenLifecycleEvent>
+    /// `screen_id` passed to `Ui.replace_opening_screen` (`0` if not replaced).
+    pub replaced_screen_id: u16
+    /// Flags passed to `Ui.replace_opening_screen`.
+    pub replaced_screen_flags: u32
+    /// `true` when a simulated vanilla parent screen will be restored on close.
+    pub has_parent_screen: bool
+    /// Flags from the most recent `Ui.open_local_screen_ex`.
+    pub screen_flags: u32
+    /// Active simulated vanilla menu screen kind (`0` none, `SCREEN_KIND_TITLE`/`PAUSE`/`OPTIONS`/`CONTROLS` allow `ALLOW_OVER_MENU`).
+    pub vanilla_parent_screen: u32
+    /// Simulated nested local screen stack of `screen_id` values.
+    pub screen_stack: Vec<u32>
+    /// `true` while suspended behind a simulated vanilla child screen.
+    pub suspended_for_vanilla_child: bool
+    /// Configured return codes for `Ui.open_mod_config(mod_id)`.
+    pub config_open_results: Map<str, i32>
+    /// Recorded `mod_id` calls made to `Ui.open_mod_config`.
+    pub config_open_requests: Vec<str>
+    /// Most recent `CONFIG_OPEN_*` status returned by `Ui.last_config_open_status()`.
+    pub last_config_open_status: i32
+    /// Retained vanilla menu button specs registered via `Ui.set_menu_button`.
+    pub menu_buttons: Vec<MenuButtonSpec>
+    /// Queued `action_id` values returned by `Ui.poll_menu_action()`.
+    pub pending_menu_actions: Vec<u32>
+    /// Active `TitleScreen` version-line suffix.
+    pub title_version_suffix: str
+    /// Recorded validated URLs passed to `Ui.confirm_open_url`.
+    pub confirmed_urls: Vec<str>
+    /// Recorded `KNOWN_FOLDER_*` calls made to `Ui.open_known_folder`.
+    pub opened_folders: Vec<u8>
+    /// Recorded `VANILLA_SCREEN_*` calls made to `Ui.open_vanilla_screen`.
+    pub opened_vanilla_screens: Vec<u8>
+    /// Current `Ui.set_accept_mod_drop` toggle.
+    pub accept_mod_drop: bool
+    /// Most recent `CURSOR_*` value passed to `Ui.request_cursor`.
+    pub requested_cursor: u8
+    /// Optional `owner_mod` ID used by `SimHost` `Ui.set_focus` to match `mod:<owner>/<id>` hashes.
+    pub owner_mod: str
+}
+
+/// Constructs an empty `SimScreenMetaState`.
+pub fn sim_screen_meta_state_new() -> SimScreenMetaState {
+    SimScreenMetaState {
+        self_slot: 0u32,
+        mod_count_override: 0u32,
+        mod_catalog_bytes: Vec.new<u8>(),
+        mod_ids: Map.new<u32, str>(),
+        mod_names: Map.new<u32, str>(),
+        namespace_names: Map.new<str, str>(),
+        mod_updates: Map.new<str, ModUpdateInfo>(),
+        current_screen_event: .None,
+        replaced_screen_id: 0u16,
+        replaced_screen_flags: 0u32,
+        has_parent_screen: false,
+        screen_flags: 0u32,
+        vanilla_parent_screen: 0u32,
+        screen_stack: Vec.new<u32>(),
+        suspended_for_vanilla_child: false,
+        config_open_results: Map.new<str, i32>(),
+        config_open_requests: Vec.new<str>(),
+        last_config_open_status: CONFIG_OPEN_NONE,
+        menu_buttons: Vec.new<MenuButtonSpec>(),
+        pending_menu_actions: Vec.new<u32>(),
+        title_version_suffix: "",
+        confirmed_urls: Vec.new<str>(),
+        opened_folders: Vec.new<u8>(),
+        opened_vanilla_screens: Vec.new<u8>(),
+        accept_mod_drop: false,
+        requested_cursor: CURSOR_DEFAULT,
+        owner_mod: "",
+    }
+}
+
+/// Returns `true` when `screen_kind` is a vanilla menu screen that permits `SCREEN_FLAG_ALLOW_OVER_MENU`.
+@budget(max_heap_allocs: 0)
+pub fn is_menu_screen_kind_allowed_over(screen_kind: u32) -> bool {
+    screen_kind == SCREEN_KIND_TITLE
+        || screen_kind == SCREEN_KIND_PAUSE
+        || screen_kind == SCREEN_KIND_OPTIONS
+        || screen_kind == SCREEN_KIND_CONTROLS
+}
+
+/// Copies up to `out.len()` bytes of `src` into `out` and returns `src.len().to_i64()`.
+@budget(max_heap_allocs: 0)
+pub fn copy_probe_bytes(src: [u8], mut out: [u8]) -> i64 {
+    let n: u64 = if out.len() < src.len() { out.len() } else { src.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    src.len().to_i64()
+}
+
+/// Checks whether a pending `Ui.set_focus` hash matches bare `id` or `mod:<owner_mod>/<id>`.
+pub fn sim_focus_hash_matches(target_hash: u64, owner_mod: str, id: str) -> bool {
+    if target_hash == 0u64 || id.is_empty() {
+        return false
+    }
+    if prim.id_hash_full(id) == target_hash {
+        return true
+    }
+    if !owner_mod.is_empty() {
+        let q: str = "mod:${owner_mod}/${id}"
+        return prim.id_hash_full(q) == target_hash
+    }
+    false
+}

@@ -885,7 +885,7 @@ test "issue 342: rt_format_bs_zip_error_diag sanitizes control chars and bounds 
     assert std.bytes.is_valid_utf8(f_raw)
     assert formatted.ends_with("...")
     assert formatted.contains("...: ")
-    assert wire.ABI_SCHEMA_HASH == 0x8D5A_2F43_AB74_0E28u64
+    assert wire.ABI_SCHEMA_HASH == 0x8548_9C13_272F_9C82u64
     assert marrow.is_compatible_sdk_schema_hash(0x67E8_573C_303F_5493u64)
 }
 

@@ -956,6 +956,7 @@ pub struct UiContext {
     priv prev_focus_order: Vec<str>
     priv tab_pending_dir: i8
     priv focus_id: u64
+    priv focus_owner_hash: u64
     priv drag_icon_drawn: bool
     priv slot_clicked_this_frame: bool
     priv double_click_consumed: bool
@@ -1190,6 +1191,7 @@ pub fn UiContext.new() -> UiContext {
         prev_focus_order: Vec.new<str>()
         tab_pending_dir: 0i8
         focus_id: 0u64
+        focus_owner_hash: 0u64
         drag_icon_drawn: false
         slot_clicked_this_frame: false
         double_click_consumed: false
@@ -1781,6 +1783,7 @@ pub fn begin_frame(
     ctx.focus_order.clear()
     ctx.tab_pending_dir = 0i8
     ctx.focus_id = 0u64
+    ctx.focus_owner_hash = 0u64
     ctx.capture_mouse = false
 
     let root_clip: marrow.Rect = marrow.Rect {
@@ -3008,10 +3011,12 @@ pub fn set_focus(mut ctx: UiContext, id: u64) {
     ctx.tab_pending_dir = 0i8
     if id == 0u64 {
         ctx.focus_id = 0u64
+        ctx.focus_owner_hash = 0u64
         ctx.focused_id = ""
         return
     }
     ctx.focus_id = id
+    ctx.focus_owner_hash = if ctx.owner_mod.len() > 0u64 { prim.id_hash_full(ctx.owner_mod) } else { 0u64 }
     if ctx.focused_id.len() > 0u64 && prim.id_hash_full(ctx.focused_id) != id {
         ctx.focused_id = ""
     }
@@ -3036,6 +3041,21 @@ pub fn focused_id(ctx: UiContext) -> u64 {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn matches_pending_focus(ctx: UiContext, full_id: str, raw_id: str) -> bool {
+    if ctx.focus_id == 0u64 {
+        return false
+    }
+    if prim.id_hash_full(full_id) == ctx.focus_id {
+        return true
+    }
+    if raw_id.len() > 0u64 && prim.id_hash_full(raw_id) == ctx.focus_id {
+        let cur_owner: u64 = if ctx.owner_mod.len() > 0u64 { prim.id_hash_full(ctx.owner_mod) } else { 0u64 }
+        return ctx.focus_owner_hash == cur_owner
+    }
+    false
+}
+
 /// Promotes a pending numeric focus target set via `set_focus` into `ctx.focused_id`
 /// when the qualified identifier for `id` hashes (`prim.id_hash_full`) to it.
 pub fn apply_pending_focus(mut ctx: UiContext, id: str) {
@@ -3043,7 +3063,7 @@ pub fn apply_pending_focus(mut ctx: UiContext, id: str) {
         return
     }
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    if prim.id_hash_full(full_id) == ctx.focus_id {
+    if matches_pending_focus(ctx, full_id, id) {
         ctx.focused_id = move full_id
         ctx.focus_id = 0u64
         ctx.tab_pending_dir = 0i8
@@ -4922,7 +4942,7 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: m
         ctx.capture_mouse = true
     }
     let has_id: bool = full_id.len() > 0u64
-    if has_id && ctx.focus_id != 0u64 && prim.id_hash_full(full_id) == ctx.focus_id {
+    if has_id && ctx.focus_id != 0u64 && matches_pending_focus(ctx, full_id, id) {
         ctx.focused_id = full_id.clone()
         ctx.focus_id = 0u64
         ctx.tab_pending_dir = 0i8
@@ -5659,7 +5679,7 @@ pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: ma
     let right_clicked: bool = hovered && ctx.mouse_right_clicked
     let double_clicked: bool = hovered && ctx.mouse_double_clicked
     let held: bool = hovered && ctx.mouse_down
-    if full_id.len() > 0u64 && ctx.focus_id != 0u64 && prim.id_hash_full(full_id) == ctx.focus_id {
+    if full_id.len() > 0u64 && ctx.focus_id != 0u64 && matches_pending_focus(ctx, full_id, id) {
         ctx.focused_id = full_id.clone()
         ctx.focus_id = 0u64
         ctx.tab_pending_dir = 0i8

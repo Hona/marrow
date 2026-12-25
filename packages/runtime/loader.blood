@@ -110,6 +110,8 @@ pub struct BmodSlot {
     pub ext_hooks_mask: u64
     /// Effective `abi_vtable.SVC_BIT_*` capability bitmask granted to this slot.
     pub granted_caps: u64
+    /// Most recent trap message recorded for this slot (empty when none).
+    pub last_trap_reason: str = ""
     /// Mod identifier hash (`xxh64(mod_id, 0)`) from `BmodHeader.mod_id_hash`.
     pub mod_id_hash: u64
     /// Backing `msys_dyn_*` slot index (`0..1023`) or `NO_DYN_SLOT`. Every reload moves the mod to
@@ -961,6 +963,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_sb_close_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
+    rt_screen_meta_clear_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -1021,6 +1024,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_world_query_close_slot(mut b_sl5[0u64], slot)
     rt_tp_clear_provider_cfg(mut b_sl5[0u64], slot)
     rt_hud_phase_clear_slot(mut b_sl5[0u64], slot)
+    rt_screen_meta_clear_slot(mut b_sl5[0u64], slot)
     rt_cache_drop_slot(slot)
 }
 
@@ -1050,6 +1054,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_tp_clear_provider_cfg(mut b_sl6[0u64], base_slot + i)
         rt_hud_phase_clear_slot(mut b_sl6[0u64], base_slot + i)
+        rt_screen_meta_clear_slot(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
     rt_cache_drop_slot_range(base_slot, lim)
@@ -1513,6 +1518,7 @@ pub fn record_slot_trap(mut ldr: BmodLoader, slot: u32, now_ns: u64, reason: str
         return false
     }
     ldr.slots[idx].trap_count += 1u32
+    ldr.slots[idx].last_trap_reason = reason.clone()
     ldr.total_traps += 1u64
     ldr.last_error = reason.clone()
 
@@ -4452,6 +4458,7 @@ priv fn loader_fill_event_from_frame(
         || hook_id == loader_hook_bit_id(wire.HOOK_SCREEN_MOUSE)
         || hook_id == loader_hook_bit_id(wire.HOOK_HUD_PHASE)
         || hook_id == loader_hook_bit_id(wire.HOOK_DEBUG_KEY)
+        || hook_id == loader_hook_bit_id(wire.HOOK_SCREEN_LIFECYCLE)
     {
         let ent: u64 = if bridge_player_entity != 0u64 {
             bridge_player_entity
@@ -4624,6 +4631,15 @@ priv fn svc_dispatch_core(
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let b_bx25: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl25: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx25)
+        if b_sl25[0u64].screen_meta.in_open_config && !b_sl25[0u64].is_server_hook {
+            let tgt: str = b_sl25[0u64].screen_meta.open_config_target.clone()
+            rt_box_put<HostBridge>(bh, move b_bx25)
+            return if tgt.len() == 0u64 {
+                svc_reply_u8(out_ptr, out_cap, 0u8)
+            } else {
+                svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, tgt)
+            }
+        }
         let frame_addr: u64 = b_sl25[0u64].frame_addr
         if frame_addr != 0u64 {
             let cur_hook: u16 = b_sl25[0u64].current_event.hook_id
@@ -4721,6 +4737,8 @@ priv fn svc_dispatch_core(
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_CORE_EVENT_HIT {
         svc_core_event_hit(bh, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_CORE_MOD_COUNT && op <= marrow.OP_CORE_MOD_UPDATE_INFO {
+        svc_dispatch_core_mod_meta(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8805,12 +8823,13 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_HOVERED_TOOLTIP
             || op == marrow.OP_UI_ADD_TOOLTIP_LINE
             || (op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM)
+            || is_ui_screen_meta_op(op)
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
             }
-            return if false {
-                abi_vtable.SVC_ERR_UNKNOWN_OP
+            return if is_ui_screen_meta_op(op) {
+                svc_dispatch_ui_screen_meta(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_HUD_PHASE_CONTEXT
                 || op == marrow.OP_UI_HUD_BARS
                 || op == marrow.OP_UI_SET_HUD_SUPPRESS
@@ -8867,7 +8886,7 @@ priv fn svc_dispatch_decoded(
                     rt_box_put<HostBridge>(bh, move b_bx78)
                     return abi_vtable.SVC_ERR_DENIED
                 }
-                let ok: bool = rtw_open_local_screen(mut b_sl78[0u64], raw_id.to_u16())
+                let ok: bool = rtw_open_local_screen_ex(mut b_sl78[0u64], mod_slot, raw_id.to_u16(), 0u32)
                 rt_box_put<HostBridge>(bh, move b_bx78)
                 svc_reply_bool(out_ptr, out_cap, ok)
             } else if op == marrow.OP_UI_CLOSE_LOCAL_SCREEN {

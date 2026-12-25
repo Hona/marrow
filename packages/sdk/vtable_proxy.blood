@@ -2376,7 +2376,7 @@ priv fn sim_sense_locked(
     let right_clicked: bool = if enabled { st.right_clicks.remove(id) } else { false }
     let double_clicked: bool = if enabled { st.double_clicks.remove(id) } else { false }
     let held: bool = hovered && (st.mouse_buttons & 1u32) != 0u32
-    if enabled && st.ui_focused_id != 0u64 && !id.is_empty() && prim.id_hash_full(id) == st.ui_focused_id {
+    if enabled && sim_focus_hash_matches(st.ui_focused_id, st.screen_meta.owner_mod, id) {
         st.focused_id = id.clone()
         st.ui_focused_id = 0u64
     }
@@ -2659,6 +2659,97 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, Option<EventHit>>(s, |mut st: SimState| -> Option<EventHit> {
             st.block_ops.event_hit
         })
+    }
+    fn mod_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if st.screen_meta.mod_count_override > 0u32 {
+                st.screen_meta.mod_count_override
+            } else if st.screen_meta.mod_ids.len() > 0u64 {
+                st.screen_meta.mod_ids.len().to_u32()
+            } else {
+                st.mods.len().to_u32()
+            }
+        })
+    }
+    fn self_mod_slot() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            st.screen_meta.self_slot
+        })
+    }
+    fn mod_catalog(mut out: [u8]) -> i64 {
+        let buf: Vec<u8> = std.sync.Shared.with_mutex<SimState, Vec<u8>>(s, |mut st: SimState| -> Vec<u8> {
+            st.screen_meta.mod_catalog_bytes.clone()
+        })
+        copy_probe_bytes(buf.view_of(), mut out)
+    }
+    fn mod_id(slot: u32, mut out: [u8]) -> i64 {
+        let found: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            match st.screen_meta.mod_ids.lookup(slot) {
+                .Some(v) => .Some(v.clone()),
+                .None => .None,
+            }
+        })
+        match found {
+            .Some(v) => copy_probe_bytes(v, mut out),
+            .None => -1i64,
+        }
+    }
+    fn mod_name(slot: u32, mut out: [u8]) -> i64 {
+        let found: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            match st.screen_meta.mod_names.lookup(slot) {
+                .Some(v) => .Some(v.clone()),
+                .None => match st.screen_meta.mod_ids.lookup(slot) {
+                    .Some(id) => .Some(id.clone()),
+                    .None => .None,
+                },
+            }
+        })
+        match found {
+            .Some(v) => copy_probe_bytes(v, mut out),
+            .None => -1i64,
+        }
+    }
+    fn mod_name_for_namespace(ns: str, mut out: [u8]) -> i64 {
+        if ns.is_empty() || ns.len() > MAX_MOD_ID_ARG_BYTES {
+            return -1i64
+        }
+        if ns == "minecraft" {
+            return copy_probe_bytes("Minecraft", mut out)
+        }
+        if ns == "marrow" {
+            return copy_probe_bytes("Marrow", mut out)
+        }
+        let key: str = ns.clone()
+        let found: Option<str> = std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            match st.screen_meta.namespace_names.lookup(key) {
+                .Some(v) => .Some(v.clone()),
+                .None => .None,
+            }
+        })
+        match found {
+            .Some(v) => copy_probe_bytes(v, mut out),
+            .None => -1i64,
+        }
+    }
+    fn mod_update_info(mod_id: str, min_channel: u8, mut out: [u8]) -> i64 {
+        if mod_id.is_empty() || mod_id.len() > MAX_MOD_ID_ARG_BYTES || min_channel > UPDATE_CHANNEL_RELEASE {
+            return -1i64
+        }
+        let key: str = mod_id.clone()
+        let enc: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            match st.screen_meta.mod_updates.lookup(key) {
+                .Some(info) => if info.available && info.channel >= min_channel {
+                    .Some(encode_mod_update_info(info))
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+        })
+        match enc {
+            .Some(b) => copy_probe_bytes(b.view_of(), mut out),
+            .None => -1i64,
+        }
     }
     fn service_exists(service_hash: u64) -> bool {
         if service_hash == 0u64 {
@@ -3348,7 +3439,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let clicked: bool = st.clicks.remove(id)
             let right_clicked: bool = st.right_clicks.remove(id)
             let double_clicked: bool = st.double_clicks.remove(id)
-            if st.ui_focused_id != 0u64 && !id.is_empty() && prim.id_hash_full(id) == st.ui_focused_id {
+            if sim_focus_hash_matches(st.ui_focused_id, st.screen_meta.owner_mod, id) {
                 st.focused_id = id.clone()
                 st.ui_focused_id = 0u64
             }
@@ -3593,7 +3684,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 st.focused_id = ""
             } else {
                 st.ui_focused_id = id
-                if !st.focused_id.is_empty() && prim.id_hash_full(st.focused_id) != id {
+                if !st.focused_id.is_empty() && !sim_focus_hash_matches(id, st.screen_meta.owner_mod, st.focused_id) {
                     st.focused_id = ""
                 }
             }
@@ -6134,7 +6225,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn open_local_screen(screen_id: u16) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            if screen_id == 0u16 || st.gui_screen_open || st.gui_screen_id != 0u32 {
+            if screen_id == 0u16 || screen_id >= 0xFF00u16 { return false }
+            let in_open_cfg: bool = match st.screen_meta.current_screen_event {
+                .Some(ev) => ev.kind == SCREEN_EVENT_OPEN_CONFIG,
+                .None => false,
+            }
+            if in_open_cfg && st.gui_screen_id != 0u32 {
+                if st.screen_meta.screen_stack.len() >= MAX_SCREEN_STACK_DEPTH { return false }
+                st.screen_meta.screen_stack.push(st.gui_screen_id)
+                st.focused_id = ""
+                st.ui_focused_id = 0u64
+                st.mouse_buttons = 0u32
+            } else if st.gui_screen_open || st.gui_screen_id != 0u32 {
                 return false
             }
             st.gui_screen_open = true
@@ -6148,9 +6250,26 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if !sim_screen_open(st) {
                 return false
             }
-            st.gui_screen_open = false
+            if st.screen_meta.screen_stack.len() > 0u64 {
+                let n: u64 = st.screen_meta.screen_stack.len()
+                let top: u32 = st.screen_meta.screen_stack[n - 1u64]
+                st.screen_meta.screen_stack.truncate(n - 1u64)
+                st.gui_screen_id = top
+                st.gui_screen_open = true
+                st.cursor_grabbed = false
+                st.focused_id = ""
+                st.ui_focused_id = 0u64
+                st.mouse_buttons = 0u32
+                return true
+            }
+            let restore_parent: bool = st.screen_meta.has_parent_screen
+            st.screen_meta.has_parent_screen = false
+            st.screen_meta.suspended_for_vanilla_child = false
+            st.screen_meta.accept_mod_drop = false
+            st.screen_meta.screen_flags = 0u32
+            st.gui_screen_open = restore_parent
             st.gui_screen_id = 0u32
-            st.cursor_grabbed = true
+            st.cursor_grabbed = !restore_parent
             st.menu_info = .None
             st.menu_slots.clear()
             st.menu_carried = stack_handle_empty()
@@ -7257,6 +7376,220 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 st.client_opt_sim_dist = clamped
             }
             true
+        })
+    }
+    fn open_local_screen_ex(screen_id: u16, flags: u32) -> bool {
+        if screen_id == 0u16 || screen_id >= 0xFF00u16 || (flags & (~SCREEN_FLAG_VALID_MASK)) != 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let in_open_cfg: bool = match st.screen_meta.current_screen_event {
+                .Some(ev) => ev.kind == SCREEN_EVENT_OPEN_CONFIG,
+                .None => false,
+            }
+            if st.gui_screen_id != 0u32 {
+                if !in_open_cfg || st.screen_meta.screen_stack.len() >= MAX_SCREEN_STACK_DEPTH {
+                    return false
+                }
+                st.screen_meta.screen_stack.push(st.gui_screen_id)
+                st.focused_id = ""
+                st.ui_focused_id = 0u64
+                st.mouse_buttons = 0u32
+            } else if st.gui_screen_open {
+                let allow: bool = (flags & SCREEN_FLAG_ALLOW_OVER_MENU) != 0u32
+                    && is_menu_screen_kind_allowed_over(st.screen_meta.vanilla_parent_screen)
+                if !allow {
+                    return false
+                }
+                st.screen_meta.has_parent_screen = true
+            }
+            st.gui_screen_open = true
+            st.gui_screen_id = screen_id.to_u32()
+            st.screen_meta.screen_flags = flags
+            st.cursor_grabbed = false
+            true
+        })
+    }
+    fn screen_event() -> Option<ScreenLifecycleEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<ScreenLifecycleEvent>>(s, |mut st: SimState| -> Option<ScreenLifecycleEvent> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            st.screen_meta.current_screen_event
+        })
+    }
+    fn replace_opening_screen(screen_id: u16, flags: u32) -> bool {
+        if screen_id == 0u16 || screen_id >= 0xFF00u16 || (flags & (~SCREEN_REPLACE_VALID_MASK)) != 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let .Some(ev) = st.screen_meta.current_screen_event else { return false }
+            if ev.kind != SCREEN_EVENT_OPEN_PRE || st.screen_meta.replaced_screen_id != 0u16 {
+                return false
+            }
+            st.screen_meta.replaced_screen_id = screen_id
+            st.screen_meta.replaced_screen_flags = flags
+            st.screen_meta.has_parent_screen = (flags & SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
+                && (ev.flags & SCREEN_EV_HAS_PARENT) != 0u32
+            st.gui_screen_open = true
+            st.gui_screen_id = screen_id.to_u32()
+            st.cursor_grabbed = false
+            true
+        })
+    }
+    fn open_mod_config(mod_id: str) -> i32 {
+        if mod_id.is_empty() || mod_id.len() > MAX_MOD_ID_ARG_BYTES {
+            return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+        }
+        let key: str = mod_id.clone()
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+            }
+            if st.screen_meta.screen_stack.len() >= MAX_SCREEN_STACK_DEPTH {
+                st.screen_meta.last_config_open_status = CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+                return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+            }
+            st.screen_meta.config_open_requests.push(key.clone())
+            if key == "minecraft" {
+                if !st.gui_screen_open || st.gui_screen_id == 0u32 {
+                    st.screen_meta.last_config_open_status = CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+                    return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+                }
+                st.screen_meta.opened_vanilla_screens.push(VANILLA_SCREEN_OPTIONS)
+                st.screen_meta.suspended_for_vanilla_child = true
+                st.screen_meta.last_config_open_status = CONFIG_OPEN_OK
+                return CONFIG_OPEN_OK
+            }
+            let rc: i32 = match st.screen_meta.config_open_results.lookup(key) {
+                .Some(v) => v,
+                .None => CONFIG_OPEN_UNKNOWN_MOD,
+            }
+            st.screen_meta.last_config_open_status = rc
+            rc
+        })
+    }
+    fn last_config_open_status() -> i32 {
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return CONFIG_OPEN_NONE }
+            st.screen_meta.last_config_open_status
+        })
+    }
+    fn is_screen_suspended() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            st.screen_meta.suspended_for_vanilla_child || st.screen_meta.screen_stack.len() > 0u64
+        })
+    }
+    fn set_menu_button(spec: MenuButtonSpec) -> bool {
+        if !is_valid_menu_button_spec(spec) {
+            return false
+        }
+        let copy: MenuButtonSpec = clone_menu_button_spec(spec)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.screen_meta.menu_buttons.len() {
+                if st.screen_meta.menu_buttons[i].id_hash == copy.id_hash {
+                    st.screen_meta.menu_buttons[i] = move copy
+                    return true
+                }
+                i += 1u64
+            }
+            if st.screen_meta.menu_buttons.len() >= 64u64 {
+                return false
+            }
+            st.screen_meta.menu_buttons.push(move copy)
+            true
+        })
+    }
+    fn clear_menu_button(id_hash: u64) -> bool {
+        if id_hash == 0u64 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.screen_meta.menu_buttons.len() {
+                if st.screen_meta.menu_buttons[i].id_hash == id_hash {
+                    try { let _ = st.screen_meta.menu_buttons.remove(i)? } catch { std.NotFound { .. } => () }
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+    }
+    fn poll_menu_action() -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            if st.screen_meta.pending_menu_actions.is_empty() {
+                return .None
+            }
+            try { .Some(st.screen_meta.pending_menu_actions.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+        })
+    }
+    fn set_title_version_suffix(suffix: str) -> bool {
+        if suffix.len() > MAX_TITLE_VERSION_SUFFIX_BYTES {
+            return false
+        }
+        let copy: str = suffix.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            st.screen_meta.title_version_suffix = move copy
+            true
+        })
+    }
+    fn confirm_open_url(url: str) -> bool {
+        if !is_valid_confirm_url(url) {
+            return false
+        }
+        let copy: str = url.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            st.screen_meta.confirmed_urls.push(move copy)
+            true
+        })
+    }
+    fn open_known_folder(kind: u8) -> bool {
+        if kind >= KNOWN_FOLDER_COUNT {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            st.screen_meta.opened_folders.push(kind)
+            true
+        })
+    }
+    fn open_vanilla_screen(kind: u8) -> bool {
+        if kind >= VANILLA_SCREEN_COUNT {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            st.screen_meta.opened_vanilla_screens.push(kind)
+            st.screen_meta.suspended_for_vanilla_child = true
+            true
+        })
+    }
+    fn set_accept_mod_drop(enabled: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            st.screen_meta.accept_mod_drop = enabled
+            true
+        })
+    }
+    fn request_cursor(kind: u8) {
+        if kind >= CURSOR_COUNT {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return }
+            st.screen_meta.requested_cursor = kind
         })
     }
     fn close_screen(_player_id: u32) -> bool {
@@ -10417,6 +10750,15 @@ pub fn sim_live_custom_tex_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -
 pub fn sim_terrain_region_submit_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
     std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
         st.terrain_region_submits.len().to_u32()
+    })
+}
+
+/// Installs (or clears) the simulated `HOOK_SCREEN_LIFECYCLE` event on `SimHost`.
+pub fn sim_set_screen_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<ScreenLifecycleEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.screen_meta.current_screen_event = ev
+        st.screen_meta.replaced_screen_id = 0u16
+        st.screen_meta.replaced_screen_flags = 0u32
     })
 }
 

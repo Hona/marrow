@@ -59,6 +59,20 @@ pub const OP_CORE_SERVICE_CALL: u32 = 0x001Au32
 pub const OP_CORE_SERVICE_SUBSCRIBE: u32 = 0x001Bu32
 /// Generated SDK vtable opcode for `OP_CORE_SERVICE_EMIT`.
 pub const OP_CORE_SERVICE_EMIT: u32 = 0x001Cu32
+/// Generated SDK vtable opcode for `OP_CORE_MOD_COUNT`.
+pub const OP_CORE_MOD_COUNT: u32 = 0x001Du32
+/// Generated SDK vtable opcode for `OP_CORE_SELF_MOD_SLOT`.
+pub const OP_CORE_SELF_MOD_SLOT: u32 = 0x001Eu32
+/// Generated SDK vtable opcode for `OP_CORE_MOD_CATALOG`.
+pub const OP_CORE_MOD_CATALOG: u32 = 0x001Fu32
+/// Generated SDK vtable opcode for `OP_CORE_MOD_ID`.
+pub const OP_CORE_MOD_ID: u32 = 0x0020u32
+/// Generated SDK vtable opcode for `OP_CORE_MOD_NAME`.
+pub const OP_CORE_MOD_NAME: u32 = 0x0021u32
+/// Generated SDK vtable opcode for `OP_CORE_MOD_NAME_FOR_NAMESPACE`.
+pub const OP_CORE_MOD_NAME_FOR_NAMESPACE: u32 = 0x0022u32
+/// Generated SDK vtable opcode for `OP_CORE_MOD_UPDATE_INFO`.
+pub const OP_CORE_MOD_UPDATE_INFO: u32 = 0x0023u32
 /// Generated SDK vtable opcode for `OP_INPUT_KEY_DOWN`.
 pub const OP_INPUT_KEY_DOWN: u32 = 0x0101u32
 /// Generated SDK vtable opcode for `OP_INPUT_MOUSE_POS`.
@@ -355,6 +369,36 @@ pub const OP_UI_DEBUG_TARGET: u32 = 0x0560u32
 pub const OP_UI_CLIENT_OPTION_INT_GET: u32 = 0x0561u32
 /// Generated SDK vtable opcode for `OP_UI_CLIENT_OPTION_INT_SET`.
 pub const OP_UI_CLIENT_OPTION_INT_SET: u32 = 0x0562u32
+/// Generated SDK vtable opcode for `OP_UI_OPEN_LOCAL_SCREEN_EX`.
+pub const OP_UI_OPEN_LOCAL_SCREEN_EX: u32 = 0x0563u32
+/// Generated SDK vtable opcode for `OP_UI_SCREEN_EVENT`.
+pub const OP_UI_SCREEN_EVENT: u32 = 0x0564u32
+/// Generated SDK vtable opcode for `OP_UI_REPLACE_OPENING_SCREEN`.
+pub const OP_UI_REPLACE_OPENING_SCREEN: u32 = 0x0565u32
+/// Generated SDK vtable opcode for `OP_UI_OPEN_MOD_CONFIG`.
+pub const OP_UI_OPEN_MOD_CONFIG: u32 = 0x0566u32
+/// Generated SDK vtable opcode for `OP_UI_LAST_CONFIG_OPEN_STATUS`.
+pub const OP_UI_LAST_CONFIG_OPEN_STATUS: u32 = 0x0567u32
+/// Generated SDK vtable opcode for `OP_UI_IS_SCREEN_SUSPENDED`.
+pub const OP_UI_IS_SCREEN_SUSPENDED: u32 = 0x0568u32
+/// Generated SDK vtable opcode for `OP_UI_SET_MENU_BUTTON`.
+pub const OP_UI_SET_MENU_BUTTON: u32 = 0x0569u32
+/// Generated SDK vtable opcode for `OP_UI_CLEAR_MENU_BUTTON`.
+pub const OP_UI_CLEAR_MENU_BUTTON: u32 = 0x056Au32
+/// Generated SDK vtable opcode for `OP_UI_POLL_MENU_ACTION`.
+pub const OP_UI_POLL_MENU_ACTION: u32 = 0x056Bu32
+/// Generated SDK vtable opcode for `OP_UI_SET_TITLE_VERSION_SUFFIX`.
+pub const OP_UI_SET_TITLE_VERSION_SUFFIX: u32 = 0x056Cu32
+/// Generated SDK vtable opcode for `OP_UI_CONFIRM_OPEN_URL`.
+pub const OP_UI_CONFIRM_OPEN_URL: u32 = 0x056Du32
+/// Generated SDK vtable opcode for `OP_UI_OPEN_KNOWN_FOLDER`.
+pub const OP_UI_OPEN_KNOWN_FOLDER: u32 = 0x056Eu32
+/// Generated SDK vtable opcode for `OP_UI_OPEN_VANILLA_SCREEN`.
+pub const OP_UI_OPEN_VANILLA_SCREEN: u32 = 0x056Fu32
+/// Generated SDK vtable opcode for `OP_UI_SET_ACCEPT_MOD_DROP`.
+pub const OP_UI_SET_ACCEPT_MOD_DROP: u32 = 0x0570u32
+/// Generated SDK vtable opcode for `OP_UI_REQUEST_CURSOR`.
+pub const OP_UI_REQUEST_CURSOR: u32 = 0x0571u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -943,17 +987,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 466u32
+pub const SDK_OP_COUNT: u32 = 488u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x816B15EEC8321C3Eu64
+pub const SDK_SCHEMA_HASH: u64 = 0x6406B20C1156427Du64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[28,25,3,18,4,98,45,108,76,5,14,13,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[35,25,3,18,4,113,45,108,76,5,14,13,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x6406B20C1156427Du64 => true,
         0x816B15EEC8321C3Eu64 => true,
         0x112A6D7A8D4407A0u64 => true,
         0x7238320CC1B8F9C1u64 => true,
@@ -1026,12 +1071,12 @@ pub fn op_local_index(op: u32) -> u32 {
 /// Returns the number of contiguous `1..=count` opcodes for `svc_id`, or `0` if unknown.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 28u32,
+        0u32 => 35u32,
         1u32 => 25u32,
         2u32 => 3u32,
         3u32 => 18u32,
         4u32 => 4u32,
-        5u32 => 98u32,
+        5u32 => 113u32,
         6u32 => 45u32,
         7u32 => 108u32,
         8u32 => 76u32,

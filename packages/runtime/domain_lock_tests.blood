@@ -345,6 +345,7 @@ test "domain_lock_hook_classification_and_reentry_guards" {
     assert rt_hook_domain(wire.HOOK_ITEM_TOOLTIP) == MRT_DOMAIN_CLIENT
     assert rt_hook_domain(wire.HOOK_BLOCK_ATTACK) == MRT_DOMAIN_SERVER
     assert rt_hook_domain(wire.HOOK_DEBUG_KEY) == MRT_DOMAIN_CLIENT
+    assert rt_hook_domain(wire.HOOK_SCREEN_LIFECYCLE) == MRT_DOMAIN_CLIENT
 
     assert rt_hook_domain(wire.HOOK_SERVER_TICK) == MRT_DOMAIN_SERVER
     assert rt_hook_domain(wire.HOOK_CHUNK_GEN) == MRT_DOMAIN_SERVER

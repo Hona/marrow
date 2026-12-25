@@ -1,0 +1,1079 @@
+namespace manifest
+
+// Canonical bounded binary codecs for:
+//   1. `MMET` v1 mod-catalog payload returned by `marrow.Core.mod_catalog`
+//      (12-byte header + per-record 40-byte fixed prefix + length-prefixed UTF-8 strings/lists).
+//   2. `MCAT` v1 `SECT_BIN_TABLES` subtable (`wire.FOURCC_MCAT = 0x5441_434D`), kept distinct
+//      from `wire.FOURCC_MMET` (the 48-byte `.clot` `ClotMeta` header). `MCAT` v1 wraps the
+//      `MMET` v1 payload plus cross-pack `provides_config_for` `(provider_id, target_id)` pairs.
+
+/// Little-endian magic of the `MMET` v1 `Core.mod_catalog` payload (`"MMET"`).
+pub const CATALOG_PAYLOAD_MAGIC: u32 = 0x5445_4D4Du32
+/// Supported `MMET` v1 `Core.mod_catalog` payload version.
+pub const CATALOG_PAYLOAD_VERSION: u16 = 1u16
+/// Little-endian magic of the `MCAT` v1 `SECT_BIN_TABLES` subtable (`"MCAT"`).
+pub const MCAT_MAGIC: u32 = wire.FOURCC_MCAT
+/// Supported `MCAT` v1 `SECT_BIN_TABLES` subtable version.
+pub const MCAT_VERSION: u16 = 1u16
+/// Maximum total `MMET`/`MCAT` v1 payload accepted by decoders (4 MiB).
+pub const CATALOG_MAX_BYTES: u64 = 4_194_304u64
+/// Maximum single UTF-8 string field length in `MMET`/`MCAT` v1 (16 KiB).
+pub const CATALOG_MAX_STR_BYTES: u64 = 16384u64
+/// Maximum entry count per repeated list field in one catalog record.
+pub const CATALOG_MAX_LIST_LEN: u32 = 256u32
+/// Maximum catalog records accepted or encoded in one payload.
+pub const CATALOG_MAX_MODS: u64 = 1024u64
+/// Maximum `provides_config_for` pairs inside one `MCAT` v1 subtable.
+pub const CATALOG_MAX_CFG_PROVIDERS: u32 = 1024u32
+/// Sentinel slot index for entries with no live runtime hook slot (such as `Library` or `Kit`).
+pub const CATALOG_NO_SLOT: u32 = 0xFFFF_FFFFu32
+
+/// `MMET` v1 catalog record flag: mod is enabled.
+pub const CATALOG_FLAG_ENABLED: u32 = 1u32 << 0u32
+/// `MMET` v1 catalog record flag: mod is quarantined by the trap firewall.
+pub const CATALOG_FLAG_QUARANTINED: u32 = 1u32 << 1u32
+/// `MMET` v1 catalog record flag: mod has an own or provided config screen.
+pub const CATALOG_FLAG_HAS_CONFIG: u32 = 1u32 << 2u32
+/// `MMET` v1 catalog record flag: mod allows host-mediated update checks.
+pub const CATALOG_FLAG_ALLOW_UPDATES: u32 = 1u32 << 3u32
+/// `MMET` v1 catalog record flag: entry represents a real loaded package (not a virtual parent).
+pub const CATALOG_FLAG_IS_REAL: u32 = 1u32 << 4u32
+
+/// Catalog badge bit: library or kit package.
+pub const CATALOG_BADGE_LIBRARY: u32 = 1u32 << 0u32
+/// Catalog badge bit: client-only package.
+pub const CATALOG_BADGE_CLIENT: u32 = 1u32 << 1u32
+/// Catalog badge bit: server-only package.
+pub const CATALOG_BADGE_SERVER: u32 = 1u32 << 2u32
+/// Catalog badge bit: deprecated package.
+pub const CATALOG_BADGE_DEPRECATED: u32 = 1u32 << 3u32
+/// Catalog badge bit: pinned by a root `.Pack` modpack manifest.
+pub const CATALOG_BADGE_MODPACK: u32 = 1u32 << 4u32
+/// Catalog badge bit: quarantined at runtime.
+pub const CATALOG_BADGE_QUARANTINED: u32 = 1u32 << 7u32
+/// Catalog badge bit: sideloaded outside the primary pack.
+pub const CATALOG_BADGE_SIDELOADED: u32 = 1u32 << 8u32
+
+/// Origin classification of a catalog entry.
+@derive(Copy, Eq)
+pub enum CatalogOrigin {
+    /// Built-in runtime or base-game entry (`0`).
+    Builtin
+    /// Mounted from the primary fused pack (`1`).
+    Pack
+    /// Sideloaded from an additional `.clot` (`2`).
+    Sideloaded
+    /// Synthetic virtual parent group (`3`).
+    VirtualParent
+}
+
+/// One person entry inside a `CatalogCreditGroup`.
+pub struct CatalogCreditPerson {
+    /// Display name.
+    pub name: str
+    /// Optional contact email (empty when omitted).
+    pub email: str
+    /// Optional homepage URL (empty when omitted).
+    pub homepage: str
+}
+
+/// Role-grouped credits list in a `CatalogRecord`.
+pub struct CatalogCreditGroup {
+    /// Role heading (for example `"Author"` or `"Contributor"`).
+    pub role: str
+    /// People listed under this role.
+    pub people: Vec<CatalogCreditPerson>
+}
+
+/// Optional virtual parent metadata attached to a `CatalogRecord`.
+pub struct CatalogDummyParent {
+    /// Virtual parent identifier.
+    pub id: str
+    /// Virtual parent display name.
+    pub name: str
+    /// Virtual parent description.
+    pub description: str
+    /// Optional VFS icon path.
+    pub icon_path: str
+    /// `CATALOG_BADGE_*` bitmask.
+    pub badges_mask: u32
+}
+
+/// Cross-pack config-screen provider mapping (`provider_id` provides config UI for `target_id`).
+pub struct CatalogConfigProvider {
+    /// Mod ID implementing `HOOK_SCREEN_LIFECYCLE` (`SCREEN_EVENT_OPEN_CONFIG`).
+    pub provider_id: str
+    /// Target mod ID whose config screen is provided.
+    pub target_id: str
+}
+
+/// Rich static-plus-live metadata record for one loaded mod, library, kit, or pack.
+pub struct CatalogRecord {
+    /// Runtime slot index, or `CATALOG_NO_SLOT` for zero-slot packages.
+    pub slot: u32
+    /// Execution side.
+    pub side: Side
+    /// Package classification.
+    pub kind: PkgKind
+    /// Load origin.
+    pub origin: CatalogOrigin
+    /// `CATALOG_FLAG_*` bitmask.
+    pub flags: u32
+    /// `CATALOG_BADGE_*` bitmask.
+    pub badges_mask: u32
+    /// Cumulative runtime traps observed on this slot.
+    pub traps: u32
+    /// Most recent dispatch duration in microseconds.
+    pub last_us: u32
+    /// Declared `manifest.CAP_*` capability bitmask (never `SVC_BIT_*`).
+    pub caps_mask: u64
+    /// Declared/active `HOOK_*` subscription bitmask.
+    pub hooks_mask: u64
+    /// Canonical package ID.
+    pub id: str
+    /// Human-readable display name.
+    pub name: str
+    /// Version string.
+    pub version: str
+    /// Short human-readable description.
+    pub description: str
+    /// Optional parent mod ID.
+    pub parent_id: str
+    /// Optional VFS icon path (for example `"assets/foo/icon.png"`).
+    pub icon_path: str
+    /// Optional homepage URL.
+    pub website: str
+    /// Optional issue tracker URL.
+    pub issues: str
+    /// Optional source repository URL.
+    pub source: str
+    /// Most recent trap reason string (empty when none).
+    pub trap_reason: str
+    /// Mod ID providing this entry's config screen when delegated (empty when self or none).
+    pub config_provider_id: str
+    /// SPDX license identifiers.
+    pub licenses: Vec<str>
+    /// Author display names.
+    pub authors: Vec<str>
+    /// Provided virtual API tokens.
+    pub provides: Vec<str>
+    /// Owned resource namespaces (for `Core.mod_name_for_namespace`).
+    pub namespaces: Vec<str>
+    /// Required dependencies.
+    pub deps: Vec<DepSpec>
+    /// Optional dependencies.
+    pub optional_deps: Vec<DepSpec>
+    /// Incompatible dependencies.
+    pub breaks: Vec<DepSpec>
+    /// Custom labeled links.
+    pub links: Vec<ModLinkSpec>
+    /// Role-grouped contributor credits.
+    pub credits: Vec<CatalogCreditGroup>
+    /// Optional virtual parent metadata.
+    pub dummy_parent: Option<CatalogDummyParent>
+}
+
+/// Decoded `MCAT` v1 `SECT_BIN_TABLES` subtable.
+pub struct McatTable {
+    /// Rich package metadata records.
+    pub records: Vec<CatalogRecord>
+    /// Declared `provides_config_for` mappings across all records in this table.
+    pub config_providers: Vec<CatalogConfigProvider>
+}
+
+/// Errors produced when decoding a malformed `MMET` v1 or `MCAT` v1 payload.
+@derive(Copy, Eq)
+pub enum CatalogError {
+    /// Leading 4-byte magic did not match.
+    BadMagic
+    /// Unsupported format version.
+    BadVersion
+    /// Input ended before a declared field finished.
+    Truncated
+    /// Input exceeded a size, record count, list count, or string limit.
+    LimitExceeded
+    /// A string field contained invalid UTF-8.
+    InvalidUtf8
+    /// An enum byte (`side`, `kind`, `origin`, or `dummy_parent` tag) was out of range.
+    InvalidEnum
+    /// Unexpected trailing bytes followed the final field.
+    TrailingBytes
+}
+
+/// Maps a manifest badge name (`"library"`, `"deprecated"`, `"modpack"`) to its `CATALOG_BADGE_*` bit.
+pub fn catalog_badge_bit(name: str) -> u32 {
+    if name == "library" {
+        CATALOG_BADGE_LIBRARY
+    } else if name == "deprecated" {
+        CATALOG_BADGE_DEPRECATED
+    } else if name == "modpack" {
+        CATALOG_BADGE_MODPACK
+    } else {
+        0u32
+    }
+}
+
+
+/// Encodes a `CatalogOrigin` to its canonical catalog byte.
+pub fn catalog_origin_to_u8(o: CatalogOrigin) -> u8 {
+    match o {
+        CatalogOrigin.Builtin => 0u8,
+        CatalogOrigin.Pack => 1u8,
+        CatalogOrigin.Sideloaded => 2u8,
+        CatalogOrigin.VirtualParent => 3u8,
+    }
+}
+
+/// Creates a minimal `CatalogRecord` with empty optional metadata.
+pub fn catalog_record_minimal(id: str, name: str, version: str) -> CatalogRecord {
+    let disp: str = if name.len() == 0u64 { id.clone() } else { name.clone() }
+    CatalogRecord {
+        slot: CATALOG_NO_SLOT,
+        side: Side.Both,
+        kind: PkgKind.Mod,
+        origin: CatalogOrigin.Pack,
+        flags: CATALOG_FLAG_ENABLED | CATALOG_FLAG_ALLOW_UPDATES | CATALOG_FLAG_IS_REAL,
+        badges_mask: 0u32,
+        traps: 0u32,
+        last_us: 0u32,
+        caps_mask: 0u64,
+        hooks_mask: 0u64,
+        id: id.clone(),
+        name: move disp,
+        version: version.clone(),
+        description: "",
+        parent_id: "",
+        icon_path: "",
+        website: "",
+        issues: "",
+        source: "",
+        trap_reason: "",
+        config_provider_id: "",
+        licenses: Vec.new<str>(),
+        authors: Vec.new<str>(),
+        provides: Vec.new<str>(),
+        namespaces: Vec.new<str>(),
+        deps: Vec.new<DepSpec>(),
+        optional_deps: Vec.new<DepSpec>(),
+        breaks: Vec.new<DepSpec>(),
+        links: Vec.new<ModLinkSpec>(),
+        credits: Vec.new<CatalogCreditGroup>(),
+        dummy_parent: .None,
+    }
+}
+
+/// Deep-clones a `CatalogRecord`.
+pub fn clone_catalog_record(r: CatalogRecord) -> CatalogRecord {
+    let links: Vec<ModLinkSpec> = Vec.with_capacity<ModLinkSpec>(r.links.len())
+    let li: u64 = 0u64
+    while li < r.links.len() {
+        links.push(ModLinkSpec { key: r.links[li].key.clone(), url: r.links[li].url.clone() })
+        li += 1u64
+    }
+    let credits: Vec<CatalogCreditGroup> = Vec.with_capacity<CatalogCreditGroup>(r.credits.len())
+    let ci: u64 = 0u64
+    while ci < r.credits.len() {
+        let people: Vec<CatalogCreditPerson> = Vec.with_capacity<CatalogCreditPerson>(r.credits[ci].people.len())
+        let pi: u64 = 0u64
+        while pi < r.credits[ci].people.len() {
+            people.push(CatalogCreditPerson {
+                name: r.credits[ci].people[pi].name.clone(),
+                email: r.credits[ci].people[pi].email.clone(),
+                homepage: r.credits[ci].people[pi].homepage.clone(),
+            })
+            pi += 1u64
+        }
+        credits.push(CatalogCreditGroup { role: r.credits[ci].role.clone(), people: move people })
+        ci += 1u64
+    }
+    let dp: Option<CatalogDummyParent> = match r.dummy_parent {
+        .None => .None,
+        .Some(p) => .Some(CatalogDummyParent {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            description: p.description.clone(),
+            icon_path: p.icon_path.clone(),
+            badges_mask: p.badges_mask,
+        }),
+    }
+    CatalogRecord {
+        slot: r.slot,
+        side: r.side,
+        kind: r.kind,
+        origin: r.origin,
+        flags: r.flags,
+        badges_mask: r.badges_mask,
+        traps: r.traps,
+        last_us: r.last_us,
+        caps_mask: r.caps_mask,
+        hooks_mask: r.hooks_mask,
+        id: r.id.clone(),
+        name: r.name.clone(),
+        version: r.version.clone(),
+        description: r.description.clone(),
+        parent_id: r.parent_id.clone(),
+        icon_path: r.icon_path.clone(),
+        website: r.website.clone(),
+        issues: r.issues.clone(),
+        source: r.source.clone(),
+        trap_reason: r.trap_reason.clone(),
+        config_provider_id: r.config_provider_id.clone(),
+        licenses: clone_str_vec(r.licenses),
+        authors: clone_str_vec(r.authors),
+        provides: clone_str_vec(r.provides),
+        namespaces: clone_str_vec(r.namespaces),
+        deps: clone_dep_vec(r.deps),
+        optional_deps: clone_dep_vec(r.optional_deps),
+        breaks: clone_dep_vec(r.breaks),
+        links: move links,
+        credits: move credits,
+        dummy_parent: move dp,
+    }
+}
+
+priv fn push_unique_str(mut out: Vec<str>, val: str) {
+    if val.len() == 0u64 || out.len() >= CATALOG_MAX_LIST_LEN.to_u64() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == val {
+            return
+        }
+        i += 1u64
+    }
+    out.push(val.clone())
+}
+
+/// Builds a `CatalogRecord` from a parsed `ModManifest` plus optional discovered asset/content
+/// namespaces and whether the entry is pinned by a root `.Pack` manifest.
+pub fn catalog_record_from_manifest(
+    m: ModManifest,
+    slot: u32,
+    extra_namespaces: [str],
+    in_modpack: bool,
+) -> CatalogRecord {
+    let flags: u32 = CATALOG_FLAG_ENABLED | CATALOG_FLAG_IS_REAL
+    if m.has_config_screen {
+        flags = flags | CATALOG_FLAG_HAS_CONFIG
+    }
+    if m.update_checker {
+        flags = flags | CATALOG_FLAG_ALLOW_UPDATES
+    }
+    let badges: u32 = 0u32
+    if m.kind is PkgKind.Library || m.kind is PkgKind.Kit {
+        badges = badges | CATALOG_BADGE_LIBRARY
+    }
+    if m.kind is PkgKind.Pack || in_modpack {
+        badges = badges | CATALOG_BADGE_MODPACK
+    }
+    let bi: u64 = 0u64
+    while bi < m.badges.len() {
+        badges = badges | catalog_badge_bit(m.badges[bi])
+        bi += 1u64
+    }
+    let licenses: Vec<str> = Vec.new<str>()
+    if m.license.len() > 0u64 {
+        licenses.push(m.license.clone())
+    }
+    let namespaces: Vec<str> = Vec.new<str>()
+    let ni: u64 = 0u64
+    while ni < m.namespaces.len() {
+        push_unique_str(mut namespaces, m.namespaces[ni])
+        ni += 1u64
+    }
+    if namespaces.len() == 0u64 {
+        let ei: u64 = 0u64
+        while ei < extra_namespaces.len() {
+            let ns: str = extra_namespaces[ei]
+            if ns != "minecraft" && ns != "c" && ns != "marrow" {
+                push_unique_str(mut namespaces, ns)
+            }
+            ei += 1u64
+        }
+        push_unique_str(mut namespaces, m.id)
+    }
+    let credits: Vec<CatalogCreditGroup> = Vec.new<CatalogCreditGroup>()
+    let ci: u64 = 0u64
+    while ci < m.contributors.len() {
+        let c: view CreditSpec = m.contributors[ci]
+        let role: str = if c.role.len() == 0u64 { "Contributor" } else { c.role.clone() }
+        let found: i64 = -1i64
+        let gi: u64 = 0u64
+        while gi < credits.len() {
+            if credits[gi].role == role {
+                found = gi.to_i64()
+                break
+            }
+            gi += 1u64
+        }
+        let person: CatalogCreditPerson = CatalogCreditPerson {
+            name: c.name.clone(),
+            email: c.email.clone(),
+            homepage: c.homepage.clone(),
+        }
+        if found >= 0i64 {
+            credits[found.to_u64()].people.push(move person)
+        } else {
+            let ppl: Vec<CatalogCreditPerson> = Vec.new<CatalogCreditPerson>()
+            ppl.push(move person)
+            credits.push(CatalogCreditGroup { role: move role, people: move ppl })
+        }
+        ci += 1u64
+    }
+    let parent_id: str = m.parent.clone()
+    let dp: Option<CatalogDummyParent> = match m.parent_meta {
+        .None => .None,
+        .Some(pm) => {
+            if parent_id.len() == 0u64 {
+                parent_id = pm.id.clone()
+            }
+            let pb: u32 = 0u32
+            let pbi: u64 = 0u64
+            while pbi < pm.badges.len() {
+                pb = pb | catalog_badge_bit(pm.badges[pbi])
+                pbi += 1u64
+            }
+            .Some(CatalogDummyParent {
+                id: pm.id.clone(),
+                name: if pm.name.len() == 0u64 { pm.id.clone() } else { pm.name.clone() },
+                description: pm.description.clone(),
+                icon_path: pm.icon.clone(),
+                badges_mask: pb,
+            })
+        },
+    }
+    let links: Vec<ModLinkSpec> = Vec.with_capacity<ModLinkSpec>(m.links.len())
+    let li: u64 = 0u64
+    while li < m.links.len() {
+        links.push(ModLinkSpec { key: m.links[li].key.clone(), url: m.links[li].url.clone() })
+        li += 1u64
+    }
+    let disp: str = if m.name.len() == 0u64 { m.id.clone() } else { m.name.clone() }
+    CatalogRecord {
+        slot: slot,
+        side: m.side,
+        kind: m.kind,
+        origin: CatalogOrigin.Pack,
+        flags: flags,
+        badges_mask: badges,
+        traps: 0u32,
+        last_us: 0u32,
+        caps_mask: m.caps_mask & CAP_VALID_MASK,
+        hooks_mask: m.hooks_mask & HOOK_VALID_MASK,
+        id: m.id.clone(),
+        name: move disp,
+        version: m.version.clone(),
+        description: m.description.clone(),
+        parent_id: move parent_id,
+        icon_path: m.icon.clone(),
+        website: m.homepage.clone(),
+        issues: m.issues.clone(),
+        source: m.repo.clone(),
+        trap_reason: "",
+        config_provider_id: "",
+        licenses: move licenses,
+        authors: clone_str_vec(m.authors),
+        provides: clone_str_vec(m.provides),
+        namespaces: move namespaces,
+        deps: clone_dep_vec(m.deps),
+        optional_deps: clone_dep_vec(m.optional_deps),
+        breaks: clone_dep_vec(m.breaks),
+        links: move links,
+        credits: move credits,
+        dummy_parent: move dp,
+    }
+}
+
+/// Applies `providers` onto `records` with second priority behind a mod's own config screen.
+pub fn resolve_catalog_config_providers(mut records: Vec<CatalogRecord>, providers: [CatalogConfigProvider]) {
+    let pi: u64 = 0u64
+    while pi < providers.len() {
+        let prov_id: str = providers[pi].provider_id
+        let tgt_id: str = providers[pi].target_id
+        // Require the provider to exist in `records` and be enabled & non-quarantined.
+        let prov_ok: bool = false
+        let si: u64 = 0u64
+        while si < records.len() {
+            if records[si].id == prov_id {
+                let f: u32 = records[si].flags
+                if (f & CATALOG_FLAG_ENABLED) != 0u32 && (f & CATALOG_FLAG_QUARANTINED) == 0u32 {
+                    prov_ok = true
+                }
+                break
+            }
+            si += 1u64
+        }
+        if prov_ok {
+            let ri: u64 = 0u64
+            while ri < records.len() {
+                if records[ri].id == tgt_id {
+                    let has_own: bool = (records[ri].flags & CATALOG_FLAG_HAS_CONFIG) != 0u32
+                        && records[ri].config_provider_id.len() == 0u64
+                    if !has_own && records[ri].config_provider_id.len() == 0u64 {
+                        records[ri].flags = records[ri].flags | CATALOG_FLAG_HAS_CONFIG
+                        records[ri].config_provider_id = prov_id.clone()
+                    }
+                    break
+                }
+                ri += 1u64
+            }
+        }
+        pi += 1u64
+    }
+}
+
+priv fn cat_w_str(mut w: prim.ByteWriter, s: str) {
+    let raw: [u8] = s
+    let n: u64 = if raw.len() > CATALOG_MAX_STR_BYTES {
+        let lim: u64 = CATALOG_MAX_STR_BYTES
+        while lim > 0u64 && (raw[lim] & 0xC0u8) == 0x80u8 {
+            lim -= 1u64
+        }
+        lim
+    } else {
+        raw.len()
+    }
+    w.push_u32_le(n.to_u32())
+    if n > 0u64 {
+        w.push_bytes(raw[0u64..n])
+    }
+}
+
+priv fn cat_w_str_list(mut w: prim.ByteWriter, xs: [str]) {
+    let n: u64 = if xs.len() > CATALOG_MAX_LIST_LEN.to_u64() { CATALOG_MAX_LIST_LEN.to_u64() } else { xs.len() }
+    w.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        cat_w_str(mut w, xs[i])
+        i += 1u64
+    }
+}
+
+priv fn cat_w_dep_list(mut w: prim.ByteWriter, xs: [DepSpec]) {
+    let n: u64 = if xs.len() > CATALOG_MAX_LIST_LEN.to_u64() { CATALOG_MAX_LIST_LEN.to_u64() } else { xs.len() }
+    w.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        cat_w_str(mut w, xs[i].id)
+        cat_w_str(mut w, xs[i].req)
+        i += 1u64
+    }
+}
+
+/// Encodes `records` into the canonical little-endian `MMET` v1 `Core.mod_catalog` payload.
+pub fn encode_mod_catalog_v1(records: [CatalogRecord]) -> Vec<u8> {
+    let n: u64 = if records.len() > CATALOG_MAX_MODS { CATALOG_MAX_MODS } else { records.len() }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(16u64 + n * 160u64)
+    w.push_u32_le(CATALOG_PAYLOAD_MAGIC)
+    w.push_u16_le(CATALOG_PAYLOAD_VERSION)
+    w.push_u16_le(0u16)
+    w.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let m: view CatalogRecord = records[i]
+        w.push_u32_le(m.slot)
+        w.push_u8(side_to_u8(m.side))
+        w.push_u8(pkg_kind_to_u8(m.kind))
+        w.push_u8(catalog_origin_to_u8(m.origin))
+        w.push_u8(0u8)
+        w.push_u32_le(m.flags)
+        w.push_u32_le(m.badges_mask)
+        w.push_u32_le(m.traps)
+        w.push_u32_le(m.last_us)
+        w.push_u64_le(m.caps_mask)
+        w.push_u64_le(m.hooks_mask)
+        cat_w_str(mut w, m.id)
+        cat_w_str(mut w, m.name)
+        cat_w_str(mut w, m.version)
+        cat_w_str(mut w, m.description)
+        cat_w_str(mut w, m.parent_id)
+        cat_w_str(mut w, m.icon_path)
+        cat_w_str(mut w, m.website)
+        cat_w_str(mut w, m.issues)
+        cat_w_str(mut w, m.source)
+        cat_w_str(mut w, m.trap_reason)
+        cat_w_str(mut w, m.config_provider_id)
+        cat_w_str_list(mut w, m.licenses.view_of())
+        cat_w_str_list(mut w, m.authors.view_of())
+        cat_w_str_list(mut w, m.provides.view_of())
+        cat_w_str_list(mut w, m.namespaces.view_of())
+        cat_w_dep_list(mut w, m.deps.view_of())
+        cat_w_dep_list(mut w, m.optional_deps.view_of())
+        cat_w_dep_list(mut w, m.breaks.view_of())
+        let ln: u64 = if m.links.len() > CATALOG_MAX_LIST_LEN.to_u64() { CATALOG_MAX_LIST_LEN.to_u64() } else { m.links.len() }
+        w.push_u32_le(ln.to_u32())
+        let li: u64 = 0u64
+        while li < ln {
+            cat_w_str(mut w, m.links[li].key)
+            cat_w_str(mut w, m.links[li].url)
+            li += 1u64
+        }
+        let cn: u64 = if m.credits.len() > CATALOG_MAX_LIST_LEN.to_u64() { CATALOG_MAX_LIST_LEN.to_u64() } else { m.credits.len() }
+        w.push_u32_le(cn.to_u32())
+        let ci: u64 = 0u64
+        while ci < cn {
+            cat_w_str(mut w, m.credits[ci].role)
+            let pn: u64 = if m.credits[ci].people.len() > CATALOG_MAX_LIST_LEN.to_u64() { CATALOG_MAX_LIST_LEN.to_u64() } else { m.credits[ci].people.len() }
+            w.push_u32_le(pn.to_u32())
+            let pi: u64 = 0u64
+            while pi < pn {
+                cat_w_str(mut w, m.credits[ci].people[pi].name)
+                cat_w_str(mut w, m.credits[ci].people[pi].email)
+                cat_w_str(mut w, m.credits[ci].people[pi].homepage)
+                pi += 1u64
+            }
+            ci += 1u64
+        }
+        match m.dummy_parent {
+            .None => w.push_u8(0u8),
+            .Some(dp) => {
+                w.push_u8(1u8)
+                cat_w_str(mut w, dp.id)
+                cat_w_str(mut w, dp.name)
+                cat_w_str(mut w, dp.description)
+                cat_w_str(mut w, dp.icon_path)
+                w.push_u32_le(dp.badges_mask)
+            },
+        }
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+priv fn cat_r_str(mut r: prim.ByteReader) -> Result<str, CatalogError> {
+    let .Some(len_u32) = r.read_u32_le() else { return .Err(.Truncated) }
+    let len: u64 = len_u32.to_u64()
+    if len > CATALOG_MAX_STR_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    let .Some(sl) = r.take(len) else { return .Err(.Truncated) }
+    try {
+        .Ok(std.text.from_utf8_slice(sl)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn cat_r_str_list(mut r: prim.ByteReader) -> Result<Vec<str>, CatalogError> {
+    let .Some(cnt) = r.read_u32_le() else { return .Err(.Truncated) }
+    if cnt > CATALOG_MAX_LIST_LEN {
+        return .Err(.LimitExceeded)
+    }
+    if r.remaining() < cnt.to_u64() * 4u64 {
+        return .Err(.Truncated)
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(cnt.to_u64())
+    let i: u32 = 0u32
+    while i < cnt {
+        match cat_r_str(mut r) {
+            .Ok(s) => out.push(move s),
+            .Err(e) => return .Err(e),
+        }
+        i += 1u32
+    }
+    .Ok(move out)
+}
+
+priv fn cat_r_dep_list(mut r: prim.ByteReader) -> Result<Vec<DepSpec>, CatalogError> {
+    let .Some(cnt) = r.read_u32_le() else { return .Err(.Truncated) }
+    if cnt > CATALOG_MAX_LIST_LEN {
+        return .Err(.LimitExceeded)
+    }
+    if r.remaining() < cnt.to_u64() * 8u64 {
+        return .Err(.Truncated)
+    }
+    let out: Vec<DepSpec> = Vec.with_capacity<DepSpec>(cnt.to_u64())
+    let i: u32 = 0u32
+    while i < cnt {
+        let id: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let req: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        out.push(DepSpec { id: move id, req: move req })
+        i += 1u32
+    }
+    .Ok(move out)
+}
+
+/// Strictly decodes and validates an `MMET` v1 `Core.mod_catalog` payload (fail-closed, bounded).
+pub fn decode_mod_catalog_v1(raw: [u8]) -> Result<Vec<CatalogRecord>, CatalogError> {
+    if raw.len() > CATALOG_MAX_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    if raw.len() < 12u64 {
+        return .Err(.Truncated)
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(magic) = r.read_u32_le() else { return .Err(.Truncated) }
+    if magic != CATALOG_PAYLOAD_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let .Some(ver) = r.read_u16_le() else { return .Err(.Truncated) }
+    if ver != CATALOG_PAYLOAD_VERSION {
+        return .Err(.BadVersion)
+    }
+    let .Some(_reserved) = r.read_u16_le() else { return .Err(.Truncated) }
+    let .Some(count) = r.read_u32_le() else { return .Err(.Truncated) }
+    if count.to_u64() > CATALOG_MAX_MODS {
+        return .Err(.LimitExceeded)
+    }
+    if r.remaining() < count.to_u64() * 121u64 {
+        return .Err(.Truncated)
+    }
+    let out: Vec<CatalogRecord> = Vec.with_capacity<CatalogRecord>(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let .Some(slot) = r.read_u32_le() else { return .Err(.Truncated) }
+        let .Some(sb) = r.read_u8() else { return .Err(.Truncated) }
+        let .Some(kb) = r.read_u8() else { return .Err(.Truncated) }
+        let .Some(ob) = r.read_u8() else { return .Err(.Truncated) }
+        let .Some(_pad) = r.read_u8() else { return .Err(.Truncated) }
+        let side: Side = match sb {
+            0u8 => Side.Client,
+            1u8 => Side.Server,
+            2u8 => Side.Both,
+            _ => return .Err(.InvalidEnum),
+        }
+        let kind: PkgKind = match kb {
+            0u8 => PkgKind.Mod,
+            1u8 => PkgKind.Library,
+            2u8 => PkgKind.Kit,
+            3u8 => PkgKind.Pack,
+            _ => return .Err(.InvalidEnum),
+        }
+        let origin: CatalogOrigin = match ob {
+            0u8 => CatalogOrigin.Builtin,
+            1u8 => CatalogOrigin.Pack,
+            2u8 => CatalogOrigin.Sideloaded,
+            3u8 => CatalogOrigin.VirtualParent,
+            _ => return .Err(.InvalidEnum),
+        }
+        let .Some(flags) = r.read_u32_le() else { return .Err(.Truncated) }
+        let .Some(badges_mask) = r.read_u32_le() else { return .Err(.Truncated) }
+        let .Some(traps) = r.read_u32_le() else { return .Err(.Truncated) }
+        let .Some(last_us) = r.read_u32_le() else { return .Err(.Truncated) }
+        let .Some(caps_mask) = r.read_u64_le() else { return .Err(.Truncated) }
+        let .Some(hooks_mask) = r.read_u64_le() else { return .Err(.Truncated) }
+
+        let id: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let name: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let version: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let description: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let parent_id: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let icon_path: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let website: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let issues: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let source: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let trap_reason: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let config_provider_id: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+        let licenses: Vec<str> = match cat_r_str_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let authors: Vec<str> = match cat_r_str_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let provides: Vec<str> = match cat_r_str_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let namespaces: Vec<str> = match cat_r_str_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let deps: Vec<DepSpec> = match cat_r_dep_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let optional_deps: Vec<DepSpec> = match cat_r_dep_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let breaks: Vec<DepSpec> = match cat_r_dep_list(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+        let .Some(ln) = r.read_u32_le() else { return .Err(.Truncated) }
+        if ln > CATALOG_MAX_LIST_LEN { return .Err(.LimitExceeded) }
+        if r.remaining() < ln.to_u64() * 8u64 { return .Err(.Truncated) }
+        let links: Vec<ModLinkSpec> = Vec.with_capacity<ModLinkSpec>(ln.to_u64())
+        let li: u32 = 0u32
+        while li < ln {
+            let lk: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let lu: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            links.push(ModLinkSpec { key: move lk, url: move lu })
+            li += 1u32
+        }
+
+        let .Some(cn) = r.read_u32_le() else { return .Err(.Truncated) }
+        if cn > CATALOG_MAX_LIST_LEN { return .Err(.LimitExceeded) }
+        if r.remaining() < cn.to_u64() * 8u64 { return .Err(.Truncated) }
+        let credits: Vec<CatalogCreditGroup> = Vec.with_capacity<CatalogCreditGroup>(cn.to_u64())
+        let ci: u32 = 0u32
+        while ci < cn {
+            let role: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(pn) = r.read_u32_le() else { return .Err(.Truncated) }
+            if pn > CATALOG_MAX_LIST_LEN { return .Err(.LimitExceeded) }
+            if r.remaining() < pn.to_u64() * 12u64 { return .Err(.Truncated) }
+            let people: Vec<CatalogCreditPerson> = Vec.with_capacity<CatalogCreditPerson>(pn.to_u64())
+            let pi: u32 = 0u32
+            while pi < pn {
+                let pname: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let pemail: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let phome: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                people.push(CatalogCreditPerson { name: move pname, email: move pemail, homepage: move phome })
+                pi += 1u32
+            }
+            credits.push(CatalogCreditGroup { role: move role, people: move people })
+            ci += 1u32
+        }
+
+        let .Some(dp_tag) = r.read_u8() else { return .Err(.Truncated) }
+        let dummy_parent: Option<CatalogDummyParent> = if dp_tag == 0u8 {
+            .None
+        } else if dp_tag == 1u8 {
+            let did: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let dname: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let ddesc: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let dicon: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(dbadges) = r.read_u32_le() else { return .Err(.Truncated) }
+            .Some(CatalogDummyParent {
+                id: move did,
+                name: move dname,
+                description: move ddesc,
+                icon_path: move dicon,
+                badges_mask: dbadges,
+            })
+        } else {
+            return .Err(.InvalidEnum)
+        }
+
+        out.push(CatalogRecord {
+            slot: slot,
+            side: side,
+            kind: kind,
+            origin: origin,
+            flags: flags,
+            badges_mask: badges_mask,
+            traps: traps,
+            last_us: last_us,
+            caps_mask: caps_mask,
+            hooks_mask: hooks_mask,
+            id: move id,
+            name: move name,
+            version: move version,
+            description: move description,
+            parent_id: move parent_id,
+            icon_path: move icon_path,
+            website: move website,
+            issues: move issues,
+            source: move source,
+            trap_reason: move trap_reason,
+            config_provider_id: move config_provider_id,
+            licenses: move licenses,
+            authors: move authors,
+            provides: move provides,
+            namespaces: move namespaces,
+            deps: move deps,
+            optional_deps: move optional_deps,
+            breaks: move breaks,
+            links: move links,
+            credits: move credits,
+            dummy_parent: move dummy_parent,
+        })
+        i += 1u32
+    }
+    if r.remaining() != 0u64 {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(move out)
+}
+
+/// Encodes an `MCAT` v1 `SECT_BIN_TABLES` subtable (wrapping `MMET` v1 records plus
+/// `provides_config_for` mappings).
+pub fn encode_mcat_v1(records: [CatalogRecord], providers: [CatalogConfigProvider]) -> Vec<u8> {
+    let inner: Vec<u8> = encode_mod_catalog_v1(records)
+    let pn: u64 = if providers.len() > CATALOG_MAX_CFG_PROVIDERS.to_u64() {
+        CATALOG_MAX_CFG_PROVIDERS.to_u64()
+    } else {
+        providers.len()
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(16u64 + inner.len() + pn * 32u64)
+    w.push_u32_le(MCAT_MAGIC)
+    w.push_u16_le(MCAT_VERSION)
+    w.push_u16_le(0u16)
+    w.push_u32_le(inner.len().to_u32())
+    w.push_bytes(inner.view_of())
+    w.push_u32_le(pn.to_u32())
+    let i: u64 = 0u64
+    while i < pn {
+        cat_w_str(mut w, providers[i].provider_id)
+        cat_w_str(mut w, providers[i].target_id)
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+/// Strictly decodes and validates an `MCAT` v1 `SECT_BIN_TABLES` subtable.
+pub fn decode_mcat_v1(raw: [u8]) -> Result<McatTable, CatalogError> {
+    if raw.len() > CATALOG_MAX_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    if raw.len() < 16u64 {
+        return .Err(.Truncated)
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(magic) = r.read_u32_le() else { return .Err(.Truncated) }
+    if magic != MCAT_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let .Some(ver) = r.read_u16_le() else { return .Err(.Truncated) }
+    if ver != MCAT_VERSION {
+        return .Err(.BadVersion)
+    }
+    let .Some(rsv) = r.read_u16_le() else { return .Err(.Truncated) }
+    if rsv != 0u16 {
+        return .Err(.BadVersion)
+    }
+    let .Some(inner_len) = r.read_u32_le() else { return .Err(.Truncated) }
+    let .Some(inner) = r.take(inner_len.to_u64()) else { return .Err(.Truncated) }
+    let records: Vec<CatalogRecord> = match decode_mod_catalog_v1(inner) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(pn) = r.read_u32_le() else { return .Err(.Truncated) }
+    if pn > CATALOG_MAX_CFG_PROVIDERS {
+        return .Err(.LimitExceeded)
+    }
+    if r.remaining() < pn.to_u64() * 8u64 {
+        return .Err(.Truncated)
+    }
+    let providers: Vec<CatalogConfigProvider> = Vec.with_capacity<CatalogConfigProvider>(pn.to_u64())
+    let i: u32 = 0u32
+    while i < pn {
+        let pid: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let tid: str = match cat_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        providers.push(CatalogConfigProvider { provider_id: move pid, target_id: move tid })
+        i += 1u32
+    }
+    if r.remaining() != 0u64 {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(McatTable { records: move records, config_providers: move providers })
+}
+
+/// Returns `true` when `raw` is a strictly valid `MCAT` v1 `SECT_BIN_TABLES` subtable.
+pub fn verify_mcat_v1(raw: [u8]) -> bool {
+    decode_mcat_v1(raw) is .Ok { .. }
+}
+
+/// Merges `incoming` into `dst` (first-wins by `id` for records; deduplicates provider pairs).
+pub fn merge_mcat_into(mut dst: McatTable, incoming: McatTable) {
+    let i: u64 = 0u64
+    while i < incoming.records.len() {
+        let rid: str = incoming.records[i].id
+        if rid.len() > 0u64 && dst.records.len() < CATALOG_MAX_MODS {
+            let dup: bool = false
+            let j: u64 = 0u64
+            while j < dst.records.len() {
+                if dst.records[j].id == rid {
+                    dup = true
+                    break
+                }
+                j += 1u64
+            }
+            if !dup {
+                dst.records.push(clone_catalog_record(incoming.records[i]))
+            }
+        }
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < incoming.config_providers.len() {
+        let pid: str = incoming.config_providers[pi].provider_id
+        let tid: str = incoming.config_providers[pi].target_id
+        if pid.len() > 0u64 && tid.len() > 0u64 && dst.config_providers.len() < CATALOG_MAX_CFG_PROVIDERS.to_u64() {
+            let dup: bool = false
+            let j: u64 = 0u64
+            while j < dst.config_providers.len() {
+                if dst.config_providers[j].provider_id == pid && dst.config_providers[j].target_id == tid {
+                    dup = true
+                    break
+                }
+                j += 1u64
+            }
+            if !dup {
+                dst.config_providers.push(CatalogConfigProvider {
+                    provider_id: pid.clone(),
+                    target_id: tid.clone(),
+                })
+            }
+        }
+        pi += 1u64
+    }
+}
+
+test "manifest rich metadata parses, clones, and round-trips through MCAT v1 and MMET v1" {
+    let src: str = "Mod {\n  id: \"demo_mod\"\n  name: \"Demo Mod\"\n  version: \"1.2.3\"\n  side: .Client\n  mc: [\"26.4.1\"]\n  caps: [.Hud, .Input]\n  hooks: [.Init, .ScreenLifecycle]\n  license: \"MIT\"\n  authors: [\"Alice\"]\n  repo: \"https://example.com/repo\"\n  description: \"A demo mod.\"\n  icon: \"assets/demo_ns/icon.png\"\n  homepage: \"https://example.com\"\n  issues: \"https://example.com/issues\"\n  parent: Parent { id: \"suite\", name: \"Demo Suite\", description: \"Parent\", icon: \"assets/suite/icon.png\", badges: [\"library\"] }\n  badges: [\"deprecated\"]\n  links: [Link { key: \"modmenu.discord\", url: \"https://discord.gg/example\" }, (\"wiki\", \"https://example.com/wiki\")]\n  contributors: [\"Bob\", Credit { name: \"Carol\", role: \"Artist\", email: \"carol@example.com\", homepage: \"https://example.com/carol\" }]\n  update_checker: false\n  has_config_screen: true\n  provides_config_for: [\"helper_lib\"]\n  namespaces: [\"demo_ns\"]\n}\n"
+    let m: ModManifest = parse_manifest(src)?
+    let mc: ModManifest = clone_manifest(m)
+    assert mc.description == "A demo mod."
+    assert mc.icon == "assets/demo_ns/icon.png"
+    assert mc.homepage == "https://example.com"
+    assert mc.issues == "https://example.com/issues"
+    assert mc.parent == "suite"
+    assert mc.parent_meta is .Some(_)
+    assert mc.badges.len() == 1u64 && mc.badges[0u64] == "deprecated"
+    assert mc.links.len() == 2u64 && mc.links[1u64].key == "wiki"
+    assert mc.contributors.len() == 2u64 && mc.contributors[1u64].role == "Artist"
+    assert !mc.update_checker
+    assert mc.has_config_screen
+    assert mc.provides_config_for.len() == 1u64 && mc.provides_config_for[0u64] == "helper_lib"
+    assert mc.namespaces.len() == 1u64 && mc.namespaces[0u64] == "demo_ns"
+
+    let r0: CatalogRecord = catalog_record_from_manifest(mc, 0u32, ["ignored_ns"], true)
+    assert (r0.flags & CATALOG_FLAG_HAS_CONFIG) != 0u32
+    assert (r0.flags & CATALOG_FLAG_ALLOW_UPDATES) == 0u32
+    assert (r0.badges_mask & (CATALOG_BADGE_DEPRECATED | CATALOG_BADGE_MODPACK)) == (CATALOG_BADGE_DEPRECATED | CATALOG_BADGE_MODPACK)
+    assert r0.caps_mask == (CAP_HUD | CAP_INPUT)
+    assert r0.namespaces.len() == 1u64 && r0.namespaces[0u64] == "demo_ns"
+
+    let r1: CatalogRecord = catalog_record_minimal("helper_lib", "Helper Lib", "0.1.0")
+    r1.kind = PkgKind.Library
+    let recs: Vec<CatalogRecord> = [move r0, move r1]
+    let provs: Vec<CatalogConfigProvider> = [CatalogConfigProvider { provider_id: "demo_mod", target_id: "helper_lib" }]
+    let encoded: Vec<u8> = encode_mcat_v1(recs.view_of(), provs.view_of())
+    assert verify_mcat_v1(encoded.view_of())
+    let .Ok(dec) = decode_mcat_v1(encoded.view_of()) else { assert false; return }
+    assert dec.records.len() == 2u64
+    assert dec.config_providers.len() == 1u64
+    assert dec.records[0u64].credits.len() == 2u64
+    assert dec.records[0u64].dummy_parent is .Some(_)
+
+    let merged_recs: Vec<CatalogRecord> = move dec.records
+    resolve_catalog_config_providers(mut merged_recs, dec.config_providers.view_of())
+    assert (merged_recs[1u64].flags & CATALOG_FLAG_HAS_CONFIG) != 0u32
+    assert merged_recs[1u64].config_provider_id == "demo_mod"
+    assert merged_recs[0u64].config_provider_id == ""
+
+    // Fail-closed checks: bad magic, truncated, trailing byte, invalid enum.
+    let bad_magic: Vec<u8> = encoded.clone()
+    bad_magic[0u64] = 0u8
+    assert decode_mcat_v1(bad_magic.view_of()) is .Err(.BadMagic)
+    assert decode_mcat_v1(encoded.view_of()[0u64..10u64]) is .Err(.Truncated)
+    let trailing: Vec<u8> = encoded.clone()
+    trailing.push(0u8)
+    assert decode_mcat_v1(trailing.view_of()) is .Err(.TrailingBytes)
+
+    let mmet: Vec<u8> = encode_mod_catalog_v1(merged_recs.view_of())
+    assert decode_mod_catalog_v1(mmet.view_of()) is .Ok(_)
+    let bad_side: Vec<u8> = mmet.clone()
+    bad_side[16u64] = 9u8
+    assert decode_mod_catalog_v1(bad_side.view_of()) is .Err(.InvalidEnum)
+    assert decode_mod_catalog_v1(mmet.view_of()[0u64..(mmet.len() - 1u64)]) is .Err(.Truncated)
+}
+
+test "manifest rejects invalid has_config_screen, provides_config_for, and badge values" {
+    // Missing .ScreenLifecycle hook.
+    let bad1: bool = try {
+        let _ = parse_manifest("Mod { id: \"a\", version: \"1.0.0\", side: .Client, caps: [.Hud], has_config_screen: true }")?
+        false
+    } catch { _ => true }
+    assert bad1
+    // Server-only mod cannot declare has_config_screen.
+    let bad2: bool = try {
+        let _ = parse_manifest("Mod { id: \"a\", version: \"1.0.0\", side: .Server, caps: [.Hud], hooks: [.ScreenLifecycle], has_config_screen: true }")?
+        false
+    } catch { _ => true }
+    assert bad2
+    // Unknown badge rejected.
+    let bad3: bool = try {
+        let _ = parse_manifest("Mod { id: \"a\", version: \"1.0.0\", badges: [\"bogus\"] }")?
+        false
+    } catch { _ => true }
+    assert bad3
+    // Bare string parent accepted.
+    let ok_p: ModManifest = parse_manifest("Mod { id: \"child\", version: \"1.0.0\", parent: \"parent_mod\" }")?
+    assert ok_p.parent == "parent_mod" && ok_p.parent_meta is .None
+}

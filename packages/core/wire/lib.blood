@@ -10,7 +10,7 @@ namespace wire
 // ---------------------------------------------------------------------------
 
 /// Deterministic XXH64 fingerprint of the Marrow ABI layout (must match Java `HostAbi.ABI_SCHEMA_HASH`).
-pub const ABI_SCHEMA_HASH: u64 = 0x8D5A2F43AB740E28u64
+pub const ABI_SCHEMA_HASH: u64 = 0x85489C13272F9C82u64
 
 /// Canonical Marrow Core/SDK/CLI SemVer string (single source of truth; see `site/docs/specs/VERSIONING.md`).
 pub const MARROW_VERSION: str = "0.3.7"
@@ -26,6 +26,10 @@ pub const MMET_FORMAT_VERSION: u32 = 1u32
 
 /// Fixed header byte size of an `MMET` v1 subtable (followed by `marrow_ver_len` UTF-8 bytes).
 pub const MMET_HEADER_BYTES: u64 = 48u64
+/// Little-endian FourCC for the rich mod-catalog subtable in `SECT_BIN_TABLES` (`"MCAT"`, distinct from `FOURCC_MMET`).
+pub const FOURCC_MCAT: u32 = 0x5441_434Du32
+/// Format version of the `MCAT` subtable (`1`).
+pub const MCAT_FORMAT_VERSION: u16 = 1u16
 
 // ---------------------------------------------------------------------------
 // Additive network channel wire constants (MPS1 / MCS1 / MXR1)
@@ -1286,7 +1290,7 @@ pub const OUT_MENU_CONTINUE: u32 = 1u32 << 14u32
 // ---------------------------------------------------------------------------
 
 /// Number of active canonical `HOOK_*` bits (`0..53`: `0..39` core, `40..44` Vessel, `45` client command, `46` screen mouse, `47` HUD phase, `48` XP orb, `49` block attack, `50` item tooltip, `51` living death, `52` entity interact, `53` debug key).
-pub const HOOK_ACTIVE_COUNT: u64 = 55u64
+pub const HOOK_ACTIVE_COUNT: u64 = 56u64
 
 /// Total number of hook dispatch table slots in `.clot` `SECT_HOOK_TABLES` (`0..63`).
 pub const HOOK_SLOT_COUNT: u64 = 64u64
@@ -1454,6 +1458,9 @@ pub const HOOK_DEBUG_KEY: u64 = 1u64 << 53u64
 
 /// Server hook fired before entity spawns (natural, chunk-gen, spawner, utility, reinforcement, trial spawner, EntityType.spawn, phantom, patrol, village siege; bit `54`); set `OUT_CANCEL_EVENT` (requires `.WorldWrite`) to veto.
 pub const HOOK_ENTITY_SPAWN: u64 = 1u64 << 54u64
+
+/// Client hook fired for screen lifecycle events (`OPEN_PRE`, `INIT_POST`, `OPEN_CONFIG`, `CLOSE`, bit `55`).
+pub const HOOK_SCREEN_LIFECYCLE: u64 = 1u64 << 55u64
 
 // ---------------------------------------------------------------------------
 // EventRecord.kind discriminants (EventRing, 1..23)
@@ -3261,13 +3268,14 @@ test "checks core ABI constants and HostFrame layout" {
     assert HOOK_ITEM_TOOLTIP == (1u64 << 50u64)
     assert HOOK_DEBUG_KEY == (1u64 << 53u64)
     assert HOOK_ENTITY_SPAWN == (1u64 << 54u64)
-    assert HOOK_ACTIVE_COUNT == 55u64 && HOOK_SLOT_COUNT == 64u64
+    assert HOOK_SCREEN_LIFECYCLE == (1u64 << 55u64)
+    assert HOOK_ACTIVE_COUNT == 56u64 && HOOK_SLOT_COUNT == 64u64
     assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16 && EV_LOOT_ROLL == 23u16
     assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16
     assert CMD_STORAGE_TRANSFER == 24u16 && CMD_SELECT_HOTBAR == 25u16
     assert CMD_SET_PLAYER_SLOT == 26u16 && CMD_MARK_SECTION_DIRTY == 31u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
-    assert ABI_SCHEMA_HASH == 0x8D5A2F43AB740E28u64
+    assert ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64 && QUERY_SHADER_PACK_META == 16u64 && QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
     assert SHADER_PACK_META_BYTES == 16u64 && MC_ENTITY_UNMAPPED == 0u16
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
@@ -4298,6 +4306,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     assert HOOK_ENTITY_SPAWN == (1u64 << 54u64)
     assert (seen_hooks & HOOK_ENTITY_SPAWN) == 0u64
     seen_hooks = seen_hooks | HOOK_ENTITY_SPAWN
+    assert HOOK_SCREEN_LIFECYCLE == (1u64 << 55u64)
+    assert (seen_hooks & HOOK_SCREEN_LIFECYCLE) == 0u64
+    seen_hooks = seen_hooks | HOOK_SCREEN_LIFECYCLE
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
     let outs: [u32; 13] = [
