@@ -1336,6 +1336,7 @@ public final class HostCoreRuntime {
     private volatile McntDefs.EntityDef[] entityDefs = new McntDefs.EntityDef[0];
     private volatile McntDefs.EffectDef[] effectDefs = new McntDefs.EffectDef[0];
     private volatile McntDefs.SoundDef[] soundDefs = new McntDefs.SoundDef[0];
+    private volatile McntDefs.ParticleDef[] particleDefs = new McntDefs.ParticleDef[0];
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
     private volatile Map<Integer, McntDefs.ItemMeta> itemMetaByDefId = Collections.emptyMap();
@@ -4069,6 +4070,7 @@ public final class HostCoreRuntime {
             this.entityDefs = new McntDefs.EntityDef[0];
             this.effectDefs = new McntDefs.EffectDef[0];
             this.soundDefs = new McntDefs.SoundDef[0];
+            this.particleDefs = new McntDefs.ParticleDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
@@ -4167,6 +4169,19 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_SOUND_PARSE_FAIL", "Failed parsing MCNT sound table: " + e.getMessage());
         }
+        try {
+            McntDefs.ParticleDef[] prevParticles = this.particleDefs;
+            McntDefs.ParticleDef[] decodedParticles = McntDefs.parseParticles(mcntRaw, prevParticles.length);
+            if (prevParticles.length == 0) {
+                this.particleDefs = decodedParticles;
+            } else if (decodedParticles.length > 0) {
+                McntDefs.ParticleDef[] merged = java.util.Arrays.copyOf(prevParticles, prevParticles.length + decodedParticles.length);
+                System.arraycopy(decodedParticles, 0, merged, prevParticles.length, decodedParticles.length);
+                this.particleDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_PARTICLE_PARSE_FAIL", "Failed parsing MCNT particle table: " + e.getMessage());
+        }
         if (decodedTabs != null) {
             for (int i = 0; i < decodedTabs.length; i++) {
                 McntDefs.CreativeTabDef td = decodedTabs[i];
@@ -4242,6 +4257,7 @@ public final class HostCoreRuntime {
         this.entityDefs = new McntDefs.EntityDef[0];
         this.effectDefs = new McntDefs.EffectDef[0];
         this.soundDefs = new McntDefs.SoundDef[0];
+        this.particleDefs = new McntDefs.ParticleDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
@@ -5845,6 +5861,124 @@ public final class HostCoreRuntime {
     ) {
         return (dispatchCombatDamageRaw(attackerId, victimId, weaponHash, amount, flags)
             & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    /** {@code HF_COMBAT_LOOT_FLAGS} bit: {@code DamageSource.isDirect()} is {@code true}. */
+    public static final int COMBAT_FLAG_DIRECT = 1 << 0;
+    /** {@code HF_COMBAT_LOOT_FLAGS} bit: damage source is tagged {@code #minecraft:is_projectile}. */
+    public static final int COMBAT_FLAG_PROJECTILE = 1 << 1;
+    /** {@code HF_COMBAT_LOOT_FLAGS} bit: direct player attack had pre-reset strength scale {@code > 0.8f}. */
+    public static final int COMBAT_FLAG_FULL_STRENGTH = 1 << 2;
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_COMBAT_DAMAGE} and returns the modified non-negative damage
+     * amount read from {@link HostAbi#HF_COMBAT_LOOT_OUT_AMT}, or {@code -1.0f} when a mod
+     * cancelled the event ({@link HostAbi#OUT_CANCEL_EVENT}).
+     */
+    public float dispatchCombatDamageAmount(
+        long attackerId,
+        long victimId,
+        long weaponHash,
+        float amount,
+        int flags
+    ) {
+        float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
+        if (shutdownDone) {
+            return safeAmount;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if ((activeHooksMask & HostAbi.HOOK_COMBAT_DAMAGE) == 0L) {
+            return safeAmount;
+        }
+        int out;
+        float outAmt = safeAmount;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null) {
+                return safeAmount;
+            }
+            try {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, weaponHash);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
+                out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
+                if (out >= 0) {
+                    float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
+                    outAmt = Float.isFinite(rawOut) && rawOut > 0.0f ? rawOut : 0.0f;
+                }
+            } finally {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+            }
+        }
+        drainServerCommandsForActor(attackerId);
+        if (out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0) {
+            return -1.0f;
+        }
+        return outAmt;
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_EFFECT_TICK} for one {@code TBL_EFFECT} tick on the server
+     * thread, saving and restoring the shared combat/loot mailbox fields. Returns {@code true}
+     * when a subscribed mod cancelled the tick ({@link HostAbi#OUT_CANCEL_EVENT}).
+     */
+    public boolean dispatchEffectTick(
+        long entityId,
+        long effectHash,
+        int effectDefId,
+        int amplifier,
+        int dim,
+        long pos64
+    ) {
+        if (shutdownDone) {
+            return false;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if (!initialized || (activeHooksMask & HostAbi.HOOK_EFFECT_TICK) == 0L) {
+            return false;
+        }
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & HostAbi.HOOK_EFFECT_TICK) == 0L) {
+                return false;
+            }
+            long prevActor = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+            long prevTarget = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+            long prevHash = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+            long prevPos64 = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+            byte prevFlags = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS);
+            short prevTicks = frame.getShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD);
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            try {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, entityId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, entityId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, effectHash);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, pos64);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (amplifier & 0xFF));
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) (effectDefId & 0xFFFF));
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dim);
+                out = dispatchIfActive(HostAbi.HOOK_EFFECT_TICK);
+            } finally {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTarget);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, prevHash);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, prevFlags);
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, prevTicks);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+            }
+        }
+        drainServerCommandsForActor(entityId);
+        return out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
     int dispatchCombatDamageRaw(
@@ -9626,6 +9760,7 @@ public final class HostCoreRuntime {
     public McntDefs.EntityDef[] entityDefs() { return entityDefs.clone(); }
     public McntDefs.EffectDef[] effectDefs() { return effectDefs.clone(); }
     public McntDefs.SoundDef[] soundDefs() { return soundDefs.clone(); }
+    public McntDefs.ParticleDef[] particleDefs() { return particleDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
     /** Returns a copy of decoded {@code MCNT} {@code TBL_KEYBIND} definitions. */
     public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }

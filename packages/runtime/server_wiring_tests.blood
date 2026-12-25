@@ -202,3 +202,168 @@ test "rtw_redstone_get evicts oldest watched position past RT_REDSTONE_MAX_WATCH
         assert b.redstone_watch_order.len() == 0u64 && b.redstone_watch_head == 0u64
     }
 }
+
+test "HOOK_EFFECT_TICK is a frame event hook and decodes mailbox into EventContext" {
+    assert rt_is_frame_event_hook(wire.HOOK_EFFECT_TICK)
+    let frame: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+    let eid: u64 = 0x0001_0000_0000_002Au64
+    let eff_hash: u64 = std.hash.xxh64("farmersdelight:comfort", 0u64)
+    let pos64: u64 = (12u64 << 38u64) | (7u64 << 12u64) | 65u64
+    wire.put_i32_le(mut frame.view_of_mut(), wire.HF_DIMENSION_ID, -1i32)
+    wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, eid)
+    wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_TARGET, eid)
+    wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_HASH, eff_hash)
+    wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64)
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = 2u8
+    wire.put_u16_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_TICKS_HELD, 5u16)
+
+    let ctx: marrow.EventContext = rt_event_from_frame(frame.view_of(), wire.HOOK_EFFECT_TICK, 0u64)
+    assert ctx.player_id == 0x2Au32
+    assert ctx.block_hash == eid
+    assert ctx.item_hash == eff_hash
+    assert ctx.flags == 2u32
+    assert ctx.block_state_id == 5u32
+    assert ctx.dim == -1i32 && ctx.x == 12i32 && ctx.y == 65i32 && ctx.z == 7i32
+}
+
+test "live apply_damage allows 0.0f32 hurt while rejecting negative and NaN" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))
+        assert sc != 0u64
+        defer RtC.mrt_free(sc)
+        dual_ring_init(sc, 4096u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.server_cmd = sc
+        let pl: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(42u64, 1u64, 2u64, "Alex")
+        assert world_mirror.upsert_player(mut b0.world_mirror.players, pl)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let target: ai.EntityId = ai.EntityId { bits: 42u64 }
+        let dt: u64 = std.hash.xxh64("minecraft:thrown", 0u64)
+        let ev0: marrow.DamageEvent = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.apply_damage(target, dt, 0.0f32, ai.ENTITY_NULL)
+        }
+        assert !ev0.cancelled && ev0.amount == 0.0f32
+        let ev_neg: marrow.DamageEvent = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.apply_damage(target, dt, -1.0f32, ai.ENTITY_NULL)
+        }
+        assert ev_neg.cancelled
+        let ev_nan: marrow.DamageEvent = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.apply_damage(target, dt, std.f32.NAN, ai.ENTITY_NULL)
+        }
+        assert ev_nan.cancelled
+
+        let buf: [u8; 64] = [0u8; 64]
+        let .Some((op, _f, len)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op == wire.CMD_APPLY_DAMAGE && len == 24u64
+        assert wire.get_u32_le(buf, 0u64) == 42u32
+        assert wire.get_u32_le(buf, 4u64) == 0.0f32.to_bits()
+        assert wire.get_u64_le(buf, 8u64) == dt
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
+    }
+}
+
+test "live storage_transfer clamps VCAT max_stack, resolves folded id28 meta_id, and rejects META_ID_INVALID" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))
+        assert sc != 0u64
+        defer RtC.mrt_free(sc)
+        dual_ring_init(sc, 4096u64)
+
+        let pearl_id: str = "minecraft:ender_pearl"
+        let sword_id: str = "minecraft:diamond_sword"
+        let pearl_h: u64 = std.hash.xxh64(pearl_id, 0u64)
+        let sword_h: u64 = std.hash.xxh64(sword_id, 0u64)
+
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pb: [u8] = pearl_id
+        body.push_byte(0u8)
+        body.push_byte(16u8)
+        body.push_u16_le(pb.len().to_u16())
+        body.push_u16_le(0u16)
+        body.push_u16_le(0u16)
+        body.push_u32_le(0u32)
+        body.push_u64_le(pearl_h)
+        body.push_bytes(pb)
+        let sb: [u8] = sword_id
+        body.push_byte(0u8)
+        body.push_byte(1u8)
+        body.push_u16_le(sb.len().to_u16())
+        body.push_u16_le(0u16)
+        body.push_u16_le(0u16)
+        body.push_u32_le(1561u32)
+        body.push_u64_le(sword_h)
+        body.push_bytes(sb)
+        let total: u64 = RT_VCAT_HEADER_BYTES + body.len()
+        let vcat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+        vcat.push_u32_le(RT_VCAT_MAGIC)
+        vcat.push_u16_le(1u16)
+        vcat.push_u16_le(0u16)
+        vcat.push_u32_le(2u32)
+        vcat.push_u32_le(total.to_u32())
+        vcat.push_bytes(body.view_of())
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.server_cmd = sc
+        b0.config.insert(RT_VCAT_CFG_KEY.clone(), lt_f1_hex_encode(vcat.view_of()))
+
+        // 1-slot empty chest with generic emptyCap = 64.
+        let empty_slots: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut b0.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, 1u32, empty_slots)
+        // 1-slot empty chest for folded id28 enchanted sword.
+        assert world_mirror.set_port(mut b0.world_mirror.ports, 0i32, 2i32, 64i32, 1i32, world_mirror.FACE_NONE, 1u32, empty_slots)
+
+        // Ender pearl insert of 64 clamps to VCAT max_stack = 16.
+        let r_pearl: marrow.TransferResult = rtw_storage_transfer(
+            mut b0, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP,
+            resource.ResourceKey { bits: pearl_h }, 64i64, false,
+        )
+        assert r_pearl.moved == 16i64 && r_pearl.remaining == 48i64
+        // Second insert in same tick sees eff_cap == 16 == amount -> 0 moved.
+        let r_pearl2: marrow.TransferResult = rtw_storage_transfer(
+            mut b0, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP,
+            resource.ResourceKey { bits: pearl_h }, 4i64, false,
+        )
+        assert r_pearl2.moved == 0i64
+
+        // Folded id28 enchanted diamond sword (meta_id = 0x8000_0007) clamps to 1 and resolves canonical hash + name.
+        let sword_id28: u32 = rtw_fold_resource_id28(sword_h)
+        let k_sword_bad: resource.ResourceKey = resource.key_new(.Item, sword_id28, RT_META_ID_INVALID)
+        assert rtw_storage_transfer(mut b0, 0i32, 2i32, 64i32, 1i32, world_mirror.FACE_UP, k_sword_bad, 1i64, false).moved == 0i64
+
+        let k_sword: resource.ResourceKey = resource.key_new(.Item, sword_id28, 0x8000_0007u32)
+        let r_sw: marrow.TransferResult = rtw_storage_transfer(
+            mut b0, 0i32, 2i32, 64i32, 1i32, world_mirror.FACE_UP, k_sword, 5i64, false,
+        )
+        assert r_sw.moved == 1i64 && r_sw.remaining == 4i64
+        let .Some(sw_slot) = world_mirror.get_port_slot(b0.world_mirror.ports, 0i32, 2i32, 64i32, 1i32, world_mirror.FACE_NONE, 0u16) else {
+            assert false; return
+        }
+        assert sw_slot.resource_hash == sword_h && sw_slot.meta_id == 0x8000_0007u32 && sw_slot.amount == 1i64
+
+        // Extract using the same folded id28 + meta_id succeeds; wrong meta_id (0) returns 0.
+        assert rtw_storage_transfer(mut b0, 0i32, 2i32, 64i32, 1i32, world_mirror.FACE_UP, resource.ResourceKey { bits: sword_h }, -1i64, false).moved == 0i64
+        assert rtw_storage_transfer(mut b0, 0i32, 2i32, 64i32, 1i32, world_mirror.FACE_UP, k_sword, -1i64, false).moved == -1i64
+
+        // Verify emitted CMD_STORAGE_TRANSFER for the sword carries "minecraft:diamond_sword" and meta_id.
+        let buf: [u8; 256] = [0u8; 256]
+        let _p_cmd = dual_ring_cmd_pop(sc, mut buf)
+        let .Some((op_s, _fs, len_s)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op_s == wire.CMD_STORAGE_TRANSFER
+        let id_len: u64 = wire.get_u16_le(buf, 18u64).to_u64()
+        assert len_s == 40u64 + id_len
+        assert wire.get_u32_le(buf, 20u64) == 0x8000_0007u32
+        assert wire.get_i64_le(buf, 24u64) == 1i64
+        assert bytes_to_str(buf[40u64..40u64 + id_len]) == sword_id
+    }
+}

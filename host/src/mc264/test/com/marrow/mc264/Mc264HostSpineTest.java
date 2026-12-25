@@ -134,6 +134,7 @@ public final class Mc264HostSpineTest {
         static void runAll() throws Exception {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
+            Runner.testMarrowMobEffectAndParticleHandles();
 
             // 1. Verify VirtualPackV2 standalone 26.4.1 defaults match live 26.4.1 registries 1:1.
             Set<String> expectedDirs = new LinkedHashSet<>();
@@ -397,6 +398,30 @@ public final class Mc264HostSpineTest {
             testMarrowPackResourcesKnownPackVersion();
             testOnServerCustomPayloadRejectsNullPlayer();
             testPlainChatScreenClassification();
+        }
+
+        private static void testMarrowMobEffectAndParticleHandles() {
+            McntDefs.EffectDef comfort = new McntDefs.EffectDef(
+                1, "farmersdelight:comfort", Xxh64.hash("farmersdelight:comfort"),
+                0, 0, 0xDDF3F5FF, McntDefs.EFF_BENEFICIAL, false, 80, 0);
+            MarrowMobEffect me = new MarrowMobEffect(comfort);
+            check(me.getColor() == 0x00DDF3F5, "MarrowMobEffect converts RGBA8 to RGB24");
+            check(me.isBeneficial() && !me.isInstantaneous(), "MarrowMobEffect beneficial non-instant");
+            check(me.shouldApplyEffectTickThisTick(80, 0) && !me.shouldApplyEffectTickThisTick(79, 0),
+                "MarrowMobEffect honors tickInterval=80");
+
+            McntDefs.EffectDef passive = new McntDefs.EffectDef(
+                2, "demo:passive", 2L, 0, 0, 0x112233FF, McntDefs.EFF_NEUTRAL, false, 0, 0);
+            check(!new MarrowMobEffect(passive).shouldApplyEffectTickThisTick(20, 0),
+                "MarrowMobEffect tickInterval=0 does not tick");
+
+            McntDefs.EffectDef instant = new McntDefs.EffectDef(
+                3, "demo:zap", 3L, 0, 0, 0xFF0000FF, McntDefs.EFF_HARMFUL, true, 0, 0);
+            MarrowMobEffect mi = new MarrowMobEffect(instant);
+            check(mi.isInstantaneous() && mi.shouldApplyEffectTickThisTick(1, 0),
+                "MarrowMobEffect instant ticks when duration >= 1");
+
+            check(Mc264Particles.handlesReady(), "Mc264Particles resolved ParticleResources handles");
         }
 
         private static void testPlainChatScreenClassification() {

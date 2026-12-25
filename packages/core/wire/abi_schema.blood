@@ -2032,7 +2032,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 33u8, "HOOK_ENTITY_TICK", "", "on_entity_tick", .Server, ABI_CAP_WORLD_WRITE, .Wired, "EntityWorld AI and projectile tick hook.")
     as_push_h(mut h, 34u8, "HOOK_COMBAT_DAMAGE", "", "on_combat_damage", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Five-stage combat damage pipeline hook using HF_COMBAT_LOOT_MAILBOX.")
     as_push_h(mut h, 35u8, "HOOK_ITEM_ACTION", "", "on_item_action", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Tool, bow, or item action hook using HF_COMBAT_LOOT_MAILBOX.")
-    as_push_h(mut h, 36u8, "HOOK_EFFECT_TICK", "", "on_effect_tick", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Status effect tick hook.")
+    as_push_h(mut h, 36u8, "HOOK_EFFECT_TICK", "", "on_effect_tick", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Status effect tick hook.")
     as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
     as_push_h(mut h, 38u8, "HOOK_CONFIG_RELOAD", "", "on_config_reload", .Shared, ABI_CAP_NONE, .Wired, "Live configuration sync reload notification.")
     as_push_h(mut h, 39u8, "HOOK_COMMAND_EXEC", "", "on_command_exec", .Server, ABI_CAP_WORLD_READ, .Wired, "Brigadier CommandDef execution callback.")

@@ -56,7 +56,8 @@ public final class ClassFileHooker {
         AFTER_INVOKE,
         REDIRECT_INVOKE,
         HEAD_FILTER_INT_ARG0,
-        HEAD_FILTER_INT_ARG1_FROM_01
+        HEAD_FILTER_INT_ARG1_FROM_01,
+        HEAD_FILTER_FLOAT_OR_VETO
     }
 
     /** Argument pushed onto the operand stack before invoking a static hook helper. */
@@ -208,6 +209,16 @@ public final class ClassFileHooker {
             if (point == Point.FINALLY && !targetDesc.endsWith(")V")) {
                 throw new IllegalArgumentException("FINALLY hook target must return void: " + targetDesc);
             }
+            if (point == Point.HEAD_FILTER_FLOAT_OR_VETO) {
+                if (!targetDesc.endsWith(")F")) {
+                    throw new IllegalArgumentException("HEAD_FILTER_FLOAT_OR_VETO target must return float: " + targetDesc);
+                }
+                if (args.isEmpty()
+                    || !(args.get(args.size() - 1) instanceof Arg.Local loc)
+                    || loc.kind() != TypeKind.FLOAT) {
+                    throw new IllegalArgumentException("HEAD_FILTER_FLOAT_OR_VETO requires trailing Arg.fload(slot)");
+                }
+            }
         }
 
         public Hook asOptional() {
@@ -237,6 +248,17 @@ public final class ClassFileHooker {
         public static Hook headOverrideRef(String methodName, String methodDesc,
                 String targetOwner, String targetName, String targetDesc, Arg... args) {
             return new Hook(methodName, methodDesc, Point.HEAD_OVERRIDE_REF, targetOwner, targetName, targetDesc,
+                List.of(args), null, false, false, false);
+        }
+
+        /**
+         * Invokes a {@code float}-returning static helper at method entry. A negative or
+         * {@code NaN} result cancels the method with its default return value; any non-negative
+         * result overwrites the {@code float} local referenced by the trailing {@link Arg#fload}.
+         */
+        public static Hook headFilterFloatOrVeto(String methodName, String methodDesc,
+                String targetOwner, String targetName, String targetDesc, Arg... args) {
+            return new Hook(methodName, methodDesc, Point.HEAD_FILTER_FLOAT_OR_VETO, targetOwner, targetName, targetDesc,
                 List.of(args), null, false, false, false);
         }
 
@@ -549,6 +571,21 @@ public final class ClassFileHooker {
                             h.targetName(),
                             MethodTypeDesc.ofDescriptor(h.targetDesc()));
                         cb.istore(arg0Slot + 1);
+                        matched[idx] = true;
+                        anyChanged[0] = true;
+                    }
+                    case HEAD_FILTER_FLOAT_OR_VETO -> {
+                        int floatSlot = ((Arg.Local) h.args().get(h.args().size() - 1)).slot();
+                        emitCall(cb, h);
+                        Label cont = cb.newLabel();
+                        cb.dup();
+                        cb.fconst_0();
+                        cb.fcmpl();
+                        cb.ifge(cont);
+                        cb.pop();
+                        emitDefaultReturn(cb, returnType, h.vetoReturnTrue());
+                        cb.labelBinding(cont);
+                        cb.fstore(floatSlot);
                         matched[idx] = true;
                         anyChanged[0] = true;
                     }

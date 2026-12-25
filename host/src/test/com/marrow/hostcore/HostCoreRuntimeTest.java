@@ -5651,6 +5651,64 @@ public final class HostCoreRuntimeTest {
             checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: combat clears actor in finally");
             checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: combat clears target in finally");
 
+            // dispatchCombatDamageAmount honors HF_COMBAT_LOOT_OUT_AMT (boost, 0.0f, NaN->0, cancel->-1, trap->orig).
+            Runnable savedCombatOnDispatch = b.onDispatch;
+            try {
+                b.nextDispatchRc = 0;
+                b.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 9.0f);
+                check(rt.dispatchCombatDamageAmount(71L, 72L, wrenchHash, 5.0f, HostCoreRuntime.COMBAT_FLAG_DIRECT) == 9.0f,
+                    "combat: dispatchCombatDamageAmount returns modified 9.0f");
+                b.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 0.0f);
+                check(rt.dispatchCombatDamageAmount(71L, 72L, wrenchHash, 5.0f, 0) == 0.0f,
+                    "combat: dispatchCombatDamageAmount allows 0.0f");
+                b.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, Float.NaN);
+                check(rt.dispatchCombatDamageAmount(71L, 72L, wrenchHash, 5.0f, 0) == 0.0f,
+                    "combat: dispatchCombatDamageAmount clamps NaN to 0.0f");
+                b.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+                b.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 9.0f);
+                check(rt.dispatchCombatDamageAmount(71L, 72L, wrenchHash, 5.0f, 0) == -1.0f,
+                    "combat: dispatchCombatDamageAmount returns -1.0f on cancel");
+                b.nextDispatchRc = -1;
+                b.onDispatch = () -> frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 0.0f);
+                check(rt.dispatchCombatDamageAmount(71L, 72L, wrenchHash, 5.0f, 0) == 5.0f,
+                    "combat: dispatchCombatDamageAmount preserves input on negative rc");
+
+                // dispatchEffectTick populates and restores mailbox fields, honoring OUT_CANCEL_EVENT.
+                long prevMask = b.hooksMask;
+                b.hooksMask = prevMask | HostAbi.HOOK_EFFECT_TICK;
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, b.hooksMask);
+                rt.dispatch(HostAbi.HOOK_COMBAT_DAMAGE); // refresh cached activeHooksMask
+                long[] effSeen = new long[6];
+                b.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+                b.onDispatch = () -> {
+                    effSeen[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    effSeen[1] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    effSeen[2] = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF;
+                    effSeen[3] = frame.getShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD) & 0xFFFF;
+                    effSeen[4] = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                    effSeen[5] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                };
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x1111L);
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0x2222);
+                int prevDimEff = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                check(rt.dispatchEffectTick(0x55L, 0xCAFEBABEL, 7, 2, -1, 0x999L),
+                    "effect: dispatchEffectTick returns true on OUT_CANCEL_EVENT");
+                checkEq(0x55L, effSeen[0], "effect: actor");
+                checkEq(0xCAFEBABEL, effSeen[1], "effect: hash");
+                checkEq(2L, effSeen[2], "effect: amplifier");
+                checkEq(7L, effSeen[3], "effect: defId");
+                checkEq(-1L, effSeen[4], "effect: dim");
+                checkEq(0x999L, effSeen[5], "effect: pos64");
+                checkEq(0x1111L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "effect: restores actor");
+                checkEq(0x2222, frame.getShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD) & 0xFFFF, "effect: restores ticks_held");
+                checkEq(prevDimEff, frame.getInt(HostAbi.HF_DIMENSION_ID), "effect: restores dim");
+                b.hooksMask = prevMask;
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, prevMask);
+                b.nextDispatchRc = 0;
+            } finally {
+                b.onDispatch = savedCombatOnDispatch;
+            }
+
             frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x3333L);
             frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0x4444L);
             frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0x5A);

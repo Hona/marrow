@@ -376,6 +376,13 @@ pub fn camera_pose_empty() -> CameraPose {
     }
 }
 
+/// `CombatEventInfo.flags` bit: damage was dealt directly (`DamageSource.isDirect()`).
+pub const COMBAT_FLAG_DIRECT: u32 = 1u32 << 0u32
+/// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:is_projectile`.
+pub const COMBAT_FLAG_PROJECTILE: u32 = 1u32 << 1u32
+/// `CombatEventInfo.flags` bit: direct player attack had pre-reset attack strength scale `> 0.8`.
+pub const COMBAT_FLAG_FULL_STRENGTH: u32 = 1u32 << 2u32
+
 /// Compact snapshot of the active `HOOK_COMBAT_DAMAGE` mailbox (`32` bytes, `@repr(C)`).
 @repr(C)
 @derive(Copy, Eq)

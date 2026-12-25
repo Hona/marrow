@@ -712,7 +712,7 @@ public final class HostAbi {
     /** Bitmask of hooks dispatched on the Server domain. */
     public static final long HOOK_DOMAIN_SERVER_MASK = 0x000000BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x00007FCE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x00007FDE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */

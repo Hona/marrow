@@ -33,6 +33,7 @@ public final class Mc264Hooks {
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
     public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
     public static final String WORLDGEN_ADDITIONS = "com/marrow/mc264/Mc264WorldgenAdditions";
+    public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -108,6 +109,7 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
+    public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
     public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
     public static final String CLS_CREATIVE_MODE_TABS = "net/minecraft/world/item/CreativeModeTabs";
     public static final String CLS_SCREEN = "net/minecraft/client/gui/screens/Screen";
@@ -380,11 +382,11 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;"),
                 ADAPTER, "resolveEntityAttributes",
                 "(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;"),
-            Hook.headVeto(
+            Hook.headFilterFloatOrVeto(
                 "hurtServer",
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 ADAPTER, "onLivingHurt",
-                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)F",
                 Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
         )),
         // Ore features write straight into the sections; "/place feature" runs one in a live level.
@@ -521,7 +523,17 @@ public final class Mc264Hooks {
                 "wantsToStopRiding", "()Z",
                 ADAPTER, "shouldPreventSneakDismount",
                 "(Lnet/minecraft/world/entity/player/Player;)Z",
-                Arg.THIS)
+                Arg.THIS),
+            // Capture attack strength before Player.attack calls onAttack() (which zeroes the ticker
+            // prior to target.hurtOrSimulate / LivingEntity.hurtServer).
+            Hook.head(
+                "attack", "(Lnet/minecraft/world/entity/Entity;)V",
+                ADAPTER, "onPlayerAttackBegin",
+                "(Lnet/minecraft/world/entity/player/Player;)V",
+                Arg.THIS),
+            Hook.exit(
+                "attack", "(Lnet/minecraft/world/entity/Entity;)V",
+                ADAPTER, "onPlayerAttackEnd", "()V")
         )),
         Map.entry(CLS_DEFAULT_ATTRIBUTES, List.of(
             Hook.headVeto(
@@ -918,6 +930,14 @@ public final class Mc264Hooks {
                 "bootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 ADAPTER, "onRegisterEntityRenderers",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_PARTICLE_RESOURCES, List.of(
+            Hook.tail(
+                "bootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                PARTICLES, "onRegisterParticleProviders",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
         )),

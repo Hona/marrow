@@ -72,7 +72,23 @@ public final class ClassFileHookerTest {
         return "seen:" + staticSecret;
     }
 
+    public static float filterDamage(int mode, float amount) {
+        return switch (mode) {
+            case 1 -> amount * 1.5f;
+            case 2 -> 0.0f;
+            case 3 -> -1.0f;
+            case 4 -> Float.NaN;
+            default -> amount;
+        };
+    }
+
     public static final class Sample {
+        public float lastDamage = -99.0f;
+
+        public boolean hurt(int mode, float amount) {
+            this.lastDamage = amount;
+            return true;
+        }
         private static String staticSecret = "st99";
         private final String secret = "s42";
         public Sample() {}
@@ -285,6 +301,30 @@ public final class ClassFileHookerTest {
         checkEq("seen:st99", cls2.getMethod("readTag").invoke(inst2), "REDIRECT_INVOKE with Arg.staticField initial");
         cls2.getMethod("setStaticSecret", String.class).invoke(null, "st100");
         checkEq("seen:st100", cls2.getMethod("readTag").invoke(inst2), "REDIRECT_INVOKE with Arg.staticField updated");
+
+        // 6. HEAD_FILTER_FLOAT_OR_VETO: passthrough, boost, 0.0f allowed, negative/NaN veto.
+        byte[] patched3 = ClassFileHooker.apply(raw, List.of(
+            Hook.headFilterFloatOrVeto("hurt", "(IF)Z",
+                owner, "filterDamage", "(IF)F", Arg.iload(1), Arg.fload(2))
+        ), List.of(), resolver);
+        check(patched3 != null, "patched3 non-null");
+        List<VerifyError> errs3 = ClassFileHooker.verify(patched3, resolver);
+        check(errs3.isEmpty(), "ClassFile.verify clean for HEAD_FILTER_FLOAT_OR_VETO: " + errs3);
+        Class<?> cls3 = new DefiningLoader(ClassFileHookerTest.class.getClassLoader()).define(Sample.class.getName(), patched3);
+        Object inst3 = cls3.getDeclaredConstructor().newInstance();
+        Method hurtM = cls3.getMethod("hurt", int.class, float.class);
+        Field lastDmgF = cls3.getField("lastDamage");
+        checkEq(Boolean.TRUE, hurtM.invoke(inst3, 0, 4.0f), "float filter passthrough returns true");
+        checkEq(4.0f, lastDmgF.getFloat(inst3), "float filter passthrough preserves amount");
+        checkEq(Boolean.TRUE, hurtM.invoke(inst3, 1, 4.0f), "float filter boost returns true");
+        checkEq(6.0f, lastDmgF.getFloat(inst3), "float filter boost overwrites local float");
+        checkEq(Boolean.TRUE, hurtM.invoke(inst3, 2, 4.0f), "float filter 0.0f is not vetoed");
+        checkEq(0.0f, lastDmgF.getFloat(inst3), "float filter 0.0f stored");
+        lastDmgF.setFloat(inst3, -99.0f);
+        checkEq(Boolean.FALSE, hurtM.invoke(inst3, 3, 4.0f), "float filter negative vetoes");
+        checkEq(-99.0f, lastDmgF.getFloat(inst3), "float filter negative skips body");
+        checkEq(Boolean.FALSE, hurtM.invoke(inst3, 4, 4.0f), "float filter NaN vetoes");
+        checkEq(-99.0f, lastDmgF.getFloat(inst3), "float filter NaN skips body");
 
         System.out.println("[ClassFileHookerTest] PASS (" + checks + " checks)");
     }

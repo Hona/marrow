@@ -145,6 +145,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.tags.DamageTypeTags;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
@@ -352,6 +353,44 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<Integer, Item> registeredItemsByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, EntityType<MarrowEntity>> registeredEntitiesByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
+    private final Map<SimpleParticleType, McntDefs.ParticleDef> registeredParticles =
+        Collections.synchronizedMap(new LinkedHashMap<>());
+    private static final ThreadLocal<AttackStrengthScope> ATTACK_STRENGTH_SCOPE =
+        ThreadLocal.withInitial(AttackStrengthScope::new);
+
+    private static final class AttackStrengthScope {
+        int depth;
+        int playerId;
+        float strength;
+    }
+
+    private static final class MarrowParticleType extends SimpleParticleType {
+        MarrowParticleType(boolean overrideLimiter) {
+            super(overrideLimiter);
+        }
+    }
+
+    static Map<SimpleParticleType, McntDefs.ParticleDef> registeredParticleEntries() {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return Collections.emptyMap();
+        }
+        synchronized (ad.registeredParticles) {
+            return ad.registeredParticles.isEmpty()
+                ? Collections.emptyMap()
+                : new LinkedHashMap<>(ad.registeredParticles);
+        }
+    }
+
+    static com.marrow.hostcore.HostDiagRing activeDiagnostics() {
+        Mc264Adapter ad = active;
+        return ad != null ? ad.runtime.diagnostics() : null;
+    }
+
+    static com.marrow.hostcore.VirtualPackV2 activeVirtualPack() {
+        Mc264Adapter ad = active;
+        return ad != null ? ad.runtime.getVirtualPack() : null;
+    }
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<CreativeModeTab, List<Item>> creativeTabItems = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Identifier, List<Item>> vanillaCreativeTabItems = new ConcurrentHashMap<>();
@@ -2790,7 +2829,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 float amount = Float.intBitsToFloat(le32(payload, offset + 4));
                 long damageTypeHash = le64(payload, offset + 8);
                 long attackerBits = le64(payload, offset + 16);
-                if (!Float.isFinite(amount) || amount <= 0.0f) {
+                if (!Float.isFinite(amount) || amount < 0.0f) {
                     yield true;
                 }
                 Entity target = resolveTargetEntity(srv, Integer.toUnsignedLong(targetId), targetId);
@@ -3636,10 +3675,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             long hash = itemHash(cur.getItem());
             int cap = Math.min(container.getMaxStackSize(cur), cur.getMaxStackSize());
-            boolean hasPatch = !cur.getComponentsPatch().isEmpty();
-            int metaId = hasPatch ? ComponentInternBridge.META_ID_INVALID : ComponentInternBridge.META_ID_EMPTY;
+            int metaId = cur.getComponentsPatch().isEmpty()
+                ? ComponentInternBridge.META_ID_EMPTY
+                : internItemStackMeta(cur);
             int access = PortMirrorContainer.PORT_DIR_NONE;
-            if (!hasPatch) {
+            if (metaId != ComponentInternBridge.META_ID_INVALID) {
                 boolean canIn = container.canPlaceItem(slotIdx, cur)
                     && (!(container instanceof WorldlyContainer wc) || dir == null || wc.canPlaceItemThroughFace(slotIdx, cur, dir));
                 boolean canOut = !(container instanceof WorldlyContainer wc) || dir == null || wc.canTakeItemThroughFace(slotIdx, cur, dir);
@@ -5447,9 +5487,49 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             registeredEntityDefsByType.put(type, ed);
             registered++;
         }
+        registered += registerLoadedEffects(runtime.effectDefs());
         registered += registerLoadedSounds(runtime.soundDefs());
+        registered += registerLoadedParticles(runtime.particleDefs());
         registered += registerLoadedCreativeTabs(runtime.creativeTabDefs(), itemsByDefId, registeredModItems);
         return registered;
+    }
+
+    private int registerLoadedEffects(McntDefs.EffectDef[] effects) {
+        int count = 0;
+        for (McntDefs.EffectDef ed : effects) {
+            Identifier parsed = Identifier.tryParse(ed.id);
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_EFFECT_ID", "Skipping invalid effect ID: " + ed.id);
+                continue;
+            }
+            if (BuiltInRegistries.MOB_EFFECT.containsKey(parsed)) {
+                continue;
+            }
+            ResourceKey<MobEffect> key = ResourceKey.create(Registries.MOB_EFFECT, parsed);
+            Registry.register(BuiltInRegistries.MOB_EFFECT, key, new MarrowMobEffect(ed));
+            count++;
+        }
+        return count;
+    }
+
+    private int registerLoadedParticles(McntDefs.ParticleDef[] particles) {
+        int count = 0;
+        for (McntDefs.ParticleDef pd : particles) {
+            Identifier parsed = Identifier.tryParse(pd.id());
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_PARTICLE_ID", "Skipping invalid particle ID: " + pd.id());
+                continue;
+            }
+            if (BuiltInRegistries.PARTICLE_TYPE.containsKey(parsed)) {
+                continue;
+            }
+            ResourceKey<ParticleType<?>> key = ResourceKey.create(Registries.PARTICLE_TYPE, parsed);
+            SimpleParticleType type = Registry.register(
+                BuiltInRegistries.PARTICLE_TYPE, key, new MarrowParticleType(pd.overrideLimiter()));
+            registeredParticles.put(type, pd);
+            count++;
+        }
+        return count;
     }
 
     private int registerLoadedSounds(McntDefs.SoundDef[] sounds) {
@@ -10403,21 +10483,106 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         );
     }
 
-    public static boolean onLivingHurt(LivingEntity victim, ServerLevel level, DamageSource source, float amount) {
+    /** Dispatches {@code HOOK_EFFECT_TICK} from {@link MarrowMobEffect#applyEffectTick}. */
+    static boolean onEffectTick(McntDefs.EffectDef def, ServerLevel level, LivingEntity entity, int amplifier) {
         Mc264Adapter ad = active;
-        if (ad == null || victim == null) {
+        if (ad == null || def == null || level == null || entity == null) {
             return false;
         }
+        BlockPos pos = entity.blockPosition();
+        long effectHash = def.idHash != 0L ? def.idHash : Xxh64.hash(def.id);
+        return ad.runtime.dispatchEffectTick(
+            liveEntityId(entity.getId()),
+            effectHash,
+            def.defId,
+            amplifier,
+            dimensionId(level),
+            WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ())
+        );
+    }
+
+    /** Head hook for {@code Player.attack(Entity)} capturing attack strength before ticker reset. */
+    public static void onPlayerAttackBegin(Player player) {
+        AttackStrengthScope scope = ATTACK_STRENGTH_SCOPE.get();
+        if (scope.depth == 0) {
+            Mc264Adapter ad = active;
+            if (ad != null && player != null && !player.level().isClientSide()
+                && (ad.runtime.activeHooksMask() & HostAbi.HOOK_COMBAT_DAMAGE) != 0L) {
+                scope.playerId = player.getId();
+                scope.strength = player.getAttackStrengthScale(0.0f);
+            } else {
+                scope.playerId = 0;
+                scope.strength = -1.0f;
+            }
+        }
+        scope.depth++;
+    }
+
+    /** Exit hook for {@code Player.attack(Entity)} clearing the captured attack strength. */
+    public static void onPlayerAttackEnd() {
+        AttackStrengthScope scope = ATTACK_STRENGTH_SCOPE.get();
+        if (scope.depth > 0) {
+            scope.depth--;
+        }
+        if (scope.depth == 0) {
+            scope.playerId = 0;
+            scope.strength = -1.0f;
+        }
+    }
+
+    /**
+     * {@code HEAD_FILTER_FLOAT_OR_VETO} target for {@code LivingEntity.hurtServer}. Returns
+     * {@code -1.0f} to cancel the hit, or the sanitized non-negative damage amount (honoring
+     * {@code WorldWrite.set_damage_out} via {@code HF_COMBAT_LOOT_OUT_AMT}) to store back into
+     * {@code amount}.
+     */
+    public static float onLivingHurt(LivingEntity victim, ServerLevel level, DamageSource source, float amount) {
+        float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
+        Mc264Adapter ad = active;
+        if (ad == null || victim == null) {
+            return safeAmount;
+        }
         if (ad.acts.keepsOff(victim, source, amount)) {
-            return true;
+            return -1.0f;
+        }
+        if ((ad.runtime.activeHooksMask() & HostAbi.HOOK_COMBAT_DAMAGE) == 0L) {
+            return safeAmount;
         }
         Entity attacker = source != null ? source.getEntity() : null;
-        return ad.runtime.dispatchCombatDamage(
+        long weaponHash = 0L;
+        int flags = 0;
+        if (source != null) {
+            ItemStack weapon = source.getWeaponItem();
+            if (weapon != null && !weapon.isEmpty()) {
+                weaponHash = ad.itemHash(weapon.getItem());
+            } else {
+                Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
+                if (dtKey.isPresent()) {
+                    weaponHash = Xxh64.hash(dtKey.get().identifier().toString());
+                }
+            }
+            if (source.isDirect()) {
+                flags |= HostCoreRuntime.COMBAT_FLAG_DIRECT;
+                if (attacker instanceof Player player) {
+                    AttackStrengthScope scope = ATTACK_STRENGTH_SCOPE.get();
+                    float strength = (scope.depth > 0 && scope.playerId == player.getId() && scope.strength >= 0.0f)
+                        ? scope.strength
+                        : player.getAttackStrengthScale(0.0f);
+                    if (strength > 0.8f) {
+                        flags |= HostCoreRuntime.COMBAT_FLAG_FULL_STRENGTH;
+                    }
+                }
+            }
+            if (source.is(DamageTypeTags.IS_PROJECTILE)) {
+                flags |= HostCoreRuntime.COMBAT_FLAG_PROJECTILE;
+            }
+        }
+        return ad.runtime.dispatchCombatDamageAmount(
             attacker != null ? liveEntityId(attacker.getId()) : 0L,
             liveEntityId(victim.getId()),
-            0L,
-            amount,
-            0
+            weaponHash,
+            safeAmount,
+            flags
         );
     }
 

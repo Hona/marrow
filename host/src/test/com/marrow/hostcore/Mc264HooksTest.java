@@ -1211,6 +1211,45 @@ public final class Mc264HooksTest {
         check(!new McntDefs.SoundDef(0, "a:b", 1L, "", 1.0f, 1.0f, 16.0f, 0).isFixedRange(),
             "variable-range flag clear");
 
+        // TBL_PARTICLE (table 9, stride 40) parsing + validation.
+        {
+            byte[] pidBytes = "farmersdelight:steam".getBytes(StandardCharsets.UTF_8);
+            int recOff = McntDefs.MCNT_HEADER_AND_DIR_BYTES;
+            int poolOff = recOff + McntDefs.STRIDE_PARTICLE;
+            byte[] pmcnt = new byte[poolOff + pidBytes.length];
+            Xxh64.putLe32(pmcnt, 0, McntDefs.MCNT_MAGIC);
+            pmcnt[4] = 1; // version 1
+            Xxh64.putLe32(pmcnt, 12, 16); // table_count
+            Xxh64.putLe32(pmcnt, 16, pmcnt.length); // total (u64 LE, high 32 bits 0)
+            Xxh64.putLe32(pmcnt, 24, poolOff);
+            Xxh64.putLe32(pmcnt, 28, pidBytes.length);
+            int dir = McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_PARTICLE * McntDefs.MCNT_DIR_ENTRY_BYTES;
+            Xxh64.putLe32(pmcnt, dir, recOff);
+            Xxh64.putLe32(pmcnt, dir + 4, 1);
+            Xxh64.putLe32(pmcnt, dir + 8, McntDefs.STRIDE_PARTICLE);
+            long ph = Xxh64.hash("farmersdelight:steam");
+            java.nio.ByteBuffer pbb = java.nio.ByteBuffer.wrap(pmcnt).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            pbb.putLong(recOff, ph);
+            pbb.putInt(recOff + 8, 0);
+            pbb.putInt(recOff + 12, pidBytes.length);
+            pbb.putInt(recOff + 16, 0xFFFFFF99);
+            pbb.putFloat(recOff + 20, 0.25f);
+            pbb.putFloat(recOff + 24, -0.02f);
+            pbb.putShort(recOff + 28, (short) 50);
+            pbb.putInt(recOff + 32, 0);
+            pbb.putInt(recOff + 36, McntDefs.PART_FLAG_OVERRIDE_LIMITER | McntDefs.PART_FLAG_FULLBRIGHT);
+            System.arraycopy(pidBytes, 0, pmcnt, poolOff, pidBytes.length);
+            McntDefs.ParticleDef[] parts = McntDefs.parseParticles(pmcnt, 4);
+            check(parts.length == 1 && parts[0].defId() == 4 && "farmersdelight:steam".equals(parts[0].id())
+                && parts[0].idHash() == ph && parts[0].colorRgba() == 0xFFFFFF99
+                && parts[0].size() == 0.25f && parts[0].gravity() == -0.02f
+                && parts[0].lifetimeTicks() == 50 && parts[0].overrideLimiter(),
+                "parseParticles decodes 40-byte TBL_PARTICLE record");
+            expectIae(() -> new McntDefs.ParticleDef(0, "a:b", 1L, 0, -0.1f, 0.0f, 10, 0, 0), "negative particle size");
+            expectIae(() -> new McntDefs.ParticleDef(0, "a:b", 1L, 0, 0.1f, Float.NaN, 10, 0, 0), "NaN particle gravity");
+            expectIae(() -> new McntDefs.ParticleDef(0, "a:b", 1L, 0, 0.1f, 0.0f, 70000, 0, 0), "particle lifetime > u16");
+        }
+
         McntDefs.CreativeTabDef[] tabs = McntDefs.parseCreativeTabs(sec0, 2);
         check(tabs.length == 1 && tabs[0].defId() == 2 && "moda:main".equals(tabs[0].id())
             && "itemGroup.moda.main".equals(tabs[0].title())
@@ -5343,11 +5382,15 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 36, "expected 36 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 70,
-            "expected 70 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 71,
-            "expected 71 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 72, "expected 72 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 71,
+            "expected 71 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 72,
+            "expected 72 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 73, "expected 73 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
+            "client targets ParticleResources");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
+            "dedicated server skips ParticleResources");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),
@@ -5994,6 +6037,20 @@ public final class Mc264HooksTest {
                         check(inv.contains(Mc264Hooks.WORLDGEN_ADDITIONS + ".getShuffledTemplates")
                                 && !inv.contains(Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL + ".getShuffledTemplates"),
                             "patched 26.4.1 JigsawPlacement$Placer.tryPlacingChildren redirects getShuffledTemplates");
+                    } else if (Mc264Hooks.CLS_PARTICLE_RESOURCES.equals(internal)) {
+                        check(methodInvokes(patched, "bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V")
+                                .contains(Mc264Hooks.PARTICLES + ".onRegisterParticleProviders"),
+                            "patched 26.4.1 ParticleResources.bootstrap calls onRegisterParticleProviders");
+                    } else if (Mc264Hooks.CLS_LIVING_ENTITY.equals(internal)) {
+                        check(methodInvokes(patched, "hurtServer",
+                                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z")
+                                .contains(Mc264Hooks.ADAPTER + ".onLivingHurt"),
+                            "patched 26.4.1 LivingEntity.hurtServer calls onLivingHurt");
+                    } else if (Mc264Hooks.CLS_PLAYER.equals(internal)) {
+                        Set<String> atkInv = methodInvokes(patched, "attack", "(Lnet/minecraft/world/entity/Entity;)V");
+                        check(atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackBegin")
+                                && atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackEnd"),
+                            "patched 26.4.1 Player.attack brackets attack strength capture");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "saveParentVehicle",
                             "(Lnet/minecraft/world/level/storage/ValueOutput;)V");
