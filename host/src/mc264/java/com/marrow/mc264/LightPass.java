@@ -69,6 +69,13 @@ final class LightPass implements AutoCloseable {
     static final int FLAG_NATURAL = FLAG_EVEN_FADE | FLAG_CALM | FLAG_CONTACT;
     static final int TAPER_SHIFT = 16;
     static final int TAPER_MASK = 0xFF << TAPER_SHIFT;
+    /** Extended option bits that route a light to the {@code LIGHT_EXT} {@code draw} variant. */
+    static final int EXT_MASK =
+        FLAG_EVEN_FADE | FLAG_CALM | FLAG_SOFT_EDGE | FLAG_CONTACT | FLAG_JOIN | TAPER_MASK;
+    /** {@link #classifyDrawBatches} bit: at least one light uses the fast {@code draw} variant. */
+    static final int BATCH_FAST = 1;
+    /** {@link #classifyDrawBatches} bit: at least one light uses the extended {@code draw_ext} variant. */
+    static final int BATCH_EXT = 2;
     /** Maximum packed {@code shape | flags} value representable exactly in an IEEE-754 {@code float}. */
     static final int PACKED_BITS_MASK = 0x00FF_FFFF;
 
@@ -95,8 +102,11 @@ final class LightPass implements AutoCloseable {
     private final GpuDevice device;
     private final MappableRingBuffer frameData;
     private final Passes passes = new Passes("light", "LightUbo");
+    /** Separate group so {@link #drawExt} compiles in the background without blocking plain lights. */
+    private final Passes extPasses = new Passes("light", "LightUbo");
     private final Passes.Pass trace;
     private final Passes.Pass draw;
+    private final Passes.Pass drawExt;
     private final Passes.Pass history;
     private final Passes.Pass smoothNear;
     private final Passes.Pass smoothFar;
@@ -152,8 +162,13 @@ final class LightPass implements AutoCloseable {
             String scene = LightShaders.UBO + LightShaders.SCENE;
             String lightVertex = LightShaders.GLARE + LightShaders.LIGHT_VERTEX;
             String screenVertex = LightShaders.UBO + LightShaders.SCREEN_VERTEX;
+            String drawVertex = LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex;
+            String drawFragment = lamp + LightShaders.GLARE + LightShaders.DRAW;
             trace = passes.compile("trace", TRACE, LightShaders.UBO + "const bool ONLY_LIT = true;\n" + lightVertex, lamp + LightShaders.TRACE, true, null, 0, "uDepth", "uBlocks");
-            draw = passes.compile("draw", FULL, LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex, lamp + LightShaders.GLARE + LightShaders.DRAW, true, null, 0, "uDepth");
+            draw = passes.compile("draw", FULL, drawVertex, drawFragment, true, null, 0, "uDepth");
+            // Start compiling draw_ext up front on the background executor to avoid a mid-game
+            // hitch or blink on the first extended light, without delaying plain-light readiness.
+            drawExt = extPasses.compile("draw_ext", FULL, drawVertex, drawFragment, true, LightShaders.EXT_DEFINE, 1, "uDepth");
             history = passes.compile("history", RATIO, screenVertex, scene + LightShaders.HISTORY, false, null, 0,
                 "uDepth", "uFull", "uShown", "uPast");
             smoothNear = passes.compile("smooth_near", RATIO, screenVertex, scene + LightShaders.SMOOTH, false, "STEP", 1, "uDepth", "uRatio");
@@ -169,7 +184,7 @@ final class LightPass implements AutoCloseable {
             if (ring != null) {
                 ring.close();
             }
-            passes.close();
+            closePipelines(passes, extPasses);
             throw e;
         }
     }
@@ -209,6 +224,14 @@ final class LightPass implements AutoCloseable {
             return;
         }
         count = Math.min(count, MAX_LIGHTS);
+        sanitizeJoinFlags(lightData, count);
+        int batches = classifyDrawBatches(lightData, count);
+        boolean hasFast = (batches & BATCH_FAST) != 0;
+        boolean hasExt = (batches & BATCH_EXT) != 0;
+        if (hasExt && !extPasses.ready()) {
+            skip();
+            return;
+        }
         idle = 0;
         if (dx != 0.0f || dy != 0.0f || dz != 0.0f) {
             for (int at = 0; at < count * LIGHT_BYTES; at += LIGHT_BYTES) {
@@ -235,8 +258,14 @@ final class LightPass implements AutoCloseable {
             pass.draw(4, count, 0, 0);
         }
         try (RenderPass pass = encoder.createRenderPass(toFull)) {
-            bind(pass, draw, data, depth);
-            pass.draw(4, count, 0, 0);
+            if (hasFast) {
+                bind(pass, draw, data, depth);
+                pass.draw(4, count, 0, 0);
+            }
+            if (hasExt) {
+                bind(pass, drawExt, data, depth);
+                pass.draw(4, count, 0, 0);
+            }
         }
         try (RenderPass pass = encoder.createRenderPass(toRatio[turn])) {
             bind(pass, history, data, depth);
@@ -319,7 +348,6 @@ final class LightPass implements AutoCloseable {
                 pxPerBlock = 1.0e-3f;
             }
             put(out, frame & 63, seconds, count, pxPerBlock);
-            sanitizeJoinFlags(lightData, count);
             findLenses(count);
             put(out, lenses[0], lenses[1], lenses[2], lenses[3]);
             out.put(lights, 0, count * LIGHT_BYTES);
@@ -383,6 +411,64 @@ final class LightPass implements AutoCloseable {
             prevJoinable = joinable;
         }
         return runs;
+    }
+
+    /** Returns {@code true} when a packed {@code shape | flags} tag sets any extended option bit. */
+    static boolean usesExtendedOptions(int bits) {
+        return (bits & EXT_MASK) != 0;
+    }
+
+    /**
+     * Classifies the first {@code count} packed lights into {@link #BATCH_FAST} and/or
+     * {@link #BATCH_EXT} for the {@code draw} render pass.
+     *
+     * <p>Matches the vertex-shader filter in {@link LightShaders#LIGHT_VERTEX}: lenses and
+     * invalid tags are ignored, and a plain light immediately before a non-lens {@link #FLAG_JOIN}
+     * light is routed to {@link #BATCH_EXT} so its end rounds and the whole joined run stays in
+     * one variant.
+     */
+    static int classifyDrawBatches(ByteBuffer data, int count) {
+        int n = Math.max(0, Math.min(count, Math.min(MAX_LIGHTS, data.capacity() / LIGHT_BYTES)));
+        int mask = 0;
+        for (int i = 0; i < n && mask != (BATCH_FAST | BATCH_EXT); i++) {
+            int bits = readValidTag(data, i);
+            if (bits < 0 || (bits & 0xFF) >= LENS) {
+                continue;
+            }
+            boolean ext = (bits & EXT_MASK) != 0;
+            if (!ext && i + 1 < n) {
+                int next = readValidTag(data, i + 1);
+                ext = next >= 0 && (next & 0xFF) < LENS && (next & FLAG_JOIN) != 0;
+            }
+            mask |= ext ? BATCH_EXT : BATCH_FAST;
+        }
+        return mask;
+    }
+
+    /** Returns {@code true} when any non-lens light in {@code 0..count} needs {@code draw_ext}. */
+    static boolean needsExtendedShader(ByteBuffer data, int count) {
+        return (classifyDrawBatches(data, count) & BATCH_EXT) != 0;
+    }
+
+    private static int readValidTag(ByteBuffer data, int index) {
+        float raw = data.getFloat((index + 1) * LIGHT_BYTES - 4);
+        if (!Float.isFinite(raw) || raw < 0.0f || raw > PACKED_BITS_MASK) {
+            return -1;
+        }
+        return (int) raw;
+    }
+
+    /** Closes both the extended and base pipeline groups, even if the first throws. */
+    static void closePipelines(Passes base, Passes extended) {
+        try {
+            if (extended != null) {
+                extended.close();
+            }
+        } finally {
+            if (base != null) {
+                base.close();
+            }
+        }
     }
 
     private static void put(ByteBuffer out, float x, float y, float z, float w) {
@@ -510,6 +596,6 @@ final class LightPass implements AutoCloseable {
         dropTargets();
         blocks.close();
         frameData.close();
-        passes.close();
+        closePipelines(passes, extPasses);
     }
 }

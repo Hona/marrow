@@ -71,10 +71,19 @@ final class Passes implements AutoCloseable {
             builder.withColorTargetState(i, add ? new ColorTargetState(BlendFunction.ADDITIVE) : ColorTargetState.DEFAULT);
         }
         Map<ShaderType, String> code = Map.of(ShaderType.VERTEX, vertex, ShaderType.FRAGMENT, fragment);
-        Pass pass = new Pass(name, RenderSystem.getPipelineBuilder()
+        return addPending(name, RenderSystem.getPipelineBuilder()
             .compilePipeline(builder.build(), layout.subpass(0), new Source(code), Util.backgroundExecutor()));
+    }
+
+    /** Registers an already-started pipeline compile so {@link #ready} and {@link #close} own it. */
+    Pass addPending(String name, CompletableFuture<CompiledRenderPipeline.Pending> pending) {
+        Pass pass = new Pass(name, pending);
         passes.add(pass);
         return pass;
+    }
+
+    int size() {
+        return passes.size();
     }
 
     /**

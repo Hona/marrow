@@ -14,6 +14,8 @@ package com.marrow.mc264;
  */
 final class LightShaders {
     private LightShaders() {}
+    /** Preprocessor define enabling the extended {@code draw} variant (flags 10..14 and taper). */
+    static final String EXT_DEFINE = "LIGHT_EXT";
     /** The frame and its lights, shared by all passes. */
     static final String UBO = """
         #version 330
@@ -116,12 +118,17 @@ final class LightShaders {
         struct Lamp {
             int kind;
             bool pixel, shadow;
+        #ifdef LIGHT_EXT
             bool evenFade, calm, softEdge, contact, join;
+        #endif
             vec3 pos, right, up, normal;
             vec3 a, b;          // ends of a line
             vec4 path;
             vec3 color;
-            float power, glow, width, reach, haze, soft, fade, taper;
+            float power, glow, width, reach, haze, soft, fade;
+        #ifdef LIGHT_EXT
+            float taper;
+        #endif
         };
 
         Lamp lampOf(int id) {
@@ -132,11 +139,13 @@ final class LightShaders {
             l.kind = bits & 255;
             l.pixel = (bits & 256) != 0;
             l.shadow = (bits & 512) == 0;
+        #ifdef LIGHT_EXT
             l.evenFade = (bits & 1024) != 0;
             l.calm = (bits & 2048) != 0;
             l.softEdge = (bits & 4096) != 0;
             l.contact = (bits & 8192) != 0;
             l.join = (bits & 16384) != 0;
+        #endif
             l.pos = v0.xyz;
             l.right = v1.xyz;
             l.normal = v2.xyz;
@@ -154,7 +163,9 @@ final class LightShaders {
             l.haze = clamp(v2.w, 0.0, 65000.0);
             l.soft = clamp(v5.y, 0.0, 65000.0);
             l.fade = clamp(v5.z, 0.0, 1.0);
+        #ifdef LIGHT_EXT
             l.taper = 1.0 - float((bits >> 16) & 255) / 255.0;
+        #endif
             l.a = l.pos;
             l.b = l.pos;
             if (l.kind == 1) {
@@ -297,11 +308,27 @@ final class LightShaders {
         void main() {
             int i = gl_InstanceIndex * 6;
             vec4 a = uL[i], b = uL[i + 1], n = uL[i + 2], s = uL[i + 3];
-            int kind = int(uL[i + 5].w) & 255;
+            int bits = int(uL[i + 5].w);
+            int kind = bits & 255;
             float power = uL[i + 4].a;
             vId = gl_InstanceIndex;
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             if (kind == 4 || (ONLY_LIT && power <= 0.0)) return;
+            if (!ONLY_LIT) {
+                // Split plain and extended lights across two draws in one additive render pass.
+                // Mask matches LightPass.EXT_MASK (bits 10..14 and taper bits 16..23). A plain light
+                // right before a LIGHT_JOIN light also takes the extended draw for rounded ends.
+                bool ext = (bits & 0x00FF7C00) != 0;
+                if (!ext && gl_InstanceIndex + 1 < clamp(int(uInfo.z), 0, 256)) {
+                    int nb = int(uL[i + 11].w);
+                    ext = (nb & 16384) != 0 && (nb & 255) < 4;
+                }
+        #ifdef LIGHT_EXT
+                if (!ext) return;
+        #else
+                if (ext) return;
+        #endif
+            }
 
             float pad = max(power != 0.0 ? b.w : 0.0, glareEnd(a.w));
             vec3 c = a.xyz;
@@ -491,11 +518,13 @@ final class LightShaders {
             return x < 0.45 ? 1.0 : (x < 0.8 ? 0.5 : 0.22);
         }
 
+        #ifdef LIGHT_EXT
         // Smooth C1 falloff from 1 at the middle to 0 at the edge (LIGHT_SOFT_EDGE).
         float softBands(float x) {
             float u = clamp(1.0 - x * x, 0.0, 1.0);
             return u * u;
         }
+        #endif
 
         // How much of a pixel `fw` blocks wide is within `w` of a shape at distance `d`.
         float cover(float d, float w, float fw) {
@@ -525,6 +554,7 @@ final class LightShaders {
             return length(p - a - d * clamp(dot(p - a, d) / max(dot(d, d), 1e-8), 0.0, 1.0));
         }
 
+        #ifdef LIGHT_EXT
         // Exact parameter in [0, 1] minimizing |p0 + s * pd| / mix(r0, r1, s) for r0 >= r1 >= 0.
         // The quadratic terms in the derivative cancel, leaving one linear root (round cone).
         float taperParam(float A, float B, float C, float C1, float dd, float r0, float r1) {
@@ -689,14 +719,21 @@ final class LightShaders {
             float t = dot(cCore, rd);       // where the ray passes it
             bool inside = (l.kind == 0 && dot(cCore, cCore) < l.width * l.width)
                 || (roundEnds && dot(cCore, cCore) < wGlare * wGlare);
+        #else
+        vec4 evalCore(Lamp l, vec3 c, vec3 rd, float far) {
+            float t = dot(c, rd);           // where the ray passes it
+            bool inside = l.kind == 0 && dot(c, c) < l.width * l.width;
+        #endif
             if (inside) t = max(t, 0.05);   // the eye is in it: it is on all sides
             float d = 1e3;                  // distance to its middle line, on whole pixels
             vec3 cell = vec3(0.0);          // which of its own pixels this is
             float fw;
             vec3 skin = vec3(0.0);          // place on the surface of a big body, one across
-            float contact = 1.0;
             float tight = 0.02 + 0.002 * far;
+        #ifdef LIGHT_EXT
+            float contact = 1.0;
             float tMin = hasEntry ? min(t - l.width, tEntry) : (t - l.width);
+        #endif
             if (l.kind >= 2) {
                 float den = dot(rd, l.normal);
                 float h = abs(den) > 1e-4 ? dot(l.pos, l.normal) / den : -1.0;
@@ -708,6 +745,7 @@ final class LightShaders {
                     cell = vec3(floor(xy * 16.0), 3.0);
                     xy = mix((cell.xy + 0.5) / 16.0, xy, lod);
                     if (l.kind == 2) {
+        #ifdef LIGHT_EXT
                         if (hasTaper) {
                             vec2 p0 = l.path.xy - xy;
                             vec2 pd = l.path.zw - l.path.xy;
@@ -721,14 +759,20 @@ final class LightShaders {
                         } else {
                             d = sdLine(xy, l.path.xy, l.path.zw);
                         }
+        #else
+                        d = sdLine(xy, l.path.xy, l.path.zw);
+        #endif
                     } else {
                         float a = arcAngle(xy, l.path);
                         d = length(xy - l.path.x * vec2(cos(a), sin(a)));
+        #ifdef LIGHT_EXT
                         if (hasTaper) {
                             float u = l.path.z > 1e-5 ? clamp((a - l.path.y) / l.path.z, 0.0, 1.0) : 0.0;
                             w = l.width * mix(1.0, l.taper, u);
                         }
+        #endif
                     }
+        #ifdef LIGHT_EXT
                     if (l.contact && z > 0.0) {
                         // Marks lying flat on a surface keep full brightness; planar shapes
                         // slicing across terrain soften using the existing depth read.
@@ -740,13 +784,21 @@ final class LightShaders {
                             contact = mix(1.0, soft, cut);
                         }
                     }
+        #endif
                 }
                 fw = max(h, 0.05) / uInfo.w;
+        #ifdef LIGHT_EXT
             } else if (inside || (t > 0.0 && tMin < far)) {
                 float tFw = hasEntry ? min(t, tFront) : t;
                 fw = tFw / uInfo.w;
                 float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
                 vec3 q = rd * t - cCore;
+        #else
+            } else if (inside || (t > 0.0 && t - l.width < far)) {
+                fw = t / uInfo.w;
+                float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
+                vec3 q = rd * t - c;
+        #endif
                 if (l.kind == 0) {
                     // A flat sprite that faces the eye.
                     float plen = length(l.pos);
@@ -760,6 +812,7 @@ final class LightShaders {
                     // Seen flat, a ray at a right angle to the orb looks like one through its middle.
                     float edge = l.width + 0.05 + fw;
                     if (dot(q, q) > 2.0 * edge * edge) d = 1e3;
+        #ifdef LIGHT_EXT
                 } else if (roundEnds) {
                     vec3 ba = l.b - l.a;
                     float blen = length(ba);
@@ -845,22 +898,32 @@ final class LightShaders {
                         float tCull = hasEntry ? min(t - w, tEntry) : (t - w);
                         if (tCull >= far) d = 1e3;
                     }
+        #endif
                 } else {
                     vec3 ba = l.b - l.a;
                     float blen = length(ba);
                     vec3 dir = blen > 1e-5 ? ba / blen : vec3(1.0, 0.0, 0.0);
+        #ifdef LIGHT_EXT
                     float along = dot(cCore - l.a, dir);
+        #else
+                    float along = dot(c - l.a, dir);
+        #endif
                     vec3 s = cross(dir, rd);
                     float off = dot(q, s) / max(length(s), 1e-4);
                     cell = vec3(floor(vec2(along, off) * 16.0), 9.0);
+        #ifdef LIGHT_EXT
                     if (hasTaper) {
                         float uAlong = mix((cell.x + 0.5) / 16.0, along, lod);
                         w = l.width * mix(1.0, l.taper, clamp(uAlong / max(blen, 1e-5), 0.0, 1.0));
                     }
                     float skinW = hasTaper ? max(w, 1e-4) : l.width;
                     skin = vec3(off / skinW * 0.8, floor(along * 2.0) * 0.14 - uInfo.y * 9.0, 4.0);
+        #else
+                    skin = vec3(off / l.width * 0.8, floor(along * 2.0) * 0.14 - uInfo.y * 9.0, 4.0);
+        #endif
                     d = abs(mix((cell.y + 0.5) / 16.0, off, lod));
                     float over = length(q) * length(q) - off * off;
+        #ifdef LIGHT_EXT
                     if (over > w * w) d = 1e3;
                     if (hasTaper && !inside && !l.contact && t - w >= far) d = 1e3;
                 }
@@ -869,12 +932,17 @@ final class LightShaders {
                     float tHit = hasEntry ? min(t - rDepth, tEntry) : (t - rDepth);
                     contact = smoothstep(tHit, tHit + max(2.0 * rDepth, 0.125), far);
                 }
+        #else
+                    if (over > l.width * l.width) d = 1e3;
+                }
+        #endif
             } else {
                 fw = 0.01;
             }
 
             float seed = hash(cell + 11.0);
             float lodAll = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
+        #ifdef LIGHT_EXT
             float body = 0.0;
             if (hasTaper ? (w > 1e-6) : (w > 0.0)) {
                 float cov = mix(d <= w ? 1.0 : 0.0, cover(d, w, fw), lodAll);
@@ -927,12 +995,42 @@ final class LightShaders {
             }
             // Its veins stay hot and the cells between them show its color.
             float big = l.calm ? 0.0 : smoothstep(0.35, 0.8, l.width) * step(float(l.kind), 1.5);
+        #else
+            float cov = mix(d <= l.width ? 1.0 : 0.0, cover(d, l.width, fw), lodAll);
+            float body = cov * bands(d / l.width) * (l.pixel ? 0.86 + 0.28 * seed : 1.0);
+            if (l.fade > 0.0) {
+                // Pixels go one by one, and flare up just before.
+                float left = seed - l.fade;
+                body *= left < 0.0 ? 0.0 : 1.0 + 1.8 * (1.0 - smoothstep(0.0, 0.16, left));
+            }
+
+            // A spark that flies past the eye must not fill the picture.
+            float near = l.width >= 0.35 ? 1.0 : smoothstep(4.0, 10.0, fw * uInfo.w / max(l.width, 0.03125));
+            body *= near;
+
+            // Glare: what the eye spreads around something this bright.
+            float off = inside ? 0.0 : sqrt(max(dot(c, c) - t * t, 0.0));
+            float g = l.width / (l.width + off * 1.6);
+            float open = smoothstep(-0.25, 0.1, far - t) * step(0.0, t);
+            float rim = clamp(1.0 - off * off / (glareEnd(l.width) * glareEnd(l.width)), 0.0, 1.0);
+            float glare = g * g * g * 0.16 * rim * rim * (1.0 - l.fade) * open * near;
+
+            if (l.glow < 0.0) {
+                return vec4(0.0, 0.0, 0.0, clamp(-l.glow * (body + glare), 0.0, PER_LIGHT_MAX));
+            }
+            // Its veins stay hot and the cells between them show its color.
+            float big = smoothstep(0.35, 0.8, l.width) * step(float(l.kind), 1.5);
+        #endif
             if (big > 0.0) body *= mix(1.0, 0.16 + 1.1 * boil(skin * (1.0 + 0.35 * min(l.width, 6.0)), 0.5), big);
             float hot = max(0.0, max(l.color.r, max(l.color.g, l.color.b)));
             // The hot middle is brighter in every channel but keeps its hue: orange goes to gold.
+        #ifdef LIGHT_EXT
             float hotMix = l.softEdge ? smoothstep(0.45, 0.95, body) : step(0.8, body);
             vec3 tint = mix(l.color, sqrt(max(l.color * hot, vec3(0.0))), 0.7 * hotMix);
             body *= postMul;
+        #else
+            vec3 tint = mix(l.color, sqrt(max(l.color * hot, vec3(0.0))), 0.7 * step(0.8, body));
+        #endif
             return vec4(clamp(l.glow * (tint * body + l.color * glare), vec3(0.0), vec3(PER_LIGHT_MAX)), 0.0);
         }
 
@@ -945,6 +1043,7 @@ final class LightShaders {
             vec3 rd = dot(p, p) > 1e-12 ? normalize(p) : vec3(0.0, 0.0, -1.0);
             bool takes = l.power < 0.0;
 
+        #ifdef LIGHT_EXT
             int lightCount = clamp(int(uInfo.z), 0, 256);
             bool joinsPrev = false;
             if (l.join && vId > 0 && l.kind < 4) {
@@ -971,6 +1070,7 @@ final class LightShaders {
                     if (clen > 1e-10) surfN = cn / clen;
                 }
             }
+        #endif
 
             oSurface = vec4(0.0);
             if (z > 0.0 && l.power != 0.0 && l.reach > 0.0) {
@@ -991,11 +1091,14 @@ final class LightShaders {
             oAir = clamp(oAir, vec4(0.0), vec4(PER_LIGHT_MAX));
 
             oCore = vec4(0.0);
+        #ifdef LIGHT_EXT
             if (!hasCore) return;
 
             // Single evalCore call site avoids duplicating the inlined body in SPIR-V.
             // Under additive blending, emitting max(C_j - max_{k < j} C_k, 0) sums to
             // max_k C_k across the whole joined run without expanding any bounding box.
+            // Re-read lampOf(k) so the full Lamp struct for vId does not stay live across the loop.
+            bool canDiscard = l.power == 0.0 && (l.glow >= 0.0 || joinsPrev);
             vec4 mine = vec4(0.0);
             vec4 prevMax = vec4(0.0);
             for (int k = vId; k >= 0; k--) {
@@ -1013,7 +1116,7 @@ final class LightShaders {
                         continue;
                     }
                 }
-                Lamp lk = isSelf ? l : lampOf(k);
+                Lamp lk = lampOf(k);
                 vec3 ck = isSelf ? c : (lk.kind == 1 ? lk.pos : nearRay(lk, rd));
                 vec4 cur = evalCore(lk, ck, isSelf ? inJoin : true, rd, z, far, surfN);
                 if (isSelf) {
@@ -1026,8 +1129,13 @@ final class LightShaders {
             }
             oCore = joinsPrev ? max(mine - prevMax, vec4(0.0)) : mine;
             // Most of a thin shape's rectangle is empty, and mixing nothing into three targets costs.
-            if (l.power == 0.0 && (l.glow >= 0.0 || joinsPrev)
-                && max(max(oCore.r, oCore.g), max(oCore.b, oCore.a)) < 1e-5) discard;
+            if (canDiscard && max(max(oCore.r, oCore.g), max(oCore.b, oCore.a)) < 1e-5) discard;
+        #else
+            if (l.width <= 0.0 || l.glow == 0.0) return;
+            oCore = evalCore(l, c, rd, far);
+            // Most of a thin shape's rectangle is empty, and mixing nothing into three targets costs.
+            if (l.glow >= 0.0 && l.power == 0.0 && max(oCore.r, max(oCore.g, oCore.b)) < 1e-5) discard;
+        #endif
         }
         """;
 
