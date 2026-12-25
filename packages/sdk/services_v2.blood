@@ -2693,6 +2693,27 @@ pub shareable service Gpu {
     /// `BANNER_CLOTH_MAX_PER_FRAME` (`256`) are skipped. Client-only; returns `0` on server, audio,
     /// job, and dedicated-server calls.
     fn banner_cloth_set(banners: [BannerCloth]) -> u32
+    /// Turns and moves whatever the block entity at `(dim, x, y, z)` draws for the current frame,
+    /// on top of its normal position.
+    ///
+    /// Call from `on_frame_begin` each frame. `pivot` is in blocks from the block's lower corner
+    /// (each axis in `[-BE_POSE_PIVOT_MAX_BLOCKS, BE_POSE_PIVOT_MAX_BLOCKS]`, `+-16.0`), `rot` is a
+    /// unit quaternion `[x, y, z, w]` around `pivot` (`|len^2 - 1.0| <= BE_POSE_QUAT_LEN_SQ_TOL`,
+    /// normalized before applying), and `pos_off` is in blocks along the world axes (each axis in
+    /// `[-BE_POSE_POS_MAX_BLOCKS, BE_POSE_POS_MAX_BLOCKS]`, `+-16.0`). The transform applied in
+    /// `BlockEntityRenderDispatcher.submit` is `translate(pos_off + pivot) * rotate(rot) * translate(-pivot)`.
+    ///
+    /// When two mods pose the same `(dim, x, y, z)` in one frame, the later mod in load order wins
+    /// (including identity poses). Offsets are cleared at the end of every frame, and on disconnect,
+    /// world change, mod disable, reload, unload, quarantine, pack swap, and shutdown.
+    ///
+    /// Returns `false` for non-finite values, a non-unit quaternion, out-of-bounds `pivot` or
+    /// `pos_off`, a `dim` other than the active client dimension, an unloaded chunk (checked against
+    /// the mirrored chunk state on a live client, matching `WorldRead.is_loaded`, and re-checked on
+    /// the client level before applying), missing `.Render` capability, server/audio/job/dedicated-server
+    /// calls, or when the table already holds `BE_POSE_MAX` (`256`) distinct blocks (updating an
+    /// already-present `(dim, x, y, z)` still succeeds).
+    fn block_entity_pose_offset(dim: i32, x: i32, y: i32, z: i32, pivot: [f32; 3], rot: [f32; 4], pos_off: [f32; 3]) -> bool
     /// Queues up to `WORLD_BLOCK_MAX_PER_FRAME = 4096` immediate in-world textured `BlockState` (and
     /// optional `FluidState`) draws for the current frame with canonical `0xRRGGBBAA` tint/alpha,
     /// per-face `cull_mask`, biome tint, `DEPTH_BIAS`/`NO_DEPTH`, `GRAYSCALE`, and UV-preserving

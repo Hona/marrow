@@ -1853,6 +1853,8 @@ pub struct SimState {
     pub entity_pose_offsets: SimEntityPoseTable
     /// Per-frame placed banner cloth shapes recorded via `Gpu.banner_cloth_set`.
     pub banner_cloths: SimBannerClothTable
+    /// Per-frame block entity pose offsets recorded via `Gpu.block_entity_pose_offset`.
+    pub block_entity_pose_offsets: SimBlockEntityPoseTable
     /// Whether detached camera override is currently active.
     pub camera_active: bool
     /// Last detached camera world-space position set via `Gpu.set_camera`.
@@ -2722,6 +2724,7 @@ pub fn SimState.new() -> SimState {
         cam_ctrl: move cam_ctrl
         entity_pose_offsets: sim_entity_pose_table_new()
         banner_cloths: sim_banner_cloth_table_new()
+        block_entity_pose_offsets: sim_block_entity_pose_table_new()
         camera_active: false
         camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         camera_yaw: 0.0f32
@@ -5446,6 +5449,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         SimGpuVfxState.clear_frame(mut st.vfx)
         sim_entity_pose_table_clear(mut st.entity_pose_offsets)
         sim_banner_cloth_table_clear(mut st.banner_cloths)
+        sim_block_entity_pose_table_clear(mut st.block_entity_pose_offsets)
         st.terrain_host_pass_mask = 0u8
         st.terrain_host_pass_calls = 0u32
         st.last_terrain_host_pass = 0xFFu8

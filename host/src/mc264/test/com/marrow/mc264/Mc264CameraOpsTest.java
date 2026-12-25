@@ -858,12 +858,173 @@ public final class Mc264CameraOpsTest {
         }
     }
 
+    private static void testBlockEntityPoseCodecTableAndSubmit() {
+        Mc264BlockEntityPose.reset();
+        try {
+            check(Mc264BlockEntityPose.activeCount() == 0 && !Mc264BlockEntityPose.hasCullEntries(),
+                "be pose starts idle");
+            check(Mc264BlockEntityPose.cullMargin(0, 0, 0, 0) == 0.0, "idle be pose cullMargin is 0");
+
+            // 2-entry packet: (0, 0, 0, 0) with slightly unnormalized 90-deg +Z quat, and extreme coords in dim -1.
+            float s = (float) Math.sqrt(0.5);
+            byte[] pkt = new byte[16 + 2 * 56];
+            check(LodBridgeCodec.encodeBlockEntityPoseHeader(pkt, 0, 0, 2) == 16, "be pose hdr encodes 16");
+            check(LodBridgeCodec.encodeBlockEntityPoseHeader(pkt, 0, 2, 0) == -1, "reject bad be pose flag");
+            check(LodBridgeCodec.encodeBlockEntityPoseHeader(pkt, 0, 0, 33) == -1, "reject be pose batch > 32");
+            check(LodBridgeCodec.encodeBlockEntityPoseEntry(
+                pkt, 16, 0, 0, 0, 0, 0.5f, 1.0f, 0.5f, 0.0f, 0.0f, s * 1.0002f, s * 1.0002f, 2.0f, -1.0f, 0.5f) == 56,
+                "encode (0,0,0,0)");
+            check(LodBridgeCodec.encodeBlockEntityPoseEntry(
+                pkt, 72, -1, Integer.MIN_VALUE, -64, Integer.MAX_VALUE,
+                -16.0f, 16.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 16.0f, -16.0f, 0.0f) == 56,
+                "encode extreme i32 coords");
+
+            // Immediate sink dispatch via RenderpearlWorldBridge.
+            try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+                Mc264BlockEntityPose.installSink(bridge);
+                bridge.enqueueResourceCommand(pkt);
+                check(Mc264BlockEntityPose.activeCount() == 2, "blockEntityPoseSink applied 2 entries");
+                Mc264BlockEntityPose.detachSink(bridge);
+            }
+
+            float[] out10 = new float[10];
+            check(Mc264BlockEntityPose.readPose(0, 0, 0, 0, out10), "read (0,0,0,0)");
+            double qLenSq = (double) out10[3] * out10[3] + (double) out10[4] * out10[4]
+                + (double) out10[5] * out10[5] + (double) out10[6] * out10[6];
+            checkNear((float) qLenSq, 1.0f, 1.0e-6f, "stored quat is normalized");
+            check(Mc264BlockEntityPose.readPose(-1, Integer.MIN_VALUE, -64, Integer.MAX_VALUE, out10),
+                "read extreme i32 coords");
+            check(!Mc264BlockEntityPose.readPose(0, Integer.MIN_VALUE, -64, Integer.MAX_VALUE, out10),
+                "dim mismatch does not match");
+
+            // Malformed packet with FLAG_CLEAR must fail closed without wiping active entries.
+            byte[] badPkt = pkt.clone();
+            LodBridgeCodec.encodeBlockEntityPoseHeader(badPkt, 0, LodBridgeCodec.BE_POSE_FLAG_CLEAR, 2);
+            ByteBuffer.wrap(badPkt).order(ByteOrder.LITTLE_ENDIAN).putFloat(72 + 40, 2.0f);
+            check(!Mc264BlockEntityPose.applyResourcePacket(ByteBuffer.wrap(badPkt)), "reject non-unit FLAG_CLEAR");
+            check(Mc264BlockEntityPose.activeCount() == 2, "rejected FLAG_CLEAR kept table");
+
+            // requireLevel=true with null Minecraft honors FLAG_CLEAR and skips inserting entries.
+            byte[] clrPkt = pkt.clone();
+            LodBridgeCodec.encodeBlockEntityPoseHeader(clrPkt, 0, LodBridgeCodec.BE_POSE_FLAG_CLEAR, 2);
+            check(Mc264BlockEntityPose.applyResourcePacket(ByteBuffer.wrap(clrPkt), null, true),
+                "requireLevel null mc accepts valid packet");
+            check(Mc264BlockEntityPose.activeCount() == 0, "requireLevel null mc cleared and skipped inserts");
+
+            // Cull margin checks: identity = 0 even with large pivot, pure offset = max axis, 180-deg flip covers box.
+            checkNear(Mc264BlockEntityPose.computeCullPad(0.5f, 16.0f, 0.5f, 0f, 0f, 0f, 0f, 0f, 0f),
+                0.0f, 0.0f, "identity cull pad is 0");
+            checkNear(Mc264BlockEntityPose.computeCullPad(0.5f, 1.0f, 0.5f, 0f, 0f, 0f, -5.0f, 2.0f, 3.0f),
+                5.0f, 1.0e-6f, "translation cull pad matches max axis");
+            float flipPad = Mc264BlockEntityPose.computeCullPad(0.5f, 16.0f, 0.5f, 0f, 0f, 1f, 0f, 0f, 0f);
+            check(flipPad >= 34.0f, "180-deg flip around y=16 covers displaced box: " + flipPad);
+
+            // 1-frame prevCull window across clearFrame(), cleared on second clearFrame() or reset().
+            check(Mc264BlockEntityPose.setPose(0, 4, 64, -8, 0.5f, 1.0f, 0.5f, 0f, 0f, 0f, 1f, 3.0f, 0f, 0f),
+                "setPose for cull test");
+            checkNear((float) Mc264BlockEntityPose.cullMargin(0, 4, 64, -8), 3.0f, 1.0e-6f, "active cullMargin");
+            check(Mc264BlockEntityPose.cullMargin(1, 4, 64, -8) == 0.0, "other dim cullMargin is 0");
+            Mc264BlockEntityPose.clearFrame();
+            check(Mc264BlockEntityPose.activeCount() == 0, "clearFrame clears activeCount");
+            check(Mc264BlockEntityPose.hasCullEntries(), "clearFrame retains 1-frame prevCull");
+            checkNear((float) Mc264BlockEntityPose.cullMargin(0, 4, 64, -8), 3.0f, 1.0e-6f, "prevCull margin");
+            Mc264BlockEntityPose.clearFrame();
+            check(!Mc264BlockEntityPose.hasCullEntries(), "second clearFrame drops prevCull");
+            check(Mc264BlockEntityPose.cullMargin(0, 4, 64, -8) == 0.0, "prevCull cleared");
+
+            // 256 cap + later-write-wins overwrite when full.
+            for (int i = 0; i < Mc264BlockEntityPose.MAX_POSES; i++) {
+                check(Mc264BlockEntityPose.setPose(0, i, 64, 0, 0.5f, 0.5f, 0.5f, 0f, 0f, 0f, 1f, 0f, 0f, 0f),
+                    "fill slot " + i);
+            }
+            check(!Mc264BlockEntityPose.setPose(0, 256, 64, 0, 0.5f, 0.5f, 0.5f, 0f, 0f, 0f, 1f, 0f, 0f, 0f),
+                "reject 257th distinct be pose");
+            check(Mc264BlockEntityPose.setPose(0, 0, 64, 0, 0.5f, 1.0f, 0.5f, 0f, 0f, s, s, 2.0f, -1.0f, 0.5f),
+                "overwrite existing slot at cap");
+            check(Mc264BlockEntityPose.readPose(0, 0, 0, 0, out10) == false, "no phantom (0,0,0,0)");
+            check(Mc264BlockEntityPose.readPose(0, 0, 64, 0, out10) && out10[7] == 2.0f, "overwrite persisted");
+
+            // Real PoseStack + BlockEntityRenderState transform and try/finally popPose check.
+            try {
+                Mc264BlockEntityPose.reset();
+                Mc264BlockEntityPose.setActiveDim(0);
+                // 90 deg around +Z about pivot (0.5, 1.0, 0.5) plus pos_off (2.0, -1.0, 0.5).
+                // For local v = (0.5, 0.0, 0.5): v - pivot = (0, -1, 0); R_z(90)*(0,-1,0) = (1, 0, 0);
+                // v' = (2, -1, 0.5) + (0.5, 1, 0.5) + (1, 0, 0) = (3.5, 0.0, 1.0).
+                check(Mc264BlockEntityPose.setPose(
+                    0, 10, 64, -3, 0.5f, 1.0f, 0.5f, 0f, 0f, s * 1.0002f, s * 1.0002f, 2.0f, -1.0f, 0.5f),
+                    "setPose for submitWithPose");
+                net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState st =
+                    new net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState();
+                st.blockPos = new net.minecraft.core.BlockPos(10, 64, -3);
+                com.mojang.blaze3d.vertex.PoseStack ps = new com.mojang.blaze3d.vertex.PoseStack();
+                ps.translate(10.0f, 20.0f, 30.0f);
+                org.joml.Matrix4f before = new org.joml.Matrix4f(ps.last().pose());
+                org.joml.Vector3f captured = new org.joml.Vector3f();
+                boolean[] shouldThrow = { false };
+                net.minecraft.client.renderer.blockentity.BlockEntityRenderer<
+                    net.minecraft.world.level.block.entity.BlockEntity,
+                    net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState> fake =
+                    new net.minecraft.client.renderer.blockentity.BlockEntityRenderer<>() {
+                        @Override
+                        public net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState createRenderState() {
+                            return new net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState();
+                        }
+
+                        @Override
+                        public void submit(
+                            net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState state,
+                            com.mojang.blaze3d.vertex.PoseStack stack,
+                            net.minecraft.client.renderer.SubmitNodeCollector collector,
+                            net.minecraft.client.renderer.state.level.CameraRenderState cam
+                        ) {
+                            stack.last().pose().transformPosition(0.5f, 0.0f, 0.5f, captured);
+                            if (shouldThrow[0]) {
+                                throw new IllegalStateException("boom");
+                            }
+                        }
+                    };
+
+                Mc264BlockEntityPose.submitWithPose(fake, st, ps, null, null);
+                checkNear(captured.x, 13.5f, 1.0e-4f, "submitWithPose x");
+                checkNear(captured.y, 20.0f, 1.0e-4f, "submitWithPose y");
+                checkNear(captured.z, 31.0f, 1.0e-4f, "submitWithPose z");
+                check(ps.isEmpty() && ps.last().pose().equals(before, 1.0e-6f),
+                    "PoseStack restored after normal submit");
+
+                // Exception inside renderer.submit still pops PoseStack and propagates.
+                shouldThrow[0] = true;
+                boolean caught = false;
+                try {
+                    Mc264BlockEntityPose.submitWithPose(fake, st, ps, null, null);
+                } catch (IllegalStateException expected) {
+                    caught = "boom".equals(expected.getMessage());
+                }
+                check(caught, "submitWithPose propagates exception");
+                check(ps.isEmpty() && ps.last().pose().equals(before, 1.0e-6f),
+                    "PoseStack restored after throwing submit");
+
+                // Wrong activeDim leaves PoseStack untouched.
+                shouldThrow[0] = false;
+                Mc264BlockEntityPose.setActiveDim(-1);
+                Mc264BlockEntityPose.submitWithPose(fake, st, ps, null, null);
+                checkNear(captured.x, 10.5f, 1.0e-6f, "wrong dim untouched x");
+                checkNear(captured.y, 20.0f, 1.0e-6f, "wrong dim untouched y");
+                checkNear(captured.z, 30.5f, 1.0e-6f, "wrong dim untouched z");
+            } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+                System.out.println("[Mc264CameraOpsTest] SKIP real BlockEntityRenderState (compile-only MARROW_MC264_CP): " + e);
+            }
+        } finally {
+            Mc264BlockEntityPose.reset();
+        }
+    }
     public static void main(String[] args) {
         testCodecs();
         testProjectionAndCullFov();
         testSmoothCameraSaveRestoreAndSink();
         testEntityPoseCodecTableAndModels();
         testBannerClothCodecTableAndGeometry();
+        testBlockEntityPoseCodecTableAndSubmit();
         System.out.println("[Mc264CameraOpsTest] PASS (" + checks + " checks)");
     }
 }

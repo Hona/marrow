@@ -1308,6 +1308,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (worldBridge != null) {
             worldBridge.setEntityPoseSink(null);
             worldBridge.setBannerClothSink(null);
+            worldBridge.setBlockEntityPoseSink(null);
             worldBridge.setTerrainSubdivSink(null);
             worldBridge.close();
         }
@@ -1319,6 +1320,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BlockAppearance.reset();
             Mc264EntityPose.reset();
             Mc264BannerCloth.reset();
+            Mc264BlockEntityPose.reset();
             TerrainStrandSubdivider.reset();
             Mc264ScreenHooks.reset();
             Mc264Wearables.reset();
@@ -8089,6 +8091,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.ensureWorldItemText();
         Mc264EntityPose.installSink(ad.worldBridge);
         Mc264BannerCloth.installSink(ad.worldBridge);
+        Mc264BlockEntityPose.installSink(ad.worldBridge, () -> ad.client);
         TerrainStrandSubdivider.installSink(ad.worldBridge, () -> ad.client);
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
@@ -9738,6 +9741,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264EntityPose.reset();
         Mc264BannerCloth.reset();
+        Mc264BlockEntityPose.reset();
             Mc264Wearables.reset();
         Mc264ClientParticles.reset();
         Mc264ClientVoices.reset();
@@ -9856,6 +9860,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264EntityPose.reset();
         Mc264BannerCloth.detachSink(ad.worldBridge);
         Mc264BannerCloth.reset();
+        Mc264BlockEntityPose.detachSink(ad.worldBridge);
+        Mc264BlockEntityPose.reset();
         TerrainStrandSubdivider.detachSink(ad.worldBridge);
         TerrainStrandSubdivider.reset();
             Mc264Wearables.reset();
@@ -10513,6 +10519,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Mc264EntityPose.clearFrame();
             Mc264BannerCloth.clearFrame();
+            Mc264BlockEntityPose.clearFrame();
             ad.applyModInput(ad.client);
             ad.audio.drainAfterTick(ad.client);
         }
@@ -11964,6 +11971,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Mc264EntityPose.reset();
             Mc264BannerCloth.reset();
+            Mc264BlockEntityPose.reset();
+            if (newLevel != null) {
+                Mc264BlockEntityPose.setActiveDim(dimensionId(asLevel(newLevel)));
+            }
             Mc264Wearables.reset();
             Mc264ClientVoices.reset();
             if (newLevel == null) {

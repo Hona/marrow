@@ -71,6 +71,7 @@ public final class DedicatedServerTest {
         "Mc264DebugScreen",
         "Mc264EntityPose",
         "Mc264BannerCloth",
+        "Mc264BlockEntityPose",
         "Mc264ClientParticles",
         "GuiGraphicsBlitAccess",
         "Mc264ClientVoices",

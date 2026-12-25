@@ -1,0 +1,268 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn bep_t_roundtrip_zero_alloc(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pivot: [f32; 3],
+    rot: [f32; 4],
+    pos_off: [f32; 3],
+) -> Option<BlockEntityPoseReq> {
+    let buf: [u8; 56] = [0u8; 56]
+    if !encode_block_entity_pose_req(mut buf, dim, x, y, z, pivot, rot, pos_off) {
+        return .None
+    }
+    decode_block_entity_pose_req(buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bep_t_empty_lookup_zero_alloc(t: SimBlockEntityPoseTable) -> bool {
+    sim_block_entity_pose_table_get(t, 0i32, 0i32, 64i32, 0i32).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bep_t_clear_zero_alloc(mut t: SimBlockEntityPoseTable) {
+    sim_block_entity_pose_table_clear(mut t)
+}
+
+priv fn bep_t_quat_len_sq(q: [f32; 4]) -> f64 {
+    let x: f64 = q[0u64].to_f64()
+    let y: f64 = q[1u64].to_f64()
+    let z: f64 = q[2u64].to_f64()
+    let w: f64 = q[3u64].to_f64()
+    x * x + y * y + z * z + w * w
+}
+
+test "block_entity_pose codec roundtrip, normalization, and validation are zero-alloc" {
+    assert BE_POSE_MAX == 256u32
+    assert BLOCK_ENTITY_POSE_REQ_WIRE_BYTES == 56u64
+
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let piv: [f32; 3] = [0.5f32, 1.0f32, -0.5f32]
+    let off: [f32; 3] = [0.25f32, -0.125f32, 0.5f32]
+    let rot90y: [f32; 4] = [0.0f32, 0.70710677f32, 0.0f32, 0.70710677f32]
+
+    let .Some(got) = bep_t_roundtrip_zero_alloc(-1i32, -17i32, 64i32, 33i32, piv, rot90y, off) else {
+        assert false
+        return
+    }
+    assert got.dim == -1i32 && got.x == -17i32 && got.y == 64i32 && got.z == 33i32
+    assert got.pivot == piv
+    assert got.pos_off == off
+    assert std.f64.abs(bep_t_quat_len_sq(got.rot) - 1.0f64) < 1.0e-6f64
+
+    // Extreme i32 coords, exact +-16.0 bounds, and negative identity quaternion.
+    let .Some(ext) = bep_t_roundtrip_zero_alloc(
+        1i32,
+        std.i32.MIN,
+        -64i32,
+        std.i32.MAX,
+        [-16.0f32, 16.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, -1.0f32],
+        [16.0f32, -16.0f32, 16.0f32],
+    ) else {
+        assert false
+        return
+    }
+    assert ext.x == std.i32.MIN && ext.z == std.i32.MAX
+    assert ext.rot == [0.0f32, 0.0f32, 0.0f32, -1.0f32]
+
+    // Slightly unnormalized quaternion inside |len^2 - 1| <= 1e-3 is accepted and normalized.
+    let near_hi: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0003f32]
+    let near_lo: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.9997f32]
+    let .Some(nh) = bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, near_hi, off) else {
+        assert false
+        return
+    }
+    assert std.f64.abs(bep_t_quat_len_sq(nh.rot) - 1.0f64) < 1.0e-6f64
+    let .Some(nl) = bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, near_lo, off) else {
+        assert false
+        return
+    }
+    assert std.f64.abs(bep_t_quat_len_sq(nl.rot) - 1.0f64) < 1.0e-6f64
+
+    // Non-unit quaternions rejected (including huge finite values that would overflow f32).
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [0.0f32, 0.0f32, 0.0f32, 0.0f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [0.0f32, 0.0f32, 0.0f32, 1.001f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [0.0f32, 0.0f32, 0.0f32, 0.999f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [1.0f32, 1.0f32, 0.0f32, 0.0f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [1.0e30f32, 0.0f32, 0.0f32, 1.0f32], off).is_none()
+
+    // Out-of-bounds pivot and pos_off rejected (not clamped).
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, [16.001f32, 0.0f32, 0.0f32], id_q, off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, [0.0f32, -16.001f32, 0.0f32], id_q, off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, [0.0f32, 0.0f32, 100.0f32], id_q, off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, id_q, [16.001f32, 0.0f32, 0.0f32]).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, id_q, [0.0f32, -16.001f32, 0.0f32]).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, id_q, [0.0f32, 0.0f32, -16.5f32]).is_none()
+
+    // NaN / +-Inf rejected in every float slot.
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, [nan, 0.0f32, 0.0f32], id_q, off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, [0.0f32, pinf, 0.0f32], id_q, off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, [0.0f32, 0.0f32, ninf], id_q, off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [nan, 0.0f32, 0.0f32, 1.0f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [0.0f32, pinf, 0.0f32, 1.0f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [0.0f32, 0.0f32, ninf, 1.0f32], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, [0.0f32, 0.0f32, 0.0f32, nan], off).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, id_q, [nan, 0.0f32, 0.0f32]).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, id_q, [0.0f32, pinf, 0.0f32]).is_none()
+    assert bep_t_roundtrip_zero_alloc(0i32, 0i32, 0i32, 0i32, piv, id_q, [0.0f32, 0.0f32, ninf]).is_none()
+
+    // Wrong lengths and unaligned offset rejected; raw decode also validates.
+    let short_buf: [u8; 55] = [0u8; 55]
+    assert !encode_block_entity_pose_req(mut short_buf, 0i32, 0i32, 0i32, 0i32, piv, id_q, off)
+    assert decode_block_entity_pose_req(short_buf).is_none()
+    let long_buf: [u8; 57] = [0u8; 57]
+    assert decode_block_entity_pose_req(long_buf).is_none()
+    let raw: [u8; 56] = [0u8; 56]
+    assert encode_block_entity_pose_req(mut raw, 0i32, 1i32, 2i32, 3i32, piv, id_q, off)
+    assert decode_block_entity_pose_entry(raw, 1u64).is_none()
+    wire.put_f32_le(mut raw, 40u64, 1.5f32)
+    assert decode_block_entity_pose_req(raw).is_none()
+    wire.put_f32_le(mut raw, 40u64, 1.0f32)
+    wire.put_f32_le(mut raw, 16u64, 16.5f32)
+    assert decode_block_entity_pose_req(raw).is_none()
+    wire.put_f32_le(mut raw, 16u64, 0.5f32)
+    wire.put_f32_le(mut raw, 52u64, -16.5f32)
+    assert decode_block_entity_pose_req(raw).is_none()
+}
+
+test "SimHost block_entity_pose_offset checks loaded chunk, later-mod-wins, 256 cap, cap mask, and frame clear" {
+    let empty_t: SimBlockEntityPoseTable = sim_block_entity_pose_table_new()
+    assert bep_t_empty_lookup_zero_alloc(empty_t)
+    bep_t_clear_zero_alloc(mut empty_t)
+
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let rot_a: [f32; 4] = [0.0f32, 0.0f32, 0.70710677f32, 0.70710677f32]
+    let piv: [f32; 3] = [0.5f32, 1.0f32, 0.5f32]
+    let zero3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    // Unloaded chunk and unknown dim rejected.
+    provide { SimHost(sh) } {
+        assert !Gpu.block_entity_pose_offset(0i32, 2i32, 64i32, 3i32, piv, id_q, zero3)
+        assert !Gpu.block_entity_pose_offset(99i32, 2i32, 64i32, 3i32, piv, id_q, zero3)
+    }
+
+    // Load chunk (0, 0) and negative chunk (-1, -2) in dim 0.
+    sim_set_chunk_loaded(sh, 0i32, 0i32, 0i32, true)
+    sim_set_chunk_loaded(sh, 0i32, -1i32, -2i32, true)
+
+    provide { SimHost(sh) } {
+        assert Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, piv, rot_a, [0.5f32, 0.0f32, 0.0f32])
+        assert Gpu.block_entity_pose_offset(0i32, -1i32, 64i32, -17i32, piv, id_q, [0.0f32, 1.0f32, 0.0f32])
+        // Still unloaded neighbor chunk and wrong dim.
+        assert !Gpu.block_entity_pose_offset(0i32, -17i32, 64i32, -17i32, piv, id_q, zero3)
+        assert !Gpu.block_entity_pose_offset(-1i32, 0i32, 64i32, 0i32, piv, id_q, zero3)
+        // Invalid args rejected.
+        assert !Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, [17.0f32, 0.0f32, 0.0f32], id_q, zero3)
+        assert !Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, piv, [0.0f32, 0.0f32, 0.0f32, 2.0f32], zero3)
+    }
+
+    // Later mod in load order overwrites (0, 0, 64, 0), including with an identity pose.
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.active_mod_slot = 2u16
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, [0.5f32, 0.5f32, 0.5f32], id_q, zero3)
+    }
+    assert sim_block_entity_pose_count(sh) == 2u32
+    let .Some(ov) = sim_block_entity_pose_offset(sh, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert ov.pivot == [0.5f32, 0.5f32, 0.5f32]
+    assert ov.rot == id_q
+    assert ov.pos_off == zero3
+
+    // Fill to BE_POSE_MAX (256) inside loaded chunk (0, 0); 257th rejected, existing update succeeds.
+    provide { SimHost(sh) } {
+        let i: i32 = 1i32
+        while i <= 254i32 {
+            let bx: i32 = i & 15i32
+            let bz: i32 = i >> 4i32
+            assert Gpu.block_entity_pose_offset(0i32, bx, 64i32, bz, piv, id_q, zero3)
+            i += 1i32
+        }
+        assert !Gpu.block_entity_pose_offset(0i32, 15i32, 64i32, 15i32, piv, id_q, zero3)
+        assert Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, piv, rot_a, [0.0f32, 0.0f32, -2.0f32])
+    }
+    assert sim_block_entity_pose_count(sh) == BE_POSE_MAX
+    let .Some(upd) = sim_block_entity_pose_offset(sh, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert upd.pos_off == [0.0f32, 0.0f32, -2.0f32]
+
+    // Frame advance clears everything.
+    sim_advance_frame(sh)
+    assert sim_block_entity_pose_count(sh) == 0u32
+    assert sim_block_entity_pose_offset(sh, 0i32, 0i32, 64i32, 0i32).is_none()
+
+    // Missing SVC_BIT_GPU returns false.
+    let saved_caps: u64 = std.sync.Shared.with_mutex<SimState, u64>(sh, |mut st: SimState| -> u64 {
+        let prev: u64 = st.host_caps_mask
+        st.host_caps_mask = prev & (std.u64.MAX ^ abi_vtable.SVC_BIT_GPU)
+        prev
+    })
+    provide { SimHost(sh) } {
+        assert !Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, piv, id_q, zero3)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.host_caps_mask = saved_caps
+    })
+
+    // Explicit clear helper works.
+    provide { SimHost(sh) } {
+        assert Gpu.block_entity_pose_offset(0i32, 0i32, 64i32, 0i32, piv, id_q, zero3)
+    }
+    assert sim_block_entity_pose_count(sh) == 1u32
+    sim_clear_block_entity_poses(sh)
+    assert sim_block_entity_pose_count(sh) == 0u32
+}
+
+priv layer BepMockInvoker(): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU || op != OP_GPU_BLOCK_ENTITY_POSE_OFFSET {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some(req) = decode_block_entity_pose_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out.len() < 1u64 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        out[0u64] = if req.dim == 0i32 && req.x == 5i32 && req.y == 64i32 && req.z == -3i32 { 1u8 } else { 0u8 }
+        1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bep_t_bmod_layer_zero_alloc() -> bool {
+    let ok: bool = true
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    let piv: [f32; 3] = [0.5f32, 1.0f32, 0.5f32]
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let off: [f32; 3] = [0.0f32, 0.25f32, 0.0f32]
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    provide { BepMockInvoker() } {
+        provide { BmodGpuLayer(granted) } {
+            if !Gpu.block_entity_pose_offset(0i32, 5i32, 64i32, -3i32, piv, id_q, off) { ok = false }
+            if Gpu.block_entity_pose_offset(1i32, 5i32, 64i32, -3i32, piv, id_q, off) { ok = false }
+            if Gpu.block_entity_pose_offset(0i32, 5i32, 64i32, -3i32, [nan, 0.0f32, 0.0f32], id_q, off) { ok = false }
+            if Gpu.block_entity_pose_offset(0i32, 5i32, 64i32, -3i32, [16.5f32, 0.0f32, 0.0f32], id_q, off) { ok = false }
+            if Gpu.block_entity_pose_offset(0i32, 5i32, 64i32, -3i32, piv, [0.0f32, 0.0f32, 0.0f32, 0.5f32], off) { ok = false }
+            if Gpu.block_entity_pose_offset(0i32, 5i32, 64i32, -3i32, piv, id_q, [0.0f32, -16.5f32, 0.0f32]) { ok = false }
+        }
+        provide { BmodGpuLayer(denied) } {
+            if Gpu.block_entity_pose_offset(0i32, 5i32, 64i32, -3i32, piv, id_q, off) { ok = false }
+        }
+    }
+    ok
+}
+
+test "BmodGpuLayer.block_entity_pose_offset forwards valid requests and rejects denied or invalid calls with zero allocs" {
+    assert bep_t_bmod_layer_zero_alloc()
+}

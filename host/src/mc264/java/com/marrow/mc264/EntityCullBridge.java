@@ -1218,6 +1218,8 @@ public final class EntityCullBridge {
             boolean hasDestruction = destruction != null && !destruction.isEmpty();
             Frustum frustum = currentFrameFrustum;
             boolean hasBannerCull = Mc264BannerCloth.hasCullEntries();
+            boolean hasBePoseCull = Mc264BlockEntityPose.hasCullEntries();
+            int bePoseDim = hasBePoseCull ? Mc264Adapter.dimensionId(level) : 0;
 
             for (int i = 0; i < beSecCount; i++) {
                 SectionRenderDispatcher.RenderSection sec = visibleSectionsWithBe.get(i);
@@ -1245,6 +1247,9 @@ public final class EntityCullBridge {
                             double pad = (hasBannerCull && be instanceof BannerBlockEntity)
                                 ? Mc264BannerCloth.cullMargin(bx, by, bz)
                                 : 0.0;
+                            if (hasBePoseCull) {
+                                pad += Mc264BlockEntityPose.cullMargin(bePoseDim, bx, by, bz);
+                            }
                             if (!isBoxInFrustum(frustum, bx - 1.0 - pad, by - 1.0 - pad, bz - 1.0 - pad,
                                     bx + 2.0 + pad, by + 2.5 + pad, bz + 2.0 + pad)) {
                                 beCulledFrustum++;

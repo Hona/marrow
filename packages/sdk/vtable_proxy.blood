@@ -4682,6 +4682,33 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_pose_table_add(mut st.entity_pose_offsets, entity, part, rot_rad, pos_off)
         })
     }
+    fn block_entity_pose_offset(dim: i32, x: i32, y: i32, z: i32, pivot: [f32; 3], rot: [f32; 4], pos_off: [f32; 3]) -> bool {
+        if !block_entity_pose_args_valid(pivot, rot, pos_off) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 {
+                return false
+            }
+            let .Some(idx) = find_dim_idx(st, dim) else {
+                return false
+            }
+            let ck: u64 = pack_chunk_pos(x >> 4i32, z >> 4i32)
+            if !st.dims[idx].loaded_chunks.contains(ck) && !st.dims[idx].forced_chunks.contains(ck) {
+                return false
+            }
+            let req: BlockEntityPoseReq = BlockEntityPoseReq {
+                dim: dim,
+                x: x,
+                y: y,
+                z: z,
+                pivot: pivot,
+                rot: block_entity_pose_normalize_quat(rot),
+                pos_off: pos_off,
+            }
+            sim_block_entity_pose_table_set(mut st.block_entity_pose_offsets, req, st.active_mod_slot.to_u32())
+        })
+    }
     fn banner_cloth_set(banners: [BannerCloth]) -> u32 {
         if banners.is_empty() {
             return 0u32

@@ -7562,13 +7562,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 92, "expected 92 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 171,
-            "expected 171 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 172,
+            "expected 172 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 172,
-            "expected 172 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 173,
+            "expected 173 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 173, "expected 173 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 174, "expected 174 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, true), "server targets WorldDimensions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, false, false, false),
             "base client targets WorldDimensions");
@@ -7751,7 +7751,8 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER,
-            Mc264Hooks.CLS_BANNER_RENDERER
+            Mc264Hooks.CLS_BANNER_RENDERER,
+            Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_DISPATCHER
         )) {
             check(Mc264Hooks.isTargetClass(poseCls, false, false, false), "base client targets " + poseCls);
             check(!Mc264Hooks.isTargetClass(poseCls, true), "dedicated server skips " + poseCls);
@@ -9415,6 +9416,19 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 BannerRenderer.submitSpecial stays untouched: " + specInv);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 BannerRenderer");
+                    } else if (Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_DISPATCHER.equals(internal)) {
+                        Set<String> subInv = methodInvokes(
+                            patched,
+                            "submit",
+                            "(Lnet/minecraft/client/renderer/blockentity/state/BlockEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V");
+                        check(subInv.contains(Mc264Hooks.BLOCK_ENTITY_POSE + ".submitWithPose"),
+                            "patched 26.4.1 BlockEntityRenderDispatcher.submit calls submitWithPose: " + subInv);
+                        check(!subInv.contains("net/minecraft/client/renderer/blockentity/BlockEntityRenderer.submit"),
+                            "patched 26.4.1 BlockEntityRenderDispatcher.submit redirects BlockEntityRenderer.submit: " + subInv);
+                        check(subInv.contains("net/minecraft/CrashReport.forThrowable"),
+                            "patched 26.4.1 BlockEntityRenderDispatcher.submit preserves CrashReport handler");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 BlockEntityRenderDispatcher");
                     } else if (Mc264Hooks.CLS_SLOT_WIDGET.equals(internal)) {
                         Set<String> swInv = methodInvokes(patched, "extractTooltipForNextRenderPass", Mc264Hooks.DESC_TOAST_EXTRACT);
                         check(swInv.contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onSlotWidgetTooltipHead"),

@@ -132,6 +132,30 @@ public final class LodBridgeCodec {
     public static final int BANNER_CLOTH_FLAG_CLEAR = 1;
     /** Bitmask of all recognized {@link #MRHI_RES_BANNER_CLOTH} flags. */
     public static final int BANNER_CLOTH_FLAG_VALID_MASK = BANNER_CLOTH_FLAG_CLEAR;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame block entity pose offsets. */
+    public static final int MRHI_RES_BLOCK_ENTITY_POSE = 37;
+    /** Byte size of the {@link #MRHI_RES_BLOCK_ENTITY_POSE} header ({@code 16} bytes). */
+    public static final int MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES = 16;
+    /** Byte size of one {@link #MRHI_RES_BLOCK_ENTITY_POSE} entry ({@code 4 * 4 + 10 * 4 = 56} bytes). */
+    public static final int MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES = 56;
+    /** Maximum entries packed into one {@link #MRHI_RES_BLOCK_ENTITY_POSE} packet ({@code 32}). */
+    public static final int MRHI_RES_BLOCK_ENTITY_POSE_MAX_BATCH = 32;
+    /** Maximum byte size of one {@link #MRHI_RES_BLOCK_ENTITY_POSE} packet ({@code 1808} bytes). */
+    public static final int MRHI_RES_BLOCK_ENTITY_POSE_MAX_BYTES =
+        MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES
+            + MRHI_RES_BLOCK_ENTITY_POSE_MAX_BATCH * MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES;
+    /** Maximum distinct {@code (dim, x, y, z)} block entities posed in a single frame ({@code 256}). */
+    public static final int BE_POSE_MAX = 256;
+    /** Maximum absolute {@code pivot} component per axis in blocks ({@code 16.0}). */
+    public static final float BE_POSE_PIVOT_MAX_BLOCKS = 16.0f;
+    /** Maximum absolute {@code pos_off} component per axis in blocks ({@code 16.0}). */
+    public static final float BE_POSE_POS_MAX_BLOCKS = 16.0f;
+    /** Maximum allowed {@code |len^2 - 1.0|} tolerance for a block entity pose unit quaternion. */
+    public static final float BE_POSE_QUAT_LEN_SQ_TOL = 1.0e-3f;
+    /** {@link #MRHI_RES_BLOCK_ENTITY_POSE} flag: clear the host's block entity pose table before applying entries. */
+    public static final int BE_POSE_FLAG_CLEAR = 1;
+    /** Bitmask of all recognized {@link #MRHI_RES_BLOCK_ENTITY_POSE} flags. */
+    public static final int BE_POSE_FLAG_VALID_MASK = BE_POSE_FLAG_CLEAR;
     /** Exact byte size of {@link #MGM1_OP_CAPTURED_LOOK} ({@code 8 + 8}). */
     public static final int MGM1_CAPTURED_LOOK_BYTES = 16;
 
@@ -1429,6 +1453,142 @@ public final class LodBridgeCodec {
             rows[i] = v;
         }
         return new BannerClothEntry(getIntLE(src, off), getIntLE(src, off + 4), getIntLE(src, off + 8), rows);
+    }
+
+    /** Decoded 56-byte {@link #MRHI_RES_BLOCK_ENTITY_POSE} entry (with normalized quaternion). */
+    public record BlockEntityPoseEntry(
+        int dim, int x, int y, int z,
+        float pivotX, float pivotY, float pivotZ,
+        float rotX, float rotY, float rotZ, float rotW,
+        float offX, float offY, float offZ
+    ) {}
+
+    /** Returns {@code true} when {@code v} is finite and within {@code [-16.0, 16.0]}. */
+    public static boolean isValidBlockEntityPosePivot(float v) {
+        return Float.isFinite(v) && v >= -BE_POSE_PIVOT_MAX_BLOCKS && v <= BE_POSE_PIVOT_MAX_BLOCKS;
+    }
+
+    /** Returns {@code true} when {@code v} is finite and within {@code [-16.0, 16.0]}. */
+    public static boolean isValidBlockEntityPoseOffset(float v) {
+        return Float.isFinite(v) && v >= -BE_POSE_POS_MAX_BLOCKS && v <= BE_POSE_POS_MAX_BLOCKS;
+    }
+
+    /**
+     * Returns {@code true} when {@code (qx, qy, qz, qw)} is finite and
+     * {@code |len^2 - 1.0| <= BE_POSE_QUAT_LEN_SQ_TOL} (evaluated in {@code double} to avoid overflow).
+     */
+    public static boolean isValidBlockEntityPoseQuat(float qx, float qy, float qz, float qw) {
+        if (!Float.isFinite(qx) || !Float.isFinite(qy) || !Float.isFinite(qz) || !Float.isFinite(qw)) {
+            return false;
+        }
+        double lenSq = (double) qx * qx + (double) qy * qy + (double) qz * qz + (double) qw * qw;
+        return Double.isFinite(lenSq) && Math.abs(lenSq - 1.0) <= (double) BE_POSE_QUAT_LEN_SQ_TOL;
+    }
+
+    /** Validates all 10 float arguments of a block entity pose offset. */
+    public static boolean isValidBlockEntityPoseArgs(
+        float px, float py, float pz,
+        float qx, float qy, float qz, float qw,
+        float ox, float oy, float oz
+    ) {
+        return isValidBlockEntityPosePivot(px)
+            && isValidBlockEntityPosePivot(py)
+            && isValidBlockEntityPosePivot(pz)
+            && isValidBlockEntityPoseOffset(ox)
+            && isValidBlockEntityPoseOffset(oy)
+            && isValidBlockEntityPoseOffset(oz)
+            && isValidBlockEntityPoseQuat(qx, qy, qz, qw);
+    }
+
+    /** Validates the 16-byte {@link #MRHI_RES_BLOCK_ENTITY_POSE} header against the exact packet byte length. */
+    public static boolean isValidBlockEntityPoseHeader(int subop, int flags, int count, int reserved, int totalBytes) {
+        if (subop != MRHI_RES_BLOCK_ENTITY_POSE
+            || (flags & ~BE_POSE_FLAG_VALID_MASK) != 0
+            || reserved != 0
+            || count < 0
+            || count > MRHI_RES_BLOCK_ENTITY_POSE_MAX_BATCH) {
+            return false;
+        }
+        return totalBytes == MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES + count * MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES;
+    }
+
+    /** Encodes a 16-byte {@link #MRHI_RES_BLOCK_ENTITY_POSE} header into {@code dst[off..off+16]}, or {@code -1}. */
+    public static int encodeBlockEntityPoseHeader(byte[] dst, int off, int flags, int count) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES
+            || (flags & ~BE_POSE_FLAG_VALID_MASK) != 0
+            || count < 0 || count > MRHI_RES_BLOCK_ENTITY_POSE_MAX_BATCH) {
+            return -1;
+        }
+        putIntLE(dst, off, MRHI_RES_BLOCK_ENTITY_POSE);
+        putIntLE(dst, off + 4, flags);
+        putIntLE(dst, off + 8, count);
+        putIntLE(dst, off + 12, 0);
+        return MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES;
+    }
+
+    /**
+     * Encodes one 56-byte {@link #MRHI_RES_BLOCK_ENTITY_POSE} entry into {@code dst[off..off+56]},
+     * normalizing the quaternion, or returns {@code -1} when invalid.
+     */
+    public static int encodeBlockEntityPoseEntry(
+        byte[] dst, int off,
+        int dim, int x, int y, int z,
+        float px, float py, float pz,
+        float qx, float qy, float qz, float qw,
+        float ox, float oy, float oz
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES
+            || !isValidBlockEntityPoseArgs(px, py, pz, qx, qy, qz, qw, ox, oy, oz)) {
+            return -1;
+        }
+        double lenSq = (double) qx * qx + (double) qy * qy + (double) qz * qz + (double) qw * qw;
+        double inv = 1.0 / Math.sqrt(lenSq);
+        putIntLE(dst, off, dim);
+        putIntLE(dst, off + 4, x);
+        putIntLE(dst, off + 8, y);
+        putIntLE(dst, off + 12, z);
+        putIntLE(dst, off + 16, Float.floatToRawIntBits(px));
+        putIntLE(dst, off + 20, Float.floatToRawIntBits(py));
+        putIntLE(dst, off + 24, Float.floatToRawIntBits(pz));
+        putIntLE(dst, off + 28, Float.floatToRawIntBits((float) (qx * inv)));
+        putIntLE(dst, off + 32, Float.floatToRawIntBits((float) (qy * inv)));
+        putIntLE(dst, off + 36, Float.floatToRawIntBits((float) (qz * inv)));
+        putIntLE(dst, off + 40, Float.floatToRawIntBits((float) (qw * inv)));
+        putIntLE(dst, off + 44, Float.floatToRawIntBits(ox));
+        putIntLE(dst, off + 48, Float.floatToRawIntBits(oy));
+        putIntLE(dst, off + 52, Float.floatToRawIntBits(oz));
+        return MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES;
+    }
+
+    /**
+     * Decodes one 56-byte {@link #MRHI_RES_BLOCK_ENTITY_POSE} entry at {@code src[off..off+56]},
+     * normalizing the quaternion, or returns {@code null} when invalid.
+     */
+    public static BlockEntityPoseEntry decodeBlockEntityPoseEntry(byte[] src, int off) {
+        if (src == null || off < 0 || off > src.length - MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES) {
+            return null;
+        }
+        float px = Float.intBitsToFloat(getIntLE(src, off + 16));
+        float py = Float.intBitsToFloat(getIntLE(src, off + 20));
+        float pz = Float.intBitsToFloat(getIntLE(src, off + 24));
+        float qx = Float.intBitsToFloat(getIntLE(src, off + 28));
+        float qy = Float.intBitsToFloat(getIntLE(src, off + 32));
+        float qz = Float.intBitsToFloat(getIntLE(src, off + 36));
+        float qw = Float.intBitsToFloat(getIntLE(src, off + 40));
+        float ox = Float.intBitsToFloat(getIntLE(src, off + 44));
+        float oy = Float.intBitsToFloat(getIntLE(src, off + 48));
+        float oz = Float.intBitsToFloat(getIntLE(src, off + 52));
+        if (!isValidBlockEntityPoseArgs(px, py, pz, qx, qy, qz, qw, ox, oy, oz)) {
+            return null;
+        }
+        double lenSq = (double) qx * qx + (double) qy * qy + (double) qz * qz + (double) qw * qw;
+        double inv = 1.0 / Math.sqrt(lenSq);
+        return new BlockEntityPoseEntry(
+            getIntLE(src, off), getIntLE(src, off + 4), getIntLE(src, off + 8), getIntLE(src, off + 12),
+            px, py, pz,
+            (float) (qx * inv), (float) (qy * inv), (float) (qz * inv), (float) (qw * inv),
+            ox, oy, oz
+        );
     }
 
     /** Decodes a 36-byte {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} record, or {@code null} if invalid. */
