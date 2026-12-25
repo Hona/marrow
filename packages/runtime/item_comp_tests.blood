@@ -120,6 +120,15 @@ test "item_comp_bridge_mcd1_drain_redaction_ctl_and_vtable_denial" {
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req78, mut out) == 20i32
         assert wire.get_i64_le(out, 0u64) == marrow.COMPONENT_READ_ERR_NOT_FOUND
 
+        // Offline client intern rejects unnamed-root minecraft:tool compound and accepts named-root.
+        let p_tool_bad: Vec<u8> = rtic_make_mcp1("minecraft:tool", [0x0Au8, 0x00u8])
+        let p_tool_ok: Vec<u8> = rtic_make_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x00u8, 0x00u8])
+        let cl_out4: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_COMPONENT_INTERN_CLIENT, p_tool_bad.view_of(), mut cl_out4) == 4i32
+        assert wire.get_u32_le(cl_out4, 0u64) == marrow.META_ID_INVALID
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_COMPONENT_INTERN_CLIENT, p_tool_ok.view_of(), mut cl_out4) == 4i32
+        assert wire.get_u32_le(cl_out4, 0u64) != marrow.META_ID_INVALID && wire.get_u32_le(cl_out4, 0u64) != marrow.META_ID_EMPTY
+
         // Server hook: unredacted read succeeds; explicit export (redact flag) fails closed offline; Ui ops denied.
         {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -157,6 +166,12 @@ test "item_comp_bridge_mcd1_drain_redaction_ctl_and_vtable_denial" {
         let req_m: [u8; 24] = [0u8; 24]
         assert marrow.encode_component_read_req(mut req_m, mid, 0u32, std.hash.xxh64("minecraft:custom_name", 0u64), 0u32, 64u32)
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_COMPONENT_READ, req_m, mut out) == 25i32
+        let bad_mreq: Vec<u8> = marrow.encode_component_intern_req(0u32, p_tool_bad.view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_ok, marrow.OP_WW_COMPONENT_MERGE, bad_mreq.view_of(), mut out4) == 4i32
+        assert wire.get_u32_le(out4, 0u64) == marrow.META_ID_INVALID
+        let ok_mreq: Vec<u8> = marrow.encode_component_intern_req(77u32, p_tool_ok.view_of())
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_ok, marrow.OP_WW_COMPONENT_MERGE, ok_mreq.view_of(), mut out4) == 4i32
+        assert wire.get_u32_le(out4, 0u64) != marrow.META_ID_INVALID && wire.get_u32_le(out4, 0u64) != marrow.META_ID_EMPTY
 
         // marrow.ctl.host_query_fn and marrow.ctl.component_reset are blocked from apply_config_inner (-3).
         let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)

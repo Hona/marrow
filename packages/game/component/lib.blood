@@ -663,6 +663,10 @@ priv fn upsert_entry(mut p: ComponentPatch, key_id: str, removed: bool, payload:
 }
 
 /// Inserts or replaces the present component entry for `key_id`, keeping `p` canonical.
+/// For generic `minecraft:*` keys, `TAG_Compound` payloads must include a named root header
+/// (`[0x0A, 0x00, 0x00, ..., 0x00]`, as emitted by `nbt.encode_nbt`), while other NBT tags are
+/// unnamed (`[tag_id, ...]`); `damage`, `max_damage`, `dyed_color`, `unbreakable`, `custom_name`,
+/// `item_name`, `lore`, `enchantments`, and `stored_enchantments` use their dedicated encodings.
 pub fn ComponentPatch.set_key(mut p: ComponentPatch, key_id: str, payload: [u8]) {
     upsert_entry(mut p, key_id, false, payload)
 }

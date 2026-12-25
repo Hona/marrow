@@ -212,3 +212,332 @@ test "item_components_sim_host_round_trip_merge_extract_and_denial" {
         assert WorldWrite.player_slot_container_extract(LOCAL_PLAYER_ID, 0u16, h_stone, 0u32, 1u32) == 0u32
     }
 }
+
+priv fn ic_make_removed_mcp1(key: str) -> Vec<u8> {
+    let kb: [u8] = key
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + 16u64 + kb.len())
+    out.push_u32_le(0x3150_434Du32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    out.push_u64_le(std.hash.xxh64(kb, 0u64))
+    out.push_u16_le(kb.len().to_u16())
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_bytes(kb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ic_make_nested_named_compound(depth: u32, trailing_empty_list: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Root named TAG_Compound (depth 1).
+    out.push_byte(0x0Au8)
+    out.push_u16_be(0u16)
+    let i: u32 = 1u32
+    while i < depth {
+        out.push_byte(0x0Au8)
+        out.push_u16_be(1u16)
+        out.push_byte('c')
+        i += 1u32
+    }
+    if trailing_empty_list {
+        out.push_byte(0x09u8)
+        out.push_u16_be(1u16)
+        out.push_byte('l')
+        out.push_byte(0x00u8)
+        out.push_u32_be(0u32)
+    }
+    let j: u32 = 0u32
+    while j < depth {
+        out.push_byte(0x00u8)
+        j += 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ic_make_named_ench(id: str, level: u32) -> Vec<u8> {
+    let ib: [u8] = id
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + 7u64 + ib.len())
+    out.push_u32_le(1u32)
+    out.push_byte(1u8)
+    out.push_u32_le(level)
+    out.push_u16_le(ib.len().to_u16())
+    out.push_bytes(ib)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ic_make_cd_with_byte(field: str, val: u8) -> Vec<u8> {
+    let fb: [u8] = field
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + 4u64 + fb.len())
+    out.push_byte(0x0Au8)
+    out.push_u16_be(0u16)
+    out.push_byte(0x01u8)
+    out.push_u16_be(fb.len().to_u16())
+    out.push_bytes(fb)
+    out.push_byte(val)
+    out.push_byte(0x00u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ic_check_payloads_zero_alloc(ok_patch: [u8], bad_patch: [u8]) -> bool {
+    sim_mcp1_payloads_valid(ok_patch) && !sim_mcp1_payloads_valid(bad_patch)
+}
+
+test "item_components_sim_host_validates_minecraft_payloads" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Issue #973 repro: unnamed vs named-root TAG_Compound on minecraft:tool.
+    let tool_unnamed_empty: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8])
+    let tool_unnamed_field: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x01u8, 0x00u8, 0x01u8, 'a', 0x01u8, 0x00u8])
+    let tool_named_empty: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x00u8, 0x00u8])
+    let tool_named_root: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x04u8, 'r', 'o', 'o', 't', 0x00u8])
+    let tool_named_rules: Vec<u8> = ic_make_single_mcp1(
+        "minecraft:tool",
+        [0x0Au8, 0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x05u8, 'r', 'u', 'l', 'e', 's', 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8],
+    )
+    let tool_trailing: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x7Fu8])
+    let tool_trunc_end: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x00u8])
+    let tool_trunc_name: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x05u8, 'a', 'b', 0x00u8])
+    let tool_trunc_field: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Au8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x01u8, 'x', 0x00u8, 0x00u8])
+    let tool_empty: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [])
+    let tool_end_tag: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x00u8])
+    let tool_bad_tag: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x0Du8])
+    let tool_removed: Vec<u8> = ic_make_removed_mcp1("minecraft:tool")
+
+    assert ic_check_payloads_zero_alloc(tool_named_rules.view_of(), tool_unnamed_empty.view_of())
+    assert ic_check_payloads_zero_alloc(empty_mcp1_patch(), tool_unnamed_field.view_of())
+
+    let mod_raw: Vec<u8> = ic_make_single_mcp1("cw:tool", [0x0Au8, 0x00u8])
+    let mod_empty: Vec<u8> = ic_make_single_mcp1("cw:empty", [])
+    let mod_bin: Vec<u8> = ic_make_single_mcp1("marrow:opaque", [0xFFu8, 0x00u8, 0x0Du8])
+    let mod_removed: Vec<u8> = ic_make_removed_mcp1("cw:tool")
+    let .Some(multi_bad) = sim_mcp1_merge(mod_raw.view_of(), tool_unnamed_empty.view_of()) else {
+        assert false
+        return
+    }
+
+    // Build a malformed tombstone with non-empty payload (eflags = 1, plen = 1).
+    let bad_tomb: Vec<u8> = ic_make_single_mcp1("minecraft:tool", [0x00u8])
+    bad_tomb[12u64 + 10u64] = 1u8
+
+    // Depth 64 accepted, depth 65 rejected (including empty TAG_List at depth 65).
+    let d64: Vec<u8> = ic_make_nested_named_compound(64u32, false)
+    let d65: Vec<u8> = ic_make_nested_named_compound(65u32, false)
+    let d64_list: Vec<u8> = ic_make_nested_named_compound(64u32, true)
+    let p_d64: Vec<u8> = ic_make_single_mcp1("minecraft:tool", d64.view_of())
+    let p_d65: Vec<u8> = ic_make_single_mcp1("minecraft:tool", d65.view_of())
+    let p_d64_list: Vec<u8> = ic_make_single_mcp1("minecraft:tool", d64_list.view_of())
+
+    // custom_data: reserved marrow:mcp1 rejected at top level only; marrow_mcp1 wrapper allowed.
+    let cd_smuggle: Vec<u8> = ic_make_cd_with_byte("marrow:mcp1", 1u8)
+    let cd_wrapper: Vec<u8> = ic_make_cd_with_byte("marrow_mcp1", 1u8)
+    let cd_nested_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    cd_nested_b.push_bytes([0x0Au8, 0x00u8, 0x00u8, 0x0Au8, 0x00u8, 0x01u8, 'n', 0x01u8, 0x00u8, 0x0Bu8])
+    cd_nested_b.push_str("marrow:mcp1")
+    cd_nested_b.push_bytes([0x01u8, 0x00u8, 0x00u8])
+    let cd_nested: Vec<u8> = std.bytes.Bytes.into_vec(move cd_nested_b)
+    let cd_removed: Vec<u8> = ic_make_removed_mcp1("minecraft:custom_data")
+
+    // Lore with 1025 empty lines (exceeds MAX_LORE_LINES = 1024).
+    let lore_1025: Vec<u8> = Vec.filled<u8>(4u64 + 1025u64 * 4u64, 0u8)
+    wire.put_u32_le(mut lore_1025.view_of_mut(), 0u64, 1025u32)
+
+    provide { SimHost(s) } {
+        let next_before: u32 = std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            st.item_comp.next_meta_id
+        })
+
+        // Unnamed, truncated, trailing, empty, END, and unknown-tag generic minecraft:* payloads fail closed.
+        assert WorldWrite.component_merge(0u32, tool_unnamed_empty.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_unnamed_field.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_trailing.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_trunc_end.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_trunc_name.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_trunc_field.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_empty.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_end_tag.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_bad_tag.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_tomb.view_of()) == META_ID_INVALID
+        // Whole multi-key patch is rejected when one minecraft:* payload is invalid.
+        assert WorldWrite.component_merge(0u32, multi_bad.view_of()) == META_ID_INVALID
+        assert sim_interned_component_count(s) == 0u64
+        let next_after_bad: u32 = std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            st.item_comp.next_meta_id
+        })
+        assert next_after_bad == next_before
+
+        // Named-root compounds and tombstones succeed.
+        assert WorldWrite.component_merge(0u32, tool_named_empty.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_named_root.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_named_rules.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, tool_removed.view_of()) != META_ID_INVALID
+
+        // Mod-namespaced keys accept arbitrary raw bytes (including [0x0A, 0x00]).
+        let mod_id: u32 = WorldWrite.component_merge(0u32, mod_raw.view_of())
+        assert mod_id != META_ID_EMPTY && mod_id != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, mod_empty.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, mod_bin.view_of()) != META_ID_INVALID
+
+        // Generic non-compound minecraft:* tags are unnamed (NbtIo.readAnyTag).
+        let ok_byte: Vec<u8> = ic_make_single_mcp1("minecraft:enchantment_glint_override", [0x01u8, 0x01u8])
+        let ok_short: Vec<u8> = ic_make_single_mcp1("minecraft:repair_cost", [0x02u8, 0x00u8, 0x07u8])
+        let ok_int: Vec<u8> = ic_make_single_mcp1("minecraft:repair_cost", [0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8])
+        let ok_long: Vec<u8> = ic_make_single_mcp1("minecraft:repair_cost", [0x04u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+        let ok_float: Vec<u8> = ic_make_single_mcp1("minecraft:repair_cost", [0x05u8, 0u8, 0u8, 0u8, 0u8])
+        let ok_double: Vec<u8> = ic_make_single_mcp1("minecraft:repair_cost", [0x06u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        let ok_ba: Vec<u8> = ic_make_single_mcp1("minecraft:custom_model_data", [0x07u8, 0u8, 0u8, 0u8, 2u8, 0xAAu8, 0xBBu8])
+        let ok_ia: Vec<u8> = ic_make_single_mcp1("minecraft:custom_model_data", [0x0Bu8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 9u8])
+        let ok_la: Vec<u8> = ic_make_single_mcp1("minecraft:custom_model_data", [0x0Cu8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8])
+        let ok_str_mutf8: Vec<u8> = ic_make_single_mcp1("minecraft:rarity", [0x08u8, 0x00u8, 0x02u8, 0xC0u8, 0x80u8])
+        let ok_list_empty: Vec<u8> = ic_make_single_mcp1("minecraft:bundle_contents", [0x09u8, 0x00u8, 0u8, 0u8, 0u8, 0u8])
+        let ok_list_ints: Vec<u8> = ic_make_single_mcp1("minecraft:bundle_contents", [0x09u8, 0x03u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 42u8])
+        assert WorldWrite.component_merge(0u32, ok_byte.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_short.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_int.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_long.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_float.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_double.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_ba.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_ia.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_la.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_str_mutf8.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_list_empty.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ok_list_ints.view_of()) != META_ID_INVALID
+
+        // Named list, non-empty TAG_END list, negative lengths, bad MUTF-8, and trailing bytes rejected.
+        let bad_list_named: Vec<u8> = ic_make_single_mcp1("minecraft:bundle_contents", [0x09u8, 0u8, 0u8, 0x03u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 42u8])
+        let bad_list_end: Vec<u8> = ic_make_single_mcp1("minecraft:bundle_contents", [0x09u8, 0x00u8, 0u8, 0u8, 0u8, 1u8])
+        let bad_list_neg: Vec<u8> = ic_make_single_mcp1("minecraft:bundle_contents", [0x09u8, 0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        let bad_list_etag: Vec<u8> = ic_make_single_mcp1("minecraft:bundle_contents", [0x09u8, 0x0Du8, 0u8, 0u8, 0u8, 0u8])
+        let bad_ba_neg: Vec<u8> = ic_make_single_mcp1("minecraft:custom_model_data", [0x07u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        let bad_ia_neg: Vec<u8> = ic_make_single_mcp1("minecraft:custom_model_data", [0x0Bu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        let bad_la_neg: Vec<u8> = ic_make_single_mcp1("minecraft:custom_model_data", [0x0Cu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        let bad_str_nul: Vec<u8> = ic_make_single_mcp1("minecraft:rarity", [0x08u8, 0x00u8, 0x01u8, 0x00u8])
+        let bad_str_4b: Vec<u8> = ic_make_single_mcp1("minecraft:rarity", [0x08u8, 0x00u8, 0x04u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+        let bad_int_trail: Vec<u8> = ic_make_single_mcp1("minecraft:repair_cost", [0x03u8, 0u8, 0u8, 0u8, 5u8, 0u8])
+        assert WorldWrite.component_merge(0u32, bad_list_named.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_list_end.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_list_neg.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_list_etag.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_ba_neg.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_ia_neg.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_la_neg.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_str_nul.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_str_4b.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, bad_int_trail.view_of()) == META_ID_INVALID
+
+        // Depth boundary: 64 passes, 65 fails.
+        assert WorldWrite.component_merge(0u32, p_d64.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, p_d65.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, p_d64_list.view_of()) == META_ID_INVALID
+
+        // Special-cased i32 keys: damage, max_damage, dyed_color.
+        let i32_keys: [str; 3] = ["minecraft:damage", "minecraft:max_damage", "minecraft:dyed_color"]
+        for k in i32_keys {
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [1u8, 0u8, 0u8, 0u8]).view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, []).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [1u8, 2u8, 3u8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [1u8, 2u8, 3u8, 4u8, 5u8]).view_of()) == META_ID_INVALID
+        }
+
+        // Special-cased unbreakable.
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", []).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", [1u8]).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", [2u8]).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", [0x0Au8, 0u8, 0u8, 0u8]).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", [0x0Au8, 0u8, 1u8, 'x', 0u8]).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", [0u8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", [0x0Au8, 0u8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:unbreakable", cd_wrapper.view_of()).view_of()) == META_ID_INVALID
+
+        // Special-cased custom_name and item_name (0x00 prefix uses unnamed readAnyTag).
+        let name_keys: [str; 2] = ["minecraft:custom_name", "minecraft:item_name"]
+        for k in name_keys {
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, "").view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, "Blade").view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0x00u8, 0x0Au8, 0x00u8]).view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0x00u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0x00u8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0x00u8, 0x00u8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0xFFu8]).view_of()) == META_ID_INVALID
+        }
+
+        // Special-cased lore.
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [0u8, 0u8, 0u8, 0u8]).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 'h', 'i']).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8]).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [0u8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [1u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 'h']).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0xFFu8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [0u8, 0u8, 0u8, 0u8, 0u8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", lore_1025.view_of()).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:lore", [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Au8, 0u8]).view_of()) == META_ID_INVALID
+
+        // Special-cased enchantments and stored_enchantments (0xFFFFFFFF marker uses named TAG_Compound).
+        let ench_ok: Vec<u8> = ic_make_named_ench("minecraft:sharpness", 5u32)
+        let ench_num: [u8; 13] = [1u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8]
+        let ench_empty_id: [u8; 11] = [1u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let ench_keys: [str; 2] = ["minecraft:enchantments", "minecraft:stored_enchantments"]
+        for k in ench_keys {
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0u8, 0u8, 0u8, 0u8]).view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, ench_ok.view_of()).view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Au8, 0u8, 0u8, 0u8]).view_of()) != META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Au8, 0u8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, ench_num).view_of()) == META_ID_INVALID
+            assert WorldWrite.component_merge(0u32, ic_make_single_mcp1(k, ench_empty_id).view_of()) == META_ID_INVALID
+        }
+
+        // custom_data and !minecraft:custom_data conflict with unwrapped mod entries.
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:custom_data", cd_wrapper.view_of()).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:custom_data", cd_nested.view_of()).view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:custom_data", cd_smuggle.view_of()).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:custom_data", [0x0Au8, 0u8]).view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, ic_make_single_mcp1("minecraft:custom_data", [0x01u8, 0u8]).view_of()) == META_ID_INVALID
+        let cd_rem_id: u32 = WorldWrite.component_merge(0u32, cd_removed.view_of())
+        assert cd_rem_id != META_ID_INVALID
+        assert WorldWrite.component_merge(mod_id, cd_removed.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(cd_rem_id, mod_removed.view_of()) == META_ID_INVALID
+
+        // block_entity_data: valid named NBT is host-native; non-NBT wraps as raw mod entry; depth > 64 fails closed.
+        let be_nbt: Vec<u8> = ic_make_single_mcp1("minecraft:block_entity_data", [0x0Au8, 0u8, 0u8, 0u8])
+        let be_raw: Vec<u8> = ic_make_single_mcp1("minecraft:block_entity_data", [0x01u8, 0x02u8, 0x03u8])
+        let be_unnamed: Vec<u8> = ic_make_single_mcp1("minecraft:block_entity_data", [0x0Au8, 0u8])
+        let be_deep: Vec<u8> = ic_make_single_mcp1("minecraft:block_entity_data", d65.view_of())
+        let be_nbt_id: u32 = WorldWrite.component_merge(0u32, be_nbt.view_of())
+        let be_raw_id: u32 = WorldWrite.component_merge(0u32, be_raw.view_of())
+        assert be_nbt_id != META_ID_INVALID && be_raw_id != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, be_unnamed.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, be_deep.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(be_nbt_id, cd_removed.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(be_raw_id, cd_removed.view_of()) == META_ID_INVALID
+
+        // Parity across component_intern_client, component_intern, and component_intern_snbt.
+        assert Ui.component_intern_client(tool_unnamed_empty.view_of()) == META_ID_INVALID
+        assert Ui.component_intern_client(tool_named_empty.view_of()) != META_ID_INVALID
+
+        // WorldWrite.component_intern mirrors ComponentInternBridge.insertWithId (no decodePatch at insert);
+        // subsequent merge/intern_snbt validates the merged result.
+        let staged_bad: u32 = 0x8000_0973u32
+        assert WorldWrite.component_intern(staged_bad, tool_unnamed_empty.view_of())
+        assert WorldWrite.component_merge(staged_bad, mod_raw.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(staged_bad, tool_named_empty.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_merge(staged_bad, tool_removed.view_of()) != META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(staged_bad, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":1}") == META_ID_INVALID
+        assert Ui.component_intern_snbt_client(staged_bad, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":1}") == META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(staged_bad, SNBT_ITEM_COMPONENTS, "{\"!minecraft:tool\":{}}") != META_ID_INVALID
+        assert WorldWrite.component_intern_snbt(staged_bad, SNBT_ITEM_COMPONENTS, "{}") == staged_bad
+        assert WorldWrite.component_intern_snbt(mod_id, SNBT_ITEM_COMPONENTS, "{\"!minecraft:custom_data\":{}}") == META_ID_INVALID
+
+        // SNBT-backed base also rejects an invalid minecraft:* overlay in component_merge.
+        let snbt_id: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{tier:2}")
+        assert snbt_id != META_ID_INVALID
+        assert WorldWrite.component_merge(snbt_id, tool_unnamed_empty.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(snbt_id, tool_named_empty.view_of()) != META_ID_INVALID
+    }
+}

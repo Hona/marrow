@@ -484,6 +484,48 @@ priv const SIM_MCP1_HDR: u64 = 12u64
 priv const SIM_MCP1_EHDR: u64 = 16u64
 priv const SIM_MCP1_MAX_ENTRIES: u32 = 1024u32
 priv const SIM_MCP1_MAX_KEY: u64 = 1024u64
+priv const SIM_MCP1_MAX_PAYLOAD: u64 = COMPONENT_MAX_PATCH_BYTES - SIM_MCP1_HDR - SIM_MCP1_EHDR - 1u64
+priv const SIM_MCP1_MAX_LORE_LINES: u32 = 1024u32
+priv const SIM_MCP1_MAX_ENCHANTMENTS: u32 = 256u32
+priv const SIM_MCP1_ENCH_KIND_NAMED: u8 = 1u8
+priv const SIM_MCP1_NBT_MARKER_BYTES: u64 = 4u64
+priv const SIM_NBT_MAX_DEPTH: u64 = 64u64
+priv const SIM_NBT_MAX_I32_U32: u32 = 0x7FFF_FFFFu32
+priv const SIM_NBT_END: u8 = 0u8
+priv const SIM_NBT_BYTE: u8 = 1u8
+priv const SIM_NBT_SHORT: u8 = 2u8
+priv const SIM_NBT_INT: u8 = 3u8
+priv const SIM_NBT_LONG: u8 = 4u8
+priv const SIM_NBT_FLOAT: u8 = 5u8
+priv const SIM_NBT_DOUBLE: u8 = 6u8
+priv const SIM_NBT_BYTE_ARRAY: u8 = 7u8
+priv const SIM_NBT_STRING: u8 = 8u8
+priv const SIM_NBT_LIST: u8 = 9u8
+priv const SIM_NBT_COMPOUND: u8 = 10u8
+priv const SIM_NBT_INT_ARRAY: u8 = 11u8
+priv const SIM_NBT_LONG_ARRAY: u8 = 12u8
+
+@derive(Copy, Eq)
+priv enum SimNbtStatus {
+    Ok
+    Malformed
+    QuotaExceeded
+}
+
+@derive(Copy, Eq)
+priv struct SimNbtFrame {
+    pub is_list: bool
+    pub elem_tag: u8
+    pub remaining: u32
+}
+
+@derive(Copy, Eq)
+priv struct SimNbtScan {
+    pub status: SimNbtStatus
+    pub root_tag: u8
+    pub root_empty: bool
+    pub has_reserved_mcp1: bool
+}
 
 @budget(max_heap_allocs: 0)
 priv fn sim_mcp1_cmp_key(ah: u64, ak: [u8], bh: u64, bk: [u8]) -> i32 {
@@ -552,6 +594,420 @@ priv fn sim_mcp1_is_valid(raw: [u8], max_bytes: u64) -> bool {
         i += 1u32
     }
     pos == total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_nbt_tag_min_bytes(tag: u8) -> u64 {
+    if tag == SIM_NBT_SHORT || tag == SIM_NBT_STRING {
+        return 2u64
+    }
+    if tag == SIM_NBT_INT
+        || tag == SIM_NBT_FLOAT
+        || tag == SIM_NBT_BYTE_ARRAY
+        || tag == SIM_NBT_INT_ARRAY
+        || tag == SIM_NBT_LONG_ARRAY
+    {
+        return 4u64
+    }
+    if tag == SIM_NBT_LIST {
+        return 5u64
+    }
+    if tag == SIM_NBT_LONG || tag == SIM_NBT_DOUBLE {
+        return 8u64
+    }
+    1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_nbt_skip_mutf8(raw: [u8], pos: u64) -> Option<(u64, u64)> {
+    let .Some(slen_u16) = prim.read_u16_be(raw, pos) else {
+        return .None
+    }
+    let slen: u64 = slen_u16.to_u64()
+    let s_off: u64 = pos + 2u64
+    if raw.len() - s_off < slen {
+        return .None
+    }
+    if !prim.mutf8_validate(raw[s_off..s_off + slen]) {
+        return .None
+    }
+    .Some((s_off, s_off + slen))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_nbt_skip_scalar(raw: [u8], pos: u64, tag: u8) -> Option<u64> {
+    let rem: u64 = raw.len() - pos
+    if tag == SIM_NBT_BYTE {
+        return if rem >= 1u64 { .Some(pos + 1u64) } else { .None }
+    }
+    if tag == SIM_NBT_SHORT {
+        return if rem >= 2u64 { .Some(pos + 2u64) } else { .None }
+    }
+    if tag == SIM_NBT_INT || tag == SIM_NBT_FLOAT {
+        return if rem >= 4u64 { .Some(pos + 4u64) } else { .None }
+    }
+    if tag == SIM_NBT_LONG || tag == SIM_NBT_DOUBLE {
+        return if rem >= 8u64 { .Some(pos + 8u64) } else { .None }
+    }
+    if tag == SIM_NBT_STRING {
+        let .Some((_, next)) = sim_nbt_skip_mutf8(raw, pos) else {
+            return .None
+        }
+        return .Some(next)
+    }
+    if tag == SIM_NBT_BYTE_ARRAY || tag == SIM_NBT_INT_ARRAY || tag == SIM_NBT_LONG_ARRAY {
+        let .Some(raw_len) = prim.read_u32_be(raw, pos) else {
+            return .None
+        }
+        if raw_len > SIM_NBT_MAX_I32_U32 {
+            return .None
+        }
+        let stride: u64 = if tag == SIM_NBT_BYTE_ARRAY {
+            1u64
+        } else if tag == SIM_NBT_INT_ARRAY {
+            4u64
+        } else {
+            8u64
+        }
+        let p: u64 = pos + 4u64
+        let n: u64 = raw_len.to_u64()
+        if (raw.len() - p) / stride < n {
+            return .None
+        }
+        return .Some(p + n * stride)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_nbt_read_list_hdr(raw: [u8], pos: u64) -> Option<(u8, u32, u64)> {
+    if raw.len() - pos < 5u64 {
+        return .None
+    }
+    let etag: u8 = raw[pos]
+    let .Some(raw_len) = prim.read_u32_be(raw, pos + 1u64) else {
+        return .None
+    }
+    let next: u64 = pos + 5u64
+    if etag > SIM_NBT_LONG_ARRAY || raw_len > SIM_NBT_MAX_I32_U32 {
+        return .None
+    }
+    if raw_len > 0u32 {
+        if etag == SIM_NBT_END {
+            return .None
+        }
+        if raw_len.to_u64() > (raw.len() - next) / sim_nbt_tag_min_bytes(etag) {
+            return .None
+        }
+    }
+    .Some((etag, raw_len, next))
+}
+
+// Mirrors Mc264StackSerializer.readNamedCompoundBounded (named_compound = true, NbtIo.read)
+// and readAnyTagBounded (named_compound = false, NbtIo.readAnyTag) with MAX_NBT_DEPTH = 64.
+@budget(max_heap_allocs: 0)
+priv fn sim_nbt_scan(raw: [u8], named_compound: bool) -> SimNbtScan {
+    let bad: SimNbtScan = SimNbtScan {
+        status: .Malformed,
+        root_tag: 0u8,
+        root_empty: false,
+        has_reserved_mcp1: false,
+    }
+    let quota: SimNbtScan = SimNbtScan {
+        status: .QuotaExceeded,
+        root_tag: 0u8,
+        root_empty: false,
+        has_reserved_mcp1: false,
+    }
+    if raw.is_empty() || raw.len() > SIM_MCP1_MAX_PAYLOAD {
+        return bad
+    }
+    let root_tag: u8 = raw[0u64]
+    let pos: u64 = 1u64
+    let stack: [SimNbtFrame; 64] = [SimNbtFrame { is_list: false, elem_tag: 0u8, remaining: 0u32 }; 64]
+    let sp: u64 = 0u64
+    let root_empty: bool = true
+    let has_reserved_mcp1: bool = false
+    if named_compound {
+        if raw.len() < 4u64 || root_tag != SIM_NBT_COMPOUND {
+            return bad
+        }
+        let .Some((_, after_name)) = sim_nbt_skip_mutf8(raw, pos) else {
+            return bad
+        }
+        pos = after_name
+        stack[0u64] = SimNbtFrame { is_list: false, elem_tag: 0u8, remaining: 0u32 }
+        sp = 1u64
+    } else {
+        if root_tag == SIM_NBT_END || root_tag > SIM_NBT_LONG_ARRAY {
+            return bad
+        }
+        if root_tag == SIM_NBT_COMPOUND {
+            stack[0u64] = SimNbtFrame { is_list: false, elem_tag: 0u8, remaining: 0u32 }
+            sp = 1u64
+        } else if root_tag == SIM_NBT_LIST {
+            let .Some((etag, rlen, next)) = sim_nbt_read_list_hdr(raw, pos) else {
+                return bad
+            }
+            pos = next
+            if rlen > 0u32 {
+                root_empty = false
+                stack[0u64] = SimNbtFrame { is_list: true, elem_tag: etag, remaining: rlen }
+                sp = 1u64
+            }
+        } else {
+            let .Some(next) = sim_nbt_skip_scalar(raw, pos, root_tag) else {
+                return bad
+            }
+            pos = next
+            root_empty = false
+        }
+    }
+    while sp > 0u64 {
+        let top: u64 = sp - 1u64
+        let tag: u8 = SIM_NBT_END
+        if stack[top].is_list {
+            if stack[top].remaining == 0u32 {
+                sp -= 1u64
+                continue
+            }
+            tag = stack[top].elem_tag
+            stack[top].remaining -= 1u32
+        } else {
+            if pos >= raw.len() {
+                return bad
+            }
+            tag = raw[pos]
+            pos += 1u64
+            if tag == SIM_NBT_END {
+                sp -= 1u64
+                continue
+            }
+            if tag > SIM_NBT_LONG_ARRAY {
+                return bad
+            }
+            let .Some((ns, ne)) = sim_nbt_skip_mutf8(raw, pos) else {
+                return bad
+            }
+            if top == 0u64 {
+                root_empty = false
+                if std.bytes.eq(raw[ns..ne], "marrow:mcp1") {
+                    has_reserved_mcp1 = true
+                }
+            }
+            pos = ne
+        }
+        if tag == SIM_NBT_COMPOUND {
+            if sp >= SIM_NBT_MAX_DEPTH {
+                return quota
+            }
+            stack[sp] = SimNbtFrame { is_list: false, elem_tag: 0u8, remaining: 0u32 }
+            sp += 1u64
+        } else if tag == SIM_NBT_LIST {
+            if sp >= SIM_NBT_MAX_DEPTH {
+                return quota
+            }
+            let .Some((etag, rlen, next)) = sim_nbt_read_list_hdr(raw, pos) else {
+                return bad
+            }
+            pos = next
+            if rlen > 0u32 {
+                stack[sp] = SimNbtFrame { is_list: true, elem_tag: etag, remaining: rlen }
+                sp += 1u64
+            }
+        } else {
+            let .Some(next) = sim_nbt_skip_scalar(raw, pos, tag) else {
+                return bad
+            }
+            pos = next
+        }
+    }
+    if pos != raw.len() {
+        return bad
+    }
+    SimNbtScan {
+        status: .Ok,
+        root_tag: root_tag,
+        root_empty: root_empty,
+        has_reserved_mcp1: has_reserved_mcp1,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_has_nbt_marker(payload: [u8]) -> bool {
+    payload.len() > SIM_MCP1_NBT_MARKER_BYTES
+        && payload[0u64] == 0xFFu8
+        && payload[1u64] == 0xFFu8
+        && payload[2u64] == 0xFFu8
+        && payload[3u64] == 0xFFu8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_lore_payload_valid(raw: [u8]) -> bool {
+    if raw.len() < 4u64 || raw.len() > SIM_MCP1_MAX_PAYLOAD {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(raw, 0u64)
+    if count > SIM_MCP1_MAX_LORE_LINES || count.to_u64() > (raw.len() - 4u64) / 4u64 {
+        return false
+    }
+    let pos: u64 = 4u64
+    let i: u32 = 0u32
+    while i < count {
+        if raw.len() - pos < 4u64 {
+            return false
+        }
+        let slen: u64 = wire.get_u32_le(raw, pos).to_u64()
+        pos += 4u64
+        if slen > raw.len() - pos {
+            return false
+        }
+        if !std.bytes.is_valid_utf8(raw[pos..pos + slen]) {
+            return false
+        }
+        pos += slen
+        i += 1u32
+    }
+    pos == raw.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_enchantments_payload_valid(raw: [u8]) -> bool {
+    if raw.len() < 4u64 || raw.len() > SIM_MCP1_MAX_PAYLOAD {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(raw, 0u64)
+    if count > SIM_MCP1_MAX_ENCHANTMENTS || count.to_u64() > (raw.len() - 4u64) / 8u64 {
+        return false
+    }
+    let pos: u64 = 4u64
+    let i: u32 = 0u32
+    while i < count {
+        if raw.len() - pos < 7u64 {
+            return false
+        }
+        let kind: u8 = raw[pos]
+        // Mc264StackSerializer rejects legacy numeric enchantment IDs (kind == 0).
+        if kind != SIM_MCP1_ENCH_KIND_NAMED {
+            return false
+        }
+        let slen: u64 = wire.get_u16_le(raw, pos + 5u64).to_u64()
+        pos += 7u64
+        if slen == 0u64 || slen > SIM_MCP1_MAX_KEY || raw.len() - pos < slen {
+            return false
+        }
+        if !std.bytes.is_valid_utf8(raw[pos..pos + slen]) {
+            return false
+        }
+        pos += slen
+        i += 1u32
+    }
+    pos == raw.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_mcp1_vanilla_value_valid(key: [u8], payload: [u8]) -> bool {
+    if payload.len() > SIM_MCP1_MAX_PAYLOAD {
+        return false
+    }
+    if std.bytes.eq(key, "minecraft:damage")
+        || std.bytes.eq(key, "minecraft:max_damage")
+        || std.bytes.eq(key, "minecraft:dyed_color")
+    {
+        return payload.len() == 4u64
+    }
+    if std.bytes.eq(key, "minecraft:unbreakable") {
+        if payload.is_empty() {
+            return true
+        }
+        if payload.len() == 1u64 {
+            return payload[0u64] != 0u8
+        }
+        let scan: SimNbtScan = sim_nbt_scan(payload, true)
+        return scan.status == .Ok && scan.root_empty
+    }
+    if std.bytes.eq(key, "minecraft:custom_name") || std.bytes.eq(key, "minecraft:item_name") {
+        if !payload.is_empty() && payload[0u64] == 0u8 {
+            return sim_nbt_scan(payload[1u64..payload.len()], false).status == .Ok
+        }
+        return std.bytes.is_valid_utf8(payload)
+    }
+    if std.bytes.eq(key, "minecraft:lore") {
+        if sim_mcp1_has_nbt_marker(payload) {
+            let scan: SimNbtScan = sim_nbt_scan(payload[SIM_MCP1_NBT_MARKER_BYTES..payload.len()], false)
+            return scan.status == .Ok && scan.root_tag == SIM_NBT_LIST
+        }
+        return sim_mcp1_lore_payload_valid(payload)
+    }
+    if std.bytes.eq(key, "minecraft:enchantments") || std.bytes.eq(key, "minecraft:stored_enchantments") {
+        if sim_mcp1_has_nbt_marker(payload) {
+            return sim_nbt_scan(payload[SIM_MCP1_NBT_MARKER_BYTES..payload.len()], true).status == .Ok
+        }
+        return sim_mcp1_enchantments_payload_valid(payload)
+    }
+    if payload.is_empty() {
+        return false
+    }
+    if payload[0u64] == SIM_NBT_COMPOUND {
+        return sim_nbt_scan(payload, true).status == .Ok
+    }
+    sim_nbt_scan(payload, false).status == .Ok
+}
+
+/// Validates canonical `MCP1` framing and wire-level `minecraft:*` entry payloads without
+/// allocating, matching `Mc264StackSerializer.decodePatch` (named-root `TAG_COMPOUND` vs unnamed
+/// non-compound NBT, special-cased vanilla payloads, depth `<= 64`, reserved `marrow:mcp1` rejection
+/// in `minecraft:custom_data`, and `!minecraft:custom_data` conflict with unwrapped mod entries).
+/// Does not check registry-backed `DataComponentPatch.CODEC` schemas or JVM `NbtAccounter` heap
+/// byte estimates.
+@budget(max_heap_allocs: 0)
+pub fn sim_mcp1_payloads_valid(raw: [u8]) -> bool {
+    if !sim_mcp1_is_valid(raw, COMPONENT_MAX_PATCH_BYTES) {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let pos: u64 = SIM_MCP1_HDR
+    let has_raw_mod_entry: bool = false
+    let custom_data_removed: bool = false
+    let i: u32 = 0u32
+    while i < count {
+        let kl: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let ef: u8 = raw[pos + 10u64]
+        let pl: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        let ko: u64 = pos + SIM_MCP1_EHDR
+        let vo: u64 = ko + kl
+        let ks: [u8] = raw[ko..vo]
+        let is_mc: bool = kl >= 10u64 && std.bytes.eq(ks[0u64..10u64], "minecraft:")
+        if !is_mc {
+            has_raw_mod_entry = true
+        } else if (ef & 1u8) != 0u8 {
+            if std.bytes.eq(ks, "minecraft:custom_data") {
+                custom_data_removed = true
+            }
+        } else {
+            let payload: [u8] = raw[vo..vo + pl]
+            if std.bytes.eq(ks, "minecraft:custom_data") {
+                let scan: SimNbtScan = sim_nbt_scan(payload, true)
+                if scan.status != .Ok || scan.has_reserved_mcp1 {
+                    return false
+                }
+            } else if std.bytes.eq(ks, "minecraft:block_entity_data") {
+                let scan: SimNbtScan = sim_nbt_scan(payload, true)
+                if scan.status == .QuotaExceeded {
+                    return false
+                }
+                if scan.status != .Ok {
+                    // Non-NBT block_entity_data is wrapped as a raw mod entry on the live host.
+                    has_raw_mod_entry = true
+                }
+            } else if !sim_mcp1_vanilla_value_valid(ks, payload) {
+                return false
+            }
+        }
+        pos = vo + pl
+        i += 1u32
+    }
+    !(has_raw_mod_entry && custom_data_removed)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1018,6 +1474,9 @@ priv fn sim_intern_canonical_locked(mut st: SimState, mcp1: [u8], max_bytes: u64
     if mcp1.len() == SIM_MCP1_HDR && wire.get_u32_le(mcp1, 8u64) == 0u32 {
         return META_ID_EMPTY
     }
+    if !sim_mcp1_payloads_valid(mcp1) {
+        return META_ID_INVALID
+    }
     let keys: [u32] = st.interned_components.keys_view()
     let i: u64 = 0u64
     while i < keys.len() {
@@ -1059,6 +1518,9 @@ priv fn sim_component_merge_locked(mut st: SimState, base_meta_id: u32, overlay:
         }
     }
     let .Some(merged) = merged_opt else {
+        return META_ID_INVALID
+    }
+    if !sim_mcp1_payloads_valid(merged.view_of()) {
         return META_ID_INVALID
     }
     if base_meta_id != META_ID_EMPTY {
