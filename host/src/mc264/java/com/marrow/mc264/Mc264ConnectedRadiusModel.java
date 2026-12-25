@@ -11,7 +11,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -21,6 +21,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.dispatch.BlockModelRotation;
@@ -70,6 +72,13 @@ import org.joml.Vector3fc;
  *       4-way {@code NONE}/{@code LOW}/{@code MID}/{@code HIGH} stepped-slope sleeves inspecting
  *       {@code pos.relative(d)} and its {@code above()}/{@code below()} neighbors.</li>
  * </ul>
+ *
+ * <p>Each spec may declare an optional top-level {@code "when": { "<prop>": "<value>" }} predicate
+ * (supporting {@code |}-separated alternatives and leading {@code !} negation, matching vanilla
+ * multipart key-value terms). Up to {@value #MAX_SPECS_PER_BLOCK} valid specs may target the same
+ * block; conditional specs are checked before unconditional specs in deterministic resource-ID
+ * order, and the first match wins. When no spec matches a {@link BlockState}, {@link #resolveModel}
+ * returns {@code fallback} so the block's normal {@code blockstates/*.json} model renders.
  */
 public final class Mc264ConnectedRadiusModel {
     /** Resource directory scanned under {@code assets/<ns>/}. */
@@ -86,6 +95,8 @@ public final class Mc264ConnectedRadiusModel {
     public static final int MAX_SLEEVE_RADIUS = 8;
     /** Maximum overlay layers per spec (fits in an 8-bit cache-key mask). */
     public static final int MAX_OVERLAYS = 8;
+    /** Maximum active {@code marrow:connected_radius} specs registered for a single block. */
+    public static final int MAX_SPECS_PER_BLOCK = 8;
 
     /** Surface-root neighbor connection level: no connection. */
     public static final int ROOT_NONE = 0;
@@ -139,8 +150,14 @@ public final class Mc264ConnectedRadiusModel {
         int lightEmission,
         Set<String> connectGroups,
         List<List<ConnectRule>> connectBlocksByFace, // length 6, indexed by Direction.ordinal()
-        List<OverlaySpec> overlays
+        List<OverlaySpec> overlays,
+        Map<String, String> when
     ) {
+        /** Normalizes a {@code null} or empty {@code when} map to {@link Map#of()}. */
+        public ModelSpec {
+            when = (when == null || when.isEmpty()) ? Map.of() : when;
+        }
+
         boolean sharesGroup(ModelSpec other) {
             if (other == null) return false;
             for (String g : connectGroups) {
@@ -176,12 +193,46 @@ public final class Mc264ConnectedRadiusModel {
 
     private record TagRule(TagKey<Block> tag, int radius) {}
 
+    /** Compiled single-property predicate for a {@code "when"} entry (zero-allocation match). */
+    record PropClause<T extends Comparable<T>>(Property<T> prop, List<T> values, boolean negated) {
+        boolean matches(BlockState state) {
+            if (!state.hasProperty(prop)) return false;
+            return matchesValue(state.getValue(prop));
+        }
+
+        boolean matchesValue(T actual) {
+            boolean hit = false;
+            for (int i = 0; i < values.size(); i++) {
+                if (actual.equals(values.get(i))) {
+                    hit = true;
+                    break;
+                }
+            }
+            return negated ? !hit : hit;
+        }
+    }
+
+    private static final PropClause<?>[] EMPTY_CLAUSES = new PropClause<?>[0];
+    private static final Consumer<String> STDERR_WARN = msg -> System.err.println("[marrow-models] " + msg);
+
+    private static boolean matchesAll(PropClause<?>[] clauses, BlockState state) {
+        for (int i = 0; i < clauses.length; i++) {
+            if (!clauses[i].matches(state)) return false;
+        }
+        return true;
+    }
+
     private record CompiledSpec(
         ModelSpec spec,
         IntegerProperty radiusProp,
+        PropClause<?>[] when,
         CompiledConnect[] connectByFace,
-        List<Map<Property<?>, String>> overlayWhen
+        List<PropClause<?>[]> overlayWhen
     ) {
+        boolean matchesWhen(BlockState state) {
+            return when.length == 0 || matchesAll(when, state);
+        }
+
         int readRadius(BlockState state) {
             int r = spec.defaultRadius();
             if (radiusProp != null && state.hasProperty(radiusProp)) {
@@ -194,27 +245,15 @@ public final class Mc264ConnectedRadiusModel {
             if (overlayWhen.isEmpty()) return 0;
             int mask = 0;
             for (int i = 0; i < overlayWhen.size(); i++) {
-                Map<Property<?>, String> req = overlayWhen.get(i);
-                if (req == null) continue; // unsatisfiable property name
-                boolean ok = true;
-                for (Map.Entry<Property<?>, String> e : req.entrySet()) {
-                    if (!matchesProp(state, e.getKey(), e.getValue())) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) mask |= (1 << i);
+                PropClause<?>[] req = overlayWhen.get(i);
+                if (req == null) continue; // invalid or unsatisfiable overlay predicate
+                if (matchesAll(req, state)) mask |= (1 << i);
             }
             return mask;
         }
-
-        private static <T extends Comparable<T>> boolean matchesProp(BlockState state, Property<T> prop, String expected) {
-            if (!state.hasProperty(prop)) return false;
-            return prop.getName(state.getValue(prop)).equals(expected);
-        }
     }
 
-    private record CacheKey(Block block, long packed) {}
+    record CacheKey(Block block, int specIndex, long packed) {}
 
     private record BakedPart(
         List<BakedQuad>[] byDir,
@@ -278,7 +317,7 @@ public final class Mc264ConnectedRadiusModel {
 
     /** Single-read fast-path flag checked inside {@link Mc264MimicModels#onTesselateBlock}. */
     static volatile boolean hasAnySpecs;
-    private static volatile Map<Block, CompiledSpec> specsByBlock = Collections.emptyMap();
+    private static volatile Map<Block, CompiledSpec[]> specsByBlock = Collections.emptyMap();
     private static volatile TextureAtlas cachedBlockAtlas;
     private static final Object CACHE_LOCK = new Object();
     private static final LinkedHashMap<CacheKey, BlockStateModel> LRU_CACHE =
@@ -367,9 +406,26 @@ public final class Mc264ConnectedRadiusModel {
 
     /** Scans {@code resourceManager} for {@code assets/<ns>/marrow_models/*.json} and installs specs. */
     public static void reloadFrom(ResourceManager resourceManager) {
-        if (resourceManager == null) {
+        reloadFrom(resourceManager, Mc264ConnectedRadiusModel::lookupMarrowBlock, STDERR_WARN);
+    }
+
+    private static Block lookupMarrowBlock(Identifier id) {
+        Optional<Block> blkOpt = BuiltInRegistries.BLOCK.getOptional(id);
+        if (blkOpt.isEmpty() || !(blkOpt.get() instanceof MarrowBlockBases.MarrowBlockRef)) {
+            return null;
+        }
+        return blkOpt.get();
+    }
+
+    static void reloadFrom(
+        ResourceManager resourceManager,
+        Function<Identifier, Block> blockLookup,
+        Consumer<String> diag
+    ) {
+        if (resourceManager == null || blockLookup == null) {
             specsByBlock = Collections.emptyMap();
             hasAnySpecs = false;
+            clearCache();
             return;
         }
         Map<Identifier, Resource> found;
@@ -378,16 +434,20 @@ public final class Mc264ConnectedRadiusModel {
         } catch (RuntimeException e) {
             specsByBlock = Collections.emptyMap();
             hasAnySpecs = false;
+            clearCache();
             return;
         }
         if (found.isEmpty()) {
             specsByBlock = Collections.emptyMap();
             hasAnySpecs = false;
+            clearCache();
             return;
         }
-        IdentityHashMap<Block, CompiledSpec> next = new IdentityHashMap<>();
+        ArrayList<Map.Entry<Identifier, Resource>> entries = new ArrayList<>(found.entrySet());
+        entries.sort(Comparator.comparing(e -> e.getKey().toString()));
+        IdentityHashMap<Block, ArrayList<CompiledSpec>> accum = new IdentityHashMap<>();
         String prefix = MODELS_DIR + "/";
-        for (Map.Entry<Identifier, Resource> e : found.entrySet()) {
+        for (Map.Entry<Identifier, Resource> e : entries) {
             Identifier fileId = e.getKey();
             String path = fileId.getPath();
             if (!path.startsWith(prefix) || path.length() <= prefix.length() + 5) continue;
@@ -396,18 +456,33 @@ public final class Mc264ConnectedRadiusModel {
             if (defaultBlockId == null) continue;
             byte[] bytes = readBounded(e.getValue(), MAX_FILE_BYTES);
             if (bytes == null) continue;
-            ModelSpec spec = parseJson(defaultBlockId, new String(bytes, StandardCharsets.UTF_8));
+            String source = fileId.toString();
+            ModelSpec spec = parseJson(defaultBlockId, new String(bytes, StandardCharsets.UTF_8), source, diag);
             if (spec == null) continue;
-            Optional<Block> blkOpt = BuiltInRegistries.BLOCK.getOptional(spec.blockId());
-            if (blkOpt.isEmpty() || !(blkOpt.get() instanceof MarrowBlockBases.MarrowBlockRef)) {
+            Block blk = blockLookup.apply(spec.blockId());
+            if (blk == null) continue;
+            CompiledSpec compiled = compileSpec(source, blk, spec, diag);
+            if (compiled == null) continue;
+            ArrayList<CompiledSpec> list = accum.computeIfAbsent(blk, k -> new ArrayList<>(2));
+            if (list.size() >= MAX_SPECS_PER_BLOCK) {
+                emitDiag(diag, "ignoring spec in " + source + ": block " + spec.blockId()
+                    + " already has " + MAX_SPECS_PER_BLOCK + " specs (max " + MAX_SPECS_PER_BLOCK + ")");
                 continue;
             }
-            Block blk = blkOpt.get();
-            next.put(blk, compileSpec(blk, spec));
+            list.add(compiled);
         }
-        clearCache();
+        IdentityHashMap<Block, CompiledSpec[]> next = new IdentityHashMap<>(accum.size());
+        for (Map.Entry<Block, ArrayList<CompiledSpec>> e : accum.entrySet()) {
+            ArrayList<CompiledSpec> list = e.getValue();
+            if (list.size() > 1) {
+                // Stable sort keeps conditional specs ahead of unconditional defaults in fileId order.
+                list.sort(Comparator.comparing(cs -> cs.when().length == 0));
+            }
+            next.put(e.getKey(), list.toArray(new CompiledSpec[0]));
+        }
         specsByBlock = next.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(next);
         hasAnySpecs = !next.isEmpty();
+        clearCache();
     }
 
     private static byte[] readBounded(Resource res, int maxBytes) {
@@ -419,9 +494,15 @@ public final class Mc264ConnectedRadiusModel {
         }
     }
 
-    private static CompiledSpec compileSpec(Block blk, ModelSpec spec) {
+    private static CompiledSpec compileSpec(String source, Block blk, ModelSpec spec, Consumer<String> diag) {
+        Function<String, Property<?>> propLookup = blk.getStateDefinition()::getProperty;
+        PropClause<?>[] topWhen = compileWhen(
+            propLookup, spec.when(), source, "spec for " + spec.blockId(), diag);
+        if (topWhen == null) {
+            return null;
+        }
         IntegerProperty rProp = null;
-        Property<?> raw = blk.getStateDefinition().getProperty(spec.radiusProperty());
+        Property<?> raw = propLookup.apply(spec.radiusProperty());
         if (raw instanceof IntegerProperty ip) {
             rProp = ip;
         }
@@ -458,31 +539,175 @@ public final class Mc264ConnectedRadiusModel {
             byFace[f] = (exact.isEmpty() && tags.isEmpty())
                 ? CompiledConnect.EMPTY : new CompiledConnect(exact, List.copyOf(tags));
         }
-        ArrayList<Map<Property<?>, String>> whenList = new ArrayList<>(spec.overlays().size());
-        for (OverlaySpec ov : spec.overlays()) {
+        ArrayList<PropClause<?>[]> whenList = new ArrayList<>(spec.overlays().size());
+        for (int i = 0; i < spec.overlays().size(); i++) {
+            OverlaySpec ov = spec.overlays().get(i);
             if (ov.when().isEmpty()) {
-                whenList.add(Map.of());
+                whenList.add(EMPTY_CLAUSES);
                 continue;
             }
-            HashMap<Property<?>, String> m = new HashMap<>();
-            boolean valid = true;
-            for (Map.Entry<String, String> we : ov.when().entrySet()) {
-                Property<?> p = blk.getStateDefinition().getProperty(we.getKey());
-                if (p == null) {
-                    valid = false;
+            whenList.add(compileWhen(
+                propLookup, ov.when(), source, "overlay " + i + " for " + spec.blockId(), diag));
+        }
+        return new CompiledSpec(spec, rProp, topWhen, byFace, Collections.unmodifiableList(whenList));
+    }
+
+    /**
+     * Compiles a parsed {@code "when"} map against {@code propLookup}. Returns {@link #EMPTY_CLAUSES}
+     * when {@code when} is empty, or {@code null} (after emitting a diagnostic) if any property is
+     * unknown, any value is invalid or non-canonical, or a clause matches no possible value.
+     */
+    static PropClause<?>[] compileWhen(
+        Function<String, Property<?>> propLookup,
+        Map<String, String> when,
+        String source,
+        String context,
+        Consumer<String> diag
+    ) {
+        if (when == null || when.isEmpty()) return EMPTY_CLAUSES;
+        PropClause<?>[] out = new PropClause<?>[when.size()];
+        int idx = 0;
+        for (Map.Entry<String, String> we : when.entrySet()) {
+            String key = we.getKey();
+            Property<?> p = propLookup.apply(key);
+            if (p == null) {
+                emitDiag(diag, "ignoring " + context + " in " + source
+                    + ": unknown 'when' property '" + key + "'");
+                return null;
+            }
+            PropClause<?> clause = compileClause(p, we.getValue(), source, context, diag);
+            if (clause == null) {
+                return null;
+            }
+            out[idx++] = clause;
+        }
+        return out;
+    }
+
+    static <T extends Comparable<T>> PropClause<T> compileClause(
+        Property<T> prop,
+        String raw,
+        String source,
+        String context,
+        Consumer<String> diag
+    ) {
+        if (!hasValidWhenTerms(raw)) {
+            emitDiag(diag, "ignoring " + context + " in " + source
+                + ": malformed 'when' value '" + raw + "' for property '" + prop.getName() + "'");
+            return null;
+        }
+        ArrayList<T> termVals = new ArrayList<>(2);
+        ArrayList<Boolean> termNegs = new ArrayList<>(2);
+        boolean anyNeg = false;
+        int start = 0;
+        int len = raw.length();
+        while (true) {
+            int bar = raw.indexOf('|', start);
+            int end = bar < 0 ? len : bar;
+            boolean neg = raw.charAt(start) == '!';
+            String token = raw.substring(neg ? start + 1 : start, end);
+            Optional<T> parsed = prop.getValue(token);
+            if (parsed.isEmpty() || !prop.getName(parsed.get()).equals(token)) {
+                emitDiag(diag, "ignoring " + context + " in " + source
+                    + ": invalid 'when' value '" + token + "' for property '" + prop.getName() + "'");
+                return null;
+            }
+            termVals.add(parsed.get());
+            termNegs.add(Boolean.valueOf(neg));
+            if (neg) anyNeg = true;
+            if (bar < 0) break;
+            start = bar + 1;
+        }
+        if (termVals.size() == 1) {
+            if (anyNeg && prop.getPossibleValues().size() <= 1) {
+                emitDiag(diag, "ignoring " + context + " in " + source
+                    + ": 'when' condition '" + prop.getName() + "=" + raw + "' matches no state");
+                return null;
+            }
+            return new PropClause<>(prop, List.of(termVals.get(0)), anyNeg);
+        }
+        if (!anyNeg) {
+            ArrayList<T> dedup = new ArrayList<>(termVals.size());
+            for (int i = 0; i < termVals.size(); i++) {
+                T v = termVals.get(i);
+                if (!dedup.contains(v)) dedup.add(v);
+            }
+            return new PropClause<>(prop, List.copyOf(dedup), false);
+        }
+        // Multiple terms including negation: match vanilla KeyValueCondition.Terms (OR of terms).
+        ArrayList<T> allowed = new ArrayList<>();
+        for (T cand : prop.getPossibleValues()) {
+            for (int i = 0; i < termVals.size(); i++) {
+                boolean eq = cand.equals(termVals.get(i));
+                if (termNegs.get(i).booleanValue() ? !eq : eq) {
+                    allowed.add(cand);
                     break;
                 }
-                m.put(p, we.getValue());
             }
-            whenList.add(valid ? Collections.unmodifiableMap(m) : null);
         }
-        return new CompiledSpec(spec, rProp, byFace, Collections.unmodifiableList(whenList));
+        if (allowed.isEmpty()) {
+            emitDiag(diag, "ignoring " + context + " in " + source
+                + ": 'when' condition '" + prop.getName() + "=" + raw + "' matches no state");
+            return null;
+        }
+        return new PropClause<>(prop, List.copyOf(allowed), false);
+    }
+
+    private static int selectSpecIndex(CompiledSpec[] list, BlockState state) {
+        if (list == null || state == null) return -1;
+        for (int i = 0; i < list.length; i++) {
+            if (list[i].matchesWhen(state)) return i;
+        }
+        return -1;
+    }
+
+    private static CompiledSpec selectSpec(Map<Block, CompiledSpec[]> map, BlockState state) {
+        if (state == null) return null;
+        CompiledSpec[] list = map.get(state.getBlock());
+        int idx = selectSpecIndex(list, state);
+        return idx >= 0 ? list[idx] : null;
+    }
+
+    private static long computePackedKey(
+        Map<Block, CompiledSpec[]> map,
+        CompiledSpec cs,
+        BlockAndTintGetter getter,
+        BlockPos pos,
+        BlockState state
+    ) {
+        int r = cs.readRadius(state);
+        int overlayMask = cs.activeOverlayMask(state);
+        return cs.spec().mode() == Mode.SURFACE_ROOT
+            ? computeSurfaceRootKey(map, cs, getter, pos, r, overlayMask)
+            : computeBranchKey(map, cs, getter, pos, r, overlayMask);
+    }
+
+    static int specCountForBlock(Block block) {
+        if (block == null) return 0;
+        CompiledSpec[] list = specsByBlock.get(block);
+        return list != null ? list.length : 0;
+    }
+
+    static ModelSpec matchSpecForTest(BlockState state) {
+        CompiledSpec cs = selectSpec(specsByBlock, state);
+        return cs != null ? cs.spec() : null;
+    }
+
+    static CacheKey resolveCacheKeyForTest(BlockAndTintGetter getter, BlockPos pos, BlockState state) {
+        if (!hasAnySpecs || getter == null || pos == null || state == null) return null;
+        Map<Block, CompiledSpec[]> map = specsByBlock;
+        Block blk = state.getBlock();
+        CompiledSpec[] list = map.get(blk);
+        int specIndex = selectSpecIndex(list, state);
+        if (specIndex < 0) return null;
+        return new CacheKey(blk, specIndex, computePackedKey(map, list[specIndex], getter, pos, state));
     }
 
     /**
      * Resolves the neighbor-aware {@link BlockStateModel} for {@code (getter, pos, state)}, or
-     * returns {@code fallback} when {@code state}'s block has no {@code marrow:connected_radius}
-     * spec or the block atlas is not yet ready.
+     * returns {@code fallback} when {@code state} matches no {@code marrow:connected_radius} spec
+     * (including when top-level {@code "when"} predicates do not match) or the block atlas is not
+     * yet ready.
      */
     public static BlockStateModel resolveModel(
         BlockAndTintGetter getter,
@@ -493,25 +718,20 @@ public final class Mc264ConnectedRadiusModel {
         if (!hasAnySpecs || getter == null || pos == null || state == null) {
             return fallback;
         }
-        Map<Block, CompiledSpec> map = specsByBlock;
+        Map<Block, CompiledSpec[]> map = specsByBlock;
         Block blk = state.getBlock();
-        CompiledSpec cs = map.get(blk);
-        if (cs == null) {
+        CompiledSpec[] list = map.get(blk);
+        int specIndex = selectSpecIndex(list, state);
+        if (specIndex < 0) {
             return fallback;
         }
+        CompiledSpec cs = list[specIndex];
         TextureAtlas atlas = blockAtlas();
         if (atlas == null) {
             return fallback;
         }
-        int r = cs.readRadius(state);
-        int overlayMask = cs.activeOverlayMask(state);
-        long packed;
-        if (cs.spec().mode() == Mode.SURFACE_ROOT) {
-            packed = computeSurfaceRootKey(map, cs, getter, pos, r, overlayMask);
-        } else {
-            packed = computeBranchKey(map, cs, getter, pos, r, overlayMask);
-        }
-        CacheKey key = new CacheKey(blk, packed);
+        long packed = computePackedKey(map, cs, getter, pos, state);
+        CacheKey key = new CacheKey(blk, specIndex, packed);
         synchronized (CACHE_LOCK) {
             BlockStateModel hit = LRU_CACHE.get(key);
             if (hit != null) return hit;
@@ -559,7 +779,7 @@ public final class Mc264ConnectedRadiusModel {
     }
 
     private static long computeBranchKey(
-        Map<Block, CompiledSpec> map,
+        Map<Block, CompiledSpec[]> map,
         CompiledSpec cs,
         BlockAndTintGetter getter,
         BlockPos pos,
@@ -578,7 +798,7 @@ public final class Mc264ConnectedRadiusModel {
             mp.setWithOffset(pos, d);
             BlockState ns = getter.getBlockState(mp);
             if (ns == null || ns.isAir()) continue;
-            CompiledSpec ncs = map.get(ns.getBlock());
+            CompiledSpec ncs = selectSpec(map, ns);
             if (ncs != null && ncs.spec().mode() == Mode.BRANCH && spec.sharesGroup(ncs.spec())) {
                 int neighborR = ncs.readRadius(ns);
                 nr[i] = Math.min(sleeveCap, Math.min(neighborR, MAX_SLEEVE_RADIUS));
@@ -609,7 +829,7 @@ public final class Mc264ConnectedRadiusModel {
     }
 
     private static long computeSurfaceRootKey(
-        Map<Block, CompiledSpec> map,
+        Map<Block, CompiledSpec[]> map,
         CompiledSpec cs,
         BlockAndTintGetter getter,
         BlockPos pos,
@@ -649,14 +869,14 @@ public final class Mc264ConnectedRadiusModel {
     }
 
     private static int matchRootNeighbor(
-        Map<Block, CompiledSpec> map,
+        Map<Block, CompiledSpec[]> map,
         CompiledSpec cs,
         int faceOrd,
         BlockState ns,
         boolean allowBranch
     ) {
         if (ns == null || ns.isAir()) return 0;
-        CompiledSpec ncs = map.get(ns.getBlock());
+        CompiledSpec ncs = selectSpec(map, ns);
         if (ncs != null && cs.spec().sharesGroup(ncs.spec())) {
             if (ncs.spec().mode() == Mode.SURFACE_ROOT || allowBranch) {
                 return Math.min(ncs.readRadius(ns), MAX_SLEEVE_RADIUS);
@@ -1155,10 +1375,17 @@ public final class Mc264ConnectedRadiusModel {
 
     /**
      * Parses a {@code marrow:connected_radius} JSON string (pure, no {@code Bootstrap} required).
-     * Returns {@code null} if the JSON is invalid, uses another {@code type}, or omits {@code bark}.
+     * Returns {@code null} if the JSON is invalid, uses another {@code type}, omits {@code bark},
+     * or has a malformed top-level {@code when} predicate.
      */
     public static ModelSpec parseJson(Identifier defaultBlockId, String json) {
+        return parseJson(
+            defaultBlockId, json, defaultBlockId != null ? defaultBlockId.toString() : null, STDERR_WARN);
+    }
+
+    static ModelSpec parseJson(Identifier defaultBlockId, String json, String source, Consumer<String> diag) {
         if (defaultBlockId == null || json == null || json.isBlank()) return null;
+        String src = source != null ? source : defaultBlockId.toString();
         JsonObject obj;
         try {
             JsonElement root = JsonParser.parseString(json);
@@ -1250,43 +1477,56 @@ public final class Mc264ConnectedRadiusModel {
         ArrayList<List<ConnectRule>> frozenFaces = new ArrayList<>(6);
         for (int i = 0; i < 6; i++) frozenFaces.add(List.copyOf(byFace.get(i)));
 
+        Map<String, String> topWhen = parseWhen(obj.get("when"), src, "spec (invalid 'when')", diag);
+        if (topWhen == null) return null;
+
         ArrayList<OverlaySpec> overlays = new ArrayList<>();
         String singleOv = optString(obj, "overlay");
         if (singleOv != null) {
             Identifier ovId = Identifier.tryParse(singleOv);
             if (ovId != null) {
-                overlays.add(new OverlaySpec(
-                    ovId,
-                    parseFaceMask(obj.get("overlay_faces"), FACE_MASK_HORIZ),
-                    Math.clamp(optInt(obj, "overlay_tint_index", -1), -1, 7),
-                    Math.clamp(optInt(obj, "overlay_emissive", 0), 0, 15),
-                    optBool(obj, "overlay_on_sleeves", false),
-                    parseWhen(obj.get("overlay_when"))));
+                Map<String, String> ovWhen = parseWhen(
+                    obj.get("overlay_when"), src, "overlay (invalid 'overlay_when')", diag);
+                if (ovWhen != null) {
+                    overlays.add(new OverlaySpec(
+                        ovId,
+                        parseFaceMask(obj.get("overlay_faces"), FACE_MASK_HORIZ),
+                        Math.clamp(optInt(obj, "overlay_tint_index", -1), -1, 7),
+                        Math.clamp(optInt(obj, "overlay_emissive", 0), 0, 15),
+                        optBool(obj, "overlay_on_sleeves", false),
+                        ovWhen));
+                }
             }
         }
         JsonElement ovArr = obj.get("overlays");
         if (ovArr != null && ovArr.isJsonArray()) {
+            int ovIdx = -1;
             for (JsonElement el : ovArr.getAsJsonArray()) {
+                ovIdx++;
                 if (overlays.size() >= MAX_OVERLAYS) break;
                 if (!el.isJsonObject()) continue;
                 JsonObject oo = el.getAsJsonObject();
                 String sp = optString(oo, "sprite");
                 Identifier ovId = sp != null ? Identifier.tryParse(sp) : null;
                 if (ovId == null) continue;
+                Map<String, String> ovWhen = parseWhen(
+                    oo.get("when"), src, "overlays[" + ovIdx + "] (invalid 'when')", diag);
+                if (ovWhen == null) continue;
                 overlays.add(new OverlaySpec(
                     ovId,
                     parseFaceMask(oo.get("faces"), FACE_MASK_HORIZ),
                     Math.clamp(optInt(oo, "tint_index", -1), -1, 7),
                     Math.clamp(optInt(oo, "emissive", 0), 0, 15),
                     optBool(oo, "on_sleeves", false),
-                    parseWhen(oo.get("when"))));
+                    ovWhen));
             }
         }
 
         return new ModelSpec(
             blockId, mode, radiusProp, defaultRadius, maxRadius, sleeveMax, heightScale,
             bark, rings, thickRings, thickScale, ao, tintIndex, ringsTintIndex, lightEmission,
-            Collections.unmodifiableSet(groups), List.copyOf(frozenFaces), List.copyOf(overlays));
+            Collections.unmodifiableSet(groups), List.copyOf(frozenFaces), List.copyOf(overlays),
+            topWhen);
     }
 
     private static ConnectRule parseConnectRule(JsonElement el) {
@@ -1342,16 +1582,90 @@ public final class Mc264ConnectedRadiusModel {
         return mask;
     }
 
-    private static Map<String, String> parseWhen(JsonElement el) {
-        if (el == null || !el.isJsonObject()) return Map.of();
-        HashMap<String, String> out = new HashMap<>();
-        for (Map.Entry<String, JsonElement> e : el.getAsJsonObject().entrySet()) {
-            JsonElement v = e.getValue();
-            if (v != null && v.isJsonPrimitive()) {
-                out.put(e.getKey(), v.getAsString());
-            }
+    /**
+     * Parses an optional {@code "when"} JSON object into an unmodifiable property-to-value map.
+     * Returns an empty map when {@code el} is {@code null} (field omitted), or {@code null} when
+     * {@code el} is present but malformed (including {@code null}, non-object, empty object, blank
+     * or padded property name, non-primitive or non-integer numeric value, or empty/whitespace
+     * {@code |}/{@code !} term).
+     */
+    static Map<String, String> parseWhen(JsonElement el, String source, String what, Consumer<String> diag) {
+        if (el == null) return Map.of();
+        if (!el.isJsonObject()) {
+            emitWhenError(diag, source, what, "expected a non-empty JSON object");
+            return null;
         }
-        return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
+        JsonObject wo = el.getAsJsonObject();
+        if (wo.isEmpty()) {
+            emitWhenError(diag, source, what, "must not be empty (omit to match all states)");
+            return null;
+        }
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, JsonElement> e : wo.entrySet()) {
+            String key = e.getKey();
+            if (key == null || key.isBlank() || !key.equals(key.trim())) {
+                emitWhenError(diag, source, what, "blank or padded property name '" + key + "'");
+                return null;
+            }
+            JsonElement v = e.getValue();
+            if (v == null || !v.isJsonPrimitive()) {
+                emitWhenError(diag, source, what, "property '" + key + "' must be a string, boolean, or integer");
+                return null;
+            }
+            JsonPrimitive p = v.getAsJsonPrimitive();
+            String raw = p.getAsString();
+            if (p.isNumber()) {
+                try {
+                    int iv = Integer.parseInt(raw);
+                    if (!Integer.toString(iv).equals(raw)) {
+                        emitWhenError(diag, source, what,
+                            "property '" + key + "' has non-canonical integer value '" + raw + "'");
+                        return null;
+                    }
+                } catch (NumberFormatException ex) {
+                    emitWhenError(diag, source, what,
+                        "property '" + key + "' must be an integer, got '" + raw + "'");
+                    return null;
+                }
+            }
+            if (!hasValidWhenTerms(raw)) {
+                emitWhenError(diag, source, what,
+                    "property '" + key + "' has empty or malformed value '" + raw + "'");
+                return null;
+            }
+            out.put(key, raw);
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static boolean hasValidWhenTerms(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        int start = 0;
+        int len = raw.length();
+        while (true) {
+            int bar = raw.indexOf('|', start);
+            int end = bar < 0 ? len : bar;
+            int tokStart = (start < end && raw.charAt(start) == '!') ? start + 1 : start;
+            if (tokStart >= end || raw.charAt(tokStart) == '!') return false;
+            for (int i = tokStart; i < end; i++) {
+                if (Character.isWhitespace(raw.charAt(i))) return false;
+            }
+            if (bar < 0) return true;
+            start = bar + 1;
+        }
+    }
+
+    private static void emitWhenError(Consumer<String> diag, String source, String what, String reason) {
+        if (diag == null) return;
+        String where = source != null ? source : "<unknown>";
+        String label = what != null ? what : "spec (invalid 'when')";
+        diag.accept("ignoring " + label + " in " + where + ": " + reason);
+    }
+
+    private static void emitDiag(Consumer<String> diag, String msg) {
+        if (diag != null) {
+            diag.accept(msg);
+        }
     }
 
     private static String optString(JsonObject obj, String key) {

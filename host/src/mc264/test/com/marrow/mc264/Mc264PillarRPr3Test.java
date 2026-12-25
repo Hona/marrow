@@ -8,18 +8,28 @@ import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.McntExtDir;
 import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.JsonOps;
+import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.color.block.BlockTintSource;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
+import net.minecraft.client.resources.model.sprite.Material;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.Registries;
@@ -27,9 +37,22 @@ import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.packs.PackResources;
+import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
+import net.minecraft.world.level.block.state.properties.NoteBlockInstrument;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
@@ -71,6 +94,7 @@ public final class Mc264PillarRPr3Test {
 
     public static void main(String[] args) {
         testConstantsAndMbtnGrassBlock();
+        testConnectedRadiusWhenPure();
         if (hasClass("io.netty.handler.codec.DecoderException")) {
             testConcentricRingsSynthesis();
             testConnectedRadiusParsingAndKeys();
@@ -217,6 +241,83 @@ public final class Mc264PillarRPr3Test {
         check(MarrowConcentricRingsSource.synthesizePixels(new int[512 * 512], 512, 3, 0) == null, ">1024 out rejected");
     }
 
+    /** Pure {@code when} parser and cache-key checks (runs on the 18-jar compile-only CP). */
+    private static void testConnectedRadiusWhenPure() {
+        checkEq(8, Mc264ConnectedRadiusModel.MAX_SPECS_PER_BLOCK, "MAX_SPECS_PER_BLOCK");
+
+        // Omitted field (Java null) returns empty map with no diagnostic.
+        ArrayList<String> diags = new ArrayList<>();
+        Map<String, String> omitted = Mc264ConnectedRadiusModel.parseWhen(null, "test", "spec", diags::add);
+        check(omitted != null && omitted.isEmpty() && diags.isEmpty(), "omitted when -> empty map");
+
+        // Valid primitives, alternatives, negation, and deterministic key order.
+        Map<String, String> valid = Mc264ConnectedRadiusModel.parseWhen(
+            JsonParser.parseString("{\"layer\":\"exposed|filled\",\"lit\":true,\"radius\":4,\"other\":\"!covered\",\"zero\":0}"),
+            "test", "spec", diags::add);
+        check(valid != null && diags.isEmpty(), "valid when parsed");
+        checkEq(5, valid.size(), "valid when size");
+        check(List.of("layer", "lit", "radius", "other", "zero").equals(new ArrayList<>(valid.keySet())),
+            "valid when preserves key order");
+        check("exposed|filled".equals(valid.get("layer")), "when layer value");
+        check("true".equals(valid.get("lit")), "when bool value");
+        check("4".equals(valid.get("radius")), "when int value");
+        check("!covered".equals(valid.get("other")), "when negated value");
+        check("0".equals(valid.get("zero")), "when zero value");
+
+        // Every malformed 'when' payload must fail closed (return null) and emit a diagnostic.
+        String[] malformed = {
+            "null",
+            "{}",
+            "[]",
+            "\"exposed\"",
+            "true",
+            "1",
+            "{\"\":\"exposed\"}",
+            "{\"   \":\"exposed\"}",
+            "{\" layer\":\"exposed\"}",
+            "{\"layer \":\"exposed\"}",
+            "{\"layer\":null}",
+            "{\"layer\":[\"exposed\"]}",
+            "{\"layer\":{\"a\":\"b\"}}",
+            "{\"OR\":[{\"layer\":\"exposed\"}]}",
+            "{\"AND\":[{\"layer\":\"exposed\"}]}",
+            "{\"layer\":\"\"}",
+            "{\"layer\":\"   \"}",
+            "{\"layer\":\" exposed\"}",
+            "{\"layer\":\"exposed \"}",
+            "{\"layer\":\"exposed | filled\"}",
+            "{\"layer\":\"|\"}",
+            "{\"layer\":\"exposed|\"}",
+            "{\"layer\":\"|exposed\"}",
+            "{\"layer\":\"exposed||filled\"}",
+            "{\"layer\":\"!\"}",
+            "{\"layer\":\"!!exposed\"}",
+            "{\"layer\":\"exposed|!\"}",
+            "{\"layer\":\"!exposed|\"}",
+            "{\"radius\":4.5}",
+            "{\"radius\":4.0}",
+            "{\"radius\":1e2}",
+            "{\"radius\":9999999999999}",
+            "{\"radius\":-0}"
+        };
+        for (String raw : malformed) {
+            diags.clear();
+            Map<String, String> parsed = Mc264ConnectedRadiusModel.parseWhen(
+                JsonParser.parseString(raw), "dt:marrow_models/bad.json", "spec (invalid 'when')", diags::add);
+            check(parsed == null, "parseWhen rejects " + raw);
+            checkEq(1, diags.size(), "parseWhen logs 1 diagnostic for " + raw);
+        }
+
+        // CacheKey includes specIndex so two specs for one block never share baked models.
+        Mc264ConnectedRadiusModel.CacheKey k0 = new Mc264ConnectedRadiusModel.CacheKey(null, 0, 0x1234L);
+        Mc264ConnectedRadiusModel.CacheKey k1 = new Mc264ConnectedRadiusModel.CacheKey(null, 1, 0x1234L);
+        Mc264ConnectedRadiusModel.CacheKey k0Dup = new Mc264ConnectedRadiusModel.CacheKey(null, 0, 0x1234L);
+        Mc264ConnectedRadiusModel.CacheKey k0Other = new Mc264ConnectedRadiusModel.CacheKey(null, 0, 0x1235L);
+        check(!k0.equals(k1), "CacheKey distinguishes specIndex");
+        check(k0.equals(k0Dup), "CacheKey equality on matching tuple");
+        check(!k0.equals(k0Other), "CacheKey distinguishes packed bits");
+    }
+
     private static void testConnectedRadiusParsingAndKeys() {
         String branchJson = """
             {
@@ -247,6 +348,74 @@ public final class Mc264PillarRPr3Test {
         checkEq(1, sp.overlays().size(), "overlay count");
         checkEq(15, sp.overlays().get(0).emissive(), "overlay emissive");
         check("true".equals(sp.overlays().get(0).when().get("lit")), "overlay when lit=true");
+        check(sp.when().isEmpty(), "omitted top-level when is empty");
+
+        // Top-level when parsing (valid and fail-closed malformed cases).
+        ArrayList<String> diags = new ArrayList<>();
+        Identifier id = Identifier.fromNamespaceAndPath("dt", "mangrove_roots");
+        Mc264ConnectedRadiusModel.ModelSpec withWhen = Mc264ConnectedRadiusModel.parseJson(
+            id,
+            """
+            {
+              "type": "marrow:connected_radius",
+              "block": "dt:mangrove_roots",
+              "bark": "minecraft:block/mangrove_roots_side",
+              "when": {"layer": "exposed|filled", "lit": false, "radius": 4}
+            }
+            """,
+            "dt:marrow_models/mangrove_roots_exposed.json",
+            diags::add);
+        check(withWhen != null && diags.isEmpty(), "top-level when parsed without diagnostics");
+        checkEq(3, withWhen.when().size(), "top-level when entry count");
+        check("exposed|filled".equals(withWhen.when().get("layer")), "top-level when layer");
+        check("false".equals(withWhen.when().get("lit")), "top-level when lit");
+        check("4".equals(withWhen.when().get("radius")), "top-level when radius");
+
+        String[] badWhenFragments = {
+            "null", "{}", "[]", "\"exposed\"", "true", "4",
+            "{\"layer\":null}", "{\"layer\":[\"exposed\"]}", "{\"OR\":[{\"layer\":\"exposed\"}]}",
+            "{\"\":\"exposed\"}", "{\"layer\":\"\"}", "{\"layer\":\"exposed|\"}",
+            "{\"layer\":\"!\"}", "{\"layer\":\"!!exposed\"}", "{\"radius\":4.5}"
+        };
+        for (String frag : badWhenFragments) {
+            diags.clear();
+            String badJson = "{\"type\":\"marrow:connected_radius\",\"bark\":\"minecraft:block/stone\",\"when\":" + frag + "}";
+            Mc264ConnectedRadiusModel.ModelSpec bad = Mc264ConnectedRadiusModel.parseJson(
+                id, badJson, "dt:marrow_models/bad.json", diags::add);
+            check(bad == null, "malformed top-level when rejected: " + frag);
+            check(!diags.isEmpty(), "malformed top-level when logged diagnostic: " + frag);
+        }
+
+        // Other marrow_models types are ignored silently without flagging their own 'when' format.
+        diags.clear();
+        check(Mc264ConnectedRadiusModel.parseJson(
+            id, "{\"type\":\"other:x\",\"bark\":\"minecraft:block/stone\",\"when\":[]}",
+            "dt:marrow_models/other.json", diags::add) == null, "other type ignored");
+        check(diags.isEmpty(), "other type emits no when diagnostic");
+
+        // Malformed overlay_when / overlays[i].when fail closed by dropping only the bad overlay.
+        diags.clear();
+        Mc264ConnectedRadiusModel.ModelSpec ovSpec = Mc264ConnectedRadiusModel.parseJson(
+            id,
+            """
+            {
+              "type": "marrow:connected_radius",
+              "bark": "minecraft:block/oak_log",
+              "overlay": "dt:block/bad_single",
+              "overlay_when": "not_an_object",
+              "overlays": [
+                {"sprite": "dt:block/bad_arr", "when": {}},
+                {"sprite": "dt:block/good_arr", "when": {"lit": true}}
+              ]
+            }
+            """,
+            "dt:marrow_models/ov.json",
+            diags::add);
+        check(ovSpec != null, "base spec kept when overlay when malformed");
+        checkEq(1, ovSpec.overlays().size(), "only valid overlay retained");
+        check(Identifier.fromNamespaceAndPath("dt", "block/good_arr").equals(ovSpec.overlays().get(0).sprite()),
+            "valid overlay preserved");
+        checkEq(2, diags.size(), "both malformed overlay when entries logged");
 
         String rootJson = """
             {
@@ -555,5 +724,427 @@ public final class Mc264PillarRPr3Test {
         check(saved.containsKey(treesPool), "original templates saved for restore");
         // Verify non-empty removal path (replace_with_empty = false) shrinks templates.
         check(Set.of(EmptyPoolElement.INSTANCE).size() == 1, "sanity");
+
+        testConnectedRadiusWhenBootstrap();
+    }
+
+    private static ResourceManager inMemoryResources(Map<Identifier, String> files) {
+        return new ResourceManager() {
+            @Override
+            public Optional<Resource> getResource(Identifier id) {
+                String body = files.get(id);
+                if (body == null) return Optional.empty();
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                return Optional.of(new Resource(null, () -> new ByteArrayInputStream(bytes)));
+            }
+
+            @Override
+            public Set<String> getNamespaces() {
+                return Set.of("dt", "minecraft");
+            }
+
+            @Override
+            public List<Resource> getResourceStack(Identifier id) {
+                return getResource(id).map(List::of).orElse(List.of());
+            }
+
+            @Override
+            public Map<Identifier, Resource> listResources(String dir, ResourceManager.Selector selector) {
+                LinkedHashMap<Identifier, Resource> out = new LinkedHashMap<>();
+                String prefix = dir + "/";
+                for (Map.Entry<Identifier, String> e : files.entrySet()) {
+                    Identifier id = e.getKey();
+                    if (id.getPath().startsWith(prefix) && selector.isIncluded(id)) {
+                        byte[] bytes = e.getValue().getBytes(StandardCharsets.UTF_8);
+                        out.put(id, new Resource(null, () -> new ByteArrayInputStream(bytes)));
+                    }
+                }
+                return out;
+            }
+
+            @Override
+            public Map<Identifier, List<Resource>> listResourceStacks(String dir, ResourceManager.Selector selector) {
+                return Map.of();
+            }
+
+            @Override
+            public Stream<PackResources> listPacks() {
+                return Stream.empty();
+            }
+        };
+    }
+
+    private static BlockAndTintGetter mapGetter(Map<BlockPos, BlockState> blocks) {
+        return new BlockAndTintGetter() {
+            @Override
+            public CardinalLighting cardinalLighting() {
+                return null;
+            }
+
+            @Override
+            public int getBlockTint(BlockPos pos, ColorResolver resolver) {
+                return -1;
+            }
+
+            @Override
+            public LevelLightEngine getLightEngine() {
+                return null;
+            }
+
+            @Override
+            public BlockEntity getBlockEntity(BlockPos pos) {
+                return null;
+            }
+
+            @Override
+            public BlockState getBlockState(BlockPos pos) {
+                return blocks.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public FluidState getFluidState(BlockPos pos) {
+                return Fluids.EMPTY.defaultFluidState();
+            }
+
+            @Override
+            public int getHeight() {
+                return 384;
+            }
+
+            @Override
+            public int getMinY() {
+                return -64;
+            }
+        };
+    }
+
+    private static BlockStateModel sentinelModel() {
+        return new BlockStateModel() {
+            @Override
+            public void collectParts(RandomSource random, List<BlockStateModelPart> out) {}
+
+            @Override
+            public Material.Baked particleMaterial() {
+                return null;
+            }
+
+            @Override
+            public int materialFlags() {
+                return 0;
+            }
+        };
+    }
+
+    private static void testConnectedRadiusWhenBootstrap() {
+        ArrayList<String> diags = new ArrayList<>();
+
+        // 1. Direct clause compilation for MarrowEnumProperty, IntegerProperty, and BooleanProperty.
+        MarrowBlock.MarrowEnumProperty layerProp =
+            new MarrowBlock.MarrowEnumProperty("layer", List.of("exposed", "filled", "covered"));
+        var cSingle = Mc264ConnectedRadiusModel.compileClause(layerProp, "exposed", "src", "spec", diags::add);
+        check(cSingle != null && cSingle.matchesValue("exposed") && !cSingle.matchesValue("filled")
+            && !cSingle.matchesValue("covered"), "MarrowEnumProperty single value");
+        var cOr = Mc264ConnectedRadiusModel.compileClause(layerProp, "exposed|filled|exposed", "src", "spec", diags::add);
+        check(cOr != null && cOr.values().size() == 2 && cOr.matchesValue("exposed")
+            && cOr.matchesValue("filled") && !cOr.matchesValue("covered"), "MarrowEnumProperty | alternatives deduped");
+        var cNeg = Mc264ConnectedRadiusModel.compileClause(layerProp, "!covered", "src", "spec", diags::add);
+        check(cNeg != null && cNeg.negated() && cNeg.matchesValue("exposed")
+            && cNeg.matchesValue("filled") && !cNeg.matchesValue("covered"), "MarrowEnumProperty ! negation");
+        var cMixed = Mc264ConnectedRadiusModel.compileClause(layerProp, "!exposed|!filled", "src", "spec", diags::add);
+        check(cMixed != null && cMixed.matchesValue("exposed") && cMixed.matchesValue("filled")
+            && cMixed.matchesValue("covered"), "MarrowEnumProperty mixed negated OR matches vanilla Terms");
+        check(diags.isEmpty(), "valid MarrowEnumProperty clauses emit no diagnostics");
+
+        for (String bad : new String[] { "muddy", "EXPOSED", "exposed|muddy", "!muddy", "exposed|", "a!b" }) {
+            diags.clear();
+            check(Mc264ConnectedRadiusModel.compileClause(layerProp, bad, "src", "spec", diags::add) == null,
+                "MarrowEnumProperty rejects " + bad);
+            checkEq(1, diags.size(), "MarrowEnumProperty diagnostic for " + bad);
+        }
+
+        MarrowBlock.MarrowEnumProperty soleProp = new MarrowBlock.MarrowEnumProperty("only", List.of("sole"));
+        diags.clear();
+        check(Mc264ConnectedRadiusModel.compileClause(soleProp, "!sole", "src", "spec", diags::add) == null,
+            "singleton negated property rejected as unsatisfiable");
+        checkEq(1, diags.size(), "singleton negated diagnostic");
+
+        IntegerProperty radiusProp = IntegerProperty.create("radius", 1, 8);
+        diags.clear();
+        var rOk = Mc264ConnectedRadiusModel.compileClause(radiusProp, "2|4", "src", "spec", diags::add);
+        check(rOk != null && rOk.matchesValue(2) && rOk.matchesValue(4) && !rOk.matchesValue(3), "IntegerProperty 2|4");
+        var rNeg = Mc264ConnectedRadiusModel.compileClause(radiusProp, "!1", "src", "spec", diags::add);
+        check(rNeg != null && !rNeg.matchesValue(1) && rNeg.matchesValue(8), "IntegerProperty !1");
+        for (String bad : new String[] { "0", "9", "04", "+4", "4.0", "abc" }) {
+            diags.clear();
+            check(Mc264ConnectedRadiusModel.compileClause(radiusProp, bad, "src", "spec", diags::add) == null,
+                "IntegerProperty rejects " + bad);
+            checkEq(1, diags.size(), "IntegerProperty diagnostic for " + bad);
+        }
+
+        BooleanProperty litProp = BooleanProperty.create("lit");
+        diags.clear();
+        var bOk = Mc264ConnectedRadiusModel.compileClause(litProp, "!false", "src", "spec", diags::add);
+        check(bOk != null && bOk.matchesValue(Boolean.TRUE) && !bOk.matchesValue(Boolean.FALSE), "BooleanProperty !false");
+        for (String bad : new String[] { "TRUE", "1", "yes" }) {
+            diags.clear();
+            check(Mc264ConnectedRadiusModel.compileClause(litProp, bad, "src", "spec", diags::add) == null,
+                "BooleanProperty rejects " + bad);
+            checkEq(1, diags.size(), "BooleanProperty diagnostic for " + bad);
+        }
+
+        diags.clear();
+        check(Mc264ConnectedRadiusModel.compileWhen(
+            k -> "layer".equals(k) ? layerProp : null, Map.of("missing", "x"), "src", "spec", diags::add) == null,
+            "compileWhen rejects unknown property");
+        checkEq(1, diags.size(), "compileWhen unknown property diagnostic");
+        diags.clear();
+        var emptyClauses = Mc264ConnectedRadiusModel.compileWhen(k -> null, Map.of(), "src", "spec", diags::add);
+        check(emptyClauses != null && emptyClauses.length == 0 && diags.isEmpty(), "compileWhen empty map");
+
+        // 2. Multi-spec reloadFrom, fallback, cache-key isolation, and neighbor matching on NOTE_BLOCK
+        //    (instrument = enum, note = 0..24 used as radius_property, powered = boolean).
+        Identifier targetId = Identifier.fromNamespaceAndPath("dt", "roots");
+        BlockState base = Blocks.NOTE_BLOCK.defaultBlockState();
+        BlockState exposed4 = base.setValue(BlockStateProperties.NOTEBLOCK_INSTRUMENT, NoteBlockInstrument.HARP)
+            .setValue(BlockStateProperties.NOTE, 4);
+        BlockState filled4 = base.setValue(BlockStateProperties.NOTEBLOCK_INSTRUMENT, NoteBlockInstrument.BASEDRUM)
+            .setValue(BlockStateProperties.NOTE, 4);
+        BlockState covered4 = base.setValue(BlockStateProperties.NOTEBLOCK_INSTRUMENT, NoteBlockInstrument.SNARE)
+            .setValue(BlockStateProperties.NOTE, 4);
+        BlockStateModel fallback = sentinelModel();
+
+        Mc264ConnectedRadiusModel.reset();
+        try {
+            LinkedHashMap<Identifier, String> twoSpecs = new LinkedHashMap<>();
+            // Insert in reverse alphabetical order to confirm deterministic fileId sorting.
+            twoSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/roots_filled.json"), """
+                {
+                  "type": "marrow:connected_radius",
+                  "block": "dt:roots",
+                  "radius_property": "note",
+                  "bark": "minecraft:block/muddy_mangrove_roots_side",
+                  "rings": "minecraft:block/muddy_mangrove_roots_top",
+                  "when": {"instrument": "basedrum"}
+                }
+                """);
+            twoSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/roots_exposed.json"), """
+                {
+                  "type": "marrow:connected_radius",
+                  "block": "dt:roots",
+                  "radius_property": "note",
+                  "bark": "minecraft:block/mangrove_roots_side",
+                  "rings": "minecraft:block/mangrove_roots_top",
+                  "when": {"instrument": "harp"}
+                }
+                """);
+            diags.clear();
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(twoSpecs), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            check(diags.isEmpty(), "two disjoint specs loaded cleanly");
+            check(Mc264ConnectedRadiusModel.hasAnySpecs, "hasAnySpecs true");
+            checkEq(1, Mc264ConnectedRadiusModel.activeBlockCount(), "1 active block");
+            checkEq(2, Mc264ConnectedRadiusModel.specCountForBlock(Blocks.NOTE_BLOCK), "2 specs on block");
+
+            var mExp = Mc264ConnectedRadiusModel.matchSpecForTest(exposed4);
+            var mFil = Mc264ConnectedRadiusModel.matchSpecForTest(filled4);
+            var mCov = Mc264ConnectedRadiusModel.matchSpecForTest(covered4);
+            check(mExp != null && Identifier.withDefaultNamespace("block/mangrove_roots_side").equals(mExp.bark()),
+                "harp selects exposed spec");
+            check(mFil != null && Identifier.withDefaultNamespace("block/muddy_mangrove_roots_side").equals(mFil.bark()),
+                "basedrum selects filled spec");
+            check(mCov == null, "snare (covered) matches no spec");
+
+            // Non-matching state returns fallback directly without touching the block atlas.
+            BlockAndTintGetter emptyWorld = mapGetter(Map.of());
+            check(Mc264ConnectedRadiusModel.resolveModel(emptyWorld, BlockPos.ZERO, covered4, fallback) == fallback,
+                "resolveModel returns fallback when top-level when does not match");
+            check(Mc264ConnectedRadiusModel.resolveCacheKeyForTest(emptyWorld, BlockPos.ZERO, covered4) == null,
+                "covered cache key is null");
+
+            // Matching specs with identical geometry get distinct CacheKeys via specIndex.
+            var kExp = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(emptyWorld, BlockPos.ZERO, exposed4);
+            var kFil = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(emptyWorld, BlockPos.ZERO, filled4);
+            check(kExp != null && kFil != null, "both matching states produce cache keys");
+            checkEq(0, kExp.specIndex(), "roots_exposed sorted to specIndex 0");
+            checkEq(1, kFil.specIndex(), "roots_filled sorted to specIndex 1");
+            checkEq(kExp.packed(), kFil.packed(), "same geometry packed bits");
+            check(!kExp.equals(kFil), "distinct CacheKey prevents sprite collision");
+
+            // Neighbor matching: exposed(3) connects to filled(5) via shared default group,
+            // and ignores covered(5) when not listed in connect_blocks.
+            BlockState exposed3 = exposed4.setValue(BlockStateProperties.NOTE, 3);
+            BlockState filled5 = filled4.setValue(BlockStateProperties.NOTE, 5);
+            BlockState covered5 = covered4.setValue(BlockStateProperties.NOTE, 5);
+            HashMap<BlockPos, BlockState> world = new HashMap<>();
+            world.put(new BlockPos(1, 0, 0), filled5);   // EAST
+            world.put(new BlockPos(-1, 0, 0), covered5); // WEST
+            var kNbr = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(mapGetter(world), BlockPos.ZERO, exposed3);
+            int eastOrd = Direction.EAST.ordinal();
+            int westOrd = Direction.WEST.ordinal();
+            checkEq(3, (kNbr.packed() >>> (5 + eastOrd * 4)) & 0xFL, "exposed connects to filled neighbor");
+            checkEq(0, (kNbr.packed() >>> (29 + eastOrd)) & 1L, "group neighbor sleeve is uncapped");
+            checkEq(0, (kNbr.packed() >>> (5 + westOrd * 4)) & 0xFL, "exposed skips non-matching neighbor");
+
+            // Thick trunk culling: culls DOWN against matching filled(12), NOT UP against covered(12).
+            BlockState exposed12 = exposed4.setValue(BlockStateProperties.NOTE, 12);
+            world.clear();
+            world.put(new BlockPos(0, -1, 0), filled4.setValue(BlockStateProperties.NOTE, 12));
+            world.put(new BlockPos(0, 1, 0), covered4.setValue(BlockStateProperties.NOTE, 12));
+            var kThick = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(mapGetter(world), BlockPos.ZERO, exposed12);
+            checkEq(1, (kThick.packed() >>> 43) & 0x3L, "thickCull culls only matching neighbor");
+
+            // Non-matching neighbor falls through to connect_blocks (capped sleeve).
+            twoSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/roots_exposed.json"), """
+                {
+                  "type": "marrow:connected_radius",
+                  "block": "dt:roots",
+                  "radius_property": "note",
+                  "bark": "minecraft:block/mangrove_roots_side",
+                  "connect_blocks": {"all": ["minecraft:note_block"]},
+                  "when": {"instrument": "harp"}
+                }
+                """);
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(twoSpecs), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            world.clear();
+            world.put(new BlockPos(1, 0, 0), filled5);   // EAST: matching spec wins (uncapped)
+            world.put(new BlockPos(-1, 0, 0), covered5); // WEST: falls through to connect_blocks (capped)
+            var kCb = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(mapGetter(world), BlockPos.ZERO, exposed3);
+            checkEq(3, (kCb.packed() >>> (5 + eastOrd * 4)) & 0xFL, "EAST still connects via group");
+            checkEq(0, (kCb.packed() >>> (29 + eastOrd)) & 1L, "EAST remains uncapped");
+            checkEq(3, (kCb.packed() >>> (5 + westOrd * 4)) & 0xFL, "WEST connects via connect_blocks fallback");
+            checkEq(1, (kCb.packed() >>> (29 + westOrd)) & 1L, "WEST sleeve is capped");
+
+            // surface_root neighbor matching respects neighbor 'when'.
+            Map<Identifier, String> srSpecs = Map.of(
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/sr.json"), """
+                    {
+                      "type": "marrow:connected_radius",
+                      "block": "dt:roots",
+                      "mode": "surface_root",
+                      "radius_property": "note",
+                      "bark": "minecraft:block/oak_log",
+                      "when": {"instrument": "!snare"}
+                    }
+                    """);
+            diags.clear();
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(srSpecs), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            check(diags.isEmpty(), "surface_root !snare loaded cleanly");
+            check(Mc264ConnectedRadiusModel.resolveModel(emptyWorld, BlockPos.ZERO, covered4, fallback) == fallback,
+                "surface_root !snare returns fallback for snare");
+            world.clear();
+            world.put(new BlockPos(0, 0, -1), filled4.setValue(BlockStateProperties.NOTE, 3));  // NORTH (idx 0)
+            world.put(new BlockPos(0, 0, 1), covered4.setValue(BlockStateProperties.NOTE, 3));  // SOUTH (idx 1)
+            var kSr = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(mapGetter(world), BlockPos.ZERO, exposed4);
+            checkEq(3, (kSr.packed() >>> 5) & 0xFL, "surface_root connects to matching NORTH");
+            checkEq(Mc264ConnectedRadiusModel.ROOT_MID, (kSr.packed() >>> 21) & 0x3L, "surface_root NORTH ROOT_MID");
+            checkEq(0, (kSr.packed() >>> 9) & 0xFL, "surface_root skips non-matching SOUTH");
+            checkEq(Mc264ConnectedRadiusModel.ROOT_NONE, (kSr.packed() >>> 23) & 0x3L, "surface_root SOUTH ROOT_NONE");
+
+            // 3. Multi-property AND + overlay when validation (invalid overlay property/value stays off).
+            Map<Identifier, String> andSpecs = Map.of(
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/and.json"), """
+                    {
+                      "type": "marrow:connected_radius",
+                      "block": "dt:roots",
+                      "radius_property": "note",
+                      "bark": "minecraft:block/oak_log",
+                      "when": {"instrument": "harp|basedrum", "note": 4},
+                      "overlays": [
+                        {"sprite": "dt:block/ov_ok", "when": {"powered": true}},
+                        {"sprite": "dt:block/ov_bad_val", "when": {"powered": "maybe"}},
+                        {"sprite": "dt:block/ov_bad_prop", "when": {"nope": true}}
+                      ]
+                    }
+                    """);
+            diags.clear();
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(andSpecs), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            checkEq(2, diags.size(), "2 invalid overlay when diagnostics");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(exposed4) != null, "AND matches harp+4");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(filled4) != null, "AND matches basedrum+4");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(exposed3) == null, "AND rejects harp+3");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(covered4) == null, "AND rejects snare+4");
+            var kOff = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(emptyWorld, BlockPos.ZERO, exposed4);
+            var kOn = Mc264ConnectedRadiusModel.resolveCacheKeyForTest(
+                emptyWorld, BlockPos.ZERO, exposed4.setValue(BlockStateProperties.POWERED, true));
+            checkEq(0, (kOff.packed() >>> 35) & 0xFFL, "overlay mask 0 when unpowered");
+            checkEq(1, (kOn.packed() >>> 35) & 0xFFL, "only valid overlay bit 0 set when powered");
+
+            // 4. Conditional specs sort ahead of unconditional defaults; overlapping conditionals use fileId order.
+            LinkedHashMap<Identifier, String> orderSpecs = new LinkedHashMap<>();
+            orderSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/a_default.json"), """
+                {"type":"marrow:connected_radius","block":"dt:roots","bark":"minecraft:block/oak_log"}
+                """);
+            orderSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/c_harp_any.json"), """
+                {"type":"marrow:connected_radius","block":"dt:roots","bark":"minecraft:block/birch_log","when":{"instrument":"harp"}}
+                """);
+            orderSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/b_harp_powered.json"), """
+                {"type":"marrow:connected_radius","block":"dt:roots","bark":"minecraft:block/spruce_log","when":{"instrument":"harp","powered":true}}
+                """);
+            diags.clear();
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(orderSpecs), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            check(diags.isEmpty(), "ordered specs loaded cleanly");
+            check(Identifier.withDefaultNamespace("block/spruce_log").equals(
+                Mc264ConnectedRadiusModel.matchSpecForTest(exposed4.setValue(BlockStateProperties.POWERED, true)).bark()),
+                "b_harp_powered wins over c_harp_any and a_default");
+            check(Identifier.withDefaultNamespace("block/birch_log").equals(
+                Mc264ConnectedRadiusModel.matchSpecForTest(exposed4).bark()),
+                "c_harp_any wins over a_default");
+            check(Identifier.withDefaultNamespace("block/oak_log").equals(
+                Mc264ConnectedRadiusModel.matchSpecForTest(covered4).bark()),
+                "unconditional a_default matches remaining states");
+
+            // 5. All-invalid specs fail closed (block not registered, hasAnySpecs false).
+            Map<Identifier, String> allBad = Map.of(
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/bad_prop.json"),
+                "{\"type\":\"marrow:connected_radius\",\"block\":\"dt:roots\",\"bark\":\"minecraft:block/oak_log\",\"when\":{\"unknown\":\"1\"}}",
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/bad_val.json"),
+                "{\"type\":\"marrow:connected_radius\",\"block\":\"dt:roots\",\"bark\":\"minecraft:block/oak_log\",\"when\":{\"instrument\":\"bogus\"}}",
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/bad_int.json"),
+                "{\"type\":\"marrow:connected_radius\",\"block\":\"dt:roots\",\"bark\":\"minecraft:block/oak_log\",\"when\":{\"note\":\"04\"}}",
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/bad_shape.json"),
+                "{\"type\":\"marrow:connected_radius\",\"block\":\"dt:roots\",\"bark\":\"minecraft:block/oak_log\",\"when\":{}}"
+            );
+            diags.clear();
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(allBad), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            checkEq(0, Mc264ConnectedRadiusModel.activeBlockCount(), "all-invalid leaves 0 active blocks");
+            check(!Mc264ConnectedRadiusModel.hasAnySpecs, "all-invalid leaves hasAnySpecs false");
+            checkEq(4, diags.size(), "all 4 invalid specs emitted diagnostics");
+
+            // 6. MAX_SPECS_PER_BLOCK (8) cap: invalid spec does not consume a slot; 9th and 10th valid are dropped.
+            LinkedHashMap<Identifier, String> capSpecs = new LinkedHashMap<>();
+            capSpecs.put(Identifier.fromNamespaceAndPath("dt", "marrow_models/s00_bad.json"),
+                "{\"type\":\"marrow:connected_radius\",\"block\":\"dt:roots\",\"bark\":\"minecraft:block/oak_log\",\"when\":{\"note\":99}}");
+            for (int i = 1; i <= 10; i++) {
+                String name = "marrow_models/s" + (i < 10 ? "0" : "") + i + ".json";
+                capSpecs.put(Identifier.fromNamespaceAndPath("dt", name),
+                    "{\"type\":\"marrow:connected_radius\",\"block\":\"dt:roots\",\"bark\":\"minecraft:block/oak_log\",\"when\":{\"note\":" + i + "}}");
+            }
+            diags.clear();
+            Mc264ConnectedRadiusModel.reloadFrom(
+                inMemoryResources(capSpecs), id -> targetId.equals(id) ? Blocks.NOTE_BLOCK : null, diags::add);
+            checkEq(Mc264ConnectedRadiusModel.MAX_SPECS_PER_BLOCK,
+                Mc264ConnectedRadiusModel.specCountForBlock(Blocks.NOTE_BLOCK), "capped at 8 specs per block");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(base.setValue(BlockStateProperties.NOTE, 1)) != null, "s01 kept");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(base.setValue(BlockStateProperties.NOTE, 8)) != null,
+                "s08 kept (invalid s00 did not consume a slot)");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(base.setValue(BlockStateProperties.NOTE, 9)) == null, "s09 dropped");
+            check(Mc264ConnectedRadiusModel.matchSpecForTest(base.setValue(BlockStateProperties.NOTE, 10)) == null, "s10 dropped");
+            checkEq(3, diags.size(), "1 invalid + 2 over-cap diagnostics");
+
+            // 7. Public reloadFrom still skips non-MarrowBlockRef vanilla blocks and clears prior state.
+            Map<Identifier, String> vanillaTarget = Map.of(
+                Identifier.fromNamespaceAndPath("dt", "marrow_models/vanilla.json"),
+                "{\"type\":\"marrow:connected_radius\",\"block\":\"minecraft:note_block\",\"bark\":\"minecraft:block/oak_log\"}");
+            Mc264ConnectedRadiusModel.reloadFrom(inMemoryResources(vanillaTarget));
+            checkEq(0, Mc264ConnectedRadiusModel.activeBlockCount(), "public reloadFrom ignores vanilla blocks");
+            check(!Mc264ConnectedRadiusModel.hasAnySpecs, "public reloadFrom clears hasAnySpecs");
+        } finally {
+            Mc264ConnectedRadiusModel.reset();
+        }
     }
 }
