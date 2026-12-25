@@ -2394,10 +2394,33 @@ priv fn mrhi_post_pass_bindings_ready(
             if b.handle == 0u32 || !ready_ubos.contains(uh) || gpu_stream.ubo_aligned_size(b.handle) == 0u32 {
                 return false
             }
+        } else if want_kind == marrow.GPU_BIND_OPAQUE_DEPTH {
+            if b.handle != 0u32 || b.flags != 0u16 {
+                return false
+            }
         }
         bi += 1u64
     }
     true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_has_ready_opaque_depth_pass(
+    passes: [marrow.SimPostPass],
+    ready_textures: Set<u32>,
+    ready_ubos: Set<u32>,
+    gpu_stream: marrow.SimGpuStreamState,
+) -> bool {
+    let i: u64 = 0u64
+    while i < passes.len() {
+        if marrow.gpu_post_binding_layout_uses_opaque_depth(passes[i].binding_layout)
+            && mrhi_post_pass_bindings_ready(passes[i], ready_textures, ready_ubos, gpu_stream)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Encodes queued fullscreen `post_passes` (including optional `u3..u6` texture/UBO bindings from
@@ -2481,6 +2504,9 @@ pub fn build_mrhi_post_stream_ex(
                         length: aligned.to_u64(),
                     }
                     if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, slot, usl) { return 0u64 }
+                } else if eb.kind == marrow.GPU_BIND_OPAQUE_DEPTH {
+                    if eb.handle != 0u32 || eb.flags != 0u16 { return 0u64 }
+                    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, slot, rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY, rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
                 }
                 bi += 1u64
             }
@@ -2768,8 +2794,23 @@ pub fn rt_flush_mrhi_resources(bh: u64) needs { sys.SysC } {
         || b_sl[0u64].pending_mesh_unregisters.len() > 0u64
         || b_sl[0u64].pending_mesh_uploads.len() > 0u64
         || b_sl[0u64].mrhi_uploads.len() > 0u64
-    if !has_any { return }
-    mrhi_stage_and_drain_resources(mut b_sl[0u64])
+    if has_any {
+        mrhi_stage_and_drain_resources(mut b_sl[0u64])
+    }
+    if b_sl[0u64].sim.vfx.post_passes.len() > 0u64
+        && mrhi_has_ready_opaque_depth_pass(
+            b_sl[0u64].sim.vfx.post_passes.view_of(),
+            b_sl[0u64].mrhi_ready_textures,
+            b_sl[0u64].gpu_stream.ready_ubos,
+            b_sl[0u64].sim.gpu_stream,
+        )
+    {
+        let pkt: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut pkt, 0u64, MRHI_RES_REQUEST_OPAQUE_DEPTH)
+        wire.put_u32_le(mut pkt, 4u64, rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY.to_u32())
+        wire.put_u32_le(mut pkt, 8u64, 1u32)
+        let _ok: bool = mrhi_push_client_cmd(b_sl[0u64], wire.CMD_MRHI_RESOURCE, pkt)
+    }
 }
 
 /// Drains all queued 3D resources, draws, post passes, and camera impulses on non-GL (`Renderpearl`) hosts.

@@ -152,7 +152,7 @@ test "rhi cmd_buf overflow is transactional and malformed streams fail loudly" {
 }
 
 test "rhi built-in handles including repeat samplers, v32, and vfx xray pipelines are distinct and disjoint" {
-    let handles: [u64; 31] = [
+    let handles: [u64; 32] = [
         MRHI_HANDLE_MAIN_COLOR,
         MRHI_HANDLE_MAIN_DEPTH,
         MRHI_HANDLE_FRAME_UBO,
@@ -182,6 +182,7 @@ test "rhi built-in handles including repeat samplers, v32, and vfx xray pipeline
         MRHI_HANDLE_PIPE_VFX_DASH_ALPHA,
         MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE,
         MRHI_HANDLE_DYN_INST_VBO,
+        MRHI_HANDLE_OPAQUE_DEPTH_COPY,
         MRHI_HANDLE_BLOODSTREAM_STATE,
         MRHI_HANDLE_BLOODSTREAM_ZIP,
     ]
@@ -208,12 +209,15 @@ test "rhi built-in handles including repeat samplers, v32, and vfx xray pipeline
     assert MRHI_HANDLE_PIPE_VFX_DASH_ALPHA == 0x4000_000Cu64
     assert MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE == 0x4000_000Du64
     assert MRHI_HANDLE_DYN_INST_VBO == 0x4000_000Eu64
+    assert MRHI_HANDLE_OPAQUE_DEPTH_COPY == 0x4000_000Fu64
     assert MRHI_DYN_INST_VBO_BYTES == 1_048_576u64
     assert (MRHI_HANDLE_DYN_INST_VBO & 0xF000_0000u64) == 0x4000_0000u64
+    assert (MRHI_HANDLE_OPAQUE_DEPTH_COPY & 0xF000_0000u64) == 0x4000_0000u64
     assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_V32_CUTOUT)
     assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_V32_TRANSLUCENT)
     assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_VFX_XRAY)
     assert !is_reserved_mrhi_handle(MRHI_HANDLE_DYN_INST_VBO)
+    assert !is_reserved_mrhi_handle(MRHI_HANDLE_OPAQUE_DEPTH_COPY)
     let nr_ns: u64 = MRHI_HANDLE_SAMPLER_NEAREST_REPEAT & 0xF000_0000u64
     let lr_ns: u64 = MRHI_HANDLE_SAMPLER_LINEAR_REPEAT & 0xF000_0000u64
     let vc_ns: u64 = MRHI_HANDLE_PIPE_V32_CUTOUT & 0xF000_0000u64

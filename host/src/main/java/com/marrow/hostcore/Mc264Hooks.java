@@ -409,6 +409,16 @@ public final class Mc264Hooks {
         "(Lcom/mojang/blaze3d/pipeline/RenderTarget;"
         + "Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V";
 
+    public static final String DESC_OPAQUE_DEPTH_CLASSIC =
+        "(Lcom/mojang/renderpearl/api/commands/RenderPass;"
+        + "Lcom/mojang/blaze3d/pipeline/RenderTarget;"
+        + "Lnet/minecraft/client/renderer/LevelTargetBundle;"
+        + "Lcom/mojang/renderpearl/api/textures/GpuSampler;)"
+        + "Lcom/mojang/renderpearl/api/commands/RenderPass;";
+
+    public static final String DESC_OPAQUE_DEPTH_OIT =
+        "(Lcom/mojang/blaze3d/pipeline/RenderTarget;)V";
+
     public static final String DESC_FOG_UPDATE_BUFFER =
         "(Lnet/minecraft/client/renderer/fog/FogData;)V";
 
@@ -3505,6 +3515,8 @@ public final class Mc264Hooks {
         java.lang.constant.MethodTypeDesc mtdLodPrep = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_PREPARE);
         java.lang.constant.MethodTypeDesc mtdLodPass = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_RENDER_PASS);
         java.lang.constant.MethodTypeDesc mtdLodOit = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_RENDER_OIT);
+        java.lang.constant.MethodTypeDesc mtdOpaqueClassic = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_OPAQUE_DEPTH_CLASSIC);
+        java.lang.constant.MethodTypeDesc mtdOpaqueOit = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_OPAQUE_DEPTH_OIT);
         boolean[] seen = new boolean[5];
 
         java.lang.classfile.CodeTransform tx = new java.lang.classfile.CodeTransform() {
@@ -3552,9 +3564,22 @@ public final class Mc264Hooks {
                         return;
                     }
                     if (seen[2] && !seen[3] && "executeClassicTransparency".equals(name)) {
-                        // Draw distant translucent LOD after blitSky and before near vanilla translucents.
+                        // Stack holds [this, sections, improvedFog, preparedFrame, pass, hasWaterMask].
+                        // When opaque-depth capture is armed, split the active main RenderPass (close, copy
+                        // MAIN_DEPTH outside any RenderPass, reopen with LOAD, re-bind defaults + WaterMaskSampler)
+                        // and update local 14 so try-with-resources closes the reopened pass.
                         seen[3] = true;
-                        cb.aload(14); // active main RenderPass
+                        cb.pop();     // drop hasWaterMask (reloaded from local 12)
+                        cb.aload(10); // main RenderTarget
+                        cb.aload(0);
+                        cb.getfield(cdLr, "targets", cdTargets);
+                        cb.aload(9);  // nearestSampler
+                        cb.invokestatic(cdAdapter, "onCaptureOpaqueDepthClassic", mtdOpaqueClassic);
+                        cb.dup();
+                        cb.astore(14);
+                        cb.iload(12); // restore hasWaterMask
+                        // Draw distant translucent LOD after blitSky and before near vanilla translucents.
+                        cb.aload(14); // active main RenderPass (reopened when opaque depth was captured)
                         cb.aload(0);
                         cb.getfield(cdLr, "levelRenderState", cdLrs);
                         cb.invokestatic(cdAdapter, "onLodRenderTranslucent", mtdLodPass);
@@ -3562,8 +3587,11 @@ public final class Mc264Hooks {
                         return;
                     }
                     if (seen[3] && !seen[4] && "executeOit".equals(name)) {
-                        // Draw distant translucent LOD in a short LOAD pass (depthWrite=false) right before OIT.
+                        // Main RenderPass is already closed here; capture opaque depth before translucent LOD/OIT.
                         seen[4] = true;
+                        cb.aload(10); // main RenderTarget
+                        cb.invokestatic(cdAdapter, "onCaptureOpaqueDepthOit", mtdOpaqueOit);
+                        // Draw distant translucent LOD in a short LOAD pass (depthWrite=false) right before OIT.
                         cb.aload(10); // main RenderTarget
                         cb.aload(0);
                         cb.getfield(cdLr, "levelRenderState", cdLrs);

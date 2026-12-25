@@ -468,3 +468,184 @@ test "gpu_stream_bridge terrain_set_bindings cap/server denial, sharing, revocat
         assert saw_clear_all
     }
 }
+
+test "gpu_stream_bridge post_pass_ex opaque depth emits request, nearest binding, and rejects invalid uses" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 65536u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(1024u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _drop: HostBridge = rt_slot_take<HostBridge>(bh) }
+
+        let od_req: Vec<u8> = marrow.encode_post_pass_ex_req(
+            2i32, 1u8, true, gsb_spv(), [], [marrow.gpu_bind_opaque_depth(4u8)],
+        )
+        // Server hook denied.
+        let (rc_srv, _): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_POST_PASS_EX, od_req.view_of(), p_in, p_out)
+        assert rc_srv == abi_vtable.SVC_ERR_DENIED
+
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.is_server_hook = false
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+
+        let pkt: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+        // Idle pre-render flush emits nothing.
+        rt_flush_mrhi_resources(bh)
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        // Reject opaque depth in terrain_set_bindings, resource_share, resource_lookup, and malformed post_pass_ex.
+        let tb: [u8; 36] = [0u8; 36]
+        let n_tb0: u64 = marrow.encode_terrain_bindings_req(mut tb, [marrow.gpu_bind_opaque_depth(0u8)])
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, tb[0u64..n_tb0], p_in, p_out) == (1i32, false)
+        let n_tb3: u64 = marrow.encode_terrain_bindings_req(mut tb, [marrow.gpu_bind_opaque_depth(3u8)])
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, tb[0u64..n_tb3], p_in, p_out) == (1i32, false)
+        let rk: u64 = marrow.gpu_resource_key("fog:depth")
+        let sr: [u8; 16] = [0u8; 16]
+        assert marrow.encode_gpu_resource_share_req(mut sr, rk, marrow.GPU_BIND_OPAQUE_DEPTH, 0u32)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, false)
+        assert marrow.encode_gpu_resource_share_req(mut sr, rk, marrow.GPU_BIND_OPAQUE_DEPTH, 1u32)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, false)
+        let lr: [u8; 16] = [0u8; 16]
+        assert marrow.encode_gpu_resource_lookup_req(mut lr, rk, marrow.GPU_BIND_OPAQUE_DEPTH)
+        assert gsb_call_u32(bh, 1u32, marrow.OP_GPU_RESOURCE_LOOKUP, lr, p_in, p_out) == (4i32, 0u32)
+
+        let bad_h: Vec<u8> = marrow.encode_post_pass_ex_req(
+            0i32, 0u8, false, gsb_spv(), [],
+            [marrow.GpuBinding { binding: 3u8, kind: marrow.GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 1u32 }],
+        )
+        assert gsb_call_u32(bh, 1u32, marrow.OP_GPU_POST_PASS_EX, bad_h.view_of(), p_in, p_out) == (4i32, 0u32)
+        let bad_fl: Vec<u8> = marrow.encode_post_pass_ex_req(
+            0i32, 0u8, false, gsb_spv(), [],
+            [marrow.GpuBinding { binding: 3u8, kind: marrow.GPU_BIND_OPAQUE_DEPTH, flags: 1u16, handle: 0u32 }],
+        )
+        assert gsb_call_u32(bh, 1u32, marrow.OP_GPU_POST_PASS_EX, bad_fl.view_of(), p_in, p_out) == (4i32, 0u32)
+        let bad_slot: Vec<u8> = marrow.encode_post_pass_ex_req(
+            0i32, 0u8, false, gsb_spv(), [], [marrow.gpu_bind_opaque_depth(2u8)],
+        )
+        assert gsb_call_u32(bh, 1u32, marrow.OP_GPU_POST_PASS_EX, bad_slot.view_of(), p_in, p_out) == (4i32, 0u32)
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        // Valid u4 = GPU_BIND_OPAQUE_DEPTH -> layout = 3 << 2 = 0x0C.
+        let (rc_od, pid): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_POST_PASS_EX, od_req.view_of(), p_in, p_out)
+        assert rc_od == 4i32 && pid >= marrow.GPU_MAT_FIRST_USER
+        let .Some((opp, _, _)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert opp == wire.CMD_MRHI_RESOURCE && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CREATE_POST_PASS
+        assert wire.get_u32_le(pkt, 4u64) == pid
+        assert wire.get_u32_le(pkt, 12u64) == (1u32 | (1u32 << 8u32) | (0x0Cu32 << 16u32))
+
+        // End of on_frame_begin flush sends 16 B MRHI_RES_REQUEST_OPAQUE_DEPTH for same-frame capture.
+        rt_flush_mrhi_resources(bh)
+        let .Some((oreq, fl_req, lreq)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert oreq == wire.CMD_MRHI_RESOURCE && fl_req == 0u16 && lreq.to_u64() == MRHI_RES_REQUEST_OPAQUE_DEPTH_BYTES
+        assert wire.get_u32_le(pkt, 0u64) == MRHI_RES_REQUEST_OPAQUE_DEPTH
+        assert wire.get_u32_le(pkt, 4u64) == rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY.to_u32()
+        assert wire.get_u32_le(pkt, 8u64) == 1u32
+        assert wire.get_u32_le(pkt, 12u64) == 0u32
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        // Flush post-pass stream: u2 = MAIN_DEPTH (nearest), u4 = OPAQUE_DEPTH_COPY (nearest).
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let .Some((osub, fl_sub, lsub)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert osub == wire.CMD_MRHI_SUBMIT && fl_sub == rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR
+        let saw_u2: bool = false
+        let saw_u4: bool = false
+        let cur: u64 = rhi.MRHI_HEADER_BYTES
+        while cur < lsub.to_u64() {
+            let cop: u16 = wire.get_u16_le(pkt, cur)
+            let cpl: u64 = wire.get_u32_le(pkt, cur + 4u64).to_u64()
+            let cp: u64 = cur + 8u64
+            if cop == rhi.CMD_SET_UNIFORM_TEXTURE {
+                let sl: u32 = wire.get_u32_le(pkt, cp)
+                if sl == 2u32 {
+                    assert wire.get_u64_le(pkt, cp + 8u64) == rhi.MRHI_HANDLE_MAIN_DEPTH
+                    assert wire.get_u64_le(pkt, cp + 16u64) == rhi.MRHI_HANDLE_SAMPLER_NEAREST
+                    saw_u2 = true
+                } else if sl == 4u32 {
+                    assert wire.get_u64_le(pkt, cp + 8u64) == rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY
+                    assert wire.get_u64_le(pkt, cp + 16u64) == rhi.MRHI_HANDLE_SAMPLER_NEAREST
+                    saw_u4 = true
+                }
+            }
+            cur += ((8u64 + cpl + 7u64) / 8u64) * 8u64
+        }
+        assert saw_u2 && saw_u4
+
+        // Next idle frame emits no request.
+        rt_flush_mrhi_resources(bh)
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        // Re-queueing cached pipeline (is_new == false) emits no RES_CREATE_POST_PASS, still emits request.
+        assert gsb_call_u32(bh, 1u32, marrow.OP_GPU_POST_PASS_EX, od_req.view_of(), p_in, p_out) == (4i32, pid)
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+        rt_flush_mrhi_resources(bh)
+        let .Some((oreq2, _, lreq2)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert oreq2 == wire.CMD_MRHI_RESOURCE && lreq2 == 16u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_REQUEST_OPAQUE_DEPTH
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        while dual_ring_cmd_pop(cc, mut pkt).is_some() {}
+
+        // reads_depth = false with u6 = GPU_BIND_OPAQUE_DEPTH binds u6 without u2; malformed handle=1 is skipped.
+        let gs: marrow.SimGpuStreamState = marrow.SimGpuStreamState.new()
+        let (uid0, _): (u32, u32) = marrow.SimGpuStreamState.create_ubo(mut gs, 0u32, 16u32, false)
+        let no_tf: Map<u32, u32> = Map.new<u32, u32>()
+        let no_rt: Set<u32> = Set.new<u32>()
+        let no_ru: Set<u32> = Set.new<u32>()
+        let sbuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+
+        let .Some((lay_unready, sl_unready)) = marrow.gpu_post_bindings_pack([
+            marrow.gpu_bind_opaque_depth(3u8), marrow.gpu_bind_ubo(5u8, uid0),
+        ]) else { assert false; return }
+        let p_bad: Vec<marrow.SimPostPass> = Vec.new<marrow.SimPostPass>()
+        p_bad.push(marrow.SimPostPass {
+            id: 40u32, owner_slot: 0u32, priority: 0i32, blend: 0u8, reads_depth: false,
+            binding_layout: lay_unready, bindings: sl_unready, push_bytes: Vec.new<u8>(),
+        })
+        let bad_slots: [marrow.GpuBinding; 4] = marrow.gpu_bindings_empty()
+        bad_slots[0u64] = marrow.GpuBinding { binding: 3u8, kind: marrow.GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 1u32 }
+        p_bad.push(marrow.SimPostPass {
+            id: 41u32, owner_slot: 0u32, priority: 1i32, blend: 0u8, reads_depth: false,
+            binding_layout: 0x03u8, bindings: bad_slots, push_bytes: Vec.new<u8>(),
+        })
+        assert build_mrhi_post_stream_ex(p_bad.view_of(), no_tf, no_rt, no_ru, gs, 320u32, 240u32, mut sbuf) == 0u64
+
+        let .Some((lay6, sl6)) = marrow.gpu_post_bindings_pack([marrow.gpu_bind_opaque_depth(6u8)]) else { assert false; return }
+        let p_ok: Vec<marrow.SimPostPass> = Vec.new<marrow.SimPostPass>()
+        p_ok.push(marrow.SimPostPass {
+            id: 42u32, owner_slot: 0u32, priority: 0i32, blend: 0u8, reads_depth: false,
+            binding_layout: lay6, bindings: sl6, push_bytes: Vec.new<u8>(),
+        })
+        let n6: u64 = build_mrhi_post_stream_ex(p_ok.view_of(), no_tf, no_rt, no_ru, gs, 320u32, 240u32, mut sbuf)
+        assert n6 > rhi.MRHI_HEADER_BYTES
+        let saw_u2_b: bool = false
+        let saw_u6_b: bool = false
+        let c6: u64 = rhi.MRHI_HEADER_BYTES
+        while c6 < n6 {
+            let cop: u16 = wire.get_u16_le(sbuf, c6)
+            let cpl: u64 = wire.get_u32_le(sbuf, c6 + 4u64).to_u64()
+            let cp: u64 = c6 + 8u64
+            if cop == rhi.CMD_SET_UNIFORM_TEXTURE {
+                let sl: u32 = wire.get_u32_le(sbuf, cp)
+                if sl == 2u32 { saw_u2_b = true }
+                if sl == 6u32 {
+                    assert wire.get_u64_le(sbuf, cp + 8u64) == rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY
+                    assert wire.get_u64_le(sbuf, cp + 16u64) == rhi.MRHI_HANDLE_SAMPLER_NEAREST
+                    saw_u6_b = true
+                }
+            }
+            c6 += ((8u64 + cpl + 7u64) / 8u64) * 8u64
+        }
+        assert !saw_u2_b && saw_u6_b
+    }
+}

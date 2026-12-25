@@ -65,16 +65,23 @@ public final class RenderpearlWorldBridgeTest {
         private final String label;
         private final int w;
         private final int h;
+        private final GpuFormat fmt;
+        private final int usage;
         private boolean closed;
         int closeCount;
 
-        FakeTexture(String label, int w, int h) { this.label = label; this.w = w; this.h = h; }
+        FakeTexture(String label, int w, int h) {
+            this(label, w, h, GpuFormat.RGBA8_UNORM, USAGE_TEXTURE_BINDING | USAGE_COPY_DST);
+        }
+        FakeTexture(String label, int w, int h, GpuFormat fmt, int usage) {
+            this.label = label; this.w = w; this.h = h; this.fmt = fmt; this.usage = usage;
+        }
         @Override public int getWidth(int mip) { return w; }
         @Override public int getHeight(int mip) { return h; }
         @Override public int getDepthOrLayers() { return 1; }
         @Override public int getMipLevels() { return 1; }
-        @Override public GpuFormat getFormat() { return GpuFormat.RGBA8_UNORM; }
-        @Override public int usage() { return USAGE_TEXTURE_BINDING | USAGE_COPY_DST; }
+        @Override public GpuFormat getFormat() { return fmt; }
+        @Override public int usage() { return usage; }
         @Override public String getLabel() { return label; }
         @Override public boolean isClosed() { return closed; }
         @Override public void close() { closed = true; closeCount++; }
@@ -1338,10 +1345,14 @@ public final class RenderpearlWorldBridgeTest {
         int dim2d = org.lwjgl.util.spvc.Spv.SpvDim2D;
         int dim3d = org.lwjgl.util.spvc.Spv.SpvDim3D;
 
+        check(RenderpearlBuiltinPipelines.POST_BIND_OPAQUE_DEPTH == 3, "POST_BIND_OPAQUE_DEPTH == 3");
         check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0), "layout 0 valid");
         check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x12), "layout u3=UBO, u5=TEX valid");
-        check(!RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x03), "layout slot kind 3 rejected");
+        check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x03), "layout u3=OPAQUE_DEPTH valid");
+        check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0xC0), "layout u6=OPAQUE_DEPTH valid");
+        check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0xFF), "layout all OPAQUE_DEPTH valid");
         check(!RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x100), "layout > 8 bits rejected");
+        check(!RenderpearlBuiltinPipelines.isValidPostBindingLayout(-1), "negative layout rejected");
 
         // Valid sparse u3=UBO, u5=sampler2D with depth.
         var okRefl = fakeRefl(List.of(
@@ -1372,6 +1383,33 @@ public final class RenderpearlWorldBridgeTest {
             "descriptor array rejected");
         check(!postUniformsAccepted(false, 0x00, 0, fakeRefl(List.of(fakeDesc(0, 7, uboRt, 0, 0)), 0)),
             "binding u7 rejected");
+
+        // OPAQUE_DEPTH (kind 3) accepts 2D sampler2D on u3..u6 with or without readsDepth (u2).
+        var odRefl = fakeRefl(List.of(
+            fakeDesc(0, 0, uboRt, 0, 0),
+            fakeDesc(0, 1, imgRt, dim2d, 0),
+            fakeDesc(0, 2, imgRt, dim2d, 0),
+            fakeDesc(0, 3, imgRt, dim2d, 0),
+            fakeDesc(0, 4, uboRt, 0, 0)
+        ), 0);
+        var odUnis = RenderpearlBuiltinPipelines.buildAndValidatePostPassUniforms("od", true, 0x0B, 0, odRefl);
+        check(odUnis.size() == 5
+            && "u3".equals(odUnis.get(3).name())
+            && odUnis.get(3).type() == com.mojang.renderpearl.api.pipeline.UniformType.COMBINED_IMAGE_SAMPLER
+            && odUnis.get(4).type() == com.mojang.renderpearl.api.pipeline.UniformType.UNIFORM_BUFFER,
+            "u3=OPAQUE_DEPTH + u4=UBO uniforms built cleanly");
+        check(postUniformsAccepted(false, 0xC0, 0, fakeRefl(List.of(fakeDesc(0, 6, imgRt, dim2d, 0)), 0)),
+            "u6=OPAQUE_DEPTH accepted when readsDepth=false");
+        check(!postUniformsAccepted(true, 0x03, 0, null), "OPAQUE_DEPTH rejects null reflection");
+        check(!postUniformsAccepted(false, 0x03, 0, fakeRefl(List.of(), 0)), "OPAQUE_DEPTH missing from shader rejected");
+        check(!postUniformsAccepted(false, 0x03, 0, fakeRefl(List.of(fakeDesc(0, 3, uboRt, 0, 0)), 0)),
+            "OPAQUE_DEPTH rejects UBO descriptor");
+        check(!postUniformsAccepted(false, 0x03, 0, fakeRefl(List.of(fakeDesc(0, 3, imgRt, dim3d, 0)), 0)),
+            "OPAQUE_DEPTH rejects sampler3D");
+        check(!postUniformsAccepted(false, 0x03, 0, fakeRefl(List.of(fakeDesc(0, 3, imgRt, dim2d, 1)), 0)),
+            "OPAQUE_DEPTH rejects descriptor array");
+        check(!postUniformsAccepted(false, 0x03, 0, fakeRefl(List.of(fakeDesc(1, 3, imgRt, dim2d, 0)), 0)),
+            "OPAQUE_DEPTH rejects descriptor set 1");
     }
 
     private static void testFrameUboAtmosphereLayoutAndReplayerGuards() throws IOException, InterruptedException {
@@ -1637,6 +1675,7 @@ public final class RenderpearlWorldBridgeTest {
             bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {2, 0, 0, 0}, null, new int[] {th, 0, 0, 0}));
             bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {1, 0, 0, 0}, new int[] {4, 0, 0, 0}, new int[] {th, 0, 0, 0}));
             bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {3, 0, 0, 0}, null, new int[] {uh, 0, 0, 0}));
+            bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {3, 0, 0, 0}, null, new int[] {0, 0, 0, 0}));
             byte[] badRes = resTerrainBindings(0, ventoKey, new int[] {2, 0, 0, 0}, null, new int[] {uh, 0, 0, 0});
             badRes[18] = 1;
             bridge.enqueueResourceCommand(badRes);
@@ -2589,15 +2628,18 @@ public final class RenderpearlWorldBridgeTest {
         final int passIndex;
         final String pipeName;
         final java.util.Map<String, Object> uniforms;
+        final java.util.Map<String, GpuSampler> samplers;
         final byte[] push;
         final String viewport;
         final String scissor;
 
         RecordedDraw(int passIndex, String pipeName, java.util.Map<String, Object> uniforms,
+                     java.util.Map<String, GpuSampler> samplers,
                      byte[] push, String viewport, String scissor) {
             this.passIndex = passIndex;
             this.pipeName = pipeName;
             this.uniforms = uniforms;
+            this.samplers = samplers;
             this.push = push;
             this.viewport = viewport;
             this.scissor = scissor;
@@ -2606,13 +2648,19 @@ public final class RenderpearlWorldBridgeTest {
 
     /**
      * Stateful fake GPU enforcing Vulkan/Metal 3 render-pass invariants and simulating a single
-     * scalar pixel across {@code MAIN_COLOR} and {@code SCENE_COLOR_COPY}.
+     * scalar pixel across {@code MAIN_COLOR}, {@code SCENE_COLOR_COPY}, and {@code OPAQUE_DEPTH_COPY}.
      */
     private static final class PostPassSimGpu {
+        static final int RT_ALL_USAGE = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_COPY_SRC
+            | GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_RENDER_ATTACHMENT;
         final List<String> events = new ArrayList<>();
         final List<RecordedDraw> draws = new ArrayList<>();
         final List<FakeTexture> sceneCopyTextures = new ArrayList<>();
+        final List<FakeTexture> opaqueDepthCopyTextures = new ArrayList<>();
+        final List<FakeTexture> allCreatedTextures = new ArrayList<>();
         final List<com.mojang.renderpearl.api.commands.RenderPassDescriptor> passDescs = new ArrayList<>();
+        final java.util.Map<String, Object> lastPassUniforms = new java.util.HashMap<>();
+        final java.util.Map<String, GpuSampler> lastPassSamplers = new java.util.HashMap<>();
         FakeTexture mainColorTex;
         FakeTextureView mainColorView;
         FakeTexture mainDepthTex;
@@ -2621,9 +2669,13 @@ public final class RenderpearlWorldBridgeTest {
         float mainPixel;
         float sceneCopyPixel = Float.NaN;
         float depthPixel = 0.75f;
+        float opaqueDepthCopyPixel = Float.NaN;
         int copyCount;
+        int depthCopyCount;
         int passCount;
         boolean inPass;
+        boolean failNextDepthCopy;
+        final CommandEncoder encoder;
         final com.mojang.renderpearl.api.device.GpuDevice device;
 
         PostPassSimGpu(int w, int h) {
@@ -2636,19 +2688,49 @@ public final class RenderpearlWorldBridgeTest {
                         check(!inPass, "copyTextureToTexture must never run inside an active RenderPass");
                         GpuTexture src = (GpuTexture) a[0];
                         GpuTexture dst = (GpuTexture) a[1];
-                        check(src == mainColorTex, "copy src must be MAIN_COLOR, got " + src.getLabel());
-                        check(dst != mainColorTex && dst != mainDepthTex, "copy dst must be SCENE_COLOR_COPY");
-                        check("marrow_scene_color_copy".equals(dst.getLabel()), "copy dst label: " + dst.getLabel());
-                        check(!dst.isClosed(), "copy dst must not be closed");
+                        check(!src.isClosed() && !dst.isClosed(), "copy src/dst must not be closed");
+                        check((src.usage() & GpuTexture.USAGE_COPY_SRC) != 0, "copy src needs USAGE_COPY_SRC");
+                        check((dst.usage() & GpuTexture.USAGE_COPY_DST) != 0, "copy dst needs USAGE_COPY_DST");
                         int cw = (Integer) a[7];
                         int ch = (Integer) a[8];
-                        check(cw == mainColorTex.getWidth(0) && ch == mainColorTex.getHeight(0),
-                            "copy extent matches target");
-                        sceneCopyPixel = mainPixel;
-                        copyCount++;
-                        events.add("copy");
+                        if ("marrow_opaque_depth_copy".equals(dst.getLabel())) {
+                            check(src == mainDepthTex, "depth copy src must be MAIN_DEPTH, got " + src.getLabel());
+                            check(dst.getFormat() == src.getFormat(), "depth copy format matches MAIN_DEPTH");
+                            check((dst.usage() & GpuTexture.USAGE_TEXTURE_BINDING) != 0, "depth copy needs USAGE_TEXTURE_BINDING");
+                            check(cw == mainDepthTex.getWidth(0) && ch == mainDepthTex.getHeight(0),
+                                "depth copy extent matches MAIN_DEPTH");
+                            if (failNextDepthCopy) {
+                                failNextDepthCopy = false;
+                                throw new IllegalStateException("simulated depth copy failure");
+                            }
+                            opaqueDepthCopyPixel = depthPixel;
+                            depthCopyCount++;
+                            events.add("copyDepth");
+                        } else {
+                            check(src == mainColorTex, "copy src must be MAIN_COLOR, got " + src.getLabel());
+                            check(dst != mainColorTex && dst != mainDepthTex, "copy dst must be SCENE_COLOR_COPY");
+                            check("marrow_scene_color_copy".equals(dst.getLabel()), "copy dst label: " + dst.getLabel());
+                            check(cw == mainColorTex.getWidth(0) && ch == mainColorTex.getHeight(0),
+                                "copy extent matches target");
+                            sceneCopyPixel = mainPixel;
+                            copyCount++;
+                            events.add("copy");
+                        }
                     } else if ("createRenderPass".equals(mn)) {
                         check(!inPass, "createRenderPass must not nest inside an active RenderPass");
+                        lastPassUniforms.clear();
+                        lastPassSamplers.clear();
+                        if (a.length == 6) {
+                            java.util.Optional<?> cc = (java.util.Optional<?>) a[3];
+                            OptionalDouble cd = (OptionalDouble) a[5];
+                            check(a[2] == mainColorView, "main pass color attachment is MAIN_COLOR");
+                            check(a[4] == mainDepthView, "main pass depth attachment is MAIN_DEPTH");
+                            inPass = true;
+                            int idx = passCount++;
+                            events.add("beginMain(" + (cc.isPresent() ? "CLEAR" : "LOAD")
+                                + "," + (cd.isPresent() ? "CLEAR" : "LOAD") + ")");
+                            return makePassProxy(cl, idx);
+                        }
                         var desc = (com.mojang.renderpearl.api.commands.RenderPassDescriptor) a[0];
                         check(desc.attachments().size() == 1, "post pass must be color-only (no depth attachment)");
                         var att = desc.attachments().get(0);
@@ -2665,6 +2747,7 @@ public final class RenderpearlWorldBridgeTest {
                     }
                     return null;
                 });
+            this.encoder = enc;
             this.device = (com.mojang.renderpearl.api.device.GpuDevice) Proxy.newProxyInstance(
                 cl, new Class<?>[] {com.mojang.renderpearl.api.device.GpuDevice.class}, (p, m, a) -> {
                     String mn = m.getName();
@@ -2675,8 +2758,12 @@ public final class RenderpearlWorldBridgeTest {
                     }
                     if ("createTexture".equals(mn)) {
                         String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
-                        FakeTexture t = new FakeTexture(label, (Integer) a[3], (Integer) a[4]);
+                        int usage = (Integer) a[1];
+                        GpuFormat fmt = (GpuFormat) a[2];
+                        FakeTexture t = new FakeTexture(label, (Integer) a[3], (Integer) a[4], fmt, usage);
+                        allCreatedTextures.add(t);
                         if ("marrow_scene_color_copy".equals(label)) sceneCopyTextures.add(t);
+                        if ("marrow_opaque_depth_copy".equals(label)) opaqueDepthCopyTextures.add(t);
                         if ("marrow_white_1x1".equals(label)) whiteTex = t;
                         return t;
                     }
@@ -2689,6 +2776,7 @@ public final class RenderpearlWorldBridgeTest {
         private com.mojang.renderpearl.api.commands.RenderPass makePassProxy(ClassLoader cl, int idx) {
             final SimPipeline[] bound = {null};
             final java.util.Map<String, Object> unis = new java.util.HashMap<>();
+            final java.util.Map<String, GpuSampler> samps = new java.util.HashMap<>();
             final byte[][] push = {null};
             final String[] vp = {null};
             final String[] sc = {null};
@@ -2718,10 +2806,16 @@ public final class RenderpearlWorldBridgeTest {
                             check(s != null && !s.isClosed(), "setUniform " + name + " sampler live");
                             check(v.texture() != mainColorTex, "cannot sample active MAIN_COLOR attachment");
                             unis.put(name, v);
+                            samps.put(name, s);
+                            lastPassUniforms.put(name, v);
+                            lastPassSamplers.put(name, s);
                         } else {
                             GpuBufferSlice sl = (GpuBufferSlice) a[1];
                             check(sl != null && !sl.buffer().isClosed(), "setUniform " + name + " buffer live");
                             unis.put(name, sl);
+                            samps.remove(name);
+                            lastPassUniforms.put(name, sl);
+                            lastPassSamplers.remove(name);
                         }
                     } else if ("pushConstants".equals(mn)) {
                         check(bound[0] != null, "pushConstants requires bound pipeline");
@@ -2752,7 +2846,8 @@ public final class RenderpearlWorldBridgeTest {
                                 "pass " + sp.name + " not reading u1 should bind whiteTexView, got " + u1.texture().getLabel());
                         }
                         mainPixel = sp.op.apply(mainPixel, sampled);
-                        draws.add(new RecordedDraw(idx, sp.name, new java.util.HashMap<>(unis), push[0], vp[0], sc[0]));
+                        draws.add(new RecordedDraw(idx, sp.name, new java.util.HashMap<>(unis),
+                            new java.util.HashMap<>(samps), push[0], vp[0], sc[0]));
                         events.add("draw(" + sp.name + ")");
                     }
                     return null;
@@ -2760,9 +2855,9 @@ public final class RenderpearlWorldBridgeTest {
         }
 
         void setTarget(int w, int h) {
-            mainColorTex = new FakeTexture("main_color", w, h);
+            mainColorTex = new FakeTexture("main_color", w, h, GpuFormat.RGBA8_UNORM, RT_ALL_USAGE);
             mainColorView = new FakeTextureView(mainColorTex);
-            mainDepthTex = new FakeTexture("main_depth", w, h);
+            mainDepthTex = new FakeTexture("main_depth", w, h, GpuFormat.D32_FLOAT, RT_ALL_USAGE);
             mainDepthView = new FakeTextureView(mainDepthTex);
         }
 
@@ -2770,11 +2865,15 @@ public final class RenderpearlWorldBridgeTest {
             events.clear();
             draws.clear();
             passDescs.clear();
+            lastPassUniforms.clear();
+            lastPassSamplers.clear();
             copyCount = 0;
+            depthCopyCount = 0;
             passCount = 0;
             mainPixel = initialPixel;
             sceneCopyPixel = Float.NaN;
             depthPixel = 0.75f;
+            opaqueDepthCopyPixel = Float.NaN;
         }
     }
 
@@ -4237,6 +4336,457 @@ public final class RenderpearlWorldBridgeTest {
                 + fourArgCalls + ", 3-arg=" + threeArgCalls + ")");
     }
 
+    private static byte[] resRequestOpaqueDepth(int len, int handle, int flags, int reserved) {
+        ByteBuffer bb = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(RenderpearlWorldBridge.RES_REQUEST_OPAQUE_DEPTH);
+        if (len >= 8) bb.putInt(handle);
+        if (len >= 12) bb.putInt(flags);
+        if (len >= 16) bb.putInt(reserved);
+        return bb.array();
+    }
+
+    private static void testOpaqueDepthCaptureAndLifecycle() throws IOException, InterruptedException {
+        final long H_OD = RenderpearlWorldBridge.HANDLE_OPAQUE_DEPTH_COPY;
+        final int H_OD_I = (int) H_OD;
+        check(H_OD == 0x4000_000FL, "HANDLE_OPAQUE_DEPTH_COPY == 0x4000_000F");
+        check(RenderpearlWorldBridge.RES_REQUEST_OPAQUE_DEPTH == 15, "RES_REQUEST_OPAQUE_DEPTH == 15");
+
+        final int W = 320, H = 200;
+        final long H_INV = 501L, H_HALF = 502L, H_MISSING = 599L;
+        final var colorDepthLayout = com.mojang.renderpearl.api.pipeline.RenderPassLayout.simple(
+            "test_color_depth", GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
+        final FakeTextureView waterMaskView = new FakeTextureView(
+            new FakeTexture("water_mask", W, H, GpuFormat.R32_FLOAT, PostPassSimGpu.RT_ALL_USAGE));
+        final FakeSampler wmSampler = new FakeSampler();
+        final RecordingBuffer defaultUbo = new RecordingBuffer("default_ubo", GpuBuffer.USAGE_UNIFORM, 16);
+
+        PostPassSimGpu gpu = new PostPassSimGpu(W, H);
+        FakeTexture bsTex = new FakeTexture("bs_opaque_depth", W, H, GpuFormat.D32_FLOAT,
+            GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_SRC);
+        FakeTextureView bsView = new FakeTextureView(bsTex);
+
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            bridge.registerPipeline(H_INV, new SimPipeline("inv", true, (m, s) -> 1.0f - s), true);
+            bridge.registerPipeline(H_HALF, new SimPipeline("half", true, (m, s) -> 0.5f * s), true);
+
+            // 1. Built-in handle reservation (registerTexture, destroyTexture, RES_CREATE_TEXTURE_RGBA8).
+            boolean regRejected = false;
+            try {
+                FakeTexture tmp = new FakeTexture("bad", 4, 4);
+                bridge.registerTexture(H_OD, tmp, new FakeTextureView(tmp));
+            } catch (IllegalArgumentException expected) {
+                regRejected = true;
+            }
+            check(regRejected, "registerTexture rejects HANDLE_OPAQUE_DEPTH_COPY");
+            check(!bridge.destroyTexture(H_OD), "destroyTexture ignores HANDLE_OPAQUE_DEPTH_COPY");
+            check(bridge.textureView(H_OD) == null && !bridge.shouldCaptureOpaqueDepth(),
+                "textureView(HANDLE_OPAQUE_DEPTH_COPY) outside flush is null and does not arm");
+            int createdBefore = gpu.allCreatedTextures.size();
+            bridge.enqueueResourceCommand(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(RenderpearlWorldBridge.RES_CREATE_TEXTURE_RGBA8).putInt(H_OD_I).putInt(4).putInt(4).array());
+            bridge.flushPendingResources(gpu.device, gpu.mainColorView, gpu.mainDepthView, null);
+            check(gpu.allCreatedTextures.size() == createdBefore,
+                "RES_CREATE_TEXTURE_RGBA8 ignores HANDLE_OPAQUE_DEPTH_COPY without allocating");
+
+            // 2. Malformed RES_REQUEST_OPAQUE_DEPTH packets do not arm capture.
+            bridge.beginFrame();
+            bridge.enqueueResourceCommand(resRequestOpaqueDepth(20, H_OD_I, 1, 0));
+            bridge.enqueueResourceCommand(resRequestOpaqueDepth(16, 0x4000_000E, 1, 0));
+            bridge.enqueueResourceCommand(resRequestOpaqueDepth(16, H_OD_I, 0, 0));
+            bridge.enqueueResourceCommand(resRequestOpaqueDepth(16, H_OD_I, 2, 0));
+            bridge.enqueueResourceCommand(resRequestOpaqueDepth(16, H_OD_I, 1, 1));
+            check(!bridge.shouldCaptureOpaqueDepth() && !RenderAccelState.opaqueDepthCaptureArmed,
+                "malformed RES_REQUEST_OPAQUE_DEPTH packets ignored");
+
+            // 3. Unused frame: 0 allocation, 0 copy, classic pass is NOT split.
+            gpu.resetFrame(0.2f);
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null),
+                "idle OIT capture is a no-op");
+            var openIdle = gpu.encoder.createRenderPass(
+                () -> "main", colorDepthLayout,
+                gpu.mainColorView, java.util.Optional.of(new org.joml.Vector4f(0, 0, 0, 1)),
+                gpu.mainDepthView, OptionalDouble.of(0.0));
+            var afterIdle = bridge.captureOpaqueDepthSplittingPass(
+                gpu.device, openIdle, colorDepthLayout, gpu.mainColorView, gpu.mainDepthView,
+                waterMaskView, wmSampler, rp -> rp.setUniform("Globals", defaultUbo.slice()), null);
+            check(afterIdle == openIdle && gpu.inPass && gpu.depthCopyCount == 0,
+                "idle classic capture returns original open RenderPass untouched");
+            afterIdle.close();
+            check(gpu.opaqueDepthCopyTextures.isEmpty() && bridge.opaqueDepthCopyTexForTest() == null,
+                "zero VRAM allocated when opaque depth is unused");
+            bridge.endWorldPostFrame();
+
+            // 4. Same-frame on_frame_begin request + classic-transparency split pass + #767 split-pass preservation.
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            gpu.depthPixel = 0.35f; // solid depth behind glass
+            bridge.enqueueResourceCommand(resRequestOpaqueDepth(16, H_OD_I, 1, 0));
+            check(bridge.shouldCaptureOpaqueDepth() && RenderAccelState.opaqueDepthCaptureArmed,
+                "valid RES_REQUEST_OPAQUE_DEPTH arms same-frame capture and accel store guard");
+            var mainPass = gpu.encoder.createRenderPass(
+                () -> "main", colorDepthLayout,
+                gpu.mainColorView, java.util.Optional.of(new org.joml.Vector4f(0, 0, 0, 1)),
+                gpu.mainDepthView, OptionalDouble.of(0.0));
+            int[] defaultsBound = {0};
+            var reopened = bridge.captureOpaqueDepthSplittingPass(
+                gpu.device, mainPass, colorDepthLayout, gpu.mainColorView, gpu.mainDepthView,
+                waterMaskView, wmSampler, rp -> {
+                    defaultsBound[0]++;
+                    rp.setUniform("Globals", defaultUbo.slice());
+                }, null);
+            check(reopened != mainPass && gpu.inPass, "classic capture reopened a new RenderPass");
+            check(defaultsBound[0] == 1 && gpu.lastPassUniforms.get("Globals") != null,
+                "reopened pass re-bound default uniforms");
+            check(gpu.lastPassUniforms.get("WaterMaskSampler") == waterMaskView
+                && gpu.lastPassSamplers.get("WaterMaskSampler") == wmSampler,
+                "reopened pass re-bound WaterMaskSampler with nearest sampler");
+            check(gpu.events.equals(List.of(
+                "beginMain(CLEAR,CLEAR)", "end", "copyDepth", "beginMain(LOAD,LOAD)")),
+                "classic split sequence copies outside RenderPass: " + gpu.events);
+            // Simulate translucent glass writing closer reverse-Z depth inside reopened pass.
+            gpu.depthPixel = 0.90f;
+            reopened.close();
+            check(approx(gpu.opaqueDepthCopyPixel, 0.35f), "opaque depth snapshot captured pre-translucent depth");
+            check(gpu.opaqueDepthCopyTextures.size() == 1, "one opaqueDepthCopy allocated");
+            FakeTexture odCopy1 = gpu.opaqueDepthCopyTextures.get(0);
+            check(odCopy1.getFormat() == GpuFormat.D32_FLOAT
+                && odCopy1.usage() == (GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST),
+                "opaqueDepthCopy matches D32_FLOAT and TEXTURE_BINDING | COPY_DST");
+
+            // Two chained u1-reading post_pass_ex draws (#767): A binds u3=OPAQUE_DEPTH, B inherits u3 and binds u6=OPAQUE_DEPTH.
+            gpu.events.clear();
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_INV)
+                .setUbo(0, RenderpearlWorldBridge.HANDLE_FRAME_UBO, 0L, RenderpearlWorldBridge.FRAME_UBO_BYTES)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(2, RenderpearlWorldBridge.HANDLE_MAIN_DEPTH, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .setPipeline(H_HALF)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(6, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of(
+                "copy", "begin(LOAD)", "draw(inv)", "end",
+                "copy", "begin(LOAD)", "draw(half)", "end")),
+                "post_pass_ex #767 split runs with zero extra depth copies: " + gpu.events);
+            check(gpu.depthCopyCount == 1 && approx(gpu.mainPixel, 0.4f), "chained post pass pixel + single depth copy");
+            GpuSampler nearest = bridge.sampler(RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST);
+            RecordedDraw d0 = gpu.draws.get(0);
+            RecordedDraw d1 = gpu.draws.get(1);
+            check(d0.uniforms.get("u2") == gpu.mainDepthView
+                && ((GpuTextureView) d0.uniforms.get("u3")).texture() == odCopy1
+                && d0.samplers.get("u3") == nearest,
+                "pass A binds u2=MAIN_DEPTH and u3=opaqueDepthCopy (nearest)");
+            check(((GpuTextureView) d1.uniforms.get("u3")).texture() == odCopy1
+                && d1.samplers.get("u3") == nearest
+                && ((GpuTextureView) d1.uniforms.get("u6")).texture() == odCopy1
+                && d1.samplers.get("u6") == nearest,
+                "pass B preserves u3 and binds u6=opaqueDepthCopy across #767 split");
+            bridge.endWorldPostFrame();
+
+            // 5. Reset (disconnect/world-change/resize) clears, disarms, and closes copy.
+            bridge.resetOpaqueDepth();
+            check(odCopy1.isClosed() && bridge.opaqueDepthCopyTexForTest() == null
+                && !bridge.shouldCaptureOpaqueDepth() && !RenderAccelState.opaqueDepthCaptureArmed,
+                "resetOpaqueDepth closes texture and disarms capture");
+
+            // 6. Missing/skipped pipeline binding HANDLE_OPAQUE_DEPTH_COPY does not arm capture.
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_MISSING)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            bridge.endWorldPostFrame();
+            check(!bridge.shouldCaptureOpaqueDepth() && gpu.opaqueDepthCopyTextures.size() == 1,
+                "skipped missing post-pass pipeline does not arm opaque depth capture");
+
+            // 7. Late on_world_render_instanced request: frame 1 falls back to MAIN_DEPTH & latches;
+            //    frame 2 captures (OIT path) and binds copy; frame 3 (idle) disarms & frees; frame 4 does 0 copies.
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null),
+                "late frame 1 does not capture before first request");
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_INV)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.draws.get(0).uniforms.get("u3") == gpu.mainDepthView && gpu.depthCopyCount == 0,
+                "late frame 1 falls back cleanly to MAIN_DEPTH");
+            bridge.endWorldPostFrame();
+            check(bridge.shouldCaptureOpaqueDepth() && RenderAccelState.opaqueDepthCaptureArmed,
+                "late frame 1 latches capture for frame 2");
+
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            check(bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null),
+                "late frame 2 captures via OIT path outside RenderPass");
+            FakeTexture odCopy2 = gpu.opaqueDepthCopyTextures.get(1);
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_INV)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(((GpuTextureView) gpu.draws.get(0).uniforms.get("u3")).texture() == odCopy2,
+                "late frame 2 binds captured opaqueDepthCopy");
+            bridge.endWorldPostFrame();
+
+            // Frame 3: mod stops requesting -> disarms and frees copy at endWorldPostFrame.
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            check(bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null),
+                "frame 3 runs trailing latched capture before knowing on_world_render_instanced is idle");
+            check(gpu.opaqueDepthCopyTextures.size() == 2, "frame 3 reuses existing opaqueDepthCopy");
+            bridge.endWorldPostFrame();
+            check(!bridge.shouldCaptureOpaqueDepth() && !RenderAccelState.opaqueDepthCaptureArmed
+                && odCopy2.isClosed() && bridge.opaqueDepthCopyTexForTest() == null,
+                "frame 3 with no use disarms and releases opaqueDepthCopy");
+
+            // Frame 4: completely idle again.
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null)
+                && gpu.depthCopyCount == 0 && gpu.opaqueDepthCopyTextures.size() == 2,
+                "frame 4 performs zero copies and zero allocations");
+            bridge.endWorldPostFrame();
+
+            // 8. Bloodstream v2 opaqueDepthTex reuse (0 extra alloc/copy, frees prior vanilla copy, never closes borrowed).
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            bridge.requestOpaqueDepthCapture();
+            check(bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null), "seed vanilla copy");
+            FakeTexture odCopy3 = gpu.opaqueDepthCopyTextures.get(2);
+            bridge.setBorrowedOpaqueDepthView(bsView);
+            check(odCopy3.isClosed() && bridge.opaqueDepthCopyTexForTest() == null,
+                "switching to Bloodstream Look releases vanilla opaqueDepthCopy");
+            int countBeforeBs = gpu.opaqueDepthCopyTextures.size();
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null)
+                && gpu.opaqueDepthCopyTextures.size() == countBeforeBs,
+                "matching borrowed Bloodstream view skips extra copy/allocation");
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_INV)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.draws.get(0).uniforms.get("u3") == bsView, "post pass binds Bloodstream opaqueDepthView directly");
+            bridge.endWorldPostFrame();
+            check(!bsView.isClosed() && !bsTex.isClosed(), "endWorldPostFrame never closes borrowed Bloodstream view");
+
+            // Mismatched size, mismatched format, missing TEXTURE_BINDING, and closed borrowed views fall back to MAIN_DEPTH.
+            FakeTextureView wrongSize = new FakeTextureView(new FakeTexture("bs_ws", W / 2, H, GpuFormat.D32_FLOAT, PostPassSimGpu.RT_ALL_USAGE));
+            FakeTextureView wrongFmt = new FakeTextureView(new FakeTexture("bs_wf", W, H, GpuFormat.RGBA8_UNORM, PostPassSimGpu.RT_ALL_USAGE));
+            FakeTextureView noBind = new FakeTextureView(new FakeTexture("bs_nb", W, H, GpuFormat.D32_FLOAT, GpuTexture.USAGE_RENDER_ATTACHMENT));
+            FakeTextureView closedBs = new FakeTextureView(new FakeTexture("bs_cl", W, H, GpuFormat.D32_FLOAT, PostPassSimGpu.RT_ALL_USAGE));
+            closedBs.close();
+            for (FakeTextureView bad : List.of(wrongSize, wrongFmt, noBind, closedBs)) {
+                bridge.beginFrame();
+                gpu.resetFrame(0.2f);
+                bridge.setBorrowedOpaqueDepthView(bad);
+                bridge.enqueueStream(new MrhiBuilder()
+                    .beginColorPass(W, H, 0, 0f)
+                    .setPipeline(H_INV)
+                    .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                    .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                    .draw(3, 1)
+                    .endPass().build(), true);
+                bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+                check(gpu.draws.get(0).uniforms.get("u3") == gpu.mainDepthView,
+                    "invalid borrowed view " + bad.texture().getLabel() + " falls back to MAIN_DEPTH");
+                bridge.endWorldPostFrame();
+            }
+
+            // 9. Unavailable/unsupported depth sources & copy failure fallback (classic pass still reopened!).
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            bridge.requestOpaqueDepthCapture();
+            FakeTextureView noCopySrc = new FakeTextureView(new FakeTexture("d_nosrc", W, H, GpuFormat.D32_FLOAT,
+                GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING));
+            FakeTextureView stencilDepth = new FakeTextureView(new FakeTexture("d_s8", W, H, GpuFormat.D32_FLOAT_S8_UINT,
+                PostPassSimGpu.RT_ALL_USAGE));
+            FakeTextureView colorAsDepth = new FakeTextureView(new FakeTexture("d_col", W, H, GpuFormat.RGBA8_UNORM,
+                PostPassSimGpu.RT_ALL_USAGE));
+            FakeTextureView closedDepth = new FakeTextureView(new FakeTexture("d_cl", W, H, GpuFormat.D32_FLOAT,
+                PostPassSimGpu.RT_ALL_USAGE));
+            closedDepth.close();
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, noCopySrc, null), "missing USAGE_COPY_SRC skipped");
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, stencilDepth, null), "stencil depth skipped");
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, colorAsDepth, null), "non-depth format skipped");
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, closedDepth, null), "closed depth skipped");
+            check(!bridge.captureOpaqueDepth(gpu.device, gpu.encoder, null, null), "null depth skipped");
+
+            var noSplitPass = gpu.encoder.createRenderPass(
+                () -> "main", colorDepthLayout,
+                gpu.mainColorView, java.util.Optional.empty(),
+                gpu.mainDepthView, OptionalDouble.empty());
+            check(bridge.captureOpaqueDepthSplittingPass(
+                gpu.device, noSplitPass, colorDepthLayout, gpu.mainColorView, noCopySrc,
+                waterMaskView, wmSampler, null, null) == noSplitPass && gpu.inPass,
+                "unsupported depth source does not close active classic RenderPass");
+            // Simulated copy failure inside split pass still reopens the pass and falls back to MAIN_DEPTH.
+            gpu.failNextDepthCopy = true;
+            var reopenedAfterFail = bridge.captureOpaqueDepthSplittingPass(
+                gpu.device, noSplitPass, colorDepthLayout, gpu.mainColorView, gpu.mainDepthView,
+                waterMaskView, wmSampler, null, null);
+            check(reopenedAfterFail != noSplitPass && gpu.inPass, "classic pass reopened after depth copy failure");
+            reopenedAfterFail.close();
+            check(bridge.opaqueDepthCopyTexForTest() == null
+                && gpu.opaqueDepthCopyTextures.get(gpu.opaqueDepthCopyTextures.size() - 1).isClosed(),
+                "failed depth copy releases uninitialized texture");
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_INV)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.draws.get(0).uniforms.get("u3") == gpu.mainDepthView,
+                "failed depth copy falls back to MAIN_DEPTH");
+            bridge.endWorldPostFrame();
+
+            // 10. Direct resize reallocation + mid-frame size mismatch fallback + resetUserResources + close.
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            check(bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null), "capture 320x200");
+            FakeTexture od320 = (FakeTexture) bridge.opaqueDepthCopyTexForTest();
+            gpu.setTarget(640, 400);
+            // Mid-frame mismatch before recapture must fall back to MAIN_DEPTH, never bind stale 320x200.
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(640, 400, 0, 0f)
+                .setPipeline(H_INV)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(3, H_OD, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, 640, 400, null, null, false);
+            check(gpu.draws.get(0).uniforms.get("u3") == gpu.mainDepthView,
+                "mid-frame resize mismatch falls back to MAIN_DEPTH");
+            bridge.endWorldPostFrame();
+
+            bridge.beginFrame();
+            gpu.resetFrame(0.2f);
+            check(bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null), "recapture 640x400");
+            FakeTexture od640 = (FakeTexture) bridge.opaqueDepthCopyTexForTest();
+            check(od320.isClosed() && od640 != od320 && od640.getWidth(0) == 640 && od640.getHeight(0) == 400,
+                "resize closes old opaqueDepthCopy and allocates 640x400");
+            bridge.resetUserResources();
+            check(od640.isClosed() && bridge.opaqueDepthCopyTexForTest() == null && !bridge.shouldCaptureOpaqueDepth(),
+                "resetUserResources closes and disarms opaqueDepthCopy");
+
+            // Seed one more copy + borrowed view check for close().
+            bridge.beginFrame();
+            bridge.requestOpaqueDepthCapture();
+            check(bridge.captureOpaqueDepth(gpu.device, gpu.encoder, gpu.mainDepthView, null), "seed copy for close");
+            check(bridge.opaqueDepthCopyTexForTest() != null, "copy live before close");
+        }
+        check(gpu.opaqueDepthCopyTextures.get(gpu.opaqueDepthCopyTextures.size() - 1).isClosed()
+            && !RenderAccelState.opaqueDepthCaptureArmed,
+            "close() releases opaqueDepthCopy and clears RenderAccelState.opaqueDepthCaptureArmed");
+        check(!bsView.isClosed() && !bsTex.isClosed(), "close() never closes borrowed Bloodstream view");
+
+        // 11. Real glslc + spirv-val + spirv-cross MSL 3.0 check for a fog-behind-glass post pass (u2 + u3/u6).
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        if (glslc != null && spirvVal != null && spirvCross != null) {
+            Path tmp = Files.createTempDirectory("marrow-opaque-depth-");
+            try {
+                byte[] fogSpv = compileFragSpv(glslc, tmp, "fog_glass", true, """
+                    #version 450
+                    layout(set = 0, binding = 0, std140) uniform FrameUbo {
+                        mat4 viewProj;
+                        vec4 camPosFov;
+                        vec4 viewportTimePt;
+                        vec4 camRotRd;
+                        vec4 lightEnv;
+                    } u0;
+                    layout(set = 0, binding = 1) uniform sampler2D u1; // SCENE_COLOR_COPY
+                    layout(set = 0, binding = 2) uniform sampler2D u2; // MAIN_DEPTH (reverse-Z)
+                    layout(set = 0, binding = 3) uniform sampler2D u3; // OPAQUE_DEPTH_COPY (reverse-Z)
+                    layout(location = 0) in vec2 vUv;
+                    layout(location = 0) out vec4 oColor;
+                    void main() {
+                        vec3 col = texture(u1, vUv).rgb;
+                        float dFront = texture(u2, vUv).r;
+                        float dBehind = texelFetch(u3, ivec2(gl_FragCoord.xy), 0).r;
+                        float behindSpan = max(dFront - dBehind, 0.0);
+                        float fog = clamp(behindSpan + u0.viewportTimePt.z * 0.0, 0.0, 1.0);
+                        oColor = vec4(mix(col, vec3(0.7, 0.8, 0.9), fog), 1.0);
+                    }
+                    """);
+                Path fogPath = tmp.resolve("fog_glass.spv");
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", fogPath.toString()), "spirv-val fog_glass");
+                Path fogMsl = tmp.resolve("fog_glass.metal");
+                runTool(List.of(spirvCross.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native",
+                    fogPath.toString(), "--output", fogMsl.toString()), "spirv-cross MSL 3.0 fog_glass");
+                String mslSrc = Files.readString(fogMsl, StandardCharsets.UTF_8);
+                check(mslSrc.contains("[[texture(2)]]") && mslSrc.contains("[[sampler(2)]]")
+                    && mslSrc.contains("[[texture(3)]]"),
+                    "fog_glass MSL 3.0 binds u2 and u3 textures cleanly");
+                int uboRt = org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER;
+                int imgRt = org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_SAMPLED_IMAGE;
+                int dim2d = org.lwjgl.util.spvc.Spv.SpvDim2D;
+                var fogRefl = fakeRefl(List.of(
+                    fakeDesc(0, 0, uboRt, 0, 0),
+                    fakeDesc(0, 1, imgRt, dim2d, 0),
+                    fakeDesc(0, 2, imgRt, dim2d, 0),
+                    fakeDesc(0, 3, imgRt, dim2d, 0)
+                ), 0);
+                check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(fogRefl, fogSpv), "fog_glass reads u1");
+                check(postUniformsAccepted(true, 0x03, 0, fogRefl), "fog_glass reflection accepted with u3=OPAQUE_DEPTH");
+
+                byte[] overlaySpv = compileFragSpv(glslc, tmp, "fog_u6_only", true, """
+                    #version 450
+                    layout(set = 0, binding = 6) uniform sampler2D u6;
+                    layout(location = 0) in vec2 vUv;
+                    layout(location = 0) out vec4 oColor;
+                    void main() {
+                        float d = texture(u6, vUv).r;
+                        oColor = vec4(vec3(0.8), clamp(1.0 - d, 0.0, 1.0));
+                    }
+                    """);
+                Path ovPath = tmp.resolve("fog_u6_only.spv");
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", ovPath.toString()), "spirv-val fog_u6_only");
+                Path ovMsl = tmp.resolve("fog_u6_only.metal");
+                runTool(List.of(spirvCross.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native",
+                    ovPath.toString(), "--output", ovMsl.toString()), "spirv-cross MSL 3.0 fog_u6_only");
+                String ovMslSrc = Files.readString(ovMsl, StandardCharsets.UTF_8);
+                check(ovMslSrc.contains("[[texture(6)]]") && ovMslSrc.contains("[[sampler(6)]]"),
+                    "fog_u6_only MSL 3.0 binds u6 texture and sampler");
+                var ovRefl = fakeRefl(List.of(fakeDesc(0, 6, imgRt, dim2d, 0)), 0);
+                check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(ovRefl, overlaySpv),
+                    "fog_u6_only does not read u1");
+                check(postUniformsAccepted(false, 0xC0, 0, ovRefl), "fog_u6_only accepted with readsDepth=false");
+            } finally {
+                try (var stream = Files.list(tmp)) {
+                    for (Path fp : stream.toList()) Files.deleteIfExists(fp);
+                }
+                Files.deleteIfExists(tmp);
+            }
+        } else {
+            System.out.println("[RenderpearlWorldBridgeTest] NOTE: glslc/spirv-val/spirv-cross not found; skipped opaque-depth SPIR-V/MSL compile");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testPostGuiOverlayOrderingAndVboRing();
         testV32InstancedPipelineAndRingedBuffer();
@@ -4245,6 +4795,7 @@ public final class RenderpearlWorldBridgeTest {
         testPostPassReflectionValidation();
         testPostPassReadsSceneColor();
         testPostPassSceneColorCopySplitting();
+        testOpaqueDepthCaptureAndLifecycle();
         testFrameUboAtmosphereLayoutAndReplayerGuards();
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();

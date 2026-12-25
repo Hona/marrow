@@ -8025,6 +8025,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (fbW != lastFbWidth || fbH != lastFbHeight) {
             lastFbWidth = fbW;
             lastFbHeight = fbH;
+            if (worldBridge != null) {
+                worldBridge.resetOpaqueDepth();
+            }
             runtime.onResize(mc, fbW, fbH);
         }
     }
@@ -9753,6 +9756,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.worldBridge != null) {
             ad.worldBridge.clearAtmosphereSnapshot();
+            ad.worldBridge.resetOpaqueDepth();
         }
         Mc264CameraOps camOps = ad.cameraOps;
         if (camOps != null) {
@@ -10031,6 +10035,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (worldBridge != null) {
             worldBridge.setBloodstreamStateSink(null);
             worldBridge.setBloodstreamZipSink(null);
+            worldBridge.setBorrowedOpaqueDepthView(null);
         }
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = this.bloodstream;
         if (bs != null) {
@@ -10132,6 +10137,34 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264LodRenderer lr = ad != null ? ad.lodRenderer : null;
         if (lr != null && levelRenderState != null) {
             lr.renderPass(ad.client, renderPass, com.marrow.hostcore.LodBridgeCodec.PASS_OPAQUE);
+        }
+    }
+
+    /**
+     * Captures pre-translucent {@code MAIN_DEPTH} in classic transparency mode when armed,
+     * splitting the active main {@code RenderPass} so the copy runs outside any render pass.
+     * Returns {@code renderPass} untouched when no post pass requests {@code GPU_BIND_OPAQUE_DEPTH}.
+     */
+    public static com.mojang.renderpearl.api.commands.RenderPass onCaptureOpaqueDepthClassic(
+        com.mojang.renderpearl.api.commands.RenderPass renderPass,
+        com.mojang.blaze3d.pipeline.RenderTarget mainTarget,
+        net.minecraft.client.renderer.LevelTargetBundle targets,
+        com.mojang.renderpearl.api.textures.GpuSampler nearestSampler
+    ) {
+        Mc264Adapter ad = active;
+        RenderpearlWorldBridge wb = ad != null ? ad.worldBridge : null;
+        if (wb == null || !wb.shouldCaptureOpaqueDepth()) {
+            return renderPass;
+        }
+        return wb.captureOpaqueDepthSplittingPass(renderPass, mainTarget, targets, nearestSampler, ad.runtime);
+    }
+
+    /** Captures pre-translucent {@code MAIN_DEPTH} before {@code executeOit} (outside any {@code RenderPass}) when armed. */
+    public static void onCaptureOpaqueDepthOit(com.mojang.blaze3d.pipeline.RenderTarget mainTarget) {
+        Mc264Adapter ad = active;
+        RenderpearlWorldBridge wb = ad != null ? ad.worldBridge : null;
+        if (wb != null && wb.shouldCaptureOpaqueDepth()) {
+            wb.captureOpaqueDepth(mainTarget, ad.runtime);
         }
     }
 
@@ -10489,6 +10522,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 wit.flushWorldPost(mc, ad.runtime, camera, projection);
             }
             ad.worldBridge.flushWorldPost(mc, ad.runtime);
+            ad.worldBridge.endWorldPostFrame();
             Mc264FrameReadback.onWorldPost(mc, ad.runtime);
         }
     }
@@ -11975,6 +12009,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ad.worldBridge != null) {
                 ad.worldBridge.clearAtmosphereSnapshot();
+                ad.worldBridge.resetOpaqueDepth();
             }
             Mc264CameraOps camOps = ad.cameraOps;
             if (camOps != null) {

@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
@@ -126,6 +127,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_PIPE_VFX_DASH_ADDITIVE = 0x4000_000DL;
     /** Matches {@code rhi.MRHI_HANDLE_DYN_INST_VBO} (3-frame ringed per-instance {@code Vertex32} buffer, slot 1). */
     public static final long HANDLE_DYN_INST_VBO = 0x4000_000EL;
+    /** Matches {@code rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY} (lazily captured pre-translucent opaque scene depth). */
+    public static final long HANDLE_OPAQUE_DEPTH_COPY = 0x4000_000FL;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Upper 4-bit mask selecting disjoint user-handle {@code MRHI} namespaces. */
@@ -248,6 +251,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int TERRAIN_BINDINGS_BYTES = 48;
     /** {@link #RES_TERRAIN_BINDINGS} flag clearing all mods' retained terrain-pass bindings. */
     public static final int TERRAIN_BIND_FLAG_CLEAR_ALL = 1;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: request same-frame pre-translucent opaque-depth capture ({@code 16} B). */
+    public static final int RES_REQUEST_OPAQUE_DEPTH = 15;
+    /** Exact byte length of one {@link #RES_REQUEST_OPAQUE_DEPTH} packet. */
+    public static final int REQUEST_OPAQUE_DEPTH_BYTES = 16;
+    private static final java.util.function.Supplier<String> DBG_MAIN_TRANSLUCENT = () -> "marrow_main_translucent";
     /** Maximum concurrent mods holding non-empty terrain-pass bindings (matches {@code marrow.GPU_TERRAIN_MAX_MODS}). */
     public static final int MAX_TERRAIN_BINDING_MODS = 32;
     private static final int TERRAIN_TEX_FLAG_LINEAR = 1;
@@ -392,6 +400,18 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private int sceneCopyW;
     private int sceneCopyH;
     private GpuFormat sceneCopyFmt;
+    private GpuTexture opaqueDepthCopyTex;
+    private GpuTextureView opaqueDepthCopyView;
+    private int opaqueDepthCopyW;
+    private int opaqueDepthCopyH;
+    private GpuFormat opaqueDepthCopyFmt;
+    private boolean opaqueDepthCopyValid;
+    // Borrowed per-frame view from native Bloodstream v2 (never closed here).
+    private GpuTextureView borrowedOpaqueDepthView;
+    private volatile boolean opaqueDepthRequestedThisFrame;
+    private boolean opaqueDepthArmedFromPrevFrame;
+    private boolean opaqueDepthUsedThisFrame;
+    private boolean warnedOpaqueDepthFail;
     private GpuDevice activeDevice;
     private int activeWidth;
     private int activeHeight;
@@ -701,8 +721,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return false;
     }
 
+    private static boolean isBuiltinTexture(long handle) {
+        return handle == HANDLE_OPAQUE_DEPTH_COPY;
+    }
+
     public void registerTexture(long handle, GpuTexture tex, GpuTextureView view) {
         requireUserHandle(handle);
+        if (isBuiltinTexture(handle)) {
+            throw new IllegalArgumentException("Handle is a built-in MRHI texture: " + handle);
+        }
         GpuTextureView prevV = views.put(handle, Objects.requireNonNull(view, "view"));
         GpuTexture prevT = textures.put(handle, Objects.requireNonNull(tex, "tex"));
         if (prevV != null && prevV != view) prevV.close();
@@ -710,7 +737,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     }
 
     public boolean destroyTexture(long handle) {
-        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0) return false;
+        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0 || isBuiltinTexture(handle)) return false;
         GpuTextureView prevV = views.remove(handle);
         GpuTexture prevT = textures.remove(handle);
         if (prevV != null) prevV.close();
@@ -1167,6 +1194,16 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 markArenaConsumed(record);
                 return;
             }
+            if (subAtmo == RES_REQUEST_OPAQUE_DEPTH) {
+                if (rlen == REQUEST_OPAQUE_DEPTH_BYTES
+                    && Integer.toUnsignedLong(bbAtmo.getInt(4)) == HANDLE_OPAQUE_DEPTH_COPY
+                    && bbAtmo.getInt(8) == 1
+                    && bbAtmo.getInt(12) == 0) {
+                    requestOpaqueDepthCapture();
+                }
+                markArenaConsumed(record);
+                return;
+            }
         }
         if (rlen >= 24L && rlen <= Integer.MAX_VALUE) {
             ByteBuffer bb0 = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
@@ -1330,6 +1367,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 } else if (subop == RES_DESTROY_BUFFER) {
                     destroyBuffer(handle);
                 } else if (subop == RES_CREATE_TEXTURE_RGBA8) {
+                    if (isBuiltinTexture(handle)) continue;
                     int w = bb.getInt();
                     int h = bb.getInt();
                     if (w <= 0 || h <= 0 || w > 4096 || h > 4096) continue;
@@ -1466,6 +1504,269 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         encoder.copyTextureToTexture(src, sceneCopyTex, 0, 0, 0, 0, 0, w, h);
     }
 
+    /** Arms pre-translucent opaque-depth capture for the current frame (called before {@code LevelRenderer.render}). */
+    public void requestOpaqueDepthCapture() {
+        opaqueDepthRequestedThisFrame = true;
+        syncOpaqueDepthAccelFlag();
+    }
+
+    /** Returns {@code true} when this frame should capture {@code MAIN_DEPTH} before translucent rendering. */
+    public boolean shouldCaptureOpaqueDepth() {
+        return opaqueDepthRequestedThisFrame || opaqueDepthArmedFromPrevFrame;
+    }
+
+    /**
+     * Installs a borrowed pre-translucent opaque depth view for the current frame (for example
+     * native Bloodstream v2's {@code opaqueDepthView}), avoiding any extra allocation or copy.
+     * Never closed by this bridge; cleared on frame end, next {@link #beginFrame()}, or {@link #resetOpaqueDepth()}.
+     */
+    public void setBorrowedOpaqueDepthView(GpuTextureView view) {
+        this.borrowedOpaqueDepthView = view;
+        if (view != null) {
+            opaqueDepthCopyValid = false;
+            releaseOpaqueDepthCopy();
+        }
+    }
+
+    /**
+     * Captures {@code mainTarget}'s depth texture before OIT translucents (caller must be outside
+     * any active {@link com.mojang.renderpearl.api.commands.RenderPass}). No-op when not armed or
+     * when a matching borrowed Bloodstream view is already installed.
+     */
+    public boolean captureOpaqueDepth(RenderTarget mainTarget, HostCoreRuntime runtime) {
+        if (!shouldCaptureOpaqueDepth() || mainTarget == null) {
+            return false;
+        }
+        GpuDevice device = RenderSystem.tryGetDevice();
+        GpuTextureView depthView = mainTarget.getDepthTextureView();
+        if (!canCaptureOpaqueDepth(device, depthView) || isMatchingDepthView(borrowedOpaqueDepthView, depthView)) {
+            return false;
+        }
+        return captureOpaqueDepth(device, device.createCommandEncoder(), depthView, runtime);
+    }
+
+    /**
+     * Captures {@code depthView} into the lazily allocated opaque-depth copy outside any active
+     * {@link com.mojang.renderpearl.api.commands.RenderPass}. Returns {@code true} when copied.
+     */
+    public boolean captureOpaqueDepth(
+        GpuDevice device, CommandEncoder encoder, GpuTextureView depthView, HostCoreRuntime runtime
+    ) {
+        if (!shouldCaptureOpaqueDepth() || encoder == null || !canCaptureOpaqueDepth(device, depthView)) {
+            opaqueDepthCopyValid = false;
+            return false;
+        }
+        if (isMatchingDepthView(borrowedOpaqueDepthView, depthView)) {
+            opaqueDepthCopyValid = false;
+            return false;
+        }
+        GpuTexture src = depthView.texture();
+        GpuFormat fmt = src.getFormat();
+        int w = src.getWidth(0);
+        int h = src.getHeight(0);
+        opaqueDepthCopyValid = false;
+        try {
+            if (opaqueDepthCopyTex == null || opaqueDepthCopyTex.isClosed()
+                || opaqueDepthCopyView == null || opaqueDepthCopyView.isClosed()
+                || opaqueDepthCopyW != w || opaqueDepthCopyH != h || opaqueDepthCopyFmt != fmt) {
+                releaseOpaqueDepthCopy();
+                GpuTexture tex = device.createTexture(
+                    "marrow_opaque_depth_copy",
+                    GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
+                    fmt, w, h, 1, 1);
+                GpuTextureView view;
+                try {
+                    view = device.createTextureView(tex);
+                } catch (RuntimeException ex) {
+                    if (tex != null && !tex.isClosed()) tex.close();
+                    throw ex;
+                }
+                opaqueDepthCopyTex = tex;
+                opaqueDepthCopyView = view;
+                opaqueDepthCopyW = w;
+                opaqueDepthCopyH = h;
+                opaqueDepthCopyFmt = fmt;
+            }
+            encoder.copyTextureToTexture(src, opaqueDepthCopyTex, 0, 0, 0, 0, 0, w, h);
+            opaqueDepthCopyValid = true;
+            return true;
+        } catch (RuntimeException ex) {
+            opaqueDepthCopyValid = false;
+            releaseOpaqueDepthCopy();
+            if (!warnedOpaqueDepthFail) {
+                warnedOpaqueDepthFail = true;
+                if (runtime != null) {
+                    runtime.diagnostics().warn(
+                        "MRHI_OPAQUE_DEPTH_FAIL",
+                        "Failed to capture pre-translucent opaque depth; falling back to MAIN_DEPTH: " + ex.getMessage());
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Classic-transparency capture hook: returns {@code pass} unchanged when opaque-depth capture is
+     * not armed or impossible; otherwise closes {@code pass}, copies {@code MAIN_DEPTH} outside any
+     * render pass, reopens with {@code LOAD} on color and depth, and re-binds default uniforms plus
+     * {@code WaterMaskSampler}.
+     */
+    public com.mojang.renderpearl.api.commands.RenderPass captureOpaqueDepthSplittingPass(
+        com.mojang.renderpearl.api.commands.RenderPass pass,
+        RenderTarget mainTarget,
+        net.minecraft.client.renderer.LevelTargetBundle targets,
+        GpuSampler nearestSampler,
+        HostCoreRuntime runtime
+    ) {
+        if (!shouldCaptureOpaqueDepth() || pass == null || mainTarget == null) {
+            return pass;
+        }
+        GpuDevice device = RenderSystem.tryGetDevice();
+        GpuTextureView colorView = mainTarget.getColorTextureView();
+        GpuTextureView depthView = mainTarget.getDepthTextureView();
+        GpuTextureView waterMaskView = null;
+        if (targets != null && targets.waterMask != null) {
+            RenderTarget wm = targets.waterMask.get();
+            if (wm != null) {
+                waterMaskView = wm.getColorTextureView();
+            }
+        }
+        return captureOpaqueDepthSplittingPass(
+            device, pass, net.minecraft.client.renderer.RenderPassLayouts.COLOR_DEPTH,
+            colorView, depthView, waterMaskView, nearestSampler,
+            RenderSystem::bindDefaultUniforms, runtime);
+    }
+
+    com.mojang.renderpearl.api.commands.RenderPass captureOpaqueDepthSplittingPass(
+        GpuDevice device,
+        com.mojang.renderpearl.api.commands.RenderPass pass,
+        RenderPassLayout layout,
+        GpuTextureView colorView,
+        GpuTextureView depthView,
+        GpuTextureView waterMaskView,
+        GpuSampler nearestSampler,
+        java.util.function.Consumer<com.mojang.renderpearl.api.commands.RenderPass> bindDefaults,
+        HostCoreRuntime runtime
+    ) {
+        if (!shouldCaptureOpaqueDepth() || pass == null || layout == null
+            || colorView == null || colorView.isClosed()
+            || layout.subpasses().size() != 1
+            || !canCaptureOpaqueDepth(device, depthView)
+            || isMatchingDepthView(borrowedOpaqueDepthView, depthView)) {
+            return pass;
+        }
+        pass.close();
+        CommandEncoder encoder = device.createCommandEncoder();
+        captureOpaqueDepth(device, encoder, depthView, runtime);
+        com.mojang.renderpearl.api.commands.RenderPass reopened = encoder.createRenderPass(
+            DBG_MAIN_TRANSLUCENT,
+            layout,
+            colorView, Optional.empty(),
+            depthView, OptionalDouble.empty());
+        try {
+            if (bindDefaults != null) {
+                bindDefaults.accept(reopened);
+            }
+            if (waterMaskView != null && !waterMaskView.isClosed()
+                && nearestSampler != null && !nearestSampler.isClosed()) {
+                reopened.setUniform("WaterMaskSampler", waterMaskView, nearestSampler);
+            }
+        } catch (RuntimeException ex) {
+            reopened.close();
+            throw ex;
+        }
+        return reopened;
+    }
+
+    /** Clears, disarms, and releases the lazily allocated opaque-depth copy (resize, disconnect, world change, reset, close). */
+    public void resetOpaqueDepth() {
+        opaqueDepthRequestedThisFrame = false;
+        opaqueDepthArmedFromPrevFrame = false;
+        opaqueDepthUsedThisFrame = false;
+        opaqueDepthCopyValid = false;
+        borrowedOpaqueDepthView = null;
+        releaseOpaqueDepthCopy();
+        syncOpaqueDepthAccelFlag();
+    }
+
+    /** Returns the lazily allocated opaque-depth copy texture, or {@code null} when unused (for tests). */
+    GpuTexture opaqueDepthCopyTexForTest() {
+        return opaqueDepthCopyTex;
+    }
+
+    private void releaseOpaqueDepthCopy() {
+        if (opaqueDepthCopyView != null) {
+            if (!opaqueDepthCopyView.isClosed()) opaqueDepthCopyView.close();
+            opaqueDepthCopyView = null;
+        }
+        if (opaqueDepthCopyTex != null) {
+            if (!opaqueDepthCopyTex.isClosed()) opaqueDepthCopyTex.close();
+            opaqueDepthCopyTex = null;
+        }
+        opaqueDepthCopyW = 0;
+        opaqueDepthCopyH = 0;
+        opaqueDepthCopyFmt = null;
+        opaqueDepthCopyValid = false;
+    }
+
+    private void syncOpaqueDepthAccelFlag() {
+        RenderAccelState.opaqueDepthCaptureArmed = shouldCaptureOpaqueDepth();
+    }
+
+    private static boolean canCaptureOpaqueDepth(GpuDevice device, GpuTextureView depthView) {
+        if (device == null || depthView == null || depthView.isClosed()) {
+            return false;
+        }
+        GpuTexture src = depthView.texture();
+        if (src == null || src.isClosed()) {
+            return false;
+        }
+        if ((src.usage() & GpuTexture.USAGE_COPY_SRC) == 0
+            || src.getDepthOrLayers() != 1
+            || src.getMipLevels() < 1) {
+            return false;
+        }
+        GpuFormat fmt = src.getFormat();
+        if (fmt == null || !fmt.hasDepthAspect() || fmt.hasStencilAspect()) {
+            return false;
+        }
+        return src.getWidth(0) > 0 && src.getHeight(0) > 0;
+    }
+
+    private static boolean isMatchingDepthView(GpuTextureView candidate, GpuTextureView refDepth) {
+        if (candidate == null || candidate.isClosed() || refDepth == null || refDepth.isClosed()) {
+            return false;
+        }
+        GpuTexture ct = candidate.texture();
+        GpuTexture rt = refDepth.texture();
+        if (ct == null || ct.isClosed() || rt == null || rt.isClosed()) {
+            return false;
+        }
+        if ((ct.usage() & GpuTexture.USAGE_TEXTURE_BINDING) == 0) {
+            return false;
+        }
+        return ct.getFormat() == rt.getFormat()
+            && ct.getWidth(0) == rt.getWidth(0)
+            && ct.getHeight(0) == rt.getHeight(0);
+    }
+
+    private GpuTextureView resolveOpaqueDepthView() {
+        if (activeDevice != null && !activeIsUi) {
+            opaqueDepthUsedThisFrame = true;
+        }
+        GpuTextureView ref = mainDepthView;
+        if (isMatchingDepthView(borrowedOpaqueDepthView, ref)) {
+            return borrowedOpaqueDepthView;
+        }
+        if (opaqueDepthCopyValid && isMatchingDepthView(opaqueDepthCopyView, ref)) {
+            return opaqueDepthCopyView;
+        }
+        if (ref != null && !ref.isClosed() && ref.texture() != null && !ref.texture().isClosed()) {
+            return ref;
+        }
+        return null;
+    }
+
     /**
      * Copies Minecraft's live {@link Camera} pose, FOV, view/view-projection matrices,
      * {@code partialTick}, and render distance into {@code rfs} with zero heap allocations.
@@ -1531,6 +1832,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public void beginFrame() {
         uboFrameEpoch++;
         uboEpochAdvancedByBeginFrame = true;
+        opaqueDepthArmedFromPrevFrame = opaqueDepthUsedThisFrame;
+        opaqueDepthUsedThisFrame = false;
+        opaqueDepthRequestedThisFrame = false;
+        opaqueDepthCopyValid = false;
+        borrowedOpaqueDepthView = null;
+        if (!opaqueDepthArmedFromPrevFrame) {
+            releaseOpaqueDepthCopy();
+        }
+        syncOpaqueDepthAccelFlag();
     }
 
     /**
@@ -1858,6 +2168,22 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         } else {
             uboEpochReadyThisWorldPost = false;
         }
+    }
+
+    /**
+     * Finalizes per-frame opaque-depth capture tracking after {@link #flushWorldPost}: latches
+     * capture for the next frame when a post pass bound {@link #HANDLE_OPAQUE_DEPTH_COPY}, or
+     * disarms and frees the copy after a frame with no request.
+     */
+    void endWorldPostFrame() {
+        opaqueDepthArmedFromPrevFrame = opaqueDepthUsedThisFrame;
+        opaqueDepthRequestedThisFrame = false;
+        opaqueDepthCopyValid = false;
+        borrowedOpaqueDepthView = null;
+        if (!opaqueDepthUsedThisFrame) {
+            releaseOpaqueDepthCopy();
+        }
+        syncOpaqueDepthAccelFlag();
     }
 
     /**
@@ -2353,6 +2679,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (handle == HANDLE_MAIN_DEPTH) return mainDepthView;
         if (handle == HANDLE_TEX_WHITE) return whiteTexView;
         if (handle == HANDLE_SCENE_COLOR_COPY) return sceneCopyView;
+        if (handle == HANDLE_OPAQUE_DEPTH_COPY) return resolveOpaqueDepthView();
         GpuTextureView v = views.get(handle);
         if (v == null && (handle == HANDLE_TEX_UI_FONT || handle == HANDLE_TEX_UI_KIT || handle == HANDLE_TEX_UI_ITEM || handle == HANDLE_TEX_UI_SPRITE)) {
             return whiteTexView;
@@ -2600,6 +2927,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         // Keep lightsSlotNonZero intact so the next 3D frame zeroes stale GPU LIGHTS_UBO headers.
         modLightsCount = 0;
         sawLightsWriteThisFrame = false;
+        resetOpaqueDepth();
+        warnedOpaqueDepthFail = false;
         cameraOffset = CameraOffset.NEUTRAL;
     }
 
@@ -2657,6 +2986,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (sceneCopyView != null) { sceneCopyView.close(); sceneCopyView = null; }
         if (sceneCopyTex != null) { sceneCopyTex.close(); sceneCopyTex = null; }
         sceneCopyW = 0; sceneCopyH = 0; sceneCopyFmt = null;
+        resetOpaqueDepth();
+        warnedOpaqueDepthFail = false;
         cameraOffset = CameraOffset.NEUTRAL;
         terrainBindings.clear();
         if (dummyTerrainUbo != null) { dummyTerrainUbo.close(); dummyTerrainUbo = null; }

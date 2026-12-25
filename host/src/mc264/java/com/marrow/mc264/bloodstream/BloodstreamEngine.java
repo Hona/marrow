@@ -746,6 +746,9 @@ public final class BloodstreamEngine implements AutoCloseable {
                 mc, runtime, worldBridge, device, levelRenderer, levelRenderState,
                 targetBundle, mainColorView, mainDepthView, mainColorFmt, w, h,
                 preparedFrame, fogBuffer, hasWaterMask, atlasHandle, blockAtlasView, lodRenderer);
+            if (worldBridge != null) {
+                worldBridge.setBorrowedOpaqueDepthView(targets.opaqueDepthView);
+            }
             return true;
         } catch (RuntimeException ex) {
             if (!loggedRuntimeError) {

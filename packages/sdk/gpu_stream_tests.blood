@@ -41,15 +41,43 @@ priv fn gs_zero_alloc_codecs_and_validators() -> bool {
     if layout != 0x12u8 || !gpu_post_binding_layout_ok(layout) { return false }
     if slots[0u64] != gpu_bind_ubo(3u8, 4u32) || slots[1u64].kind != GPU_BIND_NONE { return false }
     if slots[2u64] != gpu_bind_texture(5u8, 9u32) || slots[3u64].kind != GPU_BIND_NONE { return false }
-    if gpu_post_binding_layout_ok(0x03u8) || gpu_post_binding_layout_ok(0xC0u8) { return false }
+    if GPU_BIND_OPAQUE_DEPTH != 3u8 || gpu_bind_kind_valid(GPU_BIND_OPAQUE_DEPTH) { return false }
+    if !gpu_post_binding_layout_ok(0x03u8) || !gpu_post_binding_layout_ok(0xC0u8) || !gpu_post_binding_layout_ok(0xFFu8) { return false }
+    if gpu_post_binding_layout_uses_opaque_depth(0x00u8) || gpu_post_binding_layout_uses_opaque_depth(0x12u8) { return false }
+    if gpu_post_binding_layout_uses_opaque_depth(0x55u8) || gpu_post_binding_layout_uses_opaque_depth(0xAAu8) { return false }
+    if !gpu_post_binding_layout_uses_opaque_depth(0x03u8) || !gpu_post_binding_layout_uses_opaque_depth(0x0Cu8) { return false }
+    if !gpu_post_binding_layout_uses_opaque_depth(0x30u8) || !gpu_post_binding_layout_uses_opaque_depth(0xC0u8) { return false }
 
-    // Reject duplicates, out-of-range binding, bad kind, non-zero flags, zero/oversized handle, >4 entries.
+    // Opaque depth binding (u3..u6, handle = 0, flags = 0) alone and mixed with UBO/TEXTURE.
+    let od6: GpuBinding = gpu_bind_opaque_depth(6u8)
+    if od6.binding != 6u8 || od6.kind != GPU_BIND_OPAQUE_DEPTH || od6.flags != 0u16 || od6.handle != 0u32 { return false }
+    let odb: [u8; 8] = [0xFFu8; 8]
+    if !encode_gpu_binding(mut odb, od6) { return false }
+    if decode_gpu_binding(odb) != .Some(od6) { return false }
+    let mixed: [GpuBinding; 4] = [
+        gpu_bind_ubo(3u8, 4u32),
+        gpu_bind_opaque_depth(4u8),
+        gpu_bind_texture(5u8, 9u32),
+        gpu_bind_opaque_depth(6u8),
+    ]
+    let .Some((mlay, mslots)) = gpu_post_bindings_pack(mixed) else { return false }
+    if mlay != 0xDEu8 || !gpu_post_binding_layout_uses_opaque_depth(mlay) { return false }
+    if mslots[1u64] != gpu_bind_opaque_depth(4u8) || mslots[3u64] != od6 { return false }
+
+    // Reject duplicates, out-of-range binding, bad kind, non-zero flags, invalid handles, >4 entries.
     if gpu_post_bindings_pack([gpu_bind_ubo(3u8, 1u32), gpu_bind_texture(3u8, 2u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_opaque_depth(3u8), gpu_bind_ubo(3u8, 1u32)]).is_some() { return false }
     if gpu_post_bindings_pack([gpu_bind_ubo(2u8, 1u32)]).is_some() { return false }
     if gpu_post_bindings_pack([gpu_bind_ubo(7u8, 1u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_opaque_depth(2u8)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_opaque_depth(7u8)]).is_some() { return false }
     if gpu_post_bindings_pack([gpu_bind_ubo(3u8, 0u32)]).is_some() { return false }
     if gpu_post_bindings_pack([gpu_bind_ubo(3u8, GPU_STREAM_MAX_HANDLE + 1u32)]).is_some() { return false }
-    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: 3u8, flags: 0u16, handle: 1u32 }]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 1u32 }]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: GPU_BIND_OPAQUE_DEPTH, flags: 1u16, handle: 0u32 }]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: 4u8, flags: 0u16, handle: 0u32 }]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: 4u8, flags: 0u16, handle: 1u32 }]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: GPU_BIND_NONE, flags: 0u16, handle: 0u32 }]).is_some() { return false }
     if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: GPU_BIND_UBO, flags: 1u16, handle: 1u32 }]).is_some() { return false }
     let five: [GpuBinding; 5] = [
         gpu_bind_ubo(3u8, 1u32), gpu_bind_ubo(4u8, 2u32), gpu_bind_ubo(5u8, 3u32),
@@ -103,6 +131,11 @@ test "gpu_stream codecs and bounds validators are zero-alloc and overflow-safe" 
     assert decode_post_pass_ex_hdr(req.view_of()).is_none()
     req[5u64] = 1u8
     assert decode_post_pass_ex_hdr(req.view_of()[0u64..(req.len() - 1u64)]).is_none()
+    let od_binds: [GpuBinding; 2] = [gpu_bind_opaque_depth(4u8), gpu_bind_ubo(3u8, 2u32)]
+    let od_req: Vec<u8> = encode_post_pass_ex_req(0i32, 0u8, false, spv, [], od_binds)
+    let .Some(od_hdr) = decode_post_pass_ex_hdr(od_req.view_of()) else { assert false; return }
+    assert !od_hdr.reads_depth && od_hdr.bind_count == 2u8 && od_hdr.frag_off == 32u64
+    assert od_hdr.bindings[0u64] == gpu_bind_opaque_depth(4u8) && od_hdr.bindings[1u64] == gpu_bind_ubo(3u8, 2u32)
     assert GPU_FRAME_UBO_BASE_BYTES == 128u32 && GPU_FRAME_UBO_BYTES == 256u32
 }
 
@@ -198,6 +231,17 @@ test "gpu_stream SimHost texture_write_rgba8, ubo caps/alignment, sharing, and p
         assert Gpu.post_pass_ex(11i32, 1u8, true, spv, [1u8; 16], [gpu_bind_texture(4u8, tex_id), gpu_bind_ubo(3u8, own_ubo)]) == p_a
         p_b = Gpu.post_pass_ex(12i32, 1u8, true, spv, [0u8; 16], [gpu_bind_texture(3u8, tex_id)])
         assert p_b >= GPU_MAT_FIRST_USER && p_b != p_a
+        // Opaque depth binding succeeds on SimHost with distinct cache key from TEXTURE and reuses on repeat.
+        let p_od: u32 = Gpu.post_pass_ex(13i32, 1u8, true, spv, [0u8; 16], [gpu_bind_opaque_depth(3u8)])
+        assert p_od >= GPU_MAT_FIRST_USER && p_od != p_a && p_od != p_b
+        assert Gpu.post_pass_ex(14i32, 1u8, true, spv, [2u8; 16], [gpu_bind_opaque_depth(3u8)]) == p_od
+        let p_od_no_u2: u32 = Gpu.post_pass_ex(15i32, 0u8, false, spv, [], [gpu_bind_opaque_depth(6u8)])
+        assert p_od_no_u2 >= GPU_MAT_FIRST_USER && p_od_no_u2 != p_od
+        assert Gpu.post_pass_ex(16i32, 0u8, false, spv, [], [GpuBinding { binding: 3u8, kind: GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 1u32 }]) == 0u32
+        assert Gpu.post_pass_ex(16i32, 0u8, false, spv, [], [gpu_bind_opaque_depth(2u8)]) == 0u32
+        assert !Gpu.resource_share(wind_key, GPU_BIND_OPAQUE_DEPTH, 0u32)
+        assert !Gpu.resource_share(wind_key, GPU_BIND_OPAQUE_DEPTH, tex_id)
+        assert Gpu.resource_lookup(wind_key, GPU_BIND_OPAQUE_DEPTH) == 0u32
         assert Gpu.ubo_destroy(own_ubo)
     }
 
@@ -218,13 +262,18 @@ test "gpu_stream SimHost texture_write_rgba8, ubo caps/alignment, sharing, and p
     assert sim_gpu_ubo_count(s) == 0u64
     assert sim_gpu_shared_count(s) == 0u64
 
-    // Re-share texture and verify tex_destroy auto-unpublishes it.
+    // Re-share texture and verify tex_destroy auto-unpublishes it without dropping slot 2's opaque-depth-only passes.
     sim_set_active_mod_slot(s, 1u16)
     provide { SimHost(s) } {
         assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, tex_id)
         assert Gpu.tex_destroy(tex_id)
         assert Gpu.resource_lookup(wind_key, GPU_BIND_TEXTURE) == 0u32
     }
+    let rem_od: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.vfx.post_passes.len() })
+    assert rem_od == 3u64
+    assert sim_gpu_clear_slot(s, 2u32) == 0u32
+    let rem_after: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.vfx.post_passes.len() })
+    assert rem_after == 0u64
 }
 
 test "gpu_stream enforces per-mod (32) and global (128) live UBO caps" {
@@ -346,6 +395,7 @@ test "gpu_stream BmodGpuLayer routes opcodes 50..56 and fails closed without CAP
             assert Gpu.ubo_write(42u32, 0u32, big_u.view_of())
             assert Gpu.ubo_destroy(42u32)
             assert Gpu.post_pass_ex(0i32, 1u8, true, spv, [0u8; 8], [gpu_bind_ubo(3u8, 42u32)]) == 77u32
+            assert Gpu.post_pass_ex(0i32, 1u8, true, spv, [], [gpu_bind_opaque_depth(4u8)]) == 77u32
             assert Gpu.resource_share(key, GPU_BIND_UBO, 42u32)
             assert Gpu.resource_share(key, GPU_BIND_NONE, 0u32)
             assert Gpu.resource_lookup(key, GPU_BIND_UBO) == 99u32
@@ -353,14 +403,21 @@ test "gpu_stream BmodGpuLayer routes opcodes 50..56 and fails closed without CAP
             assert Gpu.terrain_set_bindings([])
             // Invalid args rejected client-side without invoking vtable.
             assert !Gpu.terrain_set_bindings([gpu_bind_ubo(4u8, 1u32)])
+            assert !Gpu.terrain_set_bindings([gpu_bind_opaque_depth(0u8)])
+            assert !Gpu.terrain_set_bindings([gpu_bind_opaque_depth(3u8)])
+            assert !Gpu.resource_share(key, GPU_BIND_OPAQUE_DEPTH, 0u32)
+            assert !Gpu.resource_share(key, GPU_BIND_OPAQUE_DEPTH, 1u32)
+            assert Gpu.resource_lookup(key, GPU_BIND_OPAQUE_DEPTH) == 0u32
             assert !Gpu.texture_write_rgba8(0u32, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
             assert Gpu.ubo_create(0u32) == 0u32
             assert !Gpu.ubo_write(0u32, 0u32, [0u8; 4])
             assert Gpu.post_pass_ex(0i32, 0u8, false, spv, [], [gpu_bind_ubo(2u8, 1u32)]) == 0u32
+            assert Gpu.post_pass_ex(0i32, 0u8, false, spv, [], [gpu_bind_opaque_depth(2u8)]) == 0u32
+            assert Gpu.post_pass_ex(0i32, 0u8, false, spv, [], [GpuBinding { binding: 3u8, kind: GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 1u32 }]) == 0u32
         }
     }
     let calls: u32 = std.sync.Shared.with_mutex<GsMockState, u32>(ms, |mut st: GsMockState| -> u32 { st.calls })
-    assert calls == 12u32
+    assert calls == 13u32
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
 }
 
@@ -398,7 +455,9 @@ priv fn gs_zero_alloc_terrain_binding_codec() -> bool {
     if gpu_terrain_bindings_pack([gpu_bind_ubo(1u8, 1u32), gpu_bind_texture(1u8, 2u32)]).is_some() { return false }
     if gpu_terrain_bindings_pack([gpu_bind_ubo(0u8, 0u32)]).is_some() { return false }
     if gpu_terrain_bindings_pack([gpu_bind_ubo(0u8, GPU_STREAM_MAX_HANDLE + 1u32)]).is_some() { return false }
-    if gpu_terrain_bindings_pack([GpuBinding { binding: 0u8, kind: 3u8, flags: 0u16, handle: 1u32 }]).is_some() { return false }
+    if gpu_terrain_bindings_pack([gpu_bind_opaque_depth(0u8)]).is_some() { return false }
+    if gpu_terrain_bindings_pack([gpu_bind_opaque_depth(3u8)]).is_some() { return false }
+    if gpu_terrain_bindings_pack([GpuBinding { binding: 0u8, kind: GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 1u32 }]).is_some() { return false }
     if gpu_terrain_bindings_pack([GpuBinding { binding: 0u8, kind: GPU_BIND_UBO, flags: 1u16, handle: 1u32 }]).is_some() { return false }
     let five: [GpuBinding; 5] = [
         gpu_bind_ubo(0u8, 1u32), gpu_bind_ubo(1u8, 2u32), gpu_bind_ubo(2u8, 3u32),
@@ -433,6 +492,8 @@ test "gpu_stream SimHost terrain_set_bindings ownership, sharing, revocation, an
         assert !Gpu.terrain_set_bindings([gpu_bind_ubo(4u8, ubo1)])
         assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1), gpu_bind_texture(0u8, tex1)])
         assert !Gpu.terrain_set_bindings([gpu_bind_texture(0u8, ubo1 + 100u32)])
+        assert !Gpu.terrain_set_bindings([gpu_bind_opaque_depth(0u8)])
+        assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1), gpu_bind_opaque_depth(2u8)])
     }
     let b1: [GpuBinding; 4] = sim_gpu_terrain_bindings(s, 1u32)
     assert b1[0u64] == gpu_bind_ubo(0u8, ubo1)
