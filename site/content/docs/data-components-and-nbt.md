@@ -202,7 +202,7 @@ pub fn server_item_id(slot: u16) -> Option<str> needs { marrow.WorldRead } {
     let n: u64 = marrow.WorldRead.player_item_text(
         marrow.LOCAL_PLAYER_ID, slot, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut buf.view_of_mut(),
     ).to_u64()
-    if n == 0u64 || n > buf.len() {
+    if n == 0u64 || n > buf.len() || n > marrow.ITEM_MAX_TOTAL_TEXT_BYTES.to_u64() {
         return .None // No custom data, or too much of it.
     }
     try {
@@ -215,7 +215,7 @@ pub fn server_item_id(slot: u16) -> Option<str> needs { marrow.WorldRead } {
 }
 ```
 
-- **Never cut:** Marrow keeps up to `ITEM_MAX_TOTAL_TEXT_BYTES` (32 KiB) of text per stack. Custom data that does not fit next to the name, lore, and book pages returns a length above that limit and no text.
+- **Never cut:** Marrow keeps up to `ITEM_MAX_TOTAL_TEXT_BYTES` (32 KiB) of text per stack and up to 64 nested containers. Custom data that exceeds either limit (after the name, lore, and book pages) returns a length above `ITEM_MAX_TOTAL_TEXT_BYTES` and no text.
 - **Only the server's data:** the entries Marrow keeps in `custom_data` for its own item components are left out.
 - **Read on change:** cache the parsed result. `ITEM_FLAG_HAS_OTHER` in `ItemDetails.flags` is always set on a stack with custom data, so skip the read when it is clear.
 - **Tests:** give a `SimHost` item custom data with `marrow.sim_item_set_custom_data`.

@@ -3577,12 +3577,25 @@ test "mid1 custom data is stored whole or reported as too large" {
     assert item_details_get_text(store, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut untouched) == MID1_MAX_TOTAL_TEXT_BYTES.to_u32() + 1u32
     assert untouched[0u64] == 'a' && untouched[1u64] == 'b'
 
-    // A store without room for the data keeps the rest of the stack.
+    // A store without room for the data keeps the rest of the stack, sets HAS_OTHER, and tracks bytes cleanly.
+    let .Some(plain_rec) = encode_mid1_set(
+        7u64, 0u32, 1u32, 0u32, 0u32, 0u32, 0u64, [], "Sword", "", "", "", ["Lore"], ["Page"],
+    ) else {
+        assert false
+        return
+    }
     let tight: ItemDetailsStore = ItemDetailsStore.new(4u64, 200u64)
-    assert item_details_apply_mid1(mut tight, wm_with_custom_data(rec.view_of(), big.view_of()[0u64..fit], fit).view_of(), 42u32, false, true, 0u64)
+    assert item_details_apply_mid1(mut tight, plain_rec.view_of(), 42u32, false, true, 0u64)
+    let base_used: u64 = item_details_used_bytes(tight)
+    assert item_details_apply_mid1(mut tight, wm_with_custom_data(plain_rec.view_of(), big.view_of()[0u64..fit], fit).view_of(), 42u32, false, true, 0u64)
+    assert item_details_used_bytes(tight) == base_used
+    let .Some(td) = item_details_get(tight, 7u64, 0u32) else { assert false; return }
+    assert (td.flags & ITEM_FLAG_HAS_OTHER) != 0u32
     assert item_details_get_text(tight, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut out.view_of_mut()) == MID1_MAX_TOTAL_TEXT_BYTES.to_u32() + 1u32
     assert item_details_get_text(tight, 7u64, 0u32, ITEM_TEXT_BOOK_PAGE, 0u32, mut out.view_of_mut()) == 4u32
     assert std.text.from_utf8_lossy(out.view_of()[0u64..4u64]) == "Page"
+    assert item_details_remove(mut tight, 7u64, 0u32)
+    assert item_details_used_bytes(tight) == 0u64
 }
 
 @budget(max_heap_allocs: 0)

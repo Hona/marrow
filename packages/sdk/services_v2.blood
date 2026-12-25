@@ -2256,8 +2256,9 @@ pub const ITEM_TEXT_BOOK_PAGE: u8 = 5u8
 /// Every key and string is double-quoted and keys are sorted, as in `{"id":"RUNE_SWORD","level":5}`.
 /// Returns `0` without custom data and `2` for an empty compound (`{}`). Entries Marrow itself keeps
 /// in `custom_data` are left out. The text is never cut: when it does not fit in what the other text
-/// of the stack leaves of `ITEM_MAX_TOTAL_TEXT_BYTES`, the returned length is above
-/// `ITEM_MAX_TOTAL_TEXT_BYTES` and `out` holds zero bytes instead of text.
+/// of the stack leaves of `ITEM_MAX_TOTAL_TEXT_BYTES` (or nests deeper than 64 containers), the
+/// returned length is above `ITEM_MAX_TOTAL_TEXT_BYTES` and `out` (up to `ITEM_MAX_TOTAL_TEXT_BYTES`)
+/// holds zero bytes instead of text.
 pub const ITEM_TEXT_CUSTOM_DATA: u8 = 6u8
 /// Total number of valid `ITEM_TEXT_*` constants (`0..ITEM_TEXT_KIND_COUNT`).
 pub const ITEM_TEXT_KIND_COUNT: u8 = 7u8
