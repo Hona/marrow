@@ -67,17 +67,19 @@ Two separate license rules apply depending on where the code lives. This section
 
 ### Publishing your own mod to MarrowMC/registry {#registry-licenses}
 
-If you publish your own mod, or an author-authorized or author-maintained port in your own repo, [MarrowMC/registry](https://github.com/MarrowMC/registry#allowed-licenses) accepts all 16 exact identifiers in `ALLOWED_LICENSES` (`scripts/validate.ts`):
+If you publish your own mod, or a permitted community port in your own repo, [MarrowMC/registry](https://github.com/MarrowMC/registry#allowed-licenses) accepts all 17 exact identifiers in `ALLOWED_LICENSES` (`scripts/validate.ts`):
 
 | Group | Accepted `license` values |
 |---|---|
 | Permissive | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `CC0-1.0`, `Unlicense`, `ISC`, `Zlib` |
 | Copyleft | `MPL-2.0`, `LGPL-3.0-only`, `LGPL-3.0-or-later`, `GPL-3.0-only`, `GPL-3.0-or-later` |
+| Non-commercial (community-only) | `CC-BY-NC-SA-4.0` |
 | Combined | `MIT / CC0-1.0`, `MIT OR Apache-2.0`, `MIT AND CC0-1.0` |
 
-- **Use the exact SPDX ID:** Bare or legacy strings fail registry validation. Write `LGPL-3.0-only` or `LGPL-3.0-or-later` (not `LGPL-3.0`), `GPL-3.0-only` or `GPL-3.0-or-later` (not `GPL-3.0`), `CC0-1.0` (not `CC0`), and `BSD-2-Clause` or `BSD-3-Clause` (not `BSD`).
+- **Use the exact SPDX ID:** Bare or legacy strings fail registry validation. Write `LGPL-3.0-only` or `LGPL-3.0-or-later` (not `LGPL-3.0`), `GPL-3.0-only` or `GPL-3.0-or-later` (not `GPL-3.0`), `CC-BY-NC-SA-4.0` (not `CC BY-NC-SA 4.0`), `CC0-1.0` (not `CC0`), and `BSD-2-Clause` or `BSD-3-Clause` (not `BSD`).
 - **Include license files:** Put `LICENSE` at your mod root, plus `NOTICE` or `COPYING` if applicable. `marrow pack` ships root `LICENSE*`, `NOTICE*`, `COPYING*`, `THIRD_PARTY*`, and `ATTRIBUTION*` files in the `.marrow` archive (since `v0.3.7`, `#560`).
 - **Publish copyleft mods from your own repo:** Host `MPL-2.0`, `LGPL-3.0-*`, and `GPL-3.0-*` mods in your own repository on GitHub, Codeberg, or GitLab, then submit the entry at [marrowmc.com/submit](https://marrowmc.com/submit/).
+- **Non-commercial (community-only):** `CC-BY-NC-SA-4.0` (`COMMUNITY_ONLY_LICENSES` in `scripts/validate.ts`) is strictly for non-official (`official: false`) entries hosted in the author's own repository outside `github.com/MarrowMC/*`. Registry validation rejects `official: true` entries, `github.com/MarrowMC/*` repos, and `official: true` packs that include a `CC-BY-NC-SA-4.0` mod. Preserve the upstream `LICENSE`, credit the original author, indicate changes (clearly label ports as unofficial), and keep the port under `CC-BY-NC-SA-4.0` (ShareAlike). It is non-commercial and cannot be used for commercial or monetized distribution; registry CI `.clot` builds are free, non-commercial, and dynamically loaded separately from `MarrowMC/marrow`. (This is registry policy, not legal advice.)
 - **Source-only archives, standalone builds:** Authors submit source-only `.marrow` archives. Registry CI compiles each mod into its own standalone `.clot` layer; mods are not statically linked into Marrow itself.
 
 ### Importing upstream code or assets into MarrowMC {#upstream-import-licenses}
@@ -87,7 +89,7 @@ Importing upstream code or assets into `MarrowMC/marrow` or into a `MarrowMC`-ma
 - **Allowed upstream licenses:** `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, and `Unlicense`.
 - **Check nested assets:** Inspect the upstream repo for nested non-permissive files (such as separate asset licenses, sounds, or fonts) before importing.
 - **Keep attribution:** Preserve upstream `LICENSE` files and copyright notices, credit the original authors, and label ports clearly as unofficial Marrow ports.
-- **`marrow import-assets` (`import.bcfg`):** The asset importer enforces permissive SPDX IDs (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, `Unlicense`, `ISC`, and `Zlib`). If you maintain a copyleft mod in your own repo, place your `assets/` and `data/` directly in your mod folder instead of using `import.bcfg`, and pack with `marrow pack`.
+- **`marrow import-assets` (`import.bcfg`):** The asset importer enforces permissive SPDX IDs (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`, `Unlicense`, `ISC`, and `Zlib`). If you maintain a copyleft or `CC-BY-NC-SA-4.0` mod in your own repo, place your `assets/` and `data/` directly in your mod folder instead of using `import.bcfg`, and pack with `marrow pack`.
 
 ## Fuse, inspect the tree, and lock {#inspect-tree}
 

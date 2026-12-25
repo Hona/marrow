@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   ALLOWED_LICENSES,
+  COMMUNITY_ONLY_LICENSES,
   getLicenseWarning,
   isAllowedLicense,
   suggestAllowedLicenses,
@@ -20,13 +21,14 @@ const EXPECTED_LICENSES = [
   "LGPL-3.0-or-later",
   "GPL-3.0-only",
   "GPL-3.0-or-later",
+  "CC-BY-NC-SA-4.0",
   "MIT / CC0-1.0",
   "MIT OR Apache-2.0",
   "MIT AND CC0-1.0",
 ];
 
 describe("registry license helpers", () => {
-  test("matches the exact 16 ALLOWED_LICENSES entries in MarrowMC/registry", () => {
+  test("matches the exact 17 ALLOWED_LICENSES entries in MarrowMC/registry", () => {
     expect(Array.from<string>(ALLOWED_LICENSES)).toEqual(EXPECTED_LICENSES);
     for (const id of EXPECTED_LICENSES) {
       expect(isAllowedLicense(id)).toBe(true);
@@ -36,7 +38,7 @@ describe("registry license helpers", () => {
   });
 
   test("isAllowedLicense enforces exact case and no surrounding whitespace", () => {
-    for (const bad of ["", " MIT", "mit", "LGPL-3.0", "GPL-3.0", "CC0", "BSD", "AGPL-3.0-only"]) {
+    for (const bad of ["", " MIT", "mit", "LGPL-3.0", "GPL-3.0", "CC0", "CC BY-NC-SA 4.0", "BSD", "AGPL-3.0-only"]) {
       expect(isAllowedLicense(bad)).toBe(false);
     }
   });
@@ -53,6 +55,13 @@ describe("registry license helpers", () => {
     expect(suggestAllowedLicenses("GPL-3.0")).toEqual(["GPL-3.0-only", "GPL-3.0-or-later"]);
     expect(suggestAllowedLicenses("GPL-3.0+")).toEqual(["GPL-3.0-or-later"]);
     expect(suggestAllowedLicenses("CC0")).toEqual(["CC0-1.0"]);
+    expect(suggestAllowedLicenses("CC BY-NC-SA 4.0")).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(suggestAllowedLicenses("CC-BY-NC-SA 4.0")).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(suggestAllowedLicenses("CC BY-NC-SA-4.0")).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(suggestAllowedLicenses("CC BY-NC-SA")).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(suggestAllowedLicenses("cc-by-nc-sa")).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(suggestAllowedLicenses("cc-by-nc-sa-4")).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(suggestAllowedLicenses("cc-by-nc-sa-4.0")).toEqual(["CC-BY-NC-SA-4.0"]);
     expect(suggestAllowedLicenses("BSD")).toEqual(["BSD-2-Clause", "BSD-3-Clause"]);
     expect(suggestAllowedLicenses("Apache 2.0")).toEqual(["Apache-2.0"]);
     expect(suggestAllowedLicenses("MPL-2")).toEqual(["MPL-2.0"]);
@@ -71,6 +80,27 @@ describe("registry license helpers", () => {
 
     const cc0Warn = getLicenseWarning("CC0");
     expect(cc0Warn).toContain("CC0-1.0");
+
+    const ccNcWarn = getLicenseWarning("CC BY-NC-SA 4.0");
+    expect(ccNcWarn).toContain("CC-BY-NC-SA-4.0");
+    expect(ccNcWarn).not.toContain("\u2014");
+  });
+
+  test("warns when CC-BY-NC-SA-4.0 is used for official or MarrowMC-hosted entries", () => {
+    expect(Array.from(COMMUNITY_ONLY_LICENSES)).toEqual(["CC-BY-NC-SA-4.0"]);
+    expect(getLicenseWarning("CC-BY-NC-SA-4.0", { repo: "https://github.com/alice/demo", official: false })).toBeNull();
+    expect(getLicenseWarning("CC-BY-NC-SA-4.0", { repo: "https://github.com/MarrowMC-community/demo" })).toBeNull();
+    expect(getLicenseWarning("MIT", { repo: "https://github.com/MarrowMC/demo", official: true })).toBeNull();
+
+    const officialWarn = getLicenseWarning("CC-BY-NC-SA-4.0", { official: true });
+    expect(officialWarn).toContain("non-official, community-hosted");
+    expect(officialWarn).not.toContain("\u2014");
+
+    for (const repo of ["https://github.com/MarrowMC/demo", "https://github.com/marrowmc/demo", "https://GITHUB.COM/MarrowMC/demo"]) {
+      const repoWarn = getLicenseWarning("CC-BY-NC-SA-4.0", { repo });
+      expect(repoWarn).toContain("github.com/MarrowMC/*");
+      expect(repoWarn).not.toContain("\u2014");
+    }
   });
 
   test("lists accepted SPDX IDs for unknown licenses without em dashes", () => {

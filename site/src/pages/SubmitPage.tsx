@@ -275,7 +275,8 @@ function SubmitModForm() {
 
   const summaryTooShort = summary.trim().length > 0 && summary.trim().length < SUMMARY_MIN;
   const idInvalid = idTouched && !REGISTRY_ID_RE.test(id);
-  const licenseWarning = getLicenseWarning(license);
+  const effectiveRepo = repoUrl.trim() || `https://github.com/${owner}/${effectiveId}`;
+  const licenseWarning = getLicenseWarning(license, { repo: effectiveRepo });
 
   const json = useMemo(() => {
     const trimmedNotes = notes.trim();
@@ -670,7 +671,9 @@ function SubmitModForm() {
                   </span>
                 ) : (
                   <span id="mod-lic-hint" className="wb-hint">
-                    Exact SPDX ID (permissive or copyleft). Use <span style={{ whiteSpace: "nowrap" }}>-only</span> or{" "}
+                    Exact SPDX ID (permissive, copyleft, or community-only{" "}
+                    <span style={{ whiteSpace: "nowrap" }}>CC-BY-NC-SA-4.0</span>). Use{" "}
+                    <span style={{ whiteSpace: "nowrap" }}>-only</span> or{" "}
                     <span style={{ whiteSpace: "nowrap" }}>-or-later</span> for LGPL-3.0 and GPL-3.0.
                   </span>
                 )}
