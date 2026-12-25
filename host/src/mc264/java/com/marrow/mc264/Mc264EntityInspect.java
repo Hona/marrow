@@ -355,9 +355,25 @@ public final class Mc264EntityInspect {
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
+    static InteractionResult recordHandledEntityInteract(
+        HostCoreRuntime rt,
+        Player player,
+        InteractionHand hand,
+        long gameTime
+    ) {
+        InteractionHand useHand = hand != null ? hand : InteractionHand.MAIN_HAND;
+        rt.recordHandledItemUseOn(player.getId(), useHand.ordinal(), gameTime);
+        if (useHand == InteractionHand.MAIN_HAND) {
+            rt.recordSuppressedOffhandUse(player.getId(), gameTime);
+        }
+        if (player.inventoryMenu != null) {
+            player.inventoryMenu.sendAllDataToRemote();
+        }
+        return InteractionResult.SUCCESS_SERVER;
+    }
+
     /**
      * {@code HEAD_OVERRIDE_REF} hook on {@code Player.interactOn(Entity, InteractionHand, Vec3)}.
-     * Returns {@link InteractionResult#SUCCESS} when cancelled/handled, or {@code null} to run vanilla.
      */
     public static InteractionResult onPlayerInteractOn(
         Player player,
@@ -372,29 +388,40 @@ public final class Mc264EntityInspect {
         if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_ENTITY_INTERACT) == 0L) {
             return null;
         }
+        HostCoreRuntime rt = ad.runtime();
+        long gameTime = sp.level().getGameTime();
+        if (hand == InteractionHand.OFF_HAND && rt.consumeSuppressedOffhandUseOn(sp.getId(), gameTime)) {
+            return InteractionResult.CONSUME;
+        }
         boolean handled = ad.entityInspect().dispatchEntityInteract(
             ad, ServerEventCodec.ENTITY_INTERACT_EV_INTERACT_ON, sp, target, hand, null, hitPos
         );
-        return handled ? InteractionResult.SUCCESS : null;
+        return handled ? recordHandledEntityInteract(rt, sp, hand, gameTime) : null;
     }
 
-    /** Called from {@link MarrowItem#interactLivingEntity}. Returns {@code true} when handled. */
-    static boolean onItemInteractLivingEntity(
+    /** Called from {@link MarrowItem#interactLivingEntity}. */
+    static InteractionResult onItemInteractLivingEntity(
         ItemStack stack,
         Player player,
         LivingEntity target,
         InteractionHand hand
     ) {
         if (!(player instanceof ServerPlayer sp) || target == null || sp.isSpectator()) {
-            return false;
+            return null;
         }
         Mc264Adapter ad = Mc264Adapter.active();
         if (ad == null || (ad.runtime().activeHooksMask() & HostAbi.HOOK_ENTITY_INTERACT) == 0L) {
-            return false;
+            return null;
         }
-        return ad.entityInspect().dispatchEntityInteract(
+        HostCoreRuntime rt = ad.runtime();
+        long gameTime = sp.level().getGameTime();
+        if (hand == InteractionHand.OFF_HAND && rt.consumeSuppressedOffhandUseOn(sp.getId(), gameTime)) {
+            return InteractionResult.CONSUME;
+        }
+        boolean handled = ad.entityInspect().dispatchEntityInteract(
             ad, ServerEventCodec.ENTITY_INTERACT_EV_ITEM_LIVING, sp, target, hand, stack, null
         );
+        return handled ? recordHandledEntityInteract(rt, sp, hand, gameTime) : null;
     }
 
     // -----------------------------------------------------------------------
