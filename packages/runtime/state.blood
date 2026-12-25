@@ -181,12 +181,11 @@ pub const RT_SVC_CLIENT_ONLY_MASK: u64 = abi_vtable.SVC_BIT_INPUT
     | abi_vtable.SVC_BIT_MENU_WRITE
     | abi_vtable.SVC_BIT_AUDIO
     | abi_vtable.SVC_BIT_MIC
-    | abi_vtable.SVC_BIT_FILES
 
 /// Bitmask of server-only `abi_vtable.SVC_BIT_*` services excluded on remote client-only sessions.
 pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_WORLD_WRITE
 
-/// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x1079D`).
+/// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x1879D`).
 pub const RT_SVC_DEDICATED_SERVER_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_CLIENT_ONLY_MASK)
 
 /// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0x1FEEF`).

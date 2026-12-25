@@ -422,6 +422,7 @@ public final class HostCallCodec {
     public static final int BEV_NOTE_BLOCK_PLAY = 10;
     public static final int BEV_FALL_ON = 11;
     public static final int BEV_CREAKING_HURT = 12;
+    public static final int BEV_START_SLEEP = 13;
     public static final int BEV_FLAG_SNEAKING = 1 << 0;
     public static final int BEV_FLAG_FIRE_IMMUNE = 1 << 1;
     public static final int BEV_FLAG_LIVING = 1 << 2;

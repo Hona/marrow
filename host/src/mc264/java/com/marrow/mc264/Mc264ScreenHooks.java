@@ -37,6 +37,7 @@ import net.minecraft.client.gui.components.SpriteIconButton;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.components.WidgetSprites;
 import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.components.tabs.GridLayoutTab;
 import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.layouts.GridLayout;
 import net.minecraft.client.gui.layouts.LayoutElement;
@@ -60,6 +61,7 @@ import net.minecraft.client.gui.screens.options.VideoSettingsScreen;
 import net.minecraft.client.gui.screens.options.controls.ControlsScreen;
 import net.minecraft.client.gui.screens.options.controls.KeyBindsScreen;
 import net.minecraft.client.gui.screens.packs.PackSelectionScreen;
+import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.client.gui.screens.worldselection.SelectWorldScreen;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
@@ -116,7 +118,8 @@ public final class Mc264ScreenHooks {
         return screen instanceof TitleScreen
             || screen instanceof PauseScreen
             || screen instanceof OptionsScreen
-            || screen instanceof ControlsScreen;
+            || screen instanceof ControlsScreen
+            || screen instanceof CreateWorldScreen;
     }
 
     private static boolean isProtectedScreen(Screen screen) {
@@ -335,6 +338,41 @@ public final class Mc264ScreenHooks {
         return ret;
     }
 
+    /** Tail hook on {@code CreateWorldScreen$MoreTab.<init>}: appends retained {@code MENU_TARGET_CREATE_WORLD_MORE} widgets. */
+    public static void onCreateWorldMoreTabInit(GridLayoutTab tab, CreateWorldScreen screen) {
+        if (tab == null || !(tab.getLayout() instanceof GridLayout grid)) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        Minecraft mc = ad != null && ad.clientInstance() != null ? ad.clientInstance() : Minecraft.getInstance();
+        if (ad != null) {
+            drainActions(mc, ad, false);
+        }
+        if (MENU_BUTTONS.isEmpty()) {
+            return;
+        }
+        int[] existing = new int[1];
+        tab.visitChildren(w -> existing[0]++);
+        int row = existing[0];
+        LinearLayout iconRow = null;
+        for (MenuButton spec : MENU_BUTTONS) {
+            if (spec.target() != ScreenMetaCodec.TARGET_CREATE_WORLD_MORE) {
+                continue;
+            }
+            if (spec.placement() == ScreenMetaCodec.PLACE_FULL_ROW_AFTER_ICONS) {
+                grid.addChild(createWidget(mc, spec, 0, 0, 210, 20, false), row++, 0);
+            } else if (spec.placement() == ScreenMetaCodec.PLACE_ICON_ROW) {
+                if (iconRow == null) {
+                    iconRow = LinearLayout.horizontal().spacing(4);
+                }
+                iconRow.addChild(createWidget(mc, spec, 0, 0, 20, 20, true));
+            }
+        }
+        if (iconRow != null) {
+            grid.addChild(iconRow, row, 0, LayoutSettings.defaults().alignHorizontallyCenter());
+        }
+    }
+
     /** Applies the active {@code Ui.request_cursor} hint during {@code MarrowScreen.extractRenderState}. */
     static void applyRequestedCursor(GuiGraphicsExtractor graphics) {
         if (graphics == null) return;
@@ -544,13 +582,16 @@ public final class Mc264ScreenHooks {
             : (iconOnly && spec.label() != null && !spec.label().isEmpty() ? Tooltip.create(label) : null);
         Button.OnPress onPress = btn -> onMenuButtonPressed(mc, spec);
         Identifier en = tryParseId(spec.spriteEnabled());
-        if (en != null && iconOnly) {
+        if (en != null && (iconOnly || spec.target() == ScreenMetaCodec.TARGET_CREATE_WORLD_MORE)) {
             Identifier dis = tryParseId(spec.spriteDisabled());
             Identifier foc = tryParseId(spec.spriteFocused());
             WidgetSprites ws = new WidgetSprites(en, dis != null ? dis : en, foc != null ? foc : en);
+            SpriteIconButton.DisplayState displayState = iconOnly
+                ? SpriteIconButton.DisplayState.ICON_ONLY
+                : SpriteIconButton.DisplayState.TEXT_AND_ICON;
             return new BadgedSpriteButton(
                 x, y, w, h, label, new ScaledWidgetSprites(ws, 16, 16),
-                SpriteIconButton.DisplayState.ICON_ONLY, onPress, tip, spec.showBadge());
+                displayState, onPress, tip, spec.showBadge());
         }
         Component textLabel = (iconOnly && spec.label() != null && spec.label().length() > 2)
             ? Component.literal(spec.label().substring(0, 1))
@@ -612,19 +653,21 @@ public final class Mc264ScreenHooks {
         if (sub == null) return;
         Path dir;
         String label = sub;
-        if (kind == ScreenMetaCodec.FOLDER_MOD_EXPORTS) {
+        if (kind == ScreenMetaCodec.FOLDER_MOD_EXPORTS || kind == ScreenMetaCodec.FOLDER_MOD_CONFIG) {
             if (!com.marrow.hostcore.ModExportWriter.isValidModId(modId)) {
                 return;
             }
             label = sub + "/" + modId;
             try {
-                dir = com.marrow.hostcore.ModExportWriter.ensureModExportDir(mc.gameDirectory.toPath(), modId);
+                dir = kind == ScreenMetaCodec.FOLDER_MOD_EXPORTS
+                    ? com.marrow.hostcore.ModExportWriter.ensureModExportDir(mc.gameDirectory.toPath(), modId)
+                    : com.marrow.hostcore.ModExportWriter.ensureModConfigDir(mc.gameDirectory.toPath(), modId);
             } catch (IOException e) {
                 rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Could not create " + label + ": " + e.getMessage());
                 return;
             }
             if (dir == null) {
-                rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Refused unsafe export folder " + label);
+                rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Refused unsafe mod folder " + label);
                 return;
             }
         } else {
@@ -781,6 +824,7 @@ public final class Mc264ScreenHooks {
         if (s instanceof OptionsScreen) return new int[] { ScreenMetaCodec.KIND_OPTIONS, c == OptionsScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };
         if (s instanceof AdvancementsScreen) return new int[] { ScreenMetaCodec.KIND_ADVANCEMENTS, c == AdvancementsScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };
         if (s instanceof SelectWorldScreen) return new int[] { ScreenMetaCodec.KIND_SELECT_WORLD, c == SelectWorldScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };
+        if (s instanceof CreateWorldScreen) return new int[] { ScreenMetaCodec.KIND_CREATE_WORLD, c == CreateWorldScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };
         if (s instanceof JoinMultiplayerScreen) return new int[] { ScreenMetaCodec.KIND_MULTIPLAYER, c == JoinMultiplayerScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };
         if (s instanceof PackSelectionScreen) return new int[] { ScreenMetaCodec.KIND_PACK_SELECTION, c == PackSelectionScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };
         if (s instanceof CreditsAndAttributionScreen) return new int[] { ScreenMetaCodec.KIND_CREDITS, c == CreditsAndAttributionScreen.class ? ScreenMetaCodec.EV_EXACT_CLASS : 0 };

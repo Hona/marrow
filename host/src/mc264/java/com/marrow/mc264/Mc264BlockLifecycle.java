@@ -5,6 +5,7 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.McntExtDir;
 import com.marrow.hostcore.Xxh64;
+import com.mojang.datafixers.util.Either;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,19 +23,25 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.ParticleUtils;
 import net.minecraft.util.RandomSource;
+import net.minecraft.util.Unit;
+import net.minecraft.world.attribute.BedRule;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.AbstractBedBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.HorizontalDirectionalBlock;
 import net.minecraft.world.level.block.NoteBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.NoteBlockInstrument;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Common, dedicated-server-safe Minecraft {@code 26.4.1} block lifecycle hooks and helpers:
@@ -346,6 +353,74 @@ public final class Mc264BlockLifecycle {
             dim, x, y, z, x, y, z,
             0, stateId, NOTE_BLOCK_HASH, entityId, instHash, 1, 0
         );
+    }
+
+    /**
+     * {@code headOverrideRef} on {@code ServerPlayer.startSleepInBed}. Dispatches cancellable
+     * {@link HostCallCodec#BEV_START_SLEEP} after alive, not-sleeping, and vanilla bed-range checks,
+     * and before {@code setRespawnPosition} or {@code BedRule} daytime rejection. Returns
+     * {@code Either.left(Player.BedSleepingProblem.OTHER_PROBLEM)} when cancelled (silent deny),
+     * or {@code null} to continue vanilla execution.
+     */
+    public static Either<Player.BedSleepingProblem, Unit> onStartSleepInBed(
+        ServerPlayer player,
+        AbstractBedBlock bed,
+        BlockState state,
+        BedRule rule,
+        BlockPos pos
+    ) {
+        if (player == null || state == null || pos == null) return null;
+        if (player.isSleeping() || !player.isAlive()) return null;
+        ServerLevel sl = player.level();
+        if (sl == null) return null;
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null) return null;
+        HostCoreRuntime rt = ad.runtime();
+        if (rt == null || !rt.hasActiveExtHooks() || rt.isInHostCall() || rt.isInNativeDispatch()) {
+            return null;
+        }
+        Direction facing = state.hasProperty(HorizontalDirectionalBlock.FACING)
+            ? state.getValue(HorizontalDirectionalBlock.FACING)
+            : null;
+        if (!isBedInRange(player.getX(), player.getY(), player.getZ(), pos, facing)) {
+            return null;
+        }
+        int dim = Mc264Adapter.dimensionId(sl);
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        int stateId = Block.getId(state);
+        Identifier key = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        long blockHash = key != null ? Xxh64.hash(key.toString()) : 0L;
+        int face = facing != null ? facing.get3DDataValue() : 255;
+        int aux = 0;
+        if (rule != null) {
+            if (rule.canSleep(sl)) aux |= 1;
+            if (rule.canSetSpawn(sl)) aux |= 2;
+        }
+        int flags = Mc264CraftBlockOps.entityFlags(player);
+        long entityId = Mc264Adapter.liveEntityId(player.getId());
+        HostCallCodec.BlockEventReply rep = rt.invokeBlockEvent(
+            HostCallCodec.BEV_START_SLEEP, face, 0, aux, flags,
+            dim, x, y, z, x, y, z,
+            0, stateId, blockHash, entityId, 0L, 0, 0
+        );
+        if (rep != null && rep.cancelled()) {
+            return Either.left(Player.BedSleepingProblem.OTHER_PROBLEM);
+        }
+        return null;
+    }
+
+    /** Mirrors {@code ServerPlayer.bedInRange} against {@code pos} and {@code pos.relative(facing.getOpposite())}. */
+    static boolean isBedInRange(double px, double py, double pz, BlockPos pos, Direction facing) {
+        if (pos == null) return false;
+        if (isReachableBedBlock(px, py, pz, pos)) return true;
+        return facing != null && isReachableBedBlock(px, py, pz, pos.relative(facing.getOpposite()));
+    }
+
+    private static boolean isReachableBedBlock(double px, double py, double pz, BlockPos pos) {
+        Vec3 c = Vec3.atBottomCenterOf(pos);
+        return Math.abs(px - c.x()) <= 3.0 && Math.abs(py - c.y()) <= 2.0 && Math.abs(pz - c.z()) <= 3.0;
     }
 
     /** Records a reduced {@code fallDistance} to preserve across the enclosing {@code Entity.checkFallDamage}. */

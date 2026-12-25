@@ -57,6 +57,7 @@ test "pillar_n_pr3_dispatch_caps_side_and_slot_cleanup" {
         wreq[13u64] = 'h'; wreq[14u64] = 'i'
         sys.SysC.msys_mem_write(in_addr, wreq)
         assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, 0u64, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_EXPORT, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, 0u64, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_CONFIG, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
 
         // 2. Unowned texture fails closed (returns false, not trap).
         sys.SysC.msys_mem_write(in_addr, hreq)
@@ -92,14 +93,44 @@ test "pillar_n_pr3_dispatch_caps_side_and_slot_cleanup" {
             assert sl[0u64].sim.media_extras.potion_colors.len() == 0u64
             assert (sl[0u64].client_media.pending_clear_slots[0u64] & (1u64 << 2u64)) != 0u64
             sl[0u64].is_server_hook = true
+            while sl[0u64].mod_ids.len() <= 2u64 { sl[0u64].mod_ids.push("") }
+            sl[0u64].mod_ids[2u64] = "lostcities"
             rt_box_put<HostBridge>(bh, move bx)
         }
+        // Server hooks may export .txt/.json/.csv, must reject .png with ERR_BAD_EXT, and may write_config_json (.json only).
+        let r4: [u8; 4] = [0u8; 4]
         sys.SysC.msys_mem_write(in_addr, wreq)
-        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, abi_vtable.SVC_BIT_FILES, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_EXPORT, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, abi_vtable.SVC_BIT_FILES, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_EXPORT, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == 4i32
+        sys.SysC.msys_mem_copy(out_addr, mut r4)
+        assert wire.get_i32_le(r4, 0u64) == marrow.FILES_EXPORT_OK
+        let png_req: [u8; 21] = [0u8; 21]
+        wire.put_u32_le(mut png_req, 0u64, 5u32)
+        wire.put_u32_le(mut png_req, 4u64, 8u32)
+        png_req[8u64] = 'a'; png_req[9u64] = '.'; png_req[10u64] = 'p'; png_req[11u64] = 'n'; png_req[12u64] = 'g'
+        png_req[13u64] = 0x89u8; png_req[14u64] = 0x50u8; png_req[15u64] = 0x4Eu8; png_req[16u64] = 0x47u8
+        png_req[17u64] = 0x0Du8; png_req[18u64] = 0x0Au8; png_req[19u64] = 0x1Au8; png_req[20u64] = 0x0Au8
+        sys.SysC.msys_mem_write(in_addr, png_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, abi_vtable.SVC_BIT_FILES, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_EXPORT, in_addr, 21u32, out_addr, 4u32, 0u64, bh) == 4i32
+        sys.SysC.msys_mem_copy(out_addr, mut r4)
+        assert wire.get_i32_le(r4, 0u64) == marrow.FILES_EXPORT_ERR_BAD_EXT
+        let cfg_req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut cfg_req, 0u64, 6u32)
+        wire.put_u32_le(mut cfg_req, 4u64, 2u32)
+        cfg_req[8u64] = 'p'; cfg_req[9u64] = '.'; cfg_req[10u64] = 'j'; cfg_req[11u64] = 's'; cfg_req[12u64] = 'o'; cfg_req[13u64] = 'n'
+        cfg_req[14u64] = '{'; cfg_req[15u64] = '}'
+        sys.SysC.msys_mem_write(in_addr, cfg_req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, abi_vtable.SVC_BIT_FILES, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_CONFIG, in_addr, 16u32, out_addr, 4u32, 0u64, bh) == 4i32
+        sys.SysC.msys_mem_copy(out_addr, mut r4)
+        assert wire.get_i32_le(r4, 0u64) == marrow.FILES_EXPORT_OK
+        sys.SysC.msys_mem_write(in_addr, wreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, abi_vtable.SVC_BIT_FILES, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_CONFIG, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == 4i32
+        sys.SysC.msys_mem_copy(out_addr, mut r4)
+        assert wire.get_i32_le(r4, 0u64) == marrow.FILES_EXPORT_ERR_BAD_EXT
         sys.SysC.msys_mem_write(in_addr, preq)
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 2u32, marrow.OP_UI_SET_POTION_COLOR_OVERRIDE, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
 
-        // 5. svc_max_in_for_op allows 4 MiB + path + header for OP_FILES_WRITE_EXPORT.
+        // 5. svc_max_in_for_op allows 4 MiB for OP_FILES_WRITE_EXPORT and 1 MiB for OP_FILES_WRITE_CONFIG (+ path + header).
         assert svc_max_in_for_op(abi_vtable.SVC_FILES, marrow.OP_FILES_WRITE_EXPORT) >= (marrow.FILES_MAX_EXPORT_BYTES + 1024u64 + 8u64).to_u32()
+        assert svc_max_in_for_op(abi_vtable.SVC_FILES, marrow.OP_FILES_WRITE_CONFIG) >= (marrow.FILES_MAX_FILE_BYTES + 1024u64 + 8u64).to_u32()
     }
 }

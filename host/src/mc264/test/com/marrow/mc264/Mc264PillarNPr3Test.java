@@ -221,16 +221,23 @@ public final class Mc264PillarNPr3Test {
                 ModExportWriter.writeExport(tmp, "exposure", "big.txt", over, 0, over.length),
                 "reject > 4 MiB");
 
-            // HostQueryCodec encoding + dedicated server denial.
+            // HostQueryCodec encoding + dedicated server allows .json and rejects .png.
             byte[] mBytes = "exposure".getBytes(StandardCharsets.UTF_8);
             byte[] pBytes = "hq.json".getBytes(StandardCharsets.UTF_8);
             ByteBuffer req = ByteBuffer.allocate(12 + mBytes.length + pBytes.length + json.length).order(ByteOrder.LITTLE_ENDIAN);
             req.putInt(mBytes.length).putInt(pBytes.length).putInt(json.length);
             req.put(mBytes).put(pBytes).put(json);
             byte[] out = new byte[4];
-            checkEq(4L, ModExportWriter.handleHostQuery(tmp, true, req.array(), out), "dedi returns 4B");
-            checkEq(ModExportWriter.ERR_IO, PlayerOpsCodec.le32(out, 0), "dedi denied");
-            check(!Files.exists(tmp.resolve("exports/exposure/hq.json")), "dedi wrote nothing");
+            byte[] pngPath = "hq.png".getBytes(StandardCharsets.UTF_8);
+            ByteBuffer pngReq = ByteBuffer.allocate(12 + mBytes.length + pngPath.length + VALID_PNG.length).order(ByteOrder.LITTLE_ENDIAN);
+            pngReq.putInt(mBytes.length).putInt(pngPath.length).putInt(VALID_PNG.length);
+            pngReq.put(mBytes).put(pngPath).put(VALID_PNG);
+            checkEq(4L, ModExportWriter.handleHostQuery(tmp, true, pngReq.array(), out), "dedi png returns 4B");
+            checkEq(ModExportWriter.ERR_BAD_EXT, PlayerOpsCodec.le32(out, 0), "dedi png denied");
+            check(!Files.exists(tmp.resolve("exports/exposure/hq.png")), "dedi png wrote nothing");
+            checkEq(4L, ModExportWriter.handleHostQuery(tmp, true, req.array(), out), "dedi json returns 4B");
+            checkEq(ModExportWriter.OK, PlayerOpsCodec.le32(out, 0), "dedi json ok");
+            check(Files.exists(tmp.resolve("exports/exposure/hq.json")), "dedi wrote hq.json");
             checkEq(4L, ModExportWriter.handleHostQuery(tmp, false, req.array(), out), "client returns 4B");
             checkEq(ModExportWriter.OK, PlayerOpsCodec.le32(out, 0), "client ok");
 
@@ -323,7 +330,8 @@ public final class Mc264PillarNPr3Test {
 
     private static void testScreenMetaModExports() {
         checkEq("exports", ScreenMetaCodec.knownFolderName(ScreenMetaCodec.FOLDER_MOD_EXPORTS), "FOLDER_MOD_EXPORTS name");
-        check(ScreenMetaCodec.knownFolderName(6) == null, "folder 6 null");
+        checkEq("config", ScreenMetaCodec.knownFolderName(ScreenMetaCodec.FOLDER_MOD_CONFIG), "FOLDER_MOD_CONFIG name");
+        check(ScreenMetaCodec.knownFolderName(7) == null, "folder 7 null");
         // Encode MSA1 header: magic(4) + ver(u16=1) + kind(u16=7) + ownerSlot(u32=2) + payloadLen(u32) + payload
         byte[] mod = "exposure".getBytes(StandardCharsets.UTF_8);
         byte[] ok = encodeMsa1OpenFolder(ScreenMetaCodec.FOLDER_MOD_EXPORTS, mod);

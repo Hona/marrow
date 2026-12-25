@@ -3730,7 +3730,23 @@ public final class Mc264HooksTest {
             cb.withMethodBody("doCloseContainer",
                 MethodTypeDesc.of(ConstantDescs.CD_void),
                 pub, c -> c.return_());
+            cb.withMethodBody("startSleepInBed",
+                MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/level/block/AbstractBedBlock;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/attribute/BedRule;Lnet/minecraft/core/BlockPos;)Lcom/mojang/datafixers/util/Either;"),
+                pub, c -> { c.aconst_null(); c.areturn(); });
         }));
+        for (String stubInternal : new String[] {
+            "net/minecraft/world/level/block/AbstractBedBlock",
+            "net/minecraft/world/level/block/state/BlockState",
+            "net/minecraft/world/attribute/BedRule",
+            "net/minecraft/core/BlockPos",
+            "com/mojang/datafixers/util/Either"
+        }) {
+            map.putIfAbsent(stubInternal.replace('/', '.'), cf.build(
+                ClassDesc.ofInternalName(stubInternal), cb -> {
+                    cb.withFlags(ClassFile.ACC_PUBLIC);
+                    cb.withVersion(ClassFile.JAVA_25_VERSION, 0);
+                }));
+        }
         map.putIfAbsent("net.minecraft.world.inventory.AbstractContainerMenu", cf.build(
             ClassDesc.ofInternalName("net/minecraft/world/inventory/AbstractContainerMenu"), cb -> {
                 cb.withFlags(pub);
@@ -7580,13 +7596,13 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 234,
-            "expected 234 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 235,
+            "expected 235 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 235,
-            "expected 235 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 236,
+            "expected 236 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 236, "expected 236 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 237, "expected 237 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, true), "server skips CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, false), "client targets CreateBuffetWorldScreen$BiomeList");
@@ -8880,6 +8896,15 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "doCloseContainer", "()V")
                                 .contains(Mc264Hooks.ADAPTER + ".onServerPlayerCloseContainer"),
                             "patched 26.4.1 ServerPlayer.doCloseContainer calls onServerPlayerCloseContainer");
+                        check(methodInvokes(patched, "startSleepInBed",
+                                "(Lnet/minecraft/world/level/block/AbstractBedBlock;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/attribute/BedRule;Lnet/minecraft/core/BlockPos;)Lcom/mojang/datafixers/util/Either;")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onStartSleepInBed"),
+                            "patched 26.4.1 ServerPlayer.startSleepInBed calls onStartSleepInBed");
+                    } else if (Mc264Hooks.CLS_CREATE_WORLD_MORE_TAB.equals(internal)) {
+                        check(methodInvokes(patched, "<init>",
+                                "(Lnet/minecraft/client/gui/screens/worldselection/CreateWorldScreen;)V")
+                                .contains(Mc264Hooks.SCREEN_HOOKS + ".onCreateWorldMoreTabInit"),
+                            "patched 26.4.1 CreateWorldScreen$MoreTab.<init> calls onCreateWorldMoreTabInit");
                     } else if (Mc264Hooks.CLS_DEDICATED_SERVER.equals(internal)) {
                         check(methodInvokes(patched, "isUnderSpawnProtection",
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z")

@@ -412,6 +412,8 @@ public final class Mc264Hooks {
     public static final String CLS_SCREEN = "net/minecraft/client/gui/screens/Screen";
     public static final String CLS_TITLE_SCREEN = "net/minecraft/client/gui/screens/TitleScreen";
     public static final String CLS_PAUSE_SCREEN = "net/minecraft/client/gui/screens/PauseScreen";
+    public static final String CLS_CREATE_WORLD_MORE_TAB =
+        "net/minecraft/client/gui/screens/worldselection/CreateWorldScreen$MoreTab";
     public static final String CLS_OPTIONS_SUB_SCREEN = "net/minecraft/client/gui/screens/options/OptionsSubScreen";
     public static final String CLS_CLIENT_BRAND_RETRIEVER = "net/minecraft/client/ClientBrandRetriever";
     public static final String CLS_KEY_MAPPING = "net/minecraft/client/KeyMapping";
@@ -1814,7 +1816,15 @@ public final class Mc264Hooks {
                 "()V",
                 ADAPTER, "onServerPlayerCloseContainer",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
-                Arg.THIS)
+                Arg.THIS),
+            // Fire cancellable .BlockEvent (BEV_START_SLEEP) after alive/sleeping/range checks and
+            // before setRespawnPosition or BedRule daytime rejection.
+            Hook.headOverrideRef(
+                "startSleepInBed",
+                "(Lnet/minecraft/world/level/block/AbstractBedBlock;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/attribute/BedRule;Lnet/minecraft/core/BlockPos;)Lcom/mojang/datafixers/util/Either;",
+                BLOCK_LIFECYCLE, "onStartSleepInBed",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/block/AbstractBedBlock;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/attribute/BedRule;Lnet/minecraft/core/BlockPos;)Lcom/mojang/datafixers/util/Either;",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
         )),
         Map.entry(CLS_SERVER_PLAYER_GAME_MODE, List.of(
             // Fire EV_BLOCK_BREAK before playerWillDestroy/removeBlock so OUT_CANCEL_EVENT vetoes
@@ -3996,6 +4006,12 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/client/gui/layouts/LayoutElement;ILnet/minecraft/client/gui/layouts/LayoutSettings;)Lnet/minecraft/client/gui/layouts/LayoutElement;", 1),
                 SCREEN_HOOKS, "onPauseAddIconRow",
                 "(Lnet/minecraft/client/gui/layouts/GridLayout$RowHelper;Lnet/minecraft/client/gui/layouts/LayoutElement;ILnet/minecraft/client/gui/layouts/LayoutSettings;)Lnet/minecraft/client/gui/layouts/LayoutElement;")
+        )),
+        Map.entry(CLS_CREATE_WORLD_MORE_TAB, List.of(
+            Hook.tail("<init>", "(Lnet/minecraft/client/gui/screens/worldselection/CreateWorldScreen;)V",
+                SCREEN_HOOKS, "onCreateWorldMoreTabInit",
+                "(Lnet/minecraft/client/gui/components/tabs/GridLayoutTab;Lnet/minecraft/client/gui/screens/worldselection/CreateWorldScreen;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CLIENT_BRAND_RETRIEVER, List.of(
             Hook.headOverrideRef("getClientModName", "()Ljava/lang/String;",
