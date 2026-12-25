@@ -355,28 +355,32 @@ priv fn solve_flex_line(
     }
     let gaps_total: f32 = if count > 1u64 { gap * (count - 1u64).to_f32() } else { 0.0f32 }
     let margins_total: f32 = 0.0f32
-    let base_sum: f32 = 0.0f32
+    let clamped_sum: f32 = 0.0f32
     let k: u64 = 0u64
     while k < count {
         let idx: u64 = start + k
         let cs: Style = t.styles[t.children_buf[idx].to_u64()]
         margins_total += margin_main(cs.margin, is_row)
-        base_sum += t.item_base[idx]
-        t.item_main[idx] = t.item_base[idx]
+        clamped_sum += t.item_main[idx]
         t.item_frozen[idx] = 0u8
         k += 1u64
     }
 
-    let initial_free: f32 = inner_main - gaps_total - margins_total - base_sum
-    let growing: bool = initial_free >= 0.0f32
+    let growing: bool = inner_main - gaps_total - margins_total - clamped_sum > 0.0f32
+    let initial_free: f32 = inner_main - gaps_total - margins_total
 
     k = 0u64
     while k < count {
         let idx: u64 = start + k
         let cs: Style = t.styles[t.children_buf[idx].to_u64()]
         let factor: f32 = clean_nonneg_f32(if growing { cs.grow } else { cs.shrink })
-        if !(factor > 0.0f32) {
+        let base_m: f32 = t.item_base[idx]
+        let clamped_m: f32 = t.item_main[idx]
+        if !(factor > 0.0f32) || (growing && base_m > clamped_m) || (!growing && base_m < clamped_m) {
             t.item_frozen[idx] = 1u8
+            initial_free -= clamped_m
+        } else {
+            initial_free -= base_m
         }
         k += 1u64
     }
@@ -532,11 +536,11 @@ priv fn arrange_node(mut t: LayoutTree, node: u32, n: u64) {
         let max_c: f32 = if is_row { cs.max_h } else { cs.max_w }
         let intr_m: f32 = if is_row { t.intrinsic_w[ci] } else { t.intrinsic_h[ci] }
         let intr_c: f32 = if is_row { t.intrinsic_h[ci] } else { t.intrinsic_w[ci] }
-        let base_m: f32 = clamp_size(resolve_len(main_len, inner_main, intr_m), min_m, max_m)
+        let base_m: f32 = clean_nonneg_f32(resolve_len(main_len, inner_main, intr_m))
         let base_c: f32 = clamp_size(resolve_len(cross_len, inner_cross, intr_c), min_c, max_c)
         t.children_buf.push(ch)
         t.item_base.push(base_m)
-        t.item_main.push(base_m)
+        t.item_main.push(clamp_size(base_m, min_m, max_m))
         t.item_cross.push(base_c)
         t.item_frozen.push(0u8)
         ch = t.next_sibling[ci]
@@ -564,7 +568,7 @@ priv fn arrange_node(mut t: LayoutTree, node: u32, n: u64) {
         let k: u64 = 0u64
         while k < m {
             let cs: Style = t.styles[t.children_buf[k].to_u64()]
-            let outer_m: f32 = t.item_base[k] + margin_main(cs.margin, is_row)
+            let outer_m: f32 = t.item_main[k] + margin_main(cs.margin, is_row)
             let added: f32 = if cur_count > 0u64 { gap + outer_m } else { outer_m }
             if cur_count > 0u64 && cur_main + added > inner_main + 1.0e-4f32 {
                 t.line_start.push(cur_start.to_u32())
