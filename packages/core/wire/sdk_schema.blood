@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 622 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 627 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(622u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(627u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -157,7 +157,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 126u32 })
+    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 127u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT", wire_rev: 1u32 })
@@ -284,7 +284,8 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 124u32, name: "OP_UI_SET_CLIPBOARD_LARGE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 125u32, name: "OP_UI_CREATIVE_TAB_SET_STACKS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 126u32, name: "OP_UI_PLAY_CLIENT_SOUND_VOICE", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 69u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 127u32, name: "OP_UI_BLOCK_SCENE", wire_rev: 1u32 })
+    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 73u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD", wire_rev: 1u32 })
@@ -354,6 +355,10 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 67u32, name: "OP_GPU_SET_PARTICLE_TINT_RULE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 68u32, name: "OP_GPU_SET_CLIENT_PARTICLE_WIND", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 69u32, name: "OP_GPU_BANNER_CLOTH_SET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 70u32, name: "OP_GPU_WORLD_BLOCK_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 71u32, name: "OP_GPU_BLOCK_SCENE_UPSERT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 72u32, name: "OP_GPU_BLOCK_SCENE_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 73u32, name: "OP_GPU_BLOCK_SCENE_FREE", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 140u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
@@ -879,6 +884,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 622-opcode ABI v4 snapshot (17 services, 2eb5f6f5d).
+    let p622_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 126u32, 69u32, 140u32, 126u32, 5u32, 14u32, 15u32, 9u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p622_counts) is .Some(h622) {
+        if !out.contains(h622) {
+            out.push(h622)
+        }
     }
     // 556-opcode ABI v4 snapshot (17 services, #662 composable terrain shader hooks and bindings).
     // 621-opcode ABI v4 snapshot (17 services, #758 custom projectiles, ranged item bases, custom brewing, combat extras).
@@ -1559,7 +1571,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(622u32)
+    assert validate_sdk_schema(schema) == .Ok(627u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1927,7 +1939,13 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WW_SET_ARMOR_PIERCE_OUT: u32 = 0x087Cu32")
     assert emitted.contains("pub const OP_WW_PLAYER_RESET_ATTACK_STRENGTH: u32 = 0x087Du32")
     assert emitted.contains("pub const OP_WW_PLAYER_START_USING_ITEM: u32 = 0x087Eu32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 622u32")
+    assert emitted.contains("pub const OP_UI_BLOCK_SCENE: u32 = 0x057Fu32")
+    assert emitted.contains("pub const OP_GPU_WORLD_BLOCK_DRAW: u32 = 0x0646u32")
+    assert emitted.contains("pub const OP_GPU_BLOCK_SCENE_UPSERT: u32 = 0x0647u32")
+    assert emitted.contains("pub const OP_GPU_BLOCK_SCENE_DRAW: u32 = 0x0648u32")
+    assert emitted.contains("pub const OP_GPU_BLOCK_SCENE_FREE: u32 = 0x0649u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 627u32")
+    assert emitted.contains("0x25DD4A851D5E62EAu64 => true,")
     assert emitted.contains("0x4521FA8592AC7F21u64 => true,")
     assert emitted.contains("0xD3C57E9CAAD9DFEFu64 => true,")
     assert emitted.contains("0x6F871F9857E340B6u64 => true,")

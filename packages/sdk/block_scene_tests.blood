@@ -1,0 +1,93 @@
+namespace marrow
+
+test "block_scene_codecs_and_validators" {
+    let inst: WorldBlockInstance = WorldBlockInstance {
+        pos: [1.5f64, 64.25f64, -12.75f64],
+        state_id: 42u32,
+        scale: [1.001f32, 0.5f32, 1.0f32],
+        tint_rgba: 0x80FF_4080u32,
+        clip_y_min: 0.1f32,
+        clip_y_max: 0.75f32,
+        cull_mask: 0x15u8,
+        block_light: 12u8,
+        sky_light: 15u8,
+        flags: WORLD_BLOCK_BIOME_TINT | WORLD_BLOCK_CLIP_UV_ADJUST | WORLD_BLOCK_DEPTH_BIAS | WORLD_BLOCK_INCLUDE_FLUID,
+    }
+    assert world_block_instance_valid(inst)
+    let buf: [u8; 60] = [0u8; 60]
+    encode_world_block_instance(mut buf, 0u64, inst)
+    let .Some(dec) = decode_world_block_instance(buf, 0u64) else { assert false; return }
+    assert dec == inst
+
+    let bad: WorldBlockInstance = inst
+    bad.flags = WORLD_BLOCK_CLIP_UV_ADJUST | WORLD_BLOCK_CLIP_UV_BOTTOM_UP
+    assert !world_block_instance_valid(bad)
+    let bad2: WorldBlockInstance = inst
+    bad2.flags = 1u16 << 15u16
+    assert !world_block_instance_valid(bad2)
+    let bad3: WorldBlockInstance = inst
+    bad3.cull_mask = 0x40u8
+    assert !world_block_instance_valid(bad3)
+    let bad4: WorldBlockInstance = inst
+    bad4.block_light = 16u8
+    assert !world_block_instance_valid(bad4)
+    let bad5: WorldBlockInstance = inst
+    bad5.clip_y_min = 0.8f32
+    bad5.clip_y_max = 0.2f32
+    assert !world_block_instance_valid(bad5)
+    let bad6: WorldBlockInstance = inst
+    bad6.scale = [f32.from_bits(0x7FC0_0000u32), 1.0f32, 1.0f32]
+    assert !world_block_instance_valid(bad6)
+    buf[55u64] = 1u8
+    assert decode_world_block_instance(buf, 0u64) is .None
+
+    let sb: SceneBlock = SceneBlock { x: -300i16, y: 12i16, z: 32767i16, pad: 0u16, state_id: 99u32, tint_rgba: 0xAABB_CCDDu32 }
+    let sbuf: [u8; 16] = [0u8; 16]
+    encode_scene_block(mut sbuf, 0u64, sb)
+    assert decode_scene_block(sbuf, 0u64) == .Some(sb)
+    let sb_min: SceneBlock = SceneBlock { x: -32768i16, y: -1i16, z: 0i16, pad: 0u16, state_id: 1u32, tint_rgba: 0xFFFF_FFFFu32 }
+    encode_scene_block(mut sbuf, 0u64, sb_min)
+    assert decode_scene_block(sbuf, 0u64) == .Some(sb_min)
+    sbuf[6u64] = 1u8
+    assert decode_scene_block(sbuf, 0u64) is .None
+
+    assert block_scene_upsert_args_ok(1u32, BLOCK_SCENE_MAX_BLOCKS, SCENE_CULL_NEIGHBORS | SCENE_BIOME_TINT)
+    assert !block_scene_upsert_args_ok(0u32, 1u64, 0u32)
+    assert !block_scene_upsert_args_ok(1u32, BLOCK_SCENE_MAX_BLOCKS + 1u64, 0u32)
+    assert !block_scene_upsert_args_ok(1u32, 1u64, 1u32 << 30u32)
+
+    assert block_scene_draw_args_ok(1u32, [0.0f64, 64.0f64, 0.0f64], [1.0f32, 1.0f32, 1.0f32], 45.0f32, SCENE_DRAW_GRAYSCALE | SCENE_DRAW_ROTATE_CENTER)
+    assert !block_scene_draw_args_ok(0u32, [0.0f64, 0.0f64, 0.0f64], [1.0f32, 1.0f32, 1.0f32], 0.0f32, 0u32)
+    assert !block_scene_draw_args_ok(1u32, [0.0f64, 0.0f64, 0.0f64], [-1.0f32, 1.0f32, 1.0f32], 0.0f32, 0u32)
+    assert !block_scene_draw_args_ok(1u32, [0.0f64, 0.0f64, 0.0f64], [1.0f32, 1.0f32, 1.0f32], f32.from_bits(0x7F80_0000u32), 0u32)
+
+    let r: Rect = Rect { x: 10.0f32, y: 20.0f32, w: 120.0f32, h: 90.0f32 }
+    assert ui_block_scene_args_ok(1u32, r, 35.0f32, 25.0f32, 0.0f32, 0.0f32, 1.0f32, UI_SCENE_ORTHO | UI_SCENE_GRAYSCALE)
+    assert !ui_block_scene_args_ok(1u32, Rect { x: 0.0f32, y: 0.0f32, w: 513.0f32, h: 64.0f32 }, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
+    assert !ui_block_scene_args_ok(1u32, r, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+    assert !ui_block_scene_args_ok(1u32, r, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1u32 << 9u32)
+}
+
+test "block_scene_sim_host_lifecycle_and_slot_isolation" {
+    let st: SimBlockSceneState = sim_block_scene_state_new()
+    assert sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 60_000u64, SCENE_CULL_NEIGHBORS)
+    assert sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 40_000u64, SCENE_CULL_NEIGHBORS | SCENE_APPEND)
+    assert !sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 1u64, SCENE_APPEND)
+    assert st.total_blocks == 100_000u64
+
+    assert !sim_block_scene_draw_locked(mut st, 2u32, 7u32, [0.0f64, 0.0f64, 0.0f64], [1.0f32, 1.0f32, 1.0f32], 0.0f32, 0xFFFF_FFFFu32, 0u32)
+    assert !sim_block_scene_free_locked(mut st, 2u32, 7u32)
+    assert sim_block_scene_upsert_count_locked(mut st, 2u32, 7u32, 5u64, 0u32)
+    assert st.total_blocks == 100_005u64
+
+    assert sim_block_scene_draw_locked(mut st, 1u32, 7u32, [2.0f64, 64.0f64, 3.0f64], [1.0f32, 1.0f32, 1.0f32], 90.0f32, 0xFFFF_FF80u32, SCENE_DRAW_GRAYSCALE)
+    assert sim_ui_block_scene_locked(mut st, 1u32, 7u32, Rect { x: 0.0f32, y: 0.0f32, w: 64.0f32, h: 64.0f32 }, 45.0f32, 30.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
+    assert st.scene_draws.len() == 1u64
+    assert st.ui_draws.len() == 1u64
+
+    assert sim_block_scene_clear_slot_locked(mut st, 1u32) == 1u32
+    assert st.total_blocks == 5u64
+    assert sim_block_scene_free_locked(mut st, 2u32, 0u32)
+    assert st.total_blocks == 0u64
+    assert st.scenes.len() == 0u64
+}

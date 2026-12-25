@@ -94,6 +94,7 @@ public final class DedicatedServerTest {
         "Mc264TooltipBridge",
         "Mc264SeamMask",
         "Mc264WorldIdentityClient",
+        "Mc264BlockScene",
         "Mc264WorldItemText",
         "Passes",
         "RenderpearlBuiltinPipelines",

@@ -2683,6 +2683,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn block_scene(id: str, scene_id: u32, rect: Rect, yaw_deg: f32, pitch_deg: f32, pan_x: f32, pan_y: f32, zoom: f32, flags: u32) -> bool {
+        let _id_len: u64 = id.len()
+        if !ui_block_scene_args_ok(scene_id, rect, yaw_deg, pitch_deg, pan_x, pan_y, zoom, flags) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_ui_block_scene_locked(mut st.block_scene, slot, scene_id, rect, yaw_deg, pitch_deg, pan_x, pan_y, zoom, flags)
+        })
+    }
     fn send_chat(text: str) -> bool {
         if !chat_sendable(text) {
             return false
@@ -4511,6 +4522,40 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
             let slot: u32 = st.active_mod_slot.to_u32()
             sim_set_client_particle_wind_locked(mut st, slot, ax, ay, az, flags)
+        })
+    }
+    fn world_block_draw(instances: [WorldBlockInstance]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u32 }
+            sim_world_block_draw_locked(mut st.block_scene, instances)
+        })
+    }
+    fn block_scene_upsert(scene_id: u32, blocks: [SceneBlock], flags: u32) -> bool {
+        if !block_scene_upsert_args_ok(scene_id, blocks.len(), flags) { return false }
+        let i: u64 = 0u64
+        while i < blocks.len() {
+            if blocks[i].pad != 0u16 { return false }
+            i += 1u64
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_block_scene_upsert_count_locked(mut st.block_scene, slot, scene_id, blocks.len(), flags)
+        })
+    }
+    fn block_scene_draw(scene_id: u32, origin: [f64; 3], scale: [f32; 3], yaw_deg: f32, tint_rgba: u32, flags: u32) -> bool {
+        if !block_scene_draw_args_ok(scene_id, origin, scale, yaw_deg, flags) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_block_scene_draw_locked(mut st.block_scene, slot, scene_id, origin, scale, yaw_deg, tint_rgba, flags)
+        })
+    }
+    fn block_scene_free(scene_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_block_scene_free_locked(mut st.block_scene, slot, scene_id)
         })
     }
     fn set_smooth_camera_override(mode: u8) -> bool {

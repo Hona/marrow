@@ -1350,6 +1350,12 @@ pub shareable service Ui {
     /// GUI-pixels-per-block scale (up to `UI_ENTITY_MAX_SCALE`). Positive `pitch_deg` looks slightly
     /// down from above. Returns `false` on invalid arguments, exhausted per-frame cap, or denial.
     fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool
+    /// Renders a retained `BlockState` scene (created by `Gpu.block_scene_upsert` in the same mod slot)
+    /// inside `rect` (up to `512x512` GUI pixels, scissored to the active `Ui` clip rect) after `ui48`
+    /// panels via a Renderpearl `PictureInPictureRenderer`. Auto-centers on the scene AABB; `zoom = 1.0`
+    /// fits the bounding sphere (`0.05..=64.0`). Positive `pitch_deg` looks down from above. `flags`
+    /// accepts `UI_SCENE_ORTHO` and `UI_SCENE_GRAYSCALE`. Capped at `UI_BLOCK_SCENE_MAX_PER_FRAME = 16`.
+    fn block_scene(id: str, scene_id: u32, rect: Rect, yaw_deg: f32, pitch_deg: f32, pan_x: f32, pan_y: f32, zoom: f32, flags: u32) -> bool
     /// Blits sub-rectangle `src` (in sprite texels) of `sprite_key` into `dst` tinted by
     /// `0xRRGGBBAA` `tint` with optional quarter-turn clockwise rotation and flip bits
     /// (`SPRITE_ROT_*`, `SPRITE_FLIP_X`, `SPRITE_FLIP_Y`; flips apply before rotation).
@@ -2676,6 +2682,27 @@ pub shareable service Gpu {
     /// `BANNER_CLOTH_MAX_PER_FRAME` (`256`) are skipped. Client-only; returns `0` on server, audio,
     /// job, and dedicated-server calls.
     fn banner_cloth_set(banners: [BannerCloth]) -> u32
+    /// Queues up to `WORLD_BLOCK_MAX_PER_FRAME = 4096` immediate in-world textured `BlockState` (and
+    /// optional `FluidState`) draws for the current frame with canonical `0xRRGGBBAA` tint/alpha,
+    /// per-face `cull_mask`, biome tint, `DEPTH_BIAS`/`NO_DEPTH`, `GRAYSCALE`, and UV-preserving
+    /// vertical clipping (`WORLD_BLOCK_CLIP_UV_ADJUST` for `GROWUP`, `WORLD_BLOCK_CLIP_UV_BOTTOM_UP`
+    /// for `RISEUP`). Returns the number of accepted instances. Client-only.
+    fn world_block_draw(instances: [WorldBlockInstance]) -> u32
+    /// Creates, replaces, or (with `SCENE_APPEND`) appends to a mod-slot-scoped retained `BlockState`
+    /// + `FluidState` scene (`scene_id != 0`, up to `BLOCK_SCENE_MAX_BLOCKS = 100_000` blocks/scene,
+    /// `64` scenes/slot). Baked lazily on the render thread with `ModelBlockRenderer` + `FluidRenderer`
+    /// into cached Renderpearl `GpuBuffer`s and auto-invalidated on `F3+T` resource reload. Auto-freed
+    /// on mod disable, reload, unload, quarantine, disconnect, and shutdown. Client-only.
+    fn block_scene_upsert(scene_id: u32, blocks: [SceneBlock], flags: u32) -> bool
+    /// Queues a retained `block_scene` draw in world space at `origin` with per-axis `scale`, Y-axis
+    /// rotation `yaw_deg` (around local `(0,0,0)` or scene AABB center with `SCENE_DRAW_ROTATE_CENTER`),
+    /// canonical `0xRRGGBBAA` `tint_rgba` (alpha `< 255` selects translucent blending), and
+    /// `SCENE_DRAW_*` flags (including `SCENE_DRAW_GRAYSCALE`, `SCENE_DRAW_DEPTH_BIAS`,
+    /// `SCENE_DRAW_NO_DEPTH`, `SCENE_DRAW_NO_DEPTH_WRITE`). Client-only.
+    fn block_scene_draw(scene_id: u32, origin: [f64; 3], scale: [f32; 3], yaw_deg: f32, tint_rgba: u32, flags: u32) -> bool
+    /// Frees one retained `block_scene` owned by the calling mod slot (or all scenes owned by this mod
+    /// slot when `scene_id == 0`). Returns `true` if at least one scene was removed. Client-only.
+    fn block_scene_free(scene_id: u32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
