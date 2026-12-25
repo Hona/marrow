@@ -3597,6 +3597,9 @@ pub shareable service WorldRead {
     fn enchantment_check(item_hash: u64, meta_id: u32, ench_hash: u64) -> Option<EnchantCheck>
     /// Reads live `COOKING_FUEL`, `COMPOSTABLE` (steady-state bps), `REPAIRABLE` (writing up to
     /// `min(repair_out.len(), 256)` item hashes), and `Item.getCraftingRemainder()`. Common.
+    /// In `26.4.1`, `Registries.CONTEXT_INT_PROVIDER` is a reloadable server registry, so server
+    /// hooks resolve `ResolvableInt.Reference` fuel and compost values with a `LootContext` while
+    /// client hooks may see `0`; query on a server hook and sync when authoritative values are needed.
     fn item_craft_props(item_hash: u64, meta_id: u32, mut repair_out: [u64]) -> Option<ItemCraftProps>
     /// Queries all matching `RecipeType.STONECUTTING` recipes for `(item_hash, meta_id)` sorted by
     /// recipe ID, writing up to `min(out.len(), 128)` outputs starting at `start`. Returns total matches. Server-only.
@@ -5974,29 +5977,31 @@ pub shareable service Mic {
 
 /// Maximum byte length of a single regular file readable via `Files.read` (1 MiB).
 pub const FILES_MAX_FILE_BYTES: u64 = 1_048_576u64
-/// Maximum number of direct regular-file and directory entries returned by `Files.list`.
+/// Maximum number of direct regular-file and directory entries returned by `Files.list` or `Files.list_exports`.
 pub const FILES_MAX_LIST_ENTRIES: u32 = 1_024u32
 /// Maximum UTF-8 byte length of a relative `dir` or `path` argument passed to `marrow.Files`.
 pub const FILES_MAX_PATH_BYTES: u64 = 1_024u64
-/// Byte length of the `OP_FILES_LIST` / `OP_FILES_READ` vtable response header (`i64` + `u64` + `u32`).
+/// Byte length of the chunked `marrow.Files` list/read vtable response header (`i64` + `u64` + `u32`).
 pub const FILES_WIRE_RESP_HDR_BYTES: u64 = 20u64
-/// Maximum payload bytes transferred in one `OP_FILES_LIST` / `OP_FILES_READ` vtable chunk (fits 64 KiB with header).
+/// Maximum payload bytes transferred in one chunked `marrow.Files` list/read vtable reply (fits 64 KiB with header).
 pub const FILES_WIRE_MAX_CHUNK_BYTES: u64 = 65_536u64 - FILES_WIRE_RESP_HDR_BYTES
 
 /// `marrow.Files` error: target folder or file does not exist (or `game_dir` is unset).
 pub const FILES_ERR_NOT_FOUND: i64 = -1i64
 /// `marrow.Files` error: invalid relative path or invalid mod identifier.
 pub const FILES_ERR_BAD_PATH: i64 = -2i64
-/// `marrow.Files` error: file exceeds `FILES_MAX_FILE_BYTES` or directory exceeds `FILES_MAX_LIST_ENTRIES`.
+/// `marrow.Files` error: file exceeds `FILES_MAX_FILE_BYTES` (or `FILES_MAX_EXPORT_BYTES` for `read_export`), or directory exceeds `FILES_MAX_LIST_ENTRIES`.
 pub const FILES_ERR_TOO_LARGE: i64 = -3i64
 /// `marrow.Files` error: a symlink, junction, or reparse point was encountered on the path.
 pub const FILES_ERR_SYMLINK: i64 = -4i64
 /// `marrow.Files` error: OS I/O error, transport failure, or concurrent modification during a read.
 pub const FILES_ERR_IO: i64 = -5i64
-/// `marrow.Files` error: `Files.list` target or an intermediate path component is not a directory.
+/// `marrow.Files` error: `Files.list` / `Files.list_exports` target or an intermediate path component is not a directory.
 pub const FILES_ERR_NOT_DIR: i64 = -6i64
-/// `marrow.Files` error: `Files.read` target is not a regular file (for example a directory or device).
+/// `marrow.Files` error: `Files.read` / `Files.read_export` target is not a regular file (for example a directory or device).
 pub const FILES_ERR_NOT_FILE: i64 = -7i64
+/// `marrow.Files` error: `Files.read_export` extension is not in `.png`, `.json`, `.txt`, `.csv` (matches `FILES_EXPORT_ERR_BAD_EXT`).
+pub const FILES_ERR_BAD_EXT: i64 = -8i64
 
 @budget(max_heap_allocs: 0)
 priv fn files_eq_ascii_ci(seg: [u8], stem_len: u64, lit: str) -> bool {
@@ -6097,12 +6102,13 @@ pub fn files_is_valid_rel_path(path: str, allow_empty: bool) -> bool {
 }
 
 /// Service `15` (`abi_vtable.SVC_FILES`, client-only, `.Files`): stateless read-only access
-/// to player-edited files under `<gameDir>/config/<mod_id>/`.
+/// to player-edited files under `<gameDir>/config/<mod_id>/`, plus sandboxed export write,
+/// list, and read-back under `<gameDir>/exports/<mod_id>/`.
 ///
-/// Never provided to `.Server` hooks and denied on dedicated servers. Each call opens,
-/// reads, and closes within the call with no persistent handles, watchers, threads, or
-/// writes, and never creates `<gameDir>/config/<mod_id>/` automatically. Symlinks,
-/// junctions, and reparse points are never followed.
+/// Never provided to `.Server` hooks and denied on dedicated servers. Each list or read
+/// opens, reads, and closes within the call with no persistent handles, watchers, or
+/// threads, and never creates missing directories automatically. Symlinks, junctions, and
+/// reparse points are never followed (for exports, including `exports/` itself).
 pub shareable service Files {
     /// Lists direct regular files and directories in `dir` (`""` is `<gameDir>/config/<mod_id>/`),
     /// sorted deterministically by UTF-8 byte order of `name`. Writes one line per entry as
@@ -6124,4 +6130,23 @@ pub shareable service Files {
     /// `.txt`, and `.csv`. Enforces `4 MiB`/file, `256 MiB` and `4,096` files per mod, and `16`
     /// writes/s. Returns `FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code. Client-only.
     fn write_export(rel_path: str, bytes: [u8]) -> i32
+    /// Lists direct allowlisted regular files (`.png`, `.json`, `.txt`, `.csv`) and subdirectories
+    /// in `dir` (`""` is `<gameDir>/exports/<mod_id>/`), sorted deterministically by UTF-8 byte
+    /// order of `name` using the same `<kind>\t<size>\t<mtime_ms>\t<name>\n` format as `list`.
+    /// Never creates missing directories, refuses symlinks/junctions/reparse points on `exports/`,
+    /// `<mod_id>`, and every segment of `dir`, enforces `dir` depth `<= 32` and the same path
+    /// character rules as `write_export`, and skips links, special files, reserved/unsafe names,
+    /// and non-allowlisted files (including uncommitted `.part` temp files). Copies up to
+    /// `out.len()` bytes and returns the total UTF-8 byte length (even when `out` is smaller or
+    /// empty), `FILES_ERR_NOT_FOUND` (`-1`) if missing, `FILES_ERR_TOO_LARGE` (`-3`) if there are
+    /// more than `FILES_MAX_LIST_ENTRIES` (`1,024`) entries, or another negative `FILES_ERR_*` code.
+    fn list_exports(dir: str, mut out: [u8]) -> i64
+    /// Reads an allowlisted regular file (`.png`, `.json`, `.txt`, `.csv`, non-empty stem) at
+    /// relative `path` under `<gameDir>/exports/<mod_id>/`. Enforces the same path, depth (`<= 32`),
+    /// extension, and symlink/junction/reparse-point rules as `write_export` (including refusing
+    /// links on `exports/` itself). Copies up to `out.len()` bytes and returns the total file byte
+    /// length (even when `out` is smaller or empty), `FILES_ERR_NOT_FOUND` (`-1`) if missing,
+    /// `FILES_ERR_TOO_LARGE` (`-3`) if the file exceeds `FILES_MAX_EXPORT_BYTES` (`4 MiB`),
+    /// `FILES_ERR_BAD_EXT` (`-8`) for disallowed extensions, or another negative `FILES_ERR_*` code.
+    fn read_export(path: str, mut out: [u8]) -> i64
 }

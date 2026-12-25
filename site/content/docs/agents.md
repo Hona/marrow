@@ -48,7 +48,7 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 
 ## Dev events and NDJSON streaming {#dev-events}
 
-Developer-tool mods (such as an in-game agent bridge or a voice-prompted editor reading `marrow.Mic`) can send structured or binary payloads to a local companion with `marrow.Core.dev_emit(tag, payload) -> bool` without polluting `logs/latest.log` or hitting `Core.log`'s 20-lines-per-second limit. `marrow.Files` stays strictly read-only, and `Core.dev_emit` adds no new capability bit.
+Developer-tool mods (such as an in-game agent bridge or a voice-prompted editor reading `marrow.Mic`) can send structured or binary payloads to a local companion with `marrow.Core.dev_emit(tag, payload) -> bool` without polluting `logs/latest.log` or hitting `Core.log`'s 20-lines-per-second limit. `marrow.Files` stays confined to read-only `<gameDir>/config/<mod_id>/` and allowlisted `<gameDir>/exports/<mod_id>/`, and `Core.dev_emit` adds no new capability bit.
 
 - **Strictly behind `--agent`:** When the loopback control server is inactive, `Core.dev_emit` returns `false` immediately with zero heap allocation and zero exposure. Payloads larger than `DEV_EVENT_MAX_PAYLOAD_BYTES` (`16,384` bytes) also return `false` with zero allocation.
 - **Safe in `.AudioTick`:** `Core.dev_emit` is permitted on the steady client audio-tick thread, so mods can emit encoded voice frames even while the render thread is paused.

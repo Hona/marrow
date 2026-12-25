@@ -181,6 +181,7 @@ test "sim_host Files isolates mods, sorts listings, and enforces 1 MiB and 1024-
 priv struct MockFilesState {
     priv payload: Vec<u8>
     priv calls: u32
+    priv denied_errors: u32
     priv max_out_seen: u64
     priv mode: u32 // 0=ok, 1=stamp_flip, 2=size_flip, 3=zero_chunk, 4=err_second, 5=err_first_symlink
 }
@@ -188,7 +189,7 @@ priv struct MockFilesState {
 priv layer MockFilesInvoker(ms: std.sync.Shared<std.sync.Mutex<MockFilesState>>): VtableInvoker {
     fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
         assert svc_id == abi_vtable.SVC_FILES
-        assert op == OP_FILES_LIST || op == OP_FILES_READ
+        assert op == OP_FILES_LIST || op == OP_FILES_READ || op == OP_FILES_LIST_EXPORTS || op == OP_FILES_READ_EXPORT
         assert in_bytes.len() >= 12u64
         assert out_buf.len() <= 65_536u64
         let off: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
@@ -240,6 +241,12 @@ priv layer MockFilesInvoker(ms: std.sync.Shared<std.sync.Mutex<MockFilesState>>)
         }
         (FILES_WIRE_RESP_HDR_BYTES + chunk.len()).to_i32()
     }
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        assert code == abi_vtable.SVC_ERR_DENIED
+        std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| {
+            st.denied_errors += 1u32
+        })
+    }
 }
 
 test "BmodFilesLayer chunks full 1 MiB reads within 64 KiB and rejects mid-chunk changes" {
@@ -252,6 +259,7 @@ test "BmodFilesLayer chunks full 1 MiB reads within 64 KiB and rejects mid-chunk
     let ms: std.sync.Shared<std.sync.Mutex<MockFilesState>> = std.sync.Shared.new_mutex<MockFilesState>(MockFilesState {
         payload: data.clone()
         calls: 0u32
+        denied_errors: 0u32
         max_out_seen: 0u64
         mode: 0u32
     })
@@ -301,6 +309,280 @@ test "BmodFilesLayer chunks full 1 MiB reads within 64 KiB and rejects mid-chunk
             // First-chunk negative status propagates verbatim.
             std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| { st.calls = 0u32; st.mode = 5u32 })
             assert Files.read("link.bin", mut got.view_of_mut()) == FILES_ERR_SYMLINK
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ft_check_export_validators_zero_alloc(dir: str, path: str) -> (bool, i32) {
+    (files_is_valid_export_dir(dir), files_validate_export_path(path))
+}
+
+priv fn ft_make_nested_path(segments: u32, leaf: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i + 1u32 < segments {
+        b.push_str("d/")
+        i += 1u32
+    }
+    b.push_str(leaf)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "export dir and path validators enforce charset, depth, reserved names, and extensions" {
+    assert FILES_ERR_BAD_EXT == FILES_EXPORT_ERR_BAD_EXT.to_i64()
+    assert ft_check_export_validators_zero_alloc("", "notes/a.txt") == (true, FILES_EXPORT_OK)
+    assert ft_check_export_validators_zero_alloc("notes/sub.v1", "a.JSON") == (true, FILES_EXPORT_OK)
+    assert ft_check_export_validators_zero_alloc("notes", "a.PNG") == (true, FILES_EXPORT_OK)
+    assert ft_check_export_validators_zero_alloc("notes", "a.csv") == (true, FILES_EXPORT_OK)
+    assert ft_check_export_validators_zero_alloc("a*b", "a.nc") == (false, FILES_EXPORT_ERR_BAD_EXT)
+
+    let bad_dirs: [str; 19] = [
+        "/", "/a", "a/", "a//b", ".", "..", "../a", "a/../b", "a\\b", "a:b",
+        "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "a.", "a ", "CON",
+    ]
+    let i: u64 = 0u64
+    while i < bad_dirs.len() {
+        assert !files_is_valid_export_dir(bad_dirs[i])
+        i += 1u64
+    }
+    let reserved: [str; 10] = [
+        "CON.txt", "prn.json", "Aux.csv", "nul.png", "COM1.txt",
+        "com9.txt", "LPT1.txt", "lpt9.txt", "conin$.txt", "CONOUT$.txt",
+    ]
+    let ri: u64 = 0u64
+    while ri < reserved.len() {
+        assert !files_is_valid_export_dir(reserved[ri])
+        assert files_validate_export_path(reserved[ri]) == FILES_EXPORT_ERR_BAD_PATH
+        ri += 1u64
+    }
+    let bad_exts: [str; 8] = ["a", "a.nc", "a.exe", "a.sh", ".png", ".json", ".txt", ".marrow-tmp-1.part"]
+    let ei: u64 = 0u64
+    while ei < bad_exts.len() {
+        assert files_validate_export_path(bad_exts[ei]) == FILES_EXPORT_ERR_BAD_EXT
+        ei += 1u64
+    }
+    assert files_validate_export_path("") == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export_path("sub/a.txt ") == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export_path("sub/a.txt.") == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export_path("sub/a\tb.txt") == FILES_EXPORT_ERR_BAD_PATH
+
+    // Depth 32 passes; depth 33 is rejected.
+    let d32: str = ft_make_nested_path(32u32, "a.txt")
+    let d33: str = ft_make_nested_path(33u32, "a.txt")
+    assert files_is_valid_export_dir(d32)
+    assert files_validate_export_path(d32) == FILES_EXPORT_OK
+    assert !files_is_valid_export_dir(d33)
+    assert files_validate_export_path(d33) == FILES_EXPORT_ERR_BAD_PATH
+}
+
+test "sim_host Files.list_exports and read_export round-trip, isolate, sort, and enforce bounds" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+
+    provide { SimHost(s) } {
+        let empty: [u8; 0] = []
+        let buf: [u8; 256] = [0u8; 256]
+
+        // Missing export root and config/ isolation.
+        assert sim_put_file(s, "cfg.txt", "from-config", 10u64)
+        assert Files.list_exports("", mut empty) == FILES_ERR_NOT_FOUND
+        assert Files.read_export("cfg.txt", mut empty) == FILES_ERR_NOT_FOUND
+
+        // Write out of order, overwrite, and verify config/ stays separate.
+        assert Files.write_export("z.csv", "1,2") == FILES_EXPORT_OK
+        assert Files.write_export("notes/b.json", "{}") == FILES_EXPORT_OK
+        assert Files.write_export("notes/sub/p.png", png) == FILES_EXPORT_OK
+        assert Files.write_export("notes/a.txt", "old") == FILES_EXPORT_OK
+        assert Files.write_export("notes/a.txt", "hello") == FILES_EXPORT_OK
+        assert Files.write_export("A.TXT", "hi") == FILES_EXPORT_OK
+        assert Files.write_export("notes/a.nc", "nope") == FILES_EXPORT_ERR_BAD_EXT
+        assert Files.read("notes/a.txt", mut buf) == FILES_ERR_NOT_FOUND
+
+        // File/dir collision parity with ModExportWriter.
+        assert Files.write_export("z.csv/child.txt", "x") == FILES_EXPORT_ERR_NOT_DIR
+        assert Files.write_export("dir.txt/inner.txt", "in") == FILES_EXPORT_OK
+        assert Files.write_export("dir.txt", "clash") == FILES_EXPORT_ERR_NOT_FILE
+
+        // Manually staged disallowed-ext / temp file is skipped in list_exports and rejected by read_export.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.media_extras.exports.push(SimExportFile {
+                owner_slot: 0u32,
+                rel_path: ".marrow-tmp-1.part",
+                bytes: std.bytes.of_str("partial"),
+            })
+            st.media_extras.exports.push(SimExportFile {
+                owner_slot: 0u32,
+                rel_path: "prog.nc",
+                bytes: std.bytes.of_str("G0"),
+            })
+            st.media_extras.exports.push(SimExportFile {
+                owner_slot: 0u32,
+                rel_path: "only_hidden/x.exe",
+                bytes: std.bytes.of_str("MZ"),
+            })
+        })
+
+        // Deterministic UTF-8 byte-order listing ('A' < 'd' < 'n' < 'o' < 'z'), deduped subdirs.
+        let want_root: str = "f\t2\t0\tA.TXT\nd\t0\t0\tdir.txt\nd\t0\t0\tnotes\nd\t0\t0\tonly_hidden\nf\t3\t0\tz.csv\n"
+        assert Files.list_exports("", mut empty) == want_root.len().to_i64()
+        let short: [u8; 7] = [0u8; 7]
+        assert Files.list_exports("", mut short) == want_root.len().to_i64()
+        assert std.bytes.eq(short, "f\t2\t0\tA")
+        let rn: i64 = Files.list_exports("", mut buf)
+        assert rn == want_root.len().to_i64()
+        assert std.bytes.eq(buf[0u64..rn.to_u64()], want_root)
+
+        let want_notes: str = "f\t5\t0\ta.txt\nf\t2\t0\tb.json\nd\t0\t0\tsub\n"
+        let nn: i64 = Files.list_exports("notes", mut buf)
+        assert nn == want_notes.len().to_i64()
+        assert std.bytes.eq(buf[0u64..nn.to_u64()], want_notes)
+        assert Files.list_exports("only_hidden", mut empty) == 0i64
+        assert Files.list_exports("missing", mut empty) == FILES_ERR_NOT_FOUND
+
+        // Read back, probe, short read, and error codes.
+        assert Files.read_export("notes/a.txt", mut empty) == 5i64
+        let r3: [u8; 3] = [0u8; 3]
+        assert Files.read_export("notes/a.txt", mut r3) == 5i64
+        assert std.bytes.eq(r3, "hel")
+        assert Files.read_export("notes/a.txt", mut buf) == 5i64
+        assert std.bytes.eq(buf[0u64..5u64], "hello")
+        assert Files.read_export("notes/sub/p.png", mut buf) == 8i64
+        assert std.bytes.eq(buf[0u64..8u64], png)
+        assert Files.read_export("prog.nc", mut buf) == FILES_ERR_BAD_EXT
+        assert Files.read_export(".marrow-tmp-1.part", mut buf) == FILES_ERR_BAD_EXT
+        assert Files.read_export("notes", mut buf) == FILES_ERR_BAD_EXT
+        assert Files.read_export("dir.txt", mut buf) == FILES_ERR_NOT_FILE
+        assert Files.list_exports("z.csv", mut buf) == FILES_ERR_NOT_DIR
+        assert Files.list_exports("z.csv/x", mut buf) == FILES_ERR_NOT_DIR
+        assert Files.read_export("z.csv/x.txt", mut buf) == FILES_ERR_NOT_DIR
+        assert Files.list_exports("../other", mut buf) == FILES_ERR_BAD_PATH
+        assert Files.list_exports("a*b", mut buf) == FILES_ERR_BAD_PATH
+        assert Files.read_export("../other/a.txt", mut buf) == FILES_ERR_BAD_PATH
+        assert Files.read_export("CON.txt", mut buf) == FILES_ERR_BAD_PATH
+
+        // Cross-mod slot isolation.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+        assert Files.list_exports("", mut empty) == FILES_ERR_NOT_FOUND
+        assert Files.read_export("notes/a.txt", mut empty) == FILES_ERR_NOT_FOUND
+        assert Files.write_export("only2.txt", "two") == FILES_EXPORT_OK
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 0u16 })
+        assert Files.read_export("only2.txt", mut empty) == FILES_ERR_NOT_FOUND
+
+        // Exact 4 MiB round-trip succeeds; 4 MiB + 1 returns FILES_ERR_TOO_LARGE.
+        let exact: Vec<u8> = Vec.filled<u8>(FILES_MAX_EXPORT_BYTES, 0x41u8)
+        assert Files.write_export("big.txt", exact.view_of()) == FILES_EXPORT_OK
+        assert Files.read_export("big.txt", mut empty) == FILES_MAX_EXPORT_BYTES.to_i64()
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.media_extras.exports.push(SimExportFile {
+                owner_slot: 0u32,
+                rel_path: "over.txt",
+                bytes: Vec.filled<u8>(FILES_MAX_EXPORT_BYTES + 1u64, 0x42u8),
+            })
+        })
+        assert Files.read_export("over.txt", mut empty) == FILES_ERR_TOO_LARGE
+
+        // 1,024 entries succeed; 1,025 return FILES_ERR_TOO_LARGE.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_mod_slot = 3u16
+            let fi: u32 = 0u32
+            while fi < FILES_MAX_LIST_ENTRIES {
+                st.media_extras.exports.push(SimExportFile {
+                    owner_slot: 3u32,
+                    rel_path: "f_${fi}.txt",
+                    bytes: Vec.new<u8>(),
+                })
+                fi += 1u32
+            }
+        })
+        assert Files.list_exports("", mut empty) > 0i64
+        assert Files.write_export("overflow.txt", "") == FILES_EXPORT_OK
+        assert Files.list_exports("", mut empty) == FILES_ERR_TOO_LARGE
+
+        // Capability denial via host_caps_mask (e.g. dedicated server / ungranted .Files).
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_mod_slot = 0u16
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_FILES)
+        })
+        assert Files.list_exports("", mut buf) == FILES_ERR_IO
+        assert Files.read_export("notes/a.txt", mut buf) == FILES_ERR_IO
+    }
+}
+
+test "BmodFilesLayer chunks 4 MiB read_export and validates paths before trampoline" {
+    let data: Vec<u8> = Vec.with_capacity<u8>(FILES_MAX_EXPORT_BYTES)
+    let i: u64 = 0u64
+    while i < FILES_MAX_EXPORT_BYTES {
+        data.push(((i * 29u64 + 3u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let ms: std.sync.Shared<std.sync.Mutex<MockFilesState>> = std.sync.Shared.new_mutex<MockFilesState>(MockFilesState {
+        payload: data.clone()
+        calls: 0u32
+        denied_errors: 0u32
+        max_out_seen: 0u64
+        mode: 0u32
+    })
+    defer std.sync.Shared.release_mutex<MockFilesState>(move ms)
+
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64
+        host_ctx: 0u64
+        mod_slot: 1u32
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_FILES
+    }
+    let ctx_denied: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64
+        host_ctx: 0u64
+        mod_slot: 1u32
+        granted_caps: abi_vtable.SVC_BIT_CORE
+    }
+    provide { VtableInvoker = MockFilesInvoker(ms) } {
+        provide { Files = BmodFilesLayer(ctx_denied) } {
+            let empty: [u8; 0] = []
+            assert Files.list_exports("", mut empty) == FILES_ERR_IO
+            assert Files.read_export("a.txt", mut empty) == FILES_ERR_IO
+            let (dc, de): (u32, u32) = std.sync.Shared.with_mutex<MockFilesState, (u32, u32)>(
+                ms,
+                |mut st: MockFilesState| -> (u32, u32) { (st.calls, st.denied_errors) },
+            )
+            assert dc == 0u32 && de == 2u32
+        }
+        provide { Files = BmodFilesLayer(ctx) } {
+            let empty: [u8; 0] = []
+            assert Files.list_exports("../x", mut empty) == FILES_ERR_BAD_PATH
+            assert Files.list_exports("a?b", mut empty) == FILES_ERR_BAD_PATH
+            assert Files.read_export("../x.txt", mut empty) == FILES_ERR_BAD_PATH
+            assert Files.read_export("a.nc", mut empty) == FILES_ERR_BAD_EXT
+            assert Files.read_export(".txt", mut empty) == FILES_ERR_BAD_EXT
+            assert Files.read_export("NUL.txt", mut empty) == FILES_ERR_BAD_PATH
+            assert std.sync.Shared.with_mutex<MockFilesState, u32>(ms, |mut st: MockFilesState| -> u32 { st.calls }) == 0u32
+
+            // Full 4 MiB chunked read_export (ceil(4_194_304 / 65_516) == 65 calls, each <= 64 KiB).
+            let got: Vec<u8> = Vec.filled<u8>(FILES_MAX_EXPORT_BYTES, 0u8)
+            assert Files.read_export("big.txt", mut got.view_of_mut()) == FILES_MAX_EXPORT_BYTES.to_i64()
+            let (calls, max_seen): (u32, u64) = std.sync.Shared.with_mutex<MockFilesState, (u32, u64)>(
+                ms,
+                |mut st: MockFilesState| -> (u32, u64) { (st.calls, st.max_out_seen) },
+            )
+            assert calls == 65u32 && max_seen == 65_536u64
+            assert std.bytes.eq(got.view_of(), data.view_of())
+
+            // Chunked list_exports across > 64 KiB.
+            let list_out: Vec<u8> = Vec.filled<u8>(100_000u64, 0u8)
+            assert Files.list_exports("", mut list_out.view_of_mut()) == FILES_MAX_EXPORT_BYTES.to_i64()
+            assert std.bytes.eq(list_out.view_of(), data.view_of()[0u64..100_000u64])
+
+            // Mid-chunk stamp/size/zero/error -> FILES_ERR_IO; first-chunk symlink -> FILES_ERR_SYMLINK.
+            let m: u32 = 1u32
+            while m <= 4u32 {
+                std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| { st.calls = 0u32; st.mode = m })
+                assert Files.read_export("big.txt", mut got.view_of_mut()) == FILES_ERR_IO
+                m += 1u32
+            }
+            std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| { st.calls = 0u32; st.mode = 5u32 })
+            assert Files.read_export("link.txt", mut got.view_of_mut()) == FILES_ERR_SYMLINK
         }
     }
 }

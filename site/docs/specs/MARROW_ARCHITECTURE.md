@@ -119,7 +119,7 @@ Every mod crosses two capability firewalls:
 
 ## 4. SDK v3 & Append-Only `.bmod` Vtable ABI v4
 
-`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **707** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0xAA5B8362BF05B0E1`):
+`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **709** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x7AF41FACFACFFAD4`):
 
 | ID | Service | Ops | Capability | Side |
 |---:|---|---:|---|---|
@@ -138,7 +138,7 @@ Every mod crosses two capability firewalls:
 | `12` | `MenuWrite` | 8 | `.MenuWrite` | Client |
 | `13` | `Audio` | 7 | `.Audio` | Client |
 | `14` | `Mic` | 5 | `.Mic` | Client |
-| `15` | `Files` | 3 | `.Files` | Client |
+| `15` | `Files` | 5 | `.Files` | Client |
 | `16` | `Cache` | 8 | `.Cache` | Common |
 
 - **No silent defaults:** Service traits have no silent fallback bodies; denied or broken `.bmod` calls fail loudly via `VtableInvoker.on_error`.
