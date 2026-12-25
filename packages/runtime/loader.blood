@@ -6043,11 +6043,11 @@ priv fn svc_dispatch_ui_bytes_aux(
         ui.item(mut ctx, id, stack, r)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_UI_ITEM_EX {
-        let .Some((id, stack, r, tint_rgba, _flags)) = svc_decode_item_ex_req(in_bytes) else {
+        let .Some((id, stack, r, tint_rgba, flags)) = svc_decode_item_ex_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         if (tint_rgba & 0xFFu32) != 0u32 && hp_rect_finite(r) && r.w > 0.0f32 && r.h > 0.0f32 {
-            ui.item(mut ctx, id, stack, r)
+            ui.item_ex(mut ctx, id, stack, r, tint_rgba, flags)
         }
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_UI_REGION {

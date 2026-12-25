@@ -212,3 +212,192 @@ test "pillar_k_pw_camera_matrices_team_and_net_system_message_dispatch" {
         assert svc_dispatch_with_handles(abi_vtable.SVC_NET, abi_vtable.SVC_BIT_NET, fl, 0u64, 1u32, marrow.OP_NET_SEND_SYSTEM_MESSAGE, in_addr, 10u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
     }
 }
+
+priv fn pk_encode_item_ex_req(
+    id: str,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    tint_rgba: u32,
+    flags: u8,
+    pad0: u8,
+    pad1: u16,
+) -> Vec<u8> {
+    let id_b: [u8] = id
+    let iv_b: Vec<u8> = marrow.encode_item_view(stack)
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(28u64 + id_b.len() + iv_b.len())
+    w.push_u32_le(id_b.len().to_u32())
+    let i0: u64 = 0u64
+    while i0 < id_b.len() { w.push_u8(id_b[i0]); i0 += 1u64 }
+    let i1: u64 = 0u64
+    while i1 < iv_b.len() { w.push_u8(iv_b[i1]); i1 += 1u64 }
+    w.push_u32_le(r.x.to_bits())
+    w.push_u32_le(r.y.to_bits())
+    w.push_u32_le(r.w.to_bits())
+    w.push_u32_le(r.h.to_bits())
+    w.push_u32_le(tint_rgba)
+    w.push_u8(flags)
+    w.push_u8(pad0)
+    w.push_u16_le(pad1)
+    w.into_vec()
+}
+
+test "pillar_k_pw_ui_item_ex_hud2d_dispatch_flags_tint_clip_and_validation" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(2048u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        assert in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        while nb.mod_ids.len() <= 1u64 { nb.mod_ids.push("") }
+        nb.mod_ids[1u64] = "extendeddrawers"
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        nu.use_unicode_atlas = false
+        ui.register_item_icon_uv_layer(mut nu, 0xBEEFu64, 0u8, 0u16, 0u16, 1024u16, 1024u16)
+        ui.begin_frame(mut nu, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move nu)
+
+        let ui_svc: u32 = abi_vtable.SVC_UI
+        let ui_cap: u64 = abi_vtable.SVC_BIT_UI
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        let iv: marrow.ItemView = marrow.item_view_empty()
+        iv.id = "minecraft:cobblestone"
+        iv.key = 0xBEEFu64
+        iv.count = 9u32
+        iv.damage = 5u32
+        iv.max_damage = 10u32
+        iv.cooldown01 = 0.25f32
+
+        // 1. Outside HOOK_HUD_PHASE (on_hud_2d / MarrowScreen): push_clip + OP_UI_ITEM_EX with EXACT_SIZE | NO_DECORATIONS | NO_POP.
+        let clip_buf: [u8; 16] = [0u8; 16]
+        assert marrow.encode_rect(mut clip_buf, marrow.rect(12.0f32, 22.0f32, 24.0f32, 20.0f32))
+        sys.SysC.msys_mem_write(in_addr, clip_buf)
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_PUSH_CLIP, in_addr, 16u32, out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+
+        let all_fl: u8 = marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS | marrow.UI_ITEM_FLAG_NO_POP
+        let req_ok: Vec<u8> = pk_encode_item_ex_req("preview", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32), 0x55AA_FF80u32, all_fl, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, req_ok.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, req_ok.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_POP_CLIP, in_addr, 0u32, out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+
+        let u1: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.assemble_layers_48(mut u1)
+        assert u1.inst_count_48 == 1u32
+        let raw1: [u8] = u1.inst_bytes_48.view_of()
+        assert raw1[31u64] == ui.FLAG_ITEM_TEX
+        assert wire.get_f32_le(raw1, 0u64) == 10.0f32
+        assert wire.get_f32_le(raw1, 4u64) == 20.0f32
+        assert wire.get_f32_le(raw1, 8u64) == 32.0f32
+        assert wire.get_f32_le(raw1, 12u64) == 32.0f32
+        assert wire.get_u32_le(raw1, 24u64) == ui.pack_rgba_le(0x55AA_FF80u32)
+        assert wire.get_u16_le(raw1, 40u64) == 12u16
+        assert wire.get_u16_le(raw1, 42u64) == 22u16
+        assert wire.get_u16_le(raw1, 44u64) == 36u16
+        assert wire.get_u16_le(raw1, 46u64) == 42u16
+        assert u1.nodes.len() == 1u64
+        assert u1.nodes[0u64].id == "mod:extendeddrawers/preview"
+        ui.begin_frame(mut u1, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move u1)
+
+        // 2. flags = 0 keeps the 16x16 clamp and decorations while still applying tint_rgba.
+        let req_clamped: Vec<u8> = pk_encode_item_ex_req("clamped", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32), 0xFF00_00C0u32, 0u8, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, req_clamped.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, req_clamped.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+
+        let u2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.assemble_layers_48(mut u2)
+        assert u2.inst_count_48 > 1u32
+        let raw2: [u8] = u2.inst_bytes_48.view_of()
+        assert raw2[31u64] == ui.FLAG_ITEM_TEX
+        assert wire.get_f32_le(raw2, 0u64) == 18.0f32
+        assert wire.get_f32_le(raw2, 4u64) == 28.0f32
+        assert wire.get_f32_le(raw2, 8u64) == 16.0f32
+        assert wire.get_f32_le(raw2, 12u64) == 16.0f32
+        assert wire.get_u32_le(raw2, 24u64) == ui.pack_rgba_le(0xFF00_00C0u32)
+        ui.begin_frame(mut u2, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move u2)
+
+        // 3. OP_UI_ITEM remains 16x16 centered and untinted.
+        let req_item: Vec<u8> = test_encode_item_rect_req("plain", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32))
+        sys.SysC.msys_mem_write(in_addr, req_item.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM, in_addr, req_item.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+
+        let u3: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.assemble_layers_48(mut u3)
+        let raw3: [u8] = u3.inst_bytes_48.view_of()
+        assert raw3[31u64] == ui.FLAG_ITEM_TEX
+        assert wire.get_f32_le(raw3, 0u64) == 18.0f32 && wire.get_f32_le(raw3, 4u64) == 28.0f32
+        assert wire.get_f32_le(raw3, 8u64) == 16.0f32 && wire.get_f32_le(raw3, 12u64) == 16.0f32
+        assert wire.get_u32_le(raw3, 24u64) == ui.pack_rgba_le(0xFFFF_FFFFu32)
+        ui.begin_frame(mut u3, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move u3)
+
+        // 4. Validation: unknown flags, non-zero padding, truncated/trailing bytes -> SVC_ERR_BAD_ARG.
+        let r_bad_fl: Vec<u8> = pk_encode_item_ex_req("x", iv, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0x08u8, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_bad_fl.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_bad_fl.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let r_bad_p0: Vec<u8> = pk_encode_item_ex_req("x", iv, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0u8, 1u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_bad_p0.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_bad_p0.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let r_bad_p1: Vec<u8> = pk_encode_item_ex_req("x", iv, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0u8, 0u8, 1u16)
+        sys.SysC.msys_mem_write(in_addr, r_bad_p1.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_bad_p1.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        sys.SysC.msys_mem_write(in_addr, req_ok.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, (req_ok.len() - 1u64).to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, (req_ok.len() + 1u64).to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Zero alpha, non-finite rects, and non-positive rects emit nothing and record no node.
+        let nan: f32 = 0.0f32 / 0.0f32
+        let inf: f32 = 1.0f32 / 0.0f32
+        let r_a0: Vec<u8> = pk_encode_item_ex_req("a0", iv, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FF00u32, all_fl, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_a0.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_a0.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+        let r_nan: Vec<u8> = pk_encode_item_ex_req("nan", iv, marrow.rect(nan, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, all_fl, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_nan.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_nan.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+        let r_inf: Vec<u8> = pk_encode_item_ex_req("inf", iv, marrow.rect(0.0f32, 0.0f32, inf, 32.0f32), 0xFFFF_FFFFu32, all_fl, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_inf.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_inf.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+        let r_zw: Vec<u8> = pk_encode_item_ex_req("zw", iv, marrow.rect(0.0f32, 0.0f32, 0.0f32, 32.0f32), 0xFFFF_FFFFu32, all_fl, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_zw.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_zw.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+        let r_nh: Vec<u8> = pk_encode_item_ex_req("nh", iv, marrow.rect(0.0f32, 0.0f32, 32.0f32, -2.0f32), 0xFFFF_FFFFu32, all_fl, 0u8, 0u16)
+        sys.SysC.msys_mem_write(in_addr, r_nh.view_of())
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, r_nh.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_OK
+
+        // Missing cap -> DENIED; no UiContext outside HOOK_HUD_PHASE -> UNSUPPORTED; .Server hook -> DENIED.
+        sys.SysC.msys_mem_write(in_addr, req_ok.view_of())
+        assert svc_dispatch_with_handles(ui_svc, 0u64, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, req_ok.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, req_ok.len().to_u32(), out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_UNSUPPORTED
+
+        let bsrv: HostBridge = rt_slot_take<HostBridge>(bh)
+        bsrv.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move bsrv)
+        assert svc_dispatch_with_handles(ui_svc, ui_cap, fl, 0u64, 1u32, marrow.OP_UI_ITEM_EX, in_addr, req_ok.len().to_u32(), out_addr, 0u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let u4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.assemble_layers_48(mut u4)
+        assert u4.inst_count_48 == 0u32
+        assert u4.nodes.len() == 0u64
+        rt_slot_put<ui.UiContext>(uh, move u4)
+    }
+}

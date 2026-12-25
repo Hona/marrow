@@ -2116,6 +2116,31 @@ priv fn draw_rich_text_styled(
     let _: u64 = draw_rich_text_wrapped(mut ctx, rich, x, y, scale, default_rgba, drop_shadow, base_bold, base_italic, 0.0f32)
 }
 
+priv fn draw_durability_bar_scaled(mut ctx: UiContext, icon_rect: marrow.Rect, durability01: f32) {
+    if !std.f32.is_finite(durability01) || durability01 < 0.0f32 || durability01 >= 1.0f32 {
+        return
+    }
+    let sr: marrow.Rect = snap_rect(icon_rect)
+    if sr.w <= 4.0f32 || sr.h < 6.0f32 {
+        return
+    }
+    let sx: f32 = sr.w / 16.0f32
+    let sy: f32 = sr.h / 16.0f32
+    let bx: f32 = snap_px(sr.x + 2.0f32 * sx)
+    let by: f32 = snap_px(sr.y + 13.0f32 * sy)
+    let bw: f32 = snap_px(DURABILITY_BAR_W * sx)
+    let bg_h: f32 = max_f32(snap_px(2.0f32 * sy), 1.0f32)
+    let fg_h: f32 = max_f32(snap_px(sy), 1.0f32)
+    if !(bw > 0.0f32) {
+        return
+    }
+    rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: bw, h: bg_h }, COLOR_DURABILITY_BG, 0u8)
+    let fw: f32 = math.clamp_f32(std.f32.round(bw * math.clamp01(durability01)), 0.0f32, bw)
+    if fw > 0.0f32 {
+        rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: fw, h: fg_h }, durability_bar_color(durability01), 0u8)
+    }
+}
+
 priv fn draw_item_contents(
     mut ctx: UiContext,
     item_key: u64,
@@ -2125,7 +2150,7 @@ priv fn draw_item_contents(
     r: marrow.Rect,
     inner: marrow.Rect,
 ) {
-    draw_item_contents_ex(mut ctx, item_key, amount, durability01, cooldown01, r, inner, false)
+    draw_item_contents_ex(mut ctx, item_key, amount, durability01, cooldown01, r, inner, false, COLOR_WHITE, true, false)
 }
 
 priv fn draw_item_contents_ex(
@@ -2137,6 +2162,9 @@ priv fn draw_item_contents_ex(
     r: marrow.Rect,
     inner: marrow.Rect,
     glint: bool,
+    tint_rgba: u32,
+    draw_decorations: bool,
+    scale_decorations: bool,
 ) {
     if !is_valid_rect(r) {
         return
@@ -2144,25 +2172,43 @@ priv fn draw_item_contents_ex(
     let inner_ok: bool = is_valid_rect(inner)
     if item_key != 0u64 {
         if inner_ok {
-            let _: bool = draw_item_icon_uv_layer_ex(mut ctx, item_key, COLOR_WHITE, inner, glint)
+            let _: bool = draw_item_icon_uv_layer_ex(mut ctx, item_key, tint_rgba, inner, glint)
         } else if lookup_item_icon_uv_layer(ctx, item_key) is .None && ctx.icon_slots.lookup(item_key) is .None {
             if ctx.missing_icon_set.insert(item_key) {
                 ctx.missing_icons.push(item_key)
             }
         }
 
-        draw_durability_bar(mut ctx, r, durability01)
+        if !draw_decorations {
+            return
+        }
+
+        if scale_decorations && inner_ok {
+            draw_durability_bar_scaled(mut ctx, inner, durability01)
+        } else {
+            draw_durability_bar(mut ctx, r, durability01)
+        }
 
         if amount > 1i64 || amount < 0i64 {
             let badge: str = format_item_count(amount)
-            let bscale: f32 = 1.0f32
-            let badge_w: f32 = measure_text_ctx(ctx, badge, bscale)
-            let ix: f32 = std.f32.floor(r.x + (r.w - 16.0f32) * 0.5f32)
-            let iy: f32 = std.f32.floor(r.y + (r.h - 16.0f32) * 0.5f32)
-            let bx: f32 = snap_px(if r.w >= 16.0f32 { ix + 19.0f32 - 2.0f32 - badge_w } else { r.x + r.w - badge_w - 1.0f32 })
-            let by: f32 = snap_px(if r.h >= 16.0f32 { iy + 9.0f32 } else { r.y + r.h - FONT_LINE_H })
-            draw_text_raw(mut ctx, badge, bx + bscale, by + bscale, bscale, mc_shadow_color(COLOR_WHITE))
-            draw_text_raw(mut ctx, badge, bx, by, bscale, COLOR_WHITE)
+            if scale_decorations && inner_ok {
+                let bscale: f32 = min_f32(inner.w, inner.h) / 16.0f32
+                if std.f32.is_finite(bscale) && bscale > 0.0f32 {
+                    let badge_w: f32 = measure_text_ctx(ctx, badge, bscale)
+                    let bx: f32 = inner.x + inner.w + bscale - badge_w
+                    let by: f32 = inner.y + inner.h - 7.0f32 * bscale
+                    draw_text_shadow(mut ctx, badge, bx, by, bscale, COLOR_WHITE)
+                }
+            } else {
+                let bscale: f32 = 1.0f32
+                let badge_w: f32 = measure_text_ctx(ctx, badge, bscale)
+                let ix: f32 = std.f32.floor(r.x + (r.w - 16.0f32) * 0.5f32)
+                let iy: f32 = std.f32.floor(r.y + (r.h - 16.0f32) * 0.5f32)
+                let bx: f32 = snap_px(if r.w >= 16.0f32 { ix + 19.0f32 - 2.0f32 - badge_w } else { r.x + r.w - badge_w - 1.0f32 })
+                let by: f32 = snap_px(if r.h >= 16.0f32 { iy + 9.0f32 } else { r.y + r.h - FONT_LINE_H })
+                draw_text_raw(mut ctx, badge, bx + bscale, by + bscale, bscale, mc_shadow_color(COLOR_WHITE))
+                draw_text_raw(mut ctx, badge, bx, by, bscale, COLOR_WHITE)
+            }
         }
 
         if std.f32.is_finite(cooldown01) && cooldown01 > 0.0f32 && inner_ok {

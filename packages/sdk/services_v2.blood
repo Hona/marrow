@@ -1592,11 +1592,14 @@ pub shareable service Ui {
     /// Pops the innermost 2D transform pushed by `Ui.push_pose` in the current mod slot's
     /// `HOOK_HUD_PHASE` dispatch. No-op when no pose is open or outside `HOOK_HUD_PHASE`.
     fn pop_pose()
-    /// Draws an item stack inside `r` during `HOOK_HUD_PHASE` (`MHP1`) with an explicit
-    /// `0xRRGGBBAA` `tint_rgba` (including alpha translucency such as `0.5`) and `UI_ITEM_FLAG_*`
-    /// (`EXACT_SIZE` to bypass the `>= 18x18 -> 16x16` slot clamp, `NO_DECORATIONS`, `NO_POP`).
-    /// Outside `HOOK_HUD_PHASE`, falls back to `Ui.item` when a `UiContext` is active and alpha is
-    /// non-zero. Client-only; denied on `.Server` hooks.
+    /// Draws an item stack inside `r` with an explicit `0xRRGGBBAA` `tint_rgba` (including alpha
+    /// translucency such as `0.5`) and `UI_ITEM_FLAG_*` (`EXACT_SIZE` to scale the icon and any
+    /// enabled decorations to `r.w x r.h` without the `>= 18x18 -> 16x16` slot clamp,
+    /// `NO_DECORATIONS`, `NO_POP`). Works in both `HOOK_HUD_PHASE` (`MHP1`) and `HOOK_HUD_2D` /
+    /// `MarrowScreen` (`ui48`, pixel-snapped to `r` and clipped by the active `Ui.push_clip`
+    /// rectangle; `NO_POP` is a no-op there because `ui48` never applies the pickup `popTime`
+    /// squeeze). `tint_rgba` tints the item icon only; zero alpha, unknown flag bits, and
+    /// non-finite or non-positive rects emit nothing. Client-only; denied on `.Server` hooks.
     fn item_ex(id: str, stack: ItemView, r: Rect, tint_rgba: u32, flags: u8)
     /// Replaces, appends, or clears component-bearing variant `ItemStack`s and an optional dynamic
     /// icon on a Marrow-registered `CreativeModeTab` owned by the calling mod (matching `mod_id` or
