@@ -477,6 +477,8 @@ pub struct SimWorldOpsState {
     pub block_shapes: Map<u64, Vec<BlockShapeBox>>
     /// Recorded accepted `(player_id, kind)` calls to `WorldWrite.open_vanilla_menu`.
     pub opened_vanilla_menus: Vec<(u32, u8)>
+    /// Simulated entity-control, SNBT snapshot, BE extra-tick, and break-speed state.
+    pub entity_ctrl: SimEntityControlState
 }
 
 /// Constructs an empty `SimWorldOpsState`.
@@ -497,6 +499,7 @@ pub fn SimWorldOpsState.new() -> SimWorldOpsState {
         item_defaults: Map.new<u64, SimItemDefaultComponents>(),
         block_shapes: Map.new<u64, Vec<BlockShapeBox>>(),
         opened_vanilla_menus: Vec.new<(u32, u8)>(),
+        entity_ctrl: SimEntityControlState.new(),
     }
 }
 
@@ -650,6 +653,8 @@ pub fn sim_spawn_entity_nbt_locked(mut st: SimState, dim: i32, pos: Vec3d, type_
         type_hash: type_hash,
         snbt: snbt.clone(),
     })
+    let stored: str = if snbt.len() == 0u64 { "{}" } else { snbt.clone() }
+    let _ = st.world_ops.entity_ctrl.entity_nbt.insert(id.bits, move stored)
     id
 }
 

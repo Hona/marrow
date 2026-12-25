@@ -1,0 +1,86 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ec_zero_alloc_probe() -> bool {
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 11u64 }
+    if !entity_save_nbt_args_ok(eid, ENTITY_SAVE_FLAGS_MASK) { return false }
+    if entity_save_nbt_args_ok(ai.ENTITY_NULL, 0u32) { return false }
+    if entity_save_nbt_args_ok(eid, 1u32 << 5u32) { return false }
+    if !entity_set_flags_args_ok(eid, ENT_CTRL_NO_AI | ENT_CTRL_HIDE_BOSS_BAR, ENT_CTRL_SILENT) { return false }
+    if entity_set_flags_args_ok(eid, ENT_CTRL_NO_AI, ENT_CTRL_NO_AI) { return false }
+    if entity_set_flags_args_ok(eid, 1u32 << 4u32, 0u32) { return false }
+    if !break_speed_mult_args_ok(eid, 0.0f32) || !break_speed_mult_args_ok(eid, 10000.0f32) { return false }
+    if break_speed_mult_args_ok(eid, -1.0f32) || break_speed_mult_args_ok(ai.ENTITY_NULL, 1.0f32) { return false }
+    if trait_stat_default(TRAIT_STAT_MOB_DETECT_RANGE_MULT) != 1.0f32 { return false }
+    if trait_stat_default(TRAIT_STAT_BREAK_SPEED_MULT) != 1.0f32 { return false }
+    let ev: EventContext = entity_event_context(
+        ENTITY_EVENT_ITEM_IN_FLUID, eid, ITEM_FLUID_FLAG_LAVA | ITEM_FLUID_FLAG_SOURCE, 0i32, 1i32, -60i32, 2i32, 0u32)
+    entity_event_kind(ev) == ENTITY_EVENT_ITEM_IN_FLUID
+        && entity_event_fluid_flags(ev) == (ITEM_FLUID_FLAG_LAVA | ITEM_FLUID_FLAG_SOURCE)
+}
+
+test "pillar_p_pr3_constants_and_zero_alloc" {
+    assert CRAFT_KIND_SMITHING == 3u32
+    assert CRAFT_KIND_FUEL_CONSUME == 4u32
+    assert BE_FLAG_HAS_TICKER == (1u32 << 2u32)
+    assert ED_FLAG_NO_AI == (1u32 << 20u32)
+    assert ED_FLAG_NO_GRAVITY == (1u32 << 21u32)
+    assert ED_FLAG_SILENT == (1u32 << 22u32)
+    assert TRAIT_PHASE_WALLS == (1u32 << 19u32)
+    assert TRAIT_NO_AIR_MINE_PENALTY == (1u32 << 20u32)
+    assert TRAIT_MASK == ((1u32 << 21u32) - 1u32)
+    assert TRAIT_STAT_MOB_DETECT_RANGE_MULT == 12u16
+    assert TRAIT_STAT_BREAK_SPEED_MULT == 13u16
+    assert TRAIT_STAT_MAX == 13u16
+    assert content.MITX_FLAG_DYNAMIC_FUEL == (1u32 << 19u32)
+    assert content.MITX_FLAG_ITEM_ENTITY_FLUID_EVENT == (1u32 << 20u32)
+    assert content.BAR_FLAG_SECONDARY_ROW == (1u8 << 3u8)
+    assert content.ITEM_DISPLAY_VERSION_V2 == 2u16
+    assert ec_zero_alloc_probe()
+}
+
+test "pillar_p_pr3_simhost_entity_control_roundtrip" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let sheep_h: u64 = std.hash.xxh64("minecraft:sheep", 0u64)
+    let player: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+    let decoy: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+    let bi: BlockEntityInfo = block_entity_info_empty()
+    bi.kind = BE_KIND_FURNACE
+    bi.flags = BE_FLAG_HAS_TICKER
+    sim_set_block_entity_info(s, 0i32, 3i32, -60i32, 4i32, bi, "")
+
+    provide { SimHost(s) } {
+        let mob: ai.EntityId = WorldWrite.spawn_entity_nbt(0i32, Vec3d { x: 0.0f64, y: -60.0f64, z: 0.0f64 }, sheep_h, "{Color:14b}")
+        assert !ai.EntityId.is_null(mob)
+        let probe: [u8; 0] = []
+        assert WorldRead.entity_save_nbt(mob, ENTITY_SAVE_STRIP_UUID, mut probe) == 11i64
+        let buf: [u8; 32] = [0u8; 32]
+        let n: i64 = WorldRead.entity_save_nbt(mob, ENTITY_SAVE_STRIP_UUID | ENTITY_SAVE_STRIP_POS, mut buf)
+        assert n == 11i64
+        assert std.bytes.eq(buf[0u64..11u64], "{Color:14b}")
+        assert WorldRead.entity_save_nbt(mob, 0xFFu32, mut buf) == -1i64
+        assert WorldRead.entity_save_nbt(decoy, 0u32, mut buf) == -1i64
+
+        assert WorldWrite.tick_block_entity(0i32, 3i32, -60i32, 4i32, 500u16) == 256u16
+        assert WorldWrite.tick_block_entity(0i32, 9i32, -60i32, 9i32, 10u16) == 0u16
+
+        assert WorldWrite.entity_set_flags(mob, ENT_CTRL_NO_AI | ENT_CTRL_NO_GRAVITY, 0u32)
+        assert !WorldWrite.entity_set_flags(mob, ENT_CTRL_NO_AI, ENT_CTRL_NO_AI)
+        assert WorldWrite.entity_set_target(mob, decoy, player, 100u32)
+        assert !WorldWrite.entity_set_target(mob, mob, ai.ENTITY_NULL, 0u32)
+        assert WorldWrite.entity_set_air_supply(player, 500i32)
+        assert WorldWrite.player_set_break_speed_mult(player, 0i32, 1i32, -60i32, 2i32, 10000.0f32)
+        assert !WorldWrite.player_set_break_speed_mult(player, 0i32, 1i32, -60i32, 2i32, -2.0f32)
+        assert WorldWrite.entity_set_traits(player, TRAIT_PHASE_WALLS | TRAIT_NO_AIR_MINE_PENALTY, 0u32, 0i16, 0i16)
+        assert WorldWrite.entity_set_trait_scalar(player, TRAIT_STAT_MOB_DETECT_RANGE_MULT, 0.5f32)
+        assert WorldWrite.entity_set_trait_scalar(player, TRAIT_STAT_BREAK_SPEED_MULT, 0.1f32)
+    }
+
+    let cleared: u32 = std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        assert st.world_ops.entity_ctrl.air_supply.lookup(player.bits) == .Some(300i32)
+        assert st.world_ops.entity_ctrl.be_extra_ticks.len() == 1u64
+        sim_entity_control_clear_slot_locked(mut st, 0u32)
+    })
+    assert cleared == 3u32
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

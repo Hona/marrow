@@ -104,6 +104,12 @@ pub const ED_FLAG_SHEARABLE: u32 = 1u32 << 17u32
 pub const ED_FLAG_IS_ANIMAL: u32 = 1u32 << 18u32
 /// `EntityDetails.flags` bit 19: `entity instanceof AbstractMinecart`.
 pub const ED_FLAG_IS_MINECART: u32 = 1u32 << 19u32
+/// `EntityDetails.flags` bit 20: entity is a `Mob` with `Mob.isNoAi() == true`.
+pub const ED_FLAG_NO_AI: u32 = 1u32 << 20u32
+/// `EntityDetails.flags` bit 21: `Entity.isNoGravity() == true`.
+pub const ED_FLAG_NO_GRAVITY: u32 = 1u32 << 21u32
+/// `EntityDetails.flags` bit 22: `Entity.isSilent() == true`.
+pub const ED_FLAG_SILENT: u32 = 1u32 << 22u32
 /// Sentinel value (`0xFF`) for absent `EntityDetails.collar_color` or `item_rotation`.
 pub const ED_NONE_U8: u8 = 0xFFu8
 /// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).

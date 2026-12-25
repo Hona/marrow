@@ -1,0 +1,100 @@
+namespace runtime
+
+test "pillar_p_pr3_entity_control_dispatch_denial_and_slot_clear" {
+    provide { sys.SysC, RtC } {
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+        let pid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 7u64 }
+        let _ = b.sim.world_ops.entity_ctrl.entity_nbt.insert(eid.bits, "{id:\"minecraft:sheep\",Color:14b}")
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+
+        // 1. OP_WR_ENTITY_SAVE_NBT probe + read
+        let r_save: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut r_save, 0u64, eid.bits)
+        wire.put_u32_le(mut r_save, 8u64, marrow.ENTITY_SAVE_STRIP_UUID)
+        wire.put_u32_le(mut r_save, 12u64, 64u32)
+        let rc_s: i32 = rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ENTITY_SAVE_NBT, r_save, out_addr, 128u32)
+        assert rc_s == 40i32
+        let ob: [u8; 64] = [0u8; 64]
+        sys.SysC.msys_mem_copy(out_addr, mut ob)
+        assert wire.get_i64_le(ob, 0u64) == 32i64
+        assert std.bytes.eq(ob[8u64..40u64], "{id:\"minecraft:sheep\",Color:14b}")
+
+        // 2. OP_WW_ENTITY_SET_FLAGS + target + air + break_speed_mult on slot 3
+        let r_fl: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut r_fl, 0u64, eid.bits)
+        wire.put_u32_le(mut r_fl, 8u64, marrow.ENT_CTRL_NO_AI | marrow.ENT_CTRL_HIDE_BOSS_BAR)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_fl, out_addr, 16u32) == 1i32
+
+        let r_tg: [u8; 28] = [0u8; 28]
+        wire.put_u64_le(mut r_tg, 0u64, eid.bits)
+        wire.put_u64_le(mut r_tg, 16u64, pid.bits)
+        wire.put_u32_le(mut r_tg, 24u64, 100u32)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_TARGET, r_tg, out_addr, 16u32) == 1i32
+
+        let r_air: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut r_air, 0u64, pid.bits)
+        wire.put_i32_le(mut r_air, 8u64, 250i32)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_AIR_SUPPLY, r_air, out_addr, 16u32) == 1i32
+
+        let r_bs: [u8; 28] = [0u8; 28]
+        wire.put_u64_le(mut r_bs, 0u64, pid.bits)
+        wire.put_i32_le(mut r_bs, 12u64, 1i32)
+        wire.put_i32_le(mut r_bs, 16u64, -60i32)
+        wire.put_i32_le(mut r_bs, 20u64, 2i32)
+        wire.put_u32_le(mut r_bs, 24u64, 5.0f32.to_bits())
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT, r_bs, out_addr, 16u32) == 1i32
+
+        let r_tb: [u8; 20] = [0u8; 20]
+        wire.put_u16_le(mut r_tb, 16u64, 10u16)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_TICK_BLOCK_ENTITY, r_tb, out_addr, 16u32) == 2i32
+
+        // Bad arg checks
+        wire.put_u32_le(mut r_fl, 12u64, marrow.ENT_CTRL_NO_AI)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_fl, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u16_le(mut r_tb, 18u64, 1u16)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_TICK_BLOCK_ENTITY, r_tb, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 3. Slot 3 is marked in wearables.active_server and cleared cleanly on rt_wearables_clear_slot
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert (sl[0u64].wearables.active_server[0u64] & (1u64 << 3u64)) != 0u64
+            rt_wearables_clear_slot(mut sl[0u64], 3u32)
+            assert (sl[0u64].wearables.pending_clear_server[0u64] & (1u64 << 3u64)) != 0u64
+            assert sl[0u64].sim.world_ops.entity_ctrl.flags.len() == 0u64
+            assert sl[0u64].sim.world_ops.entity_ctrl.target_ignores.len() == 0u64
+            assert sl[0u64].sim.world_ops.entity_ctrl.break_speeds.len() == 0u64
+            // Switch to live client hook to verify server-only denial
+            sl[0u64].is_headless_sim = false
+            sl[0u64].frame_addr = 0x1000u64
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ENTITY_SAVE_NBT, r_save, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_AIR_SUPPLY, r_air, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT, r_bs, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "pillar_p_pr3_entity_event_item_in_fluid_frame_decode" {
+    let fb: [u8; 4096] = [0u8; 4096]
+    let ih: u64 = std.hash.xxh64("jdt:polymorphic_catalyst", 0u64)
+    let eid: u64 = (1u64 << 32u64) | 99u64
+    wire.put_u32_le(mut fb, wire.HF_INTERACT_FLAGS, marrow.ENTITY_EVENT_ITEM_IN_FLUID << 24u32)
+    wire.put_u64_le(mut fb, wire.HF_COMBAT_LOOT_TARGET, eid)
+    wire.put_u64_le(mut fb, wire.HF_COMBAT_LOOT_HASH, ih)
+    wire.put_u32_le(mut fb, wire.HF_TARGET_BLOCK_ID, marrow.ITEM_FLUID_FLAG_WATER | marrow.ITEM_FLUID_FLAG_SOURCE)
+    wire.put_i32_le(mut fb, wire.HF_DIMENSION_ID, 0i32)
+    let .Some(ctx) = rt_entity_event_from_frame(fb) else { assert false; return }
+    assert marrow.entity_event_kind(ctx) == marrow.ENTITY_EVENT_ITEM_IN_FLUID
+    assert marrow.entity_event_entity(ctx).bits == eid
+    assert marrow.entity_event_fluid_flags(ctx) == (marrow.ITEM_FLUID_FLAG_WATER | marrow.ITEM_FLUID_FLAG_SOURCE)
+    assert ctx.item_hash == ih
+}

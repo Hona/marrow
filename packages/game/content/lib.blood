@@ -240,8 +240,10 @@ pub const CONTENT_FLAG_ITEM_DISPLAY: u32 = 1u32 << 9u32
 /// Little-endian 4-byte magic word (`"MITD"`, `0x4454494D`) starting the optional item-display table.
 pub const ITEM_DISPLAY_MAGIC: u32 = 0x4454494Du32
 
-/// Binary format version of the optional trailing `MITD` item-display table (`1`).
+/// Base binary format version of the optional trailing `MITD` item-display table (`1`).
 pub const ITEM_DISPLAY_VERSION: u16 = 1u16
+/// Extended binary format version of the optional trailing `MITD` item-display table (`2`, supports `BAR_FLAG_SECONDARY_ROW`).
+pub const ITEM_DISPLAY_VERSION_V2: u16 = 2u16
 
 /// Fixed header size in bytes of the optional trailing `MITD` item-display table (`16` bytes).
 pub const ITEM_DISPLAY_HEADER_BYTES: u64 = 16u64

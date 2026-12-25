@@ -7065,6 +7065,25 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         res.0
     }
+    fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 {
+        let want: u64 = if out.len() < ENTITY_SAVE_SNBT_MAX_BYTES { out.len() } else { ENTITY_SAVE_SNBT_MAX_BYTES }
+        let res: (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(
+            s, |mut st: SimState| -> (i64, Vec<u8>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (-1i64, Vec.new<u8>())
+                }
+                let tmp: Vec<u8> = Vec.filled<u8>(want, 0u8)
+                let tm: [u8] = tmp.view_of_mut()
+                let total: i64 = sim_entity_save_nbt_locked(st, entity, flags, mut tm)
+                (total, move tmp)
+            })
+        if res.0 < 0i64 { return -1i64 }
+        let tot: u64 = res.0.to_u64()
+        let n: u64 = if tot < want { tot } else { want }
+        let i: u64 = 0u64
+        while i < n { out[i] = res.1[i]; i += 1u64 }
+        res.0
+    }
     fn match_stonecutting(dim: i32, item_hash: u64, meta_id: u32, start: u32, mut out: [StackHandle]) -> u32 {
         let _d: i32 = dim
         let want: u64 = if out.len() < MATCH_STONECUTTING_MAX_OUT { out.len() } else { MATCH_STONECUTTING_MAX_OUT }
@@ -10159,6 +10178,39 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
             let slot: u32 = st.active_mod_slot.to_u32()
             sim_set_block_shape_locked(mut st.block_policy, slot, dim, x, y, z, channel_mask, boxes, pick_item_hash)
+        })
+    }
+    fn tick_block_entity(dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16 {
+        std.sync.Shared.with_mutex<SimState, u16>(s, |mut st: SimState| -> u16 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return 0u16 }
+            sim_tick_block_entity_locked(mut st, dim, x, y, z, extra_ticks)
+        })
+    }
+    fn entity_set_flags(entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_entity_set_flags_locked(mut st, slot, entity, set_mask, clear_mask)
+        })
+    }
+    fn entity_set_target(entity: ai.EntityId, target: ai.EntityId, ignore_entity: ai.EntityId, ignore_ticks: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_entity_set_target_locked(mut st, slot, entity, target, ignore_entity, ignore_ticks)
+        })
+    }
+    fn entity_set_air_supply(entity: ai.EntityId, air_ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_set_air_supply_locked(mut st, entity, air_ticks)
+        })
+    }
+    fn player_set_break_speed_mult(player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_player_set_break_speed_mult_locked(mut st, slot, player, dim, x, y, z, mult)
         })
     }
 

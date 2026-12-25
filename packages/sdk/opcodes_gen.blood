@@ -955,6 +955,8 @@ pub const OP_WR_BLOCK_POSSIBLE_PROPS: u32 = 0x079Fu32
 pub const OP_WR_ANIMAL_CAN_BREED_WITH: u32 = 0x07A0u32
 /// Generated SDK vtable opcode for `OP_WR_BLOCK_ENTITIES`.
 pub const OP_WR_BLOCK_ENTITIES: u32 = 0x07A1u32
+/// Generated SDK vtable opcode for `OP_WR_ENTITY_SAVE_NBT`.
+pub const OP_WR_ENTITY_SAVE_NBT: u32 = 0x07A2u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1251,6 +1253,16 @@ pub const OP_WW_ANIMAL_SET_IN_LOVE: u32 = 0x0892u32
 pub const OP_WW_EXPLOSION_TARGETS: u32 = 0x0893u32
 /// Generated SDK vtable opcode for `OP_WW_EXPLOSION_REMOVE`.
 pub const OP_WW_EXPLOSION_REMOVE: u32 = 0x0894u32
+/// Generated SDK vtable opcode for `OP_WW_TICK_BLOCK_ENTITY`.
+pub const OP_WW_TICK_BLOCK_ENTITY: u32 = 0x0895u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_FLAGS`.
+pub const OP_WW_ENTITY_SET_FLAGS: u32 = 0x0896u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_TARGET`.
+pub const OP_WW_ENTITY_SET_TARGET: u32 = 0x0897u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_AIR_SUPPLY`.
+pub const OP_WW_ENTITY_SET_AIR_SUPPLY: u32 = 0x0898u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_SET_BREAK_SPEED_MULT`.
+pub const OP_WW_PLAYER_SET_BREAK_SPEED_MULT: u32 = 0x0899u32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1395,17 +1407,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 692u32
+pub const SDK_OP_COUNT: u32 = 698u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x861DD81587EEE901u64
+pub const SDK_SCHEMA_HASH: u64 = 0xCF022E7E8374E09Au64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,85,161,148,5,16,15,9,7,5,3,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,85,162,153,5,16,15,9,7,5,3,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xCF022E7E8374E09Au64 => true,
         0x861DD81587EEE901u64 => true,
         0x14EDE9F0A71C9F16u64 => true,
         0x951DB858ADF1B546u64 => true,
@@ -1533,8 +1546,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 133u32,
         6u32 => 85u32,
-        7u32 => 161u32,
-        8u32 => 148u32,
+        7u32 => 162u32,
+        8u32 => 153u32,
         9u32 => 5u32,
         10u32 => 16u32,
         11u32 => 15u32,

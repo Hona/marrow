@@ -470,8 +470,11 @@ public final class Mc264DetachedCamera {
     /** {@code HEAD_VETO} on {@code LevelExtractor.getViewBlockingState} (returns {@code null}). */
     public static boolean shouldHideInBlockOverlay() {
         int fl = detachFlags;
-        return (fl & LodBridgeCodec.CAM_DETACH_ACTIVE) != 0
-            && (fl & LodBridgeCodec.CAM_DETACH_HIDE_IN_BLOCK_OVERLAY) != 0;
+        if ((fl & LodBridgeCodec.CAM_DETACH_ACTIVE) != 0
+            && (fl & LodBridgeCodec.CAM_DETACH_HIDE_IN_BLOCK_OVERLAY) != 0) {
+            return true;
+        }
+        return Mc264EntityTraitsClient.isLocalPlayerPhasing();
     }
 
     /** {@code HEAD_VETO} (return {@code false}) on {@code EntityRenderDispatcher.shouldRender}. */

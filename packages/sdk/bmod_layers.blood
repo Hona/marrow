@@ -8019,6 +8019,40 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         total.to_i64()
     }
+    fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !entity_save_nbt_args_ok(entity, flags) {
+            return -1i64
+        }
+        let want: u64 = if out.len() < ENTITY_SAVE_SNBT_MAX_BYTES { out.len() } else { ENTITY_SAVE_SNBT_MAX_BYTES }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, flags)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        if want <= 4096u64 {
+            let resp: [u8; 4104] = [0u8; 4104]
+            let rcap: u64 = 8u64 + want
+            let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_SAVE_NBT, req, mut resp[0u64..rcap])
+            if rc < 8i32 { return -1i64 }
+            let total: i64 = wire.get_i64_le(resp, 0u64)
+            if total < 0i64 { return -1i64 }
+            let avail: u64 = rc.to_u64() - 8u64
+            let n: u64 = if avail < want { avail } else { want }
+            let i: u64 = 0u64
+            while i < n { out[i] = resp[8u64 + i]; i += 1u64 }
+            return total
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(8u64 + want, 0u8)
+        let rm: [u8] = rv.view_of_mut()
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_SAVE_NBT, req, mut rm)
+        if rc < 8i32 { return -1i64 }
+        let total: i64 = wire.get_i64_le(rm, 0u64)
+        if total < 0i64 { return -1i64 }
+        let avail: u64 = rc.to_u64() - 8u64
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n { out[i] = rm[8u64 + i]; i += 1u64 }
+        total
+    }
     fn block_entity_nbt(dim: i32, x: i32, y: i32, z: i32, flags: u32, mut out: [u8]) -> i64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !be_nbt_flags_valid(flags) {
             return BE_NBT_ERR_UNAVAILABLE
@@ -11031,6 +11065,59 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             return false
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_SHAPE, req[0u64..n])
+    }
+    fn tick_block_entity(dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || extra_ticks == 0u16 { return 0u16 }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u16_le(mut req, 16u64, extra_ticks)
+        let resp: [u8; 2] = [0u8; 2]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_TICK_BLOCK_ENTITY, req, mut resp) else {
+            return 0u16
+        }
+        if n < 2u64 { 0u16 } else { wire.get_u16_le(resp, 0u64) }
+    }
+    fn entity_set_flags(entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !entity_set_flags_args_ok(entity, set_mask, clear_mask) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, set_mask)
+        wire.put_u32_le(mut req, 12u64, clear_mask)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_FLAGS, req)
+    }
+    fn entity_set_target(entity: ai.EntityId, target: ai.EntityId, ignore_entity: ai.EntityId, ignore_ticks: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.bits == 0u64 { return false }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, target.bits)
+        wire.put_u64_le(mut req, 16u64, ignore_entity.bits)
+        wire.put_u32_le(mut req, 24u64, ignore_ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_TARGET, req)
+    }
+    fn entity_set_air_supply(entity: ai.EntityId, air_ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.bits == 0u64 { return false }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_i32_le(mut req, 8u64, air_ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_AIR_SUPPLY, req)
+    }
+    fn player_set_break_speed_mult(player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !break_speed_mult_args_ok(player, mult) {
+            return false
+        }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_u64_le(mut req, 0u64, player.bits)
+        wire.put_i32_le(mut req, 8u64, dim)
+        wire.put_i32_le(mut req, 12u64, x)
+        wire.put_i32_le(mut req, 16u64, y)
+        wire.put_i32_le(mut req, 20u64, z)
+        wire.put_u32_le(mut req, 24u64, mult.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_BREAK_SPEED_MULT, req)
     }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 {

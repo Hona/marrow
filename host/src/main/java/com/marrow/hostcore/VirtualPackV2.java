@@ -7071,7 +7071,8 @@ public final class VirtualPackV2 {
             return condReason;
         }
         String recipeType = root.getString("type");
-        if (("marrow:custom_crafting".equals(recipeType) || "marrow:custom_brewing".equals(recipeType))
+        if (("marrow:custom_crafting".equals(recipeType) || "marrow:custom_brewing".equals(recipeType)
+            || "marrow:custom_smithing".equals(recipeType))
             && mcVersion >= HostAbi.MC_26_4_1) {
             String customId = root.getString("id");
             return McntDefs.isValidChannelId(customId)

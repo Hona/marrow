@@ -633,6 +633,8 @@ pub fn trait_stat_default(stat: u16) -> f32 {
         || stat == TRAIT_STAT_EATING_SPEED_MULT
         || stat == TRAIT_STAT_DRINKING_SPEED_MULT
         || stat == TRAIT_STAT_XP_DROP_MULT
+        || stat == TRAIT_STAT_MOB_DETECT_RANGE_MULT
+        || stat == TRAIT_STAT_BREAK_SPEED_MULT
     {
         1.0f32
     } else {

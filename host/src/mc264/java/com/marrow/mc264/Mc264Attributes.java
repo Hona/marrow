@@ -140,6 +140,7 @@ public final class Mc264Attributes {
 
     private static final ConcurrentHashMap<Integer, EntityTraitState> TRAITS = new ConcurrentHashMap<>();
     private static volatile int activeTraitCount;
+    private static volatile int activePhaseCount;
     private static final ConcurrentHashMap<Long, MarrowCriterionTrigger> TRIGGERS = new ConcurrentHashMap<>();
     private static final ThreadLocal<DispenseResult> ACTIVE_DISPENSE = new ThreadLocal<>();
     private static volatile Mc264Adapter boundAdapter;
@@ -163,7 +164,9 @@ public final class Mc264Attributes {
         transientBySlot.clear();
         TRAITS.clear();
         activeTraitCount = 0;
+        activePhaseCount = 0;
         Mc264EntityTraits.resetServer();
+        Mc264EntityControl.resetServer();
     }
 
     static int traitMaskOfId(int entityId) {
@@ -174,6 +177,19 @@ public final class Mc264Attributes {
 
     static int activeTraitCount() {
         return activeTraitCount;
+    }
+
+    static int activePhaseCount() {
+        return activePhaseCount;
+    }
+
+    private static void recountTraits() {
+        activeTraitCount = TRAITS.size();
+        int p = 0;
+        for (EntityTraitState st : TRAITS.values()) {
+            if ((st.merged.mask & WearablesCodec.TRAIT_PHASE_WALLS) != 0) p++;
+        }
+        activePhaseCount = p;
     }
 
     /** Registers loaded {@code MCRT} custom advancement triggers into {@code BuiltInRegistries.TRIGGER_TYPES}. */
@@ -374,13 +390,14 @@ public final class Mc264Attributes {
                 TRAITS.remove(eKey, st);
             }
         }
-        activeTraitCount = TRAITS.size();
+        recountTraits();
         return true;
     }
 
     static void clearAllTraitsForTest() {
         TRAITS.clear();
         activeTraitCount = 0;
+        activePhaseCount = 0;
     }
 
     private int opEntityTraitsSet(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
@@ -532,6 +549,7 @@ public final class Mc264Attributes {
             Mc264EntityTraits.syncEntityToTrackers(srv, adapter, eid.intValue());
         }
         Mc264WorldOps.clearDefaultComponentOverridesForSlot(modSlot);
+        Mc264EntityControl.clearSlot(srv, adapter, modSlot);
     }
 
     static java.util.List<Integer> clearTraitsForSlot(int modSlot) {
@@ -548,7 +566,7 @@ public final class Mc264Attributes {
                 }
             }
         }
-        activeTraitCount = TRAITS.size();
+        recountTraits();
         return touched;
     }
 
@@ -561,9 +579,10 @@ public final class Mc264Attributes {
         if (entity == null) return;
         int eid = entity.getId();
         if (activeTraitCount != 0 && TRAITS.remove(Integer.valueOf(eid)) != null) {
-            activeTraitCount = TRAITS.size();
+            recountTraits();
         }
         Mc264EntityTraits.removeEntity(eid);
+        Mc264EntityControl.removeEntity(eid);
         Mc264Adapter ad = boundAdapter;
         if (ad != null && ad.attributes() != null && !ad.attributes().transientBySlot.isEmpty()) {
             for (Set<ModKey> set : ad.attributes().transientBySlot.values()) {

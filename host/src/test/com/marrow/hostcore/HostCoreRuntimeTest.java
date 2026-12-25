@@ -3115,6 +3115,7 @@ public final class HostCoreRuntimeTest {
         checkEq(2, HostCoreRuntime.ENTITY_EVENT_DEATH, "i476: DEATH=2");
         checkEq(3, HostCoreRuntime.ENTITY_EVENT_REMOVED, "i476: REMOVED=3");
         checkEq(4, HostCoreRuntime.ENTITY_EVENT_LOADED, "i476: LOADED=4");
+        checkEq(5, HostCoreRuntime.ENTITY_EVENT_ITEM_IN_FLUID, "ITEM_IN_FLUID=5");
         checkEq(16, HostCoreRuntime.MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN, "i476: damage cap 16");
         checkEq("ENTITY_EVENT_DAMAGE_LIMIT", HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT, "i476: diag code");
         final long wantDispatchWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_ENTITY_EVENT;
@@ -3140,7 +3141,7 @@ public final class HostCoreRuntimeTest {
 
             // Invalid kinds are rejected without dispatching.
             check(rt.dispatchEntityEvent(0, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind 0 skipped");
-            check(rt.dispatchEntityEvent(5, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind 5 skipped");
+            check(rt.dispatchEntityEvent(6, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind 6 skipped");
             check(rt.dispatchEntityEvent(-1, 10L, 0, 0, 0L, 0L, 0, 0L, 5.0f, 0) == 0.0f, "i476: kind -1 skipped");
             checkEq(before, be.dispatchedHooks.size(), "i476: invalid kinds do not dispatch");
 

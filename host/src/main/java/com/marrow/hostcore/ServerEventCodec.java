@@ -164,6 +164,9 @@ public final class ServerEventCodec {
     public static final int ED_FLAG_SHEARABLE = 1 << 17;
     public static final int ED_FLAG_IS_ANIMAL = 1 << 18;
     public static final int ED_FLAG_IS_MINECART = 1 << 19;
+    public static final int ED_FLAG_NO_AI = 1 << 20;
+    public static final int ED_FLAG_NO_GRAVITY = 1 << 21;
+    public static final int ED_FLAG_SILENT = 1 << 22;
 
     /** Exact wire size of one {@code EntityEffect} entry ({@code 20 B}). */
     public static final int ENTITY_EFFECT_BYTES = 20;

@@ -15,6 +15,10 @@ pub const CRAFT_KIND_CRAFTING: u32 = 0u32
 pub const CRAFT_KIND_BREWING: u32 = 1u32
 /// `Core.event_context().flags` during `.CraftEval`: `BrewingStandMenu$PotionSlot.onTake` (`width=1, height=1`, `ctx.player_id` set).
 pub const CRAFT_KIND_BREW_TAKE: u32 = 2u32
+/// `Core.event_context().flags` during `.CraftEval`: `marrow:custom_smithing` (`width=3, height=1`, `[template, base, addition]`).
+pub const CRAFT_KIND_SMITHING: u32 = 3u32
+/// `Core.event_context().flags` during `.CraftEval`: `MITX_FLAG_DYNAMIC_FUEL` `AbstractFurnaceBlockEntity.consumeFuel` (`width=1, height=1`, `[fuel]`, `recipe_hash = item_hash`).
+pub const CRAFT_KIND_FUEL_CONSUME: u32 = 4u32
 
 /// `ProjectileEvent.kind`: projectile struck an entity (cancellable; `WorldWrite.set_damage_out` overrides damage).
 pub const PROJ_EV_HIT_ENTITY: u8 = 0u8

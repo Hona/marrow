@@ -2861,7 +2861,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /** Upserts one server entity (plus optional EEX1 extras) without clearing the active mirror snapshot. */
-    private void streamSingleEntity(Entity e) {
+    void streamSingleEntity(Entity e) {
         if (e == null || e.isRemoved()) {
             return;
         }
@@ -8108,6 +8108,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         verifyMc264Hooks(null);
         MarrowCustomRecipe.registerSerializer();
         MarrowCustomBrewingRecipe.registerSerializer();
+        MarrowCustomSmithingRecipe.registerSerializer();
         MarrowTagCookingRecipes.registerSerializers();
         MarrowGridDensityFunction.registerType();
         MarrowCellularDensityFunction.registerType();

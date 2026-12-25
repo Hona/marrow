@@ -379,7 +379,7 @@ final class Mc264PortBeOps {
         String typeId = typeKey != null ? typeKey.toString() : "";
         long typeHash = typeId.isEmpty() ? 0L : Xxh64.hash(typeId);
         int kind = HostCallCodec.BE_KIND_OTHER;
-        int flags = 0;
+        int flags = Mc264EntityControl.hasServerTicker(sl, be) ? HostCallCodec.BE_FLAG_HAS_TICKER : 0;
         int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
         long extraHash = 0L;
         long extraHash2 = 0L;

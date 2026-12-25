@@ -26,7 +26,7 @@ public final class HostCallCodec {
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
-    //   500..599 CombatEntityCodec  (500..510 cooking/default-snbt/explode/projectiles/attack-strength/start-use/anvil/use-state/potions; 511..599 reserved for entity/combat/projectile/brewing ops)
+    //   500..599 CombatEntityCodec  (500..510 cooking/default-snbt/explode/projectiles/attack-strength/start-use/anvil/use-state/potions, 511..516 entity-save-nbt/tick-be/entity-flags/entity-target/air-supply/break-speed-mult; 517..599 reserved for entity/combat/projectile/brewing ops)
     //   600..699 ClientMediaCodec   (600..610 client media/capture/canvas/potion tint/narrate; 650..651 lectern get/set; rest reserved)
     //   700+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
@@ -397,6 +397,8 @@ public final class HostCallCodec {
     public static final int CRAFT_KIND_CRAFTING = 0;
     public static final int CRAFT_KIND_BREWING = 1;
     public static final int CRAFT_KIND_BREW_TAKE = 2;
+    public static final int CRAFT_KIND_SMITHING = 3;
+    public static final int CRAFT_KIND_FUEL_CONSUME = 4;
     public static final long CRAFT_BREW_TAKE_HASH = Xxh64.hash("marrow:brew_take");
 
     /** Little-endian {@code "BEV1"} magic for the 256-byte {@code .BlockEvent} off-heap mailbox. */
@@ -469,6 +471,7 @@ public final class HostCallCodec {
     public static final int BE_KIND_BEACON = 7;
     public static final int BE_FLAG_HAS_DETAIL = 1 << 0;
     public static final int BE_FLAG_ACTIVE = 1 << 1;
+    public static final int BE_FLAG_HAS_TICKER = 1 << 2;
 
     // --- PIO1 v1 off-heap mailbox (Java -> Blood PortBus / .PortIo bridge, 4 KiB) ---
     public static final int PORT_IO_MAILBOX_MAGIC = 0x314F4950; // "PIO1"

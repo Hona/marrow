@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 149] = [
+    let ops: [u32; 155] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -325,6 +325,12 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         HC_RANDOM_TICK_BLOCK,
         HC_APPLY_BONEMEAL_EX,
         HC_SET_BLOCK_SHAPE,
+        SYNC_OP_ENTITY_SAVE_NBT,
+        SYNC_OP_TICK_BLOCK_ENTITY,
+        SYNC_OP_ENTITY_SET_FLAGS,
+        SYNC_OP_ENTITY_SET_TARGET,
+        SYNC_OP_ENTITY_SET_AIR_SUPPLY,
+        SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT,
         HC_FEATURE_GET_BLOCK,
         HC_FEATURE_SET_BLOCK,
         HC_PLACE_FEATURE,

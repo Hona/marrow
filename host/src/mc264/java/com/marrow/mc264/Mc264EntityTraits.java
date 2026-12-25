@@ -50,7 +50,14 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.world.level.CollisionGetter;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.EntityCollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -76,10 +83,12 @@ public final class Mc264EntityTraits {
         float fishingLure,
         float xpDropMult,
         int baseHarvestTier,
-        float nightVisionScale
+        float nightVisionScale,
+        float mobDetectRangeMult,
+        float breakSpeedMult
     ) {
         static final MergedScalars DEFAULT = new MergedScalars(
-            1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0.0f);
+            1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0.0f, 1.0f, 1.0f);
 
         boolean isDefault() {
             return swimSpeedMult == 1.0f
@@ -92,7 +101,9 @@ public final class Mc264EntityTraits {
                 && fishingLure == 0.0f
                 && xpDropMult == 1.0f
                 && baseHarvestTier == 0
-                && nightVisionScale == 0.0f;
+                && nightVisionScale == 0.0f
+                && mobDetectRangeMult == 1.0f
+                && breakSpeedMult == 1.0f;
         }
     }
 
@@ -116,6 +127,8 @@ public final class Mc264EntityTraits {
             float xp = 1.0f;
             int tier = 0;
             float nv = 0.0f;
+            float detect = 1.0f;
+            float brk = 1.0f;
             for (float[] arr : byMod.values()) {
                 if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_SWIM_SPEED_MULT])) {
                     swim *= arr[WearablesCodec.TRAIT_STAT_SWIM_SPEED_MULT];
@@ -152,6 +165,12 @@ public final class Mc264EntityTraits {
                     float v = arr[WearablesCodec.TRAIT_STAT_NIGHT_VISION_SCALE];
                     if (v > nv) nv = v;
                 }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_MOB_DETECT_RANGE_MULT])) {
+                    detect *= arr[WearablesCodec.TRAIT_STAT_MOB_DETECT_RANGE_MULT];
+                }
+                if (!Float.isNaN(arr[WearablesCodec.TRAIT_STAT_BREAK_SPEED_MULT])) {
+                    brk *= arr[WearablesCodec.TRAIT_STAT_BREAK_SPEED_MULT];
+                }
             }
             this.merged = new MergedScalars(
                 clampFinite(swim, 0.0f, 16.0f, 1.0f),
@@ -164,7 +183,9 @@ public final class Mc264EntityTraits {
                 clampFinite(lure, 0.0f, 20.0f, 0.0f),
                 clampFinite(xp, 0.0f, 64.0f, 1.0f),
                 tier,
-                clampFinite(nv, 0.0f, 1.0f, 0.0f)
+                clampFinite(nv, 0.0f, 1.0f, 0.0f),
+                clampFinite(detect, 0.0f, 1.0f, 1.0f),
+                clampFinite(brk, 0.0f, com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX, 1.0f)
             );
         }
 
@@ -181,6 +202,9 @@ public final class Mc264EntityTraits {
 
     private static final ConcurrentHashMap<Integer, RemoteSnapshot> REMOTE_CLIENT = new ConcurrentHashMap<>();
     private static volatile int activeRemoteCount;
+    private static volatile int activeRemotePhaseCount;
+    private static volatile TagKey<Block> tagMarrowPhaseDeny;
+    private static volatile TagKey<Block> tagCommonPhaseDeny;
 
     private static volatile int indestructibleItemCount;
     private static final VarHandle CLIENT_IS_FLOATING = initClientIsFloating();
@@ -213,6 +237,28 @@ public final class Mc264EntityTraits {
         return activeRemoteCount;
     }
 
+    static int activeRemotePhaseCount() {
+        return activeRemotePhaseCount;
+    }
+
+    static boolean hasAnyPhasingEntity() {
+        return Mc264Attributes.activePhaseCount() != 0 || activeRemotePhaseCount != 0;
+    }
+
+    private static void recountRemote() {
+        activeRemoteCount = REMOTE_CLIENT.size();
+        int p = 0;
+        for (RemoteSnapshot rs : REMOTE_CLIENT.values()) {
+            if ((rs.traitMask() & WearablesCodec.TRAIT_PHASE_WALLS) != 0) p++;
+        }
+        activeRemotePhaseCount = p;
+    }
+
+    static float remoteBreakSpeedMultForTest(int entityId) {
+        RemoteSnapshot rs = REMOTE_CLIENT.get(Integer.valueOf(entityId));
+        return rs != null ? rs.scalars().breakSpeedMult() : 1.0f;
+    }
+
     static void resetServer() {
         SCALARS.clear();
         activeScalarCount = 0;
@@ -221,6 +267,8 @@ public final class Mc264EntityTraits {
     static void resetRemoteClient() {
         REMOTE_CLIENT.clear();
         activeRemoteCount = 0;
+        activeRemotePhaseCount = 0;
+        Mc264EntityControl.resetRemoteClient();
     }
 
     /** Sets or clears (when equal to default) one mod slot's scalar on {@code entityId}. */
@@ -240,6 +288,9 @@ public final class Mc264EntityTraits {
             case WearablesCodec.TRAIT_STAT_XP_DROP_MULT -> Math.clamp(value, 0.0f, 64.0f);
             case WearablesCodec.TRAIT_STAT_BASE_HARVEST_TIER -> Math.clamp(Math.round(value), 0, 5);
             case WearablesCodec.TRAIT_STAT_NIGHT_VISION_SCALE -> Math.clamp(value, 0.0f, 1.0f);
+            case WearablesCodec.TRAIT_STAT_MOB_DETECT_RANGE_MULT -> Math.clamp(value, 0.0f, 1.0f);
+            case WearablesCodec.TRAIT_STAT_BREAK_SPEED_MULT ->
+                Math.clamp(value, 0.0f, com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX);
             default -> value;
         };
         boolean isDefault = clamped == WearablesCodec.traitStatDefault(stat);
@@ -356,6 +407,12 @@ public final class Mc264EntityTraits {
         return (traitMaskOf(entity) & WearablesCodec.TRAIT_FLUID_WALK_MASK) != 0;
     }
 
+    /** Fast check used by {@link EntityMoves} and phasing hooks. */
+    static boolean hasPhaseWallsTrait(Entity entity) {
+        if (Mc264Attributes.activePhaseCount() == 0 && activeRemotePhaseCount == 0) return false;
+        return (traitMaskOf(entity) & WearablesCodec.TRAIT_PHASE_WALLS) != 0;
+    }
+
     // -----------------------------------------------------------------------
     // S2C replication (marrow:traits, MTR1) for dedicated / remote servers
     // -----------------------------------------------------------------------
@@ -382,6 +439,7 @@ public final class Mc264EntityTraits {
         WearablesCodec.putLe32(b, 28, Float.floatToRawIntBits(s.drinkingSpeedMult()));
         WearablesCodec.putLe32(b, 32, Float.floatToRawIntBits(s.nightVisionScale()));
         WearablesCodec.putLe32(b, 36, Float.floatToRawIntBits(s.baseHarvestTier()));
+        WearablesCodec.putLe32(b, 40, Float.floatToRawIntBits(s.breakSpeedMult()));
         return b;
     }
 
@@ -397,15 +455,18 @@ public final class Mc264EntityTraits {
         int flags = WearablesCodec.le16u(data, 6);
         int entityId = WearablesCodec.le32(data, 8);
         if (entityId == 0) return false;
+        if (flags == WearablesCodec.MTR1_FLAG_BREAK_POS) {
+            return Mc264EntityControl.onClientBreakPosPayload(data);
+        }
         if ((flags & WearablesCodec.MTR1_FLAG_CLEAR) != 0) {
             if (flags != WearablesCodec.MTR1_FLAG_CLEAR || data.length != WearablesCodec.MTR1_CLEAR_BYTES) {
                 return false;
             }
             REMOTE_CLIENT.remove(Integer.valueOf(entityId));
-            activeRemoteCount = REMOTE_CLIENT.size();
+            recountRemote();
             return true;
         }
-        if (flags != 0 || data.length != WearablesCodec.MTR1_SET_BYTES) {
+        if (flags != 0 || (data.length != WearablesCodec.MTR1_SET_BYTES && data.length != WearablesCodec.MTR1_SET_BYTES_V1)) {
             return false;
         }
         int mask = WearablesCodec.le32(data, 12) & WearablesCodec.TRAIT_MASK;
@@ -415,7 +476,11 @@ public final class Mc264EntityTraits {
         float drink = clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 28)), 0.05f, 64.0f, 1.0f);
         float nv = clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 32)), 0.0f, 1.0f, 0.0f);
         int tier = Math.clamp(Math.round(clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 36)), 0.0f, 5.0f, 0.0f)), 0, 5);
-        MergedScalars sc = new MergedScalars(swim, ice, eat, drink, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, tier, nv);
+        float brk = data.length >= WearablesCodec.MTR1_SET_BYTES
+            ? clampFinite(Float.intBitsToFloat(WearablesCodec.le32(data, 40)), 0.0f,
+                com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX, 1.0f)
+            : 1.0f;
+        MergedScalars sc = new MergedScalars(swim, ice, eat, drink, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, tier, nv, 1.0f, brk);
         if (mask == 0 && sc.isDefault()) {
             REMOTE_CLIENT.remove(Integer.valueOf(entityId));
         } else {
@@ -425,7 +490,7 @@ public final class Mc264EntityTraits {
             }
             REMOTE_CLIENT.put(Integer.valueOf(entityId), new RemoteSnapshot(mask, sc));
         }
-        activeRemoteCount = REMOTE_CLIENT.size();
+        recountRemote();
         return true;
     }
 
@@ -668,6 +733,88 @@ public final class Mc264EntityTraits {
         if (Mc264Attributes.activeTraitCount() == 0 && activeRemoteCount == 0) return true;
         int m = traitMaskOf(player);
         return (m & (WearablesCodec.TRAIT_SINK_IN_WATER | WearablesCodec.TRAIT_NO_WATER_MINE_PENALTY)) == 0;
+    }
+
+    /** {@code Player.getDestroySpeed} redirectInvoke on {@code Player.onGround()} ({@code TRAIT_NO_AIR_MINE_PENALTY}). */
+    public static boolean filterDestroySpeedOnGround(Player player) {
+        if (player.onGround()) return true;
+        return hasTrait(player, WearablesCodec.TRAIT_NO_AIR_MINE_PENALTY);
+    }
+
+    /** {@code Player.getDestroySpeed} tailFilterReturn ({@code TRAIT_STAT_BREAK_SPEED_MULT}). */
+    public static float filterDestroySpeed(float orig, Player player) {
+        if (orig <= 0.0f || (activeScalarCount == 0 && activeRemoteCount == 0)) return orig;
+        MergedScalars sc = scalarsOf(player);
+        if (sc == null || sc.breakSpeedMult() == 1.0f) return orig;
+        float scaled = orig * sc.breakSpeedMult();
+        return Float.isFinite(scaled) ? Math.max(0.0f, scaled) : com.marrow.hostcore.CombatEntityCodec.BREAK_SPEED_MULT_MAX;
+    }
+
+    /** {@code Entity.isInWall()} HEAD veto returning {@code false} when {@code TRAIT_PHASE_WALLS} is active. */
+    public static boolean shouldSkipInWall(Entity entity) {
+        return hasPhaseWallsTrait(entity);
+    }
+
+    /** Pure floor-retention predicate for {@code TRAIT_PHASE_WALLS} (package-private for tests). */
+    static boolean isPhaseFloorShape(double shapeMaxY, double queryBoxMinY, double entityMinY) {
+        return Math.abs(shapeMaxY - queryBoxMinY) < 0.75 || shapeMaxY <= entityMinY + 1.0e-4;
+    }
+
+    private static boolean isPhaseDeniedBlock(BlockState state, CollisionGetter getter, BlockPos pos) {
+        if (state.getDestroySpeed(getter, pos) < 0.0f) return true;
+        TagKey<Block> tm = tagMarrowPhaseDeny;
+        if (tm == null) {
+            tm = TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("marrow", "phase_deny"));
+            tagMarrowPhaseDeny = tm;
+        }
+        if (state.is(tm)) return true;
+        TagKey<Block> tc = tagCommonPhaseDeny;
+        if (tc == null) {
+            tc = TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "phase_deny"));
+            tagCommonPhaseDeny = tc;
+        }
+        return state.is(tc);
+    }
+
+    /**
+     * {@code BlockCollisions.computeNext} redirectInvoke on {@code CollisionContext.getCollisionShape}.
+     * Handles {@code getBlockCollisions}, {@code getPreMoveCollisions}, and {@code collidesWithSuffocatingBlock}
+     * for {@code TRAIT_PHASE_WALLS} with a single volatile fast-path when no entity is phasing.
+     */
+    public static VoxelShape filterPhaseCollisionShape(
+        CollisionContext ctx,
+        BlockState state,
+        CollisionGetter getter,
+        BlockPos pos,
+        AABB box,
+        boolean onlySuffocating
+    ) {
+        if (Mc264Attributes.activePhaseCount() == 0 && activeRemotePhaseCount == 0) {
+            return ctx.getCollisionShape(state, getter, pos);
+        }
+        if (!(ctx instanceof EntityCollisionContext ecc)) {
+            return ctx.getCollisionShape(state, getter, pos);
+        }
+        Entity entity = ecc.getEntity();
+        if (!hasPhaseWallsTrait(entity)) {
+            return ctx.getCollisionShape(state, getter, pos);
+        }
+        if (onlySuffocating) {
+            return Shapes.empty();
+        }
+        VoxelShape shape = ctx.getCollisionShape(state, getter, pos);
+        if (shape == null || shape.isEmpty()) {
+            return shape;
+        }
+        if (isPhaseDeniedBlock(state, getter, pos)) {
+            return shape;
+        }
+        double shapeMaxY = (double) pos.getY() + shape.max(Direction.Axis.Y);
+        double boxMinY = box != null ? box.minY : entity.getBoundingBox().minY;
+        if (isPhaseFloorShape(shapeMaxY, boxMinY, entity.getBoundingBox().minY)) {
+            return shape;
+        }
+        return Shapes.empty();
     }
 
     /** {@code Player.hasCorrectToolForDrops(BlockState)} tailFilterReturn ({@code TRAIT_STAT_BASE_HARVEST_TIER}). */

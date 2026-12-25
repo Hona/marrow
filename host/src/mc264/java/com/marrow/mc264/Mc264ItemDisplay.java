@@ -44,6 +44,23 @@ public final class Mc264ItemDisplay {
 
     private static final ConcurrentHashMap<Item, Integer> ANVIL_NAME_LEN_BY_ITEM = new ConcurrentHashMap<>();
     private static volatile boolean hasAnyAnvilNameLen;
+    private static final ConcurrentHashMap<Item, ItemDisplay.BarDef> SECONDARY_BAR_BY_ITEM = new ConcurrentHashMap<>();
+    private static volatile boolean hasAnySecondaryBar;
+
+    /** Registers a {@code MITD} v2 secondary stacked fill bar for {@code item}. */
+    static void registerSecondaryBar(Item item, ItemDisplay.BarDef bar) {
+        if (item == null || bar == null) return;
+        SECONDARY_BAR_BY_ITEM.put(item, bar);
+        hasAnySecondaryBar = true;
+    }
+
+    static boolean hasAnySecondaryBar() {
+        return hasAnySecondaryBar;
+    }
+
+    static ItemDisplay.BarDef secondaryBarOf(Item item) {
+        return (hasAnySecondaryBar && item != null) ? SECONDARY_BAR_BY_ITEM.get(item) : null;
+    }
 
     // Per-mod-slot base PotionContents ARGB color overrides (client-only hook, common-safe class).
     private static final Object POTION_LOCK = new Object();

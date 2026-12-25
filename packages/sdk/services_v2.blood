@@ -380,6 +380,15 @@ pub const ENTITY_EVENT_DEATH: u32 = 2u32
 pub const ENTITY_EVENT_REMOVED: u32 = 3u32
 /// `.EntityEvent` kind: a `MarrowEntity` loaded from saved data or a chunk started tracking.
 pub const ENTITY_EVENT_LOADED: u32 = 4u32
+/// `.EntityEvent` kind: a `MITX_FLAG_ITEM_ENTITY_FLUID_EVENT` `ItemEntity` ticked in water or lava (server-only, every 5 ticks).
+/// `entity_event_entity(ev)` is the `ItemEntity`, `ev.item_hash` is the item ID hash, and `entity_event_fluid_flags(ev)` returns `ITEM_FLUID_FLAG_*`.
+pub const ENTITY_EVENT_ITEM_IN_FLUID: u32 = 5u32
+/// `ENTITY_EVENT_ITEM_IN_FLUID` flag bit 0: `ItemEntity.isInWater()`.
+pub const ITEM_FLUID_FLAG_WATER: u32 = 1u32 << 0u32
+/// `ENTITY_EVENT_ITEM_IN_FLUID` flag bit 1: `ItemEntity.isInLava()`.
+pub const ITEM_FLUID_FLAG_LAVA: u32 = 1u32 << 1u32
+/// `ENTITY_EVENT_ITEM_IN_FLUID` flag bit 2: `FluidState.isSource()` at the item entity's `blockPosition()`.
+pub const ITEM_FLUID_FLAG_SOURCE: u32 = 1u32 << 2u32
 /// Maximum `CMD_APPLY_DAMAGE` commands queued by `.EntityEvent` handlers executed per server command drain.
 pub const ENTITY_EVENT_MAX_DAMAGES_PER_DRAIN: u32 = 16u32
 
@@ -391,7 +400,7 @@ pub fn entity_event_kind(ev: EventContext) -> u32 {
         return 0u32
     }
     let kind: u32 = (ev.flags & ENTITY_EVENT_KIND_MASK) >> ENTITY_EVENT_KIND_SHIFT
-    if kind >= ENTITY_EVENT_HURT && kind <= ENTITY_EVENT_LOADED { kind } else { 0u32 }
+    if kind >= ENTITY_EVENT_HURT && kind <= ENTITY_EVENT_ITEM_IN_FLUID { kind } else { 0u32 }
 }
 
 /// Returns the target `MarrowEntity` identifier from `ev.block_hash` for a valid
@@ -416,6 +425,16 @@ pub fn entity_event_def_id(ev: EventContext) -> u32 {
     }
 }
 
+/// Returns the `ITEM_FLUID_FLAG_*` bitmask for an `ENTITY_EVENT_ITEM_IN_FLUID` context, or `0` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn entity_event_fluid_flags(ev: EventContext) -> u32 {
+    if entity_event_kind(ev) == ENTITY_EVENT_ITEM_IN_FLUID {
+        ev.block_state_id & (ITEM_FLUID_FLAG_WATER | ITEM_FLUID_FLAG_LAVA | ITEM_FLUID_FLAG_SOURCE)
+    } else {
+        0u32
+    }
+}
+
 /// Builds a `.EntityEvent` `EventContext` with `kind` in `flags` bits `24..27`,
 /// `entity.bits` in `block_hash`, `def_id` in `block_state_id`, and `player_id` set to the lower
 /// 32 bits of a real player attacker (or `0`).
@@ -430,7 +449,7 @@ pub fn entity_event_context(
     z: i32,
     player_id: u32,
 ) -> EventContext {
-    let valid_kind: u32 = if kind >= ENTITY_EVENT_HURT && kind <= ENTITY_EVENT_LOADED { kind } else { 0u32 }
+    let valid_kind: u32 = if kind >= ENTITY_EVENT_HURT && kind <= ENTITY_EVENT_ITEM_IN_FLUID { kind } else { 0u32 }
     EventContext {
         hook_id: HOOK_ID_ENTITY_EVENT
         face: 0u8
@@ -3570,6 +3589,12 @@ pub shareable service WorldRead {
     /// Queries all matching `RecipeType.STONECUTTING` recipes for `(item_hash, meta_id)` sorted by
     /// recipe ID, writing up to `min(out.len(), 128)` outputs starting at `start`. Returns total matches. Server-only.
     fn match_stonecutting(dim: i32, item_hash: u64, meta_id: u32, start: u32, mut out: [StackHandle]) -> u32
+    /// Serializes a live, non-player, saveable entity (including riding passengers via `saveAsPassenger`)
+    /// into bounded UTF-8 SNBT (`<= ENTITY_SAVE_SNBT_MAX_BYTES` = `65536`). `flags` is a bitmask of
+    /// `ENTITY_SAVE_STRIP_*`. Probe-then-read: copies `min(total, out.len())` bytes and returns total
+    /// UTF-8 byte length, or `-1` when missing, removed, a `Player`, forbidden, non-saveable, or oversized.
+    /// Note: `WorldWrite.spawn_entity_nbt` currently accepts up to `SNBT_MAX_BYTES` (`16384`). Server-only.
+    fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64
     /// Returns `true` when `entity` is a live adult `Animal` ready to breed (`getAge() == 0`,
     /// `canFallInLove()`, `!isInLove()`, tamed for `AbstractHorse`) and, when `item_hash != 0`,
     /// accepts `(item_hash, meta_id)` as breeding food. Server-only.
@@ -5332,6 +5357,28 @@ pub shareable service WorldWrite {
     /// `marrow:block_sync`, and auto-cleared on block removal, disable, quarantine, trap, unload,
     /// disconnect, and shutdown. Server-only.
     fn set_block_shape(dim: i32, x: i32, y: i32, z: i32, channel_mask: u8, boxes: [content.QuarterBox], pick_item_hash: u64) -> bool
+    /// Executes up to `extra_ticks` (clamped to `TICK_BE_MAX_PER_CALL` = `256` and the global
+    /// `TICK_BE_MAX_PER_SERVER_TICK` = `8192` budget) additional server `BlockEntityTicker.tick` calls
+    /// at `(dim, x, y, z)`. Re-entrancy guarded; stops immediately if the block entity is removed or
+    /// replaced, or before a furnace would consume a `MITX_FLAG_DYNAMIC_FUEL` stack. Returns executed ticks. Server-only.
+    fn tick_block_entity(dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16
+    /// Sets or clears per-mod-slot `ENT_CTRL_*` flags (`NO_AI`, `NO_GRAVITY`, `SILENT`, `HIDE_BOSS_BAR`)
+    /// on a live non-player entity. Rejects overlapping `set_mask` and `clear_mask`. Merged across mods and
+    /// restored to baseline on disable, quarantine, trap, unload, and shutdown. Server-only.
+    fn entity_set_flags(entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool
+    /// Sets or clears (`target == ai.ENTITY_NULL`) any live `Mob`'s attack target in the same `ServerLevel`.
+    /// When `ignore_ticks > 0` (clamped to `ENTITY_TARGET_IGNORE_MAX_TICKS`), vetoes `Mob.setTarget` for
+    /// `ignore_entity` (or all targets when `ignore_entity == ai.ENTITY_NULL`) with zero FFM upcall.
+    /// Passing `ignore_ticks == 0` with non-null `ignore_entity` removes that ignore rule. Auto-cleared on
+    /// disable, quarantine, trap, unload, entity removal, and shutdown. Server-only.
+    fn entity_set_target(entity: ai.EntityId, target: ai.EntityId, ignore_entity: ai.EntityId, ignore_ticks: u32) -> bool
+    /// Sets a live entity's air supply, clamped to `[0, entity.getMaxAirSupply()]`. Server-only.
+    fn entity_set_air_supply(entity: ai.EntityId, air_ticks: i32) -> bool
+    /// Sets or clears (`mult == 1.0`) this mod slot's per-player, per-position `getDestroyProgress`
+    /// multiplier (finite, clamped to `[0.0, BREAK_SPEED_MULT_MAX]`) at `(dim, x, y, z)`, synced to the
+    /// owning remote client over `marrow:traits` and auto-cleared on disable, quarantine, trap, unload,
+    /// disconnect, and shutdown. Unbreakable blocks (`progress <= 0`) stay unbreakable. Server-only.
+    fn player_set_break_speed_mult(player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool
     /// Attaches, replaces, or clears (`duration_ticks == 0`) a server-authoritative linear
     /// moving-platform carrier on `entity` in `dim` from `start` to `end` over `duration_ticks`
     /// (`1..=CARRIER_MAX_DURATION_TICKS`, bounded by `CARRIER_MAX_STEP_PER_TICK` blocks/tick per axis).

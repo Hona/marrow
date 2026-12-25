@@ -570,6 +570,10 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
         if !has_id || !has_in || !has_rg {
             fuse_push_diag(mut out, pack_path, "marrow:custom_brewing requires 'id', 'input' (or 'base'), and 'reagent' (or 'ingredient')", true)
         }
+    } else if rtype == "marrow:custom_smithing" && is_26 {
+        if root.get("id").is_none() || root.get("base").is_none() {
+            fuse_push_diag(mut out, pack_path, "marrow:custom_smithing requires 'id' and 'base'", true)
+        }
     } else if (rtype == "marrow:tag_smelting" || rtype == "marrow:tag_blasting") && is_26 {
         if root.get("ingredient").is_none() || root.get("result_tag").is_none() {
             fuse_push_diag(mut out, pack_path, "${rtype} requires 'ingredient' and 'result_tag'", true)

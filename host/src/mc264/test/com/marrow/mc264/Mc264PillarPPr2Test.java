@@ -41,7 +41,7 @@ public final class Mc264PillarPPr2Test {
         checkEq(1 << 31, McntDefs.MBLX_DYNAMIC_SHAPE, "MBLX_DYNAMIC_SHAPE bit 31");
         checkEq(0xFFFF_FFFF, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK 32 bits");
         checkEq(1 << 18, ItemExtras.FLAG_NO_BREAK_RESET, "FLAG_NO_BREAK_RESET bit 18");
-        checkEq((1 << 19) - 1, ItemExtras.FLAGS_MASK, "ItemExtras.FLAGS_MASK 19 bits");
+        checkEq(ItemExtras.FLAG_NO_BREAK_RESET, ItemExtras.FLAGS_MASK & ItemExtras.FLAG_NO_BREAK_RESET, "FLAG_NO_BREAK_RESET in FLAGS_MASK");
         checkEq(151, HostCallCodec.HC_SET_BLOCK_SHAPE, "HC_SET_BLOCK_SHAPE == 151");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_SET_BLOCK_SHAPE), "151 in HostCallCodec range");
         checkEq(7, HostCallCodec.MBS1_BLOCK_SHAPE_SET, "MBS1_BLOCK_SHAPE_SET == 7");

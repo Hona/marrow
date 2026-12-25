@@ -126,6 +126,10 @@ final class Mc264EntityCombat {
         if (op == CombatEntityCodec.SYNC_OP_POTION_ID) {
             return Mc264PickupAnvil.syncPotionId(in, inLen, out, outCap);
         }
+        if (op >= CombatEntityCodec.SYNC_OP_ENTITY_SAVE_NBT
+            && op <= CombatEntityCodec.SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT) {
+            return Mc264EntityControl.handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
+        }
         return -3;
     }
 

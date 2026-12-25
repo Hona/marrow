@@ -34,6 +34,43 @@ public final class CombatEntityCodec {
     public static final int SYNC_OP_POTION_LIST = 509;
     /** Common: resolve a potion {@code xxh64} hash to its {@code "ns:path"} ID (8 B -> 4 + len B). */
     public static final int SYNC_OP_POTION_ID = 510;
+    /** Server-only: serialize a non-player saveable entity to bounded UTF-8 SNBT (16 B -> 8 + len B). */
+    public static final int SYNC_OP_ENTITY_SAVE_NBT = 511;
+    /** Server-only: execute bounded extra {@code BlockEntityTicker} ticks (20 B -> 2 B u16). */
+    public static final int SYNC_OP_TICK_BLOCK_ENTITY = 512;
+    /** Server-only: set/clear per-slot {@code ENT_CTRL_*} entity control flags (20 B -> 1 B bool). */
+    public static final int SYNC_OP_ENTITY_SET_FLAGS = 513;
+    /** Server-only: set/clear a {@code Mob}'s target and optional timed ignore veto (32 B -> 1 B bool). */
+    public static final int SYNC_OP_ENTITY_SET_TARGET = 514;
+    /** Server-only: set an entity's air supply clamped to {@code [0, maxAir]} (12 B -> 1 B bool). */
+    public static final int SYNC_OP_ENTITY_SET_AIR_SUPPLY = 515;
+    /** Server-only: set/clear a per-player, per-position break-speed multiplier (32 B -> 1 B bool). */
+    public static final int SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT = 516;
+
+    // --- WorldRead.entity_save_nbt flags & bounds ---
+    public static final int ENTITY_SAVE_STRIP_UUID = 1 << 0;
+    public static final int ENTITY_SAVE_STRIP_POS = 1 << 1;
+    public static final int ENTITY_SAVE_STRIP_PASSENGERS = 1 << 2;
+    public static final int ENTITY_SAVE_STRIP_INVENTORY = 1 << 3;
+    public static final int ENTITY_SAVE_STRIP_EFFECTS = 1 << 4;
+    public static final int ENTITY_SAVE_FLAGS_MASK = (1 << 5) - 1;
+    public static final int ENTITY_SAVE_SNBT_MAX_BYTES = 65_536;
+
+    // --- WorldWrite.tick_block_entity bounds ---
+    public static final int TICK_BE_MAX_PER_CALL = 256;
+    public static final int TICK_BE_MAX_PER_SERVER_TICK = 8_192;
+
+    // --- WorldWrite.entity_set_flags bits ---
+    public static final int ENT_CTRL_NO_AI = 1 << 0;
+    public static final int ENT_CTRL_NO_GRAVITY = 1 << 1;
+    public static final int ENT_CTRL_SILENT = 1 << 2;
+    public static final int ENT_CTRL_HIDE_BOSS_BAR = 1 << 3;
+    public static final int ENT_CTRL_FLAGS_MASK = (1 << 4) - 1;
+
+    // --- WorldWrite.entity_set_target & player_set_break_speed_mult bounds ---
+    public static final int ENTITY_TARGET_IGNORE_MAX_TICKS = 72_000;
+    public static final int ENTITY_TARGET_IGNORE_MAX_ENTRIES = 16_384;
+    public static final float BREAK_SPEED_MULT_MAX = 100_000.0f;
 
     public static final int PICKUP_KIND_ITEM_ENTITY = 0;
     public static final int PICKUP_KIND_ARROW = 1;

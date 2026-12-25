@@ -32,6 +32,149 @@ pub const SYNC_OP_LOCAL_PLAYER_USE_STATE: u32 = 508u32
 pub const SYNC_OP_POTION_LIST: u32 = 509u32
 /// Synchronous host upcall opcode: resolve a potion `xxh64` hash to `"ns:path"` (common).
 pub const SYNC_OP_POTION_ID: u32 = 510u32
+/// Synchronous host upcall opcode: serialize a non-player saveable entity to bounded UTF-8 SNBT (server-only).
+pub const SYNC_OP_ENTITY_SAVE_NBT: u32 = 511u32
+/// Synchronous host upcall opcode: execute bounded extra `BlockEntityTicker` ticks (server-only).
+pub const SYNC_OP_TICK_BLOCK_ENTITY: u32 = 512u32
+/// Synchronous host upcall opcode: set/clear per-slot `ENT_CTRL_*` entity control flags (server-only).
+pub const SYNC_OP_ENTITY_SET_FLAGS: u32 = 513u32
+/// Synchronous host upcall opcode: set/clear a `Mob`'s target and optional timed ignore veto (server-only).
+pub const SYNC_OP_ENTITY_SET_TARGET: u32 = 514u32
+/// Synchronous host upcall opcode: set an entity's air supply clamped to `[0, maxAir]` (server-only).
+pub const SYNC_OP_ENTITY_SET_AIR_SUPPLY: u32 = 515u32
+/// Synchronous host upcall opcode: set/clear a per-player, per-position break-speed multiplier (server-only).
+pub const SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT: u32 = 516u32
+
+/// Runtime implementation of `WorldRead.entity_save_nbt`.
+pub fn rtw_entity_save_nbt(b: HostBridge, entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if !marrow.entity_save_nbt_args_ok(entity, flags) { return -1i64 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return -1i64 }
+        return marrow.sim_entity_save_nbt_locked(b.sim, entity, flags, mut out)
+    }
+    if !b.is_server_hook { return -1i64 }
+    let want: u64 = if out.len() < marrow.ENTITY_SAVE_SNBT_MAX_BYTES { out.len() } else { marrow.ENTITY_SAVE_SNBT_MAX_BYTES }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    wire.put_u32_le(mut req, 8u64, flags)
+    wire.put_u32_le(mut req, 12u64, want.to_u32())
+    if want <= 4096u64 {
+        let resp: [u8; 4104] = [0u8; 4104]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_SAVE_NBT, req, mut resp[0u64..(8u64 + want)])
+        if rc < 8i32 { return -1i64 }
+        let total: i64 = wire.get_i64_le(resp, 0u64)
+        if total < 0i64 { return -1i64 }
+        let avail: u64 = rc.to_u64() - 8u64
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n { out[i] = resp[8u64 + i]; i += 1u64 }
+        return total
+    }
+    let rv: Vec<u8> = Vec.filled<u8>(8u64 + want, 0u8)
+    let rm: [u8] = rv.view_of_mut()
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_SAVE_NBT, req, mut rm)
+    if rc < 8i32 { return -1i64 }
+    let total: i64 = wire.get_i64_le(rm, 0u64)
+    if total < 0i64 { return -1i64 }
+    let avail: u64 = rc.to_u64() - 8u64
+    let n: u64 = if avail < want { avail } else { want }
+    let i: u64 = 0u64
+    while i < n { out[i] = rm[8u64 + i]; i += 1u64 }
+    total
+}
+
+/// Runtime implementation of `WorldWrite.tick_block_entity`.
+pub fn rtw_tick_block_entity(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16 needs { sys.SysC } {
+    if extra_ticks == 0u16 { return 0u16 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u16 }
+        return marrow.sim_tick_block_entity_locked(mut b.sim, dim, x, y, z, extra_ticks)
+    }
+    if !rt_host_sync_mut_allowed(b) { return 0u16 }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u16_le(mut req, 16u64, extra_ticks)
+    let out: [u8; 2] = [0u8; 2]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_TICK_BLOCK_ENTITY, req, mut out)
+    if rc == 2i32 { wire.get_u16_le(out, 0u64) } else { 0u16 }
+}
+
+/// Runtime implementation of `WorldWrite.entity_set_flags`.
+pub fn rtw_entity_set_flags(mut b: HostBridge, slot: u32, entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool needs { sys.SysC } {
+    if !marrow.entity_set_flags_args_ok(entity, set_mask, clear_mask) { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_entity_set_flags_locked(mut b.sim, slot, entity, set_mask, clear_mask)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_u64_le(mut req, 4u64, entity.bits)
+    wire.put_u32_le(mut req, 12u64, set_mask)
+    wire.put_u32_le(mut req, 16u64, clear_mask)
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_SET_FLAGS, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+/// Runtime implementation of `WorldWrite.entity_set_target`.
+pub fn rtw_entity_set_target(mut b: HostBridge, slot: u32, entity: ai.EntityId, target: ai.EntityId, ignore_entity: ai.EntityId, ignore_ticks: u32) -> bool needs { sys.SysC } {
+    if entity.bits == 0u64 { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_entity_set_target_locked(mut b.sim, slot, entity, target, ignore_entity, ignore_ticks)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 32] = [0u8; 32]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_u64_le(mut req, 4u64, entity.bits)
+    wire.put_u64_le(mut req, 12u64, target.bits)
+    wire.put_u64_le(mut req, 20u64, ignore_entity.bits)
+    wire.put_u32_le(mut req, 28u64, ignore_ticks)
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_SET_TARGET, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+/// Runtime implementation of `WorldWrite.entity_set_air_supply`.
+pub fn rtw_entity_set_air_supply(mut b: HostBridge, entity: ai.EntityId, air_ticks: i32) -> bool needs { sys.SysC } {
+    if entity.bits == 0u64 { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_entity_set_air_supply_locked(mut b.sim, entity, air_ticks)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    wire.put_i32_le(mut req, 8u64, air_ticks)
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_SET_AIR_SUPPLY, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+/// Runtime implementation of `WorldWrite.player_set_break_speed_mult`.
+pub fn rtw_player_set_break_speed_mult(mut b: HostBridge, slot: u32, player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool needs { sys.SysC } {
+    if !marrow.break_speed_mult_args_ok(player, mult) { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_player_set_break_speed_mult_locked(mut b.sim, slot, player, dim, x, y, z, mult)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 32] = [0u8; 32]
+    wire.put_u32_le(mut req, 0u64, slot)
+    wire.put_u64_le(mut req, 4u64, player.bits)
+    wire.put_i32_le(mut req, 12u64, dim)
+    wire.put_i32_le(mut req, 16u64, x)
+    wire.put_i32_le(mut req, 20u64, y)
+    wire.put_i32_le(mut req, 24u64, z)
+    wire.put_u32_le(mut req, 28u64, mult.to_bits())
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
 
 /// `CMD_PLAYER_OP` sub-op: assign or clear a `RandomizableContainer` loot table and seed.
 priv const RT_PLAYER_OP_SET_CONTAINER_LOOT_TABLE: u16 = 24u16
@@ -568,6 +711,7 @@ priv fn rt_is_wr_entity_combat_op(op: u32) -> bool {
         || op == marrow.OP_WR_COMBAT_DAMAGE_EXTRA
         || op == marrow.OP_WR_PLAYER_ATTACK_STRENGTH
         || (op >= marrow.OP_WR_LOCAL_PLAYER_USE_STATE && op <= marrow.OP_WR_POTION_ID)
+        || op == marrow.OP_WR_ENTITY_SAVE_NBT
 }
 
 priv fn rt_dispatch_wr_entity_combat(
@@ -677,6 +821,37 @@ priv fn rt_dispatch_wr_entity_combat(
         let total: u64 = 4u64 + cnt.to_u64() * marrow.POTION_INFO_BYTES
         return svc_reply_bytes(out_ptr, out_cap, buf[0u64..total])
     }
+    if op == marrow.OP_WR_ENTITY_SAVE_NBT {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let flags: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let req_want: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        let max_out: u64 = out_cap.to_u64() - 8u64
+        let want0: u64 = if req_want < max_out { req_want } else { max_out }
+        let want: u64 = if want0 < marrow.ENTITY_SAVE_SNBT_MAX_BYTES { want0 } else { marrow.ENTITY_SAVE_SNBT_MAX_BYTES }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if want <= 4096u64 {
+            let resp: [u8; 4104] = [0u8; 4104]
+            let total: i64 = rtw_entity_save_nbt(b_sl[0u64], eid, flags, mut resp[8u64..(8u64 + want)])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            wire.put_i64_le(mut resp, 0u64, total)
+            let copied: u64 = if total <= 0i64 { 0u64 } else if total.to_u64() < want { total.to_u64() } else { want }
+            return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(8u64 + copied)])
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(8u64 + want, 0u8)
+        let rm: [u8] = rv.view_of_mut()
+        let total: i64 = rtw_entity_save_nbt(b_sl[0u64], eid, flags, mut rm[8u64..(8u64 + want)])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        wire.put_i64_le(mut rm, 0u64, total)
+        let copied: u64 = if total <= 0i64 { 0u64 } else if total.to_u64() < want { total.to_u64() } else { want }
+        return svc_reply_bytes(out_ptr, out_cap, rm[0u64..(8u64 + copied)])
+    }
     if op == marrow.OP_WR_POTION_ID {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -708,6 +883,7 @@ priv fn rt_is_ww_entity_combat_op(op: u32) -> bool {
         || op == marrow.OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT
         || op == marrow.OP_WW_EXPLODE
         || (op >= marrow.OP_WW_SPAWN_PROJECTILE_EX && op <= marrow.OP_WW_ANVIL_SET_RESULT)
+        || (op >= marrow.OP_WW_TICK_BLOCK_ENTITY && op <= marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT)
 }
 
 priv fn rt_dispatch_ww_entity_combat(
@@ -868,6 +1044,101 @@ priv fn rt_dispatch_ww_entity_combat(
         let ok: bool = rtw_item_set_default_components_snbt(mut b_sl[0u64], mod_slot, item_h, snbt)
         rt_box_put<HostBridge>(bh, move b_bx)
         if ok && slen > 0u64 { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_TICK_BLOCK_ENTITY {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 2u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if wire.get_u16_le(in_bytes, 18u64) != 0u16 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let ext: u16 = wire.get_u16_le(in_bytes, 16u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ran: u16 = rtw_tick_block_entity(mut b_sl[0u64], dim, x, y, z, ext)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 2] = [0u8; 2]
+        wire.put_u16_le(mut resp, 0u64, ran)
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
+    if op == marrow.OP_WW_ENTITY_SET_FLAGS {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let sm: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let cm: u32 = wire.get_u32_le(in_bytes, 12u64)
+        if !marrow.entity_set_flags_args_ok(eid, sm, cm) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_entity_set_flags(mut b_sl[0u64], mod_slot, eid, sm, cm)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if ok && sm != 0u32 { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_ENTITY_SET_TARGET {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let tid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 8u64) }
+        let iid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 16u64) }
+        let ticks: u32 = wire.get_u32_le(in_bytes, 24u64)
+        if eid.bits == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_entity_set_target(mut b_sl[0u64], mod_slot, eid, tid, iid, ticks)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if ok && ticks > 0u32 { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_ENTITY_SET_AIR_SUPPLY {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let air: i32 = wire.get_i32_le(in_bytes, 8u64)
+        if eid.bits == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_entity_set_air_supply(mut b_sl[0u64], eid, air)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let dim: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 20u64)
+        let mult: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 24u64))
+        if !marrow.break_speed_mult_args_ok(pid, mult) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_set_break_speed_mult(mut b_sl[0u64], mod_slot, pid, dim, x, y, z, mult)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if ok && mult != 1.0f32 { wb_mark_slot(bh, mod_slot, true) }
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
     }
     if op == marrow.OP_WW_EXPLODE {

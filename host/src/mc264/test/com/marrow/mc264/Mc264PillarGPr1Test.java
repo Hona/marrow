@@ -264,7 +264,7 @@ public final class Mc264PillarGPr1Test {
         checkEq("minecraft:ingredients", it.display.tabPlacements.get(1).tabId(), "tab 1");
         checkEq("minecraft:book", it.display.tabPlacements.get(1).afterItemId(), "anchor 1");
 
-        expectReject(buildMinimalMitdMcnt(2, 0, ItemDisplay.BAR_VIS_ALWAYS, 0, 0), "bad version");
+        expectReject(buildMinimalMitdMcnt(3, 0, ItemDisplay.BAR_VIS_ALWAYS, 0, 0), "bad version");
         expectReject(buildMinimalMitdMcnt(1, 1, ItemDisplay.BAR_VIS_ALWAYS, 0, 0), "non-zero header reserved");
         expectReject(buildMinimalMitdMcnt(1, 0, 99, 0, 0), "bad visMode");
         expectReject(buildMinimalMitdMcnt(1, 0, ItemDisplay.BAR_VIS_ALWAYS, 0xFF000000, 0), "upper RGB byte");

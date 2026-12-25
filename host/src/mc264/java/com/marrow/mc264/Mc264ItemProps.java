@@ -242,6 +242,15 @@ public final class Mc264ItemProps {
             if (ex.hasFlag(ItemExtras.FLAG_LECTERN_BOOK)) {
                 Mc264Lectern.registerLecternBook(reg);
             }
+            if (ex.hasFlag(ItemExtras.FLAG_DYNAMIC_FUEL)) {
+                Mc264EntityControl.registerDynamicFuelItem(reg);
+            }
+            if (ex.hasFlag(ItemExtras.FLAG_ITEM_ENTITY_FLUID_EVENT)) {
+                Mc264EntityControl.registerFluidEventItem(reg);
+            }
+            if (it.display != null && it.display.secondaryBar != null) {
+                Mc264ItemDisplay.registerSecondaryBar(reg, it.display.secondaryBar);
+            }
             if (!ex.craftRemainder.isEmpty() && reg.getCraftingRemainder() == null) {
                 Identifier crId = Identifier.tryParse(ex.craftRemainder);
                 if (crId != null) {
