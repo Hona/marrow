@@ -45,7 +45,46 @@ public interface NativeBackend {
     int dispatch(long frameAddr, long hookBit);
     int pollControl(long frameAddr);
     void onResize(long frameAddr, int width, int height);
+    /**
+     * Scoped, read-only off-heap views over the native-verified {@code .clot} sections mapped in a
+     * single slot. Closing releases the Java view scope without unmapping the native mapping; the
+     * backend also closes any open view for a slot before replacing or unmapping that slot.
+     */
+    record ClotSlotView(
+        long generation,
+        OffHeapRegion assetVfs,
+        long assetVfsElems,
+        OffHeapRegion dataArena,
+        OffHeapRegion contentDefs,
+        byte[] digest,
+        Runnable closeAction
+    ) implements AutoCloseable {
+        @Override
+        public void close() {
+            if (closeAction != null) {
+                closeAction.run();
+            }
+        }
+    }
+
     long mmapClot(long slot, String clotPath);
+
+    /**
+     * Returns {@code true} when {@link #mmapClot(long, String)} verifies the full-file BLAKE3-256
+     * digest before returning a positive byte length.
+     */
+    default boolean verifiesClotDigest() {
+        return false;
+    }
+
+    /**
+     * Opens a scoped, read-only {@link ClotSlotView} over the already-mapped, native-verified
+     * {@code .clot} in {@code slot}, or returns {@code null} when this backend does not expose
+     * native {@code mmap} spans (for example, unbound or mock backends).
+     */
+    default ClotSlotView openClotSlotView(int slot) {
+        return null;
+    }
     int reloadMod(long slot, String dllPath, String shadowDir);
     int setConfig(long flags, String key, String val);
 

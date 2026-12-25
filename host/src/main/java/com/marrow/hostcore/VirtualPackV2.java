@@ -647,7 +647,18 @@ public final class VirtualPackV2 {
     private static final byte[] CLOT_MAGIC = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
     private static final int CLOT_FORMAT_VERSION = 1;
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final int[] EMPTY_INTS = new int[0];
+    private static final int KEY_SCRATCH_BYTES = 512;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+
+    // Per-thread ASCII key encoding scratch so hot lookups avoid String/byte[] churn.
+    private static final class KeyScratch {
+        final byte[] primary = new byte[KEY_SCRATCH_BYTES];
+        final byte[] colon = new byte[KEY_SCRATCH_BYTES];
+        boolean inUse;
+    }
+
+    private static final ThreadLocal<KeyScratch> KEY_SCRATCH = ThreadLocal.withInitial(KeyScratch::new);
 
     private final Object lock = new Object();
     private final int mcVersion;
@@ -674,7 +685,8 @@ public final class VirtualPackV2 {
     private volatile Map<String, byte[]> devOverrides = Collections.emptyMap();
     private long devOverrideBytes;
     private volatile Slot[] slotsSnapshot = new Slot[MAX_SLOTS];
-    private volatile PublishedSlots publishedSlots = new PublishedSlots(slotsSnapshot, devOverrides);
+    private volatile int[] mountedSlots = EMPTY_INTS;
+    private volatile PublishedSlots publishedSlots = new PublishedSlots(slotsSnapshot, EMPTY_INTS, devOverrides);
     private volatile IndexSnapshot indexSnapshot;
 
     /** Creates an empty pack targeting Minecraft 1.21.1 with default description {@code "Marrow"}. */
@@ -1155,9 +1167,46 @@ public final class VirtualPackV2 {
      *                                  or its {@code xxh64} column is not sorted unsigned ascending.
      */
     public void mountSlot(int slot, OffHeapRegion assetVfs, OffHeapRegion dataArena) {
+        mountSlot(slot, assetVfs, dataArena, null, null);
+    }
+
+    /**
+     * Mounts immutable, already-verified {@link OffHeapRegion} views of {@code SECT_ASSET_VFS},
+     * {@code SECT_DATA_ARENA}, and optional {@code SECT_CONTENT_DEFS} ({@code MCNT}) into
+     * {@code slot} ({@code 0..255}) without copying the asset VFS or data arena onto the Java heap.
+     *
+     * <p>When {@code onClose} is non-null, it is invoked once when the slot is replaced, unmounted
+     * via {@link #unmountSlot(int)}, or cleared via {@link #clear()} / {@link #close()} (or
+     * immediately when {@code assetVfs} is empty and no off-heap view is retained). If this method
+     * throws, ownership stays with the caller and {@code onClose} is not invoked.
+     */
+    public void mountSlot(
+        int slot,
+        OffHeapRegion assetVfs,
+        OffHeapRegion dataArena,
+        OffHeapRegion contentDefs,
+        Runnable onClose
+    ) {
         checkSlotIndex(slot);
+        byte[] mcnt = readMcntFromRegion(contentDefs);
+        Set<String> contentItems = extractContentItemIds(mcnt);
+        Set<String> contentBlocks = extractContentBlockIds(mcnt);
+        Set<String> contentEntities = extractContentEntityIds(mcnt);
+        McntDefs.EnchantmentDef[] contentEnchantments =
+            isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+        Map<String, McntDefs.BlockDef> contentBlockDefs =
+            isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt) : null;
+        McntDefs.BlockDef[] contentBlockBases =
+            isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
         if (assetVfs == null || assetVfs.byteSize() == 0L) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0));
+            installSlot(slot, new ByteArraySlot(
+                EMPTY_BYTES, EMPTY_BYTES, 0,
+                contentItems, contentBlocks, contentEntities,
+                contentEnchantments, contentBlockBases, contentBlockDefs
+            ));
+            if (onClose != null) {
+                onClose.run();
+            }
             return;
         }
         long vfsLen = assetVfs.byteSize();
@@ -1172,8 +1221,18 @@ public final class VirtualPackV2 {
         if (dataArena == null || dataArena.byteSize() == 0L) {
             throw new IllegalArgumentException("Non-empty SECT_ASSET_VFS requires a non-empty SECT_DATA_ARENA");
         }
+        if (dataArena.byteSize() > MAX_ARENA_LOAD_BYTES) {
+            throw new IllegalArgumentException(
+                "SECT_DATA_ARENA exceeds " + MAX_ARENA_LOAD_BYTES + " bytes: " + dataArena.byteSize()
+            );
+        }
         int count = (int) (vfsLen / ASSET_ENTRY_STRIDE);
-        Slot mounted = new OffHeapSlot(assetVfs, dataArena, count);
+        Slot mounted = new OffHeapSlot(
+            assetVfs, dataArena, count,
+            contentItems, contentBlocks, contentEntities,
+            contentEnchantments, contentBlockBases, contentBlockDefs,
+            onClose
+        );
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -1285,22 +1344,46 @@ public final class VirtualPackV2 {
         installSlot(slot, null);
     }
 
-    /** Unmounts all 16 slots and invalidates the cached namespace/path index. */
+    /** Unmounts all slots, closes any scoped off-heap views, and invalidates the cached index. */
     public void clear() {
+        RuntimeException firstErr = null;
         synchronized (lock) {
+            Slot[] prev = slotsSnapshot;
+            int[] prevMounted = mountedSlots;
             Arrays.fill(slots, null);
             Slot[] empty = new Slot[MAX_SLOTS];
             devOverrides = Collections.emptyMap();
             devOverrideBytes = 0L;
             slotsSnapshot = empty;
-            publishedSlots = new PublishedSlots(empty, devOverrides);
+            mountedSlots = EMPTY_INTS;
+            publishedSlots = new PublishedSlots(empty, EMPTY_INTS, devOverrides);
             requiredPackHash = 0L;
             indexSnapshot = null;
             lastLoggedDeferredTotal = 0;
             lastLoggedDeferredRegistry = 0;
             lastLoggedDeferredCodec = 0;
             lastLoggedDeferredTransitive = 0;
+            for (int i = 0; i < prevMounted.length; i++) {
+                Slot s = prev[prevMounted[i]];
+                if (s != null) {
+                    try {
+                        s.close();
+                    } catch (RuntimeException ex) {
+                        if (firstErr == null) {
+                            firstErr = ex;
+                        }
+                    }
+                }
+            }
         }
+        if (firstErr != null) {
+            throw firstErr;
+        }
+    }
+
+    /** Unmounts all slots and releases all scoped off-heap views (idempotent alias for {@link #clear()}). */
+    public void close() {
+        clear();
     }
 
     /**
@@ -1822,7 +1905,7 @@ public final class VirtualPackV2 {
                 : Collections.unmodifiableMap(next);
             this.devOverrides = frozen;
             this.devOverrideBytes = nextBytes;
-            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, frozen);
+            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.mountedSlots, frozen);
             this.indexSnapshot = null;
         }
     }
@@ -1859,7 +1942,7 @@ public final class VirtualPackV2 {
             }
             this.devOverrides = Collections.emptyMap();
             this.devOverrideBytes = 0L;
-            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.devOverrides);
+            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.mountedSlots, this.devOverrides);
             this.indexSnapshot = null;
         }
     }
@@ -1879,7 +1962,7 @@ public final class VirtualPackV2 {
     /** Invalidates the lazily rebuilt namespace and prefix listing index. */
     public void invalidateIndex() {
         synchronized (lock) {
-            publishedSlots = new PublishedSlots(slotsSnapshot, devOverrides);
+            publishedSlots = new PublishedSlots(slotsSnapshot, mountedSlots, devOverrides);
             indexSnapshot = null;
         }
     }
@@ -1899,14 +1982,18 @@ public final class VirtualPackV2 {
 
     /** Returns the number of currently mounted slots across {@code 0..255}. */
     public int mountedSlotCount() {
-        Slot[] snap = slotsSnapshot;
-        int n = 0;
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            if (snap[i] != null) {
-                n++;
-            }
-        }
-        return n;
+        return mountedSlots.length;
+    }
+
+    /** Returns a copy of the compact ascending mounted-slot index array (for tests). */
+    int[] mountedSlotsSnapshot() {
+        return mountedSlots.clone();
+    }
+
+    /** Returns {@code true} when {@code slot} is currently backed by a zero-copy off-heap view. */
+    boolean isSlotOffHeap(int slot) {
+        checkSlotIndex(slot);
+        return slotsSnapshot[slot] instanceof OffHeapSlot;
     }
 
     /**
@@ -1936,13 +2023,16 @@ public final class VirtualPackV2 {
         if (!isSafeNamespace(namespace) || !isSafePath(path)) {
             return null;
         }
-        String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
+        String prefix = isServerData ? PFX_DATA : PFX_ASSETS;
+        String primaryKey = null;
+        PublishedSlots pub = null;
         if (!isServerData) {
-            PublishedSlots ovPub = publishedSlots;
-            if (!ovPub.devOverrides.isEmpty()) {
-                byte[] override = ovPub.devOverrides.get(primaryKey);
+            pub = publishedSlots;
+            if (!pub.devOverrides.isEmpty()) {
+                primaryKey = prefix + namespace + "/" + path;
+                byte[] override = pub.devOverrides.get(primaryKey);
                 if (override != null) {
-                    return maybeTransformClientAsset(ovPub, mcVersion, namespace, path, override.clone());
+                    return maybeTransformClientAsset(pub, mcVersion, namespace, path, override.clone());
                 }
             }
             if (mcVersion >= HostAbi.MC_26_1_2
@@ -1951,10 +2041,11 @@ public final class VirtualPackV2 {
                 if (mergedAtlas != null) {
                     return mergedAtlas.clone();
                 }
+                pub = publishedSlots;
             }
         }
         Slot[] snap;
-        PublishedSlots pub = null;
+        int[] mounted;
         if (isServerData) {
             Set<String> regDirs264 = this.registryDataDirs264;
             if (isUnconditionallyExcludedServerData(namespace, path)
@@ -1964,6 +2055,7 @@ public final class VirtualPackV2 {
             if (isRegistryDataLoaderPath(path, mcVersion, regDirs264)
                 || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
                 IndexSnapshot idx = ensureIndex();
+                primaryKey = prefix + namespace + "/" + path;
                 byte[] synth = idx.synthesizedServerData.get(primaryKey);
                 if (synth != null) {
                     return synth.clone();
@@ -1972,75 +2064,131 @@ public final class VirtualPackV2 {
                     return null;
                 }
                 snap = idx.slots;
+                mounted = idx.mountedSlots;
             } else if (isServerTagPath(path)) {
                 IndexSnapshot idx = ensureIndex();
+                primaryKey = prefix + namespace + "/" + path;
                 byte[] synth = idx.synthesizedServerData.get(primaryKey);
                 if (synth != null) {
                     return synth.clone();
                 }
                 snap = idx.slots;
+                mounted = idx.mountedSlots;
             } else {
-                snap = slotsSnapshot;
+                PublishedSlots cur = publishedSlots;
+                snap = cur.slots;
+                mounted = cur.mountedSlots;
             }
         } else {
-            pub = publishedSlots;
             snap = pub.slots;
+            mounted = pub.mountedSlots;
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
                 return readLegacyTextureHitBytes(target, true);
             }
         }
-        byte[] primaryUtf8 = utf8(primaryKey);
-        long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
+        if (mounted.length > 0) {
+            byte[] hit = null;
+            boolean transformHit = false;
+            KeyScratch scratch = KEY_SCRATCH.get();
+            boolean ownsScratch = !scratch.inUse;
+            if (ownsScratch) {
+                scratch.inUse = true;
+            }
+            try {
+                byte[] primaryBuf;
+                int primaryLen = ownsScratch
+                    ? tryEncodeAsciiKey(scratch.primary, prefix, namespace, '/', path)
+                    : -1;
+                if (primaryLen >= 0) {
+                    primaryBuf = scratch.primary;
+                } else {
+                    if (primaryKey == null) {
+                        primaryKey = prefix + namespace + "/" + path;
+                    }
+                    primaryBuf = utf8(primaryKey);
+                    primaryLen = primaryBuf.length;
+                }
+                long primaryHash = Xxh64.hash(primaryBuf, 0, primaryLen, 0L);
 
-        byte[] colonUtf8 = null;
-        long colonHash = 0L;
-        byte[] mappedUtf8 = null;
-        long mappedHash = 0L;
-        byte[] mappedColonUtf8 = null;
-        long mappedColonHash = 0L;
-        boolean tryMapped = false;
+                byte[] colonBuf = null;
+                int colonLen = 0;
+                long colonHash = 0L;
+                boolean mappedChecked = false;
+                String mapped = null;
+                byte[] mappedUtf8 = null;
+                long mappedHash = 0L;
+                byte[] mappedColonUtf8 = null;
+                long mappedColonHash = 0L;
 
-        if (!isServerData) {
-            String colonKey = namespace + ":" + path;
-            colonUtf8 = utf8(colonKey);
-            colonHash = Xxh64.hash(colonUtf8, 0, colonUtf8.length, 0L);
-            if (legacyPluralFallback) {
-                String mapped = mapLegacyTexturePath(path);
-                if (mapped != null) {
-                    tryMapped = true;
-                    mappedUtf8 = utf8(PFX_ASSETS + namespace + "/" + mapped);
-                    mappedHash = Xxh64.hash(mappedUtf8, 0, mappedUtf8.length, 0L);
-                    mappedColonUtf8 = utf8(namespace + ":" + mapped);
-                    mappedColonHash = Xxh64.hash(mappedColonUtf8, 0, mappedColonUtf8.length, 0L);
+                for (int mi = 0; mi < mounted.length; mi++) {
+                    Slot s = snap[mounted[mi]];
+                    if (s == null || s.count == 0) {
+                        continue;
+                    }
+                    hit = s.lookup(primaryBuf, primaryLen, primaryHash);
+                    if (hit != null) {
+                        transformHit = !isServerData;
+                        break;
+                    }
+                    if (!isServerData) {
+                        boolean hasColon = s.mayHaveLegacyColonKeys();
+                        if (hasColon) {
+                            if (colonBuf == null) {
+                                int cLen = ownsScratch
+                                    ? tryEncodeAsciiKey(scratch.colon, "", namespace, ':', path)
+                                    : -1;
+                                if (cLen >= 0) {
+                                    colonBuf = scratch.colon;
+                                    colonLen = cLen;
+                                } else {
+                                    colonBuf = utf8(namespace + ":" + path);
+                                    colonLen = colonBuf.length;
+                                }
+                                colonHash = Xxh64.hash(colonBuf, 0, colonLen, 0L);
+                            }
+                            hit = s.lookup(colonBuf, colonLen, colonHash);
+                            if (hit != null) {
+                                transformHit = true;
+                                break;
+                            }
+                        }
+                        if (legacyPluralFallback) {
+                            if (!mappedChecked) {
+                                mappedChecked = true;
+                                mapped = mapLegacyTexturePath(path);
+                                if (mapped != null) {
+                                    mappedUtf8 = utf8(PFX_ASSETS + namespace + "/" + mapped);
+                                    mappedHash = Xxh64.hash(mappedUtf8, 0, mappedUtf8.length, 0L);
+                                }
+                            }
+                            if (mapped != null) {
+                                hit = s.lookup(mappedUtf8, mappedUtf8.length, mappedHash);
+                                if (hit != null) {
+                                    break;
+                                }
+                                if (hasColon) {
+                                    if (mappedColonUtf8 == null) {
+                                        mappedColonUtf8 = utf8(namespace + ":" + mapped);
+                                        mappedColonHash = Xxh64.hash(mappedColonUtf8, 0, mappedColonUtf8.length, 0L);
+                                    }
+                                    hit = s.lookup(mappedColonUtf8, mappedColonUtf8.length, mappedColonHash);
+                                    if (hit != null) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (ownsScratch) {
+                    scratch.inUse = false;
                 }
             }
-        }
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            Slot s = snap[i];
-            if (s == null || s.count == 0) {
-                continue;
-            }
-            byte[] hit = s.lookup(primaryUtf8, primaryHash);
             if (hit != null) {
-                return isServerData ? hit : maybeTransformClientAsset(pub, mcVersion, namespace, path, hit);
-            }
-            if (!isServerData) {
-                hit = s.lookup(colonUtf8, colonHash);
-                if (hit != null) {
-                    return maybeTransformClientAsset(pub, mcVersion, namespace, path, hit);
-                }
-                if (tryMapped) {
-                    hit = s.lookup(mappedUtf8, mappedHash);
-                    if (hit != null) {
-                        return hit;
-                    }
-                    hit = s.lookup(mappedColonUtf8, mappedColonHash);
-                    if (hit != null) {
-                        return hit;
-                    }
-                }
+                return transformHit ? maybeTransformClientAsset(pub, mcVersion, namespace, path, hit) : hit;
             }
         }
         if (!isServerData && isExtendedLegacyTextureEnabled() && isLegacyPluralTexturePng(path)) {
@@ -2062,6 +2210,9 @@ public final class VirtualPackV2 {
             }
         }
         if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isSynthesizableClientAssetPath(path)) {
+            if (primaryKey == null) {
+                primaryKey = prefix + namespace + "/" + path;
+            }
             byte[] synth = ensureIndex().synthesizedClientAssets.get(primaryKey);
             if (synth != null) {
                 return synth.clone();
@@ -2081,20 +2232,28 @@ public final class VirtualPackV2 {
         if (!isSafeNamespace(namespace) || !isSafePath(path)) {
             return false;
         }
-        String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
+        String prefix = isServerData ? PFX_DATA : PFX_ASSETS;
+        String primaryKey = null;
+        PublishedSlots pub = null;
         if (!isServerData) {
-            Map<String, byte[]> ov = publishedSlots.devOverrides;
-            if (!ov.isEmpty() && ov.containsKey(primaryKey)) {
-                return true;
+            pub = publishedSlots;
+            Map<String, byte[]> ov = pub.devOverrides;
+            if (!ov.isEmpty()) {
+                primaryKey = prefix + namespace + "/" + path;
+                if (ov.containsKey(primaryKey)) {
+                    return true;
+                }
             }
             if (mcVersion >= HostAbi.MC_26_1_2
-                && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(path)
-                && ensureIndex().mergedBlocksAtlas != null) {
-                return true;
+                && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(path)) {
+                if (ensureIndex().mergedBlocksAtlas != null) {
+                    return true;
+                }
+                pub = publishedSlots;
             }
         }
         Slot[] snap;
-        PublishedSlots pub = null;
+        int[] mounted;
         if (isServerData) {
             Set<String> regDirs264 = this.registryDataDirs264;
             if (isUnconditionallyExcludedServerData(namespace, path)
@@ -2104,6 +2263,7 @@ public final class VirtualPackV2 {
             if (isRegistryDataLoaderPath(path, mcVersion, regDirs264)
                 || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
                 IndexSnapshot idx = ensureIndex();
+                primaryKey = prefix + namespace + "/" + path;
                 if (idx.synthesizedServerData.containsKey(primaryKey)) {
                     return true;
                 }
@@ -2111,63 +2271,118 @@ public final class VirtualPackV2 {
                     return false;
                 }
                 snap = idx.slots;
+                mounted = idx.mountedSlots;
             } else if (isServerTagPath(path)) {
                 IndexSnapshot idx = ensureIndex();
+                primaryKey = prefix + namespace + "/" + path;
                 if (idx.synthesizedServerData.containsKey(primaryKey)) {
                     return true;
                 }
                 snap = idx.slots;
+                mounted = idx.mountedSlots;
             } else {
-                snap = slotsSnapshot;
+                PublishedSlots cur = publishedSlots;
+                snap = cur.slots;
+                mounted = cur.mountedSlots;
             }
         } else {
-            pub = publishedSlots;
             snap = pub.slots;
+            mounted = pub.mountedSlots;
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
                 return legacyTextureHitExists(target, true);
             }
         }
-        byte[] primaryUtf8 = utf8(primaryKey);
-        long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
-
-        byte[] colonUtf8 = null;
-        long colonHash = 0L;
-        byte[] mappedUtf8 = null;
-        long mappedHash = 0L;
-        byte[] mappedColonUtf8 = null;
-        long mappedColonHash = 0L;
-        boolean tryMapped = false;
-
-        if (!isServerData) {
-            colonUtf8 = utf8(namespace + ":" + path);
-            colonHash = Xxh64.hash(colonUtf8, 0, colonUtf8.length, 0L);
-            if (legacyPluralFallback) {
-                String mapped = mapLegacyTexturePath(path);
-                if (mapped != null) {
-                    tryMapped = true;
-                    mappedUtf8 = utf8(PFX_ASSETS + namespace + "/" + mapped);
-                    mappedHash = Xxh64.hash(mappedUtf8, 0, mappedUtf8.length, 0L);
-                    mappedColonUtf8 = utf8(namespace + ":" + mapped);
-                    mappedColonHash = Xxh64.hash(mappedColonUtf8, 0, mappedColonUtf8.length, 0L);
+        if (mounted.length > 0) {
+            KeyScratch scratch = KEY_SCRATCH.get();
+            boolean ownsScratch = !scratch.inUse;
+            if (ownsScratch) {
+                scratch.inUse = true;
+            }
+            try {
+                byte[] primaryBuf;
+                int primaryLen = ownsScratch
+                    ? tryEncodeAsciiKey(scratch.primary, prefix, namespace, '/', path)
+                    : -1;
+                if (primaryLen >= 0) {
+                    primaryBuf = scratch.primary;
+                } else {
+                    if (primaryKey == null) {
+                        primaryKey = prefix + namespace + "/" + path;
+                    }
+                    primaryBuf = utf8(primaryKey);
+                    primaryLen = primaryBuf.length;
                 }
-            }
-        }
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            Slot s = snap[i];
-            if (s == null || s.count == 0) {
-                continue;
-            }
-            if (s.contains(primaryUtf8, primaryHash)) {
-                return true;
-            }
-            if (!isServerData) {
-                if (s.contains(colonUtf8, colonHash)) {
-                    return true;
+                long primaryHash = Xxh64.hash(primaryBuf, 0, primaryLen, 0L);
+
+                byte[] colonBuf = null;
+                int colonLen = 0;
+                long colonHash = 0L;
+                boolean mappedChecked = false;
+                String mapped = null;
+                byte[] mappedUtf8 = null;
+                long mappedHash = 0L;
+                byte[] mappedColonUtf8 = null;
+                long mappedColonHash = 0L;
+
+                for (int mi = 0; mi < mounted.length; mi++) {
+                    Slot s = snap[mounted[mi]];
+                    if (s == null || s.count == 0) {
+                        continue;
+                    }
+                    if (s.contains(primaryBuf, primaryLen, primaryHash)) {
+                        return true;
+                    }
+                    if (!isServerData) {
+                        boolean hasColon = s.mayHaveLegacyColonKeys();
+                        if (hasColon) {
+                            if (colonBuf == null) {
+                                int cLen = ownsScratch
+                                    ? tryEncodeAsciiKey(scratch.colon, "", namespace, ':', path)
+                                    : -1;
+                                if (cLen >= 0) {
+                                    colonBuf = scratch.colon;
+                                    colonLen = cLen;
+                                } else {
+                                    colonBuf = utf8(namespace + ":" + path);
+                                    colonLen = colonBuf.length;
+                                }
+                                colonHash = Xxh64.hash(colonBuf, 0, colonLen, 0L);
+                            }
+                            if (s.contains(colonBuf, colonLen, colonHash)) {
+                                return true;
+                            }
+                        }
+                        if (legacyPluralFallback) {
+                            if (!mappedChecked) {
+                                mappedChecked = true;
+                                mapped = mapLegacyTexturePath(path);
+                                if (mapped != null) {
+                                    mappedUtf8 = utf8(PFX_ASSETS + namespace + "/" + mapped);
+                                    mappedHash = Xxh64.hash(mappedUtf8, 0, mappedUtf8.length, 0L);
+                                }
+                            }
+                            if (mapped != null) {
+                                if (s.contains(mappedUtf8, mappedUtf8.length, mappedHash)) {
+                                    return true;
+                                }
+                                if (hasColon) {
+                                    if (mappedColonUtf8 == null) {
+                                        mappedColonUtf8 = utf8(namespace + ":" + mapped);
+                                        mappedColonHash = Xxh64.hash(mappedColonUtf8, 0, mappedColonUtf8.length, 0L);
+                                    }
+                                    if (s.contains(mappedColonUtf8, mappedColonUtf8.length, mappedColonHash)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                if (tryMapped && (s.contains(mappedUtf8, mappedHash) || s.contains(mappedColonUtf8, mappedColonHash))) {
-                    return true;
+            } finally {
+                if (ownsScratch) {
+                    scratch.inUse = false;
                 }
             }
         }
@@ -2183,9 +2398,13 @@ public final class VirtualPackV2 {
                 || PATH_MODEL_BUILTIN_ENTITY.equals(path))) {
             return true;
         }
-        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isSynthesizableClientAssetPath(path)
-            && ensureIndex().synthesizedClientAssets.containsKey(primaryKey)) {
-            return true;
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isSynthesizableClientAssetPath(path)) {
+            if (primaryKey == null) {
+                primaryKey = prefix + namespace + "/" + path;
+            }
+            if (ensureIndex().synthesizedClientAssets.containsKey(primaryKey)) {
+                return true;
+            }
         }
         return false;
     }
@@ -2198,7 +2417,8 @@ public final class VirtualPackV2 {
         if (!isSafeKey(key)) {
             return null;
         }
-        return lookupExactAcrossSlots(slotsSnapshot, key);
+        PublishedSlots pub = publishedSlots;
+        return lookupExactAcrossSlots(pub.slots, pub.mountedSlots, key);
     }
 
     /**
@@ -2218,17 +2438,19 @@ public final class VirtualPackV2 {
         }
         String joined = names.length == 1 ? names[0] : String.join("/", names);
         boolean isMcmeta = PACK_MCMETA_PATH.equals(joined);
-        Slot[] snap = slotsSnapshot;
-        byte[] keyUtf8 = utf8(joined);
-        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            Slot s = snap[i];
-            if (s == null || s.count == 0) {
-                continue;
-            }
-            byte[] hit = s.lookup(keyUtf8, keyHash);
-            if (hit != null) {
-                if (!isMcmeta || hit.length > 0) {
+        PublishedSlots pub = publishedSlots;
+        int[] mounted = pub.mountedSlots;
+        if (mounted.length > 0) {
+            Slot[] snap = pub.slots;
+            byte[] keyUtf8 = utf8(joined);
+            long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
+            for (int mi = 0; mi < mounted.length; mi++) {
+                Slot s = snap[mounted[mi]];
+                if (s == null || s.count == 0) {
+                    continue;
+                }
+                byte[] hit = s.lookup(keyUtf8, keyUtf8.length, keyHash);
+                if (hit != null && (!isMcmeta || hit.length > 0)) {
                     return hit;
                 }
             }
@@ -2290,6 +2512,7 @@ public final class VirtualPackV2 {
         String dirPrefix = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/";
         String colonPrefix = isServerData ? null : (namespace + ":");
         Slot[] snap = idx.slots;
+        int[] mounted = idx.mountedSlots;
         PublishedSlots pub = isServerData ? null : idx.published;
         boolean legacyTex = !isServerData && isExtendedLegacyTextureEnabled();
         for (int i = 0; i < matches.size(); i++) {
@@ -2297,7 +2520,7 @@ public final class VirtualPackV2 {
             byte[] data;
             if (isServerData) {
                 byte[] synth = idx.synthesizedServerData.get(dirPrefix + rel);
-                data = synth != null ? synth.clone() : lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
+                data = synth != null ? synth.clone() : lookupCanonicalAcrossSlots(snap, mounted, dirPrefix, colonPrefix, rel);
             } else if (!pub.devOverrides.isEmpty() && pub.devOverrides.containsKey(dirPrefix + rel)) {
                 byte[] override = pub.devOverrides.get(dirPrefix + rel);
                 data = maybeTransformClientAsset(pub, mcVersion, namespace, rel, override.clone());
@@ -2312,7 +2535,7 @@ public final class VirtualPackV2 {
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, rel);
                 data = readLegacyTextureHitBytes(target, false);
             } else {
-                data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
+                data = lookupCanonicalAcrossSlots(snap, mounted, dirPrefix, colonPrefix, rel);
                 if (data != null) {
                     data = maybeTransformClientAsset(pub, mcVersion, namespace, rel, data);
                 } else {
@@ -2438,7 +2661,7 @@ public final class VirtualPackV2 {
             for (String rel : rels) {
                 byte[] data = idx.synthesizedServerData.get(dirPrefix + rel);
                 if (data == null) {
-                    data = lookupCanonicalAcrossSlots(snap, dirPrefix, null, rel);
+                    data = lookupCanonicalAcrossSlots(snap, idx.mountedSlots, dirPrefix, null, rel);
                 }
                 if (data == null) {
                     continue;
@@ -2475,13 +2698,39 @@ public final class VirtualPackV2 {
         return hex;
     }
 
+    private static int[] buildMountedSlots(Slot[] snap) {
+        int n = 0;
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            if (snap[i] != null) {
+                n++;
+            }
+        }
+        if (n == 0) {
+            return EMPTY_INTS;
+        }
+        int[] out = new int[n];
+        int p = 0;
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            if (snap[i] != null) {
+                out[p++] = i;
+            }
+        }
+        return out;
+    }
+
     private void installSlot(int slot, Slot mounted) {
         synchronized (lock) {
+            Slot prev = slots[slot];
             slots[slot] = mounted;
             Slot[] next = slots.clone();
+            int[] nextMounted = buildMountedSlots(next);
             slotsSnapshot = next;
-            publishedSlots = new PublishedSlots(next, devOverrides);
+            mountedSlots = nextMounted;
+            publishedSlots = new PublishedSlots(next, nextMounted, devOverrides);
             indexSnapshot = null;
+            if (prev != null && prev != mounted) {
+                prev.close();
+            }
         }
     }
 
@@ -2500,6 +2749,7 @@ public final class VirtualPackV2 {
             }
             PublishedSlots pub = publishedSlots;
             Slot[] snap = pub.slots;
+            int[] mounted = pub.mountedSlots;
             Map<String, TreeSet<String>> clientMap = new HashMap<String, TreeSet<String>>();
             Map<String, TreeSet<String>> serverMap = new HashMap<String, TreeSet<String>>();
             TreeSet<String> clientNs = new TreeSet<String>(extraClientNs);
@@ -2537,8 +2787,8 @@ public final class VirtualPackV2 {
             Set<String> knownItemNamespaces = null;
             Set<String> knownBlockIds = null;
             Set<String> knownEntityIds = null;
-            for (int si = 0; si < MAX_SLOTS; si++) {
-                Slot s = snap[si];
+            for (int mi = 0; mi < mounted.length; mi++) {
+                Slot s = snap[mounted[mi]];
                 if (s == null) {
                     continue;
                 }
@@ -2572,11 +2822,15 @@ public final class VirtualPackV2 {
             Map<String, List<Integer>> tagMultiSlots = null;
             boolean hasModelFallbacks = false;
 
-            for (int si = 0; si < MAX_SLOTS; si++) {
+            for (int mi = 0; mi < mounted.length; mi++) {
+                int si = mounted[mi];
                 Slot s = snap[si];
-                if (s == null || s.count == 0) {
+                if (s == null || s.count == 0 || s.isClosedFast()) {
                     continue;
                 }
+                boolean slotHasColon = false;
+                boolean slotColonUnknown = false;
+                try {
                 long arenaLen = s.arenaLength();
                 for (int i = 0; i < s.count; i++) {
                     long pOff = s.pathOffAt(i);
@@ -2584,6 +2838,9 @@ public final class VirtualPackV2 {
                     if (pLen <= 0L || pLen > MAX_PATH_BYTES
                         || Long.compareUnsigned(pOff, arenaLen) > 0
                         || Long.compareUnsigned(pLen, arenaLen - pOff) > 0) {
+                        if (pLen > MAX_PATH_BYTES) {
+                            slotColonUnknown = true;
+                        }
                         skipped++;
                         continue;
                     }
@@ -2680,6 +2937,7 @@ public final class VirtualPackV2 {
                     } else {
                         int colon = key.indexOf(':');
                         if (colon >= 0) {
+                            slotHasColon = true;
                             String ns = key.substring(0, colon);
                             String rel = key.substring(colon + 1);
                             if (!isSafeNamespace(ns) || !isSafePath(rel)) {
@@ -2692,6 +2950,16 @@ public final class VirtualPackV2 {
                                 hasModelFallbacks = true;
                             }
                         }
+                    }
+                }
+                if (!slotColonUnknown) {
+                    s.hasLegacyColonKeys = slotHasColon ? 1 : -1;
+                } else if (slotHasColon) {
+                    s.hasLegacyColonKeys = 1;
+                }
+                } catch (IllegalStateException ex) {
+                    if (!s.isClosed()) {
+                        throw ex;
                     }
                 }
             }
@@ -2734,7 +3002,7 @@ public final class VirtualPackV2 {
                         }
                         continue;
                     }
-                    byte[] payload = lookupExactAcrossSlots(snap, fullKey);
+                    byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
                     RegistryJsonScan scan = scanRegistryJson(
                         payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
                         mcVersion, knownBlockIds, knownEntityIds, featTypes264, pmTypes264
@@ -2828,8 +3096,8 @@ public final class VirtualPackV2 {
             Map<String, byte[]> synthesizedServerData = null;
             if (allowCustomEnchantments) {
                 List<McntDefs.EnchantmentDef> synthesizedDefs = null;
-                for (int si = 0; si < MAX_SLOTS; si++) {
-                    Slot s = snap[si];
+                for (int mi = 0; mi < mounted.length; mi++) {
+                    Slot s = snap[mounted[mi]];
                     if (s == null || s.contentEnchantments == null) {
                         continue;
                     }
@@ -3020,7 +3288,7 @@ public final class VirtualPackV2 {
                         continue;
                     }
                     String fullKey = PFX_DATA + ns + "/" + rel;
-                    byte[] payload = lookupExactAcrossSlots(snap, fullKey);
+                    byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
                     String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
                     byte[][] outRewritten =
                         (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE)) ? new byte[1][] : null;
@@ -3143,7 +3411,7 @@ public final class VirtualPackV2 {
                         String srcKey = PFX_DATA + ns + "/" + promoteSrcRel.get(i);
                         String dstRel = promoteDstRel.get(i);
                         String dstKey = PFX_DATA + ns + "/" + dstRel;
-                        byte[] payload = lookupExactAcrossSlots(snap, srcKey);
+                        byte[] payload = lookupExactAcrossSlots(snap, mounted, srcKey);
                         byte[] promoted = tryPromoteMarrowLootTableFor264(
                             payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, snap
                         );
@@ -3283,6 +3551,7 @@ public final class VirtualPackV2 {
                 if (!blockAtlasItems.isEmpty()) {
                     byte[] existingAtlas = lookupCanonicalAcrossSlots(
                         snap,
+                        mounted,
                         PFX_ASSETS + NS_MINECRAFT + "/",
                         NS_MINECRAFT + ":",
                         PATH_ATLAS_BLOCKS
@@ -3594,47 +3863,163 @@ public final class VirtualPackV2 {
         String colonPrefix,
         String rel
     ) {
-        byte[] dirUtf8 = utf8(dirPrefix + rel);
-        long dirHash = Xxh64.hash(dirUtf8, 0, dirUtf8.length, 0L);
-        byte[] colonUtf8 = null;
-        long colonHash = 0L;
-        if (colonPrefix != null) {
-            colonUtf8 = utf8(colonPrefix + rel);
-            colonHash = Xxh64.hash(colonUtf8, 0, colonUtf8.length, 0L);
+        return lookupCanonicalAcrossSlots(snap, null, dirPrefix, colonPrefix, rel);
+    }
+
+    private static byte[] lookupCanonicalAcrossSlots(
+        Slot[] snap,
+        int[] mounted,
+        String dirPrefix,
+        String colonPrefix,
+        String rel
+    ) {
+        int limit = mounted != null ? mounted.length : MAX_SLOTS;
+        if (limit == 0) {
+            return null;
         }
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            Slot s = snap[i];
-            if (s == null || s.count == 0) {
-                continue;
+        KeyScratch scratch = KEY_SCRATCH.get();
+        boolean ownsScratch = !scratch.inUse;
+        if (ownsScratch) {
+            scratch.inUse = true;
+        }
+        try {
+            byte[] dirBuf;
+            int dirLen = ownsScratch ? tryEncodeAsciiPair(scratch.primary, dirPrefix, rel) : -1;
+            if (dirLen >= 0) {
+                dirBuf = scratch.primary;
+            } else {
+                dirBuf = utf8(dirPrefix + rel);
+                dirLen = dirBuf.length;
             }
-            byte[] hit = s.lookup(dirUtf8, dirHash);
-            if (hit != null) {
-                return hit;
+            long dirHash = Xxh64.hash(dirBuf, 0, dirLen, 0L);
+            byte[] colonBuf = null;
+            int colonLen = 0;
+            long colonHash = 0L;
+            for (int mi = 0; mi < limit; mi++) {
+                Slot s = snap[mounted != null ? mounted[mi] : mi];
+                if (s == null || s.count == 0) {
+                    continue;
+                }
+                byte[] hit = s.lookup(dirBuf, dirLen, dirHash);
+                if (hit != null) {
+                    return hit;
+                }
+                if (colonPrefix != null && s.mayHaveLegacyColonKeys()) {
+                    if (colonBuf == null) {
+                        int cLen = ownsScratch ? tryEncodeAsciiPair(scratch.colon, colonPrefix, rel) : -1;
+                        if (cLen >= 0) {
+                            colonBuf = scratch.colon;
+                            colonLen = cLen;
+                        } else {
+                            colonBuf = utf8(colonPrefix + rel);
+                            colonLen = colonBuf.length;
+                        }
+                        colonHash = Xxh64.hash(colonBuf, 0, colonLen, 0L);
+                    }
+                    hit = s.lookup(colonBuf, colonLen, colonHash);
+                    if (hit != null) {
+                        return hit;
+                    }
+                }
             }
-            if (colonUtf8 != null) {
-                hit = s.lookup(colonUtf8, colonHash);
+            return null;
+        } finally {
+            if (ownsScratch) {
+                scratch.inUse = false;
+            }
+        }
+    }
+
+    private static byte[] lookupExactAcrossSlots(Slot[] snap, int[] mounted, String key) {
+        if (mounted.length == 0) {
+            return null;
+        }
+        KeyScratch scratch = KEY_SCRATCH.get();
+        boolean ownsScratch = !scratch.inUse;
+        if (ownsScratch) {
+            scratch.inUse = true;
+        }
+        try {
+            byte[] keyBuf;
+            int keyLen = ownsScratch ? tryEncodeAsciiPair(scratch.primary, "", key) : -1;
+            if (keyLen >= 0) {
+                keyBuf = scratch.primary;
+            } else {
+                keyBuf = utf8(key);
+                keyLen = keyBuf.length;
+            }
+            long keyHash = Xxh64.hash(keyBuf, 0, keyLen, 0L);
+            for (int mi = 0; mi < mounted.length; mi++) {
+                Slot s = snap[mounted[mi]];
+                if (s == null || s.count == 0) {
+                    continue;
+                }
+                byte[] hit = s.lookup(keyBuf, keyLen, keyHash);
                 if (hit != null) {
                     return hit;
                 }
             }
+            return null;
+        } finally {
+            if (ownsScratch) {
+                scratch.inUse = false;
+            }
         }
-        return null;
     }
 
-    private static byte[] lookupExactAcrossSlots(Slot[] snap, String key) {
-        byte[] keyUtf8 = utf8(key);
-        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            Slot s = snap[i];
-            if (s == null || s.count == 0) {
-                continue;
-            }
-            byte[] hit = s.lookup(keyUtf8, keyHash);
-            if (hit != null) {
-                return hit;
-            }
+    private static int tryEncodeAsciiKey(byte[] dst, String prefix, String ns, char sep, String path) {
+        int pLen = prefix.length();
+        int nLen = ns.length();
+        int rLen = path.length();
+        int cap = dst.length;
+        if (pLen > cap || nLen > cap - pLen || rLen >= cap - pLen - nLen) {
+            return -1;
         }
-        return null;
+        int pos = 0;
+        for (int i = 0; i < pLen; i++) {
+            dst[pos++] = (byte) prefix.charAt(i);
+        }
+        for (int i = 0; i < nLen; i++) {
+            char ch = ns.charAt(i);
+            if (ch >= 0x80) {
+                return -1;
+            }
+            dst[pos++] = (byte) ch;
+        }
+        dst[pos++] = (byte) sep;
+        for (int i = 0; i < rLen; i++) {
+            char ch = path.charAt(i);
+            if (ch >= 0x80) {
+                return -1;
+            }
+            dst[pos++] = (byte) ch;
+        }
+        return pos;
+    }
+
+    private static int tryEncodeAsciiPair(byte[] dst, String a, String b) {
+        int aLen = a.length();
+        int bLen = b.length();
+        int cap = dst.length;
+        if (aLen > cap || bLen > cap - aLen) {
+            return -1;
+        }
+        int pos = 0;
+        for (int i = 0; i < aLen; i++) {
+            char ch = a.charAt(i);
+            if (ch >= 0x80) {
+                return -1;
+            }
+            dst[pos++] = (byte) ch;
+        }
+        for (int i = 0; i < bLen; i++) {
+            char ch = b.charAt(i);
+            if (ch >= 0x80) {
+                return -1;
+            }
+            dst[pos++] = (byte) ch;
+        }
+        return pos;
     }
 
     private static byte[] lookupExactInSlot(Slot slot, String key) {
@@ -4358,6 +4743,19 @@ public final class VirtualPackV2 {
             return null;
         }
         return readFullyAt(raf, span.offset, (int) span.byteLen);
+    }
+
+    private static byte[] readMcntFromRegion(OffHeapRegion region) {
+        if (region == null) {
+            return null;
+        }
+        long len = region.byteSize();
+        if (len < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || len > MAX_SECTION_BYTES) {
+            return null;
+        }
+        byte[] out = new byte[(int) len];
+        region.getBytes(0L, out, 0, out.length);
+        return out;
     }
 
     private static McntDefs.EnchantmentDef[] extractContentEnchantments(byte[] mcnt) {
@@ -9027,6 +9425,7 @@ public final class VirtualPackV2 {
 
     private static final class PublishedSlots {
         final Slot[] slots;
+        final int[] mountedSlots;
         final Map<String, byte[]> devOverrides;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> blockstateCache = new ConcurrentHashMap<String, byte[]>();
@@ -9043,8 +9442,9 @@ public final class VirtualPackV2 {
         final ReferenceQueue<ClassLoader> legacyLoaderQueue = new ReferenceQueue<ClassLoader>();
         final AtomicInteger legacyTextureResolves = new AtomicInteger();
 
-        PublishedSlots(Slot[] slots, Map<String, byte[]> devOverrides) {
+        PublishedSlots(Slot[] slots, int[] mountedSlots, Map<String, byte[]> devOverrides) {
             this.slots = slots;
+            this.mountedSlots = mountedSlots != null ? mountedSlots : EMPTY_INTS;
             this.devOverrides = devOverrides != null ? devOverrides : Collections.<String, byte[]>emptyMap();
         }
     }
@@ -11278,41 +11678,50 @@ public final class VirtualPackV2 {
             if (s == null || s.count == 0) {
                 continue;
             }
-            long arenaLen = s.arenaLength();
-            for (int i = 0; i < s.count; i++) {
-                long pOff = s.pathOffAt(i);
-                long pLen = s.pathLenAt(i);
-                if (pLen < minLen || pLen > MAX_PATH_BYTES
-                    || Long.compareUnsigned(pOff, arenaLen) > 0
-                    || Long.compareUnsigned(pLen, arenaLen - pOff) > 0) {
-                    continue;
-                }
-                if (!s.pathEquals(pOff + pLen - suffixLen, SFX_SOUNDS_JSON_BYTES)) {
-                    continue;
-                }
-                byte[] rawPath = s.copySlice(pOff, (int) pLen);
-                byte sep = rawPath[rawPath.length - suffixLen - 1];
-                if (sep != '/' && sep != ':') {
-                    continue;
-                }
-                String key;
-                try {
-                    key = decoder.reset().decode(ByteBuffer.wrap(rawPath)).toString();
-                } catch (CharacterCodingException e) {
-                    continue;
-                }
-                int nsEnd = key.length() - suffixLen - 1;
-                String ns;
-                if (sep == '/') {
-                    if (!key.startsWith(PFX_ASSETS) || nsEnd <= PFX_ASSETS.length()) {
+            if (s.isClosedFast()) {
+                continue;
+            }
+            try {
+                long arenaLen = s.arenaLength();
+                for (int i = 0; i < s.count; i++) {
+                    long pOff = s.pathOffAt(i);
+                    long pLen = s.pathLenAt(i);
+                    if (pLen < minLen || pLen > MAX_PATH_BYTES
+                        || Long.compareUnsigned(pOff, arenaLen) > 0
+                        || Long.compareUnsigned(pLen, arenaLen - pOff) > 0) {
                         continue;
                     }
-                    ns = key.substring(PFX_ASSETS.length(), nsEnd);
-                } else {
-                    ns = key.substring(0, nsEnd);
+                    if (!s.pathEquals(pOff + pLen - suffixLen, SFX_SOUNDS_JSON_BYTES)) {
+                        continue;
+                    }
+                    byte[] rawPath = s.copySlice(pOff, (int) pLen);
+                    byte sep = rawPath[rawPath.length - suffixLen - 1];
+                    if (sep != '/' && sep != ':') {
+                        continue;
+                    }
+                    String key;
+                    try {
+                        key = decoder.reset().decode(ByteBuffer.wrap(rawPath)).toString();
+                    } catch (CharacterCodingException e) {
+                        continue;
+                    }
+                    int nsEnd = key.length() - suffixLen - 1;
+                    String ns;
+                    if (sep == '/') {
+                        if (!key.startsWith(PFX_ASSETS) || nsEnd <= PFX_ASSETS.length()) {
+                            continue;
+                        }
+                        ns = key.substring(PFX_ASSETS.length(), nsEnd);
+                    } else {
+                        ns = key.substring(0, nsEnd);
+                    }
+                    if (isSafeNamespace(ns)) {
+                        namespaces.add(ns);
+                    }
                 }
-                if (isSafeNamespace(ns)) {
-                    namespaces.add(ns);
+            } catch (IllegalStateException ex) {
+                if (!s.isClosed()) {
+                    throw ex;
                 }
             }
         }
@@ -13144,7 +13553,7 @@ public final class VirtualPackV2 {
                 }
                 byte[] raw = pub.devOverrides.isEmpty() ? null : pub.devOverrides.get(dirPrefix + rel);
                 if (raw == null) {
-                    raw = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
+                    raw = lookupCanonicalAcrossSlots(snap, pub.mountedSlots, dirPrefix, colonPrefix, rel);
                 }
                 if (raw == null || raw.length == 0) {
                     continue;
@@ -14308,6 +14717,7 @@ public final class VirtualPackV2 {
         final PublishedSlots published;
         volatile CachedDigest cachedServerDataDigest;
         final Slot[] slots;
+        final int[] mountedSlots;
         final Set<String> clientNamespaces;
         final Set<String> serverNamespaces;
         final Map<String, String[]> clientPaths;
@@ -14336,6 +14746,7 @@ public final class VirtualPackV2 {
         ) {
             this.published = published;
             this.slots = published.slots;
+            this.mountedSlots = published.mountedSlots;
             this.clientNamespaces = clientNamespaces;
             this.serverNamespaces = serverNamespaces;
             this.clientPaths = clientPaths;
@@ -14368,6 +14779,8 @@ public final class VirtualPackV2 {
         final McntDefs.EnchantmentDef[] contentEnchantments;
         final McntDefs.BlockDef[] contentBlockBases;
         final Map<String, McntDefs.BlockDef> contentBlockDefs;
+        /** 0 = unknown, 1 = may contain legacy {@code <ns>:<path>} keys, -1 = none. */
+        volatile int hasLegacyColonKeys;
 
         Slot(
             int count,
@@ -14398,8 +14811,76 @@ public final class VirtualPackV2 {
         abstract long dataOffAt(int idx);
         abstract long dataLenAt(int idx);
         abstract long arenaLength();
-        abstract boolean pathEquals(long arenaOff, byte[] expected);
+        abstract byte arenaByteAt(long arenaOff);
+        abstract boolean pathEquals(long arenaOff, byte[] expected, int expectedLen);
         abstract byte[] copySlice(long arenaOff, int len);
+
+        final boolean pathEquals(long arenaOff, byte[] expected) {
+            return pathEquals(arenaOff, expected, expected.length);
+        }
+
+        boolean isClosedFast() {
+            return false;
+        }
+
+        boolean isClosed() {
+            return false;
+        }
+
+        void close() {
+        }
+
+        final boolean mayHaveLegacyColonKeys() {
+            int st = hasLegacyColonKeys;
+            if (st != 0) {
+                return st > 0;
+            }
+            if (count == 0 || isClosedFast()) {
+                return false;
+            }
+            boolean found = false;
+            try {
+                long arenaLen = arenaLength();
+                for (int i = 0; i < count; i++) {
+                    long pLen = pathLenAt(i);
+                    if (pLen < 3L) {
+                        continue;
+                    }
+                    long pOff = pathOffAt(i);
+                    if (Long.compareUnsigned(pOff, arenaLen) > 0
+                        || Long.compareUnsigned(pLen, arenaLen - pOff) > 0) {
+                        continue;
+                    }
+                    // Safe namespaces never contain '/', so the first '/' proves this is not <ns>:<path>.
+                    long scanLen = Math.min(pLen, MAX_PATH_BYTES);
+                    boolean sawSlash = false;
+                    for (long k = 0L; k < scanLen; k++) {
+                        byte b = arenaByteAt(pOff + k);
+                        if (b == (byte) '/') {
+                            sawSlash = true;
+                            break;
+                        }
+                        if (b == (byte) ':') {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found && !sawSlash && pLen > MAX_PATH_BYTES) {
+                        found = true;
+                    }
+                    if (found) {
+                        break;
+                    }
+                }
+            } catch (IllegalStateException ex) {
+                if (isClosed()) {
+                    return false;
+                }
+                throw ex;
+            }
+            hasLegacyColonKeys = found ? 1 : -1;
+            return found;
+        }
 
         final void verifySortedHashes() {
             if (count <= 1) {
@@ -14419,7 +14900,7 @@ public final class VirtualPackV2 {
             }
         }
 
-        final int findMatchIndex(byte[] keyUtf8, long targetHash) {
+        final int findMatchIndex(byte[] keyUtf8, int wantLen, long targetHash) {
             int lo = 0;
             int hi = count;
             while (lo < hi) {
@@ -14432,14 +14913,13 @@ public final class VirtualPackV2 {
                 }
             }
             long arenaLen = arenaLength();
-            int wantLen = keyUtf8.length;
             while (lo < count && hashAt(lo) == targetHash) {
                 long pLen = pathLenAt(lo);
                 if (pLen == wantLen) {
                     long pOff = pathOffAt(lo);
                     if (Long.compareUnsigned(pOff, arenaLen) <= 0
                         && Long.compareUnsigned(pLen, arenaLen - pOff) <= 0
-                        && pathEquals(pOff, keyUtf8)) {
+                        && pathEquals(pOff, keyUtf8, wantLen)) {
                         return lo;
                     }
                 }
@@ -14449,35 +14929,63 @@ public final class VirtualPackV2 {
         }
 
         final boolean contains(byte[] keyUtf8, long targetHash) {
-            int idx = findMatchIndex(keyUtf8, targetHash);
-            if (idx < 0) {
+            return contains(keyUtf8, keyUtf8.length, targetHash);
+        }
+
+        final boolean contains(byte[] keyUtf8, int keyLen, long targetHash) {
+            if (isClosedFast()) {
                 return false;
             }
-            long arenaLen = arenaLength();
-            long dOff = dataOffAt(idx);
-            long dLen = dataLenAt(idx);
-            return Long.compareUnsigned(dOff, arenaLen) <= 0
-                && Long.compareUnsigned(dLen, arenaLen - dOff) <= 0
-                && Long.compareUnsigned(dLen, MAX_SECTION_BYTES) <= 0;
+            try {
+                int idx = findMatchIndex(keyUtf8, keyLen, targetHash);
+                if (idx < 0) {
+                    return false;
+                }
+                long arenaLen = arenaLength();
+                long dOff = dataOffAt(idx);
+                long dLen = dataLenAt(idx);
+                return Long.compareUnsigned(dOff, arenaLen) <= 0
+                    && Long.compareUnsigned(dLen, arenaLen - dOff) <= 0
+                    && Long.compareUnsigned(dLen, MAX_SECTION_BYTES) <= 0;
+            } catch (IllegalStateException ex) {
+                if (isClosed()) {
+                    return false;
+                }
+                throw ex;
+            }
         }
 
         final byte[] lookup(byte[] keyUtf8, long targetHash) {
-            int idx = findMatchIndex(keyUtf8, targetHash);
-            if (idx < 0) {
+            return lookup(keyUtf8, keyUtf8.length, targetHash);
+        }
+
+        final byte[] lookup(byte[] keyUtf8, int keyLen, long targetHash) {
+            if (isClosedFast()) {
                 return null;
             }
-            long arenaLen = arenaLength();
-            long dOff = dataOffAt(idx);
-            long dLen = dataLenAt(idx);
-            if (Long.compareUnsigned(dOff, arenaLen) > 0
-                || Long.compareUnsigned(dLen, arenaLen - dOff) > 0
-                || Long.compareUnsigned(dLen, MAX_SECTION_BYTES) > 0) {
-                return null;
+            try {
+                int idx = findMatchIndex(keyUtf8, keyLen, targetHash);
+                if (idx < 0) {
+                    return null;
+                }
+                long arenaLen = arenaLength();
+                long dOff = dataOffAt(idx);
+                long dLen = dataLenAt(idx);
+                if (Long.compareUnsigned(dOff, arenaLen) > 0
+                    || Long.compareUnsigned(dLen, arenaLen - dOff) > 0
+                    || Long.compareUnsigned(dLen, MAX_SECTION_BYTES) > 0) {
+                    return null;
+                }
+                if (dLen == 0L) {
+                    return EMPTY_BYTES;
+                }
+                return copySlice(dOff, (int) dLen);
+            } catch (IllegalStateException ex) {
+                if (isClosed()) {
+                    return null;
+                }
+                throw ex;
             }
-            if (dLen == 0L) {
-                return EMPTY_BYTES;
-            }
-            return copySlice(dOff, (int) dLen);
         }
     }
 
@@ -14536,9 +15044,14 @@ public final class VirtualPackV2 {
         }
 
         @Override
-        boolean pathEquals(long arenaOff, byte[] expected) {
+        byte arenaByteAt(long arenaOff) {
+            return arena[(int) arenaOff];
+        }
+
+        @Override
+        boolean pathEquals(long arenaOff, byte[] expected, int expectedLen) {
             int base = (int) arenaOff;
-            for (int i = 0; i < expected.length; i++) {
+            for (int i = 0; i < expectedLen; i++) {
                 if (arena[base + i] != expected[i]) {
                     return false;
                 }
@@ -14558,11 +15071,47 @@ public final class VirtualPackV2 {
     private static final class OffHeapSlot extends Slot {
         private final OffHeapRegion vfs;
         private final OffHeapRegion arena;
+        private final Runnable onClose;
+        private volatile boolean closed;
+        private boolean closeInvoked;
 
-        OffHeapSlot(OffHeapRegion vfs, OffHeapRegion arena, int count) {
-            super(count, null, null, null, null, null, null);
+        OffHeapSlot(
+            OffHeapRegion vfs,
+            OffHeapRegion arena,
+            int count,
+            Set<String> contentItemIds,
+            Set<String> contentBlockIds,
+            Set<String> contentEntityIds,
+            McntDefs.EnchantmentDef[] contentEnchantments,
+            McntDefs.BlockDef[] contentBlockBases,
+            Map<String, McntDefs.BlockDef> contentBlockDefs,
+            Runnable onClose
+        ) {
+            super(count, contentItemIds, contentBlockIds, contentEntityIds, contentEnchantments, contentBlockBases, contentBlockDefs);
             this.vfs = vfs;
             this.arena = arena;
+            this.onClose = onClose;
+        }
+
+        @Override
+        boolean isClosedFast() {
+            return closed;
+        }
+
+        @Override
+        boolean isClosed() {
+            return closed || vfs.isClosed() || arena.isClosed();
+        }
+
+        @Override
+        synchronized void close() {
+            closed = true;
+            if (!closeInvoked) {
+                closeInvoked = true;
+                if (onClose != null) {
+                    onClose.run();
+                }
+            }
         }
 
         @Override
@@ -14596,8 +15145,13 @@ public final class VirtualPackV2 {
         }
 
         @Override
-        boolean pathEquals(long arenaOff, byte[] expected) {
-            for (int i = 0; i < expected.length; i++) {
+        byte arenaByteAt(long arenaOff) {
+            return arena.getByte(arenaOff);
+        }
+
+        @Override
+        boolean pathEquals(long arenaOff, byte[] expected, int expectedLen) {
+            for (int i = 0; i < expectedLen; i++) {
                 if (arena.getByte(arenaOff + i) != expected[i]) {
                     return false;
                 }

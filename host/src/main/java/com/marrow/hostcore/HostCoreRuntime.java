@@ -1000,6 +1000,14 @@ public final class HostCoreRuntime {
     public static final long QUERY_CLIENT_NOTICE = 30L;
     /** Additive {@code marrow_query} opcode returning live {@code PortBus} endpoints as UTF-8 JSON. */
     public static final long QUERY_PORT_BUS_JSON = 31L;
+    /**
+     * Additive {@code marrow_query} opcode returning the 96-byte LE verified {@code .clot} slot
+     * span descriptor {@code (gen, vfs_addr, vfs_len, vfs_elems, arena_addr, arena_len, mcnt_addr,
+     * mcnt_len, digest[32])} for one {@code clot_slot} ({@code 0..255}).
+     */
+    public static final long QUERY_CLOT_SLOT_SPANS = 32L;
+    /** Exact byte length of one {@link #QUERY_CLOT_SLOT_SPANS} payload. */
+    public static final int CLOT_SLOT_SPANS_BYTES = 96;
 
     /** Host-only control-key prefix dispatched via {@code marrow_set_config}. */
     public static final String CTL_PREFIX = "marrow.ctl.";
@@ -1304,6 +1312,7 @@ public final class HostCoreRuntime {
 
     private final Path[] mountedClots = new Path[MAX_CLOT_SLOTS];
     private final Path[] discoveredClots = new Path[MAX_CLOT_SLOTS];
+    private volatile Set<Path> nativeClotsWithoutMcnt = Collections.emptySet();
     private final List<String> forwardedConfigKeys = new ArrayList<String>();
 
     private final boolean devMode;
@@ -2747,6 +2756,34 @@ public final class HostCoreRuntime {
         return setConfig(0L, key, value);
     }
 
+    /**
+     * Parses a host-only {@code clot_path}, {@code clot_path.<1..255>}, or
+     * {@code clot_path_<1..255>} config key to its slot index, matching
+     * {@code packages/runtime/lib.blood}, or returns {@code -1} for any other key.
+     */
+    static int parseClotPathConfigSlot(String key) {
+        if ("clot_path".equals(key)) {
+            return 0;
+        }
+        if (key == null || key.length() <= 10 || key.length() > 13
+            || (!key.startsWith("clot_path.") && !key.startsWith("clot_path_"))) {
+            return -1;
+        }
+        char first = key.charAt(10);
+        if (first < '1' || first > '9') {
+            return -1;
+        }
+        int slot = first - '0';
+        for (int i = 11; i < key.length(); i++) {
+            char ch = key.charAt(i);
+            if (ch < '0' || ch > '9') {
+                return -1;
+            }
+            slot = slot * 10 + (ch - '0');
+        }
+        return slot < MAX_CLOT_SLOTS ? slot : -1;
+    }
+
     /** Applies a flagged configuration entry to the host and, when bound, the native backend. */
     public int setConfig(long flags, String key, String value) {
         Objects.requireNonNull(key, "key");
@@ -2754,6 +2791,11 @@ public final class HostCoreRuntime {
         applyHostConfig(key, safeVal);
         if (!backend.isBound()) {
             return -1;
+        }
+        int clotSlot = parseClotPathConfigSlot(key);
+        if (clotSlot >= 0) {
+            // Release any off-heap VirtualPackV2 view before native replaces or unmaps this slot.
+            virtualPack.unmountSlot(clotSlot);
         }
         int rc = backend.setConfig(flags, key, safeVal);
         if (rc < 0) {
@@ -3682,6 +3724,7 @@ public final class HostCoreRuntime {
         mountedClotCount = 0;
         discoveredClotCount = 0;
         requiredPackHash = 0L;
+        nativeClotsWithoutMcnt = Collections.emptySet();
         clearContentDefs();
         virtualPack.clear();
         if (paths == null || paths.isEmpty()) {
@@ -3727,11 +3770,16 @@ public final class HostCoreRuntime {
         int mounted = 0;
         long[] reqHashes = new long[existing.size()];
         int reqHashCount = 0;
+        boolean nativeVerifiesDigest = backend.isBound() && backend.verifiesClotDigest();
+        Set<Path> noMcnt = null;
         for (int i = 0; i < existing.size(); i++) {
             Path abs = existing.get(i);
             long clotReqHash;
+            ClotReader.ClotCompatInfo info;
             try {
-                ClotReader.ClotCompatInfo info = ClotReader.inspectCompat(abs);
+                // When native mmapClot verifies the full-file BLAKE3-256 digest, read only the
+                // 320-byte header and MMET here, then confirm the mapped header digest matches.
+                info = ClotReader.inspectCompat(abs, !nativeVerifiesDigest);
                 VersionPolicy.ClotMeta meta = VersionPolicy.decodeMmet(info.mmetRaw());
                 String fn = abs.getFileName() != null ? abs.getFileName().toString() : abs.toString();
                 VersionPolicy.Verdict v = VersionPolicy.checkClotCompat(fn, meta, this.mcVersion, info.hasBmod());
@@ -3756,11 +3804,42 @@ public final class HostCoreRuntime {
                 long mapped = backend.mmapClot(mounted, abs.toString());
                 if (mapped > 0L) {
                     int slot = mounted;
+                    NativeBackend.ClotSlotView view = null;
+                    boolean viewFailed = false;
+                    try {
+                        view = backend.openClotSlotView(slot);
+                    } catch (IllegalArgumentException e) {
+                        viewFailed = true;
+                        diagRing.warn(
+                            "VPACK_MOUNT_FAIL",
+                            "Failed opening native clot span view for slot " + slot + " (" + abs + "): " + e.getMessage()
+                        );
+                    }
+                    if (view != null && !digestMatches(info.headerDigest(), view.digest())) {
+                        view.close();
+                        backend.setConfig(0L, slot == 0 ? "clot_path" : ("clot_path." + slot), "");
+                        recordLoadFailure(
+                            "CLOT_MOUNT_FAIL",
+                            HostDiagRing.NO_MOD_SLOT,
+                            "Refused " + abs + ": digest changed between compatibility check and native mmap"
+                        );
+                        continue;
+                    }
                     mountedClots[mounted++] = abs;
                     if (clotReqHash != 0L) {
                         reqHashes[reqHashCount++] = clotReqHash;
                     }
-                    mountVirtualPackSlot(slot, abs);
+                    if (view != null) {
+                        if (!info.hasContentDefs()) {
+                            if (noMcnt == null) {
+                                noMcnt = new HashSet<Path>();
+                            }
+                            noMcnt.add(abs);
+                        }
+                        mountVirtualPackSlotFromView(slot, abs, view);
+                    } else if (!viewFailed) {
+                        mountVirtualPackSlot(slot, abs);
+                    }
                 } else {
                     recordLoadFailure(
                         "CLOT_MOUNT_FAIL",
@@ -3775,6 +3854,7 @@ public final class HostCoreRuntime {
                 mountVirtualPackSlot(discSlot, abs);
             }
         }
+        nativeClotsWithoutMcnt = noMcnt == null ? Collections.emptySet() : Collections.unmodifiableSet(noMcnt);
         requiredPackHash = combineRequiredPackHashes(reqHashes, reqHashCount);
         virtualPack.setRequiredPackHash(requiredPackHash);
         discoveredClotCount = disc;
@@ -3825,6 +3905,46 @@ public final class HostCoreRuntime {
             combined = Long.rotateLeft(combined, 13) ^ hashes[i];
         }
         return combined == 0L ? 1L : combined;
+    }
+
+    private static boolean digestMatches(byte[] expected, byte[] actual) {
+        if (expected == null || actual == null
+            || expected.length != Blake3.DIGEST_LEN || actual.length != Blake3.DIGEST_LEN) {
+            return false;
+        }
+        return Blake3.constantTimeEquals(expected, 0, actual, 0, Blake3.DIGEST_LEN);
+    }
+
+    private void mountVirtualPackSlotFromView(int slot, Path clotPath, NativeBackend.ClotSlotView view) {
+        boolean installed = false;
+        try {
+            OffHeapRegion vfs = view.assetVfs();
+            long vfsLen = vfs != null ? vfs.byteSize() : 0L;
+            if (vfsLen == 0L) {
+                if (view.assetVfsElems() != 0L) {
+                    throw new IllegalArgumentException(
+                        "Empty SECT_ASSET_VFS has non-zero elemCount: " + view.assetVfsElems()
+                    );
+                }
+            } else if (view.assetVfsElems() <= 0L
+                || view.assetVfsElems() > VirtualPackV2.MAX_SECTION_BYTES / VirtualPackV2.ASSET_ENTRY_STRIDE
+                || view.assetVfsElems() * VirtualPackV2.ASSET_ENTRY_STRIDE != vfsLen) {
+                throw new IllegalArgumentException(
+                    "Malformed SECT_ASSET_VFS: elemCount=" + view.assetVfsElems() + " byteLen=" + vfsLen
+                );
+            }
+            virtualPack.mountSlot(slot, vfs, view.dataArena(), view.contentDefs(), view::close);
+            installed = true;
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            diagRing.warn(
+                "VPACK_MOUNT_FAIL",
+                "Failed mounting native clot slot " + slot + " (" + clotPath + ") into VirtualPackV2: " + e.getMessage()
+            );
+        } finally {
+            if (!installed) {
+                view.close();
+            }
+        }
     }
 
     private void mountVirtualPackSlot(int slot, Path clotPath) {
@@ -4147,10 +4267,14 @@ public final class HostCoreRuntime {
             return;
         }
         List<Path> clots = activeClotPaths();
+        Set<Path> skipNoMcnt = nativeClotsWithoutMcnt;
         int nextBase = 0;
         boolean replace = true;
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
+            if (skipNoMcnt.contains(clot)) {
+                continue;
+            }
             try {
                 byte[] sec = ClotReader.readSection(clot, SECT_CONTENT_DEFS);
                 if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
@@ -5146,7 +5270,9 @@ public final class HostCoreRuntime {
         if (resourceReloadActive) {
             resourceReloadActive = false;
         }
-        virtualPack.clear();
+        // Close all VirtualPackV2 slots (including scoped native mmap views) before backend.shutdown().
+        virtualPack.close();
+        nativeClotsWithoutMcnt = Collections.emptySet();
         synchronized (packetArenaLock) {
             hostFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, 0L);
             if (packetArena != null) {
@@ -14732,7 +14858,7 @@ public final class HostCoreRuntime {
             }
         }
 
-        record ClotCompatInfo(byte[] mmetRaw, boolean hasBmod) {}
+        record ClotCompatInfo(byte[] mmetRaw, boolean hasBmod, byte[] headerDigest, boolean hasContentDefs) {}
 
         /**
          * Verifies the {@code .clot} header and BLAKE3 digest once, extracts the {@code MMET}
@@ -14740,11 +14866,23 @@ public final class HostCoreRuntime {
          * subtable is listed in {@code SECT_BIN_TABLES} without loading native module bytes into heap.
          */
         static ClotCompatInfo inspectCompat(Path clotPath) throws IOException {
+            return inspectCompat(clotPath, true);
+        }
+
+        /**
+         * Reads the 320-byte {@code .clot} header and {@code SECT_BIN_TABLES} directory to extract
+         * {@code MMET} and {@code BMOD} presence. When {@code verifyDigest} is {@code false}, skips
+         * the full-file pure-Java BLAKE3-256 pass so callers backed by a verifying native
+         * {@code mmapClot} only hash the file once.
+         */
+        static ClotCompatInfo inspectCompat(Path clotPath, boolean verifyDigest) throws IOException {
             try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
-                byte[] hdr = readAndVerifyHeader(raf);
+                byte[] hdr = readAndVerifyHeader(raf, verifyDigest);
+                byte[] headerDigest = Arrays.copyOfRange(hdr, 32, 32 + Blake3.DIGEST_LEN);
+                boolean hasContentDefs = sectionBound(hdr, SECT_CONTENT_DEFS) != null;
                 SectionBound bound = sectionBound(hdr, SECT_BIN_TABLES);
                 if (bound == null) {
-                    return new ClotCompatInfo(null, false);
+                    return new ClotCompatInfo(null, false, headerDigest, hasContentDefs);
                 }
                 if (bound.byteLen < 16L) {
                     throw new IllegalArgumentException("Truncated SECT_BIN_TABLES header: " + bound.byteLen);
@@ -14755,7 +14893,7 @@ public final class HostCoreRuntime {
                     throw new IllegalArgumentException("Malformed SECT_BIN_TABLES entry count: " + count);
                 }
                 if (count == 0L) {
-                    return new ClotCompatInfo(null, false);
+                    return new ClotCompatInfo(null, false, headerDigest, hasContentDefs);
                 }
                 byte[] dir = readFullyAt(raf, bound.offset + 16L, (int) (count * 16L));
                 byte[] mmetRaw = null;
@@ -14775,7 +14913,7 @@ public final class HostCoreRuntime {
                         mmetRaw = readFullyAt(raf, bound.offset + off, (int) len);
                     }
                 }
-                return new ClotCompatInfo(mmetRaw, hasBmod);
+                return new ClotCompatInfo(mmetRaw, hasBmod, headerDigest, hasContentDefs);
             }
         }
 
@@ -14851,6 +14989,10 @@ public final class HostCoreRuntime {
         }
 
         private static byte[] readAndVerifyHeader(RandomAccessFile raf) throws IOException {
+            return readAndVerifyHeader(raf, true);
+        }
+
+        private static byte[] readAndVerifyHeader(RandomAccessFile raf, boolean verifyDigest) throws IOException {
             long fileLen = raf.length();
             if (fileLen < CLOT_HEADER_AND_DIR_BYTES) {
                 throw new IllegalArgumentException("Clot truncated: " + fileLen + " bytes");
@@ -14872,6 +15014,9 @@ public final class HostCoreRuntime {
             int sectCount = Xxh64.le32(hdr, 28);
             if (sectCount < CLOT_MIN_SECTIONS || sectCount > CLOT_MAX_SECTIONS) {
                 throw new IllegalArgumentException("Clot invalid section count: " + sectCount);
+            }
+            if (!verifyDigest) {
+                return hdr;
             }
             Blake3.Hasher hasher = new Blake3.Hasher();
             hasher.update(hdr, 0, 32);

@@ -85,6 +85,7 @@ public final class VirtualPackV2Test {
             testDevAssetOverrides();
             testIssue341DevAssetValidation();
             testMc264WorldgenAndDatapackSupport();
+            testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -8458,6 +8459,325 @@ public final class VirtualPackV2Test {
             throw new AssertionError("FAIL: " + msg + " expected='" + expected + "' actual='" + got + "'");
         }
         checksPassed++;
+    }
+
+    private static void testIssue410ZeroCopyMountCompactSlotsAndCloseSafety() throws Exception {
+        // 1. Zero-copy mountSlot parity with mountClotFile on MC 26.4.1 (CLIENT_RESOURCES,
+        //    SERVER_DATA including #421 worldgen validation, MCNT, non-ASCII, and >512 B keys).
+        String longSeg = "a".repeat(260);
+        String longRel = "textures/block/" + longSeg + "/" + longSeg + ".png";
+        String nonAsciiRel = "textures/block/caf\u00E9.png";
+        String biome = "{\"carvers\":[],\"downfall\":0.5,\"effects\":{\"water_color\":\"#3f76e4\"},"
+            + "\"features\":[[],[],[],[],[],[],[],[],[],[],[\"zc:marker_placed\"]],"
+            + "\"has_precipitation\":false,\"temperature\":0.6}";
+        String nativeFeat = "{\"type\":\"minecraft:no_op\"}";
+        String placedMarker = "{\"feature\":\"zc:marker\",\"placement\":[]}";
+        String noise = "{\"firstOctave\":-7,\"amplitudes\":[1.0,1.0]}";
+        String badFeat = "{\"type\":\"zc:unknown_custom_feature\"}";
+        String badNoise = "{not valid json";
+        String tagJson = "{\"values\":[\"zc:gem\"]}";
+        String animMcmeta = "{\"animation\":{\"frametime\":2,\"frames\":[]}}";
+        String gemModel = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"zc:item/gem\"}}";
+        String crossBlockModel = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"zc:block/cross\"}}";
+
+        VfsSection sec = buildVfs(
+            entry("assets/zc/textures/block/ore.png", "ore-png-bytes"),
+            entry("assets/zc/textures/block/anim.png.mcmeta", animMcmeta),
+            entry("assets/zc/models/item/gem.json", gemModel),
+            entry("assets/zc/models/block/cross.json", crossBlockModel),
+            entry("assets/zc/lang/en_us.json", "{\"item.zc.gem\":\"Gem\"}"),
+            entry("assets/zc/" + nonAsciiRel, "utf8-png"),
+            entry("assets/zc/" + longRel, "long-key-png"),
+            entry("data/zc/worldgen/biome/skylands.json", biome),
+            entry("data/zc/worldgen/feature/marker.json", nativeFeat),
+            entry("data/zc/worldgen/placed_feature/marker_placed.json", placedMarker),
+            entry("data/zc/worldgen/noise/ridge.json", noise),
+            entry("data/zc/worldgen/feature/bad_custom.json", badFeat),
+            entry("data/zc/worldgen/noise/bad_json.json", badNoise),
+            entry("data/zc/tags/item/gems.json", tagJson)
+        );
+        byte[] mcnt0 = buildMinimalMcnt("zc:gem");
+        byte[] clot0 = buildClotImageWithMcnt(sec.vfs, sec.count, sec.arena, mcnt0);
+        byte[] mcnt1 = buildMinimalMcnt("zc:cross");
+        byte[] clot1 = buildMcntOnlyClotImage(mcnt1);
+
+        Path tmpDir = Files.createTempDirectory("marrow-vpack-410-");
+        Path clotFile0 = tmpDir.resolve("pack0.clot");
+        Path clotFile1 = tmpDir.resolve("pack1.clot");
+        Path tamperedFile = tmpDir.resolve("tampered.clot");
+        try {
+            Files.write(clotFile0, clot0);
+            Files.write(clotFile1, clot1);
+            byte[] tampered = clot0.clone();
+            tampered[tampered.length - 1] ^= 0x40;
+            Files.write(tamperedFile, tampered);
+
+            VirtualPackV2 vpFile = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vpFile.mountClotFile(0, clotFile0);
+            vpFile.mountClotFile(1, clotFile1);
+            check(!vpFile.isSlotOffHeap(0), "i410: mountClotFile uses heap slot");
+
+            // Standalone mountClotFile still verifies BLAKE3-256 and rejects tampered images.
+            expectIae(() -> {
+                try {
+                    new VirtualPackV2(HostAbi.MC_26_4_1).mountClotFile(0, tamperedFile);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }, "i410: mountClotFile rejects tampered .clot");
+
+            try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+                java.lang.foreign.MemorySegment vfsSeg = backing.allocate(sec.vfs.length, 64L);
+                java.lang.foreign.MemorySegment arenaSeg = backing.allocate(sec.arena.length, 64L);
+                java.lang.foreign.MemorySegment mcnt0Seg = backing.allocate(mcnt0.length, 64L);
+                java.lang.foreign.MemorySegment mcnt1Seg = backing.allocate(mcnt1.length, 64L);
+                java.lang.foreign.MemorySegment.copy(sec.vfs, 0, vfsSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, sec.vfs.length);
+                java.lang.foreign.MemorySegment.copy(sec.arena, 0, arenaSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, sec.arena.length);
+                java.lang.foreign.MemorySegment.copy(mcnt0, 0, mcnt0Seg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, mcnt0.length);
+                java.lang.foreign.MemorySegment.copy(mcnt1, 0, mcnt1Seg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, mcnt1.length);
+
+                java.lang.foreign.Arena view0 = java.lang.foreign.Arena.ofShared();
+                OffHeapRegion vfsReg = FfmNativeBackend.wrapReadOnly(vfsSeg.address(), sec.vfs.length, view0);
+                OffHeapRegion arenaReg = FfmNativeBackend.wrapReadOnly(arenaSeg.address(), sec.arena.length, view0);
+                OffHeapRegion mcnt0Reg = FfmNativeBackend.wrapReadOnly(mcnt0Seg.address(), mcnt0.length, view0);
+                expectIae(() -> vfsReg.putByte(0L, (byte) 1), "i410: wrapReadOnly rejects writes");
+
+                java.lang.foreign.Arena view1 = java.lang.foreign.Arena.ofShared();
+                OffHeapRegion mcnt1Reg = FfmNativeBackend.wrapReadOnly(mcnt1Seg.address(), mcnt1.length, view1);
+                java.util.concurrent.atomic.AtomicInteger close0 = new java.util.concurrent.atomic.AtomicInteger();
+                java.util.concurrent.atomic.AtomicInteger close1 = new java.util.concurrent.atomic.AtomicInteger();
+
+                VirtualPackV2 vpOff = new VirtualPackV2(HostAbi.MC_26_4_1);
+                vpOff.mountSlot(0, vfsReg, arenaReg, mcnt0Reg, () -> {
+                    close0.incrementAndGet();
+                    view0.close();
+                });
+                // MCNT-only slot retains no off-heap view, so onClose runs immediately.
+                vpOff.mountSlot(1, null, null, mcnt1Reg, () -> {
+                    close1.incrementAndGet();
+                    view1.close();
+                });
+                check(vpOff.isSlotOffHeap(0), "i410: mountSlot installs OffHeapSlot");
+                check(vpOff.isSlotMounted(1) && !vpOff.isSlotOffHeap(1), "i410: MCNT-only slot mounted without off-heap retain");
+                checkEq(1, close1.get(), "i410: MCNT-only slot closes view immediately");
+                check(!view1.scope().isAlive(), "i410: MCNT-only view arena closed");
+                checkEq(0, close0.get(), "i410: active slot 0 view stays open");
+
+                checkEq(vpFile.getNamespaces(false), vpOff.getNamespaces(false), "i410: client namespaces parity");
+                checkEq(vpFile.getNamespaces(true), vpOff.getNamespaces(true), "i410: server namespaces parity");
+                checkEq(vpFile.listPaths(false, "zc", ""), vpOff.listPaths(false, "zc", ""), "i410: client listPaths parity");
+                checkEq(vpFile.listPaths(true, "zc", ""), vpOff.listPaths(true, "zc", ""), "i410: server listPaths parity");
+                checkEq(vpFile.serverDataDigestHex(), vpOff.serverDataDigestHex(), "i410: serverDataDigestHex parity");
+                check(Arrays.equals(vpFile.getRootResource("pack.mcmeta"), vpOff.getRootResource("pack.mcmeta")),
+                    "i410: pack.mcmeta parity");
+
+                String[] clientKeys = {
+                    "textures/block/ore.png", "textures/block/anim.png.mcmeta", "models/item/gem.json",
+                    "items/gem.json", "items/cross.json", "lang/en_us.json", nonAsciiRel, longRel,
+                    "textures/block/missing.png"
+                };
+                for (String k : clientKeys) {
+                    checkEq(vpFile.resourceExists(false, "zc", k), vpOff.resourceExists(false, "zc", k), "i410: client exists " + k);
+                    check(Arrays.equals(vpFile.getResource(false, "zc", k), vpOff.getResource(false, "zc", k)), "i410: client bytes " + k);
+                }
+                check(vpOff.getResource(false, "zc", "items/cross.json") != null, "i410: MCNT-only slot synthesizes cross item def");
+                checkStr("utf8-png", vpOff.getResource(false, "zc", nonAsciiRel), "i410: non-ASCII key lookup");
+                checkStr("long-key-png", vpOff.getResource(false, "zc", longRel), "i410: >512 B key lookup");
+
+                String[] serverKeys = {
+                    "worldgen/biome/skylands.json", "worldgen/feature/marker.json",
+                    "worldgen/placed_feature/marker_placed.json", "worldgen/noise/ridge.json",
+                    "worldgen/feature/bad_custom.json", "worldgen/noise/bad_json.json",
+                    "tags/item/gems.json", "worldgen/noise/missing.json"
+                };
+                for (String k : serverKeys) {
+                    checkEq(vpFile.resourceExists(true, "zc", k), vpOff.resourceExists(true, "zc", k), "i410: server exists " + k);
+                    check(Arrays.equals(vpFile.getResource(true, "zc", k), vpOff.getResource(true, "zc", k)), "i410: server bytes " + k);
+                }
+                check(vpOff.getResource(true, "zc", "worldgen/biome/skylands.json") != null, "i410: #421 valid biome accepted");
+                check(vpOff.getResource(true, "zc", "worldgen/feature/bad_custom.json") == null, "i410: #421 invalid feature rejected");
+                check(vpOff.getResource(true, "zc", "worldgen/noise/bad_json.json") == null, "i410: #421 invalid JSON rejected");
+
+                Map<String, String> fileListed = new LinkedHashMap<>();
+                Map<String, String> offListed = new LinkedHashMap<>();
+                vpFile.listResources(false, "zc", "", (p, b) -> fileListed.put(p, new String(b, StandardCharsets.UTF_8)));
+                vpOff.listResources(false, "zc", "", (p, b) -> offListed.put(p, new String(b, StandardCharsets.UTF_8)));
+                checkEq(fileListed, offListed, "i410: client listResources parity");
+                fileListed.clear();
+                offListed.clear();
+                vpFile.listResources(true, "zc", "", (p, b) -> fileListed.put(p, new String(b, StandardCharsets.UTF_8)));
+                vpOff.listResources(true, "zc", "", (p, b) -> offListed.put(p, new String(b, StandardCharsets.UTF_8)));
+                checkEq(fileListed, offListed, "i410: server listResources parity");
+
+                // Unsorted VFS throws without invoking onClose (caller keeps ownership).
+                java.lang.foreign.MemorySegment badVfsSeg = backing.allocate(64L, 64L);
+                badVfsSeg.set(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN), 0L, 10L);
+                badVfsSeg.set(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN), 8L, 2L);
+                OffHeapRegion badVfs = FfmNativeBackend.wrapReadOnly(badVfsSeg.address(), 64L, view0);
+                java.util.concurrent.atomic.AtomicInteger badClose = new java.util.concurrent.atomic.AtomicInteger();
+                expectIae(() -> vpOff.mountSlot(3, badVfs, arenaReg, null, badClose::incrementAndGet),
+                    "i410: unsorted off-heap VFS rejected");
+                checkEq(0, badClose.get(), "i410: failed mountSlot does not invoke onClose");
+
+                vpOff.close();
+                vpOff.close();
+                checkEq(1, close0.get(), "i410: close invokes onClose exactly once");
+                check(!view0.scope().isAlive() && vfsReg.isClosed(), "i410: view0 closed after vp.close()");
+                expectIse(() -> vfsReg.getByte(0L), "i410: closed OffHeapRegion throws ISE instead of UAF");
+                check(vpOff.getResource(false, "zc", "textures/block/ore.png") == null, "i410: getResource null after close");
+                check(!vpOff.resourceExists(false, "zc", "textures/block/ore.png"), "i410: resourceExists false after close");
+            }
+        } finally {
+            Files.deleteIfExists(clotFile0);
+            Files.deleteIfExists(clotFile1);
+            Files.deleteIfExists(tamperedFile);
+            Files.deleteIfExists(tmpDir);
+        }
+
+        // 2. Compact mountedSlots precedence, sparse unmount/remount, and lazy legacy colon keys on 26.4.1.
+        VfsSection s0 = buildVfs(entry("assets/sp/a.txt", "s0"), entry("root.txt", "r0"));
+        VfsSection s5 = buildVfs(entry("assets/sp/a.txt", "s5"), entry("assets/sp/b.txt", "s5b"), entry("root.txt", "r5"));
+        VfsSection s5New = buildVfs(entry("assets/sp/a.txt", "s5-new"));
+        VfsSection s17 = buildVfs(entry("sp:legacy.txt", "s17-colon"), entry("assets/sp/c.txt", "s17c"));
+        VfsSection s255 = buildVfs(entry("assets/sp/a.txt", "s255"), entry("assets/sp/d.txt", "s255d"));
+        try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+            java.util.concurrent.atomic.AtomicInteger c0 = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger c5 = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger c5n = new java.util.concurrent.atomic.AtomicInteger();
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            check(Arrays.equals(new int[0], vp.mountedSlotsSnapshot()), "i410: initial mountedSlots empty");
+            vp.mountSlot(255, s255.vfs, s255.arena);
+            mountOffHeapCopy(vp, 0, s0, backing, c0::incrementAndGet);
+            vp.mountSlot(17, s17.vfs, s17.arena);
+            mountOffHeapCopy(vp, 5, s5, backing, c5::incrementAndGet);
+            check(Arrays.equals(new int[] { 0, 5, 17, 255 }, vp.mountedSlotsSnapshot()), "i410: mountedSlots sorted ascending");
+            checkEq(4, vp.mountedSlotCount(), "i410: mountedSlotCount 4");
+            checkStr("s0", vp.getResource(false, "sp", "a.txt"), "i410: slot 0 wins");
+            checkStr("r0", vp.getRootResource("root.txt"), "i410: root slot 0 wins");
+            checkStr("s0", vp.getRaw("assets/sp/a.txt"), "i410: getRaw slot 0 wins");
+            // Legacy colon key in slot 17 still resolves on 26.4.1 even before ensureIndex().
+            checkStr("s17-colon", vp.getResource(false, "sp", "legacy.txt"), "i410: legacy colon key resolves lazily");
+            check(vp.resourceExists(false, "sp", "legacy.txt"), "i410: legacy colon key exists");
+
+            vp.unmountSlot(0);
+            checkEq(1, c0.get(), "i410: unmountSlot closes slot 0");
+            check(Arrays.equals(new int[] { 5, 17, 255 }, vp.mountedSlotsSnapshot()), "i410: mountedSlots after unmount 0");
+            checkStr("s5", vp.getResource(false, "sp", "a.txt"), "i410: slot 5 wins after unmount 0");
+            checkStr("r5", vp.getRootResource("root.txt"), "i410: root slot 5 wins after unmount 0");
+
+            mountOffHeapCopy(vp, 5, s5New, backing, c5n::incrementAndGet);
+            checkEq(1, c5.get(), "i410: remount closes replaced slot 5");
+            checkEq(0, c5n.get(), "i410: new slot 5 stays open");
+            check(Arrays.equals(new int[] { 5, 17, 255 }, vp.mountedSlotsSnapshot()), "i410: mountedSlots unchanged on remount");
+            checkStr("s5-new", vp.getResource(false, "sp", "a.txt"), "i410: remounted slot 5 wins");
+            check(vp.getResource(false, "sp", "b.txt") == null, "i410: replaced slot 5 old key gone");
+
+            vp.unmountSlot(17);
+            check(Arrays.equals(new int[] { 5, 255 }, vp.mountedSlotsSnapshot()), "i410: mountedSlots after unmount 17");
+            check(vp.getResource(false, "sp", "legacy.txt") == null, "i410: legacy colon key gone after unmount 17");
+            checkStr("s255d", vp.getResource(false, "sp", "d.txt"), "i410: slot 255 still readable");
+
+            vp.close();
+            checkEq(1, c5n.get(), "i410: close releases remounted slot 5");
+            check(Arrays.equals(new int[0], vp.mountedSlotsSnapshot()), "i410: mountedSlots empty after close");
+            checkEq(0, vp.mountedSlotCount(), "i410: mountedSlotCount 0 after close");
+        }
+
+        // 3. Concurrent reader threads racing vp.close() + immediate backing free (no UAF, no leaked ISE).
+        VfsSection raceSec = buildVfs(
+            entry("assets/rc/textures/a.png", "payload-a-0123456789abcdef"),
+            entry("assets/rc/textures/b.png", "payload-b-0123456789abcdef"),
+            entry("root.txt", "root-payload")
+        );
+        for (int round = 0; round < 6; round++) {
+            java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared();
+            java.lang.foreign.MemorySegment vSeg = backing.allocate(raceSec.vfs.length, 64L);
+            java.lang.foreign.MemorySegment aSeg = backing.allocate(raceSec.arena.length, 64L);
+            java.lang.foreign.MemorySegment.copy(raceSec.vfs, 0, vSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, raceSec.vfs.length);
+            java.lang.foreign.MemorySegment.copy(raceSec.arena, 0, aSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, raceSec.arena.length);
+            java.lang.foreign.Arena view = java.lang.foreign.Arena.ofShared();
+            OffHeapRegion vReg = FfmNativeBackend.wrapReadOnly(vSeg.address(), raceSec.vfs.length, view);
+            OffHeapRegion aReg = FfmNativeBackend.wrapReadOnly(aSeg.address(), raceSec.arena.length, view);
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vp.mountSlot(0, vReg, aReg, null, view::close);
+            vp.getNamespaces(false);
+
+            java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(4);
+            java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread[] readers = new Thread[4];
+            for (int t = 0; t < readers.length; t++) {
+                readers[t] = new Thread(() -> {
+                    started.countDown();
+                    try {
+                        int iter = 0;
+                        while (!stop.get()) {
+                            byte[] got = vp.getResource(false, "rc", (iter & 1) == 0 ? "textures/a.png" : "textures/miss.png");
+                            if (got != null && got.length != 26) {
+                                throw new AssertionError("corrupt payload len=" + got.length);
+                            }
+                            vp.resourceExists(false, "rc", "textures/b.png");
+                            vp.getRootResource("root.txt");
+                            if ((iter & 15) == 0) {
+                                vp.listResources(false, "rc", "textures", (p, b) -> {});
+                            }
+                            iter++;
+                        }
+                    } catch (Throwable ex) {
+                        failure.compareAndSet(null, ex);
+                    }
+                }, "vpack-410-reader-" + t);
+                readers[t].start();
+            }
+            check(started.await(5, java.util.concurrent.TimeUnit.SECONDS), "i410: readers started round " + round);
+            Thread.sleep(2L);
+            if ((round & 1) == 0) {
+                vp.close();
+            } else {
+                // Simulate direct backend shutdown closing the view Arena before vp.close().
+                view.close();
+            }
+            check(!view.scope().isAlive(), "i410: view scope dead before backing free round " + round);
+            backing.close();
+            Thread.sleep(2L);
+            stop.set(true);
+            for (Thread r : readers) {
+                r.join(5000L);
+                check(!r.isAlive(), "i410: reader exited cleanly round " + round);
+            }
+            if (failure.get() != null) {
+                throw new AssertionError("i410: concurrent reader failed in round " + round, failure.get());
+            }
+            check(vp.getResource(false, "rc", "textures/a.png") == null, "i410: post-close getResource null round " + round);
+            check(!vp.resourceExists(false, "rc", "textures/b.png"), "i410: post-close resourceExists false round " + round);
+            if ((round & 1) == 1) {
+                vp.invalidateIndex();
+                check(vp.getNamespaces(false).isEmpty(), "i410: ensureIndex skips externally closed slot");
+                // view is already closed; avoid double-close in test helper by not calling vp.close() here.
+            }
+        }
+    }
+
+    private static void mountOffHeapCopy(
+        VirtualPackV2 vp,
+        int slot,
+        VfsSection sec,
+        java.lang.foreign.Arena backing,
+        Runnable onClose
+    ) {
+        java.lang.foreign.MemorySegment vSeg = backing.allocate(sec.vfs.length, 64L);
+        java.lang.foreign.MemorySegment aSeg = backing.allocate(sec.arena.length, 64L);
+        java.lang.foreign.MemorySegment.copy(sec.vfs, 0, vSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, sec.vfs.length);
+        java.lang.foreign.MemorySegment.copy(sec.arena, 0, aSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, sec.arena.length);
+        java.lang.foreign.Arena view = java.lang.foreign.Arena.ofShared();
+        OffHeapRegion vReg = FfmNativeBackend.wrapReadOnly(vSeg.address(), sec.vfs.length, view);
+        OffHeapRegion aReg = FfmNativeBackend.wrapReadOnly(aSeg.address(), sec.arena.length, view);
+        vp.mountSlot(slot, vReg, aReg, null, () -> {
+            view.close();
+            if (onClose != null) {
+                onClose.run();
+            }
+        });
     }
 
     private static void expectIae(Runnable r, String msg) {
