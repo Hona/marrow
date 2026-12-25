@@ -6803,6 +6803,32 @@ public final class HostCoreRuntime {
     public void onDisconnect() {
         this.pendingOldLightingChunkRebuild.set(false);
         stopServerInternal(false, null, true);
+        clearWorldFramePose();
+    }
+
+    /**
+     * Clears world-time and camera-pose fields in {@link RenderFrameSync} and {@code hostFrame}
+     * after leaving a world so {@code GET /state} reports {@code in_world=false} on menu screens.
+     */
+    public void clearWorldFramePose() {
+        renderFrameSync.clearCamera();
+        OffHeapRegion frame = this.hostFrame;
+        if (!shutdownDone && frame != null && frame.address() != 0L) {
+            frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, 0L);
+            frame.putDouble(HostAbi.HF_CAM_POS, 0.0);
+            frame.putDouble(HostAbi.HF_CAM_POS + 8L, 0.0);
+            frame.putDouble(HostAbi.HF_CAM_POS + 16L, 0.0);
+            frame.putDouble(HostAbi.HF_PREV_CAM_POS, 0.0);
+            frame.putDouble(HostAbi.HF_PREV_CAM_POS + 8L, 0.0);
+            frame.putDouble(HostAbi.HF_PREV_CAM_POS + 16L, 0.0);
+            frame.putFloat(HostAbi.HF_CAM_YAW, 0.0f);
+            frame.putFloat(HostAbi.HF_CAM_PITCH, 0.0f);
+            frame.putFloat(HostAbi.HF_CAM_ROLL, 0.0f);
+            frame.putInt(RenderFrameSync.HF_EYE_IN_WATER, RenderFrameSync.EYE_IN_AIR);
+            frame.putFloat(RenderFrameSync.UBO_CAM_POS, 0.0f);
+            frame.putFloat(RenderFrameSync.UBO_CAM_POS + 4L, 0.0f);
+            frame.putFloat(RenderFrameSync.UBO_CAM_POS + 8L, 0.0f);
+        }
     }
 
     private void flushAndClearWorldDir(Path targetWorldDir, boolean flushSave) {

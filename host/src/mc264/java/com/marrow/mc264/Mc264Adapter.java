@@ -3080,7 +3080,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (sd == null && conn != null) {
             sd = conn.getServerData();
         }
-        String rawAddr = sd != null ? sd.ip : null;
+        String rawAddr = this.packSyncClient != null
+            ? this.packSyncClient.resolveCurrentServerAddress(mc)
+            : (sd != null ? sd.ip : null);
         String fallbackName = sd != null ? sd.name : null;
         boolean isLan = sd != null && sd.isLan();
         boolean isRealm = sd != null && sd.isRealm();
@@ -8984,9 +8986,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void syncServerAddressMirror(Minecraft mc) {
         String raw = null;
         if (mc != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && this.server == null) {
-            ServerData sd = mc.getCurrentServer();
-            if (sd != null) {
-                raw = sd.ip;
+            if (this.packSyncClient != null) {
+                raw = this.packSyncClient.resolveCurrentServerAddress(mc);
+            } else {
+                ServerData sd = mc.getCurrentServer();
+                if (sd != null) {
+                    raw = sd.ip;
+                }
             }
         }
         byte[] buf = ensureHudSnapBuf();
@@ -9378,6 +9384,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.inputNormalizer().setKeyModsMask(0);
         }
         ad.leaveRemoteServer();
+        ad.runtime.clearWorldFramePose();
         if (ad.packSyncClient != null) {
             ad.packSyncClient.onClientDisconnect(mc);
         }

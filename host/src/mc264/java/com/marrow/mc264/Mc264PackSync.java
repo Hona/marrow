@@ -305,6 +305,17 @@ public final class Mc264PackSync {
             return out;
         }
 
+        /** Maps a failed {@code SyncResult} to its {@code MPS1} {@code DECLINE} reason code. */
+        public int declineReasonCode() {
+            if (policyRejected) {
+                return PackSyncCodec.DECLINE_POLICY_REJECT;
+            }
+            if (looksLikeVerifyError(errorSummary())) {
+                return PackSyncCodec.DECLINE_VERIFY_FAIL;
+            }
+            return PackSyncCodec.DECLINE_FETCH_FAIL;
+        }
+
         static SyncResult fail(String mode, String error, boolean policyRejected) {
             return new SyncResult(false, mode, "", "", "", 0L, 0L, 0L, List.of(), List.of(error), policyRejected);
         }
@@ -1942,11 +1953,28 @@ public final class Mc264PackSync {
             || lower.contains("policy")
             || lower.contains("needs_pc_access")
             || lower.contains("pc access")
-            || lower.contains("capability")
+            || lower.contains("capabilit")
             || lower.contains("class_patches")
             || lower.contains("unlisted_binary")
             || lower.contains("url")
             || lower.contains("untrusted");
+    }
+
+    static boolean looksLikeVerifyError(String msg) {
+        if (msg == null || msg.isEmpty()) {
+            return false;
+        }
+        String lower = msg.toLowerCase(Locale.ROOT);
+        return lower.contains("blake3")
+            || lower.contains("digest")
+            || lower.contains("corrupt")
+            || lower.contains("tamper")
+            || lower.contains("verify")
+            || lower.contains("verification")
+            || lower.contains("checksum")
+            || lower.contains("size mismatch")
+            || lower.contains("header validation")
+            || lower.contains("archive validation");
     }
 
     private static List<String> readStringArray(JsonElement el) {

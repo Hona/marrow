@@ -210,6 +210,8 @@ pub struct PackSwapBox {
     pub append_defs: AppendDefTable
     /// FIFO queue of severity-prefixed UTF-8 local client chat notices (`<= 1024 B` each).
     pub notices: Vec<Vec<u8>>
+    /// Bitset of mounted `.clot` slots supplied by the active remote pack swap (`is_server == true`, including `data_only`).
+    pub server_clot_bits: [u64; 16]
     /// Most recent pack-swap error message (empty when the last operation succeeded).
     pub last_error: str
 }
@@ -231,6 +233,7 @@ pub fn PackSwapBox.new() -> PackSwapBox {
         rev_rings: Vec.new<ModRevRing>(),
         append_defs: AppendDefTable.new(),
         notices: Vec.new<Vec<u8>>(),
+        server_clot_bits: [0u64; 16],
         last_error: "",
     }
 }
@@ -2537,6 +2540,7 @@ priv fn rt_pack_swap_begin_with(
     let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
     let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
     sl[0u64].staged_plan = .Some(move plan)
+    sl[0u64].server_clot_bits = [0u64; 16]
     sl[0u64].last_error = ""
     rt_box_put<PackSwapBox>(h, move bx)
     CTL_OK
@@ -2653,6 +2657,23 @@ priv fn rt_pack_swap_commit_with(
         li += 1u64
     }
     set_active_mod_id("runtime")
+    let srv_bits: [u64; 16] = [0u64; 16]
+    if plan.is_remote {
+        let sbi: u64 = 0u64
+        while sbi < plan.slots.len() {
+            if plan.slots[sbi].is_server && plan.slots[sbi].slot < MAX_MMAP_SLOTS {
+                srv_bits = rt_slot_bit_set(srv_bits, plan.slots[sbi].slot)
+            }
+            sbi += 1u64
+        }
+    }
+    let ph_done: u64 = ps_handle()
+    if ph_done != 0u64 {
+        let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph_done)
+        let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+        p_sl[0u64].server_clot_bits = srv_bits
+        rt_box_put<PackSwapBox>(ph_done, move p_bx)
+    }
     core.pack_swap_staging = false
     core.ui_icons_dirty = true
     ps_sync_tables_and_masks(mut core)
@@ -2683,6 +2704,7 @@ priv fn ps_abort_staging_reset(mut core: RuntimeCore) needs { sys.SysC, RtC } {
         let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
         let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
         sl[0u64].staged_plan = .None
+        sl[0u64].server_clot_bits = [0u64; 16]
         rt_box_put<PackSwapBox>(h, move bx)
     }
     ps_zero_all_clot_slots(mut core)

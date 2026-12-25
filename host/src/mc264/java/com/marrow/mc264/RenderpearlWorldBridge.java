@@ -1307,6 +1307,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (mc.options != null) {
             rfs.setRenderDistanceBlocks(mc.options.getEffectiveRenderDistance() * 16.0f);
         }
+        if (mc.level == null) {
+            lastCamX = 0.0;
+            lastCamY = 0.0;
+            lastCamZ = 0.0;
+            rfs.clearCamera();
+            return pt;
+        }
         if (mc.gameRenderer != null) {
             Camera cam = mc.gameRenderer.mainCamera();
             if (cam != null && cam.isInitialized()) {

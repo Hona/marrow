@@ -661,11 +661,61 @@ priv fn wb_snapshot_focus_job(srv: agent.AgentServer) -> Option<WbJobView> {
 
 priv struct WbModExtra {
     pub prev_rev: u32
+    pub is_bmod: bool
 }
 
-priv fn wb_lookup_mod_version(core: RuntimeCore, slot: u32, mod_id: str) -> str {
+@budget(max_heap_allocs: 0)
+priv fn wb_any_slot_bit(mask: [u64; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if mask[i] != 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `mod_id` at `slot` is backed by an active, quarantined, or fused `.bmod` slot.
+@budget(max_heap_allocs: 0)
+priv fn wb_is_bmod_slot(core: RuntimeCore, slot: u32, mod_id: str) -> bool {
     let su: u64 = slot.to_u64()
     if su < core.loader.slots.len() {
+        if core.loader.slots[su].active || core.loader.slots[su].quarantined {
+            return true
+        }
+        if core.loader.parent_slot[su] != 0u16 || core.loader.sibling_count[su] != 0u16 {
+            return true
+        }
+        let k: u64 = 0u64
+        while k < core.loader.slots[su].mods.len() {
+            if core.loader.slots[su].mods[k].id == mod_id {
+                return true
+            }
+            k += 1u64
+        }
+    }
+    let si: u64 = 0u64
+    while si < core.loader.slots.len() {
+        if core.loader.slots[si].mods.len() > 1u64 {
+            let k: u64 = 0u64
+            while k < core.loader.slots[si].mods.len() {
+                if core.loader.slots[si].mods[k].id == mod_id {
+                    return true
+                }
+                k += 1u64
+            }
+        }
+        si += 1u64
+    }
+    false
+}
+
+priv fn wb_lookup_mod_version(core: RuntimeCore, slot: u32, mod_id: str, meta_version: str) -> str {
+    let su: u64 = slot.to_u64()
+    if su < core.loader.slots.len()
+        && (core.loader.slots[su].active || core.loader.slots[su].quarantined)
+    {
         if core.loader.slots[su].version.len() > 0u64 {
             return core.loader.slots[su].version.clone()
         }
@@ -694,6 +744,13 @@ priv fn wb_lookup_mod_version(core: RuntimeCore, slot: u32, mod_id: str) -> str 
             }
         }
         si += 1u64
+    }
+    // Metadata-only and data_only packs store their SECT_MOD_TABLE version on ModMeta.
+    if meta_version.len() > 0u64 {
+        return meta_version.clone()
+    }
+    if su < core.loader.slots.len() && core.loader.slots[su].version.len() > 0u64 {
+        return core.loader.slots[su].version.clone()
     }
     ""
 }
@@ -750,10 +807,14 @@ priv fn wb_mod_has_host_caps(core: RuntimeCore, slot: u32, mod_id: str, meta_cap
 priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec<WbModExtra>) needs { RtC } {
     let rows: Vec<kit_studio.ModRowDataEx> = Vec.new<kit_studio.ModRowDataEx>()
     let extras: Vec<WbModExtra> = Vec.new<WbModExtra>()
+    let is_remote: bool = core.agent.remote_session
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].mod_cfg.remote_session {
+            is_remote = true
+        }
         let i: u64 = 0u64
         while i < b_sl[0u64].mods.len() {
             let slot: u32 = b_sl[0u64].mods[i].slot
@@ -761,6 +822,11 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
                 let su: u64 = slot.to_u64()
                 let id: str = b_sl[0u64].mods[i].id.clone()
                 let caps: u64 = b_sl[0u64].mods[i].caps_mask
+                let is_bmod: bool = wb_is_bmod_slot(core, slot, id)
+                let is_data_only: bool = !is_bmod
+                    && b_sl[0u64].mods[i].has_manifest_caps
+                    && caps == 0u64
+                    && b_sl[0u64].mods[i].hooks_mask == 0u64
                 let has_host: bool = wb_mod_has_host_caps(core, slot, id, caps)
                 let quar: bool = b_sl[0u64].mods[i].quarantined
                     || core.agent.traps.quarantined[su]
@@ -772,8 +838,14 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
                 let traps: u32 = if t_ag >= t_bm { t_ag } else { t_bm }
                 let us_ag: u32 = core.agent.mod_last_us[su]
                 let last_us: u32 = if us_ag > 0u32 { us_ag } else { b_sl[0u64].mods[i].last_us }
-                let ver: str = wb_lookup_mod_version(core, slot, id)
-                let caps_lbl: str = if has_host { "host" } else { "on" }
+                let ver: str = wb_lookup_mod_version(core, slot, id, b_sl[0u64].mods[i].version)
+                let caps_lbl: str = if has_host {
+                    "host"
+                } else if is_data_only {
+                    "data"
+                } else {
+                    "on"
+                }
                 rows.push(kit_studio.ModRowDataEx {
                     slot: slot,
                     id: id.clone(),
@@ -790,7 +862,7 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
                     rev: 0u32,
                     can_rollback: false,
                 })
-                extras.push(WbModExtra { prev_rev: 0u32 })
+                extras.push(WbModExtra { prev_rev: 0u32, is_bmod: is_bmod })
             }
             i += 1u64
         }
@@ -799,10 +871,12 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
     if rows.is_empty() {
         return (move rows, move extras)
     }
+    let srv_clot_bits: [u64; 16] = [0u64; 16]
     let ph: u64 = ps_handle()
     if ph != 0u64 {
         let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
         let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+        srv_clot_bits = p_sl[0u64].server_clot_bits
         let ri: u64 = 0u64
         while ri < rows.len() {
             let k: u64 = 0u64
@@ -832,6 +906,32 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
             ri += 1u64
         }
         rt_box_put<PackSwapBox>(ph, move p_bx)
+    }
+    // Mark metadata-only (data_only) packs supplied by the active remote pack swap as server-owned
+    // for UI display without adding them to `mod_cfg.server_mod_ids` (keeps cfg_overlay strict).
+    if is_remote && wb_any_slot_bit(srv_clot_bits) {
+        let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+        if ah != 0u64 {
+            let a_bx: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+            let a_sl: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut a_bx)
+            let ri: u64 = 0u64
+            while ri < rows.len() {
+                if !rows[ri].server_owned && !extras[ri].is_bmod {
+                    let su: u64 = rows[ri].slot.to_u64()
+                    if su < a_sl[0u64].clot_meta_owner.len() {
+                        let owner: u16 = a_sl[0u64].clot_meta_owner[su]
+                        if owner != RT_CLOT_META_NONE
+                            && owner.to_u32() < MAX_MMAP_SLOTS
+                            && rt_slot_bit_get(srv_clot_bits, owner.to_u32())
+                        {
+                            rows[ri].server_owned = true
+                        }
+                    }
+                }
+                ri += 1u64
+            }
+            rt_box_put<RtGlAux>(ah, move a_bx)
+        }
     }
     (move rows, move extras)
 }
