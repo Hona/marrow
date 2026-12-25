@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Supplier;
+import java.util.function.ToIntBiFunction;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.ChatComponent;
@@ -279,51 +280,64 @@ public final class Mc264ClientCommands {
             printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_ERROR, "Marrow runtime is not initialized yet.");
             return;
         }
+        boolean isRemote = adapter.server() == null && mc != null && !mc.isLocalServer() && !mc.hasSingleplayerServer();
+        Mc264ServerCommands.CommandReply reply = applyLocalXrayCore(
+            argStr,
+            runtime::setConfig,
+            () -> {
+                net.minecraft.network.Connection conn = null;
+                if (isRemote) {
+                    net.minecraft.client.multiplayer.ClientPacketListener cpl = mc.getConnection();
+                    conn = cpl != null ? cpl.getConnection() : null;
+                }
+                adapter.xraySync.syncRemoteSubscription(runtime, isRemote, conn);
+            }
+        );
+        printLocal(mc, reply.ok() ? HostCoreRuntime.CLIENT_NOTICE_OK : HostCoreRuntime.CLIENT_NOTICE_ERROR, reply.message());
+    }
+
+    /** Pure client-side {@code /marrow xray} handler (excluding server-forwarded {@code allow_all}). */
+    static Mc264ServerCommands.CommandReply applyLocalXrayCore(
+        String argStr,
+        ToIntBiFunction<String, String> setConfig,
+        Runnable onConfigChanged
+    ) {
         String head = firstWord(argStr).toLowerCase(Locale.ROOT);
         String tail = afterFirstWord(argStr);
         if (head.isEmpty()) {
             head = "toggle";
         }
-        boolean isRemote = adapter.server() == null && mc != null && !mc.isLocalServer() && !mc.hasSingleplayerServer();
         if ("radius".equals(head)) {
             int radius;
             try {
                 radius = Integer.parseInt(tail);
             } catch (NumberFormatException e) {
-                printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_ERROR, "Usage: /marrow xray radius <8..128>");
-                return;
+                return new Mc264ServerCommands.CommandReply(false, "Usage: /marrow xray radius <8..128>");
             }
             if (radius < 8 || radius > 128) {
-                printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_ERROR, "Usage: /marrow xray radius <8..128>");
-                return;
+                return new Mc264ServerCommands.CommandReply(false, "Usage: /marrow xray radius <8..128>");
             }
-            int rc = runtime.setConfig("marrow.xray.radius", Integer.toString(radius));
+            int rc = setConfig.applyAsInt("marrow.xray.radius", Integer.toString(radius));
             if (rc >= 0) {
-                printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_OK, "X-Ray radius set to " + radius + ".");
-            } else {
-                printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_ERROR, "Failed to set X-Ray radius (rc=" + rc + ").");
+                if (onConfigChanged != null) {
+                    onConfigChanged.run();
+                }
+                return new Mc264ServerCommands.CommandReply(true, "X-Ray radius set to " + radius + ".");
             }
-            return;
+            return new Mc264ServerCommands.CommandReply(false, "Failed to set X-Ray radius (rc=" + rc + ").");
         }
         if (!tail.isEmpty() || !Mc264ServerCommands.isValidXrayMode(head)) {
-            printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_ERROR,
+            return new Mc264ServerCommands.CommandReply(false,
                 "Usage: /marrow xray [on|off|toggle|cycle|all|item|fluid|energy|chemical|radius <8..128>]");
-            return;
         }
-        if (isRemote && ("toggle".equals(head) || "cycle".equals(head))) {
-            net.minecraft.client.multiplayer.ClientPacketListener cpl = mc.getConnection();
-            net.minecraft.network.Connection conn = cpl != null ? cpl.getConnection() : null;
-            boolean ok = adapter.xraySync.onClientKeyToggle(runtime, "cycle".equals(head), true, conn);
-            printLocal(mc, ok ? HostCoreRuntime.CLIENT_NOTICE_OK : HostCoreRuntime.CLIENT_NOTICE_ERROR,
-                ok ? ("X-Ray: " + head + ".") : "Failed to update X-Ray.");
-            return;
-        }
-        int rc = runtime.setConfig("marrow.xray", head);
+        int rc = setConfig.applyAsInt("marrow.xray", head);
         if (rc >= 0) {
-            printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_OK, "X-Ray: " + head + ".");
-        } else {
-            printLocal(mc, HostCoreRuntime.CLIENT_NOTICE_ERROR, "Failed to update X-Ray (rc=" + rc + ").");
+            if (onConfigChanged != null) {
+                onConfigChanged.run();
+            }
+            return new Mc264ServerCommands.CommandReply(true, "X-Ray: " + head + ".");
         }
+        return new Mc264ServerCommands.CommandReply(false, "Failed to update X-Ray (rc=" + rc + ").");
     }
 
     /**

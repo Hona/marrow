@@ -56,8 +56,10 @@ public final class Mc264ServerCommands {
 
     /**
      * Optional integration hook so the timeline sidecar can capture and restore player inventory,
-     * {@code MarrowBlock} deltas, and vanilla container state alongside native {@code WorldSaveBlobs}.
-     * Defaults to calling {@code marrow.ctl.sim.snapshot} / {@code marrow.ctl.sim.restore} directly.
+     * {@code MarrowBlock} deltas, and vanilla container state alongside native {@code WorldSaveBlobs},
+     * and coordinate fast-forward, catch-up, forecast, and cancel jobs. Defaults to the active
+     * {@link Mc264Adapter}'s {@link Mc264TimelineSidecar} (singleplayer-gated), falling back to raw
+     * {@code marrow.ctl.sim.*} controls only when no adapter is active.
      */
     public interface TimelineSidecarHook {
         /** Captures a synchronized snapshot and returns {@code snapshot_id >= 1}, or {@code < 0} on error. */
@@ -65,6 +67,47 @@ public final class Mc264ServerCommands {
 
         /** Restores snapshot {@code id} ({@code 0} = latest) and returns {@code >= 1}, or {@code < 0} on error. */
         int rewind(MinecraftServer server, HostCoreRuntime runtime, long id);
+
+        /**
+         * Optional detailed rewind returning {@link Mc264TimelineSidecar.RewindResult} so failure
+         * reasons and skipped unloaded counts are surfaced. Returning {@code null} falls back to
+         * {@link #rewind}.
+         */
+        default Mc264TimelineSidecar.RewindResult rewindDetailed(
+            MinecraftServer server,
+            HostCoreRuntime runtime,
+            long id
+        ) {
+            return null;
+        }
+
+        /** Starts a time-sliced fast-forward or catch-up job and returns {@code 0} on success. */
+        default int startFastForward(
+            MinecraftServer server,
+            HostCoreRuntime runtime,
+            long ticks,
+            long maxMs,
+            boolean exact,
+            String reason
+        ) {
+            return runtime.setControl(HostCoreRuntime.CTL_SIM_START_FF, buildStartFfJson(ticks, maxMs, exact, reason));
+        }
+
+        /** Runs a synchronous non-mutating forecast and returns {@code 0} on success. */
+        default int runForecast(
+            MinecraftServer server,
+            HostCoreRuntime runtime,
+            long ticks,
+            long maxMs,
+            boolean exact
+        ) {
+            return runtime.setControl(HostCoreRuntime.CTL_SIM_RUN_FORECAST, buildForecastJson(ticks, maxMs, exact));
+        }
+
+        /** Cancels an active fast-forward job and schedules any coalesced commands to flush. */
+        default int cancelFastForward(MinecraftServer server, HostCoreRuntime runtime) {
+            return runtime.setControl(HostCoreRuntime.CTL_SIM_CANCEL_FF, "");
+        }
     }
 
     /** Pure, testable description of a {@link CommandSourceStack}'s privilege and origin. */
@@ -104,6 +147,21 @@ public final class Mc264ServerCommands {
         int reloadConfig();
         int snapshot(String label, long unixMs);
         int rewind(long id);
+        default CommandReply rewindReply(long id) {
+            int rc = rewind(id);
+            return rc >= 1
+                ? new CommandReply(true, "Rewound to snapshot #" + rc + ".")
+                : new CommandReply(false, "Rewind failed (rc=" + rc + ").");
+        }
+        default int startFastForward(long ticks, long maxMs, boolean exact, String reason) {
+            return setControl(HostCoreRuntime.CTL_SIM_START_FF, buildStartFfJson(ticks, maxMs, exact, reason));
+        }
+        default int runForecast(long ticks, long maxMs, boolean exact) {
+            return setControl(HostCoreRuntime.CTL_SIM_RUN_FORECAST, buildForecastJson(ticks, maxMs, exact));
+        }
+        default int cancelFastForward() {
+            return setControl(HostCoreRuntime.CTL_SIM_CANCEL_FF, "");
+        }
         long nowMillis();
     }
 
@@ -120,6 +178,109 @@ public final class Mc264ServerCommands {
     /** Installs (or clears with {@code null}) the timeline sidecar snapshot/rewind hook. */
     public static void setTimelineSidecarHook(TimelineSidecarHook hook) {
         timelineSidecarHook = hook;
+    }
+
+    private static TimelineSidecarHook resolveTimelineHook() {
+        TimelineSidecarHook hook = timelineSidecarHook;
+        if (hook != null) {
+            return hook;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad != null) {
+            return defaultSidecarHook(ad.timelineSidecar, ad.timelineHooks);
+        }
+        return null;
+    }
+
+    /** Builds the default {@link TimelineSidecarHook} backed by {@link Mc264TimelineSidecar}. */
+    static TimelineSidecarHook defaultSidecarHook(
+        Mc264TimelineSidecar sidecar,
+        Mc264TimelineSidecar.WorldHooks hooks
+    ) {
+        return new TimelineSidecarHook() {
+            @Override
+            public int snapshot(MinecraftServer server, HostCoreRuntime runtime, String label, long unixMs) {
+                long id = sidecar.takeSnapshot(server, runtime, hooks, label, unixMs);
+                if (id >= 1L && id <= Integer.MAX_VALUE) {
+                    return (int) id;
+                }
+                return id < 0L ? (int) id : -2;
+            }
+
+            @Override
+            public int rewind(MinecraftServer server, HostCoreRuntime runtime, long id) {
+                return rewindResultToRc(sidecar.rewindToSnapshot(server, runtime, hooks, id));
+            }
+
+            @Override
+            public Mc264TimelineSidecar.RewindResult rewindDetailed(
+                MinecraftServer server,
+                HostCoreRuntime runtime,
+                long id
+            ) {
+                return sidecar.rewindToSnapshot(server, runtime, hooks, id);
+            }
+
+            @Override
+            public int startFastForward(
+                MinecraftServer server,
+                HostCoreRuntime runtime,
+                long ticks,
+                long maxMs,
+                boolean exact,
+                String reason
+            ) {
+                return sidecar.startFastForward(server, runtime, ticks, maxMs, exact, reason);
+            }
+
+            @Override
+            public int runForecast(
+                MinecraftServer server,
+                HostCoreRuntime runtime,
+                long ticks,
+                long maxMs,
+                boolean exact
+            ) {
+                return sidecar.runForecast(server, runtime, ticks, maxMs, exact);
+            }
+
+            @Override
+            public int cancelFastForward(MinecraftServer server, HostCoreRuntime runtime) {
+                if (!Mc264TimelineSidecar.isSingleplayerAllowed(server)) {
+                    return -3;
+                }
+                return sidecar.cancelFastForward(runtime);
+            }
+        };
+    }
+
+    static int rewindResultToRc(Mc264TimelineSidecar.RewindResult res) {
+        if (res == null) {
+            return -2;
+        }
+        if (res.status() == Mc264TimelineSidecar.RewindStatus.OK
+            && res.snapshotId() >= 1L && res.snapshotId() <= Integer.MAX_VALUE) {
+            return (int) res.snapshotId();
+        }
+        return res.nativeRc() < 0 ? res.nativeRc() : -2;
+    }
+
+    static CommandReply formatRewindReply(Mc264TimelineSidecar.RewindResult res) {
+        if (res == null) {
+            return new CommandReply(false, "Rewind failed (rc=-2).");
+        }
+        if (res.status() != Mc264TimelineSidecar.RewindStatus.OK) {
+            return new CommandReply(false, Mc264TimelineSidecar.formatRewindFailure(res));
+        }
+        if (res.blocksSkippedUnloaded() > 0 || res.containersSkippedUnloaded() > 0) {
+            return new CommandReply(
+                true,
+                "Rewound to snapshot #" + res.snapshotId()
+                    + " (skipped " + res.blocksSkippedUnloaded() + " unloaded block(s), "
+                    + res.containersSkippedUnloaded() + " unloaded container(s))."
+            );
+        }
+        return new CommandReply(true, "Rewound to snapshot #" + res.snapshotId() + ".");
     }
 
     /**
@@ -229,7 +390,7 @@ public final class Mc264ServerCommands {
 
             @Override
             public int snapshot(String label, long unixMs) {
-                TimelineSidecarHook hook = timelineSidecarHook;
+                TimelineSidecarHook hook = resolveTimelineHook();
                 if (hook != null) {
                     return hook.snapshot(srv, runtime, label, unixMs);
                 }
@@ -241,13 +402,52 @@ public final class Mc264ServerCommands {
 
             @Override
             public int rewind(long id) {
-                TimelineSidecarHook hook = timelineSidecarHook;
+                TimelineSidecarHook hook = resolveTimelineHook();
                 if (hook != null) {
                     return hook.rewind(srv, runtime, id);
                 }
                 JsonObject obj = new JsonObject();
                 obj.addProperty("id", id);
                 return runtime.setControl(HostCoreRuntime.CTL_SIM_RESTORE, obj.toString());
+            }
+
+            @Override
+            public CommandReply rewindReply(long id) {
+                TimelineSidecarHook hook = resolveTimelineHook();
+                if (hook != null) {
+                    Mc264TimelineSidecar.RewindResult res = hook.rewindDetailed(srv, runtime, id);
+                    if (res != null) {
+                        return formatRewindReply(res);
+                    }
+                }
+                return RuntimeOps.super.rewindReply(id);
+            }
+
+            @Override
+            public int startFastForward(long ticks, long maxMs, boolean exact, String reason) {
+                TimelineSidecarHook hook = resolveTimelineHook();
+                if (hook != null) {
+                    return hook.startFastForward(srv, runtime, ticks, maxMs, exact, reason);
+                }
+                return RuntimeOps.super.startFastForward(ticks, maxMs, exact, reason);
+            }
+
+            @Override
+            public int runForecast(long ticks, long maxMs, boolean exact) {
+                TimelineSidecarHook hook = resolveTimelineHook();
+                if (hook != null) {
+                    return hook.runForecast(srv, runtime, ticks, maxMs, exact);
+                }
+                return RuntimeOps.super.runForecast(ticks, maxMs, exact);
+            }
+
+            @Override
+            public int cancelFastForward() {
+                TimelineSidecarHook hook = resolveTimelineHook();
+                if (hook != null) {
+                    return hook.cancelFastForward(srv, runtime);
+                }
+                return RuntimeOps.super.cancelFastForward();
             }
 
             @Override
@@ -497,10 +697,7 @@ public final class Mc264ServerCommands {
             }
             id = parsed;
         }
-        int rc = ops.rewind(id);
-        return rc >= 1
-            ? List.of(new CommandReply(true, "Rewound to snapshot #" + rc + "."))
-            : List.of(new CommandReply(false, "Rewind failed (rc=" + rc + ")."));
+        return List.of(ops.rewindReply(id));
     }
 
     private record SimArgs(long ticks, long maxMs, boolean exact) {}
@@ -541,11 +738,7 @@ public final class Mc264ServerCommands {
         if (args == null) {
             return List.of(new CommandReply(false, "Usage: /marrow forecast <1..576000> [max_ms] [--exact]"));
         }
-        JsonObject obj = new JsonObject();
-        obj.addProperty("ticks", args.ticks());
-        obj.addProperty("max_ms", args.maxMs());
-        obj.addProperty("exact", args.exact());
-        int rc = ops.setControl(HostCoreRuntime.CTL_SIM_RUN_FORECAST, obj.toString());
+        int rc = ops.runForecast(args.ticks(), args.maxMs(), args.exact());
         if (rc != 0) {
             return List.of(new CommandReply(false, "Forecast failed (rc=" + rc + ")."));
         }
@@ -562,7 +755,7 @@ public final class Mc264ServerCommands {
 
     private static List<CommandReply> handleFastForward(RuntimeOps ops, String tail) {
         if ("cancel".equalsIgnoreCase(tail)) {
-            int rc = ops.setControl(HostCoreRuntime.CTL_SIM_CANCEL_FF, "");
+            int rc = ops.cancelFastForward();
             return rc == 0
                 ? List.of(new CommandReply(true, "Cancelled active fast-forward job."))
                 : List.of(new CommandReply(false, "Cancel failed (rc=" + rc + ")."));
@@ -606,14 +799,26 @@ public final class Mc264ServerCommands {
         return jsonLong(tl.getAsJsonObject("pending_catchup"), "ticks", 0L);
     }
 
-    private static List<CommandReply> startFastForward(RuntimeOps ops, long ticks, long maxMs, boolean exact, String reason) {
+    private static String buildForecastJson(long ticks, long maxMs, boolean exact) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("ticks", ticks);
+        obj.addProperty("max_ms", maxMs);
+        obj.addProperty("exact", exact);
+        return obj.toString();
+    }
+
+    private static String buildStartFfJson(long ticks, long maxMs, boolean exact, String reason) {
         JsonObject obj = new JsonObject();
         obj.addProperty("ticks", ticks);
         obj.addProperty("max_ms", maxMs);
         obj.addProperty("slice_ms", DEFAULT_SLICE_MS);
         obj.addProperty("exact", exact);
         obj.addProperty("reason", reason);
-        int rc = ops.setControl(HostCoreRuntime.CTL_SIM_START_FF, obj.toString());
+        return obj.toString();
+    }
+
+    private static List<CommandReply> startFastForward(RuntimeOps ops, long ticks, long maxMs, boolean exact, String reason) {
+        int rc = ops.startFastForward(ticks, maxMs, exact, reason);
         if (rc == 0) {
             return List.of(new CommandReply(true, "Started " + reason + " for " + ticks + " ticks (max " + maxMs + " ms)."));
         }

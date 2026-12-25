@@ -2122,22 +2122,26 @@ priv fn ehk_is_known_canonical_item_hash(item_hash: u64) -> bool {
         || item_hash == ember_core_id()
 }
 
+priv fn ehk_canonical_hash_to_drop_res(item_hash: u64, meta_id: u32, amt: i64) -> resource.ResourceStack {
+    if meta_id == 0u32 {
+        let rk: resource.ResourceKey = resource.key_from_bits(item_hash)
+        if resource.key_kind_raw(rk) != resource.kind_to_u8(.Item)
+            || (resource.key_id(rk) != 0u32 && resource.key_meta_hash(rk) != EHK_META_ID_INVALID)
+        {
+            return resource.stack_new(rk, amt)
+        }
+    }
+    let id28: u32 = content.canonical_fold_id28(item_hash)
+    resource.stack_new(resource.key_new(.Item, id28, meta_id), amt)
+}
+
 priv fn ehk_slot_stack_to_drop_res(ss: storage.SlotStack) -> Option<resource.ResourceStack> {
     if storage.SlotStack.is_empty(ss) || ss.count <= 0i32 || ss.meta_id == EHK_META_ID_INVALID {
         return .None
     }
     let amt: i64 = ss.count.to_i64()
     if ehk_is_known_canonical_item_hash(ss.item_hash) {
-        if ss.meta_id == 0u32 {
-            let rk: resource.ResourceKey = resource.key_from_bits(ss.item_hash)
-            if resource.key_kind_raw(rk) != resource.kind_to_u8(.Item)
-                || (resource.key_id(rk) != 0u32 && resource.key_meta_hash(rk) != EHK_META_ID_INVALID)
-            {
-                return .Some(resource.stack_new(rk, amt))
-            }
-        }
-        let id28: u32 = content.canonical_fold_id28(ss.item_hash)
-        return .Some(resource.stack_new(resource.key_new(.Item, id28, ss.meta_id), amt))
+        return .Some(ehk_canonical_hash_to_drop_res(ss.item_hash, ss.meta_id, amt))
     }
     let item_kind: u8 = resource.kind_to_u8(.Item)
     let raw: resource.ResourceKey = resource.key_from_bits(ss.item_hash)
@@ -2146,14 +2150,17 @@ priv fn ehk_slot_stack_to_drop_res(ss: storage.SlotStack) -> Option<resource.Res
     let raw_meta: u32 = resource.key_meta_hash(raw)
     let base_bits: u64 = resource.key_base(raw).bits
     if base_bits == ingot_key().bits || base_bits == emberite_ore_key().bits {
+        // Translate internal RES_ID_* session keys to canonical host item hashes so
+        // WorldWrite.drop_item never indexes TBL_ITEM[1..2] (ember:blade / ember:ember_tank).
+        let host_hash: u64 = ehk_session_hash_to_host_hash(base_bits)
         if raw_meta == 0u32 {
-            return .Some(resource.stack_new(resource.key_with_meta(raw, ss.meta_id), amt))
+            return .Some(ehk_canonical_hash_to_drop_res(host_hash, ss.meta_id, amt))
         }
         if raw_meta == EHK_META_ID_INVALID {
             return .None
         }
         if ss.meta_id == 0u32 || ss.meta_id == raw_meta {
-            return .Some(resource.stack_new(raw, amt))
+            return .Some(ehk_canonical_hash_to_drop_res(host_hash, raw_meta, amt))
         }
         return .None
     }

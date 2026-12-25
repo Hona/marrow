@@ -545,7 +545,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     final Mc264WorldIdentity worldIdentity = new Mc264WorldIdentity();
     final Mc264XraySync xraySync = new Mc264XraySync();
     final Mc264TimelineSidecar timelineSidecar = new Mc264TimelineSidecar();
-    private final Mc264TimelineSidecar.WorldHooks timelineHooks = new Mc264TimelineSidecar.WorldHooks() {
+    final Mc264TimelineSidecar.WorldHooks timelineHooks = new Mc264TimelineSidecar.WorldHooks() {
         @Override
         public ServerLevel levelForDim(int dim) {
             return Mc264Adapter.this.levelForDim(dim);

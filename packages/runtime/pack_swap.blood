@@ -1871,6 +1871,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
     core.particles.staging.clear()
     gpu.sh_clear_block_state_registry(mut core.shader_host)
     core.lights.clear()
+    core.tooltip_lines_wire.clear()
     clear_particle_queues(mut core)
 
     core.active_hooks_mask = 0u64
@@ -1946,6 +1947,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         rt_container_unload_all(mut b_sl[0u64], true)
         let _cu: u64 = rt_flush_pending_container_unloads(mut b_sl[0u64])
         rt_container_unload_all(mut b_sl[0u64], false)
+        marrow.sim_container_clear_all_locked(mut b_sl[0u64].sim)
         rt_lod_clear_all(mut b_sl[0u64], true)
         let _lf: u64 = rt_flush_pending_lod(mut b_sl[0u64])
         rt_lod_clear_all(mut b_sl[0u64], false)
@@ -1959,6 +1961,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         let _bn: u64 = rt_flush_pending_bulk_net(mut b_sl[0u64])
         rt_bulk_net_close_all(mut b_sl[0u64], false)
         rt_bulk_net_reset_world(mut b_sl[0u64])
+        rt_lossy_net_reset_world(mut b_sl[0u64])
         rt_world_query_reset_world(mut b_sl[0u64])
         rt_tp_flush_cancels(mut b_sl[0u64], job_pool_handle())
         let _wq: u64 = rt_flush_pending_world_query(mut b_sl[0u64])
@@ -2032,6 +2035,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].menu_continue_requested = false
         b_sl[0u64].menu_continue_slots = [0u64; 16]
         b_sl[0u64].in_combat_damage = false
+        b_sl[0u64].in_item_tooltip = false
         b_sl[0u64].current_combat_info = marrow.combat_event_info_empty()
         b_sl[0u64].current_xp_orb_event = .None
         b_sl[0u64].parked_ctx[0u64].current_xp_orb_event = .None
@@ -2963,6 +2967,7 @@ priv fn ps_cleanup_slot_resources(mut core: RuntimeCore, slot: u32, run_len: u32
         rt_input_write_clear_slot(mut b_sl[0u64], s)
         let _md: u32 = rt_menu_actions_drop_slot(mut b_sl[0u64], s)
         let _ld: u32 = rt_lights_drop_slot(mut b_sl[0u64], s)
+        let _td: u32 = rt_tooltip_drop_slot(mut b_sl[0u64], s)
         let _ad: u32 = rt_audio_close_slot(mut b_sl[0u64], s)
         let _lodd: u32 = rt_lod_clear_slot(mut b_sl[0u64], s)
         rt_acts_cancel_slot(mut b_sl[0u64], s)
@@ -3181,6 +3186,7 @@ priv fn ps_commit_staged_with(
                         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_d)
                         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
                         let _md: u32 = rt_menu_actions_drop_range(mut b_sl[0u64], target_slot, 1u32)
+                        let _td: u32 = rt_tooltip_drop_slot(mut b_sl[0u64], target_slot)
                         let _ad: u32 = rt_audio_close_range(mut b_sl[0u64], target_slot, 1u32)
                         let _ld: u32 = rt_lod_clear_range(mut b_sl[0u64], target_slot, 1u32)
                         rt_acts_cancel_range(mut b_sl[0u64], target_slot, 1u32)

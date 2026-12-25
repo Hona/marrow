@@ -558,6 +558,207 @@ priv fn rt_cfg_server_apply(mut core: RuntimeCore, payload: [u8]) -> i32 needs {
     }
 }
 
+/// Maximum byte length accepted for `marrow.ctl.cfg.set_remote_scope` JSON payloads (`128 KiB`,
+/// covering up to `MAX_MOD_SLOTS` 64-byte mod IDs plus `MAX_FS_PATH_BYTES`).
+priv const CFG_REMOTE_SCOPE_MAX_BYTES: u64 = 131072u64
+
+/// Parses `{"server_mod_ids":[...],"remote_cfg_dir":"..."}` using `ps_json_str` and
+/// `is_safe_path_str`. Rejects empty/oversized payloads, traversal/UNC/control paths, unknown
+/// or duplicate fields, invalid mod save IDs (`CTL_ERR_INVALID`), and reserved overlay mod IDs
+/// (`CTL_ERR_DENIED`).
+priv fn cfg_parse_remote_scope(payload: [u8]) -> Result<(str, Vec<str>), i32> {
+    if payload.len() == 0u64 || payload.len() > CFG_REMOTE_SCOPE_MAX_BYTES {
+        return .Err(CTL_ERR_INVALID)
+    }
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+    if !(rk is .Object) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let saw_dir: bool = false
+    let saw_ids: bool = false
+    let remote_cfg_dir: str = ""
+    let server_mod_ids: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("remote_cfg_dir") {
+            if saw_dir {
+                return .Err(CTL_ERR_INVALID)
+            }
+            let .Some(d) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+            if !is_safe_path_str(d, MAX_FS_PATH_BYTES) {
+                return .Err(CTL_ERR_INVALID)
+            }
+            remote_cfg_dir = move d
+            saw_dir = true
+        } else if f.key_eq("server_mod_ids") {
+            if saw_ids {
+                return .Err(CTL_ERR_INVALID)
+            }
+            let ak: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+            if !(ak is .Array) {
+                return .Err(CTL_ERR_INVALID)
+            }
+            let ait: std.json.Cursor = f.value
+            loop {
+                let el: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+                let .Some(ec) = el else { break }
+                if server_mod_ids.len() >= MAX_MOD_SLOTS.to_u64() {
+                    return .Err(CTL_ERR_INVALID)
+                }
+                let .Some(mid) = ps_json_str(ec) else { return .Err(CTL_ERR_INVALID) }
+                if !save.is_valid_mod_save_id(mid) {
+                    return .Err(CTL_ERR_INVALID)
+                }
+                if rt_cfg_is_denied_overlay_mod_id(mid) {
+                    return .Err(CTL_ERR_DENIED)
+                }
+                server_mod_ids.push(move mid)
+            }
+            saw_ids = true
+        } else {
+            return .Err(CTL_ERR_INVALID)
+        }
+    }
+    if !saw_dir || !saw_ids {
+        return .Err(CTL_ERR_INVALID)
+    }
+    .Ok((move remote_cfg_dir, move server_mod_ids))
+}
+
+/// Switches a same-pack (0 ms skip) client session into an isolated remote config scope without
+/// tearing down loaded `.clot`s. Flushes pending local (or prior remote) `.bcfg` edits first,
+/// evicts affected buckets so local and per-server values never mix, clears any stale
+/// `server_overlay`, sets `remote_session = true` + `server_mod_ids` + `remote_cfg_dir`, loads
+/// per-server `.bcfg` files, and syncs `host_svc_caps_mask`, `port_telem`, and the agent gate.
+priv fn rt_cfg_set_remote_scope_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        core.last_error = "set_remote_scope is not allowed on a dedicated server"
+        return CTL_ERR_DENIED
+    }
+    if core.pack_swap_staging {
+        core.last_error = "set_remote_scope rejected while pack swap is staging"
+        return PACK_SWAP_ERR_STATE
+    }
+    let (remote_cfg_dir, ids_vec): (str, Vec<str>) = match cfg_parse_remote_scope(payload) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            core.last_error = if error == CTL_ERR_DENIED {
+                "set_remote_scope rejected reserved mod_id"
+            } else {
+                "invalid set_remote_scope payload"
+            }
+            return error
+        },
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return CTL_ERR_BAD_ARG
+    }
+    let next_ids: Set<str> = Set.new<str>()
+    let ni: u64 = 0u64
+    while ni < ids_vec.len() {
+        let _ins: bool = next_ids.insert(ids_vec[ni].clone())
+        ni += 1u64
+    }
+    let had_change: bool = false
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        // Guard against a mis-ordered session_state(remote=0) before switching from a prior remote scope.
+        if !b_sl[0u64].mod_cfg.remote_session
+            && (b_sl[0u64].mod_cfg.remote_cfg_dir.len() > 0u64
+                || b_sl[0u64].mod_cfg.server_mod_ids.len() > 0u64)
+        {
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        let _flushed: u32 = flush_mod_configs(core.game_dir, mut b_sl[0u64])
+        let prev_remote_ids: Vec<str> = Vec.new<str>()
+        if b_sl[0u64].mod_cfg.remote_session && b_sl[0u64].mod_cfg.server_mod_ids.len() > 0u64 {
+            let items: [str] = b_sl[0u64].mod_cfg.server_mod_ids.items_view()
+            let pi: u64 = 0u64
+            while pi < items.len() {
+                prev_remote_ids.push(items[pi].clone())
+                pi += 1u64
+            }
+        }
+        let bi: u64 = 0u64
+        while bi < b_sl[0u64].mod_cfg.buckets.len() {
+            let mid: str = b_sl[0u64].mod_cfg.buckets[bi].mod_id.clone()
+            let was_prev_remote: bool = b_sl[0u64].mod_cfg.remote_session
+                && b_sl[0u64].mod_cfg.server_mod_ids.contains(mid)
+            if next_ids.contains(mid) || was_prev_remote {
+                cfg_remove_bucket_keys_from_config(mut b_sl[0u64], bi)
+                let _: Option<ModCfgBucket> = try {
+                    .Some(b_sl[0u64].mod_cfg.buckets.swap_remove(bi)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                had_change = true
+            } else {
+                bi += 1u64
+            }
+        }
+        cfg_recompute_any_dirty(mut b_sl[0u64].mod_cfg)
+        if b_sl[0u64].mod_cfg.server_overlay.len() > 0u64 {
+            b_sl[0u64].mod_cfg.server_overlay.clear()
+            had_change = true
+        }
+        b_sl[0u64].mod_cfg.remote_session = true
+        b_sl[0u64].mod_cfg.server_mod_ids = move next_ids
+        b_sl[0u64].mod_cfg.remote_cfg_dir = move remote_cfg_dir
+        b_sl[0u64].sim.host_caps_mask = RT_SVC_CLIENT_REMOTE_MASK
+        world_mirror.clear_entity_aliases_all(mut b_sl[0u64].world_mirror.entities)
+        if rt_cfg_load_remote_server_mod_configs(core.game_dir, mut b_sl[0u64]) > 0u32 {
+            had_change = true
+        }
+        if core.game_dir.len() > 0u64 && prev_remote_ids.len() > 0u64 {
+            prev_remote_ids.sort()
+            let ri: u64 = 0u64
+            while ri < prev_remote_ids.len() {
+                if !b_sl[0u64].mod_cfg.server_mod_ids.contains(prev_remote_ids[ri]) {
+                    if load_mod_bcfg(core.game_dir, prev_remote_ids[ri], mut b_sl[0u64]) > 0u32 {
+                        had_change = true
+                    }
+                }
+                ri += 1u64
+            }
+        }
+    }
+    core.local_singleplayer = false
+    world_mirror.clear_entity_aliases_all(mut core.world_mirror.entities)
+    core.host_svc_caps_mask = RT_SVC_CLIENT_REMOTE_MASK
+    core.host_svc_caps_explicit = true
+    rt_pt_sync_bridge_flag(core.xray_enabled)
+    rt_mod_sync_agent_gate(mut core)
+    if had_change {
+        rt_cfg_bump_generation(mut core)
+        if core.initialized && !core.pack_swap_staging {
+            rt_dispatch_config_reload_with(mut core)
+        }
+    }
+    CTL_OK
+}
+
+/// Handles `marrow.ctl.cfg.set_remote_scope` using the live dynamic loader.
+priv fn rt_cfg_set_remote_scope(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    provide { LiveLoaderDyn } {
+        rt_cfg_set_remote_scope_with(mut core, payload)
+    }
+}
+
 /// Flushes remote-scoped `.bcfg` edits, clears `server_overlay` and remote-session config state,
 /// optionally reloads local `.bcfg` files, bumps `HF_CFG_GENERATION`, and fires one
 /// `HOOK_CONFIG_RELOAD` when active and changed.
@@ -587,6 +788,16 @@ priv fn rt_cfg_server_clear_with(
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         defer rt_box_put<HostBridge>(bh, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        // Ensure dirty remote-scoped buckets flush to remote_cfg_dir (and empty-offer joins still
+        // restore host_svc_caps_mask) even if session_state(remote=0) arrived before server_clear.
+        if !core.pack_swap_staging
+            && !b_sl[0u64].mod_cfg.remote_session
+            && (b_sl[0u64].mod_cfg.remote_cfg_dir.len() > 0u64
+                || b_sl[0u64].mod_cfg.server_mod_ids.len() > 0u64)
+        {
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        let was_remote: bool = b_sl[0u64].mod_cfg.remote_session
         let _flushed: u32 = flush_mod_configs(core.game_dir, mut b_sl[0u64])
         let prev_ids: Vec<str> = Vec.with_capacity<str>(b_sl[0u64].mod_cfg.server_mod_ids.len())
         let items: [str] = b_sl[0u64].mod_cfg.server_mod_ids.items_view()
@@ -598,7 +809,7 @@ priv fn rt_cfg_server_clear_with(
         if b_sl[0u64].mod_cfg.server_overlay.len() > 0u64 {
             had_change = true
         }
-        if b_sl[0u64].mod_cfg.remote_session && prev_ids.len() > 0u64 {
+        if was_remote && prev_ids.len() > 0u64 {
             let bi: u64 = 0u64
             while bi < b_sl[0u64].mod_cfg.buckets.len() {
                 if b_sl[0u64].mod_cfg.server_mod_ids.contains(b_sl[0u64].mod_cfg.buckets[bi].mod_id) {
@@ -619,6 +830,11 @@ priv fn rt_cfg_server_clear_with(
         b_sl[0u64].mod_cfg.server_mod_ids.clear()
         b_sl[0u64].mod_cfg.remote_session = false
         b_sl[0u64].mod_cfg.remote_cfg_dir = ""
+        if was_remote && !core.pack_swap_staging && core.host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK {
+            core.host_svc_caps_mask = rt_default_host_svc_caps(core.host_flags)
+            core.host_svc_caps_explicit = false
+            b_sl[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+        }
         if !core.pack_swap_staging && core.game_dir.len() > 0u64 {
             if reload_mode == 2u8 {
                 let n: u32 = load_all_mod_configs(core.game_dir, mut b_sl[0u64])
@@ -638,6 +854,8 @@ priv fn rt_cfg_server_clear_with(
             }
         }
     }
+    rt_pt_sync_bridge_flag(core.xray_enabled)
+    rt_mod_sync_agent_gate(mut core)
     rt_cfg_bump_generation(mut core)
     if had_change && core.initialized && !core.pack_swap_staging {
         rt_dispatch_config_reload_with(mut core)

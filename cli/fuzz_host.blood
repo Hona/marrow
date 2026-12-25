@@ -3738,11 +3738,8 @@ priv fn fh_publish_arena_chunks(mut h: FuzzHost) needs { sys.SysC } {
     }
 }
 
-priv fn fh_join_player(mut h: FuzzHost) needs { sys.SysC } {
-    h.val.player_joined = true
-    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, FUZZ_PLAYER_EID)
-    // Match Mc264Adapter.onPlayerJoin: publish MEM1 pose + UUID before HOOK_PLAYER_JOIN.
-    let tick_u32: u32 = (h.server_tick & 0xFFFF_FFFFu64).to_u32()
+priv fn fh_publish_player_pose(entity_mirror: u64, held_slot: u8, server_tick: u64) needs { sys.SysC } {
+    let tick_u32: u32 = (server_tick & 0xFFFF_FFFFu64).to_u32()
     let pose: [u8; 80] = fh_encode_mem1_player_batch(
         FUZZ_PLAYER_EID,
         FH_PLAYER_UUID_HI,
@@ -3751,11 +3748,18 @@ priv fn fh_join_player(mut h: FuzzHost) needs { sys.SysC } {
         64.0f64,
         0.5f64,
         0i32,
-        h.val.held_slot % 9u8,
+        held_slot % 9u8,
         0u8,
         tick_u32,
     )
-    fh_push_entity_mirror(h.entity_mirror, pose)
+    fh_push_entity_mirror(entity_mirror, pose)
+}
+
+priv fn fh_join_player(mut h: FuzzHost) needs { sys.SysC } {
+    h.val.player_joined = true
+    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, FUZZ_PLAYER_EID)
+    // Match Mc264Adapter.onPlayerJoin: publish MEM1 pose + UUID before HOOK_PLAYER_JOIN.
+    fh_publish_player_pose(h.entity_mirror, h.val.held_slot, h.server_tick)
     fh_publish_inventory(mut h)
     let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(FUZZ_PLAYER_EID)
     let _ok: bool = fh_ring_push_event(h.server_event, wire.EV_PLAYER_JOIN, 0u16, lo, hi, 0u32)
@@ -4554,6 +4558,9 @@ priv fn fh_exec_step(mut h: FuzzHost, ep: FuzzEpisode, st: FuzzStep) needs { sys
         .ItemAction => {
             let sl: u8 = (st.arg % 9u16).to_u8()
             h.val.held_slot = sl
+            if h.val.player_joined {
+                fh_publish_player_pose(h.entity_mirror, sl, h.server_tick)
+            }
             let hs: FuzzSlot = h.val.slots[sl.to_u64()]
             let ih: u64 = if FuzzSlot.is_empty(hs) { 0u64 } else { hs.item_hash }
             let ic: i32 = if FuzzSlot.is_empty(hs) { 0i32 } else { hs.count }

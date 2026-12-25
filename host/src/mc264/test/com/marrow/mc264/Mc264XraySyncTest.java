@@ -30,7 +30,8 @@ public final class Mc264XraySyncTest {
         testMaxSubscribersCap();
         testAllowAllCacheAndLazyEval();
         testClientLateSnapshotAndSingleplayerDrop();
-        System.out.println("Mc264XraySyncTest: ALL PASSED (9/9)");
+        testSyncRemoteSubscriptionCore();
+        System.out.println("Mc264XraySyncTest: ALL PASSED (10/10)");
     }
 
     private static void testPermissionAndDenied() {
@@ -275,6 +276,62 @@ public final class Mc264XraySyncTest {
         check(sync.applyClientPayloadCore(snap, true, () -> { applied.incrementAndGet(); return 0; }, deniedCalls::incrementAndGet)
             == Mc264XraySync.ClientPayloadOutcome.IGNORED, "late snap after DENIED ignored");
         check(applied.get() == 1, "still applied only once");
+    }
+
+    private static void testSyncRemoteSubscriptionCore() {
+        Mc264XraySync sync = new Mc264XraySync();
+        List<PackSyncCodec.XraySubscribe> sent = new ArrayList<>();
+        AtomicInteger clears = new AtomicInteger();
+
+        // Singleplayer refreshes keyCode without sending MXR1.
+        sync.syncRemoteSubscriptionCore(
+            new Mc264XraySync.ClientState(true, 32, 0x01, 298, false),
+            false,
+            f -> sent.add(Mc264XraySync.decodeServerSubscribe(f)),
+            clears::incrementAndGet
+        );
+        check(sync.keyCode() == 298 && sent.isEmpty() && !sync.isClientSubscribedRemote(), "local updates key only");
+
+        // Remote disabled while unsubscribed is a no-op.
+        sync.syncRemoteSubscriptionCore(
+            new Mc264XraySync.ClientState(false, 32, 0x0F, 298, false),
+            true,
+            f -> sent.add(Mc264XraySync.decodeServerSubscribe(f)),
+            clears::incrementAndGet
+        );
+        check(sent.isEmpty() && clears.get() == 0, "remote off while unsubscribed is no-op");
+
+        // Remote enabled subscribes (mask 0 normalizes to 0x0F, radius clamps to 8..48).
+        sync.syncRemoteSubscriptionCore(
+            new Mc264XraySync.ClientState(true, 128, 0, 298, false),
+            true,
+            f -> sent.add(Mc264XraySync.decodeServerSubscribe(f)),
+            clears::incrementAndGet
+        );
+        check(sync.isClientSubscribedRemote() && sent.size() == 1
+            && sent.getLast().enabled() && sent.getLast().radius() == 48 && sent.getLast().domainMask() == 0x0F,
+            "remote enable sends clamped SUBSCRIBE");
+
+        // Apply snapshot, then disable -> sends unsubscribe and clears remote view once.
+        PackSyncCodec.Mxr1Message snap = PackSyncCodec.decodeMxr1(
+            PackSyncCodec.encodeXraySnapshot(2L, 0, List.of(), List.of()), false);
+        check(sync.applyClientPayloadCore(snap, true, () -> 0, () -> {})
+            == Mc264XraySync.ClientPayloadOutcome.APPLIED_SNAPSHOT, "apply snap");
+        sync.syncRemoteSubscriptionCore(
+            new Mc264XraySync.ClientState(false, 20, 0x02, 298, false),
+            true,
+            f -> sent.add(Mc264XraySync.decodeServerSubscribe(f)),
+            clears::incrementAndGet
+        );
+        check(!sync.isClientSubscribedRemote() && sent.size() == 2 && !sent.getLast().enabled() && clears.get() == 1,
+            "remote disable unsubscribes and clears view");
+        sync.syncRemoteSubscriptionCore(
+            new Mc264XraySync.ClientState(false, 20, 0x02, 298, false),
+            true,
+            f -> sent.add(Mc264XraySync.decodeServerSubscribe(f)),
+            clears::incrementAndGet
+        );
+        check(sent.size() == 2 && clears.get() == 1, "repeat disable is idempotent");
     }
 
     private static void check(boolean cond, String msg) {

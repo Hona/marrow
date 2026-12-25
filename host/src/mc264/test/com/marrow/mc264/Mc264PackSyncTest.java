@@ -90,6 +90,7 @@ public final class Mc264PackSyncTest {
             testPackSyncTaskStateMachine(tmp.resolve("task"));
             testServerConfigSync(tmp.resolve("cfg"));
             testHostCoreRuntimeSwapSync(tmp.resolve("hcr"));
+            testSamePackRemoteScope(tmp.resolve("samepack"));
             if (hasResources(REQUIRED_NET_RESOURCES)) {
                 testRealPacketSink(tmp.resolve("pkt"));
             } else {
@@ -1074,6 +1075,138 @@ public final class Mc264PackSyncTest {
             check(rt.countMappedNativeClotSlots() == 0, "countMappedNativeClotSlots returns 0 when unbound");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8b. Same-pack 0 ms skip remote config scope (marrow.ctl.cfg.set_remote_scope)
+    // -------------------------------------------------------------------------
+
+    private static void testSamePackRemoteScope(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        Path fused = writeClot(dir.resolve("fused.clot"), 0x55L,
+            List.of(
+                new ModSpec("alpha", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L),
+                new ModSpec("alpha_sub", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L),
+                new ModSpec("srvonly", "1.0.0", Mc264PackSync.SIDE_SERVER, 1L, 0L),
+                new ModSpec("clionly", "1.0.0", Mc264PackSync.SIDE_CLIENT, 1L, 0L),
+                new ModSpec("bloodstream", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)
+            ), VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path regMod = writeClot(dir.resolve("beta.clot"), 0x66L,
+            List.of(new ModSpec("beta", "2.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path unadv = writeClot(dir.resolve("gamma.clot"), 0x77L,
+            List.of(new ModSpec("gamma", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path decor = writeClot(dir.resolve("decor.clot"), 0L,
+            List.of(new ModSpec("decor", "1.0.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0, false, false, null);
+        String decorB3 = Mc264PackSync.computeFileBlake3Hex(decor, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        long decorSz = Files.size(decor);
+
+        // Unlisted fused .clot + registry mod + data_only entry; local also has unadvertised gamma.
+        String mfJson = "{\"schema\":1,\"entries\":["
+            + "{\"kind\":\"unlisted_binary\",\"id\":\"alpha\",\"version\":\"1.0.0\",\"required_pack_hash\":\"0000000000000055\"},"
+            + "{\"kind\":\"registry\",\"id\":\"beta\",\"version\":\"2.0.0\"},"
+            + "{\"kind\":\"data_only\",\"id\":\"decor\",\"version\":\"1.0.0\",\"blake3\":\"" + decorB3 + "\",\"size\":" + decorSz + "}"
+            + "]}";
+        PackSyncCodec.OfferManifest mf = PackSyncCodec.parseManifestJson(mfJson);
+        List<Path> mounted = List.of(fused, regMod, unadv, decor);
+        List<String> ids = Mc264PackSyncClient.collectSamePackServerModIds(mf, mounted);
+        check(ids.equals(List.of("alpha", "alpha_sub", "beta")),
+            "same-pack server_mod_ids keeps only advertised SIDE_BOTH non-data_only non-denied mods: " + ids);
+
+        // Override manifest listing only registry alpha excludes alpha_sub and beta.
+        PackSyncCodec.OfferManifest subMf = PackSyncCodec.parseManifestJson(
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"alpha\",\"version\":\"1.0.0\"}]}");
+        check(Mc264PackSyncClient.collectSamePackServerModIds(subMf, mounted).equals(List.of("alpha")),
+            "same-pack registry subset excludes unadvertised sub-mods");
+
+        // Empty and data_only-only manifests yield empty server_mod_ids.
+        PackSyncCodec.OfferManifest emptyMf = PackSyncCodec.parseManifestJson("{\"schema\":1,\"entries\":[]}");
+        check(Mc264PackSyncClient.collectSamePackServerModIds(emptyMf, mounted).isEmpty(),
+            "empty manifest yields empty server_mod_ids");
+        PackSyncCodec.OfferManifest dataOnlyMf = PackSyncCodec.parseManifestJson(
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"decor\",\"version\":\"1.0.0\",\"blake3\":\""
+                + decorB3 + "\",\"size\":" + decorSz + "}]}");
+        check(Mc264PackSyncClient.collectSamePackServerModIds(dataOnlyMf, mounted).isEmpty(),
+            "data_only-only manifest yields empty server_mod_ids");
+
+        // applySamePackRemoteScope creates .marrow/servers/<key>/config and emits exact JSON.
+        Path cfgDir = dir.resolve(".marrow").resolve("servers").resolve("srv-a").resolve("config");
+        AtomicReference<String> gotKey = new AtomicReference<>();
+        AtomicReference<String> gotVal = new AtomicReference<>();
+        int rc = Mc264PackSyncClient.applySamePackRemoteScope(cfgDir, mf, mounted, (k, v) -> {
+            gotKey.set(k);
+            gotVal.set(v);
+            return 0;
+        });
+        check(rc == 0 && Files.isDirectory(cfgDir), "applySamePackRemoteScope creates config dir and returns 0");
+        check("marrow.ctl.cfg.set_remote_scope".equals(gotKey.get()), "uses marrow.ctl.cfg.set_remote_scope");
+        JsonObject parsed = JsonParser.parseString(gotVal.get()).getAsJsonObject();
+        check(parsed.size() == 2, "remote scope JSON has exactly 2 fields");
+        check(cfgDir.toAbsolutePath().normalize().toString().equals(parsed.get("remote_cfg_dir").getAsString()),
+            "remote_cfg_dir matches normalized absolute path");
+        JsonArray arr = parsed.getAsJsonArray("server_mod_ids");
+        check(arr.size() == 3 && "alpha".equals(arr.get(0).getAsString())
+            && "alpha_sub".equals(arr.get(1).getAsString()) && "beta".equals(arr.get(2).getAsString()),
+            "server_mod_ids JSON array matches");
+
+        // Propagates negative native rc and rejects null remoteCfgDir.
+        check(Mc264PackSyncClient.applySamePackRemoteScope(cfgDir, emptyMf, List.of(), (k, v) -> -3) == -3,
+            "applySamePackRemoteScope propagates negative rc");
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSyncClient.buildRemoteScopeJson(null, List.of()),
+            "buildRemoteScopeJson rejects null path");
+
+        // Bytecode check: completeSamePackSkip invokes applySamePackRemoteScope strictly before encodeReady.
+        try (java.io.InputStream in = Mc264PackSyncTest.class.getClassLoader()
+            .getResourceAsStream("com/marrow/mc264/Mc264PackSyncClient.class")) {
+            check(in != null, "Mc264PackSyncClient.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+            int scopeIdx = -1;
+            int readyIdx = -1;
+            for (java.lang.classfile.ClassElement ce : cm) {
+                if (ce instanceof java.lang.classfile.MethodModel mm
+                    && "completeSamePackSkip".equals(mm.methodName().stringValue())) {
+                    int idx = 0;
+                    for (java.lang.classfile.CodeElement el : mm.code().orElseThrow()) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                            String name = inv.name().stringValue();
+                            if ("applySamePackRemoteScope".equals(name) && scopeIdx < 0) {
+                                scopeIdx = idx;
+                            } else if ("encodeReady".equals(name) && readyIdx < 0) {
+                                readyIdx = idx;
+                            }
+                        }
+                        idx++;
+                    }
+                }
+            }
+            check(scopeIdx >= 0 && readyIdx > scopeIdx,
+                "completeSamePackSkip calls applySamePackRemoteScope before encodeReady (scope="
+                    + scopeIdx + ", ready=" + readyIdx + ")");
+            boolean declineClears = false;
+            boolean discClears = false;
+            for (java.lang.classfile.ClassElement ce : cm) {
+                if (ce instanceof java.lang.classfile.MethodModel mm) {
+                    String mn = mm.methodName().stringValue();
+                    if ("declineAndDisconnect".equals(mn) || "handleDisconnectedSession".equals(mn)) {
+                        for (java.lang.classfile.CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                && "clearSamePackRemoteConfig".equals(inv.name().stringValue())) {
+                                if ("declineAndDisconnect".equals(mn)) {
+                                    declineClears = true;
+                                } else {
+                                    discClears = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            check(declineClears && discClears,
+                "declineAndDisconnect and handleDisconnectedSession clear same-pack remote config");
         }
     }
 

@@ -463,6 +463,9 @@ priv fn rt_dispatch_ctl(
     if key == "marrow.ctl.pack.unload_single" {
         return rt_pack_unload_single(mut core, payload)
     }
+    if key == "marrow.ctl.cfg.set_remote_scope" {
+        return rt_cfg_set_remote_scope(mut core, payload)
+    }
     if key == "marrow.ctl.cfg.server_apply" {
         return rt_cfg_server_apply(mut core, payload)
     }
