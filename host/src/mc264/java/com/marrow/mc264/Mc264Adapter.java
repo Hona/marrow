@@ -8152,7 +8152,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.flush(mc, ad.runtime);
             if (ad.runtime.isInitialized()) {
-                Mc264AgentDriver.publishClientState(mc, ad.runtime, ad.marrowScreenOpen);
+                Mc264AgentDriver.publishClientState(mc, ad.runtime, ad.marrowScreenOpen, ad::lookupItemStackMeta);
             }
         }
     }
@@ -8391,6 +8391,81 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      */
     int acquireItemStackMeta(ItemStack stack, long[] epochOut) {
         return internItemStackMetaInternal(stack, true, epochOut);
+    }
+
+    /**
+     * Looks up {@code stack}'s currently interned {@code meta_id} in
+     * {@link HostCoreRuntime#componentBridge()} without inserting, incrementing {@code refCount},
+     * refreshing grace or LRU queues, emitting {@code MCD1} deltas, or recording diagnostics.
+     *
+     * <p>Returns an unsigned 32-bit {@code meta_id} ({@code 0L} for empty or unpatched stacks,
+     * {@code 1..0xFFFFFFFEL} when currently interned, {@code 0xFFFFFFFFL} when invalid or
+     * uninternable), or {@link Mc264ServerState#META_ID_ABSENT} when a valid non-empty patch is
+     * not currently interned or no bridge is available.
+     */
+    long lookupItemStackMeta(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return 0L;
+        }
+        DataComponentPatch patch = stack.getComponentsPatch();
+        if (patch.isEmpty()) {
+            return 0L;
+        }
+        if (Mc264StackSerializer.validateForEncode(stack) != null) {
+            return Integer.toUnsignedLong(ComponentInternBridge.META_ID_INVALID);
+        }
+        ComponentInternBridge bridge = runtime.componentBridge();
+        if (bridge == null) {
+            return Mc264ServerState.META_ID_ABSENT;
+        }
+        long epoch = bridge.clearEpoch();
+        HolderLookup.Provider regs = resolveLiveRegistryAccess();
+        synchronized (patchMetaCacheLock) {
+            if (epoch == patchMetaCacheEpoch && regs == patchMetaCacheRegistries) {
+                Integer cached = patchMetaCache.get(patch);
+                if (cached != null) {
+                    int id = cached.intValue();
+                    int resolved = bridge.resolveCanonicalIdAtEpoch(id, epoch);
+                    if (resolved != ComponentInternBridge.META_ID_INVALID) {
+                        if (resolved != id) {
+                            patchMetaCache.put(patch, Integer.valueOf(resolved));
+                        }
+                        return Integer.toUnsignedLong(resolved);
+                    }
+                    if (bridge.clearEpoch() == epoch) {
+                        patchMetaCache.remove(patch);
+                    }
+                }
+                if (failedPatchCache.containsKey(patch)) {
+                    return Integer.toUnsignedLong(ComponentInternBridge.META_ID_INVALID);
+                }
+            }
+        }
+        byte[] raw;
+        try {
+            raw = stackSerializer.encodePatch(patch);
+        } catch (IllegalArgumentException ex) {
+            // Leave failedPatchCache untouched so a later intern call still emits its warning once.
+            return Integer.toUnsignedLong(ComponentInternBridge.META_ID_INVALID);
+        }
+        if (raw.length == 0 || ComponentInternBridge.isEmptyCanonicalPatch(raw, 0, raw.length)) {
+            return 0L;
+        }
+        if (bridge.hasDeltaSink() && raw.length > ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES) {
+            return Integer.toUnsignedLong(ComponentInternBridge.META_ID_INVALID);
+        }
+        int metaId = bridge.lookupIdByBytes(raw, 0, raw.length);
+        if (metaId == ComponentInternBridge.META_ID_INVALID) {
+            return Mc264ServerState.META_ID_ABSENT;
+        }
+        if (metaId != ComponentInternBridge.META_ID_EMPTY && bridge.clearEpoch() == epoch) {
+            synchronized (patchMetaCacheLock) {
+                if (epoch == patchMetaCacheEpoch && regs == patchMetaCacheRegistries) {
+                    patchMetaCache.put(patch, Integer.valueOf(metaId));
+                }
+            }
+        }
+        return Integer.toUnsignedLong(metaId);
     }
 
     private int internItemStackMetaInternal(ItemStack stack, boolean retain, long[] epochOut) {
@@ -13039,7 +13114,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.xraySync.onServerTick(srv, ad.runtime);
             ad.syncServerWorldProbes();
             if (ad.runtime.isAgentEnabled()) {
-                Mc264ServerState.publish(srv, ad.runtime);
+                Mc264ServerState.publish(srv, ad.runtime, ad::lookupItemStackMeta);
             }
         }
     }

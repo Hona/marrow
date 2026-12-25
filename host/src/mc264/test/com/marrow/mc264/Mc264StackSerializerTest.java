@@ -187,6 +187,7 @@ public final class Mc264StackSerializerTest {
             testItemTooltipsStaticAndDynamic();
             testEntityArmorTrackingAndOwnership();
             testIssue549FilteredPortSlots();
+            testIssue681ServerStateItemComponents(worldLookup);
             return checks;
         }
 
@@ -2426,6 +2427,376 @@ public final class Mc264StackSerializerTest {
                 checkEq(1, adapter.probeAndPublishPortFilter(custom, faceNone, null, 0, hashOf(Items.COBBLESTONE), 0, new ItemStack(Items.COBBLESTONE)), "i549: custom cobble");
                 Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> cuCob = popFilterVerdicts(ring, 1, "i549 custom cobble");
                 check(!effectiveMarrowInsert(cuSnap[0], cuCob), "i549: custom refuses cobble");
+
+                adapter.uninstall();
+            } finally {
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static void testIssue681ServerStateItemComponents(HolderLookup.Provider lookup) throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-i681-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                adapter.install();
+                ComponentInternBridge bridge = rt.componentBridge();
+                int[] deltaCalls = new int[1];
+                bridge.setDeltaSink((ch, id, frame, off, len) -> {
+                    deltaCalls[0]++;
+                    return true;
+                });
+
+                // 1. Empty / null stacks keep the exact legacy payload with no component fields.
+                StringBuilder sb = new StringBuilder();
+                Mc264ServerState.appendStack(sb, null, adapter::lookupItemStackMeta);
+                checkEq("{\"id\":\"minecraft:air\",\"count\":0}", sb.toString(), "i681: null stack");
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, ItemStack.EMPTY, adapter::lookupItemStackMeta);
+                checkEq("{\"id\":\"minecraft:air\",\"count\":0}", sb.toString(), "i681: empty stack");
+
+                // 2. Plain non-damageable and plain damageable stacks emit meta_id=0 (even with null lookup).
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, new ItemStack(Items.IRON_INGOT, 16), adapter::lookupItemStackMeta);
+                checkEq("{\"id\":\"minecraft:iron_ingot\",\"count\":16,\"meta_id\":0}", sb.toString(),
+                    "i681: plain iron_ingot");
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, new ItemStack(Items.DIAMOND_PICKAXE), null);
+                checkEq("{\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":0,\"damage\":0}",
+                    sb.toString(), "i681: plain diamond_pickaxe with null lookup");
+
+                // 3. Valid patched stack NOT yet interned omits meta_id and never mutates ComponentInternBridge.
+                ItemStack uninterned = new ItemStack(Items.DIAMOND_PICKAXE);
+                uninterned.setDamageValue(120);
+                uninterned.set(DataComponents.CUSTOM_NAME, Component.literal("Canary Pick"));
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, uninterned, adapter::lookupItemStackMeta);
+                com.google.gson.JsonObject unObj = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject();
+                check(!unObj.has("meta_id"), "i681: uninterned valid patch omits meta_id");
+                checkEq(120, unObj.get("damage").getAsInt(), "i681: uninterned damage");
+                checkEq("Canary Pick", unObj.get("custom_name").getAsString(), "i681: uninterned custom_name");
+                check(!unObj.has("enchantments"), "i681: unenchanted omits enchantments");
+                checkEq(0, bridge.size(), "i681: read-only lookup does not insert");
+                checkEq(0, bridge.pinnedCount(), "i681: read-only lookup does not pin");
+                checkEq(0, bridge.graceCount(), "i681: read-only lookup does not add grace");
+                checkEq(0, deltaCalls[0], "i681: read-only lookup emits no MCD1 delta");
+
+                // 4. Owned/interned JVM-range stack emits exact meta_id without bumping refCount or emitting deltas.
+                byte[] slotBuf = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
+                int pickMid = adapter.putServerPlayerMirrorSlot(681L, 0, uninterned, slotBuf, 0);
+                check(ComponentInternBridge.isJvmMetaId(pickMid), "i681: mirrored pickaxe interned");
+                int refBefore = bridge.refCount(pickMid);
+                int deltasBefore = deltaCalls[0];
+                for (int i = 0; i < 3; i++) {
+                    sb.setLength(0);
+                    Mc264ServerState.appendStack(sb, uninterned, adapter::lookupItemStackMeta);
+                }
+                com.google.gson.JsonObject inObj = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject();
+                checkEq(Integer.toUnsignedLong(pickMid), inObj.get("meta_id").getAsLong(), "i681: interned meta_id");
+                checkEq(refBefore, bridge.refCount(pickMid), "i681: repeated lookup keeps refCount");
+                checkEq(deltasBefore, deltaCalls[0], "i681: repeated lookup emits no delta");
+
+                // 5. Released stack past grace stays evictable (not pulled back into grace), and eviction omits meta_id.
+                adapter.putServerPlayerMirrorSlot(681L, 0, ItemStack.EMPTY, slotBuf, 0);
+                checkEq(0, bridge.refCount(pickMid), "i681: released refCount 0");
+                for (int i = 0; i < bridge.graceEpochs() + 1; i++) {
+                    bridge.advanceDrainEpoch();
+                }
+                checkEq(0, bridge.graceCount(), "i681: past grace window");
+                checkEq(1, bridge.evictableCount(), "i681: entry is evictable");
+                checkEq(Integer.toUnsignedLong(pickMid), adapter.lookupItemStackMeta(uninterned),
+                    "i681: evictable entry still resolves");
+                checkEq(0, bridge.refCount(pickMid), "i681: evictable lookup keeps refCount 0");
+                checkEq(0, bridge.graceCount(), "i681: evictable lookup does not refresh grace");
+                checkEq(1, bridge.evictableCount(), "i681: evictable lookup stays evictable");
+                checkEq(1, bridge.evictUnreferenced(), "i681: evict unreferenced");
+                checkEq(Mc264ServerState.META_ID_ABSENT, adapter.lookupItemStackMeta(uninterned),
+                    "i681: evicted entry returns META_ID_ABSENT without re-interning");
+                checkEq(0, bridge.size(), "i681: table stays empty after evicted lookup");
+
+                // 6. Blood-range meta_id (high bit set, not in patchMetaCache) emits unsigned u32; JVM->Blood alias works.
+                ItemStack bloodStack = new ItemStack(Items.DIAMOND_SWORD);
+                bloodStack.set(DataComponents.CUSTOM_NAME, Component.literal("Blood Blade"));
+                byte[] bloodRaw = adapter.stackSerializer().encodePatch(bloodStack.getComponentsPatch());
+                int bloodId = 0x8000_0005;
+                check(bridge.insertWithId(bloodId, bloodRaw, 0, bloodRaw.length), "i681: insert Blood meta_id");
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, bloodStack, adapter::lookupItemStackMeta);
+                com.google.gson.JsonObject bObj = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject();
+                checkEq(2_147_483_653L, bObj.get("meta_id").getAsLong(), "i681: Blood meta_id unsigned u32");
+                checkEq(1, bridge.refCount(bloodId), "i681: Blood lookup keeps refCount 1");
+
+                ItemStack aliasStack = new ItemStack(Items.IRON_AXE);
+                aliasStack.setDamageValue(9);
+                int jvmAliasId = adapter.putServerPlayerMirrorSlot(681L, 1, aliasStack, slotBuf, 0);
+                byte[] aliasRaw = bridge.lookupBytes(jvmAliasId);
+                int bloodAliasId = 0x8000_0009;
+                check(bridge.insertWithId(bloodAliasId, aliasRaw, 0, aliasRaw.length), "i681: alias Blood over JVM");
+                checkEq(Integer.toUnsignedLong(bloodAliasId), adapter.lookupItemStackMeta(aliasStack),
+                    "i681: lookup promotes cached JVM id to Blood alias");
+                checkEq(1, bridge.refCount(bloodAliasId), "i681: alias lookup keeps Blood refCount 1");
+                checkEq(1, bridge.refCount(jvmAliasId), "i681: alias lookup keeps JVM refCount 1");
+
+                // clear() invalidates cached patchMetaCache entries (no stale ID reuse across epochs).
+                long oldEpoch = bridge.clearEpoch();
+                bridge.clear();
+                check(bridge.clearEpoch() > oldEpoch, "i681: clear increments epoch");
+                ItemStack other = new ItemStack(Items.STICK);
+                other.set(DataComponents.CUSTOM_NAME, Component.literal("Other"));
+                byte[] otherRaw = adapter.stackSerializer().encodePatch(other.getComponentsPatch());
+                int reusedId = bridge.internCanonical(otherRaw);
+                checkEq(1, reusedId, "i681: fresh epoch starts at 1");
+                checkEq(Mc264ServerState.META_ID_ABSENT, adapter.lookupItemStackMeta(aliasStack),
+                    "i681: stale epoch cache does not return newly allocated id");
+
+                // 7. Invalid / uninternable stacks emit 4294967295 without logging or poisoning failedPatchCache.
+                ItemStack dia100 = new ItemStack(Items.DIAMOND_PICKAXE);
+                dia100.setDamageValue(100);
+                int dia100Mid = adapter.internItemStackMeta(dia100);
+                check(ComponentInternBridge.isJvmMetaId(dia100Mid), "i681: dia100 interned");
+                rt.diagnostics().clear();
+                long diagBefore = rt.diagnostics().totalRecorded();
+                ItemStack wood100 = new ItemStack(Items.WOODEN_PICKAXE);
+                wood100.set(DataComponents.DAMAGE, 100);
+                checkEq(dia100.getComponentsPatch(), wood100.getComponentsPatch(),
+                    "i681: wood100 shares exact patch key with cached dia100");
+                checkEq(0xFFFF_FFFFL, adapter.lookupItemStackMeta(wood100),
+                    "i681: broken wooden pickaxe returns 0xFFFFFFFF despite cached diamond patch");
+                checkEq(diagBefore, rt.diagnostics().totalRecorded(), "i681: invalid lookup does not spam diagnostics");
+
+                CompoundTag huge = new CompoundTag();
+                huge.putByteArray("blob", new byte[ComponentInternBridge.MAX_PATCH_BYTES + 16]);
+                ItemStack hugeStack = new ItemStack(Items.PAPER);
+                hugeStack.set(DataComponents.CUSTOM_DATA, CustomData.of(huge));
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, hugeStack, adapter::lookupItemStackMeta);
+                checkEq(4_294_967_295L,
+                    com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject().get("meta_id").getAsLong(),
+                    "i681: oversized patch emits 4294967295");
+                check(!adapter.isPatchCachedAsFailed(hugeStack.getComponentsPatch()),
+                    "i681: lookup does not poison failedPatchCache for oversized patch");
+                checkEq(diagBefore, rt.diagnostics().totalRecorded(), "i681: oversized lookup silent");
+
+                CompoundTag overDelta = new CompoundTag();
+                overDelta.putByteArray("blob", new byte[ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES + 64]);
+                ItemStack overDeltaStack = new ItemStack(Items.PAPER);
+                overDeltaStack.set(DataComponents.CUSTOM_DATA, CustomData.of(overDelta));
+                checkEq(0xFFFF_FFFFL, adapter.lookupItemStackMeta(overDeltaStack),
+                    "i681: over-delta patch returns 0xFFFFFFFF");
+                check(!adapter.isPatchCachedAsFailed(overDeltaStack.getComponentsPatch()),
+                    "i681: lookup does not poison failedPatchCache for over-delta patch");
+                checkEq(ComponentInternBridge.META_ID_INVALID, adapter.internItemStackMeta(overDeltaStack),
+                    "i681: subsequent intern still rejects over-delta patch");
+                check(hasDiagCode(rt.diagnostics(), "MCP1_DELTA_TOO_LARGE"),
+                    "i681: subsequent intern still logs MCP1_DELTA_TOO_LARGE");
+
+                // 8. damage edge cases: UNBREAKABLE damaged tool and DAMAGE without MAX_DAMAGE.
+                ItemStack unbPick = new ItemStack(Items.DIAMOND_PICKAXE);
+                unbPick.setDamageValue(55);
+                unbPick.set(DataComponents.UNBREAKABLE, Unit.INSTANCE);
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, unbPick, null);
+                checkEq(55, com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject().get("damage").getAsInt(),
+                    "i681: unbreakable damaged pickaxe keeps damage");
+
+                ItemStack dmgPaper = new ItemStack(Items.PAPER);
+                dmgPaper.set(DataComponents.DAMAGE, 7);
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, dmgPaper, null);
+                checkEq(7, com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject().get("damage").getAsInt(),
+                    "i681: DAMAGE without MAX_DAMAGE is not clamped to 0");
+
+                // 9. enchantments: single, sorted multi, stored-only omitted, direct-only omitted, >64 capped sorted.
+                HolderLookup.RegistryLookup<Enchantment> enchReg = lookup.lookupOrThrow(Registries.ENCHANTMENT);
+                Holder<Enchantment> eff = enchReg.getOrThrow(Enchantments.EFFICIENCY);
+                Holder<Enchantment> unb = enchReg.getOrThrow(Enchantments.UNBREAKING);
+                Holder<Enchantment> mend = enchReg.getOrThrow(Enchantments.MENDING);
+                Holder<Enchantment> silk = enchReg.getOrThrow(Enchantments.SILK_TOUCH);
+
+                ItemStack singleEnch = new ItemStack(Items.DIAMOND_PICKAXE);
+                singleEnch.enchant(silk, 1);
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, singleEnch, s -> 77L);
+                check(sb.toString().contains("\"enchantments\":{\"minecraft:silk_touch\":1}"),
+                    "i681: single enchantment: " + sb);
+
+                ItemStack canary = new ItemStack(Items.DIAMOND_PICKAXE);
+                canary.setDamageValue(120);
+                canary.enchant(unb, 3);
+                canary.enchant(mend, 1);
+                canary.enchant(eff, 5);
+                canary.set(DataComponents.CUSTOM_NAME,
+                    Component.literal("Canary ").withStyle(ChatFormatting.GOLD).append("Pick"));
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, canary, s -> 42L);
+                String expectedCanary = "{\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":42,"
+                    + "\"damage\":120,\"enchantments\":{\"minecraft:efficiency\":5,\"minecraft:mending\":1,"
+                    + "\"minecraft:unbreaking\":3},\"custom_name\":\"Canary Pick\"}";
+                checkEq(expectedCanary, sb.toString(), "i681: sorted enchantments and styled custom_name");
+
+                net.minecraft.world.item.enchantment.ItemEnchantments.Mutable storedMut =
+                    new net.minecraft.world.item.enchantment.ItemEnchantments.Mutable(
+                        net.minecraft.world.item.enchantment.ItemEnchantments.EMPTY);
+                storedMut.set(eff, 5);
+                ItemStack book = new ItemStack(Items.ENCHANTED_BOOK);
+                book.set(DataComponents.STORED_ENCHANTMENTS, storedMut.toImmutable());
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, book, null);
+                check(!com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject().has("enchantments"),
+                    "i681: stored_enchantments alone does not emit enchantments");
+
+                net.minecraft.world.item.enchantment.ItemEnchantments.Mutable directMut =
+                    new net.minecraft.world.item.enchantment.ItemEnchantments.Mutable(
+                        net.minecraft.world.item.enchantment.ItemEnchantments.EMPTY);
+                directMut.set(Holder.direct(eff.value()), 2);
+                ItemStack directStack = new ItemStack(Items.DIAMOND_PICKAXE);
+                directStack.set(DataComponents.ENCHANTMENTS, directMut.toImmutable());
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, directStack, null);
+                check(!com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject().has("enchantments"),
+                    "i681: direct-only enchantment omits empty object");
+
+                net.minecraft.core.HolderOwner<Enchantment> owner = new net.minecraft.core.HolderOwner<>() {};
+                net.minecraft.world.item.enchantment.ItemEnchantments.Mutable manyMut =
+                    new net.minecraft.world.item.enchantment.ItemEnchantments.Mutable(
+                        net.minecraft.world.item.enchantment.ItemEnchantments.EMPTY);
+                for (int i = 69; i >= 0; i--) {
+                    net.minecraft.resources.ResourceKey<Enchantment> rk = net.minecraft.resources.ResourceKey.create(
+                        Registries.ENCHANTMENT, Identifier.fromNamespaceAndPath("test", String.format("e%02d", i)));
+                    manyMut.set(Holder.Reference.createStandAlone(owner, rk), (i % 5) + 1);
+                }
+                ItemStack manyStack = new ItemStack(Items.DIAMOND_PICKAXE);
+                manyStack.set(DataComponents.ENCHANTMENTS, manyMut.toImmutable());
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, manyStack, null);
+                com.google.gson.JsonObject manyEnch = com.google.gson.JsonParser.parseString(sb.toString())
+                    .getAsJsonObject().getAsJsonObject("enchantments");
+                checkEq(Mc264ServerState.MAX_ENCHANTMENTS, manyEnch.size(), "i681: enchantments capped at 64");
+                List<String> keys = new ArrayList<>(manyEnch.keySet());
+                checkEq("test:e00", keys.get(0), "i681: capped enchantments start at e00");
+                checkEq("test:e63", keys.get(63), "i681: capped enchantments end at e63");
+
+                // 10. custom_name JSON escaping, empty name, and surrogate-safe truncation at 256 chars.
+                String tricky = "a\"b\\c\b\f\n\r\t\u0001\u001f\uD83D\uDE00";
+                ItemStack trickyStack = new ItemStack(Items.NAME_TAG);
+                trickyStack.set(DataComponents.CUSTOM_NAME, Component.literal(tricky));
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, trickyStack, null);
+                com.google.gson.JsonObject tObj = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject();
+                checkEq(tricky, tObj.get("custom_name").getAsString(), "i681: custom_name JSON escape round-trip");
+
+                ItemStack emptyName = new ItemStack(Items.NAME_TAG);
+                emptyName.set(DataComponents.CUSTOM_NAME, Component.empty());
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, emptyName, null);
+                checkEq("", com.google.gson.JsonParser.parseString(sb.toString())
+                    .getAsJsonObject().get("custom_name").getAsString(), "i681: empty custom_name preserved");
+
+                String splitEmoji = "a".repeat(Mc264ServerState.MAX_CUSTOM_NAME_CHARS - 1) + "\uD83D\uDE00z";
+                ItemStack splitStack = new ItemStack(Items.NAME_TAG);
+                splitStack.set(DataComponents.CUSTOM_NAME, Component.literal(splitEmoji));
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, splitStack, null);
+                String gotSplit = com.google.gson.JsonParser.parseString(sb.toString())
+                    .getAsJsonObject().get("custom_name").getAsString();
+                checkEq(Mc264ServerState.MAX_CUSTOM_NAME_CHARS - 1, gotSplit.length(),
+                    "i681: truncation drops split trailing high surrogate");
+                check(!Character.isHighSurrogate(gotSplit.charAt(gotSplit.length() - 1)),
+                    "i681: no dangling high surrogate");
+
+                String fitEmoji = "a".repeat(Mc264ServerState.MAX_CUSTOM_NAME_CHARS - 2) + "\uD83D\uDE00";
+                ItemStack fitStack = new ItemStack(Items.NAME_TAG);
+                fitStack.set(DataComponents.CUSTOM_NAME, Component.literal(fitEmoji));
+                sb.setLength(0);
+                Mc264ServerState.appendStack(sb, fitStack, null);
+                checkEq(fitEmoji, com.google.gson.JsonParser.parseString(sb.toString())
+                    .getAsJsonObject().get("custom_name").getAsString(),
+                    "i681: exact 256-char name ending in surrogate pair kept intact");
+
+                // 11. inventory, open_menu (carried + slots + bundle + truncation), and dropped_items shapes.
+                net.minecraft.world.SimpleContainer inv = new net.minecraft.world.SimpleContainer(4);
+                inv.setItem(0, new ItemStack(Items.ENDER_PEARL, 10));
+                inv.setItem(2, canary);
+                sb.setLength(0);
+                sb.append('[');
+                Mc264ServerState.appendInventory(sb, inv, s -> 42L);
+                sb.append(']');
+                com.google.gson.JsonArray invArr = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonArray();
+                checkEq(2, invArr.size(), "i681: inventory skips empty slots");
+                checkEq(0L, invArr.get(0).getAsJsonObject().get("meta_id").getAsLong(), "i681: inv slot 0 meta_id=0");
+                com.google.gson.JsonObject inv2 = invArr.get(1).getAsJsonObject();
+                checkEq(2, inv2.get("slot").getAsInt(), "i681: inv slot 2 index");
+                checkEq(42L, inv2.get("meta_id").getAsLong(), "i681: inv slot 2 meta_id");
+                checkEq(120, inv2.get("damage").getAsInt(), "i681: inv slot 2 damage");
+                checkEq("Canary Pick", inv2.get("custom_name").getAsString(), "i681: inv slot 2 custom_name");
+                checkEq(5, inv2.getAsJsonObject("enchantments").get("minecraft:efficiency").getAsInt(),
+                    "i681: inv slot 2 enchantment");
+
+                net.minecraft.world.SimpleContainer chest = new net.minecraft.world.SimpleContainer(2);
+                ItemStack bundle = new ItemStack(Items.BUNDLE);
+                bundle.set(DataComponents.BUNDLE_CONTENTS,
+                    net.minecraft.world.item.component.BundleContents.EMPTY.copyWithContents(
+                        Stream.of(new ItemStack(Items.STICK, 3))));
+                bundle.set(DataComponents.CUSTOM_NAME, Component.literal("Pouch"));
+                chest.setItem(0, bundle);
+                net.minecraft.world.inventory.AbstractContainerMenu menu =
+                    new net.minecraft.world.inventory.AbstractContainerMenu(null, 7) {
+                        {
+                            addSlot(new net.minecraft.world.inventory.Slot(chest, 0, 0, 0, net.minecraft.world.inventory.Slot.Section.CONTAINER));
+                            addSlot(new net.minecraft.world.inventory.Slot(inv, 2, 18, 0, net.minecraft.world.inventory.Slot.Section.INVENTORY));
+                        }
+                        @Override
+                        public ItemStack quickMoveStack(net.minecraft.world.entity.player.Player p, int i) {
+                            return ItemStack.EMPTY;
+                        }
+                        @Override
+                        public boolean stillValid(net.minecraft.world.entity.player.Player p) {
+                            return true;
+                        }
+                    };
+                menu.setCarried(canary);
+                sb.setLength(0);
+                Mc264ServerState.appendOpenMenu(sb, menu, false, inv, s -> 42L);
+                com.google.gson.JsonObject menuObj = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject();
+                checkEq(42L, menuObj.getAsJsonObject("carried").get("meta_id").getAsLong(), "i681: menu carried meta_id");
+                checkEq("Canary Pick", menuObj.getAsJsonObject("carried").get("custom_name").getAsString(),
+                    "i681: menu carried custom_name");
+                com.google.gson.JsonArray mSlots = menuObj.getAsJsonArray("slots");
+                checkEq(2, mSlots.size(), "i681: menu slots count");
+                com.google.gson.JsonObject ms0 = mSlots.get(0).getAsJsonObject();
+                checkEq("minecraft:bundle", ms0.get("item").getAsString(), "i681: menu slot keeps item key");
+                check(!ms0.get("player_inv").getAsBoolean(), "i681: chest slot player_inv=false");
+                checkEq(1, ms0.get("bundle_size").getAsInt(), "i681: bundle_size preserved");
+                checkEq("Pouch", ms0.get("custom_name").getAsString(), "i681: bundle custom_name");
+                checkEq(42L, ms0.get("meta_id").getAsLong(), "i681: bundle meta_id");
+                com.google.gson.JsonObject ms1 = mSlots.get(1).getAsJsonObject();
+                check(ms1.get("player_inv").getAsBoolean(), "i681: inv slot player_inv=true");
+                checkEq(120, ms1.get("damage").getAsInt(), "i681: menu slot damage");
+                checkEq(3, ms1.getAsJsonObject("enchantments").get("minecraft:unbreaking").getAsInt(),
+                    "i681: menu slot enchantment");
+
+                // open_menu respects total JSON budget when earlier sections already grew large.
+                StringBuilder bigSb = new StringBuilder("x".repeat(48_500));
+                int menuStart = bigSb.length();
+                Mc264ServerState.appendOpenMenu(bigSb, menu, false, inv, s -> 42L);
+                com.google.gson.JsonObject truncObj =
+                    com.google.gson.JsonParser.parseString(bigSb.substring(menuStart)).getAsJsonObject();
+                check(truncObj.get("slots_truncated").getAsBoolean(), "i681: open_menu truncates past total budget");
+                checkEq(0, truncObj.getAsJsonArray("slots").size(), "i681: open_menu emits 0 slots when over budget");
+
+                sb.setLength(0);
+                Mc264ServerState.appendDroppedItem(sb, canary, 2.5, 64.0, -3.25, s -> 99L);
+                com.google.gson.JsonObject dObj = com.google.gson.JsonParser.parseString(sb.toString()).getAsJsonObject();
+                checkEq("minecraft:diamond_pickaxe", dObj.get("id").getAsString(), "i681: drop id");
+                checkEq(1, dObj.get("count").getAsInt(), "i681: drop count");
+                checkEq(99L, dObj.get("meta_id").getAsLong(), "i681: drop meta_id");
+                checkEq(120, dObj.get("damage").getAsInt(), "i681: drop damage");
+                checkEq("Canary Pick", dObj.get("custom_name").getAsString(), "i681: drop custom_name");
+                checkEq(3, dObj.getAsJsonArray("pos").size(), "i681: drop pos");
+                checkNear(2.5, dObj.getAsJsonArray("pos").get(0).getAsDouble(), "i681: drop pos x");
+                checkNear(-3.25, dObj.getAsJsonArray("pos").get(2).getAsDouble(), "i681: drop pos z");
 
                 adapter.uninstall();
             } finally {

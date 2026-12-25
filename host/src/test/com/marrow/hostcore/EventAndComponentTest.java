@@ -3077,6 +3077,8 @@ public final class EventAndComponentTest {
         eq(aliasBridge.lookupIdByBytes(a, 0, a.length), bloodId1, "alias: byContent prefers Blood id");
         eq(aliasBridge.resolveCanonicalId(jvmId), bloodId1, "alias: resolveCanonicalId promotes JVM->Blood");
         eq(aliasBridge.resolveCanonicalId(bloodId1), bloodId1, "alias: resolveCanonicalId keeps Blood");
+        eq(aliasBridge.resolveCanonicalIdAtEpoch(jvmId, aliasBridge.clearEpoch()), bloodId1, "alias: resolveCanonicalIdAtEpoch promotes JVM->Blood");
+        eq(aliasBridge.resolveCanonicalIdAtEpoch(jvmId, aliasBridge.clearEpoch() + 1L), ComponentInternBridge.META_ID_INVALID, "alias: resolveCanonicalIdAtEpoch rejects wrong epoch");
         check(!aliasBridge.insertWithId(bloodId2, a, 0, a.length), "alias: Blood-vs-Blood rejected");
         check(!aliasBridge.insertWithId(jvmId + 2, a, 0, a.length), "alias: JVM-over-Blood rejected");
         // Releasing Blood alias keeps pinned JVM peer protected from a second JVM ID,
@@ -3333,12 +3335,28 @@ public final class EventAndComponentTest {
         eq(bridge.resolveAndTouchCanonicalId(idA, ep0), idA, "touch A in grace");
         eq(bridge.refCount(idA), 0, "touch does not bump refCount");
 
+        // Read-only resolveCanonicalIdAtEpoch on B does not bump refCount or extend B's grace window,
+        // and rejects a mismatched clearEpoch.
+        eq(bridge.resolveCanonicalIdAtEpoch(idB, ep0), idB, "peek B in grace");
+        eq(bridge.resolveCanonicalIdAtEpoch(idB, ep0 + 1L), ComponentInternBridge.META_ID_INVALID,
+                "peek B with stale/mismatched clearEpoch rejected");
+        eq(bridge.resolveCanonicalIdAtEpoch(ComponentInternBridge.META_ID_EMPTY, ep0 + 99L),
+                ComponentInternBridge.META_ID_EMPTY, "peek EMPTY always 0");
+        eq(bridge.resolveCanonicalIdAtEpoch(ComponentInternBridge.META_ID_INVALID, ep0),
+                ComponentInternBridge.META_ID_INVALID, "peek INVALID always INVALID");
+        eq(bridge.refCount(idB), 0, "peek does not bump refCount");
+
         // After 2nd drain epoch, B becomes evictable (not yet evicted!), A stays in grace.
         eq(bridge.advanceDrainEpoch(), 2L, "drainEpoch -> 2");
         eq(bridge.evictableCount(), 1, "B promoted to evictable");
         eq(bridge.graceCount(), 1, "A still in grace after refresh");
         eq(bridge.size(), 2, "lazy: nothing evicted until room is needed");
         check(bridge.contains(idB), "B still cached until capacity pressure");
+        // Peeking evictable B must not pull it back into grace or bump refCount.
+        eq(bridge.resolveCanonicalIdAtEpoch(idB, ep0), idB, "peek evictable B");
+        eq(bridge.evictableCount(), 1, "peek keeps B evictable");
+        eq(bridge.graceCount(), 1, "peek does not move B into grace");
+        eq(bridge.refCount(idB), 0, "peek evictable B keeps refCount 0");
 
         // Inserting C evicts B (not A), sending EVICT(B) before INSERT(C).
         events.clear();

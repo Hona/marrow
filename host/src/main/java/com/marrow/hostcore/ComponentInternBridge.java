@@ -720,6 +720,15 @@ public final class ComponentInternBridge {
      * canonical bytes (for example after a world reload), returns the Blood-range {@code meta_id}.
      */
     public int resolveCanonicalId(int metaId) {
+        return resolveCanonicalIdAtEpoch(metaId, -1L);
+    }
+
+    /**
+     * Atomically resolves {@code metaId} to its preferred live handle without incrementing its
+     * reference count or refreshing its grace or LRU position. Returns {@link #META_ID_INVALID} if
+     * absent or if {@code expectedClearEpoch >= 0} and {@link #clearEpoch()} no longer matches.
+     */
+    public int resolveCanonicalIdAtEpoch(int metaId, long expectedClearEpoch) {
         if (metaId == META_ID_EMPTY) {
             return META_ID_EMPTY;
         }
@@ -727,6 +736,9 @@ public final class ComponentInternBridge {
             return META_ID_INVALID;
         }
         synchronized (lock) {
+            if (expectedClearEpoch >= 0L && clearEpoch != expectedClearEpoch) {
+                return META_ID_INVALID;
+            }
             Entry e = byId.get(Integer.valueOf(metaId));
             if (e == null) {
                 return META_ID_INVALID;
