@@ -1,0 +1,536 @@
+namespace world_mirror
+
+// Validated, zero-allocation-on-read `MBX1` v1 extended block-state metadata
+// snapshot (pick-block/clone item, `InfestedBlock` host, fluid + bucket hashes,
+// light emission, debug class simple name, sparse crop/plant facts, and
+// `BlockItem` -> default `BlockState` mapping), plus `block_tool_check`.
+
+/// Little-endian magic tag for `MBX1` v1 extended block metadata (`"MBX1"`).
+pub const MBX1_MAGIC: u32 = 0x3158_424Du32
+
+/// Supported `MBX1` binary format version (`1`).
+pub const MBX1_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MBX1` v1 header (`40` bytes).
+pub const MBX1_HEADER_BYTES: u64 = 40u64
+
+/// Maximum accepted `MBX1` payload size in bytes (`32 MiB`).
+pub const MBX1_MAX_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Maximum accepted `state_count` in an `MBX1` snapshot (`1,048,576`).
+pub const MBX1_MAX_STATES: u64 = 1_048_576u64
+
+/// Maximum accepted `block_count` in an `MBX1` snapshot (`262,144`).
+pub const MBX1_MAX_BLOCKS: u64 = 262_144u64
+
+/// Maximum accepted `fluid_count` in an `MBX1` snapshot (`65,535`, matching 1-based `u16` index).
+pub const MBX1_MAX_FLUIDS: u64 = 65_535u64
+
+/// Sentinel `host_state_id` in `MBX1` meaning the block is not infested (returns queried state ID).
+pub const MBX1_HOST_SELF: u32 = 0xFFFF_FFFFu32
+
+/// `MBX1` per-state flag bit 0: state entry is populated.
+pub const MBX1_STATE_KNOWN: u8 = 1u8
+/// `MBX1` per-state flag bit 1: state carries a non-empty fluid.
+pub const MBX1_STATE_HAS_FLUID: u8 = 2u8
+/// `MBX1` per-state flag bit 2: state's fluid is a source block.
+pub const MBX1_STATE_FLUID_SOURCE: u8 = 4u8
+
+/// `MirroredBlockMeta.flags` bit 0: block is an `InfestedBlock`.
+pub const BLOCK_META_INFESTED: u8 = 1u8
+/// `MirroredBlockMeta.flags` bit 1: block has a `MirroredPlantInfo` entry.
+pub const BLOCK_META_PLANT: u8 = 2u8
+/// `MirroredBlockMeta.flags` bit 2: block implements `BonemealableBlock`.
+pub const BLOCK_META_BONEMEALABLE: u8 = 4u8
+/// `MirroredBlockMeta.flags` bit 3: state carries a non-empty fluid.
+pub const BLOCK_META_HAS_FLUID: u8 = 8u8
+/// `MirroredBlockMeta.flags` bit 4: state's fluid is a source block.
+pub const BLOCK_META_FLUID_SOURCE: u8 = 16u8
+
+/// `MirroredPlantInfo.kind`: not a tracked plant.
+pub const PLANT_NONE: u8 = 0u8
+/// `MirroredPlantInfo.kind`: `CropBlock` subclass (wheat, carrots, potatoes, beetroot, torchflower, modded crops).
+pub const PLANT_CROP: u8 = 1u8
+/// `MirroredPlantInfo.kind`: `CocoaBlock`.
+pub const PLANT_COCOA: u8 = 2u8
+/// `MirroredPlantInfo.kind`: `NetherWartBlock`.
+pub const PLANT_NETHER_WART: u8 = 3u8
+/// `MirroredPlantInfo.kind`: `SugarCaneBlock`.
+pub const PLANT_SUGAR_CANE: u8 = 4u8
+/// `MirroredPlantInfo.kind`: `CactusBlock`.
+pub const PLANT_CACTUS: u8 = 5u8
+/// `MirroredPlantInfo.kind`: `SweetBerryBushBlock`.
+pub const PLANT_BERRY_BUSH: u8 = 6u8
+/// `MirroredPlantInfo.kind`: other aged crop/plant (`PitcherCropBlock`, `StemBlock`).
+pub const PLANT_OTHER_AGED: u8 = 7u8
+
+/// `MBX1` plant-entry flag bit 0: plant is at mature harvest age (`isMaxAge` for `CropBlock`).
+pub const MBX1_PLANT_MATURE: u8 = 1u8
+/// `MBX1` plant-entry flag bit 1: block implements `BonemealableBlock`.
+pub const MBX1_PLANT_BONEMEALABLE: u8 = 2u8
+
+/// `block_tool_check` bit 0: state and player slot were known and evaluated.
+pub const TOOL_CHECK_KNOWN: u32 = 1u32
+/// `block_tool_check` bit 1: block is breakable (`hardness >= 0`) and drops with the checked stack.
+pub const TOOL_CHECK_CAN_HARVEST: u32 = 2u32
+/// `block_tool_check` bit 2: `ItemStack.isCorrectToolForDrops(state)` is `true`.
+pub const TOOL_CHECK_ITEM_CORRECT: u32 = 4u32
+/// `block_tool_check` bit 3: `BlockState.requiresCorrectToolForDrops()` is `true`.
+pub const TOOL_CHECK_NEEDS_TOOL: u32 = 8u32
+
+/// Sentinel slot index for `block_tool_check` selecting the player's active main-hand hotbar slot.
+pub const TOOL_SLOT_MAINHAND_U32: u32 = 0xFFFEu32
+
+priv const MBX1_BLOCK_BYTES: u64 = 40u64
+priv const MBX1_STATE_BYTES: u64 = 8u64
+priv const MBX1_FLUID_BYTES: u64 = 16u64
+priv const MBX1_PLANT_BYTES: u64 = 16u64
+priv const MBX1_ITEM_BYTES: u64 = 16u64
+
+/// Extended static metadata for one mirrored block state.
+@derive(Copy, Eq)
+pub struct MirroredBlockMeta {
+    /// `xxh64("ns:path", 0)` of the owning `Block`.
+    pub block_hash: u64
+    /// `xxh64("ns:path", 0)` of `Block.asItem()`, or `0` when `minecraft:air`.
+    pub block_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the pick-block clone item, or `0` when `minecraft:air`.
+    pub clone_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the state's fluid, or `0` when empty.
+    pub fluid_hash: u64
+    /// `xxh64("ns:path", 0)` of the state fluid's bucket item, or `0` when none/air.
+    pub fluid_bucket_hash: u64
+    /// Host block default state ID for `InfestedBlock`, otherwise the resolved state ID itself.
+    pub host_state_id: u32
+    /// Block-state light emission (`0..=15`).
+    pub light_emission: u8
+    /// Bitmask of `BLOCK_META_*` flags.
+    pub flags: u8
+}
+
+/// Crop/plant facts for one mirrored block state.
+@derive(Copy, Eq)
+pub struct MirroredPlantInfo {
+    /// `PLANT_*` discriminant (`1..=7`).
+    pub kind: u8
+    /// `true` when the plant is at its mature age (`CropBlock.isMaxAge` for `PLANT_CROP`).
+    pub is_mature: bool
+    /// `true` when the block implements `BonemealableBlock`.
+    pub bonemealable: bool
+    /// Current growth age.
+    pub age: u16
+    /// Maximum growth age (may exceed the state property's max, e.g. `torchflower_crop` returns `2`).
+    pub max_age: u16
+    /// State ID with only the age property reset to `0` (preserving `facing` and other properties), or `0` if N/A.
+    pub replant_state_id: u32
+    /// `xxh64("ns:path", 0)` of the owning `Block`.
+    pub block_hash: u64
+    /// `xxh64("ns:path", 0)` of `Block.asItem()`, or `0` when air.
+    pub block_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the seed/clone item, or `0` when air/unknown.
+    pub clone_item_hash: u64
+}
+
+/// Validated `MBX1` v1 snapshot owned by `WorldMirror`.
+pub struct BlockExtraTable {
+    priv raw: Vec<u8>
+    priv state_count: u32
+    priv block_count: u32
+    priv fluid_count: u32
+    priv plant_count: u32
+    priv item_map_count: u32
+    priv class_pool_bytes: u32
+    priv blocks_off: u64
+    priv states_off: u64
+    priv fluids_off: u64
+    priv plants_off: u64
+    priv items_off: u64
+    priv class_off: u64
+}
+
+/// Creates an empty `BlockExtraTable`.
+pub fn BlockExtraTable.new() -> BlockExtraTable {
+    BlockExtraTable {
+        raw: Vec.new<u8>(),
+        state_count: 0u32,
+        block_count: 0u32,
+        fluid_count: 0u32,
+        plant_count: 0u32,
+        item_map_count: 0u32,
+        class_pool_bytes: 0u32,
+        blocks_off: 0u64,
+        states_off: 0u64,
+        fluids_off: 0u64,
+        plants_off: 0u64,
+        items_off: 0u64,
+        class_off: 0u64,
+    }
+}
+
+/// Clears `tbl` back to the empty state.
+pub fn block_extra_clear(mut tbl: BlockExtraTable) {
+    tbl = BlockExtraTable.new()
+}
+
+/// Returns the number of block states covered by `tbl` (`0` when empty).
+@budget(max_heap_allocs: 0)
+pub fn block_extra_state_count(tbl: BlockExtraTable) -> u32 {
+    tbl.state_count
+}
+
+/// Validates and wraps a raw `MBX1` v1 byte buffer, returning `.None` on any framing,
+/// ordering, bounds, or UTF-8 error.
+pub fn parse_block_extra_mbx1(move raw: Vec<u8>) -> Option<BlockExtraTable> {
+    let n: u64 = raw.len()
+    if n < MBX1_HEADER_BYTES || n > MBX1_MAX_BYTES {
+        return .None
+    }
+    let v: [u8] = raw.view_of()
+    if wire.get_u32_le(v, 0u64) != MBX1_MAGIC || wire.get_u32_le(v, 4u64) != MBX1_VERSION {
+        return .None
+    }
+    let sc: u64 = wire.get_u32_le(v, 8u64).to_u64()
+    let bc: u64 = wire.get_u32_le(v, 12u64).to_u64()
+    let fc: u64 = wire.get_u32_le(v, 16u64).to_u64()
+    let pc: u64 = wire.get_u32_le(v, 20u64).to_u64()
+    let ic: u64 = wire.get_u32_le(v, 24u64).to_u64()
+    let cp: u64 = wire.get_u32_le(v, 28u64).to_u64()
+    let flags: u32 = wire.get_u32_le(v, 32u64)
+    let reserved: u32 = wire.get_u32_le(v, 36u64)
+    if flags != 0u32 || reserved != 0u32 {
+        return .None
+    }
+    if sc > MBX1_MAX_STATES || bc > MBX1_MAX_BLOCKS || fc > MBX1_MAX_FLUIDS || pc > sc || ic > MBX1_MAX_STATES {
+        return .None
+    }
+    let cur: u64 = MBX1_HEADER_BYTES
+    if bc > (n - cur) / MBX1_BLOCK_BYTES { return .None }
+    let blocks_off: u64 = cur
+    cur += bc * MBX1_BLOCK_BYTES
+
+    if sc > (n - cur) / MBX1_STATE_BYTES { return .None }
+    let states_off: u64 = cur
+    cur += sc * MBX1_STATE_BYTES
+
+    if fc > (n - cur) / MBX1_FLUID_BYTES { return .None }
+    let fluids_off: u64 = cur
+    cur += fc * MBX1_FLUID_BYTES
+
+    if pc > (n - cur) / MBX1_PLANT_BYTES { return .None }
+    let plants_off: u64 = cur
+    cur += pc * MBX1_PLANT_BYTES
+
+    if ic > (n - cur) / MBX1_ITEM_BYTES { return .None }
+    let items_off: u64 = cur
+    cur += ic * MBX1_ITEM_BYTES
+
+    if cp != n - cur { return .None }
+    let class_off: u64 = cur
+
+    let bi: u64 = 0u64
+    while bi < bc {
+        let bo: u64 = blocks_off + bi * MBX1_BLOCK_BYTES
+        let host: u32 = wire.get_u32_le(v, bo + 24u64)
+        if host != MBX1_HOST_SELF && host.to_u64() >= sc {
+            return .None
+        }
+        let co: u64 = wire.get_u32_le(v, bo + 28u64).to_u64()
+        let cl: u64 = wire.get_u32_le(v, bo + 32u64).to_u64()
+        if co > cp || cl > cp - co {
+            return .None
+        }
+        if cl > 0u64 {
+            let utf_ok: bool = try { std.bytes.validate_utf8(v[(class_off + co)..(class_off + co + cl)])?; true } catch { std.Malformed { .. } => false }
+            if !utf_ok {
+                return .None
+            }
+        }
+        bi += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < sc {
+        let so: u64 = states_off + si * MBX1_STATE_BYTES
+        let sfl: u8 = v[so + 5u64]
+        if (sfl & MBX1_STATE_KNOWN) != 0u8 {
+            let bid: u64 = wire.get_u32_le(v, so).to_u64()
+            if bid >= bc {
+                return .None
+            }
+            let light: u8 = v[so + 4u64]
+            if light > 15u8 {
+                return .None
+            }
+            let fidx: u64 = wire.get_u16_le(v, so + 6u64).to_u64()
+            if fidx > fc {
+                return .None
+            }
+        }
+        si += 1u64
+    }
+
+    let prev_ps: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < pc {
+        let po: u64 = plants_off + pi * MBX1_PLANT_BYTES
+        let psid: u32 = wire.get_u32_le(v, po)
+        let rsid: u32 = wire.get_u32_le(v, po + 4u64)
+        let kind: u8 = v[po + 12u64]
+        let pad: u16 = wire.get_u16_le(v, po + 14u64)
+        if psid.to_u64() >= sc || (pi > 0u64 && psid <= prev_ps) {
+            return .None
+        }
+        if rsid != 0u32 && rsid.to_u64() >= sc {
+            return .None
+        }
+        if kind < PLANT_CROP || kind > PLANT_OTHER_AGED || pad != 0u16 {
+            return .None
+        }
+        prev_ps = psid
+        pi += 1u64
+    }
+
+    let prev_ih: u64 = 0u64
+    let ii: u64 = 0u64
+    while ii < ic {
+        let io: u64 = items_off + ii * MBX1_ITEM_BYTES
+        let ih: u64 = wire.get_u64_le(v, io)
+        let dsid: u32 = wire.get_u32_le(v, io + 8u64)
+        let pad: u32 = wire.get_u32_le(v, io + 12u64)
+        if ih == 0u64 || (ii > 0u64 && ih <= prev_ih) || dsid.to_u64() >= sc || pad != 0u32 {
+            return .None
+        }
+        prev_ih = ih
+        ii += 1u64
+    }
+
+    .Some(BlockExtraTable {
+        raw: move raw,
+        state_count: sc.to_u32(),
+        block_count: bc.to_u32(),
+        fluid_count: fc.to_u32(),
+        plant_count: pc.to_u32(),
+        item_map_count: ic.to_u32(),
+        class_pool_bytes: cp.to_u32(),
+        blocks_off,
+        states_off,
+        fluids_off,
+        plants_off,
+        items_off,
+        class_off,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbx_resolve_sid(facts: BlockFactsTable, extra: BlockExtraTable, state: u32) -> Option<u32> {
+    if (state & 0x8000_0000u32) != 0u32 {
+        return .None
+    }
+    let sid: u32 = if (state & MOD_BLOCK_STATE_BIT) != 0u32 {
+        let .Some(r) = resolve_block_state_id(facts, state) else {
+            return .None
+        }
+        r
+    } else {
+        state
+    }
+    if sid < extra.state_count { .Some(sid) } else { .None }
+}
+
+/// Returns extended metadata for `state` (resolving `MOD_BLOCK_STATE_BIT` via `facts`),
+/// or `.None` when unknown or unpublished.
+@budget(max_heap_allocs: 0)
+pub fn get_block_meta(facts: BlockFactsTable, extra: BlockExtraTable, state: u32) -> Option<MirroredBlockMeta> {
+    let .Some(sid) = mbx_resolve_sid(facts, extra, state) else {
+        return .None
+    }
+    let v: [u8] = extra.raw.view_of()
+    let so: u64 = extra.states_off + sid.to_u64() * MBX1_STATE_BYTES
+    let sfl: u8 = v[so + 5u64]
+    if (sfl & MBX1_STATE_KNOWN) == 0u8 {
+        return .None
+    }
+    let bid: u64 = wire.get_u32_le(v, so).to_u64()
+    let light: u8 = v[so + 4u64]
+    let fidx: u64 = wire.get_u16_le(v, so + 6u64).to_u64()
+    let bo: u64 = extra.blocks_off + bid * MBX1_BLOCK_BYTES
+    let block_hash: u64 = wire.get_u64_le(v, bo)
+    let block_item_hash: u64 = wire.get_u64_le(v, bo + 8u64)
+    let clone_item_hash: u64 = wire.get_u64_le(v, bo + 16u64)
+    let host_raw: u32 = wire.get_u32_le(v, bo + 24u64)
+    let host_state_id: u32 = if host_raw == MBX1_HOST_SELF { sid } else { host_raw }
+    let mfl: u8 = (wire.get_u32_le(v, bo + 36u64) & 0x07u32).to_u8()
+    let fl: u8 = mfl
+        | (if (sfl & MBX1_STATE_HAS_FLUID) != 0u8 { BLOCK_META_HAS_FLUID } else { 0u8 })
+        | (if (sfl & MBX1_STATE_FLUID_SOURCE) != 0u8 { BLOCK_META_FLUID_SOURCE } else { 0u8 })
+    let (fluid_hash, fluid_bucket_hash): (u64, u64) = if fidx > 0u64 && fidx <= extra.fluid_count.to_u64() {
+        let fo: u64 = extra.fluids_off + (fidx - 1u64) * MBX1_FLUID_BYTES
+        (wire.get_u64_le(v, fo), wire.get_u64_le(v, fo + 8u64))
+    } else {
+        (0u64, 0u64)
+    }
+    .Some(MirroredBlockMeta {
+        block_hash,
+        block_item_hash,
+        clone_item_hash,
+        fluid_hash,
+        fluid_bucket_hash,
+        host_state_id,
+        light_emission: light,
+        flags: fl,
+    })
+}
+
+/// Returns crop/plant facts for `state`, or `.None` when `state` is unknown or not a tracked plant.
+@budget(max_heap_allocs: 0)
+pub fn get_block_plant_info(facts: BlockFactsTable, extra: BlockExtraTable, state: u32) -> Option<MirroredPlantInfo> {
+    if extra.plant_count == 0u32 {
+        return .None
+    }
+    let .Some(sid) = mbx_resolve_sid(facts, extra, state) else {
+        return .None
+    }
+    let v: [u8] = extra.raw.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = extra.plant_count.to_u64()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let po: u64 = extra.plants_off + mid * MBX1_PLANT_BYTES
+        let psid: u32 = wire.get_u32_le(v, po)
+        if psid < sid {
+            lo = mid + 1u64
+        } else if psid > sid {
+            hi = mid
+        } else {
+            let so: u64 = extra.states_off + sid.to_u64() * MBX1_STATE_BYTES
+            if (v[so + 5u64] & MBX1_STATE_KNOWN) == 0u8 {
+                return .None
+            }
+            let bid: u64 = wire.get_u32_le(v, so).to_u64()
+            let bo: u64 = extra.blocks_off + bid * MBX1_BLOCK_BYTES
+            let pfl: u8 = v[po + 13u64]
+            return .Some(MirroredPlantInfo {
+                kind: v[po + 12u64],
+                is_mature: (pfl & MBX1_PLANT_MATURE) != 0u8,
+                bonemealable: (pfl & MBX1_PLANT_BONEMEALABLE) != 0u8,
+                age: wire.get_u16_le(v, po + 8u64),
+                max_age: wire.get_u16_le(v, po + 10u64),
+                replant_state_id: wire.get_u32_le(v, po + 4u64),
+                block_hash: wire.get_u64_le(v, bo),
+                block_item_hash: wire.get_u64_le(v, bo + 8u64),
+                clone_item_hash: wire.get_u64_le(v, bo + 16u64),
+            })
+        }
+    }
+    .None
+}
+
+/// Copies up to `out.len()` bytes of `state`'s Java `Block` simple class name into `out`
+/// and returns the full UTF-8 byte length, or `-1` when `state` is unknown.
+@budget(max_heap_allocs: 0)
+pub fn get_block_class_name(facts: BlockFactsTable, extra: BlockExtraTable, state: u32, mut out: [u8]) -> i64 {
+    let .Some(sid) = mbx_resolve_sid(facts, extra, state) else {
+        return -1i64
+    }
+    let v: [u8] = extra.raw.view_of()
+    let so: u64 = extra.states_off + sid.to_u64() * MBX1_STATE_BYTES
+    if (v[so + 5u64] & MBX1_STATE_KNOWN) == 0u8 {
+        return -1i64
+    }
+    let bid: u64 = wire.get_u32_le(v, so).to_u64()
+    let bo: u64 = extra.blocks_off + bid * MBX1_BLOCK_BYTES
+    let co: u64 = wire.get_u32_le(v, bo + 28u64).to_u64()
+    let cl: u64 = wire.get_u32_le(v, bo + 32u64).to_u64()
+    let copy_n: u64 = if cl < out.len() { cl } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = v[extra.class_off + co + i]
+        i += 1u64
+    }
+    cl.to_i64()
+}
+
+/// Maps a `BlockItem` registry-ID `xxh64` hash to its `Block`'s default state ID,
+/// or `.None` when `item_hash` is not a `BlockItem` or `extra` is empty.
+@budget(max_heap_allocs: 0)
+pub fn get_item_to_block(extra: BlockExtraTable, item_hash: u64) -> Option<u32> {
+    if item_hash == 0u64 || extra.item_map_count == 0u32 {
+        return .None
+    }
+    let v: [u8] = extra.raw.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = extra.item_map_count.to_u64()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let io: u64 = extra.items_off + mid * MBX1_ITEM_BYTES
+        let h: u64 = wire.get_u64_le(v, io)
+        if h < item_hash {
+            lo = mid + 1u64
+        } else if h > item_hash {
+            hi = mid
+        } else {
+            return .Some(wire.get_u32_le(v, io + 8u64))
+        }
+    }
+    .None
+}
+
+/// Returns `xxh64` of `Block.asItem()` for `state`, or `0` when unknown or `minecraft:air`.
+@budget(max_heap_allocs: 0)
+pub fn get_block_to_item(facts: BlockFactsTable, extra: BlockExtraTable, state: u32) -> u64 {
+    match get_block_meta(facts, extra, state) {
+        .Some(m) => m.block_item_hash,
+        .None => 0u64,
+    }
+}
+
+/// Computes `TOOL_CHECK_*` harvestability flags for `entity_id`'s inventory `slot`
+/// (or `TOOL_SLOT_MAINHAND_U32` for the selected hotbar slot) against `state`,
+/// returning `(mask, stack_meta_id)` so callers can optionally verify non-zero
+/// `meta_id` stacks against a live host `DataComponents.TOOL` patch.
+@budget(max_heap_allocs: 0)
+pub fn get_player_block_tool_check(
+    wm: WorldMirror,
+    entity_id: u64,
+    slot: u32,
+    state: u32,
+) -> (u32, u32) {
+    if entity_id == 0u64 || !player_exists(wm.players, entity_id) {
+        return (0u32, 0u32)
+    }
+    let eff_slot: u32 = if slot == TOOL_SLOT_MAINHAND_U32 {
+        match get_player(wm.players, entity_id) {
+            .Some(p) => p.selected_slot.to_u32(),
+            .None => return (0u32, 0u32),
+        }
+    } else {
+        slot
+    }
+    if eff_slot.to_u64() >= PLAYER_TOTAL_SLOTS {
+        return (0u32, 0u32)
+    }
+    let facts: MirroredBlockFacts = get_block_facts(wm.block_facts, state)
+    if (facts.flags & BLOCK_KNOWN) == 0u32 {
+        return (0u32, 0u32)
+    }
+    let (item_hash, meta_id): (u64, u32) = match get_player_slot(wm.players, entity_id, eff_slot.to_u8()) {
+        .Some(ms) => if mirror_stack_is_empty(ms) { (0u64, 0u32) } else { (ms.item_hash, ms.meta_id) },
+        .None => (0u64, 0u32),
+    }
+    let item_correct: bool = if item_hash != 0u64 {
+        match get_state_block_id(wm.block_facts, state) {
+            .Some(bid) => eval_tool_for_block(wm.tool_table, item_hash, bid).1,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    let needs_tool: bool = (facts.flags & BLOCK_NEEDS_TOOL) != 0u32
+    let breakable: bool = std.f32.is_finite(facts.hardness) && facts.hardness >= 0.0f32
+    let can_harvest: bool = breakable && (!needs_tool || item_correct)
+    let mask: u32 = TOOL_CHECK_KNOWN
+        | (if can_harvest { TOOL_CHECK_CAN_HARVEST } else { 0u32 })
+        | (if item_correct { TOOL_CHECK_ITEM_CORRECT } else { 0u32 })
+        | (if needs_tool { TOOL_CHECK_NEEDS_TOOL } else { 0u32 })
+    (mask, meta_id)
+}

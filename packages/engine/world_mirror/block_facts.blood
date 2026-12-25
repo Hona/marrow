@@ -57,6 +57,14 @@ pub const BLOCK_ENTITY: u32 = 64u32
 pub const BLOCK_NEEDS_TOOL: u32 = 128u32
 /// `MirroredBlockFacts.flags` bit 8: collision or outline shape varies by position, neighbors, or context.
 pub const BLOCK_SHAPE_VARIES: u32 = 256u32
+/// `MirroredBlockFacts.flags` bit 9: state contains any non-empty fluid (including modded fluids).
+pub const BLOCK_FLUID_ANY: u32 = 512u32
+/// `MirroredBlockFacts.flags` bit 10: block is an `InfestedBlock`.
+pub const BLOCK_INFESTED: u32 = 1024u32
+/// `MirroredBlockFacts.flags` bit 11: block is a `CropBlock`.
+pub const BLOCK_CROP: u32 = 2048u32
+/// `MirroredBlockFacts.flags` bit 12: block implements `BonemealableBlock`.
+pub const BLOCK_BONEMEALABLE: u32 = 4096u32
 
 /// Sentinel block-state ID written by `get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32
@@ -789,7 +797,7 @@ pub fn sync_fluid_bits_from_block_facts(mut cm: ChunkMirror, tbl: BlockFactsTabl
     clear_state_fluids(mut cm)
     let view: [u8] = tbl.raw.view_of()
     let sc: u64 = tbl.state_count.to_u64()
-    let fluid_mask: u32 = BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA
+    let fluid_mask: u32 = BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA | BLOCK_FLUID_ANY
     let marked: u32 = 0u32
     let si: u64 = 1u64
     while si < sc {

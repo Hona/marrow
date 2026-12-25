@@ -1099,6 +1099,7 @@ priv layer V2tCountingCore(
     fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
     fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
     fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
+    fn event_hit() -> Option<marrow.EventHit> { .None }
 }
 
 priv fn v2t_region_rect(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {

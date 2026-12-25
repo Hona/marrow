@@ -1,0 +1,105 @@
+namespace world_mirror
+
+priv fn mbx_test_build_sample() -> Vec<u8> {
+    // 2 blocks: 0 = wheat (CropBlock), 1 = infested_stone (InfestedBlock -> host state 0)
+    // 3 states: 0 = wheat[age=0], 1 = wheat[age=7] (mature), 2 = infested_stone (light 5, waterlogged fluid 1)
+    // 1 fluid: water -> water_bucket
+    // 2 plants: state 0 (age 0/7), state 1 (age 7/7, mature, replant=0)
+    // 1 item map: wheat_seeds -> state 0
+    let cls: [u8] = "CropBlockInfestedBlock"
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(MBX1_MAGIC)
+    b.push_u32_le(MBX1_VERSION)
+    b.push_u32_le(3u32) // state_count
+    b.push_u32_le(2u32) // block_count
+    b.push_u32_le(1u32) // fluid_count
+    b.push_u32_le(2u32) // plant_count
+    b.push_u32_le(1u32) // item_map_count
+    b.push_u32_le(cls.len().to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+
+    // Block 0: wheat
+    b.push_u64_le(0x1111u64) // block_hash
+    b.push_u64_le(0x2222u64) // block_item_hash (wheat_seeds)
+    b.push_u64_le(0x2222u64) // clone_item_hash
+    b.push_u32_le(MBX1_HOST_SELF)
+    b.push_u32_le(0u32)
+    b.push_u32_le(9u32) // "CropBlock"
+    b.push_u32_le((BLOCK_META_PLANT | BLOCK_META_BONEMEALABLE).to_u32())
+
+    // Block 1: infested_stone
+    b.push_u64_le(0x3333u64)
+    b.push_u64_le(0x4444u64)
+    b.push_u64_le(0x4444u64)
+    b.push_u32_le(0u32) // host state 0
+    b.push_u32_le(9u32)
+    b.push_u32_le(13u32) // "InfestedBlock"
+    b.push_u32_le(BLOCK_META_INFESTED.to_u32())
+
+    // States 0, 1, 2
+    b.push_u32_le(0u32); b.push_byte(0u8); b.push_byte(MBX1_STATE_KNOWN); b.push_u16_le(0u16)
+    b.push_u32_le(0u32); b.push_byte(0u8); b.push_byte(MBX1_STATE_KNOWN); b.push_u16_le(0u16)
+    b.push_u32_le(1u32); b.push_byte(5u8); b.push_byte(MBX1_STATE_KNOWN | MBX1_STATE_HAS_FLUID | MBX1_STATE_FLUID_SOURCE); b.push_u16_le(1u16)
+
+    // Fluid 0 (1-based index 1)
+    b.push_u64_le(0xF001u64)
+    b.push_u64_le(0xB001u64)
+
+    // Plants (sorted by state_id)
+    b.push_u32_le(0u32); b.push_u32_le(0u32); b.push_u16_le(0u16); b.push_u16_le(7u16); b.push_byte(PLANT_CROP); b.push_byte(MBX1_PLANT_BONEMEALABLE); b.push_u16_le(0u16)
+    b.push_u32_le(1u32); b.push_u32_le(0u32); b.push_u16_le(7u16); b.push_u16_le(7u16); b.push_byte(PLANT_CROP); b.push_byte(MBX1_PLANT_MATURE | MBX1_PLANT_BONEMEALABLE); b.push_u16_le(0u16)
+
+    // Item map
+    b.push_u64_le(0x2222u64); b.push_u32_le(0u32); b.push_u32_le(0u32)
+
+    // Class pool
+    b.push_bytes(cls)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbx_zero_alloc_reads(facts: BlockFactsTable, extra: BlockExtraTable) -> bool {
+    let .Some(m2) = get_block_meta(facts, extra, 2u32) else { return false }
+    if m2.host_state_id != 0u32 || m2.light_emission != 5u8 || m2.fluid_hash != 0xF001u64 || m2.fluid_bucket_hash != 0xB001u64 {
+        return false
+    }
+    if (m2.flags & (BLOCK_META_INFESTED | BLOCK_META_HAS_FLUID | BLOCK_META_FLUID_SOURCE)) != (BLOCK_META_INFESTED | BLOCK_META_HAS_FLUID | BLOCK_META_FLUID_SOURCE) {
+        return false
+    }
+    let .Some(p1) = get_block_plant_info(facts, extra, 1u32) else { return false }
+    if p1.kind != PLANT_CROP || !p1.is_mature || !p1.bonemealable || p1.age != 7u16 || p1.max_age != 7u16 || p1.replant_state_id != 0u32 || p1.clone_item_hash != 0x2222u64 {
+        return false
+    }
+    if get_block_plant_info(facts, extra, 2u32).is_some() { return false }
+    if get_item_to_block(extra, 0x2222u64) != .Some(0u32) { return false }
+    if get_item_to_block(extra, 0x9999u64).is_some() { return false }
+    if get_block_to_item(facts, extra, 1u32) != 0x2222u64 { return false }
+    let buf: [u8; 32] = [0u8; 32]
+    let n: i64 = get_block_class_name(facts, extra, 2u32, mut buf)
+    n == 13i64 && std.bytes.eq(buf[0u64..13u64], "InfestedBlock")
+}
+
+test "mbx1_parse_zero_alloc_reads_and_corruption_rejection" {
+    let wm: WorldMirror = WorldMirror.new()
+    let raw: Vec<u8> = mbx_test_build_sample()
+    let bad_trunc: Vec<u8> = raw.slice(0u64, raw.len() - 1u64)
+    assert !apply_block_extra_mbx1(mut wm, move bad_trunc)
+    assert apply_block_extra_mbx1(mut wm, move raw)
+    assert mbx_zero_alloc_reads(wm.block_facts, wm.block_extra)
+
+    // Non-infested block reports self as host_state_id.
+    let .Some(m1) = get_block_meta(wm.block_facts, wm.block_extra, 1u32) else { assert false; return }
+    assert m1.host_state_id == 1u32
+    assert get_block_meta(wm.block_facts, wm.block_extra, 99u32).is_none()
+    assert get_block_meta(wm.block_facts, wm.block_extra, BLOCK_UNLOADED).is_none()
+
+    // Invalid light emission (> 15) rejected without clearing prior valid table.
+    let bad_light: Vec<u8> = mbx_test_build_sample()
+    bad_light[40u64 + 80u64 + 4u64] = 16u8
+    assert !apply_block_extra_mbx1(mut wm, move bad_light)
+    assert block_extra_state_count(wm.block_extra) == 3u32
+
+    clear_block_extra(mut wm)
+    assert block_extra_state_count(wm.block_extra) == 0u32
+}

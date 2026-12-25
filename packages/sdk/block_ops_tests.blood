@@ -1,0 +1,156 @@
+namespace marrow
+
+test "block_ops_wire_codecs_roundtrip_and_validation" {
+    let h: EventHit = event_hit_new(0.25f32, 0.75f32, 1.5f32, true)
+    let hb: [u8; 16] = [0u8; 16]
+    assert encode_event_hit(mut hb, h)
+    let .Some(hd) = decode_event_hit(hb) else { assert false; return }
+    assert hd.hit_x == 0.25f32 && hd.hit_y == 0.75f32 && hd.hit_z == 1.0f32 && hd.inside == 1u8 && hd.valid == 1u8
+    assert encode_event_hit(mut hb, event_hit_empty())
+    assert decode_event_hit(hb).is_none()
+
+    let pi: BlockPlantInfo = BlockPlantInfo {
+        kind: PLANT_CROP, is_mature: false, bonemealable: true,
+        age: 1u16, max_age: 2u16, replant_state_id: 42u32,
+        block_hash: 0xAAu64, block_item_hash: 0xBBu64, clone_item_hash: 0xCCu64,
+    }
+    let pb: [u8; 40] = [0u8; 40]
+    assert encode_block_plant_info(mut pb, pi)
+    assert decode_block_plant_info(pb) == .Some(pi)
+
+    let bm: BlockMeta = BlockMeta {
+        block_hash: 1u64, block_item_hash: 2u64, clone_item_hash: 3u64,
+        fluid_hash: 4u64, fluid_bucket_hash: 5u64, host_state_id: 6u32,
+        light_emission: 14u8, flags: BLOCK_META_INFESTED | BLOCK_META_HAS_FLUID,
+    }
+    let bb: [u8; 48] = [0u8; 48]
+    assert encode_block_meta(mut bb, bm)
+    assert decode_block_meta(bb) == .Some(bm)
+
+    let dl: [u8; 48] = [0u8; 48]
+    assert encode_drop_block_loot(mut dl, 0i32, 1i32, 64i32, -3i32, 10u32, 7u32, TOOL_SLOT_MAINHAND, 0x99u64, 1u32, DROP_LOOT_SUBTRACT_CLONE | DROP_LOOT_SPAWN_AFTER_BREAK)
+    assert !encode_drop_block_loot(mut dl, 0i32, 0i32, 0i32, 0i32, 0u32, 0u32, 41u16, 0u64, 0u32, 0u32)
+    assert !encode_drop_block_loot(mut dl, 0i32, 0i32, 0i32, 0i32, 0u32, 0u32, TOOL_SLOT_NONE, 0u64, 0u32, 0x8000u32)
+
+    let ci: LootContextInfo = LootContextInfo {
+        table_hash: 0x10u64, entity_type_hash: 0x20u64, tool_hash: 0x30u64, block_hash: 0x40u64,
+        block_state_id: 55u32, flags: LOOT_FLAG_ENTITY_ON_FIRE | LOOT_FLAG_KILLER_IS_PLAYER,
+        tool_fortune: 3u16, tool_looting: 2u16, tool_silk_touch: 0u16, stack_count: 1u16,
+        dim: -1i32, luck: 1.5f32, origin_x: 10.5f64, origin_y: 64.0f64, origin_z: -20.25f64,
+    }
+    let cb: [u8; 80] = [0u8; 80]
+    assert encode_loot_context_info(mut cb, ci)
+    assert decode_loot_context_info(cb) == .Some(ci)
+
+    let eb: [u8; 32] = [0u8; 32]
+    let e_ok: LootEdit = LootEdit { op: LOOT_EDIT_REPLACE, count: 4u32, meta_id: 0u32, flags: 0u32, a_hash: 10u64, b_hash: 20u64 }
+    assert encode_loot_edit(mut eb, e_ok)
+    assert decode_loot_edit(eb) == .Some(e_ok)
+    let e_bad: LootEdit = LootEdit { op: LOOT_EDIT_ADD, count: 0u32, meta_id: 0u32, flags: 0u32, a_hash: 10u64, b_hash: 0u64 }
+    assert !loot_edit_is_valid(e_bad)
+}
+
+test "block_ops_sim_host_loot_crops_tags_hit_and_placement" {
+    let s = sim_new()
+    let wheat_h: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+    let seeds_h: u64 = std.hash.xxh64("minecraft:wheat_seeds", 0u64)
+    let oak_h: u64 = std.hash.xxh64("minecraft:oak_planks", 0u64)
+    let birch_h: u64 = std.hash.xxh64("minecraft:birch_planks", 0u64)
+
+    sim_set_event_hit(s, .Some(event_hit_new(0.1f32, 0.9f32, 0.0f32, false)))
+    sim_set_block_plant_info(s, 100u32, .Some(BlockPlantInfo {
+        kind: PLANT_CROP, is_mature: true, bonemealable: true,
+        age: 7u16, max_age: 7u16, replant_state_id: 93u32,
+        block_hash: wheat_h, block_item_hash: seeds_h, clone_item_hash: seeds_h,
+    }))
+    sim_set_block_meta(s, 100u32, .Some(BlockMeta {
+        block_hash: wheat_h, block_item_hash: seeds_h, clone_item_hash: seeds_h,
+        fluid_hash: 0u64, fluid_bucket_hash: 0u64, host_state_id: 100u32,
+        light_emission: 0u8, flags: BLOCK_META_PLANT | BLOCK_META_BONEMEALABLE,
+    }))
+    sim_set_block_class_name(s, 100u32, "CropBlock")
+    sim_set_item_to_block(s, seeds_h, 93u32)
+    sim_set_block_tool_check(s, 1u32, 0u32, 100u32, TOOL_CHECK_KNOWN | TOOL_CHECK_CAN_HARVEST)
+    sim_set_break_progress(s, .Some((2i32, 64i32, 3i32, 0.5f32)))
+    sim_set_block_loot(s, 100u32, [
+        LootStack { item_hash: wheat_h, count: 1u32, meta_id: 0u32 },
+        LootStack { item_hash: seeds_h, count: 3u32, meta_id: 0u32 },
+    ])
+    sim_add_named_tag(s, TAG_KIND_ITEM, "minecraft:wooden_buttons", [oak_h])
+    sim_add_named_tag(s, TAG_KIND_ITEM, "minecraft:planks", [oak_h, birch_h])
+    let _p1: ai.EntityId = sim_add_player(s, 1u32, 0i32, Vec3d { x: 4.0f64, y: 64.0f64, z: 4.0f64 })
+    sim_deny_interact(s, 0i32, 9i32, 64i32, 9i32)
+
+    provide { SimHost(s) } {
+        assert Core.event_hit().is_some()
+        assert WorldRead.block_plant_info(100u32).is_some()
+        assert WorldRead.block_to_item(100u32) == seeds_h
+        assert WorldRead.item_to_block(seeds_h) == .Some(93u32)
+        let cn: [u8; 16] = [0u8; 16]
+        assert WorldRead.block_class_name(100u32, mut cn) == 9i64
+        assert std.bytes.eq(cn[0u64..9u64], "CropBlock")
+        assert WorldRead.block_tool_check(1u32, 0u32, 100u32) == (TOOL_CHECK_KNOWN | TOOL_CHECK_CAN_HARVEST)
+        assert WorldRead.break_progress() == .Some((2i32, 64i32, 3i32, 0.5f32))
+        assert WorldRead.block_placement_state(1u32, 0i32, 4i32, 64i32, 4i32, 1u8, 0.5f32, 0.0f32, 0.5f32, seeds_h) == .Some(93u32)
+        assert !WorldRead.player_may_interact(1u32, 0i32, 9i32, 64i32, 9i32)
+        assert WorldRead.player_may_interact(1u32, 0i32, 4i32, 64i32, 4i32)
+        assert !WorldWrite.place_block_as(1u32, 0i32, 9i32, 64i32, 9i32, 93u32, seeds_h)
+        assert WorldWrite.place_block_as(1u32, 0i32, 4i32, 64i32, 4i32, 93u32, seeds_h)
+        assert WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == 93u32
+
+        // Subtract 1 clone seed from 3 seeds -> 1 wheat + 2 seeds dropped.
+        assert WorldWrite.drop_block_loot(0i32, 4i32, 64i32, 4i32, 100u32, 1u32, TOOL_SLOT_MAINHAND, 0u64, 1u32, DROP_LOOT_SUBTRACT_CLONE)
+
+        // Named tags: sorted, deduplicated, tag_name, entry_tags.
+        let tb: [u8; 128] = [0u8; 128]
+        let tn: i64 = Data.tag_ids(TAG_KIND_ITEM, mut tb)
+        assert tn > 0i64
+        assert std.bytes.eq(tb[0u64..tn.to_u64()], "minecraft:planks\nminecraft:wooden_buttons\n")
+        let et: i64 = Data.entry_tags(TAG_KIND_ITEM, birch_h, mut tb)
+        assert std.bytes.eq(tb[0u64..et.to_u64()], "minecraft:planks\n")
+        let nm: i64 = Data.tag_name(TAG_KIND_ITEM, std.hash.xxh64("minecraft:planks", 0u64), mut tb)
+        assert std.bytes.eq(tb[0u64..nm.to_u64()], "minecraft:planks")
+        assert Data.tag_has(std.hash.xxh64("minecraft:planks", 0u64), resource.key_from_bits(oak_h))
+    }
+
+    // sim_set_event_context resets event_hit.
+    sim_set_event_context(s, event_context_empty())
+    provide { SimHost(s) } {
+        assert Core.event_hit().is_none()
+    }
+
+    let seed_dropped: i64 = std.sync.Shared.with_mutex<SimState, i64>(s, |mut st: SimState| -> i64 {
+        let tot: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            if st.dropped_items[i].stack.key.bits == seeds_h {
+                tot += st.dropped_items[i].stack.amount
+            }
+            i += 1u64
+        }
+        tot
+    })
+    assert seed_dropped == 2i64
+
+    // Global loot modifier simulation.
+    let sub_tbl: u64 = std.hash.xxh64("demo:chests/bonus", 0u64)
+    sim_set_named_loot_table(s, sub_tbl, [LootStack { item_hash: birch_h, count: 2u32, meta_id: 0u32 }])
+    let lci: LootContextInfo = loot_context_info_empty()
+    lci.table_hash = std.hash.xxh64("minecraft:blocks/pumpkin", 0u64)
+    sim_begin_loot_modify(s, lci, [LootStack { item_hash: wheat_h, count: 1u32, meta_id: 0u32 }])
+    provide { SimHost(s) } {
+        assert WorldWrite.loot_info().is_some()
+        let buf: [LootStack; 4] = [loot_stack_empty(); 4]
+        assert WorldWrite.loot_stacks(mut buf) == 1u32
+        assert loot_replace(wheat_h, seeds_h, 4u32)
+        assert loot_add_table(sub_tbl)
+        assert loot_remove(seeds_h, 1u32)
+        assert loot_add(oak_h, 1u32, 0u32)
+    }
+    let res: Vec<LootStack> = sim_finish_loot_modify(s)
+    assert res.len() == 3u64
+    assert res[0u64].item_hash == seeds_h && res[0u64].count == 3u32
+    assert res[1u64].item_hash == birch_h && res[1u64].count == 2u32
+    assert res[2u64].item_hash == oak_h && res[2u64].count == 1u32
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

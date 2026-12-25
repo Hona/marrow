@@ -52,6 +52,8 @@ public final class Mc264Hooks {
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
+    public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
+    public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -119,6 +121,8 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_SERVER_PLAYER = "net/minecraft/server/level/ServerPlayer";
     public static final String CLS_SERVER_PLAYER_GAME_MODE = "net/minecraft/server/level/ServerPlayerGameMode";
+    public static final String CLS_MULTI_PLAYER_GAME_MODE = "net/minecraft/client/multiplayer/MultiPlayerGameMode";
+    public static final String CLS_LOOT_TABLE = "net/minecraft/world/level/storage/loot/LootTable";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_ENTITY = "net/minecraft/world/entity/Entity";
     public static final String CLS_SERVER_ENTITY_CALLBACKS =
@@ -322,6 +326,12 @@ public final class Mc264Hooks {
                 InvokeMatch.first("java/util/Map", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
                 ADAPTER, "onLevelChunkSetBlockEntity",
                 "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/block/entity/BlockEntity;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.head(
+                "removeBlockEntity",
+                "(Lnet/minecraft/core/BlockPos;)V",
+                BLOCK_OPS, "onBeforeRemoveBlockEntity",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V",
                 Arg.THIS, Arg.aload(1)),
             Hook.tail(
                 "removeBlockEntity",
@@ -618,7 +628,26 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
                 ADAPTER, "onBeforeUseItem",
                 "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
-                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4)),
+            // Dispatch cancellable HOOK_BLOCK_ATTACK on START_DESTROY_BLOCK with exact sub-block hit UV.
+            Hook.headVeto(
+                "handleBlockBreakAction",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action;Lnet/minecraft/core/Direction;II)V",
+                BLOCK_OPS, "onBeforeBlockBreakAction",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/GameType;Lnet/minecraft/core/BlockPos;Lnet/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action;Lnet/minecraft/core/Direction;II)Z",
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "level", "Lnet/minecraft/server/level/ServerLevel;"),
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "player", "Lnet/minecraft/server/level/ServerPlayer;"),
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "gameModeForPlayer", "Lnet/minecraft/world/level/GameType;"),
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.iload(4), Arg.iload(5))
+        )),
+        Map.entry(CLS_LOOT_TABLE, List.of(
+            // Zero-tax global loot modifier hook (HOOK_LOOT_MODIFY) wrapping outermost getRandomItemsRaw.
+            Hook.headVeto(
+                "getRandomItemsRaw",
+                "(Lnet/minecraft/world/level/storage/loot/LootContext;Ljava/util/function/Consumer;)V",
+                BLOCK_OPS, "onLootTableGetRandomItemsRaw",
+                "(Lnet/minecraft/world/level/storage/loot/LootTable;Lnet/minecraft/world/level/storage/loot/LootContext;Ljava/util/function/Consumer;)Z",
+                Arg.THIS, Arg.aload(1), Arg.aload(2))
         )),
         Map.entry(CLS_ENTITY_STORAGE, List.of(
             // Persist saveable non-player passengers riding a non-saveable MarrowEntity as
@@ -771,6 +800,46 @@ public final class Mc264Hooks {
                 new InvokeMatch("java/util/stream/Stream", "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", 1),
                 ADAPTER, "appendModKeyMappings",
                 "(Ljava/util/stream/Stream;Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+        )),
+        Map.entry(CLS_MULTI_PLAYER_GAME_MODE, List.of(
+            // Defer local Creative instant-break prediction for HOOK_BLOCK_ATTACK targets while still
+            // sending START_DESTROY_BLOCK to the server (prevents flicker-break and break particles).
+            Hook.headVeto(
+                "destroyBlock",
+                "(Lnet/minecraft/core/BlockPos;)Z",
+                BLOCK_OPS_CLIENT, "shouldDeferClientDestroyBlock",
+                "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/core/BlockPos;)Z",
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "minecraft", "Lnet/minecraft/client/Minecraft;"),
+                Arg.aload(1)),
+            // Mirror active client mining progress (WorldRead.break_progress) without reflection.
+            Hook.tail(
+                "tick", "()V",
+                BLOCK_OPS_CLIENT, "onClientDestroyProgress",
+                "(ZLnet/minecraft/core/BlockPos;F)V",
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "isDestroying", "Z"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyBlockPos", "Lnet/minecraft/core/BlockPos;"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F")),
+            Hook.tail(
+                "startDestroyBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z",
+                BLOCK_OPS_CLIENT, "onClientDestroyProgress",
+                "(ZLnet/minecraft/core/BlockPos;F)V",
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "isDestroying", "Z"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyBlockPos", "Lnet/minecraft/core/BlockPos;"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F")),
+            Hook.tail(
+                "continueDestroyBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z",
+                BLOCK_OPS_CLIENT, "onClientDestroyProgress",
+                "(ZLnet/minecraft/core/BlockPos;F)V",
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "isDestroying", "Z"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyBlockPos", "Lnet/minecraft/core/BlockPos;"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F")),
+            Hook.tail(
+                "stopDestroyBlock", "()V",
+                BLOCK_OPS_CLIENT, "onClientDestroyProgress",
+                "(ZLnet/minecraft/core/BlockPos;F)V",
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "isDestroying", "Z"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyBlockPos", "Lnet/minecraft/core/BlockPos;"),
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F"))
         )),
         Map.entry(CLS_MINECRAFT, List.of(
             Hook.tail("<init>", "(Lnet/minecraft/client/main/GameConfig;)V",

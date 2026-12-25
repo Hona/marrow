@@ -87,8 +87,8 @@ export const SITE_COUNTS = {
   cliCommands: 49,
   workspacePackages: 67,
   workspaceEdges: 258,
-  hooks: 49,
-  sdkV2Opcodes: 361,
+  hooks: 50,
+  sdkV2Opcodes: 378,
   hostCoreSuites: 21,
   crossLangWireChecks: 952,
   clotSections: 16,
@@ -149,7 +149,7 @@ export const CAP_DEFS: CapDef[] = [
   { id: "Cache", bit: 19, group: "engine", service: "marrow.Cache", desc: "Store async, rebuildable per-world cache data under .marrow/mod-cache/<mod_id>/<world_key>/ outside saves/." },
 ];
 
-// Core hook subset displayed in /playground (49 active hooks total in packages/core/wire).
+// Core hook subset displayed in /playground (50 active hooks total in packages/core/wire).
 export const HOOK_DEFS = [
   { id: "HOOK_INIT", bit: 0, fn: "on_init", label: "Init" },
   { id: "HOOK_SHUTDOWN", bit: 1, fn: "on_shutdown", label: "Shutdown" },

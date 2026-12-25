@@ -7,7 +7,7 @@ public final class HostAbi {
     private HostAbi() {}
 
     /** Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH. */
-    public static final long ABI_SCHEMA_HASH = 0xFCFF118FD76C8DA1L;
+    public static final long ABI_SCHEMA_HASH = 0x515D98B858FDC86DL;
     /** Declarative ABI schema version. */
     public static final int ABI_SCHEMA_VERSION = 2;
     /** Wire ABI version returned by marrow_abi_version. */
@@ -267,6 +267,8 @@ public final class HostAbi {
     public static final int PLAYER_XP_MODE_LEVELS = 1;
     /** Exact byte size of one CMD_SERVER_SOUND (opcode 44) payload. */
     public static final int CMD_SERVER_SOUND_BYTES = 32;
+    /** Exact byte size of one CMD_DROP_BLOCK_LOOT (opcode 46) payload. */
+    public static final int CMD_DROP_BLOCK_LOOT_BYTES = 48;
     /** Minimum header byte size of one CMD_PLAYER_OP (opcode 45) payload. */
     public static final int CMD_PLAYER_OP_MIN_BYTES = 8;
     /** std140 binding slot for BonePaletteUbo. */
@@ -712,19 +714,19 @@ public final class HostAbi {
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
-    public static final int HOOK_ACTIVE_COUNT = 49;
+    public static final int HOOK_ACTIVE_COUNT = 50;
     /** Total number of hook dispatch slots. */
     public static final int HOOK_SLOT_COUNT = 64;
     /** Bitmask covering all assigned hook bits. */
-    public static final long HOOK_VALID_MASK = 0x0001FFFFFFFFFFFFL;
+    public static final long HOOK_VALID_MASK = 0x0003FFFFFFFFFFFFL;
     /** Bitmask of hooks dispatched on the Shared domain. */
     public static final long HOOK_DOMAIN_SHARED_MASK = 0x0000004000080003L;
     /** Bitmask of hooks dispatched on the Client domain. */
     public static final long HOOK_DOMAIN_CLIENT_MASK = 0x0000FF000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
-    public static final long HOOK_DOMAIN_SERVER_MASK = 0x000100BFF7F03C08L;
+    public static final long HOOK_DOMAIN_SERVER_MASK = 0x000300BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x0001FFDE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x0003FFFE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -828,6 +830,8 @@ public final class HostAbi {
     public static final long HOOK_HUD_PHASE = 1L << 47;
     /** Server hook fired on ExperienceOrb spawn-merge, merge, player pickup, tracking start, and tracking end; set OUT_CANCEL_EVENT to veto. */
     public static final long HOOK_XP_ORB = 1L << 48;
+    /** Server hook fired on left-click block (START_DESTROY_BLOCK); set OUT_CANCEL_EVENT to veto. */
+    public static final long HOOK_BLOCK_ATTACK = 1L << 49;
 
     // EventRecord.kind discriminants
     /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
@@ -878,16 +882,18 @@ public final class HostAbi {
     public static final int EV_LOOT_ROLL = 23;
     /** Logical action and local player view-angle snapshot (a=raw_action_mask, b=yaw_f32_bits, c=pitch_f32_bits; opcode 24, additive). */
     public static final int EV_ACTION_STATE = 24;
+    /** Server left-click block attack event (START_DESTROY_BLOCK; opcode 25, additive). */
+    public static final int EV_BLOCK_ATTACK = 25;
 
     // CmdHeader.opcode discriminants
     /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long CMD_WIRED_MASK = 0x00003FFCBF1FBDBEL;
+    public static final long CMD_WIRED_MASK = 0x00007FFCBF1FBDBEL;
     /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
     public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
     /** Bitmask of command opcodes (< 64) owned by the Client domain. */
     public static final long CMD_DOMAIN_CLIENT_MASK = 0x000005D18200F84CL;
     /** Bitmask of command opcodes (< 64) owned by the Server domain. */
-    public static final long CMD_DOMAIN_SERVER_MASK = 0x00003A2E7DFF0732L;
+    public static final long CMD_DOMAIN_SERVER_MASK = 0x00007A2E7DFF0732L;
     /** v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32. */
     public static final int CMD_SET_BLOCK = 1;
     /** Variable UTF-8 chat message printed to client chat. */
@@ -978,6 +984,8 @@ public final class HostAbi {
     public static final int CMD_SERVER_SOUND = 44;
     /** 8+ B: sub_op:u16@0, flags:u16@2, player_id:u32@4, body@8 (opcode 45, additive). */
     public static final int CMD_PLAYER_OP = 45;
+    /** 48 B: dim:i32@0, x:i32@4, y:i32@8, z:i32@12, state_id:u32@16, player_id:u32@20, tool_slot:u16@24, reserved:u16@26, subtract_count:u32@28, subtract_item_hash:u64@32, flags:u32@40, reserved2:u32@44 (opcode 46, additive). */
+    public static final int CMD_DROP_BLOCK_LOOT = 46;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1117,6 +1125,7 @@ public final class HostAbi {
             case 46: return CAP_INPUT;
             case 47: return CAP_HUD;
             case 48: return CAP_WORLD_READ;
+            case 49: return CAP_WORLD_READ;
             default: return CAP_NONE;
         }
     }
@@ -1173,6 +1182,7 @@ public final class HostAbi {
             case 46: return "ScreenMouse";
             case 47: return "HudPhase";
             case 48: return "XpOrb";
+            case 49: return "BlockAttack";
             default: return "";
         }
     }
@@ -1229,6 +1239,7 @@ public final class HostAbi {
             case 46: return DOMAIN_CLIENT;
             case 47: return DOMAIN_CLIENT;
             case 48: return DOMAIN_SERVER;
+            case 49: return DOMAIN_SERVER;
             default: return DOMAIN_SHARED;
         }
     }
@@ -1281,6 +1292,7 @@ public final class HostAbi {
             case 43: return CMD_PLAYER_XP_BYTES;
             case 44: return CMD_SERVER_SOUND_BYTES;
             case 45: return CMD_PLAYER_OP_MIN_BYTES;
+            case 46: return CMD_DROP_BLOCK_LOOT_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }

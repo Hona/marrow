@@ -32,6 +32,11 @@ pub const MTAG_FLAG_OPTIONAL: u32 = 1u32 << 1u32
 /// byte offset `44`.
 pub const MTAG_FLAG_CUSTOM: u32 = 1u32 << 2u32
 
+/// Header flag indicating a contiguous UTF-8 tag-name trailer immediately follows
+/// the `members` array: `tag_count` `(name_off: u32, name_len: u32)` spans (`8 B` each)
+/// followed by the exact UTF-8 string pool (`name_len == 0` allowed for unnamed tags).
+pub const MTAG_FLAG_NAMES: u32 = 1u32 << 3u32
+
 priv const MTAG_KIND_CUSTOM_CODE: u8 = 5u8
 priv const MTAG_CUSTOM_HASH_SEED: u64 = 0x4D544147u64
 
@@ -1320,7 +1325,41 @@ pub fn TagCompiler.finish(move c: TagCompiler, mut warnings: Vec<str>) -> Vec<u8
 
     let tag_n: u64 = all_defs.len()
     let mem_n: u64 = all_members.len()
-    let total: u64 = MTAG_HEADER_BYTES + tag_n * MTAG_DEF_BYTES + mem_n * 8u64
+    let name_map: Map<u64, str> = Map.new<u64, str>()
+    let nbi: u64 = 0u64
+    while nbi < c.batches.len() {
+        if c.batches.get_view(nbi) is .Some(b) {
+            if b.tag_id.len() > 0u64 && tg_is_valid_name_bytes(b.tag_id) {
+                let norm: str = tg_normalize_tag_id(b.tag_id)
+                let stored_h: u64 = if b.kind_code == MTAG_KIND_CUSTOM_CODE {
+                    tg_custom_tag_hash(b.registry_hash, b.tag_hash)
+                } else {
+                    b.tag_hash
+                }
+                if !name_map.contains(stored_h) {
+                    name_map.insert(stored_h, move norm)
+                }
+            }
+        }
+        nbi += 1u64
+    }
+    let name_pool_bytes: u64 = 0u64
+    let has_names: bool = false
+    let ndi: u64 = 0u64
+    while ndi < tag_n {
+        if name_map.lookup(all_defs[ndi].tag_hash) is .Some(nm) {
+            if nm.len() > 0u64 {
+                has_names = true
+                name_pool_bytes += nm.len()
+            }
+        }
+        ndi += 1u64
+    }
+    if has_names {
+        flags = flags | MTAG_FLAG_NAMES
+    }
+    let names_trailer: u64 = if has_names { tag_n * 8u64 + name_pool_bytes } else { 0u64 }
+    let total: u64 = MTAG_HEADER_BYTES + tag_n * MTAG_DEF_BYTES + mem_n * 8u64 + names_trailer
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     out.push_u32_le(MTAG_MAGIC)
     out.push_u32_le(MTAG_VERSION)
@@ -1347,7 +1386,59 @@ pub fn TagCompiler.finish(move c: TagCompiler, mut warnings: Vec<str>) -> Vec<u8
         out.push_u64_le(all_members[mi])
         mi += 1u64
     }
+    if has_names {
+        let cur_off: u64 = 0u64
+        let si: u64 = 0u64
+        while si < tag_n {
+            let nlen: u64 = match name_map.lookup(all_defs[si].tag_hash) {
+                .Some(nm) => nm.len(),
+                .None => 0u64,
+            }
+            out.push_u32_le(cur_off.to_u32())
+            out.push_u32_le(nlen.to_u32())
+            cur_off += nlen
+            si += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < tag_n {
+            if name_map.lookup(all_defs[pi].tag_hash) is .Some(nm) {
+                if nm.len() > 0u64 {
+                    out.push_str(nm)
+                }
+            }
+            pi += 1u64
+        }
+    }
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tg_is_valid_name_bytes(raw: [u8]) -> bool {
+    let ok: bool = try { std.bytes.validate_utf8(raw)?; true } catch { std.Malformed { .. } => false }
+    if !ok {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tg_normalize_tag_id(tag_id: str) -> str {
+    let raw: [u8] = tag_id
+    let start: u64 = if raw.len() > 0u64 && raw[0u64] == '#' { 1u64 } else { 0u64 }
+    let body: [u8] = raw[start..raw.len()]
+    let has_colon: bool = dp_find_byte_from(body, 0u64, ':').is_some()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + (if has_colon { 0u64 } else { 10u64 }))
+    if !has_colon {
+        out.push_str("minecraft:")
+    }
+    out.push_bytes(body)
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,8 +1465,34 @@ priv fn tg_validate_header(raw: [u8]) -> Option<(u64, u64, u64)> {
     let defs_bytes: u64 = tag_n * MTAG_DEF_BYTES
     let mem_base: u64 = MTAG_HEADER_BYTES + defs_bytes
     let rem: u64 = n - mem_base
-    if mem_n > rem / 8u64 || mem_n * 8u64 != rem {
+    if mem_n > rem / 8u64 {
         return .None
+    }
+    let mem_bytes: u64 = mem_n * 8u64
+    let flags: u32 = std.bytes.load_u32_le(raw, 40u64)
+    if (flags & MTAG_FLAG_NAMES) == 0u32 {
+        if mem_bytes != rem {
+            return .None
+        }
+    } else {
+        let after_mem: u64 = rem - mem_bytes
+        if tag_n > after_mem / 8u64 {
+            return .None
+        }
+        let spans_base: u64 = mem_base + mem_bytes
+        let pool_len: u64 = after_mem - tag_n * 8u64
+        if tag_n == 0u64 {
+            if pool_len != 0u64 {
+                return .None
+            }
+        } else {
+            let last_so: u64 = spans_base + (tag_n - 1u64) * 8u64
+            let last_off: u64 = std.bytes.load_u32_le(raw, last_so).to_u64()
+            let last_len: u64 = std.bytes.load_u32_le(raw, last_so + 4u64).to_u64()
+            if last_off > pool_len || last_len != pool_len - last_off {
+                return .None
+            }
+        }
     }
     .Some((tag_n, mem_n, mem_base))
 }
@@ -1635,10 +1752,137 @@ pub fn verify_mtag(raw: [u8]) -> bool {
     let flags: u32 = std.bytes.load_u32_le(raw, 40u64)
     let custom_end: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
     if (flags & MTAG_FLAG_CUSTOM) == 0u32 {
-        return prev_ko == tag_n && custom_end == 0u64
+        if prev_ko != tag_n || custom_end != 0u64 {
+            return false
+        }
+    } else {
+        if custom_end <= prev_ko || custom_end != tag_n {
+            return false
+        }
+        if !tg_verify_def_range(raw, prev_ko, custom_end, mem_n, mem_base) {
+            return false
+        }
     }
-    if custom_end <= prev_ko || custom_end != tag_n {
-        return false
+    if (flags & MTAG_FLAG_NAMES) != 0u32 {
+        let spans_base: u64 = mem_base + mem_n * 8u64
+        let pool_base: u64 = spans_base + tag_n * 8u64
+        let pool_len: u64 = raw.len() - pool_base
+        let cursor: u64 = 0u64
+        let i: u64 = 0u64
+        while i < tag_n {
+            let so: u64 = spans_base + i * 8u64
+            let noff: u64 = std.bytes.load_u32_le(raw, so).to_u64()
+            let nlen: u64 = std.bytes.load_u32_le(raw, so + 4u64).to_u64()
+            if noff != cursor || nlen > pool_len - cursor {
+                return false
+            }
+            if nlen > 0u64 && !tg_is_valid_name_bytes(raw[(pool_base + noff)..(pool_base + noff + nlen)]) {
+                return false
+            }
+            cursor += nlen
+            i += 1u64
+        }
+        if cursor != pool_len {
+            return false
+        }
     }
-    tg_verify_def_range(raw, prev_ko, custom_end, mem_n, mem_base)
+    true
+}
+
+/// Returns the half-open tag definition index range `(start, end)` for `kind` in `raw`,
+/// or `.None` if `raw` is invalid.
+pub fn mtag_kind_range(raw: [u8], kind: TagRegistryKind) -> Option<(u64, u64)> {
+    let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let (start, end): (u64, u64) = match kind {
+        .Custom(_) => {
+            if (std.bytes.load_u32_le(raw, 40u64) & MTAG_FLAG_CUSTOM) == 0u32 {
+                return .None
+            }
+            (
+                std.bytes.load_u32_le(raw, 36u64).to_u64(),
+                std.bytes.load_u32_le(raw, 44u64).to_u64(),
+            )
+        },
+        _ => {
+            let k: u64 = tag_kind_code(kind).to_u64()
+            (
+                std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64(),
+                std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64(),
+            )
+        },
+    }
+    if start > end || end > hdr.0 {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// Returns the stored `tag_hash` at definition index `idx` in `raw`, or `.None` if out of range.
+pub fn mtag_tag_hash_at(raw: [u8], idx: u64) -> Option<u64> {
+    let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if idx >= hdr.0 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(raw, MTAG_HEADER_BYTES + idx * MTAG_DEF_BYTES))
+}
+
+/// Returns the UTF-8 tag identifier string at definition index `idx` when `MTAG_FLAG_NAMES`
+/// is present and the entry is named, or `.None` otherwise.
+pub fn mtag_tag_name_at(raw: [u8], idx: u64) -> Option<str> {
+    let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tag_n: u64 = hdr.0
+    let mem_n: u64 = hdr.1
+    let mem_base: u64 = hdr.2
+    if idx >= tag_n || (std.bytes.load_u32_le(raw, 40u64) & MTAG_FLAG_NAMES) == 0u32 {
+        return .None
+    }
+    let spans_base: u64 = mem_base + mem_n * 8u64
+    let pool_base: u64 = spans_base + tag_n * 8u64
+    let pool_len: u64 = raw.len() - pool_base
+    let so: u64 = spans_base + idx * 8u64
+    let noff: u64 = std.bytes.load_u32_le(raw, so).to_u64()
+    let nlen: u64 = std.bytes.load_u32_le(raw, so + 4u64).to_u64()
+    if nlen == 0u64 || noff > pool_len || nlen > pool_len - noff {
+        return .None
+    }
+    let sl: [u8] = raw[(pool_base + noff)..(pool_base + noff + nlen)]
+    try { .Some(std.text.from_utf8_slice(sl)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Looks up the UTF-8 tag identifier string for `(kind, tag_hash)` in `raw`, or `.None`
+/// when absent or when `MTAG_FLAG_NAMES` is not set.
+pub fn mtag_tag_name(raw: [u8], kind: TagRegistryKind, tag_hash: u64) -> Option<str> {
+    let .Some((start, end)) = mtag_kind_range(raw, kind) else {
+        return .None
+    }
+    if (std.bytes.load_u32_le(raw, 40u64) & MTAG_FLAG_NAMES) == 0u32 {
+        return .None
+    }
+    let needle: u64 = match kind {
+        .Custom(reg_hash) => tg_custom_tag_hash(reg_hash, tag_hash),
+        _ => tag_hash,
+    }
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, MTAG_HEADER_BYTES + mid * MTAG_DEF_BYTES)
+        if h < needle {
+            lo = mid + 1u64
+        } else if h > needle {
+            hi = mid
+        } else {
+            return mtag_tag_name_at(raw, mid)
+        }
+    }
+    .None
 }

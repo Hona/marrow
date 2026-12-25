@@ -1721,6 +1721,16 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_TERRAIN_PREVIEW_CONFIG, req_v.view_of())
     }
+    fn event_hit() -> Option<EventHit> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return .None
+        }
+        let out: [u8; 16] = [0u8; 16]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_EVENT_HIT, "", mut out) else {
+            return .None
+        }
+        decode_event_hit(out[0u64..n])
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -4929,6 +4939,78 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         req[4u64] = if ignore_hunger { 1u8 } else { 0u8 }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_CAN_EAT, req)
     }
+    fn block_plant_info(state_id: u32) -> Option<BlockPlantInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        let out: [u8; 41] = [0u8; 41]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_PLANT_INFO, req, mut out) else { return .None }
+        if n < 41u64 || out[0u64] == 0u8 { return .None }
+        decode_block_plant_info(out[1u64..41u64])
+    }
+    fn block_meta(state_id: u32) -> Option<BlockMeta> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        let out: [u8; 49] = [0u8; 49]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_META, req, mut out) else { return .None }
+        if n < 49u64 || out[0u64] == 0u8 { return .None }
+        decode_block_meta(out[1u64..49u64])
+    }
+    fn block_class_name(state_id: u32, mut out: [u8]) -> i64 {
+        bmod_call_block_class_name(ctx, state_id, mut out)
+    }
+    fn item_to_block(item_hash: u64) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        let out: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_TO_BLOCK, req, mut out) else { return .None }
+        if n < 5u64 || out[0u64] == 0u8 { return .None }
+        .Some(wire.get_u32_le(out, 1u64))
+    }
+    fn block_to_item(state_id: u32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u64 }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_TO_ITEM, req)
+    }
+    fn block_tool_check(player_id: u32, slot: u32, state_id: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, slot)
+        wire.put_u32_le(mut req, 8u64, state_id)
+        bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_TOOL_CHECK, req)
+    }
+    fn break_progress() -> Option<(i32, i32, i32, f32)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let out: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BREAK_PROGRESS, "", mut out) else { return .None }
+        if n < 17u64 || out[0u64] == 0u8 { return .None }
+        let p: f32 = wire.get_f32_le(out, 13u64)
+        if !std.f32.is_finite(p) || !(p > 0.0f32) { return .None }
+        .Some((wire.get_i32_le(out, 1u64), wire.get_i32_le(out, 5u64), wire.get_i32_le(out, 9u64), p))
+    }
+    fn block_placement_state(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8, hit_x: f32, hit_y: f32, hit_z: f32, item_hash: u64) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || face > 5u8 || item_hash == 0u64 { return .None }
+        if !std.f32.is_finite(hit_x) || !std.f32.is_finite(hit_y) || !std.f32.is_finite(hit_z) { return .None }
+        let req: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        req[20u64] = face
+        wire.put_f32_le(mut req, 24u64, hit_x)
+        wire.put_f32_le(mut req, 28u64, hit_y)
+        wire.put_f32_le(mut req, 32u64, hit_z)
+        wire.put_u64_le(mut req, 40u64, item_hash)
+        let out: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_PLACEMENT_STATE, req, mut out) else { return .None }
+        if n < 5u64 || out[0u64] == 0u8 { return .None }
+        .Some(wire.get_u32_le(out, 1u64))
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -5175,6 +5257,27 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if ai.EntityId.is_null(entity) { return -2i64 }
         bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_DATA_GET, entity.bits, mut out, -2i64)
     }
+}
+
+priv fn bmod_call_block_class_name(ctx: VtableCallCtx, state_id: u32, mut out: [u8]) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i64 }
+    let want: u64 = if out.len() < 1024u64 { out.len() } else { 1024u64 }
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut req, 0u64, state_id)
+    wire.put_u32_le(mut req, 4u64, want.to_u32())
+    let resp: [u8; 1036] = [0u8; 1036]
+    let rcap: u64 = 12u64 + want
+    let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_CLASS_NAME, req, mut resp[0u64..rcap]) else {
+        return -1i64
+    }
+    if used < 12u64 { return -1i64 }
+    let total: i64 = wire.get_i64_le(resp, 0u64)
+    let copied: u64 = wire.get_u32_le(resp, 8u64).to_u64()
+    if total < 0i64 || copied > used - 12u64 || copied > out.len() { return -1i64 }
+    if copied > 0u64 {
+        let _w: u64 = copy_bytes_into(resp[12u64..(12u64 + copied)], mut out)
+    }
+    total
 }
 
 @budget(max_heap_allocs: 0)
@@ -6605,6 +6708,71 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SPAWN_XP_ORB, req)
     }
+    fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 48] = [0u8; 48]
+        if !encode_drop_block_loot(mut req, dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_DROP_BLOCK_LOOT, req)
+    }
+    fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        wire.put_u32_le(mut req, 20u64, state_id)
+        wire.put_u64_le(mut req, 24u64, item_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLACE_BLOCK_AS, req)
+    }
+    fn loot_info() -> Option<LootContextInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let out: [u8; 81] = [0u8; 81]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LOOT_INFO, "", mut out) else { return .None }
+        if n < 81u64 || out[0u64] == 0u8 { return .None }
+        decode_loot_context_info(out[1u64..81u64])
+    }
+    fn loot_stacks(mut out: [LootStack]) -> u32 {
+        bmod_call_loot_stacks(ctx, mut out)
+    }
+    fn loot_edit(edit: LootEdit) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 32] = [0u8; 32]
+        if !encode_loot_edit(mut req, edit) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LOOT_EDIT, req)
+    }
+}
+
+priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || out.len() == 0u64 { return 0u32 }
+    let want: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, want.to_u32())
+    if want <= 32u64 {
+        let resp: [u8; 516] = [0u8; 516]
+        let rcap: u64 = 4u64 + want * LOOT_STACK_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LOOT_STACKS, req, mut resp[0u64..rcap]) else { return 0u32 }
+        return bmod_decode_loot_stacks(resp[0u64..n], want, mut out)
+    }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(4u64 + want * LOOT_STACK_WIRE_BYTES, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LOOT_STACKS, req, mut resp_vec.view_of_mut()) else { return 0u32 }
+    bmod_decode_loot_stacks(resp_vec.view_of()[0u64..n], want, mut out)
+}
+
+priv fn bmod_decode_loot_stacks(src: [u8], want: u64, mut out: [LootStack]) -> u32 {
+    if src.len() < 4u64 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > want || cnt > out.len() || 4u64 + cnt * LOOT_STACK_WIRE_BYTES > src.len() { return 0u32 }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * LOOT_STACK_WIRE_BYTES
+        out[i] = decode_loot_stack(src[off..(off + LOOT_STACK_WIRE_BYTES)]) ?? loot_stack_empty()
+        i += 1u64
+    }
+    cnt.to_u32()
 }
 
 // ---------------------------------------------------------------------------
@@ -6723,6 +6891,155 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
     fn registry_ids(registry_hash: u64, mut out: [u8]) -> i64 {
         bmod_call_registry_ids_chunked(ctx, registry_hash, mut out)
     }
+    fn tag_ids(kind: u8, mut out: [u8]) -> i64 {
+        if kind >= TAG_KIND_COUNT { return REGISTRY_IDS_ERR_NOT_FOUND }
+        bmod_call_tag_lines_chunked(ctx, OP_DATA_TAG_IDS, kind, 0u64, mut out)
+    }
+    fn tag_name(kind: u8, tag_hash: u64, mut out: [u8]) -> i64 {
+        bmod_call_tag_name(ctx, kind, tag_hash, mut out)
+    }
+    fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64 {
+        if kind >= TAG_KIND_COUNT || entry_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
+        bmod_call_tag_lines_chunked(ctx, OP_DATA_ENTRY_TAGS, kind, entry_hash, mut out)
+    }
+}
+
+priv fn bmod_call_tag_name(ctx: VtableCallCtx, kind: u8, tag_hash: u64, mut out: [u8]) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || kind >= TAG_KIND_COUNT || tag_hash == 0u64 {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    let want: u64 = if out.len() < 1024u64 { out.len() } else { 1024u64 }
+    let req: [u8; 24] = [0u8; 24]
+    req[0u64] = kind
+    wire.put_u32_le(mut req, 4u64, want.to_u32())
+    wire.put_u64_le(mut req, 8u64, tag_hash)
+    let resp: [u8; 1036] = [0u8; 1036]
+    let rcap: u64 = 12u64 + want
+    let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_TAG_NAME, req, mut resp[0u64..rcap]) else {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    if used < 12u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
+    let total: i64 = wire.get_i64_le(resp, 0u64)
+    let copied: u64 = wire.get_u32_le(resp, 8u64).to_u64()
+    if total < 0i64 || copied > used - 12u64 || copied > out.len() { return REGISTRY_IDS_ERR_NOT_FOUND }
+    if copied > 0u64 {
+        let _w: u64 = copy_bytes_into(resp[12u64..(12u64 + copied)], mut out)
+    }
+    total
+}
+
+priv fn bmod_tag_lines_invoke(
+    ctx: VtableCallCtx,
+    op: u32,
+    kind: u8,
+    entry_hash: u64,
+    offset: u32,
+    want: u32,
+    mut resp: [u8],
+) -> Option<u64> needs { VtableInvoker } {
+    if op == OP_DATA_TAG_IDS {
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_registry_ids_req(mut req, kind.to_u64(), offset, want) { return .None }
+        bmod_call_fixed(ctx, abi_vtable.SVC_DATA, op, req, mut resp)
+    } else {
+        let req: [u8; 24] = [0u8; 24]
+        req[0u64] = kind
+        wire.put_u32_le(mut req, 4u64, offset)
+        wire.put_u32_le(mut req, 8u64, want)
+        wire.put_u64_le(mut req, 16u64, entry_hash)
+        bmod_call_fixed(ctx, abi_vtable.SVC_DATA, op, req, mut resp)
+    }
+}
+
+priv fn bmod_tag_lines_once(
+    ctx: VtableCallCtx,
+    op: u32,
+    kind: u8,
+    entry_hash: u64,
+    mut resp: [u8],
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if resp.len() <= REGISTRY_IDS_WIRE_RESP_HDR_BYTES { return REGISTRY_IDS_ERR_NOT_FOUND }
+    let max_chunk: u64 = resp.len() - REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+    let copied: u64 = 0u64
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let target: u64 = out.len()
+    let first: bool = true
+    while first || copied < target {
+        if copied > std.u32.MAX.to_u64() { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let rem: u64 = target - copied
+        let want: u64 = if rem < max_chunk { rem } else { max_chunk }
+        let rcap: u64 = REGISTRY_IDS_WIRE_RESP_HDR_BYTES + want
+        let .Some(used) = bmod_tag_lines_invoke(ctx, op, kind, entry_hash, copied.to_u32(), want.to_u32(), mut resp[0u64..rcap]) else {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if used < REGISTRY_IDS_WIRE_RESP_HDR_BYTES { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let stamp: u64 = wire.get_u64_le(resp, 8u64)
+        let clen: u64 = wire.get_u32_le(resp, 16u64).to_u64()
+        if status < 0i64 {
+            return if first { REGISTRY_IDS_ERR_NOT_FOUND } else { REGISTRY_IDS_ERR_CHANGED }
+        }
+        if clen > used - REGISTRY_IDS_WIRE_RESP_HDR_BYTES || clen > want { return REGISTRY_IDS_ERR_NOT_FOUND }
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            let tu: u64 = status.to_u64()
+            target = if tu < out.len() { tu } else { out.len() }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return REGISTRY_IDS_ERR_CHANGED
+        }
+        if clen > target - copied { return REGISTRY_IDS_ERR_NOT_FOUND }
+        if clen > 0u64 {
+            let i: u64 = 0u64
+            while i < clen {
+                out[copied + i] = resp[REGISTRY_IDS_WIRE_RESP_HDR_BYTES + i]
+                i += 1u64
+            }
+            copied += clen
+        } else if copied < target {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+    }
+    expected_total
+}
+
+priv fn bmod_call_tag_lines_chunked(
+    ctx: VtableCallCtx,
+    op: u32,
+    kind: u8,
+    entry_hash: u64,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_DATA) { return REGISTRY_IDS_ERR_NOT_FOUND }
+    if out.len() == 0u64 {
+        let resp: [u8; 20] = [0u8; 20]
+        let .Some(used) = bmod_tag_lines_invoke(ctx, op, kind, entry_hash, 0u32, 0u32, mut resp) else {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if used < REGISTRY_IDS_WIRE_RESP_HDR_BYTES { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let clen: u32 = wire.get_u32_le(resp, 16u64)
+        return if status < 0i64 || clen != 0u32 { REGISTRY_IDS_ERR_NOT_FOUND } else { status }
+    }
+    if out.len() <= BMOD_REGISTRY_IDS_STACK_DATA_BYTES {
+        let resp: [u8; 4116] = [0u8; 4116]
+        let rlen: u64 = REGISTRY_IDS_WIRE_RESP_HDR_BYTES + out.len()
+        let rc: i64 = bmod_tag_lines_once(ctx, op, kind, entry_hash, mut resp[0u64..rlen], mut out)
+        if rc == REGISTRY_IDS_ERR_CHANGED {
+            return bmod_tag_lines_once(ctx, op, kind, entry_hash, mut resp[0u64..rlen], mut out)
+        }
+        return rc
+    }
+    let chunk_cap: u64 = if out.len() < REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES { out.len() } else { REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(REGISTRY_IDS_WIRE_RESP_HDR_BYTES + chunk_cap, 0u8)
+    let rc: i64 = bmod_tag_lines_once(ctx, op, kind, entry_hash, mut resp_vec.view_of_mut(), mut out)
+    if rc == REGISTRY_IDS_ERR_CHANGED {
+        return bmod_tag_lines_once(ctx, op, kind, entry_hash, mut resp_vec.view_of_mut(), mut out)
+    }
+    rc
 }
 
 priv const BMOD_REGISTRY_IDS_STACK_DATA_BYTES: u64 = 4096u64

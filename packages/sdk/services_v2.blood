@@ -620,6 +620,9 @@ pub shareable service Core {
     /// deterministically. Server-only: denied with `SVC_ERR_DENIED` on `.Client` hooks and
     /// remote clients, and on mods without `terrain_preview: true`.
     fn terrain_preview_config(flags: u32, replace_dims: [i32], cfg: [u8]) -> bool
+    /// Returns exact block-local fractional hit coordinates (`[0.0, 1.0]`) for the active
+    /// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`, or `.None`.
+    fn event_hit() -> Option<EventHit>
 }
 
 /// Logical player action: move forward (bound `Options.keyUp`).
@@ -2499,6 +2502,30 @@ pub shareable service WorldRead {
     /// (`marrow:mods.<mod_id>`), copying up to `out.len()` bytes into `out`. Returns the full stored
     /// byte length (`>= 0`), `-1` when absent, or `-2` on error, unknown entity, or live client hook.
     fn entity_data_get(entity: ai.EntityId, mut out: [u8]) -> i64
+    /// Returns crop and aged-plant facts (`CropBlock`, `CocoaBlock`, `NetherWartBlock`,
+    /// `SugarCaneBlock`, `CactusBlock`, `SweetBerryBushBlock`, `PitcherCropBlock`, `StemBlock`)
+    /// for `state_id`, including property-preserving `age = 0` `replant_state_id`, or `.None`.
+    fn block_plant_info(state_id: u32) -> Option<BlockPlantInfo>
+    /// Returns extended static metadata (clone/pick-block item, `InfestedBlock` host state,
+    /// fluid and bucket item hashes, and light emission `0..=15`) for `state_id`, or `.None`.
+    fn block_meta(state_id: u32) -> Option<BlockMeta>
+    /// Copies up to `out.len()` bytes of `state_id`'s Java `Block` simple class name into `out`
+    /// and returns the full UTF-8 byte length, or `-1` when unknown.
+    fn block_class_name(state_id: u32, mut out: [u8]) -> i64
+    /// Maps a `BlockItem` registry-ID `xxh64` hash to its `Block`'s default state ID, or `.None`.
+    fn item_to_block(item_hash: u64) -> Option<u32>
+    /// Returns `xxh64` of `Block.asItem()` for `state_id`, or `0` when unknown or `minecraft:air`.
+    fn block_to_item(state_id: u32) -> u64
+    /// Evaluates harvestability (`TOOL_CHECK_*` bitmask) of `state_id` with `player_id`'s
+    /// inventory `slot` (`0..=40`, or `0xFFFE` for the active main-hand slot). Returns `0` if unknown.
+    fn block_tool_check(player_id: u32, slot: u32, state_id: u32) -> u32
+    /// Returns the local client's active block-mining progress `(x, y, z, progress_0_to_1)`,
+    /// or `.None` when not mining or on `.Server` hooks.
+    fn break_progress() -> Option<(i32, i32, i32, f32)>
+    /// Evaluates vanilla `Block.getStateForPlacement` (including `StandingAndWallBlockItem`)
+    /// and `canSurvive` for placing `item_hash` at target `(dim, x, y, z)` with clicked `face`
+    /// and block-local hit offset `(hit_x, hit_y, hit_z)`. Returns `.None` if rejected or non-`BlockItem`.
+    fn block_placement_state(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8, hit_x: f32, hit_y: f32, hit_z: f32, item_hash: u64) -> Option<u32>
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -2992,6 +3019,14 @@ pub const BLOCK_ENTITY: u32 = 64u32
 pub const BLOCK_NEEDS_TOOL: u32 = 128u32
 /// `BlockFacts.flags` bit 8: collision or outline shape depends on position, neighbors, or context; mirrored boxes hold a default sample at `BlockPos.ZERO`.
 pub const BLOCK_SHAPE_VARIES: u32 = 256u32
+/// `BlockFacts.flags` bit 9: state contains any non-empty fluid (including modded fluids).
+pub const BLOCK_FLUID_ANY: u32 = 512u32
+/// `BlockFacts.flags` bit 10: block is an `InfestedBlock`.
+pub const BLOCK_INFESTED: u32 = 1024u32
+/// `BlockFacts.flags` bit 11: block is a `CropBlock`.
+pub const BLOCK_CROP: u32 = 2048u32
+/// `BlockFacts.flags` bit 12: block implements `BonemealableBlock`.
+pub const BLOCK_BONEMEALABLE: u32 = 4096u32
 
 /// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32
@@ -3742,6 +3777,25 @@ pub shareable service WorldWrite {
     fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32
     /// Spawns (or merges) experience orbs worth `amount` (`> 0`) at `pos` in `dim` via `ExperienceOrb.award`.
     fn spawn_xp_orb(dim: i32, pos: Vec3d, amount: i32) -> bool
+    /// Queues a FIFO server-thread `Block.getDrops` roll for `state_id` (`0` = live state at
+    /// `(x, y, z)`) using `player_id` (`0` = none) and `tool_slot` (`0..=40`, `TOOL_SLOT_OFFHAND`,
+    /// `TOOL_SLOT_MAINHAND`, or `TOOL_SLOT_NONE`), optionally subtracts `subtract_count` of
+    /// `subtract_item_hash` (or the clone item when `DROP_LOOT_SUBTRACT_CLONE` is set), drops
+    /// remaining stacks via `Block.popResource` (respecting `GameRules.BLOCK_DROPS`), and
+    /// optionally runs `state.spawnAfterBreak`.
+    fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool
+    /// Synchronously places `state_id` at `(dim, x, y, z)` as `player_id` (`0` = none) after
+    /// checking world bounds, world border, `ServerPlayer.mayInteract`, and `canSurvive`, then
+    /// invokes `Block.setPlacedBy` (and awards `Stats.ITEM_USED` when `item_hash != 0`).
+    fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool
+    /// Returns the active `HOOK_LOOT_MODIFY` context snapshot, or `.None` outside that hook.
+    fn loot_info() -> Option<LootContextInfo>
+    /// Copies up to `out.len()` initially rolled stacks from the active `HOOK_LOOT_MODIFY`
+    /// dispatch and returns the number copied (`0` outside that hook).
+    fn loot_stacks(mut out: [LootStack]) -> u32
+    /// Queues a `LootEdit` (`LOOT_EDIT_*`) for the active `HOOK_LOOT_MODIFY` dispatch.
+    /// Returns `false` outside that hook, on invalid edits, or when `LOOT_MAX_EDITS` is reached.
+    fn loot_edit(edit: LootEdit) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
@@ -3858,6 +3912,15 @@ pub shareable service Data {
     /// `0` and returns `-2` (`REGISTRY_IDS_ERR_CHANGED`) if it changes again (`out` may then hold
     /// partial bytes).
     fn registry_ids(registry_hash: u64, mut out: [u8]) -> i64
+    /// Copies sorted, deduplicated UTF-8 `"ns:path\n"` tag identifiers for standard registry
+    /// `kind` (`TAG_KIND_*`, `0..=4`) into `out` and returns the total byte length, or `-1` on error.
+    fn tag_ids(kind: u8, mut out: [u8]) -> i64
+    /// Copies the UTF-8 `"ns:path"` name of `(kind, tag_hash)` into `out` and returns the
+    /// full byte length, or `-1` when unknown or unnamed.
+    fn tag_name(kind: u8, tag_hash: u64, mut out: [u8]) -> i64
+    /// Copies sorted, deduplicated UTF-8 `"ns:path\n"` names of every named tag of `kind`
+    /// containing `entry_hash` into `out` and returns the total byte length, or `-1` on error.
+    fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64
 }
 
 /// Service `11` (`abi_vtable.SVC_INPUT_WRITE`): client-only logical player action actuation

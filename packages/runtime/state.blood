@@ -936,6 +936,14 @@ pub struct HostBridge {
     pub in_combat_damage: bool
     /// Active combat mailbox snapshot (zeroed outside `HOOK_COMBAT_DAMAGE` and `.EntityEvent` `HURT` / `DEATH`).
     pub current_combat_info: marrow.CombatEventInfo
+    /// Cached off-heap address of the 16-byte `EventHit` mailbox (`CFG_EVENT_HIT_REGION`, `0` when unset).
+    pub event_hit_mailbox_addr: u64
+    /// Active block-local fractional hit snapshot for `Core.event_hit()`.
+    pub current_event_hit: Option<marrow.EventHit>
+    /// Cached off-heap address of the 16 KiB `MLM1` v1 loot-modify mailbox (`CFG_LOOT_MAILBOX_REGION`, `0` when unset).
+    pub loot_mailbox_addr: u64
+    /// `true` strictly while dispatching `HOOK_LOOT_MODIFY`.
+    pub in_loot_modify: bool
     /// `true` when a Minecraft vanilla GUI screen or active Marrow mod screen is open.
     pub screen_open: bool
     /// `true` when a Marrow-owned mod screen is open, including `screen_id == 0`.
@@ -1823,6 +1831,10 @@ pub fn HostBridge.new() -> HostBridge {
         hud_phase: hud_phase_state_new(),
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
+        event_hit_mailbox_addr: 0u64,
+        current_event_hit: .None,
+        loot_mailbox_addr: 0u64,
+        in_loot_modify: false,
         screen_open: false,
         marrow_screen_open: false,
         marrow_screen_host_acked: false,

@@ -1,0 +1,1165 @@
+namespace marrow
+
+// Block interaction hit coordinates, crop/plant facts, extended block metadata,
+// harvestability checks, active client mining progress, vanilla placement queries,
+// real block loot rolling, `HOOK_LOOT_MODIFY` global loot modifiers, and named
+// `MTAG` tag-string enumeration (types, wire codecs, ergonomic helpers, and
+// `SimHost` state).
+
+/// `EventContext.flags` bit 7: active `HOOK_ITEM_ACTION` fired before the clicked block's
+/// `useItemOn` / `useWithoutItem` because the held item declares `content.ITEM_USE_FIRST`.
+pub const EV_FLAG_USE_FIRST: u32 = 1u32 << 10u32
+
+/// Fixed wire size in bytes of an `EventHit` record (`16` bytes).
+pub const EVENT_HIT_WIRE_BYTES: u64 = 16u64
+/// Fixed wire size in bytes of a `BlockPlantInfo` record (`40` bytes).
+pub const BLOCK_PLANT_INFO_WIRE_BYTES: u64 = 40u64
+/// Fixed wire size in bytes of a `BlockMeta` record (`48` bytes).
+pub const BLOCK_META_WIRE_BYTES: u64 = 48u64
+/// Fixed wire size in bytes of an `OP_WR_BLOCK_PLACEMENT_STATE` request (`48` bytes).
+pub const BLOCK_PLACEMENT_REQ_WIRE_BYTES: u64 = 48u64
+/// Fixed wire size in bytes of an `OP_WR_PLAYER_MAY_INTERACT` request (`20` bytes).
+pub const PLAYER_MAY_INTERACT_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed wire size in bytes of an `OP_WW_DROP_BLOCK_LOOT` request (`48` bytes, matches `wire.CMD_DROP_BLOCK_LOOT_BYTES`).
+pub const DROP_BLOCK_LOOT_WIRE_BYTES: u64 = 48u64
+/// Fixed wire size in bytes of an `OP_WW_PLACE_BLOCK_AS` request (`32` bytes).
+pub const PLACE_BLOCK_AS_REQ_WIRE_BYTES: u64 = 32u64
+/// Fixed wire size in bytes of a `LootContextInfo` record (`80` bytes).
+pub const LOOT_CONTEXT_INFO_WIRE_BYTES: u64 = 80u64
+/// Fixed wire size in bytes of a `LootStack` record (`16` bytes).
+pub const LOOT_STACK_WIRE_BYTES: u64 = 16u64
+/// Fixed wire size in bytes of a `LootEdit` record (`32` bytes).
+pub const LOOT_EDIT_WIRE_BYTES: u64 = 32u64
+/// Fixed wire size in bytes of an `OP_DATA_TAG_NAME` request (`24` bytes).
+pub const TAG_NAME_REQ_WIRE_BYTES: u64 = 24u64
+/// Fixed wire size in bytes of an `OP_DATA_ENTRY_TAGS` request (`24` bytes).
+pub const ENTRY_TAGS_REQ_WIRE_BYTES: u64 = 24u64
+/// Maximum number of rolled loot stacks exposed in one `HOOK_LOOT_MODIFY` dispatch.
+pub const LOOT_MAX_STACKS: u64 = 256u64
+/// Maximum number of `LootEdit` operations accepted in one `HOOK_LOOT_MODIFY` dispatch.
+pub const LOOT_MAX_EDITS: u64 = 256u64
+
+/// `BlockPlantInfo.kind`: not a tracked plant.
+pub const PLANT_NONE: u8 = 0u8
+/// `BlockPlantInfo.kind`: `CropBlock` subclass (wheat, carrots, potatoes, beetroot, torchflower, modded crops).
+pub const PLANT_CROP: u8 = 1u8
+/// `BlockPlantInfo.kind`: `CocoaBlock`.
+pub const PLANT_COCOA: u8 = 2u8
+/// `BlockPlantInfo.kind`: `NetherWartBlock`.
+pub const PLANT_NETHER_WART: u8 = 3u8
+/// `BlockPlantInfo.kind`: `SugarCaneBlock`.
+pub const PLANT_SUGAR_CANE: u8 = 4u8
+/// `BlockPlantInfo.kind`: `CactusBlock`.
+pub const PLANT_CACTUS: u8 = 5u8
+/// `BlockPlantInfo.kind`: `SweetBerryBushBlock`.
+pub const PLANT_BERRY_BUSH: u8 = 6u8
+/// `BlockPlantInfo.kind`: other aged crop/plant (`PitcherCropBlock`, `StemBlock`).
+pub const PLANT_OTHER_AGED: u8 = 7u8
+
+/// `BlockMeta.flags` bit 0: block is an `InfestedBlock` (`host_state_id` points to its host block).
+pub const BLOCK_META_INFESTED: u8 = 1u8
+/// `BlockMeta.flags` bit 1: block has a `BlockPlantInfo` entry.
+pub const BLOCK_META_PLANT: u8 = 2u8
+/// `BlockMeta.flags` bit 2: block implements `BonemealableBlock`.
+pub const BLOCK_META_BONEMEALABLE: u8 = 4u8
+/// `BlockMeta.flags` bit 3: state carries a non-empty fluid (vanilla or modded).
+pub const BLOCK_META_HAS_FLUID: u8 = 8u8
+/// `BlockMeta.flags` bit 4: state's fluid is a source block.
+pub const BLOCK_META_FLUID_SOURCE: u8 = 16u8
+
+/// `WorldRead.block_tool_check` bit 0: player, slot, and block state are known.
+pub const TOOL_CHECK_KNOWN: u32 = 1u32
+/// `WorldRead.block_tool_check` bit 1: block is breakable (`hardness >= 0`) and drops with this stack.
+pub const TOOL_CHECK_CAN_HARVEST: u32 = 2u32
+/// `WorldRead.block_tool_check` bit 2: `ItemStack.isCorrectToolForDrops(state)` is `true`.
+pub const TOOL_CHECK_ITEM_CORRECT: u32 = 4u32
+/// `WorldRead.block_tool_check` bit 3: `BlockState.requiresCorrectToolForDrops()` is `true`.
+pub const TOOL_CHECK_NEEDS_TOOL: u32 = 8u32
+
+/// `tool_slot` sentinel selecting the acting player's offhand stack.
+pub const TOOL_SLOT_OFFHAND: u16 = 0xFFFDu16
+/// `tool_slot` sentinel selecting the acting player's active main-hand stack.
+pub const TOOL_SLOT_MAINHAND: u16 = 0xFFFEu16
+/// `tool_slot` sentinel selecting an empty tool (`ItemStack.EMPTY`).
+pub const TOOL_SLOT_NONE: u16 = 0xFFFFu16
+
+/// `WorldWrite.drop_block_loot` flag: pass the live `BlockEntity` at `(x, y, z)` into `Block.getDrops`.
+pub const DROP_LOOT_INCLUDE_BE: u32 = 1u32 << 0u32
+/// `WorldWrite.drop_block_loot` flag: subtract `state.getCloneItemStack(level, pos, true).getItem()` instead of `subtract_item_hash`.
+pub const DROP_LOOT_SUBTRACT_CLONE: u32 = 1u32 << 1u32
+/// `WorldWrite.drop_block_loot` flag: call `state.spawnAfterBreak` after popping drops.
+pub const DROP_LOOT_SPAWN_AFTER_BREAK: u32 = 1u32 << 2u32
+/// `WorldWrite.drop_block_loot` flag: pass `dropExperience = true` to `state.spawnAfterBreak`.
+pub const DROP_LOOT_DROP_XP: u32 = 1u32 << 3u32
+/// `WorldWrite.drop_block_loot` flag: require `ServerPlayer.mayInteract` (plus world bounds/border) when `player_id != 0`.
+pub const DROP_LOOT_CHECK_MAY_INTERACT: u32 = 1u32 << 4u32
+/// `WorldWrite.drop_block_loot` flag: insert drops into the acting player's inventory first, popping any remainder.
+pub const DROP_LOOT_TO_PLAYER_INV: u32 = 1u32 << 5u32
+/// Bitmask of all valid `DROP_LOOT_*` flags.
+pub const DROP_LOOT_FLAGS_MASK: u32 = 0x3Fu32
+
+/// `LootContextInfo.flags` bit 0: `THIS_ENTITY` is currently on fire.
+pub const LOOT_FLAG_ENTITY_ON_FIRE: u32 = 1u32 << 0u32
+/// `LootContextInfo.flags` bit 1: `LAST_DAMAGE_PLAYER` is present or `ATTACKING_ENTITY` is a player.
+pub const LOOT_FLAG_KILLER_IS_PLAYER: u32 = 1u32 << 1u32
+/// `LootContextInfo.flags` bit 2: `BLOCK_STATE` parameter is present.
+pub const LOOT_FLAG_HAS_BLOCK: u32 = 1u32 << 2u32
+/// `LootContextInfo.flags` bit 3: `THIS_ENTITY` parameter is present.
+pub const LOOT_FLAG_HAS_ENTITY: u32 = 1u32 << 3u32
+/// `LootContextInfo.flags` bit 4: `TOOL` (or attacker main-hand weapon) is present and non-empty.
+pub const LOOT_FLAG_HAS_TOOL: u32 = 1u32 << 4u32
+/// `LootContextInfo.flags` bit 5: `ORIGIN` parameter is present.
+pub const LOOT_FLAG_HAS_ORIGIN: u32 = 1u32 << 5u32
+/// `LootContextInfo.flags` bit 6: `tool_silk_touch > 0`.
+pub const LOOT_FLAG_SILK_TOUCH: u32 = 1u32 << 6u32
+
+/// `LootEdit.op`: append `(a_hash = item_hash, count, meta_id)` to the rolled drops.
+pub const LOOT_EDIT_ADD: u32 = 1u32
+/// `LootEdit.op`: roll another registered loot table (`a_hash = table_hash`) with the same `LootContext` and append its drops.
+pub const LOOT_EDIT_ADD_TABLE: u32 = 2u32
+/// `LootEdit.op`: replace each rolled stack matching `a_hash = from_hash` with `(b_hash = to_hash, count, meta_id)` (`count == 0` keeps original stack count; `b_hash == 0` removes).
+pub const LOOT_EDIT_REPLACE: u32 = 3u32
+/// `LootEdit.op`: remove up to `count` items (`0` = all) matching `a_hash = item_hash`.
+pub const LOOT_EDIT_REMOVE: u32 = 4u32
+/// `LootEdit.op`: clear all currently rolled stacks.
+pub const LOOT_EDIT_CLEAR: u32 = 5u32
+
+/// Standard tag registry kind for block tags (`data/<ns>/tags/block/`).
+pub const TAG_KIND_BLOCK: u8 = 0u8
+/// Standard tag registry kind for item tags (`data/<ns>/tags/item/`).
+pub const TAG_KIND_ITEM: u8 = 1u8
+/// Standard tag registry kind for fluid tags (`data/<ns>/tags/fluid/`).
+pub const TAG_KIND_FLUID: u8 = 2u8
+/// Standard tag registry kind for entity-type tags (`data/<ns>/tags/entity_type/`).
+pub const TAG_KIND_ENTITY_TYPE: u8 = 3u8
+/// Standard tag registry kind for biome tags (`data/<ns>/tags/worldgen/biome/`).
+pub const TAG_KIND_BIOME: u8 = 4u8
+/// Number of standard tag registry kinds (`0..=4`).
+pub const TAG_KIND_COUNT: u8 = 5u8
+
+/// Exact normalized block-local hit coordinates (`[0.0, 1.0]`) for the active
+/// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`.
+@derive(Copy, Eq)
+pub struct EventHit {
+    /// Block-local X offset `clamp(loc.x - pos.x, 0.0, 1.0)`.
+    pub hit_x: f32
+    /// Block-local Y offset `clamp(loc.y - pos.y, 0.0, 1.0)`.
+    pub hit_y: f32
+    /// Block-local Z offset `clamp(loc.z - pos.z, 0.0, 1.0)`.
+    pub hit_z: f32
+    /// `1` when `BlockHitResult.isInside()` is `true`, otherwise `0`.
+    pub inside: u8
+    /// `1` when populated for the active hook, otherwise `0`.
+    pub valid: u8
+    /// Reserved padding (`0`).
+    pub pad: u16
+}
+
+/// Returns an invalid, zeroed `EventHit`.
+pub fn event_hit_empty() -> EventHit {
+    EventHit { hit_x: 0.0f32, hit_y: 0.0f32, hit_z: 0.0f32, inside: 0u8, valid: 0u8, pad: 0u16 }
+}
+
+/// Constructs a valid `EventHit` clamping `(hit_x, hit_y, hit_z)` to `[0.0, 1.0]`.
+pub fn event_hit_new(hit_x: f32, hit_y: f32, hit_z: f32, inside: bool) -> EventHit {
+    let cx: f32 = if std.f32.is_finite(hit_x) { std.num.clamp<f32>(hit_x, 0.0f32, 1.0f32) } else { 0.5f32 }
+    let cy: f32 = if std.f32.is_finite(hit_y) { std.num.clamp<f32>(hit_y, 0.0f32, 1.0f32) } else { 0.5f32 }
+    let cz: f32 = if std.f32.is_finite(hit_z) { std.num.clamp<f32>(hit_z, 0.0f32, 1.0f32) } else { 0.5f32 }
+    EventHit { hit_x: cx, hit_y: cy, hit_z: cz, inside: if inside { 1u8 } else { 0u8 }, valid: 1u8, pad: 0u16 }
+}
+
+/// Encodes `h` into a 16-byte little-endian buffer.
+pub fn encode_event_hit(mut dst: [u8], h: EventHit) -> bool {
+    if dst.len() < EVENT_HIT_WIRE_BYTES { return false }
+    wire.put_f32_le(mut dst, 0u64, h.hit_x)
+    wire.put_f32_le(mut dst, 4u64, h.hit_y)
+    wire.put_f32_le(mut dst, 8u64, h.hit_z)
+    dst[12u64] = if h.inside != 0u8 { 1u8 } else { 0u8 }
+    dst[13u64] = if h.valid != 0u8 { 1u8 } else { 0u8 }
+    wire.put_u16_le(mut dst, 14u64, 0u16)
+    true
+}
+
+/// Decodes a 16-byte little-endian `EventHit`, returning `.None` when invalid or truncated.
+pub fn decode_event_hit(src: [u8]) -> Option<EventHit> {
+    if src.len() < EVENT_HIT_WIRE_BYTES { return .None }
+    let valid: u8 = src[13u64]
+    if valid == 0u8 { return .None }
+    let hx: f32 = wire.get_f32_le(src, 0u64)
+    let hy: f32 = wire.get_f32_le(src, 4u64)
+    let hz: f32 = wire.get_f32_le(src, 8u64)
+    if !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz) {
+        return .None
+    }
+    .Some(EventHit {
+        hit_x: std.num.clamp<f32>(hx, 0.0f32, 1.0f32),
+        hit_y: std.num.clamp<f32>(hy, 0.0f32, 1.0f32),
+        hit_z: std.num.clamp<f32>(hz, 0.0f32, 1.0f32),
+        inside: if src[12u64] != 0u8 { 1u8 } else { 0u8 },
+        valid: 1u8,
+        pad: 0u16,
+    })
+}
+
+/// Static crop and aged-plant facts for one block state (`WorldRead.block_plant_info`).
+@derive(Copy, Eq)
+pub struct BlockPlantInfo {
+    /// `PLANT_*` discriminant (`1..=7`).
+    pub kind: u8
+    /// `true` when at mature harvest age (`CropBlock.isMaxAge` for `PLANT_CROP`).
+    pub is_mature: bool
+    /// `true` when the block implements `BonemealableBlock`.
+    pub bonemealable: bool
+    /// Current growth age.
+    pub age: u16
+    /// Maximum growth age (may exceed the property max, for example `torchflower_crop` has `2`).
+    pub max_age: u16
+    /// State ID with only the age property reset to `0`, preserving all other properties (`0` if N/A).
+    pub replant_state_id: u32
+    /// `xxh64("ns:path", 0)` of the owning `Block`.
+    pub block_hash: u64
+    /// `xxh64("ns:path", 0)` of `Block.asItem()`, or `0` when air.
+    pub block_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the seed/clone item, or `0` when air/unknown.
+    pub clone_item_hash: u64
+}
+
+/// Encodes `info` into a 40-byte little-endian buffer.
+pub fn encode_block_plant_info(mut dst: [u8], info: BlockPlantInfo) -> bool {
+    if dst.len() < BLOCK_PLANT_INFO_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, info.block_hash)
+    wire.put_u64_le(mut dst, 8u64, info.block_item_hash)
+    wire.put_u64_le(mut dst, 16u64, info.clone_item_hash)
+    wire.put_u32_le(mut dst, 24u64, info.replant_state_id)
+    wire.put_u16_le(mut dst, 28u64, info.age)
+    wire.put_u16_le(mut dst, 30u64, info.max_age)
+    dst[32u64] = info.kind
+    dst[33u64] = (if info.is_mature { 1u8 } else { 0u8 }) | (if info.bonemealable { 2u8 } else { 0u8 })
+    wire.put_u16_le(mut dst, 34u64, 0u16)
+    wire.put_u32_le(mut dst, 36u64, 0u32)
+    true
+}
+
+/// Decodes a 40-byte little-endian `BlockPlantInfo`.
+pub fn decode_block_plant_info(src: [u8]) -> Option<BlockPlantInfo> {
+    if src.len() < BLOCK_PLANT_INFO_WIRE_BYTES { return .None }
+    let fl: u8 = src[33u64]
+    .Some(BlockPlantInfo {
+        kind: src[32u64],
+        is_mature: (fl & 1u8) != 0u8,
+        bonemealable: (fl & 2u8) != 0u8,
+        age: wire.get_u16_le(src, 28u64),
+        max_age: wire.get_u16_le(src, 30u64),
+        replant_state_id: wire.get_u32_le(src, 24u64),
+        block_hash: wire.get_u64_le(src, 0u64),
+        block_item_hash: wire.get_u64_le(src, 8u64),
+        clone_item_hash: wire.get_u64_le(src, 16u64),
+    })
+}
+
+/// Extended static metadata for one block state (`WorldRead.block_meta`).
+@derive(Copy, Eq)
+pub struct BlockMeta {
+    /// `xxh64("ns:path", 0)` of the owning `Block`.
+    pub block_hash: u64
+    /// `xxh64("ns:path", 0)` of `Block.asItem()`, or `0` when `minecraft:air`.
+    pub block_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the pick-block clone item, or `0` when `minecraft:air`.
+    pub clone_item_hash: u64
+    /// `xxh64("ns:path", 0)` of the state's fluid, or `0` when empty.
+    pub fluid_hash: u64
+    /// `xxh64("ns:path", 0)` of the state fluid's bucket item, or `0` when none/air.
+    pub fluid_bucket_hash: u64
+    /// Host block default state ID for `InfestedBlock`, otherwise the resolved state ID itself.
+    pub host_state_id: u32
+    /// Block-state light emission (`0..=15`).
+    pub light_emission: u8
+    /// Bitmask of `BLOCK_META_*` flags.
+    pub flags: u8
+}
+
+/// Encodes `m` into a 48-byte little-endian buffer.
+pub fn encode_block_meta(mut dst: [u8], m: BlockMeta) -> bool {
+    if dst.len() < BLOCK_META_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, m.block_hash)
+    wire.put_u64_le(mut dst, 8u64, m.block_item_hash)
+    wire.put_u64_le(mut dst, 16u64, m.clone_item_hash)
+    wire.put_u64_le(mut dst, 24u64, m.fluid_hash)
+    wire.put_u64_le(mut dst, 32u64, m.fluid_bucket_hash)
+    wire.put_u32_le(mut dst, 40u64, m.host_state_id)
+    dst[44u64] = m.light_emission
+    dst[45u64] = m.flags
+    wire.put_u16_le(mut dst, 46u64, 0u16)
+    true
+}
+
+/// Decodes a 48-byte little-endian `BlockMeta`.
+pub fn decode_block_meta(src: [u8]) -> Option<BlockMeta> {
+    if src.len() < BLOCK_META_WIRE_BYTES { return .None }
+    .Some(BlockMeta {
+        block_hash: wire.get_u64_le(src, 0u64),
+        block_item_hash: wire.get_u64_le(src, 8u64),
+        clone_item_hash: wire.get_u64_le(src, 16u64),
+        fluid_hash: wire.get_u64_le(src, 24u64),
+        fluid_bucket_hash: wire.get_u64_le(src, 32u64),
+        host_state_id: wire.get_u32_le(src, 40u64),
+        light_emission: src[44u64],
+        flags: src[45u64],
+    })
+}
+
+/// Returns `true` when `tool_slot` is a valid `drop_block_loot` slot selector (`0..=40` or `0xFFFD..=0xFFFF`).
+pub fn is_valid_drop_loot_tool_slot(tool_slot: u16) -> bool {
+    tool_slot <= 40u16 || tool_slot >= TOOL_SLOT_OFFHAND
+}
+
+/// Encodes a 48-byte `CMD_DROP_BLOCK_LOOT` / `OP_WW_DROP_BLOCK_LOOT` payload.
+pub fn encode_drop_block_loot(
+    mut dst: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    player_id: u32,
+    tool_slot: u16,
+    subtract_item_hash: u64,
+    subtract_count: u32,
+    flags: u32,
+) -> bool {
+    if dst.len() < DROP_BLOCK_LOOT_WIRE_BYTES { return false }
+    if (flags & (~DROP_LOOT_FLAGS_MASK)) != 0u32 || !is_valid_drop_loot_tool_slot(tool_slot) {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, x)
+    wire.put_i32_le(mut dst, 8u64, y)
+    wire.put_i32_le(mut dst, 12u64, z)
+    wire.put_u32_le(mut dst, 16u64, state_id)
+    wire.put_u32_le(mut dst, 20u64, player_id)
+    wire.put_u16_le(mut dst, 24u64, tool_slot)
+    wire.put_u16_le(mut dst, 26u64, 0u16)
+    wire.put_u32_le(mut dst, 28u64, subtract_count)
+    wire.put_u64_le(mut dst, 32u64, subtract_item_hash)
+    wire.put_u32_le(mut dst, 40u64, flags)
+    wire.put_u32_le(mut dst, 44u64, 0u32)
+    true
+}
+
+/// Active `HOOK_LOOT_MODIFY` context snapshot returned by `WorldWrite.loot_info`.
+@derive(Copy, Eq)
+pub struct LootContextInfo {
+    /// `xxh64("ns:path", 0)` of the rolling `LootTable` (`0` if unregistered).
+    pub table_hash: u64
+    /// `xxh64("ns:path", 0)` of `THIS_ENTITY`'s `EntityType` (`0` if absent).
+    pub entity_type_hash: u64
+    /// `xxh64("ns:path", 0)` of `TOOL` (or attacker main-hand item when `TOOL` is absent).
+    pub tool_hash: u64
+    /// `xxh64("ns:path", 0)` of `BLOCK_STATE`'s `Block` (`0` if absent).
+    pub block_hash: u64
+    /// Global `Block.getId(BLOCK_STATE)` (`0` if absent).
+    pub block_state_id: u32
+    /// Bitmask of `LOOT_FLAG_*` flags.
+    pub flags: u32
+    /// Fortune enchantment level on the active tool.
+    pub tool_fortune: u16
+    /// Looting enchantment level on the active tool/weapon.
+    pub tool_looting: u16
+    /// Silk Touch enchantment level on the active tool.
+    pub tool_silk_touch: u16
+    /// Number of initially rolled stacks available via `WorldWrite.loot_stacks` (capped at `256`).
+    pub stack_count: u16
+    /// Dimension identifier of the `ServerLevel`.
+    pub dim: i32
+    /// `LootContext.getLuck()`.
+    pub luck: f32
+    /// `ORIGIN.x` when `LOOT_FLAG_HAS_ORIGIN` is set, else `0.0`.
+    pub origin_x: f64
+    /// `ORIGIN.y` when `LOOT_FLAG_HAS_ORIGIN` is set, else `0.0`.
+    pub origin_y: f64
+    /// `ORIGIN.z` when `LOOT_FLAG_HAS_ORIGIN` is set, else `0.0`.
+    pub origin_z: f64
+}
+
+/// Returns a zeroed `LootContextInfo`.
+pub fn loot_context_info_empty() -> LootContextInfo {
+    LootContextInfo {
+        table_hash: 0u64,
+        entity_type_hash: 0u64,
+        tool_hash: 0u64,
+        block_hash: 0u64,
+        block_state_id: 0u32,
+        flags: 0u32,
+        tool_fortune: 0u16,
+        tool_looting: 0u16,
+        tool_silk_touch: 0u16,
+        stack_count: 0u16,
+        dim: 0i32,
+        luck: 0.0f32,
+        origin_x: 0.0f64,
+        origin_y: 0.0f64,
+        origin_z: 0.0f64,
+    }
+}
+
+/// Encodes `info` into an 80-byte little-endian buffer.
+pub fn encode_loot_context_info(mut dst: [u8], info: LootContextInfo) -> bool {
+    if dst.len() < LOOT_CONTEXT_INFO_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, info.table_hash)
+    wire.put_u64_le(mut dst, 8u64, info.entity_type_hash)
+    wire.put_u64_le(mut dst, 16u64, info.tool_hash)
+    wire.put_u64_le(mut dst, 24u64, info.block_hash)
+    wire.put_u32_le(mut dst, 32u64, info.block_state_id)
+    wire.put_u32_le(mut dst, 36u64, info.flags)
+    wire.put_u16_le(mut dst, 40u64, info.tool_fortune)
+    wire.put_u16_le(mut dst, 42u64, info.tool_looting)
+    wire.put_u16_le(mut dst, 44u64, info.tool_silk_touch)
+    wire.put_u16_le(mut dst, 46u64, info.stack_count)
+    wire.put_i32_le(mut dst, 48u64, info.dim)
+    wire.put_f32_le(mut dst, 52u64, info.luck)
+    wire.put_f64_le(mut dst, 56u64, info.origin_x)
+    wire.put_f64_le(mut dst, 64u64, info.origin_y)
+    wire.put_f64_le(mut dst, 72u64, info.origin_z)
+    true
+}
+
+/// Decodes an 80-byte little-endian `LootContextInfo`.
+pub fn decode_loot_context_info(src: [u8]) -> Option<LootContextInfo> {
+    if src.len() < LOOT_CONTEXT_INFO_WIRE_BYTES { return .None }
+    .Some(LootContextInfo {
+        table_hash: wire.get_u64_le(src, 0u64),
+        entity_type_hash: wire.get_u64_le(src, 8u64),
+        tool_hash: wire.get_u64_le(src, 16u64),
+        block_hash: wire.get_u64_le(src, 24u64),
+        block_state_id: wire.get_u32_le(src, 32u64),
+        flags: wire.get_u32_le(src, 36u64),
+        tool_fortune: wire.get_u16_le(src, 40u64),
+        tool_looting: wire.get_u16_le(src, 42u64),
+        tool_silk_touch: wire.get_u16_le(src, 44u64),
+        stack_count: wire.get_u16_le(src, 46u64),
+        dim: wire.get_i32_le(src, 48u64),
+        luck: wire.get_f32_le(src, 52u64),
+        origin_x: wire.get_f64_le(src, 56u64),
+        origin_y: wire.get_f64_le(src, 64u64),
+        origin_z: wire.get_f64_le(src, 72u64),
+    })
+}
+
+/// One rolled item stack inside `HOOK_LOOT_MODIFY`.
+@derive(Copy, Eq)
+pub struct LootStack {
+    /// `xxh64("ns:path", 0)` of the item.
+    pub item_hash: u64
+    /// Stack count (`>= 1` for non-empty stacks).
+    pub count: u32
+    /// Interned `MCP1` component patch ID (`0` when default components).
+    pub meta_id: u32
+}
+
+/// Returns an empty `LootStack`.
+pub fn loot_stack_empty() -> LootStack {
+    LootStack { item_hash: 0u64, count: 0u32, meta_id: 0u32 }
+}
+
+/// Encodes `s` into a 16-byte little-endian buffer.
+pub fn encode_loot_stack(mut dst: [u8], s: LootStack) -> bool {
+    if dst.len() < LOOT_STACK_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, s.item_hash)
+    wire.put_u32_le(mut dst, 8u64, s.count)
+    wire.put_u32_le(mut dst, 12u64, s.meta_id)
+    true
+}
+
+/// Decodes a 16-byte little-endian `LootStack`.
+pub fn decode_loot_stack(src: [u8]) -> Option<LootStack> {
+    if src.len() < LOOT_STACK_WIRE_BYTES { return .None }
+    .Some(LootStack {
+        item_hash: wire.get_u64_le(src, 0u64),
+        count: wire.get_u32_le(src, 8u64),
+        meta_id: wire.get_u32_le(src, 12u64),
+    })
+}
+
+/// One global loot modifier edit queued via `WorldWrite.loot_edit` during `HOOK_LOOT_MODIFY`.
+@derive(Copy, Eq)
+pub struct LootEdit {
+    /// `LOOT_EDIT_*` operation code (`1..=5`).
+    pub op: u32
+    /// Item count (operation-specific; `0` means keep original count for `REPLACE`, all for `REMOVE`).
+    pub count: u32
+    /// Interned `MCP1` component patch ID for added/replacement stacks (`0` for defaults).
+    pub meta_id: u32
+    /// Reserved flags (must be `0`).
+    pub flags: u32
+    /// Primary hash (`item_hash`, `table_hash`, or `from_hash`).
+    pub a_hash: u64
+    /// Secondary hash (`to_hash` for `LOOT_EDIT_REPLACE`, else `0`).
+    pub b_hash: u64
+}
+
+/// Returns `true` when `e` is a well-formed `LootEdit`.
+pub fn loot_edit_is_valid(e: LootEdit) -> bool {
+    if e.flags != 0u32 { return false }
+    if e.op == LOOT_EDIT_ADD {
+        e.a_hash != 0u64 && e.count > 0u32 && e.count <= 4096u32 && e.b_hash == 0u64
+    } else if e.op == LOOT_EDIT_ADD_TABLE {
+        e.a_hash != 0u64 && e.b_hash == 0u64 && e.count == 0u32 && e.meta_id == 0u32
+    } else if e.op == LOOT_EDIT_REPLACE {
+        e.a_hash != 0u64 && e.count <= 4096u32
+    } else if e.op == LOOT_EDIT_REMOVE {
+        e.a_hash != 0u64 && e.b_hash == 0u64
+    } else if e.op == LOOT_EDIT_CLEAR {
+        e.a_hash == 0u64 && e.b_hash == 0u64 && e.count == 0u32 && e.meta_id == 0u32
+    } else {
+        false
+    }
+}
+
+/// Encodes `e` into a 32-byte little-endian buffer.
+pub fn encode_loot_edit(mut dst: [u8], e: LootEdit) -> bool {
+    if dst.len() < LOOT_EDIT_WIRE_BYTES || !loot_edit_is_valid(e) { return false }
+    wire.put_u32_le(mut dst, 0u64, e.op)
+    wire.put_u32_le(mut dst, 4u64, e.count)
+    wire.put_u32_le(mut dst, 8u64, e.meta_id)
+    wire.put_u32_le(mut dst, 12u64, e.flags)
+    wire.put_u64_le(mut dst, 16u64, e.a_hash)
+    wire.put_u64_le(mut dst, 24u64, e.b_hash)
+    true
+}
+
+/// Decodes a 32-byte little-endian `LootEdit`, returning `.None` if malformed.
+pub fn decode_loot_edit(src: [u8]) -> Option<LootEdit> {
+    if src.len() < LOOT_EDIT_WIRE_BYTES { return .None }
+    let e: LootEdit = LootEdit {
+        op: wire.get_u32_le(src, 0u64),
+        count: wire.get_u32_le(src, 4u64),
+        meta_id: wire.get_u32_le(src, 8u64),
+        flags: wire.get_u32_le(src, 12u64),
+        a_hash: wire.get_u64_le(src, 16u64),
+        b_hash: wire.get_u64_le(src, 24u64),
+    }
+    if loot_edit_is_valid(e) { .Some(e) } else { .None }
+}
+
+/// Appends `(item_hash, count, meta_id)` to the active `HOOK_LOOT_MODIFY` roll.
+pub fn loot_add(item_hash: u64, count: u32, meta_id: u32) -> bool needs { WorldWrite } {
+    WorldWrite.loot_edit(LootEdit { op: LOOT_EDIT_ADD, count, meta_id, flags: 0u32, a_hash: item_hash, b_hash: 0u64 })
+}
+
+/// Rolls `table_hash` with the active `LootContext` and appends its drops during `HOOK_LOOT_MODIFY`.
+pub fn loot_add_table(table_hash: u64) -> bool needs { WorldWrite } {
+    WorldWrite.loot_edit(LootEdit { op: LOOT_EDIT_ADD_TABLE, count: 0u32, meta_id: 0u32, flags: 0u32, a_hash: table_hash, b_hash: 0u64 })
+}
+
+/// Replaces every rolled stack matching `from_hash` with `(to_hash, count)` (`count == 0` preserves original count).
+pub fn loot_replace(from_hash: u64, to_hash: u64, count: u32) -> bool needs { WorldWrite } {
+    WorldWrite.loot_edit(LootEdit { op: LOOT_EDIT_REPLACE, count, meta_id: 0u32, flags: 0u32, a_hash: from_hash, b_hash: to_hash })
+}
+
+/// Removes up to `count` items (`0` = all) matching `item_hash` during `HOOK_LOOT_MODIFY`.
+pub fn loot_remove(item_hash: u64, count: u32) -> bool needs { WorldWrite } {
+    WorldWrite.loot_edit(LootEdit { op: LOOT_EDIT_REMOVE, count, meta_id: 0u32, flags: 0u32, a_hash: item_hash, b_hash: 0u64 })
+}
+
+/// Clears all currently rolled stacks during `HOOK_LOOT_MODIFY`.
+pub fn loot_clear() -> bool needs { WorldWrite } {
+    WorldWrite.loot_edit(LootEdit { op: LOOT_EDIT_CLEAR, count: 0u32, meta_id: 0u32, flags: 0u32, a_hash: 0u64, b_hash: 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// SimHost support state & helpers
+// ---------------------------------------------------------------------------
+
+/// Recorded `WorldWrite.drop_block_loot` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBlockLootDrop {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Resolved block state ID rolled.
+    pub state_id: u32
+    /// Acting player entity ID (`0` when none).
+    pub player_id: u32
+    /// Tool slot selector.
+    pub tool_slot: u16
+    /// Subtracted item hash (`0` when none).
+    pub subtract_item_hash: u64
+    /// Requested subtract count.
+    pub subtract_count: u32
+    /// `DROP_LOOT_*` flags.
+    pub flags: u32
+}
+
+/// Recorded `WorldWrite.place_block_as` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimPlacedBlock {
+    /// Acting player entity ID.
+    pub player_id: u32
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Placed block state ID.
+    pub state_id: u32
+    /// Source item hash (`0` when none).
+    pub item_hash: u64
+}
+
+/// One simulated named tag entry in `SimBlockOpsState`.
+pub struct SimNamedTag {
+    /// Standard tag registry kind (`0..=4`).
+    pub kind: u8
+    /// `xxh64(name, 0)`.
+    pub tag_hash: u64
+    /// Canonical `"ns:path"` tag name.
+    pub name: str
+    /// Member `xxh64` hashes.
+    pub members: Vec<u64>
+}
+
+/// One simulated `block_tool_check` override in `SimBlockOpsState`.
+@derive(Copy, Eq)
+pub struct SimToolCheckEntry {
+    /// Player ID.
+    pub player_id: u32
+    /// Inventory slot (or `0xFFFE`).
+    pub slot: u32
+    /// Block state ID.
+    pub state_id: u32
+    /// Returned `TOOL_CHECK_*` bitmask.
+    pub mask: u32
+}
+
+/// One simulated `player_may_interact` denial/override in `SimBlockOpsState`.
+@derive(Copy, Eq)
+pub struct SimMayInteractEntry {
+    /// Player ID.
+    pub player_id: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Allowed flag.
+    pub allowed: bool
+}
+
+/// One simulated `block_placement_state` override in `SimBlockOpsState`.
+@derive(Copy, Eq)
+pub struct SimPlacementEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Clicked face (`0..=5`, or `255` wildcard).
+    pub face: u8
+    /// Item hash.
+    pub item_hash: u64
+    /// Resolved state ID, or `.None` to reject placement.
+    pub state_id: Option<u32>
+}
+
+/// Grouped `SimHost` state for block hit UV, plant/meta facts, loot, placement, and named tags.
+pub struct SimBlockOpsState {
+    /// Active `Core.event_hit()` value.
+    pub event_hit: Option<EventHit>
+    /// Per-state `BlockPlantInfo` map.
+    pub plant_info: Map<u32, BlockPlantInfo>
+    /// Per-state `BlockMeta` map.
+    pub block_meta: Map<u32, BlockMeta>
+    /// Per-state Java `Block` simple class name map.
+    pub block_class_names: Map<u32, str>
+    /// `BlockItem` hash -> default block state ID map.
+    pub item_to_block: Map<u64, u32>
+    /// Explicit `block_tool_check` overrides.
+    pub tool_checks: Vec<SimToolCheckEntry>
+    /// Active client mining progress `(x, y, z, progress)`.
+    pub break_progress: Option<(i32, i32, i32, f32)>
+    /// Explicit `block_placement_state` overrides.
+    pub placements: Vec<SimPlacementEntry>
+    /// Default return value of `player_may_interact` when no override matches (`true`).
+    pub default_may_interact: bool
+    /// Explicit `player_may_interact` overrides.
+    pub may_interact: Vec<SimMayInteractEntry>
+    /// Simulated `GameRules.BLOCK_DROPS` flag (`true` by default).
+    pub block_drops_rule: bool
+    /// Per-state mock loot tables used by `WorldWrite.drop_block_loot`.
+    pub block_loot_tables: Map<u32, Vec<LootStack>>
+    /// Recorded `WorldWrite.drop_block_loot` calls.
+    pub loot_drops: Vec<SimBlockLootDrop>
+    /// Recorded `WorldWrite.place_block_as` calls.
+    pub placed_blocks: Vec<SimPlacedBlock>
+    /// Active `HOOK_LOOT_MODIFY` context (`.None` outside a loot-modify dispatch).
+    pub loot_ctx: Option<LootContextInfo>
+    /// Active `HOOK_LOOT_MODIFY` rolled stacks.
+    pub loot_stacks: Vec<LootStack>
+    /// Queued `LootEdit` operations from the active `HOOK_LOOT_MODIFY` dispatch.
+    pub loot_edits: Vec<LootEdit>
+    /// Named sub-tables available to `LOOT_EDIT_ADD_TABLE` in `sim_apply_loot_edits`.
+    pub named_loot_tables: Map<u64, Vec<LootStack>>
+    /// Simulated named tags for `Data.tag_ids`, `Data.tag_name`, and `Data.entry_tags`.
+    pub named_tags: Vec<SimNamedTag>
+}
+
+/// Creates a default empty `SimBlockOpsState`.
+pub fn SimBlockOpsState.new() -> SimBlockOpsState {
+    SimBlockOpsState {
+        event_hit: .None,
+        plant_info: Map.new<u32, BlockPlantInfo>(),
+        block_meta: Map.new<u32, BlockMeta>(),
+        block_class_names: Map.new<u32, str>(),
+        item_to_block: Map.new<u64, u32>(),
+        tool_checks: Vec.new<SimToolCheckEntry>(),
+        break_progress: .None,
+        placements: Vec.new<SimPlacementEntry>(),
+        default_may_interact: true,
+        may_interact: Vec.new<SimMayInteractEntry>(),
+        block_drops_rule: true,
+        block_loot_tables: Map.new<u32, Vec<LootStack>>(),
+        loot_drops: Vec.new<SimBlockLootDrop>(),
+        placed_blocks: Vec.new<SimPlacedBlock>(),
+        loot_ctx: .None,
+        loot_stacks: Vec.new<LootStack>(),
+        loot_edits: Vec.new<LootEdit>(),
+        named_loot_tables: Map.new<u64, Vec<LootStack>>(),
+        named_tags: Vec.new<SimNamedTag>(),
+    }
+}
+
+/// Sets or clears the simulated `Core.event_hit()` value.
+pub fn sim_set_event_hit(s: std.sync.Shared<std.sync.Mutex<SimState>>, hit: Option<EventHit>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.event_hit = hit
+    })
+}
+
+/// Sets or removes the simulated `BlockPlantInfo` for `state_id`.
+pub fn sim_set_block_plant_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, info: Option<BlockPlantInfo>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match info {
+            .Some(v) => { st.block_ops.plant_info.insert(state_id, v) },
+            .None => { let _ = st.block_ops.plant_info.remove(state_id) },
+        }
+    })
+}
+
+/// Sets or removes the simulated `BlockMeta` for `state_id`.
+pub fn sim_set_block_meta(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, meta: Option<BlockMeta>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match meta {
+            .Some(v) => { st.block_ops.block_meta.insert(state_id, v) },
+            .None => { let _ = st.block_ops.block_meta.remove(state_id) },
+        }
+    })
+}
+
+/// Sets the simulated Java `Block` simple class name for `state_id`.
+pub fn sim_set_block_class_name(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, name: str) {
+    let owned: str = name.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.block_class_names.insert(state_id, move owned)
+    })
+}
+
+/// Registers a simulated `BlockItem` hash -> default `state_id` mapping.
+pub fn sim_set_item_to_block(s: std.sync.Shared<std.sync.Mutex<SimState>>, item_hash: u64, state_id: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.item_to_block.insert(item_hash, state_id)
+    })
+}
+
+/// Sets a simulated `WorldRead.block_tool_check` bitmask override for `(player_id, slot, state_id)`.
+pub fn sim_set_block_tool_check(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, slot: u32, state_id: u32, mask: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.block_ops.tool_checks.len() {
+            let e: SimToolCheckEntry = st.block_ops.tool_checks[i]
+            if e.player_id == player_id && e.slot == slot && e.state_id == state_id {
+                st.block_ops.tool_checks[i] = SimToolCheckEntry { player_id, slot, state_id, mask }
+                return
+            }
+            i += 1u64
+        }
+        st.block_ops.tool_checks.push(SimToolCheckEntry { player_id, slot, state_id, mask })
+    })
+}
+
+/// Sets or clears the simulated active client mining progress `(x, y, z, progress)`.
+pub fn sim_set_break_progress(s: std.sync.Shared<std.sync.Mutex<SimState>>, prog: Option<(i32, i32, i32, f32)>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.break_progress = prog
+    })
+}
+
+/// Sets a simulated `WorldRead.block_placement_state` override (`face = 255` matches any face).
+pub fn sim_set_block_placement(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, face: u8, item_hash: u64, state_id: Option<u32>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.placements.push(SimPlacementEntry { dim, x, y, z, face, item_hash, state_id })
+    })
+}
+
+/// Sets a simulated `WorldRead.player_may_interact` override for `(player_id, dim, x, y, z)`.
+pub fn sim_set_player_may_interact(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dim: i32, x: i32, y: i32, z: i32, allowed: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.block_ops.may_interact.len() {
+            let e: SimMayInteractEntry = st.block_ops.may_interact[i]
+            if e.player_id == player_id && e.dim == dim && e.x == x && e.y == y && e.z == z {
+                st.block_ops.may_interact[i] = SimMayInteractEntry { player_id, dim, x, y, z, allowed }
+                return
+            }
+            i += 1u64
+        }
+        st.block_ops.may_interact.push(SimMayInteractEntry { player_id, dim, x, y, z, allowed })
+    })
+}
+
+/// Sets the simulated `GameRules.BLOCK_DROPS` flag for `WorldWrite.drop_block_loot`.
+pub fn sim_set_block_drops_rule(s: std.sync.Shared<std.sync.Mutex<SimState>>, enabled: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.block_drops_rule = enabled
+    })
+}
+
+/// Registers a simulated loot table for `state_id` used by `WorldWrite.drop_block_loot`.
+pub fn sim_set_block_loot(s: std.sync.Shared<std.sync.Mutex<SimState>>, state_id: u32, drops: [LootStack]) {
+    let owned: Vec<LootStack> = Vec.with_capacity<LootStack>(drops.len())
+    let i: u64 = 0u64
+    while i < drops.len() {
+        owned.push(drops[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.block_loot_tables.insert(state_id, move owned)
+    })
+}
+
+/// Registers a simulated named loot table (`table_hash`) used by `LOOT_EDIT_ADD_TABLE`.
+pub fn sim_set_named_loot_table(s: std.sync.Shared<std.sync.Mutex<SimState>>, table_hash: u64, drops: [LootStack]) {
+    let owned: Vec<LootStack> = Vec.with_capacity<LootStack>(drops.len())
+    let i: u64 = 0u64
+    while i < drops.len() {
+        owned.push(drops[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.named_loot_tables.insert(table_hash, move owned)
+    })
+}
+
+/// Begins a simulated `HOOK_LOOT_MODIFY` context with `info` and initial `stacks`.
+pub fn sim_begin_loot_modify(s: std.sync.Shared<std.sync.Mutex<SimState>>, info: LootContextInfo, stacks: [LootStack]) {
+    let owned: Vec<LootStack> = Vec.with_capacity<LootStack>(stacks.len())
+    let lim: u64 = if stacks.len() < LOOT_MAX_STACKS { stacks.len() } else { LOOT_MAX_STACKS }
+    let i: u64 = 0u64
+    while i < lim {
+        owned.push(stacks[i])
+        i += 1u64
+    }
+    let ci: LootContextInfo = info
+    ci.stack_count = lim.to_u16()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_ops.loot_ctx = .Some(ci)
+        st.block_ops.loot_stacks = move owned
+        st.block_ops.loot_edits.clear()
+    })
+}
+
+/// Applies all queued `LootEdit`s, clears the active simulated `HOOK_LOOT_MODIFY` context,
+/// and returns the resulting non-empty `LootStack` list.
+pub fn sim_finish_loot_modify(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<LootStack> {
+    std.sync.Shared.with_mutex<SimState, Vec<LootStack>>(s, |mut st: SimState| -> Vec<LootStack> {
+        let cur: Vec<LootStack> = std.mem.replace<Vec<LootStack>>(mut st.block_ops.loot_stacks, Vec.new<LootStack>())
+        let edits: Vec<LootEdit> = std.mem.replace<Vec<LootEdit>>(mut st.block_ops.loot_edits, Vec.new<LootEdit>())
+        st.block_ops.loot_ctx = .None
+        let ei: u64 = 0u64
+        while ei < edits.len() {
+            let e: LootEdit = edits[ei]
+            if e.op == LOOT_EDIT_ADD {
+                cur.push(LootStack { item_hash: e.a_hash, count: e.count, meta_id: e.meta_id })
+            } else if e.op == LOOT_EDIT_ADD_TABLE {
+                if st.block_ops.named_loot_tables.get_view(e.a_hash) is .Some(sub) {
+                    let si: u64 = 0u64
+                    while si < sub.len() {
+                        if sub[si].count > 0u32 && sub[si].item_hash != 0u64 {
+                            cur.push(sub[si])
+                        }
+                        si += 1u64
+                    }
+                }
+            } else if e.op == LOOT_EDIT_REPLACE {
+                let next: Vec<LootStack> = Vec.with_capacity<LootStack>(cur.len())
+                let si: u64 = 0u64
+                while si < cur.len() {
+                    let it: LootStack = cur[si]
+                    if it.item_hash == e.a_hash {
+                        if e.b_hash != 0u64 {
+                            let nc: u32 = if e.count == 0u32 { it.count } else { e.count }
+                            if nc > 0u32 {
+                                next.push(LootStack { item_hash: e.b_hash, count: nc, meta_id: e.meta_id })
+                            }
+                        }
+                    } else {
+                        next.push(it)
+                    }
+                    si += 1u64
+                }
+                cur = move next
+            } else if e.op == LOOT_EDIT_REMOVE {
+                let rem: u32 = e.count
+                let all: bool = e.count == 0u32
+                let next: Vec<LootStack> = Vec.with_capacity<LootStack>(cur.len())
+                let si: u64 = 0u64
+                while si < cur.len() {
+                    let it: LootStack = cur[si]
+                    if it.item_hash == e.a_hash && (all || rem > 0u32) {
+                        if !all {
+                            if it.count > rem {
+                                next.push(LootStack { item_hash: it.item_hash, count: it.count - rem, meta_id: it.meta_id })
+                                rem = 0u32
+                            } else {
+                                rem -= it.count
+                            }
+                        }
+                    } else {
+                        next.push(it)
+                    }
+                    si += 1u64
+                }
+                cur = move next
+            } else if e.op == LOOT_EDIT_CLEAR {
+                cur.clear()
+            }
+            ei += 1u64
+        }
+        cur
+    })
+}
+
+/// Registers a simulated named tag (`kind` in `0..=4`, `name` like `"minecraft:planks"`)
+/// and also populates `Data.tag_has` for every member hash.
+pub fn sim_add_named_tag(s: std.sync.Shared<std.sync.Mutex<SimState>>, kind: u8, name: str, members: [u64]) {
+    if kind >= TAG_KIND_COUNT || name.len() == 0u64 {
+        return
+    }
+    let th: u64 = std.hash.xxh64(name, 0u64)
+    let owned_name: str = name.clone()
+    let owned_mems: Vec<u64> = Vec.with_capacity<u64>(members.len())
+    let i: u64 = 0u64
+    while i < members.len() {
+        owned_mems.push(members[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let mi: u64 = 0u64
+        while mi < owned_mems.len() {
+            let mh: u64 = owned_mems[mi]
+            if find_tag_idx(st, th) is .Some(idx) {
+                let _: bool = st.tag_members[idx].insert(mh)
+            } else {
+                let set: Set<u64> = Set.new<u64>()
+                let _: bool = set.insert(mh)
+                st.tag_hashes.push(th)
+                st.tag_members.push(move set)
+            }
+            mi += 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < st.block_ops.named_tags.len() {
+            if st.block_ops.named_tags[ti].kind == kind && st.block_ops.named_tags[ti].tag_hash == th {
+                let k: u64 = 0u64
+                while k < owned_mems.len() {
+                    let mh: u64 = owned_mems[k]
+                    if !st.block_ops.named_tags[ti].members.contains(mh) {
+                        st.block_ops.named_tags[ti].members.push(mh)
+                    }
+                    k += 1u64
+                }
+                return
+            }
+            ti += 1u64
+        }
+        st.block_ops.named_tags.push(SimNamedTag { kind, tag_hash: th, name: move owned_name, members: move owned_mems })
+    })
+}
+
+priv fn sim_may_interact_locked(st: SimState, player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let i: u64 = 0u64
+    while i < st.block_ops.may_interact.len() {
+        let e: SimMayInteractEntry = st.block_ops.may_interact[i]
+        if e.player_id == player_id && e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return e.allowed
+        }
+        i += 1u64
+    }
+    st.block_ops.default_may_interact && sim_player_may_interact_locked(st, player_id, dim, x, y, z)
+}
+
+priv fn sim_block_tool_check_locked(st: SimState, player_id: u32, slot: u32, state_id: u32) -> u32 {
+    let i: u64 = 0u64
+    while i < st.block_ops.tool_checks.len() {
+        let e: SimToolCheckEntry = st.block_ops.tool_checks[i]
+        if e.player_id == player_id && e.slot == slot && e.state_id == state_id {
+            return e.mask
+        }
+        i += 1u64
+    }
+    if st.block_facts.lookup(state_id) is .Some(f) {
+        if (f.flags & BLOCK_KNOWN) == 0u32 {
+            return 0u32
+        }
+        let needs: bool = (f.flags & BLOCK_NEEDS_TOOL) != 0u32
+        let breakable: bool = std.f32.is_finite(f.hardness) && f.hardness >= 0.0f32
+        let can: bool = breakable && !needs
+        return TOOL_CHECK_KNOWN
+            | (if can { TOOL_CHECK_CAN_HARVEST } else { 0u32 })
+            | (if needs { TOOL_CHECK_NEEDS_TOOL } else { 0u32 })
+    }
+    0u32
+}
+
+priv fn sim_block_placement_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8, item_hash: u64) -> Option<u32> {
+    if face > 5u8 || item_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = st.block_ops.placements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e: SimPlacementEntry = st.block_ops.placements[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z && e.item_hash == item_hash && (e.face == face || e.face == 255u8) {
+            return e.state_id
+        }
+    }
+    let cur: u32 = get_block_locked(st, dim, x, y, z)
+    if cur != 0u32 {
+        if st.block_facts.lookup(cur) is .Some(f) {
+            if (f.flags & BLOCK_REPLACEABLE) == 0u32 {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    st.block_ops.item_to_block.lookup(item_hash)
+}
+
+priv fn sim_drop_block_loot_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    player_id: u32,
+    tool_slot: u16,
+    subtract_item_hash: u64,
+    subtract_count: u32,
+    flags: u32,
+) -> bool {
+    if (flags & (~DROP_LOOT_FLAGS_MASK)) != 0u32 || !is_valid_drop_loot_tool_slot(tool_slot) {
+        return false
+    }
+    if (flags & DROP_LOOT_CHECK_MAY_INTERACT) != 0u32 && player_id != 0u32 {
+        if !sim_may_interact_locked(st, player_id, dim, x, y, z) {
+            return false
+        }
+    }
+    let sid: u32 = if state_id == 0u32 { get_block_locked(st, dim, x, y, z) } else { state_id }
+    let sub_hash: u64 = if (flags & DROP_LOOT_SUBTRACT_CLONE) != 0u32 {
+        if st.block_ops.plant_info.lookup(sid) is .Some(pi) {
+            pi.clone_item_hash
+        } else if st.block_ops.block_meta.lookup(sid) is .Some(bm) {
+            bm.clone_item_hash
+        } else {
+            0u64
+        }
+    } else {
+        subtract_item_hash
+    }
+    st.block_ops.loot_drops.push(SimBlockLootDrop {
+        dim, x, y, z, state_id: sid, player_id, tool_slot,
+        subtract_item_hash: sub_hash, subtract_count, flags,
+    })
+    if !st.block_ops.block_drops_rule || sid == 0u32 {
+        return true
+    }
+    let rolled: Vec<LootStack> = Vec.new<LootStack>()
+    if st.block_ops.block_loot_tables.get_view(sid) is .Some(tbl) {
+        let i: u64 = 0u64
+        while i < tbl.len() {
+            rolled.push(tbl[i])
+            i += 1u64
+        }
+    }
+    let rem_sub: u32 = if sub_hash != 0u64 { subtract_count } else { 0u32 }
+    let i: u64 = 0u64
+    while i < rolled.len() {
+        let it: LootStack = rolled[i]
+        let cnt: u32 = it.count
+        if rem_sub > 0u32 && it.item_hash == sub_hash {
+            if cnt > rem_sub {
+                cnt -= rem_sub
+                rem_sub = 0u32
+            } else {
+                rem_sub -= cnt
+                cnt = 0u32
+            }
+        }
+        if cnt > 0u32 && it.item_hash != 0u64 {
+            st.dropped_items.push(DroppedItem {
+                entity_id: ai.ENTITY_NULL,
+                dim,
+                pos: Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 },
+                stack: resource.ResourceStack { key: resource.key_from_bits(it.item_hash), amount: cnt.to_i64() },
+            })
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_format_tag_lines_locked(st: SimState, kind: u8, filter_entry: Option<u64>) -> Vec<u8> {
+    let names: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < st.block_ops.named_tags.len() {
+        if st.block_ops.named_tags[i].kind == kind {
+            let keep: bool = match filter_entry {
+                .None => true,
+                .Some(eh) => st.block_ops.named_tags[i].members.contains(eh),
+            }
+            if keep {
+                names.push(st.block_ops.named_tags[i].name.clone())
+            }
+        }
+        i += 1u64
+    }
+    if names.len() > 1u64 {
+        names.sort()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        if ni == 0u64 || names[ni] != names[ni - 1u64] {
+            out.push_str(names[ni])
+            out.push_byte('\n')
+        }
+        ni += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -281,11 +281,13 @@ public final class Mc264ItemProps {
             props.attributes(attrs.build());
         }
 
+        final boolean canBreakInCreative = (it.flags & ItemDef88.ITEM_NO_CREATIVE_BREAK) == 0
+            && !ex.hasFlag(ItemExtras.FLAG_NO_CREATIVE_DESTROY);
+        boolean attachedTool = false;
         boolean hasCustomMineable = !ex.mineableTag.isEmpty();
         if (hasCustomMineable || (Float.isFinite(it.miningSpeed) && it.miningSpeed > 1.0f)) {
             final float speed = (Float.isFinite(it.miningSpeed) && it.miningSpeed > 0.0f) ? it.miningSpeed : 1.0f;
             final int dmgPerBlock = ex.hasFlag(ItemExtras.FLAG_HAS_TOOL_DAMAGE) ? ex.toolDamagePerBlock : (isWeapon ? 2 : 1);
-            final boolean creativeDestroy = !ex.hasFlag(ItemExtras.FLAG_NO_CREATIVE_DESTROY);
             if (hasCustomMineable) {
                 Identifier tagId = Identifier.tryParse(ex.mineableTag);
                 if (tagId != null) {
@@ -293,28 +295,39 @@ public final class Mc264ItemProps {
                     final List<TagKey<Block>> mineableTags = List.of(TagKey.create(Registries.BLOCK, tagId));
                     props.delayedComponent(
                         DataComponents.TOOL,
-                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed, dmgPerBlock, creativeDestroy)
+                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed, dmgPerBlock, canBreakInCreative)
                     );
+                    attachedTool = true;
                 } else if (diag != null) {
                     diag.warn("MITX_MINEABLE_TAG", "Item " + it.id + " has invalid mineable_tag " + ex.mineableTag);
                 }
             } else if (isTool) {
                 if (isShearsPath(path)) {
-                    props.delayedComponent(DataComponents.TOOL, ShearsItem::createToolProperties);
+                    props.delayedComponent(DataComponents.TOOL, registries -> {
+                        Tool base = ShearsItem.createToolProperties(registries);
+                        return canBreakInCreative
+                            ? base
+                            : new Tool(base.rules(), base.defaultMiningSpeed(), base.damagePerBlock(), false);
+                    });
                 } else {
                     final TagKey<Block> incorrectTag = incorrectForHarvestTier(it.harvestTier);
                     final List<TagKey<Block>> mineableTags = mineableTagsForPath(path);
                     props.delayedComponent(
                         DataComponents.TOOL,
-                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed, dmgPerBlock, creativeDestroy)
+                        registries -> createToolComponent(registries, incorrectTag, mineableTags, speed, dmgPerBlock, canBreakInCreative)
                     );
                 }
+                attachedTool = true;
             } else if (isWeapon) {
                 props.delayedComponent(
                     DataComponents.TOOL,
                     registries -> createSwordToolComponent(registries, speed, dmgPerBlock)
                 );
+                attachedTool = true;
             }
+        }
+        if (!canBreakInCreative && !attachedTool) {
+            props.component(DataComponents.TOOL, new Tool(List.of(), 1.0f, 0, false));
         }
 
         if (!ex.descKey.isEmpty()) {

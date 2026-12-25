@@ -443,7 +443,7 @@ priv fn test_voxel_block_facts(
         }
         i += 1u32
     }
-    if hit_fluids && (fl & (BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA)) != 0u32 {
+    if hit_fluids && (fl & (BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA | BLOCK_FLUID_ANY)) != 0u32 {
         if !best_found || default_t < best_t {
             return .Some(SubHit { t: default_t, face: default_face })
         }

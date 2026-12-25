@@ -44,6 +44,8 @@ public final class WorldEventGate {
     public static final int EV_NEIGHBOR_CHANGED = 12;
     /** Wire event kind for inventory delta doorbell ({@code wire.EV_INVENTORY_DELTA}). */
     public static final int EV_INVENTORY_DELTA = 13;
+    /** Wire event kind for left-click block attack ({@code wire.EV_BLOCK_ATTACK}). */
+    public static final int EV_BLOCK_ATTACK = 25;
 
     /** Hook bit for block placement ({@code wire.HOOK_BLOCK_PLACE}). */
     public static final long HOOK_BLOCK_PLACE = 1L << 20;
@@ -55,6 +57,8 @@ public final class WorldEventGate {
     public static final long HOOK_CHUNK_LOAD = 1L << 23;
     /** Hook bit for chunk unload ({@code wire.HOOK_CHUNK_UNLOAD}). */
     public static final long HOOK_CHUNK_UNLOAD = 1L << 24;
+    /** Hook bit for left-click block attack ({@code wire.HOOK_BLOCK_ATTACK}). */
+    public static final long HOOK_BLOCK_ATTACK = 1L << 49;
 
     /** Bitmask for the 20-bit block {@code defId} field inside {@code EventRecord.c}. */
     public static final int DEF_ID_MASK = 0x000FFFFF;
@@ -91,6 +95,8 @@ public final class WorldEventGate {
      * {@code Player.hasCorrectToolForDrops(state)}). Applied strictly on {@link #EV_BLOCK_BREAK}.
      */
     public static final int EV_FLAG_CAN_HARVEST = 1 << 6;
+    /** Event flag indicating {@code HOOK_ITEM_ACTION} fired before the clicked block's use handler (bit {@code 7}). */
+    public static final int EV_FLAG_USE_FIRST = 1 << 10;
 
     private final long[] ringTick = new long[DEDUP_SLOTS];
     private final int[] ringKind = new int[DEDUP_SLOTS];
@@ -784,7 +790,7 @@ public final class WorldEventGate {
         int flags = (sneaking ? EV_FLAG_SNEAKING : 0) | ((handOrdinal & 1) != 0 ? EV_FLAG_OFFHAND : 0);
         if (eventKind == EV_BLOCK_BREAK) {
             flags |= extraFlags & (EV_FLAG_CREATIVE | EV_FLAG_COMMITTED | EV_FLAG_CAN_HARVEST);
-        } else if (eventKind == EV_BLOCK_PLACE || eventKind == EV_BLOCK_INTERACT) {
+        } else if (eventKind == EV_BLOCK_PLACE || eventKind == EV_BLOCK_INTERACT || eventKind == EV_BLOCK_ATTACK) {
             flags |= extraFlags & EV_FLAG_CREATIVE;
         }
         return flags;
@@ -833,6 +839,9 @@ public final class WorldEventGate {
         }
         if (eventKind == EV_BLOCK_INTERACT) {
             return HOOK_BLOCK_INTERACT;
+        }
+        if (eventKind == EV_BLOCK_ATTACK) {
+            return HOOK_BLOCK_ATTACK;
         }
         if (eventKind == EV_CHUNK_LOAD) {
             return HOOK_CHUNK_LOAD;

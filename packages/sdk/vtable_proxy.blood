@@ -2655,6 +2655,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_terrain_preview_config_in(mut st.terrain_preview, flags, replace_dims, cfg)
         })
     }
+    fn event_hit() -> Option<EventHit> {
+        std.sync.Shared.with_mutex<SimState, Option<EventHit>>(s, |mut st: SimState| -> Option<EventHit> {
+            st.block_ops.event_hit
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -5187,6 +5192,59 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < cn { out[i] = tmp[i]; i += 1u64 }
         total
     }
+    fn block_plant_info(state_id: u32) -> Option<BlockPlantInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockPlantInfo>>(s, |mut st: SimState| -> Option<BlockPlantInfo> {
+            st.block_ops.plant_info.lookup(state_id)
+        })
+    }
+    fn block_meta(state_id: u32) -> Option<BlockMeta> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockMeta>>(s, |mut st: SimState| -> Option<BlockMeta> {
+            st.block_ops.block_meta.lookup(state_id)
+        })
+    }
+    fn block_class_name(state_id: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
+            if st.block_ops.block_class_names.lookup(state_id) is .Some(nm) {
+                sim_stage_bytes(nm, cap)
+            } else {
+                SimBytesBuf.Missing
+            }
+        })
+        sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn item_to_block(item_hash: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            st.block_ops.item_to_block.lookup(item_hash)
+        })
+    }
+    fn block_to_item(state_id: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            match st.block_ops.block_meta.lookup(state_id) {
+                .Some(m) => m.block_item_hash,
+                .None => 0u64,
+            }
+        })
+    }
+    fn block_tool_check(player_id: u32, slot: u32, state_id: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_block_tool_check_locked(st, player_id, slot, state_id)
+        })
+    }
+    fn break_progress() -> Option<(i32, i32, i32, f32)> {
+        std.sync.Shared.with_mutex<SimState, Option<(i32, i32, i32, f32)>>(s, |mut st: SimState| -> Option<(i32, i32, i32, f32)> {
+            st.block_ops.break_progress
+        })
+    }
+    fn block_placement_state(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8, hit_x: f32, hit_y: f32, hit_z: f32, item_hash: u64) -> Option<u32> {
+        let _pid: u32 = player_id
+        if !std.f32.is_finite(hit_x) || !std.f32.is_finite(hit_y) || !std.f32.is_finite(hit_z) {
+            return .None
+        }
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            sim_block_placement_locked(st, dim, x, y, z, face, item_hash)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -6718,6 +6776,57 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_spawn_xp_orb_locked(mut st, dim, pos, amount)
         })
     }
+    fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_drop_block_loot_locked(mut st, dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags)
+        })
+    }
+    fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool {
+        if state_id == 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if player_id != 0u32 && !sim_may_interact_locked(st, player_id, dim, x, y, z) {
+                return false
+            }
+            set_block_locked(mut st, dim, x, y, z, state_id)
+            st.block_ops.placed_blocks.push(SimPlacedBlock { player_id, dim, x, y, z, state_id, item_hash })
+            true
+        })
+    }
+    fn loot_info() -> Option<LootContextInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<LootContextInfo>>(s, |mut st: SimState| -> Option<LootContextInfo> {
+            st.block_ops.loot_ctx
+        })
+    }
+    fn loot_stacks(mut out: [LootStack]) -> u32 {
+        let cap: u64 = out.len()
+        let copied: Vec<LootStack> = std.sync.Shared.with_mutex<SimState, Vec<LootStack>>(s, |mut st: SimState| -> Vec<LootStack> {
+            let res: Vec<LootStack> = Vec.new<LootStack>()
+            if st.block_ops.loot_ctx.is_none() { return res }
+            let n: u64 = if st.block_ops.loot_stacks.len() < cap { st.block_ops.loot_stacks.len() } else { cap }
+            let i: u64 = 0u64
+            while i < n {
+                res.push(st.block_ops.loot_stacks[i])
+                i += 1u64
+            }
+            res
+        })
+        let i: u64 = 0u64
+        while i < copied.len() {
+            out[i] = copied[i]
+            i += 1u64
+        }
+        copied.len().to_u32()
+    }
+    fn loot_edit(edit: LootEdit) -> bool {
+        if !loot_edit_is_valid(edit) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if st.block_ops.loot_ctx.is_none() || st.block_ops.loot_edits.len() >= LOOT_MAX_EDITS {
+                return false
+            }
+            st.block_ops.loot_edits.push(edit)
+            true
+        })
+    }
 
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {
@@ -6821,6 +6930,39 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 }
             },
         )
+        sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn tag_ids(kind: u8, mut out: [u8]) -> i64 {
+        if kind >= TAG_KIND_COUNT { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
+            let data: Vec<u8> = sim_format_tag_lines_locked(st, kind, .None)
+            sim_stage_bytes(data.view_of(), cap)
+        })
+        sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn tag_name(kind: u8, tag_hash: u64, mut out: [u8]) -> i64 {
+        if kind >= TAG_KIND_COUNT || tag_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
+            let i: u64 = 0u64
+            while i < st.block_ops.named_tags.len() {
+                if st.block_ops.named_tags[i].kind == kind && st.block_ops.named_tags[i].tag_hash == tag_hash {
+                    return sim_stage_bytes(st.block_ops.named_tags[i].name, cap)
+                }
+                i += 1u64
+            }
+            SimBytesBuf.Missing
+        })
+        sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64 {
+        if kind >= TAG_KIND_COUNT || entry_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
+            let data: Vec<u8> = sim_format_tag_lines_locked(st, kind, .Some(entry_hash))
+            sim_stage_bytes(data.view_of(), cap)
+        })
         sim_finish_bytes_i64(move staged, mut out)
     }
 
@@ -8957,6 +9099,7 @@ pub fn sim_set_monotonic_step_ns(s: std.sync.Shared<std.sync.Mutex<SimState>>, s
 pub fn sim_set_event_context(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: EventContext) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.current_event = ev
+        st.block_ops.event_hit = .None
     })
 }
 

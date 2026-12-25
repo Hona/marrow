@@ -253,7 +253,15 @@ priv fn rt_mtag_has_kind(raw: [u8], kind_code: u64, tag_hash: u64, entry_hash: u
     }
     let mem_base: u64 = RT_MTAG_HEADER_BYTES + tag_n * RT_MTAG_DEF_BYTES
     let rem: u64 = n - mem_base
-    if mem_n > rem / 8u64 || mem_n * 8u64 != rem {
+    if mem_n > rem / 8u64 {
+        return false
+    }
+    let mflags: u32 = std.bytes.load_u32_le(raw, 40u64)
+    if (mflags & RT_MTAG_FLAG_NAMES) == 0u32 {
+        if mem_n * 8u64 != rem {
+            return false
+        }
+    } else if tag_n > (rem - mem_n * 8u64) / 8u64 {
         return false
     }
     let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
@@ -5398,6 +5406,54 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_can_eat(mut b_sl[0u64], player_id, ignore_hunger)
     }
+    fn block_plant_info(state_id: u32) -> Option<marrow.BlockPlantInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_plant_info(b_sl[0u64], state_id)
+    }
+    fn block_meta(state_id: u32) -> Option<marrow.BlockMeta> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_meta(b_sl[0u64], state_id)
+    }
+    fn block_class_name(state_id: u32, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_class_name(b_sl[0u64], state_id, mut out)
+    }
+    fn item_to_block(item_hash: u64) -> Option<u32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_to_block(b_sl[0u64], item_hash)
+    }
+    fn block_to_item(state_id: u32) -> u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_to_item(b_sl[0u64], state_id)
+    }
+    fn block_tool_check(player_id: u32, slot: u32, state_id: u32) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_tool_check(mut b_sl[0u64], player_id, slot, state_id)
+    }
+    fn break_progress() -> Option<(i32, i32, i32, f32)> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_break_progress(mut b_sl[0u64])
+    }
+    fn block_placement_state(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8, hit_x: f32, hit_y: f32, hit_z: f32, item_hash: u64) -> Option<u32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_placement_state(b_sl[0u64], player_id, dim, x, y, z, face, hit_x, hit_y, hit_z, item_hash)
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -6658,6 +6714,36 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_spawn_xp_orb(mut b_sl[0u64], dim, pos, amount)
+    }
+    fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_drop_block_loot(mut b_sl[0u64], dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags)
+    }
+    fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_place_block_as(mut b_sl[0u64], player_id, dim, x, y, z, state_id, item_hash)
+    }
+    fn loot_info() -> Option<marrow.LootContextInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_loot_info(b_sl[0u64])
+    }
+    fn loot_stacks(mut out: [marrow.LootStack]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_loot_stacks(b_sl[0u64], mut out)
+    }
+    fn loot_edit(edit: marrow.LootEdit) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_loot_edit(mut b_sl[0u64], edit)
     }
 }
 

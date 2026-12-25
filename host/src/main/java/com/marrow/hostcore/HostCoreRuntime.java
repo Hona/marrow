@@ -391,6 +391,21 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MBF1} v1 block-state registry region. */
     public static final String CFG_BLOCK_FACTS_REGION = "marrow.block_facts_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MBX1} v1 extended block metadata region. */
+    public static final String CFG_BLOCK_EXTRA_REGION = "marrow.block_extra_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 16-byte {@code EventHit} mailbox region. */
+    public static final String CFG_EVENT_HIT_REGION = "marrow.event_hit_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 16 KiB {@code MLM1} v1 loot-modify mailbox region. */
+    public static final String CFG_LOOT_MAILBOX_REGION = "marrow.loot_mailbox_region";
+
+    /** {@code MTAG} v1 header flag indicating a contiguous UTF-8 tag-name trailer after {@code members}. */
+    public static final int MTAG_FLAG_NAMES = 1 << 3;
+
+    /** Immutable staged block-local fractional hit coordinate snapshot for {@code Core.event_hit()}. */
+    public record EventHitSnapshot(float hitX, float hitY, float hitZ, boolean inside) {}
+
     /** Native config key carrying {@code "<addr>:<len>"} of the retained client-only {@code MBA1} v1 block-appearance region. */
     public static final String CFG_BLOCK_APPEARANCE_REGION = "marrow.block_appearance_region";
 
@@ -652,7 +667,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0xFCFF118FD76C8DA1L;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0x515D98B858FDC86DL;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -1014,6 +1029,7 @@ public final class HostCoreRuntime {
     private final Object worldMetaLock = new Object();
     private volatile long worldMetaClearSeq;
     private final byte[] blockAcksScratch = new byte[WorldMetaCodec.BLOCK_ACKS_SET_BYTES];
+    private final byte[] breakProgressScratch = new byte[WorldMetaCodec.BREAK_PROGRESS_SET_BYTES];
     private final Object hudMsgSeqLock = new Object();
     private long hudMsgSeq;
     private byte[] hudMsgScratch;
@@ -1029,6 +1045,13 @@ public final class HostCoreRuntime {
     private int blockStatesPublishedLen;
     private boolean blockStatesPublished;
     private final RetainedRegion blockFactsRegion = new RetainedRegion(CFG_BLOCK_FACTS_REGION, "BLOCK_FACTS");
+    private final RetainedRegion blockExtraRegion = new RetainedRegion(CFG_BLOCK_EXTRA_REGION, "BLOCK_EXTRA");
+    private final RetainedRegion eventHitRegion = new RetainedRegion(CFG_EVENT_HIT_REGION, "EVENT_HIT");
+    private final RetainedRegion lootMailboxRegion = new RetainedRegion(CFG_LOOT_MAILBOX_REGION, "LOOT_MAILBOX");
+    private final ThreadLocal<EventHitSnapshot> pendingEventHit = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> inHostCall = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private final ThreadLocal<java.util.ArrayDeque<Runnable>> deferredPostDispatch =
+        ThreadLocal.withInitial(java.util.ArrayDeque::new);
     private final RetainedRegion blockAppearanceRegion = new RetainedRegion(CFG_BLOCK_APPEARANCE_REGION, "BLOCK_APPEARANCE");
     private final RetainedRegion biomeTintsRegion = new RetainedRegion(CFG_BIOME_TINTS_REGION, "BIOME_TINTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
@@ -1654,7 +1677,8 @@ public final class HostCoreRuntime {
             int mods = WorldEventGate.packInteractMods(face, handOrdinal, sneaking);
             if (eventKind == HostAbi.EV_BLOCK_BREAK
                 || eventKind == HostAbi.EV_BLOCK_PLACE
-                || eventKind == HostAbi.EV_BLOCK_INTERACT) {
+                || eventKind == HostAbi.EV_BLOCK_INTERACT
+                || eventKind == HostAbi.EV_BLOCK_ATTACK) {
                 if ((eventFlags & WorldEventGate.EV_FLAG_CREATIVE) != 0) {
                     interactFlags |= WorldEventGate.EV_FLAG_CREATIVE;
                     mods |= EV_MOD_CREATIVE;
@@ -1687,6 +1711,7 @@ public final class HostCoreRuntime {
             if (hookBit != 0L) {
                 boolean carryStackMeta = eventKind == HostAbi.EV_BLOCK_PLACE
                     || eventKind == HostAbi.EV_BLOCK_INTERACT
+                    || eventKind == HostAbi.EV_BLOCK_ATTACK
                     || eventKind == HostAbi.EV_BLOCK_BREAK;
                 int stackMetaId = carryStackMeta ? resolveHeldStackMeta(heldStack) : 0;
                 long heldItemHash = carryStackMeta ? resolveHeldItemHash(heldStack) : 0L;
@@ -1714,7 +1739,15 @@ public final class HostCoreRuntime {
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, stackMetaId);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, stateMeta & 0x0FFF);
                         }
-                        out = dispatchIfActive(hookBit);
+                        boolean wantHit = eventKind == HostAbi.EV_BLOCK_INTERACT || eventKind == HostAbi.EV_BLOCK_ATTACK;
+                        byte[] prevHitBytes = wantHit ? writeEventHitMailboxLocked(pendingEventHit.get()) : null;
+                        try {
+                            out = dispatchIfActive(hookBit);
+                        } finally {
+                            if (prevHitBytes != null) {
+                                restoreEventHitMailboxLocked(prevHitBytes);
+                            }
+                        }
                     } finally {
                         if (carryStackMeta) {
                             hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 0);
@@ -1994,11 +2027,15 @@ public final class HostCoreRuntime {
         if (h == null) {
             return -1;
         }
+        Boolean prev = inHostCall.get();
+        inHostCall.set(Boolean.TRUE);
         try {
             return h.onHostSyncCall(op, in, inLen, out, outCap);
         } catch (Throwable t) {
             diagRing.error("HOST_SYNC_CALL_FAIL", "Host sync call op=" + op + " failed: " + t);
             return -1;
+        } finally {
+            inHostCall.set(prev);
         }
     }
 
@@ -5061,6 +5098,14 @@ public final class HostCoreRuntime {
         Object heldStack,
         int extraFlags
     ) {
+        if (!isClientSide && isInHostCall()) {
+            final long explicitHash = pendingBlockEventHash.get()[0];
+            deferPostDispatch(() -> onBlockEvent(
+                false, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+                x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags, explicitHash
+            ));
+            return 0;
+        }
         return worldEventGate.fireAt(
             blockEventSink,
             blockDefIdResolver,
@@ -5612,6 +5657,9 @@ public final class HostCoreRuntime {
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
+        blockExtraRegion.clearOnShutdown();
+        eventHitRegion.clearOnShutdown();
+        lootMailboxRegion.clearOnShutdown();
         blockAppearanceRegion.clearOnShutdown();
         biomeTintsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
@@ -5930,7 +5978,9 @@ public final class HostCoreRuntime {
             }
             return 0;
         }
-        return dispatch(hookBit);
+        int out = dispatch(hookBit);
+        drainDeferredPostDispatch();
+        return out;
     }
 
     /**
@@ -7322,6 +7372,31 @@ public final class HostCoreRuntime {
         boolean creative,
         long targetBlockHash
     ) {
+        return dispatchItemAction(
+            playerEntityId, dimId, x, y, z, face, blockStateId, handOrdinal, sneaking,
+            heldItemHash, count, heldStack, inAir, creative, targetBlockHash, 0
+        );
+    }
+
+    /** Overload of {@link #dispatchItemAction} accepting extra flags (such as {@link WorldEventGate#EV_FLAG_USE_FIRST}). */
+    public boolean dispatchItemAction(
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        int blockStateId,
+        int handOrdinal,
+        boolean sneaking,
+        long heldItemHash,
+        int count,
+        Object heldStack,
+        boolean inAir,
+        boolean creative,
+        long targetBlockHash,
+        int extraFlags
+    ) {
         if (shutdownDone) {
             return false;
         }
@@ -7333,7 +7408,8 @@ public final class HostCoreRuntime {
         }
         int interactFlags = (sneaking ? WorldEventGate.EV_FLAG_SNEAKING : 0)
             | ((handOrdinal & 1) != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0)
-            | (creative ? WorldEventGate.EV_FLAG_CREATIVE : 0);
+            | (creative ? WorldEventGate.EV_FLAG_CREATIVE : 0)
+            | (extraFlags & WorldEventGate.EV_FLAG_USE_FIRST);
         int metaId = resolveHeldStackMeta(heldStack);
         long pos64 = inAir ? 0L : WorldEventGate.packBlockPos(x, y, z);
         int clampedFace = (!inAir && face >= 0 && face <= 5) ? face : -1;
@@ -7369,7 +7445,14 @@ public final class HostCoreRuntime {
                     playerEntityId, heldItemHash, pos64, clampedFace, interactFlags, count, metaId,
                     inAir ? 0L : targetBlockHash
                 );
-                out = dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+                byte[] prevHitBytes = writeEventHitMailboxLocked(inAir ? null : pendingEventHit.get());
+                try {
+                    out = dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+                } finally {
+                    if (prevHitBytes != null) {
+                        restoreEventHitMailboxLocked(prevHitBytes);
+                    }
+                }
             } finally {
                 pendingItemActionSnapshot.remove();
                 clearUntargetedItemActionMailboxLocked(frame);
@@ -7597,7 +7680,7 @@ public final class HostCoreRuntime {
             return;
         }
         int clampedFace = (face >= 0 && face <= 5) ? face : -1;
-        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE | EV_FLAG_ITEM_USE_MASK);
+        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE | EV_FLAG_ITEM_USE_MASK | WorldEventGate.EV_FLAG_USE_FIRST);
         pendingItemActionSnapshot.set(new ItemActionSnapshot(
             actorId, itemHash, pos64, clampedFace, clampedFlags, Math.max(0, count), metaId, targetBlockHash
         ));
@@ -8241,6 +8324,7 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_PLAYER_XP:
                 case HostAbi.CMD_SERVER_SOUND:
                 case HostAbi.CMD_PLAYER_OP:
+                case HostAbi.CMD_DROP_BLOCK_LOOT:
                     diagRing.warn(
                         "CMD_WRONG_DOMAIN",
                         "Server-only opcode=" + opcode + " arrived on clientCmd ring"
@@ -10435,7 +10519,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_PLAYER_OP;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_DROP_BLOCK_LOOT;
     }
 
     /** Returns the canonical {@code CMD_*} name for a {@link HostAbi} command opcode, or {@code "CMD_UNKNOWN"}. */
@@ -10486,6 +10570,7 @@ public final class HostCoreRuntime {
             case HostAbi.CMD_PLAYER_XP -> "CMD_PLAYER_XP";
             case HostAbi.CMD_SERVER_SOUND -> "CMD_SERVER_SOUND";
             case HostAbi.CMD_PLAYER_OP -> "CMD_PLAYER_OP";
+            case HostAbi.CMD_DROP_BLOCK_LOOT -> "CMD_DROP_BLOCK_LOOT";
             case HostAbi.CMD_WRAP -> "CMD_WRAP";
             default -> "CMD_UNKNOWN";
         };
@@ -10840,6 +10925,20 @@ public final class HostCoreRuntime {
                     return true;
                 }
                 return false;
+            }
+        }
+        return false;
+    }
+
+    /** Returns {@code true} when an active player-destroy scope on the current thread matches {@code (level, pos64)}. */
+    public boolean isInPlayerDestroyScope(Object level, long pos64) {
+        if (level == null) {
+            return false;
+        }
+        DestroyDropGuard g = destroyDropGuard.get();
+        for (int i = g.depth - 1; i >= 0; i--) {
+            if (g.levels[i] == level && g.pos64s[i] == pos64) {
+                return true;
             }
         }
         return false;
@@ -12607,6 +12706,31 @@ public final class HostCoreRuntime {
         }
     }
 
+    /** Enqueues {@code MWM1_OP_BREAK_PROGRESS_SET} on {@value #CFG_WORLD_META_RING} (client-only). */
+    public boolean publishBreakProgress(boolean active, int x, int y, int z, float progress) {
+        if (shutdownDone || !isBlockAckMirrorActive()) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            int len = WorldMetaCodec.encodeBreakProgressSet(breakProgressScratch, 0, active, x, y, z, progress);
+            return len > 0 && worldMetaMirror.push(breakProgressScratch, 0, len);
+        }
+    }
+
+    /** Clears mirrored client mining progress when {@value #CFG_WORLD_META_RING} is already allocated. */
+    public boolean clearBreakProgressMirror() {
+        if (shutdownDone || isDedicatedServer()) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            if (!worldMetaMirror.isAllocated()) {
+                return true;
+            }
+            int len = WorldMetaCodec.encodeBreakProgressSet(breakProgressScratch, 0, false, 0, 0, 0, 0.0f);
+            return len > 0 && worldMetaMirror.push(breakProgressScratch, 0, len);
+        }
+    }
+
     /**
      * Enqueues {@code OP_BLOCK_ACKS_SET(0, 0)} on {@value #CFG_WORLD_META_RING} when the ring is
      * already allocated, without wiping mirrored {@code WorldInfo} or signs (for example on a
@@ -13433,6 +13557,148 @@ public final class HostCoreRuntime {
         return blockFactsRegion.publish(mbf1Bytes, BlockFactsCodec.MBF1_HEADER_BYTES, BlockFactsCodec.MBF1_MAX_BYTES);
     }
 
+    /** Publishes a validated {@code MBX1} v1 extended block metadata snapshot under {@value #CFG_BLOCK_EXTRA_REGION}. */
+    public boolean publishBlockExtraRegion(byte[] mbx1Bytes) {
+        if (shutdownDone || !HostCallCodec.hasValidMbx1Header(mbx1Bytes)) {
+            return false;
+        }
+        return blockExtraRegion.publish(mbx1Bytes, HostCallCodec.MBX1_HEADER_BYTES, HostCallCodec.MBX1_MAX_BYTES);
+    }
+
+    /** Stages a block-local fractional hit coordinate on the calling thread; restore via {@link #popEventHit}. */
+    public EventHitSnapshot pushEventHit(float hitX, float hitY, float hitZ, boolean inside) {
+        EventHitSnapshot prev = pendingEventHit.get();
+        pendingEventHit.set(new EventHitSnapshot(hitX, hitY, hitZ, inside));
+        return prev;
+    }
+
+    /** Restores the prior thread-local {@link EventHitSnapshot} returned by {@link #pushEventHit}. */
+    public void popEventHit(EventHitSnapshot prev) {
+        if (prev == null) {
+            pendingEventHit.remove();
+        } else {
+            pendingEventHit.set(prev);
+        }
+    }
+
+    private OffHeapRegion ensureEventHitRegion() {
+        OffHeapRegion existing = eventHitRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!eventHitRegion.publish(
+            new byte[HostCallCodec.EVENT_HIT_MAILBOX_BYTES],
+            HostCallCodec.EVENT_HIT_MAILBOX_BYTES,
+            HostCallCodec.EVENT_HIT_MAILBOX_BYTES
+        )) {
+            return null;
+        }
+        return eventHitRegion.current();
+    }
+
+    private byte[] writeEventHitMailboxLocked(EventHitSnapshot snap) {
+        OffHeapRegion reg = snap != null ? ensureEventHitRegion() : eventHitRegion.current();
+        if (reg == null) {
+            return null;
+        }
+        byte[] prev = new byte[HostCallCodec.EVENT_HIT_MAILBOX_BYTES];
+        for (int i = 0; i < prev.length; i++) {
+            prev[i] = reg.getByte(i);
+        }
+        if (snap != null) {
+            reg.putFloat(0L, snap.hitX());
+            reg.putFloat(4L, snap.hitY());
+            reg.putFloat(8L, snap.hitZ());
+            reg.putByte(12L, snap.inside() ? (byte) 1 : (byte) 0);
+            reg.putByte(13L, (byte) 1);
+            reg.putShort(14L, (short) 0);
+        } else {
+            reg.putByte(13L, (byte) 0);
+        }
+        return prev;
+    }
+
+    private void restoreEventHitMailboxLocked(byte[] prev) {
+        OffHeapRegion reg = eventHitRegion.current();
+        if (reg == null || prev == null) {
+            return;
+        }
+        for (int i = 0; i < prev.length; i++) {
+            reg.putByte(i, prev[i]);
+        }
+    }
+
+    /** Returns {@code true} while the calling thread is executing inside a synchronous {@code host_call} upcall. */
+    public boolean isInHostCall() {
+        return Boolean.TRUE.equals(inHostCall.get());
+    }
+
+    /** Queues {@code task} to run on the calling thread immediately after the active {@code dispatchIfActive} returns. */
+    public void deferPostDispatch(Runnable task) {
+        if (task != null && !shutdownDone) {
+            deferredPostDispatch.get().addLast(task);
+        }
+    }
+
+    private void drainDeferredPostDispatch() {
+        if (isInHostCall()) {
+            return;
+        }
+        java.util.ArrayDeque<Runnable> q = deferredPostDispatch.get();
+        if (q.isEmpty()) {
+            return;
+        }
+        int guard = 0;
+        while (!q.isEmpty() && guard++ < 256 && !shutdownDone) {
+            Runnable r = q.pollFirst();
+            try {
+                r.run();
+            } catch (Throwable t) {
+                diagRing.warn("DEFERRED_EVENT_FAIL", "Deferred post-dispatch task threw: " + t);
+            }
+        }
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_LOOT_MODIFY} using the reusable {@code MLM1} v1 mailbox
+     * and returns all queued {@link HostCallCodec.LootEditEntry} edits in submission order.
+     */
+    public List<HostCallCodec.LootEditEntry> dispatchLootModify(
+        HostCallCodec.LootContextHeader hdr,
+        List<HostCallCodec.LootStackEntry> stacks
+    ) {
+        if (shutdownDone || hdr == null || (activeHooksMask & HostAbi.HOOK_LOOT_MODIFY) == 0L || isInHostCall()) {
+            return List.of();
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        synchronized (eventContextLock) {
+            OffHeapRegion reg = lootMailboxRegion.current();
+            if (reg == null) {
+                if (!lootMailboxRegion.publish(
+                    new byte[HostCallCodec.LOOT_MAILBOX_BYTES],
+                    HostCallCodec.LOOT_MAILBOX_BYTES,
+                    HostCallCodec.LOOT_MAILBOX_BYTES
+                )) {
+                    return List.of();
+                }
+                reg = lootMailboxRegion.current();
+                if (reg == null) {
+                    return List.of();
+                }
+            }
+            HostCallCodec.writeLootMailbox(reg, hdr, stacks);
+            try {
+                dispatchIfActive(HostAbi.HOOK_LOOT_MODIFY);
+                return HostCallCodec.readLootEdits(reg);
+            } finally {
+                reg.putInt(0L, 0);
+                reg.putInt(HostCallCodec.MLM1_EDIT_COUNT_OFF, 0);
+            }
+        }
+    }
+
     /**
      * Copies a validated {@code MBA1} v1 client-only block-appearance snapshot into a retained
      * off-heap region and publishes {@code "<addr>:<len>"} under
@@ -14150,6 +14416,22 @@ public final class HostCoreRuntime {
         Map<Long, long[]> entityTypeTags,
         Map<Long, long[]> biomeTags
     ) {
+        return encodeMtagV1Named(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags, null);
+    }
+
+    /**
+     * Encodes all 5 standard tag registry kinds into {@code MTAG} v1 CSR format, appending the
+     * {@link #MTAG_FLAG_NAMES} contiguous UTF-8 tag-name trailer whenever {@code tagNames} is
+     * non-empty and matches at least one encoded tag key.
+     */
+    public static byte[] encodeMtagV1Named(
+        Map<Long, long[]> blockTags,
+        Map<Long, long[]> itemTags,
+        Map<Long, long[]> fluidTags,
+        Map<Long, long[]> entityTypeTags,
+        Map<Long, long[]> biomeTags,
+        Map<Long, String> tagNames
+    ) {
         List<Map<Long, long[]>> kinds = Arrays.asList(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags);
         int[] kindOffs = new int[6];
         List<Long> allTagKeys = new ArrayList<Long>();
@@ -14201,7 +14483,23 @@ public final class HostCoreRuntime {
         int tagN = allTagKeys.size();
         kindOffs[5] = tagN;
         int memN = allMembers.size();
-        byte[] out = new byte[MTAG_V1_HEADER_BYTES + tagN * MTAG_V1_DEF_BYTES + memN * 8];
+        byte[][] nameBytes = null;
+        int namePoolLen = 0;
+        boolean hasNames = false;
+        if (tagNames != null && !tagNames.isEmpty() && tagN > 0) {
+            nameBytes = new byte[tagN][];
+            for (int i = 0; i < tagN; i++) {
+                String nm = tagNames.get(allTagKeys.get(i));
+                if (nm != null && !nm.isEmpty() && nm.indexOf(0) < 0 && nm.indexOf('\n') < 0 && nm.indexOf('\r') < 0) {
+                    byte[] utf8 = nm.getBytes(StandardCharsets.UTF_8);
+                    nameBytes[i] = utf8;
+                    namePoolLen += utf8.length;
+                    hasNames = true;
+                }
+            }
+        }
+        int trailer = hasNames ? (tagN * 8 + namePoolLen) : 0;
+        byte[] out = new byte[MTAG_V1_HEADER_BYTES + tagN * MTAG_V1_DEF_BYTES + memN * 8 + trailer];
         int p = 0;
         Xxh64.putLe32(out, p, MTAG_V1_MAGIC); p += 4;
         Xxh64.putLe32(out, p, MTAG_V1_VERSION); p += 4;
@@ -14210,7 +14508,7 @@ public final class HostCoreRuntime {
         for (int k = 0; k < 6; k++) {
             Xxh64.putLe32(out, p, kindOffs[k]); p += 4;
         }
-        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, hasNames ? MTAG_FLAG_NAMES : 0); p += 4;
         Xxh64.putLe32(out, p, 0); p += 4;
         for (int i = 0; i < tagN; i++) {
             putLe64(out, p, allTagKeys.get(i).longValue()); p += 8;
@@ -14219,6 +14517,22 @@ public final class HostCoreRuntime {
         }
         for (int i = 0; i < memN; i++) {
             putLe64(out, p, allMembers.get(i).longValue()); p += 8;
+        }
+        if (hasNames) {
+            int curOff = 0;
+            for (int i = 0; i < tagN; i++) {
+                int len = nameBytes[i] != null ? nameBytes[i].length : 0;
+                Xxh64.putLe32(out, p, curOff); p += 4;
+                Xxh64.putLe32(out, p, len); p += 4;
+                curOff += len;
+            }
+            for (int i = 0; i < tagN; i++) {
+                byte[] nb = nameBytes[i];
+                if (nb != null && nb.length > 0) {
+                    System.arraycopy(nb, 0, out, p, nb.length);
+                    p += nb.length;
+                }
+            }
         }
         return out;
     }

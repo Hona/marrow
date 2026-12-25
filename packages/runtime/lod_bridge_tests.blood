@@ -150,7 +150,7 @@ test "issue_359_vtable_dispatch_streaming_wrap_and_server_denial" {
     provide { sys.SysC, RtC } {
         assert svc_max_in_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_LOD_UPSERT)
             == SVC_MAX_IN_BYTES + marrow.LOD_UPSERT_HDR_WIRE_BYTES.to_u32()
-        assert wire.ABI_SCHEMA_HASH == 0xFCFF_118F_D76C_8DA1u64
+        assert wire.ABI_SCHEMA_HASH == 0x515D_98B8_58FD_C86Du64
 
         // 16 KiB ring to test > 4 KiB streaming copy AND wraparound.
         let cmd_cap: u64 = 16384u64

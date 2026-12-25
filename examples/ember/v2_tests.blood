@@ -76,6 +76,7 @@ priv layer EmberDropHandleCore: marrow.Core {
     fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
     fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
     fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
+    fn event_hit() -> Option<marrow.EventHit> { .None }
 }
 
 test "ember_v2_color_command_parser_and_save_persistence" {
@@ -3370,6 +3371,11 @@ priv layer V2tGatedCloseWorldWrite(
     fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_data_set(entity, data) } }
     fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_add_xp_levels(player_id, delta_levels) } }
     fn spawn_xp_orb(dim: i32, pos: marrow.Vec3d, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.spawn_xp_orb(dim, pos, amount) } }
+    fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.drop_block_loot(dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags) } }
+    fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.place_block_as(player_id, dim, x, y, z, state_id, item_hash) } }
+    fn loot_info() -> Option<marrow.LootContextInfo> { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_info() } }
+    fn loot_stacks(mut out: [marrow.LootStack]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_stacks(mut out) } }
+    fn loot_edit(edit: marrow.LootEdit) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_edit(edit) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {

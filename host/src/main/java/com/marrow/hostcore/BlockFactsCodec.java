@@ -56,6 +56,14 @@ public final class BlockFactsCodec {
     public static final int BLOCK_NEEDS_TOOL = 128;
     /** {@code BlockFacts.flags} bit 8: collision or outline shape varies by position, neighbors, or context. */
     public static final int BLOCK_SHAPE_VARIES = 256;
+    /** {@code BlockFacts.flags} bit 9: state contains any non-empty fluid (including modded fluids). */
+    public static final int BLOCK_FLUID_ANY = 512;
+    /** {@code BlockFacts.flags} bit 10: block is an {@code InfestedBlock}. */
+    public static final int BLOCK_INFESTED = 1024;
+    /** {@code BlockFacts.flags} bit 11: block is a {@code CropBlock}. */
+    public static final int BLOCK_CROP = 2048;
+    /** {@code BlockFacts.flags} bit 12: block implements {@code BonemealableBlock}. */
+    public static final int BLOCK_BONEMEALABLE = 4096;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
 
