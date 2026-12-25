@@ -95,6 +95,7 @@ public final class VirtualPackV2Test {
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
             testIssue725MtagSlot10AndMalformedMcntSourceLabels();
             testIssue815BiomeAmbientParticles();
+            testIssue897InlineMarrowPlacementModifiers();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -10684,6 +10685,334 @@ public final class VirtualPackV2Test {
         }
         System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
         return mcnt;
+    }
+
+    private static void testIssue897InlineMarrowPlacementModifiers() {
+        String cfgCond = "{\"type\":\"marrow:config_condition\",\"config_key\":\"testgen.swamp_trees\","
+            + "\"config_default\":true,\"invert\":false}";
+        String cfgCondMin = "{\"type\":\"marrow:config_condition\",\"config_key\":\"testgen.flag\"}";
+        String noiseSlope = "{\"type\":\"marrow:noise_slope\",\"heightmap\":\"MOTION_BLOCKING_NO_LEAVES\","
+            + "\"min_slope\":0,\"max_slope\":3,\"offset\":2}";
+        String noiseSlopeMin = "{\"type\":\"marrow:noise_slope\"}";
+        String randSel = "{\"type\":\"minecraft:randomly_selected\",\"placements\":[" + cfgCond + "," + noiseSlope + "]}";
+        String nestedRandSel = "{\"type\":\"minecraft:randomly_selected\",\"placements\":[" + randSel + "]}";
+
+        // Valid 26.4.1 inline PlacedFeature placement lists across worldgen/feature, placed_feature, and biome.
+        String seqFeat = "{\"type\":\"minecraft:sequence\",\"features\":["
+            + "{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "," + noiseSlope + "]}]}";
+        String seqCompactFeat = "{\"type\":\"minecraft:sequence\",\"features\":"
+            + "{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCondMin + "]}}";
+        String simpleRandFeat = "{\"type\":\"minecraft:simple_random_selector\",\"features\":["
+            + "{\"feature\":{\"type\":\"marrow:feature\",\"id\":\"testgen:willow\",\"variant\":1},"
+            + "\"placement\":[" + cfgCond + ",{\"type\":\"minecraft:biome\"}]}]}";
+        String randSelFeat = "{\"type\":\"minecraft:random_selector\","
+            + "\"default\":{\"feature\":\"minecraft:oak\",\"placement\":[" + noiseSlopeMin + "]},"
+            + "\"features\":[{\"chance\":0.25,\"feature\":{\"feature\":\"minecraft:birch\","
+            + "\"placement\":[" + cfgCond + "]}}]}";
+        String weightedFeat = "{\"type\":\"minecraft:weighted_random_selector\",\"features\":["
+            + "{\"weight\":3,\"data\":{\"feature\":{\"type\":\"minecraft:no_op\"},"
+            + "\"placement\":[" + cfgCond + "," + noiseSlope + "]}}]}";
+        String randBoolFeat = "{\"type\":\"minecraft:random_boolean_selector\","
+            + "\"feature_true\":{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "]},"
+            + "\"feature_false\":{\"feature\":\"minecraft:birch\",\"placement\":[" + noiseSlope + "]}}";
+        String overlayNestedFeat = "{\"type\":\"minecraft:overlay\",\"features\":["
+            + "{\"feature\":{\"type\":\"minecraft:sequence\",\"features\":["
+            + "{\"feature\":\"minecraft:oak\",\"placement\":[" + nestedRandSel + "]}]},"
+            + "\"placement\":[" + randSel + "]}]}";
+        String vegPatchFeat = "{\"type\":\"minecraft:vegetation_patch\",\"depth\":1,"
+            + "\"extra_bottom_block_chance\":0.0,\"extra_edge_column_chance\":0.3,"
+            + "\"ground_state\":{\"id\":\"minecraft:moss_block\"},\"replaceable\":\"#minecraft:moss_replaceable\","
+            + "\"surface\":\"floor\",\"vegetation_chance\":0.8,\"vertical_range\":5,\"xz_radius\":4,"
+            + "\"vegetation_feature\":{\"feature\":\"minecraft:oak\",\"placement\":[" + noiseSlope + "]}}";
+        String rootSysFeat = "{\"type\":\"minecraft:root_system\","
+            + "\"feature\":{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "]}}";
+        String pillarFeat = "{\"type\":\"minecraft:single_block_pillar\","
+            + "\"cap_feature\":{\"feature\":\"minecraft:oak\",\"placement\":[" + noiseSlope + "]}}";
+        String templateOpaqueNbt = "{\"type\":\"minecraft:template\",\"processors\":{\"processors\":["
+            + "{\"processor_type\":\"minecraft:rule\",\"rules\":[{\"block_entity_modifier\":{"
+            + "\"data\":{\"placement\":[{\"type\":\"marrow:noise_slope\",\"offset\":99}]},"
+            + "\"type\":\"minecraft:append_static\"}}]}]},"
+            + "\"templates\":[{\"data\":{\"id\":\"minecraft:desert_well/well\"},\"weight\":1}]}";
+
+        String pfRefSeq = "{\"feature\":\"testgen:vanilla_changes/swamp_trees\","
+            + "\"placement\":[{\"type\":\"minecraft:biome\"}]}";
+        String pfTopLevel = "{\"feature\":\"minecraft:ore_iron\","
+            + "\"placement\":[" + cfgCond + "," + noiseSlope + "," + randSel + "]}";
+        String pfInlineSeq = "{\"feature\":" + seqFeat + ",\"placement\":[" + noiseSlopeMin + "]}";
+        String pfInlineWeighted = "{\"feature\":" + weightedFeat + ",\"placement\":[]}";
+        String pfRefLayer1 = "{\"feature\":\"testgen:layer_seq\",\"placement\":[]}";
+
+        String biomeTail = ",\"carvers\":[],\"downfall\":0.5,\"effects\":{\"water_color\":\"#3f76e4\"},"
+            + "\"has_precipitation\":true,\"temperature\":0.8}";
+        String biomeInline = "{\"features\":[[],[{\"feature\":\"minecraft:oak\",\"placement\":["
+            + cfgCond + "," + noiseSlope + "," + randSel + "]}]]" + biomeTail;
+        String biomeInlineNested = "{\"features\":[[{\"feature\":" + seqFeat + ",\"placement\":[]}]]" + biomeTail;
+
+        String[][] goodLayer0 = new String[][] {
+            { "data/testgen/worldgen/feature/vanilla_changes/swamp_trees.json", seqFeat },
+            { "data/testgen/worldgen/feature/seq_compact.json", seqCompactFeat },
+            { "data/testgen/worldgen/feature/simple_rand.json", simpleRandFeat },
+            { "data/testgen/worldgen/feature/rand_sel.json", randSelFeat },
+            { "data/testgen/worldgen/feature/weighted.json", weightedFeat },
+            { "data/testgen/worldgen/feature/rand_bool.json", randBoolFeat },
+            { "data/testgen/worldgen/feature/overlay_nested.json", overlayNestedFeat },
+            { "data/testgen/worldgen/feature/veg_patch.json", vegPatchFeat },
+            { "data/testgen/worldgen/feature/root_sys.json", rootSysFeat },
+            { "data/testgen/worldgen/feature/pillar.json", pillarFeat },
+            { "data/testgen/worldgen/feature/template_nbt.json", templateOpaqueNbt },
+            { "data/minecraft/worldgen/feature/trees_plains.json", randSelFeat },
+            { "data/testgen/worldgen/placed_feature/vanilla_changes/swamp_trees.json", pfRefSeq },
+            { "data/testgen/worldgen/placed_feature/top_level.json", pfTopLevel },
+            { "data/testgen/worldgen/placed_feature/inline_seq.json", pfInlineSeq },
+            { "data/testgen/worldgen/placed_feature/inline_weighted.json", pfInlineWeighted },
+            { "data/testgen/worldgen/placed_feature/ref_layer1.json", pfRefLayer1 },
+            { "data/testgen/worldgen/biome/inline_ok.json", biomeInline },
+            { "data/testgen/worldgen/biome/inline_nested_ok.json", biomeInlineNested }
+        };
+
+        // Invalid, misplaced, unknown, loader-namespaced, and legacy configured_feature cases.
+        String legacyCfgSeq = "{\"type\":\"minecraft:sequence\",\"config\":{\"features\":["
+            + "{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "]}]}}";
+        String legacyCfgOre = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,"
+            + "\"discard_chance_on_air_exposure\":0.0,\"targets\":[],"
+            + "\"extra\":{\"feature\":\"minecraft:oak\",\"placement\":[" + noiseSlope + "]}}}";
+        String[][] badLayer0 = new String[][] {
+            // Misplaced inside worldgen/feature.
+            { "data/testgen/worldgen/feature/root_cfg.json", cfgCond },
+            { "data/testgen/worldgen/feature/root_slope.json", noiseSlope },
+            { "data/testgen/worldgen/feature/root_placement_arr.json",
+                "{\"type\":\"minecraft:no_op\",\"placement\":[" + cfgCond + "]}" },
+            { "data/testgen/worldgen/feature/root_sys_bogus_placement.json",
+                "{\"type\":\"minecraft:root_system\",\"feature\":\"minecraft:oak\",\"placement\":[" + noiseSlope + "]}" },
+            { "data/testgen/worldgen/feature/nested_root_sys_bogus.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":{\"type\":\"minecraft:root_system\","
+                    + "\"feature\":\"minecraft:oak\",\"placement\":[" + noiseSlope + "]},\"placement\":[]}]}" },
+            { "data/testgen/worldgen/feature/as_inline_feature.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":" + cfgCond + ",\"placement\":[]}]}" },
+            { "data/testgen/worldgen/feature/in_features_arr.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[" + noiseSlope + "]}" },
+            { "data/testgen/worldgen/feature/non_array_placement.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\",\"placement\":" + cfgCond + "}]}" },
+            { "data/testgen/worldgen/feature/missing_feature_key.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"placement\":[" + cfgCond + "]}]}" },
+            { "data/testgen/worldgen/feature/null_feature_key.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":null,\"placement\":[" + cfgCond + "]}]}" },
+            { "data/testgen/worldgen/feature/nested_arr_placement.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\",\"placement\":[[" + cfgCond + "]]}]}" },
+            { "data/testgen/worldgen/feature/as_predicate.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\",\"placement\":["
+                    + "{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":" + cfgCond + "}]}]}" },
+            { "data/testgen/worldgen/feature/inside_predicate_pf.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\",\"placement\":["
+                    + "{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:true\","
+                    + "\"sub\":{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "]}}}]}]}" },
+            { "data/testgen/worldgen/feature/as_int_provider.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\",\"placement\":["
+                    + "{\"type\":\"minecraft:count\",\"count\":" + noiseSlope + "}]}]}" },
+            { "data/testgen/worldgen/feature/placements_wrong_parent.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\",\"placement\":["
+                    + "{\"type\":\"minecraft:count\",\"count\":1,\"placements\":[" + noiseSlope + "]}]}]}" },
+            { "data/testgen/worldgen/feature/placements_outside_placement.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placements\":[" + cfgCond + "]}]}" },
+            // Invalid codec fields on inline and top-level marrow placement modifiers.
+            { "data/testgen/worldgen/feature/bad_slope_offset_hi.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:noise_slope\",\"offset\":99}]}]}" },
+            { "data/testgen/worldgen/feature/bad_slope_offset_lo.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:noise_slope\",\"offset\":0}]}]}" },
+            { "data/testgen/worldgen/feature/bad_slope_range.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:noise_slope\",\"min_slope\":5,\"max_slope\":2}]}]}" },
+            { "data/testgen/worldgen/feature/bad_slope_hm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:noise_slope\",\"heightmap\":\"BOGUS\"}]}]}" },
+            { "data/testgen/worldgen/feature/bad_slope_hm_null.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:noise_slope\",\"heightmap\":null}]}]}" },
+            { "data/testgen/worldgen/feature/bad_cfg_missing_key.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:config_condition\"}]}]}" },
+            { "data/testgen/worldgen/feature/bad_cfg_empty_key.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:config_condition\",\"config_key\":\"\"}]}]}" },
+            { "data/testgen/worldgen/feature/bad_cfg_invert_type.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:config_condition\",\"config_key\":\"a.b\",\"invert\":\"yes\"}]}]}" },
+            { "data/testgen/worldgen/feature/bad_cfg_default_type.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:config_condition\",\"config_key\":\"a.b\",\"config_default\":1}]}]}" },
+            // Unknown and loader-namespaced placement modifiers in inline lists.
+            { "data/testgen/worldgen/feature/unknown_marrow_pm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:unknown_filter\"}]}]}" },
+            { "data/testgen/worldgen/feature/unknown_mod_pm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"testgen:custom_filter\"}]}]}" },
+            { "data/testgen/worldgen/feature/weighted_unknown_pm.json",
+                "{\"type\":\"minecraft:weighted_random_selector\",\"features\":[{\"weight\":1,"
+                    + "\"data\":{\"feature\":\"minecraft:oak\",\"placement\":[{\"type\":\"testgen:custom_filter\"}]}}]}" },
+            { "data/testgen/worldgen/feature/neoforge_pm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"neoforge:biome_filter\"}]}]}" },
+            { "data/testgen/worldgen/feature/forge_pm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"forge:biome_filter\"}]}]}" },
+            { "data/testgen/worldgen/feature/fabric_pm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"fabric:biome_filter\"}]}]}" },
+            { "data/testgen/worldgen/feature/quilt_pm.json",
+                "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"quilt:biome_filter\"}]}]}" },
+            // Misplaced / invalid inside worldgen/placed_feature (including transitive drop).
+            { "data/testgen/worldgen/placed_feature/as_feature.json",
+                "{\"feature\":" + cfgCond + ",\"placement\":[]}" },
+            { "data/testgen/worldgen/placed_feature/nested_as_feature.json",
+                "{\"feature\":{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":" + noiseSlope
+                    + ",\"placement\":[]}]},\"placement\":[]}" },
+            { "data/testgen/worldgen/placed_feature/inline_bad_slope.json",
+                "{\"feature\":{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                    + "\"placement\":[{\"type\":\"marrow:noise_slope\",\"offset\":99}]}]},\"placement\":[]}" },
+            { "data/testgen/worldgen/placed_feature/top_bad_slope_range.json",
+                "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"marrow:noise_slope\","
+                    + "\"min_slope\":10,\"max_slope\":3}]}" },
+            { "data/testgen/worldgen/placed_feature/top_placements_key.json",
+                "{\"feature\":\"minecraft:ore_iron\",\"placement\":[],\"placements\":[" + cfgCond + "]}" },
+            { "data/testgen/worldgen/placed_feature/ref_bad_feat.json",
+                "{\"feature\":\"testgen:bad_slope_offset_hi\",\"placement\":[]}" },
+            // Legacy worldgen/configured_feature remains excluded for 26.4.1-only marrow placement codecs.
+            { "data/testgen/worldgen/configured_feature/seq.json", legacyCfgSeq },
+            { "data/minecraft/worldgen/configured_feature/seq.json", legacyCfgSeq },
+            { "data/testgen/worldgen/configured_feature/ore_extra.json", legacyCfgOre },
+            // Misplaced / invalid inside worldgen/biome and unrelated registries.
+            { "data/testgen/worldgen/biome/root_cfg.json", cfgCond },
+            { "data/testgen/worldgen/biome/root_placement.json",
+                "{\"placement\":[" + cfgCond + "],\"features\":[]" + biomeTail },
+            { "data/testgen/worldgen/biome/in_attributes.json",
+                "{\"attributes\":{\"a\":{\"b\":{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond
+                    + "]}}},\"features\":[]" + biomeTail },
+            { "data/testgen/worldgen/biome/triple_nested_features.json",
+                "{\"features\":[[[{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "]}]]]" + biomeTail },
+            { "data/testgen/worldgen/biome/inline_bad_slope.json",
+                "{\"features\":[[{\"feature\":\"minecraft:oak\",\"placement\":["
+                    + "{\"type\":\"marrow:noise_slope\",\"offset\":99}]}]]" + biomeTail },
+            { "data/testgen/worldgen/biome/inline_unknown_pm.json",
+                "{\"features\":[[{\"feature\":\"minecraft:oak\",\"placement\":["
+                    + "{\"type\":\"testgen:custom_filter\"}]}]]" + biomeTail },
+            { "data/testgen/worldgen/structure_set/bad_obj.json",
+                "{\"structures\":[],\"placement\":" + cfgCond + "}" },
+            { "data/testgen/worldgen/structure_set/bad_arr.json",
+                "{\"structures\":[],\"placement\":[" + noiseSlope + "]}" },
+            { "data/testgen/worldgen/density_function/bad.json",
+                "{\"type\":\"minecraft:abs\",\"input\":{\"feature\":\"minecraft:oak\",\"placement\":[" + cfgCond + "]}}" },
+            { "data/testgen/predicate/bad.json", cfgCond }
+        };
+
+        // 1. Static isSafeVanillaServerData checks (also used by Mc264BiomeModifiers data_overlays.json).
+        for (String[] e : goodLayer0) {
+            check(VirtualPackV2.isSafeVanillaServerData(
+                e[0], e[1].getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+                "i897: isSafeVanillaServerData accepts " + e[0]);
+        }
+        for (String[] e : badLayer0) {
+            if (e[0].endsWith("/ref_bad_feat.json")) {
+                continue; // Transitive target check runs during VirtualPackV2 indexing.
+            }
+            check(!VirtualPackV2.isSafeVanillaServerData(
+                e[0], e[1].getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+                "i897: isSafeVanillaServerData rejects " + e[0]);
+        }
+
+        // 2. Mounted VirtualPackV2 on MC 26.4.1 (layer 0 + stacked marrow_layers/<k>).
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        for (String[] e : goodLayer0) {
+            entries.add(entry(e[0], e[1]));
+        }
+        for (String[] e : badLayer0) {
+            entries.add(entry(e[0], e[1]));
+        }
+        entries.add(entry("marrow_layers/1/data/testgen/worldgen/feature/layer_seq.json", seqFeat));
+        entries.add(entry("marrow_layers/1/data/testgen/worldgen/feature/layer_bad.json",
+            "{\"type\":\"minecraft:sequence\",\"features\":[{\"feature\":\"minecraft:oak\","
+                + "\"placement\":[{\"type\":\"marrow:config_condition\"}]}]}"));
+        entries.add(entry("marrow_layers/1/data/testgen/worldgen/placed_feature/layer_pf.json", pfRefLayer1));
+        entries.add(entry("marrow_layers/1/data/testgen/worldgen/biome/layer_biome.json", biomeInline));
+        entries.add(entry("marrow_layers/2/data/testgen/worldgen/feature/only_bad.json", cfgCond));
+
+        VfsSection vfs = buildVfsList(entries);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, vfs.vfs, vfs.arena);
+        Map<String, String> unloaded = vp.unloadedServerData();
+
+        for (String[] e : goodLayer0) {
+            String rest = e[0].substring("data/".length());
+            int slash = rest.indexOf('/');
+            checkStr(e[1], vp.getResource(true, rest.substring(0, slash), rest.substring(slash + 1)),
+                "i897: mounted 26.4.1 accepts " + e[0] + " (unloaded=" + unloaded.get(e[0]) + ")");
+            check(!unloaded.containsKey(e[0]), "i897: not unloaded: " + e[0]);
+        }
+        for (String[] e : badLayer0) {
+            String rest = e[0].substring("data/".length());
+            int slash = rest.indexOf('/');
+            check(!vp.resourceExists(true, rest.substring(0, slash), rest.substring(slash + 1)),
+                "i897: mounted 26.4.1 rejects " + e[0]);
+            check(unloaded.containsKey(e[0]), "i897: unloaded reason recorded for " + e[0]);
+            check(vp.getRaw(e[0]) != null, "i897: getRaw retains " + e[0]);
+        }
+        check(unloaded.get("data/testgen/worldgen/placed_feature/ref_bad_feat.json")
+            .contains("references unloaded configured_feature 'testgen:bad_slope_offset_hi'"),
+            "i897: placed_feature referencing rejected inline-placement feature is transitively dropped");
+        checkEq(1, vp.extraDataLayerCount(), "i897: trailing empty layer 2 trimmed");
+        checkEq(Collections.singletonList("worldgen/feature/layer_seq.json"),
+            vp.listExtraDataLayerPaths(1, "testgen", "worldgen/feature"),
+            "i897: layer 1 lists only accepted feature");
+        checkStr(seqFeat, vp.getExtraDataLayerResource(1, "testgen", "worldgen/feature/layer_seq.json"),
+            "i897: layer 1 serves inline-placement feature");
+        checkStr(pfRefLayer1, vp.getExtraDataLayerResource(1, "testgen", "worldgen/placed_feature/layer_pf.json"),
+            "i897: layer 1 serves referencing placed_feature");
+        checkStr(biomeInline, vp.getExtraDataLayerResource(1, "testgen", "worldgen/biome/layer_biome.json"),
+            "i897: layer 1 serves inline-placement biome");
+        check(vp.getExtraDataLayerResource(1, "testgen", "worldgen/feature/layer_bad.json") == null,
+            "i897: layer 1 blocks invalid inline config_condition");
+        check(unloaded.containsKey("marrow_layers/1/data/testgen/worldgen/feature/layer_bad.json"),
+            "i897: unloadedServerData records rejected layer 1 feature");
+        check(unloaded.containsKey("marrow_layers/2/data/testgen/worldgen/feature/only_bad.json"),
+            "i897: unloadedServerData records rejected layer 2 feature");
+
+        // 3. Pre-26.4.1 (and legacy 2-arg isSafeVanillaServerData) reject marrow placement codecs everywhere.
+        String[][] pre264Cases = new String[][] {
+            { "data/minecraft/worldgen/feature/trees_plains.json", seqFeat },
+            { "data/minecraft/worldgen/placed_feature/top.json", pfTopLevel },
+            { "data/minecraft/worldgen/configured_feature/seq.json", legacyCfgSeq },
+            { "data/minecraft/worldgen/biome/plains.json", biomeInline },
+            { "data/testgen/worldgen/feature/seq.json", seqFeat },
+            { "data/testgen/worldgen/placed_feature/top.json", pfTopLevel }
+        };
+        for (String[] e : pre264Cases) {
+            byte[] raw = e[1].getBytes(StandardCharsets.UTF_8);
+            check(!VirtualPackV2.isSafeVanillaServerData(e[0], raw),
+                "i897: legacy 2-arg rejects " + e[0]);
+            for (int oldVer : new int[] { HostAbi.MC_1_21_1, HostAbi.MC_26_1_2 }) {
+                check(!VirtualPackV2.isSafeVanillaServerData(e[0], raw, oldVer),
+                    "i897: pre-26.4.1 (" + oldVer + ") rejects " + e[0]);
+            }
+        }
+        List<RawEntry> oldEntries = new ArrayList<RawEntry>();
+        for (String[] e : pre264Cases) {
+            oldEntries.add(entry(e[0], e[1]));
+        }
+        VfsSection oldVfs = buildVfsList(oldEntries);
+        for (int oldVer : new int[] { HostAbi.MC_1_21_1, HostAbi.MC_26_1_2 }) {
+            VirtualPackV2 vpOld = new VirtualPackV2(oldVer);
+            vpOld.mountSlot(0, oldVfs.vfs, oldVfs.arena);
+            for (String[] e : pre264Cases) {
+                String rest = e[0].substring("data/".length());
+                int slash = rest.indexOf('/');
+                check(!vpOld.resourceExists(true, rest.substring(0, slash), rest.substring(slash + 1)),
+                    "i897: mounted pre-26.4.1 (" + oldVer + ") rejects " + e[0]);
+            }
+        }
     }
 
     @FunctionalInterface
