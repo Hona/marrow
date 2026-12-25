@@ -3,6 +3,8 @@ package com.marrow.mc264;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.ComponentInternBridge.EnchantmentEntry;
+import com.marrow.hostcore.DualSpscRing;
+import com.marrow.hostcore.EntityExtrasCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
@@ -15,11 +17,14 @@ import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.DataResult;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -53,9 +58,12 @@ import net.minecraft.server.network.Filterable;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.Unit;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.EquipmentSlotGroup;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -78,6 +86,7 @@ import net.minecraft.world.item.enchantment.Enchantable;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 
 /**
@@ -175,6 +184,7 @@ public final class Mc264StackSerializerTest {
             testItemDetailsGlint(worldLookup);
             testAdapterLifecycleMirrorDropsAndMaxStack();
             testRefusedMountIsNotUnhandled();
+            testEntityArmorTracking();
             return checks;
         }
 
@@ -1275,6 +1285,176 @@ public final class Mc264StackSerializerTest {
             } finally {
                 rt.shutdown();
                 deleteRecursive(tmp);
+            }
+        }
+
+        private static NativeBackend boundBackend() {
+            NativeBackend memory = NativeBackend.create();
+            return (NativeBackend) Proxy.newProxyInstance(
+                NativeBackend.class.getClassLoader(), new Class<?>[] { NativeBackend.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "backendName", "hostCapBit", "allocAligned", "allocateAligned" -> method.invoke(memory, args);
+                    case "bind", "isBound" -> true;
+                    case "abiVersion" -> HostAbi.ABI_VERSION;
+                    case "query" -> -1L;
+                    default -> {
+                        Class<?> type = method.getReturnType();
+                        yield type == int.class ? (Object) 0
+                            : type == long.class ? (Object) 0L
+                            : type == boolean.class ? (Object) false : null;
+                    }
+                });
+        }
+
+        private static Level bareLevel() throws Exception {
+            Class<?> factoryType = Class.forName("sun.reflect.ReflectionFactory");
+            Object factory = factoryType.getMethod("getReflectionFactory").invoke(null);
+            Constructor<?> bare = (Constructor<?>) factoryType
+                .getMethod("newConstructorForSerialization", Class.class, Constructor.class)
+                .invoke(factory, Class.forName("net.minecraft.client.multiplayer.ClientLevel"),
+                    Object.class.getDeclaredConstructor());
+            return (Level) bare.newInstance();
+        }
+
+        private static ArmorStand stand(Level level, int id) {
+            ArmorStand stand = new ArmorStand(EntityTypes.ARMOR_STAND, level);
+            stand.setId(id);
+            return stand;
+        }
+
+        private static ItemStack uniqueHead(int seed, int bytes) {
+            CompoundTag skin = new CompoundTag();
+            skin.putString("texture", seed + "x".repeat(bytes));
+            ItemStack head = new ItemStack(Items.PLAYER_HEAD);
+            head.set(DataComponents.CUSTOM_DATA, CustomData.of(skin));
+            return head;
+        }
+
+        private static ByteBuffer nextFrame(DualSpscRing ring) {
+            byte[] frame = ring.tryPop();
+            return frame == null ? null : ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        private static void testEntityArmorTracking() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-armor-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(boundBackend(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "armor: runtime initialized");
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                adapter.install();
+                Mc264EntityExtras.Tracker tracker = new Mc264EntityExtras.Tracker(true);
+                Level level = bareLevel();
+                ArmorStand stand = stand(level, 501);
+                List<Entity> world = new ArrayList<>(List.of(stand));
+                int item = EntityExtrasCodec.HEADER_BYTES + EntityExtrasCodec.RECORD_HEADER_BYTES
+                    + EntityExtrasCodec.UUID_BYTES;
+                int mask = EntityExtrasCodec.HEADER_BYTES + 9;
+
+                stand.setItemSlot(EquipmentSlot.HEAD, uniqueHead(1, 100));
+                tracker.sync(world, adapter, rt, 1);
+                DualSpscRing ring = DualSpscRing.attach(rt.entityMirrorRing());
+                ByteBuffer frame = nextFrame(ring);
+                checkEq(item + 1 + EntityExtrasCodec.ITEM_BYTES, frame.capacity(), "armor: head-only frame size");
+                checkEq((byte) (EntityExtrasCodec.HAS_UUID | EntityExtrasCodec.HAS_WORN_ITEMS), frame.get(mask),
+                    "armor: head-only mask");
+                checkEq((byte) (1 << 5), frame.get(item), "armor: head-only slots");
+                checkEq(adapter.itemHash(Items.PLAYER_HEAD), frame.getLong(item + 1), "armor: head item");
+                check(ComponentInternBridge.isJvmMetaId(frame.getInt(item + 17)), "armor: head metaId interned");
+
+                tracker.sync(world, adapter, rt, 2);
+                check(nextFrame(ring) == null, "armor: unchanged stand sends nothing");
+
+                stand.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.STICK, 3));
+                stand.setItemSlot(EquipmentSlot.FEET, new ItemStack(Items.IRON_BOOTS));
+                stand.setItemSlot(EquipmentSlot.LEGS, new ItemStack(Items.IRON_LEGGINGS));
+                ItemStack chestplate = new ItemStack(Items.IRON_CHESTPLATE);
+                stand.setItemSlot(EquipmentSlot.CHEST, chestplate);
+                stand.setItemSlot(EquipmentSlot.BODY, new ItemStack(Items.WOLF_ARMOR));
+                stand.setItemSlot(EquipmentSlot.SADDLE, new ItemStack(Items.SADDLE));
+                tracker.sync(world, adapter, rt, 3);
+                frame = nextFrame(ring);
+                checkEq(adapter.itemHash(Items.STICK), frame.getLong(item), "armor: main hand");
+                int worn = item + EntityExtrasCodec.ITEM_BYTES;
+                checkEq((byte) 0xFC, frame.get(worn), "armor: every worn slot");
+                Item[] order = {
+                    Items.IRON_BOOTS, Items.IRON_LEGGINGS, Items.IRON_CHESTPLATE, Items.PLAYER_HEAD,
+                    Items.WOLF_ARMOR, Items.SADDLE
+                };
+                checkEq(worn + 1 + order.length * EntityExtrasCodec.ITEM_BYTES, frame.capacity(), "armor: full frame size");
+                for (int i = 0; i < order.length; i++) {
+                    checkEq(adapter.itemHash(order[i]), frame.getLong(worn + 1 + i * EntityExtrasCodec.ITEM_BYTES),
+                        "armor: slot order " + i);
+                }
+
+                chestplate.setDamageValue(7);
+                tracker.sync(world, adapter, rt, 4);
+                frame = nextFrame(ring);
+                checkEq(7, frame.getInt(worn + 1 + 2 * EntityExtrasCodec.ITEM_BYTES + PlayerInvSync.PLAYER_SLOT_BYTES + 4),
+                    "armor: worn piece damage follows the live stack");
+
+                for (EquipmentSlot slot : EquipmentSlot.VALUES) {
+                    stand.setItemSlot(slot, ItemStack.EMPTY);
+                }
+                tracker.sync(world, adapter, rt, 5);
+                frame = nextFrame(ring);
+                checkEq(item, frame.capacity(), "armor: stripped stand is UUID only");
+                checkEq((byte) EntityExtrasCodec.HAS_UUID, frame.get(mask), "armor: stripped mask");
+
+                testHeadBurstStaysInsideDeltaRing(adapter, rt, tracker, level, ring);
+                adapter.uninstall();
+            } finally {
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static void testHeadBurstStaysInsideDeltaRing(
+            Mc264Adapter adapter, HostCoreRuntime rt, Mc264EntityExtras.Tracker tracker, Level level, DualSpscRing ring
+        ) {
+            long[] tickBytes = new long[1];
+            int[] rejected = new int[1];
+            rt.componentBridge().setDeltaSink((channel, id, delta, off, len) -> {
+                if (tickBytes[0] + len > HostCoreRuntime.COMPONENT_DELTA_RING_CAPACITY) {
+                    rejected[0]++;
+                    return false;
+                }
+                tickBytes[0] += len;
+                return true;
+            });
+            int stands = 300;
+            List<Entity> lobby = new ArrayList<>();
+            for (int i = 0; i < stands; i++) {
+                ArmorStand stand = stand(level, 1000 + i);
+                stand.setItemSlot(EquipmentSlot.HEAD, uniqueHead(1000 + i, 1500));
+                lobby.add(stand);
+            }
+            Map<Long, Integer> metaByEntity = new HashMap<>();
+            int sent = 0;
+            int ticks = 0;
+            while (metaByEntity.size() < stands && ticks < 40) {
+                ticks++;
+                tickBytes[0] = 0L;
+                tracker.sync(lobby, adapter, rt, 100 + ticks);
+                for (ByteBuffer frame = nextFrame(ring); frame != null; frame = nextFrame(ring)) {
+                    int pos = EntityExtrasCodec.HEADER_BYTES;
+                    for (int r = frame.getInt(8); r > 0; r--) {
+                        if (frame.get(pos + 8) == EntityExtrasCodec.OP_REMOVE) {
+                            pos += EntityExtrasCodec.RECORD_HEADER_BYTES;
+                            continue;
+                        }
+                        int stack = pos + EntityExtrasCodec.RECORD_HEADER_BYTES + EntityExtrasCodec.UUID_BYTES + 1;
+                        metaByEntity.put(frame.getLong(pos), frame.getInt(stack + 16));
+                        sent++;
+                        pos = stack + EntityExtrasCodec.ITEM_BYTES;
+                    }
+                }
+            }
+            checkEq(stands, metaByEntity.size(), "burst: every stand arrives");
+            checkEq(stands, sent, "burst: each stand is sent once");
+            checkEq(0, rejected[0], "burst: no head overflows the delta ring");
+            check(ticks > 1 && ticks <= 10, "burst: spread over a few ticks, took " + ticks);
+            for (int meta : metaByEntity.values()) {
+                check(ComponentInternBridge.isJvmMetaId(meta), "burst: head keeps a usable metaId");
             }
         }
 

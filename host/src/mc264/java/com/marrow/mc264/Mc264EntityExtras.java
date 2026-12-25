@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.EntityExtrasCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDetailsCodec;
@@ -13,6 +14,7 @@ import java.util.UUID;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.Brain;
@@ -39,6 +41,10 @@ final class Mc264EntityExtras {
     private static final int MAX_TRACKED = 131_072;
     /** Caps per-tick {@code EEX1} output to at most 4 x 60 KiB so {@code MEM1} is not starved. */
     private static final int MAX_BATCHES_PER_TICK = 4;
+
+    private static final long MAX_NEW_COMPONENT_BYTES_PER_TICK = HostCoreRuntime.COMPONENT_DELTA_RING_CAPACITY / 4;
+    private static final int ITEM_SLOTS = EntityExtrasCodec.ITEM_SLOTS;
+    private static final TrackedItem[] NO_ITEMS = new TrackedItem[ITEM_SLOTS];
 
     private Mc264EntityExtras() {}
 
@@ -76,18 +82,36 @@ final class Mc264EntityExtras {
         return Mc264Adapter.liveEntityId(target.getId());
     }
 
+    private static EquipmentSlot equipmentSlot(int slot) {
+        return switch (slot) {
+            case 0 -> EquipmentSlot.MAINHAND;
+            case 1 -> EquipmentSlot.OFFHAND;
+            case 2 -> EquipmentSlot.FEET;
+            case 3 -> EquipmentSlot.LEGS;
+            case 4 -> EquipmentSlot.CHEST;
+            case 5 -> EquipmentSlot.HEAD;
+            case 6 -> EquipmentSlot.BODY;
+            default -> EquipmentSlot.SADDLE;
+        };
+    }
+
+    private record TrackedItem(ItemStack snap, int count, byte[] summary) {
+        static boolean sameDetails(TrackedItem prev, ItemStack stack) {
+            return Mc264ItemDetails.sameStackDetails(prev != null ? prev.snap : null, stack);
+        }
+
+        static boolean same(TrackedItem prev, ItemStack stack) {
+            return sameDetails(prev, stack) && (prev == null || prev.count == stack.getCount());
+        }
+    }
+
     private static final class Tracked {
         final long entityId;
         final boolean hasUuid;
         final long uuidHi;
         final long uuidLo;
         final String customName;
-        final ItemStack mainSnap;
-        final int mainCount;
-        final byte[] mainSummary;
-        final ItemStack offSnap;
-        final int offCount;
-        final byte[] offSummary;
+        final TrackedItem[] items;
         final long targetId;
         long seenStamp;
 
@@ -97,12 +121,7 @@ final class Mc264EntityExtras {
             long uuidHi,
             long uuidLo,
             String customName,
-            ItemStack mainSnap,
-            int mainCount,
-            byte[] mainSummary,
-            ItemStack offSnap,
-            int offCount,
-            byte[] offSummary,
+            TrackedItem[] items,
             long targetId,
             long seenStamp
         ) {
@@ -111,14 +130,18 @@ final class Mc264EntityExtras {
             this.uuidHi = uuidHi;
             this.uuidLo = uuidLo;
             this.customName = customName;
-            this.mainSnap = mainSnap;
-            this.mainCount = mainCount;
-            this.mainSummary = mainSummary;
-            this.offSnap = offSnap;
-            this.offCount = offCount;
-            this.offSummary = offSummary;
+            this.items = items;
             this.targetId = targetId;
             this.seenStamp = seenStamp;
+        }
+
+        boolean sameItems(ItemStack[] current) {
+            for (int slot = 0; slot < current.length; slot++) {
+                if (!TrackedItem.same(items[slot], current[slot])) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
@@ -129,10 +152,10 @@ final class Mc264EntityExtras {
         private final ArrayList<Tracked> pendingSets = new ArrayList<>();
         private final Mc264ItemDetails.EncodeScratch itemScratch = new Mc264ItemDetails.EncodeScratch();
         private final byte[] clearBuf = new byte[EntityExtrasCodec.HEADER_BYTES];
-        private final byte[] mainStackBuf = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
-        private final byte[] offStackBuf = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
-        private final byte[] mainSummaryBuf = new byte[ItemDetailsCodec.SUMMARY_BYTES];
-        private final byte[] offSummaryBuf = new byte[ItemDetailsCodec.SUMMARY_BYTES];
+        private final ItemStack[] stacks = new ItemStack[ITEM_SLOTS];
+        private final byte[][] stackBufs = new byte[ITEM_SLOTS][PlayerInvSync.PLAYER_SLOT_BYTES];
+        private final byte[][] encodedStacks = new byte[ITEM_SLOTS][];
+        private final byte[][] encodedSummaries = new byte[ITEM_SLOTS][];
         private byte[] batchBuf;
         private long[] pendingRemoves;
         private int pendingRemoveCount;
@@ -233,6 +256,53 @@ final class Mc264EntityExtras {
             }
         }
 
+        private void readStacks(Entity e) {
+            Arrays.fill(stacks, ItemStack.EMPTY);
+            if (e instanceof LivingEntity le) {
+                for (int slot = 0; slot < ITEM_SLOTS; slot++) {
+                    ItemStack stack = le.getItemBySlot(equipmentSlot(slot));
+                    stacks[slot] = stack != null ? stack : ItemStack.EMPTY;
+                }
+            } else if (e instanceof ItemEntity ie) {
+                ItemStack dropped = ie.getItem();
+                stacks[0] = dropped != null ? dropped : ItemStack.EMPTY;
+            }
+        }
+
+        private TrackedItem encodeItem(Mc264Adapter adapter, int slot, TrackedItem prev) {
+            ItemStack stack = stacks[slot];
+            if (stack.isEmpty()) {
+                return null;
+            }
+            adapter.putMirrorStack(stackBufs[slot], 0, stack);
+            if (!EntityExtrasCodec.isEncodedStackNonEmpty(stackBufs[slot])) {
+                return null;
+            }
+            if (TrackedItem.sameDetails(prev, stack)) {
+                return new TrackedItem(prev.snap, stack.getCount(), prev.summary);
+            }
+            byte[] summary = new byte[ItemDetailsCodec.SUMMARY_BYTES];
+            return Mc264ItemDetails.encodeSummary(itemScratch, stack, summary, 0)
+                ? new TrackedItem(stack.copyWithCount(1), stack.getCount(), summary)
+                : null;
+        }
+
+        private TrackedItem[] encodeItems(Mc264Adapter adapter, TrackedItem[] prev) {
+            TrackedItem[] items = NO_ITEMS;
+            for (int slot = 0; slot < ITEM_SLOTS; slot++) {
+                TrackedItem item = encodeItem(adapter, slot, prev[slot]);
+                encodedStacks[slot] = item != null ? stackBufs[slot] : null;
+                encodedSummaries[slot] = item != null ? item.summary : null;
+                if (item != null) {
+                    if (items == NO_ITEMS) {
+                        items = new TrackedItem[ITEM_SLOTS];
+                    }
+                    items[slot] = item;
+                }
+            }
+            return items;
+        }
+
         void sync(List<Entity> entities, Mc264Adapter adapter, HostCoreRuntime runtime, int tick) {
             if (runtime == null || adapter == null || !runtime.isInitialized()) {
                 return;
@@ -244,6 +314,8 @@ final class Mc264EntityExtras {
             int initialTracked = tracked.size();
             int visited = 0;
             boolean aborted = false;
+            ComponentInternBridge components = runtime.componentBridge();
+            long maxComponentBytes = components.liveBytes() + MAX_NEW_COMPONENT_BYTES_PER_TICK;
 
             int count = entities != null ? entities.size() : 0;
             for (int i = 0; i < count; i++) {
@@ -276,78 +348,27 @@ final class Mc264EntityExtras {
                     ? Mc264ItemDetails.componentPlain(nameComp, EntityExtrasCodec.MAX_CUSTOM_NAME_BYTES)
                     : null;
 
-                ItemStack main = ItemStack.EMPTY;
-                ItemStack off = ItemStack.EMPTY;
-                if (e instanceof LivingEntity le) {
-                    ItemStack mh = le.getMainHandItem();
-                    ItemStack oh = le.getOffhandItem();
-                    main = mh != null ? mh : ItemStack.EMPTY;
-                    off = oh != null ? oh : ItemStack.EMPTY;
-                } else if (e instanceof ItemEntity ie) {
-                    ItemStack dropped = ie.getItem();
-                    main = dropped != null ? dropped : ItemStack.EMPTY;
-                }
-                boolean mainEmpty = main.isEmpty();
-                boolean offEmpty = off.isEmpty();
-                int mainCount = mainEmpty ? 0 : main.getCount();
-                int offCount = offEmpty ? 0 : off.getCount();
-
+                readStacks(e);
                 long targetId = includeTargets ? resolveServerTargetId(e) : 0L;
-
-                boolean sameMainComp = prev != null && Mc264ItemDetails.sameStackDetails(prev.mainSnap, main);
-                boolean sameOffComp = prev != null && Mc264ItemDetails.sameStackDetails(prev.offSnap, off);
                 if (prev != null
                     && prev.hasUuid == hasUuid
                     && prev.uuidHi == uuidHi
                     && prev.uuidLo == uuidLo
                     && prev.targetId == targetId
                     && Objects.equals(prev.customName, plainName)
-                    && sameMainComp && prev.mainCount == mainCount
-                    && sameOffComp && prev.offCount == offCount) {
+                    && prev.sameItems(stacks)) {
+                    continue;
+                }
+                if (components.liveBytes() >= maxComponentBytes) {
                     continue;
                 }
 
                 byte[] nameBytes = EntityExtrasCodec.encodeCustomName(plainName);
-                byte[] mainStack = null;
-                byte[] mainSum = null;
-                ItemStack nextMainSnap = null;
-                if (!mainEmpty) {
-                    adapter.putMirrorStack(mainStackBuf, 0, main);
-                    if (EntityExtrasCodec.isEncodedStackNonEmpty(mainStackBuf)) {
-                        if (sameMainComp && prev.mainSummary != null) {
-                            mainSum = prev.mainSummary;
-                            nextMainSnap = prev.mainSnap;
-                            mainStack = mainStackBuf;
-                        } else if (Mc264ItemDetails.encodeSummary(itemScratch, main, mainSummaryBuf, 0)) {
-                            mainSum = Arrays.copyOf(mainSummaryBuf, ItemDetailsCodec.SUMMARY_BYTES);
-                            nextMainSnap = main.copyWithCount(1);
-                            mainStack = mainStackBuf;
-                        }
-                    }
-                }
-                byte[] offStack = null;
-                byte[] offSum = null;
-                ItemStack nextOffSnap = null;
-                if (!offEmpty) {
-                    adapter.putMirrorStack(offStackBuf, 0, off);
-                    if (EntityExtrasCodec.isEncodedStackNonEmpty(offStackBuf)) {
-                        if (sameOffComp && prev.offSummary != null) {
-                            offSum = prev.offSummary;
-                            nextOffSnap = prev.offSnap;
-                            offStack = offStackBuf;
-                        } else if (Mc264ItemDetails.encodeSummary(itemScratch, off, offSummaryBuf, 0)) {
-                            offSum = Arrays.copyOf(offSummaryBuf, ItemDetailsCodec.SUMMARY_BYTES);
-                            nextOffSnap = off.copyWithCount(1);
-                            offStack = offStackBuf;
-                        }
-                    }
-                }
-
+                TrackedItem[] items = encodeItems(adapter, prev != null ? prev.items : NO_ITEMS);
                 int need = EntityExtrasCodec.setRecordSize(
                     hasUuid,
                     nameBytes != null ? nameBytes.length : -1,
-                    mainStack != null,
-                    offStack != null,
+                    encodedStacks,
                     targetId != 0L
                 );
                 if (!ensureRoom(runtime, tick, need)) {
@@ -363,10 +384,8 @@ final class Mc264EntityExtras {
                     uuidHi,
                     uuidLo,
                     nameBytes,
-                    mainStack,
-                    mainSum,
-                    offStack,
-                    offSum,
+                    encodedStacks,
+                    encodedSummaries,
                     targetId
                 );
                 if (written <= 0) {
@@ -380,12 +399,7 @@ final class Mc264EntityExtras {
                     uuidHi,
                     uuidLo,
                     plainName,
-                    nextMainSnap,
-                    nextMainSnap != null ? mainCount : 0,
-                    mainSum,
-                    nextOffSnap,
-                    nextOffSnap != null ? offCount : 0,
-                    offSum,
+                    items,
                     targetId,
                     stamp
                 ));

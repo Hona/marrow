@@ -6,6 +6,59 @@ priv fn rtic_make_mcp1(key: str, val: [u8]) -> Vec<u8> {
     component.encode_patch(p)
 }
 
+test "entity_mirror_sync_drains_component_deltas_without_a_component_read" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let rcap: u64 = 4096u64
+        let rlen: u64 = dual_ring_total_bytes(rcap)
+        let raddr: u64 = RtC.mrt_alloc_zero(rlen)
+        assert raddr != 0u64
+        defer RtC.mrt_free(raddr)
+        assert dual_ring_init(raddr, rcap)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].config.insert(CFG_COMPONENT_DELTA_RING.clone(), "${raddr}:${rlen}")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        defer {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].config.insert(CFG_COMPONENT_DELTA_RING.clone(), "")
+            rt_item_comp_reset_shutdown(mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Forty ticks of new head textures are ten times what the ring can hold at once.
+        let texture: [u8; 1000] = [7u8; 1000]
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let tick: u32 = 0u32
+        while tick < 40u32 {
+            texture[0u64] = tick.to_u8()
+            let patch: Vec<u8> = rtic_make_mcp1("minecraft:profile", texture)
+            let frame: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + patch.len(), 0u8)
+            assert component.encode_intern_delta(100u32 + tick, patch.view_of(), mut frame.view_of_mut()) == frame.len()
+            assert dual_ring_push(raddr, frame.view_of())
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            rt_sync_entity_mirror_for_core(mut c_sl[0u64])
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            assert dual_ring_peek_len(raddr) == DUAL_RING_EMPTY
+            tick += 1u32
+        }
+
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let known: u64 = match b_sl[0u64].item_comp {
+            .Some(st) => component.ComponentInternTable.len(std.Box.view_of<ItemCompBridgeState>(st)[0u64].table),
+            .None => 0u64,
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        assert known == 40u64
+    }
+}
+
 test "item_comp_bridge_mcd1_drain_redaction_ctl_and_vtable_denial" {
     provide { sys.SysC, RtC, std.sys.Host } {
         ensure_slots()

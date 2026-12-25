@@ -526,6 +526,7 @@ priv fn rt_sync_entity_mirror_for_core(mut core: RuntimeCore) needs { sys.SysC, 
         b_sl[0u64], CFG_PLAYER_ITEM_DETAILS_RING, b_sl[0u64].player_item_details_ring_cfg,
         b_sl[0u64].player_item_details_ring_addr, b_sl[0u64].player_item_details_ring_len,
     )
+    let _cd: u32 = rt_item_comp_drain_delta_ring(mut b_sl[0u64])
     rt_box_put<HostBridge>(bh, move b_bx)
     let _em: u32 = rt_drain_entity_mirror_ring(mut core.world_mirror, em_addr, em_len, RT_ENTITY_MIRROR_DRAIN_MAX)
     let pm_dg: u64 = rt_core_diag_ring_addr(core)

@@ -2306,7 +2306,7 @@ public final class HostCoreRuntimeTest {
         pos += wEmptyName;
 
         // 4b. Issue #455: trailing 8-byte server-side attack target (HAS_TARGET = 16).
-        checkEq(668, EntityExtrasCodec.MAX_RECORD_BYTES, "i455: MAX_RECORD_BYTES is 668");
+        checkEq(1029, EntityExtrasCodec.MAX_RECORD_BYTES, "i455: MAX_RECORD_BYTES is 1029");
         checkEq(36, EntityExtrasCodec.setRecordSize(true, -1, false, false, true), "i455: uuid+target size");
         checkEq(20, EntityExtrasCodec.setRecordSize(false, -1, false, false, true), "i455: target-only size");
         checkEq(0, EntityExtrasCodec.encodeSet(
@@ -2329,6 +2329,41 @@ public final class HostCoreRuntimeTest {
         checkEq(wantTarget, gotTarget, "i455: trailing LE target entity ID");
         pos += wTarget;
         checkEq(16, EntityExtrasCodec.encodeHeader(batch, 0, 0, 4, 9), "i329: batch header");
+
+        byte[] worn = new byte[EntityExtrasCodec.MAX_RECORD_BYTES];
+        byte[][] stacks = new byte[EntityExtrasCodec.ITEM_SLOTS][PlayerInvSync.PLAYER_SLOT_BYTES];
+        byte[][] summaries = new byte[EntityExtrasCodec.ITEM_SLOTS][];
+        for (int slot = 0; slot < EntityExtrasCodec.ITEM_SLOTS; slot++) {
+            summaries[slot] = sum;
+            check(PlayerInvSync.encodeStackLe(stacks[slot], 0, 0x100L + slot, 1, 1, 0), "worn: encodeStackLe " + slot);
+        }
+        byte[] longestName = "n".repeat(EntityExtrasCodec.MAX_CUSTOM_NAME_BYTES).getBytes(StandardCharsets.UTF_8);
+        checkEq(EntityExtrasCodec.MAX_RECORD_BYTES,
+            EntityExtrasCodec.encodeSet(worn, 0, 5L, true, 1L, 2L, longestName, stacks, summaries, 9L),
+            "worn: every field at its longest fills MAX_RECORD_BYTES");
+        checkEq(0x3F, worn[9], "worn: every mask bit set");
+        int wornAt = 28 + 2 * EntityExtrasCodec.ITEM_BYTES + longestName.length + EntityExtrasCodec.TARGET_BYTES;
+        checkEq((byte) 0xFC, worn[wornAt], "worn: slot bitmap follows the target");
+        for (int slot = 0; slot < EntityExtrasCodec.ITEM_SLOTS; slot++) {
+            int at = slot < 2 ? 28 + slot * EntityExtrasCodec.ITEM_BYTES
+                : wornAt + 1 + (slot - 2) * EntityExtrasCodec.ITEM_BYTES;
+            checkEq(0x100 + slot, Xxh64.le32(worn, at), "worn: slot order " + slot);
+        }
+        checkEq(0, EntityExtrasCodec.encodeSet(new byte[EntityExtrasCodec.MAX_RECORD_BYTES - 1], 0, 5L, true, 1L, 2L,
+            longestName, stacks, summaries, 9L), "worn: short buffer rejected");
+        summaries[5] = null;
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, stacks, summaries, 0L),
+            "worn: missing summary rejected");
+        summaries[5] = sum;
+        for (int slot = 0; slot < EntityExtrasCodec.ITEM_SLOTS; slot++) {
+            stacks[slot] = slot == 5 ? stacks[slot] : null;
+        }
+        checkEq(12 + 1 + 60, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, stacks, summaries, 0L),
+            "worn: helmet only is 73B");
+        checkEq(EntityExtrasCodec.HAS_WORN_ITEMS, worn[9], "worn: helmet only mask");
+        checkEq(1 << 5, worn[12], "worn: helmet only slot bitmap");
+        checkEq(0, EntityExtrasCodec.encodeSet(worn, 0, 5L, false, 0L, 0L, null, new byte[2][], summaries, 0L),
+            "worn: wrong slot count rejected");
 
         // 5. Publish onto entity_mirror_ring and verify disconnect clears ring & bumps componentBridgeEpoch.
         MockBackend be = new MockBackend();

@@ -1894,15 +1894,17 @@ pub shareable service WorldRead {
     /// a UTF-8 code-point boundary), or `-1` when `entity` is null, unknown, or has no custom
     /// name. An explicit empty custom name returns `0`. Pass an empty `out` to query the length.
     fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64
-    /// Returns the mirrored `StackHandle` (same encoding as `player_slot_get`) held by or
+    /// Returns the mirrored `StackHandle` (same encoding as `player_slot_get`) held by, worn by, or
     /// dropped as `entity` for `hand`: `ENTITY_HAND_MAIN` (`0`) selects a living entity's main
-    /// hand or an item entity's dropped stack, and `ENTITY_HAND_OFF` (`1`) selects a living
-    /// entity's off hand. Returns `stack_handle_empty()` when `entity` is unknown,
-    /// `hand >= ENTITY_HAND_COUNT`, or the stack is empty.
+    /// hand or an item entity's dropped stack, `ENTITY_HAND_OFF` (`1`) selects a living entity's
+    /// off hand, and `ENTITY_ARMOR_FEET`, `ENTITY_ARMOR_LEGS`, `ENTITY_ARMOR_CHEST`,
+    /// `ENTITY_ARMOR_HEAD`, `ENTITY_ARMOR_BODY`, and `ENTITY_SADDLE` (`2..=7`) select what a living
+    /// entity (armor stands included) wears. Returns `stack_handle_empty()` when `entity` is
+    /// unknown, `hand >= ENTITY_ITEM_SLOT_COUNT`, or the stack is empty.
     fn entity_item(entity: ai.EntityId, hand: u8) -> StackHandle
     /// Returns the mirrored `ItemDetails` summary for `entity`'s stack in `hand`
-    /// (`ENTITY_HAND_MAIN` or `ENTITY_HAND_OFF`, matching `entity_item`), or `.None` when
-    /// `entity` is unknown, `hand >= ENTITY_HAND_COUNT`, or the stack is empty.
+    /// (the same selectors as `entity_item`), or `.None` when
+    /// `entity` is unknown, `hand >= ENTITY_ITEM_SLOT_COUNT`, or the stack is empty.
     fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails>
     /// Casts a voxel ray from `origin` along `dir` up to `max_dist` blocks in `dim` against
     /// mirrored block shapes selected by `flags` (`RAYCAST_COLLISION`, `RAYCAST_OUTLINE`,
@@ -2911,6 +2913,25 @@ pub const ENTITY_HAND_MAIN: u8 = 0u8
 pub const ENTITY_HAND_OFF: u8 = 1u8
 /// Number of valid `ENTITY_HAND_*` selectors (`2`).
 pub const ENTITY_HAND_COUNT: u8 = 2u8
+/// Item selector for `WorldRead.entity_item` and `entity_item_details`: what a living entity wears
+/// on its feet (`2`).
+pub const ENTITY_ARMOR_FEET: u8 = 2u8
+/// Item selector for `WorldRead.entity_item` and `entity_item_details`: what a living entity wears
+/// on its legs (`3`).
+pub const ENTITY_ARMOR_LEGS: u8 = 3u8
+/// Item selector for `WorldRead.entity_item` and `entity_item_details`: what a living entity wears
+/// on its chest (`4`).
+pub const ENTITY_ARMOR_CHEST: u8 = 4u8
+/// Item selector for `WorldRead.entity_item` and `entity_item_details`: what a living entity wears
+/// on its head (`5`), also a block or a player head.
+pub const ENTITY_ARMOR_HEAD: u8 = 5u8
+/// Item selector for `WorldRead.entity_item` and `entity_item_details`: the body armor of an animal
+/// (`6`), such as horse armor, wolf armor, a llama carpet, or a happy ghast harness.
+pub const ENTITY_ARMOR_BODY: u8 = 6u8
+/// Item selector for `WorldRead.entity_item` and `entity_item_details`: an animal's saddle (`7`).
+pub const ENTITY_SADDLE: u8 = 7u8
+/// Number of valid item selectors: `ENTITY_HAND_*`, `ENTITY_ARMOR_*`, and `ENTITY_SADDLE` (`8`).
+pub const ENTITY_ITEM_SLOT_COUNT: u8 = 8u8
 /// Maximum retained plain UTF-8 bytes for `WorldRead.entity_custom_name` (`512`).
 pub const ENTITY_CUSTOM_NAME_MAX_BYTES: u32 = 512u32
 

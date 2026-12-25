@@ -2043,7 +2043,7 @@ pub struct SimState {
     pub player_ops: SimPlayerOpsState
 }
 
-/// Simulated UUID, custom name, held or dropped item state, and attack target for one entity in `SimState`.
+/// Simulated UUID, custom name, held, dropped, or worn item state, and attack target for one entity in `SimState`.
 pub struct SimEntityExtras {
     /// Simulated `(uuid_hi, uuid_lo)` pair, or `.None` when unset.
     pub uuid: Option<(u64, u64)>
@@ -2051,14 +2051,10 @@ pub struct SimEntityExtras {
     pub has_custom_name: bool
     /// Clamped plain UTF-8 bytes of the custom name (up to `ENTITY_CUSTOM_NAME_MAX_BYTES`).
     pub custom_name: Vec<u8>
-    /// Simulated main-hand or dropped-item stack (`ENTITY_HAND_MAIN`).
-    pub main_item: StackHandle
-    /// Simulated off-hand stack (`ENTITY_HAND_OFF`).
-    pub off_item: StackHandle
-    /// Simulated main-hand or dropped-item details (`ENTITY_HAND_MAIN`).
-    pub main_details: Option<ItemDetails>
-    /// Simulated off-hand item details (`ENTITY_HAND_OFF`).
-    pub off_details: Option<ItemDetails>
+    /// Simulated stacks indexed by `ENTITY_HAND_*`, `ENTITY_ARMOR_*`, and `ENTITY_SADDLE`.
+    pub items: [StackHandle; 8]
+    /// Simulated item details indexed by `ENTITY_HAND_*`, `ENTITY_ARMOR_*`, and `ENTITY_SADDLE`.
+    pub details: [Option<ItemDetails>; 8]
     /// Simulated server-side attack target (`ai.ENTITY_NULL` when none).
     pub target: ai.EntityId
 }
@@ -2068,10 +2064,8 @@ priv fn sim_entity_extras_empty() -> SimEntityExtras {
         uuid: .None,
         has_custom_name: false,
         custom_name: Vec.new<u8>(),
-        main_item: stack_handle_empty(),
-        off_item: stack_handle_empty(),
-        main_details: .None,
-        off_details: .None,
+        items: [stack_handle_empty(); 8],
+        details: [.None; 8],
         target: ai.ENTITY_NULL,
     }
 }
@@ -5216,13 +5210,14 @@ priv fn sim_take_or_empty_entity_extras(mut st: SimState, bits: u64) -> SimEntit
 }
 
 priv fn sim_entity_extras_is_empty(ex: SimEntityExtras) -> bool {
-    ex.uuid is .None
-        && !ex.has_custom_name
-        && stack_handle_is_empty(ex.main_item)
-        && stack_handle_is_empty(ex.off_item)
-        && ex.main_details is .None
-        && ex.off_details is .None
-        && ex.target.bits == 0u64
+    let i: u64 = 0u64
+    while i < ENTITY_ITEM_SLOT_COUNT.to_u64() {
+        if !stack_handle_is_empty(ex.items[i]) || ex.details[i].is_some() {
+            return false
+        }
+        i += 1u64
+    }
+    ex.uuid is .None && !ex.has_custom_name && ex.target.bits == 0u64
 }
 
 priv fn sim_alloc_entity_def_id_locked(st: SimState, type_hash: u64) -> Option<(u32, bool)> {
@@ -5384,15 +5379,16 @@ pub fn sim_set_entity_flags(
 }
 
 /// Sets the simulated `StackHandle` returned by `WorldRead.entity_item` for `(entity, hand)`.
-/// Ignores null entities and `hand >= ENTITY_HAND_COUNT`. Passing an empty stack also clears
-/// any simulated `ItemDetails` stored for that hand.
+/// `hand` takes `ENTITY_HAND_*`, `ENTITY_ARMOR_*`, and `ENTITY_SADDLE`. Ignores null entities and
+/// `hand >= ENTITY_ITEM_SLOT_COUNT`. Passing an empty stack also clears any simulated
+/// `ItemDetails` stored for that slot.
 pub fn sim_set_entity_item(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     entity: ai.EntityId,
     hand: u8,
     stack: StackHandle,
 ) {
-    if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+    if entity.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT {
         return
     }
     let clean: StackHandle = if stack_handle_is_empty(stack) { stack_handle_empty() } else { stack }
@@ -5400,16 +5396,9 @@ pub fn sim_set_entity_item(
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let bits: u64 = sim_resolve_entity_locked(st, entity).bits
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
-        if hand == ENTITY_HAND_MAIN {
-            ex.main_item = clean
-            if empty {
-                ex.main_details = .None
-            }
-        } else {
-            ex.off_item = clean
-            if empty {
-                ex.off_details = .None
-            }
+        ex.items[hand.to_u64()] = clean
+        if empty {
+            ex.details[hand.to_u64()] = .None
         }
         if !sim_entity_extras_is_empty(ex) {
             st.entity_extras.insert(bits, move ex)
@@ -5418,24 +5407,20 @@ pub fn sim_set_entity_item(
 }
 
 /// Sets or clears the simulated `ItemDetails` returned by `WorldRead.entity_item_details` for
-/// `(entity, hand)`. Ignores null entities and `hand >= ENTITY_HAND_COUNT`.
+/// `(entity, hand)`. Ignores null entities and `hand >= ENTITY_ITEM_SLOT_COUNT`.
 pub fn sim_set_entity_item_details(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     entity: ai.EntityId,
     hand: u8,
     details: Option<ItemDetails>,
 ) {
-    if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+    if entity.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT {
         return
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let bits: u64 = sim_resolve_entity_locked(st, entity).bits
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
-        if hand == ENTITY_HAND_MAIN {
-            ex.main_details = details
-        } else {
-            ex.off_details = details
-        }
+        ex.details[hand.to_u64()] = details
         if !sim_entity_extras_is_empty(ex) {
             st.entity_extras.insert(bits, move ex)
         }
@@ -5514,31 +5499,31 @@ pub fn sim_entity_custom_name_locked(st: SimState, entity: ai.EntityId, mut out:
 }
 
 /// Returns the simulated `StackHandle` for `(entity, hand)`, or `stack_handle_empty()` when null,
-/// dead, `hand >= ENTITY_HAND_COUNT`, or empty.
+/// dead, `hand >= ENTITY_ITEM_SLOT_COUNT`, or empty.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_item_locked(st: SimState, entity: ai.EntityId, hand: u8) -> StackHandle {
     let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
-    if resolved.bits == 0u64 || hand >= ENTITY_HAND_COUNT || ai.EntityWorld.index_of(st.entities, resolved) is .None {
+    if resolved.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return stack_handle_empty()
     }
     let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return stack_handle_empty()
     }
-    if hand == ENTITY_HAND_MAIN { ex.main_item } else { ex.off_item }
+    ex.items[hand.to_u64()]
 }
 
 /// Returns the simulated `ItemDetails` for `(entity, hand)`, or `.None` when null, dead,
-/// `hand >= ENTITY_HAND_COUNT`, or unset.
+/// `hand >= ENTITY_ITEM_SLOT_COUNT`, or unset.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u8) -> Option<ItemDetails> {
     let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
-    if resolved.bits == 0u64 || hand >= ENTITY_HAND_COUNT || ai.EntityWorld.index_of(st.entities, resolved) is .None {
+    if resolved.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return .None
     }
     let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return .None
     }
-    if hand == ENTITY_HAND_MAIN { ex.main_details } else { ex.off_details }
+    ex.details[hand.to_u64()]
 }
 
 /// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type

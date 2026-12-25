@@ -5453,7 +5453,7 @@ priv fn rtw_entity_custom_name(mut b: HostBridge, entity: ai.EntityId, mut out: 
 }
 
 priv fn rtw_entity_item(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> marrow.StackHandle needs { sys.SysC } {
-    if entity.bits == 0u64 || hand >= marrow.ENTITY_HAND_COUNT {
+    if entity.bits == 0u64 || hand >= marrow.ENTITY_ITEM_SLOT_COUNT {
         return marrow.stack_handle_empty()
     }
     if !rt_bridge_uses_live_world(b) {
@@ -5464,7 +5464,7 @@ priv fn rtw_entity_item(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> mar
 }
 
 priv fn rtw_entity_item_details(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> Option<marrow.ItemDetails> needs { sys.SysC } {
-    if entity.bits == 0u64 || hand >= marrow.ENTITY_HAND_COUNT {
+    if entity.bits == 0u64 || hand >= marrow.ENTITY_ITEM_SLOT_COUNT {
         return .None
     }
     if !rt_bridge_uses_live_world(b) {

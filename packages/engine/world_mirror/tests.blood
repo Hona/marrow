@@ -3987,10 +3987,109 @@ priv fn eex1_zero_alloc_read_probe(em: EntityMirror, eid: u64, mut name_out: [u8
     let o: MirrorStack = get_entity_item(em, eid, ENTITY_HAND_OFF)
     let md: Option<MirroredItemDetails> = get_entity_item_details(em, eid, ENTITY_HAND_MAIN)
     let od: Option<MirroredItemDetails> = get_entity_item_details(em, eid, ENTITY_HAND_OFF)
-    let bad: MirrorStack = get_entity_item(em, eid, 2u8)
-    let badd: Option<MirroredItemDetails> = get_entity_item_details(em, eid, 2u8)
+    let bad: MirrorStack = get_entity_item(em, eid, ENTITY_ITEM_SLOT_COUNT)
+    let badd: Option<MirroredItemDetails> = get_entity_item_details(em, eid, ENTITY_ITEM_SLOT_COUNT)
     u.is_some() && n > 0i64 && !mirror_stack_is_empty(m) && !mirror_stack_is_empty(o)
         && md.is_some() && od.is_some() && mirror_stack_is_empty(bad) && badd is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eex1_zero_alloc_armor_probe(em: EntityMirror, eid: u64) -> bool {
+    let head: MirrorStack = get_entity_item(em, eid, ENTITY_ARMOR_HEAD)
+    let head_det: Option<MirroredItemDetails> = get_entity_item_details(em, eid, ENTITY_ARMOR_HEAD)
+    let past: MirrorStack = get_entity_item(em, eid, ENTITY_ITEM_SLOT_COUNT)
+    !mirror_stack_is_empty(head) && head_det.is_some() && mirror_stack_is_empty(past)
+}
+
+priv fn eex1_test_item(slot: u8) -> EntityExtrasItem {
+    EntityExtrasItem {
+        slot,
+        stack: MirrorStack { item_hash: 0x1000u64 + slot.to_u64(), count: 1i32, max_stack: 1i32, meta_id: 50u32 + slot.to_u32() },
+        details: MirroredItemDetails {
+            max_stack: 1u32, damage: slot.to_u32(), max_damage: 100u32, potion_hash: 0u64,
+            enchant_count: 0u32, lore_lines: 0u32, book_pages: 0u32, flags: 0u32,
+        },
+    }
+}
+
+test "eex1_entity_armor_round_trip_replace_and_atomic_reject" {
+    let em: EntityMirror = EntityMirror.new()
+    let eid_stand: u64 = (1u64 << 32u64) | 20u64
+    let eid_full: u64 = (1u64 << 32u64) | 21u64
+    assert upsert_entity(mut em, mirrored_entity_box(eid_stand, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.25f64, 1.975f64, 20.0f32))
+    assert upsert_entity(mut em, mirrored_entity_box(eid_full, 2u64, 0i32, 2.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32))
+
+    // An armor stand wearing only a head, then a mob with all eight slots, a name, and a target.
+    let head_only: [EntityExtrasItem; 1] = [eex1_test_item(ENTITY_ARMOR_HEAD)]
+    let all: [EntityExtrasItem; 8] = [
+        eex1_test_item(ENTITY_HAND_MAIN), eex1_test_item(ENTITY_HAND_OFF), eex1_test_item(ENTITY_ARMOR_FEET),
+        eex1_test_item(ENTITY_ARMOR_LEGS), eex1_test_item(ENTITY_ARMOR_CHEST), eex1_test_item(ENTITY_ARMOR_HEAD),
+        eex1_test_item(ENTITY_ARMOR_BODY), eex1_test_item(ENTITY_SADDLE),
+    ]
+    let buf: [u8; 1024] = [0u8; 1024]
+    let pos: u64 = EEX1_HEADER_BYTES
+    let w_stand: u64 = encode_eex1_set_items(mut buf, pos, eid_stand, .Some((1u64, 2u64)), false, "", head_only, 0u64)
+    assert w_stand == 89u64
+    assert buf[pos + 9u64] == (EEX1_HAS_UUID | EEX1_HAS_WORN_ITEMS)
+    let stand_worn: u64 = pos + 28u64
+    assert buf[stand_worn] == 1u8 << ENTITY_ARMOR_HEAD
+    pos += w_stand
+    let w_full: u64 = encode_eex1_set_items(mut buf, pos, eid_full, .Some((3u64, 4u64)), true, "Knight", all, eid_stand)
+    assert w_full == 12u64 + 16u64 + 2u64 * 60u64 + 6u64 + 8u64 + 1u64 + 6u64 * 60u64
+    assert buf[pos + 9u64] == EEX1_MASK_ALL
+    assert buf[pos + 28u64 + 2u64 * 60u64 + 6u64 + 8u64] == 0xFCu8
+    pos += w_full
+    assert encode_eex1_header(mut buf, 0u64, 0u8, 2u32, 1u32)
+    assert decode_entity_extras_batch(mut em, buf[0u64..pos]).is_some()
+
+    assert eex1_zero_alloc_armor_probe(em, eid_stand)
+    let slot: u8 = 0u8
+    while slot < ENTITY_ITEM_SLOT_COUNT {
+        let want: EntityExtrasItem = eex1_test_item(slot)
+        assert get_entity_item(em, eid_full, slot) == want.stack
+        assert get_entity_item_details(em, eid_full, slot) == .Some(want.details)
+        if slot != ENTITY_ARMOR_HEAD {
+            assert mirror_stack_is_empty(get_entity_item(em, eid_stand, slot))
+            assert get_entity_item_details(em, eid_stand, slot) is .None
+        }
+        slot += 1u8
+    }
+    let name: [u8; 8] = [0u8; 8]
+    assert get_entity_custom_name(em, eid_full, mut name) == 6i64 && name[0u64] == 'K' && name[5u64] == 't'
+    assert get_entity_target(em, eid_full) == eid_stand
+
+    // Truncated armor bytes drop the whole batch and keep every stored slot.
+    let cut: u64 = EEX1_HEADER_BYTES
+    while cut < pos {
+        assert decode_entity_extras_batch(mut em, buf[0u64..cut]) is .None
+        cut += 1u64
+    }
+    // So does a slot bitmap that is empty or names a hand.
+    buf[stand_worn] = 0u8
+    assert decode_entity_extras_batch(mut em, buf[0u64..pos]) is .None
+    buf[stand_worn] = 1u8 << ENTITY_HAND_OFF
+    assert decode_entity_extras_batch(mut em, buf[0u64..pos]) is .None
+    assert get_entity_item(em, eid_full, ENTITY_ARMOR_FEET) == eex1_test_item(ENTITY_ARMOR_FEET).stack
+
+    // Slots must be ascending and in range.
+    let swapped: [EntityExtrasItem; 2] = [eex1_test_item(ENTITY_ARMOR_HEAD), eex1_test_item(ENTITY_ARMOR_CHEST)]
+    assert encode_eex1_set_items(mut buf, 16u64, eid_stand, .None, false, "", swapped, 0u64) == 0u64
+    let twice: [EntityExtrasItem; 2] = [eex1_test_item(ENTITY_ARMOR_HEAD), eex1_test_item(ENTITY_ARMOR_HEAD)]
+    assert encode_eex1_set_items(mut buf, 16u64, eid_stand, .None, false, "", twice, 0u64) == 0u64
+    let outside: [EntityExtrasItem; 1] = [eex1_test_item(ENTITY_ITEM_SLOT_COUNT)]
+    assert encode_eex1_set_items(mut buf, 16u64, eid_stand, .None, false, "", outside, 0u64) == 0u64
+
+    // A new record replaces every slot: the chestplate appears, the head and the boots go away.
+    let chest_only: [EntityExtrasItem; 1] = [eex1_test_item(ENTITY_ARMOR_CHEST)]
+    let w_new: u64 = encode_eex1_set_items(mut buf, 16u64, eid_full, .Some((3u64, 4u64)), false, "", chest_only, 0u64)
+    assert encode_eex1_header(mut buf, 0u64, 0u8, 1u32, 2u32)
+    assert decode_entity_extras_batch(mut em, buf[0u64..16u64 + w_new]).is_some()
+    assert get_entity_item(em, eid_full, ENTITY_ARMOR_CHEST) == eex1_test_item(ENTITY_ARMOR_CHEST).stack
+    assert mirror_stack_is_empty(get_entity_item(em, eid_full, ENTITY_ARMOR_HEAD))
+    assert mirror_stack_is_empty(get_entity_item(em, eid_full, ENTITY_ARMOR_FEET))
+    assert mirror_stack_is_empty(get_entity_item(em, eid_full, ENTITY_HAND_MAIN))
+    assert get_entity_target(em, eid_full) == 0u64
+    assert eex1_zero_alloc_armor_probe(em, eid_stand)
 }
 
 test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
@@ -4137,7 +4236,7 @@ test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
     hdr_bad[25u64] = 0u8
     assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
     hdr_bad[24u64] = EEX1_OP_SET
-    hdr_bad[25u64] = 0x20u8 // unknown mask bit
+    hdr_bad[25u64] = 0x40u8 // unknown mask bit
     assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
     hdr_bad[25u64] = EEX1_HAS_TARGET // truncated target payload
     assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
@@ -4246,9 +4345,9 @@ priv fn eex1_target_zero_alloc_probe(em: EntityMirror, eid: u64) -> u64 {
 }
 
 test "issue_455_eex1_entity_target_codec_lifecycle_and_zero_alloc" {
-    assert EEX1_MAX_RECORD_BYTES == 668u64
+    assert EEX1_MAX_RECORD_BYTES == 1029u64
     assert EEX1_HAS_TARGET == 0x10u8
-    assert EEX1_MASK_ALL == 0x1Fu8
+    assert EEX1_MASK_ALL == 0x3Fu8
 
     let wm: WorldMirror = WorldMirror.new()
     let eid_zombie: u64 = (1u64 << 32u64) | 201u64

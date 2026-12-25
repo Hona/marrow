@@ -4492,7 +4492,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         total
     }
     fn entity_item(entity: ai.EntityId, hand: u8) -> StackHandle {
-        if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+        if entity.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT {
             return stack_handle_empty()
         }
         std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
@@ -4500,7 +4500,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails> {
-        if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+        if entity.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT {
             return .None
         }
         std.sync.Shared.with_mutex<SimState, Option<ItemDetails>>(s, |mut st: SimState| -> Option<ItemDetails> {
