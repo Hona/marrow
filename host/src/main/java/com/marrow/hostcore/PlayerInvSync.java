@@ -9,17 +9,27 @@ import java.util.Objects;
  * matching {@code packages/engine/world_mirror/players.blood} and the v2
  * command layouts in {@code packages/core/wire/abi_schema.blood} ({@code HJ-12}).
  *
- * <p>Tracks up to {@link #MAX_PLAYERS} ({@code 256}) isolated players keyed
+ * <p>Tracks up to {@link #MAX_PLAYERS} ({@code 1024}) isolated players keyed
  * strictly by {@code playerEntityId: long} ({@code 0L} is reserved as invalid;
- * this class never falls back to index {@code 0}). Each player holds 42 slots
- * ({@code 0..40} inventory plus {@code 41} cursor-carried stack) and a
- * monotonic per-player {@code invGen} counter incremented only when at least
- * one slot changes in {@code item_hash}, {@code count}, {@code max_stack}, or
- * {@code meta_id}.
+ * this class never falls back to index {@code 0}). Storage starts at
+ * {@link #DEFAULT_PLAYER_CAP} ({@code 64}) and doubles on demand up to
+ * {@link #MAX_PLAYERS} so small servers pay no extra heap memory. Each player
+ * holds 42 slots ({@code 0..40} inventory plus {@code 41} cursor-carried stack)
+ * and a monotonic per-player {@code invGen} counter incremented only when at
+ * least one slot changes in {@code item_hash}, {@code count},
+ * {@code max_stack}, or {@code meta_id}.
  */
 public final class PlayerInvSync {
-    /** Maximum number of simultaneously mirrored players ({@code 256}). */
-    public static final int MAX_PLAYERS = 256;
+    /** Default initial player slot capacity ({@code 64}); doubles on demand up to {@link #MAX_PLAYERS}. */
+    public static final int DEFAULT_PLAYER_CAP = 64;
+    /**
+     * Maximum number of simultaneously mirrored players ({@code 1024}).
+     * Shared across all Java host mirror paths and verified against Blood
+     * {@code world_mirror.MAX_PLAYERS} in {@code CrossLangWireTest}.
+     */
+    public static final int MAX_PLAYERS = 1024;
+    /** Diagnostic code emitted when online or incoming players exceed {@link #MAX_PLAYERS}. */
+    public static final String DIAG_PLAYER_MIRROR_FULL = "PLAYER_MIRROR_FULL";
     /** Number of vanilla inventory slots ({@code 0..8} hotbar, {@code 9..35} main, {@code 36..39} armor, {@code 40} offhand). */
     public static final int PLAYER_INV_SLOTS = 41;
     /** Index of the cursor-carried item stack ({@code 41}). */
@@ -168,8 +178,102 @@ public final class PlayerInvSync {
      */
     public static final int CMD_DROP_ITEM_BYTES = 24;
 
-    private static final int TABLE_CAP = 512;
-    private static final int TABLE_MASK = TABLE_CAP - 1;
+    /**
+     * Edge-triggered overflow reporter for player-mirror snapshots capped at {@link #MAX_PLAYERS}.
+     *
+     * <p>Emits one {@link #DIAG_PLAYER_MIRROR_FULL} {@code WARN} diagnostic when the observed
+     * player count first exceeds {@link #MAX_PLAYERS}, one when a strictly higher peak is hit,
+     * and one recovery summary when the count drops back to {@link #MAX_PLAYERS} or fewer.
+     */
+    public static final class OverflowTracker {
+        private final String scope;
+        private boolean overflowing;
+        private int peakObserved;
+        private long overflowTicks;
+
+        /** Creates a tracker labeled with {@code scope} (for example {@code "server"} or {@code "client"}). */
+        public OverflowTracker(String scope) {
+            this.scope = Objects.requireNonNull(scope, "scope");
+        }
+
+        /**
+         * Observes {@code observedCount} players, emits any edge-triggered
+         * {@link #DIAG_PLAYER_MIRROR_FULL} {@code WARN} diagnostic to {@code diag} (when non-null),
+         * and returns the clamped count in {@code [0, MAX_PLAYERS]}.
+         */
+        public int observe(int observedCount, HostDiagRing diag) {
+            int total = Math.max(observedCount, 0);
+            if (total > MAX_PLAYERS) {
+                int omitted = total - MAX_PLAYERS;
+                if (overflowTicks < Long.MAX_VALUE) {
+                    overflowTicks++;
+                }
+                if (!overflowing) {
+                    overflowing = true;
+                    peakObserved = total;
+                    if (diag != null) {
+                        diag.warn(
+                            DIAG_PLAYER_MIRROR_FULL,
+                            "Player mirror full (" + scope + "): " + total + " players present, limit is "
+                                + MAX_PLAYERS + " (omitting " + omitted
+                                + "; omitted players are invisible to mods until count is "
+                                + MAX_PLAYERS + " or fewer)"
+                        );
+                    }
+                } else if (total > peakObserved) {
+                    peakObserved = total;
+                    if (diag != null) {
+                        diag.warn(
+                            DIAG_PLAYER_MIRROR_FULL,
+                            "Player mirror full (" + scope + "): new peak " + total
+                                + " players present, limit is " + MAX_PLAYERS
+                                + " (omitting " + omitted + ", overflowTicks=" + overflowTicks + ")"
+                        );
+                    }
+                }
+                return MAX_PLAYERS;
+            }
+            if (overflowing) {
+                int peak = peakObserved;
+                int peakOmitted = peak - MAX_PLAYERS;
+                long ticks = overflowTicks;
+                overflowing = false;
+                peakObserved = 0;
+                overflowTicks = 0L;
+                if (diag != null) {
+                    diag.warn(
+                        DIAG_PLAYER_MIRROR_FULL,
+                        "Player mirror recovered (" + scope + "): " + total + "/" + MAX_PLAYERS
+                            + " players mirrored (peak=" + peak + ", peakOmitted=" + peakOmitted
+                            + ", overflowTicks=" + ticks + ")"
+                    );
+                }
+            }
+            return total;
+        }
+
+        /** Returns {@code true} while the most recent observation exceeded {@link #MAX_PLAYERS}. */
+        public boolean isOverflowing() {
+            return overflowing;
+        }
+
+        /** Returns the peak observed count during the active overflow episode, or {@code 0} when idle. */
+        public int peakObserved() {
+            return peakObserved;
+        }
+
+        /** Returns the number of overflowing observations during the active episode, or {@code 0} when idle. */
+        public long overflowTicks() {
+            return overflowTicks;
+        }
+
+        /** Clears active overflow state without emitting a recovery diagnostic (for world unload/disconnect). */
+        public void reset() {
+            overflowing = false;
+            peakObserved = 0;
+            overflowTicks = 0L;
+        }
+    }
 
     /** Resolves the maximum stack size for a canonical {@code item_hash}. */
     public interface ItemMaxStackResolver {
@@ -481,29 +585,54 @@ public final class PlayerInvSync {
         }
     }
 
-    private final PlayerEntry[] players = new PlayerEntry[MAX_PLAYERS];
-    private final long[] tableKey = new long[TABLE_CAP];
-    private final short[] tableDense = new short[TABLE_CAP];
-    private final boolean[] tableUsed = new boolean[TABLE_CAP];
+    private PlayerEntry[] players = new PlayerEntry[DEFAULT_PLAYER_CAP];
+    private long[] tableKey = new long[DEFAULT_PLAYER_CAP * 2];
+    private short[] tableDense = new short[DEFAULT_PLAYER_CAP * 2];
+    private boolean[] tableUsed = new boolean[DEFAULT_PLAYER_CAP * 2];
+    private int tableMask = (DEFAULT_PLAYER_CAP * 2) - 1;
     private final MutableSlot scratchSlot = new MutableSlot();
     private final long[] stagedItemHash = new long[PLAYER_TOTAL_SLOTS];
     private final int[] stagedCount = new int[PLAYER_TOTAL_SLOTS];
     private final int[] stagedMaxStack = new int[PLAYER_TOTAL_SLOTS];
     private final int[] stagedMetaId = new int[PLAYER_TOTAL_SLOTS];
+    private HostDiagRing diagRing;
     private boolean scanning;
     private long nextRegistrationId;
     private int playerCount;
+    private long droppedCount;
+    private long episodeDropped;
+    private boolean insertOverflowing;
 
-    /** Creates an empty {@code PlayerInvSync} pre-allocated for {@code 256} players. */
+    /** Creates an empty {@code PlayerInvSync} starting at {@link #DEFAULT_PLAYER_CAP} ({@code 64}) slots. */
     public PlayerInvSync() {
-        for (int i = 0; i < MAX_PLAYERS; i++) {
+        for (int i = 0; i < DEFAULT_PLAYER_CAP; i++) {
             players[i] = new PlayerEntry();
         }
     }
 
-    /** Returns the number of currently tracked players ({@code 0..256}). */
+    /** Attaches an optional diagnostic ring for edge-triggered {@link #DIAG_PLAYER_MIRROR_FULL} warnings. */
+    public void setDiagnostics(HostDiagRing diagRing) {
+        this.diagRing = diagRing;
+    }
+
+    /** Returns the number of currently tracked players ({@code 0..MAX_PLAYERS}). */
     public int playerCount() {
         return playerCount;
+    }
+
+    /** Returns the currently allocated dense player slot capacity ({@code DEFAULT_PLAYER_CAP..MAX_PLAYERS}). */
+    public int capacity() {
+        return players.length;
+    }
+
+    /** Returns the cumulative number of player insertions rejected at {@link #MAX_PLAYERS}. */
+    public long droppedCount() {
+        return droppedCount;
+    }
+
+    /** Returns {@code true} when an insertion was rejected at {@link #MAX_PLAYERS} and no slot has opened since. */
+    public boolean isOverflowing() {
+        return insertOverflowing;
     }
 
     /** Returns {@code true} when {@code playerEntityId} is currently tracked. */
@@ -593,6 +722,8 @@ public final class PlayerInvSync {
             players[i].clear();
         }
         playerCount = 0;
+        insertOverflowing = false;
+        episodeDropped = 0L;
     }
 
     /** Returns an immutable snapshot of {@code playerEntityId}'s header, or {@code null} if absent. */
@@ -1456,17 +1587,53 @@ public final class PlayerInvSync {
         if (entityId == 0L) {
             return -1;
         }
-        int idx = hashEntityId(entityId) & TABLE_MASK;
-        for (int probes = 0; probes < TABLE_CAP; probes++) {
+        int cap = tableKey.length;
+        int mask = tableMask;
+        int idx = hashEntityId(entityId) & mask;
+        for (int probes = 0; probes < cap; probes++) {
             if (!tableUsed[idx]) {
                 return -1;
             }
             if (tableKey[idx] == entityId) {
                 return idx;
             }
-            idx = (idx + 1) & TABLE_MASK;
+            idx = (idx + 1) & mask;
         }
         return -1;
+    }
+
+    private void growCapacity() {
+        int oldCap = players.length;
+        int newCap = Math.min(MAX_PLAYERS, oldCap * 2);
+        if (newCap <= oldCap) {
+            return;
+        }
+        PlayerEntry[] nextPlayers = Arrays.copyOf(players, newCap);
+        for (int i = oldCap; i < newCap; i++) {
+            nextPlayers[i] = new PlayerEntry();
+        }
+        int newTableCap = Integer.highestOneBit((newCap * 2) - 1) << 1;
+        int newMask = newTableCap - 1;
+        long[] nextKey = new long[newTableCap];
+        short[] nextDense = new short[newTableCap];
+        boolean[] nextUsed = new boolean[newTableCap];
+        for (int i = 0; i < tableKey.length; i++) {
+            if (tableUsed[i]) {
+                long key = tableKey[i];
+                int idx = hashEntityId(key) & newMask;
+                while (nextUsed[idx]) {
+                    idx = (idx + 1) & newMask;
+                }
+                nextUsed[idx] = true;
+                nextKey[idx] = key;
+                nextDense[idx] = tableDense[i];
+            }
+        }
+        players = nextPlayers;
+        tableKey = nextKey;
+        tableDense = nextDense;
+        tableUsed = nextUsed;
+        tableMask = newMask;
     }
 
     private int obtainDense(long entityId) {
@@ -1475,12 +1642,34 @@ public final class PlayerInvSync {
             return tableDense[existing] & 0xFFFF;
         }
         if (playerCount >= MAX_PLAYERS) {
+            if (droppedCount < Long.MAX_VALUE) {
+                droppedCount++;
+            }
+            if (episodeDropped < Long.MAX_VALUE) {
+                episodeDropped++;
+            }
+            if (!insertOverflowing) {
+                insertOverflowing = true;
+                HostDiagRing diag = this.diagRing;
+                if (diag != null) {
+                    diag.warn(
+                        DIAG_PLAYER_MIRROR_FULL,
+                        "PlayerInvSync full (" + playerCount + "/" + MAX_PLAYERS
+                            + "); rejected player entityId=" + entityId
+                            + " (inventory reads and player slot commands will fail for omitted players)"
+                    );
+                }
+            }
             return -1;
         }
+        if (playerCount >= players.length) {
+            growCapacity();
+        }
         int dense = playerCount++;
-        int idx = hashEntityId(entityId) & TABLE_MASK;
+        int mask = tableMask;
+        int idx = hashEntityId(entityId) & mask;
         while (tableUsed[idx]) {
-            idx = (idx + 1) & TABLE_MASK;
+            idx = (idx + 1) & mask;
         }
         tableUsed[idx] = true;
         tableKey[idx] = entityId;
@@ -1493,19 +1682,20 @@ public final class PlayerInvSync {
     }
 
     private void removeTableSlot(int hole) {
+        int mask = tableMask;
         int cur = hole;
-        int next = (cur + 1) & TABLE_MASK;
+        int next = (cur + 1) & mask;
         while (tableUsed[next]) {
             long key = tableKey[next];
-            int home = hashEntityId(key) & TABLE_MASK;
-            int distCur = (cur - home) & TABLE_MASK;
-            int distNext = (next - home) & TABLE_MASK;
+            int home = hashEntityId(key) & mask;
+            int distCur = (cur - home) & mask;
+            int distNext = (next - home) & mask;
             if (distCur < distNext) {
                 tableKey[cur] = key;
                 tableDense[cur] = tableDense[next];
                 cur = next;
             }
-            next = (next + 1) & TABLE_MASK;
+            next = (next + 1) & mask;
         }
         tableUsed[cur] = false;
         tableKey[cur] = 0L;
@@ -1530,5 +1720,19 @@ public final class PlayerInvSync {
             }
         }
         players[last].clear();
+        if (insertOverflowing && playerCount < MAX_PLAYERS) {
+            long rejected = episodeDropped;
+            insertOverflowing = false;
+            episodeDropped = 0L;
+            HostDiagRing diag = this.diagRing;
+            if (diag != null) {
+                diag.warn(
+                    DIAG_PLAYER_MIRROR_FULL,
+                    "PlayerInvSync recovered (" + playerCount + "/" + MAX_PLAYERS
+                        + " players tracked, rejected=" + rejected
+                        + ", totalRejected=" + droppedCount + ")"
+                );
+            }
+        }
     }
 }

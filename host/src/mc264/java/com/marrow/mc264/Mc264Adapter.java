@@ -292,10 +292,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_PLAYER_NAME_MAX_RECORD_BYTES = 1 + PlayerInvSync.PLAYER_NAME_MAX_BYTES;
     private static final int MEM1_PLAYER_INV_HEADER_BYTES = 4;
     private static final int MEM1_PLAYER_INV_BYTES = 16 + PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES;
-    private static final int MEM1_MAX_PLAYERS = 256;
+    private static final int MEM1_MAX_PLAYER_POSE_RECORD_BYTES =
+        MEM1_PLAYER_BYTES + MEM1_PLAYER_XP_BYTES + MEM1_PLAYER_NAME_MAX_RECORD_BYTES;
     private static final int MEM1_MAX_ENTITIES_PER_BATCH = 400;
     private static final int MEM1_MAX_PLAYER_INV_PER_BATCH = 50;
     private static final int MEM1_TARGET_BATCH_BYTES = 61440;
+    private static final int MEM1_MAX_PLAYERS_PER_BATCH =
+        (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES) / MEM1_MAX_PLAYER_POSE_RECORD_BYTES;
     private static final int REMOTE_AUTOSAVE_INTERVAL_TICKS = 6000;
 
     private static final int MMN1_MAGIC = 0x314E_4D4D;
@@ -435,6 +438,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES + MEM1_MAX_PLAYER_INV_PER_BATCH * MEM1_PLAYER_INV_BYTES];
     private final HashMap<Long, Long> serverPlayerInvHashes = new HashMap<>();
     private final HashMap<Long, Integer> serverPlayerInvGens = new HashMap<>();
+    private final PlayerInvSync.OverflowTracker serverPlayerOverflow =
+        new PlayerInvSync.OverflowTracker("server");
+    private final PlayerInvSync.OverflowTracker clientPlayerOverflow =
+        new PlayerInvSync.OverflowTracker("client");
     private final ArrayList<Player> clientMirrorPlayers = new ArrayList<>(16);
     private final ArrayList<Entity> clientMirrorEntities = new ArrayList<>(256);
     private final byte[] clientMirrorBatchBuf = new byte[64 * 1024];
@@ -1012,6 +1019,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastMenuOpen = false;
         lastMenuSnapLen = 0;
         lastMenuSnapHash = 0L;
+        serverPlayerOverflow.reset();
+        clientPlayerOverflow.reset();
         serverItemDetails.resetLocal();
         clientItemDetails.resetLocal();
         menuItemDetails.resetLocal();
@@ -1898,7 +1907,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void streamEntityMirror(MinecraftServer srv) {
-        List<ServerPlayer> players = srv.getPlayerList().getPlayers();
+        List<ServerPlayer> allPlayers = srv.getPlayerList().getPlayers();
+        int pCount = serverPlayerOverflow.observe(allPlayers.size(), runtime.diagnostics());
+        List<ServerPlayer> players = pCount < allPlayers.size() ? allPlayers.subList(0, pCount) : allPlayers;
         mirrorEntities.clear();
         for (ServerLevel lvl : srv.getAllLevels()) {
             for (Entity e : lvl.getAllEntities()) {
@@ -1957,12 +1968,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Player local = asPlayer(mc.player);
         clientMirrorPlayers.add(local);
         List<AbstractClientPlayer> levelPlayers = mc.level.players();
-        for (int i = 0; i < levelPlayers.size() && clientMirrorPlayers.size() < MEM1_MAX_PLAYERS; i++) {
+        int totalClientPlayers = 1;
+        for (int i = 0; i < levelPlayers.size(); i++) {
             AbstractClientPlayer p = levelPlayers.get(i);
             if (p != null && p != local && p.getId() != local.getId()) {
-                clientMirrorPlayers.add(p);
+                totalClientPlayers++;
+                if (clientMirrorPlayers.size() < PlayerInvSync.MAX_PLAYERS) {
+                    clientMirrorPlayers.add(p);
+                }
             }
         }
+        clientPlayerOverflow.observe(totalClientPlayers, runtime.diagnostics());
         for (Entity e : mc.level.entitiesForRendering()) {
             if (e != null && !e.isRemoved()) {
                 clientMirrorEntities.add(e);
@@ -2034,21 +2050,37 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         GameType localFallbackMode,
         int sourceFlags
     ) {
-        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
         int totalEntities = entities.size();
+        int pCursor = 0;
         int cursor = 0;
         boolean first = true;
+        boolean playersCommitted = false;
         do {
-            int pc = first ? pCount : 0;
-            int playerBytes = pc * (MEM1_PLAYER_BYTES + MEM1_PLAYER_XP_BYTES + MEM1_PLAYER_NAME_MAX_RECORD_BYTES);
-            int maxE = Math.min(
+            int pc = Math.min(MEM1_MAX_PLAYERS_PER_BATCH, pCount - pCursor);
+            int playerBytes = pc * MEM1_MAX_PLAYER_POSE_RECORD_BYTES;
+            boolean morePlayers = pCursor + pc < pCount;
+            boolean lastPlayerBatch = !playersCommitted && !morePlayers;
+            int maxE = morePlayers ? 0 : Math.min(
                 MEM1_MAX_ENTITIES_PER_BATCH,
                 Math.max(0, (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - playerBytes) / MEM1_ENTITY_BYTES)
             );
             int ec = Math.min(maxE, totalEntities - cursor);
             // A batch of a single player, the own or one that just joined, replaces no snapshot.
-            int batchFlags = sourceFlags != 0 ? sourceFlags
-                : first ? (MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS) : 0;
+            // Multi-batch snapshots (> MEM1_MAX_PLAYERS_PER_BATCH) open on the first batch and commit on the last.
+            int batchFlags;
+            if (sourceFlags != 0) {
+                batchFlags = sourceFlags;
+            } else {
+                batchFlags = 0;
+                if (first) {
+                    batchFlags |= MEM1_FLAG_BEGIN_TICK_CLEAR;
+                }
+                if (lastPlayerBatch) {
+                    batchFlags |= MEM1_FLAG_COMMIT_PLAYERS;
+                    playersCommitted = true;
+                }
+            }
             if (pc > 0) {
                 batchFlags |= MEM1_FLAG_HAS_PLAYER_XP | MEM1_FLAG_HAS_PLAYER_NAMES;
             }
@@ -2059,7 +2091,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             putLe32(buf, 12, tick);
             int pos = MEM1_HEADER_BYTES;
             for (int i = 0; i < pc; i++) {
-                Player p = players.get(i);
+                Player p = players.get(pCursor + i);
                 UUID uuid = p.getUUID();
                 putLe64(buf, pos, liveEntityId(p.getId()));
                 putLe64(buf, pos + 8, uuid != null ? uuid.getMostSignificantBits() : 0L);
@@ -2122,14 +2154,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 pos += MEM1_ENTITY_BYTES;
             }
             for (int i = 0; i < pc; i++) {
-                Player p = players.get(i);
+                Player p = players.get(pCursor + i);
                 putLe32(buf, pos, p.experienceLevel);
                 putLe32(buf, pos + 4, Float.floatToRawIntBits(p.experienceProgress));
                 putLe32(buf, pos + 8, p.totalExperience);
                 pos += MEM1_PLAYER_XP_BYTES;
             }
             for (int i = 0; i < pc; i++) {
-                Player p = players.get(i);
+                Player p = players.get(pCursor + i);
                 // Player.getScoreboardName() returns getGameProfile().name() (stable profile name, no formatting).
                 int written = PlayerInvSync.encodePlayerName(p.getScoreboardName(), buf, pos);
                 if (written <= 0) {
@@ -2141,9 +2173,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!runtime.publishEntityMirrorBatch(buf, 0, pos)) {
                 break;
             }
+            pCursor += pc;
             cursor += ec;
             first = false;
-        } while (cursor < totalEntities);
+        } while (pCursor < pCount || cursor < totalEntities);
     }
 
     private long mobEffectHash(Holder<MobEffect> holder) {
@@ -2227,7 +2260,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         CrosshairSnapshot crosshair,
         int sourceFlags
     ) {
-        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
         if (pCount <= 0) {
             return;
         }
@@ -2335,7 +2368,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void publishPlayerEffects(List<? extends Player> players, byte[] buf, int tick) {
-        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
         if (pCount <= 0) {
             return;
         }
@@ -2409,7 +2442,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264BlockFacts.MiningScratch scratch,
         int tick
     ) {
-        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
         if (pCount == 0) {
             return;
         }
@@ -2462,7 +2495,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         long localEid = (!runtime.isDedicatedServer() && frame != null && frame.address() != 0L)
             ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
             : 0L;
-        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
         int queued = 0;
         int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES;
         byte[] batch = serverInvBatchBuf;
@@ -2579,6 +2612,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientMirrorEntities.clear();
         this.lastTagsClientLevel = null;
         this.lastToolsClientLevel = null;
+        this.clientPlayerOverflow.reset();
         this.clientItemDetails.resetLocal();
         this.menuItemDetails.resetLocal();
         this.clientEntityExtras.resetLocal();
@@ -5650,6 +5684,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         nextSoundDefId = 0;
         nextTabDefId = 0;
         transientToMcId.clear();
+        serverPlayerOverflow.reset();
+        clientPlayerOverflow.reset();
         serverItemDetails.resetLocal();
         clientItemDetails.resetLocal();
         menuItemDetails.resetLocal();
@@ -8731,6 +8767,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.acts.stop(srv);
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
+        ad.serverPlayerOverflow.reset();
         ad.serverItemDetails.resetLocal();
         ad.serverEntityExtras.resetLocal();
         ad.clearPatchMetaCache();
@@ -9706,6 +9743,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.server == null) {
                 ad.clearDynamicRegistryIds();
             }
+            ad.clientPlayerOverflow.reset();
             ad.clientItemDetails.resetLocal();
             ad.clientEntityExtras.resetLocal();
             ad.menuItemDetails.onClosedOrInactive(ad.runtime);
@@ -11004,6 +11042,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
+            ad.serverPlayerOverflow.reset();
             ad.serverItemDetails.resetLocal();
             ad.serverEntityExtras.resetLocal();
             ad.clearPatchMetaCache();
@@ -11858,8 +11897,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.worldIdentity.sendWorldIdOnJoin(ad.server, player, ad.runtime);
         }
         ad.acts.join(player, ad.server != null ? ad.server : player.level().getServer());
-        ad.runtime.playerInvSync().registerPlayer(liveEntityId(player.getId()));
-        if (ad.runtime.isEntityMirrorActive()) {
+        boolean tracked = ad.runtime.playerInvSync().registerPlayer(liveEntityId(player.getId()));
+        if (tracked && ad.runtime.isEntityMirrorActive()) {
             ad.streamJoinedPlayer(player);
         }
         ad.playerOps.onPlayerJoin(player);

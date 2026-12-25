@@ -155,8 +155,8 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_ENTITY_MIRROR_RING = "marrow.entity_mirror_ring";
 
-    /** Circular data byte capacity of the off-heap live entity mirror ring ({@code 512 KiB}). */
-    public static final long ENTITY_MIRROR_RING_CAPACITY = 512L * 1024L;
+    /** Circular data byte capacity of the off-heap live entity mirror ring ({@code 2 MiB}). */
+    public static final long ENTITY_MIRROR_RING_CAPACITY = 2L * 1024L * 1024L;
 
     /**
      * Native config key publishing the off-heap open client menu mirror ({@code MMN1})
@@ -1698,6 +1698,7 @@ public final class HostCoreRuntime {
         this.componentBridge = new ComponentInternBridge();
         this.componentBridge.setDeltaSink(this.componentDeltaSink);
         this.playerInvSync = new PlayerInvSync();
+        this.playerInvSync.setDiagnostics(this.diagRing);
         this.shapeReader = Msh2ShapeReader.empty();
         this.portStore = new PortMirrorContainer.Store();
         this.inputNormalizer = new InputDpiNormalizer();

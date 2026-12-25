@@ -122,3 +122,107 @@ test "client_hooks_see_the_clients_own_player_and_server_hooks_the_servers" {
         let _drop: HostBridge = move done
     }
 }
+
+priv fn i477_rt_push_snapshot(ring: u64, mut buf: Vec<u8>, tick: u32, start_id: u64, total: u64) -> bool needs { sys.SysC } {
+    let per_batch: u64 = 435u64
+    let sent: u64 = 0u64
+    let first: bool = true
+    while first || sent < total {
+        let rem: u64 = total - sent
+        let n: u64 = if rem < per_batch { rem } else { per_batch }
+        let fl: u16 = 0u16
+        if first {
+            fl = fl | world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR
+        }
+        if sent + n >= total {
+            fl = fl | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        }
+        let bv = buf.view_of_mut()
+        if !world_mirror.encode_entity_mirror_header(mut bv, 0u64, fl, n.to_u16(), 0u32, tick) {
+            return false
+        }
+        let pos: u64 = world_mirror.MEM1_HEADER_BYTES
+        let i: u64 = 0u64
+        while i < n {
+            let id: u64 = start_id + sent + i
+            let eid: u64 = (1u64 << 32u64) | id
+            if !world_mirror.encode_entity_mirror_player(
+                mut bv, pos, eid, id, id,
+                id.to_f64(), 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL,
+            ) {
+                return false
+            }
+            pos += world_mirror.MEM1_PLAYER_BYTES
+            i += 1u64
+        }
+        if !dual_ring_push(ring, buf.view_of()[0u64..pos]) {
+            return false
+        }
+        sent += n
+        first = false
+    }
+    true
+}
+
+test "issue_477_player_mirror_1024_and_edge_triggered_overflow_diag" {
+    assert ENDER_CHEST_REV_MAX_PLAYERS == world_mirror.MAX_PLAYERS
+    assert world_mirror.MAX_PLAYERS == 1024u64
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let em_cap: u64 = 262144u64
+        let em_total: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_total)
+        let dg_addr: u64 = lt_alloc_ring(8192u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(dg_addr)
+        assert dual_ring_init(em_addr, em_cap)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg_addr)
+
+        let scratch: Vec<u8> = Vec.filled<u8>(world_mirror.MEM1_MAX_BATCH_BYTES, 0u8)
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_total}")
+        let _inv: bool = rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+
+        // 1. 1024 players streamed in 3 MEM1 batches are all visible through WorldRead.player_list.
+        assert i477_rt_push_snapshot(em_addr, mut scratch, 1u32, 1u64, world_mirror.MAX_PLAYERS)
+        assert rt_sync_entity_mirror_from_bridge(mut b) == 3u32
+        assert test_pop_diag_code_msg(dg_addr) is .None
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        let listed: Vec<u32> = Vec.filled<u32>(world_mirror.MAX_PLAYERS + 16u64, 0u32)
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh) } {
+            let n: u32 = marrow.WorldRead.player_list(mut listed.view_of_mut())
+            assert n == world_mirror.MAX_PLAYERS.to_u32()
+            assert listed[0u64] == 1u32
+            assert listed[256u64] == 257u32
+            assert listed[1023u64] == 1024u32
+        }
+
+        // 2. Overflow emits PLAYER_MIRROR_FULL WARN once, stays quiet on repeat, warns on new peak, and logs recovery.
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert i477_rt_push_snapshot(em_addr, mut scratch, 2u32, 1u64, world_mirror.MAX_PLAYERS + 2u64)
+        assert rt_sync_entity_mirror_from_bridge(mut b2) == 3u32
+        let .Some((s1, c1, m1)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+        assert s1 == DIAG_SEV_WARN && c1 == "PLAYER_MIRROR_FULL" && m1.contains("dropped 2") && m1.contains("1024")
+        assert test_pop_diag_code_msg(dg_addr) is .None
+
+        assert i477_rt_push_snapshot(em_addr, mut scratch, 3u32, 1u64, world_mirror.MAX_PLAYERS + 2u64)
+        assert rt_sync_entity_mirror_from_bridge(mut b2) == 3u32
+        assert test_pop_diag_code_msg(dg_addr) is .None
+
+        assert i477_rt_push_snapshot(em_addr, mut scratch, 4u32, 1u64, world_mirror.MAX_PLAYERS + 5u64)
+        assert rt_sync_entity_mirror_from_bridge(mut b2) == 3u32
+        let .Some((s2, c2, m2)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+        assert s2 == DIAG_SEV_WARN && c2 == "PLAYER_MIRROR_FULL" && m2.contains("new peak of 5")
+
+        assert i477_rt_push_snapshot(em_addr, mut scratch, 5u32, 1u64, world_mirror.MAX_PLAYERS)
+        assert rt_sync_entity_mirror_from_bridge(mut b2) == 3u32
+        let .Some((s3, c3, m3)) = test_pop_diag_code_msg(dg_addr) else { assert false; return }
+        assert s3 == DIAG_SEV_WARN && c3 == "PLAYER_MIRROR_FULL" && m3.contains("recovered") && m3.contains("episodeDropped=9")
+        assert test_pop_diag_code_msg(dg_addr) is .None
+
+        rt_commit_live_world_to_core(mut core, mut b2)
+        let _drop: HostBridge = move b2
+    }
+}

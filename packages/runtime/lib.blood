@@ -528,9 +528,21 @@ priv fn rt_sync_entity_mirror_for_core(mut core: RuntimeCore) needs { sys.SysC, 
     )
     rt_box_put<HostBridge>(bh, move b_bx)
     let _em: u32 = rt_drain_entity_mirror_ring(mut core.world_mirror, em_addr, em_len, RT_ENTITY_MIRROR_DRAIN_MAX)
+    let pm_dg: u64 = rt_core_diag_ring_addr(core)
+    rt_emit_player_mirror_overflow(mut core.world_mirror.players, pm_dg)
     let _id: u32 = rt_drain_player_item_details_ring(
         mut core.world_mirror.players, id_addr, id_len, RT_ITEM_DETAILS_DRAIN_MAX,
     )
+}
+
+priv fn rt_core_diag_ring_addr(core: RuntimeCore) -> u64 {
+    if core.diag_ring_addr != 0u64 {
+        core.diag_ring_addr
+    } else if core.frame.bytes.len() >= wire.HF_DIAG_RING_ADDR + 8u64 {
+        wire.get_u64_le(core.frame.bytes, wire.HF_DIAG_RING_ADDR)
+    } else {
+        0u64
+    }
 }
 
 priv fn ing_apply_record(
@@ -2425,10 +2437,14 @@ priv fn rt_mirror_register_joined_player(
             defer rt_box_put<HostBridge>(bh, move b_bx10)
             let b_sl10: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx10)
             rt_mirror_ensure_joined_in(core.frame.bytes, mut b_sl10[0u64].world_mirror.players, joined_eid, frame_player)
+            let dg: u64 = if b_sl10[0u64].diag_ring_addr != 0u64 { b_sl10[0u64].diag_ring_addr } else { rt_core_diag_ring_addr(core) }
+            rt_emit_player_mirror_overflow(mut b_sl10[0u64].world_mirror.players, dg)
             return
         }
     }
     rt_mirror_ensure_joined_in(core.frame.bytes, mut core.world_mirror.players, joined_eid, frame_player)
+    let pm_dg: u64 = rt_core_diag_ring_addr(core)
+    rt_emit_player_mirror_overflow(mut core.world_mirror.players, pm_dg)
 }
 
 priv fn rt_mirror_remove_left_player(mut core: RuntimeCore, left_eid: u64) needs { RtC } {

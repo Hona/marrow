@@ -1,16 +1,22 @@
 namespace world_mirror
 
-// Per-`player_entity_id` `PlayerMirror` supporting up to `MAX_PLAYERS = 256`
+// Per-`player_entity_id` `PlayerMirror` supporting up to `MAX_PLAYERS = 1024`
 // simultaneously mirrored players with full isolation (fixing the single-player
-// `players.get(0)` multiplayer clobber bug `HJ-12`).
+// `players.get(0)` multiplayer clobber bug `HJ-12`). Storage starts at
+// `DEFAULT_PLAYER_CAP` (`64`) and doubles on demand up to `MAX_PLAYERS` so
+// small servers pay no extra heap memory.
 //
 // Each `MirroredPlayer` stores 42 `MirrorStack` entries (`0..40` vanilla
 // inventory + `41` cursor-carried stack) preserving `meta_id: u32` for
 // `ComponentInternTable`. All snapshot codecs delegate little-endian reads
 // and writes strictly to `wire.get_*_le` / `wire.put_*_le`.
 
-/// Maximum number of simultaneously mirrored players (`256`).
-pub const MAX_PLAYERS: u64 = 256u64
+/// Default initial player slot capacity for `PlayerMirror.new()` (`64`).
+pub const DEFAULT_PLAYER_CAP: u64 = 64u64
+
+/// Maximum number of simultaneously mirrored players (`1024`).
+/// Must match Java `PlayerInvSync.MAX_PLAYERS` (verified by `CrossLangWireTest`).
+pub const MAX_PLAYERS: u64 = 1024u64
 
 /// Number of player inventory slots (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
 pub const PLAYER_INV_SLOTS: u64 = 41u64
@@ -322,8 +328,18 @@ pub const PLAYER_SNAP_HAS_INV: u8 = 1u8 << 0u8
 /// `player_entity_id: u64 @ 16`, `meta_id: u32 @ 24`.
 pub const PLAYER_SLOT_SYNC_BYTES: u64 = 28u64
 
-priv const PM_TABLE_CAP: u64 = 512u64
-priv const PM_TABLE_MASK: u64 = 511u64
+/// Edge-triggered `PlayerMirror` capacity transition returned by `poll_player_overflow`.
+@derive(Copy, Eq)
+pub enum PlayerOverflowEvent {
+    /// No overflow transition occurred since the previous poll.
+    None,
+    /// Overflow started with `dropped_now` rejected inserts in this poll.
+    Started { dropped_now: u64, total_dropped: u64, last_entity_id: u64 },
+    /// Active overflow hit a higher single-poll rejection count (`peak_dropped`).
+    NewPeak { peak_dropped: u64, episode_dropped: u64, total_dropped: u64, last_entity_id: u64 },
+    /// Mirror returned to `<= MAX_PLAYERS` with no new rejections in this poll.
+    Recovered { count: u64, episode_dropped: u64, total_dropped: u64 },
+}
 
 /// Single mirrored item stack preserving its interned component metadata identifier.
 @derive(Copy, Eq)
@@ -717,12 +733,13 @@ pub const RIDER_INPUT_SPRINT: u8 = 1u8 << 6u8
 /// Bitmask of all valid packed `MEM1` rider-input bits (`0x7F`).
 pub const RIDER_INPUT_MASK: u8 = 0x7Fu8
 
-/// Pre-allocated per-`entity_id` player mirror supporting up to `MAX_PLAYERS = 256` players.
+/// Grow-on-demand per-`entity_id` player mirror supporting up to `MAX_PLAYERS` (`1024`) players.
 ///
-/// Every lookup, upsert, removal, slot edit, and LE snapshot decode runs in O(1)
-/// (per player) with zero heap allocations.
+/// Starts at `DEFAULT_PLAYER_CAP` (`64`) and doubles on demand up to `MAX_PLAYERS`.
+/// Every lookup, removal, slot edit, and steady-state upsert or LE snapshot decode
+/// within current capacity runs in O(1) (per player) with zero heap allocations.
 pub struct PlayerMirror {
-    /// Pre-allocated dense storage of length `MAX_PLAYERS` (`256`); live entries are `0..count`.
+    /// Dense heap-backed storage of length `cap` (`<= MAX_PLAYERS`); live entries are `0..count`.
     priv players: Vec<MirroredPlayer>
     /// The local player's own view of itself; snapshots of the players above never touch it.
     priv own: OwnPlayer
@@ -738,39 +755,85 @@ pub struct PlayerMirror {
     priv ext: Vec<MirroredPlayerExt>
     /// Parallel active effect counts (`0..=64`) per dense player slot.
     priv effect_counts: Vec<u8>
-    /// Flat pre-allocated active effect storage (`MAX_PLAYERS * PLAYER_MAX_EFFECTS` entries).
+    /// Flat active effect storage (`cap * PLAYER_MAX_EFFECTS` entries).
     priv effects: Vec<MirroredActiveEffect>
     /// Parallel presence flags (`0` defaults `(0.0, 1.0)`, `1` populated) for per-slot mining attributes.
     priv has_mining: Vec<u8>
-    /// Flat per-slot effective `MINING_EFFICIENCY` (`MAX_PLAYERS * PLAYER_TOTAL_SLOTS`).
+    /// Flat per-slot effective `MINING_EFFICIENCY` (`cap * PLAYER_TOTAL_SLOTS`).
     priv slot_mining_eff: Vec<f32>
-    /// Flat per-slot effective `BLOCK_BREAK_SPEED` (`MAX_PLAYERS * PLAYER_TOTAL_SLOTS`).
+    /// Flat per-slot effective `BLOCK_BREAK_SPEED` (`cap * PLAYER_TOTAL_SLOTS`).
     priv slot_break_speed: Vec<f32>
-    /// Number of currently mirrored players (`0..=256`).
+    /// Parallel `MEM1` snapshot epoch stamp used for O(N) multi-batch `MEM1_FLAG_COMMIT_PLAYERS`.
+    priv seen_epoch: Vec<u32>
+    /// Number of currently mirrored players (`0..=MAX_PLAYERS`).
     priv count: u64
-    /// Fixed 512-slot open-addressed index table (`entity_id -> dense_idx`).
+    /// Power-of-two open-addressed index table (`entity_id -> dense_idx`, length `2 * cap`).
     priv table: Vec<PlayerIdSlot>
+    /// Bitmask `table.len() - 1`.
+    priv table_mask: u64
+    /// Current `MEM1` player-commit epoch (`0` means never stamped).
+    priv commit_epoch: u32
+    /// Host tick associated with the open `MEM1` player-commit pass.
+    priv commit_tick: u32
+    /// Whether a `MEM1` player-commit pass is currently open across batches.
+    priv commit_open: bool
+    /// `dropped_count` captured when the current `MEM1` commit pass opened.
+    priv commit_start_drops: u64
+    /// Monotonic saturating count of inserts rejected because `count == MAX_PLAYERS`.
+    priv dropped_count: u64
+    /// Most recent `entity_id` rejected because `count == MAX_PLAYERS`.
+    priv last_dropped_eid: u64
+    /// Whether an overflow episode has been reported and has not yet recovered.
+    priv overflow_warned: bool
+    /// `dropped_count` observed at the previous `poll_player_overflow` call.
+    priv overflow_reported_drops: u64
+    /// `dropped_count` when the active overflow episode started.
+    priv overflow_episode_start_drops: u64
+    /// Largest single-poll rejection delta during the active overflow episode.
+    priv overflow_peak_batch_drops: u64
+    /// Whether a full `MEM1_FLAG_COMMIT_PLAYERS` pass finished with zero drops since the last poll.
+    priv clean_commit_since_poll: bool
     /// Lazily allocated, bounded sparse store of per-player per-slot `MID1` item-stack details.
     priv item_details: ItemDetailsStore
 }
 
-/// Creates an empty `PlayerMirror` pre-allocated for all `256` player slots.
+/// Creates an empty `PlayerMirror` with default initial capacity (`DEFAULT_PLAYER_CAP = 64`).
 pub fn PlayerMirror.new() -> PlayerMirror {
+    PlayerMirror.with_capacity(DEFAULT_PLAYER_CAP)
+}
+
+/// Creates an empty `PlayerMirror` pre-allocated for `cap` players (rounded to a power of two in `16..=MAX_PLAYERS`).
+pub fn PlayerMirror.with_capacity(cap: u64) -> PlayerMirror {
+    let want: u64 = wm_next_pow2(cap, 16u64, MAX_PLAYERS)
+    let tcap: u64 = want * 2u64
     PlayerMirror {
-        players: Vec.filled<MirroredPlayer>(MAX_PLAYERS, mirrored_player_empty()),
-        input_bits: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        players: Vec.filled<MirroredPlayer>(want, mirrored_player_empty()),
+        input_bits: Vec.filled<u8>(want, 0u8),
         own: own_player_empty(),
-        has_vitals: Vec.filled<u8>(MAX_PLAYERS, 0u8),
-        vitals: Vec.filled<MirroredPlayerVitals>(MAX_PLAYERS, mirrored_player_vitals_empty()),
-        has_ext: Vec.filled<u8>(MAX_PLAYERS, 0u8),
-        ext: Vec.filled<MirroredPlayerExt>(MAX_PLAYERS, mirrored_player_ext_empty()),
-        effect_counts: Vec.filled<u8>(MAX_PLAYERS, 0u8),
-        effects: Vec.filled<MirroredActiveEffect>(MAX_PLAYERS * PLAYER_MAX_EFFECTS, mirrored_active_effect_empty()),
-        has_mining: Vec.filled<u8>(MAX_PLAYERS, 0u8),
-        slot_mining_eff: Vec.filled<f32>(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, 0.0f32),
-        slot_break_speed: Vec.filled<f32>(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, 1.0f32),
+        has_vitals: Vec.filled<u8>(want, 0u8),
+        vitals: Vec.filled<MirroredPlayerVitals>(want, mirrored_player_vitals_empty()),
+        has_ext: Vec.filled<u8>(want, 0u8),
+        ext: Vec.filled<MirroredPlayerExt>(want, mirrored_player_ext_empty()),
+        effect_counts: Vec.filled<u8>(want, 0u8),
+        effects: Vec.filled<MirroredActiveEffect>(want * PLAYER_MAX_EFFECTS, mirrored_active_effect_empty()),
+        has_mining: Vec.filled<u8>(want, 0u8),
+        slot_mining_eff: Vec.filled<f32>(want * PLAYER_TOTAL_SLOTS, 0.0f32),
+        slot_break_speed: Vec.filled<f32>(want * PLAYER_TOTAL_SLOTS, 1.0f32),
+        seen_epoch: Vec.filled<u32>(want, 0u32),
         count: 0u64,
-        table: Vec.filled<PlayerIdSlot>(PM_TABLE_CAP, empty_player_id_slot()),
+        table: Vec.filled<PlayerIdSlot>(tcap, empty_player_id_slot()),
+        table_mask: tcap - 1u64,
+        commit_epoch: 0u32,
+        commit_tick: 0u32,
+        commit_open: false,
+        commit_start_drops: 0u64,
+        dropped_count: 0u64,
+        last_dropped_eid: 0u64,
+        overflow_warned: false,
+        overflow_reported_drops: 0u64,
+        overflow_episode_start_drops: 0u64,
+        overflow_peak_batch_drops: 0u64,
+        clean_commit_since_poll: false,
         item_details: ItemDetailsStore.new(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, PLAYER_ITEM_DETAILS_MAX_BYTES),
     }
 }
@@ -781,13 +844,127 @@ pub fn player_count(pm: PlayerMirror) -> u64 {
     pm.count
 }
 
+/// Returns the currently allocated dense player slot capacity (`16..=MAX_PLAYERS`).
+@budget(max_heap_allocs: 0)
+pub fn player_capacity(pm: PlayerMirror) -> u64 {
+    pm.players.len()
+}
+
+/// Returns the cumulative count of player inserts rejected because the mirror reached `MAX_PLAYERS`.
+@budget(max_heap_allocs: 0)
+pub fn player_dropped_count(pm: PlayerMirror) -> u64 {
+    pm.dropped_count
+}
+
+/// Polls and consumes any edge-triggered `MAX_PLAYERS` overflow transition since the previous call.
+///
+/// Reports `.Started` once when rejections begin, `.NewPeak` only when a subsequent poll observes
+/// a strictly larger rejection delta, and `.Recovered` once when a poll has zero new rejections
+/// and either `player_count(pm) < MAX_PLAYERS` or a `MEM1_FLAG_COMMIT_PLAYERS` pass completed cleanly.
+@budget(max_heap_allocs: 0)
+pub fn poll_player_overflow(mut pm: PlayerMirror) -> PlayerOverflowEvent {
+    let delta: u64 = pm.dropped_count - pm.overflow_reported_drops
+    pm.overflow_reported_drops = pm.dropped_count
+    let clean_commit: bool = pm.clean_commit_since_poll
+    pm.clean_commit_since_poll = false
+    if delta > 0u64 {
+        if !pm.overflow_warned {
+            pm.overflow_warned = true
+            pm.overflow_episode_start_drops = pm.dropped_count - delta
+            pm.overflow_peak_batch_drops = delta
+            return .Started {
+                dropped_now: delta,
+                total_dropped: pm.dropped_count,
+                last_entity_id: pm.last_dropped_eid,
+            }
+        }
+        if delta > pm.overflow_peak_batch_drops {
+            pm.overflow_peak_batch_drops = delta
+            return .NewPeak {
+                peak_dropped: delta,
+                episode_dropped: pm.dropped_count - pm.overflow_episode_start_drops,
+                total_dropped: pm.dropped_count,
+                last_entity_id: pm.last_dropped_eid,
+            }
+        }
+        return .None
+    }
+    if pm.overflow_warned && (pm.count < MAX_PLAYERS || clean_commit) {
+        let ep: u64 = pm.dropped_count - pm.overflow_episode_start_drops
+        pm.overflow_warned = false
+        pm.overflow_peak_batch_drops = 0u64
+        return .Recovered {
+            count: pm.count,
+            episode_dropped: ep,
+            total_dropped: pm.dropped_count,
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_begin_commit(mut pm: PlayerMirror, tick: u32) {
+    if pm.commit_epoch == std.u32.MAX {
+        let i: u64 = 0u64
+        let n: u64 = pm.seen_epoch.len()
+        while i < n {
+            pm.seen_epoch[i] = 0u32
+            i += 1u64
+        }
+        pm.commit_epoch = 1u32
+    } else {
+        pm.commit_epoch += 1u32
+    }
+    pm.commit_tick = tick
+    pm.commit_open = true
+    pm.commit_start_drops = pm.dropped_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_commit_matches(pm: PlayerMirror, tick: u32) -> bool {
+    pm.commit_open && pm.commit_tick == tick
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_mark_seen(mut pm: PlayerMirror, entity_id: u64) {
+    if player_find_table(pm, entity_id) is .Some(ti) {
+        let du: u64 = pm.table[ti].dense_idx.to_u64()
+        if du < pm.count {
+            pm.seen_epoch[du] = pm.commit_epoch
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_finish_commit(mut pm: PlayerMirror) {
+    let epoch: u32 = pm.commit_epoch
+    let i: u64 = 0u64
+    while i < pm.count {
+        if pm.seen_epoch[i] != epoch {
+            player_remove_dense(mut pm, i)
+        } else {
+            i += 1u64
+        }
+    }
+    pm.commit_open = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_note_commit_done(mut pm: PlayerMirror) {
+    if pm.dropped_count == pm.commit_start_drops {
+        pm.clean_commit_since_poll = true
+    }
+}
+
 priv fn player_find_table(pm: PlayerMirror, entity_id: u64) -> Option<u64> {
     if entity_id == 0u64 {
         return .None
     }
-    let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
+    let cap: u64 = pm.table.len()
+    let mask: u64 = pm.table_mask
+    let idx: u64 = wm_hash_u64(entity_id) & mask
     let probes: u64 = 0u64
-    while probes < PM_TABLE_CAP {
+    while probes < cap {
         let s: PlayerIdSlot = pm.table[idx]
         if s.occupied == 0u8 {
             return .None
@@ -795,25 +972,81 @@ priv fn player_find_table(pm: PlayerMirror, entity_id: u64) -> Option<u64> {
         if s.entity_id == entity_id {
             return .Some(idx)
         }
-        idx = (idx + 1u64) & PM_TABLE_MASK
+        idx = (idx + 1u64) & mask
         probes += 1u64
     }
     .None
 }
 
 priv fn player_remove_table_at(mut pm: PlayerMirror, hole: u64) {
+    let cap: u64 = pm.table.len()
+    let mask: u64 = pm.table_mask
     let cur: u64 = hole
-    let next: u64 = (cur + 1u64) & PM_TABLE_MASK
+    let next: u64 = (cur + 1u64) & mask
     while pm.table[next].occupied != 0u8 {
         let s: PlayerIdSlot = pm.table[next]
-        let home: u64 = wm_hash_u64(s.entity_id) & PM_TABLE_MASK
-        if wm_cyclic_dist(cur, home, PM_TABLE_CAP, PM_TABLE_MASK) < wm_cyclic_dist(next, home, PM_TABLE_CAP, PM_TABLE_MASK) {
+        let home: u64 = wm_hash_u64(s.entity_id) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(next, home, cap, mask) {
             pm.table[cur] = s
             cur = next
         }
-        next = (next + 1u64) & PM_TABLE_MASK
+        next = (next + 1u64) & mask
     }
     pm.table[cur] = empty_player_id_slot()
+}
+
+priv fn player_grow(mut pm: PlayerMirror) {
+    let old_cap: u64 = pm.players.len()
+    let doubled: u64 = if old_cap > MAX_PLAYERS / 2u64 { MAX_PLAYERS } else { old_cap * 2u64 }
+    let new_cap: u64 = wm_next_pow2(doubled, 16u64, MAX_PLAYERS)
+    if new_cap <= old_cap {
+        return
+    }
+    let add: u64 = new_cap - old_cap
+    let i: u64 = 0u64
+    while i < add {
+        pm.players.push(mirrored_player_empty())
+        pm.input_bits.push(0u8)
+        pm.has_vitals.push(0u8)
+        pm.vitals.push(mirrored_player_vitals_empty())
+        pm.has_ext.push(0u8)
+        pm.ext.push(mirrored_player_ext_empty())
+        pm.effect_counts.push(0u8)
+        pm.has_mining.push(0u8)
+        pm.seen_epoch.push(0u32)
+        i += 1u64
+    }
+    let add_eff: u64 = add * PLAYER_MAX_EFFECTS
+    let ei: u64 = 0u64
+    while ei < add_eff {
+        pm.effects.push(mirrored_active_effect_empty())
+        ei += 1u64
+    }
+    let add_slots: u64 = add * PLAYER_TOTAL_SLOTS
+    let si: u64 = 0u64
+    while si < add_slots {
+        pm.slot_mining_eff.push(0.0f32)
+        pm.slot_break_speed.push(1.0f32)
+        si += 1u64
+    }
+    let new_tcap: u64 = new_cap * 2u64
+    let new_mask: u64 = new_tcap - 1u64
+    let next_tbl: Vec<PlayerIdSlot> = Vec.filled<PlayerIdSlot>(new_tcap, empty_player_id_slot())
+    let old_tcap: u64 = pm.table.len()
+    let ti: u64 = 0u64
+    while ti < old_tcap {
+        let s: PlayerIdSlot = pm.table[ti]
+        if s.occupied != 0u8 {
+            let idx: u64 = wm_hash_u64(s.entity_id) & new_mask
+            while next_tbl[idx].occupied != 0u8 {
+                idx = (idx + 1u64) & new_mask
+            }
+            next_tbl[idx] = s
+        }
+        ti += 1u64
+    }
+    pm.table = move next_tbl
+    pm.table_mask = new_mask
 }
 
 priv fn player_pose_finite(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
@@ -826,18 +1059,29 @@ priv fn player_obtain_dense(mut pm: PlayerMirror, entity_id: u64) -> Option<(u64
         return .Some((pm.table[ti].dense_idx.to_u64(), false))
     }
     if pm.count >= MAX_PLAYERS {
+        if pm.dropped_count < std.u64.MAX {
+            pm.dropped_count += 1u64
+        }
+        pm.last_dropped_eid = entity_id
         return .None
+    }
+    if pm.count >= pm.players.len() {
+        player_grow(mut pm)
     }
     let du: u64 = pm.count
     pm.input_bits[du] = 0u8
     pm.has_vitals[du] = 0u8
     pm.vitals[du] = mirrored_player_vitals_empty()
+    pm.has_ext[du] = 0u8
+    pm.ext[du] = mirrored_player_ext_empty()
     pm.effect_counts[du] = 0u8
     pm.has_mining[du] = 0u8
+    pm.seen_epoch[du] = 0u32
     pm.count += 1u64
-    let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
+    let mask: u64 = pm.table_mask
+    let idx: u64 = wm_hash_u64(entity_id) & mask
     while pm.table[idx].occupied != 0u8 {
-        idx = (idx + 1u64) & PM_TABLE_MASK
+        idx = (idx + 1u64) & mask
     }
     pm.table[idx] = PlayerIdSlot {
         entity_id: entity_id,
@@ -851,9 +1095,9 @@ priv fn player_obtain_dense(mut pm: PlayerMirror, entity_id: u64) -> Option<(u64
 
 /// Inserts or replaces a player record keyed by `p.entity_id`.
 ///
-/// Rejects `entity_id == 0`, non-finite pose values, or inserting when `256` distinct
-/// players are already mirrored.
-@budget(max_heap_allocs: 0)
+/// Rejects `entity_id == 0`, non-finite pose values, or inserting when `MAX_PLAYERS` distinct
+/// players are already mirrored (recording the rejection for `poll_player_overflow`).
+/// Allocates only when growing capacity up to `MAX_PLAYERS`.
 pub fn upsert_player(mut pm: PlayerMirror, p: MirroredPlayer) -> bool {
     if p.entity_id == 0u64 || !player_pose_finite(p.x, p.y, p.z, p.yaw, p.pitch) {
         return false
@@ -912,6 +1156,7 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
                 mi += 1u64
             }
         }
+        pm.seen_epoch[du] = pm.seen_epoch[last_u]
         if player_find_table(pm, moved.entity_id) is .Some(mti) {
             pm.table[mti].dense_idx = du.to_u16()
         }
@@ -924,6 +1169,7 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
     pm.ext[last_u] = mirrored_player_ext_empty()
     pm.effect_counts[last_u] = 0u8
     pm.has_mining[last_u] = 0u8
+    pm.seen_epoch[last_u] = 0u32
 }
 
 /// Removes the player with `entity_id`. Returns `true` if the player was present.
@@ -956,8 +1202,9 @@ pub fn clear_players_dim(mut pm: PlayerMirror, dim: i32) -> u32 {
 @budget(max_heap_allocs: 0)
 pub fn clear_players_all(mut pm: PlayerMirror) {
     pm.own = own_player_empty()
+    let tcap: u64 = pm.table.len()
     let i: u64 = 0u64
-    while i < PM_TABLE_CAP {
+    while i < tcap {
         pm.table[i] = empty_player_id_slot()
         i += 1u64
     }
@@ -971,9 +1218,16 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
         pm.ext[p] = mirrored_player_ext_empty()
         pm.effect_counts[p] = 0u8
         pm.has_mining[p] = 0u8
+        pm.seen_epoch[p] = 0u32
         p += 1u64
     }
     pm.count = 0u64
+    pm.commit_open = false
+    pm.overflow_warned = false
+    pm.overflow_reported_drops = pm.dropped_count
+    pm.overflow_episode_start_drops = pm.dropped_count
+    pm.overflow_peak_batch_drops = 0u64
+    pm.clean_commit_since_poll = false
     item_details_clear_all(mut pm.item_details)
 }
 
@@ -1032,7 +1286,7 @@ pub fn get_player_item_text(
 }
 
 /// Ensures an inventory-only entry exists for `entity_id` (`entity_id != 0`) without marking `has_pose`.
-@budget(max_heap_allocs: 0)
+/// Allocates only when growing capacity up to `MAX_PLAYERS`.
 pub fn ensure_player_inv_entry(mut pm: PlayerMirror, entity_id: u64) -> bool {
     if entity_id == 0u64 {
         return false
@@ -1125,7 +1379,7 @@ pub fn set_player_slot(mut pm: PlayerMirror, entity_id: u64, slot: u8, stack: Mi
 ///
 /// Creates the player entry if absent (up to `MAX_PLAYERS`). Deduplicates when
 /// `inv_gen != 0` and it already matches the player's stored `inv_gen`.
-@budget(max_heap_allocs: 0)
+/// Allocates only when growing capacity up to `MAX_PLAYERS`.
 pub fn decode_player_inv_snapshot(mut pm: PlayerMirror, entity_id: u64, inv_gen: u32, raw_1008: [u8]) -> bool {
     if entity_id == 0u64 || raw_1008.len() < PLAYER_INV_SNAPSHOT_BYTES {
         return false
@@ -1158,7 +1412,7 @@ pub fn decode_player_inv_snapshot(mut pm: PlayerMirror, entity_id: u64, inv_gen:
 /// set, decodes all 42 `MirrorStack` entries (preserving `meta_id`) unless the same player
 /// already has `inv_gen != 0` matching `inv_gen`. When `PLAYER_SNAP_HAS_INV` is clear,
 /// existing slots stay intact unless the UUID changed.
-@budget(max_heap_allocs: 0)
+/// Allocates only when growing capacity up to `MAX_PLAYERS`.
 pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> bool {
     if off > raw.len() || raw.len() - off < PLAYER_SNAPSHOT_HEADER_BYTES {
         return false
@@ -1254,7 +1508,7 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
 /// player's non-zero UUID changed. Always sets `has_pose = true`.
 ///
 /// Rejects `entity_id == 0`, non-finite pose values, or inserting past `MAX_PLAYERS`.
-@budget(max_heap_allocs: 0)
+/// Allocates only when growing capacity up to `MAX_PLAYERS`.
 pub fn upsert_player_pose(
     mut pm: PlayerMirror,
     entity_id: u64,
@@ -1661,7 +1915,7 @@ pub fn get_player_slot_mining(pm: PlayerMirror, entity_id: u64, slot: u8) -> (f3
 }
 
 /// Decodes a little-endian `PlayerSnapshot` starting at offset `0` in `raw`.
-@budget(max_heap_allocs: 0)
+/// Allocates only when growing capacity up to `MAX_PLAYERS`.
 pub fn decode_player_snapshot(mut pm: PlayerMirror, raw: [u8]) -> bool {
     decode_player_snapshot_at(mut pm, raw, 0u64)
 }
@@ -1673,6 +1927,18 @@ pub fn list_player_ids(pm: PlayerMirror, mut out_ids: [u64]) -> u32 {
     let i: u64 = 0u64
     while i < take {
         out_ids[i] = pm.players[i].entity_id
+        i += 1u64
+    }
+    take.to_u32()
+}
+
+/// Copies up to `out_ids.len()` low 32-bit active player entity IDs into `out_ids` and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn list_player_ids_u32(pm: PlayerMirror, mut out_ids: [u32]) -> u32 {
+    let take: u64 = if pm.count < out_ids.len() { pm.count } else { out_ids.len() }
+    let i: u64 = 0u64
+    while i < take {
+        out_ids[i] = (pm.players[i].entity_id & 0xFFFF_FFFFu64).to_u32()
         i += 1u64
     }
     take.to_u32()

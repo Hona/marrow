@@ -95,6 +95,7 @@ public final class HostCoreRuntimeTest {
             testPackSyncCodecRoundTripBoundsAndFuzz();
             testHostSpineCompatFfmMountCliAndControls(tmp);
             testIssue410ZeroCopyClotMountAndShutdownOrder(tmp);
+            testIssue477PlayerMirrorCapAndDiagWiring(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -9692,6 +9693,39 @@ public final class HostCoreRuntimeTest {
             outOffsets[3] = arena.length;
         }
         return img;
+    }
+
+    private static void testIssue477PlayerMirrorCapAndDiagWiring(Path tmp) throws Exception {
+        checkEq(2L * 1024L * 1024L, HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY,
+            "i477: ENTITY_MIRROR_RING_CAPACITY is 2 MiB");
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i477-srv"), HostAbi.MC_26_4_1, true, false, true);
+        check(rt.init(0L), "i477: init");
+        try {
+            PlayerInvSync inv = rt.playerInvSync();
+            checkEq(PlayerInvSync.DEFAULT_PLAYER_CAP, inv.capacity(), "i477: starts at DEFAULT_PLAYER_CAP");
+            for (int i = 1; i <= PlayerInvSync.MAX_PLAYERS; i++) {
+                check(inv.registerPlayer((1L << 32) | i), "i477: register " + i);
+            }
+            check(!inv.registerPlayer((1L << 32) | (PlayerInvSync.MAX_PLAYERS + 1L)), "i477: reject 1025th");
+            check(!inv.registerPlayer((1L << 32) | (PlayerInvSync.MAX_PLAYERS + 2L)), "i477: reject 1026th");
+            int fullWarns = 0;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if (PlayerInvSync.DIAG_PLAYER_MIRROR_FULL.equals(e.code())
+                    && e.severity() == HostDiagRing.Severity.WARN) {
+                    fullWarns++;
+                }
+            }
+            checkEq(1, fullWarns, "i477: HostCoreRuntime wires edge-triggered PLAYER_MIRROR_FULL WARN");
+
+            // A full 1024-player MEM1 tick (10 x 60 KiB = 600 KiB > old 512 KiB ring) fits without dropping.
+            byte[] batch = new byte[61440];
+            for (int i = 0; i < 10; i++) {
+                check(rt.publishEntityMirrorBatch(batch, 0, batch.length), "i477: publish 60 KiB batch " + i);
+            }
+        } finally {
+            rt.shutdown();
+        }
     }
 
     private static void testIssue410ZeroCopyClotMountAndShutdownOrder(Path tmp) throws Exception {

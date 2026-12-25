@@ -54,6 +54,8 @@ Rather than crossing FFM dozens of times per frame, Java populates one off-heap 
 | 0x600..0xCFF | 1,792 B | Embedded `std140` shader uniform block (`BloodUbo`). |
 | 0xD00..0xFFF | 768 B | UTF-8 status and overlay scratch exchange. |
 
+Live entity and player snapshots stream separately over the lazily allocated `2 MiB` `marrow.entity_mirror_ring` (`MEM1`, up to `64 KiB` per batch). The player mirror tracks up to **1,024** simultaneous players (`world_mirror.MAX_PLAYERS` / `PlayerInvSync.MAX_PLAYERS`), growing on demand from `64` slots; if more than `1,024` players are present, extras are omitted and Marrow emits an edge-triggered `PLAYER_MIRROR_FULL` `WARN` diagnostic on overflow start, new peak, and recovery.
+
 ## Strict Tier 0..7 DAG & zero Java ticking {#dag}
 
 - All **67** workspace packages (**258** edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](multi-tier-packages.md).
