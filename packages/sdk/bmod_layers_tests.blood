@@ -566,6 +566,11 @@ priv fn mock_dispatch(
         0x0814u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0815u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0816u32 => abi_vtable.SVC_ERR_OK,
+        0x08A6u32 => {
+            if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let _ = encode_bool_resp(mut out, wire.get_u64_le(in_bytes, 0u64) != 0u64)
+            mock_finish(lm, 1u64)
+        },
 
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -5181,5 +5186,47 @@ test "issue_637_bmod_act_dig_tags_wire_lengths" {
         provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
             assert WorldWrite.act(7u32, Act.dig(Dig { id: 14u32, at: [1.0, 60.0, 2.0], only: dig_only })) == .Denied
         }
+    }
+}
+
+test "issue_996_bmod_entity_set_age_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let cow: ai.EntityId = ai.ENTITY_NULL
+    cow.bits = (1u64 << 32u64) | 42u64
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.entity_set_age(cow, -24000i32)
+            let r1: Vec<u8> = mock_last_req(s)
+            assert r1.len() == 12u64
+            assert wire.get_u64_le(r1.view_of(), 0u64) == cow.bits
+            assert wire.get_i32_le(r1.view_of(), 8u64) == -24000i32
+
+            assert WorldWrite.entity_set_age(cow, 12000i32)
+            let r2: Vec<u8> = mock_last_req(s)
+            assert r2.len() == 12u64
+            assert wire.get_i32_le(r2.view_of(), 8u64) == 12000i32
+
+            // Null entity returns false without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert !WorldWrite.entity_set_age(ai.ENTITY_NULL, 0i32)
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.entity_set_age(cow, 6000i32)
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.entity_set_age(cow, 6000i32)
+        }
+        assert mock_call_count(s) == before_no
     }
 }

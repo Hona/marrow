@@ -68,3 +68,133 @@ test "explosion_animal_glow_and_crafting_menu_sim_host" {
         assert !vanilla_menu_kind_valid(2u8)
     }
 }
+
+test "issue_996_entity_set_age_sim_host_parity" {
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let p_back: ai.EntityId = sim_add_player(sim, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let p_live: ai.EntityId = player_entity(7u32)
+    let wheat: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+
+    // Spawn a real SimState.entities slot (index >= 1, gen >= 2) for a cow and a dead sheep.
+    let cow: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 1u32, 0i32, 2.0f64, 64.0f64, 0.0f64, 0.45f32, 1.4f32, 10.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_AGEABLE
+        }
+        eid
+    })
+    let cow_d: EntityDetails = entity_details_empty()
+    cow_d.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    cow_d.health = 10.0f32
+    cow_d.max_health = 10.0f32
+    cow_d.age = 0i32
+    sim_set_entity_details(sim, cow, .Some(cow_d))
+    sim_set_animal_breedable(sim, cow, wheat, true)
+
+    // Breedable-only entry (no EntityDetails seeded) and flags-only world entity.
+    let pig: ai.EntityId = ai.ENTITY_NULL; pig.bits = (3u64 << 32u64) | 90u64
+    sim_set_animal_breedable(sim, pig, wheat, true)
+    let villager: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 2u32, 0i32, 4.0f64, 64.0f64, 0.0f64, 0.3f32, 1.95f32, 20.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_AGEABLE
+        }
+        eid
+    })
+
+    // Non-ageable mob, dead ageable mob, and unknown entity.
+    let zombie: ai.EntityId = ai.ENTITY_NULL; zombie.bits = (3u64 << 32u64) | 91u64
+    let zd: EntityDetails = entity_details_empty()
+    zd.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    zd.health = 20.0f32
+    zd.max_health = 20.0f32
+    sim_set_entity_details(sim, zombie, .Some(zd))
+
+    let dead_cow: ai.EntityId = ai.ENTITY_NULL; dead_cow.bits = (3u64 << 32u64) | 92u64
+    let dd: EntityDetails = entity_details_empty()
+    dd.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    dd.health = 0.0f32
+    dd.max_health = 10.0f32
+    sim_set_entity_details(sim, dead_cow, .Some(dd))
+
+    let unknown: ai.EntityId = ai.ENTITY_NULL; unknown.bits = (3u64 << 32u64) | 999u64
+
+    // Even if a player is seeded with breedable state, players are never AgeableMob.
+    sim_set_animal_breedable(sim, p_back, wheat, true)
+
+    provide { SimHost(sim) } {
+        // Put cow in love, then set breeding cooldown: clears love and blocks breeding.
+        assert WorldWrite.animal_set_in_love(cow, 7u32, 600i32)
+        assert WorldWrite.entity_set_age(cow, 12000i32)
+        let .Some(d1) = WorldRead.entity_details(cow) else { assert false; return }
+        assert d1.age == 12000i32 && (d1.flags & ED_FLAG_BABY) == 0u32
+        assert !WorldRead.animal_can_breed_with(cow, wheat, 0u32)
+        assert !WorldWrite.animal_set_in_love(cow, 0u32, 600i32)
+
+        // Negative age marks ED_FLAG_BABY and ENTITY_FLAG_BABY.
+        assert WorldWrite.entity_set_age(cow, -24000i32)
+        let .Some(d2) = WorldRead.entity_details(cow) else { assert false; return }
+        assert d2.age == -24000i32 && (d2.flags & ED_FLAG_BABY) != 0u32
+        let .Some(ci2) = WorldRead.entity_get(cow) else { assert false; return }
+        assert (ci2.flags & ENTITY_FLAG_BABY) != 0u32
+
+        // Extreme i32 values round-trip without clamping.
+        assert WorldWrite.entity_set_age(cow, -2147483648i32)
+        let .Some(dmin) = WorldRead.entity_details(cow) else { assert false; return }
+        assert dmin.age == -2147483648i32 && (dmin.flags & ED_FLAG_BABY) != 0u32
+        assert WorldWrite.entity_set_age(cow, 2147483647i32)
+        let .Some(dmax) = WorldRead.entity_details(cow) else { assert false; return }
+        assert dmax.age == 2147483647i32 && (dmax.flags & ED_FLAG_BABY) == 0u32
+
+        // Reset to 0 clears baby flags and makes the cow ready to breed again.
+        assert WorldWrite.entity_set_age(cow, 0i32)
+        let .Some(d3) = WorldRead.entity_details(cow) else { assert false; return }
+        assert d3.age == 0i32 && (d3.flags & ED_FLAG_BABY) == 0u32
+        let .Some(ci3) = WorldRead.entity_get(cow) else { assert false; return }
+        assert (ci3.flags & ENTITY_FLAG_BABY) == 0u32
+        assert WorldRead.animal_can_breed_with(cow, wheat, 0u32)
+
+        // SPAWN_KIND_FINALIZE handle resolves through sim_resolve_entity_locked.
+        let cow_slot: u32 = ai.EntityId.index(cow)
+        assert cow_slot != 0u32
+        let sev: EntitySpawnEvent = EntitySpawnEvent {
+            kind: SPAWN_KIND_FINALIZE, reason: 0u8, category: 0u8, flags: 0u8,
+            dim: 0i32, player_id: cow_slot, pad: 0u32, entity_type_hash: 0u64,
+            x: 2.0f64, y: 64.0f64, z: 0.0f64,
+        }
+        sim_set_entity_spawn_event(sim, .Some(sev))
+        let fin_id: ai.EntityId = ai.EntityId.from_parts(cow_slot, 1u32)
+        assert WorldWrite.entity_set_age(fin_id, -6000i32)
+        sim_set_entity_spawn_event(sim, .None)
+        let .Some(df) = WorldRead.entity_details(cow) else { assert false; return }
+        assert df.age == -6000i32 && (df.flags & ED_FLAG_BABY) != 0u32
+
+        // Breedable-only and ENTITY_FLAG_AGEABLE-only entries work without fabricating EntityDetails.
+        assert WorldWrite.entity_set_age(pig, 6000i32)
+        assert !WorldRead.animal_can_breed_with(pig, wheat, 0u32)
+        assert WorldRead.entity_details(pig) is .None
+        assert WorldWrite.entity_set_age(pig, 0i32)
+        assert WorldRead.animal_can_breed_with(pig, wheat, 0u32)
+        assert WorldWrite.entity_set_age(villager, -1200i32)
+        let .Some(vi) = WorldRead.entity_get(villager) else { assert false; return }
+        assert (vi.flags & ENTITY_FLAG_BABY) != 0u32
+
+        // Fail-closed cases: null, unknown, non-ageable, dead, player (backing and live handle).
+        assert !WorldWrite.entity_set_age(ai.ENTITY_NULL, 0i32)
+        assert !WorldWrite.entity_set_age(unknown, 0i32)
+        assert !WorldWrite.entity_set_age(zombie, 6000i32)
+        assert !WorldWrite.entity_set_age(dead_cow, 6000i32)
+        assert !WorldWrite.entity_set_age(p_back, 0i32)
+        assert !WorldWrite.entity_set_age(p_live, 0i32)
+
+        // Missing .WorldWrite capability returns false without mutating age.
+        std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+        })
+        assert !WorldWrite.entity_set_age(cow, 0i32)
+        let .Some(du) = WorldRead.entity_details(cow) else { assert false; return }
+        assert du.age == -6000i32
+    }
+}

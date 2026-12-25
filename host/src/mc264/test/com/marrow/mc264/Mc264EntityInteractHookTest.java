@@ -35,6 +35,8 @@ import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.world.entity.animal.parrot.Parrot;
+import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.zombie.Zombie;
@@ -370,6 +372,52 @@ public final class Mc264EntityInteractHookTest {
                 check((syFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) == 0,
                     "MarrowSyntheticPlayer clears ENTITY_FLAG_PLAYER");
                 check(!Mc264EntityInspect.isRealPlayer(null), "null is not a real player");
+
+                // #996: WorldWrite.entity_set_age applies AgeableMob.setAge cleanly on server entities.
+                Sheep sheep = new Sheep(EntityTypes.SHEEP, serverMob.level());
+                sheep.setId(46);
+                sheep.setInLoveTime(600);
+                check(Mc264ExplosionAnimalOps.applyEntitySetAge(sheep, 12_000), "sheep set cooldown");
+                checkEq(12_000, sheep.getAge(), "sheep age 12000");
+                check(!sheep.isBaby(), "sheep adult on positive age");
+                check(!sheep.isInLove(), "sheep love cleared on non-zero age");
+                check(Mc264ExplosionAnimalOps.applyEntitySetAge(sheep, -24_000), "sheep set baby");
+                checkEq(-24_000, sheep.getAge(), "sheep age -24000");
+                check(sheep.isBaby(), "sheep isBaby on negative age");
+                sheep.setAgeLocked(true);
+                check(Mc264ExplosionAnimalOps.applyEntitySetAge(sheep, -12_000), "sheep set age while locked");
+                checkEq(-12_000, sheep.getAge(), "sheep locked age updated");
+                check(sheep.isAgeLocked(), "sheep AGE_LOCKED preserved");
+                check(Mc264ExplosionAnimalOps.applyEntitySetAge(sheep, 0), "sheep set adult 0");
+                checkEq(0, sheep.getAge(), "sheep age 0");
+                check(!sheep.isBaby(), "sheep adult after crossing 0");
+                check(sheep.isAgeLocked(), "sheep AGE_LOCKED untouched on 0");
+                sheep.setInLoveTime(300);
+                check(Mc264ExplosionAnimalOps.applyEntitySetAge(sheep, 0), "sheep set 0 keeps love");
+                checkEq(300, sheep.getInLoveTime(), "sheep inLove preserved when age == 0");
+
+                // Dead, removed, and client-side AgeableMob are rejected.
+                sheep.setHealth(0.0f);
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(sheep, 6_000), "dead sheep rejected");
+                Sheep removedSheep = new Sheep(EntityTypes.SHEEP, serverMob.level());
+                removedSheep.discard();
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(removedSheep, 6_000), "removed sheep rejected");
+                Sheep clientSheep = new Sheep(EntityTypes.SHEEP, clientMob.level());
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(clientSheep, 6_000), "client sheep rejected");
+
+                // AgeableMob with canBeABaby() == false accepts age >= 0 and rejects age < 0.
+                Parrot parrot = new Parrot(EntityTypes.PARROT, serverMob.level());
+                check(!parrot.canBeABaby(), "parrot cannot be a baby");
+                check(Mc264ExplosionAnimalOps.applyEntitySetAge(parrot, 6_000), "parrot accepts positive age");
+                checkEq(6_000, parrot.getAge(), "parrot age 6000");
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(parrot, -1), "parrot rejects negative age");
+                checkEq(6_000, parrot.getAge(), "parrot age unchanged after reject");
+
+                // Non-AgeableMob entities are rejected.
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(serverMob, 6_000), "zombie rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(stand, 0), "armor stand rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(itemEnt, 0), "item entity rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntitySetAge(player, 0), "player rejected");
             } finally {
                 rt.shutdown();
             }

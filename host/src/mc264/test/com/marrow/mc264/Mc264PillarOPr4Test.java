@@ -11,6 +11,7 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.constantpool.MethodRefEntry;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Optional;
@@ -43,9 +44,11 @@ public final class Mc264PillarOPr4Test {
         checkEq(166, HostCallCodec.HC_ANIMAL_SET_IN_LOVE, "HC_ANIMAL_SET_IN_LOVE");
         checkEq(167, HostCallCodec.HC_EXPLOSION_TARGETS, "HC_EXPLOSION_TARGETS");
         checkEq(168, HostCallCodec.HC_EXPLOSION_REMOVE, "HC_EXPLOSION_REMOVE");
+        checkEq(172, HostCallCodec.HC_ENTITY_SET_AGE, "HC_ENTITY_SET_AGE");
         for (int op = 165; op <= 168; op++) {
             check(HostCallCodec.isHostCallOp(op), "isHostCallOp " + op);
         }
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_SET_AGE), "isHostCallOp 172");
         checkEq(423, ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES, "SYNC_OP_SET_ENTITY_GLOW_OVERRIDES");
         check(ClientVfxCodec.isClientSyncOp(423), "isClientSyncOp 423");
         check(!ClientVfxCodec.isClientSyncOp(424), "!isClientSyncOp 424");
@@ -94,6 +97,41 @@ public final class Mc264PillarOPr4Test {
         checkEq(0, out[0], "remove outside false");
         checkEq(HostCallCodec.HC_ERR_BAD_ARG,
             Mc264ExplosionAnimalOps.handleHostCall(null, 168, remReq, 10, out, 64), "remove bad len");
+        // HC_ENTITY_SET_AGE (172): 12 B (entity_bits:u64, age:i32) -> 1 B bool.
+        byte[] ageReq = new byte[12];
+        HostCallCodec.putLe64(ageReq, 0, (1L << 32) | 42L);
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, null, 12, out, 1),
+            "set_age null in");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, ageReq, 11, out, 1),
+            "set_age short inLen");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, new byte[13], 13, out, 1),
+            "set_age long inLen");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, new byte[8], 12, out, 1),
+            "set_age short backing array");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, ageReq, 12, null, 1),
+            "set_age null out");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, ageReq, 12, out, 0),
+            "set_age zero outCap");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, ageReq, 12, new byte[0], 1),
+            "set_age empty out array");
+        for (int age : new int[] { Integer.MIN_VALUE, -24_000, -1, 0, 1, 6_000, 120_000, Integer.MAX_VALUE }) {
+            HostCallCodec.putLe32(ageReq, 8, age);
+            out[0] = 9;
+            checkEq(1,
+                Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_SET_AGE, ageReq, 12, out, 1),
+                "set_age null ad accepts age " + age);
+            checkEq(0, out[0], "set_age null ad returns false for age " + age);
+        }
+        check(!Mc264ExplosionAnimalOps.applyEntitySetAge(null, 0), "applyEntitySetAge null entity false");
+        verifyExplosionAnimalOpsBytecode();
+
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
             Mc264ExplosionAnimalOps.handleHostCall(null, 199, new byte[0], 0, out, 64), "unknown op 199");
 
@@ -173,6 +211,42 @@ public final class Mc264PillarOPr4Test {
         }
 
         System.out.println("[Mc264PillarOPr4Test] PASS (" + checks + " checks)");
+    }
+
+    private static void verifyExplosionAnimalOpsBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264ExplosionAnimalOps.class")) {
+            check(in != null, "Mc264ExplosionAnimalOps.class present");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean usesReflectOrClient = false;
+            boolean callsSetAge = false;
+            boolean callsCanBeABaby = false;
+            boolean callsResetLove = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce) {
+                    String n = ce.asInternalName();
+                    if (n.startsWith("java/lang/reflect/") || n.startsWith("net/minecraft/client/")) {
+                        usesReflectOrClient = true;
+                    }
+                } else if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    String desc = mr.type().stringValue();
+                    if ("net/minecraft/world/entity/AgeableMob".equals(owner) && "setAge".equals(name) && "(I)V".equals(desc)) {
+                        callsSetAge = true;
+                    } else if ("net/minecraft/world/entity/AgeableMob".equals(owner) && "canBeABaby".equals(name) && "()Z".equals(desc)) {
+                        callsCanBeABaby = true;
+                    } else if ("net/minecraft/world/entity/animal/Animal".equals(owner) && "resetLove".equals(name) && "()V".equals(desc)) {
+                        callsResetLove = true;
+                    }
+                }
+            }
+            check(!usesReflectOrClient, "Mc264ExplosionAnimalOps has zero reflection and zero client refs");
+            check(callsSetAge, "Mc264ExplosionAnimalOps invokes AgeableMob.setAge(I)V directly");
+            check(callsCanBeABaby, "Mc264ExplosionAnimalOps invokes AgeableMob.canBeABaby()Z directly");
+            check(callsResetLove, "Mc264ExplosionAnimalOps invokes Animal.resetLove()V directly");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264ExplosionAnimalOps.class", ex);
+        }
     }
 
     private static void verifyVillagerPoiBytecode() {

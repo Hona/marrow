@@ -13,6 +13,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
@@ -24,13 +25,14 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * Dedicated-server-safe hooks and {@link HostCallCodec} handlers ({@code 165..168}) for:
+ * Dedicated-server-safe hooks and {@link HostCallCodec} handlers ({@code 165..168}, {@code 172}) for:
  * <ul>
  *   <li>{@code .ExplosionDetonate} ({@link HostCoreRuntime#EXT_HOOK_ID_EXPLOSION_DETONATE})</li>
  *   <li>{@code WorldRead.animal_can_breed_with} ({@code 151})</li>
  *   <li>{@code WorldWrite.animal_set_in_love} ({@code 152})</li>
  *   <li>{@code WorldWrite.explosion_targets} ({@code 153})</li>
  *   <li>{@code WorldWrite.explosion_remove} ({@code 154})</li>
+ *   <li>{@code WorldWrite.entity_set_age} ({@code 172})</li>
  * </ul>
  */
 public final class Mc264ExplosionAnimalOps {
@@ -69,6 +71,7 @@ public final class Mc264ExplosionAnimalOps {
             case HostCallCodec.HC_ANIMAL_SET_IN_LOVE -> hcAnimalSetInLove(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_EXPLOSION_TARGETS -> hcExplosionTargets(in, inLen, out, outCap);
             case HostCallCodec.HC_EXPLOSION_REMOVE -> hcExplosionRemove(in, inLen, out, outCap);
+            case HostCallCodec.HC_ENTITY_SET_AGE -> hcEntitySetAge(ad, in, inLen, out, outCap);
             default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
         };
     }
@@ -323,5 +326,30 @@ public final class Mc264ExplosionAnimalOps {
         }
         out[0] = 1;
         return 1;
+    }
+
+    // in: entity_bits:u64@0, age:i32@8 (12 B) -> out: ok:u8 (1 B)
+    private static int hcEntitySetAge(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != 12 || in.length < 12) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (out == null || outCap < 1 || out.length < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
+        long entityBits = HostCallCodec.getLe64(in, 0);
+        int age = HostCallCodec.getLe32(in, 8);
+        MinecraftServer srv = ad != null ? ad.server() : null;
+        if (srv == null || !srv.isSameThread() || entityBits == 0L) return 1;
+        Entity ent = ad.resolveTargetEntity(srv, entityBits, (int) entityBits);
+        out[0] = (byte) (applyEntitySetAge(ent, age) ? 1 : 0);
+        return 1;
+    }
+
+    static boolean applyEntitySetAge(Entity ent, int age) {
+        if (!(ent instanceof AgeableMob am) || am.isRemoved() || !am.isAlive()) return false;
+        if (am.level() == null || am.level().isClientSide()) return false;
+        if (age < 0 && !am.canBeABaby()) return false;
+        am.setAge(age);
+        if (age != 0 && am instanceof Animal a) {
+            a.resetLove();
+        }
+        return true;
     }
 }
