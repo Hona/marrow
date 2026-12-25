@@ -240,6 +240,8 @@ public final class McntDefs {
     public static final int MBLX_CLIMBABLE_PLAYER_DRY = 1 << 30;
     public static final int MBLX_DYNAMIC_SHAPE = 1 << 31;
     public static final int MBLX_FLAGS_MASK = 0xFFFF_FFFF;
+    /** Bitmask of all defined high {@code MBLX} flags stored in {@code flags_hi} at record offset {@code +28}. */
+    public static final int MBLX_FLAGS_HI_MASK = 0;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;
@@ -459,9 +461,28 @@ public final class McntDefs {
         float bounceOther,
         long cloneItemHash,
         String supportTag,
-        String descKey
+        String descKey,
+        int flagsHi
     ) {
-        public static final BlockExtras NONE = new BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "");
+        public static final BlockExtras NONE = new BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "", 0);
+        public BlockExtras(
+            int flags,
+            int pushReaction,
+            int offsetType,
+            int supportRule,
+            int partnerRule,
+            int fireIgnite,
+            int fireBurn,
+            float fallDamageMult,
+            float bounceLiving,
+            float bounceOther,
+            long cloneItemHash,
+            String supportTag,
+            String descKey
+        ) {
+            this(flags, pushReaction, offsetType, supportRule, partnerRule, fireIgnite, fireBurn,
+                fallDamageMult, bounceLiving, bounceOther, cloneItemHash, supportTag, descKey, 0);
+        }
         public BlockExtras(
             int flags,
             int pushReaction,
@@ -477,7 +498,7 @@ public final class McntDefs {
             String supportTag
         ) {
             this(flags, pushReaction, offsetType, supportRule, partnerRule, fireIgnite, fireBurn,
-                fallDamageMult, bounceLiving, bounceOther, cloneItemHash, supportTag, "");
+                fallDamageMult, bounceLiving, bounceOther, cloneItemHash, supportTag, "", 0);
         }
         public BlockExtras {
             supportTag = supportTag == null ? "" : supportTag;
@@ -485,6 +506,7 @@ public final class McntDefs {
         }
         public boolean isNone() { return this.equals(NONE); }
         public boolean hasFlag(int bit) { return (flags & bit) != 0; }
+        public boolean hasFlagHi(int bit) { return (flagsHi & bit) != 0; }
     }
 
     /** Optional vanilla block behaviour attached to a {@link BlockDef} via trailing {@code MBLB}. */
@@ -1547,11 +1569,11 @@ public final class McntDefs {
             float fallM = Float.intBitsToFloat(Xxh64.le32(mcnt, rec + 16));
             float bLiv = Float.intBitsToFloat(Xxh64.le32(mcnt, rec + 20));
             float bOth = Float.intBitsToFloat(Xxh64.le32(mcnt, rec + 24));
-            int rsv = Xxh64.le32(mcnt, rec + 28);
+            int flagsHi = Xxh64.le32(mcnt, rec + 28);
             long cloneHash = Xxh64.le64(mcnt, rec + 32);
             long tagOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 40));
             long tagLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 44));
-            if (rsv != 0 || (flags & ~MBLX_FLAGS_MASK) != 0
+            if ((flags & ~MBLX_FLAGS_MASK) != 0 || (flagsHi & ~MBLX_FLAGS_HI_MASK) != 0
                 || pushR > PUSH_ONLY || offT > OFFSET_XYZ || supR > SUPPORT_STURDY_BELOW || partR > PARTNER_ABOVE
                 || !Float.isFinite(fallM) || fallM < 0.0f
                 || !Float.isFinite(bLiv) || bLiv < 0.0f || bLiv > MBLX_MAX_BOUNCE
@@ -1595,7 +1617,7 @@ public final class McntDefs {
                 }
             }
             blocks[blkIdx] = blocks[blkIdx].withExtras(new BlockExtras(
-                flags, pushR, offT, supR, partR, fireIgn, fireBurn, fallM, bLiv, bOth, cloneHash, tag, descKey));
+                flags, pushR, offT, supR, partR, fireIgn, fireBurn, fallM, bLiv, bOth, cloneHash, tag, descKey, flagsHi));
             prevIdx = blkIdx;
         }
     }

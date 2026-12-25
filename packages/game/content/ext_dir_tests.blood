@@ -244,6 +244,7 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     assert MBLX_SUSTAIN_PLANT_WHEN_FULL == (1u32 << 29u32)
     assert MBLX_CLIMBABLE_PLAYER_DRY == (1u32 << 30u32)
     assert MBLX_FLAGS_MASK == 0xFFFF_FFFFu32
+    assert MBLX_FLAGS_HI_MASK == 0u32
     assert (MBLX_FLAGS_MASK & MBLX_DYNAMIC_SHAPE) == MBLX_DYNAMIC_SHAPE
     assert BLK_CROP == (1u32 << 21u32)
     assert BLK_EXPLOSION_IMMUNE == (1u32 << 22u32)

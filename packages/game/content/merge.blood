@@ -79,6 +79,7 @@ priv fn copy_block(
         }
         stage_block_extras(mut b, seq, BlockExtras {
             flags: ex.flags,
+            flags_hi: ex.flags_hi,
             push_reaction: ex.push_reaction,
             offset_type: ex.offset_type,
             support_rule: ex.support_rule,

@@ -1431,20 +1431,34 @@ public final class CrossLangWireTest {
         checkBytesEq("C4 apple raw 88 B Blood vs Java toBytes()", rawApple, expApple.toBytes());
         verifyMalformedItemTables(mcnt, dirBase, tblOff);
 
-        // Cross-language MBLX v1 (legacy, no desc_key) and v2 (with desc_key) decode.
+        // Cross-language MBLX v1 (legacy, no desc_key) and v2 (with desc_key) decode and flags_hi parity.
+        checkEq(McntDefs.MBLX_FLAGS_MASK, le32(meta, 27), "C4 MBLX_FLAGS_MASK Blood == Java");
+        checkEq(McntDefs.MBLX_FLAGS_HI_MASK, le32(meta, 31), "C4 MBLX_FLAGS_HI_MASK Blood == Java");
         byte[] mblxV1 = Files.readAllBytes(ioDir.resolve("c4_mblx_v1.bin"));
         int x1Off = le32(mblxV1, McntDefs.MCNT_MBLX_DIR_EXT_OFF);
+        int x1Rec0 = x1Off + McntDefs.MBLX_HEADER_BYTES;
         checkEq(McntDefs.STRIDE_BLOCK_EXTRAS, le32(mblxV1, x1Off + 8), "C4 MBLX v1 stride == 48");
         checkEq(McntDefs.MBLX_VERSION, le32(mblxV1, x1Off + 12), "C4 MBLX v1 version == 1");
+        checkEq(Float.floatToRawIntBits(0.75f), le32(mblxV1, x1Rec0 + 24), "C4 MBLX v1 bounce_other @ +24");
+        checkEq(0L, le32(mblxV1, x1Rec0 + 28), "C4 MBLX v1 flags_hi @ +28 == 0");
+        checkEqHex64(0x0102_0304_0506_0708L, le64(mblxV1, x1Rec0 + 32), "C4 MBLX v1 clone_item_hash @ +32");
         McntDefs.BlockDef[] b1 = McntDefs.decodeBlocksFromMcnt(mblxV1, 0);
         checkEq(1L, b1.length, "C4 MBLX v1 block count");
-        check(b1[0].extras().hasFlag(McntDefs.MBLX_RANDOM_TICKS) && b1[0].extras().descKey().isEmpty(),
-            "C4 MBLX v1 decodes empty descKey");
+        check(b1[0].extras().hasFlag(McntDefs.MBLX_RANDOM_TICKS)
+            && b1[0].extras().hasFlag(McntDefs.MBLX_DYNAMIC_SHAPE)
+            && b1[0].extras().flagsHi() == 0
+            && b1[0].extras().bounceOther() == 0.75f
+            && b1[0].extras().cloneItemHash() == 0x0102_0304_0506_0708L
+            && b1[0].extras().descKey().isEmpty(),
+            "C4 MBLX v1 decodes flags, flagsHi == 0, and empty descKey");
 
         byte[] mblxV2 = Files.readAllBytes(ioDir.resolve("c4_mblx_v2.bin"));
         int x2Off = le32(mblxV2, McntDefs.MCNT_MBLX_DIR_EXT_OFF);
+        int x2Rec0 = x2Off + McntDefs.MBLX_HEADER_BYTES;
         checkEq(McntDefs.STRIDE_BLOCK_EXTRAS_V2, le32(mblxV2, x2Off + 8), "C4 MBLX v2 stride == 56");
         checkEq(McntDefs.MBLX_VERSION_V2, le32(mblxV2, x2Off + 12), "C4 MBLX v2 version == 2");
+        checkEq(0L, le32(mblxV2, x2Rec0 + 28), "C4 MBLX v2 rec 0 flags_hi @ +28 == 0");
+        checkEq(0L, le32(mblxV2, x2Rec0 + McntDefs.STRIDE_BLOCK_EXTRAS_V2 + 28), "C4 MBLX v2 rec 1 flags_hi @ +28 == 0");
         McntDefs.BlockDef[] b2 = McntDefs.decodeBlocksFromMcnt(mblxV2, 0);
         checkEq(2L, b2.length, "C4 MBLX v2 block count");
         Map<String, McntDefs.BlockDef> b2ById = new HashMap<String, McntDefs.BlockDef>();
@@ -1454,12 +1468,35 @@ public final class CrossLangWireTest {
         McntDefs.BlockDef glass = b2ById.get("enderio:clear_glass_a");
         McntDefs.BlockDef crop = b2ById.get("enderio:wild_crop");
         check(glass != null && !glass.extras().isNone()
+            && glass.extras().flagsHi() == 0
             && "block.enderio.clear_glass".equals(glass.extras().descKey()),
-            "C4 MBLX v2 clear_glass_a descKey");
+            "C4 MBLX v2 clear_glass_a descKey and flagsHi == 0");
         check(crop != null && crop.extras().hasFlag(McntDefs.MBLX_RANDOM_TICKS)
+            && crop.extras().flagsHi() == 0
             && "minecraft:dirt".equals(crop.extras().supportTag())
             && crop.extras().descKey().isEmpty(),
-            "C4 MBLX v2 wild_crop supportTag and empty descKey");
+            "C4 MBLX v2 wild_crop supportTag, flagsHi == 0, and empty descKey");
+
+        int unassignedHi = ~McntDefs.MBLX_FLAGS_HI_MASK;
+        for (int probe : new int[] { 1, 1 << 31, unassignedHi }) {
+            if ((probe & unassignedHi) == 0) continue;
+            byte[] badV1 = mblxV1.clone();
+            putU32Le(badV1, x1Rec0 + 28, probe);
+            try {
+                McntDefs.decodeBlocksFromMcnt(badV1, 0);
+                fail("C4 MBLX v1 unassigned flags_hi 0x" + Integer.toHexString(probe) + " accepted");
+            } catch (IllegalArgumentException expected) {
+                passed++;
+            }
+            byte[] badV2 = mblxV2.clone();
+            putU32Le(badV2, x2Rec0 + 28, probe);
+            try {
+                McntDefs.decodeBlocksFromMcnt(badV2, 0);
+                fail("C4 MBLX v2 unassigned flags_hi 0x" + Integer.toHexString(probe) + " accepted");
+            } catch (IllegalArgumentException expected) {
+                passed++;
+            }
+        }
     }
 
     private static void verifyMalformedItemTables(byte[] mcnt, int dirBase, int tblOff) {
@@ -2839,7 +2876,10 @@ public final class CrossLangWireTest {
         s.append("    let cb_x1: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
         s.append("    content.ContentPackBuilder.add_block(mut cb_x1, \"marrow_test\", \"legacy_blk\", bx_def)\n");
         s.append("    let ex1: content.BlockExtras = content.block_extras_default()\n");
-        s.append("    ex1.flags = content.MBLX_RANDOM_TICKS\n");
+        s.append("    ex1.flags = content.MBLX_RANDOM_TICKS | content.MBLX_DYNAMIC_SHAPE\n");
+        s.append("    ex1.flags_hi = 0u32\n");
+        s.append("    ex1.bounce_other = 0.75f32\n");
+        s.append("    ex1.clone_item_hash = 0x0102_0304_0506_0708u64\n");
         s.append("    let _: bool = content.ContentPackBuilder.set_block_extras(mut cb_x1, \"marrow_test\", \"legacy_blk\", ex1)\n");
         s.append("    let mcnt_x1: Vec<u8> = content.ContentPackBuilder.finish(move cb_x1)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c4_mblx_v1.bin\", mcnt_x1.view_of())?\n");
@@ -2864,6 +2904,8 @@ public final class CrossLangWireTest {
         s.append("    c4m.push(find_ok)\n");
         s.append("    c4m.push(msh2_ok)\n");
         s.append("    prim.push_u32_le(mut c4m, emb_len)\n");
+        s.append("    prim.push_u32_le(mut c4m, content.MBLX_FLAGS_MASK)\n");
+        s.append("    prim.push_u32_le(mut c4m, content.MBLX_FLAGS_HI_MASK)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c4_meta.bin\", c4m.view_of())?\n\n");
 
         // ---- C5 pack.mcmeta ----
