@@ -3220,7 +3220,15 @@ pub const REGISTRY_IDS_ERR_CHANGED: i64 = -2i64
 /// Named `Data` so legacy `marrow.Data` (11 methods) in `lib.blood` and
 /// `runtime.RuntimeData` stay compiling cleanly during Wave 2A.
 pub shareable service Data {
-    /// Returns `true` when resource `key` belongs to the tag identified by `tag_hash`.
+    /// Returns `true` when resource `key` belongs to the tag identified by `tag_hash`
+    /// (`prim.id_hash_full("namespace:path")`, without a leading `'#'`).
+    ///
+    /// Accepts both live 64-bit `xxh64("namespace:path", 0)` keys (wrapped via
+    /// `resource.key_from_bits`, checked across all five standard `MTAG` registries) and packed
+    /// `resource.key_new` keys (resolved through `canonical_hashes` and `MCNT` for items, blocks,
+    /// and fluids). Searches mounted `.clot` `MTAG` tables and the host-published vanilla `MTAG`
+    /// table on live runs, or `sim_add_tag` entries on `SimHost`. Prefer `stack_has_tag` when
+    /// testing a `StackHandle` by tag name.
     fn tag_has(tag_hash: u64, key: resource.ResourceKey) -> bool
     /// Returns the total number of compiled recipes in `SECT_RECIPE_GRAPH`.
     fn recipe_count() -> u32

@@ -1,0 +1,120 @@
+namespace marrow
+
+// Tests for `stack_is`, `stack_has_tag`, and live `StackHandle.key` identity (#449).
+
+priv fn si449_live_stack(id: str, amount: i64, aux_val: u64) -> StackHandle {
+    StackHandle {
+        key: resource.key_from_bits(prim.id_hash_full(id)),
+        amount: amount,
+        aux_val: aux_val,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn si449_stack_is_zero_alloc(horn: StackHandle, ingot: StackHandle, empty: StackHandle) -> bool {
+    stack_is(horn, "minecraft:goat_horn")
+        && stack_is(horn, "goat_horn")
+        && stack_is(horn, ":goat_horn")
+        && !stack_is(horn, "minecraft:spyglass")
+        && !stack_is(horn, "")
+        && !stack_is(horn, "minecraft:")
+        && stack_is(ingot, "ember:ember_ingot")
+        && !stack_is(ingot, "ember_ingot")
+        && !stack_is(empty, "minecraft:goat_horn")
+        && !stack_is(empty, "minecraft:air")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn si449_stack_has_tag_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    log: StackHandle,
+    horn: StackHandle,
+    empty: StackHandle,
+) -> bool {
+    provide { SimHost(s) } {
+        stack_has_tag(log, "minecraft:logs")
+            && stack_has_tag(log, "#minecraft:logs")
+            && stack_has_tag(log, "logs")
+            && stack_has_tag(log, "#logs")
+            && !stack_has_tag(log, "##minecraft:logs")
+            && !stack_has_tag(log, "minecraft:planks")
+            && !stack_has_tag(log, "")
+            && !stack_has_tag(log, "#")
+            && !stack_has_tag(log, "minecraft:")
+            && !stack_has_tag(log, "#minecraft:")
+            && !stack_has_tag(horn, "minecraft:logs")
+            && !stack_has_tag(empty, "minecraft:logs")
+    }
+}
+
+test "issue_449_stack_is_matches_live_xxh64_keys_and_rejects_empty" {
+    let horn: StackHandle = si449_live_stack("minecraft:goat_horn", 1i64, 7u64)
+    let ingot: StackHandle = si449_live_stack("ember:ember_ingot", 16i64, 0u64)
+    let empty: StackHandle = stack_handle_empty()
+
+    assert si449_stack_is_zero_alloc(horn, ingot, empty)
+
+    // Non-positive counts are empty even when key.bits matches.
+    let zero_amt: StackHandle = si449_live_stack("minecraft:goat_horn", 0i64, 0u64)
+    let neg_amt: StackHandle = si449_live_stack("minecraft:goat_horn", -3i64, 0u64)
+    assert !stack_is(zero_amt, "minecraft:goat_horn")
+    assert !stack_is(neg_amt, "minecraft:goat_horn")
+
+    // Zero key with positive count is still empty.
+    let zero_key: StackHandle = StackHandle { key: resource.key_empty(), amount: 5i64, aux_val: 0u64 }
+    assert !stack_is(zero_key, "minecraft:goat_horn")
+    assert !stack_is(zero_key, "")
+
+    // Long bare names (> 23 B inline str and > 64 B) remain zero-alloc and match canonical hash.
+    let long_id: str = "minecraft:waxed_weathered_cut_copper_stairs_with_extra_suffix_for_length_check"
+    let long_bare: str = "waxed_weathered_cut_copper_stairs_with_extra_suffix_for_length_check"
+    let long_st: StackHandle = si449_live_stack(long_id, 2i64, 0u64)
+    assert stack_is(long_st, long_id)
+    assert stack_is(long_st, long_bare)
+
+    // Offline packed keys from resource.key_new are not canonical 64-bit hashes.
+    let packed: StackHandle = StackHandle {
+        key: resource.key_new(.Item, 101u32, 0u32),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    assert !stack_is(packed, "minecraft:goat_horn")
+}
+
+test "issue_449_stack_has_tag_delegates_to_data_tag_has" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let log: StackHandle = si449_live_stack("minecraft:oak_log", 8i64, 0u64)
+    let iron: StackHandle = si449_live_stack("minecraft:iron_ingot", 4i64, 12u64)
+    let horn: StackHandle = si449_live_stack("minecraft:goat_horn", 1i64, 0u64)
+    let packed: StackHandle = StackHandle {
+        key: resource.key_new(.Item, 7u32, 0u32),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    let empty: StackHandle = stack_handle_empty()
+
+    sim_add_tag(s, prim.id_hash_full("minecraft:logs"), log.key)
+    sim_add_tag(s, prim.id_hash_full("c:ingots/iron"), iron.key)
+    sim_add_tag(s, prim.id_hash_full("c:ingots/iron"), packed.key)
+    // Even if a test inserts tag_hash == 0, empty/invalid tag names must return false.
+    sim_add_tag(s, 0u64, log.key)
+
+    assert si449_stack_has_tag_zero_alloc(s, log, horn, empty)
+
+    let zero_log: StackHandle = si449_live_stack("minecraft:oak_log", 0i64, 0u64)
+    let neg_log: StackHandle = si449_live_stack("minecraft:oak_log", -1i64, 0u64)
+    provide { SimHost(s) } {
+        assert stack_has_tag(iron, "c:ingots/iron")
+        assert stack_has_tag(iron, "#c:ingots/iron")
+        assert !stack_has_tag(iron, "ingots/iron")
+        assert stack_has_tag(packed, "c:ingots/iron")
+        assert !stack_has_tag(zero_log, "minecraft:logs")
+        assert !stack_has_tag(neg_log, "minecraft:logs")
+        assert !stack_has_tag(log, ":")
+        assert !stack_has_tag(log, "#:")
+        // Multi-byte UTF-8 after leading '#' stays valid on the byte boundary.
+        assert !stack_has_tag(log, "#minecraft:\u{00E9}")
+    }
+}
