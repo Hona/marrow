@@ -97,6 +97,7 @@ final class MarrowOpenAlAudio {
     private int drainReadMask;
     private boolean hadWorld;
     private boolean bridgeActive;
+    private boolean pendingResetAll;
     private long lastDevicePollNanos;
     private List<String> lastDevices = Collections.emptyList();
     private boolean devicesPublished;
@@ -136,6 +137,41 @@ final class MarrowOpenAlAudio {
         }
     }
 
+    /** Returns {@code true} while a {@code MAM1_OP_RESET_ALL} record is waiting for mirror ring space. */
+    boolean hasPendingReset() {
+        synchronized (audioLock) {
+            return pendingResetAll;
+        }
+    }
+
+    /** Returns {@code true} when the bridge last observed a non-null client world. */
+    boolean hadWorld() {
+        synchronized (audioLock) {
+            return hadWorld;
+        }
+    }
+
+    /** Sets {@code hadWorld} in unit tests that cannot construct a live {@link Minecraft}. */
+    void setHadWorldForTest(boolean value) {
+        synchronized (audioLock) {
+            hadWorld = value;
+        }
+    }
+
+    /** Returns {@code true} when the capture device list has been published since the last reset. */
+    boolean isDevicesPublished() {
+        synchronized (audioLock) {
+            return devicesPublished;
+        }
+    }
+
+    /** Sets {@code devicesPublished} in unit tests that cannot construct a live {@link Minecraft}. */
+    void setDevicesPublishedForTest(boolean value) {
+        synchronized (audioLock) {
+            devicesPublished = value;
+        }
+    }
+
     private int usedCategoryMaskLocked() {
         int mask = 0;
         for (StreamState st : streams.values()) {
@@ -168,8 +204,9 @@ final class MarrowOpenAlAudio {
                 if (bridgeActive) {
                     onWorldClosedLocked();
                     hadWorld = inWorld;
-                    devicesPublished = false;
                     bridgeActive = false;
+                } else if (pendingResetAll) {
+                    flushPendingResetLocked(true);
                 }
             }
             return;
@@ -222,6 +259,9 @@ final class MarrowOpenAlAudio {
     }
 
     private void pollLocked(boolean real, boolean allowDeviceEnum) {
+        if (pendingResetAll && !flushPendingResetLocked(allowDeviceEnum)) {
+            return;
+        }
         if (!real) {
             if (!devicesPublished) {
                 publishDevices(Collections.emptyList());
@@ -271,6 +311,9 @@ final class MarrowOpenAlAudio {
     }
 
     private void drainLocked(boolean real, Minecraft mc) {
+        if (pendingResetAll && !flushPendingResetLocked(mc != null)) {
+            return;
+        }
         Object ctx = null;
         boolean ctxChecked = false;
         boolean canSpread = false;
@@ -315,24 +358,36 @@ final class MarrowOpenAlAudio {
     }
 
     private void onWorldClosedLocked() {
-        boolean hasCtx = allowRealAudio() && currentAlContext() != null;
+        Object ctx = allowRealAudio() ? currentAlContext() : null;
+        boolean hasCtx = ctx != null && ctx == boundAlContext;
         closeAll(hasCtx, "world closed");
-        runtime.clearAudioCmdRing();
-        int len = AudioBridgeCodec.encodeResetAll(mirrorBuf);
-        if (len > 0) {
-            runtime.publishAudioMirrorRecord(mirrorBuf, 0, len);
+        boundAlContext = ctx;
+        hadWorld = false;
+        // Clearing audioMirror drops any unread MAM1_OP_MIC_DEVICES; republish on the next poll.
+        devicesPublished = false;
+        flushPendingResetLocked(true);
+    }
+
+    private boolean flushPendingResetLocked(boolean allowClearMirror) {
+        if (runtime.clearAudioRings(allowClearMirror)) {
+            pendingResetAll = false;
+            return true;
         }
+        pendingResetAll = true;
+        return false;
     }
 
     /** Closes all playback streams and microphone capture on adapter teardown or client shutdown. */
     void shutdown() {
         synchronized (audioLock) {
-            boolean hasCtx = allowRealAudio() && currentAlContext() != null;
+            Object ctx = allowRealAudio() ? currentAlContext() : null;
+            boolean hasCtx = ctx != null && ctx == boundAlContext;
             closeAll(hasCtx, "shutdown");
             runtime.clearAudioCmdRing();
             boundAlContext = null;
             hadWorld = false;
             bridgeActive = false;
+            pendingResetAll = false;
             devicesPublished = false;
             lastDevices = Collections.emptyList();
         }

@@ -92,6 +92,7 @@ public final class HostCoreRuntimeTest {
             testDebugKeyHook(tmp);
             testIssue663HideLightningFlashesSyncCall(tmp);
             testIssue453AudioTickPumpAndOffThreadC2s(tmp);
+            testIssue978AudioRingsSurviveDisconnectAndClearAudioRings(tmp);
             testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testServerEventMailboxAndXpOrbHook(tmp);
             testKeybindCodecMcntAndGating(tmp);
@@ -4050,6 +4051,129 @@ public final class HostCoreRuntimeTest {
         }
         check(!cli.isClientAudioPumpRunning(), "i453: pump stopped on shutdown");
     }
+
+    private static void testIssue978AudioRingsSurviveDisconnectAndClearAudioRings(Path tmp) throws Exception {
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(
+            be, tmp.resolve("i978-cli"), HostAbi.MC_26_4_1, true, false, false
+        );
+        check(rt.init(0L), "i978: client init");
+        try {
+            // 1. Zero-tax: clearAudioRings does not allocate either ring when unused.
+            check(rt.clearAudioRings(true), "i978: unallocated clearAudioRings(true) returns true");
+            check(rt.clearAudioRings(false), "i978: unallocated clearAudioRings(false) returns true");
+            checkEq(0L, rt.audioMirrorRingAddress(), "i978: audioMirror stays unallocated");
+            checkEq(0L, rt.audioCmdRingAddress(), "i978: audioCmd stays unallocated");
+
+            // 2. Allocate rings and verify onDisconnect, onServerStop, and direct worldDir switch
+            //    do not wipe in-flight MAU1/MAM1 records or a queued MAM1_OP_RESET_ALL.
+            OffHeapRegion amReg = rt.audioMirrorRing();
+            OffHeapRegion acReg = rt.audioCmdRing();
+            check(amReg != null && acReg != null, "i978: audio rings allocated");
+            DualSpscRing amView = DualSpscRing.attach(amReg);
+            DualSpscRing acView = DualSpscRing.attach(acReg);
+
+            byte[] prog = new byte[20];
+            checkEq(20, AudioBridgeCodec.encodeStreamProgress(prog, 1, 960L), "i978: encode progress");
+            byte[] rst = new byte[8];
+            checkEq(8, AudioBridgeCodec.encodeResetAll(rst), "i978: encode reset");
+            byte[] openCmd = new byte[12];
+            AudioBridgeCodec.putLe32(openCmd, 0, AudioBridgeCodec.MAU1_MAGIC);
+            AudioBridgeCodec.putLe32(openCmd, 4, AudioBridgeCodec.MAU1_OP_STREAM_OPEN);
+            AudioBridgeCodec.putLe32(openCmd, 8, 1);
+
+            check(rt.publishAudioMirrorRecord(prog, 0, prog.length), "i978: push progress");
+            check(rt.publishAudioMirrorRecord(rst, 0, rst.length), "i978: push reset");
+            check(acView.tryPush(openCmd, 0, openCmd.length), "i978: push open cmd");
+
+            // No-op disconnect from title screen (worldDir == null) must not send world_dir="".
+            be.configs.remove("world_dir");
+            rt.onDisconnect();
+            check(!be.configs.containsKey("world_dir"), "i978: title-screen onDisconnect skips world_dir clear");
+            rt.onServerStop();
+            Path w1 = Files.createDirectories(tmp.resolve("i978-w1"));
+            Path w2 = Files.createDirectories(tmp.resolve("i978-w2"));
+            rt.onWorldLoad(w1);
+            rt.onWorldLoad(w2);
+            rt.onServerStop();
+
+            byte[] out = new byte[64];
+            checkEq(20, amView.tryPop(out), "i978: progress survives clearComponentInterns");
+            checkEq(AudioBridgeCodec.MAM1_OP_STREAM_PROGRESS, AudioBridgeCodec.getLe32(out, 4), "i978: progress op");
+            checkEq(8, amView.tryPop(out), "i978: RESET_ALL survives clearComponentInterns");
+            checkEq(AudioBridgeCodec.MAM1_OP_RESET_ALL, AudioBridgeCodec.getLe32(out, 4), "i978: reset op");
+            checkEq(-1, amView.tryPop(out), "i978: mirror drained");
+            checkEq(12, rt.pollAudioCommand(out), "i978: MAU1 open survives clearComponentInterns");
+            checkEq(AudioBridgeCodec.MAU1_OP_STREAM_OPEN, AudioBridgeCodec.getLe32(out, 4), "i978: open op");
+            checkEq(-1, rt.pollAudioCommand(out), "i978: cmd drained");
+
+            // 3. Quiescent clearAudioRings(true) clears a completely full mirror ring and audioCmd,
+            //    leaving a single MAM1_OP_RESET_ALL at the head.
+            byte[] filler = new byte[4092]; // 4 + 4092 = 4096 B; 64 records fill 256 KiB exactly.
+            AudioBridgeCodec.putLe32(filler, 0, AudioBridgeCodec.MAM1_MAGIC);
+            AudioBridgeCodec.putLe32(filler, 4, AudioBridgeCodec.MAM1_OP_MIC_PCM);
+            int filled = 0;
+            while (amView.freeBytes() >= 4 + filler.length) {
+                check(rt.publishAudioMirrorRecord(filler, 0, filler.length), "i978: fill mirror");
+                filled++;
+            }
+            check(filled > 0 && amView.freeBytes() < 12L, "i978: mirror ring completely full");
+            check(acView.tryPush(openCmd, 0, openCmd.length), "i978: push stale cmd");
+
+            // Off-thread (allowClearMirror=false) refuses to overwrite a full ring, still clears audioCmd.
+            check(!rt.clearAudioRings(false), "i978: clearAudioRings(false) returns false when full");
+            checkEq(-1, rt.pollAudioCommand(out), "i978: clearAudioRings(false) still clears audioCmd");
+            check(amView.freeBytes() < 12L, "i978: clearAudioRings(false) leaves full mirror tail intact");
+
+            check(acView.tryPush(openCmd, 0, openCmd.length), "i978: push stale cmd 2");
+            check(rt.clearAudioRings(true), "i978: quiescent clearAudioRings(true) succeeds on full ring");
+            checkEq(-1, rt.pollAudioCommand(out), "i978: audioCmd cleared");
+            checkEq(8, amView.tryPop(out), "i978: RESET_ALL at head after full-ring clear");
+            checkEq(AudioBridgeCodec.MAM1_MAGIC, AudioBridgeCodec.getLe32(out, 0), "i978: reset magic");
+            checkEq(AudioBridgeCodec.MAM1_OP_RESET_ALL, AudioBridgeCodec.getLe32(out, 4), "i978: reset op 2");
+            checkEq(-1, amView.tryPop(out), "i978: no stale records remain");
+
+            // 4. Non-quiescent clearAudioRings(false) appends behind unread records when space exists.
+            check(rt.publishAudioMirrorRecord(prog, 0, prog.length), "i978: push unread progress");
+            check(rt.clearAudioRings(false), "i978: clearAudioRings(false) appends when space exists");
+            checkEq(20, amView.tryPop(out), "i978: unread progress kept before reset");
+            checkEq(8, amView.tryPop(out), "i978: appended RESET_ALL");
+            checkEq(AudioBridgeCodec.MAM1_OP_RESET_ALL, AudioBridgeCodec.getLe32(out, 4), "i978: appended reset op");
+            checkEq(-1, amView.tryPop(out), "i978: mirror empty after append pop");
+
+            // 5. While .AudioTick is active and connected (or worldDir is still set), clearAudioRings(true)
+            //    does not move the consumer-owned tail cursor; once disconnected and worldDir cleared, it does.
+            be.hooksMask = HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT;
+            rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+            rt.syncHooksMask();
+            rt.setClientAudioConnected(true);
+            check(rt.publishAudioMirrorRecord(prog, 0, prog.length), "i978: push progress during AudioTick");
+            check(rt.clearAudioRings(true), "i978: active AudioTick appends reset");
+            checkEq(20, amView.tryPop(out), "i978: active AudioTick preserves unread progress");
+            checkEq(8, amView.tryPop(out), "i978: active AudioTick delivers reset");
+
+            while (amView.freeBytes() >= 4 + filler.length) {
+                check(rt.publishAudioMirrorRecord(filler, 0, filler.length), "i978: refill mirror");
+            }
+            check(!rt.clearAudioRings(true), "i978: active AudioTick returns false on full ring");
+
+            // Disconnected while worldDir is still non-null stays conservative (onWorldLoad can unpause native).
+            rt.onWorldLoad(w1);
+            rt.setClientAudioConnected(false);
+            check(!rt.clearAudioRings(true), "i978: AudioTick with live worldDir stays non-quiescent");
+
+            // Once worldDir is cleared too, clearAudioRings(true) clears the full ring and pushes RESET_ALL.
+            rt.onServerStop();
+            check(rt.clearAudioRings(true), "i978: paused AudioTick with null worldDir clears full ring");
+            checkEq(8, amView.tryPop(out), "i978: RESET_ALL after AudioTick pause");
+            checkEq(AudioBridgeCodec.MAM1_OP_RESET_ALL, AudioBridgeCodec.getLe32(out, 4), "i978: reset op 3");
+            checkEq(-1, amView.tryPop(out), "i978: mirror empty after AudioTick reset");
+        } finally {
+            rt.shutdown();
+        }
+        check(rt.clearAudioRings(true), "i978: clearAudioRings after shutdown is a safe no-op");
+    }
+
     private static void testIssue454PlayerDeathAndRespawnExtHooks(Path tmp) throws Exception {
         checkEq(56, HostAbi.HOOK_ACTIVE_COUNT, "i454: HOOK_ACTIVE_COUNT");
         checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT, "i454: EXT_HOOK_ACTIVE_BIT");

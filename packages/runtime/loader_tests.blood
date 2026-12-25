@@ -13806,6 +13806,154 @@ test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
     }
 }
 
+test "issue_978_audio_reset_all_and_title_stream_world_load" {
+    provide { sys.SysC, RtC } {
+        let am_len: u64 = dual_ring_total_bytes(16384u64)
+        let am_addr: u64 = RtC.mrt_alloc_zero(am_len)
+        let ac_len: u64 = dual_ring_total_bytes(16384u64)
+        let ac_addr: u64 = RtC.mrt_alloc_zero(ac_len)
+        assert am_addr != 0u64 && ac_addr != 0u64
+        defer RtC.mrt_free(am_addr)
+        defer RtC.mrt_free(ac_addr)
+        assert dual_ring_init(am_addr, 16384u64)
+        assert dual_ring_init(ac_addr, 16384u64)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert(CFG_AUDIO_MIRROR_RING.clone(), "${am_addr}:${am_len}")
+        b0.config.insert(CFG_AUDIO_CMD_RING.clone(), "${ac_addr}:${ac_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 11u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_AUDIO | abi_vtable.SVC_BIT_MIC
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+        let origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        let pcm: [i16; 4] = [10i16, -20i16, 30i16, -40i16]
+        let rbuf: [u8; 64] = [0u8; 64]
+
+        // Publish a capture device, open stream s1 and mic on the title screen, and flush MAU1.
+        let dev_rec: [u8; 18] = [0u8; 18]
+        wire.put_u32_le(mut dev_rec, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut dev_rec, 4u64, MAM1_OP_MIC_DEVICES)
+        wire.put_u32_le(mut dev_rec, 8u64, 1u32)
+        wire.put_u16_le(mut dev_rec, 12u64, 4u16)
+        dev_rec[14u64] = 'M'
+        dev_rec[15u64] = 'i'
+        dev_rec[16u64] = 'c'
+        dev_rec[17u64] = '1'
+        assert dual_ring_push(am_addr, dev_rec)
+
+        let s1: u32 = 0u32
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a), marrow.Mic = marrow.BmodMicLayer(ctx_a) } {
+                s1 = marrow.Audio.stream_open()
+                assert s1 != 0u32
+                assert marrow.Audio.stream_write(s1, pcm) == 4u32
+                assert marrow.Mic.mic_device(0u32) == "Mic1"
+                assert marrow.Mic.mic_open("Mic1")
+            }
+        }
+        let b_fl1: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_fl1) == 3u64
+        rt_slot_put<HostBridge>(bh, move b_fl1)
+        while dual_ring_pop(ac_addr, mut rbuf) >= 0i64 {}
+
+        // 1. Joining a world from the title screen (non-empty world_dir) keeps s1 open.
+        let core: RuntimeCore = RuntimeCore.new()
+        assert apply_config_inner(mut core, 0u64, "world_dir", "world_978") == 0i32
+        // Malformed 12-byte MAM1_OP_RESET_ALL is rejected without closing s1.
+        let bad_rst: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut bad_rst, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut bad_rst, 4u64, MAM1_OP_RESET_ALL)
+        assert dual_ring_push(am_addr, bad_rst)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a) } {
+                assert marrow.Audio.stream_place(s1, origin, 1.0f32, true)
+                assert marrow.Audio.stream_queued(s1) == 4u32
+            }
+        }
+        let b_fl2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_fl2) == 1u64
+        rt_slot_put<HostBridge>(bh, move b_fl2)
+        while dual_ring_pop(ac_addr, mut rbuf) >= 0i64 {}
+
+        // 2. Valid 8-byte MAM1_OP_RESET_ALL invalidates s1 and mic holds, keeps mic_devices,
+        //    and does not echo MAU1_OP_CLOSE_ALL back to the host.
+        let rst: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut rst, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut rst, 4u64, MAM1_OP_RESET_ALL)
+        assert dual_ring_push(am_addr, rst)
+        let s2: u32 = 0u32
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a), marrow.Mic = marrow.BmodMicLayer(ctx_a) } {
+                assert !marrow.Audio.stream_place(s1, origin, 1.0f32, true)
+                assert marrow.Audio.stream_queued(s1) == 0u32
+                assert marrow.Audio.stream_write(s1, pcm) == 0u32
+                assert !marrow.Audio.stream_spread(s1, 60.0f32)
+                assert !marrow.Audio.stream_category(s1, marrow.AUDIO_CAT_AMBIENT)
+                assert marrow.Mic.mic_state() == marrow.MIC_CLOSED
+                assert marrow.Mic.mic_device(0u32) == "Mic1"
+            }
+        }
+        let b_fl3: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_fl3) == 0u64
+        assert b_fl3.audio.streams.len() == 0u64
+        assert b_fl3.audio.mic_hold_count == 0u32
+        rt_slot_put<HostBridge>(bh, move b_fl3)
+
+        // 3. Client flush_bridge_outputs drains MAM1_OP_RESET_ALL before flushing an unsent stream
+        //    so a stale MAU1_OP_STREAM_OPEN cannot leak onto the host.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a) } {
+                s2 = marrow.Audio.stream_open()
+                assert s2 != 0u32 && s2 != s1
+                assert marrow.Audio.stream_write(s2, pcm) == 4u32
+            }
+        }
+        assert dual_ring_push(am_addr, rst)
+        let _of: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert dual_ring_pop(ac_addr, mut rbuf) == DUAL_RING_EMPTY
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_chk.audio.streams.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move b_chk)
+
+        // 4. stream_open drains a queued MAM1_OP_RESET_ALL before allocating the new handle,
+        //    and clearing world_dir="" closes it and emits MAU1_OP_CLOSE_ALL once sent.
+        assert dual_ring_push(am_addr, rst)
+        let s3: u32 = 0u32
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a) } {
+                s3 = marrow.Audio.stream_open()
+                assert s3 != 0u32 && s3 != s2
+                assert marrow.Audio.stream_place(s3, origin, 1.0f32, true)
+            }
+        }
+        let b_fl4: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_fl4) == 2u64
+        rt_slot_put<HostBridge>(bh, move b_fl4)
+        while dual_ring_pop(ac_addr, mut rbuf) >= 0i64 {}
+
+        assert apply_config_inner(mut core, 0u64, "world_dir", "") == 0i32
+        assert dual_ring_pop(ac_addr, mut rbuf) == 8i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_CLOSE_ALL
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a) } {
+                assert !marrow.Audio.stream_place(s3, origin, 1.0f32, true)
+            }
+        }
+    }
+}
+
 test "world_read_player_vitals_and_effects_mem1_and_vtable_round_trip" {
     provide { sys.SysC, RtC } {
         let em_len: u64 = dual_ring_total_bytes(8192u64)
