@@ -199,6 +199,29 @@ public final class Mc264PillarHPr3Test {
         check(ex.stillTex().equals(still) && ex.slopeFindDist() == 2 && ex.dropOff() == 4 && ex.tickDelay() == 8, "MFLX flow fields");
         check(ex.fireIgnite() == 60 && ex.fireBurn() == 80 && ex.hasFlag(McntDefs.MFLX_DRAPE_DOWN_ONLY), "MFLX fire & drape flags");
 
+        // Issue #961: MFLX still_tex/flow_tex map to ResourceManager PNG paths for MSPR publishing.
+        McntDefs.FluidExtras tcEx = new McntDefs.FluidExtras(
+            Xxh64.hash("tconstruct:ichor"), 0L, 0L,
+            "tconstruct:block/fluid/slime/ichor/still",
+            "tconstruct:block/fluid/slime/ichor/flowing_inverted",
+            "", McntDefs.MFLX_NO_TINT | McntDefs.MFLX_INVERTED_FLOW,
+            2, 2, 30, 100.0f, 0.0f, 0, 0.25f, 1.0f, 0, 0);
+        McntDefs.FluidExtras badEx = new McntDefs.FluidExtras(
+            Xxh64.hash("demo:bad"), 0L, 0L,
+            "nocolon", "demo:block/../escape", "", 0,
+            4, 1, 5, 100.0f, 1.0f, 0, 0.25f, 1.0f, 0, 0);
+        McntDefs.FluidDef[] sampleDefs = new McntDefs.FluidDef[] {
+            new McntDefs.FluidDef(0, "tconstruct:ichor", tcEx.fluidHash(), 0xFFFF_FFFF, -1600, 10000, 1_000_000, 0, true, 0, tcEx),
+            new McntDefs.FluidDef(1, "demo:plain", Xxh64.hash("demo:plain"), 0x1122_33FF, 1000, 1000, 300_000, 0, false, 0, McntDefs.FluidExtras.DEFAULT),
+            new McntDefs.FluidDef(2, "demo:bad", badEx.fluidHash(), 0xFFFF_FFFF, 1000, 1000, 300_000, 0, false, 0, badEx),
+        };
+        check(tcEx.hasFlag(McntDefs.MFLX_NO_TINT), "MFLX_NO_TINT flag");
+        check(Mc264HostAssets.mflxFluidTextureIds(sampleDefs).equals(List.of(
+            "tconstruct:textures/block/fluid/slime/ichor/still.png",
+            "tconstruct:textures/block/fluid/slime/ichor/flowing_inverted.png"
+        )), "mflxFluidTextureIds resolves valid MFLX sprites and skips empty/invalid");
+        check(Mc264HostAssets.mflxFluidTextureIds(null).isEmpty(), "mflxFluidTextureIds null safe");
+
         raw[rec + 53] = 0;
         boolean rejected = false;
         try { McntDefs.parseFluids(raw, 0); } catch (IllegalArgumentException expected) { rejected = true; }

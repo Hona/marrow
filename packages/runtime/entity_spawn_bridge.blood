@@ -220,6 +220,55 @@ priv fn rtd_fluid_tint(mut b: HostBridge, fluid_hash: u64) -> Option<u32> needs 
     marrow.vanilla_fluid_tint(fluid_hash)
 }
 
+/// Resolves `Data.fluid_texture` across `SimState` overrides, mounted `MCNT` `TBL_FLUID`/`MFLX`
+/// packs, and vanilla water/lava defaults.
+priv fn rtd_fluid_texture(mut b: HostBridge, fluid_hash: u64, flowing: bool, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if fluid_hash == 0u64 { return -1i64 }
+    if marrow.sim_fluid_texture_override_copy(b.sim.spawn, fluid_hash, flowing, mut out) is .Some(rc) {
+        return rc
+    }
+    sync_bridge_content_pack(mut b)
+    if b.sim.content_pack.len() > 0u64 {
+        if marrow.mcnt_fluid_texture_copy(b.sim.content_pack.view_of(), fluid_hash, flowing, mut out) is .Some(rc) {
+            return rc
+        }
+    }
+    let i: u64 = 0u64
+    while i < b.extra_content_packs.len() {
+        if marrow.mcnt_fluid_texture_copy(b.extra_content_packs[i].view_of(), fluid_hash, flowing, mut out) is .Some(rc) {
+            return rc
+        }
+        i += 1u64
+    }
+    if marrow.vanilla_fluid_texture_copy(fluid_hash, flowing, mut out) is .Some(rc) {
+        return rc
+    }
+    -1i64
+}
+
+/// Resolves `Data.fluid_flags` (`content.MFLX_*`) across `SimState` overrides, mounted `MCNT`
+/// `TBL_FLUID`/`MFLX` packs, and vanilla water/lava defaults.
+priv fn rtd_fluid_flags(mut b: HostBridge, fluid_hash: u64) -> Option<u32> needs { sys.SysC } {
+    if fluid_hash == 0u64 { return .None }
+    if b.sim.spawn.fluid_flags.lookup(fluid_hash) is .Some(fl) {
+        return .Some(fl & content.MFLX_FLAGS_MASK)
+    }
+    sync_bridge_content_pack(mut b)
+    if b.sim.content_pack.len() > 0u64 {
+        if marrow.mcnt_fluid_flags(b.sim.content_pack.view_of(), fluid_hash) is .Some(fl) {
+            return .Some(fl)
+        }
+    }
+    let i: u64 = 0u64
+    while i < b.extra_content_packs.len() {
+        if marrow.mcnt_fluid_flags(b.extra_content_packs[i].view_of(), fluid_hash) is .Some(fl) {
+            return .Some(fl)
+        }
+        i += 1u64
+    }
+    marrow.vanilla_fluid_flags(fluid_hash)
+}
+
 priv fn svc_wr_entity_spawn(
     bh: u64,
     in_bytes: [u8],
@@ -352,6 +401,38 @@ priv fn svc_data_entity_spawn(
         if tint is .Some(rgb) {
             buf[0u64] = 1u8
             wire.put_u32_le(mut buf, 1u64, rgb & 0x00FF_FFFFu32)
+            return svc_reply_bytes(out_ptr, out_cap, buf)
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
+    } else if op == marrow.OP_DATA_FLUID_TEXTURE {
+        let .Some((fh, flowing, req_max_u32)) = marrow.decode_fluid_texture_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req_max: u64 = req_max_u32.to_u64()
+        let want: u64 = if req_max < marrow.FLUID_TEXTURE_MAX_BYTES { req_max } else { marrow.FLUID_TEXTURE_MAX_BYTES }
+        let hdr: u64 = marrow.FLUID_TEXTURE_RESP_HDR_BYTES
+        if out_cap.to_u64() < hdr + want { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let resp: [u8; 1036] = [0u8; 1036]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: i64 = rtd_fluid_texture(mut b_sl[0u64], fh, flowing, mut resp[hdr..(hdr + want)])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let copied: u64 = if total <= 0i64 { 0u64 } else if total.to_u64() < want { total.to_u64() } else { want }
+        wire.put_i64_le(mut resp, 0u64, total)
+        wire.put_u32_le(mut resp, 8u64, copied.to_u32())
+        svc_reply_bytes(out_ptr, out_cap, resp[0u64..(hdr + copied)])
+    } else if op == marrow.OP_DATA_FLUID_FLAGS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let fh: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let flags: Option<u32> = rtd_fluid_flags(mut b_sl[0u64], fh)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 5] = [0u8; 5]
+        if flags is .Some(fl) {
+            buf[0u64] = 1u8
+            wire.put_u32_le(mut buf, 1u64, fl & content.MFLX_FLAGS_MASK)
             return svc_reply_bytes(out_ptr, out_cap, buf)
         }
         svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])

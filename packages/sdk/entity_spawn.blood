@@ -116,6 +116,30 @@ pub const ENTITY_TYPE_CATEGORIES_MAX_BYTES: u64 = 65536u64
 pub const FLUID_TINT_WATER_RGB: u32 = 0x003F_76E4u32
 /// Default vanilla `minecraft:lava` / `minecraft:flowing_lava` 24-bit RGB tint (`0x00FFFFFF`).
 pub const FLUID_TINT_LAVA_RGB: u32 = 0x00FF_FFFFu32
+/// Default vanilla `minecraft:water` / `minecraft:flowing_water` still sprite ID.
+pub const FLUID_TEX_WATER_STILL: str = "minecraft:block/water_still"
+/// Default vanilla `minecraft:water` / `minecraft:flowing_water` flowing sprite ID.
+pub const FLUID_TEX_WATER_FLOW: str = "minecraft:block/water_flow"
+/// Default vanilla `minecraft:lava` / `minecraft:flowing_lava` still sprite ID.
+pub const FLUID_TEX_LAVA_STILL: str = "minecraft:block/lava_still"
+/// Default vanilla `minecraft:lava` / `minecraft:flowing_lava` flowing sprite ID.
+pub const FLUID_TEX_LAVA_FLOW: str = "minecraft:block/lava_flow"
+/// `Data.fluid_flags` bit matching `content.MFLX_NO_TINT` (`1 << 5`): render fluid sprites untinted.
+pub const FLUID_FLAG_NO_TINT: u32 = content.MFLX_NO_TINT
+/// `Data.fluid_flags` bit matching `content.MFLX_TRANSLUCENT` (`1 << 9`): translucent fluid sprite.
+pub const FLUID_FLAG_TRANSLUCENT: u32 = content.MFLX_TRANSLUCENT
+/// `Data.fluid_flags` bit matching `content.MFLX_INVERTED_FLOW` (`1 << 11`): lighter-than-air inverted flow.
+pub const FLUID_FLAG_INVERTED_FLOW: u32 = content.MFLX_INVERTED_FLOW
+/// Default vanilla `minecraft:water` / `minecraft:flowing_water` `Data.fluid_flags` bitmask.
+pub const FLUID_FLAGS_WATER: u32 = content.MFLX_CAN_CONVERT_SOURCE | content.MFLX_TRANSLUCENT
+/// Default vanilla `minecraft:lava` / `minecraft:flowing_lava` `Data.fluid_flags` bitmask.
+pub const FLUID_FLAGS_LAVA: u32 = content.MFLX_NO_TINT | content.MFLX_RANDOM_TICK
+/// Maximum UTF-8 byte length of a sprite ID returned by `Data.fluid_texture` (`1024`).
+pub const FLUID_TEXTURE_MAX_BYTES: u64 = 1024u64
+/// Exact wire byte size of an `OP_DATA_FLUID_TEXTURE` vtable request (`16` bytes).
+pub const FLUID_TEXTURE_REQ_WIRE_BYTES: u64 = 16u64
+/// Exact wire byte size of an `OP_DATA_FLUID_TEXTURE` vtable response header (`12` bytes: `total: i64`, `copied: u32`).
+pub const FLUID_TEXTURE_RESP_HDR_BYTES: u64 = 12u64
 
 /// `WorldWrite.jigsaw_pool_add` projection: `StructureTemplatePool.Projection.RIGID` (`0`).
 pub const JIGSAW_PROJ_RIGID: u8 = 0u8
@@ -272,6 +296,105 @@ pub fn vanilla_fluid_tint(fluid_hash: u64) -> Option<u32> {
     }
 }
 
+/// Copies the default vanilla still or flowing sprite ID for `minecraft:water`, `flowing_water`,
+/// `lava`, or `flowing_lava` into `out`, returning the full UTF-8 byte length or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_fluid_texture_copy(fluid_hash: u64, flowing: bool, mut out: [u8]) -> Option<i64> {
+    if fluid_hash == channel_hash("minecraft:water") || fluid_hash == channel_hash("minecraft:flowing_water") {
+        let src: [u8] = if flowing { "minecraft:block/water_flow" } else { "minecraft:block/water_still" }
+        let _w: u64 = copy_bytes_into(src, mut out)
+        .Some(src.len().to_i64())
+    } else if fluid_hash == channel_hash("minecraft:lava") || fluid_hash == channel_hash("minecraft:flowing_lava") {
+        let src: [u8] = if flowing { "minecraft:block/lava_flow" } else { "minecraft:block/lava_still" }
+        let _w: u64 = copy_bytes_into(src, mut out)
+        .Some(src.len().to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Returns the default vanilla `MFLX`-compatible flag bitmask for `minecraft:water`,
+/// `flowing_water`, `lava`, or `flowing_lava`.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_fluid_flags(fluid_hash: u64) -> Option<u32> {
+    if fluid_hash == channel_hash("minecraft:water") || fluid_hash == channel_hash("minecraft:flowing_water") {
+        .Some(FLUID_FLAGS_WATER)
+    } else if fluid_hash == channel_hash("minecraft:lava") || fluid_hash == channel_hash("minecraft:flowing_lava") {
+        .Some(FLUID_FLAGS_LAVA)
+    } else {
+        .None
+    }
+}
+
+/// Encodes a 16-byte `OP_DATA_FLUID_TEXTURE` vtable request into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_fluid_texture_req(mut dst: [u8], fluid_hash: u64, flowing: bool, max_bytes: u32) -> bool {
+    if dst.len() < FLUID_TEXTURE_REQ_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, fluid_hash)
+    dst[8u64] = if flowing { 1u8 } else { 0u8 }
+    dst[9u64] = 0u8
+    dst[10u64] = 0u8
+    dst[11u64] = 0u8
+    wire.put_u32_le(mut dst, 12u64, max_bytes)
+    true
+}
+
+/// Decodes and validates an exact 16-byte `OP_DATA_FLUID_TEXTURE` vtable request.
+@budget(max_heap_allocs: 0)
+pub fn decode_fluid_texture_req(src: [u8]) -> Option<(u64, bool, u32)> {
+    if src.len() != FLUID_TEXTURE_REQ_WIRE_BYTES { return .None }
+    let fl: u8 = src[8u64]
+    if fl > 1u8 || src[9u64] != 0u8 || src[10u64] != 0u8 || src[11u64] != 0u8 {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), fl == 1u8, wire.get_u32_le(src, 12u64)))
+}
+
+/// Copies the `MFLX` `still_tex` (or `flow_tex` when `flowing`) sprite ID for `fluid_hash`
+/// from a raw `MCNT` buffer into `out`.
+///
+/// Returns `.None` when `fluid_hash` is absent from `TBL_FLUID`, `.Some(0)` when present with no
+/// explicit `MFLX` texture for that variant, `.Some(-1)` when the stored texture exceeds
+/// `FLUID_TEXTURE_MAX_BYTES` or fails bounds/UTF-8 checks, or `.Some(total_len)` after copying
+/// `min(total_len, out.len())` bytes into `out`.
+@budget(max_heap_allocs: 0)
+pub fn mcnt_fluid_texture_copy(raw: [u8], fluid_hash: u64, flowing: bool, mut out: [u8]) -> Option<i64> {
+    if fluid_hash == 0u64 || raw.len() == 0u64 { return .None }
+    if content.find_fluid(raw, fluid_hash) is .None { return .None }
+    let v: content.ContentPackView = match content.ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .Some(-1i64),
+    }
+    let .Some(ex) = v.find_fluid_extras(raw, fluid_hash) else { return .Some(0i64) }
+    let off: u32 = if flowing { ex.flow_off } else { ex.still_off }
+    let len: u32 = if flowing { ex.flow_len } else { ex.still_len }
+    if len == 0u32 { return .Some(0i64) }
+    if len.to_u64() > FLUID_TEXTURE_MAX_BYTES { return .Some(-1i64) }
+    let slice: [u8] = v.read_str(raw, off, len)
+    if slice.len() != len.to_u64() { return .Some(-1i64) }
+    let _w: u64 = copy_bytes_into(slice, mut out)
+    .Some(slice.len().to_i64())
+}
+
+/// Resolves the `MFLX` flag bitmask for `fluid_hash` from a raw `MCNT` buffer.
+///
+/// Returns `.None` when `fluid_hash` is absent from `TBL_FLUID` (or the `MCNT` header is invalid),
+/// `.Some(0)` when present without an `MFLX` record, or `.Some(flags & content.MFLX_FLAGS_MASK)`.
+@budget(max_heap_allocs: 0)
+pub fn mcnt_fluid_flags(raw: [u8], fluid_hash: u64) -> Option<u32> {
+    if fluid_hash == 0u64 || raw.len() == 0u64 { return .None }
+    if content.find_fluid(raw, fluid_hash) is .None { return .None }
+    let v: content.ContentPackView = match content.ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    if v.find_fluid_extras(raw, fluid_hash) is .Some(ex) {
+        .Some(ex.flags & content.MFLX_FLAGS_MASK)
+    } else {
+        .Some(0u32)
+    }
+}
+
 /// Validates and encodes a 52-byte `OP_WW_SPAWN_PROJECTILE` request.
 @budget(max_heap_allocs: 0)
 pub fn encode_spawn_projectile_req(
@@ -376,6 +499,12 @@ pub struct SimSpawnState {
     pub entity_type_categories: Option<Vec<u8>>
     /// Custom `fluid_hash -> 0x00RRGGBB` overrides for `Data.fluid_tint`.
     pub fluid_tints: Map<u64, u32>
+    /// Custom `fluid_hash -> still_tex` sprite ID overrides for `Data.fluid_texture`.
+    pub fluid_still_tex: Map<u64, str>
+    /// Custom `fluid_hash -> flow_tex` sprite ID overrides for `Data.fluid_texture`.
+    pub fluid_flow_tex: Map<u64, str>
+    /// Custom `fluid_hash -> MFLX_*` flag bitmask overrides for `Data.fluid_flags`.
+    pub fluid_flags: Map<u64, u32>
     /// Recorded `WorldWrite.spawn_projectile` calls.
     pub projectiles: Vec<SimProjectileSpawn>
     /// Recorded `WorldWrite.jigsaw_pool_add` calls.
@@ -389,6 +518,9 @@ pub fn SimSpawnState.new() -> SimSpawnState {
         finalizing_entity: ai.ENTITY_NULL
         entity_type_categories: .None
         fluid_tints: Map.new<u64, u32>()
+        fluid_still_tex: Map.new<u64, str>()
+        fluid_flow_tex: Map.new<u64, str>()
+        fluid_flags: Map.new<u64, u32>()
         projectiles: Vec.new<SimProjectileSpawn>()
         jigsaw_additions: Vec.new<SimJigsawPoolAddition>()
     }
@@ -430,6 +562,48 @@ pub fn sim_set_fluid_tint(s: std.sync.Shared<std.sync.Mutex<SimState>>, fluid_ha
     })
 }
 
+/// Registers simulated `still_tex` and `flow_tex` sprite ID overrides for `Data.fluid_texture` on `s`.
+pub fn sim_set_fluid_texture(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    fluid_hash: u64,
+    still_tex: str,
+    flow_tex: str,
+) {
+    let still_owned: str = still_tex.clone()
+    let flow_owned: str = flow_tex.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.fluid_still_tex.insert(fluid_hash, move still_owned)
+        st.spawn.fluid_flow_tex.insert(fluid_hash, move flow_owned)
+    })
+}
+
+/// Registers a simulated `MFLX_*` flag bitmask override for `Data.fluid_flags` on `s`.
+pub fn sim_set_fluid_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>, fluid_hash: u64, flags: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.fluid_flags.insert(fluid_hash, flags & content.MFLX_FLAGS_MASK)
+    })
+}
+
+/// Copies a simulated `Data.fluid_texture` override from `spawn` into `out`, or returns `.None` if unset.
+@budget(max_heap_allocs: 0)
+pub fn sim_fluid_texture_override_copy(
+    spawn: SimSpawnState,
+    fluid_hash: u64,
+    flowing: bool,
+    mut out: [u8],
+) -> Option<i64> {
+    let opt = if flowing {
+        spawn.fluid_flow_tex.get_view(fluid_hash)
+    } else {
+        spawn.fluid_still_tex.get_view(fluid_hash)
+    }
+    let .Some(tex) = opt else { return .None }
+    let src: [u8] = tex
+    if src.len() > FLUID_TEXTURE_MAX_BYTES { return .Some(-1i64) }
+    let _w: u64 = copy_bytes_into(src, mut out)
+    .Some(src.len().to_i64())
+}
+
 /// Resolves `Data.fluid_tint` against a locked `SimState` (override -> mounted `MCNT` -> vanilla water/lava).
 pub fn sim_fluid_tint_locked(st: SimState, fluid_hash: u64) -> Option<u32> {
     if st.spawn.fluid_tints.lookup(fluid_hash) is .Some(rgb) {
@@ -441,4 +615,37 @@ pub fn sim_fluid_tint_locked(st: SimState, fluid_hash: u64) -> Option<u32> {
         }
     }
     vanilla_fluid_tint(fluid_hash)
+}
+
+/// Resolves `Data.fluid_texture` against a locked `SimState` (override -> mounted `MCNT` -> vanilla water/lava).
+@budget(max_heap_allocs: 0)
+pub fn sim_fluid_texture_locked(st: SimState, fluid_hash: u64, flowing: bool, mut out: [u8]) -> i64 {
+    if fluid_hash == 0u64 { return -1i64 }
+    if sim_fluid_texture_override_copy(st.spawn, fluid_hash, flowing, mut out) is .Some(rc) {
+        return rc
+    }
+    if st.content_pack.len() > 0u64 {
+        if mcnt_fluid_texture_copy(st.content_pack.view_of(), fluid_hash, flowing, mut out) is .Some(rc) {
+            return rc
+        }
+    }
+    if vanilla_fluid_texture_copy(fluid_hash, flowing, mut out) is .Some(rc) {
+        return rc
+    }
+    -1i64
+}
+
+/// Resolves `Data.fluid_flags` against a locked `SimState` (override -> mounted `MCNT` -> vanilla water/lava).
+@budget(max_heap_allocs: 0)
+pub fn sim_fluid_flags_locked(st: SimState, fluid_hash: u64) -> Option<u32> {
+    if fluid_hash == 0u64 { return .None }
+    if st.spawn.fluid_flags.lookup(fluid_hash) is .Some(fl) {
+        return .Some(fl & content.MFLX_FLAGS_MASK)
+    }
+    if st.content_pack.len() > 0u64 {
+        if mcnt_fluid_flags(st.content_pack.view_of(), fluid_hash) is .Some(fl) {
+            return .Some(fl)
+        }
+    }
+    vanilla_fluid_flags(fluid_hash)
 }

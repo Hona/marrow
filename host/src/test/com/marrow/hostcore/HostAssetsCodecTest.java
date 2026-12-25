@@ -111,9 +111,34 @@ public final class HostAssetsCodecTest {
         List<String> fluid = HostAssetsCodec.aliasesForResource("mymod", "textures/fluid/oil_still.png");
         check(fluid.contains("mymod:fluid/oil_still"), "fluid dir alias");
 
+        List<String> tcIron = HostAssetsCodec.aliasesForResource(
+            "tconstruct", "textures/block/fluid/molten/ore/iron/still.png");
+        check(tcIron.equals(List.of(
+            "tconstruct:textures/block/fluid/molten/ore/iron/still.png",
+            "assets/tconstruct/textures/block/fluid/molten/ore/iron/still.png",
+            "tconstruct:block/fluid/molten/ore/iron/still"
+        )), "nested block fluid sprite aliases");
+
         check(HostAssetsCodec.isAnimatedFluidPath("textures/block/water_still.png"), "water_still animated");
         check(HostAssetsCodec.isAnimatedFluidPath("textures/block/lava_flow.png"), "lava_flow animated");
+        check(HostAssetsCodec.isAnimatedFluidPath("textures/block/thatch_flowing.png"), "thatch_flowing animated");
+        check(HostAssetsCodec.isAnimatedFluidPath("textures/block/fluid/molten/ore/iron/still.png"), "nested still animated");
+        check(HostAssetsCodec.isAnimatedFluidPath("textures/block/fluid/molten/ore/iron/flow.png"), "nested flow animated");
+        check(HostAssetsCodec.isAnimatedFluidPath("textures/block/fluid/molten/ore/iron/flowing.png"), "nested flowing animated");
         check(!HostAssetsCodec.isAnimatedFluidPath("textures/gui/sprites/hud/heart/full.png"), "heart not animated");
+        check(!HostAssetsCodec.isAnimatedFluidPath("textures/block/stone.png"), "stone not animated");
+        check(!HostAssetsCodec.isAnimatedFluidPath("textures/block/water_still.png.mcmeta"), "mcmeta not animated");
+        check(!HostAssetsCodec.isAnimatedFluidPath(null), "null not animated");
+
+        check("textures/block/fluid/molten/ore/iron/still.png".equals(
+            HostAssetsCodec.spritePathToTexturePath("block/fluid/molten/ore/iron/still")), "spritePath -> texturePath");
+        check("textures/block/water_still.png".equals(
+            HostAssetsCodec.spritePathToTexturePath("textures/block/water_still.png")), "already texturePath");
+        check("textures/block/custom.png".equals(
+            HostAssetsCodec.spritePathToTexturePath("block/custom.png")), "png suffix preserved");
+        check(HostAssetsCodec.spritePathToTexturePath(null) == null, "null spritePath rejected");
+        check(HostAssetsCodec.spritePathToTexturePath("") == null, "empty spritePath rejected");
+        check(HostAssetsCodec.spritePathToTexturePath("block/../secret") == null, "traversal spritePath rejected");
 
         byte[] pngA = new byte[] { (byte) 0x89, 'P', 'N', 'G', 1, 2, 3, 4 };
         byte[] pngB = new byte[] { (byte) 0x89, 'P', 'N', 'G', 9, 8 };

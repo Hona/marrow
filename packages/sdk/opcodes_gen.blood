@@ -1345,6 +1345,10 @@ pub const OP_DATA_FLUID_TINT: u32 = 0x0A0Eu32
 pub const OP_DATA_TAG_ENTRIES: u32 = 0x0A0Fu32
 /// Generated SDK vtable opcode for `OP_DATA_FLUID_INFO`.
 pub const OP_DATA_FLUID_INFO: u32 = 0x0A10u32
+/// Generated SDK vtable opcode for `OP_DATA_FLUID_TEXTURE`.
+pub const OP_DATA_FLUID_TEXTURE: u32 = 0x0A11u32
+/// Generated SDK vtable opcode for `OP_DATA_FLUID_FLAGS`.
+pub const OP_DATA_FLUID_FLAGS: u32 = 0x0A12u32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_ACTION_SET_HELD`.
 pub const OP_INPUT_WRITE_ACTION_SET_HELD: u32 = 0x0B01u32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_ACTION_CLICK`.
@@ -1453,17 +1457,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 721u32
+pub const SDK_OP_COUNT: u32 = 723u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xAB1CF759741AB108u64
+pub const SDK_SCHEMA_HASH: u64 = 0x618CBFCAB7FF5013u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,86,169,165,5,16,15,9,7,5,6,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,86,169,165,5,18,15,9,7,5,6,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x618CBFCAB7FF5013u64 => true,
         0xAB1CF759741AB108u64 => true,
         0x1E714BF64720FB9Eu64 => true,
         0xACCAB7379BCAAB85u64 => true,
@@ -1602,7 +1607,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         7u32 => 169u32,
         8u32 => 165u32,
         9u32 => 5u32,
-        10u32 => 16u32,
+        10u32 => 18u32,
         11u32 => 15u32,
         12u32 => 9u32,
         13u32 => 7u32,

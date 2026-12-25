@@ -11644,6 +11644,18 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
         if n < 57u64 || out[0u64] != 1u8 { return .None }
         decode_fluid_info(out[1u64..57u64])
     }
+    fn fluid_texture(fluid_hash: u64, flowing: bool, mut out: [u8]) -> i64 {
+        bmod_call_fluid_texture(ctx, fluid_hash, flowing, mut out)
+    }
+    fn fluid_flags(fluid_hash: u64) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || fluid_hash == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, fluid_hash)
+        let out: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_FLUID_FLAGS, req, mut out) else { return .None }
+        if n < 5u64 || out[0u64] != 1u8 { return .None }
+        decode_u32_resp(out[1u64..5u64])
+    }
     fn data_revision() -> u64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_DATA) {
             return 0u64
@@ -11760,6 +11772,36 @@ priv fn bmod_data_res_chunk_once(
         }
     }
     expected_total
+}
+
+priv fn bmod_call_fluid_texture(ctx: VtableCallCtx, fluid_hash: u64, flowing: bool, mut out: [u8]) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || fluid_hash == 0u64 {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    let want: u64 = if out.len() < FLUID_TEXTURE_MAX_BYTES { out.len() } else { FLUID_TEXTURE_MAX_BYTES }
+    let req: [u8; 16] = [0u8; 16]
+    if !encode_fluid_texture_req(mut req, fluid_hash, flowing, want.to_u32()) {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    let resp: [u8; 1036] = [0u8; 1036]
+    let rcap: u64 = FLUID_TEXTURE_RESP_HDR_BYTES + want
+    let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_FLUID_TEXTURE, req, mut resp[0u64..rcap]) else {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    if used < FLUID_TEXTURE_RESP_HDR_BYTES { return REGISTRY_IDS_ERR_NOT_FOUND }
+    let total: i64 = wire.get_i64_le(resp, 0u64)
+    let copied: u64 = wire.get_u32_le(resp, 8u64).to_u64()
+    if total < 0i64 || total.to_u64() > FLUID_TEXTURE_MAX_BYTES {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    let expect: u64 = if total.to_u64() < want { total.to_u64() } else { want }
+    if copied != expect || copied > used - FLUID_TEXTURE_RESP_HDR_BYTES || copied > out.len() {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    if copied > 0u64 {
+        let _w: u64 = copy_bytes_into(resp[FLUID_TEXTURE_RESP_HDR_BYTES..(FLUID_TEXTURE_RESP_HDR_BYTES + copied)], mut out)
+    }
+    total
 }
 
 priv fn bmod_call_tag_name(ctx: VtableCallCtx, kind: u8, tag_hash: u64, mut out: [u8]) -> i64 needs { VtableInvoker } {

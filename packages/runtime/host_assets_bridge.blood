@@ -374,6 +374,22 @@ priv fn rt_apply_host_sprites_region(val: str) -> bool needs { sys.SysC, RtC } {
     true
 }
 
+priv fn rt_host_sprite_is_first_frame(bh: u64, sprite_key: u64) -> bool needs { sys.SysC } {
+    if bh == 0u64 || sprite_key == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let raw: [u8] = b_sl[0u64].host_assets.sprites_raw.view_of()
+    let yes: bool = if rt_host_sprites_lookup(raw, sprite_key) is .Some((_off, _dlen, fl)) {
+        (fl & RT_MSPR_FLAG_FIRST_FRAME) != 0u32
+    } else {
+        false
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    yes
+}
+
 priv fn rt_try_load_host_ui_sprite(
     mut ctx: ui.UiContext,
     bh: u64,

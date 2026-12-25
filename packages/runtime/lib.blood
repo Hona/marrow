@@ -8958,6 +8958,7 @@ priv struct SlotAtlasCache {
     priv decode_count: u32
     priv alias_ready: bool
     priv alias_to_vfs: Map<u64, u64>
+    priv first_frame_vfs: Set<u64>
 }
 
 priv fn slot_atlas_cache_new() -> SlotAtlasCache {
@@ -8966,6 +8967,7 @@ priv fn slot_atlas_cache_new() -> SlotAtlasCache {
         decode_count: 0u32
         alias_ready: false
         alias_to_vfs: Map.new<u64, u64>()
+        first_frame_vfs: Set.new<u64>()
     }
 }
 
@@ -9009,6 +9011,112 @@ priv fn vfs_sprite_alias_hash(raw: [u8]) -> Option<u64> {
     .Some(h.finish())
 }
 
+// Splits `assets/<ns>/<rest>` or `<ns>:<rest>` into `(ns_start, ns_end, rest_start)` with zero allocation.
+priv fn vfs_sprite_split_ns_rest(raw: [u8]) -> Option<(u64, u64, u64)> {
+    let n: u64 = raw.len()
+    if n > 8u64 && rt_bytes_starts_with(raw, 0u64, "assets/") {
+        let ns_end: u64 = 7u64
+        while ns_end < n && raw[ns_end] != '/' {
+            ns_end += 1u64
+        }
+        if ns_end <= 7u64 || ns_end + 1u64 >= n {
+            return .None
+        }
+        return .Some((7u64, ns_end, ns_end + 1u64))
+    }
+    let col: u64 = 0u64
+    while col < n && raw[col] != ':' {
+        if raw[col] == '/' {
+            return .None
+        }
+        col += 1u64
+    }
+    if col == 0u64 || col + 1u64 >= n {
+        return .None
+    }
+    .Some((0u64, col, col + 1u64))
+}
+
+// Computes the short block/fluid atlas sprite ID hash (`<ns>:block/<stem>` or `<ns>:fluid/<stem>`)
+// for `assets/<ns>/textures/{block,fluid}/<stem>.png` (matching `HostAssetsCodec.aliasesForResource`)
+// so `Ui.sprite` accepts `MFLX` `still_tex`/`flow_tex` sprite IDs directly from mounted `.clot` VFS.
+priv fn vfs_sprite_short_alias_hash(raw: [u8]) -> Option<u64> {
+    let .Some((ns0, ns1, r0)) = vfs_sprite_split_ns_rest(raw) else { return .None }
+    let rest: [u8] = raw[r0..raw.len()]
+    if rest.len() <= 19u64 || !rt_bytes_ends_with(rest, ".png") {
+        return .None
+    }
+    if !rt_bytes_starts_with(rest, 0u64, "textures/block/")
+        && !rt_bytes_starts_with(rest, 0u64, "textures/fluid/")
+    {
+        return .None
+    }
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    h.update(raw[ns0..ns1])
+    let sep: [u8; 1] = [':']
+    h.update(sep)
+    h.update(rest[9u64..(rest.len() - 4u64)])
+    .Some(h.finish())
+}
+
+// Mirrors `HostAssetsCodec.isAnimatedFluidPath` for `textures/block/` and `textures/fluid/` VFS PNGs
+// so vertical animated fluid strips crop cleanly to frame 0 (`w x w`) when loaded by `Ui.sprite`.
+priv fn rt_is_animated_fluid_vfs_path(raw: [u8]) -> bool {
+    let .Some((_ns0, _ns1, r0)) = vfs_sprite_split_ns_rest(raw) else { return false }
+    let rest: [u8] = raw[r0..raw.len()]
+    if !rt_bytes_starts_with(rest, 0u64, "textures/block/")
+        && !rt_bytes_starts_with(rest, 0u64, "textures/fluid/")
+    {
+        return false
+    }
+    rt_bytes_ends_with(rest, "_still.png")
+        || rt_bytes_ends_with(rest, "_flow.png")
+        || rt_bytes_ends_with(rest, "_flowing.png")
+        || rt_bytes_ends_with(rest, "/still.png")
+        || rt_bytes_ends_with(rest, "/flow.png")
+        || rt_bytes_ends_with(rest, "/flowing.png")
+}
+
+priv fn atlas_cache_ensure_aliases(
+    mut cache: SlotAtlasCache,
+    addrs: [u64],
+    lens: [u64],
+) needs { sys.SysC } {
+    if cache.alias_ready {
+        return
+    }
+    cache.alias_ready = true
+    let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
+    let raw: [u8] = list_vec.view_of()
+    let s: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 0u8 {
+            if i > s + 4u64 && rt_bytes_starts_with(raw, i - 4u64, ".png") {
+                let entry: [u8] = raw[s..i]
+                let orig: u64 = std.hash.xxh64(entry, 0u64)
+                if orig != 0u64 {
+                    if vfs_sprite_alias_hash(entry) is .Some(alt) {
+                        if alt != 0u64 && cache.alias_to_vfs.lookup(alt) is .None {
+                            cache.alias_to_vfs.insert(alt, orig)
+                        }
+                    }
+                    if vfs_sprite_short_alias_hash(entry) is .Some(short_alt) {
+                        if short_alt != 0u64 && cache.alias_to_vfs.lookup(short_alt) is .None {
+                            cache.alias_to_vfs.insert(short_alt, orig)
+                        }
+                    }
+                    if rt_is_animated_fluid_vfs_path(entry) {
+                        let _ins: bool = cache.first_frame_vfs.insert(orig)
+                    }
+                }
+            }
+            s = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
 priv fn atlas_cache_lookup_vfs_alias(
     mut cache: SlotAtlasCache,
     addrs: [u64],
@@ -9018,29 +9126,21 @@ priv fn atlas_cache_lookup_vfs_alias(
     if sprite_key == 0u64 {
         return .None
     }
-    if !cache.alias_ready {
-        cache.alias_ready = true
-        let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
-        let raw: [u8] = list_vec.view_of()
-        let s: u64 = 0u64
-        let i: u64 = 0u64
-        while i <= raw.len() {
-            if i == raw.len() || raw[i] == 0u8 {
-                if i > s + 4u64 && rt_bytes_starts_with(raw, i - 4u64, ".png") {
-                    let entry: [u8] = raw[s..i]
-                    if vfs_sprite_alias_hash(entry) is .Some(alt) {
-                        let orig: u64 = std.hash.xxh64(entry, 0u64)
-                        if alt != 0u64 && orig != 0u64 && cache.alias_to_vfs.lookup(alt) is .None {
-                            cache.alias_to_vfs.insert(alt, orig)
-                        }
-                    }
-                }
-                s = i + 1u64
-            }
-            i += 1u64
-        }
-    }
+    atlas_cache_ensure_aliases(mut cache, addrs, lens)
     cache.alias_to_vfs.lookup(sprite_key)
+}
+
+priv fn atlas_cache_is_first_frame_vfs(
+    mut cache: SlotAtlasCache,
+    addrs: [u64],
+    lens: [u64],
+    vfs_key: u64,
+) -> bool needs { sys.SysC } {
+    if vfs_key == 0u64 {
+        return false
+    }
+    atlas_cache_ensure_aliases(mut cache, addrs, lens)
+    cache.first_frame_vfs.contains(vfs_key)
 }
 
 priv fn atlas_cache_ensure_slots(mut cache: SlotAtlasCache) {
