@@ -2174,7 +2174,7 @@ priv fn rt_hook_bit_to_id(hook_bit: u64) -> u16 {
 }
 
 // Canonical domain bitmasks matching HostAbi.HOOK_DOMAIN_CLIENT_MASK / HOOK_DOMAIN_SERVER_MASK.
-priv const RT_HOOK_DOMAIN_CLIENT_MASK: u64 = 0x0000_FF00_0807_C3F4u64
+priv const RT_HOOK_DOMAIN_CLIENT_MASK: u64 = 0x0004_FF00_0807_C3F4u64
 priv const RT_HOOK_DOMAIN_SERVER_MASK: u64 = 0x0003_00BF_F7F0_3C08u64
 // HOOK_WORLD_LOAD and HOOK_WORLD_SAVE stay exclusive (domain 0 -> domain 1 -> g_mrt_lock)
 // because they reset or serialize the shared live WorldMirror and save blobs.

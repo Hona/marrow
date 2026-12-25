@@ -13,7 +13,7 @@ namespace wire
 pub const ABI_SCHEMA_HASH: u64 = 0xDB550342981E9415u64
 
 /// Canonical Marrow Core/SDK/CLI SemVer string (single source of truth; see `site/docs/specs/VERSIONING.md`).
-pub const MARROW_VERSION: str = "0.3.6"
+pub const MARROW_VERSION: str = "0.3.7"
 
 /// Multiplayer `marrow:handshake` (`MHS1`) protocol version.
 pub const NET_ABI_VERSION: u32 = 1u32
