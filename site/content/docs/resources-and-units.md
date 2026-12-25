@@ -62,6 +62,26 @@ pub fn format_summary() -> (str, str, str) {
 ```
 :::
 
+## Check live stacks and tags {#live-stacks}
+
+Stacks returned from a live game as `marrow.StackHandle` (`WorldRead.player_slot_get`, `WorldRead.entity_item`, `WorldRead.port_slot_get`, `Ui.menu_slots`, and `Ui.menu_carried`) do **not** use the packed `kind:4 | id:28 | meta_hash:32` layout from `resource.key_new`. Their `key.bits` holds the full 64-bit `prim.id_hash_full("namespace:path")` (`xxh64` with seed `0`), so `resource.key_id`, `resource.key_kind`, and `resource.key_meta_hash` do not decode meaningful fields on them.
+
+Use `marrow.stack_is` to match an item ID, `marrow.stack_has_tag` to check a tag through `marrow.Data.tag_has`, and `marrow.stack_handle_is_empty` to check for an empty slot:
+
+```blood title=check_stack.blood
+namespace my_mod
+
+/// Returns `true` when `item` is a goat horn or belongs to `minecraft:music_discs`.
+pub fn is_instrument(item: marrow.StackHandle) -> bool needs { marrow.Data } {
+    marrow.stack_is(item, "minecraft:goat_horn")
+        || marrow.stack_has_tag(item, "minecraft:music_discs")
+}
+```
+
+- **Normalization:** both helpers accept `"namespace:path"` and normalize bare names like `"goat_horn"` to `"minecraft:goat_horn"`. `stack_has_tag` also strips a single leading `#`. Both return `false` for empty stacks (including `amount <= 0`).
+- **Tag lookup:** `stack_has_tag` delegates to `Data.tag_has` (`Data` is unlocked by `.WorldRead`, `.Assets`, `.Gen`, or `.Machine`). On a live `26.4.1` host it reads mounted `.clot` `MTAG` tables and the host-published vanilla `MTAG` table. Because `Data.tag_has` takes no registry-kind parameter, raw 64-bit keys match across all five standard `MTAG` registries (block, item, fluid, entity type, and biome) when both the tag ID and entry ID match.
+- **Tests:** build live-shaped `StackHandle` values with `resource.key_from_bits(prim.id_hash_full("minecraft:goat_horn"))` and register tags on `SimHost` with `marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:music_discs"), key)`.
+
 ## Inventory vs. StorageLedger {#ledger}
 
 - Use `resource.Inventory` for fixed-slot chests, hoppers, and machine input/output slots. It tracks dirty slots with a bitset and supports binary `serialize_bin` / `deserialize_bin`.

@@ -388,16 +388,32 @@ pub struct UiNode {
     pub bounds: Rect
 }
 
-/// Two-plane inventory stack handle pairing a packed `resource.ResourceKey` with an `i64` count
-/// and fast mutable 64-bit auxiliary scalar (energy, durability wear, charge, or fluid level).
+/// Two-plane inventory stack handle pairing a `resource.ResourceKey` with an `i64` count
+/// and a 64-bit auxiliary scalar.
+///
+/// For stacks returned from a live game (`WorldRead.player_slot_get`, `WorldRead.entity_item`,
+/// `WorldRead.port_slot_get`, `Ui.menu_slots`, and `Ui.menu_carried`), `key.bits` holds the full
+/// 64-bit `prim.id_hash_full("namespace:path")` (`xxh64` with seed `0`), not a packed
+/// `kind:4 | id:28 | meta_hash:32` key. Use `stack_is` and `stack_has_tag` to inspect them rather
+/// than `resource.key_id`, `resource.key_kind`, or `resource.key_meta_hash`.
 @repr(C)
 @derive(Copy, Eq)
 pub struct StackHandle {
-    /// Packed resource identity (`kind:4 | id:28 | meta_hash:32`; `0` when empty).
+    /// Resource identity (`0` when empty).
+    ///
+    /// Live stacks mirrored from the game (via `rt_mirror_stack_to_handle`,
+    /// `rt_port_slot_to_handle`, and menu snapshots) store the full 64-bit
+    /// `prim.id_hash_full("namespace:path")` (`xxh64` with seed `0`) in `key.bits`, wrapped with
+    /// `resource.key_from_bits`. Do not call `resource.key_kind`, `resource.key_id`, or
+    /// `resource.key_meta_hash` on live stacks; call `stack_is` or `stack_has_tag` instead.
+    /// Offline callers building keys with `resource.key_new` use the packed
+    /// `kind:4 | id:28 | meta_hash:32` layout.
     pub key: resource.ResourceKey
     /// Stack quantity in canonical units (`<= 0` when empty).
     pub amount: i64
-    /// Fast mutable scalar payload (for example stored FE, damage wear, or bow draw ticks).
+    /// Auxiliary 64-bit scalar payload. Live mirrored inventory, entity-item, and storage-port
+    /// stacks store the interned `meta_id` in the low 32 bits (`0` when plain); live menu
+    /// snapshots store item damage for damageable items (`0` otherwise).
     pub aux_val: u64
 }
 
@@ -409,6 +425,49 @@ pub fn stack_handle_empty() -> StackHandle {
 /// Returns `true` when `s` carries an empty resource key or `amount <= 0`.
 pub fn stack_handle_is_empty(s: StackHandle) -> bool {
     resource.key_is_empty(s.key) || s.amount <= 0i64
+}
+
+/// Returns `true` when `s` is non-empty and its live `key` matches the canonical item identifier
+/// `id` (for example `"minecraft:goat_horn"` or `"ember:ember_ingot"`).
+///
+/// Bare names without `:` normalize to `"minecraft:<path>"` via `content.canonical_parse_hash`,
+/// matching `prim.id_hash_full("namespace:path")`. Returns `false` for empty stacks (including
+/// `amount <= 0`), empty or trailing-colon identifiers, and offline packed keys built with
+/// `resource.key_new`. Use `stack_handle_is_empty` to check for an empty slot.
+@budget(max_heap_allocs: 0)
+pub fn stack_is(s: StackHandle, id: str) -> bool {
+    if stack_handle_is_empty(s) {
+        return false
+    }
+    let h: u64 = content.canonical_parse_hash(id)
+    h != 0u64 && s.key.bits == h
+}
+
+/// Returns `true` when `s` is non-empty and belongs to the tag `tag` (for example
+/// `"minecraft:logs"` or `"c:ingots/iron"`), delegating to `Data.tag_has`.
+///
+/// A single leading `'#'` is stripped if present, and bare names without `:` normalize to
+/// `"minecraft:<path>"` via `content.canonical_parse_hash`. Returns `false` for empty stacks
+/// (including `amount <= 0`) and empty or trailing-colon tag names.
+///
+/// On a live host, `Data.tag_has` checks mounted `.clot` `MTAG` tables and the host-published
+/// vanilla `MTAG` table. Because `Data.tag_has` takes no registry-kind parameter, a raw 64-bit
+/// `key.bits` matches across all five standard `MTAG` registries (block, item, fluid, entity type,
+/// and biome) when both the tag ID and entry ID match. In `SimHost` tests, register members with
+/// `sim_add_tag(s, prim.id_hash_full("minecraft:logs"), key)`.
+pub fn stack_has_tag(s: StackHandle, tag: str) -> bool needs { Data } {
+    if stack_handle_is_empty(s) || tag.is_empty() {
+        return false
+    }
+    let h: u64 = if tag.byte(0u64) == '#' {
+        content.canonical_parse_hash(tag[1u64..tag.len()])
+    } else {
+        content.canonical_parse_hash(tag)
+    }
+    if h == 0u64 {
+        return false
+    }
+    Data.tag_has(h, s.key)
 }
 
 /// Signed outcome of a `World.storage_transfer` or `World.player_inv_transfer` call.
