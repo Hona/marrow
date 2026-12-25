@@ -2110,6 +2110,21 @@ pub shareable service Gpu {
     /// reserved live entity ID `0`, unknown parts, non-finite floats, server-side/denied calls, or
     /// when the per-frame table already holds `POSE_MAX_ENTITIES` (`256`) distinct entities.
     fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool
+    /// Overrides the chunk-baked rendered `BlockState` (and break/crack particles) of a Marrow mod
+    /// block at `(dim, x, y, z)` to visually mimic `mimic_state_id` with full biome tinting, AO,
+    /// and smooth lighting. Pass `0` to clear. Marks the affected chunk section dirty automatically;
+    /// non-Marrow target blocks and recursive/air mimics are ignored on the host. Auto-cleared on
+    /// mod disable, reload, unload, quarantine, world change, disconnect, or shutdown.
+    fn set_block_mimic(dim: i32, x: i32, y: i32, z: i32, mimic_state_id: u32) -> bool
+    /// Overrides up to `BLOCK_MATERIAL_MAX_SLOTS` (`8`) baked texture slots of a Marrow mod block at
+    /// `(dim, x, y, z)` with arbitrary vanilla or mod block materials (for framed drawers, facades,
+    /// and copycats), preserving the base model's geometry, AO, smooth lighting, unmatched overlay
+    /// quads, and per-material biome tinting. Pass an empty `slots` slice to clear. Set
+    /// `BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT` in `flags` to keep translucent material layers.
+    fn set_block_materials(dim: i32, x: i32, y: i32, z: i32, slots: [BlockMaterialSlot], flags: u32) -> bool
+    /// Clears all `set_block_mimic` and `set_block_materials` overrides owned by the calling mod
+    /// and marks their affected chunk sections dirty.
+    fn clear_block_mimics() -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -3082,6 +3097,10 @@ pub const BLOCK_INFESTED: u32 = 1024u32
 pub const BLOCK_CROP: u32 = 2048u32
 /// `BlockFacts.flags` bit 12: block implements `BonemealableBlock`.
 pub const BLOCK_BONEMEALABLE: u32 = 4096u32
+/// `BlockFacts.flags` bit 13: state occludes adjacent faces (`BlockState.canOcclude()`; false for glass, leaves, and other `noOcclusion` blocks; pair with `BLOCK_FULL_CUBE` to exclude slabs and stairs).
+pub const BLOCK_OCCLUDES: u32 = 8192u32
+/// `BlockFacts.flags` bit 14: state's outline shape is a full `1x1x1` cube (`Block.isShapeFullBlock(outline)`).
+pub const BLOCK_FULL_CUBE: u32 = 16384u32
 
 /// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32

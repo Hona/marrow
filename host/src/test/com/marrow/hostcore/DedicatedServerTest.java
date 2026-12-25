@@ -69,6 +69,7 @@ public final class DedicatedServerTest {
         "Mc264ItemTooltips",
         "Mc264LodRenderer",
         "Mc264PackSyncClient",
+        "Mc264MimicModels",
         "Mc264Particles",
         "Mc264PlayerTab",
         "Mc264ScreenFlags",

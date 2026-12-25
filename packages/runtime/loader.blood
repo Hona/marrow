@@ -6509,6 +6509,11 @@ priv fn svc_dispatch_gpu(
         rt_svc_dispatch_gpu_world_render(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_ENTITY_POSE_OFFSET {
         rt_svc_dispatch_gpu_pose(bh, mod_slot, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_GPU_SET_BLOCK_MIMIC
+        || op == marrow.OP_GPU_SET_BLOCK_MATERIALS
+        || op == marrow.OP_GPU_CLEAR_BLOCK_MIMICS
+    {
+        rt_svc_dispatch_gpu_mimic(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

@@ -4108,6 +4108,42 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !encode_entity_pose_req(mut req, entity, part, rot_rad, pos_off) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_ENTITY_POSE_OFFSET, req)
     }
+    fn set_block_mimic(dim: i32, x: i32, y: i32, z: i32, mimic_state_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || mimic_state_id == BLOCK_UNLOADED { return false }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, mimic_state_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_MIMIC, req)
+    }
+    fn set_block_materials(dim: i32, x: i32, y: i32, z: i32, slots: [BlockMaterialSlot], flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        if (flags & (~BLOCK_MAT_FLAG_VALID_MASK)) != 0u32 || slots.len() > BLOCK_MATERIAL_MAX_SLOTS.to_u64() {
+            return false
+        }
+        let req: [u8; 216] = [0u8; 216]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, flags)
+        wire.put_u32_le(mut req, 20u64, slots.len().to_u32())
+        let i: u64 = 0u64
+        while i < slots.len() {
+            if !block_material_slot_valid(slots[i]) { return false }
+            let _ok: bool = encode_block_material_slot(mut req, SET_BLOCK_MATERIALS_HDR_WIRE_BYTES + i * BLOCK_MATERIAL_SLOT_WIRE_BYTES, slots[i])
+            i += 1u64
+        }
+        let total: u64 = SET_BLOCK_MATERIALS_HDR_WIRE_BYTES + slots.len() * BLOCK_MATERIAL_SLOT_WIRE_BYTES
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_MATERIALS, req[0u64..total])
+    }
+    fn clear_block_mimics() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let empty: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_CLEAR_BLOCK_MIMICS, empty)
+    }
 }
 
 // ---------------------------------------------------------------------------

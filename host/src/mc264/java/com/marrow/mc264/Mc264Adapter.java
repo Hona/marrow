@@ -8287,6 +8287,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             wit.reset();
         }
         Mc264EntityPose.reset();
+        Mc264MimicModels.reset();
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
@@ -8689,6 +8690,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     if (this.worldBridge != null) {
                         this.worldBridge.setWorldRenderSink(created::applyResourcePacket);
                         this.worldBridge.setPostGuiOverlay(created::hasPendingUiEntities, created::flushUiEntities);
+                        this.worldBridge.setMimicSink(bb -> Mc264MimicModels.applyResourcePacket(bb, this.client, this::resolveBlockStateQuiet));
                     }
                     this.worldItemText = created;
                     wit = created;
@@ -8702,12 +8704,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (worldBridge != null) {
             worldBridge.setWorldRenderSink(null);
             worldBridge.setPostGuiOverlay(null, null);
+            worldBridge.setMimicSink(null);
         }
+        Mc264MimicModels.reset();
         Mc264WorldItemText wit = this.worldItemText;
         this.worldItemText = null;
         if (wit != null) {
             wit.close();
         }
+    }
+
+    private BlockState resolveBlockStateQuiet(int stateId) {
+        if (stateId == 0 || stateId == -1) return null;
+        if ((stateId & HostCoreRuntime.MOD_BLOCK_STATE_BIT) != 0) {
+            Block b = registeredBlocksByDefId.get(stateId & ~HostCoreRuntime.MOD_BLOCK_STATE_BIT);
+            return b != null ? b.defaultBlockState() : null;
+        }
+        if (stateId > 0 && stateId < Block.BLOCK_STATE_REGISTRY.size()) {
+            return Block.BLOCK_STATE_REGISTRY.byId(stateId);
+        }
+        return null;
     }
 
     private ItemStack resolveWorldRenderStack(long itemHash, int metaId) {
@@ -10255,6 +10271,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264WorldItemText wit = ad.worldItemText;
             if (wit != null) {
                 wit.reset();
+            }
+            Mc264MimicModels.reset();
+            if (newLevel != null) {
+                Mc264MimicModels.setActiveContext(dimensionId(asLevel(newLevel)), ad::resolveBlockStateQuiet);
             }
             Mc264LodRenderer lod = ad.lodRenderer;
             if (lod != null) {

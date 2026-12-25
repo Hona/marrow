@@ -1,0 +1,211 @@
+namespace marrow
+
+// Dynamic chunk-baked BlockState mimic/facade rendering, multi-slot framed-block
+// material retexturing, and `marrow:retextured` ItemModel component helpers:
+// `Gpu.set_block_mimic`, `Gpu.set_block_materials`, and `Gpu.clear_block_mimics`.
+
+/// Canonical `minecraft:custom_data` / `MCP1` component key holding per-slot framed-item material
+/// overrides read by the `marrow:retextured` `ItemModel` (`CompoundTag` in `custom_data`, or UTF-8
+/// `slot=ns:block\n` lines in an `MCP1` entry via `encode_material_overrides_text`).
+pub const MATERIAL_OVERRIDES_KEY: str = "marrow:materials"
+
+/// Canonical `minecraft:custom_data` / `MCP1` component key holding a full-block mimic ID
+/// (`"ns:block"`) read by the `marrow:retextured` `ItemModel`.
+pub const MATERIAL_MIMIC_KEY: str = "marrow:mimic"
+
+/// Maximum `BlockMaterialSlot` entries accepted per `Gpu.set_block_materials` call.
+pub const BLOCK_MATERIAL_MAX_SLOTS: u32 = 8u32
+/// Maximum live mimic/material block overrides retained per client world across all mods.
+pub const BLOCK_MIMIC_MAX_ENTRIES: u32 = 65_536u32
+/// Exact little-endian wire byte size of one `BlockMaterialSlot` (`24` bytes).
+pub const BLOCK_MATERIAL_SLOT_WIRE_BYTES: u64 = 24u64
+/// Exact little-endian wire byte size of an `OP_GPU_SET_BLOCK_MIMIC` request (`20` bytes).
+pub const SET_BLOCK_MIMIC_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed little-endian header size of an `OP_GPU_SET_BLOCK_MATERIALS` request (`24` bytes).
+pub const SET_BLOCK_MATERIALS_HDR_WIRE_BYTES: u64 = 24u64
+
+/// `BlockMaterialSlot.match_kind`: match quads whose baked sprite `ns:path` hashes to `target_sprite_hash`.
+pub const MAT_MATCH_SPRITE: u8 = 0u8
+/// `BlockMaterialSlot.match_kind`: match quads whose `tintindex` equals `match_arg` (`0..=255`).
+pub const MAT_MATCH_TINT_INDEX: u8 = 1u8
+/// `BlockMaterialSlot.match_kind`: match every quad of the base block model.
+pub const MAT_MATCH_ALL: u8 = 2u8
+
+/// `BlockMaterialSlot.source_face`: sample the material block's particle sprite.
+pub const MAT_FACE_PARTICLE: u8 = 254u8
+/// `BlockMaterialSlot.source_face`: sample the material block face matching each quad's own direction.
+pub const MAT_FACE_AUTO: u8 = 255u8
+
+/// `Gpu.set_block_materials` flag bit 0: preserve `TRANSLUCENT` chunk render layer from translucent
+/// material blocks (for example stained glass or ice). When unset, translucent materials fall back to `CUTOUT`.
+pub const BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT: u32 = 1u32 << 0u32
+/// Bitmask of all recognized `Gpu.set_block_materials` flags.
+pub const BLOCK_MAT_FLAG_VALID_MASK: u32 = BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT
+
+/// One sprite-replacement rule for `Gpu.set_block_materials` (`24` bytes on the wire).
+@repr(C)
+@derive(Copy, Eq)
+pub struct BlockMaterialSlot {
+    /// `xxh64("ns:block/sprite", 0)` when `match_kind == MAT_MATCH_SPRITE`, else `0`.
+    pub target_sprite_hash: u64
+    /// `xxh64("ns:block", 0)` (or `BlockItem` ID hash) of the material block; `0` when using `material_state_id`.
+    pub material_hash: u64
+    /// Explicit `BlockState` ID (used when non-zero; otherwise `material_hash`'s default state is used).
+    pub material_state_id: u32
+    /// Quad selector (`MAT_MATCH_SPRITE`, `MAT_MATCH_TINT_INDEX`, or `MAT_MATCH_ALL`).
+    pub match_kind: u8
+    /// `tintindex` (`0..=255`) when `match_kind == MAT_MATCH_TINT_INDEX`, else `0`.
+    pub match_arg: u8
+    /// Material block face to sample (`0..=5` = `DOWN..EAST`, `MAT_FACE_PARTICLE`, or `MAT_FACE_AUTO`).
+    pub source_face: u8
+    /// Reserved padding (always `0`).
+    pub pad: u8
+}
+
+/// Dimension-qualified block position key used by `SimState.block_mimics` and `SimState.block_materials`.
+@derive(Copy, Eq, Hash)
+pub struct BlockMimicKey {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Recorded `Gpu.set_block_materials` override stored in `SimState.block_materials`.
+pub struct SimBlockMaterials {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// `BLOCK_MAT_FLAG_*` bitmask.
+    pub flags: u32
+    /// Replacement slot rules (`1..=BLOCK_MATERIAL_MAX_SLOTS`).
+    pub slots: Vec<BlockMaterialSlot>
+}
+
+/// Creates a `BlockMaterialSlot` replacing quads using `sprite_id` (for example `"mod:block/raw_front"`)
+/// with `material_block_id`'s default `BlockState` (matching each quad's face direction).
+@budget(max_heap_allocs: 0)
+pub fn BlockMaterialSlot.sprite(sprite_id: str, material_block_id: str) -> BlockMaterialSlot {
+    BlockMaterialSlot {
+        target_sprite_hash: std.hash.xxh64(sprite_id, 0u64),
+        material_hash: std.hash.xxh64(material_block_id, 0u64),
+        material_state_id: 0u32,
+        match_kind: MAT_MATCH_SPRITE,
+        match_arg: 0u8,
+        source_face: MAT_FACE_AUTO,
+        pad: 0u8,
+    }
+}
+
+/// Creates a `BlockMaterialSlot` replacing quads carrying `tint_index` with `material_block_id`'s
+/// default `BlockState` (useful when multiple framed slots share one placeholder texture).
+@budget(max_heap_allocs: 0)
+pub fn BlockMaterialSlot.tint(tint_index: u8, material_block_id: str) -> BlockMaterialSlot {
+    BlockMaterialSlot {
+        target_sprite_hash: 0u64,
+        material_hash: std.hash.xxh64(material_block_id, 0u64),
+        material_state_id: 0u32,
+        match_kind: MAT_MATCH_TINT_INDEX,
+        match_arg: tint_index,
+        source_face: MAT_FACE_AUTO,
+        pad: 0u8,
+    }
+}
+
+/// Creates a `BlockMaterialSlot` replacing every quad of the base model with `material_block_id`.
+@budget(max_heap_allocs: 0)
+pub fn BlockMaterialSlot.all(material_block_id: str) -> BlockMaterialSlot {
+    BlockMaterialSlot {
+        target_sprite_hash: 0u64,
+        material_hash: std.hash.xxh64(material_block_id, 0u64),
+        material_state_id: 0u32,
+        match_kind: MAT_MATCH_ALL,
+        match_arg: 0u8,
+        source_face: MAT_FACE_AUTO,
+        pad: 0u8,
+    }
+}
+
+/// Returns `true` when `slot` has a valid selector, face code, and non-empty material reference.
+@budget(max_heap_allocs: 0)
+pub fn block_material_slot_valid(slot: BlockMaterialSlot) -> bool {
+    if slot.match_kind > MAT_MATCH_ALL {
+        return false
+    }
+    if slot.match_kind == MAT_MATCH_SPRITE && slot.target_sprite_hash == 0u64 {
+        return false
+    }
+    if slot.material_state_id == 0xFFFF_FFFFu32 {
+        return false
+    }
+    if slot.material_hash == 0u64 && slot.material_state_id == 0u32 {
+        return false
+    }
+    slot.source_face <= 5u8 || slot.source_face == MAT_FACE_PARTICLE || slot.source_face == MAT_FACE_AUTO
+}
+
+/// Encodes one `BlockMaterialSlot` into `out[off..off+24]` in little-endian layout.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_material_slot(mut out: [u8], off: u64, slot: BlockMaterialSlot) -> bool {
+    if off > out.len() || out.len() - off < BLOCK_MATERIAL_SLOT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, off + 0u64, slot.target_sprite_hash)
+    wire.put_u64_le(mut out, off + 8u64, slot.material_hash)
+    wire.put_u32_le(mut out, off + 16u64, slot.material_state_id)
+    out[off + 20u64] = slot.match_kind
+    out[off + 21u64] = slot.match_arg
+    out[off + 22u64] = slot.source_face
+    out[off + 23u64] = 0u8
+    true
+}
+
+/// Decodes and validates one `BlockMaterialSlot` from `src[off..off+24]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_material_slot(src: [u8], off: u64) -> Option<BlockMaterialSlot> {
+    if off > src.len() || src.len() - off < BLOCK_MATERIAL_SLOT_WIRE_BYTES {
+        return .None
+    }
+    let slot: BlockMaterialSlot = BlockMaterialSlot {
+        target_sprite_hash: wire.get_u64_le(src, off + 0u64),
+        material_hash: wire.get_u64_le(src, off + 8u64),
+        material_state_id: wire.get_u32_le(src, off + 16u64),
+        match_kind: src[off + 20u64],
+        match_arg: src[off + 21u64],
+        source_face: src[off + 22u64],
+        pad: 0u8,
+    }
+    if !block_material_slot_valid(slot) {
+        return .None
+    }
+    .Some(slot)
+}
+
+/// Encodes `(slot_name, block_id)` pairs into the canonical UTF-8 payload (`"slot=ns:block\n..."`)
+/// for an `MCP1` `MATERIAL_OVERRIDES_KEY` (`"marrow:materials"`) component entry consumed by the
+/// `marrow:retextured` `ItemModel`. Skips empty entries and entries containing `'='`, `'\n'`, or `';'`.
+pub fn encode_material_overrides_text(pairs: [(str, str)]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = if pairs.len() > BLOCK_MATERIAL_MAX_SLOTS.to_u64() {
+        BLOCK_MATERIAL_MAX_SLOTS.to_u64()
+    } else {
+        pairs.len()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let k: str = pairs[i].0.clone()
+        let v: str = pairs[i].1.clone()
+        i += 1u64
+        if k.is_empty() || v.is_empty() { continue }
+        if k.contains("=") || k.contains("\n") || k.contains(";") { continue }
+        if v.contains("=") || v.contains("\n") || v.contains(";") { continue }
+        out.push_str(k)
+        out.push_byte('=')
+        out.push_str(v)
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

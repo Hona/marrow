@@ -1,0 +1,81 @@
+namespace runtime
+
+test "mimic_bridge enforces CAP_RENDER, client side, bounds, and auto-clears on slot reset" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 4096u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(512u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let ops: [u32; 3] = [marrow.OP_GPU_SET_BLOCK_MIMIC, marrow.OP_GPU_SET_BLOCK_MATERIALS, marrow.OP_GPU_CLEAR_BLOCK_MIMICS]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, ops[i], 0u64, 0u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, ops[i], 0u64, 0u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+            i += 1u64
+        }
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.is_server_hook = false
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+
+        // OP_GPU_SET_BLOCK_MIMIC
+        let mreq: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut mreq, 0u64, 0i32)
+        wire.put_i32_le(mut mreq, 4u64, 5i32)
+        wire.put_i32_le(mut mreq, 8u64, 65i32)
+        wire.put_i32_le(mut mreq, 12u64, -3i32)
+        wire.put_u32_le(mut mreq, 16u64, 0xFFFF_FFFFu32)
+        sys.SysC.msys_mem_write(p_in, mreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_BLOCK_MIMIC, p_in, 20u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        wire.put_u32_le(mut mreq, 16u64, 123u32)
+        sys.SysC.msys_mem_write(p_in, mreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_BLOCK_MIMIC, p_in, 20u32, p_out, 1u32, 0u64, bh) == 1i32
+        let out: [u8; 256] = [0u8; 256]
+        let .Some((op0, _, l0)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_MRHI_RESOURCE && l0 == 32u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_BLOCK_MIMIC && wire.get_u32_le(out, 4u64) == 2u32
+        assert wire.get_u32_le(out, 24u64) == 123u32
+
+        // OP_GPU_SET_BLOCK_MATERIALS (1 slot)
+        let sreq: [u8; 48] = [0u8; 48]
+        wire.put_i32_le(mut sreq, 4u64, 6i32)
+        wire.put_i32_le(mut sreq, 8u64, 65i32)
+        wire.put_i32_le(mut sreq, 12u64, 4i32)
+        wire.put_u32_le(mut sreq, 16u64, marrow.BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT)
+        wire.put_u32_le(mut sreq, 20u64, 1u32)
+        assert marrow.encode_block_material_slot(mut sreq, 24u64, marrow.BlockMaterialSlot.tint(0u8, "minecraft:gold_block"))
+        sys.SysC.msys_mem_write(p_in, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_BLOCK_MATERIALS, p_in, 48u32, p_out, 1u32, 0u64, bh) == 1i32
+        let .Some((op1, _, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == 56u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_BLOCK_MATERIALS && wire.get_u32_le(out, 28u64) == 1u32
+
+        // Quarantine/reset of untouched slot 7 emits nothing; slot 2 emits MRHI_RES_BLOCK_MIMIC_CLEAR(2).
+        {
+            let br: HostBridge = rt_slot_take<HostBridge>(bh)
+            reset_bridge_slot_in(mut br, 7u32)
+            assert rt_flush_pending_lod(mut br) == 0u64
+            reset_bridge_slot_in(mut br, 2u32)
+            assert rt_flush_pending_lod(mut br) == 1u64
+            rt_slot_put<HostBridge>(bh, move br)
+        }
+        let .Some((op2, _, l2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_MRHI_RESOURCE && l2 == 16u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_BLOCK_MIMIC_CLEAR && wire.get_u32_le(out, 4u64) == 2u32
+    }
+}

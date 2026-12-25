@@ -64,6 +64,10 @@ public final class BlockFactsCodec {
     public static final int BLOCK_CROP = 2048;
     /** {@code BlockFacts.flags} bit 12: block implements {@code BonemealableBlock}. */
     public static final int BLOCK_BONEMEALABLE = 4096;
+    /** {@code BlockFacts.flags} bit 13: state occludes adjacent faces ({@code BlockState.canOcclude()}). */
+    public static final int BLOCK_OCCLUDES = 8192;
+    /** {@code BlockFacts.flags} bit 14: state's outline shape is a full {@code 1x1x1} cube ({@code Block.isShapeFullBlock}). */
+    public static final int BLOCK_FULL_CUBE = 16384;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
 

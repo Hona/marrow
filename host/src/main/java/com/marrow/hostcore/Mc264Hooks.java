@@ -35,6 +35,7 @@ public final class Mc264Hooks {
     public static final String OPTIONS_ACCESS = "com/marrow/hostcore/OptionsAccess";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
+    public static final String MIMIC_MODELS = "com/marrow/mc264/Mc264MimicModels";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
@@ -87,6 +88,8 @@ public final class Mc264Hooks {
     public static final String CLS_TEXTURE_ATLAS = "net/minecraft/client/renderer/texture/TextureAtlas";
     public static final String CLS_SPRITE_CONTENTS = "net/minecraft/client/renderer/texture/SpriteContents";
     public static final String CLS_MODEL_MANAGER = "net/minecraft/client/resources/model/ModelManager";
+    public static final String CLS_SECTION_COMPILER = "net/minecraft/client/renderer/chunk/SectionCompiler";
+    public static final String CLS_ITEM_MODELS = "net/minecraft/client/renderer/item/ItemModels";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
@@ -902,6 +905,19 @@ public final class Mc264Hooks {
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
         )),
         Map.entry(CLS_CLIENT_LEVEL, List.of(
+            Hook.headVeto(
+                "addDestroyBlockEffect",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                MIMIC_MODELS, "onDestroyBlockEffect",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.THIS, Arg.aload(1), Arg.aload(2)),
+            Hook.redirectInvoke(
+                "addBreakingBlockEffects",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;Z)V",
+                InvokeMatch.first(CLS_CLIENT_LEVEL, "getBlockState",
+                    "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"),
+                MIMIC_MODELS, "resolveParticleState",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"),
             Hook.tail("onChunkLoaded", "(Lnet/minecraft/world/level/ChunkPos;)V",
                 ADAPTER, "onClientChunkLoaded",
                 "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/world/level/ChunkPos;)V",
@@ -1108,6 +1124,25 @@ public final class Mc264Hooks {
                 BLOCK_APPEARANCE, "onModelManagerApply",
                 "(Lnet/minecraft/client/resources/model/ModelManager;)V",
                 Arg.THIS)
+        )),
+        Map.entry(CLS_SECTION_COMPILER, List.of(
+            Hook.redirectInvoke(
+                "compile",
+                "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/block/ModelBlockRenderer",
+                    "tesselateBlock",
+                    "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V"),
+                MIMIC_MODELS, "onTesselateBlock",
+                "(Lnet/minecraft/client/renderer/block/ModelBlockRenderer;Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V")
+        )),
+        Map.entry(CLS_ITEM_MODELS, List.of(
+            Hook.tail(
+                "bootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                MIMIC_MODELS, "onItemModelsBootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                Arg.aload(0))
         )),
         Map.entry(CLS_GUI, List.of(
             Hook.head("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",

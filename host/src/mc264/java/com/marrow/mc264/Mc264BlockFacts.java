@@ -307,6 +307,9 @@ final class Mc264BlockFacts {
             if (block instanceof BonemealableBlock) {
                 flags |= BlockFactsCodec.BLOCK_BONEMEALABLE;
             }
+            if (state.canOcclude()) {
+                flags |= BlockFactsCodec.BLOCK_OCCLUDES;
+            }
 
             float hardness = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
             if (!Float.isFinite(hardness)) {
@@ -347,6 +350,9 @@ final class Mc264BlockFacts {
                 VoxelShape outline = state.getShape(probeGetter, BlockPos.ZERO, probeCtx);
                 if (probeGetter.touched || probeCtx.touched) {
                     varies = true;
+                }
+                if (outline != null && Block.isShapeFullBlock(outline)) {
+                    flags |= BlockFactsCodec.BLOCK_FULL_CUBE;
                 }
                 outlineBoxes = shapeToBoxes(outline, shapeCache);
                 if (!varies) {

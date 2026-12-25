@@ -1,0 +1,84 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn mim_t_slot_rt(slot: BlockMaterialSlot) -> Option<BlockMaterialSlot> {
+    let buf: [u8; 24] = [0u8; 24]
+    if !encode_block_material_slot(mut buf, 0u64, slot) { return .None }
+    decode_block_material_slot(buf, 0u64)
+}
+
+test "BlockMaterialSlot codec, BLOCK_OCCLUDES/BLOCK_FULL_CUBE, and material overrides text" {
+    assert BLOCK_OCCLUDES == 8192u32
+    assert BLOCK_FULL_CUBE == 16384u32
+
+    let s0: BlockMaterialSlot = BlockMaterialSlot.sprite("mod:block/raw_front", "minecraft:diamond_block")
+    assert mim_t_slot_rt(s0) == .Some(s0)
+    let s1: BlockMaterialSlot = BlockMaterialSlot.tint(1u8, "minecraft:gold_block")
+    s1.source_face = 1u8 // UP
+    assert mim_t_slot_rt(s1) == .Some(s1)
+    let s2: BlockMaterialSlot = BlockMaterialSlot.all("minecraft:oak_planks")
+    assert mim_t_slot_rt(s2) == .Some(s2)
+
+    let bad_k: BlockMaterialSlot = s0; bad_k.match_kind = 3u8
+    assert !block_material_slot_valid(bad_k)
+    let bad_sp: BlockMaterialSlot = s0; bad_sp.target_sprite_hash = 0u64
+    assert !block_material_slot_valid(bad_sp)
+    let bad_mat: BlockMaterialSlot = s0; bad_mat.material_hash = 0u64; bad_mat.material_state_id = 0u32
+    assert !block_material_slot_valid(bad_mat)
+    let bad_sid: BlockMaterialSlot = s0; bad_sid.material_state_id = 0xFFFF_FFFFu32
+    assert !block_material_slot_valid(bad_sid)
+    let bad_f: BlockMaterialSlot = s0; bad_f.source_face = 6u8
+    assert !block_material_slot_valid(bad_f)
+
+    let txt: Vec<u8> = encode_material_overrides_text([
+        ("side", "minecraft:oak_planks"),
+        ("trim", "minecraft:gold_block"),
+        ("bad=key", "minecraft:stone"),
+        ("", "minecraft:stone"),
+        ("front", "minecraft:diamond_block"),
+    ])
+    let s: str = try { std.text.from_utf8_slice(txt.view_of())? } catch { std.Malformed { .. } => "" }
+    assert s == "side=minecraft:oak_planks\ntrim=minecraft:gold_block\nfront=minecraft:diamond_block\n"
+}
+
+test "SimHost tracks set_block_mimic, set_block_materials, and per-slot clear_block_mimics" {
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+    let k1: BlockMimicKey = BlockMimicKey { dim: 0i32, x: 1i32, y: 64i32, z: 2i32 }
+    let k2: BlockMimicKey = BlockMimicKey { dim: 0i32, x: 3i32, y: 64i32, z: 4i32 }
+
+    provide { SimHost(sh) } {
+        assert !Gpu.set_block_mimic(0i32, 1i32, 64i32, 2i32, BLOCK_UNLOADED)
+        assert Gpu.set_block_mimic(0i32, 1i32, 64i32, 2i32, 42u32)
+        let slots: [BlockMaterialSlot; 2] = [
+            BlockMaterialSlot.tint(0u8, "minecraft:oak_planks"),
+            BlockMaterialSlot.tint(1u8, "minecraft:gold_block"),
+        ]
+        assert !Gpu.set_block_materials(0i32, 3i32, 64i32, 4i32, slots, 0x80u32)
+        assert Gpu.set_block_materials(0i32, 3i32, 64i32, 4i32, slots, BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.block_mimics.lookup(k1) == .Some((0u32, 42u32))
+        assert st.block_materials.contains(k2)
+        st.active_mod_slot = 1u16
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.set_block_mimic(0i32, 9i32, 64i32, 9i32, 77u32)
+        // Clearing slot 1 leaves slot 0 untouched.
+        assert Gpu.clear_block_mimics()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.block_mimics.lookup(k1) == .Some((0u32, 42u32))
+        assert !st.block_mimics.contains(BlockMimicKey { dim: 0i32, x: 9i32, y: 64i32, z: 9i32 })
+        st.active_mod_slot = 0u16
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.set_block_mimic(0i32, 1i32, 64i32, 2i32, 0u32)
+        let empty: [BlockMaterialSlot; 0] = []
+        assert Gpu.set_block_materials(0i32, 3i32, 64i32, 4i32, empty, 0u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.block_mimics.is_empty()
+        assert st.block_materials.is_empty()
+    })
+}

@@ -1,0 +1,245 @@
+namespace runtime
+
+// Runtime bridge for `Gpu.set_block_mimic` (`OP_GPU_SET_BLOCK_MIMIC`),
+// `Gpu.set_block_materials` (`OP_GPU_SET_BLOCK_MATERIALS`), and
+// `Gpu.clear_block_mimics` (`OP_GPU_CLEAR_BLOCK_MIMICS`).
+//
+// Transports validated commands to `Mc264MimicModels` over `CMD_MRHI_RESOURCE`
+// sub-ops `30..32` and schedules per-slot/all-slot clears on quarantine, disable,
+// reload, unload, disconnect, and shutdown. Zero `HostAbi` / `ABI_SCHEMA_HASH` impact.
+
+/// `CMD_MRHI_RESOURCE` sub-op: set or clear (`mimic_state_id == 0`) a full `BlockState` mimic (`32 B`).
+pub const MRHI_RES_BLOCK_MIMIC: u32 = 30u32
+/// `CMD_MRHI_RESOURCE` sub-op: set or clear (`count == 0`) multi-slot block material overrides (`32 + count * 24 B`).
+pub const MRHI_RES_BLOCK_MATERIALS: u32 = 31u32
+/// `CMD_MRHI_RESOURCE` sub-op: clear all mimic/material overrides owned by `mod_slot` (`0xFFFF_FFFF` = all) (`16 B`).
+pub const MRHI_RES_BLOCK_MIMIC_CLEAR: u32 = 32u32
+
+/// Exact byte size of `MRHI_RES_BLOCK_MIMIC`.
+pub const MRHI_RES_BLOCK_MIMIC_BYTES: u64 = 32u64
+/// Fixed header byte size of `MRHI_RES_BLOCK_MATERIALS`.
+pub const MRHI_RES_BLOCK_MATERIALS_HDR_BYTES: u64 = 32u64
+/// Exact byte size of `MRHI_RES_BLOCK_MIMIC_CLEAR`.
+pub const MRHI_RES_BLOCK_MIMIC_CLEAR_BYTES: u64 = 16u64
+
+/// Compact per-slot mimic ownership/clear tracking stored on `LodBridgeState` (zero heap allocs).
+@derive(Copy)
+pub struct MimicBridgeState {
+    /// 256-bit mask of mod slots that have registered at least one mimic/material override.
+    pub touched_slots: [u64; 4]
+    /// 256-bit mask of mod slots waiting to flush `MRHI_RES_BLOCK_MIMIC_CLEAR`.
+    pub pending_clear_slots: [u64; 4]
+    /// `true` when an all-slots `MRHI_RES_BLOCK_MIMIC_CLEAR` is pending.
+    pub pending_clear_all: bool
+}
+
+/// Creates a zeroed `MimicBridgeState`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mimic_state_new() -> MimicBridgeState {
+    MimicBridgeState {
+        touched_slots: [0u64; 4],
+        pending_clear_slots: [0u64; 4],
+        pending_clear_all: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mimic_mask_any(m: [u64; 4]) -> bool {
+    m[0u64] != 0u64 || m[1u64] != 0u64 || m[2u64] != 0u64 || m[3u64] != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mimic_encode_clear(mut out: [u8], slot: u32) {
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_BLOCK_MIMIC_CLEAR)
+    wire.put_u32_le(mut out, 4u64, slot)
+    wire.put_u32_le(mut out, 8u64, 0u32)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+}
+
+/// Schedules clearing all mimic/material overrides owned by `slot` (no-op if `slot` never set any).
+@budget(max_heap_allocs: 0)
+pub fn rt_mimic_clear_slot(mut st: MimicBridgeState, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if (st.touched_slots[w] & bit) != 0u64 {
+        st.touched_slots[w] = st.touched_slots[w] & (std.u64.MAX ^ bit)
+        st.pending_clear_slots[w] = st.pending_clear_slots[w] | bit
+    }
+}
+
+/// Schedules (or drops) clearing all mimic/material overrides across every mod slot.
+@budget(max_heap_allocs: 0)
+pub fn rt_mimic_clear_all(mut st: MimicBridgeState, emit_host_clear: bool) {
+    let had: bool = mimic_mask_any(st.touched_slots) || mimic_mask_any(st.pending_clear_slots) || st.pending_clear_all
+    st.touched_slots = [0u64; 4]
+    st.pending_clear_slots = [0u64; 4]
+    st.pending_clear_all = emit_host_clear && had
+}
+
+/// Flushes pending `MRHI_RES_BLOCK_MIMIC_CLEAR` (`32`) commands onto `clientCmd`.
+pub fn rt_flush_pending_mimic(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.lod.mimic.pending_clear_all && !mimic_mask_any(b.lod.mimic.pending_clear_slots) {
+        return 0u64
+    }
+    let rec: [u8; 16] = [0u8; 16]
+    if b.lod.mimic.pending_clear_all {
+        mimic_encode_clear(mut rec, 0xFFFF_FFFFu32)
+        if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+            b.lod.mimic.pending_clear_all = false
+            b.lod.mimic.pending_clear_slots = [0u64; 4]
+            return 1u64
+        }
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let w: u64 = 0u64
+    while w < 4u64 {
+        let mask: u64 = b.lod.mimic.pending_clear_slots[w]
+        if mask != 0u64 {
+            let bit_i: u64 = 0u64
+            while bit_i < 64u64 {
+                let bit: u64 = 1u64 << bit_i
+                if (mask & bit) != 0u64 {
+                    let slot: u32 = (w * 64u64 + bit_i).to_u32()
+                    mimic_encode_clear(mut rec, slot)
+                    if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+                        return pushed
+                    }
+                    b.lod.mimic.pending_clear_slots[w] = b.lod.mimic.pending_clear_slots[w] & (std.u64.MAX ^ bit)
+                    pushed += 1u64
+                }
+                bit_i += 1u64
+            }
+        }
+        w += 1u64
+    }
+    pushed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mimic_mark_touched(mut st: MimicBridgeState, slot: u32) {
+    if slot >= MAX_MOD_SLOTS { return }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    st.touched_slots[w] = st.touched_slots[w] | bit
+}
+
+/// Dispatches `OP_GPU_SET_BLOCK_MIMIC`, `OP_GPU_SET_BLOCK_MATERIALS`, and `OP_GPU_CLEAR_BLOCK_MIMICS`.
+pub fn rt_svc_dispatch_gpu_mimic(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if mod_slot >= MAX_MOD_SLOTS {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    // Flush any queued slot clear before emitting new overrides so FIFO order is preserved.
+    let _fl: u64 = rt_flush_pending_mimic(mut b_sl[0u64])
+    if op == marrow.OP_GPU_SET_BLOCK_MIMIC {
+        if in_bytes.len() != marrow.SET_BLOCK_MIMIC_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let state_id: u32 = wire.get_u32_le(in_bytes, 16u64)
+        if state_id == 0xFFFF_FFFFu32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let rec: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut rec, 0u64, MRHI_RES_BLOCK_MIMIC)
+        wire.put_u32_le(mut rec, 4u64, mod_slot)
+        wire.put_i32_le(mut rec, 8u64, dim)
+        wire.put_i32_le(mut rec, 12u64, x)
+        wire.put_i32_le(mut rec, 16u64, y)
+        wire.put_i32_le(mut rec, 20u64, z)
+        wire.put_u32_le(mut rec, 24u64, state_id)
+        wire.put_u32_le(mut rec, 28u64, 0u32)
+        if !mrhi_push_client_cmd(b_sl[0u64], wire.CMD_MRHI_RESOURCE, rec) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if state_id != 0u32 {
+            mimic_mark_touched(mut b_sl[0u64].lod.mimic, mod_slot)
+        }
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_GPU_SET_BLOCK_MATERIALS {
+        if in_bytes.len() < marrow.SET_BLOCK_MATERIALS_HDR_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let count: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+        if (flags & (~marrow.BLOCK_MAT_FLAG_VALID_MASK)) != 0u32 || count > marrow.BLOCK_MATERIAL_MAX_SLOTS.to_u64() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if in_bytes.len() != marrow.SET_BLOCK_MATERIALS_HDR_WIRE_BYTES + count * marrow.BLOCK_MATERIAL_SLOT_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        // Max payload: 32 + 8 * 24 = 224 bytes (fits inline on stack with zero heap allocation).
+        let rec: [u8; 224] = [0u8; 224]
+        wire.put_u32_le(mut rec, 0u64, MRHI_RES_BLOCK_MATERIALS)
+        wire.put_u32_le(mut rec, 4u64, mod_slot)
+        wire.put_i32_le(mut rec, 8u64, dim)
+        wire.put_i32_le(mut rec, 12u64, x)
+        wire.put_i32_le(mut rec, 16u64, y)
+        wire.put_i32_le(mut rec, 20u64, z)
+        wire.put_u32_le(mut rec, 24u64, flags)
+        wire.put_u32_le(mut rec, 28u64, count.to_u32())
+        let i: u64 = 0u64
+        while i < count {
+            let src_off: u64 = marrow.SET_BLOCK_MATERIALS_HDR_WIRE_BYTES + i * marrow.BLOCK_MATERIAL_SLOT_WIRE_BYTES
+            let .Some(slot) = marrow.decode_block_material_slot(in_bytes, src_off) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let dst_off: u64 = MRHI_RES_BLOCK_MATERIALS_HDR_BYTES + i * marrow.BLOCK_MATERIAL_SLOT_WIRE_BYTES
+            let _ok: bool = marrow.encode_block_material_slot(mut rec, dst_off, slot)
+            i += 1u64
+        }
+        let total: u64 = MRHI_RES_BLOCK_MATERIALS_HDR_BYTES + count * marrow.BLOCK_MATERIAL_SLOT_WIRE_BYTES
+        if !mrhi_push_client_cmd(b_sl[0u64], wire.CMD_MRHI_RESOURCE, rec[0u64..total]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if count > 0u64 {
+            mimic_mark_touched(mut b_sl[0u64].lod.mimic, mod_slot)
+        }
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_GPU_CLEAR_BLOCK_MIMICS {
+        if in_bytes.len() != 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let rec: [u8; 16] = [0u8; 16]
+        mimic_encode_clear(mut rec, mod_slot)
+        if !mrhi_push_client_cmd(b_sl[0u64], wire.CMD_MRHI_RESOURCE, rec) {
+            rt_mimic_clear_slot(mut b_sl[0u64].lod.mimic, mod_slot)
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let w: u64 = (mod_slot >> 6u32).to_u64()
+        let bit: u64 = 1u64 << (mod_slot & 63u32).to_u64()
+        b_sl[0u64].lod.mimic.touched_slots[w] = b_sl[0u64].lod.mimic.touched_slots[w] & (std.u64.MAX ^ bit)
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

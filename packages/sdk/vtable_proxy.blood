@@ -4069,6 +4069,75 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_pose_table_add(mut st.entity_pose_offsets, entity, part, rot_rad, pos_off)
         })
     }
+    fn set_block_mimic(dim: i32, x: i32, y: i32, z: i32, mimic_state_id: u32) -> bool {
+        if mimic_state_id == BLOCK_UNLOADED { return false }
+        let key: BlockMimicKey = BlockMimicKey { dim: dim, x: x, y: y, z: z }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            if mimic_state_id == 0u32 {
+                let _ = st.block_mimics.remove(key)
+                let _ = st.block_materials.remove(key)
+                return true
+            }
+            if !st.block_mimics.contains(key) && !st.block_materials.contains(key)
+                && st.block_mimics.len() + st.block_materials.len() >= BLOCK_MIMIC_MAX_ENTRIES.to_u64()
+            {
+                return false
+            }
+            let _ = st.block_materials.remove(key)
+            let _ = st.block_mimics.insert(key, (owner, mimic_state_id))
+            true
+        })
+    }
+    fn set_block_materials(dim: i32, x: i32, y: i32, z: i32, slots: [BlockMaterialSlot], flags: u32) -> bool {
+        if (flags & (~BLOCK_MAT_FLAG_VALID_MASK)) != 0u32 || slots.len() > BLOCK_MATERIAL_MAX_SLOTS.to_u64() {
+            return false
+        }
+        let copy: Vec<BlockMaterialSlot> = Vec.with_capacity<BlockMaterialSlot>(slots.len())
+        let i: u64 = 0u64
+        while i < slots.len() {
+            if !block_material_slot_valid(slots[i]) { return false }
+            copy.push(slots[i])
+            i += 1u64
+        }
+        let key: BlockMimicKey = BlockMimicKey { dim: dim, x: x, y: y, z: z }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            if copy.is_empty() {
+                let _ = st.block_materials.remove(key)
+                let _ = st.block_mimics.remove(key)
+                return true
+            }
+            if !st.block_mimics.contains(key) && !st.block_materials.contains(key)
+                && st.block_mimics.len() + st.block_materials.len() >= BLOCK_MIMIC_MAX_ENTRIES.to_u64()
+            {
+                return false
+            }
+            let _ = st.block_mimics.remove(key)
+            let _ = st.block_materials.insert(key, SimBlockMaterials { owner_slot: owner, flags: flags, slots: move copy })
+            true
+        })
+    }
+    fn clear_block_mimics() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let rm_m: Vec<BlockMimicKey> = Vec.new<BlockMimicKey>()
+            for k in st.block_mimics.keys_view() {
+                if st.block_mimics.lookup(k) is .Some((ow, _)) {
+                    if ow == owner { rm_m.push(k) }
+                }
+            }
+            for k in rm_m { let _ = st.block_mimics.remove(k) }
+            let rm_s: Vec<BlockMimicKey> = Vec.new<BlockMimicKey>()
+            for k in st.block_materials.keys_view() {
+                if st.block_materials.get_view(k) is .Some(v) {
+                    if v.owner_slot == owner { rm_s.push(k) }
+                }
+            }
+            for k in rm_s { let _ = st.block_materials.remove(k) }
+            true
+        })
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
