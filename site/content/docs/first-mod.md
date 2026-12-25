@@ -20,6 +20,8 @@ A Marrow mod needs four files. Run `marrow new coords --ui` anywhere on disk (ad
   - `tests.blood` In-memory `SimHost` test with `@budget(max_heap_allocs: 0)`
 :::
 
+Generate a matching mod icon with `marrow logo --name coords -o coords/assets/coords/icon.png` (run `marrow logo --list-traits --json` to list symbols, palettes, and shapes).
+
 ## 2. Inspect lib.blood (SDK v3 hooks) {#code}
 
 SDK v3 hooks take **zero arguments** and declare only the split services they touch inside `needs { ... }`. The compiler provides those services inside a strict lexical `provide { ... }` sandbox derived from `marrow.blood`. Here `on_client_tick` needs only `marrow.Core`, and `on_hud_2d` draws a crisp `radius_px: 0` HUD plate with `marrow.Ui`.
