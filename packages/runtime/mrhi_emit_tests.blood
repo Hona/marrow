@@ -3554,3 +3554,302 @@ test "mrhi rt_flush_mrhi_vfx overflow draws prefix and emits edge-triggered rate
         }
     }
 }
+
+priv fn mrhi_t_ui_drawn_insts(stream: [u8], len: u64) -> (u32, u32, u32) {
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    let written: u32 = 0u32
+    let drawn: u32 = 0u32
+    let first_x_bits: u32 = 0u32
+    let saw_write: bool = false
+    while cur < len {
+        let op: u16 = wire.get_u16_le(stream, cur)
+        let plen: u64 = wire.get_u32_le(stream, cur + 4u64).to_u64()
+        if op == rhi.CMD_WRITE_BUFFER && plen >= 24u64 {
+            let dlen: u64 = plen - 24u64
+            written += (dlen / 48u64).to_u32()
+            if !saw_write && dlen >= 4u64 {
+                first_x_bits = wire.get_u32_le(stream, cur + 32u64)
+                saw_write = true
+            }
+        } else if op == rhi.CMD_DRAW && plen >= 16u64 {
+            drawn += wire.get_u32_le(stream, cur + 12u64)
+        }
+        cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+    }
+    (written, drawn, first_x_bits)
+}
+
+priv fn mrhi_t_populate_all_ui_layers(mut ctx: ui.UiContext) {
+    ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 100.0f32, 80.0f32, false, false, 0.0f32)
+    ui.push_layer(mut ctx, ui.LAYER_BG)
+    ui.rect_fill(mut ctx, marrow.rect(10.0f32, 10.0f32, 20.0f32, 20.0f32), 0x111111FFu32, 0u8)
+    ui.pop_layer(mut ctx)
+    // Two quads on default LAYER_BASE.
+    ui.rect_fill(mut ctx, marrow.rect(20.0f32, 10.0f32, 20.0f32, 20.0f32), 0x222222FFu32, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(25.0f32, 10.0f32, 20.0f32, 20.0f32), 0x333333FFu32, 0u8)
+    ui.push_layer(mut ctx, ui.LAYER_POPOVER)
+    ui.rect_fill(mut ctx, marrow.rect(30.0f32, 10.0f32, 20.0f32, 20.0f32), 0x444444FFu32, 0u8)
+    ui.pop_layer(mut ctx)
+    ui.push_layer(mut ctx, ui.LAYER_DRAG)
+    ui.rect_fill(mut ctx, marrow.rect(40.0f32, 10.0f32, 16.0f32, 16.0f32), 0x555555FFu32, 0u8)
+    ui.pop_layer(mut ctx)
+    let _tr: marrow.Rect = ui.begin_tooltip_rect(mut ctx, "tt", 80.0f32, 24.0f32)
+    ui.rect_fill(mut ctx, marrow.rect(50.0f32, 10.0f32, 80.0f32, 24.0f32), 0x100010F0u32, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(52.0f32, 12.0f32, 76.0f32, 20.0f32), 0x5000FFFFu32, 0u8)
+    ui.pop_layer(mut ctx)
+}
+
+test "mrhi ui48 splits elevated layers above Ui.entity and Ui.block_scene only when queued" {
+    provide { sys.SysC, RtC } {
+        assert rhi.MRHI_SUBMIT_FLAG_POST_GUI_OVERLAY == 8u16
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        let p_in: u64 = RtC.mrt_alloc_zero(128u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        b0.frame_index = 1u64
+        assert marrow.sim_block_scene_upsert_count_locked(mut b0.sim.block_scene, 0u32, 7u32, 4u64, 0u32)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        mrhi_t_populate_all_ui_layers(mut u0)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let out: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+        let fl_base: u16 = rhi.MRHI_SUBMIT_FLAG_POST_GUI
+        let fl_ov: u16 = rhi.MRHI_SUBMIT_FLAG_POST_GUI | rhi.MRHI_SUBMIT_FLAG_POST_GUI_OVERLAY
+
+        // 1. No preview queued: all 7 quads (1 BG + 2 BASE + 1 POPOVER + 1 DRAG + 2 TOOLTIP) stay in 1 stream.
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((op1, f1, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_SUBMIT && f1 == fl_base
+        let (w1, d1, x1): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l1.to_u64())
+        assert w1 == 7u32 && d1 == 7u32 && x1 == 10.0f32.to_bits()
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 2. Ui.entity queued on LAYER_BASE: splits into BG+BASE (3) then POPOVER+DRAG+TOOLTIP (4).
+        let ereq: [u8; 48] = [0u8; 48]
+        assert marrow.encode_ui_entity_req_fixed(
+            mut ereq, ai.ENTITY_NULL, 0x1234u64,
+            marrow.rect(200.0f32, 40.0f32, 64.0f32, 64.0f32),
+            0.0f32, 0.0f32, 0.0f32, 0u32,
+        )
+        sys.SysC.msys_mem_write(p_in, ereq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == 1i32
+        let .Some((ope, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert ope == wire.CMD_MRHI_RESOURCE
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((op2a, f2a, l2a)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op2a == wire.CMD_MRHI_SUBMIT && f2a == fl_base
+        let (w2a, d2a, x2a): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l2a.to_u64())
+        assert w2a == 3u32 && d2a == 3u32 && x2a == 10.0f32.to_bits()
+        let .Some((op2b, f2b, l2b)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op2b == wire.CMD_MRHI_SUBMIT && f2b == fl_ov
+        let (w2b, d2b, x2b): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l2b.to_u64())
+        assert w2b == 4u32 && d2b == 4u32 && x2b == 30.0f32.to_bits()
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 3. Subsequent flush with no preview resets to a single stream (even on same frame_index).
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((op3, f3, l3)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op3 == wire.CMD_MRHI_SUBMIT && f3 == fl_base
+        let (_, d3, _): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l3.to_u64())
+        assert d3 == 7u32
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 4. Missing or fully clipped Ui.block_scene does NOT trigger a split.
+        let sreq: [u8; 44] = [0u8; 44]
+        let r1: [u8; 1] = [0u8; 1]
+        marrow.encode_ui_block_scene_req(mut sreq, 999u32, marrow.rect(200.0f32, 40.0f32, 64.0f32, 64.0f32), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
+        sys.SysC.msys_mem_write(p_in, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_BLOCK_SCENE, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            let _ = ui.push_clip(mut uc, marrow.rect(0.0f32, 0.0f32, 10.0f32, 10.0f32))
+            rt_slot_put<ui.UiContext>(uh, move uc)
+        }
+        marrow.encode_ui_block_scene_req(mut sreq, 7u32, marrow.rect(200.0f32, 40.0f32, 64.0f32, 64.0f32), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
+        sys.SysC.msys_mem_write(p_in, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_BLOCK_SCENE, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.pop_clip(mut uc)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f4, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert f4 == fl_base
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 5. Visible Ui.block_scene on LAYER_BASE splits at LAYER_POPOVER (3 base + 4 overlay).
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_BLOCK_SCENE, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 1u8
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f5a, l5a)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let (_, d5a, _): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l5a.to_u64())
+        let .Some((_, f5b, l5b)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let (_, d5b, _): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l5b.to_u64())
+        assert f5a == fl_base && d5a == 3u32 && f5b == fl_ov && d5b == 4u32
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 6. Preview emitted inside LAYER_POPOVER splits at LAYER_DRAG (4 base+popover + 3 drag+tooltip).
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.push_layer(mut uc, ui.LAYER_POPOVER)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_BLOCK_SCENE, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.pop_layer(mut uc)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f6a, l6a)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let (_, d6a, _): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l6a.to_u64())
+        let .Some((_, f6b, l6b)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let (_, d6b, x6b): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l6b.to_u64())
+        assert f6a == fl_base && d6a == 4u32 && f6b == fl_ov && d6b == 3u32 && x6b == 40.0f32.to_bits()
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 7. Stale preview mark from a skipped frame_index is ignored on the next frame.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_mrhi_mark_ui_preview(mut sl[0u64], ui.LAYER_BASE)
+            sl[0u64].frame_index = 2u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f7, l7)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let (_, d7, _): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l7.to_u64())
+        assert f7 == fl_base && d7 == 7u32
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 8. Preview with only base quads -> 1 POST_GUI stream; preview with only tooltip quads -> 1 OVERLAY stream.
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut uc, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.rect_fill(mut uc, marrow.rect(5.0f32, 5.0f32, 10.0f32, 10.0f32), 0xFFFFFFFFu32, 0u8)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_mrhi_mark_ui_preview(mut sl[0u64], ui.LAYER_BASE)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f8a, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert f8a == fl_base && (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut uc, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.push_layer(mut uc, ui.LAYER_TOOLTIP)
+            ui.rect_fill(mut uc, marrow.rect(5.0f32, 5.0f32, 10.0f32, 10.0f32), 0xFFFFFFFFu32, 0u8)
+            ui.pop_layer(mut uc)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_mrhi_mark_ui_preview(mut sl[0u64], ui.LAYER_BASE)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f8b, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert f8b == fl_ov && (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 9. Dynamic Ui.draw_gpu_tex spans in both base and tooltip rebind with batch-local first_instance.
+        let tex_base: u32 = 0x3000_0011u32
+        let tex_tt: u32 = 0x3000_0022u32
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut uc, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert ui.draw_gpu_tex(mut uc, tex_base, marrow.rect(1.0f32, 1.0f32, 8.0f32, 8.0f32), 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFFFFFFu32, false)
+            ui.push_layer(mut uc, ui.LAYER_TOOLTIP)
+            ui.rect_fill(mut uc, marrow.rect(2.0f32, 2.0f32, 16.0f32, 16.0f32), 0x100010F0u32, 0u8)
+            assert ui.draw_gpu_tex(mut uc, tex_tt, marrow.rect(3.0f32, 3.0f32, 8.0f32, 8.0f32), 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFFFFFFu32, true)
+            ui.pop_layer(mut uc)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            let _ = sl[0u64].mrhi_ready_textures.insert(tex_base)
+            let _ = sl[0u64].mrhi_ready_textures.insert(tex_tt)
+            rt_mrhi_mark_ui_preview(mut sl[0u64], ui.LAYER_BASE)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((_, f9a, l9a)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert f9a == fl_base
+        let (_, d9a, _): (u32, u32, u32) = mrhi_t_ui_drawn_insts(out.view_of(), l9a.to_u64())
+        assert d9a == 1u32
+        let .Some((_, f9b, l9b)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert f9b == fl_ov
+        let saw_tt_tex: bool = false
+        let saw_base_tex_in_ov: bool = false
+        let tt_tex_first_inst: u32 = 999u32
+        let cur9: u64 = rhi.MRHI_HEADER_BYTES
+        let last_u2: u64 = 0u64
+        while cur9 < l9b.to_u64() {
+            let rop: u16 = wire.get_u16_le(out, cur9)
+            let rlen: u64 = wire.get_u32_le(out, cur9 + 4u64).to_u64()
+            if rop == rhi.CMD_SET_UNIFORM_TEXTURE && wire.get_u32_le(out, cur9 + 8u64) == 2u32 {
+                last_u2 = wire.get_u64_le(out, cur9 + 16u64)
+                if last_u2 == tex_tt.to_u64() { saw_tt_tex = true }
+                if last_u2 == tex_base.to_u64() { saw_base_tex_in_ov = true }
+            } else if rop == rhi.CMD_DRAW && last_u2 == tex_tt.to_u64() {
+                tt_tex_first_inst = wire.get_u32_le(out, cur9 + 20u64)
+            }
+            cur9 += ((8u64 + rlen + 7u64) / 8u64) * 8u64
+        }
+        assert saw_tt_tex && !saw_base_tex_in_ov && tt_tex_first_inst == 1u32
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        // 10. Shared arena path preserves POST_GUI | POST_GUI_OVERLAY | ARENA, and pack swap clears state.
+        let slab: u64 = 2u64 * 1024u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        assert arena != 0u64
+        defer RtC.mrt_free(arena)
+        assert rt_set_mrhi_arena(bh, arena, total)
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            mrhi_t_populate_all_ui_layers(mut uc)
+            rt_slot_put<ui.UiContext>(uh, move uc)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_mrhi_mark_ui_preview(mut sl[0u64], ui.LAYER_BASE)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let .Some((op10a, f10a, l10a)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let .Some((op10b, f10b, l10b)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op10a == wire.CMD_MRHI_SUBMIT && f10a == (fl_base | rhi.MRHI_SUBMIT_FLAG_ARENA) && l10a == 16u32
+        assert op10b == wire.CMD_MRHI_SUBMIT && f10b == (fl_ov | rhi.MRHI_SUBMIT_FLAG_ARENA) && l10b == 16u32
+        assert (dual_ring_cmd_pop(cc, mut out) is .None)
+
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_mrhi_mark_ui_preview(mut sl[0u64], ui.LAYER_POPOVER)
+            assert sl[0u64].mrhi_ui_preview_split_layer == ui.LAYER_DRAG
+            rt_mrhi_reset_for_pack_swap(mut sl[0u64], mut uc)
+            assert sl[0u64].mrhi_ui_preview_split_layer == 0u8 && sl[0u64].mrhi_ui_preview_frame == 0u64
+            rt_slot_put<ui.UiContext>(uh, move uc)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}

@@ -298,6 +298,7 @@ pub fn rt_svc_dispatch_ui_block_scene(
     let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
     let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
     let clip: marrow.Rect = ui.current_clip_rect(u_sl[0u64])
+    let cur_layer: u8 = ui.current_layer(u_sl[0u64])
     rt_box_put<ui.UiContext>(uh, move u_bx)
 
     let x0: f32 = std.f32.max(r.x, clip.x)
@@ -313,6 +314,9 @@ pub fn rt_svc_dispatch_ui_block_scene(
         }
         let ok: bool = marrow.sim_ui_block_scene_locked(
             mut b_sl[0u64].sim.block_scene, mod_slot, scene_id, r, yaw_deg, pitch_deg, pan_x, pan_y, zoom, flags)
+        if ok {
+            rt_mrhi_mark_ui_preview(mut b_sl[0u64], cur_layer)
+        }
         return bs_reply_bool(out_ptr, out_cap, ok)
     }
     let req: [u8; 64] = [0u8; 64]
@@ -325,5 +329,9 @@ pub fn rt_svc_dispatch_ui_block_scene(
     wire.put_u32_le(mut req, 60u64, (y1 - y0).to_bits())
     let resp: [u8; 1] = [0u8; 1]
     let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_UI_BLOCK_SCENE, req, mut resp)
-    bs_reply_bool(out_ptr, out_cap, rc >= 1i32 && resp[0u64] != 0u8)
+    let ok: bool = rc >= 1i32 && resp[0u64] != 0u8
+    if ok {
+        rt_mrhi_mark_ui_preview(mut b_sl[0u64], cur_layer)
+    }
+    bs_reply_bool(out_ptr, out_cap, ok)
 }

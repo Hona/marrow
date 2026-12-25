@@ -1079,6 +1079,11 @@ pub struct HostBridge {
     pub mrhi_ui_sprite_created: bool
     /// Fast-path bump cursor (`0..=4096`) for free host-baked `RES_BAKE_ITEM_ICON` slots before LRU eviction.
     pub mrhi_ui_icon_next_slot: u32
+    /// First `ui48` Z-layer (`ui.LAYER_POPOVER` or `ui.LAYER_DRAG`) deferred past post-GUI 3D previews
+    /// (`Ui.entity`, `Ui.block_scene`) on `mrhi_ui_preview_frame`, or `0` when no preview was queued.
+    pub mrhi_ui_preview_split_layer: u8
+    /// `frame_index` associated with `mrhi_ui_preview_split_layer` (drops stale splits if a HUD flush is skipped).
+    pub mrhi_ui_preview_frame: u64
     /// Reusable scratch buffer for `MRHI` v1 frame/UI stream encoding (lazily allocated once; 1 MiB with arena, 60 KiB inline).
     pub mrhi_scratch: Vec<u8>
     /// Base address of the host-owned 3-frame shared-memory `MRHI` arena (`0` when unset/offline).
@@ -2172,6 +2177,8 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_ui_font_is_unicode: false,
         mrhi_ui_sprite_created: false,
         mrhi_ui_icon_next_slot: 0u32,
+        mrhi_ui_preview_split_layer: 0u8,
+        mrhi_ui_preview_frame: 0u64,
         mrhi_scratch: Vec.new<u8>(),
         mrhi_arena_addr: 0u64,
         mrhi_arena_slab_bytes: 0u64,

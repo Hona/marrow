@@ -120,7 +120,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private BlockPos.MutableBlockPos posScratch;
     private ProjectionMatrixBuffer worldProjBuf;
 
-    // Dedicated post-ui48 GuiRenderer for Ui.entity so 3D previews sit above ui48 panels.
+    // Dedicated GuiRenderer for Ui.entity and Ui.block_scene between base and elevated ui48 layers.
     private GuiRenderState entityGuiState;
     private GuiRenderer entityGuiRenderer;
     private FeatureRenderDispatcher boundFrd;
@@ -756,9 +756,10 @@ public final class Mc264WorldItemText implements AutoCloseable {
     }
 
     /**
-     * Renders queued {@code Ui.entity} 3D previews after {@code ui48} panels and before
-     * {@code /screenshot} readback, using {@link EntityRenderDispatcher#extractEntity} and
-     * {@link GuiGraphicsExtractor#entity}.
+     * Renders queued {@code Ui.entity} and {@code Ui.block_scene} 3D previews after base
+     * {@code ui48} panels and before elevated {@code ui48} overlay layers (popovers, dragged
+     * stacks, tooltips) and {@code /screenshot} readback, using
+     * {@link EntityRenderDispatcher#extractEntity} and {@link GuiGraphicsExtractor#entity}.
      */
     public void flushUiEntities(Minecraft mc, HostCoreRuntime runtime) {
         boolean hasUiScenes = Mc264BlockScene.hasPendingUiScenes();

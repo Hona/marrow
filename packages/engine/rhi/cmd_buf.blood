@@ -67,6 +67,10 @@ pub const MRHI_SUBMIT_FLAG_POST_GUI: u16 = 2u16
 /// `CMD_MRHI_SUBMIT` / `CMD_MRHI_RESOURCE` flag: payload is a 16-byte `(slot, offset, len, reserved=0)`
 /// descriptor referencing the host-registered 3-frame shared-memory `MRHI` arena (zero raw pointers).
 pub const MRHI_SUBMIT_FLAG_ARENA: u16 = 4u16
+/// `CMD_MRHI_SUBMIT` flag bit 3 (combined with `MRHI_SUBMIT_FLAG_POST_GUI`): replay after post-GUI
+/// 3D picture-in-picture previews (`Ui.entity`, `Ui.block_scene`) so elevated `ui48` layers
+/// (popovers, dragged stacks, and tooltips) render on top of them.
+pub const MRHI_SUBMIT_FLAG_POST_GUI_OVERLAY: u16 = 8u16
 /// Number of rotating frame slabs in the shared-memory `MRHI` arena.
 pub const MRHI_ARENA_SLABS: u32 = 3u32
 /// Byte size of an arena descriptor payload (`slot: u32, offset: u32, len: u32, reserved: u32`; matches `cmdMinPayloadBytes == 16`).
