@@ -692,6 +692,29 @@ pub shareable service Net {
     /// `marrow.net.bulk.mod.<id>.enabled=false` is the hard per-mod kill-switch. Calling from a
     /// client hook fails with `SVC_ERR_DENIED`.
     fn share_allowed(player_id: u32, dim: i32, cx: i32, cz: i32) -> bool
+    /// Client-only: sends a small (`<= NET_LOSSY_MAX_PAYLOAD_BYTES`, `1200` B) fresh-only payload
+    /// on `channel` to the server. Messages may be dropped or reordered. Uses the authenticated,
+    /// encrypted UDP channel when enabled and active, or falls back automatically to a bounded
+    /// drop-oldest queue over the game's TCP connection. Returns `false` if rejected immediately
+    /// (oversized, reserved channel, before joining a world, or ring full). Calling from a server
+    /// hook or dedicated server fails with `SVC_ERR_DENIED`.
+    fn send_lossy_server(channel: u64, payload: [u8]) -> bool
+    /// Server-only: sends a small (`<= NET_LOSSY_MAX_PAYLOAD_BYTES`, `1200` B) fresh-only payload
+    /// on `channel` to `player_id`. Messages may be dropped or reordered. Uses the authenticated,
+    /// encrypted UDP channel when active for that player, or falls back automatically to a bounded
+    /// drop-oldest queue over the game's TCP connection. Returns `false` if rejected immediately
+    /// (oversized, reserved channel, invalid `player_id`, or ring full). Calling from a client
+    /// hook fails with `SVC_ERR_DENIED`.
+    fn send_lossy_player(player_id: u32, channel: u64, payload: [u8]) -> bool
+    /// Receives the next queued lossy payload for `channel` into `out`, returning
+    /// `.Some((sender_id, payload_len))` with the original byte length (copying
+    /// `min(payload_len, out.len())` bytes), or `.None` if empty. Messages on other channels never
+    /// hold this one up; when the bounded receive queue fills, the oldest waiting frame is dropped
+    /// so readers get fresh data.
+    fn recv_lossy(channel: u64, mut out: [u8]) -> Option<(u32, u32)>
+    /// Returns the active lossy transport for `player_id` (`0` on the client means the connected
+    /// server): `NET_TRANSPORT_NONE` (`0`), `NET_TRANSPORT_TCP` (`1`), or `NET_TRANSPORT_UDP` (`2`).
+    fn lossy_transport(player_id: u32) -> u8
 }
 
 /// Service `4` (`abi_vtable.SVC_ADMIN`): privileged host command execution, weather,

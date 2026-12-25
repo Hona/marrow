@@ -1,0 +1,258 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ln452_codec_zero_alloc() -> bool {
+    if !is_reserved_lossy_channel_hash(channel_hash("marrow:udp")) { return false }
+    if is_reserved_lossy_channel_hash(channel_hash("marrow:bulk")) { return false }
+    if is_reserved_lossy_channel_hash(channel_hash("marrow:raw")) { return false }
+    if is_reserved_lossy_channel_hash(channel_hash("earshot:voice")) { return false }
+
+    if !is_valid_net_transport(NET_TRANSPORT_NONE) { return false }
+    if !is_valid_net_transport(NET_TRANSPORT_TCP) { return false }
+    if !is_valid_net_transport(NET_TRANSPORT_UDP) { return false }
+    if is_valid_net_transport(3u8) || is_valid_net_transport(255u8) { return false }
+
+    let ch: u64 = 0x0102_0304_0506_0708u64
+    let small_dst: [u8; 14] = [0u8; 14]
+    if encode_lossy_send_server_req(mut small_dst, ch, "abc") is .Some(_) { return false }
+
+    let ss_dst: [u8; 1212] = [0u8; 1212]
+    let .Some(ssn) = encode_lossy_send_server_req(mut ss_dst, ch, "abc") else { return false }
+    if ssn != 15u64 { return false }
+    if wire.get_u64_le(ss_dst, 0u64) != ch || wire.get_u32_le(ss_dst, 8u64) != 3u32 { return false }
+    if !std.bytes.eq(ss_dst[12u64..15u64], "abc") { return false }
+
+    let max_pay: [u8; 1200] = [0x5Au8; 1200]
+    let over_pay: [u8; 1201] = [0x5Au8; 1201]
+    if encode_lossy_send_server_req(mut ss_dst, ch, max_pay) != .Some(1212u64) { return false }
+    if encode_lossy_send_server_req(mut ss_dst, ch, over_pay) is .Some(_) { return false }
+
+    let sp_dst: [u8; 1216] = [0u8; 1216]
+    let .Some(spn) = encode_lossy_send_player_req(mut sp_dst, 77u32, ch, "hi") else { return false }
+    if spn != 18u64 { return false }
+    if wire.get_u32_le(sp_dst, 0u64) != 77u32 { return false }
+    if wire.get_u64_le(sp_dst, 4u64) != ch || wire.get_u32_le(sp_dst, 12u64) != 2u32 { return false }
+    if !std.bytes.eq(sp_dst[16u64..18u64], "hi") { return false }
+    if encode_lossy_send_player_req(mut sp_dst, 77u32, ch, max_pay) != .Some(1216u64) { return false }
+    if encode_lossy_send_player_req(mut sp_dst, 77u32, ch, over_pay) is .Some(_) { return false }
+
+    let resp: [u8; 1213] = [0u8; 1213]
+    let empty: [u8; 0] = []
+    if encode_lossy_recv_resp_into(mut resp, .None, empty) != .Some(1u64) || resp[0u64] != 0u8 { return false }
+    if encode_lossy_recv_resp_into(mut resp, .Some((42u32, 10u32)), "ok") != .Some(15u64) { return false }
+    if resp[0u64] != 1u8 || wire.get_u32_le(resp, 1u64) != 42u32 || wire.get_u32_le(resp, 5u64) != 10u32 || wire.get_u32_le(resp, 9u64) != 2u32 {
+        return false
+    }
+    if !std.bytes.eq(resp[13u64..15u64], "ok") { return false }
+    if encode_lossy_recv_resp_into(mut resp, .Some((1u32, 1201u32)), over_pay) is .Some(_) { return false }
+    true
+}
+
+test "issue_452_lossy_net_opcodes_and_codecs_zero_alloc" {
+    assert ln452_codec_zero_alloc()
+    assert NET_LOSSY_MAX_PAYLOAD_BYTES == 1200u64
+    assert NET_TRANSPORT_NONE == 0u8
+    assert NET_TRANSPORT_TCP == 1u8
+    assert NET_TRANSPORT_UDP == 2u8
+    assert OP_NET_SEND_LOSSY_SERVER == 0x030Fu32
+    assert OP_NET_SEND_LOSSY_PLAYER == 0x0310u32
+    assert OP_NET_RECV_LOSSY == 0x0311u32
+    assert OP_NET_LOSSY_TRANSPORT == 0x0312u32
+    assert op_count_for_service(abi_vtable.SVC_NET) == 18u32
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x2995F92DEA182809u64)
+    assert is_compatible_sdk_schema_hash(0xBED1F86FF0461F28u64)
+    assert is_compatible_sdk_schema_hash(0x25691876300EC79Du64)
+    assert is_compatible_sdk_schema_hash(0xA8CDE4E180470A45u64)
+    assert is_compatible_sdk_schema_hash(0x5B10CFC87C3EC92Au64)
+    assert is_compatible_sdk_schema_hash(0xE9B187D02C71154Au64)
+    assert is_compatible_sdk_schema_hash(0x617843B987948C5Au64)
+    assert is_compatible_sdk_schema_hash(0x114D896AC5F8569Cu64)
+}
+
+test "issue_452_sim_host_lossy_net_lifecycle_bounds_and_drop_oldest" {
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    let voice: u64 = channel_hash("earshot:voice")
+    let cursor: u64 = channel_hash("sketch:cursor")
+    let res_udp: u64 = channel_hash("marrow:udp")
+    let res_bulk: u64 = channel_hash("marrow:bulk")
+
+    provide { SimHost(s) } {
+        // Reserved marrow:udp cannot be spoofed through reliable or lossy Net.
+        assert !Net.send_server(res_udp, "x")
+        assert !Net.send_player(1u32, res_udp, "x")
+        assert !Net.send_tracking(0i32, 0i32, 0i32, res_udp, "x")
+        assert !Net.send_lossy_server(res_udp, "x")
+        assert !Net.send_lossy_player(1u32, res_udp, "x")
+        assert !Net.send_lossy_server(res_bulk, "x")
+        assert !Net.send_lossy_player(1u32, res_bulk, "x")
+
+        // Invalid target IDs rejected for send_lossy_player.
+        assert !Net.send_lossy_player(0u32, voice, "x")
+        assert !Net.send_lossy_player(0x8000_0000u32, voice, "x")
+        assert !Net.send_lossy_player(0x8000_0001u32, voice, "x")
+        assert !Net.send_lossy_player(0xFFFF_FFFFu32, voice, "x")
+
+        // Default transport is TCP fallback; empty and 1200 B accepted, 1201 B rejected.
+        assert Net.lossy_transport(0u32) == NET_TRANSPORT_TCP
+        assert Net.lossy_transport(7u32) == NET_TRANSPORT_TCP
+        let empty: [u8; 0] = []
+        let max_pay: [u8; 1200] = [0xABu8; 1200]
+        let over_pay: [u8; 1201] = [0xABu8; 1201]
+        assert Net.send_lossy_server(voice, empty)
+        assert Net.send_lossy_server(voice, max_pay)
+        assert !Net.send_lossy_server(voice, over_pay)
+        assert !Net.send_lossy_player(7u32, voice, over_pay)
+
+        // Lossy frames stay isolated from reliable Net.recv, and channels never block each other.
+        let rbuf: [u8; 1200] = [0u8; 1200]
+        assert Net.recv(voice, mut rbuf).is_none()
+        assert Net.send_lossy_player(7u32, cursor, "xy")
+        assert Net.recv_lossy(cursor, mut rbuf) == .Some((0u32, 2u32))
+        assert std.bytes.eq(rbuf[0u64..2u64], "xy")
+        assert Net.recv_lossy(voice, mut rbuf) == .Some((0u32, 0u32))
+        let tiny: [u8; 4] = [0u8; 4]
+        assert Net.recv_lossy(voice, mut tiny) == .Some((0u32, 1200u32))
+        assert tiny[0u64] == 0xABu8 && tiny[3u64] == 0xABu8
+        assert Net.recv_lossy(voice, mut rbuf).is_none()
+    }
+
+    // Transport overrides: UDP, NONE (rejects sends), invalid clamped to NONE.
+    sim_set_lossy_transport(s, 7u32, NET_TRANSPORT_UDP)
+    sim_set_lossy_transport(s, 8u32, NET_TRANSPORT_NONE)
+    sim_set_lossy_transport(s, 9u32, 99u8)
+    sim_set_lossy_loopback(s, false)
+    provide { SimHost(s) } {
+        assert Net.lossy_transport(7u32) == NET_TRANSPORT_UDP
+        assert Net.lossy_transport(8u32) == NET_TRANSPORT_NONE
+        assert Net.lossy_transport(9u32) == NET_TRANSPORT_NONE
+        assert Net.send_lossy_player(7u32, voice, "udp")
+        assert !Net.send_lossy_player(8u32, voice, "drop")
+        let rbuf: [u8; 16] = [0u8; 16]
+        assert Net.recv_lossy(voice, mut rbuf).is_none()
+    }
+    assert sim_lossy_sent_count(s) == 4u64
+
+    // Per-channel drop-oldest (64 cap) keeps other channels intact.
+    sim_lossy_clear(s)
+    assert sim_push_lossy_rx(s, 11u32, cursor, "keep")
+    let i: u64 = 0u64
+    while i < SIM_LOSSY_MAX_PER_CHANNEL + 5u64 {
+        let b: [u8; 1] = [i.to_u8()]
+        assert sim_push_lossy_rx(s, 12u32, voice, b)
+        i += 1u64
+    }
+    assert sim_lossy_dropped_count(s) == 5u64
+    assert !sim_push_lossy_rx(s, 12u32, res_udp, "no")
+    provide { SimHost(s) } {
+        let out: [u8; 8] = [0u8; 8]
+        assert Net.recv_lossy(voice, mut out) == .Some((12u32, 1u32))
+        assert out[0u64] == 5u8
+        assert Net.recv_lossy(cursor, mut out) == .Some((11u32, 4u32))
+        assert std.bytes.eq(out[0u64..4u64], "keep")
+    }
+    sim_set_lossy_default_transport(s, NET_TRANSPORT_NONE)
+    provide { SimHost(s) } {
+        assert Net.lossy_transport(123u32) == NET_TRANSPORT_NONE
+    }
+}
+
+priv struct Ln452MockState {
+    priv calls: u32
+    priv mode: u32 // 0=ok, 1=empty, 2=bad_transport
+}
+
+priv layer Ln452MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Ln452MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_NET
+        let mode: u32 = std.sync.Shared.with_mutex<Ln452MockState, u32>(ms, |mut st: Ln452MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if op == OP_NET_SEND_LOSSY_SERVER {
+            if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let plen: u32 = wire.get_u32_le(in_bytes, 8u64)
+            if in_bytes.len() != 12u64 + plen.to_u64() { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = if wire.get_u64_le(in_bytes, 0u64) == 0xBEEFu64 { 1u8 } else { 0u8 }
+            return 1i32
+        }
+        if op == OP_NET_SEND_LOSSY_PLAYER {
+            if in_bytes.len() < 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let plen: u32 = wire.get_u32_le(in_bytes, 12u64)
+            if in_bytes.len() != 16u64 + plen.to_u64() { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = if pid == 9u32 && wire.get_u64_le(in_bytes, 4u64) == 0xBEEFu64 { 1u8 } else { 0u8 }
+            return 1i32
+        }
+        if op == OP_NET_RECV_LOSSY {
+            if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            if mode == 1u32 {
+                out_buf[0u64] = 0u8
+                return 1i32
+            }
+            let .Some(n) = encode_lossy_recv_resp_into(mut out_buf, .Some((19u32, 3u32)), "pcm") else {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            return n.to_i32()
+        }
+        if op == OP_NET_LOSSY_TRANSPORT {
+            if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = if mode == 2u32 { 77u8 } else if wire.get_u32_le(in_bytes, 0u64) == 9u32 { NET_TRANSPORT_UDP } else { NET_TRANSPORT_TCP }
+            return 1i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ln452_bmod_zero_alloc(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { Net = BmodNetLayer(ctx) } {
+        let max_pay: [u8; 1200] = [0x33u8; 1200]
+        let over_pay: [u8; 1201] = [0x33u8; 1201]
+        if !Net.send_lossy_server(0xBEEFu64, "hi") { return false }
+        if !Net.send_lossy_server(0xBEEFu64, max_pay) { return false }
+        if Net.send_lossy_server(0xBEEFu64, over_pay) { return false }
+        if !Net.send_lossy_player(9u32, 0xBEEFu64, max_pay) { return false }
+        if Net.send_lossy_player(9u32, 0xBEEFu64, over_pay) { return false }
+        let out: [u8; 16] = [0u8; 16]
+        if Net.recv_lossy(0xBEEFu64, mut out) != .Some((19u32, 3u32)) { return false }
+        if !std.bytes.eq(out[0u64..3u64], "pcm") { return false }
+        if Net.lossy_transport(9u32) != NET_TRANSPORT_UDP { return false }
+        if Net.lossy_transport(0u32) != NET_TRANSPORT_TCP { return false }
+        true
+    }
+}
+
+test "issue_452_bmod_net_layer_lossy_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_NET)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Ln452MockState>> = std.sync.Shared.new_mutex<Ln452MockState>(
+        Ln452MockState { calls: 0u32, mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Ln452MockState>(move ms)
+    provide { VtableInvoker = Ln452MockInvoker(ms) } {
+        assert ln452_bmod_zero_alloc(ctx)
+        std.sync.Shared.with_mutex<Ln452MockState, ()>(ms, |mut st: Ln452MockState| { st.mode = 1u32 })
+        provide { Net = BmodNetLayer(ctx) } {
+            let out: [u8; 8] = [0u8; 8]
+            assert Net.recv_lossy(0xBEEFu64, mut out).is_none()
+        }
+        std.sync.Shared.with_mutex<Ln452MockState, ()>(ms, |mut st: Ln452MockState| { st.mode = 2u32 })
+        provide { Net = BmodNetLayer(ctx) } {
+            assert Net.lossy_transport(9u32) == NET_TRANSPORT_NONE
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Ln452MockState, u32>(ms, |mut st: Ln452MockState| -> u32 { st.calls })
+        provide { Net = BmodNetLayer(ctx_no) } {
+            let out: [u8; 8] = [0u8; 8]
+            assert !Net.send_lossy_server(0xBEEFu64, "no")
+            assert !Net.send_lossy_player(9u32, 0xBEEFu64, "no")
+            assert Net.recv_lossy(0xBEEFu64, mut out).is_none()
+            assert Net.lossy_transport(0u32) == NET_TRANSPORT_NONE
+        }
+        let after: u32 = std.sync.Shared.with_mutex<Ln452MockState, u32>(ms, |mut st: Ln452MockState| -> u32 { st.calls })
+        assert before == after
+    }
+}

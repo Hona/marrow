@@ -308,6 +308,21 @@ public final class HostCoreRuntime {
     public static final long BULK_NET_RING_CAPACITY = 8L * 1024L * 1024L;
 
     /**
+     * Native config key publishing the lazy off-heap lossy-net outbound ({@code MLN1}, native to JVM)
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_LOSSY_NET_TX_RING = "marrow.lossy_net_tx_ring";
+
+    /**
+     * Native config key publishing the lazy off-heap lossy-net inbound ({@code MLN1}, JVM to native)
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_LOSSY_NET_RX_RING = "marrow.lossy_net_rx_ring";
+
+    /** Circular data byte capacity of each lazy off-heap lossy-net ring ({@code 512 KiB}). */
+    public static final long LOSSY_NET_RING_CAPACITY = 512L * 1024L;
+
+    /**
      * Native config key publishing the lazy off-heap compiled-section seam-mask ({@code MRS2})
      * retained region descriptor formatted as {@code "<addr>:<len>"}.
      */
@@ -979,6 +994,13 @@ public final class HostCoreRuntime {
     private final AtomicLong bulkNetResetEpoch = new AtomicLong();
     private volatile BulkNetScheduler.Policy bulkNetPolicy =
         BulkNetScheduler.Policy.fromProperties(System.getProperties(), null);
+    private final SidebandRing lossyNetTx =
+        new SidebandRing(CFG_LOSSY_NET_TX_RING, "LOSSY_NET_TX", LOSSY_NET_RING_CAPACITY);
+    private final SidebandRing lossyNetRx =
+        new SidebandRing(CFG_LOSSY_NET_RX_RING, "LOSSY_NET_RX", LOSSY_NET_RING_CAPACITY);
+    private final AtomicLong lossyNetResetEpoch = new AtomicLong();
+    private volatile LossyNetTransport.Policy lossyNetPolicy =
+        LossyNetTransport.Policy.fromProperties(System.getProperties(), null);
     private final SidebandRing worldQueryReq =
         new SidebandRing(CFG_WORLD_QUERY_REQ_RING, "WORLD_QUERY_REQ", WORLD_QUERY_REQ_RING_CAPACITY);
     private final SidebandRing worldQueryResp =
@@ -2239,6 +2261,10 @@ public final class HostCoreRuntime {
             if (bntRb > 0) { reboundAny = true; } else if (bntRb < 0) { allNonZero = false; }
             int bnrRb = bulkNetRx.rebindIfZeroLocked();
             if (bnrRb > 0) { reboundAny = true; } else if (bnrRb < 0) { allNonZero = false; }
+            int lntRb = lossyNetTx.rebindIfZeroLocked();
+            if (lntRb > 0) { reboundAny = true; } else if (lntRb < 0) { allNonZero = false; }
+            int lnrRb = lossyNetRx.rebindIfZeroLocked();
+            if (lnrRb > 0) { reboundAny = true; } else if (lnrRb < 0) { allNonZero = false; }
             int wqqRb = worldQueryReq.rebindIfZeroLocked();
             if (wqqRb > 0) { reboundAny = true; } else if (wqqRb < 0) { allNonZero = false; }
             int wqrRb = worldQueryResp.rebindIfZeroLocked();
@@ -2324,6 +2350,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && bulkNetRx.isAllocated()) {
             bulkNetRx.publishIfNeeded();
+        }
+        if (initialized && lossyNetTx.isAllocated()) {
+            lossyNetTx.publishIfNeeded();
+        }
+        if (initialized && lossyNetRx.isAllocated()) {
+            lossyNetRx.publishIfNeeded();
         }
         if (initialized && worldQueryReq.isAllocated()) {
             worldQueryReq.publishIfNeeded();
@@ -2594,6 +2626,12 @@ public final class HostCoreRuntime {
         if (bulkNetRx.isAllocated()) {
             bulkNetRx.publishIfNeeded();
         }
+        if (lossyNetTx.isAllocated()) {
+            lossyNetTx.publishIfNeeded();
+        }
+        if (lossyNetRx.isAllocated()) {
+            lossyNetRx.publishIfNeeded();
+        }
         if (worldQueryReq.isAllocated()) {
             worldQueryReq.publishIfNeeded();
         }
@@ -2696,12 +2734,15 @@ public final class HostCoreRuntime {
                 keys.add(name);
             } else if (!KNOWN_HOST_ONLY_PROPERTIES.contains(name)
                     && !BulkNetScheduler.isKnownProperty(name)
+                    && !LossyNetTransport.isKnownProperty(name)
                     && !WorldQueryCodec.isKnownProperty(name)) {
                 ignored.add(name);
             }
         }
         this.bulkNetPolicy = BulkNetScheduler.Policy.fromProperties(
             props, msg -> diagRing.warn("BULK_NET_POLICY", msg));
+        this.lossyNetPolicy = LossyNetTransport.Policy.fromProperties(
+            props, msg -> diagRing.warn("LOSSY_NET_POLICY", msg));
         this.worldQueryPolicy = WorldQueryCodec.Policy.fromProperties(
             props, msg -> diagRing.warn("WORLD_QUERY_POLICY", msg));
         Collections.sort(ignored);
@@ -2809,7 +2850,8 @@ public final class HostCoreRuntime {
                 return false;
             }
         }
-        if (name.startsWith("marrow.net.bulk.") || name.startsWith("marrow.share.")
+        if (name.startsWith("marrow.net.bulk.") || name.startsWith(LossyNetTransport.PROP_PREFIX)
+                || name.startsWith("marrow.share.")
                 || name.startsWith(WorldQueryCodec.PROP_PREFIX)) {
             return false;
         }
@@ -5183,6 +5225,12 @@ public final class HostCoreRuntime {
             if (bulkNetRx.isAllocated()) {
                 bulkNetRx.publishIfNeeded();
             }
+            if (lossyNetTx.isAllocated()) {
+                lossyNetTx.publishIfNeeded();
+            }
+            if (lossyNetRx.isAllocated()) {
+                lossyNetRx.publishIfNeeded();
+            }
             if (worldQueryReq.isAllocated()) {
                 worldQueryReq.publishIfNeeded();
             }
@@ -5419,6 +5467,7 @@ public final class HostCoreRuntime {
         lodCmd.clear();
         gpuMetaMirror.clear();
         clearBulkNetRings();
+        clearLossyNetRings();
         clearRenderedSectionsRegion();
         clearWorldQueryRings();
         emittedRedstone.clear();
@@ -5512,6 +5561,8 @@ public final class HostCoreRuntime {
         gpuMetaMirror.clearOnShutdown();
         bulkNetTx.clearOnShutdown();
         bulkNetRx.clearOnShutdown();
+        lossyNetTx.clearOnShutdown();
+        lossyNetRx.clearOnShutdown();
         renderedSectionsRegion.clearOnShutdown();
         worldQueryReq.clearOnShutdown();
         worldQueryResp.clearOnShutdown();
@@ -5757,6 +5808,12 @@ public final class HostCoreRuntime {
         }
         if (bulkNetRx.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             bulkNetRx.publishIfNeeded();
+        }
+        if (lossyNetTx.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            lossyNetTx.publishIfNeeded();
+        }
+        if (lossyNetRx.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            lossyNetRx.publishIfNeeded();
         }
         if (worldQueryReq.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             worldQueryReq.publishIfNeeded();
@@ -12377,6 +12434,104 @@ public final class HostCoreRuntime {
         bulkNetResetEpoch.incrementAndGet();
     }
 
+    /** Returns the active operator {@link LossyNetTransport.Policy} parsed from system properties. */
+    public LossyNetTransport.Policy lossyNetPolicy() {
+        return lossyNetPolicy;
+    }
+
+    /** Replaces the active operator {@link LossyNetTransport.Policy}. */
+    public void setLossyNetPolicy(LossyNetTransport.Policy policy) {
+        this.lossyNetPolicy = Objects.requireNonNull(policy, "policy");
+    }
+
+    /** Returns the monotonic epoch incremented whenever the lossy-net sideband rings are cleared. */
+    public long lossyNetResetEpoch() {
+        return lossyNetResetEpoch.get();
+    }
+
+    /** Returns {@code true} when either lazy {@code MLN1} lossy-net ring has been allocated. */
+    public boolean isLossyNetAllocated() {
+        return lossyNetTx.isAllocated() || lossyNetRx.isAllocated();
+    }
+
+    /** Lazily allocates and publishes both {@code 512 KiB} {@code MLN1} lossy-net rings. */
+    public void ensureLossyNetRings() {
+        lossyNetTxRing();
+        lossyNetRxRing();
+    }
+
+    /** Returns the lazy {@code 512 KiB} {@value #CFG_LOSSY_NET_TX_RING} region, or {@code null} after shutdown. */
+    public OffHeapRegion lossyNetTxRing() {
+        DualSpscRing ring = lossyNetTx.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            lossyNetTx.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the lazy {@code 512 KiB} {@value #CFG_LOSSY_NET_RX_RING} region, or {@code null} after shutdown. */
+    public OffHeapRegion lossyNetRxRing() {
+        DualSpscRing ring = lossyNetRx.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            lossyNetRx.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of {@value #CFG_LOSSY_NET_TX_RING}, or {@code 0L} when unallocated. */
+    public long lossyNetTxRingAddress() {
+        return lossyNetTx.address();
+    }
+
+    /** Returns the native address of {@value #CFG_LOSSY_NET_RX_RING}, or {@code 0L} when unallocated. */
+    public long lossyNetRxRingAddress() {
+        return lossyNetRx.address();
+    }
+
+    /**
+     * Pops the next {@code MLN1} TX record into {@code dst} without allocating, returning its
+     * byte length or {@code -1} when empty. Oversized records are discarded and warned.
+     */
+    public int pollLossyNetTx(byte[] dst) {
+        if (dst == null) {
+            return -1;
+        }
+        int n = lossyNetTx.poll(dst);
+        if (n > dst.length) {
+            diagRing.warn("LOSSY_NET_TX_RING_OVERSIZE", "Dropped oversized " + CFG_LOSSY_NET_TX_RING + " record len=" + n);
+            return -1;
+        }
+        return n;
+    }
+
+    /**
+     * Attempts to push one {@code MLN1} RX record ({@code rec[0..len)}) into
+     * {@value #CFG_LOSSY_NET_RX_RING} without warning on full; data records leave
+     * {@link LossyNetTransport#RX_RING_CONTROL_RESERVE_BYTES} free for control records.
+     */
+    public boolean tryPushLossyNetRx(byte[] rec, int len, boolean isData) {
+        if (rec == null || len <= 0 || len > rec.length) {
+            return false;
+        }
+        long reserve = isData ? LossyNetTransport.RX_RING_CONTROL_RESERVE_BYTES : 0L;
+        return lossyNetRx.tryPush(rec, 0, len, reserve);
+    }
+
+    /** Clears unread {@code MLN1} lossy-net ring records when allocated and emits a reset marker. */
+    public void clearLossyNetRings() {
+        if (lossyNetTx.isAllocated()) {
+            lossyNetTx.clear();
+        }
+        if (lossyNetRx.isAllocated()) {
+            lossyNetRx.clear();
+            if (!shutdownDone) {
+                byte[] rst = LossyNetTransport.encodeMln1Reset(LossyNetTransport.SIDE_BOTH);
+                lossyNetRx.push(rst, 0, rst.length);
+            }
+        }
+        lossyNetResetEpoch.incrementAndGet();
+    }
+
     /** Returns the active operator {@link WorldQueryCodec.Policy} parsed from system properties. */
     public WorldQueryCodec.Policy worldQueryPolicy() {
         return worldQueryPolicy;
@@ -14114,6 +14269,15 @@ public final class HostCoreRuntime {
                 }
                 continue;
             }
+            if (chanHash == LossyNetTransport.CHANNEL_HASH) {
+                diagRing.warn("NET_UDP_SPOOF", "Blocked outbound S2C Net.send_* targeting reserved marrow:udp");
+                allOk = false;
+                if (pktTracking) {
+                    sentTracking = true;
+                    break;
+                }
+                continue;
+            }
             String wireChannel = resolvePacketChannelName(chanHash);
             int wirePeer = (pktTracking || target == NET_TARGET_BROADCAST) ? 0 : target;
             byte[] wireBytes = CHANNEL_MARROW_RAW.equals(wireChannel)
@@ -14238,6 +14402,11 @@ public final class HostCoreRuntime {
             }
             if (chanHash == BulkNetScheduler.CHANNEL_HASH) {
                 diagRing.warn("NET_BULK_SPOOF", "Blocked outbound C2S Net.send_* targeting reserved marrow:bulk");
+                allOk = false;
+                continue;
+            }
+            if (chanHash == LossyNetTransport.CHANNEL_HASH) {
+                diagRing.warn("NET_UDP_SPOOF", "Blocked outbound C2S Net.send_* targeting reserved marrow:udp");
                 allOk = false;
                 continue;
             }
@@ -14434,7 +14603,8 @@ public final class HostCoreRuntime {
         if (shutdownDone || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
                 || PackSyncCodec.isReservedChannel(channelId)
-                || BulkNetScheduler.CHANNEL.equals(channelId)) {
+                || BulkNetScheduler.CHANNEL.equals(channelId)
+                || LossyNetTransport.CHANNEL.equals(channelId)) {
             return false;
         }
         if (McntDefs.DEFAULT_CHANNELS.contains(channelId)
@@ -14462,7 +14632,8 @@ public final class HostCoreRuntime {
         if (channelId == null || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
                 || PackSyncCodec.isReservedChannel(channelId)
-                || BulkNetScheduler.CHANNEL.equals(channelId)) {
+                || BulkNetScheduler.CHANNEL.equals(channelId)
+                || LossyNetTransport.CHANNEL.equals(channelId)) {
             return false;
         }
         return McntDefs.DEFAULT_CHANNELS.contains(channelId)
@@ -14491,6 +14662,7 @@ public final class HostCoreRuntime {
         }
         if ((serverToClient && dedicatedServer)
                 || BulkNetScheduler.CHANNEL.equals(channel)
+                || LossyNetTransport.CHANNEL.equals(channel)
                 || PackSyncCodec.isReservedChannel(channel)) {
             return false;
         }
@@ -14511,6 +14683,10 @@ public final class HostCoreRuntime {
             }
             if (chanHash == BulkNetScheduler.CHANNEL_HASH) {
                 diagRing.warn("NET_BULK_SPOOF", "Rejected reserved marrow:bulk channel hash in marrow:raw");
+                return false;
+            }
+            if (chanHash == LossyNetTransport.CHANNEL_HASH) {
+                diagRing.warn("NET_UDP_SPOOF", "Rejected reserved marrow:udp channel hash in marrow:raw");
                 return false;
             }
             int wirePeer = Xxh64.le32(wireData, 8);

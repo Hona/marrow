@@ -1,0 +1,649 @@
+namespace runtime
+
+/// Native config key publishing the lazy off-heap `MLN1` lossy-net TX ring (native to JVM).
+pub const CFG_LOSSY_NET_TX_RING: str = "marrow.lossy_net_tx_ring"
+/// Native config key publishing the lazy off-heap `MLN1` lossy-net RX ring (JVM to native).
+pub const CFG_LOSSY_NET_RX_RING: str = "marrow.lossy_net_rx_ring"
+
+/// Little-endian FourCC `"MLN1"` for off-heap lossy-net sideband ring records.
+pub const MLN1_MAGIC: u32 = 0x314E_4C4Du32
+/// `MLN1` sideband record format version.
+pub const MLN1_VERSION: u8 = 1u8
+
+/// `MLN1` side tag: client side.
+pub const MLN1_SIDE_CLIENT: u8 = 0u8
+/// `MLN1` side tag: server side.
+pub const MLN1_SIDE_SERVER: u8 = 1u8
+/// `MLN1` side tag: both client and server sides.
+pub const MLN1_SIDE_BOTH: u8 = 2u8
+
+/// `MLN1` TX opcode (native to JVM): send one lossy payload (`24 + payload_len` bytes).
+pub const MLN1_TX_SEND: u8 = 1u8
+
+/// `MLN1` RX opcode (JVM to native): deliver one inbound lossy payload (`24 + payload_len` bytes).
+pub const MLN1_RX_DATA: u8 = 1u8
+/// `MLN1` RX opcode (JVM to native): update a peer's active `NET_TRANSPORT_*` (`16` bytes).
+pub const MLN1_RX_TRANSPORT: u8 = 2u8
+/// `MLN1` RX opcode (JVM to native): clear queued lossy frames and peer transports (`8` bytes).
+pub const MLN1_RX_RESET: u8 = 3u8
+
+/// Header byte length for `MLN1_TX_SEND` and `MLN1_RX_DATA`.
+pub const MLN1_DATA_HDR_BYTES: u64 = 24u64
+/// Maximum `MLN1` record byte length (`24 + 1200`).
+pub const MLN1_MAX_REC_BYTES: u64 = 1224u64
+
+/// Maximum queued inbound lossy frames per side (drop-oldest).
+pub const LOSSY_RX_MAX_FRAMES: u64 = 256u64
+/// Maximum queued inbound lossy frames per channel per side (drop-oldest).
+pub const LOSSY_RX_MAX_PER_CHANNEL: u64 = 64u64
+/// Maximum tracked peer transport entries per side.
+pub const LOSSY_MAX_PEERS: u64 = 4096u64
+/// Maximum `MLN1` RX ring records drained in one call.
+pub const LOSSY_MAX_RX_DRAIN_PER_CALL: u32 = 256u32
+
+/// Metadata for one fixed-size slot in a side's flat lossy RX queue.
+@derive(Copy, Eq)
+pub struct LossyRxMeta {
+    /// Whether this slot currently holds an unread frame.
+    pub used: bool
+    /// Monotonic arrival sequence used for FIFO and drop-oldest ordering.
+    pub seq: u64
+    /// Channel hash (`xxh64`).
+    pub channel: u64
+    /// Authenticated sender entity ID (`0` on the client means the server).
+    pub sender_id: u32
+    /// Payload byte length (`0..=1200`).
+    pub len: u16
+}
+
+/// One peer's active lossy transport status.
+@derive(Copy, Eq)
+pub struct LossyPeerEntry {
+    /// Peer ID (`0` on the client means the server).
+    pub peer_id: u32
+    /// Active `marrow.NET_TRANSPORT_*` value (`TCP` or `UDP`; `NONE` removes the entry).
+    pub transport: u8
+}
+
+/// Per-side (client or server) bounded lossy networking state.
+pub struct LossySideState {
+    /// Lazily allocated `LOSSY_RX_MAX_FRAMES` slot metadata array.
+    pub rx_meta: Vec<LossyRxMeta>
+    /// Lazily allocated flat payload arena (`LOSSY_RX_MAX_FRAMES * 1200` bytes).
+    pub rx_data: Vec<u8>
+    /// Number of currently occupied slots in `rx_meta`.
+    pub rx_count: u64
+    /// Next monotonic arrival sequence number.
+    pub rx_seq: u64
+    /// Total inbound frames evicted because the per-channel or global queue was full.
+    pub dropped_rx: u64
+    /// Active connected peers with `NET_TRANSPORT_TCP` or `NET_TRANSPORT_UDP`.
+    pub peers: Vec<LossyPeerEntry>
+}
+
+/// Lazy heap-boxed `MLN1` lossy-networking state attached to `HostBridge`.
+pub struct LossyNetState {
+    /// Cached `marrow.lossy_net_tx_ring` descriptor string.
+    pub tx_ring_cfg: str
+    /// Bound `marrow.lossy_net_tx_ring` base address (`0` when unbound).
+    pub tx_ring_addr: u64
+    /// Bound `marrow.lossy_net_tx_ring` byte length.
+    pub tx_ring_len: u64
+    /// Cached `marrow.lossy_net_rx_ring` descriptor string.
+    pub rx_ring_cfg: str
+    /// Bound `marrow.lossy_net_rx_ring` base address (`0` when unbound).
+    pub rx_ring_addr: u64
+    /// Bound `marrow.lossy_net_rx_ring` byte length.
+    pub rx_ring_len: u64
+    /// Isolated client-side RX queue and server transport state.
+    pub client: LossySideState
+    /// Isolated server-side RX queue and per-player transport state.
+    pub server: LossySideState
+}
+
+priv fn ln_empty_meta() -> LossyRxMeta {
+    LossyRxMeta { used: false, seq: 0u64, channel: 0u64, sender_id: 0u32, len: 0u16 }
+}
+
+priv fn ln_side_new() -> LossySideState {
+    LossySideState {
+        rx_meta: Vec.new<LossyRxMeta>(),
+        rx_data: Vec.new<u8>(),
+        rx_count: 0u64,
+        rx_seq: 1u64,
+        dropped_rx: 0u64,
+        peers: Vec.new<LossyPeerEntry>(),
+    }
+}
+
+/// Creates an empty `LossyNetState` with no bound rings and no pre-allocated RX arena.
+pub fn rt_lossy_net_state_new() -> LossyNetState {
+    LossyNetState {
+        tx_ring_cfg: "",
+        tx_ring_addr: 0u64,
+        tx_ring_len: 0u64,
+        rx_ring_cfg: "",
+        rx_ring_addr: 0u64,
+        rx_ring_len: 0u64,
+        client: ln_side_new(),
+        server: ln_side_new(),
+    }
+}
+
+priv fn ln_put_hdr(mut dst: [u8], op: u8, side: u8, flags: u8) {
+    wire.put_u32_le(mut dst, 0u64, MLN1_MAGIC)
+    dst[4u64] = MLN1_VERSION
+    dst[5u64] = op
+    dst[6u64] = side
+    dst[7u64] = flags
+}
+
+priv fn ln_active_side(b: HostBridge) -> u8 needs { sys.SysC } {
+    if b.is_server_hook || bn_is_dedicated_server(b) {
+        MLN1_SIDE_SERVER
+    } else {
+        MLN1_SIDE_CLIENT
+    }
+}
+
+priv fn ln_side_reset(mut side: LossySideState) {
+    let i: u64 = 0u64
+    while i < side.rx_meta.len() {
+        side.rx_meta[i] = ln_empty_meta()
+        i += 1u64
+    }
+    side.rx_count = 0u64
+    side.rx_seq = 1u64
+    side.peers.clear()
+}
+
+priv fn ln_side_set_transport(mut side: LossySideState, peer_id: u32, transport: u8) {
+    let tr: u8 = if marrow.is_valid_net_transport(transport) { transport } else { marrow.NET_TRANSPORT_NONE }
+    let i: u64 = 0u64
+    while i < side.peers.len() {
+        if side.peers[i].peer_id == peer_id {
+            if tr == marrow.NET_TRANSPORT_NONE {
+                let last: u64 = side.peers.len() - 1u64
+                if i != last {
+                    side.peers[i] = side.peers[last]
+                }
+                let _d: LossyPeerEntry = side.peers.pop() ?? LossyPeerEntry { peer_id: 0u32, transport: 0u8 }
+            } else {
+                side.peers[i].transport = tr
+            }
+            return
+        }
+        i += 1u64
+    }
+    if tr != marrow.NET_TRANSPORT_NONE && side.peers.len() < LOSSY_MAX_PEERS {
+        side.peers.push(LossyPeerEntry { peer_id, transport: tr })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ln_side_get_transport(side: LossySideState, peer_id: u32) -> u8 {
+    let i: u64 = 0u64
+    while i < side.peers.len() {
+        if side.peers[i].peer_id == peer_id {
+            return side.peers[i].transport
+        }
+        i += 1u64
+    }
+    marrow.NET_TRANSPORT_NONE
+}
+
+priv fn ln_side_push_rx(mut side: LossySideState, sender_id: u32, channel: u64, payload: [u8]) -> bool {
+    let plen: u64 = payload.len()
+    if plen > marrow.NET_LOSSY_MAX_PAYLOAD_BYTES
+        || marrow.is_reserved_bulk_channel_hash(channel)
+        || marrow.is_reserved_lossy_channel_hash(channel)
+    {
+        return false
+    }
+    if side.rx_meta.len() == 0u64 {
+        side.rx_meta = Vec.filled<LossyRxMeta>(LOSSY_RX_MAX_FRAMES, ln_empty_meta())
+        side.rx_data = Vec.filled<u8>(LOSSY_RX_MAX_FRAMES * marrow.NET_LOSSY_MAX_PAYLOAD_BYTES, 0u8)
+    }
+    let free_idx: u64 = LOSSY_RX_MAX_FRAMES
+    let oldest_any_idx: u64 = LOSSY_RX_MAX_FRAMES
+    let oldest_any_seq: u64 = std.u64.MAX
+    let oldest_ch_idx: u64 = LOSSY_RX_MAX_FRAMES
+    let oldest_ch_seq: u64 = std.u64.MAX
+    let ch_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < LOSSY_RX_MAX_FRAMES {
+        let m: LossyRxMeta = side.rx_meta[i]
+        if !m.used {
+            if free_idx == LOSSY_RX_MAX_FRAMES {
+                free_idx = i
+            }
+        } else {
+            if oldest_any_idx == LOSSY_RX_MAX_FRAMES || m.seq < oldest_any_seq {
+                oldest_any_idx = i
+                oldest_any_seq = m.seq
+            }
+            if m.channel == channel {
+                ch_count += 1u64
+                if oldest_ch_idx == LOSSY_RX_MAX_FRAMES || m.seq < oldest_ch_seq {
+                    oldest_ch_idx = i
+                    oldest_ch_seq = m.seq
+                }
+            }
+        }
+        i += 1u64
+    }
+    let slot: u64 = if ch_count >= LOSSY_RX_MAX_PER_CHANNEL && oldest_ch_idx < LOSSY_RX_MAX_FRAMES {
+        side.dropped_rx = std.u64.saturating_add(side.dropped_rx, 1u64)
+        oldest_ch_idx
+    } else if free_idx < LOSSY_RX_MAX_FRAMES {
+        side.rx_count += 1u64
+        free_idx
+    } else if oldest_any_idx < LOSSY_RX_MAX_FRAMES {
+        side.dropped_rx = std.u64.saturating_add(side.dropped_rx, 1u64)
+        oldest_any_idx
+    } else {
+        return false
+    }
+    let base: u64 = slot * marrow.NET_LOSSY_MAX_PAYLOAD_BYTES
+    let j: u64 = 0u64
+    while j < plen {
+        side.rx_data[base + j] = payload[j]
+        j += 1u64
+    }
+    let seq: u64 = side.rx_seq
+    side.rx_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
+    side.rx_meta[slot] = LossyRxMeta {
+        used: true,
+        seq,
+        channel,
+        sender_id,
+        len: plen.to_u16(),
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ln_side_pop_rx(mut side: LossySideState, channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
+    if side.rx_count == 0u64 || side.rx_meta.len() == 0u64 {
+        return .None
+    }
+    let best_idx: u64 = LOSSY_RX_MAX_FRAMES
+    let best_seq: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < side.rx_meta.len() {
+        let m: LossyRxMeta = side.rx_meta[i]
+        if m.used && m.channel == channel && (best_idx == LOSSY_RX_MAX_FRAMES || m.seq < best_seq) {
+            best_idx = i
+            best_seq = m.seq
+        }
+        i += 1u64
+    }
+    if best_idx == LOSSY_RX_MAX_FRAMES {
+        return .None
+    }
+    let m: LossyRxMeta = side.rx_meta[best_idx]
+    let total: u64 = m.len.to_u64()
+    let copy_n: u64 = if total < out.len() { total } else { out.len() }
+    let base: u64 = best_idx * marrow.NET_LOSSY_MAX_PAYLOAD_BYTES
+    let j: u64 = 0u64
+    while j < copy_n {
+        out[j] = side.rx_data[base + j]
+        j += 1u64
+    }
+    side.rx_meta[best_idx] = ln_empty_meta()
+    side.rx_count -= 1u64
+    .Some((m.sender_id, total.to_u32()))
+}
+
+/// Applies one decoded `MLN1` RX record (JVM to native) to `st`. Returns `false` if malformed.
+pub fn rt_lossy_net_apply_rx_record(mut st: LossyNetState, src: [u8]) -> bool {
+    if src.len() < 8u64 {
+        return false
+    }
+    if wire.get_u32_le(src, 0u64) != MLN1_MAGIC || src[4u64] != MLN1_VERSION {
+        return false
+    }
+    let op: u8 = src[5u64]
+    let side: u8 = src[6u64]
+    if op == MLN1_RX_DATA {
+        if src.len() < MLN1_DATA_HDR_BYTES || (side != MLN1_SIDE_CLIENT && side != MLN1_SIDE_SERVER) {
+            return false
+        }
+        let sender_id: u32 = wire.get_u32_le(src, 8u64)
+        let plen: u64 = wire.get_u32_le(src, 12u64).to_u64()
+        if plen > marrow.NET_LOSSY_MAX_PAYLOAD_BYTES || src.len() != MLN1_DATA_HDR_BYTES + plen {
+            return false
+        }
+        let channel: u64 = wire.get_u64_le(src, 16u64)
+        let payload: [u8] = src[MLN1_DATA_HDR_BYTES..src.len()]
+        if side == MLN1_SIDE_SERVER {
+            return ln_side_push_rx(mut st.server, sender_id, channel, payload)
+        }
+        return ln_side_push_rx(mut st.client, 0u32, channel, payload)
+    }
+    if op == MLN1_RX_TRANSPORT {
+        if src.len() != 16u64 || (side != MLN1_SIDE_CLIENT && side != MLN1_SIDE_SERVER) {
+            return false
+        }
+        let peer_id: u32 = wire.get_u32_le(src, 8u64)
+        let tr: u8 = src[12u64]
+        if !marrow.is_valid_net_transport(tr) {
+            return false
+        }
+        if side == MLN1_SIDE_SERVER {
+            ln_side_set_transport(mut st.server, peer_id, tr)
+        } else {
+            ln_side_set_transport(mut st.client, peer_id, tr)
+        }
+        return true
+    }
+    if op == MLN1_RX_RESET {
+        if src.len() != 8u64 || side > MLN1_SIDE_BOTH {
+            return false
+        }
+        if side == MLN1_SIDE_CLIENT || side == MLN1_SIDE_BOTH {
+            ln_side_reset(mut st.client)
+        }
+        if side == MLN1_SIDE_SERVER || side == MLN1_SIDE_BOTH {
+            ln_side_reset(mut st.server)
+        }
+        return true
+    }
+    false
+}
+
+priv fn ln_drain_rx_in(mut st: LossyNetState, diag_ring_addr: u64) -> u32 needs { sys.SysC } {
+    let addr: u64 = st.rx_ring_addr
+    let rlen: u64 = st.rx_ring_len
+    if !bn_ring_valid(addr, rlen) {
+        return 0u32
+    }
+    let applied: u32 = 0u32
+    let steps: u32 = 0u32
+    let buf: [u8; 1224] = [0u8; 1224]
+    let empty: [u8; 0] = []
+    while steps < LOSSY_MAX_RX_DRAIN_PER_CALL {
+        let peek: i64 = dual_ring_peek_len(addr)
+        if peek == DUAL_RING_EMPTY {
+            break
+        }
+        if peek < 0i64 {
+            if diag_ring_addr != 0u64 {
+                let _d: bool = dual_ring_diag_push(
+                    diag_ring_addr,
+                    DIAG_SEV_WARN,
+                    DIAG_NO_MOD_SLOT,
+                    "LOSSY_NET_RX_RING_CORRUPT",
+                    "corrupt header or record framing in marrow.lossy_net_rx_ring",
+                )
+            }
+            break
+        }
+        let rec_len: u64 = peek.to_u64()
+        if rec_len <= MLN1_MAX_REC_BYTES {
+            let got: i64 = dual_ring_pop(addr, mut buf[0u64..rec_len])
+            if got == peek && rt_lossy_net_apply_rx_record(mut st, buf[0u64..rec_len]) {
+                applied += 1u32
+            }
+        } else {
+            let _skip: i64 = dual_ring_pop(addr, mut empty)
+        }
+        steps += 1u32
+    }
+    applied
+}
+
+priv fn ln_ensure_box(mut b: HostBridge) -> std.Box<LossyNetState> {
+    if std.mem.take<Option<std.Box<LossyNetState>>>(mut b.lossy_net) is .Some(bx) {
+        return move bx
+    }
+    std.Box.new<LossyNetState>(rt_lossy_net_state_new())
+}
+
+/// Refreshes cached `MLN1` ring descriptors when `marrow_set_config` updates either lossy-net key.
+pub fn rt_lossy_net_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key != CFG_LOSSY_NET_TX_RING && key != CFG_LOSSY_NET_RX_RING {
+        return
+    }
+    if val.len() == 0u64 && b.lossy_net is .None {
+        return
+    }
+    let bx: std.Box<LossyNetState> = ln_ensure_box(mut b)
+    let sl: [LossyNetState] = std.Box.view_of_mut<LossyNetState>(mut bx)
+    ln_refresh_cfg_in(mut sl[0u64], key, val)
+    b.lossy_net = .Some(move bx)
+}
+
+priv fn ln_refresh_cfg_in(mut st: LossyNetState, key: str, val: str) {
+    if key == CFG_LOSSY_NET_TX_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut st.tx_ring_cfg,
+            mut st.tx_ring_addr,
+            mut st.tx_ring_len,
+        )
+    } else if key == CFG_LOSSY_NET_RX_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut st.rx_ring_cfg,
+            mut st.rx_ring_addr,
+            mut st.rx_ring_len,
+        )
+    }
+}
+
+/// Drains `marrow.lossy_net_rx_ring` when allocated and bound (zero-alloc when unused).
+pub fn rt_drain_lossy_net_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u32
+    }
+    let .Some(bx) = std.mem.take<Option<std.Box<LossyNetState>>>(mut b.lossy_net) else {
+        return 0u32
+    }
+    let diag: u64 = b.diag_ring_addr
+    let sl: [LossyNetState] = std.Box.view_of_mut<LossyNetState>(mut bx)
+    let n: u32 = if sl[0u64].rx_ring_addr != 0u64 {
+        ln_drain_rx_in(mut sl[0u64], diag)
+    } else {
+        0u32
+    }
+    b.lossy_net = .Some(move bx)
+    n
+}
+
+/// Clears queued lossy frames and peer transport snapshots on world change while keeping bound rings.
+pub fn rt_lossy_net_reset_world(mut b: HostBridge) {
+    let .Some(bx) = std.mem.take<Option<std.Box<LossyNetState>>>(mut b.lossy_net) else {
+        return
+    }
+    let sl: [LossyNetState] = std.Box.view_of_mut<LossyNetState>(mut bx)
+    ln_side_reset(mut sl[0u64].client)
+    ln_side_reset(mut sl[0u64].server)
+    b.lossy_net = .Some(move bx)
+}
+
+/// Releases the boxed `LossyNetState` and clears ring bindings during runtime shutdown.
+pub fn rt_lossy_net_reset_shutdown(mut b: HostBridge) {
+    b.lossy_net = .None
+}
+
+priv fn ln_push_tx_send(st: LossyNetState, side: u8, peer_id: u32, channel: u64, payload: [u8]) -> bool needs { sys.SysC } {
+    let plen: u64 = payload.len()
+    if plen > marrow.NET_LOSSY_MAX_PAYLOAD_BYTES
+        || marrow.is_reserved_bulk_channel_hash(channel)
+        || marrow.is_reserved_lossy_channel_hash(channel)
+    {
+        return false
+    }
+    let tr: u8 = if side == MLN1_SIDE_SERVER {
+        ln_side_get_transport(st.server, peer_id)
+    } else {
+        ln_side_get_transport(st.client, 0u32)
+    }
+    if tr == marrow.NET_TRANSPORT_NONE {
+        return false
+    }
+    let total: u64 = MLN1_DATA_HDR_BYTES + plen
+    if !bn_ring_has_space(st.tx_ring_addr, st.tx_ring_len, total, 0u64) {
+        return false
+    }
+    let hdr: [u8; 24] = [0u8; 24]
+    ln_put_hdr(mut hdr, MLN1_TX_SEND, side, 0u8)
+    wire.put_u32_le(mut hdr, 8u64, peer_id)
+    wire.put_u32_le(mut hdr, 12u64, plen.to_u32())
+    wire.put_u64_le(mut hdr, 16u64, channel)
+    let empty: [u8; 0] = []
+    dual_ring_push_parts(st.tx_ring_addr, hdr, payload, empty)
+}
+
+priv fn ln_validate_req(op: u32, in_bytes: [u8], out_cap: u32) -> i32 {
+    if op == marrow.OP_NET_SEND_LOSSY_SERVER {
+        if in_bytes.len() < marrow.LOSSY_SEND_SERVER_HDR_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let plen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if in_bytes.len() != marrow.LOSSY_SEND_SERVER_HDR_BYTES + plen { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_SEND_LOSSY_PLAYER {
+        if in_bytes.len() < marrow.LOSSY_SEND_PLAYER_HDR_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let plen: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        if in_bytes.len() != marrow.LOSSY_SEND_PLAYER_HDR_BYTES + plen { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_RECV_LOSSY {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let max_u32: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let cap: u64 = if max_u32 < marrow.NET_LOSSY_MAX_PAYLOAD_BYTES { max_u32 } else { marrow.NET_LOSSY_MAX_PAYLOAD_BYTES }
+        if out_cap.to_u64() < marrow.LOSSY_RECV_RESP_HDR_BYTES + cap { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_LOSSY_TRANSPORT {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn ln_dispatch_in(
+    mut st: LossyNetState,
+    diag_ring_addr: u64,
+    side: u8,
+    has_local_sender: bool,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if st.rx_ring_addr != 0u64 {
+        let _dr: u32 = ln_drain_rx_in(mut st, diag_ring_addr)
+    }
+    if op == marrow.OP_NET_SEND_LOSSY_SERVER {
+        if !has_local_sender {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let channel: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let payload: [u8] = in_bytes[marrow.LOSSY_SEND_SERVER_HDR_BYTES..in_bytes.len()]
+        let ok: bool = ln_push_tx_send(st, MLN1_SIDE_CLIENT, 0u32, channel, payload)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_NET_SEND_LOSSY_PLAYER {
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        if player_id == 0u32
+            || player_id == NET_TARGET_TRACKING
+            || player_id == NET_TARGET_SKIP_LOCAL
+            || player_id == NET_TARGET_BROADCAST
+        {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let channel: u64 = wire.get_u64_le(in_bytes, 4u64)
+        let payload: [u8] = in_bytes[marrow.LOSSY_SEND_PLAYER_HDR_BYTES..in_bytes.len()]
+        let ok: bool = ln_push_tx_send(st, MLN1_SIDE_SERVER, player_id, channel, payload)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_NET_RECV_LOSSY {
+        let channel: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_u32: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let cap: u64 = if max_u32 < marrow.NET_LOSSY_MAX_PAYLOAD_BYTES { max_u32 } else { marrow.NET_LOSSY_MAX_PAYLOAD_BYTES }
+        let tmp: [u8; 1200] = [0u8; 1200]
+        let got: Option<(u32, u32)> = if side == MLN1_SIDE_SERVER {
+            ln_side_pop_rx(mut st.server, channel, mut tmp[0u64..cap])
+        } else {
+            ln_side_pop_rx(mut st.client, channel, mut tmp[0u64..cap])
+        }
+        let copy_n: u64 = match got {
+            .Some((_sid, total)) => {
+                let tu: u64 = total.to_u64()
+                if tu < cap { tu } else { cap }
+            },
+            .None => 0u64,
+        }
+        let resp: [u8; 1213] = [0u8; 1213]
+        let .Some(rn) = marrow.encode_lossy_recv_resp_into(mut resp, got, tmp[0u64..copy_n]) else {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..rn])
+    }
+    if op == marrow.OP_NET_LOSSY_TRANSPORT {
+        let peer_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let tr: u8 = if side == MLN1_SIDE_SERVER {
+            ln_side_get_transport(st.server, peer_id)
+        } else {
+            ln_side_get_transport(st.client, peer_id)
+        }
+        return svc_reply_u8(out_ptr, out_cap, tr)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Dispatches `SVC_NET` lossy opcodes (`OP_NET_SEND_LOSSY_SERVER..=OP_NET_LOSSY_TRANSPORT`).
+pub fn svc_dispatch_net_lossy(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let vrc: i32 = ln_validate_req(op, in_bytes, out_cap)
+    if vrc != abi_vtable.SVC_ERR_OK {
+        return vrc
+    }
+    let bx_b: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move bx_b)
+    let sl_b: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx_b)
+    let side: u8 = ln_active_side(sl_b[0u64])
+    if op == marrow.OP_NET_SEND_LOSSY_PLAYER && side != MLN1_SIDE_SERVER {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_NET_SEND_LOSSY_SERVER && side != MLN1_SIDE_CLIENT {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let in_sim: bool = sl_b[0u64].sim_cmd_mode != SIM_CMD_LIVE
+    if in_sim {
+        if op == marrow.OP_NET_SEND_LOSSY_SERVER || op == marrow.OP_NET_SEND_LOSSY_PLAYER {
+            rt_sim_sink_note_suppressed(sl_b[0u64].sim_sink_handle)
+        }
+    }
+    if in_sim || sl_b[0u64].lossy_net is .None {
+        if op == marrow.OP_NET_SEND_LOSSY_SERVER || op == marrow.OP_NET_SEND_LOSSY_PLAYER {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if op == marrow.OP_NET_RECV_LOSSY {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        return svc_reply_u8(out_ptr, out_cap, marrow.NET_TRANSPORT_NONE)
+    }
+    let has_local_sender: bool = sl_b[0u64].is_headless_sim || rt_net_local_sender_id(sl_b[0u64]) != 0u32
+    let diag: u64 = sl_b[0u64].diag_ring_addr
+    let .Some(bx) = std.mem.take<Option<std.Box<LossyNetState>>>(mut sl_b[0u64].lossy_net) else {
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    let sl: [LossyNetState] = std.Box.view_of_mut<LossyNetState>(mut bx)
+    let rc: i32 = ln_dispatch_in(mut sl[0u64], diag, side, has_local_sender, op, in_bytes, out_ptr, out_cap)
+    sl_b[0u64].lossy_net = .Some(move bx)
+    rc
+}

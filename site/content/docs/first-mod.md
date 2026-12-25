@@ -97,7 +97,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 | `marrow.Core` | Always granted | Tick/dt, version, logging, config reads, event context, background jobs (`has_jobs: true`), server-only `terrain_preview_config` (`terrain_preview: true`, `.Gen`) |
 | `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), logical actions (`action_down`, `action_raw_down`, `action_just_pressed`), `view_angles`, `screen_mouse_event`, pointer, scroll, typed chars |
 | `marrow.Assets` | `.Assets` | Read-only packaged asset slices, localization lookups, existence probes |
-| `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) and paced, cancellable `marrow:bulk` transfers (`bulk_*`, `peer_has_channel`, `link_stats`, `bulk_policy`, `share_allowed`) |
+| `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) paced, cancellable `marrow:bulk` transfers (`bulk_*`, `peer_has_channel`, `link_stats`, `bulk_policy`, `share_allowed`), and optional encrypted lossy `marrow:udp` datagrams with TCP fallback (`send_lossy_server`, `send_lossy_player`, `recv_lossy`, `lossy_transport`) |
 | `marrow.Admin` | `.Host` | Server commands (`exec_cmd`), weather, time, broadcast chat |
 | `marrow.Ui` | `.Hud` | 2D HUD surfaces, glyph runs, 3D entity previews (`entity`), 9-slice sprites, slots, inputs, tooltips, semantic UI tree, open screen, clipboard, `send_chat`, `server_address`, player tab list, `sign_editor`, `book_editor`, container screen introspection (`menu_screen_info`, `menu_slot_meta`, `menu_title`, `menu_title_key`, `set_screen_menu_meta`), `sprite_ex`, `hud_phase_context`, `hud_bars`, `set_hud_suppress`, `set_hud_inset`, `play_client_sound`, `add_client_message` |
 | `marrow.Gpu` | `.Render` | FOV, camera pose/state and overrides (`camera_state`, `set_smooth_camera_override`, `set_hand_hidden`, `set_block_outline_hidden`), in-world 3D items and text (`world_item_draw`, `world_text_draw`), per-frame additive entity pose offsets (`entity_pose_offset`), meshes, instanced draws, persistent LOD terrain (`lod_upsert`/`lod_remove`/`lod_set_visible`/`lod_clear`), `memory_info`, far-clip/atmosphere/fog/cloud controls (`set_far_plane`/`atmosphere_info`/`set_fog_override`/`set_cloud_range`), `rendered_sections`, lines, beams, particles, textures |
@@ -114,7 +114,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 355 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 359 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

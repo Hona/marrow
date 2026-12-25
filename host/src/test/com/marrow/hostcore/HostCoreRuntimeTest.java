@@ -78,6 +78,7 @@ public final class HostCoreRuntimeTest {
             testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(tmp);
             testIssue359LodBridgeCodecRingsAndProps(tmp);
             testIssue369BulkNetSchedulerAndPolicy(tmp);
+            testIssue452LossyNetUdpAndFallback(tmp);
             testIssue362BlockAppearanceCodecAndGating(tmp);
             testIssue361ChunkSnapshotCodecAndIngestFlags();
             testIssue360AtmosphereMrs2AndSeamMask(tmp);
@@ -8287,6 +8288,435 @@ public final class HostCoreRuntimeTest {
                 rt.shutdown();
             }
         }
+    }
+
+    private static void awaitCondition(java.util.function.BooleanSupplier cond, long timeoutMs, String label)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        while (!cond.getAsBoolean()) {
+            if (System.nanoTime() >= deadline) {
+                throw new AssertionError("Timed out waiting for: " + label);
+            }
+            Thread.sleep(5L);
+        }
+    }
+
+    private static int countMarrowUdpThreads() {
+        int n = 0;
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (t != null && t.isAlive() && t.getName().startsWith("marrow-udp-")) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void testIssue452LossyNetUdpAndFallback(Path tmp) throws Exception {
+        checkEq(0xFCFF118FD76C8DA1L, HostAbi.ABI_SCHEMA_HASH, "i452: ABI_SCHEMA_HASH preserved");
+        checkEq(0x314E_4C4D, LossyNetTransport.MLN1_MAGIC, "i452: MLN1 magic");
+        checkEq(0x3143_554D, LossyNetTransport.MUC1_MAGIC, "i452: MUC1 magic");
+        checkEq(0x3144_554D, LossyNetTransport.MUD1_MAGIC, "i452: MUD1 magic");
+        checkEq("marrow:udp", LossyNetTransport.CHANNEL, "i452: channel name");
+        checkEq(1200, LossyNetTransport.MAX_PAYLOAD_BYTES, "i452: max payload 1200 B");
+        checkEq(1249, LossyNetTransport.MAX_WIRE_BYTES, "i452: max wire 1249 B");
+        checkEq(512L * 1024L, HostCoreRuntime.LOSSY_NET_RING_CAPACITY, "i452: 512 KiB ring cap");
+        check(McntDefs.DEFAULT_CHANNELS.contains(LossyNetTransport.CHANNEL), "i452: marrow:udp in DEFAULT_CHANNELS");
+
+        int baseThreads = countMarrowUdpThreads();
+
+        // 1. HostCoreRuntime: off by default, lazy rings, known properties (no IGNORED_PROPERTY), anti-spoofing.
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i452-rt"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(!rt.isLossyNetAllocated(), "i452: lossy rings are lazy");
+            check(!LossyNetTransport.Policy.defaults().udpEnabled(), "i452: UDP off by default");
+            checkEq(0, LossyNetTransport.Policy.defaults().port(), "i452: default port 0");
+
+            java.util.Properties props = new java.util.Properties();
+            props.setProperty("marrow.net.udp.port", "24454");
+            props.setProperty("marrow.net.udp.bind", "127.0.0.1");
+            props.setProperty("marrow.net.udp.host", "voice.example.com");
+            props.setProperty("marrow.net.udp.player_pps", "120");
+            props.setProperty("marrow.net.udp.player_kbps", "64");
+            props.setProperty("marrow.net.udp.server_pps", "5000");
+            props.setProperty("marrow.net.udp.server_kbps", "2048");
+            props.setProperty("marrow.net.udp.prot_typo", "24454");
+            rt.forwardSystemProperties(props);
+            int ignored = 0;
+            boolean sawTypo = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("IGNORED_PROPERTY".equals(e.code())) {
+                    ignored++;
+                    if (e.message().contains("prot_typo")) {
+                        sawTypo = true;
+                    }
+                }
+            }
+            checkEq(1, ignored, "i452: only typo triggers IGNORED_PROPERTY");
+            check(sawTypo, "i452: typo property flagged");
+            LossyNetTransport.Policy pol = rt.lossyNetPolicy();
+            check(pol.udpEnabled() && pol.port() == 24454, "i452: port parsed");
+            checkEq("127.0.0.1", pol.bindHost(), "i452: bind parsed");
+            checkEq("voice.example.com", pol.advertiseHost(), "i452: host parsed");
+            checkEq(120, pol.playerPps(), "i452: player_pps parsed");
+            checkEq(64L * 1024L, pol.playerBps(), "i452: player_kbps parsed");
+            checkEq(5000, pol.serverPps(), "i452: server_pps parsed");
+            checkEq(2048L * 1024L, pol.serverBps(), "i452: server_kbps parsed");
+
+            // Invalid port fails closed (disabled); invalid host ignored.
+            java.util.Properties badProps = new java.util.Properties();
+            badProps.setProperty("marrow.net.udp.port", "99999");
+            badProps.setProperty("marrow.net.udp.host", "bad host/evil");
+            LossyNetTransport.Policy badPol = LossyNetTransport.Policy.fromProperties(badProps, null);
+            check(!badPol.udpEnabled() && badPol.port() == 0, "i452: invalid port fails closed");
+            checkEq("", badPol.advertiseHost(), "i452: invalid host rejected");
+
+            // SSRF / unsafe advertise target guard.
+            java.net.InetAddress pubIp = java.net.InetAddress.getByName("93.184.216.34");
+            java.net.InetAddress loopIp = java.net.InetAddress.getByName("127.0.0.1");
+            java.net.InetAddress lanIp = java.net.InetAddress.getByName("192.168.1.10");
+            java.net.InetAddress linkIp = java.net.InetAddress.getByName("169.254.169.254");
+            java.net.InetAddress mcastIp = java.net.InetAddress.getByName("224.0.0.1");
+            java.net.InetAddress bcastIp = java.net.InetAddress.getByName("255.255.255.255");
+            java.net.InetAddress anyIp = java.net.InetAddress.getByName("0.0.0.0");
+            check(!LossyNetTransport.isAllowedTarget(anyIp, loopIp, false), "i452: wildcard rejected");
+            check(!LossyNetTransport.isAllowedTarget(mcastIp, loopIp, false), "i452: multicast rejected");
+            check(!LossyNetTransport.isAllowedTarget(bcastIp, loopIp, false), "i452: broadcast rejected");
+            check(!LossyNetTransport.isAllowedTarget(loopIp, pubIp, true), "i452: public->loopback rejected");
+            check(!LossyNetTransport.isAllowedTarget(linkIp, pubIp, true), "i452: public->link-local rejected");
+            check(!LossyNetTransport.isAllowedTarget(lanIp, pubIp, true), "i452: public->LAN rejected");
+            check(LossyNetTransport.isAllowedTarget(loopIp, loopIp, true), "i452: loopback->loopback allowed");
+            check(LossyNetTransport.isAllowedTarget(pubIp, pubIp, true), "i452: public->public allowed");
+
+            // Anti-spoofing on marrow:udp.
+            check(!rt.registerNetChannel(LossyNetTransport.CHANNEL), "i452: cannot register marrow:udp");
+            check(!rt.isNetChannelAllowed(LossyNetTransport.CHANNEL), "i452: marrow:udp not a raw mod channel");
+            check(!rt.decodeAndEnqueueRemotePayload(false, 1L, LossyNetTransport.CHANNEL, new byte[] { 1 }),
+                "i452: direct marrow:udp rejected");
+            byte[] spoofRaw = HostCoreRuntime.encodeMarrowRawFrame(LossyNetTransport.CHANNEL_HASH, 1, new byte[] { 1, 2 });
+            check(!rt.decodeAndEnqueueRemotePayload(false, 1L, HostCoreRuntime.CHANNEL_MARROW_RAW, spoofRaw),
+                "i452: spoofed marrow:udp hash in marrow:raw rejected");
+
+            // Lazy ring round-trip + clearLossyNetRings emits MLN1_RX_RESET.
+            rt.ensureLossyNetRings();
+            check(rt.isLossyNetAllocated(), "i452: rings allocated");
+            byte[] scratch = new byte[LossyNetTransport.MAX_MLN1_RECORD_BYTES];
+            checkEq(-1, rt.pollLossyNetTx(scratch), "i452: empty tx returns -1");
+            long ep0 = rt.lossyNetResetEpoch();
+            rt.clearLossyNetRings();
+            checkEq(ep0 + 1L, rt.lossyNetResetEpoch(), "i452: reset epoch bumped");
+            DualSpscRing rx = DualSpscRing.attach(rt.lossyNetRxRing());
+            byte[] rst = rx.tryPop();
+            check(rst != null && rst.length == 8 && rst[5] == LossyNetTransport.MLN1_RX_RESET,
+                "i452: clear emits MLN1_RX_RESET");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 2. 256-bit ReplayWindow edge cases (duplicate, out-of-order, word boundary, 256-bit eviction, big jump).
+        {
+            LossyNetTransport.ReplayWindow rw = new LossyNetTransport.ReplayWindow();
+            check(!rw.canAccept(0L) && !rw.canAccept(-1L) && !rw.canAccept(LossyNetTransport.MAX_SEQ + 1L),
+                "i452: replay rejects 0/neg/over-max");
+            check(rw.accept(1L) && !rw.accept(1L), "i452: seq 1 accepted once");
+            check(rw.accept(65L) && !rw.accept(1L) && rw.accept(2L) && !rw.accept(2L),
+                "i452: cross-word 64-bit shift preserves seq 1 and accepts seq 2");
+            check(rw.accept(129L) && !rw.accept(1L) && !rw.accept(65L), "i452: exact 64-bit shift");
+            check(rw.accept(300L), "i452: advance to 300");
+            check(!rw.canAccept(44L), "i452: diff 256 is too old");
+            check(rw.accept(45L) && !rw.accept(45L), "i452: diff 255 accepted once");
+            check(rw.accept(1000L) && !rw.canAccept(300L) && rw.accept(999L), "i452: big jump clears window");
+        }
+
+        // 3. Default-off server binds NO socket and spawns NO thread; TCP fallback works & drops oldest when full.
+        final long voiceCh = Xxh64.hash("earshot:voice");
+        final java.net.InetAddress loopback = java.net.InetAddress.getByName("127.0.0.1");
+        try (LossyNetTransport offSrv = new LossyNetTransport(true, LossyNetTransport.Policy.defaults(), null);
+             LossyNetTransport offCli = new LossyNetTransport(false, LossyNetTransport.Policy.defaults(), null)) {
+            check(!offSrv.startServerFromPolicy(), "i452: startServerFromPolicy stays off when port=0");
+            check(!offSrv.isSocketOpen() && !offSrv.isWorkerAlive(), "i452: no socket/thread when off");
+            checkEq(baseThreads, countMarrowUdpThreads(), "i452: zero UDP threads when off");
+            offSrv.onPeerReady(10, false);
+            offCli.onPeerReady(0, false);
+            checkEq(LossyNetTransport.TRANSPORT_TCP, offSrv.transportFor(10), "i452: server TCP fallback");
+            checkEq(LossyNetTransport.TRANSPORT_TCP, offCli.transportFor(0), "i452: client TCP fallback");
+            checkEq(LossyNetTransport.TRANSPORT_NONE, offSrv.transportFor(999), "i452: unknown peer NONE");
+
+            // Oversized and reserved rejected.
+            check(!offSrv.sendLossy(10, voiceCh, new byte[1201], 0, 1201), "i452: 1201 B rejected");
+            check(!offSrv.sendLossy(10, LossyNetTransport.CHANNEL_HASH, new byte[1], 0, 1), "i452: reserved rejected");
+
+            // Fill TCP fallback queue past 32 while unwritable -> oldest 8 dropped, newest 32 kept.
+            for (int i = 0; i < LossyNetTransport.MAX_TCP_FALLBACK_QUEUE_PER_PEER + 8; i++) {
+                check(offSrv.sendLossy(10, voiceCh, new byte[] { (byte) i }, 0, 1), "i452: enqueue fallback " + i);
+            }
+            checkEq(8L, offSrv.stats().droppedFallbackFull(), "i452: 8 oldest fallback frames dropped");
+            checkEq(0, offSrv.drainTcpOutbound(pid -> false, (pid, f) -> true), "i452: unwritable holds queue");
+            List<byte[]> delivered = new ArrayList<>();
+            int drained = offSrv.drainTcpOutbound(pid -> true, (pid, f) -> {
+                offCli.onInboundTcp(0, f, false, loopback);
+                return true;
+            });
+            checkEq(LossyNetTransport.MAX_TCP_FALLBACK_QUEUE_PER_PEER, drained, "i452: drained 32 fallback frames");
+            offCli.flushRx((rec, len, isData) -> {
+                if (isData) {
+                    delivered.add(Arrays.copyOfRange(rec, LossyNetTransport.MLN1_DATA_HDR_BYTES, len));
+                }
+                return true;
+            });
+            checkEq(32, delivered.size(), "i452: client received 32 fallback frames");
+            checkEq(8, delivered.get(0)[0] & 0xFF, "i452: oldest surviving frame is #8");
+            checkEq(39, delivered.get(31)[0] & 0xFF, "i452: newest surviving frame is #39");
+        }
+
+        // 4. Real loopback UDP (ephemeral port): auth, encrypt/decrypt, tamper, replay, wrong session,
+        //    oversized, NAT rebind, keepalive timeout -> TCP fallback, rate limit, key wipe, clean shutdown.
+        final java.util.concurrent.atomic.AtomicLong fakeNow = new java.util.concurrent.atomic.AtomicLong(1_000_000_000_000L);
+        final LossyNetTransport.Timings timings = new LossyNetTransport.Timings(
+            50_000_000L, 200_000_000L, 1_000_000_000L, 3_000_000_000L
+        );
+        final LossyNetTransport.Policy srvPol = new LossyNetTransport.Policy(
+            0, "127.0.0.1", "", 200, 256L * 1024L, 2000, 2048L * 1024L
+        );
+        LossyNetTransport.WipeableKey srvKeyRef;
+        LossyNetTransport.WipeableKey cliKeyRef;
+        LossyNetTransport srv = new LossyNetTransport(true, srvPol, timings, fakeNow::get, null);
+        LossyNetTransport cli = new LossyNetTransport(false, srvPol, timings, fakeNow::get, null);
+        try {
+            int udpPort = srv.startServer("127.0.0.1", 0);
+            check(udpPort > 0 && srv.isSocketOpen() && srv.isWorkerAlive(), "i452: ephemeral UDP server started");
+
+            // Memory-local peer (singleplayer/LAN host) never gets a UDP offer.
+            srv.onPeerReady(1, true);
+            checkEq(0, srv.drainTcpOutbound(pid -> true, (pid, f) -> true), "i452: memory peer gets no UDP offer");
+            checkEq(LossyNetTransport.TRANSPORT_TCP, srv.transportFor(1), "i452: memory peer stays TCP");
+
+            // Remote player 42 joins -> receives MUC1_OFFER with fresh session_id + 256-bit key.
+            srv.onPeerReady(42, false);
+            cli.onPeerReady(0, false);
+            List<byte[]> offers = new ArrayList<>();
+            checkEq(1, srv.drainTcpOutbound(pid -> true, (pid, f) -> {
+                if (pid == 42) {
+                    offers.add(f.clone());
+                }
+                return true;
+            }), "i452: server emits MUC1_OFFER");
+            byte[] offer = offers.get(0);
+            checkEq(LossyNetTransport.MUC1_OFFER_FIXED_BYTES, offer.length, "i452: offer len 52 (no adv host)");
+            long sessionId = Xxh64.le64(offer, 12);
+            byte[] sessionKey = Arrays.copyOfRange(offer, 20, 52);
+            check(sessionId != 0L, "i452: non-zero session_id");
+            // Server must reject a spoofed C2S MUC1_OFFER.
+            long badHdrBefore = srv.stats().droppedBadHeader();
+            srv.onInboundTcp(42, offer, false, loopback);
+            checkEq(badHdrBefore + 1L, srv.stats().droppedBadHeader(), "i452: C2S MUC1_OFFER dropped");
+
+            // Deliver offer to client -> probe PING/PONG promotes both sides to TRANSPORT_UDP.
+            cli.onInboundTcp(0, offer, false, loopback);
+            awaitCondition(
+                () -> srv.transportFor(42) == LossyNetTransport.TRANSPORT_UDP
+                    && cli.transportFor(0) == LossyNetTransport.TRANSPORT_UDP,
+                3000L,
+                "i452: UDP ping/pong handshake"
+            );
+            srvKeyRef = srv.sessionKeyForTest(42);
+            cliKeyRef = cli.sessionKeyForTest(0);
+            check(srvKeyRef != null && !srvKeyRef.isDestroyed(), "i452: server key live");
+            check(cliKeyRef != null && !cliKeyRef.isDestroyed(), "i452: client key live");
+
+            // Bidirectional encrypted UDP payload (including max 1200 B and empty 0 B).
+            byte[] maxVoice = new byte[LossyNetTransport.MAX_PAYLOAD_BYTES];
+            for (int i = 0; i < maxVoice.length; i++) {
+                maxVoice[i] = (byte) ((i * 31 + 7) & 0xFF);
+            }
+            check(cli.sendLossy(0, voiceCh, maxVoice, 0, maxVoice.length), "i452: C2S 1200 B send");
+            check(cli.sendLossy(0, voiceCh, new byte[0], 0, 0), "i452: C2S 0 B send");
+            byte[] s2cMsg = "hello-udp-voice".getBytes(StandardCharsets.UTF_8);
+            check(srv.sendLossy(42, voiceCh, s2cMsg, 0, s2cMsg.length), "i452: S2C send");
+
+            awaitCondition(() -> srv.stats().udpRecvData() >= 2L && cli.stats().udpRecvData() >= 1L,
+                3000L, "i452: bidirectional UDP delivery");
+            List<byte[]> srvRx = new ArrayList<>();
+            List<Byte> srvTr = new ArrayList<>();
+            srv.flushRx((rec, len, isData) -> {
+                if (isData) {
+                    checkEq(LossyNetTransport.TRANSPORT_UDP, rec[7], "i452: MLN1_RX_DATA flagged UDP");
+                    checkEq(42, Xxh64.le32(rec, 8), "i452: authenticated sender 42");
+                    srvRx.add(Arrays.copyOfRange(rec, LossyNetTransport.MLN1_DATA_HDR_BYTES, len));
+                } else if (rec[5] == LossyNetTransport.MLN1_RX_TRANSPORT && Xxh64.le32(rec, 8) == 42) {
+                    srvTr.add(Byte.valueOf(rec[12]));
+                }
+                return true;
+            });
+            check(srvTr.contains(Byte.valueOf(LossyNetTransport.TRANSPORT_UDP)), "i452: MLN1 UDP transport emitted");
+            checkEq(2, srvRx.size(), "i452: server got 2 UDP frames");
+            check(Arrays.equals(maxVoice, srvRx.get(0)), "i452: 1200 B payload decrypted intact");
+            checkEq(0, srvRx.get(1).length, "i452: 0 B payload decrypted intact");
+
+            List<byte[]> cliRx = new ArrayList<>();
+            cli.flushRx((rec, len, isData) -> {
+                if (isData) {
+                    cliRx.add(Arrays.copyOfRange(rec, LossyNetTransport.MLN1_DATA_HDR_BYTES, len));
+                }
+                return true;
+            });
+            checkEq(1, cliRx.size(), "i452: client got 1 UDP frame");
+            check(Arrays.equals(s2cMsg, cliRx.get(0)), "i452: S2C payload decrypted intact");
+
+            // Confirm ciphertext on the wire does not contain plaintext.
+            byte[] wireSample = LossyNetTransport.sealMud1ForTest(
+                sessionKey, LossyNetTransport.DIR_C2S, sessionId, 500L,
+                LossyNetTransport.PKT_DATA, voiceCh, "SECRET_VOICE_FRAME".getBytes(StandardCharsets.UTF_8));
+            String wireLatin = new String(wireSample, StandardCharsets.ISO_8859_1);
+            check(!wireLatin.contains("SECRET_VOICE_FRAME"), "i452: payload is encrypted on wire");
+
+            // Adversarial raw UDP packets: wrong session, wrong dir, oversized, tampered body, tampered tag,
+            // forged huge seq (must NOT advance replay window or rebind NAT!), replay, and NAT rebind.
+            java.net.InetSocketAddress srvAddr = new java.net.InetSocketAddress(loopback, udpPort);
+            java.net.InetSocketAddress origCliAddr = srv.sessionRemoteAddrForTest(42);
+            try (java.net.DatagramSocket attacker = new java.net.DatagramSocket(0, loopback);
+                 java.net.DatagramSocket rebound = new java.net.DatagramSocket(0, loopback)) {
+                // Wrong session ID.
+                byte[] wrongSid = LossyNetTransport.sealMud1ForTest(
+                    sessionKey, LossyNetTransport.DIR_C2S, sessionId ^ 0x1234L, 501L,
+                    LossyNetTransport.PKT_DATA, voiceCh, new byte[] { 1 });
+                attacker.send(new java.net.DatagramPacket(wrongSid, wrongSid.length, srvAddr));
+
+                // Wrong direction bit (S2C sent to server).
+                byte[] wrongDir = LossyNetTransport.sealMud1ForTest(
+                    sessionKey, LossyNetTransport.DIR_S2C, sessionId, 502L,
+                    LossyNetTransport.PKT_DATA, voiceCh, new byte[] { 1 });
+                attacker.send(new java.net.DatagramPacket(wrongDir, wrongDir.length, srvAddr));
+
+                // Oversized (1250 B > 1249 B) and undersized (10 B < 49 B).
+                byte[] huge = new byte[LossyNetTransport.MAX_WIRE_BYTES + 1];
+                attacker.send(new java.net.DatagramPacket(huge, huge.length, srvAddr));
+                byte[] tiny = new byte[10];
+                attacker.send(new java.net.DatagramPacket(tiny, tiny.length, srvAddr));
+
+                // Tampered ciphertext and tampered tag (with huge seq 999_999 to try poisoning replay window).
+                byte[] tamperCt = wireSample.clone();
+                tamperCt[LossyNetTransport.MUD1_HDR_BYTES + 2] ^= 0x01;
+                attacker.send(new java.net.DatagramPacket(tamperCt, tamperCt.length, srvAddr));
+
+                byte[] forgedHighSeq = LossyNetTransport.sealMud1ForTest(
+                    sessionKey, LossyNetTransport.DIR_C2S, sessionId, 999_999L,
+                    LossyNetTransport.PKT_DATA, voiceCh, new byte[] { 9 });
+                forgedHighSeq[forgedHighSeq.length - 1] ^= (byte) 0x80;
+                attacker.send(new java.net.DatagramPacket(forgedHighSeq, forgedHighSeq.length, srvAddr));
+
+                awaitCondition(() -> {
+                    LossyNetTransport.Stats st = srv.stats();
+                    return st.droppedUnknownSession() >= 1L
+                        && st.droppedBadHeader() >= badHdrBefore + 2L
+                        && st.droppedBadSize() >= 2L
+                        && st.droppedAuthFail() >= 2L;
+                }, 3000L, "i452: adversarial packets dropped");
+                checkEq(origCliAddr, srv.sessionRemoteAddrForTest(42),
+                    "i452: unauthenticated packet did NOT rebind NAT");
+                checkEq(2L, srv.stats().udpRecvData(), "i452: zero adversarial packets delivered");
+
+                // Freshly authenticated packet (seq 500) from a new port succeeds (proving forged seq 999_999
+                // did NOT poison the replay window) and rebinds NAT; replaying seq 500 is dropped!
+                rebound.send(new java.net.DatagramPacket(wireSample, wireSample.length, srvAddr));
+                awaitCondition(() -> srv.stats().udpRecvData() >= 3L, 3000L, "i452: NAT rebind packet accepted");
+                checkEq(rebound.getLocalPort(), srv.sessionRemoteAddrForTest(42).getPort(),
+                    "i452: NAT rebound to new authenticated port");
+                checkEq(1L, srv.stats().natRebinds(), "i452: natRebinds == 1");
+
+                // Replay seq 500 -> dropped.
+                rebound.send(new java.net.DatagramPacket(wireSample, wireSample.length, srvAddr));
+                awaitCondition(() -> srv.stats().droppedReplay() >= 1L, 3000L, "i452: replay dropped");
+
+                // Older in-window authenticated packet (seq 499) from attacker port is delivered,
+                // but does NOT revert NAT back to the older port.
+                byte[] olderOk = LossyNetTransport.sealMud1ForTest(
+                    sessionKey, LossyNetTransport.DIR_C2S, sessionId, 499L,
+                    LossyNetTransport.PKT_DATA, voiceCh, new byte[] { 7 });
+                attacker.send(new java.net.DatagramPacket(olderOk, olderOk.length, srvAddr));
+                awaitCondition(() -> srv.stats().udpRecvData() >= 4L, 3000L, "i452: in-window OOO accepted");
+                checkEq(rebound.getLocalPort(), srv.sessionRemoteAddrForTest(42).getPort(),
+                    "i452: older in-window packet did not revert NAT");
+
+                // Server S2C packet now routes to the rebound socket.
+                rebound.setSoTimeout(2000);
+                check(srv.sendLossy(42, voiceCh, new byte[] { 0x55 }, 0, 1), "i452: S2C after rebind");
+                byte[] rbBuf = new byte[256];
+                java.net.DatagramPacket rbPkt = new java.net.DatagramPacket(rbBuf, rbBuf.length);
+                rebound.receive(rbPkt);
+                check(rbPkt.getLength() >= LossyNetTransport.MIN_WIRE_BYTES, "i452: rebound socket received S2C");
+            }
+
+            // Keepalive timeout -> automatic fallback to TCP!
+            // Advance fake clock by 4 s (> 3 s timeout).
+            fakeNow.addAndGet(4_000_000_000L);
+            srv.tick();
+            checkEq(LossyNetTransport.TRANSPORT_TCP, srv.transportFor(42), "i452: server fell back to TCP on timeout");
+            check(srv.sendLossy(42, voiceCh, "after-timeout".getBytes(StandardCharsets.UTF_8), 0, 13),
+                "i452: sendLossy after timeout accepted via TCP fallback");
+            List<byte[]> fbFrames = new ArrayList<>();
+            checkEq(1, srv.drainTcpOutbound(pid -> true, (pid, f) -> {
+                fbFrames.add(f);
+                return true;
+            }), "i452: timed-out frame drained on TCP fallback");
+            checkEq(LossyNetTransport.MUC1_DATA, fbFrames.get(0)[5] & 0xFF, "i452: fallback is MUC1_DATA");
+
+            // Disconnect wipes server session key immediately.
+            srv.onPeerDisconnect(42);
+            check(srvKeyRef.isZeroed(), "i452: server session key zeroed on disconnect");
+            checkEq(0, srv.activeSessionCount(), "i452: zero active server sessions after disconnect");
+            Arrays.fill(sessionKey, (byte) 0);
+        } finally {
+            cli.close();
+            srv.close();
+        }
+        check(cliKeyRef.isZeroed(), "i452: client session key zeroed on close");
+        check(!srv.isSocketOpen() && !srv.isWorkerAlive(), "i452: server socket/thread closed");
+        check(!cli.isSocketOpen() && !cli.isWorkerAlive(), "i452: client socket/thread closed");
+
+        // 5. Rate limiting (per-player inbound UDP and outbound sendLossy).
+        final java.util.concurrent.atomic.AtomicLong rlNow = new java.util.concurrent.atomic.AtomicLong(5_000_000_000L);
+        LossyNetTransport.Policy rlPol = new LossyNetTransport.Policy(0, "127.0.0.1", "", 4, 64L * 1024L, 100, 1024L * 1024L);
+        try (LossyNetTransport rlSrv = new LossyNetTransport(true, rlPol, timings, rlNow::get, null)) {
+            int port = rlSrv.startServer("127.0.0.1", 0);
+            rlSrv.onPeerReady(7, false);
+            List<byte[]> offers = new ArrayList<>();
+            rlSrv.drainTcpOutbound(pid -> true, (pid, f) -> { offers.add(f); return true; });
+            byte[] offer = offers.get(0);
+            long sid = Xxh64.le64(offer, 12);
+            byte[] key = Arrays.copyOfRange(offer, 20, 52);
+            try (java.net.DatagramSocket sock = new java.net.DatagramSocket(0, loopback)) {
+                java.net.InetSocketAddress dst = new java.net.InetSocketAddress(loopback, port);
+                byte[] ping = LossyNetTransport.sealMud1ForTest(key, LossyNetTransport.DIR_C2S, sid, 1L,
+                    LossyNetTransport.PKT_PING, 0xCAFEBABEL, null);
+                sock.send(new java.net.DatagramPacket(ping, ping.length, dst));
+                awaitCondition(() -> rlSrv.transportFor(7) == LossyNetTransport.TRANSPORT_UDP, 3000L, "i452: rl ping");
+                // Send 10 authenticated data packets with frozen clock; only 4 may pass (player_pps = 4).
+                for (int i = 0; i < 10; i++) {
+                    byte[] pkt = LossyNetTransport.sealMud1ForTest(key, LossyNetTransport.DIR_C2S, sid, 2L + i,
+                        LossyNetTransport.PKT_DATA, voiceCh, new byte[] { (byte) i });
+                    sock.send(new java.net.DatagramPacket(pkt, pkt.length, dst));
+                }
+                awaitCondition(() -> rlSrv.stats().udpRecvData() + rlSrv.stats().droppedRateLimit() >= 10L,
+                    3000L, "i452: rl burst processed");
+                checkEq(4L, rlSrv.stats().udpRecvData(), "i452: rl allowed exactly 4 packets");
+                checkEq(6L, rlSrv.stats().droppedRateLimit(), "i452: rl dropped 6 excess packets");
+
+                // Outbound rate limit also caps at 4 packets with frozen clock.
+                int accepted = 0;
+                for (int i = 0; i < 8; i++) {
+                    if (rlSrv.sendLossy(7, voiceCh, new byte[] { (byte) i }, 0, 1)) {
+                        accepted++;
+                    }
+                }
+                checkEq(4, accepted, "i452: outbound rl allowed exactly 4 packets");
+            } finally {
+                Arrays.fill(key, (byte) 0);
+            }
+        }
+
+        // Zero leaked UDP worker threads after all transports close.
+        awaitCondition(() -> countMarrowUdpThreads() == baseThreads, 2000L, "i452: zero leaked UDP threads");
     }
 
     private static void testIssue369BulkNetSchedulerAndPolicy(Path tmp) throws Exception {

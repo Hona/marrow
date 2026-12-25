@@ -2107,6 +2107,56 @@ pub layer BmodNetLayer(ctx: VtableCallCtx): Net needs { VtableInvoker } {
         wire.put_i32_le(mut req, 12u64, cz)
         bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SHARE_ALLOWED, req)
     }
+    fn send_lossy_server(channel: u64, payload: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return false
+        }
+        if payload.len() > NET_LOSSY_MAX_PAYLOAD_BYTES {
+            return false
+        }
+        let req: [u8; 1212] = [0u8; 1212]
+        let .Some(n) = encode_lossy_send_server_req(mut req, channel, payload) else {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SEND_LOSSY_SERVER, req[0u64..n])
+    }
+    fn send_lossy_player(player_id: u32, channel: u64, payload: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return false
+        }
+        if payload.len() > NET_LOSSY_MAX_PAYLOAD_BYTES {
+            return false
+        }
+        let req: [u8; 1216] = [0u8; 1216]
+        let .Some(n) = encode_lossy_send_player_req(mut req, player_id, channel, payload) else {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SEND_LOSSY_PLAYER, req[0u64..n])
+    }
+    fn recv_lossy(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return .None
+        }
+        let max_bytes: u64 = if out.len() < NET_LOSSY_MAX_PAYLOAD_BYTES { out.len() } else { NET_LOSSY_MAX_PAYLOAD_BYTES }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, channel)
+        wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+        let need: u64 = LOSSY_RECV_RESP_HDR_BYTES + max_bytes
+        let resp: [u8; 1213] = [0u8; 1213]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_RECV_LOSSY, req, mut resp[0u64..need]) else {
+            return .None
+        }
+        bmod_decode_net_recv_slice(resp[0u64..n], mut out)
+    }
+    fn lossy_transport(player_id: u32) -> u8 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return NET_TRANSPORT_NONE
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let tr: u8 = bmod_call_u8(ctx, abi_vtable.SVC_NET, OP_NET_LOSSY_TRANSPORT, req)
+        if is_valid_net_transport(tr) { tr } else { NET_TRANSPORT_NONE }
+    }
 }
 
 priv fn bmod_decode_bulk_event_list(src: [u8], max_out: u64, mut out: [BulkEvent]) -> u32 {

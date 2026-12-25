@@ -1,0 +1,210 @@
+namespace runtime
+
+priv fn lnt_push_transport(rx_addr: u64, side: u8, peer_id: u32, tr: u8) needs { sys.SysC } {
+    let rec: [u8; 16] = [0u8; 16]
+    ln_put_hdr(mut rec, MLN1_RX_TRANSPORT, side, 0u8)
+    wire.put_u32_le(mut rec, 8u64, peer_id)
+    rec[12u64] = tr
+    assert dual_ring_push(rx_addr, rec)
+}
+
+priv fn lnt_push_data(rx_addr: u64, side: u8, sender_id: u32, channel: u64, data: [u8]) needs { sys.SysC } {
+    let hdr: [u8; 24] = [0u8; 24]
+    ln_put_hdr(mut hdr, MLN1_RX_DATA, side, marrow.NET_TRANSPORT_UDP)
+    wire.put_u32_le(mut hdr, 8u64, sender_id)
+    wire.put_u32_le(mut hdr, 12u64, data.len().to_u32())
+    wire.put_u64_le(mut hdr, 16u64, channel)
+    let empty: [u8; 0] = []
+    assert dual_ring_push_parts(rx_addr, hdr, data, empty)
+}
+
+priv fn lnt_push_reset(rx_addr: u64, side: u8) needs { sys.SysC } {
+    let rec: [u8; 8] = [0u8; 8]
+    ln_put_hdr(mut rec, MLN1_RX_RESET, side, 0u8)
+    assert dual_ring_push(rx_addr, rec)
+}
+
+test "issue_452_runtime_lossy_net_side_gating_rings_and_drop_oldest" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let ring_cap: u64 = 128u64 * 1024u64
+        let ring_len: u64 = dual_ring_total_bytes(ring_cap)
+        let tx_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let rx_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        assert tx_addr != 0u64 && rx_addr != 0u64 && frame != 0u64 && arena != 0u64
+        defer RtC.mrt_free(tx_addr)
+        defer RtC.mrt_free(rx_addr)
+        defer RtC.mrt_free(frame)
+        defer RtC.mrt_free(arena)
+        assert dual_ring_init(tx_addr, ring_cap)
+        assert dual_ring_init(rx_addr, ring_cap)
+
+        let slot_a: u32 = BUILTIN_MOD_COUNT
+        let slot_no: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_NET, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+
+        let b0: HostBridge = HostBridge.new()
+        assert b0.lossy_net is .None
+        b0.is_headless_sim = false
+        b0.frame_addr = frame
+        b0.packet_arena_addr = arena
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        let voice: u64 = marrow.channel_hash("earshot:voice")
+        let cursor: u64 = marrow.channel_hash("sketch:cursor")
+        let res_udp: u64 = marrow.channel_hash("marrow:udp")
+        let res_bulk: u64 = marrow.channel_hash("marrow:bulk")
+
+        // Reserved marrow:udp cannot be spoofed through reliable RuntimeHost.send_*.
+        provide { RuntimeHost(bh) } {
+            assert !RtHost.send_to(1u32, res_udp, "x")
+            assert !RtHost.send_all(res_udp, "x")
+            assert !RtHost.send_tracking(0i32, 0i32, 0i32, res_udp, "x")
+            assert !RtHost.send_server(res_udp, "x")
+        }
+
+        let ss_req: [u8; 1212] = [0u8; 1212]
+        let .Some(ss_n) = marrow.encode_lossy_send_server_req(mut ss_req, voice, "hey") else { assert false; return }
+        let sp_req: [u8; 1216] = [0u8; 1216]
+        let .Some(sp_n) = marrow.encode_lossy_send_player_req(mut sp_req, 42u32, voice, "yo") else { assert false; return }
+        let tr_req: [u8; 4] = [0u8; 4]
+        let rv_req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut rv_req, 0u64, voice)
+        wire.put_u32_le(mut rv_req, 8u64, 64u32)
+        let b1: [u8; 1] = [0u8; 1]
+        let rv_out: [u8; 77] = [0u8; 77]
+
+        // Missing .Net cap denied; unbound rings stay lazy and return false/None/NONE.
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_no, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == abi_vtable.SVC_ERR_DENIED
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == 1i32 && b1[0u64] == marrow.NET_TRANSPORT_NONE
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_SERVER, ss_req[0u64..ss_n], mut b1) == 1i32 && b1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut rv_out) == 1i32 && rv_out[0u64] == 0u8
+
+        // Bind MLN1 rings.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].lossy_net is .None
+            rt_lossy_net_refresh_cfg_key(mut sl[0u64], CFG_LOSSY_NET_TX_RING, "${tx_addr}:${ring_len}")
+            rt_lossy_net_refresh_cfg_key(mut sl[0u64], CFG_LOSSY_NET_RX_RING, "${rx_addr}:${ring_len}")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Side gating: client rejects send_lossy_player; server rejects send_lossy_server.
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, sp_req[0u64..sp_n], mut b1) == abi_vtable.SVC_ERR_DENIED
+        bnt_set_side(bh, true)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_SERVER, ss_req[0u64..ss_n], mut b1) == abi_vtable.SVC_ERR_DENIED
+
+        // Malformed args and too-small output buffer fail closed.
+        let bad_short: [u8; 3] = [0u8; 3]
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, bad_short, mut b1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut b1) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Client before joining world (local_player_entity_id == 0) returns false even when TCP ready.
+        lnt_push_transport(rx_addr, MLN1_SIDE_CLIENT, 0u32, marrow.NET_TRANSPORT_TCP)
+        lnt_push_transport(rx_addr, MLN1_SIDE_SERVER, 42u32, marrow.NET_TRANSPORT_UDP)
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == 1i32 && b1[0u64] == marrow.NET_TRANSPORT_TCP
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_SERVER, ss_req[0u64..ss_n], mut b1) == 1i32 && b1[0u64] == 0u8
+
+        // Set local player ID -> client send pushes MLN1_TX_SEND to tx_ring.
+        raw_write_u64(frame + wire.HF_LOCAL_PLAYER_ENTITY, 7u64)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_SERVER, ss_req[0u64..ss_n], mut b1) == 1i32 && b1[0u64] == 1u8
+        let tx_buf: [u8; 1224] = [0u8; 1224]
+        assert dual_ring_pop(tx_addr, mut tx_buf) == 27i64
+        assert wire.get_u32_le(tx_buf, 0u64) == MLN1_MAGIC && tx_buf[4u64] == MLN1_VERSION
+        assert tx_buf[5u64] == MLN1_TX_SEND && tx_buf[6u64] == MLN1_SIDE_CLIENT
+        assert wire.get_u32_le(tx_buf, 8u64) == 0u32 && wire.get_u32_le(tx_buf, 12u64) == 3u32
+        assert wire.get_u64_le(tx_buf, 16u64) == voice && std.bytes.eq(tx_buf[24u64..27u64], "hey")
+
+        // Server side: send_lossy_player to UDP peer 42 succeeds; unknown peer, 0, sentinels, reserved, and 1201 B fail.
+        bnt_set_side(bh, true)
+        wire.put_u32_le(mut tr_req, 0u64, 42u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == 1i32 && b1[0u64] == marrow.NET_TRANSPORT_UDP
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, sp_req[0u64..sp_n], mut b1) == 1i32 && b1[0u64] == 1u8
+        assert dual_ring_pop(tx_addr, mut tx_buf) == 26i64
+        assert tx_buf[6u64] == MLN1_SIDE_SERVER && wire.get_u32_le(tx_buf, 8u64) == 42u32
+
+        let bad_pids: [u32; 5] = [0u32, 99u32, NET_TARGET_TRACKING, NET_TARGET_SKIP_LOCAL, NET_TARGET_BROADCAST]
+        let pi: u64 = 0u64
+        while pi < 5u64 {
+            let .Some(bn) = marrow.encode_lossy_send_player_req(mut sp_req, bad_pids[pi], voice, "x") else { assert false; return }
+            assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, sp_req[0u64..bn], mut b1) == 1i32 && b1[0u64] == 0u8
+            pi += 1u64
+        }
+        let .Some(rn1) = marrow.encode_lossy_send_player_req(mut sp_req, 42u32, res_udp, "x") else { assert false; return }
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, sp_req[0u64..rn1], mut b1) == 1i32 && b1[0u64] == 0u8
+        let .Some(rn2) = marrow.encode_lossy_send_player_req(mut sp_req, 42u32, res_bulk, "x") else { assert false; return }
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, sp_req[0u64..rn2], mut b1) == 1i32 && b1[0u64] == 0u8
+
+        let over_req: Vec<u8> = Vec.filled<u8>(16u64 + 1201u64, 0x22u8)
+        wire.put_u32_le(mut over_req.view_of_mut(), 0u64, 42u32)
+        wire.put_u64_le(mut over_req.view_of_mut(), 4u64, voice)
+        wire.put_u32_le(mut over_req.view_of_mut(), 12u64, 1201u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, over_req.view_of(), mut b1) == 1i32 && b1[0u64] == 0u8
+
+        // Client/server RX isolation + client sender_id normalized to 0 + per-channel drop-oldest (64).
+        lnt_push_data(rx_addr, MLN1_SIDE_CLIENT, 999u32, voice, "srv")
+        lnt_push_data(rx_addr, MLN1_SIDE_SERVER, 42u32, cursor, "ok")
+        let i: u64 = 0u64
+        while i < LOSSY_RX_MAX_PER_CHANNEL + 4u64 {
+            let d: [u8; 1] = [i.to_u8()]
+            lnt_push_data(rx_addr, MLN1_SIDE_SERVER, 42u32, voice, d)
+            i += 1u64
+        }
+        // Server sees frame #4 first (0..3 evicted) and cursor is untouched.
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut rv_out) == 14i32
+        assert rv_out[0u64] == 1u8 && wire.get_u32_le(rv_out, 1u64) == 42u32 && rv_out[13u64] == 4u8
+        let cur_req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut cur_req, 0u64, cursor)
+        wire.put_u32_le(mut cur_req, 8u64, 64u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, cur_req, mut rv_out) == 15i32
+        assert std.bytes.eq(rv_out[13u64..15u64], "ok")
+
+        // SimCmdSink forecast mode suppresses send/recv without mutating live queues.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_sim_sink_enter(mut sl[0u64], SIM_CMD_FORECAST)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let .Some(fc_n) = marrow.encode_lossy_send_player_req(mut sp_req, 42u32, voice, "yo") else { assert false; return }
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SEND_LOSSY_PLAYER, sp_req[0u64..fc_n], mut b1) == 1i32 && b1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut rv_out) == 1i32 && rv_out[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == 1i32 && b1[0u64] == marrow.NET_TRANSPORT_NONE
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_sim_sink_leave(mut sl[0u64])
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        // Frame #5 is still intact after leaving forecast mode.
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut rv_out) == 14i32 && rv_out[13u64] == 5u8
+
+        // Client sees "srv" with sender_id == 0; resetting server side leaves client transport intact.
+        lnt_push_reset(rx_addr, MLN1_SIDE_SERVER)
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut rv_out) == 16i32
+        assert wire.get_u32_le(rv_out, 1u64) == 0u32 && std.bytes.eq(rv_out[13u64..16u64], "srv")
+        wire.put_u32_le(mut tr_req, 0u64, 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == 1i32 && b1[0u64] == marrow.NET_TRANSPORT_TCP
+
+        bnt_set_side(bh, true)
+        wire.put_u32_le(mut tr_req, 0u64, 42u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_LOSSY_TRANSPORT, tr_req, mut b1) == 1i32 && b1[0u64] == marrow.NET_TRANSPORT_NONE
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_RECV_LOSSY, rv_req, mut rv_out) == 1i32 && rv_out[0u64] == 0u8
+    }
+}

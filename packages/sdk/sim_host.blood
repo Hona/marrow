@@ -2005,6 +2005,8 @@ pub struct SimState {
     pub block_acks_confirmed: u32
     /// Simulated bulk-networking state for `Net.bulk_*`, `link_stats`, and `share_allowed`.
     pub bulk_net: SimBulkNetState
+    /// Simulated lossy-networking state for `Net.send_lossy_*`, `recv_lossy`, and `lossy_transport`.
+    pub lossy_net: SimLossyNetState
     /// Simulated client-only per-mod read-only `Files` folder state for `SimHost`.
     pub files: SimFilesState
     /// Simulated per-mod, per-world `Cache` store for `SimHost`.
@@ -2609,6 +2611,7 @@ pub fn SimState.new() -> SimState {
         block_acks_sent: 0u32
         block_acks_confirmed: 0u32
         bulk_net: SimBulkNetState.new()
+        lossy_net: SimLossyNetState.new()
         files: SimFilesState.new()
         cache: SimCacheState.new()
         recipes: SimRecipesState.new()

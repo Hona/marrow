@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.BulkNetScheduler;
+import com.marrow.hostcore.LossyNetTransport;
 import com.marrow.hostcore.ChunkIngestBridge;
 import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.ClientText;
@@ -431,6 +432,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264XpOrbBridge xpOrbBridge;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
+    /** Server-safe optional {@code marrow:udp} lossy datagram bridge with TCP fallback. */
+    private final Mc264LossyNet lossyNet;
     /** Server-safe {@code MWQ1} async saved-chunk and ephemeral terrain-preview executor (#363, #364). */
     private final Mc264WorldQuery worldQuery;
     /** What is around the local player on another's server; client thread only. */
@@ -713,6 +716,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.playerOps = new Mc264PlayerOps(this.runtime);
         this.xpOrbBridge = new Mc264XpOrbBridge(this.runtime);
         this.bulkNet = new Mc264BulkNet(this.runtime);
+        this.lossyNet = new Mc264LossyNet(this.runtime, this.bulkNet);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
         this.stackSerializer = new Mc264StackSerializer(
             this::resolveRegistryAccess,
@@ -753,6 +757,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public Mc264BulkNet bulkNet() {
         return bulkNet;
+    }
+
+    public Mc264LossyNet lossyNet() {
+        return lossyNet;
     }
 
     public Mc264WorldQuery worldQuery() {
@@ -1000,6 +1008,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setClientCommandListener(null);
         audio.shutdown();
         bulkNet.shutdown();
+        lossyNet.shutdown();
         worldQuery.shutdown();
         if (!runtime.isDedicatedServer() && runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(true);
@@ -6760,6 +6769,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             mc.level != null,
             mc.level != null ? dimensionId(asLevel(mc.level)) : 0
         );
+        ad.lossyNet.onClientTickBefore(ad.currentClientConnection(), mc.level != null);
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
         ad.dispatchPerfHooksOnTick();
         if (remoteOnly && ad.activeRemoteServerDir != null
@@ -6782,6 +6792,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.audio.drainAfterTick(mc);
         ad.bulkNet.onClientTickAfter(ad.currentClientConnection());
+        ad.lossyNet.onClientTickAfter(ad.currentClientConnection());
         if (ad.runtime.isInitialized()
             && ad.server == null
             && mc.level != null
@@ -8101,6 +8112,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.audio.onWorldClosed();
         ad.bulkNet.onClientDisconnect();
+        ad.lossyNet.onClientDisconnect();
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(false);
             ad.runtime.inputNormalizer().setKeyModsMask(0);
@@ -11247,6 +11259,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.drainServerChunkIngest(srv);
             ad.bulkNet.onServerTickBefore(srv);
+            ad.lossyNet.onServerTickBefore(srv);
             ad.worldQuery.onServerTickBefore(srv);
         }
         ad.runtime.onServerTick(srv);
@@ -11267,6 +11280,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainRedstoneActions();
             }
             ad.bulkNet.onServerTickAfter(srv);
+            ad.lossyNet.onServerTickAfter(srv);
             ad.worldQuery.onServerTickAfter(srv);
             ad.xraySync.onServerTick(srv, ad.runtime);
             ad.syncServerWorldProbes();
@@ -11374,6 +11388,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.transientToMcId.clear();
             ad.acts.stop(srv);
             ad.bulkNet.onServerStop();
+            ad.lossyNet.onServerStop();
             ad.worldQuery.onServerStop();
             ad.xraySync.onServerStop(ad.runtime);
             Mc264WorldgenAdditions.reset();
@@ -11745,6 +11760,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (player != null) {
                     ad.pendingHandshakes.remove(player.getUUID());
                     ad.bulkNet.onServerSawMarrowClient(player);
+                    ad.lossyNet.onServerSawMarrowClient(player);
                 }
             } else {
                 ad.runtime.diagnostics().warn(v.code(), v.message());
@@ -11778,6 +11794,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (BulkNetScheduler.CHANNEL.equals(channel)) {
             ad.bulkNet.onServerPayload(player, data);
+            return true;
+        }
+        if (LossyNetTransport.CHANNEL.equals(channel)) {
+            ad.lossyNet.onServerPayload(player, data);
             return true;
         }
         long senderId = Integer.toUnsignedLong(player.getId());
@@ -12192,6 +12212,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ));
             }
             ad.bulkNet.onClientSawMarrowServer(ad.currentClientConnection());
+            ad.lossyNet.onClientSawMarrowServer(ad.currentClientConnection());
             return true;
         }
         if (data.length > MarrowPayload.MAX_PAYLOAD_BYTES) {
@@ -12204,6 +12225,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (BulkNetScheduler.CHANNEL.equals(channel)) {
             ad.bulkNet.onClientPayload(ad.currentClientConnection(), data);
+            return true;
+        }
+        if (LossyNetTransport.CHANNEL.equals(channel)) {
+            ad.lossyNet.onClientPayload(ad.currentClientConnection(), data);
             return true;
         }
         if (!ad.runtime.decodeAndEnqueueRemotePayload(true, 0L, channel, data)) {
@@ -12610,6 +12635,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.releaseServerPlayerInvMeta(eid);
             ad.serverItemDetails.removePlayer(eid, ad.runtime);
             ad.runtime.playerInvSync().removePlayer(eid);
+            ad.lossyNet.onPlayerLeave(player);
             ad.bulkNet.onPlayerLeave(player);
             ad.xraySync.onPlayerLeave(player.getUUID(), ad.runtime);
             ad.playerOps.onPlayerLeave(player);

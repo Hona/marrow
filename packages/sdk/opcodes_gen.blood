@@ -109,6 +109,14 @@ pub const OP_NET_LINK_STATS: u32 = 0x030Cu32
 pub const OP_NET_BULK_POLICY: u32 = 0x030Du32
 /// Generated SDK vtable opcode for `OP_NET_SHARE_ALLOWED`.
 pub const OP_NET_SHARE_ALLOWED: u32 = 0x030Eu32
+/// Generated SDK vtable opcode for `OP_NET_SEND_LOSSY_SERVER`.
+pub const OP_NET_SEND_LOSSY_SERVER: u32 = 0x030Fu32
+/// Generated SDK vtable opcode for `OP_NET_SEND_LOSSY_PLAYER`.
+pub const OP_NET_SEND_LOSSY_PLAYER: u32 = 0x0310u32
+/// Generated SDK vtable opcode for `OP_NET_RECV_LOSSY`.
+pub const OP_NET_RECV_LOSSY: u32 = 0x0311u32
+/// Generated SDK vtable opcode for `OP_NET_LOSSY_TRANSPORT`.
+pub const OP_NET_LOSSY_TRANSPORT: u32 = 0x0312u32
 /// Generated SDK vtable opcode for `OP_ADMIN_EXEC_CMD`.
 pub const OP_ADMIN_EXEC_CMD: u32 = 0x0401u32
 /// Generated SDK vtable opcode for `OP_ADMIN_SET_WEATHER`.
@@ -721,17 +729,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 355u32
+pub const SDK_OP_COUNT: u32 = 359u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x2995F92DEA182809u64
+pub const SDK_SCHEMA_HASH: u64 = 0x84B13AFB4911845Fu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,73,42,82,52,5,6,9,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,18,4,73,42,82,52,5,6,9,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x84B13AFB4911845Fu64 => true,
         0x2995F92DEA182809u64 => true,
         0xBED1F86FF0461F28u64 => true,
         0x25691876300EC79Du64 => true,
@@ -795,7 +804,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         0u32 => 23u32,
         1u32 => 13u32,
         2u32 => 3u32,
-        3u32 => 14u32,
+        3u32 => 18u32,
         4u32 => 4u32,
         5u32 => 73u32,
         6u32 => 42u32,

@@ -8269,7 +8269,9 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_ASSETS {
         svc_dispatch_assets(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_NET {
-        if op >= marrow.OP_NET_BULK_SUBSCRIBE {
+        if op >= marrow.OP_NET_SEND_LOSSY_SERVER {
+            svc_dispatch_net_lossy(bh, op, in_bytes, out_ptr, out_cap)
+        } else if op >= marrow.OP_NET_BULK_SUBSCRIBE {
             svc_dispatch_net_bulk(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
         } else {
             svc_dispatch_net(bh, op, in_bytes, out_ptr, out_cap)
