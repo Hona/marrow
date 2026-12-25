@@ -120,8 +120,9 @@ void main() {
     vec3 dyBed = vec3(0.0);
 
     if (isWater) {
-        // Water skips the 16x16 blockAtlas fetch entirely! Flash and depth-only skip seabed derivatives.
-        if (vPassMode != BS_TRANS_PASS_WATER_DEPTH && bs.ctrl.y > 0u) {
+        // Water skips the 16x16 blockAtlas fetch entirely! Flash also skips seabed normal derivatives.
+        // The depth-only prepass (BS_TRANS_PASS_WATER_DEPTH) uses water_depth.frag instead of this shader.
+        if (bs.ctrl.y > 0u) {
             bedRel0 = reconstructWorldRel(screenUv, max(opRawZ, 1e-5));
             dxBed = dFdx(bedRel0);
             dyBed = dFdy(bedRel0);
@@ -130,10 +131,6 @@ void main() {
         if (wmSz.x > 1) {
             float wmDepth = texelFetch(u13, clamp(ivec2(gl_FragCoord.xy), ivec2(0), wmSz - 1), 0).r;
             if (gl_FragCoord.z <= wmDepth) discard;
-        }
-        if (vPassMode == BS_TRANS_PASS_WATER_DEPTH) {
-            outColor = vec4(0.0);
-            return;
         }
     } else {
         vec2 atlasPx = (bs.atlasInfo.x > 0.5 && bs.atlasInfo.y > 0.5)

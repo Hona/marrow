@@ -609,9 +609,13 @@ public final class RenderpearlWorldBridgeTest {
         // Embedded Bloodstream SPIR-V headers decode cleanly.
         byte[] waterVertSpv = BloodstreamSpirv.waterVert();
         byte[] waterFragSpv = BloodstreamSpirv.waterFrag();
+        byte[] waterDepthFragSpv = BloodstreamSpirv.waterDepthFrag();
         byte[] shadowColorSpv = BloodstreamSpirv.shadowColorFrag();
         checkSpirvHeader(waterVertSpv, "BloodstreamSpirv.waterVert");
         checkSpirvHeader(waterFragSpv, "BloodstreamSpirv.waterFrag");
+        checkSpirvHeader(waterDepthFragSpv, "BloodstreamSpirv.waterDepthFrag");
+        check(waterDepthFragSpv.length < 4096 && waterDepthFragSpv.length < waterFragSpv.length / 10,
+            "BloodstreamSpirv.waterDepthFrag stays minimal (got " + waterDepthFragSpv.length + " B)");
         checkSpirvHeader(shadowColorSpv, "BloodstreamSpirv.shadowColorFrag");
         checkSpirvHeader(BloodstreamSpirv.terrainGbufVert(), "BloodstreamSpirv.terrainGbufVert");
         checkSpirvHeader(BloodstreamSpirv.shadowTerrainVert(), "BloodstreamSpirv.shadowTerrainVert");
@@ -655,6 +659,49 @@ public final class RenderpearlWorldBridgeTest {
             int behindIdx = waterFrag.indexOf("vPassMode == BS_TRANS_PASS_BEHIND_WATER");
             check(sampleIdx > 0 && behindIdx > sampleIdx,
                 "water.frag samples atlas in uniform control flow before BEHIND_WATER discard");
+
+            // #418 regression: bs:water_depth must use minimal water_depth.frag (never full water.frag
+            // with color writes off, which crashes NVIDIA nvgpucomp64.dll on the bsLights loop).
+            String waterDepthFrag = Files.readString(bsDir.resolve("water_depth.frag"), StandardCharsets.UTF_8);
+            String waterDepthCode = waterDepthFrag.replaceAll("(?m)//.*$", "");
+            check(!waterDepthCode.contains("bsLights")
+                && !waterDepthCode.contains("BsLights")
+                && !waterDepthCode.contains("BS_LIGHTS_BINDING")
+                && !waterDepthCode.contains("BsFrame")
+                && !waterDepthCode.contains("#include")
+                && !waterDepthCode.contains("out vec4")
+                && !waterDepthCode.contains("early_fragment_tests"),
+                "water_depth.frag has no BsLights, BsFrame, includes, color output, or early_fragment_tests");
+            check(countOccurrences(waterDepthCode, "uniform ") == 1
+                && waterDepthCode.contains("binding = 13")
+                && waterDepthCode.contains("gl_FragCoord.z <= wmDepth")
+                && waterDepthCode.contains("discard;"),
+                "water_depth.frag binds only u13 waterMask and mirrors water.frag reversed-Z discard");
+            check(!waterFrag.contains("vPassMode == BS_TRANS_PASS_WATER_DEPTH"),
+                "water.frag no longer carries dead BS_TRANS_PASS_WATER_DEPTH branch");
+
+            Path pipeFile = Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264",
+                "bloodstream", "BloodstreamPipelines.java");
+            if (Files.isRegularFile(pipeFile)) {
+                String pipeSrc = Files.readString(pipeFile, StandardCharsets.UTF_8);
+                int wdStart = pipeSrc.indexOf("waterDepthOnly = compile(");
+                int wdEnd = wdStart >= 0 ? pipeSrc.indexOf(");", wdStart) : -1;
+                check(wdStart >= 0 && wdEnd > wdStart, "BloodstreamPipelines defines waterDepthOnly");
+                String wdCall = pipeSrc.substring(wdStart, wdEnd);
+                check(wdCall.contains("BloodstreamSpirv.waterDepthFrag()")
+                    && !wdCall.contains("waterFragSpv")
+                    && !wdCall.contains("waterFrag()")
+                    && !wdCall.contains("waterUnis")
+                    && !wdCall.contains("\"u1\"")
+                    && wdCall.contains("CT_EMPTY")
+                    && wdCall.contains("targets.waterDepthSubpass"),
+                    "bs:water_depth compiles waterDepthFrag with CT_EMPTY and no u1/BsLights");
+                // No other pipeline may pair water.frag or deferred.frag with color writes disabled.
+                check(countOccurrences(pipeSrc, "waterFragSpv") == 2,
+                    "waterFragSpv is only assigned once and passed to bs:water");
+                check(countOccurrences(pipeSrc, "deferredFrag()") == 1,
+                    "deferredFrag() is only passed to bs:deferred");
+            }
         }
 
         Path glslc = findShaderTool("glslc");
@@ -672,6 +719,7 @@ public final class RenderpearlWorldBridgeTest {
             Object[][] embedded = {
                 {"waterVert", "vert", waterVertSpv},
                 {"waterFrag", "frag", waterFragSpv},
+                {"waterDepthFrag", "frag", waterDepthFragSpv},
                 {"shadowColorFrag", "frag", shadowColorSpv},
             };
             for (Object[] entry : embedded) {
@@ -694,23 +742,36 @@ public final class RenderpearlWorldBridgeTest {
                 runTool(mslCmd, "spirv-cross MSL 3.0 embedded " + name);
                 check(Files.size(msl) > 0L, "embedded MSL non-empty for " + name);
 
-                if ("waterVert".equals(name) || "waterFrag".equals(name)) {
+                if ("waterVert".equals(name) || "waterFrag".equals(name) || "waterDepthFrag".equals(name)) {
                     Path refl = tmp.resolve(name + ".reflect.json");
                     runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", refl.toString()),
                         "spirv-cross reflect embedded " + name);
                     String json = Files.readString(refl, StandardCharsets.UTF_8);
-                    check(json.contains("\"location\" : 6") || json.contains("\"location\": 6")
-                        || json.contains("\"location\":6"),
-                        "embedded " + name + " exposes vPassMode at location 6");
-                    if ("waterVert".equals(name)) {
-                        check(json.contains("\"push_constants\""),
-                            "embedded waterVert exposes WaterPc push constant");
+                    if ("waterDepthFrag".equals(name)) {
+                        check(!json.contains("\"ubos\""),
+                            "embedded waterDepthFrag has zero UBO bindings (no BsFrame/BsLights)");
+                        check(!json.contains("\"outputs\""),
+                            "embedded waterDepthFrag has zero color outputs");
+                        check(!json.contains("\"push_constants\""),
+                            "embedded waterDepthFrag has no push constants");
+                        check(countOccurrences(json, "\"binding\"") == 1
+                            && (json.contains("\"binding\" : 13") || json.contains("\"binding\": 13")
+                                || json.contains("\"binding\":13")),
+                            "embedded waterDepthFrag binds only u13 (waterMask)");
+                    } else {
+                        check(json.contains("\"location\" : 6") || json.contains("\"location\": 6")
+                            || json.contains("\"location\":6"),
+                            "embedded " + name + " exposes vPassMode at location 6");
+                        if ("waterVert".equals(name)) {
+                            check(json.contains("\"push_constants\""),
+                                "embedded waterVert exposes WaterPc push constant");
+                        }
                     }
                 }
             }
 
             if (hasSources) {
-                for (String file : List.of("water.vert", "water.frag", "shadow_color.frag")) {
+                for (String file : List.of("water.vert", "water.frag", "water_depth.frag", "shadow_color.frag")) {
                     Path spv = tmp.resolve(file + ".spv");
                     runTool(List.of(
                         glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror",

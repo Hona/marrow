@@ -1,7 +1,7 @@
 #version 450
 
 // Forward HDR translucent terrain vertex shader (water, stained/clear glass, ice, slime/honey, portal).
-// Paired with water.frag; uses CHUNK_DATA_INSTANCED VB0.
+// Paired with water.frag and water_depth.frag; uses CHUNK_DATA_INSTANCED VB0.
 #include "bs_common.glsl"
 #include "bs_terrain.glsl"
 
