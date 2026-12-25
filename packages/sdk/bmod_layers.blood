@@ -4623,6 +4623,32 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let empty: [u8; 0] = []
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_CLEAR_BLOCK_MIMICS, empty)
     }
+    fn world_text_draw_outlined(cmds: [WorldTextCmd], utf8_pool: [u8], outlines_rgba: [u32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || cmds.is_empty() || utf8_pool.is_empty() { return 0u32 }
+        if outlines_rgba.len() != cmds.len() || utf8_pool.len() > WORLD_TEXT_MAX_POOL_BYTES { return 0u32 }
+        let n: u64 = if cmds.len() > WORLD_TEXT_MAX_PER_FRAME.to_u64() { WORLD_TEXT_MAX_PER_FRAME.to_u64() } else { cmds.len() }
+        let cmds_bytes: u64 = n * WORLD_TEXT_WIRE_BYTES
+        let outlines_off: u64 = 8u64 + cmds_bytes + utf8_pool.len()
+        let req: Vec<u8> = Vec.filled<u8>(outlines_off + n * WORLD_TEXT_OUTLINE_WIRE_BYTES, 0u8)
+        wire.put_u32_le(mut req.view_of_mut(), 0u64, n.to_u32())
+        wire.put_u32_le(mut req.view_of_mut(), 4u64, utf8_pool.len().to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let _ok: bool = encode_world_text(mut req.view_of_mut(), 8u64 + i * WORLD_TEXT_WIRE_BYTES, cmds[i])
+            wire.put_u32_le(
+                mut req.view_of_mut(),
+                outlines_off + i * WORLD_TEXT_OUTLINE_WIRE_BYTES,
+                world_text_normalize_outline(outlines_rgba[i]),
+            )
+            i += 1u64
+        }
+        let p: u64 = 0u64
+        while p < utf8_pool.len() {
+            req[8u64 + cmds_bytes + p] = utf8_pool[p]
+            p += 1u64
+        }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_WORLD_TEXT_DRAW_OUTLINED, req.view_of())
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -9,8 +9,10 @@ namespace runtime
 
 /// `CMD_MRHI_RESOURCE` sub-op: batch of `WorldItemInstance` records (`16 B` hdr + `count * 72 B`).
 pub const MRHI_RES_WORLD_ITEMS: u32 = 26u32
-/// `CMD_MRHI_RESOURCE` sub-op: batch of `WorldTextCmd` records + UTF-8 pool (`16 B` hdr + `count * 64 B` + `pool`).
+/// `CMD_MRHI_RESOURCE` sub-op: batch of `WorldTextCmd` records + UTF-8 pool (`16 B` hdr + `count * 64 B` + `pool`, plus optional trailing `count * 4 B` outline colors when `MRHI_WORLD_TEXT_HDR_FLAG_OUTLINES` is set).
 pub const MRHI_RES_WORLD_TEXT: u32 = 27u32
+/// `MRHI_RES_WORLD_TEXT` header flag (`hdr[12..16]` bit 0): trailing `count * 4 B` of little-endian `0xRRGGBBAA` outline colors follows the UTF-8 pool.
+pub const MRHI_WORLD_TEXT_HDR_FLAG_OUTLINES: u32 = 1u32
 /// `CMD_MRHI_RESOURCE` sub-op: single `Ui.entity` 3D preview record (`72 B`).
 pub const MRHI_RES_UI_ENTITY: u32 = 28u32
 /// Exact header byte size of `MRHI_RES_WORLD_ITEMS` and `MRHI_RES_WORLD_TEXT`.
@@ -143,7 +145,25 @@ pub fn rt_emit_world_items(mut b: HostBridge, raw: [u8], count: u64) -> u32 need
 /// Validates and emits a batch of `WorldTextCmd` wire bytes + `pool` onto `clientCmd`.
 /// Returns the number of accepted text commands.
 pub fn rt_emit_world_text(mut b: HostBridge, cmd_raw: [u8], count: u64, pool: [u8]) -> u32 needs { sys.SysC } {
+    let empty: [u8; 0] = []
+    rt_emit_world_text_outlined(mut b, cmd_raw, count, pool, empty)
+}
+
+/// Validates and emits a batch of `WorldTextCmd` wire bytes, `pool`, and optional trailing
+/// `outline_raw` (`count * 4 B` little-endian `0xRRGGBBAA`, or empty for no outlines) onto
+/// `clientCmd`. Returns the number of accepted text commands.
+pub fn rt_emit_world_text_outlined(
+    mut b: HostBridge,
+    cmd_raw: [u8],
+    count: u64,
+    pool: [u8],
+    outline_raw: [u8],
+) -> u32 needs { sys.SysC } {
     if count == 0u64 || pool.is_empty() {
+        return 0u32
+    }
+    let has_outlines: bool = !outline_raw.is_empty()
+    if has_outlines && outline_raw.len() != count * marrow.WORLD_TEXT_OUTLINE_WIRE_BYTES {
         return 0u32
     }
     wr_sync_frame(mut b)
@@ -154,10 +174,13 @@ pub fn rt_emit_world_text(mut b: HostBridge, cmd_raw: [u8], count: u64, pool: [u
     }
     let out_cmds: Vec<u8> = Vec.new<u8>()
     let out_pool: Vec<u8> = Vec.new<u8>()
+    let out_outlines: Vec<u32> = Vec.new<u32>()
+    let any_outline: bool = false
     let accepted: u32 = 0u32
     let i: u64 = 0u64
     while i < count && accepted < rem {
-        let off: u64 = i * marrow.WORLD_TEXT_WIRE_BYTES
+        let idx: u64 = i
+        let off: u64 = idx * marrow.WORLD_TEXT_WIRE_BYTES
         i += 1u64
         let .Some(cmd) = marrow.decode_world_text(cmd_raw, off) else {
             continue
@@ -181,21 +204,44 @@ pub fn rt_emit_world_text(mut b: HostBridge, cmd_raw: [u8], count: u64, pool: [u
         let k: u64 = 0u64
         while k < marrow.WORLD_TEXT_WIRE_BYTES { out_cmds.push(0u8); k += 1u64 }
         let _ok: bool = marrow.encode_world_text(mut out_cmds.view_of_mut(), cbase, cmd)
+        if has_outlines {
+            let ol: u32 = marrow.world_text_normalize_outline(
+                wire.get_u32_le(outline_raw, idx * marrow.WORLD_TEXT_OUTLINE_WIRE_BYTES),
+            )
+            if ol != 0u32 {
+                any_outline = true
+            }
+            out_outlines.push(ol)
+        }
         accepted += 1u32
     }
     if accepted == 0u32 {
         return 0u32
     }
     let pool_len: u64 = out_pool.len()
-    let body: Vec<u8> = Vec.with_capacity<u8>(out_cmds.len() + pool_len)
+    let outline_bytes: u64 = if any_outline { out_outlines.len() * marrow.WORLD_TEXT_OUTLINE_WIRE_BYTES } else { 0u64 }
+    let body: Vec<u8> = Vec.with_capacity<u8>(out_cmds.len() + pool_len + outline_bytes)
     let ci: u64 = 0u64
     while ci < out_cmds.len() { body.push(out_cmds[ci]); ci += 1u64 }
     let pi: u64 = 0u64
     while pi < pool_len { body.push(out_pool[pi]); pi += 1u64 }
+    if any_outline {
+        let oi: u64 = 0u64
+        while oi < out_outlines.len() {
+            let obase: u64 = body.len()
+            body.push(0u8)
+            body.push(0u8)
+            body.push(0u8)
+            body.push(0u8)
+            wire.put_u32_le(mut body.view_of_mut(), obase, out_outlines[oi])
+            oi += 1u64
+        }
+    }
     let hdr: [u8; 16] = [0u8; 16]
     wire.put_u32_le(mut hdr, 0u64, MRHI_RES_WORLD_TEXT)
     wire.put_u32_le(mut hdr, 4u64, accepted)
     wire.put_u32_le(mut hdr, 8u64, pool_len.to_u32())
+    wire.put_u32_le(mut hdr, 12u64, if any_outline { MRHI_WORLD_TEXT_HDR_FLAG_OUTLINES } else { 0u32 })
     if !wr_push_resource_parts(mut b, hdr, body.view_of(), "RES_WORLD_TEXT") {
         return 0u32
     }
@@ -237,7 +283,7 @@ pub fn rt_mrhi_encode_ui_entity(
     true
 }
 
-/// Dispatches `OP_GPU_WORLD_ITEM_DRAW` and `OP_GPU_WORLD_TEXT_DRAW`.
+/// Dispatches `OP_GPU_WORLD_ITEM_DRAW`, `OP_GPU_WORLD_TEXT_DRAW`, and `OP_GPU_WORLD_TEXT_DRAW_OUTLINED`.
 pub fn rt_svc_dispatch_gpu_world_render(
     bh: u64,
     op: u32,
@@ -266,7 +312,7 @@ pub fn rt_svc_dispatch_gpu_world_render(
         }
         let n: u32 = rt_emit_world_items(mut b_sl[0u64], in_bytes[4u64..in_bytes.len()], count)
         svc_reply_u32(out_ptr, out_cap, n)
-    } else if op == marrow.OP_GPU_WORLD_TEXT_DRAW {
+    } else if op == marrow.OP_GPU_WORLD_TEXT_DRAW || op == marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED {
         if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let count: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
@@ -275,10 +321,19 @@ pub fn rt_svc_dispatch_gpu_world_render(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let cmds_end: u64 = 8u64 + count * marrow.WORLD_TEXT_WIRE_BYTES
-        if in_bytes.len() != cmds_end + pool_len {
+        let pool_end: u64 = cmds_end + pool_len
+        let is_outlined: bool = op == marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED
+        let outline_bytes: u64 = if is_outlined { count * marrow.WORLD_TEXT_OUTLINE_WIRE_BYTES } else { 0u64 }
+        if in_bytes.len() != pool_end + outline_bytes {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let n: u32 = rt_emit_world_text(mut b_sl[0u64], in_bytes[8u64..cmds_end], count, in_bytes[cmds_end..in_bytes.len()])
+        let n: u32 = rt_emit_world_text_outlined(
+            mut b_sl[0u64],
+            in_bytes[8u64..cmds_end],
+            count,
+            in_bytes[cmds_end..pool_end],
+            in_bytes[pool_end..in_bytes.len()],
+        )
         svc_reply_u32(out_ptr, out_cap, n)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP

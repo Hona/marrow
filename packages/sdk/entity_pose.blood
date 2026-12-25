@@ -19,8 +19,13 @@ pub const POSE_PART_LEFT_ARM: u32 = 3u32
 pub const POSE_PART_RIGHT_LEG: u32 = 4u32
 /// `Gpu.entity_pose_offset` part: left leg (maps to `left_hind_leg` on quadrupeds).
 pub const POSE_PART_LEFT_LEG: u32 = 5u32
+/// `Gpu.entity_pose_offset` part: whole-model root (`Model.root()`), transforming all child parts
+/// together (for example `BeeModel`'s `bone` -> `body`, wings, and legs). Pivots around
+/// `Model.root()`'s origin in vanilla `ModelPart` space (`1.501` blocks above the entity's feet in
+/// `LivingEntityRenderer`, so `y_rot` spins around the vertical center axis and `+Y` moves down).
+pub const POSE_PART_ROOT: u32 = 6u32
 /// Number of canonical `POSE_PART_*` indices (`0..POSE_PART_COUNT`).
-pub const POSE_PART_COUNT: u32 = 6u32
+pub const POSE_PART_COUNT: u32 = 7u32
 
 /// Maximum distinct entities tracked in the per-frame additive pose table.
 pub const POSE_MAX_ENTITIES: u32 = 256u32
@@ -63,10 +68,10 @@ pub struct EntityPoseReq {
 pub struct SimEntityPoseEntry {
     /// Packed `ai.EntityId.bits` key for this entity.
     pub entity_bits: u64
-    /// Bitmask of active `POSE_PART_*` indices (`bits 0..5`).
+    /// Bitmask of active `POSE_PART_*` indices (`bits 0..6`).
     pub part_mask: u32
-    /// Flat `[rx, ry, rz, px, py, pz]` values for each of the `6` canonical parts.
-    pub vals: [f32; 36]
+    /// Flat `[rx, ry, rz, px, py, pz]` values for each of the `7` canonical parts.
+    pub vals: [f32; 42]
 }
 
 /// Bounded per-frame additive entity pose table shared by `SimHost` and the live runtime.
@@ -295,7 +300,7 @@ pub fn sim_entity_pose_table_add(
     let entry: SimEntityPoseEntry = SimEntityPoseEntry {
         entity_bits: key,
         part_mask: 0u32,
-        vals: [0.0f32; 36],
+        vals: [0.0f32; 42],
     }
     pose_entry_accum(mut entry, part, rot_rad, pos_off)
     t.entries.push(move entry)

@@ -2289,7 +2289,10 @@ pub shareable service Gpu {
     /// `26.4.1`, `hat`, `jacket`, sleeves, and pants are children of their parent `ModelPart`, so
     /// moving `POSE_PART_HEAD`..`POSE_PART_LEFT_LEG` moves outer layers and matching armor/held-item
     /// layers too. On quadrupeds, arms map to front legs and legs map to hind legs; on non-humanoid
-    /// winged creatures (such as parrots and chickens), arms map to wings.
+    /// winged creatures (such as parrots and chickens), arms map to wings. `POSE_PART_ROOT` (`6`)
+    /// offsets `Model.root()` directly for whole-entity cosmetic spins and bobbing (including
+    /// non-humanoid models such as `BeeModel`), pivoting around `Model.root()`'s origin (`1.501`
+    /// blocks above the entity's feet in `LivingEntityRenderer`).
     ///
     /// All-zero valid offsets return `true` without using a slot. Returns `false` for null entities,
     /// reserved live entity ID `0`, unknown parts, non-finite floats, server-side/denied calls, or
@@ -2310,6 +2313,19 @@ pub shareable service Gpu {
     /// Clears all `set_block_mimic` and `set_block_materials` overrides owned by the calling mod
     /// and marks their affected chunk sections dirty.
     fn clear_block_mimics() -> bool
+    /// Queues in-world 3D Minecraft-font text commands with an explicit per-command 8-way outline
+    /// color (`outlines_rgba`, canonical `0xRRGGBBAA` order, parallel to `cmds`).
+    ///
+    /// Pass `0` (or any color with alpha `0`) in `outlines_rgba[i]` to draw command `i` without an
+    /// outline. When `outlines_rgba[i]` has non-zero alpha, Minecraft `26.4.1`'s
+    /// `TextFeatureRenderer` draws an 8-way glow-ink-style outline via `Font.prepare8xTextOutline` in
+    /// `DisplayMode.NORMAL` and the foreground in `DisplayMode.POLYGON_OFFSET`, ignoring
+    /// `WORLD_TEXT_FLAG_SHADOW` and `bg_rgba` on that command.
+    ///
+    /// Call from `on_world_render_instanced`. Returns `0` if `outlines_rgba.len() != cmds.len()`;
+    /// otherwise returns the number of valid commands accepted within the shared
+    /// `WORLD_TEXT_MAX_PER_FRAME` (`4096`) budget.
+    fn world_text_draw_outlined(cmds: [WorldTextCmd], utf8_pool: [u8], outlines_rgba: [u32]) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

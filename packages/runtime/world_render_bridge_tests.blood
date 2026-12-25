@@ -29,6 +29,8 @@ test "world_render_bridge validates, bounds, clips, and enforces caps and client
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 4u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 4u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
 
@@ -85,6 +87,53 @@ test "world_render_bridge validates, bounds, clips, and enforces caps and client
         assert op_t == wire.CMD_MRHI_RESOURCE && len_t == 83u32
         assert wire.get_u32_le(out, 0u64) == MRHI_RES_WORLD_TEXT
         assert wire.get_u32_le(out, 4u64) == 1u32 && wire.get_u32_le(out, 8u64) == 3u32
+        assert wire.get_u32_le(out, 12u64) == 0u32
+
+        // OP_GPU_WORLD_TEXT_DRAW_OUTLINED: rejects missing trailing outlines; compacts outlines in lockstep
+        // when an invalid command is skipped; omits trailing block when all outlines have alpha 0.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 75u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        let oreq: [u8; 215] = [0u8; 215] // 8 + 3 * 64 + 3 + 3 * 4
+        wire.put_u32_le(mut oreq, 0u64, 3u32)
+        wire.put_u32_le(mut oreq, 4u64, 3u32)
+        let tc_bad: marrow.WorldTextCmd = tc
+        tc_bad.scale = -1.0f32
+        assert marrow.encode_world_text(mut oreq, 8u64, tc_bad)
+        assert marrow.encode_world_text(mut oreq, 72u64, tc)
+        assert marrow.encode_world_text(mut oreq, 136u64, tc)
+        oreq[200u64] = 'b'
+        oreq[201u64] = 'z'
+        oreq[202u64] = 'z'
+        wire.put_u32_le(mut oreq, 203u64, 0xFF00_00FFu32) // skipped with tc_bad
+        wire.put_u32_le(mut oreq, 207u64, 0x2211_00FFu32) // kept at index 0
+        wire.put_u32_le(mut oreq, 211u64, 0x3344_5500u32) // alpha 0 -> normalized to 0 at index 1
+        sys.SysC.msys_mem_write(p_in, oreq)
+        // Legacy OP_GPU_WORLD_TEXT_DRAW rejects trailing outline bytes.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW, p_in, 215u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 215u32, p_out, 4u32, uh, bh) == 4i32
+        sys.SysC.msys_mem_copy(p_out, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 2u32
+        let .Some((op_o, _, len_o)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_o == wire.CMD_MRHI_RESOURCE && len_o == 158u32 // 16 + 2 * 64 + 6 + 2 * 4
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_WORLD_TEXT
+        assert wire.get_u32_le(out, 4u64) == 2u32 && wire.get_u32_le(out, 8u64) == 6u32
+        assert wire.get_u32_le(out, 12u64) == MRHI_WORLD_TEXT_HDR_FLAG_OUTLINES
+        assert wire.get_u32_le(out, 150u64) == 0x2211_00FFu32
+        assert wire.get_u32_le(out, 154u64) == 0u32
+
+        // All alpha-0 outlines emit compact legacy framing (hdr_flags == 0, no trailing bytes).
+        let zreq: [u8; 79] = [0u8; 79] // 8 + 64 + 3 + 4
+        wire.put_u32_le(mut zreq, 0u64, 1u32)
+        wire.put_u32_le(mut zreq, 4u64, 3u32)
+        assert marrow.encode_world_text(mut zreq, 8u64, tc)
+        zreq[72u64] = '1'
+        zreq[73u64] = '2'
+        zreq[74u64] = 'K'
+        wire.put_u32_le(mut zreq, 75u64, 0x1122_3300u32)
+        sys.SysC.msys_mem_write(p_in, zreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 79u32, p_out, 4u32, uh, bh) == 4i32
+        let .Some((op_z, _, len_z)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_z == wire.CMD_MRHI_RESOURCE && len_z == 83u32
+        assert wire.get_u32_le(out, 12u64) == 0u32
 
         // OP_UI_ENTITY: captures active clip rect intersection and enforces 16/frame cap.
         {

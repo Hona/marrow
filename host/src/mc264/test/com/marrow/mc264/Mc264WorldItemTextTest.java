@@ -95,6 +95,55 @@ public final class Mc264WorldItemTextTest {
         check(WorldRenderCodec.decodeWorldTexts(tb, texts) == 1, "decodeWorldTexts skips alpha=0");
         check("12.5K".equals(texts.get(0).text()), "decoded UTF-8 text");
         check(texts.get(0).argb() == 0xFFFFFFFF, "decoded ARGB");
+        check(texts.get(0).outlineArgb() == 0, "legacy world text has outlineArgb=0");
+
+        // Outlined world text: hdrFlags=TEXT_HDR_FLAG_OUTLINES + trailing count*4 RGBA,
+        // including non-zero buffer position, skipped alpha=0 foreground, and alpha=0 outline normalization.
+        byte[] opool = "bzz".getBytes(StandardCharsets.UTF_8);
+        int oPktLen = 16 + 4 * 64 + opool.length + 4 * 4;
+        int lead = 7;
+        ByteBuffer otb = ByteBuffer.allocate(lead + oPktLen).order(ByteOrder.LITTLE_ENDIAN);
+        otb.putInt(lead, WorldRenderCodec.MRHI_RES_WORLD_TEXT);
+        otb.putInt(lead + 4, 4);
+        otb.putInt(lead + 8, opool.length);
+        otb.putInt(lead + 12, WorldRenderCodec.TEXT_HDR_FLAG_OUTLINES);
+        for (int i = 0; i < 4; i++) {
+            int o = lead + 16 + i * 64;
+            otb.putDouble(o, 1.0); otb.putDouble(o + 8, 66.0); otb.putDouble(o + 16, 2.0);
+            otb.putFloat(o + 36, 1.0f);
+            otb.putFloat(o + 40, 0.02f);
+            otb.putInt(o + 44, i == 1 ? 0xFFFFFF00 : 0xFFE066FF); // cmd 1 skipped (alpha=0)
+            otb.putInt(o + 52, 0);
+            otb.putShort(o + 56, (short) opool.length);
+            otb.put(o + 58, (byte) 15);
+            otb.put(o + 59, (byte) 15);
+            otb.putShort(o + 60, (short) (WorldRenderCodec.TEXT_ALIGN_CENTER | WorldRenderCodec.TEXT_FLAG_BILLBOARD));
+        }
+        int opoolOff = lead + 16 + 4 * 64;
+        otb.position(opoolOff);
+        otb.put(opool);
+        int oOutOff = opoolOff + opool.length;
+        otb.putInt(oOutOff, 0xF0EBCCFF);      // cmd 0 -> 0xFFF0EBCC (vanilla black glow-sign cream)
+        otb.putInt(oOutOff + 4, 0xFF0000FF);  // cmd 1 (skipped fg, must not shift cmd 2)
+        otb.putInt(oOutOff + 8, 0x11223380);  // cmd 2 -> 0x80112233
+        otb.putInt(oOutOff + 12, 0x11223300); // cmd 3 -> alpha 0 normalized to 0
+        otb.position(lead);
+        otb.limit(lead + oPktLen);
+        ArrayList<WorldText> otexts = new ArrayList<>();
+        check(WorldRenderCodec.decodeWorldTexts(otb, otexts) == 3, "decodeWorldTexts outlined count");
+        check(otexts.get(0).outlineArgb() == 0xFFF0EBCC, "outline 0 RGBA->ARGB");
+        check(otexts.get(1).outlineArgb() == 0x80112233, "outline 2 aligned after skipped cmd");
+        check(otexts.get(2).outlineArgb() == 0, "outline 3 alpha=0 normalized to 0");
+
+        // Malformed outline framing and unknown header flags fail closed.
+        otb.putInt(lead + 12, 0);
+        check(WorldRenderCodec.decodeWorldTexts(otb, otexts) == -1, "reject trailing bytes without flag");
+        otb.putInt(lead + 12, 2);
+        check(WorldRenderCodec.decodeWorldTexts(otb, otexts) == -1, "reject unknown hdr flag");
+        otb.putInt(lead + 12, WorldRenderCodec.TEXT_HDR_FLAG_OUTLINES);
+        otb.limit(lead + oPktLen - 4);
+        check(WorldRenderCodec.decodeWorldTexts(otb, otexts) == -1, "reject truncated trailing outlines");
+        otb.limit(lead + oPktLen);
 
         // UiEntity decode + cap of 16 via Mc264WorldItemText + RenderpearlWorldBridge sink.
         ByteBuffer eb = ByteBuffer.allocate(72).order(ByteOrder.LITTLE_ENDIAN);
@@ -114,8 +163,16 @@ public final class Mc264WorldItemTextTest {
             }
             check(wit.pendingUiEntityCount() == WorldRenderCodec.MAX_UI_ENTITIES_PER_FRAME, "Ui.entity capped at 16/frame");
             check(wit.hasPendingUiEntities(), "hasPendingUiEntities");
+            byte[] oPktCopy = new byte[oPktLen];
+            otb.duplicate().get(oPktCopy);
+            bridge.enqueueResourceCommand(oPktCopy);
+            check(wit.pendingWorldTextCount() == 3, "outlined world text routed via sink");
+            check(wit.pendingWorldText(0).outlineArgb() == 0xFFF0EBCC, "queued outlineArgb 0");
+            check(wit.pendingWorldText(1).outlineArgb() == 0x80112233, "queued outlineArgb 1");
+            check(wit.pendingWorldText(2).outlineArgb() == 0, "queued outlineArgb 2 normalized");
             wit.endFrame();
             check(!wit.hasPendingUiEntities() && wit.pendingUiEntityCount() == 0, "endFrame clears Ui.entity");
+            check(wit.pendingWorldTextCount() == 0, "endFrame clears world text");
         }
     }
 

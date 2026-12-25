@@ -208,6 +208,22 @@ public final class Mc264CameraOpsTest {
         }
     }
 
+    private static final class TaggedBeeState
+        extends net.minecraft.client.renderer.entity.state.BeeRenderState
+        implements com.marrow.hostcore.EntityRenderStateAccess {
+        private int entityId;
+
+        @Override
+        public int marrow$entityId() {
+            return entityId;
+        }
+
+        @Override
+        public void marrow$setEntityId(int entityId) {
+            this.entityId = entityId;
+        }
+    }
+
     private static final class DummyQuadrupedModel
         extends net.minecraft.client.model.QuadrupedModel<net.minecraft.client.renderer.entity.state.LivingEntityRenderState> {
         DummyQuadrupedModel(net.minecraft.client.model.geom.ModelPart root) {
@@ -280,6 +296,79 @@ public final class Mc264CameraOpsTest {
         checkNear(prRoot.getChild("head").xRot, basePHeadX + 0.2f, 1.0e-6f, "real ParrotModel head.xRot");
         checkNear(prRoot.getChild("right_wing").zRot, basePWingZ - 0.4f, 1.0e-6f, "real ParrotModel right_wing.zRot");
 
+        // Real 26.4.1 HumanoidModel POSE_PART_ROOT applies to hm.root() and resets on setupAnim.
+        check(Mc264EntityPose.addOffset(23, LodBridgeCodec.POSE_PART_ROOT, 0.0f, 1.25f, -0.1f, 0.25f, -0.5f, 0.0f),
+            "add root offset for entity 23");
+        TaggedHumanoidState hsRoot = new TaggedHumanoidState();
+        hsRoot.marrow$setEntityId(23);
+        hm.setupAnim(hsRoot);
+        float hmBaseHeadY = hm.head.yRot;
+        Mc264EntityPose.onAfterSetupAnim(hm, hsRoot);
+        checkNear(hm.root().yRot, 1.25f, 1.0e-6f, "HumanoidModel root.yRot");
+        checkNear(hm.root().zRot, -0.1f, 1.0e-6f, "HumanoidModel root.zRot");
+        checkNear(hm.root().x, 4.0f, 1.0e-5f, "HumanoidModel root.x in model pixels");
+        checkNear(hm.root().y, -8.0f, 1.0e-5f, "HumanoidModel root.y in model pixels");
+        checkNear(hm.head.yRot, hmBaseHeadY, 1.0e-6f, "HumanoidModel head not double-offset by ROOT");
+        TaggedHumanoidState hsPlain = new TaggedHumanoidState();
+        hsPlain.marrow$setEntityId(24);
+        hm.setupAnim(hsPlain);
+        Mc264EntityPose.onAfterSetupAnim(hm, hsPlain);
+        checkNear(hm.root().yRot, 0.0f, 1.0e-6f, "HumanoidModel root.yRot reset for next entity");
+        checkNear(hm.root().y, 0.0f, 1.0e-6f, "HumanoidModel root.y reset for next entity");
+
+        // Real 26.4.1 AdultBeeModel and BabyBeeModel (root -> bone -> body) with POSE_PART_ROOT.
+        check(Mc264EntityPose.addOffset(31, LodBridgeCodec.POSE_PART_ROOT, 0.0f, 99.0f, 0.0f, 0.0f, -9.0f, 0.125f),
+            "add clamped root offset for bee 31");
+        net.minecraft.client.model.animal.bee.AdultBeeModel adultBee =
+            new net.minecraft.client.model.animal.bee.AdultBeeModel(
+                net.minecraft.client.model.animal.bee.AdultBeeModel.createBodyLayer().bakeRoot());
+        net.minecraft.client.model.geom.ModelPart beeBone = adultBee.root().getChild("bone");
+        net.minecraft.client.model.geom.ModelPart beeBody = beeBone.getChild("body");
+        TaggedBeeState beePosed = new TaggedBeeState();
+        beePosed.marrow$setEntityId(31);
+        beePosed.ageInTicks = 5.0f;
+        adultBee.setupAnim(beePosed);
+        float boneBaseY = beeBone.y;
+        float boneBaseYRot = beeBone.yRot;
+        float bodyBaseY = beeBody.y;
+        // Simulate LivingEntityRenderer.submit -> onAfterSetupAnim.
+        Mc264EntityPose.onAfterSetupAnim(adultBee, beePosed);
+        checkNear(adultBee.root().yRot, LodBridgeCodec.POSE_ROT_MAX_RAD, 1.0e-6f, "AdultBeeModel root.yRot clamped");
+        checkNear(adultBee.root().y, -LodBridgeCodec.POSE_POS_MAX_BLOCKS * 16.0f, 1.0e-5f, "AdultBeeModel root.y clamped");
+        checkNear(adultBee.root().z, 0.125f * 16.0f, 1.0e-5f, "AdultBeeModel root.z in model pixels");
+        checkNear(beeBone.y, boneBaseY, 1.0e-6f, "AdultBeeModel bone.y local unchanged");
+        checkNear(beeBone.yRot, boneBaseYRot, 1.0e-6f, "AdultBeeModel bone.yRot local unchanged");
+        checkNear(beeBody.y, bodyBaseY, 1.0e-6f, "AdultBeeModel body.y local unchanged");
+        // Verify root transform propagates into bone -> body via PoseStack.
+        com.mojang.blaze3d.vertex.PoseStack beePs = new com.mojang.blaze3d.vertex.PoseStack();
+        adultBee.root().translateAndRotate(beePs);
+        beeBone.translateAndRotate(beePs);
+        beeBody.translateAndRotate(beePs);
+        checkNear(beePs.last().pose().m31(),
+            -LodBridgeCodec.POSE_POS_MAX_BLOCKS + (boneBaseY + bodyBaseY) / 16.0f,
+            1.0e-4f, "AdultBeeModel root translation propagates to body");
+        // Simulate ModelFeatureRenderer.prepareModel calling setupAnim again: must NOT double-apply.
+        adultBee.setupAnim(beePosed);
+        Mc264EntityPose.onAfterSetupAnim(adultBee, beePosed);
+        checkNear(adultBee.root().y, -LodBridgeCodec.POSE_POS_MAX_BLOCKS * 16.0f, 1.0e-5f, "AdultBeeModel root not double-applied");
+        // Next unposed bee sharing the same AdultBeeModel instance must NOT leak root offset.
+        TaggedBeeState beePlain = new TaggedBeeState();
+        beePlain.marrow$setEntityId(32);
+        adultBee.setupAnim(beePlain);
+        Mc264EntityPose.onAfterSetupAnim(adultBee, beePlain);
+        checkNear(adultBee.root().yRot, 0.0f, 1.0e-6f, "AdultBeeModel root.yRot reset for next bee");
+        checkNear(adultBee.root().y, 0.0f, 1.0e-6f, "AdultBeeModel root.y reset for next bee");
+        checkNear(adultBee.root().z, 0.0f, 1.0e-6f, "AdultBeeModel root.z reset for next bee");
+
+        net.minecraft.client.model.animal.bee.BabyBeeModel babyBee =
+            new net.minecraft.client.model.animal.bee.BabyBeeModel(
+                net.minecraft.client.model.animal.bee.BabyBeeModel.createBodyLayer().bakeRoot());
+        babyBee.setupAnim(beePosed);
+        Mc264EntityPose.onAfterSetupAnim(babyBee, beePosed);
+        checkNear(babyBee.root().yRot, LodBridgeCodec.POSE_ROT_MAX_RAD, 1.0e-6f, "BabyBeeModel root.yRot");
+        babyBee.setupAnim(beePlain);
+        checkNear(babyBee.root().yRot, 0.0f, 1.0e-6f, "BabyBeeModel root.yRot reset");
+
         // onExtractRenderState with null entity resets tag to 0.
         Mc264EntityPose.onExtractRenderState(null, ls);
         check(ls.marrow$entityId() == 0, "null entity clears render-state entityId");
@@ -302,7 +391,9 @@ public final class Mc264CameraOpsTest {
             check(LodBridgeCodec.encodeEntityPoseHeader(pkt, 0, 0x80, 0) == -1, "reject unknown pose flag");
             check(LodBridgeCodec.encodeEntityPoseHeader(pkt, 0, 0, 65) == -1, "reject batch > 64");
             check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f) == -1, "reject entityId 0");
-            check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 7, 6, 0f, 0f, 0f, 0f, 0f, 0f) == -1, "reject part 6");
+            check(LodBridgeCodec.POSE_PART_ROOT == 6 && LodBridgeCodec.POSE_PART_COUNT == 7, "POSE_PART_ROOT/COUNT");
+            check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 7, LodBridgeCodec.POSE_PART_ROOT, 0f, 1.5f, 0f, 0f, -0.25f, 0f) == 32, "accept part 6 (ROOT)");
+            check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 7, 7, 0f, 0f, 0f, 0f, 0f, 0f) == -1, "reject part 7");
             check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 7, 0, Float.NaN, 0f, 0f, 0f, 0f, 0f) == -1, "reject NaN rot");
             check(LodBridgeCodec.encodeEntityPoseEntry(
                 pkt, 16, 7, LodBridgeCodec.POSE_PART_HEAD, 0.25f, 99.0f, -0.5f, 0.125f, -9.0f, 0.0f) == 32,
@@ -403,10 +494,48 @@ public final class Mc264CameraOpsTest {
             checkNear(qFront.zRot, -0.4f, 1.0e-6f, "quadruped right_front_leg mapped from RIGHT_ARM");
             checkNear(qHind.xRot, 0.1f, 1.0e-6f, "quadruped left_hind_leg mapped from LEFT_LEG");
 
+            // Compile-only CP POSE_PART_ROOT check on nested "root" and bee-like (root -> bone -> body) hierarchies.
+            check(Mc264EntityPose.addOffset(19, LodBridgeCodec.POSE_PART_ROOT, 0.1f, 1.5f, -0.2f, 0.0f, -0.25f, 0.5f),
+                "add root offset 19");
+            check(!Mc264EntityPose.addOffset(19, LodBridgeCodec.POSE_PART_COUNT, 0.1f, 0f, 0f, 0f, 0f, 0f),
+                "reject addOffset part == POSE_PART_COUNT");
+            net.minecraft.client.model.geom.ModelPart innerRoot = emptyPart(java.util.Map.of(
+                "head", emptyPart(java.util.Map.of())));
+            DummyEntityModel nestedRootModel = new DummyEntityModel(emptyPart(java.util.Map.of("root", innerRoot)));
+            Mc264EntityPose.applyToModelForEntity(nestedRootModel, 19, false);
+            checkNear(nestedRootModel.root().yRot, 1.5f, 1.0e-6f, "nested model.root().yRot");
+            checkNear(nestedRootModel.root().y, -4.0f, 1.0e-5f, "nested model.root().y in model pixels");
+            checkNear(innerRoot.yRot, 0.0f, 1.0e-6f, "nested child root not double-offset");
+            nestedRootModel.resetPose();
+            checkNear(nestedRootModel.root().yRot, 0.0f, 1.0e-6f, "resetPose clears model.root().yRot");
+            checkNear(nestedRootModel.root().y, 0.0f, 1.0e-6f, "resetPose clears model.root().y");
+
+            net.minecraft.client.model.geom.ModelPart bBody = emptyPart(java.util.Map.of());
+            net.minecraft.client.model.geom.ModelPart bBone = emptyPart(java.util.Map.of("body", bBody));
+            DummyEntityModel beeLike = new DummyEntityModel(emptyPart(java.util.Map.of("bone", bBone)));
+            Mc264EntityPose.applyToModelForEntity(beeLike, 19, false);
+            checkNear(beeLike.root().xRot, 0.1f, 1.0e-6f, "bee-like root.xRot");
+            checkNear(beeLike.root().zRot, -0.2f, 1.0e-6f, "bee-like root.zRot");
+            checkNear(beeLike.root().z, 8.0f, 1.0e-5f, "bee-like root.z in model pixels");
+            checkNear(bBone.yRot, 0.0f, 1.0e-6f, "bee-like bone local unchanged");
+            checkNear(bBody.yRot, 0.0f, 1.0e-6f, "bee-like body local unchanged");
+            beeLike.resetPose();
+            checkNear(beeLike.root().z, 0.0f, 1.0e-6f, "bee-like resetPose clears root.z");
+
+            // Packet with part 7 and FLAG_CLEAR fails closed without wiping table.
+            byte[] badPart = new byte[LodBridgeCodec.MRHI_RES_ENTITY_POSE_HDR_BYTES
+                + LodBridgeCodec.MRHI_RES_ENTITY_POSE_ENTRY_BYTES];
+            LodBridgeCodec.encodeEntityPoseHeader(badPart, 0, LodBridgeCodec.ENTITY_POSE_FLAG_CLEAR, 1);
+            LodBridgeCodec.putIntLE(badPart, 16, 19);
+            LodBridgeCodec.putIntLE(badPart, 20, LodBridgeCodec.POSE_PART_COUNT);
+            int beforeBadPart = Mc264EntityPose.activeCount();
+            check(!Mc264EntityPose.applyResourcePacket(ByteBuffer.wrap(badPart)), "reject packet with part 7");
+            check(Mc264EntityPose.activeCount() == beforeBadPart, "rejected part 7 packet kept table");
+
             if (hasModelRuntimeDeps()) {
                 testRealVanillaModels();
             } else {
-                System.out.println("[Mc264CameraOpsTest] SKIP real HumanoidModel/QuadrupedModel/ParrotModel (compile-only MARROW_MC264_CP)");
+                System.out.println("[Mc264CameraOpsTest] SKIP real HumanoidModel/QuadrupedModel/ParrotModel/BeeModel (compile-only MARROW_MC264_CP)");
             }
 
             // FLAG_CLEAR packet wipes table.

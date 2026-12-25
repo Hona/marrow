@@ -75,6 +75,10 @@ test "world_item, world_text, and ui_entity codecs roundtrip and validate zero-a
     assert !world_text_valid(tc_al, pool)
     let tc_sc: WorldTextCmd = tc; tc_sc.scale = -0.1f32
     assert !world_text_valid(tc_sc, pool)
+    assert world_text_normalize_outline(0u32) == 0u32
+    assert world_text_normalize_outline(0x1122_3300u32) == 0u32
+    assert world_text_normalize_outline(0x1122_33FFu32) == 0x1122_33FFu32
+    assert world_text_normalize_outline(0xF0EB_CC80u32) == 0xF0EB_CC80u32
 
     // Ui.entity request roundtrip.
     let req: [u8; 53] = [0u8; 53]
@@ -105,6 +109,16 @@ test "SimHost records world_item_draw, world_text_draw, and Ui.entity and clears
         assert WorldTextBuilder.push(mut tb, "64", [1.0f64, 65.0f64, 2.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 0.015f32, 0xFFFF_FFFFu32, WORLD_TEXT_ALIGN_CENTER | WORLD_TEXT_FLAG_SHADOW, 15u8, 15u8)
         assert Gpu.world_text_draw(tb.cmds.view_of(), tb.pool.view_of()) == 1u32
 
+        WorldTextBuilder.clear(mut tb)
+        assert tb.outlines.is_empty()
+        assert WorldTextBuilder.push_outlined(mut tb, "bzz", [2.0f64, 66.0f64, 3.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 0.02f32, 0xFFE0_66FFu32, 0x2211_00FFu32, WORLD_TEXT_ALIGN_CENTER | WORLD_TEXT_FLAG_BILLBOARD, 15u8, 15u8)
+        assert WorldTextBuilder.push_outlined(mut tb, "bad", [2.0f64, 66.0f64, 3.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], -1.0f32, 0xFFFF_FFFFu32, 0xFF00_00FFu32, WORLD_TEXT_ALIGN_LEFT, 15u8, 15u8)
+        assert WorldTextBuilder.push_outlined(mut tb, "hi", [2.0f64, 66.5f64, 3.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 0.02f32, 0xFFFF_FFFFu32, 0x1122_3300u32, WORLD_TEXT_ALIGN_LEFT, 15u8, 15u8)
+        // Mismatched outlines slice is rejected cleanly.
+        assert Gpu.world_text_draw_outlined(tb.cmds.view_of(), tb.pool.view_of(), [0x0000_00FFu32]) == 0u32
+        // Valid commands keep their aligned outline colors (alpha-0 normalized to 0).
+        assert Gpu.world_text_draw_outlined(tb.cmds.view_of(), tb.pool.view_of(), tb.outlines.view_of()) == 2u32
+
         let r: Rect = Rect { x: 4.0f32, y: 4.0f32, w: 25.0f32, h: 25.0f32 }
         assert Ui.entity("top_ent", ai.ENTITY_NULL, 0xCAFEu64, r, 12.0f32, 30.0f32, 10.0f32)
         assert !Ui.entity("bad_ent", ai.ENTITY_NULL, 0u64, r, 12.0f32, 0.0f32, 0.0f32)
@@ -113,8 +127,13 @@ test "SimHost records world_item_draw, world_text_draw, and Ui.entity and clears
     std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
         assert st.world_item_draws.len() == 1u64
         assert st.world_item_draws[0u64].item_hash == 0xBEEFu64
-        assert st.world_text_draws.len() == 1u64
+        assert st.world_text_draws.len() == 3u64
         assert st.world_text_draws[0u64].text == "64"
+        assert st.world_text_draws[0u64].outline_rgba == 0u32
+        assert st.world_text_draws[1u64].text == "bzz"
+        assert st.world_text_draws[1u64].outline_rgba == 0x2211_00FFu32
+        assert st.world_text_draws[2u64].text == "hi"
+        assert st.world_text_draws[2u64].outline_rgba == 0u32
         assert st.ui_entity_draws.len() == 1u64
         assert st.ui_entity_draws[0u64].id == "top_ent"
         assert st.ui_entity_draws[0u64].type_hash == 0xCAFEu64
@@ -126,4 +145,44 @@ test "SimHost records world_item_draw, world_text_draw, and Ui.entity and clears
         assert st.world_text_draws.is_empty()
         assert st.ui_entity_draws.is_empty()
     })
+}
+
+priv layer WrOutlinedMockInvoker(): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU || op != OP_GPU_WORLD_TEXT_DRAW_OUTLINED {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if in_bytes.len() != 8u64 + 2u64 * WORLD_TEXT_WIRE_BYTES + 5u64 + 2u64 * WORLD_TEXT_OUTLINE_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if wire.get_u32_le(in_bytes, 0u64) != 2u32 || wire.get_u32_le(in_bytes, 4u64) != 5u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let o_off: u64 = 8u64 + 2u64 * WORLD_TEXT_WIRE_BYTES + 5u64
+        let o0: u32 = wire.get_u32_le(in_bytes, o_off)
+        let o1: u32 = wire.get_u32_le(in_bytes, o_off + 4u64)
+        if o0 != 0xF0EB_CCFFu32 || o1 != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        wire.put_u32_le(mut out, 0u64, 2u32)
+        4i32
+    }
+}
+
+test "BmodGpuLayer.world_text_draw_outlined encodes trailing normalized outlines and rejects mismatch or denial" {
+    let tb: WorldTextBuilder = WorldTextBuilder.new()
+    assert WorldTextBuilder.push_outlined(mut tb, "bzz", [0.0f64, 64.0f64, 0.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 0.02f32, 0x0000_00FFu32, 0xF0EB_CCFFu32, WORLD_TEXT_ALIGN_CENTER, 15u8, 15u8)
+    assert WorldTextBuilder.push(mut tb, "ok", [0.0f64, 65.0f64, 0.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 0.02f32, 0xFFFF_FFFFu32, WORLD_TEXT_ALIGN_LEFT, 15u8, 15u8)
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    provide { marrow.VtableInvoker = WrOutlinedMockInvoker() } {
+        provide { marrow.Gpu = BmodGpuLayer(granted) } {
+            assert Gpu.world_text_draw_outlined(tb.cmds.view_of(), tb.pool.view_of(), [0xF0EB_CCFFu32, 0xAABB_CC00u32]) == 2u32
+            assert Gpu.world_text_draw_outlined(tb.cmds.view_of(), tb.pool.view_of(), [0xF0EB_CCFFu32]) == 0u32
+        }
+        provide { marrow.Gpu = BmodGpuLayer(denied) } {
+            assert Gpu.world_text_draw_outlined(tb.cmds.view_of(), tb.pool.view_of(), tb.outlines.view_of()) == 0u32
+        }
+    }
 }
