@@ -644,6 +644,29 @@ test "bedrock parser edge cases: modes, duration, unsorted, nesting" {
     assert parse_anim_err(nest_extra.to_str()?) is .Some(AnimError.InvalidJson { .. })
 }
 
+test "a keyframe with pre and post ends its incoming segment at pre" {
+    let doc: str = "{\"animations\":{\"swing\":{\"animation_length\":2.0,\"bones\":{\"shoulder\":{\"position\":{\"2.0\":[0,0,0],\"0.0\":[0,0,0],\"1.0\":{\"pre\":[10,0,0],\"post\":[-10,0,0]}}}}}}}"
+    let clips: Vec<AnimClip> = parse_bedrock_animations(doc)?
+    let skel: Skeleton = make_arm_skeleton()
+    let pose: Pose = pose_bind(skel)
+    sample_clip(skel, clips[0], 1.0f32, mut pose)
+    assert approx(pose.pos[0][0], -10.0f32, 1.0e-4f32)
+    sample_clip(skel, clips[0], 1.5f32, mut pose)
+    assert approx(pose.pos[0][0], -5.0f32, 1.0e-4f32)
+    sample_clip(skel, clips[0], 0.5f32, mut pose)
+    let x: f32 = pose.pos[0][0]
+    assert approx(x, 5.0f32, 1.0e-4f32)
+}
+
+test "a pre and post keyframe at time zero starts at post" {
+    let doc: str = "{\"animations\":{\"swing\":{\"animation_length\":1.0,\"bones\":{\"shoulder\":{\"position\":{\"0.0\":{\"pre\":[10,0,0],\"post\":[-10,0,0]},\"1.0\":[0,0,0]}}}}}}"
+    let clips: Vec<AnimClip> = parse_bedrock_animations(doc)?
+    let skel: Skeleton = make_arm_skeleton()
+    let pose: Pose = pose_bind(skel)
+    sample_clip(skel, clips[0], 0.0f32, mut pose)
+    assert approx(pose.pos[0][0], -10.0f32, 1.0e-4f32)
+}
+
 test "solve_world_palette cycle guard, >256 cap, and NaN/Inf/overflow safety" {
     let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
     let inf: f32 = std.f32.from_bits(0x7F80_0000u32)
