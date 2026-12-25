@@ -191,7 +191,7 @@ pub const HOOK_ENTITY_SPAWN: u64 = 1u64 << 54u64
 pub const HOOK_SCREEN_LIFECYCLE: u64 = 1u64 << 55u64
 
 /// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
-pub const EXT_HOOK_COUNT: u32 = 7u32
+pub const EXT_HOOK_COUNT: u32 = 8u32
 /// Extended hook bit `0`: server-side player death (`on_player_death(ev: marrow.PlayerDeathEvent)`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = wire.EXT_HOOK_PLAYER_DEATH
 /// Extended hook bit `1`: server-side player respawn (`on_player_respawn(ev: marrow.PlayerRespawnEvent)`).
@@ -206,10 +206,12 @@ pub const EXT_HOOK_PORT_IO: u64 = wire.EXT_HOOK_PORT_IO
 pub const EXT_HOOK_CRAFT_EVAL: u64 = wire.EXT_HOOK_CRAFT_EVAL
 /// Extended hook bit `6`: server-side block lifecycle and dispenser events (`on_block_event()`).
 pub const EXT_HOOK_BLOCK_EVENT: u64 = wire.EXT_HOOK_BLOCK_EVENT
+/// Extended hook bit `7`: server-side dispenser/dropper dispatch (`on_dispense(ev: marrow.DispenseEvent)`).
+pub const EXT_HOOK_DISPENSE: u64 = wire.EXT_HOOK_DISPENSE
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = wire.EXT_HOOK_VALID_MASK
 /// Extended hook bits whose canonical domain is `.Server`.
-pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT
+pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT | EXT_HOOK_DISPENSE
 /// Extended hook bits whose canonical domain is `.Client`.
 pub const EXT_HOOK_CLIENT_MASK: u64 = 0u64
 
@@ -363,6 +365,8 @@ pub fn ext_hook_from_name(name: str) -> Option<u64> {
         .Some(EXT_HOOK_CRAFT_EVAL)
     } else if bytes_eq(key, "BlockEvent") {
         .Some(EXT_HOOK_BLOCK_EVENT)
+    } else if bytes_eq(key, "Dispense") {
+        .Some(EXT_HOOK_DISPENSE)
     } else {
         .None
     }
@@ -378,6 +382,7 @@ pub fn ext_hook_name(bit: u32) -> str {
         4u32 => "PortIo",
         5u32 => "CraftEval",
         6u32 => "BlockEvent",
+        7u32 => "Dispense",
         _ => "",
     }
 }
@@ -392,6 +397,7 @@ pub fn ext_hook_fn_name(bit: u32) -> str {
         4u32 => "on_port_io",
         5u32 => "on_craft_eval",
         6u32 => "on_block_event",
+        7u32 => "on_dispense",
         _ => "",
     }
 }
@@ -406,6 +412,7 @@ pub fn ext_hook_param_sig(bit: u32) -> str {
         4u32 => "",
         5u32 => "",
         6u32 => "",
+        7u32 => "ev: marrow.DispenseEvent",
         _ => "",
     }
 }
@@ -420,6 +427,7 @@ pub fn ext_hook_required_caps(bit: u32) -> u64 {
         4u32 => CAP_WORLD_WRITE,
         5u32 => CAP_WORLD_WRITE,
         6u32 => CAP_WORLD_WRITE,
+        7u32 => CAP_WORLD_WRITE,
         _ => 0u64,
     }
 }
@@ -427,7 +435,7 @@ pub fn ext_hook_required_caps(bit: u32) -> u64 {
 /// Returns the bitmask of extended hooks dispatched by the live host for packed Minecraft version `mc_code`.
 pub fn host_dispatched_ext_hooks_mask(mc_code: u32) -> u64 {
     if mc_code == wire.MC_26_4_1 {
-        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT
+        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN | EXT_HOOK_ENTITY_EVENT | EXT_HOOK_ENTITY_TRACK | EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT | EXT_HOOK_DISPENSE
     } else {
         0u64
     }

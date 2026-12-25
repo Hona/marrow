@@ -1783,6 +1783,113 @@ public final class McntDefs {
         return out;
     }
 
+    /** {@code MCNT} header flag indicating an optional trailing {@code MCRT} custom criterion-trigger table. */
+    public static final int MCNT_FLAG_CRITERION_TRIGGERS = 1 << 14;
+    /** Little-endian {@code "MCRT"} magic word ({@code 0x5452434D}). */
+    public static final int MCRT_MAGIC = 0x5452434D;
+    /** {@code MCRT} format version ({@code 1}). */
+    public static final int MCRT_VERSION = 1;
+    /** Fixed {@code MCRT} header size in bytes ({@code 16}). */
+    public static final int MCRT_HEADER_BYTES = 16;
+    /** Fixed {@code MCRT} record stride in bytes ({@code 24}). */
+    public static final int STRIDE_CRITERION_TRIGGER = 24;
+    /** Maximum custom criterion triggers allowed in one {@code MCRT} table ({@code 4096}). */
+    public static final int CRITERION_TRIGGER_MAX_COUNT = 4096;
+    /** Byte offset of the {@code MCRT} extension offset field inside {@code MCNT} ({@code 0x0DC}, {@code TBL_PARTICLE} dir {@code +12}). */
+    public static final int MCNT_MCRT_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_PARTICLE * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+
+    /** Decoded 24-byte {@code MCRT} custom {@code BuiltInRegistries.TRIGGER_TYPES} definition. */
+    public record CriterionTriggerDef(String id, long idHash, int flags) {}
+
+    /** Parses the optional trailing {@code MCRT} custom criterion-trigger table from an {@code MCNT} v1 image. */
+    public static CriterionTriggerDef[] parseCriterionTriggers(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            throw new IllegalArgumentException("MCNT truncated for MCRT");
+        }
+        if (Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC) {
+            throw new IllegalArgumentException("bad MCNT magic");
+        }
+        int hdrFlags = Xxh64.le32(mcnt, 8);
+        if ((hdrFlags & MCNT_FLAG_CRITERION_TRIGGERS) == 0) {
+            return new CriterionTriggerDef[0];
+        }
+        long total = le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            throw new IllegalArgumentException("MCNT total_bytes out of bounds");
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        boolean poolOk = poolLen == 0L
+            ? (poolOff == 0L || (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total))
+            : (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total && poolLen <= total - poolOff);
+        if (!poolOk) {
+            throw new IllegalArgumentException("MCNT string pool out of bounds");
+        }
+        long maxEnd = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        if (poolLen > 0L && poolOff + poolLen > maxEnd) {
+            maxEnd = poolOff + poolLen;
+        }
+        for (int t = 0; t < ItemDef88.MCNT_TABLE_COUNT; t++) {
+            int db = ItemDef88.MCNT_HEADER_BYTES + t * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            long tOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, db));
+            long tCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 4));
+            long tStr = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 8));
+            if (tCnt > 0L && tStr > 0L && tOff <= total && tCnt <= (total - tOff) / tStr) {
+                long end = tOff + tCnt * tStr;
+                if (end > maxEnd) {
+                    maxEnd = end;
+                }
+            }
+        }
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MCRT_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MCRT_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MCRT table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MCRT_MAGIC) {
+            throw new IllegalArgumentException("bad MCRT magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        if (stride != STRIDE_CRITERION_TRIGGER) {
+            throw new IllegalArgumentException("bad MCRT stride: " + stride);
+        }
+        if (version != MCRT_VERSION) {
+            throw new IllegalArgumentException("unsupported MCRT version: " + version);
+        }
+        long rem = total - extOff - MCRT_HEADER_BYTES;
+        if (entryCount > CRITERION_TRIGGER_MAX_COUNT || entryCount > rem / STRIDE_CRITERION_TRIGGER) {
+            throw new IllegalArgumentException("MCRT entry count out of bounds: " + entryCount);
+        }
+        int cnt = (int) entryCount;
+        CriterionTriggerDef[] out = new CriterionTriggerDef[cnt];
+        long prevHash = 0L;
+        int entriesOff = eo + MCRT_HEADER_BYTES;
+        for (int i = 0; i < cnt; i++) {
+            int at = entriesOff + i * STRIDE_CRITERION_TRIGGER;
+            long h = le64(mcnt, at);
+            if (i > 0 && Long.compareUnsigned(h, prevHash) <= 0) {
+                throw new IllegalArgumentException("MCRT id_hash unsorted or duplicate at index " + i);
+            }
+            int nOff = le32(mcnt, at + 8);
+            int nLen = le32(mcnt, at + 12);
+            if (nLen <= 0) {
+                throw new IllegalArgumentException("MCRT empty trigger ID at index " + i);
+            }
+            int flags = le32(mcnt, at + 16);
+            int reserved = le32(mcnt, at + 20);
+            if (flags != 0 || reserved != 0) {
+                throw new IllegalArgumentException("MCRT non-zero reserved field at index " + i);
+            }
+            String id = readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, nOff, nLen);
+            out[i] = new CriterionTriggerDef(id, h, flags);
+            prevHash = h;
+        }
+        return out;
+    }
+
     /** {@code MCNT} table directory index 11: {@code DimensionDef} (reserved {@code +12} holds {@code MGRL} offset). */
     public static final int TBL_DIMENSION = 11;
     /** {@code MCNT} header flag indicating an optional trailing {@code MGRL} custom game-rule table. */

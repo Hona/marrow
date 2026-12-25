@@ -1479,6 +1479,9 @@ pub shareable service Ui {
     fn set_accept_mod_drop(enabled: bool) -> bool
     /// Requests a pointer cursor shape (`CURSOR_*`) for the current frame on the active `MarrowScreen`.
     fn request_cursor(kind: u8)
+    /// Returns the mounted `LivingEntity` handle when an `AbstractMountInventoryScreen`
+    /// (such as `HorseInventoryScreen`) is currently open, or `.None`.
+    fn menu_mount_entity() -> Option<ai.EntityId>
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -2383,6 +2386,16 @@ pub shareable service Gpu {
     /// otherwise returns the number of valid commands accepted within the shared
     /// `WORLD_TEXT_MAX_PER_FRAME` (`4096`) budget.
     fn world_text_draw_outlined(cmds: [WorldTextCmd], utf8_pool: [u8], outlines_rgba: [u32]) -> u32
+    /// Replaces this mod's retained 3D bone-attached accessory list (up to `MAX_ENTITY_ATTACHMENTS = 32`)
+    /// rendered on `entity` in-world, in `Ui.entity` previews, and (when `ATTACH_FLAG_FIRST_PERSON_ARM`
+    /// is set) on first-person arms. Automatically cleared on disconnect, level change, or quarantine.
+    fn entity_attachments_set(entity: ai.EntityId, attachments: [EntityAttachment]) -> bool
+    /// Sets or clears a client-side cosmetic equipment override on `entity` for `equip_slot`
+    /// (`ENTITY_ARMOR_FEET..=ENTITY_SADDLE`, `2..=7`) using `EQUIP_OVERRIDE_{CLEAR,HIDE,REPLACE}`.
+    fn entity_equip_override(entity: ai.EntityId, equip_slot: u8, mode: u8, item_hash: u64, meta_id: u32) -> bool
+    /// Clears this mod's retained 3D attachments and cosmetic equipment overrides on `entity`
+    /// (pass `ai.ENTITY_NULL` to clear all entities owned by the calling mod).
+    fn entity_attachments_clear(entity: ai.EntityId) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -2934,6 +2947,12 @@ pub shareable service WorldRead {
     /// (`RecipeType.CRAFTING`, including vanilla special/transmute recipes and component-bearing outputs),
     /// writing per-slot remainders into `remainders` and returning the assembled output (empty if unmatched).
     fn match_crafting(dim: i32, width: u8, height: u8, grid: [StackHandle], mut remainders: [StackHandle]) -> StackHandle
+    /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
+    /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
+    fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
+    /// Returns the 8-bit `LivingEntity.canUseSlot` mask for `entity` (bit `i` corresponds to
+    /// `ENTITY_HAND_MAIN..=ENTITY_SADDLE`, `0..=7`), or `.None` if not a live `LivingEntity`.
+    fn entity_equip_mask(entity: ai.EntityId) -> Option<u8>
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -3658,6 +3677,8 @@ pub const PLAYER_FLAG_JUMPING: u32 = 1u32 << 10u32
 pub const PLAYER_FLAG_INVULNERABLE: u32 = 1u32 << 11u32
 /// `PlayerVitals.flags` bit 12: player is fully frozen in powder snow (`Entity.isFullyFrozen`).
 pub const PLAYER_FLAG_FULLY_FROZEN: u32 = 1u32 << 12u32
+/// `PlayerVitals.flags` bit 13: player is currently fall-flying / gliding (`LivingEntity.isFallFlying`).
+pub const PLAYER_FLAG_FALL_FLYING: u32 = 1u32 << 13u32
 
 /// Vanilla survival game mode discriminant (`0`).
 pub const GAME_MODE_SURVIVAL: u8 = 0u8
@@ -4338,6 +4359,24 @@ pub shareable service WorldWrite {
     fn apply_bonemeal(dim: i32, x: i32, y: i32, z: i32) -> bool
     /// Sets or clears a runtime `MarrowBlock.getDestroyProgress` override (per block type or per position).
     fn set_block_mining(ov: BlockMiningOverride) -> bool
+    /// Adds or updates a live `AttributeModifier` (`mod_id` = `"ns:path"`, `op` = `ATTR_OP_*`)
+    /// on `entity`'s `AttributeInstance` for `attr_hash`. Transient modifiers (`permanent == false`)
+    /// are tracked per mod slot and removed automatically on disable, unload, or quarantine.
+    fn entity_attr_modifier_set(entity: ai.EntityId, attr_hash: u64, mod_id: str, amount: f64, op: u8, permanent: bool) -> bool
+    /// Removes the `AttributeModifier` named `mod_id` from `entity`'s `attr_hash` instance.
+    fn entity_attr_modifier_remove(entity: ai.EntityId, attr_hash: u64, mod_id: str) -> bool
+    /// Updates this mod's retained wearable gameplay traits (`TRAIT_*`) and additive Fortune/Looting
+    /// bonus levels on `entity`. Merged across active mods and cleared on entity removal or quarantine.
+    fn entity_set_traits(entity: ai.EntityId, set_mask: u32, clear_mask: u32, fortune_bonus: i16, looting_bonus: i16) -> bool
+    /// Sets a `LivingEntity`'s vanilla equipment slot (`0..=7`, matching `WorldRead.entity_item`).
+    /// Pass `count == 0` or `item_hash == 0` to clear. Rejects non-empty writes when `!canUseSlot`.
+    fn entity_equip_set(entity: ai.EntityId, equip_slot: u8, item_hash: u64, meta_id: u32, count: u32) -> bool
+    /// Fires a custom `MCRT`-registered advancement `CriterionTrigger` (`trigger_hash`) for
+    /// `player_id` with optional `(item_hash, meta_id)` stack and `tag` (matched against `slot`/`tag`).
+    fn trigger_criterion(player_id: u32, trigger_hash: u64, item_hash: u64, meta_id: u32, tag: str) -> bool
+    /// Stages the replacement stack (or empty when `count == 0`) written back into the active
+    /// dispenser slot during `on_dispense`, skipping vanilla `DispenseBehavior`.
+    fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
@@ -4440,7 +4479,7 @@ pub shareable service Data {
     /// Marrow mod entries.
     ///
     /// Built-in registries (`minecraft:item`, `minecraft:block`, `minecraft:fluid`,
-    /// `minecraft:entity_type`, `minecraft:menu`, `minecraft:mob_effect`, `minecraft:potion`) are
+    /// `minecraft:entity_type`, `minecraft:menu`, `minecraft:mob_effect`, `minecraft:potion`, `minecraft:attribute`) are
     /// published once after registry freeze on client, integrated server, and dedicated server.
     /// Dynamic world registries (`minecraft:enchantment`, `minecraft:worldgen/biome`) come from
     /// the active world's `RegistryAccess` and return `-1` when no world is loaded.

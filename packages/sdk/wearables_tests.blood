@@ -1,0 +1,135 @@
+namespace marrow
+
+test "wearables_attachment_and_dispense_codecs" {
+    assert PLAYER_FLAG_FALL_FLYING == (1u32 << 13u32)
+    assert MENU_SCREEN_FLAG_MOUNT == (1u32 << 11u32)
+
+    let a: EntityAttachment = entity_attachment_default()
+    a.bone = ATTACH_BONE_HEAD
+    a.kind = ATTACH_KIND_HEAD_BANNER
+    a.display_ctx = DISPLAY_CTX_HEAD
+    a.flags = ATTACH_FLAG_HIDE_CAPE | ATTACH_FLAG_FULLBRIGHT
+    a.item_hash = std.hash.xxh64("minecraft:white_banner", 0u64)
+    a.meta_id = 17u32
+    a.tx = 0.25f32
+    a.ty = -0.5f32
+    a.tz = 0.125f32
+    a.rx = 15.0f32
+    a.ry = 180.0f32
+    a.rz = -5.0f32
+    a.sx = 0.75f32
+    a.sy = 1.25f32
+    a.sz = 0.5f32
+    a.tint_rgba = 0xFF80_40FFu32
+
+    let buf: [u8; 56] = [0u8; 56]
+    assert !encode_entity_attachment(mut buf[0u64..55u64], a)
+    assert encode_entity_attachment(mut buf, a)
+    assert buf[0u64] == ATTACH_BONE_HEAD
+    assert buf[1u64] == ATTACH_KIND_HEAD_BANNER
+    assert buf[2u64] == DISPLAY_CTX_HEAD
+    assert buf[3u64] == (ATTACH_FLAG_HIDE_CAPE | ATTACH_FLAG_FULLBRIGHT)
+    assert wire.get_u32_le(buf, 4u64) == 17u32
+    assert wire.get_u64_le(buf, 8u64) == a.item_hash
+    assert wire.get_u32_le(buf, 52u64) == 0xFF80_40FFu32
+
+    let bad: EntityAttachment = a
+    bad.bone = 7u8
+    assert !encode_entity_attachment(mut buf, bad)
+    bad = a
+    bad.kind = 1u8
+    assert !encode_entity_attachment(mut buf, bad)
+    bad = a
+    bad.flags = 0x80u8
+    assert !encode_entity_attachment(mut buf, bad)
+    bad = a
+    bad.tx = 17.0f32
+    assert !encode_entity_attachment(mut buf, bad)
+    bad = a
+    bad.sx = f32.from_bits(0x7FC0_0000u32)
+    assert !encode_entity_attachment(mut buf, bad)
+
+    let ev: DispenseEvent = DispenseEvent {
+        dim: -1i32, x: -17i32, y: 64i32, z: 33i32,
+        facing: 3u8, slot: 7u8,
+        item_hash: std.hash.xxh64("minecraft:gold_ingot", 0u64),
+        meta_id: 9u32, count: 12u32, is_dropper: true,
+    }
+    let db: [u8; 72] = [0u8; 72]
+    assert !encode_dispense_event(mut db[0u64..71u64], ev)
+    assert encode_dispense_event(mut db, ev)
+    assert decode_dispense_event(db) == .Some(ev)
+    assert decode_dispense_event(db[0u64..71u64]) is .None
+    let ctx: EventContext = dispense_event_context(ev)
+    assert ctx.hook_id == wire.EXT_HOOK_EVENT_ID_BASE + 8u16
+    assert ctx.cx == -2i32 && ctx.cz == 2i32 && ctx.face == 3u8 && ctx.meta_id == 9u32
+    db[6u64] = 6u8
+    assert decode_dispense_event(db) is .None
+    db[6u64] = 3u8
+    db[8u64] = 0x02u8
+    assert decode_dispense_event(db) is .None
+    db[0u64] = 0u8
+    assert decode_dispense_event(db) is .None
+}
+
+test "wearables_simhost_roundtrip" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let horse: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 99u64 }
+    let reach: u64 = std.hash.xxh64("minecraft:entity_interaction_range", 0u64)
+    let elytra: u64 = std.hash.xxh64("minecraft:elytra", 0u64)
+    let trig: u64 = std.hash.xxh64("accessories:equip_accessory", 0u64)
+
+    sim_set_entity_attr_base(s, eid, reach, 3.0f64)
+    sim_set_menu_mount_entity(s, .Some(horse))
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.wearables.equip_masks.insert(horse.bits, 0xC0u8)
+    })
+
+    provide { SimHost(s) } {
+        assert Ui.menu_mount_entity() == .Some(horse)
+        assert Ui.open_vanilla_screen(VANILLA_SCREEN_CREATIVE_OR_INVENTORY)
+        assert !Ui.open_vanilla_screen(9u8)
+
+        let w: EntityAttachment = entity_attachment_default()
+        w.kind = ATTACH_KIND_WINGS
+        w.item_hash = elytra
+        w.flags = ATTACH_FLAG_HIDE_CAPE
+        assert Gpu.entity_attachments_set(eid, [w])
+        assert !Gpu.entity_attachments_set(ai.ENTITY_NULL, [w])
+        assert Gpu.entity_equip_override(eid, 4u8, EQUIP_OVERRIDE_HIDE, 0u64, 0u32)
+        assert !Gpu.entity_equip_override(eid, 0u8, EQUIP_OVERRIDE_HIDE, 0u64, 0u32)
+        assert Gpu.entity_equip_override(eid, 4u8, EQUIP_OVERRIDE_REPLACE, elytra, 3u32)
+        assert Gpu.entity_equip_override(eid, 4u8, EQUIP_OVERRIDE_CLEAR, 0u64, 0u32)
+        assert Gpu.entity_attachments_clear(eid)
+
+        assert WorldRead.entity_attr_value(eid, reach) == .Some(3.0f64)
+        assert WorldWrite.entity_attr_modifier_set(eid, reach, "acc:ring", 1.0f64, ATTR_OP_ADD_VALUE, false)
+        assert WorldWrite.entity_attr_modifier_set(eid, reach, "acc:belt", 0.5f64, ATTR_OP_ADD_MULTIPLIED_BASE, false)
+        assert WorldWrite.entity_attr_modifier_set(eid, reach, "acc:cape", 0.5f64, ATTR_OP_ADD_MULTIPLIED_TOTAL, false)
+        // (3 + 1) * (1 + 0.5) * (1 + 0.5) = 9.0
+        assert WorldRead.entity_attr_value(eid, reach) == .Some(9.0f64)
+        assert WorldWrite.entity_attr_modifier_remove(eid, reach, "acc:cape")
+        assert !WorldWrite.entity_attr_modifier_remove(eid, reach, "acc:cape")
+        assert WorldRead.entity_attr_value(eid, reach) == .Some(6.0f64)
+
+        assert WorldWrite.entity_set_traits(eid, TRAIT_PIGLIN_SAFE | TRAIT_CAN_GLIDE, 0u32, 2i16, -1i16)
+        assert !WorldWrite.entity_set_traits(eid, 0x100u32, 0u32, 0i16, 0i16)
+
+        assert WorldRead.entity_equip_mask(horse) == .Some(0xC0u8)
+        assert !WorldWrite.entity_equip_set(horse, 5u8, elytra, 0u32, 1u32)
+        assert WorldWrite.entity_equip_set(horse, 6u8, elytra, 0u32, 1u32)
+        assert WorldWrite.entity_equip_set(horse, 6u8, 0u64, 0u32, 0u32)
+
+        assert WorldWrite.trigger_criterion(42u32, trig, elytra, 0u32, "cape")
+        assert !WorldWrite.trigger_criterion(42u32, 0u64, elytra, 0u32, "cape")
+
+        let _ev = sim_dispense(s, DispenseEvent {
+            dim: 0i32, x: 1i32, y: 2i32, z: 3i32, facing: 2u8, slot: 0u8,
+            item_hash: elytra, meta_id: 0u32, count: 1u32, is_dropper: false,
+        })
+        assert WorldWrite.dispense_set_result(0u64, 0u32, 0u32)
+        assert !WorldWrite.dispense_set_result(elytra, 0u32, 100u32)
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

@@ -6662,14 +6662,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 65, "expected 65 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 127,
-            "expected 127 base client target classes when agent=false, got "
+        check(serverTargets.size() == 69, "expected 69 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 133,
+            "expected 133 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 128,
-            "expected 128 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 134,
+            "expected 134 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 129, "expected 129 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 135, "expected 135 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6774,6 +6774,11 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
             Mc264Hooks.CLS_SERVER_ENTITY,
             Mc264Hooks.CLS_BLOCK_ITEM,
+            Mc264Hooks.CLS_PIGLIN_AI,
+            Mc264Hooks.CLS_POWDER_SNOW_BLOCK,
+            Mc264Hooks.CLS_APPLY_BONUS_COUNT,
+            Mc264Hooks.CLS_ENCHANTED_COUNT_INCREASE,
+            Mc264Hooks.CLS_DISPENSER_BLOCK,
             Mc264Hooks.CLS_ENTITY_STORAGE,
             Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS,
             Mc264Hooks.CLS_ORE_FEATURE,
@@ -6797,6 +6802,8 @@ public final class Mc264HooksTest {
         for (String poseCls : List.of(
             Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE,
             Mc264Hooks.CLS_LIVING_ENTITY_RENDERER,
+            Mc264Hooks.CLS_AVATAR_RENDERER,
+            Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER
         )) {
             check(Mc264Hooks.isTargetClass(poseCls, false, false, false), "base client targets " + poseCls);
@@ -6941,6 +6948,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264ItemTooltips: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.DEBUG_SCREEN.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264DebugScreen: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.WEARABLES.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264Wearables: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -8337,6 +8346,11 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_BLOCK_ENTITY.equals(internal)
                         || containerSigs != null
                         || Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)
+                        || Mc264Hooks.CLS_PIGLIN_AI.equals(internal)
+                        || Mc264Hooks.CLS_POWDER_SNOW_BLOCK.equals(internal)
+                        || Mc264Hooks.CLS_APPLY_BONUS_COUNT.equals(internal)
+                        || Mc264Hooks.CLS_ENCHANTED_COUNT_INCREASE.equals(internal)
+                        || Mc264Hooks.CLS_DISPENSER_BLOCK.equals(internal)
                         || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)
                         || Mc264Hooks.CLS_MAPPED_REGISTRY.equals(internal)
                         || Mc264Hooks.CLS_ID_MAPPER.equals(internal)

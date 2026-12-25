@@ -480,6 +480,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Server-thread {@link WorldlyContainer} bridge for mod-published hopper/dropper slots. */
     private final Mc264PublishedContainers publishedContainers;
     private final Mc264EntityInspect entityInspect;
+    private final Mc264Attributes attributes;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
     /** Server-safe optional {@code marrow:udp} lossy datagram bridge with TCP fallback. */
@@ -838,6 +839,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.xpOrbBridge = new Mc264XpOrbBridge(this.runtime);
         this.publishedContainers = new Mc264PublishedContainers(this.runtime, this);
         this.entityInspect = new Mc264EntityInspect(this.runtime);
+        this.attributes = new Mc264Attributes(
+            this.runtime,
+            this.runtime.isDedicatedServer() ? null : Mc264Adapter::clientEntityOrNull
+        );
+        Mc264Attributes.bind(this);
+        if (!this.runtime.isDedicatedServer()) {
+            Mc264Wearables.bind(this);
+        }
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.lossyNet = new Mc264LossyNet(this.runtime, this.bulkNet);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
@@ -1023,6 +1032,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
         runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+            if (com.marrow.hostcore.WearablesCodec.isClientSyncOp(op)) {
+                return runtime.isDedicatedServer()
+                    ? -1
+                    : Mc264Wearables.handleSyncCall(this, op, in, inLen, out, outCap);
+            }
+            if (com.marrow.hostcore.WearablesCodec.isAttrSyncOp(op)) {
+                return attributes.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+            }
             if (com.marrow.hostcore.DebugScreenCodec.isDebugSyncOp(op)) {
                 return runtime.isDedicatedServer()
                     ? -1
@@ -1205,6 +1222,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         playerOps.onDetach();
         xpOrbBridge.reset();
         entityInspect.reset();
+        attributes.reset();
         pendingItemActivation.set(null);
         runtime.setServerCommandListener(null);
         Mc264BlockOps.setClientLookup(null);
@@ -1237,6 +1255,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BlockAppearance.reset();
             Mc264EntityPose.reset();
             Mc264ScreenHooks.reset();
+            Mc264Wearables.reset();
         }
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
@@ -1478,6 +1497,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     HostCoreRuntime runtimeInstance() {
         return runtime;
+    }
+
+    Mc264Attributes attributes() {
+        return attributes;
     }
 
     Minecraft clientInstance() {
@@ -2725,7 +2748,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     | (p.isDeadOrDying() ? PlayerInvSync.PLAYER_FLAG_DEAD : 0)
                     | (jumping ? PlayerInvSync.PLAYER_FLAG_JUMPING : 0)
                     | (abilities != null && abilities.invulnerable ? PlayerInvSync.PLAYER_FLAG_INVULNERABLE : 0)
-                    | (p.isFullyFrozen() ? PlayerInvSync.PLAYER_FLAG_FULLY_FROZEN : 0);
+                    | (p.isFullyFrozen() ? PlayerInvSync.PLAYER_FLAG_FULLY_FROZEN : 0)
+                    | (p.isFallFlying() ? PlayerInvSync.PLAYER_FLAG_FALL_FLYING : 0);
                 GameType gm;
                 if (p instanceof ServerPlayer sp && sp.gameMode != null) {
                     gm = sp.gameMode.getGameModeForPlayer();
@@ -6974,6 +6998,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registered += registerLoadedParticles(runtime.particleDefs());
         registered += playerOps.registerCustomStats(runtime.customStatDefs());
         registered += playerOps.registerGameRules(runtime.gameRuleDefs());
+        registered += attributes.registerCriterionTriggers(runtime.criterionTriggerDefs());
         playerOps.refreshAlwaysEatEffects(runtime.effectDefs());
         McntDefs.CreativeTabDef[] tabs = runtime.creativeTabDefs();
         nextTabDefId = Math.max(nextTabDefId, tabs.length);
@@ -9283,6 +9308,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             wit.reset();
         }
         Mc264EntityPose.reset();
+            Mc264Wearables.reset();
         Mc264MimicModels.reset();
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
@@ -9387,6 +9413,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.audio.shutdown();
         Mc264EntityPose.detachSink(ad.worldBridge);
         Mc264EntityPose.reset();
+            Mc264Wearables.reset();
         ad.closeWorldItemText();
         ad.closeCameraOps(mc);
         ad.closeAtmosphere();
@@ -11377,6 +11404,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 bs.onLevelChanged();
             }
             Mc264EntityPose.reset();
+            Mc264Wearables.reset();
             Mc264BlockAppearance.onClientLevelChanged(ad, newLevel);
         }
         if (newLevel == null) {
@@ -12851,6 +12879,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.timelineSidecar.onServerStop();
             Mc264WorldgenAdditions.reset();
             ad.playerOps.onServerStop();
+            ad.attributes.reset();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
@@ -14399,6 +14428,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static net.minecraft.server.packs.resources.ResourceManager clientResourceManagerOrNull() {
         Minecraft mc = Minecraft.getInstance();
         return mc != null ? mc.getResourceManager() : null;
+    }
+
+    private static Entity clientEntityOrNull(int entityId) {
+        Minecraft mc = Minecraft.getInstance();
+        return (mc != null && mc.level != null) ? mc.level.getEntity(entityId) : null;
     }
 
     /** Tail hook on {@code ServerEntity.addPairing(ServerPlayer)}. */

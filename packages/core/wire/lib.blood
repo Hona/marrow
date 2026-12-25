@@ -1788,7 +1788,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 7u64
+pub const EXT_HOOK_COUNT: u64 = 8u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1811,6 +1811,9 @@ pub const EXT_HOOK_ID_CRAFT_EVAL: u32 = 6u32
 /// 1-based extended hook ID for server-side `.BlockEvent` (`on_block_event`) and host `BEV1` bridge.
 pub const EXT_HOOK_ID_BLOCK_EVENT: u32 = 7u32
 
+/// 1-based extended hook ID for server-side `.Dispense` (`on_dispense`).
+pub const EXT_HOOK_ID_DISPENSE: u32 = 8u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1831,6 +1834,9 @@ pub const EXT_HOOK_CRAFT_EVAL: u64 = 1u64 << 5u64
 
 /// Extended hook subscription bit (`6`) for server-side `.BlockEvent` (`on_block_event`).
 pub const EXT_HOOK_BLOCK_EVENT: u64 = 1u64 << 6u64
+
+/// Extended hook subscription bit (`7`) for server-side `.Dispense` (`on_dispense`).
+pub const EXT_HOOK_DISPENSE: u64 = 1u64 << 7u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
@@ -1886,6 +1892,21 @@ pub const ENTITY_TRACK_FLAG_PLAYER: u32 = 1u32 << 1u32
 
 /// Bitmask of all valid `MET1` `EntityTrack` flag bits.
 pub const ENTITY_TRACK_FLAG_MASK: u32 = ENTITY_TRACK_FLAG_LIVING | ENTITY_TRACK_FLAG_PLAYER
+
+/// Little-endian FourCC magic (`"MDS1"`) for dispenser mailbox payloads in `HF_COMBAT_LOOT_MAILBOX`.
+pub const DISPENSE_MAGIC: u32 = 0x3153_444Du32
+
+/// Wire format version for `MDS1` dispenser mailbox payloads.
+pub const DISPENSE_VERSION: u16 = 1u16
+
+/// Fixed little-endian byte size of one `MDS1` dispenser payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
+pub const DISPENSE_EVENT_BYTES: u64 = 72u64
+
+/// `MDS1` flag bit 0: fired from a `DropperBlock` rather than a `DispenserBlock`.
+pub const DISPENSE_FLAG_DROPPER: u32 = 1u32 << 0u32
+
+/// Bitmask of all valid `MDS1` `Dispense` flag bits.
+pub const DISPENSE_FLAG_MASK: u32 = DISPENSE_FLAG_DROPPER
 
 /// Base added to a 1-based `ext_hook_id` when populating `EventContext.hook_id` (disjoint from `0..63`).
 pub const EXT_HOOK_EVENT_ID_BASE: u16 = 1000u16

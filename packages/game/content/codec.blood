@@ -213,6 +213,7 @@ pub struct ContentPackBuilder {
     priv game_rules: Vec<GameRuleEntry>
     priv entity_bases: Vec<EntityBaseStaged>
     priv block_extras: Vec<BlockExtrasStaged>
+    priv criterion_triggers: Vec<CriterionTriggerEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -246,6 +247,7 @@ pub struct ContentPackView {
     priv game_rules: TableSpan
     priv entity_bases: TableSpan
     priv block_extras: TableSpan
+    priv criterion_triggers: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +467,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         game_rules: Vec.new<GameRuleEntry>()
         entity_bases: Vec.new<EntityBaseStaged>()
         block_extras: Vec.new<BlockExtrasStaged>()
+        criterion_triggers: Vec.new<CriterionTriggerEntry>()
     }
 }
 
@@ -2849,6 +2852,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         .Err { error } => return .Err(error),
         .Ok { value } => value,
     }
+    // 3n. Append optional trailing MCRT custom criterion-trigger table (TBL_PARTICLE dir +12).
+    let mcrt_off: u32 = match append_mcrt_table(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2866,6 +2874,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mgrl_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_GAME_RULES }
     if menb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_BASES }
     if mblx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_EXTRAS }
+    if mcrt_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_CRITERION_TRIGGERS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2895,6 +2904,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mcst_off
         } else if i == TBL_ENCHANTMENT {
             mitx_off
+        } else if i == TBL_PARTICLE {
+            mcrt_off
         } else if i == TBL_BIOME {
             menb_off
         } else if i == TBL_DIMENSION {
@@ -3122,6 +3133,10 @@ priv struct TrailingSpans {
     pub mblx_off: u64
     pub mblx_end: u64
     pub mblx: TableSpan
+    pub has_mcrt: bool
+    pub mcrt_off: u64
+    pub mcrt_end: u64
+    pub mcrt: TableSpan
 }
 
 @derive(Copy, Eq)
@@ -3523,6 +3538,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mgrl: bool = (layout.flags & CONTENT_FLAG_GAME_RULES) != 0u32
     let has_menb: bool = (layout.flags & CONTENT_FLAG_ENTITY_BASES) != 0u32
     let has_mblx: bool = (layout.flags & CONTENT_FLAG_BLOCK_EXTRAS) != 0u32
+    let has_mcrt: bool = (layout.flags & CONTENT_FLAG_CRITERION_TRIGGERS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3821,6 +3837,35 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mcrt_off: u64 = 0u64
+    let mcrt_end: u64 = 0u64
+    let mcrt: TableSpan = empty_span()
+    if has_mcrt {
+        match validate_mcrt_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => {
+                mcrt_off = value.0
+                mcrt_end = value.1
+                mcrt = value.2
+            },
+        }
+        if (has_mshp && ranges_overlap(mshp_off, mshp_end, mcrt_off, mcrt_end))
+            || (msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mcrt_off, mcrt_end))
+            || (mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mcrt_off, mcrt_end))
+            || (has_mblb && ranges_overlap(mblb_off, mblb_end, mcrt_off, mcrt_end))
+            || (mset.present && ranges_overlap(mset.off, mset.off + mset.len, mcrt_off, mcrt_end))
+            || (has_mitm && ranges_overlap(mitm_off, mitm_end, mcrt_off, mcrt_end))
+            || (has_mcst && ranges_overlap(mcst_off, mcst_end, mcrt_off, mcrt_end))
+            || (mitx.present && ranges_overlap(mitx.off, mitx.off + mitx.len, mcrt_off, mcrt_end))
+            || (mitd.present && ranges_overlap(mitd.off, mitd.off + mitd.len, mcrt_off, mcrt_end))
+            || (mttp.present && ranges_overlap(mttp.off, mttp.off + mttp.len, mcrt_off, mcrt_end))
+            || (has_mgrl && ranges_overlap(mgrl_off, mgrl_end, mcrt_off, mcrt_end))
+            || (has_menb && ranges_overlap(menb_off, menb_end, mcrt_off, mcrt_end))
+            || (has_mblx && ranges_overlap(mblx_off, mblx_end, mcrt_off, mcrt_end))
+        {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -3854,6 +3899,10 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mblx_off: mblx_off
         mblx_end: mblx_end
         mblx: mblx
+        has_mcrt: has_mcrt
+        mcrt_off: mcrt_off
+        mcrt_end: mcrt_end
+        mcrt: mcrt
     })
 }
 
@@ -4039,6 +4088,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
     }
     if tr.has_mblx {
         match validate_mblx_body(raw, layout, tr.mblx) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    if tr.has_mcrt {
+        match validate_mcrt_body(raw, layout, tr.mcrt) {
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
@@ -4453,6 +4508,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         game_rules: trailing.mgrl
         entity_bases: trailing.menb
         block_extras: trailing.mblx
+        criterion_triggers: trailing.mcrt
     }
 }
 

@@ -2504,14 +2504,18 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert !has_unknown_ext_hooks(EXT_HOOK_ENTITY_EVENT)
     assert !has_unknown_ext_hooks(EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN)
     assert !has_unknown_ext_hooks(EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT)
-    assert has_unknown_ext_hooks(1u64 << 7u64)
+    assert !has_unknown_ext_hooks(EXT_HOOK_DISPENSE)
+    assert has_unknown_ext_hooks(1u64 << 8u64)
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_WORLD_WRITE) != 0u64
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_UI) == 0u64
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_26_4_1) == 0u64
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_1_21_1) == EXT_HOOK_ENTITY_EVENT
     assert format_hooks_all(HOOK_SERVER_TICK, EXT_HOOK_ENTITY_EVENT) == "[.ServerTick, .EntityEvent]"
     assert format_hooks_all(0u64, EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT) == "[.PortIo, .CraftEval, .BlockEvent]"
-    assert format_hooks_all(0u64, 1u64 << 7u64) == "[]"
+    assert format_hooks_all(0u64, EXT_HOOK_DISPENSE) == "[.Dispense]"
+    assert format_hooks_all(0u64, 1u64 << 8u64) == "[]"
+    assert ext_hook_from_name(".Dispense") == .Some(EXT_HOOK_DISPENSE)
+    assert ext_hook_fn_name(7u32) == "on_dispense" && ext_hook_required_caps(7u32) == CAP_WORLD_WRITE
     assert ext_hook_from_name(".CraftEval") == .Some(EXT_HOOK_CRAFT_EVAL)
     assert ext_hook_from_name(".BlockEvent") == .Some(EXT_HOOK_BLOCK_EVENT)
     assert ext_hook_fn_name(5u32) == "on_craft_eval" && ext_hook_required_caps(5u32) == CAP_WORLD_WRITE
@@ -2549,7 +2553,7 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert !fused.contains("BmodUiLayer")
 
     let unk: ModManifest = make_mod("unk", CAP_WORLD_WRITE, 0u64, [])
-    unk.ext_hooks_mask = 1u64 << 7u64
+    unk.ext_hooks_mask = 1u64 << 8u64
     assert topo_err_of([unk], true) == .Some(ManifestError.Syntax { line: 0u32 })
 }
 
@@ -2871,7 +2875,8 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
     assert ext_hook_from_name("Nope") is .None
     assert !has_unknown_ext_hooks(EXT_HOOK_VALID_MASK)
     assert !has_unknown_ext_hooks(EXT_HOOK_PORT_IO | EXT_HOOK_CRAFT_EVAL | EXT_HOOK_BLOCK_EVENT)
-    assert has_unknown_ext_hooks(1u64 << 7u64)
+    assert !has_unknown_ext_hooks(EXT_HOOK_DISPENSE)
+    assert has_unknown_ext_hooks(1u64 << 8u64)
     assert has_unknown_hooks(1u64 << HOOK_COUNT.to_u64())
 
     let graves: ModManifest = parse_manifest(
@@ -2910,7 +2915,7 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
 
     // Unknown ext_hooks_mask rejected by solve_pack.
     let bad_ext: ModManifest = clone_manifest(graves)
-    bad_ext.ext_hooks_mask = 1u64 << 7u64
+    bad_ext.ext_hooks_mask = 1u64 << 8u64
     assert (try solve_topo_with_allow_caps([bad_ext], 0u64)).is_err()
 
     // Namespace collision catches ext-hook-only mods.

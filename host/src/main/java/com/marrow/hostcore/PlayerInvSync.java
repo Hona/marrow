@@ -90,6 +90,8 @@ public final class PlayerInvSync {
     public static final int PLAYER_FLAG_INVULNERABLE = 1 << 11;
     /** {@code PlayerVitals.flags} bit 12: player is fully frozen ({@code Entity.isFullyFrozen}). */
     public static final int PLAYER_FLAG_FULLY_FROZEN = 1 << 12;
+    /** {@code PlayerVitals.flags} bit 13: player is currently fall-flying / gliding ({@code LivingEntity.isFallFlying}). */
+    public static final int PLAYER_FLAG_FALL_FLYING = 1 << 13;
 
     /** {@code MEM1} header flag bit 10: trailing 24-byte extended player records. */
     public static final int MEM1_FLAG_HAS_PLAYER_EXT = 1 << 10;
