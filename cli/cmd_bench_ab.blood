@@ -8597,57 +8597,13 @@ priv fn bab_sample_process_rss_mb(pid: u64) -> Option<f64> needs { std.sys.Proce
     }
 }
 
-/// Interprets a POSIX `ps -o stat=` probe after `kill(pid, 0)` succeeded.
-/// Any non-zero exit (including `127` when `ps` is unavailable) treats the
-/// process as alive so shutdown loops stay bounded by their deadline.
-priv fn bab_posix_ps_probe_is_alive(code: u8, stdout: str) -> bool {
-    if code != 0u8 {
-        return true
-    }
-    let st: str = stdout.trim().clone()
-    st.len() > 0u64 && !st.starts_with("Z")
+/// Returns `true` when OS process `pid` is currently alive (excluding exited
+/// and unreaped zombie processes) without spawning a subprocess or reaping it.
+priv fn bab_pid_is_alive(pid: u64) -> bool needs { sys.SysC } {
+    pid != 0u64 && sys.SysC.msys_pid_is_alive(pid) != 0i32
 }
 
-priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
-    if pid == 0u64 {
-        return false
-    }
-    let sig0: bool = try {
-        std.sys.Process.kill(pid, 0i32)?
-        true
-    } catch {
-        std.os.Errno { .. } => false,
-    }
-    if !sig0 {
-        return false
-    }
-    if is_win() {
-        let r: CmdResult = run_cmd_capture("tasklist", ["/FI", "PID eq ${pid}", "/FO", "CSV", "/NH"], "")
-        if r.code != 0u8 {
-            return true
-        }
-        let rb: [u8] = r.stdout
-        let has_non_ws: bool = false
-        let ri: u64 = 0u64
-        while ri < rb.len() {
-            let ch: u8 = rb[ri]
-            if ch != 32u8 && ch != 9u8 && ch != 10u8 && ch != 13u8 {
-                has_non_ws = true
-                break
-            }
-            ri += 1u64
-        }
-        if !has_non_ws {
-            return true
-        }
-        r.stdout.contains("\"${pid}\"")
-    } else {
-        let r: CmdResult = run_cmd_capture("ps", ["-o", "stat=", "-p", fmt_u64(pid)], "")
-        bab_posix_ps_probe_is_alive(r.code, r.stdout)
-    }
-}
-
-priv fn bab_terminate_child(move child: std.sys.PipeChild, self_pid: u64) -> u8 needs { std.sys.Clock, std.sys.Process } {
+priv fn bab_terminate_child(move child: std.sys.PipeChild, self_pid: u64) -> u8 needs { std.sys.Clock, std.sys.Process, sys.SysC } {
     let cpid: u64 = child.pid().to_u64()
     if cpid > 0u64 && cpid != self_pid && bab_pid_is_alive(cpid) {
         if !is_win() {
@@ -9139,7 +9095,7 @@ priv fn bab_marrow_wait_settle(
     settle_ms: u32,
     cpid: u64,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Clock, std.sys.Process } {
+) -> Result<(), str> needs { std.sys.Clock, sys.SysC } {
     if settle_ms == 0u32 {
         return .Ok(())
     }
@@ -9505,7 +9461,7 @@ priv fn bab_run_probe_session(
     stdout_log: str,
     t_spawn_ns: u64,
     deadline_ns: u64,
-) -> BabRunSessionOut needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> BabRunSessionOut needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
     let out: BabRunSessionOut = bab_empty_session_out()
     let self_pid: u64 = std.sys.Process.pid().to_u64()
     let cpid: u64 = child.pid().to_u64()

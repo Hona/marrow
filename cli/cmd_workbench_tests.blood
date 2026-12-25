@@ -669,7 +669,7 @@ test "workbench_403_standby_and_backoff_and_no_agent_error" {
     assert wb_next_standby_ms(1500i64) == 2000i64
     assert wb_next_standby_ms(2000i64) == 2000i64
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sys.SysC } {
         let gd: str = wb_test_temp_dir("wb-403")
         defer { fs_remove_tree_quiet(gd) }
         let tok: str = "supersecret_tok_999"
@@ -747,7 +747,7 @@ test "workbench_403_standby_and_backoff_and_no_agent_error" {
 }
 
 test "workbench_pipeline_new_edit_retry_trap_rollback_and_unload" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sys.SysC } {
         let gd: str = wb_test_temp_dir("wb-pipe")
         defer { fs_remove_tree_quiet(gd) }
         wb_test_write_control(gd, 48124u32, "tok_pipe_123")
@@ -934,7 +934,7 @@ test "workbench_pipeline_new_edit_retry_trap_rollback_and_unload" {
 }
 
 test "workbench_spawn_stream_cancel_and_timeout_tree_kill" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sys.SysC } {
         let dir: str = wb_test_temp_dir("wb-kill")
         defer { fs_remove_tree_quiet(dir) }
 
@@ -1135,7 +1135,7 @@ test "workbench_review_guards_fuse_argv_tail_win_scripts_and_fixture_edit" {
 }
 
 test "workbench_404_409_reap_rollback_failure_and_direct_clot_load" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sys.SysC } {
         let gd: str = wb_test_temp_dir("wb-reap")
         defer { fs_remove_tree_quiet(gd) }
         wb_test_write_control(gd, 48126u32, "tok_reap_1")

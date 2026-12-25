@@ -842,7 +842,7 @@ test "cli_mc_driver_waits_for_the_world_before_scenario_steps" {
     let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "test-token-123456" }
     let polls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move polls)
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
         let self_pid: u64 = std.sys.Process.pid().to_u64()
         let dir: str = wb_test_temp_dir("world_wait")
         let cleanup: str = dir.clone()
@@ -2142,5 +2142,155 @@ test "cli_mc_driver_relaunch_audio_wav_preserves_launch_1" {
         assert env_s[0u64].key == "ALSOFT_DRIVERS" && env_s[0u64].value == "null"
         assert !fs_exists(pjoin(gd_silent, "alsoft.ini"))
         assert !fs_exists(pjoin(gd_silent, "alsoft-relaunch1.ini"))
+    }
+}
+
+test "mc_driver_pid_is_alive_live_exited_and_fast" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let self_pid: u64 = sys.SysC.msys_pid()
+        assert bab_pid_is_alive(self_pid)
+        assert !bab_pid_is_alive(0u64)
+        assert !bab_pid_is_alive(0x7FFF_FFFCu64)
+        assert !bab_pid_is_alive(0x1_0000_0000u64)
+        assert !bab_pid_is_alive(std.u64.MAX)
+
+        // 1. Live separate child exercises the real OS probe (not the self-PID shortcut),
+        //    and 100 consecutive probes must finish in milliseconds, not tens of seconds.
+        let live_child: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_sleep_cmd())?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        live_child.close_stdin()
+        let live_pid: u64 = live_child.pid().to_u64()
+        assert live_pid != 0u64 && live_pid != self_pid
+        let t0: u64 = sys.SysC.msys_monotonic_ns()
+        let i: u64 = 0u64
+        while i < 100u64 {
+            assert bab_pid_is_alive(live_pid)
+            i += 1u64
+        }
+        let elapsed_ns: u64 = sys.SysC.msys_monotonic_ns() - t0
+        md_kill_process_tree(live_pid, self_pid)
+        std.sys.PipeChild.abort(move live_child)
+        assert elapsed_ns < 500_000_000u64
+
+        // 2. Exited child reports dead BEFORE close_exit (unreaped zombie on POSIX,
+        //    open HANDLE on Windows), and close_exit still recovers exit code 7.
+        let exit_child: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_exit_cmd(7u8))?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        exit_child.close_stdin()
+        let exit_pid: u64 = exit_child.pid().to_u64()
+        let saw_dead: bool = false
+        let polls: u32 = 0u32
+        while polls < 200u32 {
+            if !bab_pid_is_alive(exit_pid) {
+                saw_dead = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25i64))
+            polls += 1u32
+        }
+        assert saw_dead
+        let rc: u8 = try {
+            exit_code_of(std.sys.PipeChild.close_exit(move exit_child)?)
+        } catch {
+            std.sys.IoError { .. } => 255u8,
+        }
+        assert rc == 7u8
+        assert !bab_pid_is_alive(exit_pid)
+
+        // 3. On Windows, exit code 259 (STILL_ACTIVE) must still report dead while
+        //    the parent holds the child handle.
+        if is_win() {
+            let cmd259: std.sys.Command = std.sys.command("cmd.exe")
+            cmd259.args = ["/C", "exit 259"]
+            let ch259: std.sys.PipeChild = try {
+                std.sys.spawn_stdin(cmd259)?
+            } catch {
+                std.sys.IoError { .. } => { assert false; return },
+            }
+            ch259.close_stdin()
+            let pid259: u64 = ch259.pid().to_u64()
+            let saw_dead_259: bool = false
+            let p2: u32 = 0u32
+            while p2 < 200u32 {
+                if !bab_pid_is_alive(pid259) {
+                    saw_dead_259 = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(25i64))
+                p2 += 1u32
+            }
+            let _rc259: u8 = try {
+                exit_code_of(std.sys.PipeChild.close_exit(move ch259)?)
+            } catch {
+                std.sys.IoError { .. } => 255u8,
+            }
+            assert saw_dead_259
+            assert !bab_pid_is_alive(pid259)
+        }
+    }
+}
+
+test "mc_driver_step_list_exits_early_on_dead_child" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let dir: str = wb_test_temp_dir("md_dead_child")
+        let cleanup: str = dir.clone()
+        defer fs_remove_tree_quiet(cleanup)
+        assert fs_mkdir_all(pjoin(dir, "logs"))
+        assert fs_write_text(pjoin(pjoin(dir, "logs"), "latest.log"), "booting\nfatal jvm crash\n")
+
+        let dead_child: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_exit_cmd(0u8))?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        dead_child.close_stdin()
+        let dead_pid: u64 = dead_child.pid().to_u64()
+        let _rc: u8 = try {
+            exit_code_of(std.sys.PipeChild.close_exit(move dead_child)?)
+        } catch {
+            std.sys.IoError { .. } => 255u8,
+        }
+        assert !bab_pid_is_alive(dead_pid)
+
+        let sc_doc: str = "{\"id\":\"dead_early\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"},{\"type\":\"state\"},{\"type\":\"state\"}],\"assertions\":[]}"
+        let sc: E2eScenario = match parse_e2e_scenario_json(sc_doc) {
+            .Ok(v) => move v,
+            .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+        }
+        let ctrl: ControlInfo = ControlInfo { port: 1u32, token: "test-token-123456" }
+        let st: E2eRunState = e2e_new_run_state(dir)
+        st.child_pid = dead_pid
+        let idx: u64 = 0u64
+        let passed: u64 = 0u64
+        let failures: Vec<str> = Vec.new<str>()
+        let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+
+        let t0: u64 = sys.SysC.msys_monotonic_ns()
+        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut failures, mut results)
+        let elapsed_ns: u64 = sys.SysC.msys_monotonic_ns() - t0
+
+        assert st.child_died
+        assert passed == 0u64
+        assert idx == 1u64
+        assert failures.len() == 1u64
+        assert results.len() == 1u64
+        assert results[0u64].kind == "process_exit"
+        assert results[0u64].label == "child_died"
+        assert !results[0u64].ok
+        assert results[0u64].detail.contains("pid=${dead_pid}")
+        assert results[0u64].detail.contains("3 remaining")
+        assert results[0u64].detail.contains("fatal jvm crash")
+        assert elapsed_ns < 1_000_000_000u64
+
+        // A second step list in the same run exits immediately without duplicating child_died.
+        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl, dir, 5000u64, mut st, mut idx, mut passed, mut failures, mut results)
+        assert results.len() == 1u64
+        assert failures.len() == 1u64
     }
 }

@@ -10,6 +10,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,10 @@ typedef HANDLE msys_lock_t;
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 typedef void *msys_lib_t;
@@ -534,15 +539,36 @@ static int msys_wide_ascii_to_cstr(const wchar_t *src, char *dst, size_t cap) {
     return 1;
 }
 
-static int msys_pid_is_alive(uint64_t pid) {
+int32_t msys_pid_is_alive(uint64_t pid) {
     if (pid == 0u || pid > (uint64_t)MAXDWORD) return 0;
     if ((DWORD)pid == GetCurrentProcessId()) return 1;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (h) {
+        // WaitForSingleObject distinguishes a running process from one that exited
+        // with status 259 (STILL_ACTIVE) while another handle remains open.
+        DWORD waited = WaitForSingleObject(h, 0u);
+        if (waited == WAIT_TIMEOUT) {
+            (void)CloseHandle(h);
+            return 1;
+        }
+        if (waited == WAIT_OBJECT_0) {
+            (void)CloseHandle(h);
+            return 0;
+        }
+        DWORD code = 0u;
+        int32_t alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE) ? 1 : 0;
+        (void)CloseHandle(h);
+        return alive;
+    }
+    if (GetLastError() != ERROR_ACCESS_DENIED) return 0;
+    // Elevated or protected processes may deny SYNCHRONIZE while still allowing
+    // PROCESS_QUERY_LIMITED_INFORMATION.
+    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
     if (!h) {
         return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
     }
     DWORD code = 0u;
-    int alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE) ? 1 : 0;
+    int32_t alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE) ? 1 : 0;
     (void)CloseHandle(h);
     return alive;
 }
@@ -705,13 +731,59 @@ static int msys_ensure_run_dir_w(
     return ok;
 }
 #else
-static int msys_pid_is_alive(uint64_t pid) {
-    if (pid == 0u) return 0;
-    if (pid == (uint64_t)getpid()) return 1;
+int32_t msys_pid_is_alive(uint64_t pid) {
+    if (pid == 0u || pid > (uint64_t)INT_MAX) return 0;
     pid_t p = (pid_t)pid;
     if (p <= 0 || (uint64_t)p != pid) return 0;
-    if (kill(p, 0) == 0) return 1;
-    return errno == EPERM ? 1 : 0;
+    if (p == getpid()) return 1;
+    if (kill(p, 0) != 0) {
+        return errno == EPERM ? 1 : 0;
+    }
+    // kill(p, 0) still succeeds for unreaped zombies. Peek without reaping when
+    // p is a direct child so callers can still collect its exit status.
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof(info));
+        if (waitid(P_PID, (id_t)p, &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+            return info.si_pid <= 0 ? 1 : 0;
+        }
+        if (errno != EINTR) break;
+    }
+#if defined(__linux__)
+    // Non-child fallback: read /proc/<pid>/stat state without spawning ps.
+    char stat_path[64];
+    int pn = snprintf(stat_path, sizeof(stat_path), "/proc/%lld/stat", (long long)p);
+    if (pn > 0 && (size_t)pn < sizeof(stat_path)) {
+        int fd = open(stat_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[512];
+            ssize_t nr = -1;
+            do {
+                nr = read(fd, buf, sizeof(buf) - 1u);
+            } while (nr < 0 && errno == EINTR);
+            (void)close(fd);
+            if (nr > 0) {
+                buf[nr] = '\0';
+                const char *rp = strrchr(buf, ')');
+                if (rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X' || rp[2] == 'x')) {
+                    return 0;
+                }
+            }
+        }
+    }
+#elif defined(__APPLE__)
+    // Non-child fallback: query kinfo_proc.kp_proc.p_stat without spawning ps.
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)p };
+    struct kinfo_proc kp;
+    memset(&kp, 0, sizeof(kp));
+    size_t kp_len = sizeof(kp);
+    if (sysctl(mib, 4u, &kp, &kp_len, NULL, 0u) == 0) {
+        if (kp_len == 0u || (kp_len >= sizeof(kp) && kp.kp_proc.p_stat == SZOMB)) {
+            return 0;
+        }
+    }
+#endif
+    return 1;
 }
 
 static int msys_copy_file_posix_excl(const char *src, const char *dst, int *exists_out) {

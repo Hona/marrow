@@ -235,6 +235,16 @@ pub shareable extern service SysC {
     /// Returns the current operating system process ID.
     fn msys_pid() -> u64 = "msys_pid"
 
+    /// Returns `1` if operating system process `pid` is currently alive (and not
+    /// an exited or unreaped zombie process), or `0` when `pid` is `0`, out of
+    /// range, or no longer running. Never spawns a subprocess and never reaps a
+    /// child. On Windows, uses `OpenProcess` with `WaitForSingleObject(h, 0)` so
+    /// exit code `259` (`STILL_ACTIVE`) reports as exited, and treats
+    /// `ERROR_ACCESS_DENIED` as alive. On POSIX, uses `kill(pid, 0)` plus a
+    /// non-reaping `waitid` (`WNOWAIT`) check, with `/proc/<pid>/stat` (Linux)
+    /// or `sysctl` `KERN_PROC_PID` (macOS) for non-child zombies.
+    fn msys_pid_is_alive(pid: u64) -> i32 = "msys_pid_is_alive"
+
     /// Returns a live monotonic host clock reading in nanoseconds (QPC on Windows,
     /// `CLOCK_MONOTONIC` on POSIX), or `0` if the OS clock query fails.
     fn msys_monotonic_ns() -> u64 = "msys_monotonic_ns"
@@ -674,6 +684,22 @@ test "pid returns positive process id" {
     provide { SysC } {
         let pid = SysC.msys_pid()
         assert pid > 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sys_test_pid_is_alive_no_alloc(pid: u64) -> i32 needs { SysC } {
+    SysC.msys_pid_is_alive(pid)
+}
+
+test "pid_is_alive checks self and rejects invalid or dead pids without allocating" {
+    provide { SysC } {
+        let self_pid: u64 = SysC.msys_pid()
+        assert sys_test_pid_is_alive_no_alloc(self_pid) == 1i32
+        assert sys_test_pid_is_alive_no_alloc(0u64) == 0i32
+        assert sys_test_pid_is_alive_no_alloc(0x7FFF_FFFCu64) == 0i32
+        assert sys_test_pid_is_alive_no_alloc(0x1_0000_0000u64) == 0i32
+        assert sys_test_pid_is_alive_no_alloc(std.u64.MAX) == 0i32
     }
 }
 
