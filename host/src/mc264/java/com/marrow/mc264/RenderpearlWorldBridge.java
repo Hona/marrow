@@ -257,6 +257,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_BLOCK_MATERIALS = com.marrow.hostcore.MimicCodec.MRHI_RES_BLOCK_MATERIALS;
     /** {@code CMD_MRHI_RESOURCE} sub-op: clear block mimic/material overrides ({@code 16} B). */
     public static final int RES_BLOCK_MIMIC_CLEAR = com.marrow.hostcore.MimicCodec.MRHI_RES_BLOCK_MIMIC_CLEAR;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed opt-in terrain quad subdivision class mask ({@code 16} B). */
+    public static final int RES_TERRAIN_SUBDIV = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -313,6 +315,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private volatile java.util.function.Consumer<ByteBuffer> worldRenderSink;
     private volatile java.util.function.Consumer<ByteBuffer> entityPoseSink;
     private volatile java.util.function.Consumer<ByteBuffer> mimicSink;
+    private volatile java.util.function.Consumer<ByteBuffer> terrainSubdivSink;
     private volatile java.util.function.BooleanSupplier postGuiOverlayPending;
     private volatile java.util.function.BiConsumer<Minecraft, HostCoreRuntime> postGuiOverlay;
     private float worldSkyDarken;
@@ -408,6 +411,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_BLOCK_MIMIC}, {@link #RES_BLOCK_MATERIALS}, and {@link #RES_BLOCK_MIMIC_CLEAR}. */
     public void setMimicSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.mimicSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_TERRAIN_SUBDIV}. */
+    public void setTerrainSubdivSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.terrainSubdivSink = sink;
     }
 
     /** Installs a callback invoked after {@code ui48} replay and before {@code /screenshot} readback. */
@@ -979,6 +987,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             if (subAtmo == RES_BLOCK_MIMIC || subAtmo == RES_BLOCK_MATERIALS || subAtmo == RES_BLOCK_MIMIC_CLEAR) {
                 java.util.function.Consumer<ByteBuffer> sink = this.mimicSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+            if (subAtmo == RES_TERRAIN_SUBDIV) {
+                java.util.function.Consumer<ByteBuffer> sink = this.terrainSubdivSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);
                 }

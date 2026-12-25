@@ -9912,6 +9912,32 @@ public final class HostCoreRuntimeTest {
         LodBridgeCodec.EntityPoseEntry ep = LodBridgeCodec.decodeEntityPoseEntry(epBuf, 16);
         check(ep != null && ep.entityId() == 42 && ep.part() == 0 && ep.rotY() == LodBridgeCodec.POSE_ROT_MAX_RAD && ep.posY() == -LodBridgeCodec.POSE_POS_MAX_BLOCKS, "i456: decode clamped");
         checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f), "i456: reject id 0");
+        // #640 MRHI_RES_TERRAIN_SUBDIV (33, 16 B) codec.
+        checkEq(33, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV, "i640: subop 33");
+        checkEq(16, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV_BYTES, "i640: bytes 16");
+        checkEq(0x057E, LodBridgeCodec.TERRAIN_SUBDIV_VALID_MASK, "i640: valid mask 0x057E");
+        byte[] tsBuf = new byte[16];
+        checkEq(16, LodBridgeCodec.encodeTerrainSubdiv(tsBuf, 0, 0), "i640: encode 0");
+        checkEq(0, LodBridgeCodec.decodeTerrainSubdivMask(tsBuf, 0, 16), "i640: decode 0");
+        checkEq(16, LodBridgeCodec.encodeTerrainSubdiv(tsBuf, 0, LodBridgeCodec.TERRAIN_SUBDIV_VALID_MASK), "i640: encode foliage");
+        checkEq(0x057E, LodBridgeCodec.decodeTerrainSubdivMask(tsBuf, 0, 16), "i640: decode foliage");
+        java.nio.ByteBuffer tsBb = java.nio.ByteBuffer.wrap(tsBuf).order(java.nio.ByteOrder.BIG_ENDIAN);
+        checkEq(0x057E, LodBridgeCodec.decodeTerrainSubdivMask(tsBb), "i640: decode ByteBuffer ignores caller order");
+        checkEq(0, tsBb.position(), "i640: decode ByteBuffer preserves position");
+        checkEq(-1, LodBridgeCodec.encodeTerrainSubdiv(tsBuf, 0, 1 << 0), "i640: reject MAT_RIGID");
+        checkEq(-1, LodBridgeCodec.encodeTerrainSubdiv(tsBuf, 0, 1 << 7), "i640: reject MAT_LEAVES");
+        checkEq(-1, LodBridgeCodec.encodeTerrainSubdiv(tsBuf, 0, 1 << 9), "i640: reject MAT_GROUND_COVER");
+        checkEq(-1, LodBridgeCodec.encodeTerrainSubdiv(tsBuf, 1, 0), "i640: reject short dst");
+        checkEq(-1, LodBridgeCodec.decodeTerrainSubdivMask(tsBuf, 0, 15), "i640: reject short len");
+        tsBuf[8] = 1;
+        checkEq(-1, LodBridgeCodec.decodeTerrainSubdivMask(tsBuf, 0, 16), "i640: reject nonzero reserved +8");
+        checkEq(-1, LodBridgeCodec.decodeTerrainSubdivMask(java.nio.ByteBuffer.wrap(tsBuf)), "i640: reject nonzero reserved bb");
+        tsBuf[8] = 0;
+        tsBuf[4] = 1; // MAT_RIGID
+        checkEq(-1, LodBridgeCodec.decodeTerrainSubdivMask(tsBuf, 0, 16), "i640: reject invalid mask bit on decode");
+        tsBuf[4] = 2;
+        tsBuf[0] = 32; // wrong subop
+        checkEq(-1, LodBridgeCodec.decodeTerrainSubdivMask(tsBuf, 0, 16), "i640: reject wrong subop");
         checkEq(6, LodBridgeCodec.POSE_PART_ROOT, "i592: POSE_PART_ROOT == 6");
         checkEq(7, LodBridgeCodec.POSE_PART_COUNT, "i592: POSE_PART_COUNT == 7");
         checkEq(32, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, LodBridgeCodec.POSE_PART_ROOT, 0f, -99f, 0.25f, 0f, 9f, -0.5f), "i592: encode root entry");

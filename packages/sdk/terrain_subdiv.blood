@@ -1,0 +1,141 @@
+namespace marrow
+
+// Opt-in client-only sprite-aware BakedQuad subdivision controls for `Gpu.set_terrain_subdivision`
+// (`OP_GPU_SET_TERRAIN_SUBDIVISION`). Bit indices match `TerrainMaterialClassifier.MAT_*` in
+// `packedData2.z` (v1). `MAT_RIGID` (0), `MAT_LEAVES` (7), and `MAT_GROUND_COVER` (9) are never
+// subdivided and are rejected by `terrain_subdiv_mask_valid`.
+
+/// Disables terrain quad subdivision for the calling mod.
+pub const TERRAIN_SUBDIV_NONE: u32 = 0u32
+/// Enables subdivision for `MAT_GRASS_FOLIAGE` (`1`: short grass, ferns, bushes, dry grass, roots, sprouts, fungi).
+pub const TERRAIN_SUBDIV_GRASS_FOLIAGE: u32 = 1u32 << 1u32
+/// Enables vertical-only subdivision for `MAT_FLOWER` (`2`: single-block flowers).
+pub const TERRAIN_SUBDIV_FLOWER: u32 = 1u32 << 2u32
+/// Enables subdivision for `MAT_TALL_PLANT` (`3`: double plants, sugar cane, bamboo, twisting vines, dripleaf).
+pub const TERRAIN_SUBDIV_TALL_PLANT: u32 = 1u32 << 3u32
+/// Enables subdivision for `MAT_CROP` (`4`: crops, stems, nether wart, sweet berry bush, pitcher crop, cocoa).
+pub const TERRAIN_SUBDIV_CROP: u32 = 1u32 << 4u32
+/// Enables vertical-only subdivision for `MAT_SAPLING` (`5`: saplings, grounded propagules, azalea).
+pub const TERRAIN_SUBDIV_SAPLING: u32 = 1u32 << 5u32
+/// Enables vertical-only subdivision for plant quads of `MAT_POTTED_PLANT` (`6`; pot walls and dirt stay rigid).
+pub const TERRAIN_SUBDIV_POTTED_PLANT: u32 = 1u32 << 6u32
+/// Enables subdivision for `MAT_HANGING` (`8`: vines, cave/weeping vines, hanging moss, hanging roots, spore blossom).
+pub const TERRAIN_SUBDIV_HANGING: u32 = 1u32 << 8u32
+/// Enables subdivision for `MAT_UNDERWATER` (`10`: kelp, seagrass, tall seagrass, sea pickle, live corals).
+pub const TERRAIN_SUBDIV_UNDERWATER: u32 = 1u32 << 10u32
+
+/// Convenience mask for material classes eligible for horizontal blade-valley and vertical subdivision.
+pub const TERRAIN_SUBDIV_MULTI_BLADE: u32 =
+    TERRAIN_SUBDIV_GRASS_FOLIAGE
+    | TERRAIN_SUBDIV_TALL_PLANT
+    | TERRAIN_SUBDIV_CROP
+    | TERRAIN_SUBDIV_HANGING
+    | TERRAIN_SUBDIV_UNDERWATER
+
+/// Convenience mask for material classes subdivided vertically only (never split horizontally).
+pub const TERRAIN_SUBDIV_SINGLE_STEM: u32 =
+    TERRAIN_SUBDIV_FLOWER
+    | TERRAIN_SUBDIV_SAPLING
+    | TERRAIN_SUBDIV_POTTED_PLANT
+
+/// Convenience mask enabling all supported flexible foliage classes (`0x057E`).
+pub const TERRAIN_SUBDIV_FOLIAGE: u32 = TERRAIN_SUBDIV_MULTI_BLADE | TERRAIN_SUBDIV_SINGLE_STEM
+
+/// Bitmask of all valid `class_mask` bits accepted by `Gpu.set_terrain_subdivision` (`0x057E`).
+pub const TERRAIN_SUBDIV_VALID_MASK: u32 = TERRAIN_SUBDIV_FOLIAGE
+
+/// Exact request payload byte size for `OP_GPU_SET_TERRAIN_SUBDIVISION` (little-endian `u32` `class_mask`).
+pub const SET_TERRAIN_SUBDIV_REQ_WIRE_BYTES: u64 = 4u64
+
+/// Returns `true` when `class_mask` contains only bits in `TERRAIN_SUBDIV_VALID_MASK` (including `0`).
+@budget(max_heap_allocs: 0)
+pub fn terrain_subdiv_mask_valid(class_mask: u32) -> bool {
+    (class_mask & (~TERRAIN_SUBDIV_VALID_MASK)) == 0u32
+}
+
+/// Per-mod-slot terrain subdivision mask accumulator shared by `SimHost` and `runtime`.
+/// Stores only non-zero `(slot, class_mask)` entries and allocates nothing when unused.
+pub struct SimTerrainSubdiv {
+    /// Active non-zero `(mod_slot, class_mask)` entries.
+    pub slots: Vec<(u32, u32)>
+}
+
+/// Creates an empty `SimTerrainSubdiv` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sim_terrain_subdiv_new() -> SimTerrainSubdiv {
+    SimTerrainSubdiv {
+        slots: Vec.new<(u32, u32)>(),
+    }
+}
+
+/// Returns the bitwise OR of all active mod slots' terrain subdivision masks (`0` when disabled).
+@budget(max_heap_allocs: 0)
+pub fn sim_terrain_subdiv_effective(st: SimTerrainSubdiv) -> u32 {
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        acc = acc | st.slots[i].1
+        i += 1u64
+    }
+    acc & TERRAIN_SUBDIV_VALID_MASK
+}
+
+/// Sets or clears (`class_mask == 0`) `slot`'s terrain subdivision mask.
+/// Returns `false` without mutating `st` if `slot` is out of range or `class_mask` has invalid bits.
+pub fn sim_terrain_subdiv_set(mut st: SimTerrainSubdiv, slot: u32, class_mask: u32) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !terrain_subdiv_mask_valid(class_mask) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].0 == slot {
+            if class_mask == 0u32 {
+                let _: Option<(u32, u32)> = try { .Some(st.slots.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                st.slots[i] = (slot, class_mask)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if class_mask != 0u32 {
+        st.slots.push((slot, class_mask))
+    }
+    true
+}
+
+/// Clears `slot`'s terrain subdivision mask. Returns `true` if an active entry was removed.
+@budget(max_heap_allocs: 0)
+pub fn sim_terrain_subdiv_clear_slot(mut st: SimTerrainSubdiv, slot: u32) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].0 == slot {
+            let _: Option<(u32, u32)> = try { .Some(st.slots.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Clears terrain subdivision masks across every mod slot.
+@budget(max_heap_allocs: 0)
+pub fn sim_terrain_subdiv_clear_all(mut st: SimTerrainSubdiv) {
+    st.slots.clear()
+}
+
+/// Clears `slot`'s `SimHost` terrain subdivision mask and updates `st.terrain_subdiv_mask`
+/// (incrementing `st.terrain_subdiv_rebuilds` if the effective mask changed).
+@budget(max_heap_allocs: 0)
+pub fn sim_terrain_subdiv_reset_slot(mut st: SimState, slot: u32) {
+    if sim_terrain_subdiv_clear_slot(mut st.terrain_subdiv, slot) {
+        let next: u32 = sim_terrain_subdiv_effective(st.terrain_subdiv)
+        if next != st.terrain_subdiv_mask {
+            st.terrain_subdiv_mask = next
+            st.terrain_subdiv_rebuilds += 1u32
+        }
+    }
+}

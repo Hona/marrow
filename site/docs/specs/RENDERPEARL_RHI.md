@@ -91,7 +91,7 @@ In vanilla Minecraft `26.4.1`, `TerrainRenderPipelineVariant` sets `vertexFaceSi
 | `+12..+19` | `packedData1.w`, `packedData2.x` | Four per-corner `u16` lightmap coordinates |
 | `+20..+23` | `packedData2.y` | Full 32-bit `bakedQuadIndex` |
 | `+24..+27` | `packedData2.z` | Marrow per-face material metadata word (v1, unused by vanilla `26.4.1`) |
-| `+28..+31` | `packedData2.w` | Reserved, left untouched by `TerrainMaterialClassifier` (unused by vanilla `26.4.1` and Bloodstream; reserved for auxiliary metadata such as opt-in quad subdivision) |
+| `+28..+31` | `packedData2.w` | Opt-in Marrow per-strand subdivision metadata word (v1, `TerrainStrandSubdivider`; untouched when disabled, `0` on non-subdivided/rigid/fluid faces while enabled) |
 
 `Mc264Hooks` and `com.marrow.mc264.TerrainMaterialClassifier` stamp `packedData2.z` unconditionally on the client during chunk compilation (zero `ABI_SCHEMA_HASH`/`SDK_SCHEMA_HASH` change, zero new `HOOK_*` bits, zero per-quad heap allocations, and zero classes loaded on dedicated servers). Always-on stamping costs one `MemoryUtil.memPutInt` per quad and avoids chunk-rebuild races when a shader or mod toggles.
 
@@ -146,6 +146,52 @@ if ((meta & 0x80000000u) != 0u) {
     uint colHeight = (meta >> 12u) & 0xFu;
     float baseY = float((meta >> 16u) & 0x1Fu) * (1.0 / 16.0);
     float growth = float((meta >> 21u) & 0xFu) * (1.0 / 15.0);
+}
+```
+
+## Opt-In Terrain Quad Subdivision (`packedData2.w`, v1)
+
+Client mods holding `.Render` can opt into cached, sprite-aware `BakedQuad` subdivision during Minecraft `26.4.1` chunk baking via `Gpu.set_terrain_subdivision(class_mask: u32) -> bool` (`OP_GPU_SET_TERRAIN_SUBDIVISION`, `0x0639`). Zero new capabilities, zero new `HOOK_*` bits, zero `HostAbi` / `ABI_SCHEMA_HASH` change, and zero server involvement.
+
+- **Opt-in toggle & lifecycle:** `class_mask` is a bitmask of `1u32 << MAT_*` (`TERRAIN_SUBDIV_NONE = 0`, `TERRAIN_SUBDIV_FOLIAGE = 0x057E`, `TERRAIN_SUBDIV_MULTI_BLADE`, `TERRAIN_SUBDIV_SINGLE_STEM`, and per-class `TERRAIN_SUBDIV_*` constants in `packages/sdk/terrain_subdiv.blood`). `MAT_RIGID` (`0`), `MAT_LEAVES` (`7`), `MAT_GROUND_COVER` (`9`), and reserved bits (`11..31`) are rejected (`false`). The runtime tracks each live mod slot independently, OR-composes the effective mask, and sends a 16-byte `CMD_MRHI_RESOURCE` `MRHI_RES_TERRAIN_SUBDIV` (`33`) packet (`[subop=33, class_mask, 0, 0]`) only when the effective mask changes. When the effective mask changes on the client, `TerrainStrandSubdivider` triggers a clean chunk-section rebuild via `mc.levelExtractor.allChanged()` (the `26.4.1` equivalent of `F3+A`). Per-mod masks are auto-cleared on mod disable, reload, unload, quarantine, pack swap, and runtime shutdown, and persist across world and dimension changes. Server-side calls and callers without `.Render` fail closed (`false`).
+- **Disabled fast path & stale-memory safety:** When `effectiveMask == 0`, both `TerrainStrandSubdivider.tryAddSubdivided` (head of `public SectionBufferBuilder.addQuad`) and `TerrainStrandSubdivider.stampAux` (right after `TerrainMaterialClassifier.stampFace` in `private SectionBufferBuilder.addQuad`) return immediately after a single `volatile int` read, leaving `packedData2.w` untouched. While `effectiveMask != 0`, `stampAux` writes `0` to `facePtr + 28` on every non-subdivided, rigid, and fluid face so stale `auxBits` never leak from reused `ByteBufferBuilder` memory, and writes `auxBits` on every emitted sub-quad (also preserving the validated parent `packedData2.z` tag on potted-plant sub-quads whose bottom tier stays at or below `y = 6/16`).
+- **Sprite-aware splitting & caching:** Each unique `SpriteContents` alpha mask (unioned across all unique animation frames up to `64`, up to `256x256`) is conservatively projected onto a canonical `16x16` bitmask via `SpriteContents.isTransparent` (zero reflection). Null, missing (`minecraft:missingno`), closed, non-RGBA, oversized, 90-degree-rotated-UV, or all-transparent inputs fail closed to the original unsubdivided quad. Horizontal quads (`UP`/`DOWN` or `|ny| >= hypot(|nx|, |nz|)`), fluids, and `MAT_POTTED_PLANT` terracotta/dirt quads are always skipped.
+  - **Multi-blade classes** (`MAT_GRASS_FOLIAGE`, `MAT_TALL_PLANT`, `MAT_CROP`, `MAT_HANGING`, `MAT_UNDERWATER`, excluding single-stem sprites): split horizontally on 100% transparent columns, zero-adjacency pixel seams, and deep local-minimum valleys in the free (non-root) 75% row band (capped at `MAX_STRANDS = 8`), and vertically into `1..3` row-aligned bend tiers (`3` for `>= 10` opaque rows, `2` for `4..9`, `1` for `< 4`), culling 100% transparent cells.
+  - **Single-stem classes** (`MAT_FLOWER`, `MAT_SAPLING`, `MAT_POTTED_PLANT`, plus ferns and vanilla single-stem sprites such as tall flowers, mushrooms/fungi, `dead_bush`, bamboo, dripleaf, `spore_blossom`, `mangrove_propagule`, cocoa, `sea_pickle`, stems, and corals): subdivided vertically only across the full horizontal quad extent so blossoms, trunks, and fronds are never split down the middle.
+  - **Interpolation & winding:** Sub-quads are bilinearly interpolated in the parent quad's cyclic `(0, 1, 2, 3)` parameter space with positive Jacobian, preserving exact winding, normal, `direction`, `materialInfo` (biome tint, `shadeDirectionOverride`, `lightEmission`, animated sprite tracking), and UVs. Non-uniform per-corner `QuadInstance` brightness (AO) and block/sky lightmap coordinates are bilinearly interpolated into a reusable thread-local `QuadInstance` (uniform quads reuse the caller's instance directly).
+  - **Bounded cache:** Identity-keyed `(BakedQuad, mode)` cache capped at `4,096` entries (plus a `1,024`-entry `SpriteContents` mask cache), lock-free and zero-allocation on cache hit, FIFO-evicted under a miss-only lock, and cleared on `ModelManager.apply`, `Minecraft.onResourceLoadFinished`, disable (`mask -> 0`), and shutdown.
+- **`RenderpearlTerrainAccel` compatibility:** Cached `BakedQuad` sub-quad instances reuse the parent's non-null `materialInfo`, so `tryGetOrRegisterBakedQuad` deduplicates them by reference identity in `Reference2IntOpenHashMap`. Axis-aligned and diagonal sub-quads keep their parent's winding for 7-bucket partitioning, `scatterFaces` copies all 32 bytes (preserving `+24` and `+28`), `partitionFacesIntoBuckets` cleanly disables 16-bit slab offsets when `faceCount > 65,535`, and `stuffOneCompactIndex` / `stuffCompactQuadIndices` write the `0xFFFF` sentinel to bytes `+3/+4` if a section ever reaches `>= 65,535` unique quads so `TerrainShaderAccel` falls back to the full 32-bit `packedData2.y` (`+20`).
+
+### `packedData2.w` Bit Layout (v1, `AUX_FORMAT_VERSION = 1`)
+
+| Bits | Width | Mask | Field | Meaning |
+|---|---:|---|---|---|
+| `0..4` | 5 | `0x0000001F` | `centerX` | Strand block-local X center (`0..31`, decode `float(centerX) / 31.0`) |
+| `5..9` | 5 | `0x000003E0` | `centerZ` | Strand block-local Z center (`0..31`, decode `float(centerZ) / 31.0`) |
+| `10..12` | 3 | `0x00001C00` | `tangentIdx` | Canonical undirected horizontal tangent in `[0, pi)` (`0..7`, `angle = idx * pi / 8`: `0=+X`, `2=+X+Z`, `4=+Z`, `6=-X+Z`) |
+| `13..15` | 3 | `0x0000E000` | `strandIdx` | Stable strand index (`0..7`) sorted along the canonical horizontal tangent (identical on front and back faces) |
+| `16..19` | 4 | `0x000F0000` | `uMin` | Inclusive strand start column in canonical `16x16` sprite-pixel space (`0..15`) |
+| `20..23` | 4 | `0x00F00000` | `uMaxMinus1` | Exclusive strand end column minus `1` in canonical `16x16` sprite-pixel space (`0..15`; decode `uMax = uMaxMinus1 + 1`, range `1..16`) |
+| `24..27` | 4 | `0x0F000000` | `topRow` | Topmost opaque row of the strand in canonical `16x16` sprite-pixel space (`0..15`, `0` = top of sprite) |
+| `28` | 1 | `0x10000000` | `FLAG_SUBDIVIDED_VERT` | `1` when this strand emitted at least two vertical bend tiers |
+| `29` | 1 | `0x20000000` | `FLAG_OPEN_EDGES` | `1` when both the left and right edges of the strand are bounded by transparent sprite columns |
+| `30` | 1 | `0x40000000` | `FLAG_MULTI_STRAND` | `1` when the parent quad was split into at least two horizontal strands |
+| `31` | 1 | `0x80000000` | `FLAG_HAS_STRAND` | Sentinel (`1u << 31u`) marking a valid Marrow strand metadata word |
+
+```glsl
+uint aux = texelFetch(TerrainVertexBuffer, startOffset + 1).w;
+if ((aux & 0x80000000u) != 0u) {
+    vec2 strandCenterXZ = vec2(float(aux & 0x1Fu), float((aux >> 5u) & 0x1Fu)) * (1.0 / 31.0);
+    uint tangentIdx = (aux >> 10u) & 0x7u;
+    float angle = float(tangentIdx) * 0.39269908169872414; // pi / 8
+    vec2 tangentXZ = vec2(cos(angle), sin(angle));
+    uint strandIdx = (aux >> 13u) & 0x7u;
+    uint uMin = (aux >> 16u) & 0xFu;
+    uint uMax = ((aux >> 20u) & 0xFu) + 1u; // [uMin, uMax) in 0..16
+    uint topRow = (aux >> 24u) & 0xFu;
+    bool subdividedVert = (aux & 0x10000000u) != 0u;
+    bool openEdges = (aux & 0x20000000u) != 0u;
+    bool multiStrand = (aux & 0x40000000u) != 0u;
 }
 ```
 

@@ -10959,8 +10959,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].world_meta_ring_len = 0u64
     b_sl62[0u64].world_meta_ring_cfg = ""
     rt_lod_clear_all(mut b_sl62[0u64], true)
+    rt_terrain_subdiv_clear_all(mut b_sl62[0u64].lod.terrain_subdiv, true)
     let _lodf_shut: u64 = rt_flush_pending_lod(mut b_sl62[0u64])
     rt_lod_clear_all(mut b_sl62[0u64], false)
+    rt_terrain_subdiv_clear_all(mut b_sl62[0u64].lod.terrain_subdiv, false)
     b_sl62[0u64].lod_cmd_ring_addr = 0u64
     b_sl62[0u64].lod_cmd_ring_len = 0u64
     b_sl62[0u64].lod_cmd_ring_cfg = ""

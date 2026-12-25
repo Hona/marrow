@@ -2477,6 +2477,19 @@ pub shareable service Gpu {
     /// `kind` (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`). Returns `0` when absent, mismatched,
     /// destroyed, or denied.
     fn resource_lookup(key: u64, kind: u8) -> u32
+    /// Opts the calling client mod into cached, sprite-aware `BakedQuad` subdivision during chunk
+    /// baking for the requested `TERRAIN_SUBDIV_*` material-class bitmask (`0` / `TERRAIN_SUBDIV_NONE`
+    /// disables; `TERRAIN_SUBDIV_FOLIAGE` enables all supported flexible foliage classes).
+    ///
+    /// Bit indices match `packedData2.z` material classes; `MAT_RIGID` (`0`), `MAT_LEAVES` (`7`),
+    /// `MAT_GROUND_COVER` (`9`), and reserved bits are rejected (`false`). Subdivided faces pack
+    /// per-strand metadata into `packedData2.w` (see `RENDERPEARL_RHI.md`), and non-subdivided faces
+    /// stamp `0` into `packedData2.w` while any mod has subdivision enabled. When the OR-composed
+    /// effective mask across all live mods changes, the client triggers a clean chunk-section rebuild
+    /// (`LevelExtractor.allChanged`). Auto-cleared on mod disable, reload, unload, quarantine, pack
+    /// swap, and shutdown; persists across world and dimension changes. Fails closed (`false`) on
+    /// servers, without `.Render`, or for invalid mask bits.
+    fn set_terrain_subdivision(class_mask: u32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

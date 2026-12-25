@@ -1848,6 +1848,12 @@ pub struct SimState {
     pub block_mimics: Map<BlockMimicKey, (u32, u32)>
     /// Active `Gpu.set_block_materials` overrides mapped from position to `SimBlockMaterials`.
     pub block_materials: Map<BlockMimicKey, SimBlockMaterials>
+    /// Per-slot `Gpu.set_terrain_subdivision` class masks.
+    pub terrain_subdiv: SimTerrainSubdiv
+    /// OR-composed effective `Gpu.set_terrain_subdivision` class mask across active mod slots.
+    pub terrain_subdiv_mask: u32
+    /// Count of effective `terrain_subdiv_mask` transitions (each triggers a chunk-section rebuild on a live client).
+    pub terrain_subdiv_rebuilds: u32
     /// Recorded chunk dirty marks `(dim, x, y, z)` (cleared by `sim_advance_frame`).
     pub dirty_chunks: Vec<(i32, i32, i32, i32)>
     /// Registered material hints `(target_hash, hint)` (`slot = index + 1`).
@@ -2661,6 +2667,9 @@ pub fn SimState.new() -> SimState {
         ui_entity_draws: Vec.new<SimUiEntityDraw>()
         block_mimics: Map.new<BlockMimicKey, (u32, u32)>()
         block_materials: Map.new<BlockMimicKey, SimBlockMaterials>()
+        terrain_subdiv: sim_terrain_subdiv_new()
+        terrain_subdiv_mask: 0u32
+        terrain_subdiv_rebuilds: 0u32
         dirty_chunks: Vec.with_capacity<(i32, i32, i32, i32)>(32u64)
         material_hints: Vec.new<(u64, MaterialHint)>()
 

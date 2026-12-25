@@ -63,6 +63,7 @@ public final class Mc264TerrainHooksTest {
             Path.of("host", "src", "main", "java", "com", "marrow", "hostcore", "Mc264TerrainHooks.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "RenderpearlTerrainAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainMaterialClassifier.java"),
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainStrandSubdivider.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainSwOccluder.java")
         };
@@ -231,18 +232,26 @@ public final class Mc264TerrainHooksTest {
                 if (Mc264TerrainHooks.CLS_SECTION_BUILDER.equals(internal)) {
                     boolean sawStamp = false;
                     boolean sawRigid = false;
+                    boolean sawSubdiv = false;
+                    boolean sawAux = false;
                     for (MethodModel mm : pm.methods()) {
                         if (mm.code().isEmpty()) continue;
                         for (CodeElement el : mm.code().orElseThrow()) {
-                            if (el instanceof InvokeInstruction inv
-                                && Mc264Hooks.TERRAIN_MATERIAL.equals(inv.owner().asInternalName())) {
-                                if ("stampFace".equals(inv.name().stringValue())) sawStamp = true;
-                                if ("beginRigid".equals(inv.name().stringValue())) sawRigid = true;
+                            if (el instanceof InvokeInstruction inv) {
+                                String owner = inv.owner().asInternalName();
+                                String nm = inv.name().stringValue();
+                                if (Mc264Hooks.TERRAIN_MATERIAL.equals(owner)) {
+                                    if ("stampFace".equals(nm)) sawStamp = true;
+                                    if ("beginRigid".equals(nm)) sawRigid = true;
+                                } else if (Mc264Hooks.TERRAIN_SUBDIV.equals(owner)) {
+                                    if ("tryAddSubdivided".equals(nm)) sawSubdiv = true;
+                                    if ("stampAux".equals(nm)) sawAux = true;
+                                }
                             }
                         }
                     }
-                    check(sawStamp && sawRigid,
-                        "4-way chained SectionBufferBuilder preserves TerrainMaterialClassifier hooks");
+                    check(sawStamp && sawRigid && sawSubdiv && sawAux,
+                        "4-way chained SectionBufferBuilder preserves TerrainMaterialClassifier and TerrainStrandSubdivider hooks");
                 }
                 if (Mc264TerrainHooks.CLS_UBER_BUFFER.equals(internal)) {
                     check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$UberTagHolder"),

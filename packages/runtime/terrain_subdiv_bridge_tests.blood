@@ -1,0 +1,159 @@
+namespace runtime
+
+@budget(max_heap_allocs: 0)
+priv fn ts_rt_encode_no_alloc(mut out: [u8], mask: u32) -> bool {
+    rt_mrhi_encode_terrain_subdiv(mut out, mask)
+}
+
+test "terrain_subdiv_bridge enforces CAP_RENDER, client side, OR-ing, and auto-clear" {
+    provide { sys.SysC, RtC } {
+        let short_buf: [u8; 8] = [0u8; 8]
+        assert !ts_rt_encode_no_alloc(mut short_buf, 0u32)
+        let enc_buf: [u8; 16] = [0xAAu8; 16]
+        assert !ts_rt_encode_no_alloc(mut enc_buf, 1u32 << 7u32)
+        assert ts_rt_encode_no_alloc(mut enc_buf, marrow.TERRAIN_SUBDIV_FOLIAGE)
+        assert wire.get_u32_le(enc_buf, 0u64) == MRHI_RES_TERRAIN_SUBDIV
+        assert wire.get_u32_le(enc_buf, 4u64) == marrow.TERRAIN_SUBDIV_FOLIAGE
+        assert wire.get_u32_le(enc_buf, 8u64) == 0u32
+        assert wire.get_u32_le(enc_buf, 12u64) == 0u32
+
+        let cc_cap: u64 = 4096u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(64u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, marrow.TERRAIN_SUBDIV_FOLIAGE)
+        sys.SysC.msys_mem_write(p_in, req)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let op: u32 = marrow.OP_GPU_SET_TERRAIN_SUBDIVISION
+        // Missing .Render capability and server-hook execution both fail closed.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Dedicated server host flag also fails closed even when is_server_hook is false.
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            bs.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Switch to client host; missing .Render is still denied.
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_flags = 0u32
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Bad lengths, small output buffer, invalid slot, and invalid class bits fail closed.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 3u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_svc_dispatch_gpu_terrain_subdiv(bh, MAX_MOD_SLOTS, req, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_svc_dispatch_gpu_terrain_subdiv(0u64, 1u32, req, p_out, 1u32) == abi_vtable.SVC_ERR_UNSUPPORTED
+        let bad_masks: [u32; 4] = [1u32 << 0u32, 1u32 << 7u32, 1u32 << 9u32, 1u32 << 31u32]
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            wire.put_u32_le(mut req, 0u64, bad_masks[bi])
+            sys.SysC.msys_mem_write(p_in, req)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+            bi += 1u64
+        }
+        let out: [u8; 64] = [0u8; 64]
+        assert dual_ring_cmd_pop(cc, mut out) is .None
+
+        // Slot 1 enables GRASS_FOLIAGE | CROP -> emits 16 B MRHI_RES_TERRAIN_SUBDIV.
+        let m1: u32 = marrow.TERRAIN_SUBDIV_GRASS_FOLIAGE | marrow.TERRAIN_SUBDIV_CROP
+        wire.put_u32_le(mut req, 0u64, m1)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == 1i32
+        let reply: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(p_out, mut reply)
+        assert reply[0u64] == 1u8
+        let .Some((op0, _, l0)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_MRHI_RESOURCE && l0 == 16u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_TERRAIN_SUBDIV
+        assert wire.get_u32_le(out, 4u64) == m1
+        assert wire.get_u32_le(out, 8u64) == 0u32 && wire.get_u32_le(out, 12u64) == 0u32
+
+        // Slot 2 enables CROP (subset of m1) -> no redundant packet.
+        wire.put_u32_le(mut req, 0u64, marrow.TERRAIN_SUBDIV_CROP)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == 1i32
+        assert dual_ring_cmd_pop(cc, mut out) is .None
+
+        // Slot 2 widens to CROP | FLOWER -> emits OR of slot 1 and slot 2.
+        let m2: u32 = marrow.TERRAIN_SUBDIV_CROP | marrow.TERRAIN_SUBDIV_FLOWER
+        wire.put_u32_le(mut req, 0u64, m2)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, op, p_in, 4u32, p_out, 1u32, 0u64, bh) == 1i32
+        let .Some((op1, _, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == 16u32
+        assert wire.get_u32_le(out, 4u64) == (m1 | m2)
+
+        // Quarantine/unload of untouched slot 7 emits nothing; slot 1 drops effective mask to m2.
+        {
+            let br: HostBridge = rt_slot_take<HostBridge>(bh)
+            reset_bridge_slot_in(mut br, 7u32)
+            assert rt_flush_pending_lod(mut br) == 0u64
+            reset_bridge_slot_in(mut br, 1u32)
+            assert br.lod.terrain_subdiv.active_mask == m2
+            assert rt_flush_pending_lod(mut br) == 1u64
+            rt_slot_put<HostBridge>(bh, move br)
+        }
+        let .Some((_, _, l2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert l2 == 16u32 && wire.get_u32_le(out, 4u64) == m2
+
+        // Reload range clear covering slot 2 drops effective mask back to 0.
+        {
+            let br2: HostBridge = rt_slot_take<HostBridge>(bh)
+            let _ = rt_lod_clear_range(mut br2, 2u32, 1u32)
+            assert br2.lod.terrain_subdiv.active_mask == 0u32
+            assert rt_flush_pending_lod(mut br2) == 1u64
+            rt_slot_put<HostBridge>(bh, move br2)
+        }
+        let .Some((_, _, l3)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert l3 == 16u32 && wire.get_u32_le(out, 4u64) == 0u32
+
+        // Slot 1023 (max valid slot) sets HANGING with ring detached -> stays pending, flushes once attached,
+        // and shutdown clear_all(true) emits 0.
+        {
+            let br3: HostBridge = rt_slot_take<HostBridge>(bh)
+            br3.ring_routes.client_cmd = 0u64
+            assert rt_terrain_subdiv_set(mut br3, MAX_MOD_SLOTS - 1u32, marrow.TERRAIN_SUBDIV_HANGING)
+            assert !rt_terrain_subdiv_set(mut br3, MAX_MOD_SLOTS, marrow.TERRAIN_SUBDIV_HANGING)
+            assert br3.lod.terrain_subdiv.pending
+            br3.ring_routes.client_cmd = cc
+            assert rt_flush_pending_lod(mut br3) == 1u64
+            assert !br3.lod.terrain_subdiv.pending
+            // World-leave rt_lod_clear_all preserves client-wide mod opt-in across worlds.
+            rt_lod_clear_all(mut br3, true)
+            assert br3.lod.terrain_subdiv.active_mask == marrow.TERRAIN_SUBDIV_HANGING
+            // Unload-all / pack-swap / shutdown clears and emits 0.
+            rt_terrain_subdiv_clear_all(mut br3.lod.terrain_subdiv, true)
+            assert br3.lod.terrain_subdiv.active_mask == 0u32
+            assert rt_flush_pending_lod(mut br3) == 1u64
+            rt_terrain_subdiv_clear_all(mut br3.lod.terrain_subdiv, false)
+            assert !br3.lod.terrain_subdiv.pending
+            rt_slot_put<HostBridge>(bh, move br3)
+        }
+        let .Some((_, _, l4)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert l4 == 16u32 && wire.get_u32_le(out, 4u64) == marrow.TERRAIN_SUBDIV_HANGING
+        let .Some((_, _, l5)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert l5 == 16u32 && wire.get_u32_le(out, 4u64) == 0u32
+    }
+}

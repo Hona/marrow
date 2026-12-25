@@ -1269,6 +1269,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         closeBloodstream();
         if (worldBridge != null) {
             worldBridge.setEntityPoseSink(null);
+            worldBridge.setTerrainSubdivSink(null);
             worldBridge.close();
         }
         if (!runtime.isDedicatedServer()) {
@@ -1278,6 +1279,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ItemTooltips.reset();
             Mc264BlockAppearance.reset();
             Mc264EntityPose.reset();
+            TerrainStrandSubdivider.reset();
             Mc264ScreenHooks.reset();
             Mc264Wearables.reset();
         }
@@ -7829,6 +7831,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.ensureCameraOps();
         ad.ensureWorldItemText();
         Mc264EntityPose.installSink(ad.worldBridge);
+        TerrainStrandSubdivider.installSink(ad.worldBridge, () -> ad.client);
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
@@ -9496,6 +9499,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.audio.shutdown();
         Mc264EntityPose.detachSink(ad.worldBridge);
         Mc264EntityPose.reset();
+        TerrainStrandSubdivider.detachSink(ad.worldBridge);
+        TerrainStrandSubdivider.reset();
             Mc264Wearables.reset();
         ad.closeWorldItemText();
         ad.closeCameraOps(mc);

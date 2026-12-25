@@ -2216,8 +2216,10 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         rt_container_unload_all(mut b_sl[0u64], false)
         marrow.sim_container_clear_all_locked(mut b_sl[0u64].sim)
         rt_lod_clear_all(mut b_sl[0u64], true)
+        rt_terrain_subdiv_clear_all(mut b_sl[0u64].lod.terrain_subdiv, true)
         let _lf: u64 = rt_flush_pending_lod(mut b_sl[0u64])
         rt_lod_clear_all(mut b_sl[0u64], false)
+        rt_terrain_subdiv_clear_all(mut b_sl[0u64].lod.terrain_subdiv, false)
         b_sl[0u64].out_fov_scale = 1.0f32
         b_sl[0u64].fov_dirty = false
         b_sl[0u64].lod.cam.pending_fov_frame = false
