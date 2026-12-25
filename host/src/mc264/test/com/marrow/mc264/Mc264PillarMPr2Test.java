@@ -6,7 +6,13 @@ import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.WearablesCodec;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.math.Axis;
 import java.util.List;
+import java.util.Map;
+import net.minecraft.client.model.geom.ModelPart;
+import net.minecraft.util.Mth;
+import org.joml.Vector3f;
 
 /**
  * Unit tests for Pillar M PR 2: extended {@code TRAIT_*} bits ({@code 8..18}),
@@ -112,6 +118,44 @@ public final class Mc264PillarMPr2Test {
             check(near(Mc264EntityTraitsClient.computeNightVisionScale(0.7f, 200.0f, 0.25f), 0.25f), "nv <= 11s uses target");
             check(near(Mc264EntityTraitsClient.computeNightVisionScale(1.0f, 230.0f, 0.25f), 0.625f), "nv 11.5s lerps");
             check(near(Mc264EntityTraitsClient.computeNightVisionScale(1.0f, 300.0f, 0.25f), 1.0f), "nv > 12s vanilla");
+
+            // Issue #788: MITX_FLAG_UPRIGHT_SPEAR_HOLD matches SpearAnimations.thirdPersonHandUse
+            // (-PI/2 + head.xRot + 0.8f) at head.xRot = -PI/4 so upright (+Y) models stay vertical.
+            float expectedUprightXRot = -Mth.HALF_PI + (-Mth.PI * 0.25f) + 0.8f;
+            check(near(Mc264EntityTraitsClient.UPRIGHT_SPEAR_X_ROT, expectedUprightXRot),
+                "UPRIGHT_SPEAR_X_ROT includes -PI/4 offset");
+            check(near(Mc264EntityTraitsClient.UPRIGHT_SPEAR_X_ROT, -1.5561945f),
+                "UPRIGHT_SPEAR_X_ROT ~= -1.5561945 rad (-89.16 deg)");
+            float uprightDeg = (float) Math.toDegrees(Mc264EntityTraitsClient.UPRIGHT_SPEAR_X_ROT);
+            check(uprightDeg >= -120.0f && uprightDeg <= 30.0f,
+                "UPRIGHT_SPEAR_X_ROT within SpearAnimations [-120, 30] deg clamp");
+
+            ModelPart arm = new ModelPart(List.of(), Map.of());
+            arm.xRot = 0.25f;
+            arm.yRot = 0.5f;
+            check(!Mc264EntityTraitsClient.onSpearThirdPersonHandUse(null, null, null, null, null),
+                "spear hold ignores null arm");
+            check(!Mc264EntityTraitsClient.onSpearThirdPersonHandUse(arm, null, null, null, null),
+                "spear hold ignores null stack");
+            check(near(arm.xRot, 0.25f) && near(arm.yRot, 0.5f),
+                "spear hold leaves arm untouched when ignored");
+
+            for (boolean rightArm : new boolean[] { true, false }) {
+                Mc264EntityTraitsClient.applyUprightSpearPose(arm, rightArm);
+                check(near(arm.xRot, expectedUprightXRot), "upright spear arm.xRot right=" + rightArm);
+                check(near(arm.yRot, rightArm ? -0.1f : 0.1f), "upright spear arm.yRot right=" + rightArm);
+
+                // Replay LivingEntityRenderer (bodyRot = 0, facing +Z) -> ModelPart -> ItemInHandLayer.
+                PoseStack pose = new PoseStack();
+                pose.rotateDegrees(Axis.YP, 180.0f);
+                pose.scale(-1.0f, -1.0f, 1.0f);
+                arm.translateAndRotate(pose);
+                pose.rotateDegrees(Axis.XP, -90.0f);
+                pose.rotateDegrees(Axis.YP, 180.0f);
+                Vector3f worldUp = pose.last().pose().transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
+                check(worldUp.y > 0.999f && Math.abs(worldUp.z) < 0.02f && Math.abs(worldUp.x) < 0.01f,
+                    "upright item +Y stays vertical right=" + rightArm + " got=" + worldUp);
+            }
         } finally {
             Mc264EntityTraits.resetServer();
             Mc264EntityTraits.resetRemoteClient();
