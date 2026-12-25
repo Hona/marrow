@@ -3237,6 +3237,29 @@ public final class Mc264HooksTest {
                     "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
                     "com/marrow/hostcore/HostCoreRuntime.onBlockEvent"),
                 "MarrowBlock.affectNeighborsAfterRemoval marks server section dirty before onBlockEvent (#948)");
+            // #960: MarrowBlock gates redstone mirror publishes on isWorldReadActive and uses
+            // publishRedstoneSignalIfChanged so unpowered/unchanged blocks do not fill the ring.
+            String onPlaceDesc = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V";
+            String removeDesc = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V";
+            String neighborDesc = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V";
+            check(invokesBefore(blockBytes, "onPlace", onPlaceDesc,
+                    "com/marrow/hostcore/HostCoreRuntime.isWorldReadActive",
+                    "com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignalIfChanged"),
+                "MarrowBlock.onPlace gates publishRedstoneSignalIfChanged on isWorldReadActive (#960)");
+            check(!methodInvokes(blockBytes, "onPlace", onPlaceDesc)
+                    .contains("com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignal"),
+                "MarrowBlock.onPlace does not unconditionally call publishRedstoneSignal (#960)");
+            check(invokesBefore(blockBytes, "neighborChanged", neighborDesc,
+                    "com/marrow/hostcore/HostCoreRuntime.isWorldReadActive",
+                    "com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignalIfChanged"),
+                "MarrowBlock.neighborChanged gates publishRedstoneSignalIfChanged on isWorldReadActive (#960)");
+            check(!methodInvokes(blockBytes, "neighborChanged", neighborDesc)
+                    .contains("com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignal"),
+                "MarrowBlock.neighborChanged does not unconditionally call publishRedstoneSignal (#960)");
+            check(invokesBefore(blockBytes, "affectNeighborsAfterRemoval", removeDesc,
+                    "com/marrow/hostcore/HostCoreRuntime.isWorldReadActive",
+                    "com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignalIfChanged"),
+                "MarrowBlock.affectNeighborsAfterRemoval gates publishRedstoneSignalIfChanged on isWorldReadActive (#960)");
             check(!stateKeyReadsWaterlogged,
                 "MarrowBlock.stateKeyFor excludes STATE_WATERLOGGED to avoid MSH2 connection-arm collisions");
         }
@@ -3244,6 +3267,13 @@ public final class Mc264HooksTest {
             // #948: Mc264Adapter wires/unwires BlockEventMirrorFlusher and flushes on the server thread.
             Set<String> instInv = methodInvokes(adapterBytes, "install", "()V");
             Set<String> uninstInv = methodInvokes(adapterBytes, "uninstall", "()V");
+            Set<String> syncRsInv = methodInvokes(adapterBytes, "syncWatchedRedstone", "()V");
+            check(syncRsInv.contains("com/marrow/hostcore/HostCoreRuntime.isWorldReadActive")
+                    && syncRsInv.contains("com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignal")
+                    && syncRsInv.contains("com/marrow/hostcore/HostCoreRuntime.publishRedstoneSignalIfChanged"),
+                "Mc264Adapter.syncWatchedRedstone gates on isWorldReadActive and splits fresh vs steady sync (#960)");
+            check(uninstInv.contains("com/marrow/hostcore/HostCoreRuntime.clearRedstoneMirror"),
+                "Mc264Adapter.uninstall clears redstone mirror state (#960)");
             check(instInv.contains("com/marrow/hostcore/HostCoreRuntime.setBlockEventMirrorFlusher"),
                 "Mc264Adapter.install registers BlockEventMirrorFlusher (#948)");
             check(uninstInv.contains("com/marrow/hostcore/HostCoreRuntime.setBlockEventMirrorFlusher"),

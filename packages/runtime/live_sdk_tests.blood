@@ -196,6 +196,138 @@ test "issue_155_redstone_live_mirror_and_action_rings" {
     }
 }
 
+test "issue_960_redstone_mirror_drains_on_server_tick_and_clears_zero" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let cap: u64 = 131072u64
+        let total: u64 = dual_ring_total_bytes(cap)
+        let mr_addr: u64 = RtC.mrt_alloc_zero(total)
+        let dg_addr: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(mr_addr)
+        defer RtC.mrt_free(dg_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(mr_addr, cap)
+
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg_addr)
+
+        rt_shutdown()
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = bridge_handle()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].config.insert(CFG_REDSTONE_MIRROR_RING.clone(), "${mr_addr}:${total}")
+            // Confirm no mod hook has cleared is_headless_sim yet; live frame_addr still drains.
+            assert b_sl[0u64].is_headless_sim
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 1. Push 3,000 MRS1 records (> old 1,024 drain cap and > old 2,730-record 64 KiB ring):
+        //    2,990 non-zero signals plus 10 zero-power records for unset positions.
+        let rec: [u8; 20] = [0u8; 20]
+        let i: u32 = 0u32
+        while i < 3000u32 {
+            let pwr: u8 = if i < 2990u32 { ((i % 15u32) + 1u32).to_u8() } else { 0u8 }
+            rt_encode_redstone_rec(mut rec, PendingRedstoneAction {
+                dim: 0i32, x: i.to_i32(), y: 64i32, z: 0i32, op: RT_REDSTONE_OP_MIRROR, power: pwr,
+            })
+            assert dual_ring_push(mr_addr, rec)
+            i += 1u32
+        }
+
+        // 2. With zero world caps active, HOOK_SERVER_TICK leaves the ring untouched (zero-tax).
+        let _idle: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+        assert dual_ring_peek_len(mr_addr) == 20i64
+
+        // 3. With WORLD_READ active, HOOK_CLIENT_TICK does not drain the server-only ring, while
+        //    HOOK_SERVER_TICK drains all 3,000 records in one tick without any redstone_get call.
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].active_caps_mask = wire.ABI_CAP_WORLD_READ
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _ct: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert dual_ring_peek_len(mr_addr) == 20i64
+
+        let _st: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+        assert dual_ring_peek_len(mr_addr) == DUAL_RING_EMPTY
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert world_mirror.redstone_override_count(c_sl[0u64].world_mirror.redstone_overrides) == 2990u64
+            assert world_mirror.redstone_override_get(c_sl[0u64].world_mirror.redstone_overrides, 0i32, 0i32, 64i32, 0i32) == .Some(1u8)
+            assert world_mirror.redstone_override_get(c_sl[0u64].world_mirror.redstone_overrides, 0i32, 2989i32, 64i32, 0i32) == .Some(5u8)
+            assert world_mirror.redstone_override_get(c_sl[0u64].world_mirror.redstone_overrides, 0i32, 2990i32, 64i32, 0i32) is .None
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 4. Zero-power records clear existing overrides instead of storing dead 0 entries,
+        //    SIM_CMD_FORECAST skips draining, and borrowed live world drains into b.world_mirror.
+        rt_encode_redstone_rec(mut rec, PendingRedstoneAction {
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32, op: RT_REDSTONE_OP_MIRROR, power: 0u8,
+        })
+        assert dual_ring_push(mr_addr, rec)
+        rt_encode_redstone_rec(mut rec, PendingRedstoneAction {
+            dim: 0i32, x: 1i32, y: 64i32, z: 0i32, op: RT_REDSTONE_OP_MIRROR, power: 15u8,
+        })
+        rec[17u64] = 99u8 // exercise native-side clamp to 15
+        assert dual_ring_push(mr_addr, rec)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_borrow_live_world(mut c_sl[0u64], mut b_sl[0u64])
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+            assert rt_sync_redstone_mirror_for_core(mut c_sl[0u64], mut b_sl[0u64]) == 0u32
+            assert dual_ring_peek_len(mr_addr) == 20i64
+
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+            assert rt_sync_redstone_mirror_for_core(mut c_sl[0u64], mut b_sl[0u64]) == 2u32
+            assert dual_ring_peek_len(mr_addr) == DUAL_RING_EMPTY
+            assert world_mirror.redstone_override_count(b_sl[0u64].world_mirror.redstone_overrides) == 2989u64
+            assert world_mirror.redstone_override_get(b_sl[0u64].world_mirror.redstone_overrides, 0i32, 0i32, 64i32, 0i32) is .None
+            assert world_mirror.redstone_override_get(b_sl[0u64].world_mirror.redstone_overrides, 0i32, 1i32, 64i32, 0i32) == .Some(15u8)
+            rt_return_live_world(mut c_sl[0u64], mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 5. WORLD_WRITE-only also drains on HOOK_SERVER_TICK (reconciling redstone_set echoes).
+        rt_encode_redstone_rec(mut rec, PendingRedstoneAction {
+            dim: -1i32, x: 7i32, y: 80i32, z: -3i32, op: RT_REDSTONE_OP_MIRROR, power: 11u8,
+        })
+        assert dual_ring_push(mr_addr, rec)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].active_caps_mask = wire.ABI_CAP_WORLD_WRITE
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _st_ww: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+        assert dual_ring_peek_len(mr_addr) == DUAL_RING_EMPTY
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert world_mirror.redstone_override_get(c_sl[0u64].world_mirror.redstone_overrides, -1i32, 7i32, 80i32, -3i32) == .Some(11u8)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 6. Pure offline SimHost (no frame_addr, no dual rings, not borrowed) is a no-op.
+        assert dual_ring_push(mr_addr, rec)
+        let sim_core: RuntimeCore = RuntimeCore.new()
+        let sim_b: HostBridge = HostBridge.new()
+        sim_b.config.insert(CFG_REDSTONE_MIRROR_RING.clone(), "${mr_addr}:${total}")
+        assert rt_sync_redstone_mirror_for_core(mut sim_core, mut sim_b) == 0u32
+        assert dual_ring_peek_len(mr_addr) == 20i64
+    }
+}
+
 test "issue_155_mesh_register_uploads_mmdl_to_mrhi_and_rejects_missing" {
     provide { sys.SysC, RtC } {
         let key: u64 = 0xCAFE_BABEu64

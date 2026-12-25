@@ -11762,6 +11762,9 @@ priv fn rt_dispatch_pre_core(
         let b_pm_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_pm_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_pm_bx)
         let _pm_drained: u32 = rt_sync_port_mirror_for_core(mut core, mut b_pm_sl[0u64])
+        if hook_bit == wire.HOOK_SERVER_TICK {
+            let _rs_drained: u32 = rt_sync_redstone_mirror_for_core(mut core, mut b_pm_sl[0u64])
+        }
         if (core.active_caps_mask & wire.ABI_CAP_WORLD_READ) != 0u64 {
             let _wm_drained: u32 = rt_drain_world_meta_if_bound(mut b_pm_sl[0u64])
         }
