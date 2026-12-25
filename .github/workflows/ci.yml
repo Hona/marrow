@@ -436,7 +436,7 @@ jobs:
           bun --version
           bun site/scripts/deploy.ts --self-test
           bun site/scripts/gen_registry.ts --self-test
-          bun test site/src/lib/marrowArchive.test.ts
+          bun test site/src/lib
           bun test site/scripts/worker.test.ts
 
   blood-workspace:

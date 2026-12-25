@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   CATALOG_MC_VERSION,
   CATALOG_PACKS,
@@ -10,19 +10,64 @@ import {
   PACK_BANNERS,
   PACK_BY_ID,
   SHADER_BY_ID,
+  SIGNATURE_SHADER_BY_ID,
+  type CatalogMod,
   type CatalogPack,
 } from "../data/catalogData";
 import { DetailStageVideo } from "../components/DetailStageVideo";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { Link, useRoute } from "../lib/router";
+import {
+  buildSharedPackCliCommand,
+  buildSharedPackDeepLink,
+  formatUnknownCatalogNote,
+  getPackPermissionSummary,
+  lookupOwn,
+  parseSharedPackQuery,
+} from "../lib/sharedPack";
 import { NotFoundPage } from "./NotFoundPage";
+
+interface ResolvedShader {
+  id: string;
+  name: string;
+  summary: string;
+  thumbSrc: string | null;
+  badge: string;
+  isLook: boolean;
+}
+
+function resolveCatalogShader(id: string): ResolvedShader | undefined {
+  const sig = lookupOwn(SIGNATURE_SHADER_BY_ID, id);
+  if (sig) {
+    return {
+      id: sig.id,
+      name: sig.name,
+      summary: sig.summary,
+      thumbSrc: sig.afterSrc,
+      badge: "Signature",
+      isLook: false,
+    };
+  }
+  const sh = lookupOwn(SHADER_BY_ID, id);
+  if (sh) {
+    return {
+      id: sh.id,
+      name: sh.name,
+      summary: sh.summary,
+      thumbSrc: sh.afterSrc,
+      badge: `v${sh.version}`,
+      isLook: sh.kind === "look",
+    };
+  }
+  return undefined;
+}
 
 export function PacksPage({ slug }: { slug?: string }) {
   const { path } = useRoute();
   if (slug === "shared") return <SharedPackView fullPath={path} />;
   if (slug) {
-    const pack = PACK_BY_ID[slug];
+    const pack = lookupOwn(PACK_BY_ID, slug);
     if (!pack) return <NotFoundPage />;
     return <PackDetail key={pack.id} pack={pack} />;
   }
@@ -30,37 +75,44 @@ export function PacksPage({ slug }: { slug?: string }) {
 }
 
 function SharedPackView({ fullPath }: { fullPath: string }) {
-  const pack = useMemo<CatalogPack>(() => {
-    const qIdx = fullPath.indexOf("?");
-    const params = new URLSearchParams(qIdx >= 0 ? fullPath.slice(qIdx + 1) : "");
-    const name = (params.get("name") ?? "").trim().slice(0, 60) || "Shared Pack";
-    const summary = (params.get("desc") ?? "").trim().slice(0, 140) || "Custom pack shared by link.";
-    const bannerIdx = Number(params.get("banner") ?? "0");
-    const banner = PACK_BANNERS[Number.isInteger(bannerIdx) && PACK_BANNERS[bannerIdx] ? bannerIdx : 0];
-    const rawMods = (params.get("mods") ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter((id) => id in MOD_BY_ID);
-    const modIds = Array.from(new Set(rawMods));
-    return {
+  const { pack, shaderIds, ignoredModCount, ignoredShaderCount } = useMemo(() => {
+    const parsed = parseSharedPackQuery(fullPath);
+    const banner =
+      parsed.bannerIndex < PACK_BANNERS.length ? PACK_BANNERS[parsed.bannerIndex] : PACK_BANNERS[0];
+    const sharedPack: CatalogPack = {
       id: "shared",
-      name,
-      summary,
+      name: parsed.name,
+      summary: parsed.summary,
       author: "Shared link",
       official: false,
       version: "custom",
       mc: CATALOG_MC_VERSION,
       banner,
-      modIds: modIds.length > 0 ? modIds : ["vessel", "jei"],
-      recommendedShader:
-        params.get("shader") && params.get("shader")! in SHADER_BY_ID ? params.get("shader")! : undefined,
+      modIds: parsed.modIds,
+      recommendedShader: parsed.shaderIds[0],
       overview: [
-        "Shared directly by link. Clicking Play opens Marrow and downloads only the mods you do not already have.",
+        parsed.modIds.length > 0
+          ? "Shared directly by link. Clicking Play opens Marrow and downloads only the mods you do not already have."
+          : "Shared directly by link. Open a link with at least one mod to launch it in Marrow.",
       ],
+    };
+    return {
+      pack: sharedPack,
+      shaderIds: parsed.shaderIds,
+      ignoredModCount: parsed.ignoredModCount,
+      ignoredShaderCount: parsed.ignoredShaderCount,
     };
   }, [fullPath]);
 
-  return <PackDetail pack={pack} isShared />;
+  return (
+    <PackDetail
+      pack={pack}
+      isShared
+      sharedShaderIds={shaderIds}
+      ignoredModCount={ignoredModCount}
+      ignoredShaderCount={ignoredShaderCount}
+    />
+  );
 }
 
 function PacksCatalog() {
@@ -81,7 +133,7 @@ function PacksCatalog() {
 
         <div className="pack-list">
           {CATALOG_PACKS.map((pack, i) => {
-            const rec = pack.recommendedShader ? SHADER_BY_ID[pack.recommendedShader] : undefined;
+            const rec = pack.recommendedShader ? resolveCatalogShader(pack.recommendedShader) : undefined;
             return (
               <article key={pack.id} className="pack-plate">
                 <Link href={`/packs/${pack.id}/`} className="pack-plate-thumb">
@@ -143,12 +195,48 @@ function PacksCatalog() {
   );
 }
 
-function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: boolean }) {
+function PackDetail({
+  pack,
+  isShared = false,
+  sharedShaderIds,
+  ignoredModCount = 0,
+  ignoredShaderCount = 0,
+}: {
+  pack: CatalogPack;
+  isShared?: boolean;
+  sharedShaderIds?: readonly string[];
+  ignoredModCount?: number;
+  ignoredShaderCount?: number;
+}) {
   const [modalTarget, setModalTarget] = useState<InstallTarget | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const mods = pack.modIds.map((id) => MOD_BY_ID[id]).filter(Boolean);
-  const anyPcAccess = mods.some((m) => m.needsPcAccess);
+  const knownMods: CatalogMod[] = [];
+  const unknownModIds: string[] = [];
+  for (const id of pack.modIds) {
+    const mod = lookupOwn(MOD_BY_ID, id);
+    if (mod) knownMods.push(mod);
+    else unknownModIds.push(id);
+  }
+  const totalMods = pack.modIds.length;
+  const isEmptyShared = isShared && totalMods === 0;
+  const pcAccessCount = knownMods.filter((m) => m.needsPcAccess).length;
+  const perm = getPackPermissionSummary({
+    knownCount: knownMods.length,
+    pcAccessCount,
+    unknownCount: unknownModIds.length,
+  });
+
+  const shaderIds = isShared
+    ? (sharedShaderIds ?? [])
+    : pack.recommendedShader
+      ? [pack.recommendedShader]
+      : [];
+  const unknownShaderIds = shaderIds.filter((id) => !resolveCatalogShader(id));
+  const lookShaderIds = shaderIds.filter((id) => resolveCatalogShader(id)?.isLook);
+  const railShaderIds = isShared
+    ? shaderIds
+    : shaderIds.filter((id) => Boolean(resolveCatalogShader(id)));
 
   const copyShare = async () => {
     if (typeof window === "undefined") return;
@@ -181,18 +269,24 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
             <button
               type="button"
               className="mc-btn mc-btn-primary"
-              onClick={() =>
+              disabled={isEmptyShared}
+              title={isEmptyShared ? "Add at least one valid mod to open in Marrow" : undefined}
+              onClick={() => {
+                if (isEmptyShared) return;
                 setModalTarget({
                   kind: "pack",
                   id: pack.id,
                   name: pack.name,
                   modIds: pack.modIds,
-                  cliCommand: isShared ? `marrow add ${pack.modIds.join(" ")}` : `marrow play ${pack.id}`,
+                  ...(isShared && shaderIds.length > 0 ? { shaderIds } : {}),
+                  cliCommand: isShared
+                    ? buildSharedPackCliCommand(pack.modIds, lookShaderIds)
+                    : `marrow play ${pack.id}`,
                   deepLink: isShared
-                    ? `marrow://install/shared?name=${encodeURIComponent(pack.name)}&mods=${encodeURIComponent(pack.modIds.join(","))}`
+                    ? buildSharedPackDeepLink(pack.name, pack.modIds, shaderIds)
                     : `marrow://install/pack/${pack.id}`,
-                })
-              }
+                });
+              }}
             >
               Play
             </button>
@@ -242,32 +336,131 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
               ))}
             </div>
 
-            <h2 className="mc-sec-label">Mods ({mods.length})</h2>
+            <h2 className="mc-sec-label">Mods ({totalMods})</h2>
+            {unknownModIds.length > 0 && (
+              <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--mc-ink-2)" }}>
+                {formatUnknownCatalogNote(unknownModIds.length, "mod")}
+              </p>
+            )}
+            {ignoredModCount > 0 && totalMods > 0 && (
+              <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--mc-ink-3)" }}>
+                {ignoredModCount === 1
+                  ? "1 invalid mod ID in this link was skipped."
+                  : `${ignoredModCount} invalid mod IDs in this link were skipped.`}
+              </p>
+            )}
             <div className="mc-well">
-              {mods.map((mod) => (
-                <Link key={mod.id} href={`/mods/${mod.id}/`} className="mc-row">
-                  <div className="mc-row-thumb">
-                    {mod.cover ? <img src={mediaMiniThumb(mod.cover.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" /> : <PxBook size={20} />}
-                  </div>
-                  <div className="mc-row-copy">
-                    <div className="mc-row-name">{mod.name}</div>
-                    <div className="mc-row-sub">{mod.summary}</div>
-                  </div>
-                  <span className="mc-row-end">v{mod.version}</span>
-                </Link>
-              ))}
+              {totalMods === 0 ? (
+                <div className="cat-empty">
+                  <p style={{ margin: 0 }}>
+                    {ignoredModCount > 0
+                      ? "No valid mod IDs were found in this link."
+                      : "No mods were included in this link."}
+                  </p>
+                  <Link href="/submit/?type=pack" className="mc-btn mc-btn-sm">
+                    Build a pack
+                  </Link>
+                </div>
+              ) : (
+                pack.modIds.map((id) => {
+                  const mod = lookupOwn(MOD_BY_ID, id);
+                  if (!mod) {
+                    return (
+                      <div key={id} className="mc-row">
+                        <div className="mc-row-thumb">
+                          <PxBook size={20} />
+                        </div>
+                        <div className="mc-row-copy">
+                          <div className="mc-row-name" style={{ overflowWrap: "anywhere" }}>{id}</div>
+                          <div className="mc-row-sub">Not in this page&apos;s catalog yet</div>
+                        </div>
+                        <span className="mc-row-end">Registry lookup</span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <Link key={mod.id} href={`/mods/${mod.id}/`} className="mc-row">
+                      <div className="mc-row-thumb">
+                        {mod.cover ? <img src={mediaMiniThumb(mod.cover.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" /> : <PxBook size={20} />}
+                      </div>
+                      <div className="mc-row-copy">
+                        <div className="mc-row-name">{mod.name}</div>
+                        <div className="mc-row-sub">{mod.summary}</div>
+                      </div>
+                      <span className="mc-row-end">v{mod.version}</span>
+                    </Link>
+                  );
+                })
+              )}
             </div>
+
+            {isShared && shaderIds.length > 0 && (
+              <>
+                <h2 className="mc-sec-label">Shaders ({shaderIds.length})</h2>
+                {unknownShaderIds.length > 0 && (
+                  <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--mc-ink-2)" }}>
+                    {formatUnknownCatalogNote(unknownShaderIds.length, "shader")}
+                  </p>
+                )}
+                {ignoredShaderCount > 0 && (
+                  <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--mc-ink-3)" }}>
+                    {ignoredShaderCount === 1
+                      ? "1 invalid shader ID in this link was skipped."
+                      : `${ignoredShaderCount} invalid shader IDs in this link were skipped.`}
+                  </p>
+                )}
+                <div className="mc-well">
+                  {shaderIds.map((id) => {
+                    const shader = resolveCatalogShader(id);
+                    if (!shader) {
+                      return (
+                        <div key={id} className="mc-row">
+                          <div className="mc-row-thumb">
+                            <PxBook size={20} />
+                          </div>
+                          <div className="mc-row-copy">
+                            <div className="mc-row-name" style={{ overflowWrap: "anywhere" }}>{id}</div>
+                            <div className="mc-row-sub">Not in this page&apos;s catalog yet</div>
+                          </div>
+                          <span className="mc-row-end">Registry lookup</span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <Link key={shader.id} href={`/shaders/${shader.id}/`} className="mc-row">
+                        <div className="mc-row-thumb">
+                          {shader.thumbSrc ? <img src={mediaMiniThumb(shader.thumbSrc)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" /> : <PxBook size={20} />}
+                        </div>
+                        <div className="mc-row-copy">
+                          <div className="mc-row-name">{shader.name}</div>
+                          <div className="mc-row-sub">{shader.summary}</div>
+                        </div>
+                        <span className="mc-row-end">{shader.badge}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {isShared && shaderIds.length === 0 && ignoredShaderCount > 0 && (
+              <p style={{ margin: "12px 0 0", fontSize: 13, color: "var(--mc-ink-3)" }}>
+                {ignoredShaderCount === 1
+                  ? "1 invalid shader ID in this link was skipped."
+                  : `${ignoredShaderCount} invalid shader IDs in this link were skipped.`}
+              </p>
+            )}
           </div>
 
           <aside className="mc-panel detail-rail">
             <div className="rail-block">
               <h2 className="rail-title">Permissions</h2>
               <div className="rail-safe">
-                <span className="mc-dot" data-tone={anyPcAccess ? "warn" : undefined} />
-                <span>{anyPcAccess ? "Asks for PC access" : "Stays inside Minecraft"}</span>
+                <span className="mc-dot" data-tone={perm.tone === "ok" ? undefined : perm.tone} />
+                <span>{perm.label}</span>
               </div>
               <p style={{ margin: 0, fontSize: 13, color: "var(--mc-ink-2)" }}>
-                None of the {mods.length} mods can access your files or PC.
+                {perm.detail}
               </p>
             </div>
 
@@ -279,14 +472,24 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
                 <dt>Version</dt>
                 <dd className="tnum">{pack.version}</dd>
                 <dt>Mods</dt>
-                <dd className="tnum">{mods.length}</dd>
-                {pack.recommendedShader && SHADER_BY_ID[pack.recommendedShader] && (
+                <dd className="tnum">{totalMods}</dd>
+                {railShaderIds.length > 0 && (
                   <>
-                    <dt>Shader</dt>
+                    <dt>{railShaderIds.length === 1 ? "Shader" : "Shaders"}</dt>
                     <dd>
-                      <Link href={`/shaders/${pack.recommendedShader}/`}>
-                        {SHADER_BY_ID[pack.recommendedShader].name}
-                      </Link>
+                      {railShaderIds.map((id, i) => {
+                        const shader = resolveCatalogShader(id);
+                        return (
+                          <Fragment key={id}>
+                            {i > 0 && ", "}
+                            {shader ? (
+                              <Link href={`/shaders/${shader.id}/`}>{shader.name}</Link>
+                            ) : (
+                              <span title="Not in this page's catalog yet">{id}</span>
+                            )}
+                          </Fragment>
+                        );
+                      })}
                     </dd>
                   </>
                 )}
@@ -297,7 +500,9 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
               <Link
                 href={
                   isShared
-                    ? `/submit/?type=pack&mods=${encodeURIComponent(pack.modIds.join(","))}`
+                    ? totalMods > 0
+                      ? `/submit/?type=pack&mods=${encodeURIComponent(pack.modIds.join(","))}`
+                      : "/submit/?type=pack"
                     : `/submit/?type=pack&from=${encodeURIComponent(pack.id)}`
                 }
                 className="mc-btn mc-btn-sm"

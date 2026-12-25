@@ -237,6 +237,10 @@
   background: var(--mc-warn);
 }
 
+.mc-dot[data-tone="muted"] {
+  background: var(--mc-ink-3);
+}
+
 /* Unified stone tab strip (matches TopNav, /, /api/, /playground/, and /docs/) */
 .mc-tabs {
   display: flex;

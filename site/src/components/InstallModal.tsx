@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "../lib/router";
-import { MOD_BY_ID } from "../data/catalogData";
+import { MOD_BY_ID, SHADER_BY_ID, SIGNATURE_SHADER_BY_ID } from "../data/catalogData";
+import { lookupOwn } from "../lib/sharedPack";
 import { PxCheck, PxClose, PxCopy } from "./PixelIcons";
 
 export interface InstallTarget {
@@ -8,6 +9,7 @@ export interface InstallTarget {
   id: string;
   name: string;
   modIds: readonly string[];
+  shaderIds?: readonly string[];
   cliCommand: string;
   deepLink: string;
   subtitle?: string;
@@ -78,15 +80,31 @@ export function InstallModal({
           </button>
         </div>
 
-        {isPack && (
+        {isPack && (target.modIds.length > 0 || (target.shaderIds?.length ?? 0) > 0) && (
           <div className="mc-well mc-modal-list">
             {target.modIds.map((id) => {
-              const mod = MOD_BY_ID[id];
-              if (!mod) return null;
+              const mod = lookupOwn(MOD_BY_ID, id);
               return (
                 <div className="mc-modal-row" key={id}>
-                  <span>{mod.name}</span>
-                  <span style={{ color: "var(--mc-ink-3)", fontSize: 12 }}>v{mod.version}</span>
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {mod ? mod.name : id}
+                  </span>
+                  <span style={{ color: "var(--mc-ink-3)", fontSize: 12, whiteSpace: "nowrap", flexShrink: 0 }}>
+                    {mod ? `v${mod.version}` : "Registry lookup"}
+                  </span>
+                </div>
+              );
+            })}
+            {(target.shaderIds ?? []).map((id) => {
+              const shader = lookupOwn(SIGNATURE_SHADER_BY_ID, id) ?? lookupOwn(SHADER_BY_ID, id);
+              return (
+                <div className="mc-modal-row" key={`shader:${id}`}>
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {shader ? shader.name : id}
+                  </span>
+                  <span style={{ color: "var(--mc-ink-3)", fontSize: 12, whiteSpace: "nowrap", flexShrink: 0 }}>
+                    {shader ? "Shader" : "Shader (lookup)"}
+                  </span>
                 </div>
               );
             })}
