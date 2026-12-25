@@ -2962,6 +2962,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_dev_emit_locked(mut st, tag, payload)
         })
     }
+    fn note_sim_activity() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if st.active_state_domain != STATE_DOMAIN_CLIENT {
+                st.sim_activity_count = std.u64.saturating_add(st.sim_activity_count, 1u64)
+            }
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -11993,6 +12000,20 @@ pub fn sim_vanilla_drops_suppressed(s: std.sync.Shared<std.sync.Mutex<SimState>>
 pub fn sim_set_vanilla_drops_suppressed(s: std.sync.Shared<std.sync.Mutex<SimState>>, suppressed: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.vanilla_drops_suppressed = suppressed
+    })
+}
+
+/// Returns the number of `Core.note_sim_activity` calls recorded on `SimHost` outside `STATE_DOMAIN_CLIENT`.
+pub fn sim_activity_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.sim_activity_count
+    })
+}
+
+/// Sets `SimState.sim_activity_count` on `SimHost` (pass `0` to reset between ticks).
+pub fn sim_set_activity_count(s: std.sync.Shared<std.sync.Mutex<SimState>>, count: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.sim_activity_count = count
     })
 }
 

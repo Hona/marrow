@@ -1,0 +1,137 @@
+namespace marrow
+
+// Unit tests for `Core.note_sim_activity` (`OP_CORE_NOTE_SIM_ACTIVITY`),
+// `BmodCoreLayer` zero-allocation framing, and `SimHost` parity.
+
+priv layer SimActCountInvoker(hits: std.sync.Shared<std.sync.Mutex<u64>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {
+        assert false
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_CORE
+        assert op == OP_CORE_NOTE_SIM_ACTIVITY
+        assert in_bytes.len() == 0u64
+        assert out_buf.len() == 0u64
+        std.sync.Shared.with_mutex<u64, ()>(hits, |mut n: u64| {
+            n += 1u64
+        })
+        abi_vtable.SVC_ERR_OK
+    }
+}
+
+priv layer SimActNeverCallInvoker(want_code: i32, errs: std.sync.Shared<std.sync.Mutex<u64>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, svc_id: u32, _op: u32, code: i32) {
+        assert svc_id == abi_vtable.SVC_CORE
+        assert code == want_code
+        std.sync.Shared.with_mutex<u64, ()>(errs, |mut n: u64| {
+            n += 1u64
+        })
+    }
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _in_bytes: [u8], mut _out_buf: [u8]) -> i32 {
+        assert false
+        abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_sa_bmod_zero_alloc(ctx: VtableCallCtx, hits: std.sync.Shared<std.sync.Mutex<u64>>) {
+    provide { VtableInvoker = SimActCountInvoker(hits) } {
+        provide { Core = BmodCoreLayer(ctx) } {
+            Core.note_sim_activity()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_sa_bmod_skip_zero_alloc(ctx: VtableCallCtx, want_code: i32, errs: std.sync.Shared<std.sync.Mutex<u64>>) {
+    provide { VtableInvoker = SimActNeverCallInvoker(want_code, errs) } {
+        provide { Core = BmodCoreLayer(ctx) } {
+            Core.note_sim_activity()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_sa_sim_zero_alloc() needs { Core } {
+    Core.note_sim_activity()
+}
+
+test "note_sim_activity_opcode_and_bmod_layer_zero_alloc" {
+    assert OP_CORE_NOTE_SIM_ACTIVITY == 0x0029u32
+    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_NOTE_SIM_ACTIVITY)
+    assert !op_is_valid(abi_vtable.SVC_CORE, 0x002Au32)
+    assert op_count_for_service(abi_vtable.SVC_CORE) == 41u32
+
+    let hits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move hits)
+
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0u64,
+        mod_slot: 3u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    sdk_sa_bmod_zero_alloc(ctx, hits)
+    sdk_sa_bmod_zero_alloc(ctx, hits)
+    let got: u64 = std.sync.Shared.with_mutex<u64, u64>(hits, |mut n: u64| -> u64 { n })
+    assert got == 2u64
+
+    // Missing SVC_BIT_CORE or null vtable skips invoking the host with 0 heap allocations.
+    let no_cap: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0u64,
+        mod_slot: 3u32,
+        granted_caps: 0u64,
+    }
+    let null_vt: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 3u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    let errs: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move errs)
+    sdk_sa_bmod_skip_zero_alloc(no_cap, abi_vtable.SVC_ERR_DENIED, errs)
+    sdk_sa_bmod_skip_zero_alloc(null_vt, abi_vtable.SVC_ERR_BAD_ARG, errs)
+    let got_errs: u64 = std.sync.Shared.with_mutex<u64, u64>(errs, |mut n: u64| -> u64 { n })
+    assert got_errs == 2u64
+}
+
+test "note_sim_activity_sim_host_parity_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move sim)
+
+    assert sim_activity_count(sim) == 0u64
+
+    // Default STATE_DOMAIN_SHARED records pulses with 0 heap allocations; Save.mark_dirty does not.
+    provide { SimHost(sim) } {
+        Save.mark_dirty()
+        assert sim_activity_count(sim) == 0u64
+        sdk_sa_sim_zero_alloc()
+        sdk_sa_sim_zero_alloc()
+    }
+    assert sim_activity_count(sim) == 2u64
+
+    // STATE_DOMAIN_CLIENT is a zero-allocation no-op (mirrors server-hook-only runtime gating).
+    sim_set_active_state_domain(sim, STATE_DOMAIN_CLIENT)
+    provide { SimHost(sim) } {
+        sdk_sa_sim_zero_alloc()
+    }
+    assert sim_activity_count(sim) == 2u64
+
+    // STATE_DOMAIN_SERVER records pulses normally.
+    sim_set_active_state_domain(sim, STATE_DOMAIN_SERVER)
+    provide { SimHost(sim) } {
+        sdk_sa_sim_zero_alloc()
+    }
+    assert sim_activity_count(sim) == 3u64
+
+    // Reset helper and saturation at std.u64.MAX (never traps on overflow).
+    sim_set_activity_count(sim, std.u64.MAX)
+    provide { SimHost(sim) } {
+        sdk_sa_sim_zero_alloc()
+    }
+    assert sim_activity_count(sim) == std.u64.MAX
+    sim_set_activity_count(sim, 0u64)
+    assert sim_activity_count(sim) == 0u64
+}

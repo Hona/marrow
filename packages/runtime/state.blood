@@ -1316,6 +1316,9 @@ pub struct HostBridge {
     pub sim_sink_handle: u64
     /// Outbound command routing mode (`SIM_CMD_LIVE`, `SIM_CMD_COALESCE`, or `SIM_CMD_FORECAST`).
     pub sim_cmd_mode: u8
+    /// Wrapping counter of `Core.note_sim_activity` pulses recorded on server hooks while
+    /// `sim_cmd_mode != SIM_CMD_LIVE` (reset to `0` on `rt_sim_sink_enter` / `rt_sim_sink_leave`).
+    pub sim_activity_seq: u64
     /// `true` when zero-alloc `PortBus` telemetry recording is active in `SLOT_PORT_TELEM`.
     pub port_telem_enabled: bool
     /// Cached `SLOT_PORT_TELEM` box handle while enabled (`0` when off) so pure `rtw_port_*` hooks avoid `needs { RtC }`.
@@ -2229,6 +2232,7 @@ pub fn HostBridge.new() -> HostBridge {
         server_tick: 0u64,
         sim_sink_handle: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,
+        sim_activity_seq: 0u64,
         port_telem_enabled: false,
         port_telem_handle: 0u64,
         def_id_append_mode: false,
@@ -2241,6 +2245,20 @@ pub fn HostBridge.new() -> HostBridge {
         domain_active_mask: 0u8,
         audio_c2s_bell_pending: false,
         parked_ctx: [DomainCallCtx.new(), DomainCallCtx.new(), DomainCallCtx.new()],
+    }
+}
+
+/// Records one mod-reported internal simulation activity pulse on `b`.
+/// No-op in `SIM_CMD_LIVE` (single `u8` branch) and outside server hooks.
+/// Wraps from `std.u64.MAX` to `0` so `cur != prev` checks never stall on saturation.
+@budget(max_heap_allocs: 0)
+pub fn rt_bridge_note_sim_activity(mut b: HostBridge) {
+    if b.sim_cmd_mode != SIM_CMD_LIVE && b.is_server_hook {
+        b.sim_activity_seq = if b.sim_activity_seq == std.u64.MAX {
+            0u64
+        } else {
+            b.sim_activity_seq + 1u64
+        }
     }
 }
 

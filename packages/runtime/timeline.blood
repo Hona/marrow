@@ -30,8 +30,9 @@ pub const TIMELINE_MAX_TICKS: u64 = 576_000u64
 /// Minimum elapsed offline wall time before prompting for catch-up (60 s = 1,200 ticks).
 pub const TIMELINE_MIN_CATCHUP_MS: u64 = 60_000u64
 
-/// Consecutive ticks without `PortBus` generation or `SimCmdSink` mutations before
-/// exiting early with `stop_reason = "steady_state_idle"` (bypassed when `exact = true`).
+/// Consecutive ticks without `PortBus` generation changes, `SimCmdSink` mutations,
+/// or `Core.note_sim_activity` pulses before exiting early with
+/// `stop_reason = "steady_state_idle"` (bypassed when `exact = true`).
 pub const TIMELINE_QUIET_WINDOW: u64 = 1_200u64
 
 /// Tick stride between `std.sys.Clock.now()` budget checks inside the tight step loop.
@@ -1242,6 +1243,7 @@ priv fn tl_run_slice_with(
     sync_bridge_from_core(mut core, true, false, frame_addr)
 
     let prev_pb_gen: u64 = 0u64
+    let prev_act_seq: u64 = 0u64
     let prev_dt: f32 = 0.05f32
     {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -1253,6 +1255,7 @@ priv fn tl_run_slice_with(
         b_sl[0u64].server_tick = cur_tick
         b_sl[0u64].world_time = cur_wt
         prev_pb_gen = world_mirror.PortBus.generation(b_sl[0u64].port_bus)
+        prev_act_seq = b_sl[0u64].sim_activity_seq
         rt_box_put<HostBridge>(bh, move b_bx)
     }
     let prev_mut_seq: u64 = rt_sim_sink_mutation_seq()
@@ -1295,11 +1298,15 @@ priv fn tl_run_slice_with(
 
         let cur_mut_seq: u64 = rt_sim_sink_mutation_seq()
         let cur_pb_gen: u64 = 0u64
+        let cur_act_seq: u64 = 0u64
         let changed: bool = false
         {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
             cur_pb_gen = world_mirror.PortBus.generation(b_sl[0u64].port_bus)
+            cur_act_seq = b_sl[0u64].sim_activity_seq
+            // Keep fill-scan gating on port/sink mutations only so internal-only
+            // Core.note_sim_activity() pulses stay O(1) without rescanning ports.
             changed = cur_pb_gen != prev_pb_gen || cur_mut_seq != prev_mut_seq
             let need_fill: bool = fill.first_starved_tick.is_none() || fill.first_full_tick.is_none()
             if need_fill && (changed || (deferred_fill_scan && (slice_ticks & (TIMELINE_CLOCK_CHECK_INTERVAL - 1u64)) == 0u64)) {
@@ -1319,10 +1326,11 @@ priv fn tl_run_slice_with(
             rt_box_put<HostBridge>(bh, move b_bx)
         }
 
-        if changed {
+        if changed || cur_act_seq != prev_act_seq {
             quiet_ticks = 0u64
             prev_pb_gen = cur_pb_gen
             prev_mut_seq = cur_mut_seq
+            prev_act_seq = cur_act_seq
         } else {
             quiet_ticks += 1u64
             if !exact && quiet_ticks >= TIMELINE_QUIET_WINDOW {

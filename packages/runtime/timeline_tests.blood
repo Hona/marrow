@@ -2520,3 +2520,410 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
         assert tlt_spy_read(spy_mem).0 == 7u64
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn tlt_note_sim_activity_dispatch_zero_alloc(
+    slot: u32,
+    in_addr: u64,
+    in_len: u32,
+) -> i32 needs { sys.SysC, RtC } {
+    mrt_svc_dispatch_inner(
+        abi_vtable.SVC_CORE,
+        0u64,
+        slot,
+        marrow.OP_CORE_NOTE_SIM_ACTIVITY,
+        in_addr,
+        in_len,
+        0u64,
+        0u32,
+    )
+}
+
+@derive(Copy)
+priv struct TltBatchState {
+    pub now_h: u64
+    pub tick_advance_ns: u64
+    pub ore: i64
+    pub ingot: i64
+    pub progress: u64
+    pub ticks_per_item: u64
+    // 0 = no note_sim_activity (only Save.mark_dirty every tick; #685 repro)
+    // 1 = note_sim_activity on every active recipe tick
+    // 2 = note_sim_activity only on recipe completion
+    // 3 = note_sim_activity unconditionally every tick (cap/budget test)
+    pub mode: u8
+    pub last_rc: i32
+}
+
+priv layer TltBatchDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_dyn_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+        let bh: u64 = bridge_handle()
+        if a1 == wire.HOOK_WORLD_SAVE {
+            let blob: [u8; 24] = [0u8; 24]
+            wire.put_i64_le(mut blob, 0u64, st.ore)
+            wire.put_i64_le(mut blob, 8u64, st.ingot)
+            wire.put_u64_le(mut blob, 16u64, st.progress)
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let _ok: bool = rtw_save_blob(mut b_sl[0u64], TLT_SAVE_KEY, blob)
+            rt_box_put<HostBridge>(bh, move b_bx)
+            std.hot.box_put<TltBatchState>(sh, move st)
+            return 0i64
+        }
+        if a1 == wire.HOOK_WORLD_LOAD {
+            let blob: [u8; 24] = [0u8; 24]
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let got: i64 = rtw_load_blob(b_sl[0u64], TLT_SAVE_KEY, mut blob)
+            rt_box_put<HostBridge>(bh, move b_bx)
+            if got == 24i64 {
+                st.ore = wire.get_i64_le(blob, 0u64)
+                st.ingot = wire.get_i64_le(blob, 8u64)
+                st.progress = wire.get_u64_le(blob, 16u64)
+            }
+            // Even if a mod pulses during forecast rollback HOOK_WORLD_LOAD,
+            // rt_sim_sink_leave must clear sim_activity_seq back to 0.
+            let _lrc: i32 = tlt_note_sim_activity_dispatch_zero_alloc(0u32, 0u64, 0u32)
+            std.hot.box_put<TltBatchState>(sh, move st)
+            return 0i64
+        }
+        if a1 == wire.HOOK_SERVER_TICK {
+            if st.now_h != 0u64 && st.tick_advance_ns > 0u64 {
+                let cur_ns: u64 = std.hot.box_take<u64>(st.now_h)
+                std.hot.box_put<u64>(st.now_h, cur_ns + st.tick_advance_ns)
+            }
+            // Unconditional mark_dirty every tick (must stay excluded from QUIET_WINDOW).
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                let _md: bool = save.DirtySaveTracker.mark_dirty(mut b_sl[0u64].dirty_saves, 0u64)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            let progressed: bool = false
+            let completed: bool = false
+            if st.ore > 0i64 {
+                st.progress += 1u64
+                progressed = true
+                if st.progress >= st.ticks_per_item {
+                    st.progress = 0u64
+                    st.ore -= 1i64
+                    st.ingot += 1i64
+                    completed = true
+                }
+            }
+            let pulse: bool = (st.mode == 1u8 && progressed)
+                || (st.mode == 2u8 && completed)
+                || st.mode == 3u8
+            if pulse {
+                st.last_rc = tlt_note_sim_activity_dispatch_zero_alloc(0u32, 0u64, 0u32)
+            }
+        }
+        std.hot.box_put<TltBatchState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn tlt_read_sim_activity_seq(bh: u64) -> u64 {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let seq: u64 = b_sl[0u64].sim_activity_seq
+    rt_box_put<HostBridge>(bh, move b_bx)
+    seq
+}
+
+priv fn tlt_assert_receipt(core: RuntimeCore, want_req: u64, want_run: u64, want_reason: str) needs { RtC } {
+    let js: str = rt_timeline_build_json(core)
+    let raw: [u8] = js
+    let ok: bool = try {
+        let rec: std.json.Cursor = std.json.Cursor.new(raw).field("last_receipt")?
+        assert rec.field("ticks_requested")?.as_u64()? == want_req
+        assert rec.field("ticks_run")?.as_u64()? == want_run
+        assert rec.field("stop_reason")?.as_str()? == want_reason
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert ok
+}
+
+test "timeline_note_sim_activity_dispatch_and_gating" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = rt_alloc_dual_ring(4096u64)
+        let se: u64 = rt_alloc_dual_ring(4096u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let dg: u64 = rt_alloc_dual_ring(4096u64)
+        let bad_in: u64 = RtC.mrt_alloc_zero(300u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(bad_in)
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        let slot: u32 = 2u32
+        let bh: u64 = bridge_handle()
+        // Only SVC_BIT_CORE is required (no WorldWrite or Save).
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        // Null-handle checked dispatch returns SVC_ERR_UNSUPPORTED.
+        assert svc_dispatch_checked(
+            abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, slot, marrow.OP_CORE_NOTE_SIM_ACTIVITY, 0u64, 0u32, 0u64, 0u32,
+        ) == abi_vtable.SVC_ERR_UNSUPPORTED
+
+        // Excluded from .AudioTick and on_job worker allowlists.
+        assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_NOTE_SIM_ACTIVITY)
+        assert !rt_job_worker_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_NOTE_SIM_ACTIVITY)
+
+        // 1. SIM_CMD_LIVE + server hook -> zero-alloc no-op.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_read_sim_activity_seq(bh) == 0u64
+
+        // 2. SIM_CMD_COALESCE + client hook -> zero-alloc no-op.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_COALESCE)
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_read_sim_activity_seq(bh) == 0u64
+
+        // 3. SIM_CMD_COALESCE + server hook -> increments with 0 heap allocations.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_read_sim_activity_seq(bh) == 2u64
+
+        // 4. Non-empty request (both <= 256 B and > 256 B) -> SVC_ERR_BAD_ARG, zero-alloc, unchanged.
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, bad_in, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, bad_in, 300u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert tlt_read_sim_activity_seq(bh) == 2u64
+
+        // 5. Missing cap, inactive, or quarantined slot -> SVC_ERR_DENIED, unchanged.
+        RtC.mrt_slot_caps_set(slot, 0u64, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_NOTE_SIM_ACTIVITY, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, 0u32)
+        assert mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_NOTE_SIM_ACTIVITY, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+        assert mrt_svc_dispatch_inner(abi_vtable.SVC_CORE, 0u64, slot, marrow.OP_CORE_NOTE_SIM_ACTIVITY, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
+        assert tlt_read_sim_activity_seq(bh) == 2u64
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+
+        // 6. SIM_CMD_FORECAST resets on enter, increments, and wraps cleanly from std.u64.MAX to 0.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_FORECAST)
+            assert b_sl[0u64].sim_activity_seq == 0u64
+            b_sl[0u64].sim_activity_seq = std.u64.MAX
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_read_sim_activity_seq(bh) == 0u64
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_read_sim_activity_seq(bh) == 1u64
+
+        // 7. Leaving simulation mode resets sim_activity_seq to 0.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_sim_sink_leave(mut b_sl[0u64])
+            b_sl[0u64].is_server_hook = false
+            assert b_sl[0u64].sim_activity_seq == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
+
+test "timeline_note_sim_activity_quiet_window_and_caps" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Random.Live } {
+        let now_h: u64 = std.hot.box_new<u64>(1_000_000u64)
+        provide { MockVarClock(now_h) } {
+            let ce: u64 = rt_alloc_dual_ring(4096u64)
+            let se: u64 = rt_alloc_dual_ring(4096u64)
+            let cc: u64 = rt_alloc_dual_ring(65536u64)
+            let sc: u64 = rt_alloc_dual_ring(65536u64)
+            let dg: u64 = rt_alloc_dual_ring(4096u64)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+            defer RtC.mrt_free(f_addr)
+
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            let hooks: u64 = wire.HOOK_SERVER_TICK | wire.HOOK_WORLD_SAVE | wire.HOOK_WORLD_LOAD
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                tlt_install_mock_mod(mut c_sl[0u64], hooks)
+                c_sl[0u64].loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_CORE
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            RtC.mrt_slot_caps_set(0u32, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+            defer RtC.mrt_slot_caps_set(0u32, 0u64, 0u32)
+            let bh: u64 = bridge_handle()
+
+            // Standalone 8-item smelter (200 ticks/item = 1,600 ticks, zero PortBus ports).
+            let sh: u64 = std.hot.box_new<TltBatchState>(TltBatchState {
+                now_h,
+                tick_advance_ns: 1_000u64,
+                ore: 8i64,
+                ingot: 0i64,
+                progress: 0u64,
+                ticks_per_item: 200u64,
+                mode: 0u8,
+                last_rc: -99i32,
+            })
+
+            provide { TltBatchDyn(sh) } {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+                // 1. Without note_sim_activity (mark_dirty only): stops at 1,200 ticks with 2 ore left.
+                assert rt_timeline_start_ff(mut c_sl[0u64], 5_000u64, 15_000u64, 1_000u64, false, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                tlt_assert_receipt(c_sl[0u64], 5_000u64, TIMELINE_QUIET_WINDOW, "steady_state_idle")
+                let s1: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                assert s1.ore == 2i64 && s1.ingot == 6i64
+
+                // 2. Pulsing on every active recipe tick: finishes all 8 at 1,600, exits at 2,800.
+                s1.ore = 8i64
+                s1.ingot = 0i64
+                s1.progress = 0u64
+                s1.mode = 1u8
+                s1.last_rc = -99i32
+                std.hot.box_put<TltBatchState>(sh, move s1)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 5_000u64, 15_000u64, 1_000u64, false, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                tlt_assert_receipt(c_sl[0u64], 5_000u64, 2_800u64, "steady_state_idle")
+                assert tlt_read_sim_activity_seq(bh) == 0u64
+                let s2: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                assert s2.ore == 0i64 && s2.ingot == 8i64 && s2.last_rc == abi_vtable.SVC_ERR_OK
+
+                // 3. Pulsing only on recipe completion (every 200 ticks) across multiple time-sliced
+                //    catch-up steps (0.1 ms/tick, 25 ms slice -> yields every 256 ticks).
+                s2.ore = 8i64
+                s2.ingot = 0i64
+                s2.progress = 0u64
+                s2.tick_advance_ns = 100_000u64
+                s2.mode = 2u8
+                s2.last_rc = -99i32
+                std.hot.box_put<TltBatchState>(sh, move s2)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 5_000u64, 15_000u64, 25u64, false, "catchup") == CTL_OK
+                let slices: u32 = 0u32
+                while slices < 64u32 {
+                    let rc: i32 = rt_timeline_step_ff_with(mut c_sl[0u64], 25u64)
+                    slices += 1u32
+                    if rc == CTL_OK {
+                        break
+                    }
+                    assert rc == 1i32
+                }
+                assert slices > 1u32 && !rt_timeline_has_active_job()
+                tlt_assert_receipt(c_sl[0u64], 5_000u64, 2_800u64, "steady_state_idle")
+                assert tlt_read_sim_activity_seq(bh) == 0u64
+                let s3: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                assert s3.ore == 0i64 && s3.ingot == 8i64 && s3.last_rc == abi_vtable.SVC_ERR_OK
+
+                // 4. Unconditional pulse every tick still stops at requested tick cap ("completed").
+                s3.ore = 0i64
+                s3.ingot = 0i64
+                s3.progress = 0u64
+                s3.tick_advance_ns = 1_000u64
+                s3.mode = 3u8
+                std.hot.box_put<TltBatchState>(sh, move s3)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 2_000u64, 15_000u64, 1_000u64, false, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                tlt_assert_receipt(c_sl[0u64], 2_000u64, 2_000u64, "completed")
+                assert tlt_read_sim_activity_seq(bh) == 0u64
+
+                // 5. Unconditional pulse every tick still respects TIMELINE_MAX_TICKS clamp and max_ms budget.
+                let s4: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                s4.tick_advance_ns = 1_000_000u64 // 1 ms/tick
+                s4.mode = 3u8
+                std.hot.box_put<TltBatchState>(sh, move s4)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 999_999u64, 50u64, 25u64, false, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 25u64) == CTL_OK
+                tlt_assert_receipt(c_sl[0u64], TIMELINE_MAX_TICKS, 64u64, "budget_ms")
+                assert tlt_read_sim_activity_seq(bh) == 0u64
+
+                // 6. Non-exact forecast honors note_sim_activity, rolls back mod state, and clears seq.
+                let s5: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                s5.ore = 8i64
+                s5.ingot = 0i64
+                s5.progress = 0u64
+                s5.tick_advance_ns = 1_000u64
+                s5.mode = 1u8
+                std.hot.box_put<TltBatchState>(sh, move s5)
+                assert rt_timeline_run_forecast_with(mut c_sl[0u64], 5_000u64, 15_000u64, false) == CTL_OK
+                tlt_assert_receipt(c_sl[0u64], 5_000u64, 2_800u64, "steady_state_idle")
+                let s6: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                assert s6.ore == 8i64 && s6.ingot == 0i64 && s6.progress == 0u64
+                std.hot.box_put<TltBatchState>(sh, move s6)
+                {
+                    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                    assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
+                    assert b_sl[0u64].sim_activity_seq == 0u64
+                    rt_box_put<HostBridge>(bh, move b_bx)
+                }
+
+                // 7. Non-exact forecast also enforces max_ms budget and TIMELINE_MAX_TICKS clamp under
+                //    unconditional pulses.
+                let s7: TltBatchState = std.hot.box_take<TltBatchState>(sh)
+                s7.tick_advance_ns = 1_000_000u64
+                s7.mode = 3u8
+                std.hot.box_put<TltBatchState>(sh, move s7)
+                assert rt_timeline_run_forecast_with(mut c_sl[0u64], 999_999u64, 50u64, false) == CTL_OK
+                tlt_assert_receipt(c_sl[0u64], TIMELINE_MAX_TICKS, 64u64, "budget_ms")
+                assert tlt_read_sim_activity_seq(bh) == 0u64
+
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+        }
+    }
+}
