@@ -1,0 +1,3889 @@
+namespace runtime
+
+// Unified native `.clot` hot-swap engine backed by lazily allocated `SLOT_PACK_SWAP` (10).
+//
+// Supports:
+// - Two-phase full pack swap (`swap_begin` / `swap_commit` / `swap_abort`) with
+//   pre-teardown `BLD-001` `cdylib` budget gating, `MMET` and capability-policy checks,
+//   and preservation of host-lifetime state (`initialized`, `frame_addr`, `ring_routes`,
+//   `diag_ring_addr`, `mrhi_arena_*`, mirror rings, `agent`, `mvid`, `worker_pool`,
+//   `game_dir`, `host_overrides`, `dev_mode`).
+// - Single-mod live lifecycle (`stage_single` / `commit_single` / `abort_single` /
+//   `rollback_single` / `unload_single`) using a spare `msys_mmap` slot so bad digests,
+//   headers, `MMET`, caps, or failed rehearsals never clobber the live mod.
+// - `ModRevRing` (last `K = 8` revisions per mod) storing pre-upgrade `saved_state`
+//   snapshots for offline rollback with automatic `BMOD_OP_DESERIALIZE` fallback.
+// - `AppendDefTable` for mid-world `APPEND_ONLY` `MCNT` IDs with O(1) lookup and
+//   tombstone retention on rollback/unload.
+// - `marrow.ctl.mod.quarantine` (`set:`/`clear:`) and quarantined-slot restart on enable.
+// - Additive `marrow_query` opcodes `22` (`QUERY_CDYLIB_BUDGET`), `23`
+//   (`QUERY_PACK_SWAP_STATUS_JSON`), and `24` (`QUERY_CLOT_SLOT_MCNT`).
+//
+// Never calls OS library unload (`BLD-001`); replaced `.bmod` images remain mapped.
+// Never holds `SLOT_PACK_SWAP` checked out across mod callbacks or `rt_bridge_*` lookups.
+
+/// Return code when loading incoming `.bmod` libraries would exceed the `BLD-001` hard cap.
+pub const PACK_SWAP_ERR_BUDGET: i32 = -10i32
+
+/// Return code when a `.clot` file fails open, header, BLAKE3 digest, `MMET`, or table verification.
+pub const PACK_SWAP_ERR_VERIFY: i32 = -11i32
+
+/// Return code when a `.clot` or requested `allowed_svc_mask` violates remote/workbench/data-only policy.
+pub const PACK_SWAP_ERR_POLICY: i32 = -12i32
+
+/// Return code when a pack-swap control key is called in the wrong runtime/staging phase.
+pub const PACK_SWAP_ERR_STATE: i32 = -13i32
+
+/// Return code when a requested `mod_id`, revision, or staged `clot_slot` does not exist.
+pub const PACK_SWAP_ERR_NOT_FOUND: i32 = -14i32
+
+/// Return code when a `mod_id` conflicts with a fused multi-mod pack or no spare `clot_slot` is free.
+pub const PACK_SWAP_ERR_CONFLICT: i32 = -15i32
+
+/// Return code when extracting, rehearsing, or starting a `.bmod` module fails.
+pub const PACK_SWAP_ERR_LOAD: i32 = -16i32
+
+/// Sensitive `abi_vtable.SVC_BIT_*` services requiring explicit per-join consent on remote servers.
+pub const RT_SVC_REMOTE_SENSITIVE_MASK: u64 = abi_vtable.SVC_BIT_INPUT_WRITE
+    | abi_vtable.SVC_BIT_MENU_WRITE
+    | abi_vtable.SVC_BIT_MIC
+    | abi_vtable.SVC_BIT_FILES
+
+/// Maximum `allowed_svc_mask` permitted for a remote server-supplied `.clot` (never grants `ADMIN`).
+pub const RT_SVC_REMOTE_MAX_MASK: u64 = RT_SVC_REMOTE_BASE_MASK | RT_SVC_REMOTE_SENSITIVE_MASK
+
+/// Maximum `allowed_svc_mask` permitted for a `workbench` live-loaded `.clot`
+/// (`ADMIN`, `MIC`, and `FILES` are always denied; `INPUT_WRITE`/`MENU_WRITE` require explicit opt-in).
+pub const RT_SVC_WORKBENCH_MAX_MASK: u64 = RT_SVC_REMOTE_BASE_MASK
+    | abi_vtable.SVC_BIT_INPUT_WRITE
+    | abi_vtable.SVC_BIT_MENU_WRITE
+
+/// Maximum number of revisions retained per mod in `ModRevRing`.
+pub const MOD_REV_RING_CAP: u64 = 8u64
+
+/// Maximum number of queued local client notices in `PackSwapBox`.
+pub const CLIENT_NOTICE_MAX_QUEUE: u64 = 64u64
+
+/// Maximum byte length of a single queued client notice (including 1-byte severity prefix).
+pub const CLIENT_NOTICE_MAX_BYTES: u64 = 1024u64
+
+/// Client notice prefix byte: informational line.
+pub const CLIENT_NOTICE_INFO: u8 = 0x00u8
+/// Client notice prefix byte: warning line.
+pub const CLIENT_NOTICE_WARN: u8 = 0x01u8
+/// Client notice prefix byte: error line.
+pub const CLIENT_NOTICE_ERROR: u8 = 0x02u8
+/// Client notice prefix byte: success line.
+pub const CLIENT_NOTICE_OK: u8 = 0x03u8
+
+priv const PS_POLICY_LOCAL: u8 = 0u8
+priv const PS_POLICY_WORKBENCH: u8 = 1u8
+priv const PS_POLICY_REMOTE: u8 = 2u8
+
+priv const PS_STREAM_CHUNK_BYTES: u64 = 65536u64
+priv const PS_QUERY_CHUNK_BYTES: u64 = 16384u64
+priv const PS_MAX_BIN_SUBTABLES: u64 = 1024u64
+priv const PS_MMET_MAX_BYTES: u64 = 112u64 // 48 header + 64 max version
+
+/// Snapshot of the process-wide `BLD-001` `cdylib` load budget.
+@derive(Copy)
+pub struct CdylibBudget {
+    /// Total `cdylib` images mapped in this process (monotonic, never decrements).
+    pub total_loaded: u32
+    /// Soft warning threshold.
+    pub warn_at: u32
+    /// Hard refusal ceiling.
+    pub hard_cap: u32
+    /// Underlying OS TLS/FLS key limit.
+    pub os_limit: u32
+}
+
+/// One target `.clot` slot inside a staged full pack-swap plan.
+pub struct StagedSwapSlot {
+    /// Target `msys_mmap` slot index (`0..255`).
+    pub slot: u32
+    /// Filesystem path to the `.clot` archive.
+    pub path: str
+    /// Declared-capability policy mask (`abi_vtable.SVC_BIT_*`), separate from `host_svc_caps_mask`.
+    pub allowed_svc_mask: u64
+    /// `true` when supplied by the remote server pack; `false` for baseline or retained local client mods.
+    pub is_server: bool
+    /// `true` when the slot must contain zero `.bmod` subtables and zero `SECT_CLASS_PATCHES`.
+    pub data_only: bool
+    /// `true` when the `.clot` carries a host-platform-loadable `.bmod` subtable.
+    pub has_host_bmod: bool
+}
+
+/// Staged two-phase full pack-swap plan stored between `swap_begin` and `swap_commit`/`swap_abort`.
+pub struct StagedSwapPlan {
+    /// `true` for `"remote"` mode, `false` for `"baseline"` mode.
+    pub is_remote: bool
+    /// Per-server config directory for redirected remote `Save.cfg_set` writes.
+    pub remote_cfg_dir: str
+    /// Mod IDs owned by the remote server pack (excludes retained local client-only mods).
+    pub server_mod_ids: Vec<str>
+    /// Target `.clot` slots sorted ascending by `slot`.
+    pub slots: Vec<StagedSwapSlot>
+}
+
+/// One verified single-mod `.clot` mapped into a spare `msys_mmap` slot awaiting commit or abort.
+pub struct StagedSingle {
+    /// Spare `msys_mmap` slot holding the verified `.clot` (not yet published in `core.clot_addrs`).
+    pub clot_slot: u32
+    /// Mapped base address returned by `msys_mmap_info`.
+    pub addr: u64
+    /// Mapped byte length.
+    pub len: u64
+    /// Generation token returned by `msys_mmap_open_ex`.
+    pub gen: u64
+    /// Filesystem path of the staged `.clot`.
+    pub path: str
+    /// Canonical single mod ID read from `SECT_MOD_TABLE[0]`.
+    pub mod_id: str
+    /// Requested revision number (`r<N>`).
+    pub rev: u32
+    /// Policy tag (`0 = local`, `1 = workbench`).
+    pub policy: u8
+    /// Validated declared-capability policy mask (`abi_vtable.SVC_BIT_*`).
+    pub allowed_svc_mask: u64
+    /// Default `reset_state` hint supplied to `stage_single`.
+    pub reset_state: bool
+    /// `true` when the `.clot` carries a host-platform-loadable `.bmod` subtable.
+    pub has_host_bmod: bool
+    /// `true` when the `.clot` carries a non-empty `SECT_CONTENT_DEFS` section.
+    pub has_mcnt: bool
+}
+
+/// One stored revision entry inside a mod's `ModRevRing`.
+pub struct ModRevEntry {
+    /// Revision number (`r<N>`).
+    pub rev: u32
+    /// Absolute filesystem path to the immutable `r<N>.clot` archive.
+    pub path: str
+    /// Optional caller-supplied relative path label.
+    pub rel_path: str
+    /// Policy tag used when this revision was staged (`0 = local`, `1 = workbench`).
+    pub policy: u8
+    /// Validated declared-capability policy mask used for this revision.
+    pub allowed_svc_mask: u64
+    /// Pre-upgrade serialized state snapshot captured right before this revision was replaced.
+    pub saved_state: Vec<u8>
+    /// `true` once `saved_state` holds a captured snapshot (distinguishes empty state from none).
+    pub has_saved_state: bool
+}
+
+/// Bounded (`K = 8`) revision history ring for a single live-loaded mod.
+pub struct ModRevRing {
+    /// Canonical mod identifier.
+    pub mod_id: str
+    /// Current runtime mod slot, or `NO_ACTIVE_MOD_SLOT` when unloaded.
+    pub slot: u32
+    /// Current mounted `.clot` slot, or `NO_ACTIVE_MOD_SLOT` when unloaded.
+    pub clot_slot: u32
+    /// Active revision number.
+    pub current_rev: u32
+    /// `true` while the mod is currently loaded.
+    pub loaded: bool
+    /// Retained revisions in insertion order (capped at `MOD_REV_RING_CAP`).
+    pub entries: Vec<ModRevEntry>
+}
+
+/// Append-only `MCNT` `def_id` table keeping existing `def_id`s stable across mid-world live loads.
+pub struct AppendDefTable {
+    /// `true` once snapshotted and active.
+    pub active: bool
+    /// Per-table (`0..content.TABLE_COUNT`) canonical `id_hash` ordered by stable `def_id`.
+    pub tables: Vec<Vec<u64>>
+    /// Per-table O(1) `id_hash -> def_id` lookup map (never binary-searches the unsorted tail).
+    pub index: Vec<Map<u64, u32>>
+}
+
+/// Heap-backed state stored inside `SLOT_PACK_SWAP` (`10`) via `std.Box<PackSwapBox>`.
+pub struct PackSwapBox {
+    /// Active two-phase full pack-swap plan, if staging.
+    pub staged_plan: Option<StagedSwapPlan>
+    /// Verified single-mod `.clot`s mapped in spare slots awaiting commit or abort.
+    pub staged_singles: Vec<StagedSingle>
+    /// Per-mod revision history rings (last `8` revisions per mod).
+    pub rev_rings: Vec<ModRevRing>
+    /// Mid-world `APPEND_ONLY` `MCNT` `def_id` table (with tombstones retained on unload).
+    pub append_defs: AppendDefTable
+    /// FIFO queue of severity-prefixed UTF-8 local client chat notices (`<= 1024 B` each).
+    pub notices: Vec<Vec<u8>>
+    /// Most recent pack-swap error message (empty when the last operation succeeded).
+    pub last_error: str
+}
+
+/// Creates an empty `AppendDefTable`.
+pub fn AppendDefTable.new() -> AppendDefTable {
+    AppendDefTable {
+        active: false,
+        tables: Vec.new<Vec<u64>>(),
+        index: Vec.new<Map<u64, u32>>(),
+    }
+}
+
+/// Creates an empty `PackSwapBox`.
+pub fn PackSwapBox.new() -> PackSwapBox {
+    PackSwapBox {
+        staged_plan: .None,
+        staged_singles: Vec.new<StagedSingle>(),
+        rev_rings: Vec.new<ModRevRing>(),
+        append_defs: AppendDefTable.new(),
+        notices: Vec.new<Vec<u8>>(),
+        last_error: "",
+    }
+}
+
+priv fn ps_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_PACK_SWAP)
+}
+
+priv fn ps_ensure_handle() -> u64 needs { RtC } {
+    let existing: u64 = RtC.mrt_slot_get(SLOT_PACK_SWAP)
+    if existing != 0u64 {
+        return existing
+    }
+    let h: u64 = rt_slot_new<PackSwapBox>(PackSwapBox.new())
+    RtC.mrt_slot_set(SLOT_PACK_SWAP, h)
+    h
+}
+
+/// Drops and zeroes `SLOT_PACK_SWAP` during `rt_shutdown`.
+priv fn rt_pack_swap_shutdown() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].def_id_append_mode = false
+        b_sl[0u64].pack_swap_handle = 0u64
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_PACK_SWAP)
+    if h != 0u64 {
+        RtC.mrt_slot_set(SLOT_PACK_SWAP, 0u64)
+        let _dropped: bool = rt_slot_try_drop<PackSwapBox>(h)
+    }
+}
+
+/// Clears pack-scoped state inside `SLOT_PACK_SWAP` during `swap_begin` (preserving queued notices).
+priv fn rt_pack_swap_reset_session_state() needs { RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    sl[0u64].staged_plan = .None
+    sl[0u64].staged_singles.clear()
+    sl[0u64].rev_rings.clear()
+    sl[0u64].append_defs = AppendDefTable.new()
+    sl[0u64].last_error = ""
+    rt_box_put<PackSwapBox>(h, move bx)
+}
+
+priv fn ps_set_last_error(mut core: RuntimeCore, msg: str) needs { RtC } {
+    core.last_error = msg.clone()
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    sl[0u64].last_error = msg.clone()
+    rt_box_put<PackSwapBox>(h, move bx)
+}
+
+priv fn ps_clear_last_error() needs { RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    sl[0u64].last_error = ""
+    rt_box_put<PackSwapBox>(h, move bx)
+}
+
+/// Enqueues a severity-prefixed UTF-8 client notice (capped at `1024 B`, FIFO bounded at `64`).
+pub fn rt_pack_swap_push_notice(level: u8, msg: str) needs { RtC } {
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    defer rt_box_put<PackSwapBox>(h, move bx)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    if sl[0u64].notices.len() >= CLIENT_NOTICE_MAX_QUEUE {
+        let _: Option<Vec<u8>> = try { .Some(sl[0u64].notices.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+    }
+    let max_text: u64 = CLIENT_NOTICE_MAX_BYTES - 1u64
+    let cut: u64 = if msg.len() <= max_text { msg.len() } else { msg.floor_char_boundary(max_text) }
+    let raw: [u8] = msg
+    let rec: Vec<u8> = Vec.with_capacity<u8>(1u64 + cut)
+    rec.push(level)
+    let i: u64 = 0u64
+    while i < cut {
+        rec.push(raw[i])
+        i += 1u64
+    }
+    sl[0u64].notices.push(move rec)
+}
+
+/// Reads the live process-wide `BLD-001` `cdylib` budget from `sys.SysC`.
+@budget(max_heap_allocs: 0)
+pub fn rt_read_cdylib_budget() -> CdylibBudget needs { sys.SysC } {
+    CdylibBudget {
+        total_loaded: sys.SysC.msys_dyn_total_loaded(),
+        warn_at: sys.SysC.msys_dyn_warn_limit(),
+        hard_cap: sys.SysC.msys_dyn_hard_limit(),
+        os_limit: sys.SysC.msys_dyn_os_limit(),
+    }
+}
+
+priv fn ps_check_budget(
+    mut core: RuntimeCore,
+    budget: CdylibBudget,
+    incoming_bmods: u32,
+) -> bool needs { sys.SysC, RtC } {
+    if incoming_bmods == 0u32 {
+        return true
+    }
+    let projected: u64 = budget.total_loaded.to_u64() + incoming_bmods.to_u64()
+    if projected > budget.hard_cap.to_u64() {
+        let msg: str = "cdylib budget exceeded: ${budget.total_loaded} loaded + ${incoming_bmods} incoming > hard cap ${budget.hard_cap} (restart Minecraft)"
+        ps_set_last_error(mut core, msg)
+        let _d: bool = rt_emit_diag(core, DIAG_SEV_ERROR, DIAG_NO_MOD_SLOT, "CDYLIB_BUDGET_EXCEEDED", msg)
+        agent.record_log(mut core.agent, 2u8, "runtime", msg, "")
+        return false
+    }
+    if projected >= budget.warn_at.to_u64() {
+        let msg: str = "cdylib budget warning: ${projected}/${budget.hard_cap} mapped libraries (soft limit ${budget.warn_at}); consider restarting Minecraft soon"
+        let _d: bool = rt_emit_diag(core, DIAG_SEV_WARN, DIAG_NO_MOD_SLOT, "CDYLIB_BUDGET_WARN", msg)
+        agent.record_log(mut core.agent, 1u8, "runtime", msg, "")
+        rt_pack_swap_push_notice(CLIENT_NOTICE_WARN, msg)
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// AppendDefTable (O(1) lookups without changing rt_bridge_* `needs` signatures)
+// -----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn rt_append_def_find(h: u64, table: u64, id_hash: u64) -> Option<u32> {
+    if h == 0u64 || table >= content.TABLE_COUNT {
+        return .None
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let out: Option<u32> = if sl[0u64].append_defs.active && table < sl[0u64].append_defs.index.len() {
+        sl[0u64].append_defs.index[table].lookup(id_hash)
+    } else {
+        .None
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_append_def_hash(h: u64, table: u64, def_id: u32) -> Option<u64> {
+    if h == 0u64 || table >= content.TABLE_COUNT {
+        return .None
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let idx: u64 = def_id.to_u64()
+    let out: Option<u64> = if sl[0u64].append_defs.active
+        && table < sl[0u64].append_defs.tables.len()
+        && idx < sl[0u64].append_defs.tables[table].len()
+    {
+        .Some(sl[0u64].append_defs.tables[table][idx])
+    } else {
+        .None
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_append_def_count(h: u64, table: u64) -> u32 {
+    if h == 0u64 || table >= content.TABLE_COUNT {
+        return 0u32
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let out: u32 = if sl[0u64].append_defs.active && table < sl[0u64].append_defs.tables.len() {
+        sl[0u64].append_defs.tables[table].len().to_u32()
+    } else {
+        0u32
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    out
+}
+
+priv struct AppendUndo {
+    priv applied: bool
+    priv was_append_mode: bool
+    priv prev_lens: Vec<u64>
+    priv prev_block_len: u64
+}
+
+priv fn ps_append_undo_none() -> AppendUndo {
+    AppendUndo {
+        applied: false,
+        was_append_mode: false,
+        prev_lens: Vec.new<u64>(),
+        prev_block_len: 0u64,
+    }
+}
+
+/// Snapshots the current canonical `0..base_len[t]-1` tables from `b` (while `b.def_id_append_mode`
+/// is still `false` and `SLOT_PACK_SWAP` is NOT held) and activates `AppendDefTable`.
+priv fn ps_ensure_append_snapshot(mut b: HostBridge) needs { sys.SysC, RtC } {
+    if b.def_id_append_mode {
+        return
+    }
+    sync_bridge_content_pack(mut b)
+    let tables: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(content.TABLE_COUNT)
+    let index: Vec<Map<u64, u32>> = Vec.with_capacity<Map<u64, u32>>(content.TABLE_COUNT)
+    let t: u64 = 0u64
+    while t < content.TABLE_COUNT {
+        let cnt: u32 = rt_bridge_table_count(b, t)
+        let vec_t: Vec<u64> = Vec.with_capacity<u64>(cnt.to_u64())
+        let map_t: Map<u64, u32> = Map.new<u64, u32>()
+        let i: u32 = 0u32
+        while i < cnt {
+            if rt_bridge_canonical_hash(b, t.to_u8(), i) is .Some(ih) {
+                let id_u32: u32 = vec_t.len().to_u32()
+                vec_t.push(ih)
+                if !map_t.contains(ih) {
+                    map_t.insert(ih, id_u32)
+                }
+            }
+            i += 1u32
+        }
+        tables.push(move vec_t)
+        index.push(move map_t)
+        t += 1u64
+    }
+    b.block_hash_by_def_id = tables[content.TBL_BLOCK].clone()
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    sl[0u64].append_defs = AppendDefTable {
+        active: true,
+        tables: move tables,
+        index: move index,
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    b.pack_swap_handle = h
+    b.def_id_append_mode = true
+}
+
+/// Appends any brand-new `id_hash` entries from `mcnt_raw` into `AppendDefTable` without shifting
+/// existing `def_id`s, returning an undo record in case `commit_single` fails.
+priv fn ps_append_mcnt_apply(mut b: HostBridge, mcnt_raw: [u8]) -> Result<AppendUndo, str> needs { sys.SysC, RtC } {
+    if mcnt_raw.len() == 0u64 {
+        return .Ok(ps_append_undo_none())
+    }
+    let view: content.ContentPackView = match content.ContentPackView.open(mcnt_raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .Err("staged SECT_CONTENT_DEFS is not a valid MCNT pack"),
+    }
+    let was_mode: bool = b.def_id_append_mode
+    let prev_blk_len: u64 = b.block_hash_by_def_id.len()
+    ps_ensure_append_snapshot(mut b)
+    if !was_mode {
+        prev_blk_len = b.block_hash_by_def_id.len()
+    }
+    let prev_lens: Vec<u64> = Vec.with_capacity<u64>(content.TABLE_COUNT)
+    let new_blocks: Vec<u64> = Vec.new<u64>()
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let t: u64 = 0u64
+    while t < content.TABLE_COUNT {
+        prev_lens.push(sl[0u64].append_defs.tables[t].len())
+        let incoming: Vec<u64> = Vec.new<u64>()
+        if t == content.TBL_KEYBIND {
+            let seen: Set<u64> = Set.new<u64>()
+            rt_collect_merged_keybind_hashes_view(mcnt_raw, view, mut seen, mut incoming)
+        } else {
+            rt_collect_merged_table_hashes_view(mcnt_raw, view, t, mut incoming)
+        }
+        let i: u64 = 0u64
+        while i < incoming.len() {
+            let ih: u64 = incoming[i]
+            if !sl[0u64].append_defs.index[t].contains(ih) {
+                let next_id_u64: u64 = sl[0u64].append_defs.tables[t].len()
+                if next_id_u64 <= 0xFFFF_FFFFu64 {
+                    let next_id: u32 = next_id_u64.to_u32()
+                    sl[0u64].append_defs.tables[t].push(ih)
+                    sl[0u64].append_defs.index[t].insert(ih, next_id)
+                    if t == content.TBL_BLOCK {
+                        new_blocks.push(ih)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        t += 1u64
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    let bi: u64 = 0u64
+    while bi < new_blocks.len() {
+        b.block_hash_by_def_id.push(new_blocks[bi])
+        bi += 1u64
+    }
+    .Ok(AppendUndo {
+        applied: true,
+        was_append_mode: was_mode,
+        prev_lens: move prev_lens,
+        prev_block_len: prev_blk_len,
+    })
+}
+
+priv fn ps_append_mcnt_rollback(mut b: HostBridge, undo: AppendUndo) needs { RtC } {
+    if !undo.applied {
+        return
+    }
+    let h: u64 = ps_handle()
+    if h != 0u64 {
+        let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+        let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+        if !undo.was_append_mode {
+            sl[0u64].append_defs = AppendDefTable.new()
+        } else {
+            let t: u64 = 0u64
+            while t < undo.prev_lens.len() && t < sl[0u64].append_defs.tables.len() {
+                let keep: u64 = undo.prev_lens[t]
+                while sl[0u64].append_defs.tables[t].len() > keep {
+                    let popped: Option<u64> = try {
+                        .Some(sl[0u64].append_defs.tables[t].pop()?)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    if popped is .Some(ih) {
+                        let _rm: Option<u32> = sl[0u64].append_defs.index[t].remove(ih)
+                    }
+                }
+                t += 1u64
+            }
+        }
+        rt_box_put<PackSwapBox>(h, move bx)
+    }
+    if b.block_hash_by_def_id.len() > undo.prev_block_len {
+        b.block_hash_by_def_id.truncate(undo.prev_block_len)
+    }
+    b.def_id_append_mode = undo.was_append_mode
+    if !undo.was_append_mode {
+        b.pack_swap_handle = 0u64
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Small JSON, hex, and path parsing helpers
+// -----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ps_path_ok(path: str) -> bool {
+    let raw: [u8] = path
+    if raw.len() == 0u64 || raw.len() > MAX_FS_PATH_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ps_parse_hex_u64(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    let start: u64 = if raw.len() >= 2u64 && raw[0u64] == '0' && (raw[1u64] == 'x' || raw[1u64] == 'X') {
+        2u64
+    } else {
+        0u64
+    }
+    let digits: u64 = raw.len() - start
+    if digits == 0u64 || digits > 16u64 {
+        return .None
+    }
+    prim.parse_hex_u64(raw[start..raw.len()])
+}
+
+priv fn ps_json_str(cur: std.json.Cursor) -> Option<str> {
+    try {
+        if cur.kind()? is .Str {
+            .Some(cur.as_str()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn ps_json_u64(cur: std.json.Cursor) -> Option<u64> {
+    try {
+        .Some(cur.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn ps_json_bool(cur: std.json.Cursor) -> Option<bool> {
+    try {
+        .Some(cur.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn ps_json_is_null(cur: std.json.Cursor) -> bool {
+    try {
+        cur.kind()? is .Null
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn ps_validate_allowed_mask(policy: u8, has_hex: bool, hex_str: str) -> Result<u64, i32> {
+    let default_mask: u64 = if policy == PS_POLICY_LOCAL {
+        abi_vtable.SVC_ALL_MASK
+    } else {
+        RT_SVC_REMOTE_BASE_MASK
+    }
+    let max_mask: u64 = if policy == PS_POLICY_REMOTE {
+        RT_SVC_REMOTE_MAX_MASK
+    } else if policy == PS_POLICY_WORKBENCH {
+        RT_SVC_WORKBENCH_MAX_MASK
+    } else {
+        abi_vtable.SVC_ALL_MASK
+    }
+    if !has_hex || hex_str.len() == 0u64 {
+        return .Ok(default_mask)
+    }
+    let .Some(mask) = ps_parse_hex_u64(hex_str) else {
+        return .Err(CTL_ERR_INVALID)
+    }
+    if (mask & (~max_mask)) != 0u64 {
+        return .Err(PACK_SWAP_ERR_POLICY)
+    }
+    .Ok(mask)
+}
+
+priv fn ps_check_mod_caps_policy(policy: u8, allowed_svc_mask: u64, caps_mask: u64, mod_label: str) -> Result<(), str> {
+    if (caps_mask & (~manifest.CAP_VALID_MASK)) != 0u64 {
+        return .Err("mod '${mod_label}' declares unknown capability bits")
+    }
+    if policy == PS_POLICY_REMOTE || policy == PS_POLICY_WORKBENCH {
+        if (caps_mask & manifest.CAP_REMOTE_DENY_MASK) != 0u64 {
+            return .Err("mod '${mod_label}' declares forbidden host capability")
+        }
+    }
+    if policy == PS_POLICY_WORKBENCH {
+        if (caps_mask & (manifest.CAP_MIC | manifest.CAP_FILES)) != 0u64 {
+            return .Err("mod '${mod_label}' declares forbidden workbench capability (Mic/Files)")
+        }
+    }
+    let req_svc: u64 = manifest.caps_to_svc_mask(caps_mask & manifest.CAP_VALID_MASK)
+    if (req_svc & (~allowed_svc_mask)) != 0u64 {
+        return .Err("mod '${mod_label}' requires services outside allowed_svc_mask")
+    }
+    .Ok(())
+}
+
+/// Validates a `data_only` `.clot` `SECT_MOD_TABLE` entry so it cannot carry unknown,
+/// remote-denied, sensitive, or any non-zero capability bits that would elevate
+/// `core.active_caps_mask` (such as `WORLD_READ`, `WORLD_WRITE`, or `HUD`).
+priv fn ps_check_data_only_entry_policy(caps_mask: u64, hooks_mask: u64, mod_label: str) -> Result<(), str> {
+    if manifest.has_unknown_caps(caps_mask) {
+        return .Err("data_only mod '${mod_label}' declares unknown capability bits")
+    }
+    if manifest.has_remote_denied_caps(caps_mask) || manifest.has_sensitive_caps(caps_mask) {
+        return .Err("data_only mod '${mod_label}' declares forbidden host or sensitive capability")
+    }
+    if caps_mask != 0u64 {
+        return .Err("data_only mod '${mod_label}' must not declare non-zero capabilities")
+    }
+    if manifest.has_unknown_hooks(hooks_mask) {
+        return .Err("data_only mod '${mod_label}' declares unknown hook bits")
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ps_hdr_has_section(hdr: [u8; 320], clot_len: u64, sect_idx: u64) -> bool {
+    if clot_section_bounds_from_hdr(hdr, clot_len, sect_idx).is_some() {
+        return true
+    }
+    let sect_count: u64 = wire.get_u32_le(hdr, 28u64).to_u64()
+    if sect_idx >= sect_count || sect_idx >= pack.MAX_SECTIONS {
+        return false
+    }
+    let dir_off: u64 = pack.HEADER_BYTES + sect_idx * CLOT_DIR_ENTRY_BYTES
+    wire.get_u32_le(hdr, dir_off + 4u64) != 0u32 || wire.get_u64_le(hdr, dir_off + 8u64) != 0u64
+}
+
+priv fn ps_close_mmap_if_gen(slot: u32, expected_gen: u64) needs { sys.SysC } {
+    if slot < MAX_MMAP_SLOTS && expected_gen != 0u64 && sys.SysC.msys_mmap_gen(slot) == expected_gen {
+        sys.SysC.msys_mmap_close(slot)
+    }
+}
+
+priv fn ps_vec_contains_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates remote-mode `mod_id` binding across all target `.clot` slots:
+/// - `is_server && !data_only` slots with a `.bmod` must declare a non-empty `SECT_MOD_TABLE`.
+/// - Every `is_server` `mod_id` must be a valid non-`marrow` save/config ID.
+/// - Every `is_server && !data_only` `mod_id` must not be a reserved/denied overlay namespace
+///   and must be explicitly listed in `plan.server_mod_ids` so `Save.cfg_set` is always
+///   redirected to `remote_cfg_dir` and can never write local `config/<mod_id>.bcfg`.
+/// - Retained `!is_server` `mod_id`s must never collide with any `is_server` `mod_id` or appear
+///   in `plan.server_mod_ids`.
+priv fn ps_validate_remote_mod_id_binding(
+    plan: StagedSwapPlan,
+    slot_mod_ids: [Vec<str>],
+) -> Result<(), str> {
+    if !plan.is_remote {
+        return .Ok(())
+    }
+    let local_ids: Set<str> = Set.new<str>()
+    let li: u64 = 0u64
+    while li < plan.slots.len() && li < slot_mod_ids.len() {
+        if !plan.slots[li].is_server {
+            let ei: u64 = 0u64
+            while ei < slot_mod_ids[li].len() {
+                let mid: str = slot_mod_ids[li][ei].clone()
+                if ps_vec_contains_str(plan.server_mod_ids.view_of(), mid) {
+                    return .Err("retained local mod '${mid}' must not appear in server_mod_ids")
+                }
+                let _ins: bool = local_ids.insert(move mid)
+                ei += 1u64
+            }
+        }
+        li += 1u64
+    }
+    let si: u64 = 0u64
+    while si < plan.slots.len() && si < slot_mod_ids.len() {
+        if plan.slots[si].is_server {
+            let is_do: bool = plan.slots[si].data_only
+            if !is_do && plan.slots[si].has_host_bmod && slot_mod_ids[si].len() == 0u64 {
+                return .Err("remote server .clot in slot ${plan.slots[si].slot} with .bmod must declare a non-empty SECT_MOD_TABLE")
+            }
+            let ei: u64 = 0u64
+            while ei < slot_mod_ids[si].len() {
+                let mid: str = slot_mod_ids[si][ei]
+                if !is_valid_mod_cfg_id(mid) {
+                    return .Err("remote server .clot in slot ${plan.slots[si].slot} has invalid mod_id '${mid}'")
+                }
+                if local_ids.contains(mid) {
+                    return .Err("remote server mod '${mid}' collides with a retained local client-only mod")
+                }
+                if !is_do {
+                    if rt_cfg_is_denied_overlay_mod_id(mid) {
+                        return .Err("remote server .clot declares reserved mod_id '${mid}'")
+                    }
+                    if !ps_vec_contains_str(plan.server_mod_ids.view_of(), mid) {
+                        return .Err("remote server .clot mod_id '${mid}' is not listed in server_mod_ids")
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        si += 1u64
+    }
+    .Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// MMET and `.clot` inspection (file pre-probe + mmap post-mount verification)
+// -----------------------------------------------------------------------------
+
+priv struct ClotProbeInfo {
+    priv has_any_bmod: bool
+    priv has_host_bmod: bool
+    priv has_class_patches: bool
+    priv has_mcnt: bool
+    priv mod_ids: Vec<str>
+}
+
+priv fn ps_check_mmet_bytes(
+    buf: [u8],
+    total_len: u64,
+    host_mc_code: u32,
+    has_any_bmod: bool,
+) -> Result<(), str> {
+    if total_len < wire.MMET_HEADER_BYTES || buf.len() < wire.MMET_HEADER_BYTES {
+        return .Err("pack is missing valid MMET metadata")
+    }
+    if wire.get_u32_le(buf, 0u64) != wire.FOURCC_MMET
+        || wire.get_u32_le(buf, 4u64) != wire.MMET_FORMAT_VERSION
+    {
+        return .Err("pack has malformed or unsupported MMET header")
+    }
+    let mc_code: u32 = wire.get_u32_le(buf, 8u64)
+    let bmod_abi: u32 = wire.get_u32_le(buf, 12u64)
+    let sdk_hash: u64 = wire.get_u64_le(buf, 24u64)
+    let ver_len: u64 = wire.get_u32_le(buf, 44u64).to_u64()
+    if ver_len > MMET_MAX_VER_BYTES || wire.MMET_HEADER_BYTES + ver_len > total_len {
+        return .Err("pack MMET marrow version length is invalid")
+    }
+    if ver_len > 0u64 {
+        let end: u64 = wire.MMET_HEADER_BYTES + ver_len
+        if end > buf.len() || !std.bytes.is_valid_utf8(buf[wire.MMET_HEADER_BYTES..end]) {
+            return .Err("pack MMET marrow version is not valid UTF-8")
+        }
+        let ver_s: str = bytes_to_str(buf[wire.MMET_HEADER_BYTES..end])
+        if has_ctrl_char(ver_s) {
+            return .Err("pack MMET marrow version contains control characters")
+        }
+    }
+    if host_mc_code != 0u32 && mc_code != host_mc_code {
+        return .Err("pack Minecraft version ${mc_code} does not match host ${host_mc_code}")
+    }
+    if has_any_bmod {
+        if bmod_abi != abi_vtable.ABI_VTABLE_VERSION {
+            return .Err("pack .bmod ABI v${bmod_abi} does not match host v${abi_vtable.ABI_VTABLE_VERSION}")
+        }
+        if !marrow.is_compatible_sdk_schema_hash(sdk_hash) {
+            return .Err("pack SDK schema hash is incompatible with host")
+        }
+    }
+    .Ok(())
+}
+
+priv fn ps_read_exact_at(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    out.clear()
+    if len == 0u64 {
+        return true
+    }
+    let got: u64 = try {
+        std.sys.Fs.read_at(fd, at, len, mut out)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    got == len && out.len() == len
+}
+
+priv fn ps_copy_hdr_320(src: [u8], mut dst: [u8; 320]) {
+    let i: u64 = 0u64
+    while i < CLOT_HEADER_AND_DIR {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Pre-teardown probe of a `.clot` file on disk using bounded `read_at` calls (no mmap, no teardown).
+/// Returns `(err_code, err_msg)` on failure or `ClotProbeInfo` on success.
+priv fn ps_probe_clot_file(
+    path: str,
+    host_mc_code: u32,
+    policy: u8,
+    allowed_svc_mask: u64,
+    data_only: bool,
+) -> Result<ClotProbeInfo, (i32, str)> needs { std.sys.Fs } {
+    if !ps_path_ok(path) {
+        return .Err((PACK_SWAP_ERR_VERIFY, "invalid .clot path"))
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return .Err((PACK_SWAP_ERR_VERIFY, "failed to open .clot: ${path}")),
+    }
+    let res: Result<ClotProbeInfo, (i32, str)> = ps_probe_clot_fd(fd, host_mc_code, policy, allowed_svc_mask, data_only)
+    let _closed: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    res
+}
+
+priv fn ps_probe_clot_fd(
+    fd: std.os.Fd,
+    host_mc_code: u32,
+    policy: u8,
+    allowed_svc_mask: u64,
+    data_only: bool,
+) -> Result<ClotProbeInfo, (i32, str)> needs { std.sys.Fs } {
+    let file_len: u64 = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if st.kind != std.sys.FileKind.File {
+            return .Err((PACK_SWAP_ERR_VERIFY, ".clot path is not a regular file"))
+        }
+        st.len
+    } catch {
+        std.sys.IoError { .. } => return .Err((PACK_SWAP_ERR_VERIFY, "failed to stat .clot")),
+    }
+    if file_len < CLOT_HEADER_AND_DIR {
+        return .Err((PACK_SWAP_ERR_VERIFY, "clot truncated"))
+    }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CLOT_HEADER_AND_DIR)
+    if !ps_read_exact_at(fd, 0u64, CLOT_HEADER_AND_DIR, mut scratch) {
+        return .Err((PACK_SWAP_ERR_VERIFY, "failed to read .clot header"))
+    }
+    let hdr: [u8; 320] = [0u8; 320]
+    ps_copy_hdr_320(scratch.view_of(), mut hdr)
+    if !pack.verify_header_only(hdr, file_len) {
+        return .Err((PACK_SWAP_ERR_VERIFY, "invalid .clot header"))
+    }
+    let has_class_patches: bool = ps_hdr_has_section(hdr, file_len, pack.SECT_CLASS_PATCHES)
+    let has_mcnt: bool = clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_CONTENT_DEFS).is_some()
+    if has_class_patches && (data_only || policy != PS_POLICY_LOCAL) {
+        return .Err((PACK_SWAP_ERR_POLICY, "SECT_CLASS_PATCHES is forbidden by pack policy"))
+    }
+    if data_only && ps_hdr_has_section(hdr, file_len, pack.SECT_SHADER_CACHE) {
+        return .Err((PACK_SWAP_ERR_POLICY, "data_only .clot must not contain SECT_SHADER_CACHE"))
+    }
+
+    let has_any_bmod: bool = false
+    let has_host_bmod: bool = false
+    let plat_cc: u32 = loader_host_fourcc()
+    let mmet_found: bool = false
+    let mmet_off: u64 = 0u64
+    let mmet_len: u64 = 0u64
+    if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_BIN_TABLES) is .Some((sec_off, _elem, sec_len)) {
+        if sec_len >= 16u64 {
+            if !ps_read_exact_at(fd, sec_off, 16u64, mut scratch) {
+                return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_BIN_TABLES header"))
+            }
+            let count: u64 = wire.get_u32_le(scratch.view_of(), 0u64).to_u64()
+            if count > PS_MAX_BIN_SUBTABLES || count * 16u64 > sec_len - 16u64 {
+                return .Err((PACK_SWAP_ERR_VERIFY, "invalid SECT_BIN_TABLES directory"))
+            }
+            if count > 0u64 {
+                let dir_bytes: u64 = count * 16u64
+                if !ps_read_exact_at(fd, sec_off + 16u64, dir_bytes, mut scratch) {
+                    return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_BIN_TABLES entries"))
+                }
+                let dv: [u8] = scratch.view_of()
+                let i: u64 = 0u64
+                while i < count {
+                    let eo: u64 = i * 16u64
+                    let tag: u32 = wire.get_u32_le(dv, eo)
+                    let off: u64 = wire.get_u32_le(dv, eo + 4u64).to_u64()
+                    let slen: u64 = wire.get_u32_le(dv, eo + 8u64).to_u64()
+                    if off > sec_len || slen > sec_len - off {
+                        return .Err((PACK_SWAP_ERR_VERIFY, "SECT_BIN_TABLES entry out of bounds"))
+                    }
+                    if loader_is_bmod_fourcc(tag) {
+                        has_any_bmod = true
+                        if slen > 0u64 && (tag == plat_cc || tag == FOURCC_BMOD) {
+                            has_host_bmod = true
+                        }
+                    } else if tag == wire.FOURCC_MMET && !mmet_found {
+                        mmet_found = true
+                        mmet_off = sec_off + off
+                        mmet_len = slen
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    if data_only && has_any_bmod {
+        return .Err((PACK_SWAP_ERR_POLICY, "data_only .clot must not contain embedded .bmod code"))
+    }
+    if !mmet_found || mmet_len < wire.MMET_HEADER_BYTES {
+        return .Err((PACK_SWAP_ERR_VERIFY, "pack is missing valid MMET metadata"))
+    }
+    let mmet_read: u64 = if mmet_len < PS_MMET_MAX_BYTES { mmet_len } else { PS_MMET_MAX_BYTES }
+    if !ps_read_exact_at(fd, mmet_off, mmet_read, mut scratch) {
+        return .Err((PACK_SWAP_ERR_VERIFY, "failed to read MMET metadata"))
+    }
+    if ps_check_mmet_bytes(scratch.view_of(), mmet_len, host_mc_code, has_any_bmod) is .Err(msg) {
+        return .Err((PACK_SWAP_ERR_VERIFY, move msg))
+    }
+
+    // Validate SECT_MOD_TABLE count, raw mod IDs, and declared capability policy before teardown.
+    let mod_ids: Vec<str> = Vec.new<str>()
+    if clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_MOD_TABLE) is .Some((mt_off, mt_n, mt_len)) {
+        if mt_n > MAX_MOD_SLOTS.to_u64() || mt_n * pack.MOD_ENTRY_BYTES != mt_len {
+            return .Err((PACK_SWAP_ERR_VERIFY, "invalid or oversized SECT_MOD_TABLE"))
+        }
+        if mt_n > 0u64 {
+            if !ps_read_exact_at(fd, mt_off, mt_len, mut scratch) {
+                return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_MOD_TABLE"))
+            }
+            let arena_bounds: Option<(u64, u64, u64)> = clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_DATA_ARENA)
+            let id_scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            let mv: [u8] = scratch.view_of()
+            let mi: u64 = 0u64
+            while mi < mt_n {
+                let base: u64 = mi * pack.MOD_ENTRY_BYTES
+                let id_off: u64 = wire.get_u32_le(mv, base).to_u64()
+                let id_len: u64 = wire.get_u16_le(mv, base + 4u64).to_u64()
+                let caps_mask: u64 = wire.get_u64_le(mv, base + 16u64)
+                let hooks_mask: u64 = wire.get_u64_le(mv, base + 24u64)
+                let id_str: str = ""
+                if id_len > 0u64 && id_len <= 128u64 {
+                    if arena_bounds is .Some((a_off, _an, a_len)) {
+                        if id_off <= a_len && id_len <= a_len - id_off
+                            && ps_read_exact_at(fd, a_off + id_off, id_len, mut id_scratch)
+                            && std.bytes.is_valid_utf8(id_scratch.view_of())
+                        {
+                            id_str = bytes_to_str(id_scratch.view_of())
+                        }
+                    }
+                }
+                if policy == PS_POLICY_REMOTE && !is_valid_mod_cfg_id(id_str) {
+                    return .Err((PACK_SWAP_ERR_POLICY, "remote .clot SECT_MOD_TABLE entry ${mi} has invalid mod_id"))
+                }
+                let label: str = if id_str.len() > 0u64 { id_str.clone() } else { "entry_${mi}" }
+                if data_only {
+                    if ps_check_data_only_entry_policy(caps_mask, hooks_mask, label) is .Err(msg) {
+                        return .Err((PACK_SWAP_ERR_POLICY, move msg))
+                    }
+                } else if ps_check_mod_caps_policy(policy, allowed_svc_mask, caps_mask, label) is .Err(msg) {
+                    return .Err((PACK_SWAP_ERR_POLICY, move msg))
+                }
+                if id_str.len() > 0u64 {
+                    mod_ids.push(move id_str)
+                }
+                mi += 1u64
+            }
+        }
+    } else {
+        let dir_off: u64 = pack.HEADER_BYTES + pack.SECT_MOD_TABLE * CLOT_DIR_ENTRY_BYTES
+        let elem_n: u64 = wire.get_u32_le(hdr, dir_off + 4u64).to_u64()
+        let byte_n: u64 = wire.get_u64_le(hdr, dir_off + 8u64)
+        if elem_n != 0u64 || byte_n != 0u64 {
+            return .Err((PACK_SWAP_ERR_VERIFY, "corrupt SECT_MOD_TABLE directory entry"))
+        }
+    }
+    if policy == PS_POLICY_REMOTE && !data_only && has_host_bmod && mod_ids.len() == 0u64 {
+        return .Err((PACK_SWAP_ERR_POLICY, "remote server .clot with .bmod must declare a non-empty SECT_MOD_TABLE"))
+    }
+
+    .Ok(ClotProbeInfo {
+        has_any_bmod: has_any_bmod,
+        has_host_bmod: has_host_bmod,
+        has_class_patches: has_class_patches,
+        has_mcnt: has_mcnt,
+        mod_ids: move mod_ids,
+    })
+}
+
+/// Verifies `SECT_BIN_TABLES`, `MMET`, `SECT_CLASS_PATCHES`, and `SECT_MOD_TABLE` capabilities on
+/// an already-mapped `msys_mmap` slot using generation-checked reads (eliminates TOCTOU).
+priv fn ps_verify_mapped_clot(
+    slot: u32,
+    addr: u64,
+    len: u64,
+    gen: u64,
+    host_mc_code: u32,
+    policy: u8,
+    allowed_svc_mask: u64,
+    data_only: bool,
+) -> Result<(ClotProbeInfo, Vec<ClotModEntry>), (i32, str)> needs { sys.SysC } {
+    let hdr: [u8; 320] = [0u8; 320]
+    if mmap_slot_read_hdr(slot, gen, len, mut hdr) != 0i64 {
+        return .Err((PACK_SWAP_ERR_VERIFY, "failed to read mapped .clot header"))
+    }
+    if !pack.verify_header_only(hdr, len) {
+        return .Err((PACK_SWAP_ERR_VERIFY, "invalid mapped .clot header"))
+    }
+    let has_class_patches: bool = ps_hdr_has_section(hdr, len, pack.SECT_CLASS_PATCHES)
+    let has_mcnt: bool = clot_section_bounds_from_hdr(hdr, len, pack.SECT_CONTENT_DEFS).is_some()
+    if has_class_patches && (data_only || policy != PS_POLICY_LOCAL) {
+        return .Err((PACK_SWAP_ERR_POLICY, "SECT_CLASS_PATCHES is forbidden by pack policy"))
+    }
+    if data_only && ps_hdr_has_section(hdr, len, pack.SECT_SHADER_CACHE) {
+        return .Err((PACK_SWAP_ERR_POLICY, "data_only .clot must not contain SECT_SHADER_CACHE"))
+    }
+    let has_any_bmod: bool = false
+    let has_host_bmod: bool = false
+    let plat_cc: u32 = loader_host_fourcc()
+    let probe: [u8; 0] = []
+    let tags: [u32; 4] = [FOURCC_BMOD, FOURCC_BWIN, FOURCC_BMAC, FOURCC_BLNX]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        let rc: i64 = clot_copy_bin_subtable_slot_mmap(slot, gen, len, tags[ti], mut probe)
+        if rc == CLOT_COPY_STALE {
+            return .Err((PACK_SWAP_ERR_VERIFY, "mapped .clot generation became stale"))
+        }
+        if rc >= 0i64 {
+            has_any_bmod = true
+            if rc > 0i64 && (tags[ti] == plat_cc || tags[ti] == FOURCC_BMOD) {
+                has_host_bmod = true
+            }
+        }
+        ti += 1u64
+    }
+    if data_only && has_any_bmod {
+        return .Err((PACK_SWAP_ERR_POLICY, "data_only .clot must not contain embedded .bmod code"))
+    }
+    let mmet_buf: [u8; 112] = [0u8; 112]
+    let mmet_rc: i64 = clot_copy_bin_subtable_slot_mmap(slot, gen, len, wire.FOURCC_MMET, mut mmet_buf)
+    if mmet_rc < wire.MMET_HEADER_BYTES.to_i64() {
+        return .Err((PACK_SWAP_ERR_VERIFY, "pack is missing valid MMET metadata"))
+    }
+    if ps_check_mmet_bytes(mmet_buf, mmet_rc.to_u64(), host_mc_code, has_any_bmod) is .Err(msg) {
+        return .Err((PACK_SWAP_ERR_VERIFY, move msg))
+    }
+    let .Some(mod_n) = count_clot_mod_entries(slot, addr, len, gen) else {
+        return .Err((PACK_SWAP_ERR_VERIFY, "invalid or oversized SECT_MOD_TABLE"))
+    }
+    let entries: Vec<ClotModEntry> = if mod_n > 0u32 {
+        read_clot_mod_table_entries(slot, addr, len, gen)
+    } else {
+        Vec.new<ClotModEntry>()
+    }
+    if mod_n > 0u32 && entries.len() != mod_n.to_u64() {
+        return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_MOD_TABLE entries"))
+    }
+    // Reject empty/out-of-bounds/non-UTF-8 raw mod IDs on remote packs before `read_clot_mod_table_entries`'s
+    // synthetic `clot_<slot>_mod_<i>` fallback can mask them.
+    if policy == PS_POLICY_REMOTE && mod_n > 0u32 {
+        let .Some((mt_off, _mtn, _mtl)) = clot_section_bounds_from_hdr(hdr, len, pack.SECT_MOD_TABLE) else {
+            return .Err((PACK_SWAP_ERR_VERIFY, "missing SECT_MOD_TABLE"))
+        }
+        let .Some((a_off, _an, a_len)) = clot_section_bounds_from_hdr(hdr, len, pack.SECT_DATA_ARENA) else {
+            return .Err((PACK_SWAP_ERR_VERIFY, "missing SECT_DATA_ARENA for SECT_MOD_TABLE"))
+        }
+        let rec: [u8; 32] = [0u8; 32]
+        let id_buf: [u8; 128] = [0u8; 128]
+        let ri: u64 = 0u64
+        while ri < mod_n.to_u64() {
+            if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, mt_off + ri * pack.MOD_ENTRY_BYTES, mut rec) {
+                return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_MOD_TABLE entry ${ri}"))
+            }
+            let id_off: u64 = wire.get_u32_le(rec, 0u64).to_u64()
+            let id_len: u64 = wire.get_u16_le(rec, 4u64).to_u64()
+            if id_len == 0u64 || id_len > 128u64 || id_off > a_len || id_len > a_len - id_off {
+                return .Err((PACK_SWAP_ERR_POLICY, "remote .clot SECT_MOD_TABLE entry ${ri} has invalid mod_id"))
+            }
+            if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, a_off + id_off, mut id_buf[0u64..id_len]) {
+                return .Err((PACK_SWAP_ERR_VERIFY, "failed to read SECT_MOD_TABLE mod_id ${ri}"))
+            }
+            if !std.bytes.is_valid_utf8(id_buf[0u64..id_len]) {
+                return .Err((PACK_SWAP_ERR_POLICY, "remote .clot SECT_MOD_TABLE entry ${ri} mod_id is not UTF-8"))
+            }
+            let raw_id: str = bytes_to_str(id_buf[0u64..id_len])
+            if !is_valid_mod_cfg_id(raw_id) {
+                return .Err((PACK_SWAP_ERR_POLICY, "remote .clot SECT_MOD_TABLE entry ${ri} has invalid mod_id"))
+            }
+            ri += 1u64
+        }
+    }
+    if policy == PS_POLICY_REMOTE && !data_only && has_host_bmod && entries.len() == 0u64 {
+        return .Err((PACK_SWAP_ERR_POLICY, "remote server .clot with .bmod must declare a non-empty SECT_MOD_TABLE"))
+    }
+    let mod_ids: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if data_only {
+            if ps_check_data_only_entry_policy(entries[ei].caps_mask, entries[ei].hooks_mask, entries[ei].id) is .Err(msg) {
+                return .Err((PACK_SWAP_ERR_POLICY, move msg))
+            }
+        } else if ps_check_mod_caps_policy(policy, allowed_svc_mask, entries[ei].caps_mask, entries[ei].id) is .Err(msg) {
+            return .Err((PACK_SWAP_ERR_POLICY, move msg))
+        }
+        mod_ids.push(entries[ei].id.clone())
+        ei += 1u64
+    }
+    .Ok((
+        ClotProbeInfo {
+            has_any_bmod: has_any_bmod,
+            has_host_bmod: has_host_bmod,
+            has_class_patches: has_class_patches,
+            has_mcnt: has_mcnt,
+            mod_ids: move mod_ids,
+        },
+        move entries,
+    ))
+}
+
+/// Heap-buffered BLAKE3 digest verification over an `msys_mmap` slot (keeps stack frame tiny).
+priv fn ps_verify_clot_digest_mmap(slot: u32, gen: u64, hdr: [u8; 320], total: u64) -> bool needs { sys.SysC } {
+    if slot >= MAX_MMAP_SLOTS || gen == 0u64 || total < CLOT_HEADER_AND_DIR {
+        return false
+    }
+    let stream: pack.DigestStream = pack.DigestStream.new(hdr)
+    let rem_all: u64 = total - CLOT_HEADER_AND_DIR
+    let cap: u64 = if rem_all < PS_STREAM_CHUNK_BYTES { rem_all } else { PS_STREAM_CHUNK_BYTES }
+    let chunk: Vec<u8> = if cap > 0u64 { Vec.filled<u8>(cap, 0u8) } else { Vec.new<u8>() }
+    let off: u64 = CLOT_HEADER_AND_DIR
+    while off < total {
+        let rem: u64 = total - off
+        let take: u64 = if rem < cap { rem } else { cap }
+        let dst: [u8] = chunk.view_of_mut()
+        if sys.SysC.msys_mmap_copy(slot, gen, off, mut dst[0u64..take]) != take.to_i64() {
+            return false
+        }
+        pack.DigestStream.update(mut stream, chunk.view_of()[0u64..take])
+        off += take
+    }
+    pack.DigestStream.finish(stream)
+}
+
+// -----------------------------------------------------------------------------
+// JSON parsers for `marrow.ctl.pack.*`
+// -----------------------------------------------------------------------------
+
+priv fn ps_parse_swap_slot(cur: std.json.Cursor, is_remote: bool) -> Result<StagedSwapSlot, i32> {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+    if !(k is .Object) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let saw_slot: bool = false
+    let slot_u32: u32 = 0u32
+    let saw_path: bool = false
+    let path: str = ""
+    let has_mask: bool = false
+    let mask_hex: str = ""
+    let is_server: bool = is_remote
+    let data_only: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("slot") {
+            let .Some(v) = ps_json_u64(f.value) else { return .Err(CTL_ERR_INVALID) }
+            if v >= MAX_MMAP_SLOTS.to_u64() { return .Err(CTL_ERR_INVALID) }
+            slot_u32 = v.to_u32()
+            saw_slot = true
+        } else if f.key_eq("path") {
+            let .Some(s) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+            if !ps_path_ok(s) { return .Err(CTL_ERR_INVALID) }
+            path = move s
+            saw_path = true
+        } else if f.key_eq("allowed_svc_mask_hex") {
+            if !ps_json_is_null(f.value) {
+                let .Some(s) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+                mask_hex = move s
+                has_mask = true
+            }
+        } else if f.key_eq("is_server") {
+            let .Some(b) = ps_json_bool(f.value) else { return .Err(CTL_ERR_INVALID) }
+            is_server = b
+        } else if f.key_eq("data_only") {
+            let .Some(b) = ps_json_bool(f.value) else { return .Err(CTL_ERR_INVALID) }
+            data_only = b
+        } else {
+            return .Err(CTL_ERR_INVALID)
+        }
+    }
+    if !saw_slot || !saw_path {
+        return .Err(CTL_ERR_INVALID)
+    }
+    if !is_remote && is_server {
+        return .Err(PACK_SWAP_ERR_POLICY)
+    }
+    let policy: u8 = if is_server { PS_POLICY_REMOTE } else { PS_POLICY_LOCAL }
+    let allowed: u64 = if data_only {
+        if has_mask && mask_hex.len() > 0u64 {
+            match ps_validate_allowed_mask(policy, true, mask_hex) {
+                .Ok { .. } => 0u64,
+                .Err { error } => return .Err(error),
+            }
+        } else {
+            0u64
+        }
+    } else {
+        match ps_validate_allowed_mask(policy, has_mask, mask_hex) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+    }
+    .Ok(StagedSwapSlot {
+        slot: slot_u32,
+        path: move path,
+        allowed_svc_mask: allowed,
+        is_server: is_server,
+        data_only: data_only,
+        has_host_bmod: false,
+    })
+}
+
+priv fn ps_sort_swap_slots(mut slots: Vec<StagedSwapSlot>) {
+    let n: u64 = slots.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && slots[j - 1u64].slot > slots[j].slot {
+            let tmp: StagedSwapSlot = std.mem.replace<StagedSwapSlot>(
+                mut slots[j],
+                StagedSwapSlot { slot: 0u32, path: "", allowed_svc_mask: 0u64, is_server: false, data_only: false, has_host_bmod: false },
+            )
+            let prev: StagedSwapSlot = std.mem.replace<StagedSwapSlot>(mut slots[j - 1u64], move tmp)
+            slots[j] = move prev
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ps_parse_swap_begin(payload: [u8]) -> Result<StagedSwapPlan, i32> {
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+    if !(rk is .Object) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let saw_mode: bool = false
+    let is_remote: bool = false
+    let remote_cfg_dir: str = ""
+    let server_mod_ids: Vec<str> = Vec.new<str>()
+    let saw_slots: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("mode") {
+            let .Some(m) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+            if m == "remote" {
+                is_remote = true
+            } else if m == "baseline" {
+                is_remote = false
+            } else {
+                return .Err(CTL_ERR_INVALID)
+            }
+            saw_mode = true
+        } else if f.key_eq("remote_cfg_dir") {
+            if !ps_json_is_null(f.value) {
+                let .Some(d) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+                if d.len() > 0u64 && !ps_path_ok(d) {
+                    return .Err(CTL_ERR_INVALID)
+                }
+                remote_cfg_dir = move d
+            }
+        } else if f.key_eq("server_mod_ids") {
+            let ak: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+            if !(ak is .Array) {
+                return .Err(CTL_ERR_INVALID)
+            }
+            let ait: std.json.Cursor = f.value
+            loop {
+                let el: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+                let .Some(ec) = el else { break }
+                if server_mod_ids.len() >= MAX_MOD_SLOTS.to_u64() {
+                    return .Err(CTL_ERR_INVALID)
+                }
+                let .Some(mid) = ps_json_str(ec) else { return .Err(CTL_ERR_INVALID) }
+                if !is_valid_mod_cfg_id(mid) {
+                    return .Err(CTL_ERR_INVALID)
+                }
+                server_mod_ids.push(move mid)
+            }
+        } else if f.key_eq("slots") {
+            if saw_slots {
+                return .Err(CTL_ERR_INVALID)
+            }
+            let sk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+            if !(sk is .Array) {
+                return .Err(CTL_ERR_INVALID)
+            }
+            saw_slots = true
+        } else {
+            return .Err(CTL_ERR_INVALID)
+        }
+    }
+    if !saw_mode || !saw_slots {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let root2: std.json.Cursor = std.json.Cursor.new(payload)
+    let slots_cur: std.json.Cursor = try {
+        root2.field("slots")?
+    } catch {
+        std.json.Bad { .. } => return .Err(CTL_ERR_INVALID),
+    }
+    let slots: Vec<StagedSwapSlot> = Vec.new<StagedSwapSlot>()
+    let seen: [bool; 256] = [false; 256]
+    let sit: std.json.Cursor = slots_cur
+    loop {
+        let el: Option<std.json.Cursor> = try { sit.next_elem()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+        let .Some(ec) = el else { break }
+        if slots.len() >= MAX_MMAP_SLOTS.to_u64() {
+            return .Err(CTL_ERR_INVALID)
+        }
+        let s: StagedSwapSlot = match ps_parse_swap_slot(ec, is_remote) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        let si: u64 = s.slot.to_u64()
+        if seen[si] {
+            return .Err(CTL_ERR_INVALID)
+        }
+        seen[si] = true
+        slots.push(move s)
+    }
+    if !is_remote {
+        remote_cfg_dir = ""
+        server_mod_ids.clear()
+    }
+    ps_sort_swap_slots(mut slots)
+    .Ok(StagedSwapPlan {
+        is_remote: is_remote,
+        remote_cfg_dir: move remote_cfg_dir,
+        server_mod_ids: move server_mod_ids,
+        slots: move slots,
+    })
+}
+
+priv fn ps_parse_swap_commit(payload: [u8]) -> Option<u64> {
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .None
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let saw_epoch: bool = false
+    let epoch: u64 = 0u64
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("pack_epoch") {
+            let .Some(v) = ps_json_u64(f.value) else { return .None }
+            epoch = v
+            saw_epoch = true
+        } else {
+            return .None
+        }
+    }
+    if saw_epoch { .Some(epoch) } else { .None }
+}
+
+priv struct StageSingleReq {
+    priv path: str
+    priv mod_id_hint: str
+    priv rev: u32
+    priv policy: u8
+    priv allowed_svc_mask: u64
+    priv reset_state: bool
+}
+
+priv fn ps_parse_stage_single(payload: [u8]) -> Result<StageSingleReq, i32> {
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+    if !(rk is .Object) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let saw_path: bool = false
+    let path: str = ""
+    let mod_id_hint: str = ""
+    let rev: u32 = 1u32
+    let saw_policy: bool = false
+    let policy: u8 = PS_POLICY_WORKBENCH
+    let has_mask: bool = false
+    let mask_hex: str = ""
+    let reset_state: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("path") {
+            let .Some(s) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+            if !ps_path_ok(s) { return .Err(CTL_ERR_INVALID) }
+            path = move s
+            saw_path = true
+        } else if f.key_eq("mod_id_hint") {
+            if !ps_json_is_null(f.value) {
+                let .Some(s) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+                mod_id_hint = move s
+            }
+        } else if f.key_eq("rev") {
+            if !ps_json_is_null(f.value) {
+                let .Some(v) = ps_json_u64(f.value) else { return .Err(CTL_ERR_INVALID) }
+                if v > 0x7FFF_FFFFu64 { return .Err(CTL_ERR_INVALID) }
+                rev = v.to_u32()
+            }
+        } else if f.key_eq("policy") {
+            let .Some(p) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+            if p == "workbench" {
+                policy = PS_POLICY_WORKBENCH
+            } else if p == "local" {
+                policy = PS_POLICY_LOCAL
+            } else {
+                return .Err(CTL_ERR_INVALID)
+            }
+            saw_policy = true
+        } else if f.key_eq("allowed_svc_mask_hex") {
+            if !ps_json_is_null(f.value) {
+                let .Some(s) = ps_json_str(f.value) else { return .Err(CTL_ERR_INVALID) }
+                mask_hex = move s
+                has_mask = true
+            }
+        } else if f.key_eq("reset_state") {
+            let .Some(b) = ps_json_bool(f.value) else { return .Err(CTL_ERR_INVALID) }
+            reset_state = b
+        } else {
+            return .Err(CTL_ERR_INVALID)
+        }
+    }
+    if !saw_path || !saw_policy {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let allowed: u64 = match ps_validate_allowed_mask(policy, has_mask, mask_hex) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    .Ok(StageSingleReq {
+        path: move path,
+        mod_id_hint: move mod_id_hint,
+        rev: rev,
+        policy: policy,
+        allowed_svc_mask: allowed,
+        reset_state: reset_state,
+    })
+}
+
+priv struct CommitSingleReq {
+    priv staged_clot_slot: u32
+    priv append_mcnt: bool
+    priv has_reset_state: bool
+    priv reset_state: bool
+    priv has_rev: bool
+    priv rev: u32
+    priv rel_path: str
+}
+
+priv fn ps_parse_commit_single(payload: [u8]) -> Option<CommitSingleReq> {
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .None
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let saw_slot: bool = false
+    let slot: u32 = 0u32
+    let append_mcnt: bool = false
+    let has_reset: bool = false
+    let reset_state: bool = false
+    let has_rev: bool = false
+    let rev: u32 = 0u32
+    let rel_path: str = ""
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("staged_clot_slot") {
+            let .Some(v) = ps_json_u64(f.value) else { return .None }
+            if v >= MAX_MMAP_SLOTS.to_u64() { return .None }
+            slot = v.to_u32()
+            saw_slot = true
+        } else if f.key_eq("append_mcnt") {
+            let .Some(b) = ps_json_bool(f.value) else { return .None }
+            append_mcnt = b
+        } else if f.key_eq("reset_state") {
+            let .Some(b) = ps_json_bool(f.value) else { return .None }
+            reset_state = b
+            has_reset = true
+        } else if f.key_eq("rev") {
+            if !ps_json_is_null(f.value) {
+                let .Some(v) = ps_json_u64(f.value) else { return .None }
+                if v > 0x7FFF_FFFFu64 { return .None }
+                rev = v.to_u32()
+                has_rev = true
+            }
+        } else if f.key_eq("rel_path") {
+            if !ps_json_is_null(f.value) {
+                let .Some(s) = ps_json_str(f.value) else { return .None }
+                rel_path = move s
+            }
+        } else {
+            return .None
+        }
+    }
+    if !saw_slot {
+        return .None
+    }
+    .Some(CommitSingleReq {
+        staged_clot_slot: slot,
+        append_mcnt: append_mcnt,
+        has_reset_state: has_reset,
+        reset_state: reset_state,
+        has_rev: has_rev,
+        rev: rev,
+        rel_path: move rel_path,
+    })
+}
+
+priv struct RollbackSingleReq {
+    priv mod_id: str
+    priv has_rev: bool
+    priv rev: u32
+    priv reset_state: bool
+}
+
+priv fn ps_parse_rollback_single(payload: [u8]) -> Option<RollbackSingleReq> {
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .None
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let mod_id: str = ""
+    let has_rev: bool = false
+    let rev: u32 = 0u32
+    let reset_state: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("mod_id") {
+            let .Some(s) = ps_json_str(f.value) else { return .None }
+            mod_id = move s
+        } else if f.key_eq("rev") {
+            if !ps_json_is_null(f.value) {
+                let .Some(v) = ps_json_u64(f.value) else { return .None }
+                if v > 0x7FFF_FFFFu64 { return .None }
+                rev = v.to_u32()
+                has_rev = true
+            }
+        } else if f.key_eq("reset_state") {
+            let .Some(b) = ps_json_bool(f.value) else { return .None }
+            reset_state = b
+        } else {
+            return .None
+        }
+    }
+    if mod_id.len() == 0u64 {
+        return .None
+    }
+    .Some(RollbackSingleReq {
+        mod_id: move mod_id,
+        has_rev: has_rev,
+        rev: rev,
+        reset_state: reset_state,
+    })
+}
+
+priv fn ps_parse_unload_single(payload: [u8]) -> Option<(str, bool)> {
+    if !std.bytes.is_valid_utf8(payload) || cfg_has_nul_byte_raw(payload) {
+        return .None
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let mod_id: str = ""
+    let keep_mcnt: bool = true
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("mod_id") {
+            let .Some(s) = ps_json_str(f.value) else { return .None }
+            mod_id = move s
+        } else if f.key_eq("keep_mcnt") {
+            let .Some(b) = ps_json_bool(f.value) else { return .None }
+            keep_mcnt = b
+        } else {
+            return .None
+        }
+    }
+    if mod_id.len() == 0u64 {
+        return .None
+    }
+    .Some((move mod_id, keep_mcnt))
+}
+
+// -----------------------------------------------------------------------------
+// Shared runtime teardown, flush, and mask-sync helpers
+// -----------------------------------------------------------------------------
+
+priv fn ps_flush_saves_and_configs(mut core: RuntimeCore) needs { RtC, std.sys.Fs } {
+    commit_bridge_live_world(mut core)
+    if core.world_dir.len() > 0u64 || core.save_blobs.bound_world_dir.len() > 0u64 {
+        let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
+        let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
+        let wdir: str = core.world_dir.clone()
+        let _flushed: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
+        if !rt_has_pending_dirty_saves(core) {
+            core.dirty_save_since_ns = 0u64
+        }
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let _cfg_flushed: u32 = flush_mod_configs(core.game_dir, mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+priv fn ps_dispatch_shutdown_hook_with(mut core: RuntimeCore) needs { sys.SysC, RtC, LoaderDyn } {
+    if !core.initialized || !has_subscribed_dyn_mods_with(core, wire.HOOK_SHUTDOWN) {
+        return
+    }
+    let hook_bit: u64 = wire.HOOK_SHUTDOWN
+    let frame_addr: u64 = core.frame_addr
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let lent: bool = lend_live_world_to_bridge(mut core)
+    clear_dynamic_mod_context(hook_bit)
+    rt_ensure_active_dyn_slots(mut core)
+    let an: u64 = core.active_dyn_slots.len()
+    let ai: u64 = 0u64
+    while ai < an {
+        let slot_u: u32 = core.active_dyn_slots[ai]
+        let li: u64 = slot_u.to_u64()
+        if li < core.loader.slots.len()
+            && core.loader.slots[li].active
+            && core.loader.slots[li].enabled
+            && !core.loader.slots[li].quarantined
+            && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
+        {
+            let (dslot, dispatch_a1): (u32, u64) = loader_dispatch_target(core.loader, slot_u, hook_bit)
+            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+            let swapped: bool = rt_enter_dynamic_mod_context_cached(mut core, ai, slot_u, hook_bit)
+            trap_buf[0u64] = 0u8
+            let _rc: i64 = LoaderDyn.call(dslot, wire.BMOD_OP_DISPATCH, frame_addr, dispatch_a1, mut trap_buf)
+            let trapped: bool = trap_buf[0u64] != 0u8
+            rt_leave_dynamic_mod_context_cached(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped)
+            if trapped {
+                let mid: str = resolve_dynamic_mod_label(core, slot_u)
+                let msg: str = cbuf_to_str(trap_buf)
+                agent.record_log(mut core.agent, 1u8, mid, "HOOK_SHUTDOWN trapped during pack swap: ${msg}", "")
+            }
+        }
+        ai += 1u64
+    }
+    if lent {
+        commit_bridge_live_world(mut core)
+    }
+}
+
+priv fn ps_zero_all_clot_slots(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    close_all_mmaps()
+    core.clot_slot = 0u32
+    core.clot_addr = 0u64
+    core.clot_len = 0u64
+    core.clot_addrs = [0u64; 256]
+    core.clot_lens = [0u64; 256]
+    core.clot_gens = [0u64; 256]
+    core.clot_path = ""
+    let pi: u64 = 0u64
+    while pi < core.clot_paths.len() {
+        core.clot_paths[pi] = ""
+        pi += 1u64
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].clot_addr = 0u64
+        b_sl[0u64].clot_len = 0u64
+        b_sl[0u64].clot_addrs = [0u64; 256]
+        b_sl[0u64].clot_lens = [0u64; 256]
+        b_sl[0u64].clot_gens = [0u64; 256]
+        b_sl[0u64].cached_clot_addr = 0u64
+        b_sl[0u64].cached_clot_len = 0u64
+        b_sl[0u64].cached_clot_addrs = [0u64; 256]
+        b_sl[0u64].cached_clot_lens = [0u64; 256]
+        b_sl[0u64].cached_clot_gens = [0u64; 256]
+        b_sl[0u64].sim.content_pack = Vec.new<u8>()
+        b_sl[0u64].extra_content_packs.clear()
+        b_sl[0u64].clot_mtag_tables.clear()
+        b_sl[0u64].block_hash_by_def_id.clear()
+        b_sl[0u64].merged_def_hashes.clear()
+        b_sl[0u64].merged_def_hashes_extras = 0u64
+        b_sl[0u64].merged_def_hashes_synced = false
+        b_sl[0u64].merged_def_hashes_valid_mcnt = 0u32
+        b_sl[0u64].merged_def_hashes_only_mcnt = 0u64
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+/// Tears down outgoing pack-scoped state while preserving host-lifetime resources:
+/// `initialized`, `frame_addr`, `ring_routes`, `diag_ring_addr`, `mrhi_arena_*`, mirror rings,
+/// `agent`, `mvid`, `worker_pool`, `job_pool`, `SLOT_CACHE_STORE`, `game_dir`, `host_overrides`,
+/// and `dev_mode`.
+priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    if core.shader_host.dirty_config && core.game_dir.len() > 0u64 {
+        let bcfg_dir: str = core.game_dir.clone()
+        save_bcfg(bcfg_dir, mut core.shader_host)
+    }
+    ps_flush_saves_and_configs(mut core)
+    ps_dispatch_shutdown_hook_with(mut core)
+    ps_flush_saves_and_configs(mut core)
+
+    loader_shutdown_all_with_dyn(mut core.loader)
+    ps_flush_saves_and_configs(mut core)
+    rt_clear_world_saves(mut core)
+    core.world_dir = ""
+
+    let clear_shader_frame: bool = rt_gl_aux_was_shader_frame_published()
+    gpu.bs_clear_lighting_flags(mut core.shader_host)
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bs_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_bs_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bs_bx)
+        let l_out: gpu.ShaderHostSyncOut = gpu.ShaderHostSyncOut.empty()
+        gpu.sh_collect_lighting_sync(mut core.shader_host, mut l_out)
+        rt_apply_shader_host_sync_out(mut core, mut b_bs_sl[0u64], l_out)
+        flush_pending_logs_from_bridge(mut core, mut b_bs_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bs_bx)
+    }
+
+    ps_zero_all_clot_slots(mut core)
+    rt_gl_aux_reset_offline()
+
+    gpu.BeamRenderer.clear(mut core.beams)
+    gpu.BeamRenderer.clear(mut core.beams_alpha)
+    gpu.MeshRenderer.clear(mut core.meshes)
+    core.particles.staging.clear()
+    gpu.sh_clear_block_state_registry(mut core.shader_host)
+    core.lights.clear()
+    clear_particle_queues(mut core)
+
+    core.active_hooks_mask = 0u64
+    core.active_caps_mask = 0u64
+    core.mod_count = BUILTIN_MOD_COUNT
+    core.loader.failed_mod_ids.clear()
+    core.loader.last_error = ""
+    core.active_dyn_slots.clear()
+    core.active_dyn_labels.clear()
+    core.active_dyn_slot_pos.clear()
+    core.active_dyn_slots_mask = 0u64
+    core.active_dyn_slots_quarantined = 0u32
+    core.active_dyn_slots_subs_gen = 0u64
+    core.active_dyn_slots_valid = false
+    core.hud_popover_slots = [0u64; 4]
+    core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    core.hud_prev_screen_open = false
+    rt_reset_focused_capture_state(mut core)
+    core.typed_chars.clear()
+    core.typed_keys.clear()
+    core.prev_target_block_id = 0u32
+    core.ui_icons_dirty = true
+    rt_reset_mod_log_rates(mut core)
+    core.local_player_entity_id = 0u64
+    core.inv = RtInvState.new()
+    core.pending_server_events.clear()
+    core.world_seed = prim.CANONICAL_SEED
+    core.world_seed_explicit = false
+    core.shader_host.drawer_open = false
+    core.shader_host.peek_vanilla = false
+    core.builtin_screen = 0u16
+    core.pending_builtin_screen = 0u16
+    core.prev_builtin_screen_open = false
+    core.xray_enabled = false
+
+    // Reset per-mod agent mirrors while keeping the loopback agent server itself alive.
+    let ms: u32 = 0u32
+    while ms < MAX_MOD_SLOTS {
+        let mi: u64 = ms.to_u64()
+        agent.clear_mod_quarantine(mut core.agent, ms)
+        core.agent.mod_enabled[mi] = false
+        core.agent.mod_last_us[mi] = 0u32
+        ms += 1u32
+    }
+    agent.recompute_quarantined_count(mut core.agent.traps)
+    core.agent.active_mods = 0u32
+    core.agent.failed_mods = 0u32
+    core.agent.pending_toggles.clear()
+    core.agent.pending_reloads.clear()
+
+    let uh: u64 = ui_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if uh != 0u64 {
+            let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+            rt_mrhi_reset_for_pack_swap(mut b_sl[0u64], mut ctx_sl[0u64])
+            rt_restage_legacy_mc_fonts_if_needed(core, mut ctx_sl[0u64])
+            rt_box_put<ui.UiContext>(uh, move ctx_bx)
+        } else {
+            rt_clear_bridge_gpu_v2_queues(mut b_sl[0u64])
+            b_sl[0u64].mrhi_tex_flags.clear()
+            b_sl[0u64].mrhi_ui_sprite_created = false
+            b_sl[0u64].mrhi_ui_icon_next_slot = 0u32
+        }
+        b_sl[0u64].pending_toggles.clear()
+        b_sl[0u64].pending_reloads.clear()
+        rt_acts_cancel_all(mut b_sl[0u64], true)
+        let _ac: u64 = rt_flush_pending_act_cancels(mut b_sl[0u64])
+        rt_acts_cancel_all(mut b_sl[0u64], false)
+        rt_lod_clear_all(mut b_sl[0u64], true)
+        let _lf: u64 = rt_flush_pending_lod(mut b_sl[0u64])
+        rt_lod_clear_all(mut b_sl[0u64], false)
+        b_sl[0u64].out_fov_scale = 1.0f32
+        b_sl[0u64].fov_dirty = false
+        b_sl[0u64].lod.cam.pending_fov_frame = false
+        rt_audio_close_all(mut b_sl[0u64], true)
+        let _af: u64 = rt_flush_pending_audio(mut b_sl[0u64])
+        rt_audio_close_all(mut b_sl[0u64], false)
+        rt_bulk_net_close_all(mut b_sl[0u64], true)
+        let _bn: u64 = rt_flush_pending_bulk_net(mut b_sl[0u64])
+        rt_bulk_net_close_all(mut b_sl[0u64], false)
+        rt_bulk_net_reset_world(mut b_sl[0u64])
+        rt_world_query_reset_world(mut b_sl[0u64])
+        rt_tp_flush_cancels(mut b_sl[0u64], job_pool_handle())
+        let _wq: u64 = rt_flush_pending_world_query(mut b_sl[0u64])
+        rt_world_query_close_all(mut b_sl[0u64], false)
+        rt_cache_drop_all_slots()
+
+        rt_pending_ui_focus_clear(mut b_sl[0u64])
+        rt_pending_clipboard_clear(mut b_sl[0u64])
+        rt_pending_chats_clear(mut b_sl[0u64])
+        rt_menu_close_local(mut b_sl[0u64])
+        rt_hud_clear_local(mut b_sl[0u64])
+        rt_recipes_clear_local(mut b_sl[0u64])
+        rt_registry_ids_reset_shutdown(mut b_sl[0u64])
+        rt_host_assets_reset_shutdown(mut b_sl[0u64])
+        rt_block_changes_clear_local(mut b_sl[0u64])
+        rt_world_meta_clear_local(mut b_sl[0u64])
+        b_sl[0u64].sim.block_acks_sent = 0u32
+        b_sl[0u64].sim.block_acks_confirmed = 0u32
+        b_sl[0u64].sim.world_identity = marrow.world_identity_empty()
+        b_sl[0u64].sim.dim_names.clear()
+        rt_appearance_reset_sim(mut b_sl[0u64])
+        rt_chunk_events_reset(mut b_sl[0u64].chunk_events)
+        b_sl[0u64].sim.chunk_events = marrow.SimChunkEventRing.new()
+        b_sl[0u64].sim.chunk_gens.clear()
+        b_sl[0u64].sim.chunk_next_gen = 0u32
+        b_sl[0u64].sim.evicting_chunks.clear()
+        rt_pending_component_interns_clear(mut b_sl[0u64])
+        rt_pending_chunk_forces_clear(mut b_sl[0u64])
+        rt_pending_redstone_clear(mut b_sl[0u64])
+        rt_input_write_clear_all(mut b_sl[0u64])
+        let _iw: bool = rt_flush_pending_input_write(mut b_sl[0u64])
+
+        b_sl[0u64].local_player_entity_id = 0u64
+        b_sl[0u64].inv = RtInvState.new()
+        b_sl[0u64].vanilla_mtag.clear()
+        b_sl[0u64].vanilla_mtag_len = 0u64
+        b_sl[0u64].vanilla_mtag_hash = 0u64
+        b_sl[0u64].item_id_names.clear()
+        b_sl[0u64].vcat_item_names_len = 0u64
+        b_sl[0u64].vcat_item_names_hash = 0u64
+        b_sl[0u64].sim.def_ids.clear()
+        b_sl[0u64].sim.canonical_hashes.clear()
+        b_sl[0u64].sim.clot_sections.clear()
+        b_sl[0u64].sim.registry_ids.clear()
+        b_sl[0u64].sim.rng_seed = prim.CANONICAL_SEED
+        b_sl[0u64].sim.seed = 0u64
+        let _rm_seed: Option<str> = b_sl[0u64].config.remove(CFG_WORLD_SEED)
+        b_sl[0u64].active_mod_id = "runtime"
+        b_sl[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+        b_sl[0u64].current_event = marrow.event_context_empty()
+        b_sl[0u64].current_command_text = ""
+        b_sl[0u64].current_client_command_text = ""
+        b_sl[0u64].current_screen_mouse_event = .None
+        b_sl[0u64].menu_continue_requested = false
+        b_sl[0u64].menu_continue_slots = [0u64; 4]
+        b_sl[0u64].in_combat_damage = false
+        b_sl[0u64].current_combat_info = marrow.combat_event_info_empty()
+        b_sl[0u64].screen_open = false
+        b_sl[0u64].marrow_screen_open = false
+        b_sl[0u64].marrow_screen_host_acked = false
+        b_sl[0u64].active_screen_id = 0u32
+        b_sl[0u64].is_server_hook = false
+        b_sl[0u64].server_tick = 0u64
+        b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+        b_sl[0u64].port_telem_enabled = false
+        b_sl[0u64].def_id_append_mode = false
+        b_sl[0u64].pack_swap_handle = 0u64
+        b_sl[0u64].known_item_max_stack.clear()
+        b_sl[0u64].mods = default_mod_metas()
+        rt_mod_cfg_reset_for_pack_swap(mut b_sl[0u64])
+        world_mirror.sense_clear(mut b_sl[0u64].world_mirror.senses)
+        world_mirror.clear_player_item_details_all(mut b_sl[0u64].world_mirror.players)
+        world_mirror.clear_entity_extras_all(mut b_sl[0u64].world_mirror.entities)
+        world_mirror.clear_block_facts(mut b_sl[0u64].world_mirror)
+        world_mirror.clear_tool_table(mut b_sl[0u64].world_mirror)
+        world_mirror.clear_appearance_all(mut b_sl[0u64].world_mirror)
+        rt_clear_ephemeral_bs_bridge_cfg(mut b_sl[0u64])
+        if b_sl[0u64].config.lookup(CFG_SHADER_BLOCK_STATES_REGION).is_some() {
+            b_sl[0u64].config.insert(CFG_SHADER_BLOCK_STATES_REGION.clone(), "")
+        }
+        b_sl[0u64].pending_logs.clear()
+    }
+    world_mirror.sense_clear(mut core.world_mirror.senses)
+    world_mirror.clear_player_item_details_all(mut core.world_mirror.players)
+    world_mirror.clear_entity_extras_all(mut core.world_mirror.entities)
+    world_mirror.clear_block_facts(mut core.world_mirror)
+    world_mirror.clear_tool_table(mut core.world_mirror)
+    world_mirror.clear_appearance_all(mut core.world_mirror)
+
+    rt_reset_ext_for_pack_swap()
+
+    let fa: u64 = core.frame_addr
+    if fa != 0u64 {
+        if clear_shader_frame {
+            raw_write_u32(fa + wire.HF_GBUFFER_FBO, 0u32)
+            raw_write_u32(fa + wire.HF_SHADOW_FBO, 0u32)
+            raw_write_u32(fa + wire.HF_DEPTHTEX1, 0u32)
+            raw_write_u32(fa + wire.HF_DEPTHTEX1_FBO, 0u32)
+        }
+        raw_write_u32(fa + wire.HF_DRAWER_OPEN, 0u32)
+        raw_write_f32(fa + wire.HF_OUT_FOV_SCALE, 1.0f32)
+        raw_write_u32(fa + wire.HF_MOD_COUNT, BUILTIN_MOD_COUNT)
+        raw_write_u32(fa + wire.HF_QUARANTINED_COUNT, 0u32)
+    }
+    write_right_excl_x(mut core, fa, 0i32)
+    write_terrain_draw_pass_mask(mut core, fa, 0u32)
+    write_active_masks(fa, 0u64, 0u64)
+}
+
+priv fn ps_sync_tables_and_masks(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        sync_bridge_content_pack(mut b_sl[0u64])
+        sync_loader_mods_into_tables(mut core, mut b_sl[0u64])
+        sync_clot_mod_tables(mut core, mut b_sl[0u64])
+        flush_pending_logs_from_bridge(mut core, mut b_sl[0u64])
+        core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl[0u64])
+        core.active_caps_mask = compute_active_caps(core, b_sl[0u64].mods)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let fa: u64 = core.frame_addr
+    write_active_masks(fa, core.active_hooks_mask, core.active_caps_mask)
+    if fa != 0u64 {
+        raw_write_u32(fa + wire.HF_MOD_COUNT, core.mod_count)
+        raw_write_u32(fa + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Two-phase full pack swap (swap_begin / swap_commit / swap_abort)
+// -----------------------------------------------------------------------------
+
+priv fn rt_pack_swap_begin_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+    budget: CdylibBudget,
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    let plan: StagedSwapPlan = match ps_parse_swap_begin(payload) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            ps_set_last_error(mut core, "invalid swap_begin payload or policy (${error})")
+            return error
+        },
+    }
+    if !core.initialized {
+        ps_set_last_error(mut core, "swap_begin called before marrow_init")
+        return PACK_SWAP_ERR_STATE
+    }
+
+    // 1. Pre-probe every incoming `.clot` header, MMET, policy, mod IDs, and `.bmod` count BEFORE teardown.
+    let incoming_bmods: u32 = 0u32
+    let probed_ids: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(plan.slots.len())
+    let pi: u64 = 0u64
+    while pi < plan.slots.len() {
+        let policy: u8 = if plan.slots[pi].is_server { PS_POLICY_REMOTE } else { PS_POLICY_LOCAL }
+        let info: ClotProbeInfo = match ps_probe_clot_file(
+            plan.slots[pi].path,
+            core.mc_version,
+            policy,
+            plan.slots[pi].allowed_svc_mask,
+            plan.slots[pi].data_only,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                ps_set_last_error(mut core, error.1)
+                return error.0
+            },
+        }
+        plan.slots[pi].has_host_bmod = info.has_host_bmod && !plan.slots[pi].data_only
+        if plan.slots[pi].has_host_bmod {
+            incoming_bmods += 1u32
+        }
+        probed_ids.push(move info.mod_ids)
+        pi += 1u64
+    }
+    if ps_validate_remote_mod_id_binding(plan, probed_ids.view_of()) is .Err(msg) {
+        ps_set_last_error(mut core, msg)
+        return PACK_SWAP_ERR_POLICY
+    }
+
+    // 2. Enforce BLD-001 cdylib budget strictly BEFORE tearing down the running pack.
+    if !ps_check_budget(mut core, budget, incoming_bmods) {
+        return PACK_SWAP_ERR_BUDGET
+    }
+
+    // 3. Tear down outgoing pack-scoped state, preserving host-lifetime resources.
+    ps_teardown_for_full_swap(mut core)
+    core.pack_swap_staging = true
+    if plan.is_remote {
+        core.local_singleplayer = false
+    }
+
+    // 4. Mount all target `.clot`s in one batch without loading `.bmod`s, and re-verify on mmap.
+    let mapped_ids: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(plan.slots.len())
+    let mi: u64 = 0u64
+    while mi < plan.slots.len() {
+        let slot_u: u32 = plan.slots[mi].slot
+        let pb: [u8] = plan.slots[mi].path
+        let sz: i64 = mount_clot_inner(mut core, slot_u, pb)
+        if sz <= 0i64 {
+            let err: str = if core.last_error.len() > 0u64 {
+                core.last_error.clone()
+            } else {
+                "failed to mount .clot slot ${slot_u} (${sz})"
+            }
+            ps_abort_staging_reset(mut core)
+            ps_set_last_error(mut core, err)
+            return PACK_SWAP_ERR_VERIFY
+        }
+        let sidx: u64 = slot_u.to_u64()
+        let policy: u8 = if plan.slots[mi].is_server { PS_POLICY_REMOTE } else { PS_POLICY_LOCAL }
+        match ps_verify_mapped_clot(
+            slot_u,
+            core.clot_addrs[sidx],
+            core.clot_lens[sidx],
+            core.clot_gens[sidx],
+            core.mc_version,
+            policy,
+            plan.slots[mi].allowed_svc_mask,
+            plan.slots[mi].data_only,
+        ) {
+            .Ok { value } => {
+                plan.slots[mi].has_host_bmod = value.0.has_host_bmod && !plan.slots[mi].data_only
+                mapped_ids.push(move value.0.mod_ids)
+            },
+            .Err { error } => {
+                ps_abort_staging_reset(mut core)
+                ps_set_last_error(mut core, error.1)
+                return error.0
+            },
+        }
+        mi += 1u64
+    }
+    if ps_validate_remote_mod_id_binding(plan, mapped_ids.view_of()) is .Err(msg) {
+        ps_abort_staging_reset(mut core)
+        ps_set_last_error(mut core, msg)
+        return PACK_SWAP_ERR_POLICY
+    }
+
+    // Re-check budget if a file gained a `.bmod` between probe and mmap.
+    let mapped_bmods: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < plan.slots.len() {
+        if plan.slots[bi].has_host_bmod {
+            mapped_bmods += 1u32
+        }
+        bi += 1u64
+    }
+    if mapped_bmods > incoming_bmods && !ps_check_budget(mut core, budget, mapped_bmods) {
+        ps_abort_staging_reset(mut core)
+        return PACK_SWAP_ERR_BUDGET
+    }
+
+    // 5. Pre-populate `server_mod_ids` and `remote_cfg_dir` so `marrow.ctl.cfg.server_apply`
+    //    can validate and stage the server's `MCS1` `SNAPSHOT` before `swap_commit` runs `.bmod` init.
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].mod_cfg.server_mod_ids.clear()
+        if plan.is_remote {
+            let si: u64 = 0u64
+            while si < plan.server_mod_ids.len() {
+                let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert(plan.server_mod_ids[si].clone())
+                si += 1u64
+            }
+            b_sl[0u64].mod_cfg.remote_cfg_dir = plan.remote_cfg_dir.clone()
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    sl[0u64].staged_plan = .Some(move plan)
+    sl[0u64].last_error = ""
+    rt_box_put<PackSwapBox>(h, move bx)
+    CTL_OK
+}
+
+priv fn rt_pack_swap_begin(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    let budget: CdylibBudget = rt_read_cdylib_budget()
+    provide { LiveLoaderDyn } {
+        rt_pack_swap_begin_with(mut core, payload, budget)
+    }
+}
+
+priv fn rt_pack_swap_commit_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    let .Some(pack_epoch) = ps_parse_swap_commit(payload) else {
+        ps_set_last_error(mut core, "invalid swap_commit payload")
+        return CTL_ERR_INVALID
+    }
+    if !core.initialized || !core.pack_swap_staging {
+        ps_set_last_error(mut core, "swap_commit called without active swap_begin")
+        return PACK_SWAP_ERR_STATE
+    }
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        ps_set_last_error(mut core, "swap_commit missing staged plan")
+        return PACK_SWAP_ERR_STATE
+    }
+    let plan_opt: Option<StagedSwapPlan> = {
+        let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+        let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+        let taken: Option<StagedSwapPlan> = std.mem.take<Option<StagedSwapPlan>>(mut sl[0u64].staged_plan)
+        rt_box_put<PackSwapBox>(h, move bx)
+        taken
+    }
+    let .Some(plan) = plan_opt else {
+        core.pack_swap_staging = false
+        ps_set_last_error(mut core, "swap_commit missing staged plan")
+        return PACK_SWAP_ERR_STATE
+    }
+
+    core.pack_epoch = pack_epoch
+    if plan.is_remote {
+        core.local_singleplayer = false
+    }
+    core.host_svc_caps_mask = if plan.is_remote {
+        RT_SVC_CLIENT_REMOTE_MASK
+    } else {
+        rt_default_host_svc_caps(core.host_flags)
+    }
+    core.host_svc_caps_explicit = plan.is_remote
+
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].mod_cfg.remote_session = plan.is_remote
+        b_sl[0u64].mod_cfg.server_mod_ids.clear()
+        if plan.is_remote {
+            let si: u64 = 0u64
+            while si < plan.server_mod_ids.len() {
+                let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert(plan.server_mod_ids[si].clone())
+                si += 1u64
+            }
+            b_sl[0u64].mod_cfg.remote_cfg_dir = plan.remote_cfg_dir.clone()
+        } else {
+            b_sl[0u64].mod_cfg.remote_cfg_dir = ""
+            b_sl[0u64].mod_cfg.server_overlay.clear()
+        }
+        let _loaded_cfg: u32 = load_all_mod_configs(core.game_dir, mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    sync_bridge_for_bmod_init(core)
+
+    let first_err: i32 = CTL_OK
+    let first_err_msg: str = ""
+    let cache_dir: str = if core.game_dir.len() > 0u64 {
+        path_join(core.game_dir, BMOD_CACHE_LEAF)
+    } else {
+        ""
+    }
+    let li: u64 = 0u64
+    while li < plan.slots.len() {
+        if !plan.slots[li].data_only && plan.slots[li].has_host_bmod {
+            let slot_u: u32 = plan.slots[li].slot
+            if cache_dir.len() == 0u64 {
+                if first_err == CTL_OK {
+                    first_err = PACK_SWAP_ERR_LOAD
+                    first_err_msg = "cannot extract .bmod for slot ${slot_u}: game_dir is empty"
+                }
+            } else {
+                let rc: i32 = rt_load_clot_bmod_slot_with_dyn(
+                    mut core,
+                    slot_u,
+                    cache_dir,
+                    core.frame_addr,
+                    plan.slots[li].allowed_svc_mask,
+                )
+                if rc < 0i32 && first_err == CTL_OK {
+                    first_err = PACK_SWAP_ERR_LOAD
+                    first_err_msg = if core.loader.last_error.len() > 0u64 {
+                        core.loader.last_error.clone()
+                    } else {
+                        "failed to load .bmod from slot ${slot_u} (${rc})"
+                    }
+                }
+            }
+        }
+        li += 1u64
+    }
+    set_active_mod_id("runtime")
+    core.pack_swap_staging = false
+    core.ui_icons_dirty = true
+    ps_sync_tables_and_masks(mut core)
+
+    if first_err != CTL_OK {
+        ps_set_last_error(mut core, first_err_msg)
+        return first_err
+    }
+    ps_clear_last_error()
+    CTL_OK
+}
+
+priv fn rt_pack_swap_commit(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    provide { LiveLoaderDyn } {
+        rt_pack_swap_commit_with(mut core, payload)
+    }
+}
+
+/// Resets all staged `.clot` mappings, derived `ModMeta`, agent enable mirrors, host service caps,
+/// and remote config-overlay state after a `swap_abort` or post-teardown `swap_begin` failure.
+/// Preserves `last_error` so failure callers keep their diagnostic message.
+priv fn ps_abort_staging_reset(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    let h: u64 = ps_handle()
+    if h != 0u64 {
+        let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+        let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+        sl[0u64].staged_plan = .None
+        rt_box_put<PackSwapBox>(h, move bx)
+    }
+    ps_zero_all_clot_slots(mut core)
+    rt_gl_aux_reset_offline()
+    core.pack_swap_staging = false
+    core.host_svc_caps_mask = rt_default_host_svc_caps(core.host_flags)
+    core.host_svc_caps_explicit = false
+    core.active_hooks_mask = 0u64
+    core.active_caps_mask = 0u64
+    core.mod_count = BUILTIN_MOD_COUNT
+    let ms: u32 = 0u32
+    while ms < MAX_MOD_SLOTS {
+        let mi: u64 = ms.to_u64()
+        agent.clear_mod_quarantine(mut core.agent, ms)
+        core.agent.mod_enabled[mi] = false
+        core.agent.mod_last_us[mi] = 0u32
+        ms += 1u32
+    }
+    agent.recompute_quarantined_count(mut core.agent.traps)
+    core.agent.active_mods = 0u32
+    core.agent.failed_mods = 0u32
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+        b_sl[0u64].mods = default_mod_metas()
+        rt_mod_cfg_reset_for_pack_swap(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let fa: u64 = core.frame_addr
+    write_active_masks(fa, 0u64, 0u64)
+    if fa != 0u64 {
+        raw_write_u32(fa + wire.HF_MOD_COUNT, BUILTIN_MOD_COUNT)
+        raw_write_u32(fa + wire.HF_QUARANTINED_COUNT, 0u32)
+    }
+}
+
+priv fn rt_pack_swap_abort(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    if payload.len() > 0u64 {
+        return CTL_ERR_INVALID
+    }
+    let h: u64 = ps_handle()
+    let had_plan: bool = if h != 0u64 {
+        let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+        let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+        let was: bool = sl[0u64].staged_plan.is_some()
+        sl[0u64].staged_plan = .None
+        sl[0u64].last_error = ""
+        rt_box_put<PackSwapBox>(h, move bx)
+        was
+    } else {
+        false
+    }
+    if !core.pack_swap_staging && !had_plan {
+        return CTL_OK
+    }
+    ps_abort_staging_reset(mut core)
+    CTL_OK
+}
+
+// -----------------------------------------------------------------------------
+// Single-mod live lifecycle (stage / commit / abort / rollback / unload)
+// -----------------------------------------------------------------------------
+
+priv struct LiveModOwner {
+    priv found: bool
+    priv fused_multi: bool
+    priv mod_slot: u32
+    priv clot_slot: u32
+}
+
+priv fn ps_find_clot_slot_for_mod_slot(mod_slot: u32) -> u32 needs { RtC } {
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return NO_ACTIVE_MOD_SLOT
+    }
+    let bx: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+    let sl: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut bx)
+    let out: u32 = NO_ACTIVE_MOD_SLOT
+    let i: u64 = 0u64
+    while i < MAX_MMAP_SLOTS.to_u64() {
+        if sl[0u64].clot_bmod_slot[i] == mod_slot {
+            out = i.to_u32()
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<RtGlAux>(ah, move bx)
+    out
+}
+
+priv fn ps_get_clot_bmod_slot(clot_slot: u32) -> u32 needs { RtC } {
+    if clot_slot >= MAX_MMAP_SLOTS {
+        return NO_ACTIVE_MOD_SLOT
+    }
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return NO_ACTIVE_MOD_SLOT
+    }
+    let bx: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+    let sl: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut bx)
+    let out: u32 = sl[0u64].clot_bmod_slot[clot_slot.to_u64()]
+    rt_box_put<RtGlAux>(ah, move bx)
+    out
+}
+
+priv fn ps_find_live_mod_owner(core: RuntimeCore, mod_id: str) -> LiveModOwner needs { sys.SysC, RtC } {
+    // 1. Check mounted `.clot` SECT_MOD_TABLEs first (catches both fused multi-mod and data-only packs).
+    let cs: u32 = 0u32
+    while cs < MAX_MMAP_SLOTS {
+        let ci: u64 = cs.to_u64()
+        if core.clot_addrs[ci] != 0u64 && core.clot_lens[ci] >= CLOT_HEADER_AND_DIR {
+            let entries: Vec<ClotModEntry> = read_clot_mod_table_entries(
+                cs,
+                core.clot_addrs[ci],
+                core.clot_lens[ci],
+                core.clot_gens[ci],
+            )
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                if entries[ei].id == mod_id {
+                    let bslot: u32 = ps_get_clot_bmod_slot(cs)
+                    let is_multi: bool = entries.len() > 1u64
+                        || (bslot < MAX_MOD_SLOTS && core.loader.sibling_count[bslot.to_u64()] > 1u16)
+                    let mslot: u32 = if bslot < MAX_MOD_SLOTS && bslot.to_u64() < core.loader.slots.len()
+                        && loader_pack_has_active_or_quarantined_slot(core.loader, bslot)
+                    {
+                        bslot
+                    } else {
+                        NO_ACTIVE_MOD_SLOT
+                    }
+                    return LiveModOwner {
+                        found: true,
+                        fused_multi: is_multi,
+                        mod_slot: mslot,
+                        clot_slot: cs,
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        cs += 1u32
+    }
+    // 2. Check loader slots directly (e.g. standalone `.bmod` loaded from `mods/`).
+    let s: u32 = 0u32
+    while s < MAX_MOD_SLOTS && s.to_u64() < core.loader.slots.len() {
+        let si: u64 = s.to_u64()
+        if core.loader.slots[si].active || core.loader.slots[si].quarantined {
+            let root: u32 = loader_resolve_root_slot(core.loader, s)
+            let ri: u64 = root.to_u64()
+            let mi: u64 = 0u64
+            while mi < core.loader.slots[ri].mods.len() {
+                if core.loader.slots[ri].mods[mi].id == mod_id {
+                    return LiveModOwner {
+                        found: true,
+                        fused_multi: core.loader.slots[ri].mods.len() > 1u64 || core.loader.sibling_count[ri] > 1u16,
+                        mod_slot: root,
+                        clot_slot: ps_find_clot_slot_for_mod_slot(root),
+                    }
+                }
+                mi += 1u64
+            }
+        }
+        s += 1u32
+    }
+    // 3. Check HostBridge mod_ids / mods table.
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let found_slot: u32 = NO_ACTIVE_MOD_SLOT
+        let i: u32 = 0u32
+        while i < MAX_MOD_SLOTS {
+            let iu: u64 = i.to_u64()
+            let match_id: bool = (iu < b_sl[0u64].mod_ids.len() && b_sl[0u64].mod_ids[iu] == mod_id)
+                || (iu < b_sl[0u64].mods.len() && b_sl[0u64].mods[iu].id == mod_id)
+            if match_id && iu < core.loader.slots.len()
+                && (core.loader.slots[iu].active || core.loader.slots[iu].quarantined)
+            {
+                found_slot = i
+                break
+            }
+            i += 1u32
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if found_slot != NO_ACTIVE_MOD_SLOT {
+            let root: u32 = loader_resolve_root_slot(core.loader, found_slot)
+            return LiveModOwner {
+                found: true,
+                fused_multi: core.loader.sibling_count[root.to_u64()] > 1u16,
+                mod_slot: root,
+                clot_slot: ps_find_clot_slot_for_mod_slot(root),
+            }
+        }
+    }
+    LiveModOwner {
+        found: false,
+        fused_multi: false,
+        mod_slot: NO_ACTIVE_MOD_SLOT,
+        clot_slot: NO_ACTIVE_MOD_SLOT,
+    }
+}
+
+priv fn ps_is_slot_staged(slot: u32) -> bool needs { RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return false
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let hit: bool = false
+    let i: u64 = 0u64
+    while i < sl[0u64].staged_singles.len() {
+        if sl[0u64].staged_singles[i].clot_slot == slot {
+            hit = true
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    hit
+}
+
+priv fn ps_find_spare_clot_slot(core: RuntimeCore) -> Option<u32> needs { sys.SysC, RtC } {
+    let s: u32 = 0u32
+    while s < MAX_MMAP_SLOTS {
+        if core.clot_addrs[s.to_u64()] == 0u64
+            && sys.SysC.msys_mmap_gen(s) == 0u64
+            && !ps_is_slot_staged(s)
+        {
+            return .Some(s)
+        }
+        s += 1u32
+    }
+    .None
+}
+
+priv fn ps_take_staged_single(slot: u32) -> Option<StagedSingle> needs { RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return .None
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let out: Option<StagedSingle> = .None
+    let i: u64 = 0u64
+    while i < sl[0u64].staged_singles.len() {
+        if sl[0u64].staged_singles[i].clot_slot == slot {
+            out = try { .Some(sl[0u64].staged_singles.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<PackSwapBox>(h, move bx)
+    out
+}
+
+priv fn ps_stage_single_inner(
+    mut core: RuntimeCore,
+    req: StageSingleReq,
+    budget: CdylibBudget,
+) -> Result<StagedSingle, i32> needs { sys.SysC, RtC } {
+    if !core.initialized || core.pack_swap_staging {
+        ps_set_last_error(mut core, "stage_single requires an initialized, non-staging runtime")
+        return .Err(PACK_SWAP_ERR_STATE)
+    }
+    let .Some(spare) = ps_find_spare_clot_slot(core) else {
+        ps_set_last_error(mut core, "no spare .clot slot available")
+        return .Err(PACK_SWAP_ERR_CONFLICT)
+    }
+    let pb: [u8] = req.path
+    let open_gen: u64 = 0u64
+    let sz: i64 = sys.SysC.msys_mmap_open_ex(spare, pb, mut open_gen)
+    if sz <= 0i64 {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "failed to mmap staged .clot (${sz})")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let addr: u64 = 0u64
+    let map_len: u64 = 0u64
+    let gen: u64 = 0u64
+    let active: i32 = sys.SysC.msys_mmap_info(spare, mut addr, mut map_len, mut gen)
+    let len: u64 = sz.to_u64()
+    if active == 0i32 || addr == 0u64 || gen == 0u64 || gen != open_gen || map_len != len || len < CLOT_HEADER_AND_DIR {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "staged .clot truncated")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let hdr: [u8; 320] = [0u8; 320]
+    if sys.SysC.msys_mmap_copy(spare, gen, 0u64, mut hdr) != CLOT_HEADER_AND_DIR.to_i64() {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "staged .clot header read failed")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    if !pack.verify_header_only(hdr, len) {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "staged .clot header invalid")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let total: u64 = pack.total_bytes(hdr)
+    if !ps_verify_clot_digest_mmap(spare, gen, hdr, total) {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "staged .clot BLAKE3 digest mismatch")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let (info, entries): (ClotProbeInfo, Vec<ClotModEntry>) = match ps_verify_mapped_clot(
+        spare,
+        addr,
+        len,
+        gen,
+        core.mc_version,
+        req.policy,
+        req.allowed_svc_mask,
+        false,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sys.SysC.msys_mmap_close(spare)
+            ps_set_last_error(mut core, error.1)
+            return .Err(error.0)
+        },
+    }
+    if entries.len() != 1u64 {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "stage_single requires a single-mod .clot (found ${entries.len()} entries)")
+        return .Err(PACK_SWAP_ERR_CONFLICT)
+    }
+    let mod_id: str = entries[0u64].id.clone()
+    if mod_id.len() == 0u64 || !is_valid_mod_cfg_id(mod_id) {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "staged .clot has invalid mod_id '${mod_id}'")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    if req.mod_id_hint.len() > 0u64 && req.mod_id_hint != mod_id {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "staged .clot mod_id '${mod_id}' does not match hint '${req.mod_id_hint}'")
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let owner: LiveModOwner = ps_find_live_mod_owner(core, mod_id)
+    if owner.found && owner.fused_multi {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "mod '${mod_id}' is owned by a fused multi-mod pack and cannot be live-replaced")
+        return .Err(PACK_SWAP_ERR_CONFLICT)
+    }
+    if info.has_host_bmod && !ps_check_budget(mut core, budget, 1u32) {
+        sys.SysC.msys_mmap_close(spare)
+        return .Err(PACK_SWAP_ERR_BUDGET)
+    }
+    .Ok(StagedSingle {
+        clot_slot: spare,
+        addr: addr,
+        len: len,
+        gen: gen,
+        path: req.path.clone(),
+        mod_id: move mod_id,
+        rev: req.rev,
+        policy: req.policy,
+        allowed_svc_mask: req.allowed_svc_mask,
+        reset_state: req.reset_state,
+        has_host_bmod: info.has_host_bmod,
+        has_mcnt: info.has_mcnt,
+    })
+}
+
+priv fn rt_pack_stage_single_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+    budget: CdylibBudget,
+) -> i32 needs { sys.SysC, RtC } {
+    let req: StageSingleReq = match ps_parse_stage_single(payload) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            ps_set_last_error(mut core, "invalid stage_single payload or policy (${error})")
+            return error
+        },
+    }
+    let staged: StagedSingle = match ps_stage_single_inner(mut core, req, budget) {
+        .Ok { value } => move value,
+        .Err { error } => return error,
+    }
+    let slot_rc: i32 = staged.clot_slot.to_i32()
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    sl[0u64].staged_singles.push(move staged)
+    sl[0u64].last_error = ""
+    rt_box_put<PackSwapBox>(h, move bx)
+    slot_rc
+}
+
+priv fn rt_pack_stage_single(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    rt_pack_stage_single_with(mut core, payload, rt_read_cdylib_budget())
+}
+
+priv fn ps_read_slot_mcnt_bytes(slot: u32, len: u64, gen: u64) -> Result<Vec<u8>, i32> needs { sys.SysC } {
+    if gen == 0u64 || sys.SysC.msys_mmap_gen(slot) != gen {
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let .Some((sec_off, _elem, byte_len)) = clot_section_bounds_mmap(slot, gen, len, pack.SECT_CONTENT_DEFS) else {
+        return .Ok(Vec.new<u8>())
+    }
+    if byte_len == 0u64 {
+        return .Ok(Vec.new<u8>())
+    }
+    if byte_len > MAX_CONTENT_SECTION_BYTES {
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut buf.view_of_mut()) != byte_len.to_i64() {
+        return .Err(PACK_SWAP_ERR_VERIFY)
+    }
+    .Ok(move buf)
+}
+
+priv fn ps_record_rev_commit(
+    mod_id: str,
+    slot: u32,
+    clot_slot: u32,
+    rev: u32,
+    path: str,
+    rel_path: str,
+    policy: u8,
+    allowed_svc_mask: u64,
+    has_pre_state: bool,
+    move pre_state: Vec<u8>,
+) needs { RtC } {
+    let h: u64 = ps_ensure_handle()
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    defer rt_box_put<PackSwapBox>(h, move bx)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let ridx_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < sl[0u64].rev_rings.len() {
+        if sl[0u64].rev_rings[i].mod_id == mod_id {
+            ridx_opt = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let ridx: u64 = match ridx_opt {
+        .Some(idx) => idx,
+        .None => {
+            let idx: u64 = sl[0u64].rev_rings.len()
+            sl[0u64].rev_rings.push(ModRevRing {
+                mod_id: mod_id.clone(),
+                slot: slot,
+                clot_slot: clot_slot,
+                current_rev: rev,
+                loaded: false,
+                entries: Vec.new<ModRevEntry>(),
+            })
+            idx
+        },
+    }
+    // Attach the outgoing revision's pre-upgrade snapshot to the previously active revision entry.
+    if has_pre_state && sl[0u64].rev_rings[ridx].loaded {
+        let prev_rev: u32 = sl[0u64].rev_rings[ridx].current_rev
+        let pi: u64 = 0u64
+        while pi < sl[0u64].rev_rings[ridx].entries.len() {
+            if sl[0u64].rev_rings[ridx].entries[pi].rev == prev_rev {
+                sl[0u64].rev_rings[ridx].entries[pi].saved_state = std.mem.take<Vec<u8>>(mut pre_state)
+                sl[0u64].rev_rings[ridx].entries[pi].has_saved_state = true
+                break
+            }
+            pi += 1u64
+        }
+    }
+    // Update existing entry for `rev` (e.g. rollback) or push a new one, enforcing K = 8.
+    let found_rev: bool = false
+    let ei: u64 = 0u64
+    while ei < sl[0u64].rev_rings[ridx].entries.len() {
+        if sl[0u64].rev_rings[ridx].entries[ei].rev == rev {
+            sl[0u64].rev_rings[ridx].entries[ei].path = path.clone()
+            if rel_path.len() > 0u64 {
+                sl[0u64].rev_rings[ridx].entries[ei].rel_path = rel_path.clone()
+            }
+            sl[0u64].rev_rings[ridx].entries[ei].policy = policy
+            sl[0u64].rev_rings[ridx].entries[ei].allowed_svc_mask = allowed_svc_mask
+            found_rev = true
+            break
+        }
+        ei += 1u64
+    }
+    if !found_rev {
+        while sl[0u64].rev_rings[ridx].entries.len() >= MOD_REV_RING_CAP {
+            let _: Option<ModRevEntry> = try { .Some(sl[0u64].rev_rings[ridx].entries.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+        }
+        sl[0u64].rev_rings[ridx].entries.push(ModRevEntry {
+            rev: rev,
+            path: path.clone(),
+            rel_path: rel_path.clone(),
+            policy: policy,
+            allowed_svc_mask: allowed_svc_mask,
+            saved_state: Vec.new<u8>(),
+            has_saved_state: false,
+        })
+    }
+    sl[0u64].rev_rings[ridx].slot = slot
+    sl[0u64].rev_rings[ridx].clot_slot = clot_slot
+    sl[0u64].rev_rings[ridx].current_rev = rev
+    sl[0u64].rev_rings[ridx].loaded = true
+}
+
+priv fn ps_set_clot_slot_raw(mut core: RuntimeCore, slot: u32, addr: u64, len: u64, gen: u64, path: str) needs { RtC } {
+    if slot >= MAX_MMAP_SLOTS {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    core.clot_addrs[idx] = addr
+    core.clot_lens[idx] = len
+    core.clot_gens[idx] = gen
+    if idx < core.clot_paths.len() {
+        core.clot_paths[idx] = path.clone()
+    }
+    if slot == 0u32 {
+        core.clot_slot = 0u32
+        core.clot_addr = addr
+        core.clot_len = len
+        core.clot_path = path.clone()
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].clot_addrs[idx] = addr
+        b_sl[0u64].clot_lens[idx] = len
+        b_sl[0u64].clot_gens[idx] = gen
+        if slot == 0u32 {
+            b_sl[0u64].clot_addr = addr
+            b_sl[0u64].clot_len = len
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+priv fn ps_cleanup_slot_resources(mut core: RuntimeCore, slot: u32, run_len: u32) needs { sys.SysC, RtC } {
+    let n: u32 = if run_len > 0u32 { run_len } else { 1u32 }
+    let i: u32 = 0u32
+    while i < n && slot + i < MAX_MOD_SLOTS {
+        job_pool_purge_slot(slot + i)
+        i += 1u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let k: u32 = 0u32
+    while k < n && slot + k < MAX_MOD_SLOTS {
+        let s: u32 = slot + k
+        rt_input_write_clear_slot(mut b_sl[0u64], s)
+        let _md: u32 = rt_menu_actions_drop_slot(mut b_sl[0u64], s)
+        let _ld: u32 = rt_lights_drop_slot(mut b_sl[0u64], s)
+        let _ad: u32 = rt_audio_close_slot(mut b_sl[0u64], s)
+        let _lodd: u32 = rt_lod_clear_slot(mut b_sl[0u64], s)
+        rt_acts_cancel_slot(mut b_sl[0u64], s)
+        rt_bulk_net_close_slot(mut b_sl[0u64], s)
+        rt_world_query_close_slot(mut b_sl[0u64], s)
+        rt_cache_drop_slot(s)
+        k += 1u32
+    }
+    let _iw: bool = rt_flush_pending_input_write(mut b_sl[0u64])
+    let _af: u64 = rt_flush_pending_audio(mut b_sl[0u64])
+    let _lf: u64 = rt_flush_pending_lod(mut b_sl[0u64])
+    let _ac: u64 = rt_flush_pending_act_cancels(mut b_sl[0u64])
+    let _bn: u64 = rt_flush_pending_bulk_net(mut b_sl[0u64])
+    let _wq: u64 = rt_flush_pending_world_query(mut b_sl[0u64])
+    rt_tp_sync_from_loader(core.loader, mut b_sl[0u64])
+    rt_tp_flush_cancels(mut b_sl[0u64], job_pool_handle())
+    if !rt_shader_host_active(core) && (core.shader_host.drawer_open || core.shader_host.peek_vanilla) {
+        let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b_sl[0u64])
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn ps_reset_mod_meta_slot(mut core: RuntimeCore, slot: u32) needs { RtC } {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    agent.clear_mod_quarantine(mut core.agent, slot)
+    core.agent.mod_enabled[idx] = false
+    core.agent.mod_last_us[idx] = 0u32
+    agent.recompute_quarantined_count(mut core.agent.traps)
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if idx < b_sl[0u64].mods.len() {
+            b_sl[0u64].mods[idx].id = "mod_${slot}"
+            b_sl[0u64].mods[idx].caps_mask = 0u64
+            b_sl[0u64].mods[idx].hooks_mask = 0u64
+        }
+        rt_slot_mod_id_clear(mut b_sl[0u64], slot)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+/// Unloads a single dynamic `.bmod` slot (running `stop_module` / `BMOD_OP_SHUTDOWN` with the live
+/// world lent, retiring `dyn_slot` without unloading the OS library, and cleaning all slot-owned
+/// bridge resources and `ModMeta`).
+priv fn rt_unload_mod_slot_with_dyn(
+    mut core: RuntimeCore,
+    slot: u32,
+) -> bool needs { sys.SysC, RtC, LoaderDyn } {
+    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= core.loader.slots.len() {
+        return false
+    }
+    let root: u32 = loader_resolve_root_slot(core.loader, slot)
+    let raw_sibs: u32 = core.loader.sibling_count[root.to_u64()].to_u32()
+    let run_len: u32 = if raw_sibs > 0u32 { raw_sibs } else { 1u32 }
+    let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+    let _mid: str = prepare_dynamic_mod_context(core, root, wire.HOOK_SHUTDOWN)
+    let lent: bool = lend_live_world_to_bridge(mut core)
+    let ok: bool = unload_bmod_slot_with_dyn(mut core.loader, root)
+    if lent {
+        commit_bridge_live_world(mut core)
+    }
+    clear_dynamic_mod_context_with_scope(wire.HOOK_SHUTDOWN, clip_scope)
+    if !ok {
+        return false
+    }
+    ps_cleanup_slot_resources(mut core, root, run_len)
+    let i: u32 = 0u32
+    while i < run_len && root + i < MAX_MOD_SLOTS {
+        ps_reset_mod_meta_slot(mut core, root + i)
+        i += 1u32
+    }
+    core.active_dyn_slots_valid = false
+    true
+}
+
+priv struct CommitOutcome {
+    priv rc: i32
+    priv deserialize_failed: bool
+}
+
+priv fn ps_commit_staged_with(
+    mut core: RuntimeCore,
+    staged: StagedSingle,
+    append_mcnt: bool,
+    rev: u32,
+    rel_path: str,
+    state_mode: u8,
+    override_state: [u8],
+    close_on_deser_err: bool,
+) -> CommitOutcome needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    let spare: u32 = staged.clot_slot
+    if !core.initialized || core.pack_swap_staging {
+        ps_close_mmap_if_gen(spare, staged.gen)
+        ps_set_last_error(mut core, "commit_single requires an initialized, non-staging runtime")
+        return CommitOutcome { rc: PACK_SWAP_ERR_STATE, deserialize_failed: false }
+    }
+    if sys.SysC.msys_mmap_gen(spare) != staged.gen {
+        ps_set_last_error(mut core, "staged .clot slot ${spare} generation is stale")
+        return CommitOutcome { rc: PACK_SWAP_ERR_VERIFY, deserialize_failed: false }
+    }
+    let owner: LiveModOwner = ps_find_live_mod_owner(core, staged.mod_id)
+    if owner.found && owner.fused_multi {
+        sys.SysC.msys_mmap_close(spare)
+        ps_set_last_error(mut core, "mod '${staged.mod_id}' is owned by a fused multi-mod pack")
+        return CommitOutcome { rc: PACK_SWAP_ERR_CONFLICT, deserialize_failed: false }
+    }
+
+    // Apply APPEND_ONLY MCNT before publishing `spare` so base `0..base_len[t]-1` is exact.
+    let undo: AppendUndo = ps_append_undo_none()
+    if append_mcnt && staged.has_mcnt {
+        let mcnt_bytes: Vec<u8> = match ps_read_slot_mcnt_bytes(spare, staged.len, staged.gen) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                sys.SysC.msys_mmap_close(spare)
+                ps_set_last_error(mut core, "failed to read staged SECT_CONTENT_DEFS")
+                return CommitOutcome { rc: error, deserialize_failed: false }
+            },
+        }
+        let bh_a: u64 = bridge_handle()
+        if bh_a != 0u64 && mcnt_bytes.len() > 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_a)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let ap_res: Result<AppendUndo, str> = ps_append_mcnt_apply(mut b_sl[0u64], mcnt_bytes.view_of())
+            rt_box_put<HostBridge>(bh_a, move b_bx)
+            match move ap_res {
+                .Ok { value } => { undo = move value },
+                .Err { error } => {
+                    sys.SysC.msys_mmap_close(spare)
+                    ps_set_last_error(mut core, error)
+                    return CommitOutcome { rc: PACK_SWAP_ERR_VERIFY, deserialize_failed: false }
+                },
+            }
+        }
+    }
+
+    let base_slot: u32 = 0u32
+    let pre_state: Vec<u8> = Vec.new<u8>()
+    let has_pre_state: bool = false
+    let replacing_bmod: bool = owner.found && owner.mod_slot != NO_ACTIVE_MOD_SLOT
+
+    if staged.has_host_bmod {
+        if core.game_dir.len() == 0u64 {
+            ps_rollback_append_bridge(undo)
+            sys.SysC.msys_mmap_close(spare)
+            ps_set_last_error(mut core, "commit_single requires non-empty game_dir to extract .bmod")
+            return CommitOutcome { rc: PACK_SWAP_ERR_LOAD, deserialize_failed: false }
+        }
+        let target_slot: u32 = if replacing_bmod {
+            owner.mod_slot
+        } else {
+            let .Some(free_s) = loader_find_free_slot_run_live(core.loader, 1u32) else {
+                ps_rollback_append_bridge(undo)
+                sys.SysC.msys_mmap_close(spare)
+                ps_set_last_error(mut core, "no free mod slot available")
+                return CommitOutcome { rc: PACK_SWAP_ERR_CONFLICT, deserialize_failed: false }
+            }
+            free_s
+        }
+        // Load this mod's `.bcfg` if not yet loaded, then expose `spare` during INIT/rehearsal.
+        let bh_c: u64 = bridge_handle()
+        if bh_c != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_c)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let _lc: u32 = load_mod_bcfg(core.game_dir, staged.mod_id, mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh_c, move b_bx)
+        }
+        ps_set_clot_slot_raw(mut core, spare, staged.addr, staged.len, staged.gen, staged.path)
+        sync_bridge_for_bmod_init(core)
+        let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
+        let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+        if replacing_bmod {
+            let _ = prepare_dynamic_mod_context(core, target_slot, wire.HOOK_INIT)
+        } else {
+            set_active_mod_slot_and_id(target_slot, staged.mod_id)
+        }
+        let lent: bool = lend_live_world_to_bridge(mut core)
+        let res: Result<BmodInstallOutcome, BmodLoadError> = reload_clot_into_slot_with_dyn(
+            mut core.loader,
+            target_slot,
+            spare,
+            staged.addr,
+            staged.len,
+            staged.gen,
+            cache_dir,
+            core.frame_addr,
+            staged.allowed_svc_mask,
+            core.host_svc_caps_mask,
+            core.mc_version,
+            state_mode,
+            override_state,
+        )
+        core.active_dyn_slots_valid = false
+        if lent {
+            commit_bridge_live_world(mut core)
+        }
+        clear_dynamic_mod_context_with_scope(wire.HOOK_INIT, clip_scope)
+        set_active_mod_id("runtime")
+
+        match move res {
+            .Ok { value } => {
+                base_slot = target_slot
+                has_pre_state = value.has_pre_upgrade_state
+                pre_state = move value.pre_upgrade_state
+                clear_failed_mod_id(mut core.loader, staged.mod_id)
+                agent.clear_mod_quarantine(mut core.agent, target_slot)
+                agent.recompute_quarantined_count(mut core.agent.traps)
+                if replacing_bmod {
+                    let bh_d: u64 = bridge_handle()
+                    if bh_d != 0u64 {
+                        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_d)
+                        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                        let _md: u32 = rt_menu_actions_drop_range(mut b_sl[0u64], target_slot, 1u32)
+                        let _ad: u32 = rt_audio_close_range(mut b_sl[0u64], target_slot, 1u32)
+                        let _ld: u32 = rt_lod_clear_range(mut b_sl[0u64], target_slot, 1u32)
+                        rt_acts_cancel_range(mut b_sl[0u64], target_slot, 1u32)
+                        rt_bulk_net_close_range(mut b_sl[0u64], target_slot, 1u32)
+                        rt_world_query_close_range(mut b_sl[0u64], target_slot, 1u32)
+                        let _af: u64 = rt_flush_pending_audio(mut b_sl[0u64])
+                        let _lf: u64 = rt_flush_pending_lod(mut b_sl[0u64])
+                        let _ac: u64 = rt_flush_pending_act_cancels(mut b_sl[0u64])
+                        let _bn: u64 = rt_flush_pending_bulk_net(mut b_sl[0u64])
+                        let _wq: u64 = rt_flush_pending_world_query(mut b_sl[0u64])
+                        rt_box_put<HostBridge>(bh_d, move b_bx)
+                    }
+                    rt_reset_mod_log_rate_for(mut core, staged.mod_id)
+                }
+            },
+            .Err { error } => {
+                let is_deser: bool = loader_is_deserialize_err(error)
+                let msg: str = error.msg.clone()
+                ps_set_clot_slot_raw(mut core, spare, 0u64, 0u64, 0u64, "")
+                if !replacing_bmod && core.loader.slots[target_slot.to_u64()].quarantined {
+                    let _u: bool = unload_bmod_slot_with_dyn(mut core.loader, target_slot)
+                    ps_reset_mod_meta_slot(mut core, target_slot)
+                }
+                ps_rollback_append_bridge(undo)
+                ps_sync_tables_and_masks(mut core)
+                if !is_deser || close_on_deser_err {
+                    sys.SysC.msys_mmap_close(spare)
+                }
+                ps_set_last_error(mut core, msg)
+                return CommitOutcome { rc: PACK_SWAP_ERR_LOAD, deserialize_failed: is_deser }
+            },
+        }
+    } else {
+        if replacing_bmod {
+            let _u: bool = rt_unload_mod_slot_with_dyn(mut core, owner.mod_slot)
+        }
+        ps_set_clot_slot_raw(mut core, spare, staged.addr, staged.len, staged.gen, staged.path)
+    }
+
+    // Swap `clot_slot` ownership and close the old `.clot` mapping (old `cdylib` stays mapped).
+    if owner.found && owner.clot_slot != NO_ACTIVE_MOD_SLOT && owner.clot_slot != spare {
+        rt_gl_aux_clear_clot_bmod(owner.clot_slot)
+        sys.SysC.msys_mmap_close(owner.clot_slot)
+        ps_set_clot_slot_raw(mut core, owner.clot_slot, 0u64, 0u64, 0u64, "")
+    }
+    if staged.has_host_bmod {
+        rt_gl_aux_set_clot_bmod(spare, base_slot, staged.mod_id, false)
+    }
+
+    let uh: u64 = ui_handle()
+    if uh != 0u64 {
+        let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+        if owner.found {
+            ui.reset_sprites(mut ctx_sl[0u64])
+        } else {
+            ui.clear_sprite_misses(mut ctx_sl[0u64])
+        }
+        rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    }
+    core.ui_icons_dirty = true
+    ps_sync_tables_and_masks(mut core)
+
+    if !staged.has_host_bmod {
+        // Resolve the metadata slot assigned by `sync_clot_mod_tables` for data-only packs.
+        let bh_m: u64 = bridge_handle()
+        if bh_m != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_m)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let mi: u64 = 0u64
+            while mi < b_sl[0u64].mods.len() {
+                if b_sl[0u64].mods[mi].id == staged.mod_id {
+                    base_slot = b_sl[0u64].mods[mi].slot
+                    break
+                }
+                mi += 1u64
+            }
+            rt_box_put<HostBridge>(bh_m, move b_bx)
+        }
+    }
+
+    ps_record_rev_commit(
+        staged.mod_id,
+        base_slot,
+        spare,
+        rev,
+        staged.path,
+        rel_path,
+        staged.policy,
+        staged.allowed_svc_mask,
+        has_pre_state,
+        move pre_state,
+    )
+    ps_clear_last_error()
+    CommitOutcome { rc: base_slot.to_i32(), deserialize_failed: false }
+}
+
+priv fn ps_rollback_append_bridge(undo: AppendUndo) needs { RtC } {
+    if !undo.applied {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        ps_append_mcnt_rollback(mut b_sl[0u64], undo)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+priv fn rt_pack_commit_single_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    let .Some(req) = ps_parse_commit_single(payload) else {
+        ps_set_last_error(mut core, "invalid commit_single payload")
+        return CTL_ERR_INVALID
+    }
+    let .Some(staged) = ps_take_staged_single(req.staged_clot_slot) else {
+        ps_set_last_error(mut core, "no staged .clot in slot ${req.staged_clot_slot}")
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    let reset: bool = if req.has_reset_state { req.reset_state } else { staged.reset_state }
+    let rev: u32 = if req.has_rev { req.rev } else { staged.rev }
+    let mode: u8 = if reset { INSTALL_STATE_RESET } else { INSTALL_STATE_KEEP }
+    let empty_ov: [u8; 0] = []
+    ps_commit_staged_with(mut core, staged, req.append_mcnt, rev, req.rel_path, mode, empty_ov, true).rc
+}
+
+priv fn rt_pack_commit_single(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    provide { LiveLoaderDyn } {
+        rt_pack_commit_single_with(mut core, payload)
+    }
+}
+
+priv fn rt_pack_abort_single(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    let .Some(txt) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let trimmed: str = txt.trim()
+    let slot_u64: u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return CTL_ERR_INVALID,
+        std.Overflow { .. } => return CTL_ERR_INVALID,
+    }
+    if slot_u64 >= MAX_MMAP_SLOTS.to_u64() {
+        return CTL_ERR_INVALID
+    }
+    let slot: u32 = slot_u64.to_u32()
+    if ps_take_staged_single(slot) is .Some(staged) {
+        if sys.SysC.msys_mmap_gen(slot) == staged.gen {
+            sys.SysC.msys_mmap_close(slot)
+        }
+    }
+    let _ = core.pack_epoch
+    CTL_OK
+}
+
+priv fn ps_pick_rollback_target(mod_id: str, has_rev: bool, want_rev: u32) -> Option<ModRevEntry> needs { RtC } {
+    let h: u64 = ps_handle()
+    if h == 0u64 {
+        return .None
+    }
+    let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+    defer rt_box_put<PackSwapBox>(h, move bx)
+    let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+    let ridx_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < sl[0u64].rev_rings.len() {
+        if sl[0u64].rev_rings[i].mod_id == mod_id {
+            ridx_opt = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(ridx) = ridx_opt else {
+        return .None
+    }
+    let cur_rev: u32 = sl[0u64].rev_rings[ridx].current_rev
+    let n: u64 = sl[0u64].rev_rings[ridx].entries.len()
+    let pick: Option<u64> = .None
+    if has_rev {
+        let ei: u64 = 0u64
+        while ei < n {
+            if sl[0u64].rev_rings[ridx].entries[ei].rev == want_rev {
+                pick = .Some(ei)
+                break
+            }
+            ei += 1u64
+        }
+    } else {
+        // Pick the highest revision strictly below `current_rev`; never silently roll forward
+        // without an explicit `rev` argument.
+        let best_rev: u32 = 0u32
+        let ei: u64 = 0u64
+        while ei < n {
+            let er: u32 = sl[0u64].rev_rings[ridx].entries[ei].rev
+            if er < cur_rev && (pick.is_none() || er > best_rev) {
+                best_rev = er
+                pick = .Some(ei)
+            }
+            ei += 1u64
+        }
+    }
+    let .Some(pi) = pick else {
+        return .None
+    }
+    let e: ModRevEntry = ModRevEntry {
+        rev: sl[0u64].rev_rings[ridx].entries[pi].rev,
+        path: sl[0u64].rev_rings[ridx].entries[pi].path.clone(),
+        rel_path: sl[0u64].rev_rings[ridx].entries[pi].rel_path.clone(),
+        policy: sl[0u64].rev_rings[ridx].entries[pi].policy,
+        allowed_svc_mask: sl[0u64].rev_rings[ridx].entries[pi].allowed_svc_mask,
+        saved_state: sl[0u64].rev_rings[ridx].entries[pi].saved_state.clone(),
+        has_saved_state: sl[0u64].rev_rings[ridx].entries[pi].has_saved_state,
+    }
+    .Some(move e)
+}
+
+priv fn rt_pack_rollback_single_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+    budget: CdylibBudget,
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    let .Some(req) = ps_parse_rollback_single(payload) else {
+        ps_set_last_error(mut core, "invalid rollback_single payload")
+        return CTL_ERR_INVALID
+    }
+    let .Some(target) = ps_pick_rollback_target(req.mod_id, req.has_rev, req.rev) else {
+        ps_set_last_error(mut core, "no rollback revision found for '${req.mod_id}'")
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    let stage_req: StageSingleReq = StageSingleReq {
+        path: target.path.clone(),
+        mod_id_hint: req.mod_id.clone(),
+        rev: target.rev,
+        policy: target.policy,
+        allowed_svc_mask: target.allowed_svc_mask,
+        reset_state: req.reset_state,
+    }
+    let staged: StagedSingle = match ps_stage_single_inner(mut core, stage_req, budget) {
+        .Ok { value } => move value,
+        .Err { error } => return error,
+    }
+    let spare: u32 = staged.clot_slot
+    let empty_ov: [u8; 0] = []
+    if req.reset_state {
+        let out: CommitOutcome = ps_commit_staged_with(
+            mut core,
+            staged,
+            true,
+            target.rev,
+            target.rel_path,
+            INSTALL_STATE_RESET,
+            empty_ov,
+            true,
+        )
+        return if out.rc >= 0i32 { target.rev.to_i32() } else { out.rc }
+    }
+    let can_retry_snap: bool = target.has_saved_state
+    let first: CommitOutcome = ps_commit_staged_with(
+        mut core,
+        staged,
+        true,
+        target.rev,
+        target.rel_path,
+        INSTALL_STATE_KEEP,
+        empty_ov,
+        !can_retry_snap,
+    )
+    if first.rc >= 0i32 {
+        return target.rev.to_i32()
+    }
+    if !first.deserialize_failed || !can_retry_snap {
+        return first.rc
+    }
+    // Auto-retry with `r(N-1)`'s saved pre-upgrade snapshot on a fresh `dyn_slot`.
+    let retry_budget: CdylibBudget = CdylibBudget {
+        total_loaded: if budget.total_loaded < 0xFFFF_FFFFu32 { budget.total_loaded + 1u32 } else { budget.total_loaded },
+        warn_at: budget.warn_at,
+        hard_cap: budget.hard_cap,
+        os_limit: budget.os_limit,
+    }
+    if !ps_check_budget(mut core, retry_budget, 1u32) {
+        sys.SysC.msys_mmap_close(spare)
+        return PACK_SWAP_ERR_BUDGET
+    }
+    agent.record_log(
+        mut core.agent,
+        1u8,
+        req.mod_id,
+        "rollback to r${target.rev}: current state failed DESERIALIZE, retrying with r${target.rev} saved snapshot (${target.saved_state.len()} B)",
+        "",
+    )
+    let second: CommitOutcome = ps_commit_staged_with(
+        mut core,
+        staged,
+        true,
+        target.rev,
+        target.rel_path,
+        INSTALL_STATE_OVERRIDE,
+        target.saved_state.view_of(),
+        true,
+    )
+    if second.rc >= 0i32 {
+        target.rev.to_i32()
+    } else {
+        second.rc
+    }
+}
+
+priv fn rt_pack_rollback_single(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    let budget: CdylibBudget = rt_read_cdylib_budget()
+    provide { LiveLoaderDyn } {
+        rt_pack_rollback_single_with(mut core, payload, budget)
+    }
+}
+
+priv fn rt_pack_unload_single_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    let .Some((mod_id, keep_mcnt)) = ps_parse_unload_single(payload) else {
+        ps_set_last_error(mut core, "invalid unload_single payload")
+        return CTL_ERR_INVALID
+    }
+    if !core.initialized || core.pack_swap_staging {
+        ps_set_last_error(mut core, "unload_single requires an initialized, non-staging runtime")
+        return PACK_SWAP_ERR_STATE
+    }
+    let owner: LiveModOwner = ps_find_live_mod_owner(core, mod_id)
+    if !owner.found {
+        ps_set_last_error(mut core, "mod '${mod_id}' is not loaded")
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    if owner.fused_multi {
+        ps_set_last_error(mut core, "mod '${mod_id}' is owned by a fused multi-mod pack and cannot be unloaded alone")
+        return PACK_SWAP_ERR_CONFLICT
+    }
+    // Preserve MCNT def_id tombstones when requested (already-active AppendDefTable always keeps them).
+    if keep_mcnt && owner.clot_slot != NO_ACTIVE_MOD_SLOT {
+        let ci: u64 = owner.clot_slot.to_u64()
+        let has_mcnt: bool = if core.clot_gens[ci] != 0u64 {
+            clot_section_bounds_mmap(owner.clot_slot, core.clot_gens[ci], core.clot_lens[ci], pack.SECT_CONTENT_DEFS).is_some()
+        } else {
+            clot_section_bounds(core.clot_addrs[ci], core.clot_lens[ci], pack.SECT_CONTENT_DEFS).is_some()
+        }
+        if has_mcnt {
+            let bh_s: u64 = bridge_handle()
+            if bh_s != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_s)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                ps_ensure_append_snapshot(mut b_sl[0u64])
+                rt_box_put<HostBridge>(bh_s, move b_bx)
+            }
+        }
+    }
+    if owner.mod_slot != NO_ACTIVE_MOD_SLOT {
+        let _u: bool = rt_unload_mod_slot_with_dyn(mut core, owner.mod_slot)
+    }
+    if owner.clot_slot != NO_ACTIVE_MOD_SLOT {
+        sys.SysC.msys_mmap_close(owner.clot_slot)
+        clear_clot_slot_state(mut core, owner.clot_slot)
+    }
+    let h: u64 = ps_handle()
+    if h != 0u64 {
+        let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+        let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+        let i: u64 = 0u64
+        while i < sl[0u64].rev_rings.len() {
+            if sl[0u64].rev_rings[i].mod_id == mod_id {
+                sl[0u64].rev_rings[i].loaded = false
+                sl[0u64].rev_rings[i].slot = NO_ACTIVE_MOD_SLOT
+                sl[0u64].rev_rings[i].clot_slot = NO_ACTIVE_MOD_SLOT
+                break
+            }
+            i += 1u64
+        }
+        sl[0u64].last_error = ""
+        rt_box_put<PackSwapBox>(h, move bx)
+    }
+    ps_sync_tables_and_masks(mut core)
+    CTL_OK
+}
+
+priv fn rt_pack_unload_single(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    provide { LiveLoaderDyn } {
+        rt_pack_unload_single_with(mut core, payload)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Quarantine / unquarantine & enable / disable helpers
+// -----------------------------------------------------------------------------
+
+priv fn ps_find_loader_slot_by_mod_id(core: RuntimeCore, mod_id: str) -> Option<u32> needs { RtC } {
+    if mod_id.len() == 0u64 {
+        return .None
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let hit: Option<u32> = .None
+        let i: u32 = 0u32
+        while i < MAX_MOD_SLOTS && i.to_u64() < core.loader.slots.len() {
+            let iu: u64 = i.to_u64()
+            if core.loader.slots[iu].active || core.loader.slots[iu].quarantined {
+                if (iu < b_sl[0u64].mod_ids.len() && b_sl[0u64].mod_ids[iu] == mod_id)
+                    || (iu < b_sl[0u64].mods.len() && b_sl[0u64].mods[iu].id == mod_id)
+                {
+                    hit = .Some(i)
+                    break
+                }
+            }
+            i += 1u32
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if hit.is_some() {
+            return hit
+        }
+    }
+    let s: u32 = 0u32
+    while s < MAX_MOD_SLOTS && s.to_u64() < core.loader.slots.len() {
+        let su: u64 = s.to_u64()
+        if core.loader.slots[su].mods.len() > 0u64 {
+            let k: u64 = 0u64
+            while k < core.loader.slots[su].mods.len() {
+                let target: u32 = s + k.to_u32()
+                if target < MAX_MOD_SLOTS
+                    && target.to_u64() < core.loader.slots.len()
+                    && core.loader.slots[su].mods[k].id == mod_id
+                    && (core.loader.slots[target.to_u64()].active || core.loader.slots[target.to_u64()].quarantined)
+                {
+                    return .Some(target)
+                }
+                k += 1u64
+            }
+        }
+        s += 1u32
+    }
+    .None
+}
+
+/// Restarts a quarantined mod slot via `reload_slot_with_dyn(slot, "")`, keeping `saved_state`.
+priv fn rt_mod_enable_quarantined_with_dyn(
+    mut core: RuntimeCore,
+    slot: u32,
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= core.loader.slots.len() {
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    let idx: u64 = slot.to_u64()
+    if !core.loader.slots[idx].quarantined {
+        if core.loader.slots[idx].active {
+            core.loader.slots[idx].enabled = true
+            core.agent.mod_enabled[idx] = true
+            loader_refresh_hooks(mut core.loader)
+            rt_rebuild_active_dyn_slots(mut core)
+            ps_sync_tables_and_masks(mut core)
+            return CTL_OK
+        }
+        core.agent.mod_enabled[idx] = false
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    match reload_slot_with_dyn(mut core, slot, "") {
+        .Ok { .. } => {
+            core.agent.mod_enabled[idx] = core.loader.slots[idx].enabled
+            ps_clear_last_error()
+            CTL_OK
+        },
+        .Err { error } => {
+            core.agent.mod_enabled[idx] = false
+            ps_set_last_error(mut core, error.msg)
+            PACK_SWAP_ERR_LOAD
+        },
+    }
+}
+
+priv fn rt_mod_enable_quarantined(mut core: RuntimeCore, slot: u32) -> i32 needs { sys.SysC, RtC } {
+    provide { LiveLoaderDyn } {
+        rt_mod_enable_quarantined_with_dyn(mut core, slot)
+    }
+}
+
+/// Enables or disables `slot`, restarting quarantined slots on `on == true` and clearing
+/// `input_write`, `menu_actions`, `lights`, `audio`, `lod`, `acts`, `bulk_net`, and `cache` on `on == false`.
+priv fn rt_mod_set_enabled_with_dyn(
+    mut core: RuntimeCore,
+    slot: u32,
+    on: bool,
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= core.loader.slots.len() {
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    let idx: u64 = slot.to_u64()
+    if on {
+        if core.loader.slots[idx].quarantined {
+            return rt_mod_enable_quarantined_with_dyn(mut core, slot)
+        }
+        if !core.loader.slots[idx].active {
+            return PACK_SWAP_ERR_NOT_FOUND
+        }
+        core.loader.slots[idx].enabled = true
+        core.agent.mod_enabled[idx] = true
+        loader_refresh_hooks(mut core.loader)
+        rt_rebuild_active_dyn_slots(mut core)
+        ps_sync_tables_and_masks(mut core)
+        return CTL_OK
+    }
+    core.agent.mod_enabled[idx] = false
+    if core.loader.slots[idx].active {
+        core.loader.slots[idx].enabled = false
+        loader_refresh_hooks(mut core.loader)
+        rt_rebuild_active_dyn_slots(mut core)
+    }
+    ps_cleanup_slot_resources(mut core, slot, 1u32)
+    ps_sync_tables_and_masks(mut core)
+    CTL_OK
+}
+
+/// Handles `marrow.ctl.mod.quarantine` (`"set:<mod_id>"` or `"clear:<mod_id>"`).
+priv fn rt_mod_quarantine_ctl_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    let .Some(txt) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let is_set: bool = false
+    let mod_id: str = ""
+    if txt.starts_with("set:") {
+        is_set = true
+        mod_id = txt[4u64..txt.len()].clone()
+    } else if txt.starts_with("clear:") {
+        is_set = false
+        mod_id = txt[6u64..txt.len()].clone()
+    } else {
+        return CTL_ERR_INVALID
+    }
+    if mod_id.len() == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    let .Some(slot) = ps_find_loader_slot_by_mod_id(core, mod_id) else {
+        return PACK_SWAP_ERR_NOT_FOUND
+    }
+    if is_set {
+        let root: u32 = loader_resolve_root_slot(core.loader, slot)
+        let is_per_slot: bool = core.loader.per_slot_dispatch[root.to_u64()]
+        quarantine_slot(mut core.loader, slot, "quarantined via marrow.ctl.mod.quarantine")
+        if is_per_slot {
+            ps_cleanup_slot_resources(mut core, slot, 1u32)
+        } else {
+            let raw_sibs: u32 = core.loader.sibling_count[root.to_u64()].to_u32()
+            ps_cleanup_slot_resources(mut core, root, if raw_sibs > 0u32 { raw_sibs } else { 1u32 })
+        }
+        core.active_dyn_slots_valid = false
+        ps_sync_tables_and_masks(mut core)
+        CTL_OK
+    } else {
+        rt_mod_enable_quarantined_with_dyn(mut core, slot)
+    }
+}
+
+priv fn rt_mod_quarantine_ctl(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    provide { LiveLoaderDyn } {
+        rt_mod_quarantine_ctl_with(mut core, payload)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Additive `marrow_query` opcodes 22..24 (read-only, two-step sizing probe safe)
+// -----------------------------------------------------------------------------
+
+/// Answers `QUERY_CDYLIB_BUDGET` (`22`): 16-byte LE `(total_loaded, warn_at, hard_cap, os_limit)`.
+priv fn rt_query_cdylib_budget(out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC } {
+    let b: CdylibBudget = rt_read_cdylib_budget()
+    let buf: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut buf, 0u64, b.total_loaded)
+    wire.put_u32_le(mut buf, 4u64, b.warn_at)
+    wire.put_u32_le(mut buf, 8u64, b.hard_cap)
+    wire.put_u32_le(mut buf, 12u64, b.os_limit)
+    write_query_bytes(buf, out_ptr, out_len)
+}
+
+/// Answers `QUERY_PACK_SWAP_STATUS_JSON` (`23`) without allocating `SLOT_PACK_SWAP` when unused.
+/// `active_slots` counts active, non-quarantined dynamic `.bmod` slots.
+priv fn rt_query_pack_swap_status_json(
+    core: RuntimeCore,
+    out_ptr: u64,
+    out_len: u64,
+) -> i64 needs { sys.SysC, RtC } {
+    let budget: CdylibBudget = rt_read_cdylib_budget()
+    let remote_session: bool = false
+    let append_mode: bool = false
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        remote_session = b_sl[0u64].mod_cfg.remote_session
+        append_mode = b_sl[0u64].def_id_append_mode
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let active_slots: u32 = 0u32
+    let si: u64 = 0u64
+    while si < core.loader.slots.len() {
+        if core.loader.slots[si].active && !core.loader.slots[si].quarantined {
+            active_slots += 1u32
+        }
+        si += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"staging\":")
+    out.push_str(if core.pack_swap_staging { "true" } else { "false" })
+    out.push_str(",\"pack_epoch\":")
+    out.push_u64(core.pack_epoch)
+    out.push_str(",\"remote_session\":")
+    out.push_str(if remote_session { "true" } else { "false" })
+    out.push_str(",\"append_mode\":")
+    out.push_str(if append_mode { "true" } else { "false" })
+    out.push_str(",\"active_slots\":")
+    out.push_u64(active_slots.to_u64())
+    out.push_str(",\"cdylibs_loaded\":")
+    out.push_u64(budget.total_loaded.to_u64())
+    out.push_str(",\"cdylibs_warn\":")
+    out.push_u64(budget.warn_at.to_u64())
+    out.push_str(",\"cdylibs_cap\":")
+    out.push_u64(budget.hard_cap.to_u64())
+    out.push_str(",\"last_error\":")
+    let h: u64 = ps_handle()
+    if h != 0u64 {
+        let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+        let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+        json_push_str(mut out, sl[0u64].last_error)
+        out.push_str(",\"revs\":[")
+        let emitted: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < sl[0u64].rev_rings.len() {
+            if sl[0u64].rev_rings[ri].loaded {
+                if emitted > 0u64 {
+                    out.push_byte(',')
+                }
+                out.push_str("{\"mod_id\":")
+                json_push_str(mut out, sl[0u64].rev_rings[ri].mod_id)
+                out.push_str(",\"slot\":")
+                out.push_u64(sl[0u64].rev_rings[ri].slot.to_u64())
+                out.push_str(",\"clot_slot\":")
+                out.push_u64(sl[0u64].rev_rings[ri].clot_slot.to_u64())
+                out.push_str(",\"current_rev\":")
+                out.push_u64(sl[0u64].rev_rings[ri].current_rev.to_u64())
+                out.push_str(",\"available_revs\":[")
+                let ei: u64 = 0u64
+                while ei < sl[0u64].rev_rings[ri].entries.len() {
+                    if ei > 0u64 {
+                        out.push_byte(',')
+                    }
+                    out.push_u64(sl[0u64].rev_rings[ri].entries[ei].rev.to_u64())
+                    ei += 1u64
+                }
+                out.push_str("]}")
+                emitted += 1u64
+            }
+            ri += 1u64
+        }
+        out.push_str("]}")
+        rt_box_put<PackSwapBox>(h, move bx)
+    } else {
+        json_push_str(mut out, "")
+        out.push_str(",\"revs\":[]}")
+    }
+    write_query_bytes(out.view_of(), out_ptr, out_len)
+}
+
+/// Answers `QUERY_CLOT_SLOT_MCNT` (`24`): raw `SECT_CONTENT_DEFS` bytes for a single mounted or
+/// staged `clot_slot` (`0..255`). Returns `0` if absent, `-1` if out of range, `-2` if stale gen.
+priv fn rt_query_clot_slot_mcnt(
+    core: RuntimeCore,
+    arg: u64,
+    out_ptr: u64,
+    out_len: u64,
+) -> i64 needs { sys.SysC, RtC } {
+    if arg >= MAX_MMAP_SLOTS.to_u64() {
+        return -1i64
+    }
+    let slot: u32 = arg.to_u32()
+    let addr: u64 = core.clot_addrs[arg]
+    let len: u64 = core.clot_lens[arg]
+    let gen: u64 = core.clot_gens[arg]
+    if addr == 0u64 {
+        let h: u64 = ps_handle()
+        if h != 0u64 {
+            let bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(h)
+            let sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut bx)
+            let i: u64 = 0u64
+            while i < sl[0u64].staged_singles.len() {
+                if sl[0u64].staged_singles[i].clot_slot == slot {
+                    addr = sl[0u64].staged_singles[i].addr
+                    len = sl[0u64].staged_singles[i].len
+                    gen = sl[0u64].staged_singles[i].gen
+                    break
+                }
+                i += 1u64
+            }
+            rt_box_put<PackSwapBox>(h, move bx)
+        }
+    }
+    if addr == 0u64 || len == 0u64 {
+        return 0i64
+    }
+    if gen != 0u64 {
+        if sys.SysC.msys_mmap_gen(slot) != gen {
+            return CLOT_COPY_STALE
+        }
+        let hdr: [u8; 320] = [0u8; 320]
+        let hdr_rc: i64 = mmap_slot_read_hdr(slot, gen, len, mut hdr)
+        if hdr_rc == CLOT_COPY_STALE {
+            return CLOT_COPY_STALE
+        }
+        if hdr_rc != 0i64 {
+            return 0i64
+        }
+        let .Some((sec_off, _elem, byte_len)) = clot_section_bounds_from_hdr(hdr, len, pack.SECT_CONTENT_DEFS) else {
+            return 0i64
+        }
+        if byte_len == 0u64 || out_ptr == 0u64 || out_len < byte_len {
+            return byte_len.to_i64()
+        }
+        let cap: u64 = if byte_len < PS_QUERY_CHUNK_BYTES { byte_len } else { PS_QUERY_CHUNK_BYTES }
+        let chunk: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let copied: u64 = 0u64
+        while copied < byte_len {
+            let rem: u64 = byte_len - copied
+            let take: u64 = if rem < cap { rem } else { cap }
+            let dst: [u8] = chunk.view_of_mut()
+            if sys.SysC.msys_mmap_copy(slot, gen, sec_off + copied, mut dst[0u64..take]) != take.to_i64() {
+                return CLOT_COPY_STALE
+            }
+            sys.SysC.msys_mem_write(out_ptr + copied, chunk.view_of()[0u64..take])
+            copied += take
+        }
+        return byte_len.to_i64()
+    }
+    let .Some((sec_off, _elem, byte_len)) = clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS) else {
+        return 0i64
+    }
+    if byte_len == 0u64 || out_ptr == 0u64 || out_len < byte_len {
+        return byte_len.to_i64()
+    }
+    RtC.mrt_mem_copy_raw(out_ptr, addr + sec_off, byte_len)
+    byte_len.to_i64()
+}

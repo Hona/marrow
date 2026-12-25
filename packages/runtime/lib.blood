@@ -5235,6 +5235,8 @@ priv fn drain_agent_actions(
                 core.loader.slots[slot.to_u64()].enabled = on
                 loader_refresh_hooks(mut core.loader)
                 rt_rebuild_active_dyn_slots(mut core)
+            } else if on && slot.to_u64() < core.loader.slots.len() && core.loader.slots[slot.to_u64()].quarantined {
+                let _en_rc: i32 = rt_mod_enable_quarantined(mut core, slot)
             }
             if !on {
                 job_pool_purge_slot(slot)
@@ -5583,12 +5585,20 @@ priv fn flush_bridge_outputs(
                 core.loader.slots[s.to_u64()].enabled = toggles[ti].1
                 loader_refresh_hooks(mut core.loader)
                 rt_rebuild_active_dyn_slots(mut core)
+            } else if toggles[ti].1 && s.to_u64() < core.loader.slots.len() && core.loader.slots[s.to_u64()].quarantined {
+                core.agent.mod_enabled[s.to_u64()] = false
+                core.agent.pending_reloads.push(agent.PendingReload {
+                    slot: s,
+                    path: "",
+                    client_id: .None,
+                })
             }
             if !toggles[ti].1 {
                 job_pool_purge_slot(s)
                 let tb_bx38: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let tb_sl38: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tb_bx38)
                 rt_input_write_clear_slot(mut tb_sl38[0u64], s)
+                let _md: u32 = rt_menu_actions_drop_slot(mut tb_sl38[0u64], s)
                 let _ld: u32 = rt_lights_drop_slot(mut tb_sl38[0u64], s)
                 let _ad: u32 = rt_audio_close_slot(mut tb_sl38[0u64], s)
                 let _lodd: u32 = rt_lod_clear_slot(mut tb_sl38[0u64], s)

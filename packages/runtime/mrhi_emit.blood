@@ -495,6 +495,47 @@ pub fn rt_mrhi_reset_ui_icon_slots_if_live(bh: u64) -> bool {
     live
 }
 
+/// Resets pack-scoped `MRHI`, `SimState` GPU/VFX, and `ui.UiContext` atlas/interaction state
+/// during a full pack swap, in lockstep with `RenderpearlWorldBridge.resetUserResources()`.
+///
+/// Clears `mrhi_ui_sprite_created`, `mrhi_ui_icon_next_slot`, `mrhi_tex_flags`, `mrhi_uploads`,
+/// meshes, materials, post-passes, and textures while preserving `mrhi_arena_*` shared-memory
+/// descriptors.
+pub fn rt_mrhi_reset_for_pack_swap(mut b: HostBridge, mut ctx: ui.UiContext) {
+    rt_clear_bridge_gpu_v2_queues(mut b)
+    b.mrhi_tex_flags.clear()
+    b.mrhi_ui_sprite_created = false
+    b.mrhi_ui_icon_next_slot = 0u32
+    b.mrhi_scratch.clear()
+    b.pending_mesh_uploads.clear()
+    b.pending_mesh_unregisters.clear()
+    b.gpu_gl_textures.clear()
+    b.sim.textures.clear()
+    b.sim.next_tex_id = 1u32
+    b.sim.mesh_hashes.clear()
+    b.sim.mesh_uploads.clear()
+    b.sim.mesh_textures.clear()
+    b.sim.mesh_draws.clear()
+    b.sim.beam_draws.clear()
+    b.sim.volumetric_beams.clear()
+    b.sim.particle_draws.clear()
+    b.sim.particles.clear()
+    b.sim.bone_uploads.clear()
+    b.sim.material_hints.clear()
+    b.sim.dirty_chunks.clear()
+    b.sim.vfx = marrow.SimGpuVfxState.new()
+    ui.clear_icon_cache(mut ctx)
+    ui.clear_item_icon_uv_layers(mut ctx)
+    ui.reset_sprites(mut ctx)
+    ui.clear_sprite_misses(mut ctx)
+    ui.clear_exclusions(mut ctx)
+    ui.reset_double_click(mut ctx)
+    ui.clear_drag_payload(mut ctx)
+    ui.clear_focus(mut ctx)
+    ui.text_field_set_clipboard(mut ctx, "")
+    let _drop_clip: Option<str> = ui.text_field_take_clipboard_write(mut ctx)
+}
+
 /// Drains queued `MrhiPendingUpload` jobs in FIFO order, stopping cleanly when the `clientCmd` ring
 /// or usable arena slab fills and keeping the exact byte/row cursor to resume on the next frame.
 /// Publishes `mesh_id -> mesh_ic` and `mrhi_ready_textures` only after the final chunk succeeds
