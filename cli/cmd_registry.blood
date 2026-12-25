@@ -3406,21 +3406,24 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     0u8
 }
 
-priv fn collect_lock_roots(lock_path: str, mut keep: Set<str>) needs { std.sys.Fs } {
+priv fn collect_lock_roots(lock_path: str, mut keep: Set<str>) -> Result<(), str> needs { std.sys.Fs } {
     let .Some(raw) = fs_read_bytes(lock_path) else {
-        return
+        return .Err("could not read '${lock_path}'; no layers were removed")
     }
-    if parse_store_lock(raw.view_of()) is .Ok { value } {
-        let i: u64 = 0u64
-        while i < value.mods.len() {
-            let j: u64 = 0u64
-            while j < value.mods[i].layers.len() {
-                let _ins: bool = keep.insert(value.mods[i].layers[j].blake3.clone())
-                j += 1u64
-            }
-            i += 1u64
+    let lock: StoreLock = match parse_store_lock(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("${lock_path}: ${error}; no layers were removed"),
+    }
+    let i: u64 = 0u64
+    while i < lock.mods.len() {
+        let j: u64 = 0u64
+        while j < lock.mods[i].layers.len() {
+            let _ins: bool = keep.insert(lock.mods[i].layers[j].blake3.clone())
+            j += 1u64
         }
+        i += 1u64
     }
+    .Ok(())
 }
 
 priv fn cmd_gc(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -3465,13 +3468,20 @@ priv fn cmd_gc(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         let dirs: Vec<str> = fs_list_subdirs_sorted(inst_root)
         let d: u64 = 0u64
         while d < dirs.len() {
-            collect_lock_roots(pjoin_os(pjoin_os(inst_root, dirs[d]), STORE_LOCK_FILENAME), mut keep)
+            let lock_path: str = pjoin_os(pjoin_os(inst_root, dirs[d]), STORE_LOCK_FILENAME)
+            if fs_exists(lock_path) && collect_lock_roots(lock_path, mut keep) is .Err { error } {
+                cli_err_out(as_json, error)
+                return 1u8
+            }
             d += 1u64
         }
     }
     let e: u64 = 0u64
     while e < extra_insts.len() {
-        collect_lock_roots(pjoin_os(extra_insts[e], STORE_LOCK_FILENAME), mut keep)
+        if collect_lock_roots(pjoin_os(extra_insts[e], STORE_LOCK_FILENAME), mut keep) is .Err { error } {
+            cli_err_out(as_json, error)
+            return 1u8
+        }
         e += 1u64
     }
 
