@@ -270,8 +270,11 @@ pub struct EventContext {
     pub face: u8
     /// Interaction hand ordinal (`0` main hand, `1` offhand).
     pub hand: u8
-    /// Interaction or event flags (bit `0` sneaking, bit `1` offhand). In `on_command_exec` the permission level of
-    /// the sender (`0..=4`), see `CommandEvent.perm_level`. In `on_entity_event`, bits `24..27` carry `ENTITY_EVENT_*`.
+    /// Interaction or event flags (bit `0` sneaking, bit `1` offhand). On block events, also carries
+    /// `EV_FLAG_CREATIVE`, `EV_FLAG_COMMITTED` (break only), `EV_FLAG_ITEM_META`, `EV_FLAG_CAN_HARVEST`
+    /// (break only), and the 12-bit block `state_meta` in bits `8..=19` (`event_state_meta`). In
+    /// `on_command_exec` the permission level of the sender (`0..=4`), see `CommandEvent.perm_level`.
+    /// In `on_entity_event`, bits `24..27` carry `ENTITY_EVENT_*`.
     pub flags: u32
     /// Active dimension identifier (`0` Overworld, `-1` Nether, `1` End).
     pub dim: i32
@@ -289,7 +292,9 @@ pub struct EventContext {
     pub player_id: u32
     /// Target block state identifier (`0` when absent).
     pub block_state_id: u32
-    /// Interned component metadata identifier (`0` when absent).
+    /// Interned component metadata identifier (`0` when absent). On block events, set alongside
+    /// `EV_FLAG_ITEM_META` only when the held stack carries a valid non-zero component patch;
+    /// the 12-bit block `state_meta` lives in `flags` bits `8..=19` (`event_state_meta`), never here.
     pub meta_id: u32
     /// Event damage amount (`0.0` when not a damage event).
     pub damage: f32
@@ -299,12 +304,44 @@ pub struct EventContext {
     pub item_hash: u64
 }
 
+/// `EventContext.flags` bit 2: the acting player is in Creative mode (set on `HOOK_BLOCK_PLACE`,
+/// `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, and `HOOK_ITEM_ACTION`).
+pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
+/// `EventContext.flags` bit 3 on `HOOK_BLOCK_BREAK`: the block removal is already committed and
+/// cannot be cancelled (for example `/setblock air` or passive removal callbacks).
+pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
+/// `EventContext.flags` bit 4 on block events (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`,
+/// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`): `EventContext.meta_id` holds a valid non-zero
+/// 32-bit interned item component handle for the held stack.
+pub const EV_FLAG_ITEM_META: u32 = 1u32 << 4u32
 /// `EventContext.flags` bit 5: active `HOOK_ITEM_ACTION` was triggered by a player using (right-clicking)
 /// a mod entity; `event_target_entity(ev)` returns the target `ai.EntityId` and `block_state_id` holds
 /// the entity's zero-based `MCNT` `def_id`.
 pub const EV_FLAG_ENTITY_INTERACT: u32 = 1u32 << 5u32
 /// `EventContext.flags` bit 6 on `HOOK_BLOCK_BREAK`: the breaking player's tool satisfies `Player.hasCorrectToolForDrops(state)`.
 pub const EV_FLAG_CAN_HARVEST: u32 = 1u32 << 6u32
+/// Bit shift of the 12-bit block `state_meta` inside `EventContext.flags` on block events (bits `8..=19`).
+pub const EV_STATE_META_SHIFT: u32 = 8u32
+/// Bitmask covering the 12-bit block `state_meta` inside `EventContext.flags` on block events (bits `8..=19`).
+pub const EV_STATE_META_MASK: u32 = 0x0FFFu32 << 8u32
+
+/// Returns `ev.meta_id` on a block event `EventContext` when `EV_FLAG_ITEM_META` is set and the
+/// handle is not `META_ID_INVALID`, or `META_ID_EMPTY` (`0`) otherwise.
+@budget(max_heap_allocs: 0)
+pub fn event_item_meta_id(ev: EventContext) -> u32 {
+    if (ev.flags & EV_FLAG_ITEM_META) != 0u32 && ev.meta_id != META_ID_INVALID {
+        ev.meta_id
+    } else {
+        META_ID_EMPTY
+    }
+}
+
+/// Returns the 12-bit block `state_meta` (`0..=0x0FFF`) packed into `ev.flags` bits `8..=19`
+/// on block events (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`).
+@budget(max_heap_allocs: 0)
+pub fn event_state_meta(ev: EventContext) -> u32 {
+    (ev.flags & EV_STATE_META_MASK) >> EV_STATE_META_SHIFT
+}
 
 /// Returns `true` when `EV_FLAG_CAN_HARVEST` is set on a `HOOK_BLOCK_BREAK` `EventContext`.
 @budget(max_heap_allocs: 0)

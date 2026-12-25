@@ -29,16 +29,16 @@ priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const CFG_MRHI_ARENA_REGION: str = "mrhi.arena_region"
 priv const CFG_UI_CLIPBOARD: str = "ui.clipboard"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
-// EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
-priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
+// EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode block and item events.
+priv const RT_EV_FLAG_CREATIVE: u32 = marrow.EV_FLAG_CREATIVE
 // EventContext.flags / HF_INTERACT_FLAGS bit 3 for committed, non-cancellable EV_BLOCK_BREAK.
-priv const RT_EV_FLAG_COMMITTED: u32 = 8u32
+priv const RT_EV_FLAG_COMMITTED: u32 = marrow.EV_FLAG_COMMITTED
 // EventContext.flags / HF_INTERACT_FLAGS bit 6 for Player.hasCorrectToolForDrops on EV_BLOCK_BREAK.
-priv const RT_EV_FLAG_CAN_HARVEST: u32 = 64u32
+priv const RT_EV_FLAG_CAN_HARVEST: u32 = marrow.EV_FLAG_CAN_HARVEST
 // EventContext.flags / HF_INTERACT_FLAGS bits forwarded strictly on EV_BLOCK_BREAK (creative | committed | can_harvest).
 priv const RT_EV_FLAG_BREAK_EXTRA_MASK: u32 = RT_EV_FLAG_CREATIVE | RT_EV_FLAG_COMMITTED | RT_EV_FLAG_CAN_HARVEST
 // EventContext.flags bit 4 marking meta_id as a 32-bit item component ID from HF_COMBAT_LOOT_DROPS.
-priv const RT_EV_FLAG_ITEM_META: u32 = 16u32
+priv const RT_EV_FLAG_ITEM_META: u32 = marrow.EV_FLAG_ITEM_META
 priv const CFG_VESSEL_MMDL2_REGION: str = "vessel.mmdl2_region"
 // EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_MOD_CREATIVE: u16 = 32u16
@@ -2540,15 +2540,22 @@ priv fn rt_decode_server_event(
         // collides with sorted MCNT index 0 because Java adapters start defId at 0).
         ctx.block_state_id = ev.c & 0x000F_FFFFu32
         let state_meta_12: u32 = (ev.c >> 20u32) & 0x0FFFu32
-        ctx.flags = ctx.flags | (state_meta_12 << 8u32)
+        ctx.flags = ctx.flags | (state_meta_12 << marrow.EV_STATE_META_SHIFT)
+        // Keep state_meta_12 strictly in ctx.flags bits 8..=19 so bare block items report
+        // meta_id == 0 instead of colliding with low interned MCP1 handles (#911).
         if frame_bytes.len() >= wire.HF_COMBAT_LOOT_DROPS + 4u64
             && frame_bytes[wire.HF_COMBAT_LOOT_DROP_COUNT] != 0u8
             && wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64) == pos64
         {
-            ctx.meta_id = wire.get_u32_le(frame_bytes, wire.HF_COMBAT_LOOT_DROPS)
-            ctx.flags = ctx.flags | RT_EV_FLAG_ITEM_META
+            let staged_meta: u32 = wire.get_u32_le(frame_bytes, wire.HF_COMBAT_LOOT_DROPS)
+            if staged_meta != marrow.META_ID_EMPTY && staged_meta != marrow.META_ID_INVALID {
+                ctx.meta_id = staged_meta
+                ctx.flags = ctx.flags | RT_EV_FLAG_ITEM_META
+            } else {
+                ctx.meta_id = marrow.META_ID_EMPTY
+            }
         } else {
-            ctx.meta_id = state_meta_12
+            ctx.meta_id = marrow.META_ID_EMPTY
         }
         let wire_def_id: u32 = ctx.block_state_id
         ctx.block_hash = rt_resolve_block_hash(clot_addrs, clot_lens, clot_gens, wire_def_id)
