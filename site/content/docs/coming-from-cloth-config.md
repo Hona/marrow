@@ -14,10 +14,10 @@ Cloth Config splits settings across Java annotations (`@Config`), reflection (`A
 | @Config / AutoConfig | `content.CfgSchema` + `CfgField` + `CfgStore` | Explicit declaration order with `Bool`, `Int`, `Float`, `Str`, and `Enum` bounds. Zero reflection. |
 | ModConfigSpec (TOML / JSON5) | `bcfg.BcfgDoc`, `bcfg.parse`, `bcfg.parse_strict`, `bcfg.parse_bytes`, `bcfg.encode` | Tier-1 pure Blood (`caps: []`). UTF-8 BOM safe, LF/CRLF, `key = value`, optional `[section]` flattened to `section.key`, `#`/`//`/`;` comments. Zero panics on malformed lines. |
 | Schema-backed file codec | `content.encode_bcfg` / `content.decode_bcfg` | Clamps numeric ranges and falls back cleanly to `def_str` on missing or invalid entries. |
-| ModConfig.Type (CLIENT / COMMON / SERVER) | `content.CfgScope` (`.Client`, `.Common`, `.Server`) | Same three scopes, enforced directly by the sync codec. |
+| ModConfig.Type (CLIENT / COMMON / SERVER) | `content.CfgScope` (`.Client`, `.Common`, `.Server`) + `marrow.blood` `client_config` | `CfgScope` governs `BCFS` sync packets. `client_config: [...]` keeps player-owned `Save.cfg_get`/`cfg_set` keys in `config/<mod_id>.bcfg` across remote servers for locally installed mods (and blocks `MCS1` server overrides). |
 | Custom server sync packet | `content.encode_sync_packet` / `content.decode_sync_packet` (`BCFS`) | Magic `0x42434653` (`BCFS`). Serializes only `.Server` fields; the decoder refuses to overwrite `.Client`, `.Common`, or unknown keys. |
 | ConfigBuilder / Mod Menu | `kit_studio` (`drawer`, `checkbox`, `bevel_button`, `search_field`) or `kit_vanilla` + `marrow.Ui` | Pixel-native settings panels in the same UI stack as the rest of your mod. No extra Mod Menu shim. |
-| Host runtime lookup | `marrow.Save.cfg_get`, `marrow.Save.cfg_set` (SDK v3) | Read and store string config values directly through `marrow.Save` without requesting `.Fs` (parse typed values via `content.CfgStore` or `bcfg`). |
+| Host runtime lookup | `marrow.Save.cfg_get`, `marrow.Save.cfg_set` (SDK v3) | Read and store string config values without `.Fs`. On remote servers, server-pack mods use `.marrow/servers/<key>/config/<mod_id>.bcfg`, except `client_config` keys of locally installed mods, which stay in `config/<mod_id>.bcfg`. |
 | Live edit / reload | `POST /config` + `marrow dev` | `POST /config` queues up to `256` validated `{"key":"...","value":"..."}` updates live (auth-protected). `marrow dev` watches `*.blood`, rebuilds, and hot-reloads via `/act`. |
 
 ## 2. Declaring a typed schema and scopes {#cfg-schema}

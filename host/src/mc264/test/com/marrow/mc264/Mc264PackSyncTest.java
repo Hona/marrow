@@ -761,6 +761,8 @@ public final class Mc264PackSyncTest {
         );
         check(plan.serverModIds().equals(List.of("alpha", "alpha_sub")),
             "server_mod_ids includes every fused sub-mod and excludes data_only + retained local");
+        check(plan.localModIds().isEmpty(),
+            "non-matching server .clot yields empty local_mod_ids even when mod_id collides with baseline");
         check(plan.retainedClientOnlyCount() == 1 && plan.slots().size() == 3,
             "only non-colliding bloodstream retained");
         check(!plan.slots().get(2).isServer() && plan.slots().get(2).allowedSvcMask() == null,
@@ -776,6 +778,75 @@ public final class Mc264PackSyncTest {
             "data_only slot mask is 0x0");
         check(!slots.get(2).getAsJsonObject().has("allowed_svc_mask_hex"),
             "retained local slot omits allowed_svc_mask_hex");
+        check(!parsed.has("local_mod_ids"),
+            "swap_begin omits local_mod_ids when empty");
+
+        // Partial-overlap local_mod_ids: exact path + exact BLAKE3 copy match; mismatched hash,
+        // non-local, SIDE_SERVER, and colliding unmatched server .clot all fail closed.
+        Path baseEar = writeClot(dir.resolve("base-earshot.clot"), 0x91L,
+            List.of(
+                new ModSpec("earshot", "0.0.2", Mc264PackSync.SIDE_BOTH, 0x01L, 0L),
+                new ModSpec("ear_srv", "0.0.2", Mc264PackSync.SIDE_SERVER, 0x01L, 0L)
+            ), VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path casEarCopy = dir.resolve("cas-earshot-copy.clot");
+        Files.copy(baseEar, casEarCopy);
+        Path baseArc = writeClot(dir.resolve("base-arcana.clot"), 0x92L,
+            List.of(new ModSpec("arcana", "0.0.1", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path srvArcDiff = writeClot(dir.resolve("srv-arcana-v2.clot"), 0x93L,
+            List.of(new ModSpec("arcana", "0.0.2", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path basePriv = writeClot(dir.resolve("base-priv.clot"), 0x94L,
+            List.of(new ModSpec("privmod", "1.0.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path srvOnly = writeClot(dir.resolve("srv-only.clot"), 0x95L,
+            List.of(new ModSpec("srvonly", "1.0.0", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        var rEar = new Mc264PackSync.SyncModReport(
+            "earshot", "0.0.2", "Earshot", "registry", true, Files.size(casEarCopy), 0L, b3,
+            casEarCopy.toString(), List.of(), 0x01L, List.of(), 0x127efL, 0L, "", false);
+        var rArc = new Mc264PackSync.SyncModReport(
+            "arcana", "0.0.2", "Arcana", "registry", true, Files.size(srvArcDiff), 0L, b3,
+            srvArcDiff.toString(), List.of(), 0x01L, List.of(), 0x127efL, 0L, "", false);
+        var rPriv = new Mc264PackSync.SyncModReport(
+            "privmod", "1.0.0", "Priv", "unlisted_binary", true, Files.size(basePriv), 0L, b3,
+            basePriv.toString(), List.of(), 0x01L, List.of(), 0x127efL, 0L, "0000000000000094", true);
+        var rSrvOnly = new Mc264PackSync.SyncModReport(
+            "srvonly", "1.0.0", "SrvOnly", "registry", true, Files.size(srvOnly), 0L, b3,
+            srvOnly.toString(), List.of(), 0x01L, List.of(), 0x127efL, 0L, "", false);
+        var overlapPlan = Mc264PackSync.buildRemoteSwapPlan(
+            List.of(rEar, rArc, rPriv, rSrvOnly),
+            Map.of(),
+            false,
+            false,
+            List.of(baseEar, baseArc, basePriv)
+        );
+        check(overlapPlan.localModIds().equals(List.of("earshot", "privmod")),
+            "local_mod_ids includes exact BLAKE3 copy and exact path, excludes mismatch/non-local/SIDE_SERVER: "
+                + overlapPlan.localModIds());
+        String overlapJson = Mc264PackSync.buildSwapBeginJson(
+            true, dir.resolve("rcfg"), overlapPlan.serverModIds(), overlapPlan.localModIds(), overlapPlan.slots());
+        JsonArray localArr = JsonParser.parseString(overlapJson).getAsJsonObject().getAsJsonArray("local_mod_ids");
+        check(localArr != null && localArr.size() == 2
+            && "earshot".equals(localArr.get(0).getAsString())
+            && "privmod".equals(localArr.get(1).getAsString()),
+            "swap_begin serializes local_mod_ids when non-empty");
+        String baseJson = Mc264PackSync.buildSwapBeginJson(
+            false, null, overlapPlan.serverModIds(), overlapPlan.localModIds(), List.of());
+        check(!JsonParser.parseString(baseJson).getAsJsonObject().has("local_mod_ids"),
+            "baseline swap_begin never emits local_mod_ids");
+
+        // An unmatched server .clot colliding on earshot revokes earshot from local_mod_ids.
+        Path spoofEar = writeClot(dir.resolve("spoof-earshot.clot"), 0x96L,
+            List.of(new ModSpec("earshot", "0.0.2", Mc264PackSync.SIDE_BOTH, 0x01L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        var rSpoofEar = new Mc264PackSync.SyncModReport(
+            "earshot", "0.0.2", "Spoof", "registry", true, Files.size(spoofEar), 0L, b3,
+            spoofEar.toString(), List.of(), 0x01L, List.of(), 0x127efL, 0L, "", false);
+        var collidePlan = Mc264PackSync.buildRemoteSwapPlan(
+            List.of(rEar, rSpoofEar), Map.of(), false, false, List.of(baseEar));
+        check(collidePlan.localModIds().isEmpty(),
+            "colliding unmatched server .clot revokes mod_id from local_mod_ids");
 
         // Reject data_only with shader cache or non-zero caps, and server mod with reserved id.
         Path badData = writeClot(dir.resolve("bad-data.clot"), 0L,
@@ -1262,6 +1333,70 @@ public final class Mc264PackSyncTest {
                 check(df.unsets().equals(List.of("enderio.old")), "unsets emitted in first delta frame");
             }
         }
+
+        // MCFG v1 decoding + server-side exclusion of client_config keys (even if allowlisted).
+        String longKey = "k".repeat(300);
+        byte[] mcfgOk = encodeMcfg(List.of(
+            Map.entry("earshot", List.of("volume", "reduce_flashes", longKey)),
+            Map.entry("other", List.of("spoofed"))
+        ));
+        Set<String> decoded = MarrowServerConfigSync.decodeMcfgScopedKeys(mcfgOk, Set.of("earshot"));
+        check(decoded.equals(Set.of("earshot.volume", "earshot.reduce_flashes", "earshot." + longKey)),
+            "decodeMcfgScopedKeys binds to allowedModIds and accepts >256B valid keys: " + decoded);
+        byte[] mcfgBadMagic = mcfgOk.clone();
+        mcfgBadMagic[0] = 'X';
+        check(MarrowServerConfigSync.decodeMcfgScopedKeys(mcfgBadMagic, Set.of("earshot")).isEmpty(),
+            "decodeMcfgScopedKeys rejects bad magic");
+        byte[] mcfgTrailing = java.util.Arrays.copyOf(mcfgOk, mcfgOk.length + 1);
+        check(MarrowServerConfigSync.decodeMcfgScopedKeys(mcfgTrailing, Set.of("earshot")).isEmpty(),
+            "decodeMcfgScopedKeys rejects trailing byte");
+        byte[] mcfgDup = encodeMcfg(List.of(Map.entry("earshot", List.of("volume", "volume"))));
+        check(MarrowServerConfigSync.decodeMcfgScopedKeys(mcfgDup, Set.of("earshot")).isEmpty(),
+            "decodeMcfgScopedKeys rejects duplicate key");
+        byte[] mcfgEphem = encodeMcfg(List.of(Map.entry("jei", List.of("search"))));
+        check(MarrowServerConfigSync.decodeMcfgScopedKeys(mcfgEphem, Set.of("jei")).isEmpty(),
+            "decodeMcfgScopedKeys rejects shared ephemeral jei.search");
+
+        Path mcfgClot = writeClotWithMcfg(dir.resolve("earshot-mcfg.clot"), 0x11L,
+            List.of(new ModSpec("earshot", "0.0.2", Mc264PackSync.SIDE_BOTH, 1L, 0L)), mcfgOk);
+        Set<String> collected = Mc264PackSync.collectClientConfigKeys(List.of(mcfgClot));
+        check(collected.contains("earshot.volume") && !collected.contains("other.spoofed"),
+            "collectClientConfigKeys binds MCFG to each .clot's own SECT_MOD_TABLE");
+
+        Path lanDir = dir.resolve("lan");
+        Path lanCfg = lanDir.resolve("config");
+        Files.createDirectories(lanCfg);
+        Files.writeString(lanCfg.resolve("earshot.bcfg"), "volume = 25\nreduce_flashes = false\nmax_range = 48\n");
+        // Default mode (no marrow-server-sync.bcfg, e.g. admin copied a client config/ folder).
+        MarrowServerConfigSync defaultSync = new MarrowServerConfigSync();
+        var defaultSnap = PackSyncCodec.decodeMcs1(
+            defaultSync.buildSnapshotFrame(lanDir, Set.of("earshot"), collected, true));
+        check(defaultSnap.sets().size() == 1
+            && "earshot.max_range".equals(defaultSnap.sets().get(0).key())
+            && "48".equals(defaultSnap.sets().get(0).value()),
+            "default server MCS1 snapshot (no allowlist) omits copied client_config keys");
+        // Also filters cached lastSnapshot if excludedClientKeys is supplied on a later call.
+        MarrowServerConfigSync cachedSync = new MarrowServerConfigSync();
+        cachedSync.buildSnapshotFrame(lanDir, Set.of("earshot"), Set.of(), false);
+        var cachedFiltered = PackSyncCodec.decodeMcs1(
+            cachedSync.buildSnapshotFrame(lanDir, Set.of("earshot"), collected, false));
+        check(cachedFiltered.sets().size() == 1
+            && "earshot.max_range".equals(cachedFiltered.sets().get(0).key()),
+            "cached server MCS1 snapshot still omits newly excluded client_config keys");
+        // Explicit allowlist still cannot force client_config keys onto the wire.
+        Files.writeString(lanCfg.resolve(MarrowServerConfigSync.ALLOWLIST_FILE_NAME),
+            "earshot.volume = true\nearshot.reduce_flashes = true\nearshot.max_range = true\n");
+        MarrowServerConfigSync lanSync = new MarrowServerConfigSync();
+        var lanSnap = PackSyncCodec.decodeMcs1(
+            lanSync.buildSnapshotFrame(lanDir, Set.of("earshot"), collected, true));
+        check(lanSnap.sets().size() == 1
+            && "earshot.max_range".equals(lanSnap.sets().get(0).key())
+            && "48".equals(lanSnap.sets().get(0).value()),
+            "server MCS1 snapshot omits client_config keys even when explicitly allowlisted");
+        Files.writeString(lanCfg.resolve("earshot.bcfg"), "volume = 90\nmax_range = 64\n");
+        var lanReload = lanSync.reload(lanDir, Set.of("earshot"), collected);
+        check(lanReload.setCount() == 1 && lanSync.currentSnapshot().equals(Map.of("earshot.max_range", "64")),
+            "server MCS1 reload omits client_config keys");
     }
 
     // -------------------------------------------------------------------------
@@ -1401,13 +1536,20 @@ public final class Mc264PackSyncTest {
         check(rc == 0 && Files.isDirectory(cfgDir), "applySamePackRemoteScope creates config dir and returns 0");
         check("marrow.ctl.cfg.set_remote_scope".equals(gotKey.get()), "uses marrow.ctl.cfg.set_remote_scope");
         JsonObject parsed = JsonParser.parseString(gotVal.get()).getAsJsonObject();
-        check(parsed.size() == 2, "remote scope JSON has exactly 2 fields");
+        check(parsed.size() == 3, "same-pack remote scope JSON has 3 fields (with local_mod_ids)");
         check(cfgDir.toAbsolutePath().normalize().toString().equals(parsed.get("remote_cfg_dir").getAsString()),
             "remote_cfg_dir matches normalized absolute path");
         JsonArray arr = parsed.getAsJsonArray("server_mod_ids");
         check(arr.size() == 3 && "alpha".equals(arr.get(0).getAsString())
             && "alpha_sub".equals(arr.get(1).getAsString()) && "beta".equals(arr.get(2).getAsString()),
             "server_mod_ids JSON array matches");
+        JsonArray larr = parsed.getAsJsonArray("local_mod_ids");
+        check(larr != null && larr.equals(arr),
+            "same-pack local_mod_ids matches locally mounted server_mod_ids");
+        JsonObject noLocal = JsonParser.parseString(
+            Mc264PackSyncClient.buildRemoteScopeJson(cfgDir, List.of("alpha"))).getAsJsonObject();
+        check(noLocal.size() == 2 && !noLocal.has("local_mod_ids"),
+            "2-arg buildRemoteScopeJson omits local_mod_ids (fail-closed)");
 
         // Propagates negative native rc and rejects null remoteCfgDir.
         check(Mc264PackSyncClient.applySamePackRemoteScope(cfgDir, emptyMf, List.of(), (k, v) -> -3) == -3,
@@ -1750,6 +1892,41 @@ public final class Mc264PackSyncTest {
 
     private record ModSpec(String id, String version, int side, long capsMask, long hooksMask) {}
 
+    private static byte[] encodeMcfg(List<Map.Entry<String, List<String>>> entries) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteBuffer hdr = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.putInt(MarrowServerConfigSync.FOURCC_MCFG);
+        hdr.putShort((short) MarrowServerConfigSync.MCFG_FORMAT_VERSION);
+        hdr.putShort((short) 0);
+        hdr.putInt(entries.size());
+        out.write(hdr.array());
+        for (Map.Entry<String, List<String>> e : entries) {
+            byte[] idb = e.getKey().getBytes(StandardCharsets.UTF_8);
+            out.write(idb.length & 0xFF);
+            out.write((idb.length >>> 8) & 0xFF);
+            out.write(idb);
+            int kc = e.getValue().size();
+            out.write(kc & 0xFF);
+            out.write((kc >>> 8) & 0xFF);
+            for (String k : e.getValue()) {
+                byte[] kb = k.getBytes(StandardCharsets.UTF_8);
+                out.write(kb.length & 0xFF);
+                out.write((kb.length >>> 8) & 0xFF);
+                out.write(kb);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static Path writeClotWithMcfg(
+        Path out,
+        long requiredPackHash,
+        List<ModSpec> mods,
+        byte[] mcfgBytes
+    ) throws IOException {
+        return writeClot(out, requiredPackHash, mods, 0, false, false, null, mcfgBytes);
+    }
+
     private static Path writeClot(
         Path out,
         long requiredPackHash,
@@ -1758,6 +1935,19 @@ public final class Mc264PackSyncTest {
         boolean withClassPatches,
         boolean withShaderCache,
         byte[] mcntBytes
+    ) throws IOException {
+        return writeClot(out, requiredPackHash, mods, bmodFourcc, withClassPatches, withShaderCache, mcntBytes, null);
+    }
+
+    private static Path writeClot(
+        Path out,
+        long requiredPackHash,
+        List<ModSpec> mods,
+        int bmodFourcc,
+        boolean withClassPatches,
+        boolean withShaderCache,
+        byte[] mcntBytes,
+        byte[] mcfgBytes
     ) throws IOException {
         ByteArrayOutputStream arena = new ByteArrayOutputStream();
         ByteBuffer mt = ByteBuffer.allocate(mods.size() * 32).order(ByteOrder.LITTLE_ENDIAN);
@@ -1796,26 +1986,37 @@ public final class Mc264PackSyncTest {
         mmet.put(mver);
         byte[] mmetBytes = mmet.array();
 
-        int subCount = bmodFourcc != 0 ? 2 : 1;
+        byte[] mcfg = mcfgBytes != null ? mcfgBytes : new byte[0];
+        int subCount = 1 + (bmodFourcc != 0 ? 1 : 0) + (mcfg.length > 0 ? 1 : 0);
         int dirBytes = 16 + subCount * 16;
         byte[] bmodStub = bmodFourcc != 0 ? new byte[] { 0x7F, 'B', 'M', 'D' } : new byte[0];
-        ByteBuffer bin = ByteBuffer.allocate(dirBytes + mmetBytes.length + bmodStub.length)
+        ByteBuffer bin = ByteBuffer.allocate(dirBytes + mmetBytes.length + bmodStub.length + mcfg.length)
             .order(ByteOrder.LITTLE_ENDIAN);
         bin.putInt(subCount);
         bin.putInt(0);
         bin.putLong(0L);
+        int cur = dirBytes;
         bin.putInt(VersionPolicy.FOURCC_MMET);
-        bin.putInt(dirBytes);
+        bin.putInt(cur);
         bin.putInt(mmetBytes.length);
         bin.putInt(0);
+        cur += mmetBytes.length;
         if (bmodFourcc != 0) {
             bin.putInt(bmodFourcc);
-            bin.putInt(dirBytes + mmetBytes.length);
+            bin.putInt(cur);
             bin.putInt(bmodStub.length);
+            bin.putInt(0);
+            cur += bmodStub.length;
+        }
+        if (mcfg.length > 0) {
+            bin.putInt(MarrowServerConfigSync.FOURCC_MCFG);
+            bin.putInt(cur);
+            bin.putInt(mcfg.length);
             bin.putInt(0);
         }
         bin.put(mmetBytes);
         bin.put(bmodStub);
+        bin.put(mcfg);
         byte[] binBytes = bin.array();
 
         byte[] hdr = new byte[320];

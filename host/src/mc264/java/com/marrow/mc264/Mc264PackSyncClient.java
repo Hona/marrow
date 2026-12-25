@@ -1191,7 +1191,8 @@ public final class Mc264PackSyncClient {
             return;
         }
 
-        String beginJson = Mc264PackSync.buildSwapBeginJson(true, remoteCfgDir, plan.serverModIds(), plan.slots());
+        String beginJson = Mc264PackSync.buildSwapBeginJson(
+            true, remoteCfgDir, plan.serverModIds(), plan.localModIds(), plan.slots());
         Mc264PackSync.SwapStatus preStatus = querySwapStatus();
         int preMappedClots = runtime.countMappedNativeClotSlots();
 
@@ -1574,8 +1575,20 @@ public final class Mc264PackSyncClient {
         return List.copyOf(out);
     }
 
-    /** Serializes a {@value #CTL_CFG_SET_REMOTE_SCOPE} UTF-8 JSON payload. */
+    /** Serializes a {@value #CTL_CFG_SET_REMOTE_SCOPE} UTF-8 JSON payload without {@code local_mod_ids}. */
     static String buildRemoteScopeJson(Path remoteCfgDir, Collection<String> serverModIds) {
+        return buildRemoteScopeJson(remoteCfgDir, serverModIds, List.of());
+    }
+
+    /**
+     * Serializes a {@value #CTL_CFG_SET_REMOTE_SCOPE} UTF-8 JSON payload, including
+     * {@code local_mod_ids} when non-empty.
+     */
+    static String buildRemoteScopeJson(
+        Path remoteCfgDir,
+        Collection<String> serverModIds,
+        Collection<String> localModIds
+    ) {
         if (remoteCfgDir == null) {
             throw new IllegalArgumentException("remoteCfgDir is required");
         }
@@ -1583,17 +1596,12 @@ public final class Mc264PackSyncClient {
         if (dirStr.isEmpty() || dirStr.indexOf('\0') >= 0) {
             throw new IllegalArgumentException("Invalid remoteCfgDir");
         }
-        StringBuilder sb = new StringBuilder(64 + dirStr.length());
+        StringBuilder sb = new StringBuilder(96 + dirStr.length());
         sb.append("{\"server_mod_ids\":[");
-        if (serverModIds != null) {
-            boolean first = true;
-            for (String id : serverModIds) {
-                if (!first) {
-                    sb.append(',');
-                }
-                first = false;
-                HostCoreRuntime.appendJsonString(sb, id);
-            }
+        appendJsonIdList(sb, serverModIds);
+        if (localModIds != null && !localModIds.isEmpty()) {
+            sb.append("],\"local_mod_ids\":[");
+            appendJsonIdList(sb, localModIds);
         }
         sb.append("],\"remote_cfg_dir\":");
         HostCoreRuntime.appendJsonString(sb, dirStr);
@@ -1601,9 +1609,26 @@ public final class Mc264PackSyncClient {
         return sb.toString();
     }
 
+    private static void appendJsonIdList(StringBuilder sb, Collection<String> ids) {
+        if (ids == null) {
+            return;
+        }
+        boolean first = true;
+        for (String id : ids) {
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            HostCoreRuntime.appendJsonString(sb, id);
+        }
+    }
+
     /**
-     * Creates {@code remoteCfgDir}, computes the same-pack {@code server_mod_ids}, and sends
-     * {@value #CTL_CFG_SET_REMOTE_SCOPE} before {@code READY}.
+     * Creates {@code remoteCfgDir}, computes the same-pack {@code server_mod_ids} from the
+     * player's locally mounted baseline {@code .clot}s (marking them as {@code local_mod_ids} so
+     * declared {@code client_config} keys stay in {@code config/<mod_id>.bcfg}), and sends
+     * {@value #CTL_CFG_SET_REMOTE_SCOPE} before {@code READY}. Only call while
+     * {@code !swappedFromBaseline}.
      */
     static int applySamePackRemoteScope(
         Path remoteCfgDir,
@@ -1615,7 +1640,7 @@ public final class Mc264PackSyncClient {
         List<String> serverModIds = collectSamePackServerModIds(manifest, mountedClots);
         Path normalized = remoteCfgDir.toAbsolutePath().normalize();
         Files.createDirectories(normalized);
-        String json = buildRemoteScopeJson(normalized, serverModIds);
+        String json = buildRemoteScopeJson(normalized, serverModIds, serverModIds);
         return setControl.applyAsInt(CTL_CFG_SET_REMOTE_SCOPE, json);
     }
 

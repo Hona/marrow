@@ -34,6 +34,10 @@ pub const MCAT_FORMAT_VERSION: u16 = 1u16
 pub const FOURCC_MCMD: u32 = 0x444D_434Du32
 /// Format version of the `MCMD` subtable (`1`).
 pub const MCMD_FORMAT_VERSION: u16 = 1u16
+/// Little-endian FourCC for the declarative player-owned `client_config` subtable in `SECT_BIN_TABLES` (`"MCFG"`).
+pub const FOURCC_MCFG: u32 = 0x4746_434Du32
+/// Format version of the `MCFG` subtable (`1`).
+pub const MCFG_FORMAT_VERSION: u16 = 1u16
 
 // ---------------------------------------------------------------------------
 // Additive network channel wire constants (MPS1 / MCS1 / MXR1)

@@ -9,7 +9,10 @@ pub const CFG_SYNC_VERSION: u16 = 1u16
 /// Synchronization and ownership scope for a configuration field.
 @derive(Copy, Eq)
 pub enum CfgScope {
-    /// Client-only preference; never serialized in server sync packets.
+    /// Client-only preference; never serialized in `BCFS` server sync packets.
+    /// To also keep a `Save.cfg_get`/`cfg_set` key in `config/<mod_id>.bcfg` across remote
+    /// servers when a `side: .Both` mod is installed locally, list it in `marrow.blood`
+    /// `client_config: [...]`.
     Client
     /// Common configuration shared by both sides locally; not pushed in server sync packets.
     Common

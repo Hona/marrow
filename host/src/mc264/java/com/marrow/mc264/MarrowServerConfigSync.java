@@ -51,6 +51,20 @@ public final class MarrowServerConfigSync {
     public static final int MAX_KEY_DEPTH = 64;
     public static final int MAX_ENTRIES_PER_MOD = 1_024;
     public static final int MAX_ALLOWLIST_RULES = 4_096;
+    /** Little-endian FourCC {@code "MCFG"} for the {@code client_config} subtable in {@code SECT_BIN_TABLES}. */
+    public static final int FOURCC_MCFG = 0x4746_434D;
+    /** Supported {@code MCFG} subtable format version (mirrors {@code wire.MCFG_FORMAT_VERSION}). */
+    public static final int MCFG_FORMAT_VERSION = 1;
+    /** Fixed header size in bytes of an {@code MCFG} v1 subtable. */
+    public static final int MCFG_HEADER_BYTES = 12;
+    /** Maximum accepted {@code MCFG} v1 subtable payload size (1 MiB). */
+    public static final int MCFG_MAX_BYTES = 1_048_576;
+    /** Maximum distinct mods in one {@code MCFG} v1 subtable. */
+    public static final int MCFG_MAX_MODS = 1_024;
+    /** Maximum total keys across one {@code MCFG} v1 subtable. */
+    public static final int MCFG_MAX_TOTAL_KEYS = 8_192;
+    /** Maximum UTF-8 byte length of an unprefixed {@code client_config} key in {@code MCFG} v1. */
+    public static final int MCFG_MAX_KEY_BYTES = 1_024;
 
     private static final Set<String> DENIED_MOD_IDS = Set.of(
         "marrow", "ui", "shader", "hud", "agent", "bloodstream", "vessel",
@@ -185,6 +199,24 @@ public final class MarrowServerConfigSync {
         Set<String> serverModIds,
         Predicate<ServerPlayer> isLocalPlayer
     ) {
+        Set<String> excluded = runtime != null
+            ? Mc264PackSync.collectClientConfigKeys(runtime.mountedClotPaths())
+            : Set.of();
+        return reloadAndBroadcast(server, runtime, serverModIds, excluded, isLocalPlayer);
+    }
+
+    /**
+     * Reloads local runtime configs, recomputes the synced overlay excluding declared
+     * {@code client_config} keys ({@code <mod_id>.<subkey>}), and broadcasts {@code DELTA}
+     * frames to remote players (skipping any player matching {@code isLocalPlayer}).
+     */
+    public ReloadResult reloadAndBroadcast(
+        MinecraftServer server,
+        HostCoreRuntime runtime,
+        Set<String> serverModIds,
+        Set<String> excludedClientKeys,
+        Predicate<ServerPlayer> isLocalPlayer
+    ) {
         Objects.requireNonNull(server, "server");
         int localReloaded = 0;
         if (runtime != null && runtime.isInitialized() && !runtime.isShutdown()) {
@@ -199,7 +231,7 @@ public final class MarrowServerConfigSync {
         if (serverDir == null && runtime != null) {
             serverDir = runtime.gameDir();
         }
-        ReloadResult diff = reload(serverDir, serverModIds, localReloaded);
+        ReloadResult diff = reload(serverDir, serverModIds, excludedClientKeys, localReloaded);
         if (diff.deltaFrames().isEmpty()) {
             return diff;
         }
@@ -240,14 +272,31 @@ public final class MarrowServerConfigSync {
      * current synced server config overlay, loading from disk on first call.
      */
     public synchronized byte[] buildSnapshotFrame(Path serverDir, Set<String> serverModIds, boolean fireReload) {
+        return buildSnapshotFrame(serverDir, serverModIds, Set.of(), fireReload);
+    }
+
+    /**
+     * Returns an encoded {@code MCS1} {@code SNAPSHOT} frame ({@code <= 1 MiB}) reflecting the
+     * current synced server config overlay, excluding any scoped {@code client_config} keys in
+     * {@code excludedClientKeys} (even if explicitly listed in {@code marrow-server-sync.bcfg}).
+     */
+    public synchronized byte[] buildSnapshotFrame(
+        Path serverDir,
+        Set<String> serverModIds,
+        Set<String> excludedClientKeys,
+        boolean fireReload
+    ) {
         if (!loaded) {
             int[] skipped = new int[1];
-            this.lastSnapshot = readSyncedOverlay(serverDir, serverModIds, skipped);
+            this.lastSnapshot = readSyncedOverlay(serverDir, serverModIds, excludedClientKeys, skipped);
             this.generation = 1;
             this.loaded = true;
         }
         List<PackSyncCodec.Mcs1Entry> sets = new ArrayList<>(lastSnapshot.size());
         for (Map.Entry<String, String> e : lastSnapshot.entrySet()) {
+            if (excludedClientKeys != null && excludedClientKeys.contains(e.getKey())) {
+                continue;
+            }
             sets.add(new PackSyncCodec.Mcs1Entry(e.getKey(), e.getValue()));
         }
         int flags = fireReload ? PackSyncCodec.MCS1_CFG_FLAG_FIRE_RELOAD : 0;
@@ -262,12 +311,29 @@ public final class MarrowServerConfigSync {
 
     /** Re-reads synced config files from {@code serverDir} and computes bounded {@code DELTA} frames. */
     public synchronized ReloadResult reload(Path serverDir, Set<String> serverModIds) {
-        return reload(serverDir, serverModIds, 0);
+        return reload(serverDir, serverModIds, Set.of(), 0);
     }
 
-    private synchronized ReloadResult reload(Path serverDir, Set<String> serverModIds, int localReloaded) {
+    /**
+     * Re-reads synced config files from {@code serverDir}, excluding scoped {@code client_config}
+     * keys in {@code excludedClientKeys}, and computes bounded {@code DELTA} frames.
+     */
+    public synchronized ReloadResult reload(
+        Path serverDir,
+        Set<String> serverModIds,
+        Set<String> excludedClientKeys
+    ) {
+        return reload(serverDir, serverModIds, excludedClientKeys, 0);
+    }
+
+    private synchronized ReloadResult reload(
+        Path serverDir,
+        Set<String> serverModIds,
+        Set<String> excludedClientKeys,
+        int localReloaded
+    ) {
         int[] skipped = new int[1];
-        TreeMap<String, String> next = readSyncedOverlay(serverDir, serverModIds, skipped);
+        TreeMap<String, String> next = readSyncedOverlay(serverDir, serverModIds, excludedClientKeys, skipped);
         List<PackSyncCodec.Mcs1Entry> sets = new ArrayList<>();
         List<String> unsets = new ArrayList<>();
         for (Map.Entry<String, String> e : next.entrySet()) {
@@ -375,6 +441,7 @@ public final class MarrowServerConfigSync {
     private TreeMap<String, String> readSyncedOverlay(
         Path serverDir,
         Set<String> serverModIds,
+        Set<String> excludedClientKeys,
         int[] skippedOut
     ) {
         TreeMap<String, String> out = new TreeMap<>();
@@ -427,6 +494,9 @@ public final class MarrowServerConfigSync {
                     continue;
                 }
                 String scoped = modId + "." + subkey;
+                if (excludedClientKeys != null && excludedClientKeys.contains(scoped)) {
+                    continue;
+                }
                 if (!isOverlayEntryAllowed(sortedMods, scoped, val)) {
                     skippedOut[0]++;
                     continue;
@@ -684,13 +754,17 @@ public final class MarrowServerConfigSync {
         return !WINDOWS_RESERVED.contains(modId);
     }
 
-    /** Mirrors {@code is_valid_mod_cfg_key} in {@code packages/runtime/state.blood}. */
+    /** Mirrors {@code is_valid_mod_cfg_key} in {@code packages/runtime/state.blood} (capped to MCS1 key limit). */
     public static boolean isValidModCfgKey(String subkey) {
+        return isValidModCfgKeyBounded(subkey, PackSyncCodec.MCS1_CFG_MAX_KEY_BYTES);
+    }
+
+    private static boolean isValidModCfgKeyBounded(String subkey, int maxBytes) {
         if (subkey == null || subkey.isEmpty()) {
             return false;
         }
         byte[] raw = subkey.getBytes(StandardCharsets.UTF_8);
-        if (raw.length == 0 || raw.length > PackSyncCodec.MCS1_CFG_MAX_KEY_BYTES) {
+        if (raw.length == 0 || raw.length > maxBytes) {
             return false;
         }
         if (raw[0] == '.' || raw[raw.length - 1] == '.') {
@@ -749,6 +823,106 @@ public final class MarrowServerConfigSync {
     /** Mirrors {@code rt_is_ephemeral_mod_cfg_subkey} ({@code __*}). */
     public static boolean isEphemeralSubkey(String subkey) {
         return subkey != null && subkey.startsWith("__");
+    }
+
+    /**
+     * Strictly decodes an {@code MCFG} v1 {@code SECT_BIN_TABLES} payload and returns the scoped
+     * {@code <mod_id>.<subkey>} keys belonging to {@code allowedModIds} (the enclosing
+     * {@code .clot}'s own {@code SECT_MOD_TABLE}). Returns an empty set on any malformed payload
+     * (fail-closed, bounded, matching {@code manifest.decode_mcfg_v1}).
+     */
+    public static Set<String> decodeMcfgScopedKeys(byte[] raw, Set<String> allowedModIds) {
+        if (raw == null || raw.length < MCFG_HEADER_BYTES || raw.length > MCFG_MAX_BYTES) {
+            return Set.of();
+        }
+        if (allowedModIds == null || allowedModIds.isEmpty()) {
+            return Set.of();
+        }
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        if (bb.getInt() != FOURCC_MCFG) {
+            return Set.of();
+        }
+        int ver = bb.getShort() & 0xFFFF;
+        int rsv = bb.getShort() & 0xFFFF;
+        if (ver != MCFG_FORMAT_VERSION || rsv != 0) {
+            return Set.of();
+        }
+        long modCount = Integer.toUnsignedLong(bb.getInt());
+        if (modCount > MCFG_MAX_MODS || modCount * 8L > bb.remaining()) {
+            return Set.of();
+        }
+        var decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        HashSet<String> seenMods = new HashSet<>();
+        HashSet<String> out = new HashSet<>();
+        int totalKeys = 0;
+        for (int mi = 0; mi < (int) modCount; mi++) {
+            if (bb.remaining() < 2) {
+                return Set.of();
+            }
+            int idLen = bb.getShort() & 0xFFFF;
+            if (idLen == 0 || idLen > MAX_MOD_ID_BYTES || idLen > bb.remaining()) {
+                return Set.of();
+            }
+            int idPos = bb.position();
+            bb.position(idPos + idLen);
+            final String modId;
+            try {
+                decoder.reset();
+                modId = decoder.decode(ByteBuffer.wrap(raw, idPos, idLen)).toString();
+            } catch (CharacterCodingException e) {
+                return Set.of();
+            }
+            if (!isValidModCfgId(modId) || !seenMods.add(modId)) {
+                return Set.of();
+            }
+            if (bb.remaining() < 2) {
+                return Set.of();
+            }
+            int keyCount = bb.getShort() & 0xFFFF;
+            if (keyCount == 0 || keyCount > MAX_ENTRIES_PER_MOD
+                || keyCount > MCFG_MAX_TOTAL_KEYS - totalKeys
+                || keyCount * 3L > bb.remaining()) {
+                return Set.of();
+            }
+            boolean keepMod = allowedModIds.contains(modId) && !isDeniedOverlayModId(modId);
+            HashSet<String> seenKeys = new HashSet<>();
+            for (int ki = 0; ki < keyCount; ki++) {
+                if (bb.remaining() < 2) {
+                    return Set.of();
+                }
+                int kLen = bb.getShort() & 0xFFFF;
+                if (kLen == 0 || kLen > MCFG_MAX_KEY_BYTES || kLen > bb.remaining()) {
+                    return Set.of();
+                }
+                int kPos = bb.position();
+                bb.position(kPos + kLen);
+                final String key;
+                try {
+                    decoder.reset();
+                    key = decoder.decode(ByteBuffer.wrap(raw, kPos, kLen)).toString();
+                } catch (CharacterCodingException e) {
+                    return Set.of();
+                }
+                String scoped = modId + "." + key;
+                if (isEphemeralSubkey(key)
+                    || SHARED_EPHEMERAL_UI_KEYS.contains(key)
+                    || SHARED_EPHEMERAL_UI_KEYS.contains(scoped)
+                    || !isValidModCfgKeyBounded(key, MCFG_MAX_KEY_BYTES)
+                    || !seenKeys.add(key)) {
+                    return Set.of();
+                }
+                if (keepMod) {
+                    out.add(scoped);
+                }
+            }
+            totalKeys += keyCount;
+        }
+        if (bb.hasRemaining()) {
+            return Set.of();
+        }
+        return Set.copyOf(out);
     }
 
     /**

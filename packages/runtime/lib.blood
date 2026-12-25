@@ -1501,6 +1501,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
     agent.recompute_quarantined_count(mut core.agent.traps)
     sync_mod_tables(mut core, mut b)
     rt_sync_clot_mcat(core, mut b)
+    rt_sync_clot_mcfg(core, mut b)
     rt_tp_sync_from_loader(core.loader, mut b)
     rt_sb_sync_from_loader(core.loader, mut b)
     rt_rebuild_active_dyn_slots(mut core)
@@ -1950,6 +1951,7 @@ priv fn find_free_clot_bmod_base_slot(core: RuntimeCore, clot_slot: u32) -> u32 
         let b_sl7: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx7)
         if !core.pack_swap_staging {
             rt_sync_clot_mcat(core, mut b_sl7[0u64])
+            rt_sync_clot_mcfg(core, mut b_sl7[0u64])
         }
         let found: Option<u32> = loader_find_free_slot_run(core.loader, b_sl7[0u64], run_len)
         rt_box_put<HostBridge>(bh, move b_bx7)
@@ -2019,6 +2021,13 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
         return
     }
     sync_bridge_for_bmod_init(core)
+    let bh_pre: u64 = bridge_handle()
+    if bh_pre != 0u64 {
+        let b_bx_pre: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_pre)
+        let b_sl_pre: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_pre)
+        rt_sync_clot_mcfg(core, mut b_sl_pre[0u64])
+        rt_box_put<HostBridge>(bh_pre, move b_bx_pre)
+    }
     let _loaded_cfg: u32 = rt_load_all_mod_configs(core.game_dir)
     let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
     let prev_failed: u64 = core.loader.failed_mod_ids.len()

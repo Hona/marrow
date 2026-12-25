@@ -2566,3 +2566,480 @@ test "pack_swap_slot10_mtag_valid_and_corrupt_fail_closed" {
         }
     }
 }
+
+priv fn pst_build_clot_with_mcfg(
+    mods: [FusedSiblingEntry],
+    side: u8,
+    mmet: [u8],
+    bmod_tag: u32,
+    bmod_payload: [u8],
+    mcfg: [u8],
+) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let _idx: u32 = pack.ClotBuilder.add_mod(mut cb, mods[i].id, "1.0.0", side, mods[i].caps_mask, mods[i].hooks_mask)
+        i += 1u64
+    }
+    let has_mmet: bool = mmet.len() > 0u64
+    let has_bmod: bool = bmod_tag != 0u32 && bmod_payload.len() > 0u64
+    let has_mcfg: bool = mcfg.len() > 0u64
+    let count: u32 = (if has_mmet { 1u32 } else { 0u32 })
+        + (if has_bmod { 1u32 } else { 0u32 })
+        + (if has_mcfg { 1u32 } else { 0u32 })
+    let dir_end: u32 = 16u32 + count * 16u32
+    let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+    bt.push_u32_le(count)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    let cur: u32 = dir_end
+    if has_mmet {
+        bt.push_u32_le(wire.FOURCC_MMET)
+        bt.push_u32_le(cur)
+        bt.push_u32_le(mmet.len().to_u32())
+        bt.push_u32_le(0u32)
+        cur += mmet.len().to_u32()
+    }
+    if has_bmod {
+        bt.push_u32_le(bmod_tag)
+        bt.push_u32_le(cur)
+        bt.push_u32_le(bmod_payload.len().to_u32())
+        bt.push_u32_le(0u32)
+        cur += bmod_payload.len().to_u32()
+    }
+    if has_mcfg {
+        bt.push_u32_le(wire.FOURCC_MCFG)
+        bt.push_u32_le(cur)
+        bt.push_u32_le(mcfg.len().to_u32())
+        bt.push_u32_le(0u32)
+    }
+    if has_mmet { bt.push_bytes(mmet) }
+    if has_bmod { bt.push_bytes(bmod_payload) }
+    if has_mcfg { bt.push_bytes(mcfg) }
+    let bt_vec: Vec<u8> = std.bytes.Bytes.into_vec(move bt)
+    pack.ClotBuilder.set_bin_tables(mut cb, bt_vec.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn pst_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+test "cfg_overlay_client_config_same_pack_across_servers" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_ccfg_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let rcfg_a: str = path_join(gdir, ".marrow/servers/sa/config")
+        let rcfg_b: str = path_join(gdir, ".marrow/servers/sb/config")
+        let rcfg_c: str = path_join(gdir, ".marrow/servers/sc/config")
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(out_addr)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        pst_make_dir(path_join(gdir, "config"))
+        pst_make_dir(rcfg_a)
+        pst_make_dir(rcfg_b)
+        pst_make_dir(rcfg_c)
+        let local_ear: str = path_join(gdir, "config/earshot.bcfg")
+        let local_push: str = path_join(gdir, "config/pushed.bcfg")
+        let push_seed: str = "volume = \"11\"\nreduce_flashes = \"true\"\nsp_secret = \"never\"\n"
+        pst_write_file(local_ear, "volume = \"40\"\nreduce_flashes = \"true\"\nmax_range = \"32\"\nsp_only = \"keep\"\n")
+        pst_write_file(local_push, push_seed)
+        // Server B has stale/tampered client_config keys (including `muted`, unset locally).
+        pst_write_file(path_join(rcfg_b, "earshot.bcfg"), "volume = \"999\"\nmuted = \"on\"\nmax_range = \"64\"\n")
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let ear_mcfg: Vec<u8> = manifest.encode_mcfg_v1([
+            manifest.McfgModEntry { mod_id: "earshot", keys: ["volume", "muted", "reduce_flashes", "key.talk"] },
+        ])
+        let push_mcfg: Vec<u8> = manifest.encode_mcfg_v1([
+            manifest.McfgModEntry { mod_id: "pushed", keys: ["volume", "reduce_flashes"] },
+        ])
+        let p_ear: str = path_join(gdir, "earshot.clot")
+        let p_push: str = path_join(gdir, "pushed.clot")
+        let ear_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "earshot", caps_mask: manifest.CAP_SAVE, hooks_mask: wire.HOOK_CONFIG_RELOAD }]
+        let push_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "pushed", caps_mask: manifest.CAP_SAVE, hooks_mask: 0u64 }]
+        pst_write_file(p_ear, pst_build_clot_with_mcfg(ear_mods, 2u8, mmet.view_of(), 0u32, "", ear_mcfg.view_of()).view_of())
+        pst_write_file(p_push, pst_build_clot_with_mcfg(push_mods, 2u8, mmet.view_of(), 0u32, "", push_mcfg.view_of()).view_of())
+
+        pst_reset_runtime(f_addr, gdir)
+        let bh: u64 = bridge_handle()
+        let empty: [u8; 0] = []
+        let no_unsets: [str; 0] = []
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            assert mount_clot_inner(mut c_sl[0u64], 0u32, p_ear) > 0i64
+            assert mount_clot_inner(mut c_sl[0u64], 1u32, p_push) > 0i64
+            sync_clot_mod_tables_locked(mut c_sl[0u64])
+
+            // 1. Validate local_mod_ids JSON parsing and fail-closed rejections.
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope",
+                "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":[\"pushed\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope",
+                "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":[],\"local_mod_ids\":[],\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope",
+                "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":\"earshot\",\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope",
+                "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":[\"../evil\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope",
+                "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":[\"marrow\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}") == CTL_ERR_DENIED
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope",
+                "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":[\"bloodstream\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}") == CTL_ERR_DENIED
+
+            // 2. SP loads local configs and stages an unflushed dirty edit before joining Server A.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                let _n: u32 = load_all_mod_configs(gdir, mut b_sl[0u64])
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "volume", "45")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 3. First join to Server A (no rcfg_a/earshot.bcfg yet). `earshot` is local; `pushed` is not.
+            let j_a: str = "{\"server_mod_ids\":[\"earshot\",\"pushed\"],\"local_mod_ids\":[\"earshot\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_a)}}"
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_a) == CTL_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                // Eagerly available on first read before any frame.
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "45"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.reduce_flashes", "fb") == "true"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.muted", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.max_range", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.sp_only", "fb") == "fb"
+                // Non-local server-pushed mod cannot read local config/pushed.bcfg even for MCFG keys.
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.volume", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.reduce_flashes", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.sp_secret", "fb") == "fb"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 4. MCS1 SNAPSHOT and DELTA skip declared client_config keys while applying server keys.
+            let snap: [(str, str); 5] = [
+                ("earshot.volume", "5"),
+                ("earshot.reduce_flashes", "false"),
+                ("earshot.max_range", "80"),
+                ("pushed.reduce_flashes", "false"),
+                ("pushed.rate", "9"),
+            ]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(1u8, 1u8, 1u32, snap, no_unsets).view_of()) == 2i32
+            let delta: [(str, str); 2] = [
+                ("earshot.muted", "on"),
+                ("earshot.max_range", "81"),
+            ]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(2u8, 1u8, 2u32, delta, no_unsets).view_of()) == 1i32
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "45"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.reduce_flashes", "fb") == "true"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.muted", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.max_range", "fb") == "81"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.reduce_flashes", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.rate", "fb") == "9"
+
+                // Defense-in-depth: even a directly injected server_overlay entry cannot shadow or lock.
+                b_sl[0u64].mod_cfg.server_overlay.insert("earshot.volume", "1")
+                assert !rt_cfg_is_overlay_locked(b_sl[0u64].mod_cfg, "earshot.volume")
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "45"
+                let rc_hit: i32 = svc_reply_cfg_with_overlay(b_sl[0u64], "earshot.volume", out_addr, 128u32)
+                assert rc_hit == 7i32
+                let rbuf: [u8; 7] = [0u8; 7]
+                sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+                assert rbuf[0u64] == 1u8 && rbuf[5u64] == '4' && rbuf[6u64] == '5'
+                let _rm: Option<str> = b_sl[0u64].mod_cfg.server_overlay.remove("earshot.volume")
+
+                // Server-side hook cannot read or write declared client_config keys during remote session.
+                b_sl[0u64].is_server_hook = true
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "fb"
+                let rc_miss: i32 = svc_reply_cfg_with_overlay(b_sl[0u64], "earshot.volume", out_addr, 128u32)
+                assert rc_miss == 1i32
+                let mbuf: [u8; 1] = [9u8; 1]
+                sys.SysC.msys_mem_copy(out_addr, mut mbuf)
+                assert mbuf[0u64] == 0u8
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "volume", "1")
+                b_sl[0u64].is_server_hook = false
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "45"
+
+                // Client-domain edits on Server A (plus shared ephemeral jei.search).
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "volume", "75")
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "key.talk", "86")
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "max_range", "12") // overlay-locked
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "note", "from-a")
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "jei.search", "iron")
+                assert !rt_cfg_is_overlay_locked(b_sl[0u64].mod_cfg, "pushed.reduce_flashes")
+                rtw_save_cfg_set(mut b_sl[0u64], "pushed", "reduce_flashes", "true")
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.reduce_flashes", "fb") == "true"
+                rtw_save_cfg_set(mut b_sl[0u64], "pushed", "volume", "99")
+                rtw_save_cfg_set(mut b_sl[0u64], "pushed", "note", "p-a")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 5. Transfer to Server B: split-flushes Server A cleanly and ignores stale rcfg_b client keys.
+            let j_b: str = "{\"server_mod_ids\":[\"earshot\",\"pushed\"],\"local_mod_ids\":[\"earshot\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_b)}}"
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_b) == CTL_OK
+            let loc_after_a: str = pst_read_text(local_ear)
+            assert loc_after_a.contains("75")
+            assert loc_after_a.contains("key.talk") && loc_after_a.contains("86")
+            assert loc_after_a.contains("reduce_flashes") && loc_after_a.contains("true")
+            assert loc_after_a.contains("max_range") && loc_after_a.contains("32")
+            assert loc_after_a.contains("sp_only") && loc_after_a.contains("keep")
+            assert !loc_after_a.contains("from-a") && !loc_after_a.contains("81") && !loc_after_a.contains("iron")
+
+            let ra_ear: str = pst_read_text(path_join(rcfg_a, "earshot.bcfg"))
+            assert ra_ear.contains("from-a")
+            assert !ra_ear.contains("volume") && !ra_ear.contains("reduce_flashes")
+            assert !ra_ear.contains("key.talk") && !ra_ear.contains("sp_only") && !ra_ear.contains("iron")
+
+            // Server-pushed mod never touched config/pushed.bcfg.
+            assert pst_read_text(local_push) == push_seed
+            let ra_push: str = pst_read_text(path_join(rcfg_a, "pushed.bcfg"))
+            assert ra_push.contains("99") && ra_push.contains("p-a")
+
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "75"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.muted", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.max_range", "fb") == "64"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.note", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.sp_only", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.volume", "fb") == "fb"
+
+                // Non-client-only edit flushes only rcfg_b and strips stale client keys there.
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "note", "from-b")
+                assert flush_mod_configs(gdir, mut b_sl[0u64]) == 1u32
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "note", "from-b2")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert pst_read_text(local_ear) == loc_after_a
+            let rb_ear: str = pst_read_text(path_join(rcfg_b, "earshot.bcfg"))
+            assert rb_ear.contains("from-b") && rb_ear.contains("64")
+            assert !rb_ear.contains("volume") && !rb_ear.contains("999") && !rb_ear.contains("muted")
+
+            // 6. reload_local while remote updates only client_config keys and keeps dirty remote edits.
+            pst_write_file(local_ear, "volume = \"62\"\nreduce_flashes = \"true\"\nmax_range = \"32\"\nsp_only = \"keep\"\n")
+            assert rt_cfg_reload_local_with(mut c_sl[0u64], empty) == 1i32
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "62"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.key.talk", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.note", "fb") == "from-b2"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.max_range", "fb") == "64"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.sp_only", "fb") == "fb"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "pushed.volume", "fb") == "fb"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 7. Disconnect back to SP: client edits persist alongside preserved SP non-client keys.
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == CTL_OK
+            let rb_ear2: str = pst_read_text(path_join(rcfg_b, "earshot.bcfg"))
+            assert rb_ear2.contains("from-b2") && !rb_ear2.contains("62")
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_cfg.local_mod_ids.len() == 0u64
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "62"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.reduce_flashes", "fb") == "true"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.max_range", "fb") == "32"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.sp_only", "fb") == "keep"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.note", "fb") == "fb"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 8. Client-only edit on fresh Server C does not create an empty rcfg_c/earshot.bcfg.
+            let j_c_local: str = "{\"server_mod_ids\":[\"earshot\"],\"local_mod_ids\":[\"earshot\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_c)}}"
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_c_local) == CTL_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "volume", "55")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == CTL_OK
+            assert !pst_file_exists(path_join(rcfg_c, "earshot.bcfg"))
+            let loc_after_c: str = pst_read_text(local_ear)
+            assert loc_after_c.contains("55") && loc_after_c.contains("keep")
+
+            // 9. Omitted local_mod_ids fails closed (strict per-server isolation even with MCFG).
+            let j_c_nolocal: str = "{\"server_mod_ids\":[\"earshot\"],\"remote_cfg_dir\":${pst_json_escape(rcfg_c)}}"
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_c_nolocal) == CTL_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "earshot.volume", "fb") == "fb"
+                rtw_save_cfg_set(mut b_sl[0u64], "earshot", "volume", "13")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == CTL_OK
+            assert pst_read_text(local_ear) == loc_after_c
+            assert pst_read_text(path_join(rcfg_c, "earshot.bcfg")).contains("13")
+        }
+    }
+}
+
+test "pack_swap_client_config_partial_overlap_and_spoof_rejection" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_ccswap_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let rcfg: str = path_join(gdir, ".marrow/servers/srv/config")
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        pst_make_dir(path_join(gdir, "config"))
+        pst_make_dir(rcfg)
+        let local_arc: str = path_join(gdir, "config/arcana.bcfg")
+        let local_evil: str = path_join(gdir, "config/evil.bcfg")
+        let evil_seed: str = "theme = \"local-secret\"\n"
+        pst_write_file(local_arc, "reduce_flashes = \"true\"\nserver_rule = \"sp-secret\"\n")
+        pst_write_file(local_evil, evil_seed)
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let arc_mcfg: Vec<u8> = manifest.encode_mcfg_v1([
+            manifest.McfgModEntry { mod_id: "arcana", keys: ["reduce_flashes", "notice_seen"] },
+        ])
+        // evil.clot attempts to spoof an MCFG entry for arcana.server_rule.
+        let evil_mcfg: Vec<u8> = manifest.encode_mcfg_v1([
+            manifest.McfgModEntry { mod_id: "evil", keys: ["theme"] },
+            manifest.McfgModEntry { mod_id: "arcana", keys: ["server_rule"] },
+        ])
+        let dup_mcfg: Vec<u8> = manifest.encode_mcfg_v1([
+            manifest.McfgModEntry { mod_id: "arcana", keys: ["server_rule"] },
+        ])
+        let p_arc: str = path_join(gdir, "arcana.clot")
+        let p_evil: str = path_join(gdir, "evil.clot")
+        let p_dup: str = path_join(gdir, "dup_arcana.clot")
+        let arc_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "arcana", caps_mask: manifest.CAP_SAVE, hooks_mask: wire.HOOK_CONFIG_RELOAD }]
+        let evil_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "evil", caps_mask: manifest.CAP_SAVE, hooks_mask: 0u64 }]
+        pst_write_file(p_arc, pst_build_clot_with_mcfg(arc_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "cc-arcana", arc_mcfg.view_of()).view_of())
+        pst_write_file(p_evil, pst_build_clot_with_mcfg(evil_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "cc-evil", evil_mcfg.view_of()).view_of())
+        pst_write_file(p_dup, pst_build_clot_with_mcfg(arc_mods, 2u8, mmet.view_of(), 0u32, "", dup_mcfg.view_of()).view_of())
+
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("cc-arcana"),
+            id_hash: std.hash.xxh64("arcana", 0u64),
+            hooks: wire.HOOK_CONFIG_RELOAD,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_SAVE),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("cc-evil"),
+            id_hash: std.hash.xxh64("evil", 0u64),
+            hooks: 0u64,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_SAVE),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        pst_reset_runtime(f_addr, gdir)
+        let bh: u64 = bridge_handle()
+        let no_unsets: [str; 0] = []
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            // Reject invalid, reserved, duplicate, and colliding local_mod_ids in swap_begin.
+            let j_bad_sub: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[\"evil\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_bad_sub, pst_ample_budget()) == CTL_ERR_INVALID
+            let j_bad_res: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[\"marrow\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_bad_res, pst_ample_budget()) == CTL_ERR_DENIED
+            let j_bad_dupf: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[],\"local_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_bad_dupf, pst_ample_budget()) == CTL_ERR_INVALID
+            let j_dup_slot: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\"],\"local_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_dup)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_dup_slot, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+
+            // Partial-overlap swap: arcana is locally matched, evil is server-pushed.
+            let j_rem: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"arcana\",\"evil\"],\"local_mod_ids\":[\"arcana\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_evil)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_rem, pst_ample_budget()) == CTL_OK
+
+            // Queued MCS1 SNAPSHOT applied between swap_begin and swap_commit skips arcana.reduce_flashes
+            // and applies arcana.server_rule (proving evil.clot's cross-slot MCFG spoof was ignored).
+            let snap: [(str, str); 3] = [
+                ("arcana.reduce_flashes", "false"),
+                ("arcana.notice_seen", "true"),
+                ("arcana.server_rule", "srv-val"),
+            ]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(1u8, 0u8, 1u32, snap, no_unsets).view_of()) == 1i32
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == CTL_OK
+
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !rt_cfg_is_declared_client_key(b_sl[0u64].mod_cfg, "arcana.server_rule")
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "arcana.reduce_flashes", "fb") == "true"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "arcana.notice_seen", "fb") == "fb"
+                assert !rt_cfg_is_overlay_locked(b_sl[0u64].mod_cfg, "arcana.reduce_flashes")
+                assert !rt_cfg_is_overlay_locked(b_sl[0u64].mod_cfg, "arcana.notice_seen")
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "arcana.server_rule", "fb") == "srv-val"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "evil.theme", "fb") == "fb"
+                rtw_save_cfg_set(mut b_sl[0u64], "arcana", "reduce_flashes", "on")
+                rtw_save_cfg_set(mut b_sl[0u64], "arcana", "note", "srv-note")
+                rtw_save_cfg_set(mut b_sl[0u64], "evil", "theme", "hacked")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // Restore baseline: split-flushes arcana and keeps evil strictly isolated in rcfg.
+            let j_base: str = "{\"mode\":\"baseline\",\"remote_cfg_dir\":\"\",\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_arc)},\"is_server\":false,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_base, pst_ample_budget()) == CTL_OK
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":2}") == CTL_OK
+
+            let arc_txt: str = pst_read_text(local_arc)
+            assert arc_txt.contains("reduce_flashes") && arc_txt.contains("on")
+            assert arc_txt.contains("sp-secret")
+            assert !arc_txt.contains("srv-note") && !arc_txt.contains("srv-val")
+            let r_arc: str = pst_read_text(path_join(rcfg, "arcana.bcfg"))
+            assert r_arc.contains("srv-note") && !r_arc.contains("reduce_flashes")
+            assert pst_read_text(local_evil) == evil_seed
+            assert pst_read_text(path_join(rcfg, "evil.bcfg")).contains("hacked")
+
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].mod_cfg.remote_session
+                assert b_sl[0u64].mod_cfg.local_mod_ids.len() == 0u64
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "arcana.reduce_flashes", "fb") == "on"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "arcana.server_rule", "fb") == "sp-secret"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "arcana.note", "fb") == "fb"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+        }
+    }
+}
