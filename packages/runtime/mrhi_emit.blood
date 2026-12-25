@@ -2265,6 +2265,45 @@ priv fn mrhi_fold_beams_and_particles(mut b: HostBridge, fbh: i32, want_cap: u64
     mrhi_add_hidden_beams(mut b, hidden, want_cap)
 }
 
+/// Returns an upper bound on the `MRHI` stream bytes emitted for `mesh_draws`: the single
+/// `DYN_INST_VBO` write prefix, up to three `Vertex32` pass headers, per-instance records,
+/// and one batch command sequence per distinct pass present in each non-empty call.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_v32_budget_bytes(mesh_draws: [marrow.MeshDrawCall]) -> u64 {
+    let mesh_bytes: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mesh_draws.len() {
+        let n: u64 = mesh_draws[mi].instances.len()
+        if n > 0u64 {
+            // Count distinct passes from per-instance flags alone (mflags = 0). OR-ing any
+            // upload-time mesh flags only collapses passes (0/1 -> 1 or 0/1/2 -> 2), so this
+            // stays a sound upper bound before mrhi_stage_and_drain_resources updates flags.
+            let batches: u64 = 1u64
+            if n > 1u64 {
+                let mask: u32 = 0u32
+                let ii: u64 = 0u64
+                while ii < n && mask != 7u32 {
+                    let p: u32 = mrhi_v32_pass_for_flags(mesh_draws[mi].instances[ii].meta[2u64].to_u32())
+                    mask = mask | (1u32 << p)
+                    ii += 1u64
+                }
+                batches = ((mask & 1u32) + ((mask >> 1u32) & 1u32) + ((mask >> 2u32) & 1u32)).to_u64()
+            }
+            let call_bytes: u64 = std.u64.saturating_add(
+                std.u64.saturating_mul(n, rhi.MRHI_V32_INSTANCE_BYTES),
+                std.u64.saturating_mul(batches, MRHI_V32_BATCH_CMD_BYTES),
+            )
+            mesh_bytes = std.u64.saturating_add(mesh_bytes, call_bytes)
+        }
+        mi += 1u64
+    }
+    if mesh_bytes > 0u64 {
+        let fixed: u64 = rhi.MRHI_WRITE_BUFFER_PREFIX_BYTES + 3u64 * MRHI_V32_PASS_CMD_BYTES
+        mesh_bytes = std.u64.saturating_add(mesh_bytes, fixed)
+    }
+    mesh_bytes
+}
+
 /// Folds queued mod beams/particles into `b.sim.vfx` and returns the maximum logical
 /// X-Ray quads per pass (`0..=XRAY_MAX_PASS_QUADS`) that fit in `DYN_VBO` (1 MiB),
 /// `DYN_IBO` (256 KiB), and the active `MRHI` emit buffer without crowding out mod VFX.
@@ -2282,8 +2321,7 @@ priv fn mrhi_xray_prepare_and_budget(mut b: HostBridge, fbh: i32) -> u64 {
     }
     let dyn_vbo_cap: u64 = 1_048_576u64
     let dyn_ibo_cap: u64 = 262_144u64
-    let mesh_bytes: u64 = 0u64
-    for d in b.sim.mesh_draws { mesh_bytes += d.instances.len() * rhi.MRHI_V32_INSTANCE_BYTES + MRHI_V32_BATCH_CMD_BYTES }
+    let mesh_bytes: u64 = mrhi_v32_budget_bytes(b.sim.mesh_draws.view_of())
     let bone_bytes: u64 = 0u64
     let bi: u64 = 0u64
     while bi < b.sim.bone_uploads.len() {
