@@ -28,6 +28,8 @@ public final class WorldGenCodec {
     public static final int SYNC_OP_STAGED_SET_LOOT_TABLE = 705;
     /** Assign a {@code SpawnerBlockEntity} entity type during {@code HOOK_CHUNK_DECORATE}. */
     public static final int SYNC_OP_SET_SPAWNER_ENTITY = 706;
+    /** Set the per-block biome at {@code (dim, x, y, z)} on a loaded or promoting chunk (mutating, server-only). */
+    public static final int SYNC_OP_SET_BIOME = 707;
 
     /** Returns {@code true} when {@code op} belongs to {@link WorldGenCodec}. */
     public static boolean isWorldGenSyncOp(int op) {
@@ -88,4 +90,10 @@ public final class WorldGenCodec {
     public static final int READ_STAGED_BLOCKS_REQ_BYTES = 28;
     public static final int STAGED_READ_MAX_CELLS = 65536;
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
+
+    // --- set_biome ---
+    /** Fixed request length for {@link #SYNC_OP_SET_BIOME} ({@code dim:i32, x:i32, y:i32, z:i32, biome_hash:u64}). */
+    public static final int SET_BIOME_REQ_BYTES = 24;
+    /** Fixed response length for {@link #SYNC_OP_SET_BIOME} ({@code ok:u8, raw_biome_id:u32}). */
+    public static final int SET_BIOME_RESP_BYTES = 5;
 }

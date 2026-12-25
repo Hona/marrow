@@ -16731,14 +16731,17 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op and 725-op (v0.3.11) ABI v4 snapshots stay compatible alongside the new 726-op hash.
+        // Prior 724-op, 725-op (v0.3.11), and 726-op ABI v4 snapshots stay compatible alongside the new 727-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
         check(VersionPolicy.checkClotCompat("prev-0311.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x47C895948F105D80L, 0L, 5141, "0.3.11"),
             HostAbi.MC_26_4_1, true).ok(), "i996: prior 725-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 115, "i996: at least 115 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-726.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x0073FC91A9F06DA3L, 0L, 5141, "0.3.11"),
+            HostAbi.MC_26_4_1, true).ok(), "i997: prior 726-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 116, "i997: at least 116 compatible ABI v4 hashes");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

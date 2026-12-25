@@ -3020,11 +3020,13 @@ pub shareable service WorldRead {
     /// Returns the 0-based raw `minecraft:worldgen/biome` registry ID (`Registry.getId`) of the
     /// 4x4x4 quart-cell biome covering `(x, y, z)` in `dim`.
     ///
-    /// On Minecraft `26.4.1`, this matches the 0-based line index in
-    /// `Data.registry_ids("minecraft:worldgen/biome")` for the active world (sampled from
-    /// `LevelChunkSection.getBiome`, not zoomed/blended `BiomeManager.getBiome`). Returns `0` when
-    /// the section is unloaded, the biome registry is absent, or the holder is unbound, so check
-    /// `is_loaded` first to distinguish an unloaded chunk from entry `0`.
+    /// On Minecraft `26.4.1`, `LevelChunkSection` stores biomes per block (`16x16x16`), and the
+    /// mirrored 4x4x4 quart cell samples each cell's `(x & ~3, y & ~3, z & ~3)` corner via
+    /// `LevelChunkSection.getBiome` (matching the 0-based line index in
+    /// `Data.registry_ids("minecraft:worldgen/biome")` for the active world). Call
+    /// `biome_climate_at` for exact per-block reads on `26.4.1`. Returns `0` when the section is
+    /// unloaded, the biome registry is absent, or the holder is unbound, so check `is_loaded` first
+    /// to distinguish an unloaded chunk from entry `0`.
     fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32
     /// Returns the redstone signal power (`0..=15`) at `(x, y, z)` in `dim`.
     fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8
@@ -5636,6 +5638,26 @@ pub shareable service WorldWrite {
     /// `Vec3.atBottomCenterOf(pos)` in the same dimension without mutating global respawn data). Rejects non-finite
     /// `yaw`/`pitch` and out-of-bounds positions. Server-only.
     fn set_world_spawn(dim: i32, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> bool
+    /// Sets the biome at block `(dim, x, y, z)` to `biome_hash` (`xxh64("ns:path", 0)` in the active
+    /// `minecraft:worldgen/biome` registry). Server-only (requires `.WorldWrite`).
+    ///
+    /// On Minecraft `26.4.1`, `LevelChunkSection` stores biomes per block (`16x16x16`, `bitsPerAxis = 4`),
+    /// so this changes the single block `(x, y, z)` to match `/fillbiome` (`FillBiomeCommand`), not a
+    /// `4x4x4` quart cell. Never triggers synchronous chunk loading (`getChunkNow`); safe on the promoting
+    /// chunk inside `HOOK_CHUNK_GEN` without sending packets mid-generation. Marks changed chunks unsaved
+    /// and coalesces dirty chunks per dimension, flushing `ChunkMap.resendBiomesForChunks` once at the end
+    /// of the server tick (batched to at most `64` chunks and `1 MiB` per call). Setting a block to its
+    /// current biome returns `true` without marking the chunk unsaved or queueing a resend.
+    ///
+    /// Fails closed and returns `false` (no silent `minecraft:plains` fallback) when `biome_hash` is `0` or
+    /// unknown, `dim` is unknown, `x` or `z` is outside `[-30_000_000, 30_000_000)`, `y` is outside the
+    /// dimension's build height, the chunk is unloaded or empty, or the caller is not on the server thread.
+    /// Updates the live `4x4x4` `world_mirror` (`WorldRead.biome_at`) immediately when `(x, y, z)` is a
+    /// quart-cell origin (`(x & 3) == 0 && (y & 3) == 0 && (z & 3) == 0`), matching the section-ingest
+    /// refresh; `WorldRead.biome_climate_at` reflects every single-block change immediately. In `SimHost`,
+    /// register known biomes with `sim_set_registry_ids` under `xxh64("minecraft:worldgen/biome", 0)` and
+    /// mark chunks loaded with `sim_set_chunk_loaded`.
+    fn set_biome(dim: i32, x: i32, y: i32, z: i32, biome_hash: u64) -> bool
     /// Binds (`bind = true`) or unbinds (`bind = false`) a live vanilla `Creaking` entity to a
     /// loaded `MarrowBlock` carrying `content.MBLX_HI_CREAKING_HEART` at `(dim, x, y, z)`.
     /// While bound, the `Creaking` stays heart-bound (calling `setTransient`), plays its hurt

@@ -69,6 +69,13 @@ pub const SET_SPAWNER_ENTITY_REQ_HDR_BYTES: u64 = 28u64
 /// Fixed byte length of an `OP_WW_SET_WORLD_SPAWN` request (`dim, x, y, z, yaw:f32, pitch:f32`).
 pub const SET_WORLD_SPAWN_REQ_BYTES: u64 = 24u64
 
+/// Fixed byte length of an `OP_WW_SET_BIOME` request (`dim:i32, x:i32, y:i32, z:i32, biome_hash:u64`).
+pub const SET_BIOME_REQ_BYTES: u64 = 24u64
+/// Fixed byte length of a `SYNC_OP_SET_BIOME` host response (`ok:u8, raw_biome_id:u32`).
+pub const SET_BIOME_RESP_BYTES: u64 = 5u64
+/// Exclusive upper (and negated inclusive lower) horizontal bound for `WorldWrite.set_biome` (`Level.MAX_LEVEL_SIZE`).
+pub const SET_BIOME_MAX_XZ: i32 = 30_000_000i32
+
 /// `WorldSpawnEvent.kind`: fired at the head of `MinecraftServer.setInitialSpawn` on newly created worlds.
 pub const WORLD_SPAWN_INITIAL: u8 = 1u8
 /// `WorldSpawnEvent.kind`: fired at the head of `PlayerSpawnFinder.findSpawn` before vanilla scans the surface.
@@ -341,6 +348,25 @@ pub fn encode_set_world_spawn_req(mut dst: [u8], dim: i32, x: i32, y: i32, z: i3
     wire.put_i32_le(mut dst, 12u64, z)
     wire.put_f32_le(mut dst, 16u64, yaw)
     wire.put_f32_le(mut dst, 20u64, pitch)
+    true
+}
+
+/// Returns `true` when `x` and `z` lie inside `[-SET_BIOME_MAX_XZ, SET_BIOME_MAX_XZ)`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_set_biome_xz(x: i32, z: i32) -> bool {
+    x >= -SET_BIOME_MAX_XZ && x < SET_BIOME_MAX_XZ && z >= -SET_BIOME_MAX_XZ && z < SET_BIOME_MAX_XZ
+}
+
+/// Encodes an `OP_WW_SET_BIOME` request (`24` bytes LE), rejecting `biome_hash == 0` and out-of-bounds `x`/`z`.
+@budget(max_heap_allocs: 0)
+pub fn encode_set_biome_req(mut dst: [u8], dim: i32, x: i32, y: i32, z: i32, biome_hash: u64) -> bool {
+    if dst.len() < SET_BIOME_REQ_BYTES { return false }
+    if biome_hash == 0u64 || !is_valid_set_biome_xz(x, z) { return false }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, x)
+    wire.put_i32_le(mut dst, 8u64, y)
+    wire.put_i32_le(mut dst, 12u64, z)
+    wire.put_u64_le(mut dst, 16u64, biome_hash)
     true
 }
 
@@ -679,5 +705,76 @@ pub fn sim_set_world_spawn_locked(
         return true
     }
     st.worldgen.world_spawn = .Some(sp)
+    true
+}
+
+/// Resolves `biome_hash` (`xxh64("ns:path", 0)`) to its 0-based line index in `st.registry_ids`
+/// for `minecraft:worldgen/biome`, returning `.None` when absent or unknown (no fallback).
+@budget(max_heap_allocs: 0)
+priv fn sim_lookup_biome_id_locked(st: SimState, biome_hash: u64) -> Option<u32> {
+    if biome_hash == 0u64 { return .None }
+    let reg_hash: u64 = std.hash.xxh64("minecraft:worldgen/biome", 0u64)
+    let .Some(data) = st.registry_ids.get_view(reg_hash) else { return .None }
+    let raw: [u8] = data.view_of()
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let line_idx: u32 = 0u32
+    while i <= n {
+        let at_end: bool = i == n
+        if at_end || raw[i] == '\n' {
+            if i > start && std.hash.xxh64(raw[start..i], 0u64) == biome_hash {
+                return .Some(line_idx)
+            }
+            if !at_end {
+                if line_idx == std.u32.MAX { return .None }
+                line_idx += 1u32
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimState` implementation of `WorldWrite.set_biome` (per-block `26.4.1` semantics).
+/// Fails closed on `biome_hash == 0`, unknown biomes (not registered under `minecraft:worldgen/biome`
+/// via `sim_set_registry_ids`), out-of-bounds `x`/`y`/`z`, or unloaded chunks.
+pub fn sim_set_biome_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    biome_hash: u64,
+) -> bool {
+    if biome_hash == 0u64 || !is_valid_set_biome_xz(x, z) { return false }
+    let (min_sy, max_sy): (i32, i32) = sim_dim_section_range(st, dim)
+    let min_y: i32 = min_sy * 16i32
+    let max_y: i32 = max_sy * 16i32 + 15i32
+    if y < min_y || y > max_y { return false }
+    let .Some(idx) = find_dim_idx(st, dim) else { return false }
+    let cx: i32 = x >> 4i32
+    let cz: i32 = z >> 4i32
+    let ck: u64 = pack_chunk_pos(cx, cz)
+    if !st.dims[idx].loaded_chunks.contains(ck) && !st.dims[idx].forced_chunks.contains(ck) {
+        return false
+    }
+    let .Some(raw_id) = sim_lookup_biome_id_locked(st, biome_hash) else { return false }
+    let pk: u64 = pack_block_pos(x, y, z)
+    let prev: u32 = st.dims[idx].biomes.lookup(pk) ?? 0u32
+    st.dims[idx].biomes.insert(pk, raw_id)
+    let cvk: u64 = cv_pos_key(dim, x, y, z)
+    if st.client_vfx.climates.lookup(cvk) is .Some(c) {
+        let updated: BiomeClimate = c
+        updated.biome_hash = biome_hash
+        st.client_vfx.climates.insert(cvk, updated)
+    }
+    if prev != raw_id {
+        let g: u32 = sim_chunk_gen_bump(mut st, dim, ck)
+        let sy_i32: i32 = y >> 4i32
+        let sy: i16 = if sy_i32 < -32768i32 { -32768i16 } else if sy_i32 > 32767i32 { 32767i16 } else { sy_i32.to_i16() }
+        let _cseq: u64 = sim_push_chunk_event_locked(mut st, dim, cx, cz, CHUNK_EVENT_BIOME, sy, 1u64, g)
+    }
     true
 }

@@ -24,6 +24,8 @@ pub const SYNC_OP_READ_STAGED_BLOCKS: u32 = 704u32
 pub const SYNC_OP_STAGED_SET_LOOT_TABLE: u32 = 705u32
 /// Host sync opcode: assign a `SpawnerBlockEntity` entity type inside `HOOK_CHUNK_DECORATE`.
 pub const SYNC_OP_SET_SPAWNER_ENTITY: u32 = 706u32
+/// Host sync opcode: set the per-block biome at `(dim, x, y, z)` on a loaded or promoting chunk.
+pub const SYNC_OP_SET_BIOME: u32 = 707u32
 
 /// `CMD_PLAYER_OP` sub-opcode for queued `WorldWrite.set_spawner_entity` (`PlayerOpsCodec.SUB_SET_SPAWNER_ENTITY`).
 pub const RT_PLAYER_OP_SET_SPAWNER_ENTITY: u16 = 31u16
@@ -47,6 +49,7 @@ pub fn rt_is_ww_worldgen_op(op: u32) -> bool {
     op == marrow.OP_WW_WRITE_CHUNK_SECTIONS
         || op == marrow.OP_WW_SET_SPAWNER_ENTITY
         || op == marrow.OP_WW_SET_WORLD_SPAWN
+        || op == marrow.OP_WW_SET_BIOME
 }
 
 @budget(max_heap_allocs: 0)
@@ -280,6 +283,49 @@ pub fn rtw_set_world_spawn(
     marrow.sim_set_world_spawn_locked(mut b.sim, dim, x, y, z, yaw, pitch)
 }
 
+/// Runtime implementation of `WorldWrite.set_biome` (server-only, per-block `26.4.1` semantics).
+pub fn rtw_set_biome(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    biome_hash: u64,
+) -> bool needs { sys.SysC } {
+    if biome_hash == 0u64 || !marrow.is_valid_set_biome_xz(x, z) { return false }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return false }
+        let req: [u8; 24] = [0u8; 24]
+        if !marrow.encode_set_biome_req(mut req, dim, x, y, z, biome_hash) { return false }
+        let out: [u8; 5] = [0u8; 5]
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_SET_BIOME, req, mut out)
+        if rc != 5i32 || out[0u64] != 1u8 { return false }
+        let raw_id: u32 = wire.get_u32_le(out, 1u64)
+        // Keep the 4x4x4 quart-cell world_mirror aligned with writeChunkSection, which samples
+        // each quart cell's (lx & 3 == 0, ly & 3 == 0, lz & 3 == 0) corner in 26.4.1.
+        let is_quart_origin: bool = (world_mirror.coord_to_local(x) & 3u32) == 0u32
+            && (world_mirror.coord_to_local(y) & 3u32) == 0u32
+            && (world_mirror.coord_to_local(z) & 3u32) == 0u32
+        if is_quart_origin {
+            if !world_mirror.set_biome_at(mut b.world_mirror.chunks, dim, x, y, z, raw_id) {
+                let sx: i32 = world_mirror.coord_to_section(x)
+                let sy: i32 = world_mirror.coord_to_section(y)
+                let sz: i32 = world_mirror.coord_to_section(z)
+                if world_mirror.is_section_loaded(b.world_mirror.chunks, dim, sx, sy, sz) {
+                    world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
+                    let _ok: bool = world_mirror.set_biome_at(mut b.world_mirror.chunks, dim, x, y, z, raw_id)
+                }
+            }
+        }
+        return true
+    }
+    marrow.sim_set_biome_locked(mut b.sim, dim, x, y, z, biome_hash)
+}
+
 /// Raw-pointer dispatcher for `OP_WR_SAMPLE_GEN_COLUMNS` and `OP_WR_CHUNK_STRUCTURE_REFS`.
 pub fn rt_dispatch_wr_worldgen_raw(
     bh: u64,
@@ -385,7 +431,7 @@ pub fn rt_dispatch_wr_worldgen_raw(
     svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + gn * 8u64)])
 }
 
-/// Raw-pointer dispatcher for `OP_WW_WRITE_CHUNK_SECTIONS`, `OP_WW_SET_SPAWNER_ENTITY`, and `OP_WW_SET_WORLD_SPAWN`.
+/// Raw-pointer dispatcher for `OP_WW_WRITE_CHUNK_SECTIONS`, `OP_WW_SET_SPAWNER_ENTITY`, `OP_WW_SET_WORLD_SPAWN`, and `OP_WW_SET_BIOME`.
 pub fn rt_dispatch_ww_worldgen_raw(
     bh: u64,
     op: u32,
@@ -481,6 +527,19 @@ pub fn rt_dispatch_ww_worldgen_raw(
             wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
             wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
             id_str, wire.get_u64_le(req, 16u64))
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_SET_BIOME {
+        if in_len.to_u64() != marrow.SET_BIOME_REQ_BYTES || in_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let ok: bool = rtw_set_biome(
+            mut b_sl[0u64],
+            wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+            wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
+            wire.get_u64_le(req, 16u64))
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
     }
     // OP_WW_SET_WORLD_SPAWN

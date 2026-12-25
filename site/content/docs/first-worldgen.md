@@ -245,6 +245,8 @@ Two zero-upcall placement filters are also built in:
 
 To invoke any registered `worldgen/feature` (vanilla or `marrow:feature`) from a sapling, bonemeal, or command hook, call `WorldWrite.place_feature(dim, x, y, z, xxh64("ns:path", 0)) -> bool`.
 
+To change a biome in a loaded chunk (or on the promoting chunk during `HOOK_CHUNK_GEN`), call `WorldWrite.set_biome(dim, x, y, z, xxh64("ns:path", 0)) -> bool` (server-only, requires `.WorldWrite`). On Minecraft `26.4.1`, `LevelChunkSection` stores biomes per block (`16x16x16`), so each call changes the single block `(x, y, z)` to match `/fillbiome`, not a `4x4x4` quart cell. It never loads chunks synchronously, fails closed on unknown biomes or out-of-bounds coordinates (no `minecraft:plains` fallback), marks changed chunks unsaved, and coalesces dirty chunks per dimension to resend once at the end of the server tick via `ChunkMap.resendBiomesForChunks` (never mid-`HOOK_CHUNK_GEN`). Use `WorldRead.biome_climate_at` for exact per-block reads; `WorldRead.biome_at` mirrors each `4x4x4` quart cell from its `(x & ~3, y & ~3, z & ~3)` corner and updates immediately when you write that corner.
+
 ## Hidden biomes, legacy aliases, boats, zombies, and block extras v2 {#worldgen-polish}
 
 - **Hidden buffet biomes:** List retired biomes in `data/<ns>/marrow_worldgen/hidden_biomes.json` (`{ "biomes": ["ns:old_biome"] }`) or tag them `#marrow:hidden_from_buffet` to hide them from the single-biome world screen while keeping existing saves readable.
