@@ -8388,6 +8388,65 @@ public final class VirtualPackV2Test {
             vpRep.getResource(true, "minecraft", "tags/block/mineable/axe.json"),
             "replace:true overrides synthesized mineable/axe");
 
+        // Canonical TOOL_TIER_* constants match BlockDef.min_tool_tier (0..=5).
+        checkEq(0, McntDefs.TOOL_TIER_HAND, "TOOL_TIER_HAND");
+        checkEq(1, McntDefs.TOOL_TIER_WOOD, "TOOL_TIER_WOOD");
+        checkEq(2, McntDefs.TOOL_TIER_STONE, "TOOL_TIER_STONE");
+        checkEq(3, McntDefs.TOOL_TIER_IRON, "TOOL_TIER_IRON");
+        checkEq(4, McntDefs.TOOL_TIER_DIAMOND, "TOOL_TIER_DIAMOND");
+        checkEq(5, McntDefs.TOOL_TIER_NETHERITE, "TOOL_TIER_NETHERITE");
+        checkEq(5, McntDefs.TOOL_TIER_MAX, "TOOL_TIER_MAX");
+
+        // Issue #939: explicit minecraft:needs_*_tool entries suppress conflicting synthesized
+        // needs_*_tool defaults while keeping mineable/* synthesis and unrelated blocks intact.
+        byte[] mcntConflict = buildMcntWithBlockTools(
+            new String[] { "demo:controller", "demo:downgraded", "demo:netherite_blk", "demo:plain_stone" },
+            new int[] { McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE },
+            new int[] {
+                McntDefs.TOOL_TIER_STONE,
+                McntDefs.TOOL_TIER_IRON,
+                McntDefs.TOOL_TIER_NETHERITE,
+                McntDefs.TOOL_TIER_STONE
+            }
+        );
+        VfsSection explicitTierTags = buildVfs(
+            entry("data/minecraft/tags/block/needs_iron_tool.json",
+                "{\"replace\":false,\"values\":[\"demo:controller\"]}"),
+            entry("data/minecraft/tags/block/needs_stone_tool.json",
+                "{\"replace\":false,\"values\":[{\"id\":\"demo:downgraded\",\"required\":false}]}")
+        );
+        VirtualPackV2 vpConflict = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpConflict.mountClotImage(0,
+            buildClotImageWithMcnt(explicitTierTags.vfs, explicitTierTags.count, explicitTierTags.arena, mcntConflict),
+            true);
+        checkStr("{\"replace\":false,\"values\":[\"demo:plain_stone\",{\"id\":\"demo:downgraded\",\"required\":false}]}",
+            vpConflict.getResource(true, "minecraft", "tags/block/needs_stone_tool.json"),
+            "explicit needs_iron_tool prevents conflicting synthesized needs_stone_tool");
+        checkStr("{\"replace\":false,\"values\":[\"demo:controller\"]}",
+            vpConflict.getResource(true, "minecraft", "tags/block/needs_iron_tool.json"),
+            "explicit needs_stone_tool prevents conflicting synthesized needs_iron_tool");
+        checkStr("{\"replace\":false,\"values\":[\"demo:netherite_blk\"]}",
+            vpConflict.getResource(true, "minecraft", "tags/block/needs_diamond_tool.json"),
+            "TOOL_TIER_NETHERITE synthesizes needs_diamond_tool");
+        checkStr("{\"replace\":false,\"values\":[\"demo:controller\",\"demo:downgraded\",\"demo:netherite_blk\",\"demo:plain_stone\"]}",
+            vpConflict.getResource(true, "minecraft", "tags/block/mineable/pickaxe.json"),
+            "mineable/pickaxe still synthesized for blocks with explicit needs_*_tool");
+
+        // When a higher-precedence slot clears an explicit needs_iron_tool entry with replace:true,
+        // the block's BlockDef.minToolTier default is synthesized again.
+        VfsSection clearIron = buildVfs(
+            entry("data/minecraft/tags/block/needs_iron_tool.json",
+                "{\"replace\":true,\"values\":[\"other:only\"]}")
+        );
+        VirtualPackV2 vpCleared = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpCleared.mountSlot(0, clearIron.vfs, clearIron.arena);
+        vpCleared.mountClotImage(1,
+            buildClotImageWithMcnt(explicitTierTags.vfs, explicitTierTags.count, explicitTierTags.arena, mcntConflict),
+            true);
+        checkStr("{\"replace\":false,\"values\":[\"demo:controller\",\"demo:plain_stone\",{\"id\":\"demo:downgraded\",\"required\":false}]}",
+            vpCleared.getResource(true, "minecraft", "tags/block/needs_stone_tool.json"),
+            "replace:true clearing explicit needs_iron_tool restores synthesized needs_stone_tool");
+
         // 26.1.2 does not synthesize block tool tags.
         VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
         vp261.mountClotImage(0, buildMcntOnlyClotImage(mcnt0), true);

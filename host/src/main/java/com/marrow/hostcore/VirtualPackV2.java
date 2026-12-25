@@ -4352,7 +4352,8 @@ public final class VirtualPackV2 {
                 ? BlockBaseAssets.synthesizeDefaultTags(baseBlocks, knownItemIds)
                 : Collections.<String, String>emptyMap();
             Map<String, String> toolTags = mcVersion >= HostAbi.MC_26_4_1
-                ? synthesizeBlockToolTags(snap)
+                ? synthesizeBlockToolTags(
+                    snap, collectExplicitNeedsToolBlocks(snap, pub, tagFirstSlot, tagMultiSlots))
                 : Collections.<String, String>emptyMap();
             if (!baseTags.isEmpty() || !toolTags.isEmpty()) {
                 for (int pass = 0; pass < 2; pass++) {
@@ -4397,28 +4398,7 @@ public final class VirtualPackV2 {
                     if (synthTag != null) {
                         sourcesLowToHigh.add(synthTag);
                     }
-                    byte[] devTag = pub.devDataOverrides.isEmpty() ? null : pub.devDataOverrides.get(tagKey);
-                    List<Integer> slotList = tagMultiSlots != null ? tagMultiSlots.get(tagKey) : null;
-                    if (slotList != null) {
-                        for (int i = slotList.size() - 1; i >= 0; i--) {
-                            byte[] raw = (i == 0 && devTag != null)
-                                ? devTag
-                                : lookupExactInSlot(snap[slotList.get(i).intValue()], tagKey);
-                            if (raw != null) {
-                                sourcesLowToHigh.add(raw);
-                            }
-                        }
-                    } else if (devTag != null) {
-                        sourcesLowToHigh.add(devTag);
-                    } else if (tagFirstSlot != null) {
-                        Integer onlySlot = tagFirstSlot.get(tagKey);
-                        if (onlySlot != null) {
-                            byte[] raw = lookupExactInSlot(snap[onlySlot.intValue()], tagKey);
-                            if (raw != null) {
-                                sourcesLowToHigh.add(raw);
-                            }
-                        }
-                    }
+                    appendExplicitTagSourcesLowToHigh(snap, pub, tagFirstSlot, tagMultiSlots, tagKey, sourcesLowToHigh);
                     byte[] merged = null;
                     if (sourcesLowToHigh.size() >= 2) {
                         merged = mergeTagJsonSources(tagKey, sourcesLowToHigh);
@@ -5556,16 +5536,133 @@ public final class VirtualPackV2 {
         return path != null && path.startsWith(PFX_TAGS) && path.endsWith(SFX_JSON);
     }
 
+    private static final String[] NEEDS_TOOL_TAG_KEYS = {
+        "data/minecraft/tags/block/needs_stone_tool.json",
+        "data/minecraft/tags/block/needs_iron_tool.json",
+        "data/minecraft/tags/block/needs_diamond_tool.json"
+    };
+
+    private static void appendExplicitTagSourcesLowToHigh(
+        Slot[] snap,
+        PublishedSlots pub,
+        Map<String, Integer> tagFirstSlot,
+        Map<String, List<Integer>> tagMultiSlots,
+        String tagKey,
+        List<byte[]> out
+    ) {
+        byte[] devTag = pub.devDataOverrides.isEmpty() ? null : pub.devDataOverrides.get(tagKey);
+        List<Integer> slotList = tagMultiSlots != null ? tagMultiSlots.get(tagKey) : null;
+        if (slotList != null) {
+            for (int i = slotList.size() - 1; i >= 0; i--) {
+                byte[] raw = (i == 0 && devTag != null)
+                    ? devTag
+                    : lookupExactInSlot(snap[slotList.get(i).intValue()], tagKey);
+                if (raw != null) {
+                    out.add(raw);
+                }
+            }
+        } else if (devTag != null) {
+            out.add(devTag);
+        } else if (tagFirstSlot != null) {
+            Integer onlySlot = tagFirstSlot.get(tagKey);
+            if (onlySlot != null) {
+                byte[] raw = lookupExactInSlot(snap[onlySlot.intValue()], tagKey);
+                if (raw != null) {
+                    out.add(raw);
+                }
+            }
+        }
+    }
+
+    /**
+     * Collects normalized direct block IDs surviving across mounted explicit
+     * {@code data/minecraft/tags/block/needs_{stone,iron,diamond}_tool.json} files (respecting
+     * slot-0 precedence and {@code "replace": true}), or {@code null} when none are present.
+     */
+    private static Set<String> collectExplicitNeedsToolBlocks(
+        Slot[] snap,
+        PublishedSlots pub,
+        Map<String, Integer> tagFirstSlot,
+        Map<String, List<Integer>> tagMultiSlots
+    ) {
+        HashSet<String> all = null;
+        ArrayList<byte[]> sources = null;
+        HashSet<String> perTag = null;
+        for (int ti = 0; ti < NEEDS_TOOL_TAG_KEYS.length; ti++) {
+            String tagKey = NEEDS_TOOL_TAG_KEYS[ti];
+            boolean present = (tagFirstSlot != null && tagFirstSlot.containsKey(tagKey))
+                || (!pub.devDataOverrides.isEmpty() && pub.devDataOverrides.containsKey(tagKey));
+            if (!present) {
+                continue;
+            }
+            if (sources == null) {
+                sources = new ArrayList<byte[]>(4);
+            } else {
+                sources.clear();
+            }
+            appendExplicitTagSourcesLowToHigh(snap, pub, tagFirstSlot, tagMultiSlots, tagKey, sources);
+            if (sources.isEmpty()) {
+                continue;
+            }
+            if (perTag == null) {
+                perTag = new HashSet<String>();
+            } else {
+                perTag.clear();
+            }
+            for (int i = 0; i < sources.size(); i++) {
+                String text = decodeStrictUtf8(sources.get(i));
+                JsonVal parsed = text != null ? new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse() : null;
+                if (!(parsed instanceof JsonObj)) {
+                    continue;
+                }
+                JsonObj obj = (JsonObj) parsed;
+                JsonArr values = obj.getArray("values");
+                if (values == null) {
+                    continue;
+                }
+                JsonVal repVal = obj.get("replace");
+                if (repVal instanceof JsonBool && ((JsonBool) repVal).value) {
+                    perTag.clear();
+                }
+                for (int j = 0; j < values.items.size(); j++) {
+                    JsonVal item = values.items.get(j);
+                    String id = null;
+                    if (item instanceof JsonStr) {
+                        id = ((JsonStr) item).value;
+                    } else if (item instanceof JsonObj) {
+                        id = ((JsonObj) item).getString("id");
+                    }
+                    String key = normalizeTagEntryKey(id);
+                    if (key != null && key.charAt(0) != '#') {
+                        perTag.add(key);
+                    }
+                }
+            }
+            if (!perTag.isEmpty()) {
+                if (all == null) {
+                    all = new HashSet<String>();
+                }
+                all.addAll(perTag);
+            }
+        }
+        return all;
+    }
+
     /**
      * Synthesizes deterministic {@code data/minecraft/tags/block/mineable/{pickaxe,axe,shovel,hoe}.json}
      * and {@code needs_{stone,iron,diamond}_tool.json} payloads from mounted {@code MCNT}
      * {@link McntDefs.BlockDef} records (slot-0 precedence on duplicate block IDs). Only tags with at
-     * least one matching block are emitted.
+     * least one matching block are emitted. Blocks already listed in an explicit
+     * {@code minecraft:needs_{stone,iron,diamond}_tool} tag skip {@code needs_*_tool} synthesis so
+     * a synthesized default never creates conflicting duplicate tier tags.
      *
-     * <p>{@code BlockDef.minToolTier} follows {@code packages/game/content/defs.blood}:
-     * {@code 0} hand, {@code 1} wood, {@code 2} stone, {@code 3} iron, {@code 4+} diamond.
+     * <p>{@code BlockDef.minToolTier} follows {@code packages/game/content/defs.blood}
+     * ({@link McntDefs#TOOL_TIER_HAND}..{@link McntDefs#TOOL_TIER_NETHERITE}):
+     * {@code 0} hand, {@code 1} wood/gold, {@code 2} stone/copper, {@code 3} iron,
+     * {@code 4} diamond, {@code 5} netherite ({@code 4+} emits {@code needs_diamond_tool.json}
+     * because vanilla has no {@code needs_netherite_tool} tag).
      */
-    private static Map<String, String> synthesizeBlockToolTags(Slot[] snap) {
+    private static Map<String, String> synthesizeBlockToolTags(Slot[] snap, Set<String> explicitNeedsToolBlocks) {
         TreeMap<String, TreeSet<String>> buckets = null;
         HashSet<String> seen = null;
         for (int si = 0; si < MAX_SLOTS; si++) {
@@ -5592,8 +5689,10 @@ public final class VirtualPackV2 {
                 }
                 int mask = bd.toolKindMask();
                 int tier = bd.minToolTier();
+                boolean synthNeedsTier = tier >= McntDefs.TOOL_TIER_STONE
+                    && (explicitNeedsToolBlocks == null || !explicitNeedsToolBlocks.contains(id));
                 if ((mask & (McntDefs.TOOL_PICKAXE | McntDefs.TOOL_AXE | McntDefs.TOOL_SHOVEL | McntDefs.TOOL_HOE)) == 0
-                    && tier < 2) {
+                    && !synthNeedsTier) {
                     continue;
                 }
                 if (buckets == null) {
@@ -5611,12 +5710,14 @@ public final class VirtualPackV2 {
                 if ((mask & McntDefs.TOOL_HOE) != 0) {
                     addPath(buckets, "tags/block/mineable/hoe.json", id);
                 }
-                if (tier == 2) {
-                    addPath(buckets, "tags/block/needs_stone_tool.json", id);
-                } else if (tier == 3) {
-                    addPath(buckets, "tags/block/needs_iron_tool.json", id);
-                } else if (tier >= 4) {
-                    addPath(buckets, "tags/block/needs_diamond_tool.json", id);
+                if (synthNeedsTier) {
+                    if (tier == McntDefs.TOOL_TIER_STONE) {
+                        addPath(buckets, "tags/block/needs_stone_tool.json", id);
+                    } else if (tier == McntDefs.TOOL_TIER_IRON) {
+                        addPath(buckets, "tags/block/needs_iron_tool.json", id);
+                    } else {
+                        addPath(buckets, "tags/block/needs_diamond_tool.json", id);
+                    }
                 }
             }
         }

@@ -460,6 +460,14 @@ public final class HostCallCodec {
         | MINING_FLAG_KEEP_HARDNESS;
     public static final int MINING_FLAGS_MASK =
         MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM | MINING_FLAG_BLOCK_ONLY_MASK;
+    /** Canonical {@code BlockMiningOverride.min_tool_tier} values (mirrors {@link McntDefs#TOOL_TIER_HAND}..{@link McntDefs#TOOL_TIER_MAX}). */
+    public static final int TOOL_TIER_HAND = McntDefs.TOOL_TIER_HAND;
+    public static final int TOOL_TIER_WOOD = McntDefs.TOOL_TIER_WOOD;
+    public static final int TOOL_TIER_STONE = McntDefs.TOOL_TIER_STONE;
+    public static final int TOOL_TIER_IRON = McntDefs.TOOL_TIER_IRON;
+    public static final int TOOL_TIER_DIAMOND = McntDefs.TOOL_TIER_DIAMOND;
+    public static final int TOOL_TIER_NETHERITE = McntDefs.TOOL_TIER_NETHERITE;
+    public static final int TOOL_TIER_MAX = McntDefs.TOOL_TIER_MAX;
 
     /** Returns {@code true} when {@code op} falls in the {@code 100..199} {@link HostCallCodec} range. */
     public static boolean isHostCallOp(int op) {

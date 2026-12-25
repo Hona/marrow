@@ -2450,6 +2450,20 @@ public final class McntDefs {
     public static final int TOOL_SHEARS = 1 << 4;
     public static final int TOOL_SWORD = 1 << 5;
 
+    /**
+     * Canonical {@code BlockDef.minToolTier} and {@code BlockMiningOverride.minToolTier} values
+     * matching {@code packages/game/content/defs.blood} ({@code 0} hand, {@code 1} wood/gold,
+     * {@code 2} stone/copper, {@code 3} iron, {@code 4} diamond, {@code 5} netherite).
+     * Distinct from {@link ItemDef88#harvestTier}, which uses {@code combat.TIER_*} ({@code 0..4}).
+     */
+    public static final int TOOL_TIER_HAND = 0;
+    public static final int TOOL_TIER_WOOD = 1;
+    public static final int TOOL_TIER_STONE = 2;
+    public static final int TOOL_TIER_IRON = 3;
+    public static final int TOOL_TIER_DIAMOND = 4;
+    public static final int TOOL_TIER_NETHERITE = 5;
+    public static final int TOOL_TIER_MAX = TOOL_TIER_NETHERITE;
+
     private static final String GENERATED_TAG_PREFIX = "#marrow:";
     private static final String GENERATED_TAG_PATH_PREFIX = "enchantable/mask_";
 

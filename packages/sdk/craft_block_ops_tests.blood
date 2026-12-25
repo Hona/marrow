@@ -107,3 +107,142 @@ test "craft_block_ops SimHost covers match_crafting, CraftEval, BlockEvent, bone
     assert sim_get_block_mining(s, 0xBEEFu64).is_none()
     assert sim_get_pos_mining(s, 0i32, 4i32, 5i32, 6i32).is_none()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn cb_check_tool_tier_codec_zero_alloc() {
+    // Parity with content.BlockDef.min_tool_tier (0=hand .. 5=netherite).
+    assert TOOL_TIER_HAND == 0u8 && TOOL_TIER_HAND == content.TOOL_TIER_HAND
+    assert TOOL_TIER_WOOD == 1u8 && TOOL_TIER_WOOD == content.TOOL_TIER_WOOD
+    assert TOOL_TIER_STONE == 2u8 && TOOL_TIER_STONE == content.TOOL_TIER_STONE
+    assert TOOL_TIER_IRON == 3u8 && TOOL_TIER_IRON == content.TOOL_TIER_IRON
+    assert TOOL_TIER_DIAMOND == 4u8 && TOOL_TIER_DIAMOND == content.TOOL_TIER_DIAMOND
+    assert TOOL_TIER_NETHERITE == 5u8 && TOOL_TIER_NETHERITE == content.TOOL_TIER_NETHERITE
+    assert TOOL_TIER_MAX == TOOL_TIER_NETHERITE && TOOL_TIER_MAX == content.TOOL_TIER_MAX
+
+    // ItemDef.harvest_tier (combat.TIER_*) is 0-based at wood/gold; block TOOL_TIER_* shifts by +1 for hand=0.
+    assert TOOL_TIER_WOOD == combat.TIER_WOOD + 1u8
+    assert TOOL_TIER_WOOD == combat.TIER_GOLD + 1u8
+    assert TOOL_TIER_STONE == combat.TIER_STONE + 1u8
+    assert TOOL_TIER_IRON == combat.TIER_IRON + 1u8
+    assert TOOL_TIER_DIAMOND == combat.TIER_DIAMOND + 1u8
+    assert TOOL_TIER_NETHERITE == combat.TIER_NETHERITE + 1u8
+
+    let tiers: [u8; 6] = [
+        TOOL_TIER_HAND,
+        TOOL_TIER_WOOD,
+        TOOL_TIER_STONE,
+        TOOL_TIER_IRON,
+        TOOL_TIER_DIAMOND,
+        TOOL_TIER_NETHERITE,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let t: u8 = tiers[i]
+        let ov: BlockMiningOverride = BlockMiningOverride {
+            kind: MINING_KIND_BLOCK,
+            flags: MINING_FLAG_SET_TIER,
+            min_tool_tier: t,
+            min_perm_level: 0u8,
+            value: 3.0f32,
+            block_hash: 0x1000u64 + i,
+            dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+        }
+        assert block_mining_override_valid(ov)
+        let buf: [u8; 32] = [0u8; 32]
+        assert encode_block_mining(mut buf, ov)
+        assert buf[2u64] == t
+        assert decode_block_mining(buf) == .Some(ov)
+        i += 1u64
+    }
+
+    // Out-of-range tiers (6..=255) are rejected regardless of MINING_FLAG_SET_TIER or kind.
+    let bad_tiers: [u8; 3] = [6u8, 7u8, 255u8]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let bt: u8 = bad_tiers[bi]
+        let bad_blk: BlockMiningOverride = BlockMiningOverride {
+            kind: MINING_KIND_BLOCK,
+            flags: MINING_FLAG_SET_TIER,
+            min_tool_tier: bt,
+            min_perm_level: 0u8,
+            value: 3.0f32,
+            block_hash: 0x2000u64,
+            dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+        }
+        assert !block_mining_override_valid(bad_blk)
+        let raw: [u8; 32] = [0u8; 32]
+        assert encode_block_mining(mut raw, bad_blk)
+        assert decode_block_mining(raw).is_none()
+
+        let bad_no_flag: BlockMiningOverride = bad_blk
+        bad_no_flag.flags = 0u8
+        assert !block_mining_override_valid(bad_no_flag)
+
+        let bad_pos: BlockMiningOverride = BlockMiningOverride {
+            kind: MINING_KIND_POS,
+            flags: 0u8,
+            min_tool_tier: bt,
+            min_perm_level: 0u8,
+            value: 1.0f32,
+            block_hash: 0u64,
+            dim: 0i32, x: 1i32, y: 2i32, z: 3i32,
+        }
+        assert !block_mining_override_valid(bad_pos)
+        bi += 1u64
+    }
+
+    // Permission level bound stays 0..=4.
+    let bad_perm: BlockMiningOverride = BlockMiningOverride {
+        kind: MINING_KIND_BLOCK,
+        flags: MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM,
+        min_tool_tier: TOOL_TIER_NETHERITE,
+        min_perm_level: 5u8,
+        value: 3.0f32,
+        block_hash: 0x2000u64,
+        dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+    }
+    assert !block_mining_override_valid(bad_perm)
+}
+
+test "BlockMiningOverride.min_tool_tier matches BlockDef TOOL_TIER_* (0..=5) and rejects out-of-range" {
+    cb_check_tool_tier_codec_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let tiers: [u8; 6] = [
+        TOOL_TIER_HAND,
+        TOOL_TIER_WOOD,
+        TOOL_TIER_STONE,
+        TOOL_TIER_IRON,
+        TOOL_TIER_DIAMOND,
+        TOOL_TIER_NETHERITE,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let t: u8 = tiers[i]
+        provide { SimHost(s) } {
+            assert set_block_hardness(0x9390u64, 4.0f32, t, 0u8)
+        }
+        let .Some(got) = sim_get_block_mining(s, 0x9390u64) else { assert false; return }
+        assert got.min_tool_tier == t
+        assert (got.flags & MINING_FLAG_SET_TIER) != 0u8
+        i += 1u64
+    }
+
+    // Out-of-range tiers fail closed in SimHost without overwriting the stored netherite override.
+    provide { SimHost(s) } {
+        assert !set_block_hardness(0x9390u64, 1.0f32, 6u8, 0u8)
+        assert !set_block_hardness(0x9390u64, 1.0f32, 255u8, 0u8)
+        assert !WorldWrite.set_block_mining(BlockMiningOverride {
+            kind: MINING_KIND_BLOCK,
+            flags: MINING_FLAG_SET_TIER,
+            min_tool_tier: TOOL_TIER_MAX + 1u8,
+            min_perm_level: 0u8,
+            value: 1.0f32,
+            block_hash: 0x9390u64,
+            dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+        })
+    }
+    let .Some(kept) = sim_get_block_mining(s, 0x9390u64) else { assert false; return }
+    assert kept.min_tool_tier == TOOL_TIER_NETHERITE && kept.value == 4.0f32
+}

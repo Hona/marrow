@@ -2058,3 +2058,44 @@ test "MCNT rejects empty keybind category on finish and open" {
     assert keybind_at(mixed_oob.view_of(), alpha_idx).is_some()
     assert find_keybind(mixed_oob.view_of(), h_alpha).is_some()
 }
+
+test "BlockDef TOOL_TIER_* constants cover hand through netherite and round-trip in MCNT" {
+    assert TOOL_TIER_HAND == 0u8
+    assert TOOL_TIER_WOOD == 1u8
+    assert TOOL_TIER_STONE == 2u8
+    assert TOOL_TIER_IRON == 3u8
+    assert TOOL_TIER_DIAMOND == 4u8
+    assert TOOL_TIER_NETHERITE == 5u8
+    assert TOOL_TIER_MAX == TOOL_TIER_NETHERITE
+
+    let tiers: [u8; 6] = [
+        TOOL_TIER_HAND,
+        TOOL_TIER_WOOD,
+        TOOL_TIER_STONE,
+        TOOL_TIER_IRON,
+        TOOL_TIER_DIAMOND,
+        TOOL_TIER_NETHERITE,
+    ]
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let d: BlockDef = make_block_def(i.to_u32())
+        d.min_tool_tier = tiers[i]
+        b.add_block("demo", fmt_path("tier_", i.to_u32()), d)
+        i += 1u64
+    }
+    let .Ok(raw) = b.finish_checked() else {
+        assert false
+        return
+    }
+    i = 0u64
+    while i < 6u64 {
+        let h: u64 = id_hash("demo", fmt_path("tier_", i.to_u32()))
+        let .Some(got) = find_block(raw.view_of(), h) else {
+            assert false
+            return
+        }
+        assert got.min_tool_tier == tiers[i]
+        i += 1u64
+    }
+}
