@@ -1794,7 +1794,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 9u64
+pub const EXT_HOOK_COUNT: u64 = 10u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1823,6 +1823,9 @@ pub const EXT_HOOK_ID_DISPENSE: u32 = 8u32
 /// 1-based extended hook ID for client-side `.ClientBlockBreak` (`on_client_block_break`).
 pub const EXT_HOOK_ID_CLIENT_BLOCK_BREAK: u32 = 9u32
 
+/// 1-based extended hook ID for server-side `.RedstoneWire` (`on_redstone_wire`) and host `RWE1` bridge.
+pub const EXT_HOOK_ID_REDSTONE_WIRE: u32 = 10u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1849,6 +1852,9 @@ pub const EXT_HOOK_DISPENSE: u64 = 1u64 << 7u64
 
 /// Extended hook subscription bit (`8`) for client-side `.ClientBlockBreak` (`on_client_block_break`).
 pub const EXT_HOOK_CLIENT_BLOCK_BREAK: u64 = 1u64 << 8u64
+
+/// Extended hook subscription bit (`9`) for server-side `.RedstoneWire` (`on_redstone_wire`).
+pub const EXT_HOOK_REDSTONE_WIRE: u64 = 1u64 << 9u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64

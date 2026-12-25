@@ -1,0 +1,639 @@
+namespace marrow
+
+// Batched vanilla redstone wire evaluator (`RWE1` v1, `EXT_HOOK_ID_REDSTONE_WIRE = 10`).
+//
+// Consumes zero canonical `HOOK_*` bits. All 6-direction indices (`RedstoneCell`
+// signal nibbles, `RedstoneWireOp.dir`, and `RedstoneWireEvent.orient_front`/`orient_up`)
+// use canonical `prim.FACE_*` order (`0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST`,
+// `255=FACE_NONE`), matching Minecraft `Direction.get3DDataValue()`.
+// All packed 64-bit positions use Minecraft's `BlockPos.asLong()` layout
+// (`x` bits `38..63`, `z` bits `12..37`, `y` bits `0..11`).
+
+/// Little-endian FourCC magic (`"RWE1"`) for the shared 256 KiB redstone wire buffer.
+pub const RWE_MAGIC: u32 = 0x3145_5752u32
+/// Wire format version for the `RWE1` shared buffer and `RedstoneWireEvent` header.
+pub const RWE_VERSION: u16 = 1u16
+/// Total byte length of the shared off-heap `RWE1` region (`256 KiB`).
+pub const RWE_REGION_BYTES: u64 = 262_144u64
+/// Byte length of the `RWE1` header (`0x0000..0x0040`).
+pub const RWE_HEADER_BYTES: u64 = 64u64
+/// Byte offset of the inline `5x5x5` prefetch region inside `RWE1`.
+pub const RWE_PREFETCH_OFF: u64 = 0x0040u64
+/// Edge length of the inline cubic prefetch centered on `(x, y, z)`.
+pub const RWE_PREFETCH_SIDE: u16 = 5u16
+/// Number of cells in a full inline `5x5x5` prefetch (`125`).
+pub const RWE_PREFETCH_CELLS: u64 = 125u64
+/// Maximum byte length of the inline `5x5x5` prefetch (`125 * 8 = 1000` bytes).
+pub const RWE_PREFETCH_MAX_BYTES: u64 = 1000u64
+/// Byte offset of the 64 KiB probe scratch area inside `RWE1`.
+pub const RWE_PROBE_OFF: u64 = 0x0800u64
+/// Byte offset of `redstone_wire_probe_batch` output cells inside `RWE1` (`32 KiB` after input keys).
+pub const RWE_PROBE_BATCH_OUT_OFF: u64 = 0x8800u64
+/// Byte offset of the `WireOp` output stream inside `RWE1`.
+pub const RWE_OPS_OFF: u64 = 0x10800u64
+
+/// Encoded byte length of one packed `RedstoneCell` record.
+pub const RWE_CELL_BYTES: u64 = 8u64
+/// Encoded byte length of one packed `RedstoneWireOp` record.
+pub const RWE_OP_BYTES: u64 = 24u64
+/// Maximum cells returned by a single `WorldRead.redstone_wire_probe_box` call (`64 KiB`).
+pub const RWE_PROBE_BOX_MAX_CELLS: u64 = 8192u64
+/// Maximum positions probed by a single `WorldRead.redstone_wire_probe_batch` call (`32 KiB` in + `32 KiB` out).
+pub const RWE_PROBE_BATCH_MAX_CELLS: u64 = 4096u64
+/// Maximum `RedstoneWireOp` records submitted in a single `WorldWrite.redstone_wire_submit_ops` batch (`96 KiB`).
+pub const RWE_MAX_OPS_PER_BATCH: u64 = 4096u64
+
+/// `WorldWrite.redstone_wire_set_handler` flag: intercept server-side `RedstoneWireBlock` updates.
+pub const RWE_MODE_ENABLED: u32 = 1u32 << 0u32
+/// `WorldWrite.redstone_wire_set_handler` flag: replace random `front` with `WEST` in `ExperimentalRedstoneUtils.initialOrientation` when `front == null`.
+pub const RWE_MODE_DETERMINISTIC_ORIENTATION: u32 = 1u32 << 1u32
+/// Bitmask of all valid `WorldWrite.redstone_wire_set_handler` flags.
+pub const RWE_MODE_MASK: u32 = RWE_MODE_ENABLED | RWE_MODE_DETERMINISTIC_ORIENTATION
+
+/// `RedstoneWireEvent.kind`: `RedstoneWireBlock.onPlace` immediately before `updatePowerStrength`.
+pub const RWE_EV_ADDED: u8 = 1u8
+/// `RedstoneWireEvent.kind`: `RedstoneWireBlock.affectNeighborsAfterRemoval` immediately before `updatePowerStrength`.
+pub const RWE_EV_REMOVED: u8 = 2u8
+/// `RedstoneWireEvent.kind`: `RedstoneWireBlock.neighborChanged` at method entry (before `canSurvive`/`dropResources`).
+pub const RWE_EV_UPDATED: u8 = 3u8
+/// `RedstoneWireEvent.kind`: resume pulling the next `WireOp` batch after `HAS_MORE`, `SET_NOOP`, or a nested event.
+pub const RWE_EV_RESUME: u8 = 4u8
+/// `RedstoneWireEvent.kind`: abort the active evaluation after a host exception or invalid empty `HAS_MORE` batch.
+pub const RWE_EV_ABORT: u8 = 5u8
+
+/// `RedstoneWireEvent.flags`: fired synchronously while the host pump is executing `ops[applied_op_idx]`.
+pub const RWE_EV_FLAG_NESTED: u8 = 1u8 << 0u8
+/// `RedstoneWireEvent.flags`: `ops[applied_op_idx]` (`SET_POWER` or `BREAK_WIRE`) returned `false` with `RWE_OP_FLAG_STOP_ON_NOOP`.
+pub const RWE_EV_FLAG_SET_NOOP: u8 = 1u8 << 1u8
+/// `RedstoneWireEvent.flags`: `orient_front` and `orient_up` carry a non-null `Orientation`.
+pub const RWE_EV_FLAG_HAS_ORIENT: u8 = 1u8 << 2u8
+/// Bitmask of all valid `RedstoneWireEvent.flags` bits.
+pub const RWE_EV_FLAG_MASK: u8 = RWE_EV_FLAG_NESTED | RWE_EV_FLAG_SET_NOOP | RWE_EV_FLAG_HAS_ORIENT
+
+/// `RedstoneWireEvent.stop_reason`: initial or nested trigger (not a `RESUME`/`ABORT`).
+pub const RWE_STOP_NONE: u32 = 0u32
+/// `RedstoneWireEvent.stop_reason`: prior batch finished with `RWE_SUBMIT_HAS_MORE`.
+pub const RWE_STOP_HAS_MORE: u32 = 1u32
+/// `RedstoneWireEvent.stop_reason`: `ops[applied_op_idx]` returned `false` with `RWE_OP_FLAG_STOP_ON_NOOP`.
+pub const RWE_STOP_SET_NOOP: u32 = 2u32
+/// `RedstoneWireEvent.stop_reason`: a synchronous nested wire event interrupted `ops[applied_op_idx]`.
+pub const RWE_STOP_NESTED: u32 = 3u32
+/// `RedstoneWireEvent.stop_reason`: a host `Throwable` escaped while draining `ops[applied_op_idx]`.
+pub const RWE_STOP_THROWABLE: u32 = 4u32
+
+/// `WorldWrite.redstone_wire_submit_ops` flag: event was handled; cancel vanilla `RedstoneWireBlock` evaluation.
+pub const RWE_SUBMIT_HANDLED: u32 = 1u32 << 0u32
+/// `WorldWrite.redstone_wire_submit_ops` flag: more `WireOp`s remain after this batch (dispatches `RWE_EV_RESUME`).
+pub const RWE_SUBMIT_HAS_MORE: u32 = 1u32 << 1u32
+/// Bitmask of all valid `WorldWrite.redstone_wire_submit_ops` flags.
+pub const RWE_SUBMIT_MASK: u32 = RWE_SUBMIT_HANDLED | RWE_SUBMIT_HAS_MORE
+
+/// `RedstoneCell.flags`: block is `minecraft:redstone_wire`.
+pub const RWE_CELL_WIRE: u8 = 1u8 << 0u8
+/// `RedstoneCell.flags`: `state.isAir()` is `true`.
+pub const RWE_CELL_AIR: u8 = 1u8 << 1u8
+/// `RedstoneCell.flags`: `state.isRedstoneConductor(level, pos)` is `true` (non-wire only).
+pub const RWE_CELL_CONDUCTOR: u8 = 1u8 << 2u8
+/// `RedstoneCell.flags`: `state.isSignalSource()` is `true` (non-wire only).
+pub const RWE_CELL_SIGNAL_SOURCE: u8 = 1u8 << 3u8
+/// `RedstoneCell.flags`: for wires, `canSurvive` (`below.isFaceSturdy(UP) || below.is(HOPPER)`) is `true`.
+pub const RWE_CELL_CAN_SURVIVE: u8 = 1u8 << 4u8
+/// `RedstoneCell.flags`: position is inside `[min_y, max_y]` and valid horizontal world bounds.
+pub const RWE_CELL_IN_BOUNDS: u8 = 1u8 << 5u8
+/// `RedstoneCell.flags`: owning chunk is not currently loaded at `ChunkStatus.FULL`.
+pub const RWE_CELL_UNLOADED: u8 = 1u8 << 6u8
+
+/// `RedstoneWireOp.kind`: fast `LevelChunkSection.setBlockState` wire `POWER` update.
+pub const RWE_OP_SET_POWER: u8 = 1u8
+/// `RedstoneWireOp.kind`: `Block.dropResources(state, level, pos)` + `setBlock(pos, AIR, UPDATE_CLIENTS)`.
+pub const RWE_OP_BREAK_WIRE: u8 = 2u8
+/// `RedstoneWireOp.kind`: `InstantNeighborUpdater.shapeUpdate(dir, wireState, pos, wirePos, UPDATE_CLIENTS, 512)`.
+pub const RWE_OP_SHAPE_UPDATE: u8 = 3u8
+/// `RedstoneWireOp.kind`: `InstantNeighborUpdater.neighborChanged(pos, REDSTONE_WIRE, null)`.
+pub const RWE_OP_NEIGHBOR_CHANGED: u8 = 4u8
+
+/// `RedstoneWireOp.flags`: on `RWE_OP_SET_POWER`, also run `updateIndirectNeighbourShapes` / `updateNeighbourShapes`.
+pub const RWE_OP_FLAG_ADDED: u8 = 1u8 << 0u8
+/// `RedstoneWireOp.flags`: on `RWE_OP_SET_POWER` / `RWE_OP_BREAK_WIRE`, pause batch and dispatch `RWE_EV_RESUME` if the write returns `false`.
+pub const RWE_OP_FLAG_STOP_ON_NOOP: u8 = 1u8 << 1u8
+/// Bitmask of all valid `RedstoneWireOp.flags` bits.
+pub const RWE_OP_FLAG_MASK: u8 = RWE_OP_FLAG_ADDED | RWE_OP_FLAG_STOP_ON_NOOP
+
+/// Header event returned by `WorldRead.redstone_wire_event` while executing `on_redstone_wire()`.
+@derive(Copy, Eq)
+pub struct RedstoneWireEvent {
+    /// One of `RWE_EV_*` (`1..=5`).
+    pub kind: u8
+    /// Bitmask of `RWE_EV_FLAG_*`.
+    pub flags: u8
+    /// Wire `POWER` property (`0..=15`) at the hook site (`0` on `RESUME`/`ABORT`).
+    pub wire_power: u8
+    /// `true` when the wire satisfies `canSurvive` at the hook site.
+    pub wire_can_survive: bool
+    /// `Orientation.getFront()` as `prim.FACE_*` (`0..=5`), or `prim.FACE_NONE` (`255`) when absent.
+    pub orient_front: u8
+    /// `Orientation.getUp()` as `prim.FACE_*` (`0..=5`), or `prim.FACE_NONE` (`255`) when absent.
+    pub orient_up: u8
+    /// Dimension ID of the `ServerLevel`.
+    pub dim: i32
+    /// Wire X coordinate.
+    pub x: i32
+    /// Wire Y coordinate.
+    pub y: i32
+    /// Wire Z coordinate.
+    pub z: i32
+    /// `Block.getId(state)` of the wire at the hook site (`0` on `RESUME`/`ABORT`).
+    pub wire_state_id: u32
+    /// Index of the op being executed on `NESTED`/`SET_NOOP`/`ABORT`, or completed count on `HAS_MORE`.
+    pub applied_op_idx: u32
+    /// One of `RWE_STOP_*`.
+    pub stop_reason: u32
+    /// Number of 8-byte `RedstoneCell` records in the inline `5x5x5` prefetch (`0` or `125`).
+    pub prefetch_count: u32
+    /// Inclusive minimum build Y of the `ServerLevel`.
+    pub min_y: i32
+    /// Inclusive maximum build Y of the `ServerLevel`.
+    pub max_y: i32
+}
+
+/// Compact 8-byte per-block redstone snapshot using `prim.FACE_*` nibble order.
+@derive(Copy, Eq)
+pub struct RedstoneCell {
+    /// Bitmask of `RWE_CELL_*` flags.
+    pub flags: u8
+    /// Wire `POWER` property (`0..=15`) when `RWE_CELL_WIRE` is set, else `0`.
+    pub power: u8
+    /// Six 4-bit weak signal strengths (`state.getSignal`) indexed by `prim.FACE_*` (`0..=5`).
+    pub weak_packed: u32
+    /// Six 4-bit strong signal strengths (`state.getDirectSignal`) indexed by `prim.FACE_*` (`0..=5`).
+    pub strong_packed: u32
+}
+
+/// One ordered 24-byte world mutation or neighbor notification submitted via `WorldWrite.redstone_wire_submit_ops`.
+@derive(Copy, Eq)
+pub struct RedstoneWireOp {
+    /// One of `RWE_OP_*` (`1..=4`).
+    pub kind: u8
+    /// Bitmask of `RWE_OP_FLAG_*`.
+    pub flags: u8
+    /// Wire `POWER` (`0..=15`) for `RWE_OP_SET_POWER` or fallback `RWE_OP_SHAPE_UPDATE`.
+    pub power: u8
+    /// Direction (`prim.FACE_*` `0..=5`, from target neighbor back to wire) for `RWE_OP_SHAPE_UPDATE`, else `255`.
+    pub dir: u8
+    /// Optional `Block.getId(wireState)` for `RWE_OP_SHAPE_UPDATE` (`0` uses last written wire state at `wire_pos64`).
+    pub wire_state_id: u32
+    /// Target block position packed as `BlockPos.asLong()`.
+    pub pos64: u64
+    /// Originating wire position packed as `BlockPos.asLong()`.
+    pub wire_pos64: u64
+}
+
+/// Returns an empty default `RedstoneWireEvent`.
+pub fn redstone_wire_event_empty() -> RedstoneWireEvent {
+    RedstoneWireEvent {
+        kind: 0u8,
+        flags: 0u8,
+        wire_power: 0u8,
+        wire_can_survive: false,
+        orient_front: prim.FACE_NONE,
+        orient_up: prim.FACE_NONE,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        wire_state_id: 0u32,
+        applied_op_idx: 0u32,
+        stop_reason: RWE_STOP_NONE,
+        prefetch_count: 0u32,
+        min_y: -64i32,
+        max_y: 319i32,
+    }
+}
+
+/// Returns the flat cell index `(dy * sz + dz) * sx + dx` used by `redstone_wire_probe_box` and inline `5x5x5` prefetch.
+pub fn rwe_box_index(dx: u16, dy: u16, dz: u16, sx: u16, sz: u16) -> u64 {
+    (dy.to_u64() * sz.to_u64() + dz.to_u64()) * sx.to_u64() + dx.to_u64()
+}
+
+/// Packs `(x, y, z)` into Minecraft's canonical `BlockPos.asLong()` layout (`x:26 | z:26 | y:12`).
+@overflow(wrap)
+pub fn rwe_pack_pos(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = x.to_i64().to_u64() & 0x03FF_FFFFu64
+    let uy: u64 = y.to_i64().to_u64() & 0x0FFFu64
+    let uz: u64 = z.to_i64().to_u64() & 0x03FF_FFFFu64
+    (ux << 38u64) | (uz << 12u64) | uy
+}
+
+/// Unpacks a `BlockPos.asLong()` key into signed `(x, y, z)`.
+@overflow(wrap)
+pub fn rwe_unpack_pos(key: u64) -> (i32, i32, i32) {
+    let rx: u64 = (key >> 38u64) & 0x03FF_FFFFu64
+    let rz: u64 = (key >> 12u64) & 0x03FF_FFFFu64
+    let ry: u64 = key & 0x0FFFu64
+    let sx: i64 = if (rx & 0x0200_0000u64) != 0u64 { rx.to_i64() - 0x0400_0000i64 } else { rx.to_i64() }
+    let sz: i64 = if (rz & 0x0200_0000u64) != 0u64 { rz.to_i64() - 0x0400_0000i64 } else { rz.to_i64() }
+    let sy: i64 = if (ry & 0x0800u64) != 0u64 { ry.to_i64() - 0x1000i64 } else { ry.to_i64() }
+    (sx.to_i32(), sy.to_i32(), sz.to_i32())
+}
+
+/// Returns `true` when `flags` contains only valid `RWE_MODE_*` bits.
+pub fn rwe_mode_flags_valid(flags: u32) -> bool {
+    (flags & (~RWE_MODE_MASK)) == 0u32
+}
+
+/// Returns `true` when `flags` contains only valid `RWE_SUBMIT_*` bits.
+pub fn rwe_submit_flags_valid(flags: u32) -> bool {
+    (flags & (~RWE_SUBMIT_MASK)) == 0u32
+}
+
+/// Returns the weak signal (`0..=15`) for `face` (`prim.FACE_*` `0..=5`) from `cell`.
+pub fn rwe_cell_weak(cell: RedstoneCell, face: u8) -> u8 {
+    if face >= 6u8 { return 0u8 }
+    ((cell.weak_packed >> (face.to_u32() * 4u32)) & 0x0Fu32).to_u8()
+}
+
+/// Returns the strong (direct) signal (`0..=15`) for `face` (`prim.FACE_*` `0..=5`) from `cell`.
+pub fn rwe_cell_strong(cell: RedstoneCell, face: u8) -> u8 {
+    if face >= 6u8 { return 0u8 }
+    ((cell.strong_packed >> (face.to_u32() * 4u32)) & 0x0Fu32).to_u8()
+}
+
+/// Encodes `ev` into a 64-byte little-endian `RWE1` header at `out[0..64]`.
+pub fn encode_redstone_wire_event(ev: RedstoneWireEvent, mut out: [u8]) -> bool {
+    if out.len() < RWE_HEADER_BYTES { return false }
+    let i: u64 = 0u64
+    while i < RWE_HEADER_BYTES {
+        out[i] = 0u8
+        i += 1u64
+    }
+    wire.put_u32_le(mut out, 0u64, RWE_MAGIC)
+    wire.put_u16_le(mut out, 4u64, RWE_VERSION)
+    out[6u64] = ev.kind
+    out[7u64] = ev.flags & RWE_EV_FLAG_MASK
+    wire.put_i32_le(mut out, 8u64, ev.dim)
+    wire.put_i32_le(mut out, 12u64, ev.x)
+    wire.put_i32_le(mut out, 16u64, ev.y)
+    wire.put_i32_le(mut out, 20u64, ev.z)
+    out[24u64] = ev.wire_power & 0x0Fu8
+    out[25u64] = if ev.wire_can_survive { 1u8 } else { 0u8 }
+    out[26u64] = ev.orient_front
+    out[27u64] = ev.orient_up
+    wire.put_u32_le(mut out, 28u64, ev.wire_state_id)
+    wire.put_u32_le(mut out, 32u64, ev.applied_op_idx)
+    wire.put_u32_le(mut out, 36u64, ev.stop_reason)
+    wire.put_u32_le(mut out, 40u64, ev.prefetch_count)
+    wire.put_i32_le(mut out, 52u64, ev.min_y)
+    wire.put_i32_le(mut out, 56u64, ev.max_y)
+    true
+}
+
+/// Decodes and validates a 64-byte little-endian `RWE1` header from `src[0..64]`.
+pub fn decode_redstone_wire_event(src: [u8]) -> Option<RedstoneWireEvent> {
+    if src.len() < RWE_HEADER_BYTES { return .None }
+    if wire.get_u32_le(src, 0u64) != RWE_MAGIC || wire.get_u16_le(src, 4u64) != RWE_VERSION {
+        return .None
+    }
+    let kind: u8 = src[6u64]
+    if kind < RWE_EV_ADDED || kind > RWE_EV_ABORT {
+        return .None
+    }
+    let flags: u8 = src[7u64]
+    if (flags & (~RWE_EV_FLAG_MASK)) != 0u8 {
+        return .None
+    }
+    let ofront: u8 = src[26u64]
+    let oup: u8 = src[27u64]
+    if (ofront >= 6u8 && ofront != prim.FACE_NONE) || (oup >= 6u8 && oup != prim.FACE_NONE) {
+        return .None
+    }
+    let pf: u32 = wire.get_u32_le(src, 40u64)
+    if pf.to_u64() > RWE_PREFETCH_CELLS {
+        return .None
+    }
+    .Some(RedstoneWireEvent {
+        kind,
+        flags,
+        wire_power: src[24u64] & 0x0Fu8,
+        wire_can_survive: src[25u64] != 0u8,
+        orient_front: ofront,
+        orient_up: oup,
+        dim: wire.get_i32_le(src, 8u64),
+        x: wire.get_i32_le(src, 12u64),
+        y: wire.get_i32_le(src, 16u64),
+        z: wire.get_i32_le(src, 20u64),
+        wire_state_id: wire.get_u32_le(src, 28u64),
+        applied_op_idx: wire.get_u32_le(src, 32u64),
+        stop_reason: wire.get_u32_le(src, 36u64),
+        prefetch_count: pf,
+        min_y: wire.get_i32_le(src, 52u64),
+        max_y: wire.get_i32_le(src, 56u64),
+    })
+}
+
+/// Encodes `cell` into 8 little-endian bytes at `out[off..off+8]`.
+pub fn encode_redstone_cell(cell: RedstoneCell, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < RWE_CELL_BYTES { return false }
+    out[off] = cell.flags
+    out[off + 1u64] = cell.power & 0x0Fu8
+    out[off + 2u64] = (cell.weak_packed & 0xFFu32).to_u8()
+    out[off + 3u64] = ((cell.weak_packed >> 8u32) & 0xFFu32).to_u8()
+    out[off + 4u64] = ((cell.weak_packed >> 16u32) & 0xFFu32).to_u8()
+    out[off + 5u64] = (cell.strong_packed & 0xFFu32).to_u8()
+    out[off + 6u64] = ((cell.strong_packed >> 8u32) & 0xFFu32).to_u8()
+    out[off + 7u64] = ((cell.strong_packed >> 16u32) & 0xFFu32).to_u8()
+    true
+}
+
+/// Decodes an 8-byte little-endian `RedstoneCell` from `src[off..off+8]`.
+pub fn decode_redstone_cell(src: [u8], off: u64) -> Option<RedstoneCell> {
+    if off > src.len() || src.len() - off < RWE_CELL_BYTES { return .None }
+    let weak: u32 = src[off + 2u64].to_u32()
+        | (src[off + 3u64].to_u32() << 8u32)
+        | (src[off + 4u64].to_u32() << 16u32)
+    let strong: u32 = src[off + 5u64].to_u32()
+        | (src[off + 6u64].to_u32() << 8u32)
+        | (src[off + 7u64].to_u32() << 16u32)
+    .Some(RedstoneCell {
+        flags: src[off],
+        power: src[off + 1u64] & 0x0Fu8,
+        weak_packed: weak,
+        strong_packed: strong,
+    })
+}
+
+/// Encodes `op` into 24 little-endian bytes at `out[off..off+24]`.
+pub fn encode_redstone_wire_op(op: RedstoneWireOp, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < RWE_OP_BYTES { return false }
+    if op.kind < RWE_OP_SET_POWER || op.kind > RWE_OP_NEIGHBOR_CHANGED { return false }
+    if (op.flags & (~RWE_OP_FLAG_MASK)) != 0u8 { return false }
+    if op.power > 15u8 { return false }
+    if op.kind == RWE_OP_SHAPE_UPDATE && op.dir >= 6u8 { return false }
+    out[off] = op.kind
+    out[off + 1u64] = op.flags
+    out[off + 2u64] = op.power
+    out[off + 3u64] = op.dir
+    wire.put_u32_le(mut out, off + 4u64, op.wire_state_id)
+    wire.put_u64_le(mut out, off + 8u64, op.pos64)
+    wire.put_u64_le(mut out, off + 16u64, op.wire_pos64)
+    true
+}
+
+/// Decodes and validates a 24-byte little-endian `RedstoneWireOp` from `src[off..off+24]`.
+pub fn decode_redstone_wire_op(src: [u8], off: u64) -> Option<RedstoneWireOp> {
+    if off > src.len() || src.len() - off < RWE_OP_BYTES { return .None }
+    let kind: u8 = src[off]
+    let flags: u8 = src[off + 1u64]
+    let power: u8 = src[off + 2u64]
+    let dir: u8 = src[off + 3u64]
+    if kind < RWE_OP_SET_POWER || kind > RWE_OP_NEIGHBOR_CHANGED { return .None }
+    if (flags & (~RWE_OP_FLAG_MASK)) != 0u8 { return .None }
+    if power > 15u8 { return .None }
+    if kind == RWE_OP_SHAPE_UPDATE && dir >= 6u8 { return .None }
+    .Some(RedstoneWireOp {
+        kind,
+        flags,
+        power,
+        dir,
+        wire_state_id: wire.get_u32_le(src, off + 4u64),
+        pos64: wire.get_u64_le(src, off + 8u64),
+        wire_pos64: wire.get_u64_le(src, off + 16u64),
+    })
+}
+
+/// Validates a tightly packed slice of 24-byte `RedstoneWireOp` records without allocating.
+pub fn rwe_validate_ops_bytes(ops: [u8]) -> bool {
+    if (ops.len() % RWE_OP_BYTES) != 0u64 { return false }
+    let count: u64 = ops.len() / RWE_OP_BYTES
+    if count > RWE_MAX_OPS_PER_BATCH { return false }
+    let off: u64 = 0u64
+    while off < ops.len() {
+        let kind: u8 = ops[off]
+        let flags: u8 = ops[off + 1u64]
+        let power: u8 = ops[off + 2u64]
+        let dir: u8 = ops[off + 3u64]
+        if kind < RWE_OP_SET_POWER || kind > RWE_OP_NEIGHBOR_CHANGED { return false }
+        if (flags & (~RWE_OP_FLAG_MASK)) != 0u8 { return false }
+        if power > 15u8 { return false }
+        if kind == RWE_OP_SHAPE_UPDATE && dir >= 6u8 { return false }
+        off += RWE_OP_BYTES
+    }
+    true
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_redstone_wire()` runs.
+@budget(max_heap_allocs: 0)
+pub fn redstone_wire_event_context(ev: RedstoneWireEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_REDSTONE_WIRE.to_u16()
+    ctx.dim = ev.dim
+    ctx.x = ev.x
+    ctx.y = ev.y
+    ctx.z = ev.z
+    ctx.cx = pl_floor_div16(ev.x)
+    ctx.cz = pl_floor_div16(ev.z)
+    ctx.block_state_id = ev.wire_state_id
+    ctx.flags = ev.flags.to_u32()
+    ctx
+}
+
+/// One stored cell entry in `SimRedstoneWireState`.
+@derive(Copy, Eq)
+pub struct SimRedstoneCellEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Packed `BlockPos.asLong()` key.
+    pub pos64: u64
+    /// Stored cell snapshot.
+    pub cell: RedstoneCell
+}
+
+/// Deterministic in-memory `RWE1` state backing `SimHost`.
+pub struct SimRedstoneWireState {
+    /// Active `RWE_MODE_*` flags set via `WorldWrite.redstone_wire_set_handler`.
+    pub mode_flags: u32
+    /// Inclusive minimum build Y used by simulated probes.
+    pub min_y: i32
+    /// Inclusive maximum build Y used by simulated probes.
+    pub max_y: i32
+    /// Active `RedstoneWireEvent` returned by `WorldRead.redstone_wire_event`.
+    pub active_event: Option<RedstoneWireEvent>
+    /// Inline prefetch bytes returned alongside `active_event`.
+    pub active_prefetch: Vec<u8>
+    /// Sparse simulated cells indexed by `(dim, pos64)`.
+    pub cells: Vec<SimRedstoneCellEntry>
+    /// `true` when `WorldWrite.redstone_wire_submit_ops` succeeded for the active event.
+    pub submitted: bool
+    /// Last `RWE_SUBMIT_*` flags submitted.
+    pub last_submit_flags: u32
+    /// Last raw 24-byte `RedstoneWireOp` stream submitted.
+    pub last_submit_ops: Vec<u8>
+}
+
+/// Creates an empty `SimRedstoneWireState` with Overworld bounds `[-64, 319]`.
+pub fn sim_redstone_wire_state_new() -> SimRedstoneWireState {
+    SimRedstoneWireState {
+        mode_flags: 0u32,
+        min_y: -64i32,
+        max_y: 319i32,
+        active_event: .None,
+        active_prefetch: Vec.new<u8>(),
+        cells: Vec.new<SimRedstoneCellEntry>(),
+        submitted: false,
+        last_submit_flags: 0u32,
+        last_submit_ops: Vec.new<u8>(),
+    }
+}
+
+/// Looks up a cell in `SimRedstoneWireState`, returning in-bounds or out-of-bounds air on miss.
+pub fn sim_rwe_lookup_cell(st: SimRedstoneWireState, dim: i32, x: i32, y: i32, z: i32) -> RedstoneCell {
+    if y < st.min_y || y > st.max_y || x < -30_000_000i32 || x >= 30_000_000i32 || z < -30_000_000i32 || z >= 30_000_000i32 {
+        return RedstoneCell { flags: RWE_CELL_AIR, power: 0u8, weak_packed: 0u32, strong_packed: 0u32 }
+    }
+    let key: u64 = rwe_pack_pos(x, y, z)
+    let i: u64 = 0u64
+    while i < st.cells.len() {
+        let e: SimRedstoneCellEntry = st.cells[i]
+        if e.dim == dim && e.pos64 == key {
+            return e.cell
+        }
+        i += 1u64
+    }
+    RedstoneCell { flags: RWE_CELL_AIR | RWE_CELL_IN_BOUNDS, power: 0u8, weak_packed: 0u32, strong_packed: 0u32 }
+}
+
+/// Inserts or replaces a simulated `RedstoneCell` in `SimState`.
+pub fn sim_rwe_set_cell(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, cell: RedstoneCell) {
+    let key: u64 = rwe_pack_pos(x, y, z)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let i: u64 = 0u64
+        while i < st.redstone_wire.cells.len() {
+            if st.redstone_wire.cells[i].dim == dim && st.redstone_wire.cells[i].pos64 == key {
+                st.redstone_wire.cells[i].cell = cell
+                return
+            }
+            i += 1u64
+        }
+        st.redstone_wire.cells.push(SimRedstoneCellEntry { dim, pos64: key, cell })
+    })
+}
+
+/// Stages an active `RedstoneWireEvent` (and optional inline `5x5x5` prefetch built from `cells`) on `SimState`.
+pub fn sim_rwe_set_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<RedstoneWireEvent>, build_prefetch: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.redstone_wire.submitted = false
+        st.redstone_wire.last_submit_flags = 0u32
+        st.redstone_wire.last_submit_ops.clear()
+        st.redstone_wire.active_prefetch.clear()
+        if ev is .Some(e0) {
+            let e: RedstoneWireEvent = e0
+            if build_prefetch && (e.kind == RWE_EV_ADDED || e.kind == RWE_EV_REMOVED || e.kind == RWE_EV_UPDATED) {
+                let buf: Vec<u8> = Vec.filled<u8>(RWE_PREFETCH_MAX_BYTES, 0u8)
+                let bm: [u8] = buf.view_of_mut()
+                let dy: u16 = 0u16
+                while dy < RWE_PREFETCH_SIDE {
+                    let dz: u16 = 0u16
+                    while dz < RWE_PREFETCH_SIDE {
+                        let dx: u16 = 0u16
+                        while dx < RWE_PREFETCH_SIDE {
+                            let c: RedstoneCell = sim_rwe_lookup_cell(
+                                st.redstone_wire, e.dim,
+                                e.x - 2i32 + dx.to_i32(),
+                                e.y - 2i32 + dy.to_i32(),
+                                e.z - 2i32 + dz.to_i32(),
+                            )
+                            let off: u64 = rwe_box_index(dx, dy, dz, RWE_PREFETCH_SIDE, RWE_PREFETCH_SIDE) * RWE_CELL_BYTES
+                            let _ok: bool = encode_redstone_cell(c, mut bm, off)
+                            dx += 1u16
+                        }
+                        dz += 1u16
+                    }
+                    dy += 1u16
+                }
+                e.prefetch_count = RWE_PREFETCH_CELLS.to_u32()
+                st.redstone_wire.active_prefetch = move buf
+            } else {
+                e.prefetch_count = 0u32
+            }
+            st.redstone_wire.active_event = .Some(e)
+        } else {
+            st.redstone_wire.active_event = .None
+        }
+    })
+}
+
+/// Returns the active `RWE_MODE_*` flags recorded on `SimState`.
+pub fn sim_rwe_mode_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        st.redstone_wire.mode_flags
+    })
+}
+
+/// Returns `(submitted, flags, ops_bytes)` from the last `WorldWrite.redstone_wire_submit_ops` call on `SimState`.
+pub fn sim_rwe_last_submit(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> (bool, u32, Vec<u8>) {
+    std.sync.Shared.with_mutex<SimState, (bool, u32, Vec<u8>)>(s, |mut st: SimState| -> (bool, u32, Vec<u8>) {
+        (st.redstone_wire.submitted, st.redstone_wire.last_submit_flags, st.redstone_wire.last_submit_ops.clone())
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.redstone_wire_probe_box`.
+pub fn sim_rwe_probe_box_locked(st: SimRedstoneWireState, dim: i32, min_x: i32, min_y: i32, min_z: i32, sx: u16, sy: u16, sz: u16, mut out: [u8]) -> i64 {
+    let count: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    if count == 0u64 { return 0i64 }
+    if count > RWE_PROBE_BOX_MAX_CELLS || out.len() < count * RWE_CELL_BYTES { return -1i64 }
+    let dy: u16 = 0u16
+    while dy < sy {
+        let dz: u16 = 0u16
+        while dz < sz {
+            let dx: u16 = 0u16
+            while dx < sx {
+                let c: RedstoneCell = sim_rwe_lookup_cell(
+                    st, dim,
+                    min_x + dx.to_i32(),
+                    min_y + dy.to_i32(),
+                    min_z + dz.to_i32(),
+                )
+                let off: u64 = rwe_box_index(dx, dy, dz, sx, sz) * RWE_CELL_BYTES
+                let _ok: bool = encode_redstone_cell(c, mut out, off)
+                dx += 1u16
+            }
+            dz += 1u16
+        }
+        dy += 1u16
+    }
+    count.to_i64()
+}
+
+/// Locked `SimHost` implementation of `WorldRead.redstone_wire_probe_batch`.
+pub fn sim_rwe_probe_batch_locked(st: SimRedstoneWireState, dim: i32, packed_pos: [u64], mut out: [u8]) -> i64 {
+    let count: u64 = packed_pos.len()
+    if count == 0u64 { return 0i64 }
+    if count > RWE_PROBE_BATCH_MAX_CELLS || out.len() < count * RWE_CELL_BYTES { return -1i64 }
+    let i: u64 = 0u64
+    while i < count {
+        let (x, y, z): (i32, i32, i32) = rwe_unpack_pos(packed_pos[i])
+        let c: RedstoneCell = sim_rwe_lookup_cell(st, dim, x, y, z)
+        let _ok: bool = encode_redstone_cell(c, mut out, i * RWE_CELL_BYTES)
+        i += 1u64
+    }
+    count.to_i64()
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.redstone_wire_submit_ops`.
+pub fn sim_rwe_submit_ops_locked(mut st: SimRedstoneWireState, ops: [u8], flags: u32) -> bool {
+    if !rwe_submit_flags_valid(flags) || !rwe_validate_ops_bytes(ops) {
+        return false
+    }
+    let .Some(ev) = st.active_event else { return false }
+    if (ev.flags & RWE_EV_FLAG_NESTED) != 0u8 && (ops.len() > 0u64 || (flags & RWE_SUBMIT_HAS_MORE) != 0u32) {
+        return false
+    }
+    st.last_submit_ops.clear()
+    let i: u64 = 0u64
+    while i < ops.len() {
+        st.last_submit_ops.push(ops[i])
+        i += 1u64
+    }
+    st.last_submit_flags = flags
+    st.submitted = true
+    true
+}

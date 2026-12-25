@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 70] = [
+    let ops: [u32; 73] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -275,6 +275,10 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_BIOME_CLIMATE_AT,
         SYNC_OP_ENTITY_VISUAL_META,
         SYNC_OP_ITEM_ATTRIBUTE_MODIFIER,
+        // 120..122: RWE1 batched redstone wire evaluator (HostCallCodec 100..199)
+        HC_REDSTONE_WIRE_PROBE_BOX,
+        HC_REDSTONE_WIRE_PROBE_BATCH,
+        HC_REDSTONE_WIRE_SET_MODE,
     ]
     for i in 0u64..ops.len() {
         assert ops[i] > 0u32

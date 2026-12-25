@@ -1,0 +1,167 @@
+namespace runtime
+
+test "rwe1 config privacy, exclusive owner, conflict, and auto-reset" {
+    assert rt_is_host_only_cfg_key(CFG_REDSTONE_WIRE_REGION)
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        assert b.redstone_wire.owner_slot == NO_ACTIVE_MOD_SLOT
+        assert b.redstone_wire.mode_flags == 0u32
+
+        // Slot 2 claims exclusive ownership; slot 5 is rejected with conflict log and cannot release slot 2.
+        assert rtw_redstone_wire_set_handler(mut b, 2u32, marrow.RWE_MODE_ENABLED)
+        assert b.redstone_wire.owner_slot == 2u32
+        assert b.redstone_wire.mode_flags == marrow.RWE_MODE_ENABLED
+        assert !rtw_redstone_wire_set_handler(mut b, 5u32, marrow.RWE_MODE_ENABLED)
+        assert !rtw_redstone_wire_set_handler(mut b, 5u32, 0u32)
+        assert b.redstone_wire.owner_slot == 2u32
+        assert b.pending_logs.len() == 1u64
+        assert b.pending_logs[0u64].msg.contains("REDSTONE_WIRE_OWNER_CONFLICT")
+
+        // Owner can update flags and release cleanly.
+        assert rtw_redstone_wire_set_handler(mut b, 2u32, marrow.RWE_MODE_ENABLED | marrow.RWE_MODE_DETERMINISTIC_ORIENTATION)
+        assert b.redstone_wire.mode_flags == marrow.RWE_MODE_MASK
+        assert !rtw_redstone_wire_set_handler(mut b, 2u32, 0x10u32)
+        assert rtw_redstone_wire_set_handler(mut b, 2u32, 0u32)
+        assert b.redstone_wire.owner_slot == NO_ACTIVE_MOD_SLOT
+
+        // Clearing an unrelated slot does not clear owner; clearing owner sets pending_mode_sync.
+        assert rtw_redstone_wire_set_handler(mut b, 5u32, marrow.RWE_MODE_ENABLED)
+        rt_rwe_clear_slot(mut b, 2u32)
+        assert b.redstone_wire.owner_slot == 5u32
+        assert !b.redstone_wire.pending_mode_sync
+        reset_bridge_slot_in(mut b, 5u32)
+        assert b.redstone_wire.owner_slot == NO_ACTIVE_MOD_SLOT
+        assert b.redstone_wire.mode_flags == 0u32
+        assert b.redstone_wire.pending_mode_sync
+
+        // rt_rwe_clear_all clears on world unload / shutdown.
+        b.redstone_wire.pending_mode_sync = false
+        assert rtw_redstone_wire_set_handler(mut b, 3u32, marrow.RWE_MODE_DETERMINISTIC_ORIENTATION)
+        rt_rwe_clear_all(mut b, true)
+        assert b.redstone_wire.owner_slot == NO_ACTIVE_MOD_SLOT
+        assert b.redstone_wire.pending_mode_sync
+        rt_rwe_flush_pending(mut b)
+        assert !b.redstone_wire.pending_mode_sync
+    }
+}
+
+test "rwe1 vtable cap/side denial, chunked submit_ops, and nested guard" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let fresh: HostBridge = HostBridge.new()
+        rt_slot_put<HostBridge>(bh, move fresh)
+        let reg_raw: u64 = sys.SysC.msys_mem_alloc_zero(marrow.RWE_REGION_BYTES + 64u64)
+        let reg_addr: u64 = (reg_raw + 63u64) & (~63u64)
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(4096u64)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(4096u64)
+        defer {
+            sys.SysC.msys_mem_free(in_addr)
+            sys.SysC.msys_mem_free(out_addr)
+            sys.SysC.msys_mem_free(reg_raw)
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        assert !rt_apply_redstone_wire_region("${reg_addr + 8u64}:${marrow.RWE_REGION_BYTES}")
+        assert !rt_apply_redstone_wire_region("${reg_addr}:64")
+        assert rt_apply_redstone_wire_region("${reg_addr}:${marrow.RWE_REGION_BYTES}")
+
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let wr: u32 = abi_vtable.SVC_WORLD_READ
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let req4: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+        sys.SysC.msys_mem_write(in_addr, req4)
+
+        // Cap denial.
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WR_REDSTONE_WIRE_EVENT, in_addr, 4u32, out_addr, 1064u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WW_REDSTONE_WIRE_SET_HANDLER, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Live client-hook denial.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_headless_sim = false
+            sl[0u64].frame_addr = reg_addr
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_REDSTONE_WIRE_EVENT, in_addr, 4u32, out_addr, 1064u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_REDSTONE_WIRE_SET_HANDLER, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Server-hook active dispatch: event read + 2-chunk submit_ops + non-owner rejection.
+        let ev: marrow.RedstoneWireEvent = marrow.redstone_wire_event_empty()
+        ev.kind = marrow.RWE_EV_UPDATED
+        ev.x = 4i32
+        ev.y = 65i32
+        ev.z = -3i32
+        ev.prefetch_count = 2u32
+        let pf_seed: [u8; 16] = [0x21u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x22u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        sys.SysC.msys_mem_write(reg_addr + marrow.RWE_PREFETCH_OFF, pf_seed)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            sl[0u64].redstone_wire.owner_slot = 1u32
+            sl[0u64].redstone_wire.mode_flags = marrow.RWE_MODE_ENABLED
+            sl[0u64].redstone_wire.active = true
+            sl[0u64].redstone_wire.cur_ev = ev
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        wire.put_u32_le(mut req4, 0u64, 16u32)
+        sys.SysC.msys_mem_write(in_addr, req4)
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 1u32, marrow.OP_WR_REDSTONE_WIRE_EVENT, in_addr, 4u32, out_addr, 128u32, 0u64, bh) == 80i32
+        let got_pf: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(out_addr + 64u64, mut got_pf)
+        assert got_pf[0u64] == 0x21u8 && got_pf[1u64] == 9u8 && got_pf[8u64] == 0x22u8
+
+        // Chunk 0 of 2 and chunk 1 of 2.
+        let sub: [u8; 36] = [0u8; 36]
+        wire.put_u32_le(mut sub, 0u64, marrow.RWE_SUBMIT_HANDLED)
+        wire.put_u32_le(mut sub, 4u64, 0u32)
+        wire.put_u32_le(mut sub, 8u64, 2u32)
+        sub[12u64] = marrow.RWE_OP_SET_POWER
+        sub[14u64] = 11u8
+        sys.SysC.msys_mem_write(in_addr, sub)
+        let ack: [u8; 1] = [0u8; 1]
+        // Non-owner slot 0 rejected.
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_REDSTONE_WIRE_SUBMIT_OPS, in_addr, 36u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut ack)
+        assert ack[0u64] == 0u8
+        // Owner slot 1 accepted chunk 0 (not yet committed).
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 1u32, marrow.OP_WW_REDSTONE_WIRE_SUBMIT_OPS, in_addr, 36u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut ack)
+        assert ack[0u64] == 1u8
+        // Chunk 1 commits both ops into RWE1 + RWE_OPS_OFF.
+        wire.put_u32_le(mut sub, 4u64, 1u32)
+        sub[12u64] = marrow.RWE_OP_NEIGHBOR_CHANGED
+        sub[14u64] = 0u8
+        sys.SysC.msys_mem_write(in_addr, sub)
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 1u32, marrow.OP_WW_REDSTONE_WIRE_SUBMIT_OPS, in_addr, 36u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut ack)
+        assert ack[0u64] == 1u8
+        let ops_chk: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(reg_addr + marrow.RWE_OPS_OFF, mut ops_chk)
+        assert ops_chk[0u64] == marrow.RWE_OP_SET_POWER && ops_chk[2u64] == 11u8
+        assert ops_chk[24u64] == marrow.RWE_OP_NEIGHBOR_CHANGED
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].redstone_wire.submitted
+            assert sl[0u64].redstone_wire.out_op_count == 2u32
+            assert sl[0u64].redstone_wire.out_flags == marrow.RWE_SUBMIT_HANDLED
+            // Switch to nested event: non-empty submit rejected without clobbering RWE_OPS_OFF.
+            sl[0u64].redstone_wire.cur_ev.flags = marrow.RWE_EV_FLAG_NESTED
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        wire.put_u32_le(mut sub, 4u64, 0u32)
+        wire.put_u32_le(mut sub, 8u64, 1u32)
+        sub[12u64] = marrow.RWE_OP_BREAK_WIRE
+        sys.SysC.msys_mem_write(in_addr, sub)
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 1u32, marrow.OP_WW_REDSTONE_WIRE_SUBMIT_OPS, in_addr, 36u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut ack)
+        assert ack[0u64] == 0u8
+        sys.SysC.msys_mem_copy(reg_addr + marrow.RWE_OPS_OFF, mut ops_chk)
+        assert ops_chk[0u64] == marrow.RWE_OP_SET_POWER
+    }
+}

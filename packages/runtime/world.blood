@@ -6038,6 +6038,24 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_client_block_events(b_sl[0u64], after_seq, mut out)
     }
+    fn redstone_wire_event(mut prefetch_out: [u8]) -> Option<marrow.RedstoneWireEvent> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_redstone_wire_event(b_sl[0u64], mut prefetch_out)
+    }
+    fn redstone_wire_probe_box(dim: i32, min_x: i32, min_y: i32, min_z: i32, sx: u16, sy: u16, sz: u16, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_redstone_wire_probe_box(mut b_sl[0u64], dim, min_x, min_y, min_z, sx, sy, sz, mut out)
+    }
+    fn redstone_wire_probe_batch(dim: i32, packed_pos: [u64], mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_redstone_wire_probe_batch(mut b_sl[0u64], dim, packed_pos, mut out)
+    }
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7485,6 +7503,20 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_component_set_container(mut b_sl[0u64], base_meta_id, slots)
+    }
+    fn redstone_wire_set_handler(flags: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_redstone_wire_set_handler(mut b_sl[0u64], slot, flags)
+    }
+    fn redstone_wire_submit_ops(ops: [u8], flags: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_redstone_wire_submit_ops(mut b_sl[0u64], slot, ops, flags)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

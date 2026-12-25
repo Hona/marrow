@@ -114,7 +114,7 @@ public final class Mc264BlockExtras {
             case HostCallCodec.HC_SET_BLOCK_FLAGS -> hcSetBlockFlags(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_LEVEL_EVENT -> hcLevelEvent(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_IMITATE -> hcSetBlockImitate(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264RedstoneWire.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

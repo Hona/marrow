@@ -7013,6 +7013,78 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         n.to_u32()
     }
+    fn redstone_wire_event(mut prefetch_out: [u8]) -> Option<RedstoneWireEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let want: u64 = if prefetch_out.len() < RWE_PREFETCH_MAX_BYTES { prefetch_out.len() } else { RWE_PREFETCH_MAX_BYTES }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, want.to_u32())
+        let resp: [u8; 1064] = [0u8; 1064]
+        let cap: u64 = RWE_HEADER_BYTES + want
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_REDSTONE_WIRE_EVENT, req, mut resp[0u64..cap])
+        if rc < RWE_HEADER_BYTES.to_i32() { return .None }
+        let written: u64 = rc.to_u64()
+        if written > cap { return .None }
+        let .Some(ev) = decode_redstone_wire_event(resp[0u64..RWE_HEADER_BYTES]) else { return .None }
+        let avail: u64 = written - RWE_HEADER_BYTES
+        let n: u64 = if avail < want { avail } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            prefetch_out[i] = resp[RWE_HEADER_BYTES + i]
+            i += 1u64
+        }
+        .Some(ev)
+    }
+    fn redstone_wire_probe_box(dim: i32, min_x: i32, min_y: i32, min_z: i32, sx: u16, sy: u16, sz: u16, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i64 }
+        let count: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+        if count == 0u64 { return 0i64 }
+        let need: u64 = count * RWE_CELL_BYTES
+        if count > RWE_PROBE_BOX_MAX_CELLS || out.len() < need { return -1i64 }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, min_x)
+        wire.put_i32_le(mut req, 8u64, min_y)
+        wire.put_i32_le(mut req, 12u64, min_z)
+        wire.put_u16_le(mut req, 16u64, sx)
+        wire.put_u16_le(mut req, 18u64, sy)
+        wire.put_u16_le(mut req, 20u64, sz)
+        wire.put_u16_le(mut req, 22u64, 0u16)
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_REDSTONE_WIRE_PROBE_BOX, req, mut out[0u64..need])
+        if rc <= 0i32 || rc.to_u64() != need { return -1i64 }
+        count.to_i64()
+    }
+    fn redstone_wire_probe_batch(dim: i32, packed_pos: [u64], mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i64 }
+        let total: u64 = packed_pos.len()
+        if total == 0u64 { return 0i64 }
+        let need: u64 = total * RWE_CELL_BYTES
+        if total > RWE_PROBE_BATCH_MAX_CELLS || out.len() < need { return -1i64 }
+        let req: [u8; 2060] = [0u8; 2060]
+        let start: u64 = 0u64
+        while start < total {
+            let rem: u64 = total - start
+            let chunk: u64 = if rem < 256u64 { rem } else { 256u64 }
+            wire.put_i32_le(mut req, 0u64, dim)
+            wire.put_u32_le(mut req, 4u64, start.to_u32())
+            wire.put_u32_le(mut req, 8u64, total.to_u32())
+            let i: u64 = 0u64
+            while i < chunk {
+                wire.put_u64_le(mut req, 12u64 + i * 8u64, packed_pos[start + i])
+                i += 1u64
+            }
+            let rlen: u64 = 12u64 + chunk * 8u64
+            if start + chunk < total {
+                let ack: [u8; 1] = [0u8; 1]
+                let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_REDSTONE_WIRE_PROBE_BATCH, req[0u64..rlen], mut ack)
+                if rc != 1i32 || ack[0u64] == 0u8 { return -1i64 }
+            } else {
+                let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_REDSTONE_WIRE_PROBE_BATCH, req[0u64..rlen], mut out[0u64..need])
+                if rc <= 0i32 || rc.to_u64() != need { return -1i64 }
+            }
+            start += chunk
+        }
+        total.to_i64()
+    }
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 { return 0.0f32 }
         let req: [u8; 16] = [0u8; 16]
@@ -9363,6 +9435,52 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         if n < 4u64 { return META_ID_INVALID }
         wire.get_u32_le(resp, 0u64)
+    }
+    fn redstone_wire_set_handler(flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !rwe_mode_flags_valid(flags) {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_REDSTONE_WIRE_SET_HANDLER, req)
+    }
+    fn redstone_wire_submit_ops(ops: [u8], flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || !rwe_submit_flags_valid(flags)
+            || (ops.len() % RWE_OP_BYTES) != 0u64
+        {
+            return false
+        }
+        let total: u64 = ops.len() / RWE_OP_BYTES
+        if total > RWE_MAX_OPS_PER_BATCH { return false }
+        if total == 0u64 {
+            let hdr: [u8; 12] = [0u8; 12]
+            wire.put_u32_le(mut hdr, 0u64, flags)
+            wire.put_u32_le(mut hdr, 4u64, 0u32)
+            wire.put_u32_le(mut hdr, 8u64, 0u32)
+            return bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_REDSTONE_WIRE_SUBMIT_OPS, hdr)
+        }
+        let req: [u8; 3084] = [0u8; 3084]
+        let start: u64 = 0u64
+        while start < total {
+            let rem: u64 = total - start
+            let chunk: u64 = if rem < 128u64 { rem } else { 128u64 }
+            let cbytes: u64 = chunk * RWE_OP_BYTES
+            let soff: u64 = start * RWE_OP_BYTES
+            wire.put_u32_le(mut req, 0u64, flags)
+            wire.put_u32_le(mut req, 4u64, start.to_u32())
+            wire.put_u32_le(mut req, 8u64, total.to_u32())
+            let i: u64 = 0u64
+            while i < cbytes {
+                req[12u64 + i] = ops[soff + i]
+                i += 1u64
+            }
+            if !bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_REDSTONE_WIRE_SUBMIT_OPS, req[0u64..(12u64 + cbytes)]) {
+                return false
+            }
+            start += chunk
+        }
+        true
     }
 }
 

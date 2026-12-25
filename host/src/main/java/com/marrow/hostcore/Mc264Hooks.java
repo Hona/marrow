@@ -37,6 +37,7 @@ public final class Mc264Hooks {
     public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
+    public static final String REDSTONE_WIRE = "com/marrow/mc264/Mc264RedstoneWire";
     public static final String FLUIDS_CLIENT = "com/marrow/mc264/Mc264FluidsClient";
     public static final String MOUNT_SCREEN_ACCESS = "com/marrow/hostcore/MountScreenAccess";
     public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
@@ -158,6 +159,9 @@ public final class Mc264Hooks {
     public static final String CLS_BLOCK_ENTITY_TYPE = "net/minecraft/world/level/block/entity/BlockEntityType";
     public static final String CLS_FIRE_BLOCK = "net/minecraft/world/level/block/FireBlock";
     public static final String CLS_CAMPFIRE_BLOCK = "net/minecraft/world/level/block/CampfireBlock";
+    public static final String CLS_REDSTONE_WIRE_BLOCK = "net/minecraft/world/level/block/RedstoneWireBlock";
+    public static final String CLS_EXPERIMENTAL_REDSTONE_UTILS =
+        "net/minecraft/world/level/redstone/ExperimentalRedstoneUtils";
     public static final String CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY =
         "net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity";
     public static final String CLS_LIST_BACKED_CONTAINER =
@@ -1274,6 +1278,48 @@ public final class Mc264Hooks {
                 CRAFT_BLOCK_OPS, "filterCampfireSmokeSource",
                 "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
                 Arg.aload(1))
+        )),
+        Map.entry(CLS_REDSTONE_WIRE_BLOCK, List.of(
+            Hook.beforeInvoke(
+                "onPlace",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V",
+                InvokeMatch.first(
+                    CLS_REDSTONE_WIRE_BLOCK,
+                    "updatePowerStrength",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/redstone/Orientation;Z)V"),
+                REDSTONE_WIRE, "onWireAdded",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                Arg.aload(2), Arg.aload(3), Arg.aload(1)),
+            Hook.beforeInvoke(
+                "affectNeighborsAfterRemoval",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V",
+                InvokeMatch.first(
+                    CLS_REDSTONE_WIRE_BLOCK,
+                    "updatePowerStrength",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/redstone/Orientation;Z)V"),
+                REDSTONE_WIRE, "onWireRemoved",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                Arg.aload(2), Arg.aload(3), Arg.aload(1)),
+            Hook.headVeto(
+                "updatePowerStrength",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/redstone/Orientation;Z)V",
+                REDSTONE_WIRE, "consumeSkipUpdatePowerStrength",
+                "(Lnet/minecraft/world/level/Level;)Z",
+                Arg.aload(1)),
+            Hook.headVeto(
+                "neighborChanged",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V",
+                REDSTONE_WIRE, "onWireUpdated",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/redstone/Orientation;)Z",
+                Arg.aload(2), Arg.aload(3), Arg.aload(1), Arg.aload(5))
+        )),
+        Map.entry(CLS_EXPERIMENTAL_REDSTONE_UTILS, List.of(
+            Hook.tailFilterReturn(
+                "initialOrientation",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/Direction;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/level/redstone/Orientation;",
+                REDSTONE_WIRE, "filterInitialOrientation",
+                "(Lnet/minecraft/world/level/redstone/Orientation;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/level/redstone/Orientation;",
+                Arg.aload(0), Arg.aload(1))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
             Hook.tail(

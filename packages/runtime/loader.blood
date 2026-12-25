@@ -964,6 +964,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_sb_close_slot(mut b, slot)
     rt_wearables_clear_slot(mut b, slot)
     rt_client_vfx_clear_slot(mut b, slot)
+    rt_rwe_clear_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
     rt_screen_meta_clear_slot(mut b, slot)
@@ -1033,6 +1034,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_container_unload_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
     rt_world_query_close_slot(mut b_sl5[0u64], slot)
+    rt_rwe_clear_slot(mut b_sl5[0u64], slot)
     rt_tp_clear_provider_cfg(mut b_sl5[0u64], slot)
     rt_hud_phase_clear_slot(mut b_sl5[0u64], slot)
     rt_screen_meta_clear_slot(mut b_sl5[0u64], slot)
@@ -1065,6 +1067,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         rt_container_unload_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
+        rt_rwe_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_tp_clear_provider_cfg(mut b_sl6[0u64], base_slot + i)
         rt_hud_phase_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_screen_meta_clear_slot(mut b_sl6[0u64], base_slot + i)
@@ -1106,6 +1109,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_container_unload_all(mut b_sl7[0u64], true)
     rt_bulk_net_close_all(mut b_sl7[0u64], true)
     rt_world_query_close_all(mut b_sl7[0u64], true)
+    rt_rwe_clear_all(mut b_sl7[0u64], true)
     rt_tp_clear_all_providers(mut b_sl7[0u64])
     rt_pending_component_interns_clear(mut b_sl7[0u64])
     rt_clear_bridge_terrain_state(mut b_sl7[0u64])
@@ -11142,6 +11146,12 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if svc_id == abi_vtable.SVC_DATA && (op == marrow.OP_DATA_LIST_RESOURCES || op == marrow.OP_DATA_READ_RESOURCE) {
         return rt_data_res_dispatch(bh, granted_caps, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_READ && rt_is_wr_rwe_op(op) {
+        return rt_dispatch_wr_rwe_raw(bh, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_rwe_op(op) {
+        return rt_dispatch_ww_rwe_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
     let has_saved_mod: bool = false
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT

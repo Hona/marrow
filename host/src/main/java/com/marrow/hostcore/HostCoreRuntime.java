@@ -426,6 +426,9 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the reusable 256 B {@code BEV1} v1 block-event mailbox. */
     public static final String CFG_BLOCK_EVENT_REGION = "marrow.block_event_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 256 KiB {@code RWE1} v1 redstone wire buffer. */
+    public static final String CFG_REDSTONE_WIRE_REGION = "marrow.redstone_wire_region";
+
     /** {@code MTAG} v1 header flag indicating a contiguous UTF-8 tag-name trailer after {@code members}. */
     public static final int MTAG_FLAG_NAMES = 1 << 3;
 
@@ -640,6 +643,9 @@ public final class HostCoreRuntime {
     public static final int CLIENT_BLOCK_BREAK_FLAG_CREATIVE = 1 << 1;
     private static final int CLIENT_BLOCK_BREAK_FLAG_MASK =
         CLIENT_BLOCK_BREAK_FLAG_SNEAKING | CLIENT_BLOCK_BREAK_FLAG_CREATIVE;
+
+    /** 1-based extended hook ID for server-side {@code .RedstoneWire} ({@code on_redstone_wire}) and host {@code RWE1} bridge. */
+    public static final int EXT_HOOK_ID_REDSTONE_WIRE = 10;
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -1245,6 +1251,8 @@ public final class HostCoreRuntime {
     private final RetainedRegion portIoRegion = new RetainedRegion(CFG_PORT_IO_REGION, "PORT_IO");
     private final RetainedRegion craftEvalRegion = new RetainedRegion(CFG_CRAFT_EVAL_REGION, "CRAFT_EVAL");
     private final RetainedRegion blockEventRegion = new RetainedRegion(CFG_BLOCK_EVENT_REGION, "BLOCK_EVENT");
+    private final RetainedRegion redstoneWireRegion = new RetainedRegion(CFG_REDSTONE_WIRE_REGION, "REDSTONE_WIRE");
+    private volatile Runnable redstoneWireResetHook;
     private final ThreadLocal<EventHitSnapshot> pendingEventHit = new ThreadLocal<>();
     private final ThreadLocal<Boolean> inHostCall = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private final ThreadLocal<java.util.ArrayDeque<Runnable>> deferredPostDispatch =
@@ -7132,6 +7140,11 @@ public final class HostCoreRuntime {
         portIoRegion.clearOnShutdown();
         craftEvalRegion.clearOnShutdown();
         blockEventRegion.clearOnShutdown();
+        redstoneWireRegion.clearOnShutdown();
+        Runnable rweReset = this.redstoneWireResetHook;
+        if (rweReset != null) {
+            rweReset.run();
+        }
         blockAppearanceRegion.clearOnShutdown();
         biomeTintsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
@@ -7304,7 +7317,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_PORT_IO
             || id == EXT_HOOK_ID_CRAFT_EVAL
             || id == EXT_HOOK_ID_BLOCK_EVENT
-            || id == EXT_HOOK_ID_DISPENSE;
+            || id == EXT_HOOK_ID_DISPENSE
+            || id == EXT_HOOK_ID_REDSTONE_WIRE;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -10905,6 +10919,12 @@ public final class HostCoreRuntime {
         this.activeCapsMask = caps;
         if (bridgeInstalled) {
             BridgeAdapter.syncMask(mask);
+        }
+        if ((mask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            Runnable rweReset = this.redstoneWireResetHook;
+            if (rweReset != null) {
+                rweReset.run();
+            }
         }
         syncAudioPumpState();
     }
@@ -15921,6 +15941,54 @@ public final class HostCoreRuntime {
         return rep;
     }
 
+    /** Registers the adapter callback used to immediately reset the {@code RWE1} fast-path mode to vanilla. */
+    public void setRedstoneWireResetHook(Runnable hook) {
+        this.redstoneWireResetHook = hook;
+    }
+
+    /**
+     * Lazily allocates the shared 256 KiB 64-byte-aligned {@code RWE1} off-heap region.
+     * When {@code publishNow} is {@code true} and the caller is outside native dispatch, also
+     * publishes {@link #CFG_REDSTONE_WIRE_REGION} via {@code setConfig}.
+     */
+    public OffHeapRegion ensureRedstoneWireRegion(boolean publishNow) {
+        boolean canPublish = publishNow && !isInNativeDispatch() && !isInHostCall();
+        return redstoneWireRegion.ensureZeroed(HostCallCodec.RWE_REGION_BYTES, canPublish);
+    }
+
+    /**
+     * Dispatches {@link #EXT_HOOK_ID_REDSTONE_WIRE} against a caller-populated {@code RWE1} header
+     * and returns packed {@code ((long) outOpCount << 32) | Integer.toUnsignedLong(outFlags)}.
+     * Returns {@code 0L} (leaving vanilla to run) when uninitialized, shutting down, or re-entering
+     * an active native dispatch or host sync call.
+     */
+    public long dispatchRedstoneWire(OffHeapRegion reg) {
+        if (reg == null || shutdownDone || !initialized || !hasActiveExtHooks()
+            || isInHostCall() || isInNativeDispatch()) {
+            return 0L;
+        }
+        synchronized (eventContextLock) {
+            if (redstoneWireRegion.ensureZeroed(HostCallCodec.RWE_REGION_BYTES, true) != reg) {
+                return 0L;
+            }
+            reg.putIntLE(HostCallCodec.RWE_HDR_OUT_FLAGS_OFF, 0);
+            reg.putIntLE(HostCallCodec.RWE_HDR_OUT_OP_COUNT_OFF, 0);
+            try {
+                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_REDSTONE_WIRE));
+                int outFlags = reg.getIntLE(HostCallCodec.RWE_HDR_OUT_FLAGS_OFF);
+                int outOpCount = reg.getIntLE(HostCallCodec.RWE_HDR_OUT_OP_COUNT_OFF);
+                return (Integer.toUnsignedLong(outOpCount) << 32) | Integer.toUnsignedLong(outFlags);
+            } finally {
+                reg.putIntLE(0L, 0);
+            }
+        }
+    }
+
+    /** Drains any server commands queued during a completed top-level {@code .RedstoneWire} pump. */
+    public void drainRedstoneWireServerCommands() {
+        drainServerCommands();
+    }
+
     /** Sets or clears ({@code ov == null}) a runtime per-block-type mining override. */
     public void setBlockMiningOverride(long blockHash, BlockMiningOverride ov) {
         if (blockHash == 0L) return;
@@ -17180,6 +17248,44 @@ public final class HostCoreRuntime {
 
         synchronized OffHeapRegion current() {
             return this.region;
+        }
+
+        synchronized OffHeapRegion ensureZeroed(int exactBytes, boolean publishNow) {
+            if (shutdownDone || exactBytes <= 0 || backend == null || !backend.isBound()) {
+                return null;
+            }
+            OffHeapRegion cur = this.region;
+            if (cur == null) {
+                long align = Math.max(64L, HostAbi.ALIGNMENT);
+                OffHeapRegion allocated = backend.allocAligned((long) exactBytes, align);
+                if (allocated == null || allocated.address() == 0L || allocated.byteSize() < (long) exactBytes) {
+                    retireOffHeapRegion(allocated, tag + "_RETIRE_FAIL");
+                    diagRing.warn(tag + "_ALLOC_FAIL", "Failed allocating " + cfgKey + " len=" + exactBytes);
+                    return null;
+                }
+                this.region = allocated;
+                this.publishedAddr = allocated.address();
+                this.published = false;
+                cur = allocated;
+            }
+            if (publishNow && !this.published) {
+                backend.releaseFence();
+                String descriptor = Long.toUnsignedString(cur.address()) + ":" + Integer.toUnsignedString(exactBytes);
+                int rc;
+                try {
+                    rc = backend.setConfig(0L, cfgKey, descriptor);
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn(tag + "_PUBLISH_FAIL", "Failed publishing " + cfgKey + ": " + t);
+                    return null;
+                }
+                if (rc < 0) {
+                    diagRing.warn(tag + "_PUBLISH_FAIL", "setConfig rejected " + cfgKey + " rc=" + rc);
+                    return null;
+                }
+                this.published = true;
+            }
+            return cur;
         }
 
         synchronized boolean publish(byte[] bytes, int minBytes, int maxBytes) {

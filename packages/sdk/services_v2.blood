@@ -3133,6 +3133,18 @@ pub shareable service WorldRead {
     /// copying `min(total, out.len())` bytes (empty `out` probes the required size). Returns `total`
     /// (`24..=1024`) when online, `0` when unknown/offline or nil UUID, or `-1` when unavailable.
     fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64
+    /// Returns the active `RedstoneWireEvent` while executing `on_redstone_wire()` (`.RedstoneWire`),
+    /// copying up to `min(prefetch_out.len(), prefetch_count * 8)` bytes of the inline `5x5x5`
+    /// `RedstoneCell` prefetch (centered at `(x, y, z)`, indexed by `rwe_box_index`, `prim.FACE_*` nibbles).
+    /// Server-only; returns `.None` outside `on_redstone_wire()`.
+    fn redstone_wire_event(mut prefetch_out: [u8]) -> Option<RedstoneWireEvent>
+    /// Probes a `sx * sy * sz` box (up to `RWE_PROBE_BOX_MAX_CELLS = 8192`) of 8-byte `RedstoneCell`
+    /// snapshots into `out` in `rwe_box_index` order (`x` fastest, then `z`, then `y`; `prim.FACE_*` nibbles).
+    /// Server-only; never force-loads unloaded chunks (sets `RWE_CELL_UNLOADED`). Returns cell count or `-1`.
+    fn redstone_wire_probe_box(dim: i32, min_x: i32, min_y: i32, min_z: i32, sx: u16, sy: u16, sz: u16, mut out: [u8]) -> i64
+    /// Probes up to `RWE_PROBE_BATCH_MAX_CELLS = 4096` `BlockPos.asLong()` positions into `out` as 8-byte
+    /// `RedstoneCell` snapshots (`prim.FACE_*` nibbles). Server-only; returns cell count or `-1`.
+    fn redstone_wire_probe_batch(dim: i32, packed_pos: [u64], mut out: [u8]) -> i64
     /// Returns the mirrored vanilla container slot count at `(dim, x, y, z, face)`, or `0` if absent.
     fn port_slot_count(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u32
     /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
@@ -4707,6 +4719,16 @@ pub shareable service WorldWrite {
     /// `count in 1..=99`, container nesting depth, and `DELTA_MAX_PAYLOAD_BYTES`; returns the new transient
     /// `meta_id` or `META_ID_INVALID` on failure.
     fn component_set_container(base_meta_id: u32, slots: [ContainerSlot]) -> u32
+    /// Claims, updates, or releases (`flags == 0`) the exclusive server-side vanilla `RedstoneWireBlock`
+    /// handler slot (`RWE_MODE_ENABLED`, `RWE_MODE_DETERMINISTIC_ORIENTATION`). Returns `false` when another
+    /// active slot already owns the handler or `flags` is invalid. Auto-resets to vanilla on disable,
+    /// quarantine, trap during `on_redstone_wire`, unload, hot reload, world unload, or shutdown.
+    fn redstone_wire_set_handler(flags: u32) -> bool
+    /// Submits up to `RWE_MAX_OPS_PER_BATCH = 4096` packed 24-byte `RedstoneWireOp` records and
+    /// `RWE_SUBMIT_*` flags for the active `on_redstone_wire()` dispatch. Drained by the host after
+    /// `on_redstone_wire()` returns so synchronous nested wire events avoid hook re-entry skips.
+    /// Nested (`RWE_EV_FLAG_NESTED`) dispatches must pass an empty `ops` slice without `RWE_SUBMIT_HAS_MORE`.
+    fn redstone_wire_submit_ops(ops: [u8], flags: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

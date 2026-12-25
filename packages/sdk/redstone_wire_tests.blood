@@ -1,0 +1,182 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn rwe_codec_zero_alloc_check() -> bool {
+    let ev: RedstoneWireEvent = RedstoneWireEvent {
+        kind: RWE_EV_UPDATED,
+        flags: RWE_EV_FLAG_HAS_ORIENT | RWE_EV_FLAG_NESTED,
+        wire_power: 13u8,
+        wire_can_survive: true,
+        orient_front: prim.FACE_WEST,
+        orient_up: prim.FACE_UP,
+        dim: -1i32,
+        x: -1234i32,
+        y: -64i32,
+        z: 5678i32,
+        wire_state_id: 4099u32,
+        applied_op_idx: 7u32,
+        stop_reason: RWE_STOP_NESTED,
+        prefetch_count: 125u32,
+        min_y: -64i32,
+        max_y: 319i32,
+    }
+    let hdr: [u8; 64] = [0u8; 64]
+    if !encode_redstone_wire_event(ev, mut hdr) { return false }
+    let .Some(dec) = decode_redstone_wire_event(hdr) else { return false }
+    if dec != ev { return false }
+
+    let cell: RedstoneCell = RedstoneCell {
+        flags: RWE_CELL_CONDUCTOR | RWE_CELL_SIGNAL_SOURCE | RWE_CELL_IN_BOUNDS,
+        power: 0u8,
+        weak_packed: 0x00F1_2A3Bu32,
+        strong_packed: 0x0005_4321u32,
+    }
+    let cbuf: [u8; 8] = [0u8; 8]
+    if !encode_redstone_cell(cell, mut cbuf, 0u64) { return false }
+    let .Some(cdec) = decode_redstone_cell(cbuf, 0u64) else { return false }
+    if cdec != cell { return false }
+    if rwe_cell_weak(cdec, prim.FACE_DOWN) != 0xBu8 { return false }
+    if rwe_cell_weak(cdec, prim.FACE_EAST) != 0xFu8 { return false }
+    if rwe_cell_strong(cdec, prim.FACE_WEST) != 5u8 { return false }
+
+    let p0: u64 = rwe_pack_pos(-123456i32, -64i32, 987654i32)
+    let (ux, uy, uz): (i32, i32, i32) = rwe_unpack_pos(p0)
+    if ux != -123456i32 || uy != -64i32 || uz != 987654i32 { return false }
+
+    let op: RedstoneWireOp = RedstoneWireOp {
+        kind: RWE_OP_SHAPE_UPDATE,
+        flags: RWE_OP_FLAG_ADDED | RWE_OP_FLAG_STOP_ON_NOOP,
+        power: 15u8,
+        dir: prim.FACE_NORTH,
+        wire_state_id: 77u32,
+        pos64: p0,
+        wire_pos64: rwe_pack_pos(0i32, 319i32, -1i32),
+    }
+    let obuf: [u8; 24] = [0u8; 24]
+    if !encode_redstone_wire_op(op, mut obuf, 0u64) { return false }
+    if !rwe_validate_ops_bytes(obuf) { return false }
+    let .Some(odec) = decode_redstone_wire_op(obuf, 0u64) else { return false }
+    odec == op
+}
+
+test "rwe1 codecs are exact, fail-closed, and zero-allocation" {
+    assert rwe_codec_zero_alloc_check()
+    assert RWE_REGION_BYTES == 262_144u64
+    assert RWE_PREFETCH_OFF + RWE_PREFETCH_MAX_BYTES <= RWE_PROBE_OFF
+    assert RWE_PROBE_OFF + RWE_PROBE_BOX_MAX_CELLS * RWE_CELL_BYTES == RWE_OPS_OFF
+    assert RWE_PROBE_OFF + RWE_PROBE_BATCH_MAX_CELLS * 8u64 == RWE_PROBE_BATCH_OUT_OFF
+    assert RWE_PROBE_BATCH_OUT_OFF + RWE_PROBE_BATCH_MAX_CELLS * RWE_CELL_BYTES == RWE_OPS_OFF
+    assert RWE_OPS_OFF + RWE_MAX_OPS_PER_BATCH * RWE_OP_BYTES <= RWE_REGION_BYTES
+
+    // Reject malformed header, kind, flags, orientation, and prefetch_count.
+    let bad: [u8; 64] = [0u8; 64]
+    assert decode_redstone_wire_event(bad) is .None
+    let ev: RedstoneWireEvent = redstone_wire_event_empty()
+    ev.kind = RWE_EV_ADDED
+    assert encode_redstone_wire_event(ev, mut bad)
+    bad[6u64] = 9u8
+    assert decode_redstone_wire_event(bad) is .None
+    bad[6u64] = RWE_EV_ADDED
+    bad[7u64] = 0x80u8
+    assert decode_redstone_wire_event(bad) is .None
+    bad[7u64] = 0u8
+    bad[26u64] = 6u8
+    assert decode_redstone_wire_event(bad) is .None
+    bad[26u64] = prim.FACE_NONE
+    wire.put_u32_le(mut bad, 40u64, 126u32)
+    assert decode_redstone_wire_event(bad) is .None
+
+    // Reject malformed WireOp records.
+    let ob: [u8; 24] = [0u8; 24]
+    ob[0u64] = RWE_OP_SHAPE_UPDATE
+    ob[3u64] = 6u8
+    assert !rwe_validate_ops_bytes(ob)
+    ob[3u64] = prim.FACE_SOUTH
+    ob[2u64] = 16u8
+    assert !rwe_validate_ops_bytes(ob)
+    ob[2u64] = 15u8
+    ob[1u64] = 0x04u8
+    assert !rwe_validate_ops_bytes(ob)
+    assert !rwe_validate_ops_bytes(ob[0u64..23u64])
+
+    // Mode and submit flag masks.
+    assert rwe_mode_flags_valid(0u32)
+    assert rwe_mode_flags_valid(RWE_MODE_ENABLED | RWE_MODE_DETERMINISTIC_ORIENTATION)
+    assert !rwe_mode_flags_valid(4u32)
+    assert rwe_submit_flags_valid(RWE_SUBMIT_HANDLED | RWE_SUBMIT_HAS_MORE)
+    assert !rwe_submit_flags_valid(4u32)
+
+    // EventContext hook_id matches EXT_HOOK_EVENT_ID_BASE + 10.
+    let ectx: EventContext = redstone_wire_event_context(ev)
+    assert ectx.hook_id == wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_REDSTONE_WIRE.to_u16()
+}
+
+test "rwe1 SimHost event, prefetch, probe_box, probe_batch, set_handler, and submit_ops" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let wire_cell: RedstoneCell = RedstoneCell {
+        flags: RWE_CELL_WIRE | RWE_CELL_CAN_SURVIVE | RWE_CELL_IN_BOUNDS,
+        power: 12u8,
+        weak_packed: 0u32,
+        strong_packed: 0u32,
+    }
+    sim_rwe_set_cell(s, 0i32, 10i32, 64i32, 20i32, wire_cell)
+    let ev: RedstoneWireEvent = redstone_wire_event_empty()
+    ev.kind = RWE_EV_ADDED
+    ev.x = 10i32
+    ev.y = 64i32
+    ev.z = 20i32
+    ev.wire_power = 12u8
+    ev.wire_can_survive = true
+    sim_rwe_set_event(s, .Some(ev), true)
+
+    provide { SimHost(s) } {
+        assert !WorldWrite.redstone_wire_set_handler(99u32)
+        assert WorldWrite.redstone_wire_set_handler(RWE_MODE_ENABLED | RWE_MODE_DETERMINISTIC_ORIENTATION)
+        let pf: [u8; 1000] = [0u8; 1000]
+        let .Some(got) = WorldRead.redstone_wire_event(mut pf) else { assert false; return }
+        assert got.kind == RWE_EV_ADDED && got.prefetch_count == 125u32
+        let center_off: u64 = rwe_box_index(2u16, 2u16, 2u16, 5u16, 5u16) * RWE_CELL_BYTES
+        assert decode_redstone_cell(pf, center_off) == .Some(wire_cell)
+
+        let box_out: [u8; 64] = [0u8; 64]
+        assert WorldRead.redstone_wire_probe_box(0i32, 9i32, 64i32, 19i32, 2u16, 1u16, 2u16, mut box_out) == 4i64
+        let idx: u64 = rwe_box_index(1u16, 0u16, 1u16, 2u16, 2u16) * RWE_CELL_BYTES
+        assert decode_redstone_cell(box_out, idx) == .Some(wire_cell)
+        assert WorldRead.redstone_wire_probe_box(0i32, 0i32, 0i32, 0i32, 2u16, 2u16, 2u16, mut box_out[0u64..8u64]) == -1i64
+
+        let keys: [u64; 2] = [rwe_pack_pos(10i32, 64i32, 20i32), rwe_pack_pos(0i32, -100i32, 0i32)]
+        let bout: [u8; 16] = [0u8; 16]
+        assert WorldRead.redstone_wire_probe_batch(0i32, keys, mut bout) == 2i64
+        assert decode_redstone_cell(bout, 0u64) == .Some(wire_cell)
+        let .Some(oob) = decode_redstone_cell(bout, 8u64) else { assert false; return }
+        assert (oob.flags & RWE_CELL_IN_BOUNDS) == 0u8 && (oob.flags & RWE_CELL_AIR) != 0u8
+
+        let ob: [u8; 24] = [0u8; 24]
+        assert encode_redstone_wire_op(RedstoneWireOp {
+            kind: RWE_OP_SET_POWER,
+            flags: RWE_OP_FLAG_ADDED | RWE_OP_FLAG_STOP_ON_NOOP,
+            power: 15u8,
+            dir: prim.FACE_NONE,
+            wire_state_id: 0u32,
+            pos64: keys[0u64],
+            wire_pos64: keys[0u64],
+        }, mut ob, 0u64)
+        assert WorldWrite.redstone_wire_submit_ops(ob, RWE_SUBMIT_HANDLED)
+    }
+    assert sim_rwe_mode_flags(s) == (RWE_MODE_ENABLED | RWE_MODE_DETERMINISTIC_ORIENTATION)
+    let (sub, fl, raw): (bool, u32, Vec<u8>) = sim_rwe_last_submit(s)
+    assert sub && fl == RWE_SUBMIT_HANDLED && raw.len() == 24u64
+
+    // Nested events reject non-empty ops and HAS_MORE, but accept empty HANDLED.
+    let nev: RedstoneWireEvent = ev
+    nev.flags = RWE_EV_FLAG_NESTED
+    sim_rwe_set_event(s, .Some(nev), false)
+    provide { SimHost(s) } {
+        let ob: [u8; 24] = [0u8; 24]
+        ob[0u64] = RWE_OP_NEIGHBOR_CHANGED
+        assert !WorldWrite.redstone_wire_submit_ops(ob, RWE_SUBMIT_HANDLED)
+        assert !WorldWrite.redstone_wire_submit_ops("", RWE_SUBMIT_HANDLED | RWE_SUBMIT_HAS_MORE)
+        assert WorldWrite.redstone_wire_submit_ops("", RWE_SUBMIT_HANDLED)
+    }
+}
