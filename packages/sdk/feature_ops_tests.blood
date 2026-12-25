@@ -1,0 +1,77 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn fp_roundtrip_zero_alloc(ev: FeaturePlaceEvent) -> bool {
+    let buf: [u8; 192] = [0u8; 192]
+    if !encode_feature_place_event(mut buf, ev) { return false }
+    let .Some(dec) = decode_feature_place_event(buf) else { return false }
+    dec.feature_hash == ev.feature_hash
+        && dec.dim == ev.dim
+        && dec.origin_x == ev.origin_x
+        && dec.origin_y == ev.origin_y
+        && dec.origin_z == ev.origin_z
+        && dec.seed == ev.seed
+        && dec.min_y == ev.min_y
+        && dec.max_y == ev.max_y
+        && dec.variant == ev.variant
+        && dec.flags == ev.flags
+        && dec.params_hash == ev.params_hash
+        && dec.params_len == ev.params_len
+}
+
+test "feature_place_mfp1_codec_and_sim_host" {
+    let pb: [u8; 128] = [0u8; 128]
+    pb[0u64] = 't'
+    pb[1u64] = 'a'
+    pb[2u64] = 'l'
+    pb[3u64] = 'l'
+    let fh: u64 = std.hash.xxh64("regions_unexplored:redwood_tree", 0u64)
+    let ph: u64 = std.hash.xxh64("tall", 0u64)
+    let ev: FeaturePlaceEvent = FeaturePlaceEvent {
+        feature_hash: fh
+        dim: 0i32
+        origin_x: -120i32
+        origin_y: 68i32
+        origin_z: 340i32
+        seed: 0xDEAD_BEEF_CAFE_0001u64
+        min_y: -64i32
+        max_y: 319i32
+        variant: 3i32
+        flags: FEATURE_PLACE_FLAG_WORLDGEN_REGION
+        params_hash: ph
+        params_len: 4u16
+        params_bytes: pb
+    }
+    assert fp_roundtrip_zero_alloc(ev)
+    assert feature_place_params(ev) == "tall"
+
+    let ctx: EventContext = feature_place_event_context(ev)
+    assert ctx.hook_id == wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_FEATURE_PLACE.to_u16()
+    assert ctx.x == -120i32 && ctx.y == 68i32 && ctx.z == 340i32
+    assert ctx.block_hash == fh
+
+    // Corrupt magic, version, flags, and oversized params_len are rejected.
+    let buf: [u8; 192] = [0u8; 192]
+    assert encode_feature_place_event(mut buf, ev)
+    buf[0u64] = 0u8
+    assert decode_feature_place_event(buf) is .None
+    assert encode_feature_place_event(mut buf, ev)
+    wire.put_u32_le(mut buf, 52u64, 0x80u32)
+    assert decode_feature_place_event(buf) is .None
+    assert encode_feature_place_event(mut buf, ev)
+    wire.put_u16_le(mut buf, 6u64, 129u16)
+    assert decode_feature_place_event(buf) is .None
+
+    // SimHost WorldWrite.place_feature records registered features and rejects unknown/zero.
+    let sim = sim_new()
+    defer std.sync.Shared.release_mutex(move sim)
+    sim_register_feature(sim, fh, true)
+    provide { SimHost(sim) } {
+        assert !WorldWrite.place_feature(0i32, 1i32, 64i32, 2i32, 0u64)
+        assert !WorldWrite.place_feature(0i32, 1i32, 64i32, 2i32, 999u64)
+        assert WorldWrite.place_feature(0i32, 1i32, 64i32, 2i32, fh)
+    }
+    let placed: Vec<SimPlacedFeature> = sim_take_placed_features(sim)
+    assert placed.len() == 1u64
+    assert placed[0u64].feature_hash == fh && placed[0u64].x == 1i32 && placed[0u64].y == 64i32 && placed[0u64].z == 2i32
+}

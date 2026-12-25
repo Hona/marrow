@@ -1183,6 +1183,9 @@ public final class Mc264BlockOps {
             case HostCallCodec.HC_BLOCK_PLACEMENT_STATE -> hcBlockPlacementState(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_PLACE_BLOCK_AS -> hcPlaceBlockAs(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_TOOL_CHECK -> hcBlockToolCheck(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_FEATURE_GET_BLOCK -> Mc264CustomFeatures.hcFeatureGetBlock(in, inLen, out, outCap);
+            case HostCallCodec.HC_FEATURE_SET_BLOCK -> Mc264CustomFeatures.hcFeatureSetBlock(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_PLACE_FEATURE -> Mc264CustomFeatures.hcPlaceFeature(ad, in, inLen, out, outCap);
             default -> Mc264PortBeOps.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }

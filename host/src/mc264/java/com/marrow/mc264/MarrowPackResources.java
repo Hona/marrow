@@ -334,7 +334,17 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
                 @Override
                 public Stream<PackResources> openResources(PackLocationInfo info, Pack.Metadata meta) {
                     int extra = type == PackType.SERVER_DATA ? vpack.extraDataLayerCount() : 0;
-                    if (extra <= 0) {
+                    List<PackResources> overlays = List.of();
+                    if (type == PackType.SERVER_DATA) {
+                        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+                        java.nio.file.Path gd = (ad != null && ad.runtime() != null && ad.runtime().gameDir() != null)
+                            ? ad.runtime().gameDir() : java.nio.file.Path.of(".");
+                        com.marrow.hostcore.HostDiagRing diag = (ad != null && ad.runtime() != null)
+                            ? ad.runtime().diagnostics() : null;
+                        overlays = Mc264BiomeModifiers.openEnabledDataOverlays(
+                            info, vpack, Mc264WorldgenConfig.fromGameDir(gd, diag), diag);
+                    }
+                    if (extra <= 0 && overlays.isEmpty()) {
                         return Stream.of(new MarrowPackResources(info, vpack));
                     }
                     Stream.Builder<PackResources> sb = Stream.builder();
@@ -343,6 +353,9 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
                         if (!vpack.getExtraDataLayerNamespaces(layer).isEmpty()) {
                             sb.add(new MarrowPackResources(info, vpack, layer));
                         }
+                    }
+                    for (PackResources ov : overlays) {
+                        sb.add(ov);
                     }
                     return sb.build();
                 }

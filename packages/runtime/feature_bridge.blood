@@ -1,0 +1,107 @@
+namespace runtime
+
+// Runtime host-sync bridge for `.FeaturePlace` (`EXT_HOOK_ID_FEATURE_PLACE = 15`) and
+// `WorldWrite.place_feature` (`OP_WW_PLACE_FEATURE`).
+
+/// Host sync opcode (read-only): read a block `state_id` from the calling thread's active `WorldGenLevel`.
+pub const HC_FEATURE_GET_BLOCK: u32 = 152u32
+/// Host sync opcode (mutating): write a block `state_id` into the calling thread's active `WorldGenLevel`.
+pub const HC_FEATURE_SET_BLOCK: u32 = 153u32
+/// Host sync opcode (mutating): invoke a registered `worldgen/feature` by `xxh64("ns:path", 0)`.
+pub const HC_PLACE_FEATURE: u32 = 154u32
+
+priv const FEATURE_FILL_BOX_MAX: u64 = 32_768u64
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rt_in_feature_place(b: HostBridge) -> bool {
+    b.current_event.hook_id == (wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_FEATURE_PLACE.to_u16())
+        && b.host_sync_call_fn != 0u64
+        && rt_bridge_uses_live_world(b)
+}
+
+priv fn rtw_feature_get_block(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u32 needs { sys.SysC } {
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    let resp: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, HC_FEATURE_GET_BLOCK, req, mut resp)
+    if rc == 4i32 { wire.get_u32_le(resp, 0u64) } else { 0u32 }
+}
+
+priv fn rtw_feature_set_block(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> bool needs { sys.SysC } {
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u32_le(mut req, 16u64, state_id)
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_FEATURE_SET_BLOCK, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rtw_feature_fill_box(
+    b: HostBridge,
+    dim: i32,
+    lx: i64,
+    ly: i64,
+    lz: i64,
+    hx: i64,
+    hy: i64,
+    hz: i64,
+    state_id: u32,
+) needs { sys.SysC } {
+    let count: u64 = 0u64
+    let y: i64 = ly
+    while y <= hy && count < FEATURE_FILL_BOX_MAX {
+        let z: i64 = lz
+        while z <= hz && count < FEATURE_FILL_BOX_MAX {
+            let x: i64 = lx
+            while x <= hx && count < FEATURE_FILL_BOX_MAX {
+                let _ok: bool = rtw_feature_set_block(b, dim, x.to_i32(), y.to_i32(), z.to_i32(), state_id)
+                count += 1u64
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+}
+
+priv fn rtw_place_feature(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, feature_hash: u64) -> bool needs { sys.SysC } {
+    if feature_hash == 0u64 { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_place_feature_locked(mut b.sim.features, dim, x, y, z, feature_hash)
+    }
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    wire.put_u64_le(mut req, 16u64, feature_hash)
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_PLACE_FEATURE, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rt_dispatch_ww_place_feature(
+    bh: u64,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+    let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+    let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+    let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+    let fhash: u64 = wire.get_u64_le(in_bytes, 16u64)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let ok: bool = rtw_place_feature(mut b_sl[0u64], dim, x, y, z, fhash)
+    svc_reply_bool(out_ptr, out_cap, ok)
+}

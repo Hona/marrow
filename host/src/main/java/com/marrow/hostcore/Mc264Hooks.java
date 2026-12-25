@@ -67,6 +67,7 @@ public final class Mc264Hooks {
     public static final String WORLDGEN_ADDITIONS = "com/marrow/mc264/Mc264WorldgenAdditions";
     public static final String BIOME_REGIONS = "com/marrow/mc264/Mc264BiomeRegions";
     public static final String MATERIAL_RULES = "com/marrow/mc264/Mc264MaterialRules";
+    public static final String BIOME_MODIFIERS = "com/marrow/mc264/Mc264BiomeModifiers";
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
@@ -258,6 +259,15 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/levelgen/material/rule/MaterialRule$HolderHolder";
     public static final String CLS_NOISE_GENERATOR_SETTINGS =
         "net/minecraft/world/level/levelgen/NoiseGeneratorSettings";
+    public static final String CLS_BIOME_GENERATION_SETTINGS =
+        "net/minecraft/world/level/biome/BiomeGenerationSettings";
+    public static final String CLS_TEMPLATE_STRUCTURE_PIECE =
+        "net/minecraft/world/level/levelgen/structure/TemplateStructurePiece";
+    public static final String DESC_TEMPLATE_PIECE_POST_PROCESS =
+        "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/StructureManager;"
+            + "Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;"
+            + "Lnet/minecraft/world/level/levelgen/structure/BoundingBox;"
+            + "Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/core/BlockPos;)V";
     public static final String DESC_JIGSAW_TRY_PLACING =
         "(Lnet/minecraft/world/level/levelgen/structure/PoolElementStructurePiece;"
             + "Lorg/apache/commons/lang3/mutable/MutableObject;IZ"
@@ -1307,7 +1317,47 @@ public final class Mc264Hooks {
                 "materialRule",
                 "()Lnet/minecraft/core/Holder;",
                 MATERIAL_RULES, "filterSettingsRule",
-                "(Lnet/minecraft/core/Holder;)Lnet/minecraft/core/Holder;")
+                "(Lnet/minecraft/core/Holder;)Lnet/minecraft/core/Holder;"),
+            Hook.tailFilterReturn(
+                "aquifers",
+                "()Ljava/util/Optional;",
+                BIOME_MODIFIERS, "filterAquifers",
+                "(Ljava/util/Optional;Lnet/minecraft/world/level/levelgen/NoiseGeneratorSettings;)Ljava/util/Optional;",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_BIOME_GENERATION_SETTINGS, List.of(
+            Hook.tailFilterReturn(
+                "features",
+                "()Ljava/util/List;",
+                BIOME_MODIFIERS, "filterFeatures",
+                "(Ljava/util/List;Lnet/minecraft/world/level/biome/BiomeGenerationSettings;)Ljava/util/List;",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "hasFeature",
+                "(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;)Z",
+                BIOME_MODIFIERS, "filterHasFeature",
+                "(ZLnet/minecraft/world/level/biome/BiomeGenerationSettings;"
+                    + "Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;)Z",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_TEMPLATE_STRUCTURE_PIECE, List.of(
+            Hook.redirectInvoke(
+                "postProcess",
+                DESC_TEMPLATE_PIECE_POST_PROCESS,
+                InvokeMatch.first(
+                    "net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate",
+                    "placeInWorld",
+                    "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;"
+                        + "Lnet/minecraft/core/BlockPos;"
+                        + "Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;"
+                        + "Lnet/minecraft/util/RandomSource;I)Z"),
+                BIOME_MODIFIERS, "placeTemplateWithRepalettes",
+                "(Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate;"
+                    + "Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;"
+                    + "Lnet/minecraft/util/RandomSource;ILjava/lang/String;)Z",
+                Arg.field(CLS_TEMPLATE_STRUCTURE_PIECE, "templateName", "Ljava/lang/String;"))
         )),
         Map.entry(CLS_ENTITY_TYPE, List.of(
             // Tag MarrowEntity instances created with EntitySpawnReason.LOAD so ENTITY_EVENT_LOADED

@@ -211,3 +211,20 @@ For headless E2E verification of natural biome and surface-rule generation, set 
 ## Procedural HSB block tints {#hsb-block-tints}
 
 For worldgen blocks whose color shifts smoothly by block position (such as rainbow crystals, bark, or waving autumn leaves), register zero-upcall, chunk-worker-safe procedural tints in `MEXT`/`MBTP` v1 via `ContentPackBuilder.set_block_tint_hsb_linear` (`BLOCK_TINT_HSB_LINEAR = 6`) or `set_block_tint_hsb_sine` (`BLOCK_TINT_HSB_SINE = 7`), or their `*_layer` variants for `tintindex` `0..=7`. Static biome and constant tints remain in `MEXT`/`MBTN` v1 (`1..=5`), and both tables compose per layer on the same block.
+
+## Biome modifiers, aquifer exclusions, repalettes, and data overlays {#biome-modifiers}
+
+- **`data/<ns>/marrow_worldgen/biome_modifiers.json`:** Supports `add_features` (`biomes`, `step`, `features`, optional `priority`), `replace_features` (`biomes`, optional `step`, `from`, `to` string or array), and `aquifer_exclusions` (wraps `NoiseGeneratorSettings.aquifers().exclusion` with `DensityFunctions.max` using either an inline/referenced `density_function` or a `cell_range` + `cell_size` + `jitter` + `warp` + `salt` + `y_range` mask). Every entry accepts `config_key`, `config_default`, `invert`, and `optional`.
+- **`marrow:cellular` density function:** Registered in `DENSITY_FUNCTION_TYPE` with `cell_size`, `cell_height`, `jitter`, `warp`, `salt`, optional `cell_range`, and optional `y_range`. Uses the exact same Voronoi math as `biome_regions.json` so cave-biome masks and aquifer exclusions align bit-for-bit.
+- **Structure repalettes and `marrow:biome_block_swap`:** `pool_additions.json` and `processor_additions.json` now accept `config_key` / `config_default` / `invert`. The built-in `marrow:biome_block_swap` structure processor swaps blocks (preserving matching `BlockState` properties such as stair `facing` and `half`) with optional `biomes` and `config_key` gating, usable in `worldgen/processor_list/*.json`, `processor_additions.json`, and `data/<ns>/marrow_worldgen/structure_repalettes.json` (which attaches `processor_list` or inline `replacements` to `TemplateStructurePiece` templates such as `minecraft:shipwreck/` and `minecraft:woodland_mansion/`).
+- **Config-gated `data/` overlays (`data/<ns>/marrow_worldgen/data_overlays.json`):** Declares `overlays: [{ "id", "config_key", "config_default", "invert", "priority" }]`. Enabled overlays mount `data/<ns>/marrow_worldgen/overlays/<id>/<target_ns>/<rel_path>.json` as `SERVER_DATA` layers on top of the base pack (each JSON is still checked by `VirtualPackV2.isSafeVanillaServerData`).
+
+## Custom Blood features and placement filters {#custom-features}
+
+Register a data-driven feature with `"type": "marrow:feature"` (`id`, optional integer `variant`, optional string or JSON `params`) and subscribe to the `.FeaturePlace` extended hook (`pub fn on_feature_place(ev: marrow.FeaturePlaceEvent)`, requires `.WorldWrite`, zero primary `HOOK_*` bits). While `on_feature_place` runs, `WorldRead.get_block`, `WorldWrite.set_block`, `WorldWrite.fill_box`, and `WorldWrite.set_block_flags` bind directly to the active `WorldGenLevel` (bounded to `32,768` writes and checked against `WorldGenRegion`'s write zone).
+
+Two zero-upcall placement filters are also built in:
+- **`marrow:noise_slope`:** `{ "type": "marrow:noise_slope", "heightmap": "MOTION_BLOCKING_NO_LEAVES", "min_slope": 0, "max_slope": 3, "offset": 1 }` (checks `max - min` height across center and the 4 cardinal offsets, `offset` in `1..16`).
+- **`marrow:config_condition`:** `{ "type": "marrow:config_condition", "config_key": "mymod.flag", "config_default": true, "invert": false }`.
+
+To invoke any registered `worldgen/feature` (vanilla or `marrow:feature`) from a sapling, bonemeal, or command hook, call `WorldWrite.place_feature(dim, x, y, z, xxh64("ns:path", 0)) -> bool`.

@@ -5274,6 +5274,11 @@ pub shareable service WorldWrite {
     /// Extended bonemeal supporting `BONEMEAL_FORCE_SUCCESS`, `BONEMEAL_GROW_TREE` (instant `SaplingBlock`
     /// growth), and `BONEMEAL_ALLOW_MARROW` (queued outside native dispatch). Server-only.
     fn apply_bonemeal_ex(dim: i32, x: i32, y: i32, z: i32, flags: u32) -> bool
+    /// Places a registered `worldgen/feature` (`feature_hash = xxh64("ns:path", 0)`) at `(x, y, z)`
+    /// in `dim`. Vanilla features run synchronously (including on the active `WorldGenLevel` during
+    /// `.FeaturePlace`); `marrow:feature` targets invoked inside another server hook are queued to
+    /// run right after the current hook returns without re-entering native dispatch. Server-only.
+    fn place_feature(dim: i32, x: i32, y: i32, z: i32, feature_hash: u64) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

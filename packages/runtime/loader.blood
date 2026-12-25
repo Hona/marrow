@@ -8870,6 +8870,8 @@ priv fn svc_dispatch_world_write(
         rt_dispatch_ww_fluid_block_for(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_ww_entity_combat_op(op) {
         rt_dispatch_ww_entity_combat(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WW_PLACE_FEATURE {
+        rt_dispatch_ww_place_feature(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

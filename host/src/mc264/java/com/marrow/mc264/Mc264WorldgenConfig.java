@@ -187,7 +187,7 @@ public final class Mc264WorldgenConfig {
         return true;
     }
 
-    private Map<String, String> loadModFile(String modId) {
+    private synchronized Map<String, String> loadModFile(String modId) {
         Map<String, String> cached = loadedFiles.get(modId);
         if (cached != null) {
             return cached;
