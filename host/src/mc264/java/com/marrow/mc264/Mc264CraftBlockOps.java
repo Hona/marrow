@@ -3,8 +3,10 @@ package com.marrow.mc264;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.McntDefs;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -54,7 +56,8 @@ import net.minecraft.world.level.material.PushReaction;
  * {@link DispenserBlock} target interception, and {@link MarrowBlock} runtime mining overrides.
  */
 public final class Mc264CraftBlockOps {
-    static final int MAX_CUSTOM_RECIPE_HASHES = 255;
+    static final int MAX_CUSTOM_RECIPE_HASHES = HostCallCodec.MATCH_CRAFTING_MAX_CUSTOM_RECIPES;
+    static final String DIAG_CUSTOM_RECIPE_CAP = "MATCH_CRAFT_CUSTOM_CAP";
     private static final ConcurrentHashMap<Block, Integer> FIRE_ODDS = new ConcurrentHashMap<>();
     private static final Set<Block> CAMPFIRE_SMOKE_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Block> CROP_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -584,113 +587,245 @@ public final class Mc264CraftBlockOps {
         return false;
     }
 
-    // in: dim:i32@0, w:u8@4, h:u8@5, pad:u16@6, grid[9]*16@8 (152 B)
+    // in: dim:i32@0, w:u8@4, h:u8@5, req_flags:u8@6, reserved:u8@7, grid[9]*16@8 (152 B)
     // out (matched): 1@0, pad[7], result:16@8, remainders[9]*16@24 (168 B)
-    // out (unmatched): 0@0, custom_count:u8@1, left:u8@2, top:u8@3, tw:u8@4, th:u8@5, pad:u16@6, hashes[n]*8@8
+    // out (unmatched): 0@0, resp_flags:u8@1, left:u8@2, top:u8@3, tw:u8@4, th:u8@5,
+    //                  written:u16@6, total_active:u32@8, reserved:u32@12, hashes[written]*8@16
     private static int hcMatchCrafting(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
-        if (inLen != 152) return HostCallCodec.HC_ERR_BAD_ARG;
-        if (outCap < 168) return HostCallCodec.HC_ERR_TOO_SMALL;
+        if (in == null || inLen != 152 || in.length < 152) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (out == null || outCap < 168 || out.length < outCap) return HostCallCodec.HC_ERR_TOO_SMALL;
         int dim = HostCallCodec.getLe32(in, 0);
         int w = in[4] & 0xFF;
         int h = in[5] & 0xFF;
+        int reqFlags = in[6] & 0xFF;
         if (w <= 0 || h <= 0 || w > 3 || h > 3) return HostCallCodec.HC_ERR_BAD_ARG;
-        out[0] = 0;
-        out[1] = 0;
+        if ((reqFlags & ~HostCallCodec.MATCH_CRAFTING_REQ_FLAGS_MASK) != 0 || in[7] != 0) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        boolean vanillaOnly = (reqFlags & HostCallCodec.MATCH_CRAFTING_REQ_VANILLA_ONLY) != 0;
+        boolean customOnly = (reqFlags & HostCallCodec.MATCH_CRAFTING_REQ_CUSTOM_ONLY) != 0;
+        boolean willGrow = (reqFlags & HostCallCodec.MATCH_CRAFTING_REQ_WILL_GROW) != 0;
+        if (vanillaOnly && customOnly) return HostCallCodec.HC_ERR_BAD_ARG;
+
+        int hdr = HostCallCodec.MATCH_CRAFTING_UNMATCHED_HDR_BYTES;
+        Arrays.fill(out, 0, hdr, (byte) 0);
+        if (ad == null) {
+            return hdr;
+        }
         ServerLevel sl = Mc264PortBeOps.serverLevelOnThread(ad, dim);
         MinecraftServer srv = ad.server();
         if (sl == null || srv == null || srv.getRecipeManager() == null) {
-            return 8;
+            return hdr;
         }
-        int n = w * h;
-        List<ItemStack> items = new ArrayList<>(n);
-        boolean any = false;
-        for (int i = 0; i < n; i++) {
-            int off = 8 + i * 16;
-            long ih = HostCallCodec.getLe64(in, off);
-            int cnt = HostCallCodec.getLe32(in, off + 8);
-            int meta = HostCallCodec.getLe32(in, off + 12);
-            if (ih == 0L || cnt <= 0) {
-                items.add(ItemStack.EMPTY);
-            } else {
-                ItemStack st = MarrowCustomRecipe.buildCraftStack(
-                    ad, new HostCallCodec.CraftStack(ih, cnt, meta), "MATCH_CRAFT_IN_META");
-                if (st.isEmpty()) {
-                    return 8;
+
+        int left = 0;
+        int top = 0;
+        int tw = 0;
+        int th = 0;
+        if (!customOnly) {
+            int n = w * h;
+            List<ItemStack> items = new ArrayList<>(n);
+            boolean any = false;
+            for (int i = 0; i < n; i++) {
+                int off = 8 + i * 16;
+                long ih = HostCallCodec.getLe64(in, off);
+                int cnt = HostCallCodec.getLe32(in, off + 8);
+                int meta = HostCallCodec.getLe32(in, off + 12);
+                if (ih == 0L || cnt <= 0) {
+                    items.add(ItemStack.EMPTY);
+                } else {
+                    ItemStack st = MarrowCustomRecipe.buildCraftStack(
+                        ad, new HostCallCodec.CraftStack(ih, cnt, meta), "MATCH_CRAFT_IN_META");
+                    if (st.isEmpty()) {
+                        return hdr;
+                    }
+                    items.add(st);
+                    any = true;
                 }
-                items.add(st);
-                any = true;
+            }
+            if (!any) return hdr;
+            CraftingInput.Positioned pos = CraftingInput.ofPositioned(w, h, items);
+            CraftingInput trimmed = pos.input();
+            if (trimmed.isEmpty()) return hdr;
+            left = pos.left();
+            top = pos.top();
+            tw = trimmed.width();
+            th = trimmed.height();
+
+            // Note: MarrowCustomRecipe.matches returns false while isInNativeDispatch() is true;
+            // if no vanilla recipe matches, we return loaded custom recipe hashes so Blood evaluates
+            // them in-process without JVM-to-Blood re-entrancy.
+            Optional<RecipeHolder<CraftingRecipe>> found =
+                srv.getRecipeManager().getRecipeFor(RecipeType.CRAFTING, trimmed, sl);
+            if (found.isPresent()) {
+                CraftingRecipe rec = found.get().value();
+                ItemStack result = rec.assemble(trimmed);
+                if (result != null && !result.isEmpty()) {
+                    long rh = Mc264PortBeOps.itemHashOf(result.getItem());
+                    int rm = result.getComponentsPatch().isEmpty()
+                        ? ComponentInternBridge.META_ID_EMPTY
+                        : ad.internItemStackMeta(result);
+                    if (rh == 0L || rm == ComponentInternBridge.META_ID_INVALID) {
+                        return hdr;
+                    }
+                    Arrays.fill(out, 0, 168, (byte) 0);
+                    out[0] = 1;
+                    HostCallCodec.putLe64(out, 8, rh);
+                    HostCallCodec.putLe32(out, 16, result.getCount());
+                    HostCallCodec.putLe32(out, 20, rm);
+                    NonNullList<ItemStack> rems = rec.getRemainingItems(trimmed);
+                    for (int r = 0; r < th; r++) {
+                        for (int c = 0; c < tw; c++) {
+                            int ri = r * tw + c;
+                            if (ri >= rems.size()) break;
+                            ItemStack rs = rems.get(ri);
+                            if (rs == null || rs.isEmpty()) continue;
+                            long sh = Mc264PortBeOps.itemHashOf(rs.getItem());
+                            int sm = rs.getComponentsPatch().isEmpty()
+                                ? ComponentInternBridge.META_ID_EMPTY
+                                : ad.internItemStackMeta(rs);
+                            if (sh == 0L || sm == ComponentInternBridge.META_ID_INVALID) continue;
+                            int dst = (top + r) * w + (left + c);
+                            int doff = 24 + dst * 16;
+                            HostCallCodec.putLe64(out, doff, sh);
+                            HostCallCodec.putLe32(out, doff + 8, rs.getCount());
+                            HostCallCodec.putLe32(out, doff + 12, sm);
+                        }
+                    }
+                    return 168;
+                }
+            }
+            if (vanillaOnly) {
+                return hdr;
             }
         }
-        if (!any) return 8;
-        CraftingInput.Positioned pos = CraftingInput.ofPositioned(w, h, items);
-        CraftingInput trimmed = pos.input();
-        if (trimmed.isEmpty()) return 8;
+        HostCoreRuntime rt = ad.runtime();
+        HostDiagRing diag = rt != null ? rt.diagnostics() : null;
+        return writeCustomRecipeHashes(
+            srv.getRecipeManager().getRecipes(), left, top, tw, th, willGrow, out, outCap, diag);
+    }
 
-        // Note: MarrowCustomRecipe.matches returns false while isInNativeDispatch() is true;
-        // if no vanilla recipe matches, we return loaded custom recipe hashes so Blood evaluates
-        // them in-process without JVM-to-Blood re-entrancy.
-        Optional<RecipeHolder<CraftingRecipe>> found =
-            srv.getRecipeManager().getRecipeFor(RecipeType.CRAFTING, trimmed, sl);
-        if (found.isPresent()) {
-            CraftingRecipe rec = found.get().value();
-            ItemStack result = rec.assemble(trimmed);
-            if (result != null && !result.isEmpty()) {
-                long rh = Mc264PortBeOps.itemHashOf(result.getItem());
-                int rm = result.getComponentsPatch().isEmpty()
-                    ? ComponentInternBridge.META_ID_EMPTY
-                    : ad.internItemStackMeta(result);
-                if (rh == 0L || rm == ComponentInternBridge.META_ID_INVALID) {
-                    return 8;
-                }
-                java.util.Arrays.fill(out, 0, 168, (byte) 0);
-                out[0] = 1;
-                HostCallCodec.putLe64(out, 8, rh);
-                HostCallCodec.putLe32(out, 16, result.getCount());
-                HostCallCodec.putLe32(out, 20, rm);
-                NonNullList<ItemStack> rems = rec.getRemainingItems(trimmed);
-                int tw = trimmed.width();
-                int th = trimmed.height();
-                for (int r = 0; r < th; r++) {
-                    for (int c = 0; c < tw; c++) {
-                        int ri = r * tw + c;
-                        if (ri >= rems.size()) break;
-                        ItemStack rs = rems.get(ri);
-                        if (rs == null || rs.isEmpty()) continue;
-                        long sh = Mc264PortBeOps.itemHashOf(rs.getItem());
-                        int sm = rs.getComponentsPatch().isEmpty()
-                            ? ComponentInternBridge.META_ID_EMPTY
-                            : ad.internItemStackMeta(rs);
-                        if (sh == 0L || sm == ComponentInternBridge.META_ID_INVALID) continue;
-                        int dst = (pos.top() + r) * w + (pos.left() + c);
-                        int doff = 24 + dst * 16;
-                        HostCallCodec.putLe64(out, doff, sh);
-                        HostCallCodec.putLe32(out, doff + 8, rs.getCount());
-                        HostCallCodec.putLe32(out, doff + 12, sm);
+    /** Returns how many 8-byte custom recipe hashes fit in an unmatched {@code HC_MATCH_CRAFTING} buffer. */
+    static int maxCustomRecipeHashesForBuffer(int outCap) {
+        int hdr = HostCallCodec.MATCH_CRAFTING_UNMATCHED_HDR_BYTES;
+        if (outCap <= hdr) {
+            return 0;
+        }
+        return Math.min(MAX_CUSTOM_RECIPE_HASHES, (outCap - hdr) / 8);
+    }
+
+    /**
+     * Collects active {@link MarrowCustomRecipe} hashes from {@code recipes} into an unmatched
+     * {@code HC_MATCH_CRAFTING} response, counting all active recipes so callers can grow past
+     * the initial scratch buffer and emitting {@link #DIAG_CUSTOM_RECIPE_CAP} if any are dropped.
+     */
+    static int writeCustomRecipeHashes(
+        Iterable<? extends RecipeHolder<?>> recipes,
+        int left,
+        int top,
+        int tw,
+        int th,
+        boolean willGrow,
+        byte[] out,
+        int outCap,
+        HostDiagRing diag
+    ) {
+        int hdr = HostCallCodec.MATCH_CRAFTING_UNMATCHED_HDR_BYTES;
+        if (out == null || outCap < hdr || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        int maxH = maxCustomRecipeHashesForBuffer(outCap);
+        int written = 0;
+        int totalActive = 0;
+        if (recipes != null) {
+            for (RecipeHolder<?> holder : recipes) {
+                if (holder != null
+                    && holder.value() instanceof MarrowCustomRecipe mcr
+                    && !mcr.isInactiveForCrafting()) {
+                    if (written < maxH) {
+                        HostCallCodec.putLe64(out, hdr + written * 8, mcr.recipeHash());
+                        written++;
+                    }
+                    if (totalActive < Integer.MAX_VALUE) {
+                        totalActive++;
                     }
                 }
-                return 168;
             }
         }
-        int maxH = Math.min(MAX_CUSTOM_RECIPE_HASHES, Math.max(0, (outCap - 8) / 8));
-        int count = 0;
-        if (maxH > 0) {
-            for (RecipeHolder<?> holder : srv.getRecipeManager().getRecipes()) {
-                if (holder.value() instanceof MarrowCustomRecipe mcr && !mcr.isInactiveForCrafting()) {
-                    HostCallCodec.putLe64(out, 8 + count * 8, mcr.recipeHash());
-                    count++;
-                    if (count >= maxH) break;
-                }
-            }
+        return finishUnmatchedCustomReply(out, outCap, left, top, tw, th, written, totalActive, willGrow, diag);
+    }
+
+    /**
+     * Writes the 16-byte unmatched {@code HC_MATCH_CRAFTING} header for {@code written} hashes
+     * already stored at offset 16, and warns under {@link #DIAG_CUSTOM_RECIPE_CAP} on overflow.
+     */
+    static int finishUnmatchedCustomReply(
+        byte[] out,
+        int outCap,
+        int left,
+        int top,
+        int tw,
+        int th,
+        int written,
+        int totalActive,
+        boolean willGrow,
+        HostDiagRing diag
+    ) {
+        int hdr = HostCallCodec.MATCH_CRAFTING_UNMATCHED_HDR_BYTES;
+        if (out == null || outCap < hdr || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        int maxH = maxCustomRecipeHashesForBuffer(outCap);
+        if (written < 0 || written > maxH || totalActive < written) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        boolean truncated = totalActive > written;
+        boolean capExceeded = totalActive > MAX_CUSTOM_RECIPE_HASHES;
+        int flags = 0;
+        if (truncated) {
+            flags |= HostCallCodec.MATCH_CRAFTING_RESP_TRUNCATED;
+        }
+        if (capExceeded) {
+            flags |= HostCallCodec.MATCH_CRAFTING_RESP_CAP_EXCEEDED;
         }
         out[0] = 0;
-        out[1] = (byte) count;
-        out[2] = (byte) pos.left();
-        out[3] = (byte) pos.top();
-        out[4] = (byte) trimmed.width();
-        out[5] = (byte) trimmed.height();
-        out[6] = 0;
-        out[7] = 0;
-        return 8 + count * 8;
+        out[1] = (byte) flags;
+        out[2] = (byte) left;
+        out[3] = (byte) top;
+        out[4] = (byte) tw;
+        out[5] = (byte) th;
+        HostCallCodec.putLe16(out, 6, written);
+        HostCallCodec.putLe32(out, 8, totalActive);
+        HostCallCodec.putLe32(out, 12, 0);
+        if (capExceeded || (truncated && !willGrow)) {
+            warnCustomRecipeTruncation(diag, written, totalActive, maxH, capExceeded, willGrow);
+        }
+        return hdr + written * 8;
+    }
+
+    private static void warnCustomRecipeTruncation(
+        HostDiagRing diag,
+        int written,
+        int totalActive,
+        int maxH,
+        boolean capExceeded,
+        boolean willGrow
+    ) {
+        int kept = (capExceeded && willGrow) ? MAX_CUSTOM_RECIPE_HASHES : written;
+        int dropped = totalActive - kept;
+        String msg = capExceeded
+            ? "HC_MATCH_CRAFTING active marrow:custom_crafting count " + totalActive
+                + " exceeds hard cap " + MAX_CUSTOM_RECIPE_HASHES
+                + " (keeping " + kept + ", dropping " + dropped
+                + "); excess recipes will not match in WorldRead.match_crafting"
+            : "HC_MATCH_CRAFTING response buffer held " + written + " of " + totalActive
+                + " active marrow:custom_crafting recipes (buffer cap " + maxH
+                + ", dropping " + dropped + ")";
+        if (diag != null) {
+            diag.warn(DIAG_CUSTOM_RECIPE_CAP, msg);
+        } else {
+            System.err.println("[Marrow WARN] " + DIAG_CUSTOM_RECIPE_CAP + ": " + msg);
+        }
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32 (16 B) -> out: ok:u8 (1 B)

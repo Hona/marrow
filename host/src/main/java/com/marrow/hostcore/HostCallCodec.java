@@ -122,6 +122,26 @@ public final class HostCallCodec {
     public static final int ITEM_CRAFT_PROPS_HDR_BYTES = 48;
     public static final int ITEM_CRAFT_PROPS_MAX_REPAIR = 256;
     public static final int MATCH_STONECUTTING_MAX_OUT = 128;
+    /** Maximum active {@code marrow:custom_crafting} recipe hashes returned by {@link #HC_MATCH_CRAFTING}. */
+    public static final int MATCH_CRAFTING_MAX_CUSTOM_RECIPES = RecipeBookCodec.MAX_RECIPES;
+    /** Header size in bytes for an unmatched {@link #HC_MATCH_CRAFTING} response. */
+    public static final int MATCH_CRAFTING_UNMATCHED_HDR_BYTES = 16;
+    /** {@link #HC_MATCH_CRAFTING} request flag ({@code in[6]}): skip scanning custom recipe hashes on vanilla miss. */
+    public static final int MATCH_CRAFTING_REQ_VANILLA_ONLY = 1 << 0;
+    /** {@link #HC_MATCH_CRAFTING} request flag ({@code in[6]}): skip vanilla match and return active custom hashes only. */
+    public static final int MATCH_CRAFTING_REQ_CUSTOM_ONLY = 1 << 1;
+    /** {@link #HC_MATCH_CRAFTING} request flag ({@code in[6]}): caller retries with a larger buffer below the hard cap. */
+    public static final int MATCH_CRAFTING_REQ_WILL_GROW = 1 << 2;
+    /** Bitmask of valid {@link #HC_MATCH_CRAFTING} request flags in {@code in[6]}. */
+    public static final int MATCH_CRAFTING_REQ_FLAGS_MASK =
+        MATCH_CRAFTING_REQ_VANILLA_ONLY | MATCH_CRAFTING_REQ_CUSTOM_ONLY | MATCH_CRAFTING_REQ_WILL_GROW;
+    /** {@link #HC_MATCH_CRAFTING} unmatched response flag ({@code out[1]}): {@code total_active > written}. */
+    public static final int MATCH_CRAFTING_RESP_TRUNCATED = 1 << 0;
+    /** {@link #HC_MATCH_CRAFTING} unmatched response flag ({@code out[1]}): {@code total_active > MATCH_CRAFTING_MAX_CUSTOM_RECIPES}. */
+    public static final int MATCH_CRAFTING_RESP_CAP_EXCEEDED = 1 << 1;
+    /** Bitmask of valid {@link #HC_MATCH_CRAFTING} unmatched response flags in {@code out[1]}. */
+    public static final int MATCH_CRAFTING_RESP_FLAGS_MASK =
+        MATCH_CRAFTING_RESP_TRUNCATED | MATCH_CRAFTING_RESP_CAP_EXCEEDED;
     public static final int RANDOM_TICK_MAX_PER_SLOT = 512;
     public static final int RANDOM_TICK_MAX_PER_TICK = 2048;
     public static final int DEFERRED_CROP_OP_MAX = 1024;

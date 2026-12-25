@@ -19,6 +19,17 @@ pub const HC_APPLY_BONEMEAL: u32 = 115u32
 /// Synchronous host-call opcode: `WorldWrite.set_block_mining`.
 pub const HC_SET_BLOCK_MINING: u32 = 116u32
 
+// Internal `HC_MATCH_CRAFTING` wire constants (mirroring `HostCallCodec.MATCH_CRAFTING_*`).
+// Kept without an `HC_` prefix so `SyncOpRegistryTest` does not classify them as sync opcodes.
+priv const MATCH_CRAFTING_MAX_CUSTOM_RECIPES: u64 = 32_768u64
+priv const MATCH_CRAFTING_UNMATCHED_HDR_BYTES: u64 = 16u64
+priv const MATCH_CRAFTING_REQ_VANILLA_ONLY: u8 = 1u8 << 0u8
+priv const MATCH_CRAFTING_REQ_CUSTOM_ONLY: u8 = 1u8 << 1u8
+priv const MATCH_CRAFTING_REQ_WILL_GROW: u8 = 1u8 << 2u8
+priv const MATCH_CRAFTING_RESP_TRUNCATED: u8 = 1u8 << 0u8
+priv const MATCH_CRAFTING_RESP_CAP_EXCEEDED: u8 = 1u8 << 1u8
+priv const MATCH_CRAFTING_RESP_FLAGS_MASK: u8 = MATCH_CRAFTING_RESP_TRUNCATED | MATCH_CRAFTING_RESP_CAP_EXCEEDED
+
 priv const CRF1_MAGIC: u32 = 0x3146_5243u32
 priv const CRF1_VERSION: u32 = 1u32
 priv const CRF1_MAILBOX_BYTES: u64 = 512u64
@@ -344,13 +355,15 @@ priv fn rtw_match_crafting(
     wire.put_i32_le(mut req, 0u64, dim)
     req[4u64] = width
     req[5u64] = height
+    req[6u64] = MATCH_CRAFTING_REQ_VANILLA_ONLY
+    req[7u64] = 0u8
     let i: u64 = 0u64
     while i < n {
         let off: u64 = 8u64 + i * 16u64
         let _e: bool = marrow.encode_craft_stack(mut req[off..(off + 16u64)], grid[i])
         i += 1u64
     }
-    let resp: [u8; 264] = [0u8; 264]
+    let resp: [u8; 168] = [0u8; 168]
     let rc: i32 = rt_host_sync_call_read(b, HC_MATCH_CRAFTING, req, mut resp)
     if rc < 168i32 || resp[0u64] != 1u8 {
         return marrow.stack_handle_empty()
@@ -468,8 +481,13 @@ priv fn svc_wr_craft_block_ops(
         }
         let out: [u8; 168] = [0u8; 168]
         if b_sl[0u64].host_sync_call_fn != 0u64 && b_sl[0u64].is_server_hook {
-            let resp: [u8; 264] = [0u8; 264]
-            let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_MATCH_CRAFTING, in_bytes, mut resp)
+            let req: [u8; 152] = [0u8; 152]
+            let ci: u64 = 0u64
+            while ci < 152u64 { req[ci] = in_bytes[ci]; ci += 1u64 }
+            req[6u64] = MATCH_CRAFTING_REQ_VANILLA_ONLY
+            req[7u64] = 0u8
+            let resp: [u8; 168] = [0u8; 168]
+            let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_MATCH_CRAFTING, req, mut resp)
             if rc >= 168i32 && resp[0u64] == 1u8 {
                 let i: u64 = 0u64
                 while i < 168u64 { out[i] = resp[i]; i += 1u64 }
@@ -658,97 +676,98 @@ priv fn rt_invoke_craft_eval_target_with_dyn(
     invoked
 }
 
-/// Intercepts `OP_WR_MATCH_CRAFTING` when `.CraftEval` subscribers exist so loaded
-/// `marrow:custom_crafting` recipes also match without JVM-to-Blood re-entrancy.
-priv fn rt_try_svc_match_crafting(
-    bh: u64,
-    svc_id: u32,
-    granted: u64,
-    flags: u32,
-    mod_slot: u32,
-    op: u32,
-    in_ptr: u64,
-    in_len: u32,
-    out_ptr: u64,
-    out_cap: u32,
-    locked_here: bool,
-) -> Option<i32> needs { sys.SysC, RtC } {
-    if bh == 0u64 || svc_id != abi_vtable.SVC_WORLD_READ || op != marrow.OP_WR_MATCH_CRAFTING {
-        return .None
-    }
-    if (flags & BMOD_SLOT_FLAG_ACTIVE) == 0u32 || (flags & BMOD_SLOT_FLAG_QUARANTINED) != 0u32 {
-        return .None
-    }
-    if (granted & (1u64 << abi_vtable.SVC_WORLD_READ.to_u64())) == 0u64 {
-        return .None
-    }
-    if in_ptr == 0u64 || in_len != marrow.MATCH_CRAFTING_REQ_WIRE_BYTES.to_u32() || out_cap < 168u32 {
-        return .None
-    }
-    let (hc_ctx, is_srv, in_craft, has_targets, payload_ptr, targets): (HostSyncCtx, bool, bool, bool, u64, Vec<CraftEvalTarget>) = {
-        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-        defer rt_box_put<HostBridge>(bh, move b_bx)
-        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-        let ht: bool = b_sl[0u64].craft_block.craft_targets.len() > 0u64
-        let tv: Vec<CraftEvalTarget> = Vec.new<CraftEvalTarget>()
-        if ht && !b_sl[0u64].craft_block.craft_active && b_sl[0u64].is_server_hook && b_sl[0u64].host_sync_call_fn != 0u64 {
-            let ti: u64 = 0u64
-            while ti < b_sl[0u64].craft_block.craft_targets.len() {
-                tv.push(b_sl[0u64].craft_block.craft_targets[ti])
-                ti += 1u64
-            }
-        }
-        let pp: u64 = if b_sl[0u64].frame_addr != 0u64 { b_sl[0u64].frame_addr + wire.HF_COMBAT_LOOT_MAILBOX } else { 1u64 }
-        (rt_host_sync_ctx(b_sl[0u64]), b_sl[0u64].is_server_hook, b_sl[0u64].craft_block.craft_active, ht, pp, move tv)
-    }
-    if !has_targets || !is_srv || in_craft || hc_ctx.fn_addr == 0u64 {
-        return .None
-    }
-    let req: [u8; 152] = [0u8; 152]
-    sys.SysC.msys_mem_copy(in_ptr, mut req)
-    let w: u8 = req[4u64]
-    let h: u8 = req[5u64]
-    if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
-        return .Some(abi_vtable.SVC_ERR_BAD_ARG)
-    }
-    let resp: [u8; 2048] = [0u8; 2048]
-    let rc: i32 = rt_host_sync_call_read_ctx(hc_ctx, HC_MATCH_CRAFTING, req, mut resp)
-    let out: [u8; 168] = [0u8; 168]
-    if rc >= 168i32 && resp[0u64] == 1u8 {
-        let i: u64 = 0u64
-        while i < 168u64 { out[i] = resp[i]; i += 1u64 }
-        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
-    }
-    if rc < 8i32 || resp[1u64] == 0u8 {
-        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
-    }
-    let ccnt: u64 = resp[1u64].to_u64()
-    if rc.to_u64() < 8u64 + ccnt * 8u64 {
-        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
-    }
+@derive(Copy, Eq)
+priv struct MatchCraftingUnmatchedHdr {
+    priv flags: u8
+    priv left: u64
+    priv top: u64
+    priv tw: u8
+    priv th: u8
+    priv written: u64
+    priv total: u64
+}
+
+// Decodes and bounds-checks the 16-byte unmatched `HC_MATCH_CRAFTING` response header.
+@budget(max_heap_allocs: 0)
+priv fn rt_decode_match_crafting_unmatched_hdr(
+    resp: [u8],
+    rc: i32,
+    w: u8,
+    h: u8,
+    require_trimmed: bool,
+) -> Option<MatchCraftingUnmatchedHdr> {
+    if rc < MATCH_CRAFTING_UNMATCHED_HDR_BYTES.to_i32() { return .None }
+    let rc_u: u64 = rc.to_u64()
+    if rc_u > resp.len() || resp[0u64] != 0u8 { return .None }
+    let rflags: u8 = resp[1u64]
+    if (rflags & (0xFFu8 ^ MATCH_CRAFTING_RESP_FLAGS_MASK)) != 0u8 { return .None }
+    if wire.get_u32_le(resp, 12u64) != 0u32 { return .None }
+    let written: u64 = wire.get_u16_le(resp, 6u64).to_u64()
+    let total: u64 = wire.get_u32_le(resp, 8u64).to_u64()
+    if written > MATCH_CRAFTING_MAX_CUSTOM_RECIPES || total < written { return .None }
+    if rc_u < MATCH_CRAFTING_UNMATCHED_HDR_BYTES + written * 8u64 { return .None }
     let left: u64 = resp[2u64].to_u64()
     let top: u64 = resp[3u64].to_u64()
     let tw: u8 = resp[4u64]
     let th: u8 = resp[5u64]
-    if tw == 0u8 || th == 0u8 || left + tw.to_u64() > w.to_u64() || top + th.to_u64() > h.to_u64() {
-        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
-    }
-    let trimmed: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
-    let r: u64 = 0u64
-    while r < th.to_u64() {
-        let c: u64 = 0u64
-        while c < tw.to_u64() {
-            let src_idx: u64 = (top + r) * w.to_u64() + (left + c)
-            let soff: u64 = 8u64 + src_idx * 16u64
-            trimmed[r * tw.to_u64() + c] = marrow.decode_craft_stack(req[soff..(soff + 16u64)])
-            c += 1u64
+    if require_trimmed && total > 0u64 {
+        if tw == 0u8 || th == 0u8 || left + tw.to_u64() > w.to_u64() || top + th.to_u64() > h.to_u64() {
+            return .None
         }
-        r += 1u64
     }
+    .Some(MatchCraftingUnmatchedHdr {
+        flags: rflags,
+        left: left,
+        top: top,
+        tw: tw,
+        th: th,
+        written: written,
+        total: total,
+    })
+}
+
+// Returns the count of leading `u64` recipe hashes shared by `first` and `second`.
+@budget(max_heap_allocs: 0)
+priv fn rt_match_crafting_shared_prefix(first: [u8], second: [u8], n1: u64, n2: u64) -> u64 {
+    let limit: u64 = if n1 < n2 { n1 } else { n2 }
+    let fmax: u64 = first.len() / 8u64
+    let smax: u64 = second.len() / 8u64
+    let cap0: u64 = if limit < fmax { limit } else { fmax }
+    let cap: u64 = if cap0 < smax { cap0 } else { smax }
+    let i: u64 = 0u64
+    while i < cap {
+        let off: u64 = i * 8u64
+        if wire.get_u64_le(first, off) != wire.get_u64_le(second, off) {
+            return i
+        }
+        i += 1u64
+    }
+    cap
+}
+
+// Evaluates `count` little-endian `u64` custom recipe hashes against `targets`, writing the
+// 168-byte `OP_WR_MATCH_CRAFTING` reply into `out` and returning `true` on the first match.
+priv fn rt_eval_custom_crafting_hashes(
+    bh: u64,
+    mod_slot: u32,
+    payload_ptr: u64,
+    locked_here: bool,
+    targets: [CraftEvalTarget],
+    w: u8,
+    left: u64,
+    top: u64,
+    tw: u8,
+    th: u8,
+    trimmed: [marrow.StackHandle; 9],
+    hashes: [u8],
+    count: u64,
+    mut out: [u8; 168],
+) -> bool needs { RtC, LoaderDyn } {
+    if count == 0u64 || hashes.len() < count * 8u64 { return false }
     let allowed_svc: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_CRAFT_EVAL)
     let ri: u64 = 0u64
-    while ri < ccnt {
-        let rhash: u64 = wire.get_u64_le(resp, 8u64 + ri * 8u64)
+    while ri < count {
+        let rhash: u64 = wire.get_u64_le(hashes, ri * 8u64)
         let prev_slot: u32 = {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             defer rt_box_put<HostBridge>(bh, move b_bx)
@@ -777,9 +796,9 @@ priv fn rt_try_svc_match_crafting(
                     b_sl[0u64].active_mod_slot = tg.mod_slot
                 }
                 let trap_buf: [u8; 256] = [0u8; 256]
-                let _inv: bool = provide { LoaderDyn = LiveLoaderDyn } {
-                    rt_invoke_craft_eval_target_with_dyn(bh, mod_slot, tg, payload_ptr, allowed_svc, locked_here, mut trap_buf)
-                }
+                let _inv: bool = rt_invoke_craft_eval_target_with_dyn(
+                    bh, mod_slot, tg, payload_ptr, allowed_svc, locked_here, mut trap_buf,
+                )
                 let already: bool = {
                     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                     defer rt_box_put<HostBridge>(bh, move b_bx)
@@ -823,9 +842,147 @@ priv fn rt_try_svc_match_crafting(
                     rr += 1u64
                 }
             }
-            return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+            return true
         }
         ri += 1u64
     }
+    false
+}
+
+// Runs `OP_WR_MATCH_CRAFTING` with a 4 KiB stack fast path (510 custom recipe hashes, matching
+// `FfmNativeBackend.SYNC_SCRATCH_BYTES`) and a single grow-on-demand retry up to
+// `MATCH_CRAFTING_MAX_CUSTOM_RECIPES` (32,768) when more active custom recipes exist.
+priv fn rt_svc_match_crafting_with_dyn(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    out_ptr: u64,
+    out_cap: u32,
+    locked_here: bool,
+) -> Option<i32> needs { sys.SysC, RtC, LoaderDyn } {
+    let (hc_ctx, is_srv, in_craft, has_targets, payload_ptr, targets): (HostSyncCtx, bool, bool, bool, u64, Vec<CraftEvalTarget>) = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ht: bool = b_sl[0u64].craft_block.craft_targets.len() > 0u64
+        let tv: Vec<CraftEvalTarget> = Vec.new<CraftEvalTarget>()
+        if ht && !b_sl[0u64].craft_block.craft_active && b_sl[0u64].is_server_hook && b_sl[0u64].host_sync_call_fn != 0u64 {
+            let ti: u64 = 0u64
+            while ti < b_sl[0u64].craft_block.craft_targets.len() {
+                tv.push(b_sl[0u64].craft_block.craft_targets[ti])
+                ti += 1u64
+            }
+        }
+        let pp: u64 = if b_sl[0u64].frame_addr != 0u64 { b_sl[0u64].frame_addr + wire.HF_COMBAT_LOOT_MAILBOX } else { 1u64 }
+        (rt_host_sync_ctx(b_sl[0u64]), b_sl[0u64].is_server_hook, b_sl[0u64].craft_block.craft_active, ht, pp, move tv)
+    }
+    if !has_targets || !is_srv || in_craft || hc_ctx.fn_addr == 0u64 {
+        return .None
+    }
+    let req: [u8; 152] = [0u8; 152]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let w: u8 = req[4u64]
+    let h: u8 = req[5u64]
+    if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
+        return .Some(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    req[6u64] = MATCH_CRAFTING_REQ_WILL_GROW
+    req[7u64] = 0u8
+    let resp: [u8; 4096] = [0u8; 4096]
+    let rc: i32 = rt_host_sync_call_read_ctx(hc_ctx, HC_MATCH_CRAFTING, req, mut resp)
+    let out: [u8; 168] = [0u8; 168]
+    if rc >= 168i32 && resp[0u64] == 1u8 {
+        let i: u64 = 0u64
+        while i < 168u64 { out[i] = resp[i]; i += 1u64 }
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    let .Some(hdr) = rt_decode_match_crafting_unmatched_hdr(resp, rc, w, h, true) else {
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    if hdr.total == 0u64 {
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    let trimmed: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    let r: u64 = 0u64
+    while r < hdr.th.to_u64() {
+        let c: u64 = 0u64
+        while c < hdr.tw.to_u64() {
+            let src_idx: u64 = (hdr.top + r) * w.to_u64() + (hdr.left + c)
+            let soff: u64 = 8u64 + src_idx * 16u64
+            trimmed[r * hdr.tw.to_u64() + c] = marrow.decode_craft_stack(req[soff..(soff + 16u64)])
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let first_end: u64 = MATCH_CRAFTING_UNMATCHED_HDR_BYTES + hdr.written * 8u64
+    if hdr.written > 0u64 && rt_eval_custom_crafting_hashes(
+        bh, mod_slot, payload_ptr, locked_here, targets.view_of(),
+        w, hdr.left, hdr.top, hdr.tw, hdr.th, trimmed,
+        resp[MATCH_CRAFTING_UNMATCHED_HDR_BYTES..first_end], hdr.written, mut out,
+    ) {
+        return .Some(svc_reply_bytes(out_ptr, out_cap, out))
+    }
+    if hdr.total > hdr.written && hdr.written < MATCH_CRAFTING_MAX_CUSTOM_RECIPES {
+        let want: u64 = if hdr.total < MATCH_CRAFTING_MAX_CUSTOM_RECIPES {
+            hdr.total
+        } else {
+            MATCH_CRAFTING_MAX_CUSTOM_RECIPES
+        }
+        let need: u64 = MATCH_CRAFTING_UNMATCHED_HDR_BYTES + want * 8u64
+        let rv: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        req[6u64] = MATCH_CRAFTING_REQ_CUSTOM_ONLY
+        req[7u64] = 0u8
+        let rc2: i32 = rt_host_sync_call_read_ctx(hc_ctx, HC_MATCH_CRAFTING, req, mut rv.view_of_mut())
+        let rview: [u8] = rv.view_of()
+        if rt_decode_match_crafting_unmatched_hdr(rview, rc2, w, h, false) is .Some(hdr2) {
+            let second_end: u64 = MATCH_CRAFTING_UNMATCHED_HDR_BYTES + hdr2.written * 8u64
+            let start: u64 = rt_match_crafting_shared_prefix(
+                resp[MATCH_CRAFTING_UNMATCHED_HDR_BYTES..first_end],
+                rview[MATCH_CRAFTING_UNMATCHED_HDR_BYTES..second_end],
+                hdr.written,
+                hdr2.written,
+            )
+            if start < hdr2.written {
+                let s_off: u64 = MATCH_CRAFTING_UNMATCHED_HDR_BYTES + start * 8u64
+                let _m2: bool = rt_eval_custom_crafting_hashes(
+                    bh, mod_slot, payload_ptr, locked_here, targets.view_of(),
+                    w, hdr.left, hdr.top, hdr.tw, hdr.th, trimmed,
+                    rview[s_off..second_end], hdr2.written - start, mut out,
+                )
+            }
+        }
+    }
     .Some(svc_reply_bytes(out_ptr, out_cap, out))
+}
+
+/// Intercepts `OP_WR_MATCH_CRAFTING` when `.CraftEval` subscribers exist so loaded
+/// `marrow:custom_crafting` recipes also match without JVM-to-Blood re-entrancy.
+priv fn rt_try_svc_match_crafting(
+    bh: u64,
+    svc_id: u32,
+    granted: u64,
+    flags: u32,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+    locked_here: bool,
+) -> Option<i32> needs { sys.SysC, RtC } {
+    if bh == 0u64 || svc_id != abi_vtable.SVC_WORLD_READ || op != marrow.OP_WR_MATCH_CRAFTING {
+        return .None
+    }
+    if (flags & BMOD_SLOT_FLAG_ACTIVE) == 0u32 || (flags & BMOD_SLOT_FLAG_QUARANTINED) != 0u32 {
+        return .None
+    }
+    if (granted & (1u64 << abi_vtable.SVC_WORLD_READ.to_u64())) == 0u64 {
+        return .None
+    }
+    if in_ptr == 0u64 || in_len != marrow.MATCH_CRAFTING_REQ_WIRE_BYTES.to_u32() || out_cap < 168u32 {
+        return .None
+    }
+    provide { LoaderDyn = LiveLoaderDyn } {
+        rt_svc_match_crafting_with_dyn(bh, mod_slot, in_ptr, out_ptr, out_cap, locked_here)
+    }
 }
