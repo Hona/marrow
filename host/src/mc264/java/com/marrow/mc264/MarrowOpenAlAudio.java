@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.AudioBridgeCodec;
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -77,6 +78,7 @@ final class MarrowOpenAlAudio {
     private Object boundAlContext;
     private float lastVanillaVoiceVol = -1.0f;
     private boolean hadWorld;
+    private boolean bridgeActive;
     private long lastDevicePollNanos;
     private List<String> lastDevices = Collections.emptyList();
     private boolean devicesPublished;
@@ -99,6 +101,10 @@ final class MarrowOpenAlAudio {
         return AudioBridgeCodec.canUseRealAudioDevice(runtime.isHeadless(), runtime.isDedicatedServer());
     }
 
+    private boolean audioBridgeActive() {
+        return (runtime.activeCapsMask() & (HostAbi.CAP_AUDIO | HostAbi.CAP_MIC)) != 0L;
+    }
+
     /**
      * Runs on the client thread before {@code runtime.onClientTick} and {@code runtime.onFrameBegin}:
      * ensures the sideband rings are published, detects world close, refreshes capture devices, polls
@@ -109,6 +115,16 @@ final class MarrowOpenAlAudio {
         if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
             return;
         }
+        if (!audioBridgeActive()) {
+            if (bridgeActive) {
+                onWorldClosed();
+                hadWorld = mc.level != null;
+                devicesPublished = false;
+                bridgeActive = false;
+            }
+            return;
+        }
+        bridgeActive = true;
         runtime.audioCmdRing();
         runtime.audioMirrorRing();
 
@@ -151,7 +167,7 @@ final class MarrowOpenAlAudio {
      * queued {@code MAU1} commands from the native runtime.
      */
     void drainAfterTick(Minecraft mc) {
-        if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
+        if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer() || !audioBridgeActive()) {
             return;
         }
         if (runtime.audioCmdRingAddress() == 0L) {
@@ -214,6 +230,7 @@ final class MarrowOpenAlAudio {
         runtime.clearAudioCmdRing();
         boundAlContext = null;
         hadWorld = false;
+        bridgeActive = false;
         devicesPublished = false;
         lastDevices = Collections.emptyList();
     }
