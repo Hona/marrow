@@ -1,0 +1,356 @@
+namespace marrow
+
+// Industrial / automation world, entity, loot, brewing, enchanting, and item-component primitives
+// (`GAP-IF-03..08`): `entity_xp_reward`, `match_brewing`, `item_potion_effects`, `biome_mobs_at`,
+// `item_fireworks_info`, `entity_shear`, `roll_loot_table`, `enchant_item_random`,
+// `set_block_destroy_progress`, and `player_spin_attack`.
+
+/// `WorldWrite.roll_loot_table` `param_set`: `LootContextParamSets.CHEST` (`ORIGIN`, optional `THIS_ENTITY`).
+pub const LOOT_SET_CHEST: u8 = 0u8
+/// `WorldWrite.roll_loot_table` `param_set`: `LootContextParamSets.FISHING` (`ORIGIN`, `TOOL` defaulting to `fishing_rod`, optional `THIS_ENTITY`).
+pub const LOOT_SET_FISHING: u8 = 1u8
+/// `WorldWrite.roll_loot_table` `param_set`: `LootContextParamSets.ENTITY` (`THIS_ENTITY`, `ORIGIN`, `DAMAGE_SOURCE`, optional player attacker).
+pub const LOOT_SET_ENTITY: u8 = 2u8
+/// `WorldWrite.roll_loot_table` `param_set`: `LootContextParamSets.GIFT` (`ORIGIN`, `THIS_ENTITY`).
+pub const LOOT_SET_GIFT: u8 = 3u8
+/// Highest valid `LOOT_SET_*` value.
+pub const LOOT_SET_MAX: u8 = 3u8
+
+/// `WorldWrite.roll_loot_table` flag bit 0: attribute `LOOT_SET_ENTITY` damage to a synthetic player (`LAST_DAMAGE_PLAYER` + `playerAttack`, holding `tool` if supplied).
+pub const LOOT_ROLL_AS_PLAYER: u32 = 1u32 << 0u32
+/// Bitmask of all valid `LOOT_ROLL_*` flags.
+pub const LOOT_ROLL_FLAGS_MASK: u32 = LOOT_ROLL_AS_PLAYER
+
+// Note: `WorldRead.biome_mobs_at` reuses `MOB_CAT_*` (`0..=MOB_CAT_MAX = 7`) from `entity_spawn.blood`.
+
+/// Wire byte stride of one `MobSpawnEntry` (`16` bytes, LE).
+pub const MOB_SPAWN_ENTRY_BYTES: u64 = 16u64
+/// Maximum `MobSpawnEntry` records returned by one `WorldRead.biome_mobs_at` call (`128`).
+pub const BIOME_MOBS_MAX_OUT: u64 = 128u64
+
+/// Wire byte length of an `OP_WR_ITEM_FIREWORKS_INFO` response (`12` bytes, LE).
+pub const FIREWORKS_INFO_BYTES: u64 = 12u64
+/// Maximum enchanting level accepted by `WorldWrite.enchant_item_random` (`255`; higher values clamp).
+pub const ENCHANT_LEVEL_MAX: i32 = 255i32
+/// Maximum duration in ticks accepted by `WorldWrite.player_spin_attack` (`200`; higher values clamp).
+pub const SPIN_ATTACK_MAX_TICKS: i32 = 200i32
+/// Maximum contact damage accepted by `WorldWrite.player_spin_attack` (`1024.0`; higher values clamp).
+pub const SPIN_ATTACK_MAX_DAMAGE: f32 = 1024.0f32
+
+/// One weighted spawn entry returned by `WorldRead.biome_mobs_at` (`ChunkGenerator.getMobsAt`).
+@derive(Copy, Eq)
+pub struct MobSpawnEntry {
+    /// `xxh64("ns:path", 0)` of the `EntityType`.
+    pub type_hash: u64
+    /// Spawn weight (`>= 0`).
+    pub weight: u32
+    /// Minimum group count (`IntProvider.minInclusive`, clamped to `0..=65535`).
+    pub min_count: u16
+    /// Maximum group count (`IntProvider.maxInclusive`, clamped to `min_count..=65535`).
+    pub max_count: u16
+}
+
+/// Returns a zeroed `MobSpawnEntry`.
+@budget(max_heap_allocs: 0)
+pub fn mob_spawn_entry_empty() -> MobSpawnEntry {
+    MobSpawnEntry { type_hash: 0u64, weight: 0u32, min_count: 0u16, max_count: 0u16 }
+}
+
+/// Encodes `e` into `dst[0..16]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_mob_spawn_entry(mut dst: [u8], e: MobSpawnEntry) -> bool {
+    if dst.len() < MOB_SPAWN_ENTRY_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, e.type_hash)
+    wire.put_u32_le(mut dst, 8u64, e.weight)
+    wire.put_u16_le(mut dst, 12u64, e.min_count)
+    wire.put_u16_le(mut dst, 14u64, e.max_count)
+    true
+}
+
+/// Decodes one 16-byte little-endian `MobSpawnEntry` from `src[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_mob_spawn_entry(src: [u8]) -> Option<MobSpawnEntry> {
+    if src.len() < MOB_SPAWN_ENTRY_BYTES { return .None }
+    .Some(MobSpawnEntry {
+        type_hash: wire.get_u64_le(src, 0u64),
+        weight: wire.get_u32_le(src, 8u64),
+        min_count: wire.get_u16_le(src, 12u64),
+        max_count: wire.get_u16_le(src, 14u64),
+    })
+}
+
+/// Summary of an item stack's `DataComponents.FIREWORKS` returned by `WorldRead.item_fireworks_info`.
+@derive(Copy, Eq)
+pub struct FireworksInfo {
+    /// Rocket `flight_duration` (`0..=255`).
+    pub flight_duration: u8
+    /// Number of `FireworkExplosion` stars.
+    pub explosion_count: u16
+    /// Total primary color entries across all explosions.
+    pub total_colors: u16
+    /// Total fade color entries across all explosions.
+    pub total_fade_colors: u16
+    /// Number of explosions with `has_trail == true`.
+    pub trail_count: u16
+    /// Number of explosions with `has_twinkle == true`.
+    pub twinkle_count: u16
+}
+
+/// Encodes `info` (or `.None`) into a 12-byte little-endian response buffer.
+@budget(max_heap_allocs: 0)
+pub fn encode_fireworks_info(mut dst: [u8], info: Option<FireworksInfo>) -> bool {
+    if dst.len() < FIREWORKS_INFO_BYTES { return false }
+    let i: u64 = 0u64
+    while i < FIREWORKS_INFO_BYTES { dst[i] = 0u8; i += 1u64 }
+    if info is .Some(fw) {
+        dst[0u64] = 1u8
+        dst[1u64] = fw.flight_duration
+        wire.put_u16_le(mut dst, 2u64, fw.explosion_count)
+        wire.put_u16_le(mut dst, 4u64, fw.total_colors)
+        wire.put_u16_le(mut dst, 6u64, fw.total_fade_colors)
+        wire.put_u16_le(mut dst, 8u64, fw.trail_count)
+        wire.put_u16_le(mut dst, 10u64, fw.twinkle_count)
+    }
+    true
+}
+
+/// Decodes a 12-byte little-endian `FireworksInfo` response (`.None` when absent or short).
+@budget(max_heap_allocs: 0)
+pub fn decode_fireworks_info(src: [u8]) -> Option<FireworksInfo> {
+    if src.len() < FIREWORKS_INFO_BYTES || src[0u64] != 1u8 { return .None }
+    .Some(FireworksInfo {
+        flight_duration: src[1u64],
+        explosion_count: wire.get_u16_le(src, 2u64),
+        total_colors: wire.get_u16_le(src, 4u64),
+        total_fade_colors: wire.get_u16_le(src, 6u64),
+        trail_count: wire.get_u16_le(src, 8u64),
+        twinkle_count: wire.get_u16_le(src, 10u64),
+    })
+}
+
+/// Encodes a `StackHandle` into 16-byte LE `(item_hash:u64, count:u32, meta_id:u32)`.
+@budget(max_heap_allocs: 0)
+pub fn encode_stack16(mut dst: [u8], off: u64, s: StackHandle) -> bool {
+    if off > dst.len() || dst.len() - off < 16u64 { return false }
+    if s.key.bits == 0u64 || s.amount <= 0i64 {
+        wire.put_u64_le(mut dst, off, 0u64)
+        wire.put_u32_le(mut dst, off + 8u64, 0u32)
+        wire.put_u32_le(mut dst, off + 12u64, 0u32)
+        return true
+    }
+    let cnt: u32 = if s.amount > 0x7FFF_FFFFi64 { 0x7FFF_FFFFu32 } else { s.amount.to_u32() }
+    wire.put_u64_le(mut dst, off, s.key.bits)
+    wire.put_u32_le(mut dst, off + 8u64, cnt)
+    wire.put_u32_le(mut dst, off + 12u64, (s.aux_val & 0xFFFF_FFFFu64).to_u32())
+    true
+}
+
+/// Decodes a 16-byte LE `(item_hash:u64, count:u32, meta_id:u32)` into a `StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn decode_stack16(src: [u8], off: u64) -> StackHandle {
+    if off > src.len() || src.len() - off < 16u64 { return stack_handle_empty() }
+    let h: u64 = wire.get_u64_le(src, off)
+    let c: u32 = wire.get_u32_le(src, off + 8u64)
+    let m: u32 = wire.get_u32_le(src, off + 12u64)
+    if h == 0u64 || c == 0u32 || m == META_ID_INVALID { return stack_handle_empty() }
+    StackHandle { key: resource.key_from_bits(h), amount: c.to_i64(), aux_val: m.to_u64() }
+}
+
+/// Validates `WorldWrite.roll_loot_table` arguments.
+@budget(max_heap_allocs: 0)
+pub fn roll_loot_table_args_ok(param_set: u8, origin: Vec3d, luck: f32, flags: u32) -> bool {
+    param_set <= LOOT_SET_MAX
+        && (flags & (~LOOT_ROLL_FLAGS_MASK)) == 0u32
+        && std.f64.is_finite(origin.x) && std.f64.is_finite(origin.y) && std.f64.is_finite(origin.z)
+        && std.f32.is_finite(luck)
+}
+
+/// Validates `WorldWrite.player_spin_attack` arguments.
+@budget(max_heap_allocs: 0)
+pub fn player_spin_attack_args_ok(player_id: u32, ticks: i32, damage: f32) -> bool {
+    player_id != 0u32 && ticks > 0i32 && std.f32.is_finite(damage) && damage >= 0.0f32
+}
+
+/// Simulated `match_brewing` recipe entry in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBrewingRecipe {
+    /// Input bottle `item_hash`.
+    pub in_hash: u64
+    /// Input bottle `meta_id`.
+    pub in_meta: u32
+    /// Reagent `item_hash`.
+    pub reagent_hash: u64
+    /// Output stack.
+    pub output: StackHandle
+}
+
+/// Recorded `WorldWrite.set_block_destroy_progress` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimDestroyProgress {
+    /// Dimension ID.
+    pub dim: i32
+    /// Breaker identifier.
+    pub breaker_id: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Normalized stage (`0..=9`, or `-1` to clear).
+    pub stage: i32
+}
+
+/// Recorded `WorldWrite.player_spin_attack` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimSpinAttack {
+    /// Player ID.
+    pub player_id: u32
+    /// Clamped ticks (`1..=SPIN_ATTACK_MAX_TICKS`).
+    pub ticks: i32
+    /// Clamped damage (`0..=SPIN_ATTACK_MAX_DAMAGE`).
+    pub damage: f32
+}
+
+/// Simulated state for Pillar P PR 4 industry/automation ops.
+pub struct SimIndustryState {
+    /// Entity XP rewards keyed by `entity.bits`.
+    pub xp_rewards: Map<u64, i32>
+    /// Simulated brewing recipes.
+    pub brewing: Vec<SimBrewingRecipe>
+    /// Simulated potion effects keyed by `item_hash ^ (meta_id * prime)`.
+    pub potion_effects: Map<u64, Vec<EntityEffect>>
+    /// Simulated biome spawn entries keyed by `category` (`0..=7`).
+    pub biome_mobs: Map<u8, Vec<MobSpawnEntry>>
+    /// Simulated fireworks summaries keyed by `item_hash ^ (meta_id * prime)`.
+    pub fireworks: Map<u64, FireworksInfo>
+    /// Simulated shearable drops keyed by `entity.bits` (consumed once on `entity_shear`).
+    pub shear_drops: Map<u64, Vec<LootStack>>
+    /// Simulated loot-table rolls keyed by `table_hash`.
+    pub loot_tables: Map<u64, Vec<LootStack>>
+    /// Simulated `enchant_item_random` outputs keyed by input `item_hash`.
+    pub enchant_results: Map<u64, StackHandle>
+    /// Recorded `set_block_destroy_progress` calls.
+    pub destroy_progress: Vec<SimDestroyProgress>
+    /// Recorded `player_spin_attack` calls.
+    pub spin_attacks: Vec<SimSpinAttack>
+}
+
+/// Constructs an empty `SimIndustryState`.
+pub fn SimIndustryState.new() -> SimIndustryState {
+    SimIndustryState {
+        xp_rewards: Map.new<u64, i32>(),
+        brewing: Vec.new<SimBrewingRecipe>(),
+        potion_effects: Map.new<u64, Vec<EntityEffect>>(),
+        biome_mobs: Map.new<u8, Vec<MobSpawnEntry>>(),
+        fireworks: Map.new<u64, FireworksInfo>(),
+        shear_drops: Map.new<u64, Vec<LootStack>>(),
+        loot_tables: Map.new<u64, Vec<LootStack>>(),
+        enchant_results: Map.new<u64, StackHandle>(),
+        destroy_progress: Vec.new<SimDestroyProgress>(),
+        spin_attacks: Vec.new<SimSpinAttack>(),
+    }
+}
+
+/// Mixes `(item_hash, meta_id)` into a deterministic lookup key for `SimIndustryState`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn sim_item_meta_key(item_hash: u64, meta_id: u32) -> u64 {
+    item_hash ^ ((meta_id.to_u64() * 0x9E37_79B9_7F4A_7C15u64) + 0xBF58_476D_1CE4_E5B9u64)
+}
+
+/// Locked `SimHost` implementation of `WorldRead.entity_xp_reward`.
+pub fn sim_entity_xp_reward_locked(st: SimState, entity: ai.EntityId, _as_player: bool) -> i32 {
+    if entity.bits == 0u64 { return -1i32 }
+    st.world_ops.industry.xp_rewards.lookup(entity.bits) ?? -1i32
+}
+
+/// Locked `SimHost` implementation of `WorldRead.match_brewing`.
+pub fn sim_match_brewing_locked(st: SimState, input: StackHandle, reagent: StackHandle) -> StackHandle {
+    if stack_handle_is_empty(input) || stack_handle_is_empty(reagent) { return stack_handle_empty() }
+    let im: u32 = (input.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let i: u64 = 0u64
+    while i < st.world_ops.industry.brewing.len() {
+        let r: SimBrewingRecipe = st.world_ops.industry.brewing[i]
+        if r.in_hash == input.key.bits && r.in_meta == im && r.reagent_hash == reagent.key.bits {
+            return r.output
+        }
+        i += 1u64
+    }
+    stack_handle_empty()
+}
+
+/// Locked `SimHost` implementation of `WorldRead.item_potion_effects`.
+pub fn sim_item_potion_effects_locked(st: SimState, item_hash: u64, meta_id: u32, mut out: [EntityEffect]) -> u32 {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID || out.len() == 0u64 { return 0u32 }
+    let .Some(list) = st.world_ops.industry.potion_effects.lookup(sim_item_meta_key(item_hash, meta_id)) else {
+        return 0u32
+    }
+    let cap0: u64 = if out.len() < ENTITY_MAX_EFFECTS.to_u64() { out.len() } else { ENTITY_MAX_EFFECTS.to_u64() }
+    let n: u64 = if list.len() < cap0 { list.len() } else { cap0 }
+    let i: u64 = 0u64
+    while i < n { out[i] = list[i]; i += 1u64 }
+    n.to_u32()
+}
+
+/// Locked `SimHost` implementation of `WorldRead.biome_mobs_at`.
+pub fn sim_biome_mobs_at_locked(st: SimState, category: u8, mut out: [MobSpawnEntry]) -> u32 {
+    if category > MOB_CAT_MAX || out.len() == 0u64 { return 0u32 }
+    let .Some(list) = st.world_ops.industry.biome_mobs.lookup(category) else { return 0u32 }
+    let cap0: u64 = if out.len() < BIOME_MOBS_MAX_OUT { out.len() } else { BIOME_MOBS_MAX_OUT }
+    let n: u64 = if list.len() < cap0 { list.len() } else { cap0 }
+    let i: u64 = 0u64
+    while i < n { out[i] = list[i]; i += 1u64 }
+    n.to_u32()
+}
+
+/// Locked `SimHost` implementation of `WorldRead.item_fireworks_info`.
+pub fn sim_item_fireworks_info_locked(st: SimState, item_hash: u64, meta_id: u32) -> Option<FireworksInfo> {
+    if item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
+    st.world_ops.industry.fireworks.lookup(sim_item_meta_key(item_hash, meta_id))
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_shear`.
+pub fn sim_entity_shear_locked(mut st: SimState, entity: ai.EntityId, capture_drops: bool, mut out: [LootStack]) -> i32 {
+    if entity.bits == 0u64 { return -1i32 }
+    let .Some(drops) = st.world_ops.industry.shear_drops.remove(entity.bits) else { return -1i32 }
+    if !capture_drops { return 0i32 }
+    let cap0: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+    let n: u64 = if drops.len() < cap0 { drops.len() } else { cap0 }
+    let i: u64 = 0u64
+    while i < n { out[i] = drops[i]; i += 1u64 }
+    n.to_i32()
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.roll_loot_table`.
+pub fn sim_roll_loot_table_locked(st: SimState, table_hash: u64, param_set: u8, origin: Vec3d, luck: f32, flags: u32, mut out: [LootStack]) -> u32 {
+    if !roll_loot_table_args_ok(param_set, origin, luck, flags) || out.len() == 0u64 { return 0u32 }
+    let .Some(drops) = st.world_ops.industry.loot_tables.lookup(table_hash) else { return 0u32 }
+    let cap0: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+    let n: u64 = if drops.len() < cap0 { drops.len() } else { cap0 }
+    let i: u64 = 0u64
+    while i < n { out[i] = drops[i]; i += 1u64 }
+    n.to_u32()
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.enchant_item_random`.
+pub fn sim_enchant_item_random_locked(st: SimState, stack: StackHandle, level: i32) -> StackHandle {
+    if stack_handle_is_empty(stack) || level <= 0i32 { return stack_handle_empty() }
+    st.world_ops.industry.enchant_results.lookup(stack.key.bits) ?? stack_handle_empty()
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.set_block_destroy_progress`.
+pub fn sim_set_block_destroy_progress_locked(mut st: SimState, dim: i32, breaker_id: i32, x: i32, y: i32, z: i32, stage: i32) -> bool {
+    let norm: i32 = if stage < 0i32 || stage > 9i32 { -1i32 } else { stage }
+    st.world_ops.industry.destroy_progress.push(SimDestroyProgress { dim, breaker_id, x, y, z, stage: norm })
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.player_spin_attack`.
+pub fn sim_player_spin_attack_locked(mut st: SimState, player_id: u32, ticks: i32, damage: f32) -> bool {
+    if !player_spin_attack_args_ok(player_id, ticks, damage) { return false }
+    let ct: i32 = if ticks > SPIN_ATTACK_MAX_TICKS { SPIN_ATTACK_MAX_TICKS } else { ticks }
+    let cd: f32 = if damage > SPIN_ATTACK_MAX_DAMAGE { SPIN_ATTACK_MAX_DAMAGE } else { damage }
+    st.world_ops.industry.spin_attacks.push(SimSpinAttack { player_id, ticks: ct, damage: cd })
+    true
+}

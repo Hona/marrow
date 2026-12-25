@@ -1,0 +1,524 @@
+namespace runtime
+
+// Live + simulated runtime bridge for Pillar P PR 4 `CombatEntityCodec` sync ops (`517..526`).
+
+/// Synchronous host upcall opcode: query `LivingEntity.getExperienceReward` (server-only).
+pub const SYNC_OP_ENTITY_XP_REWARD: u32 = 518u32
+/// Synchronous host upcall opcode: match a `RecipeType.BREWING` recipe (server-only).
+pub const SYNC_OP_MATCH_BREWING: u32 = 519u32
+/// Synchronous host upcall opcode: read resolved `PotionContents.getAllEffects()` (common).
+pub const SYNC_OP_ITEM_POTION_EFFECTS: u32 = 520u32
+/// Synchronous host upcall opcode: query `ChunkGenerator.getMobsAt` weighted spawn list (server-only).
+pub const SYNC_OP_BIOME_MOBS_AT: u32 = 521u32
+/// Synchronous host upcall opcode: read `DataComponents.FIREWORKS` summary (common).
+pub const SYNC_OP_ITEM_FIREWORKS_INFO: u32 = 522u32
+/// Synchronous host upcall opcode: invoke `Shearable.shear` with optional drop capture (server-only).
+pub const SYNC_OP_ENTITY_SHEAR: u32 = 523u32
+/// Synchronous host upcall opcode: roll a `LootTable` (`CHEST`/`FISHING`/`ENTITY`/`GIFT`) (server-only).
+pub const SYNC_OP_ROLL_LOOT_TABLE: u32 = 524u32
+/// Synchronous host upcall opcode: roll `EnchantmentHelper.enchantItem` (server-only).
+pub const SYNC_OP_ENCHANT_ITEM_RANDOM: u32 = 525u32
+/// Synchronous host upcall opcode: call `ServerLevel.destroyBlockProgress` (server-only).
+pub const SYNC_OP_SET_BLOCK_DESTROY_PROGRESS: u32 = 526u32
+/// Synchronous host upcall opcode: call `Player.startAutoSpinAttack` (server-only).
+pub const SYNC_OP_PLAYER_SPIN_ATTACK: u32 = 527u32
+
+/// Runtime implementation of `WorldRead.entity_xp_reward`.
+pub fn rtw_entity_xp_reward(b: HostBridge, entity: ai.EntityId, as_player: bool) -> i32 needs { sys.SysC } {
+    if entity.bits == 0u64 { return -1i32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return -1i32 }
+        return marrow.sim_entity_xp_reward_locked(b.sim, entity, as_player)
+    }
+    if !b.is_server_hook { return -1i32 }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    req[8u64] = if as_player { 1u8 } else { 0u8 }
+    let out: [u8; 4] = [0u8; 4]
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_XP_REWARD, req, mut out)
+    if rc == 4i32 { wire.get_i32_le(out, 0u64) } else { -1i32 }
+}
+
+/// Runtime implementation of `WorldRead.match_brewing`.
+pub fn rtw_match_brewing(b: HostBridge, dim: i32, input: marrow.StackHandle, reagent: marrow.StackHandle) -> marrow.StackHandle needs { sys.SysC } {
+    if marrow.stack_handle_is_empty(input) || marrow.stack_handle_is_empty(reagent) {
+        return marrow.stack_handle_empty()
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return marrow.stack_handle_empty() }
+        return marrow.sim_match_brewing_locked(b.sim, input, reagent)
+    }
+    if !b.is_server_hook { return marrow.stack_handle_empty() }
+    let req: [u8; 36] = [0u8; 36]
+    wire.put_i32_le(mut req, 0u64, dim)
+    let _a: bool = marrow.encode_stack16(mut req, 4u64, input)
+    let _b: bool = marrow.encode_stack16(mut req, 20u64, reagent)
+    let out: [u8; 16] = [0u8; 16]
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_MATCH_BREWING, req, mut out)
+    if rc == 16i32 { marrow.decode_stack16(out, 0u64) } else { marrow.stack_handle_empty() }
+}
+
+/// Runtime implementation of `WorldRead.item_potion_effects` (common).
+pub fn rtw_item_potion_effects(b: HostBridge, item_hash: u64, meta_id: u32, mut out: [marrow.EntityEffect]) -> u32 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || out.len() == 0u64 { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_item_potion_effects_locked(b.sim, item_hash, meta_id, mut out)
+    }
+    let want: u64 = if out.len() < marrow.ENTITY_MAX_EFFECTS.to_u64() { out.len() } else { marrow.ENTITY_MAX_EFFECTS.to_u64() }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    wire.put_u32_le(mut req, 12u64, want.to_u32())
+    let resp: [u8; 1284] = [0u8; 1284]
+    let rcap: u64 = 4u64 + want * marrow.ENTITY_EFFECT_WIRE_BYTES
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ITEM_POTION_EFFECTS, req, mut resp[0u64..rcap])
+    if rc < 4i32 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    let avail: u64 = (rc.to_u64() - 4u64) / marrow.ENTITY_EFFECT_WIRE_BYTES
+    let n0: u64 = if cnt < avail { cnt } else { avail }
+    let n: u64 = if n0 < want { n0 } else { want }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 4u64 + i * marrow.ENTITY_EFFECT_WIRE_BYTES
+        out[i] = marrow.decode_entity_effect(resp[at..(at + marrow.ENTITY_EFFECT_WIRE_BYTES)]) ?? marrow.entity_effect_empty()
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Runtime implementation of `WorldRead.biome_mobs_at`.
+pub fn rtw_biome_mobs_at(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, category: u8, mut out: [marrow.MobSpawnEntry]) -> u32 needs { sys.SysC } {
+    if category > marrow.MOB_CAT_MAX || out.len() == 0u64 { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_biome_mobs_at_locked(b.sim, category, mut out)
+    }
+    if !b.is_server_hook { return 0u32 }
+    let want: u64 = if out.len() < marrow.BIOME_MOBS_MAX_OUT { out.len() } else { marrow.BIOME_MOBS_MAX_OUT }
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, x)
+    wire.put_i32_le(mut req, 8u64, y)
+    wire.put_i32_le(mut req, 12u64, z)
+    req[16u64] = category
+    wire.put_u32_le(mut req, 20u64, want.to_u32())
+    let resp: [u8; 2052] = [0u8; 2052]
+    let rcap: u64 = 4u64 + want * marrow.MOB_SPAWN_ENTRY_BYTES
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_BIOME_MOBS_AT, req, mut resp[0u64..rcap])
+    if rc < 4i32 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    let avail: u64 = (rc.to_u64() - 4u64) / marrow.MOB_SPAWN_ENTRY_BYTES
+    let n0: u64 = if cnt < avail { cnt } else { avail }
+    let n: u64 = if n0 < want { n0 } else { want }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 4u64 + i * marrow.MOB_SPAWN_ENTRY_BYTES
+        out[i] = marrow.decode_mob_spawn_entry(resp[at..(at + marrow.MOB_SPAWN_ENTRY_BYTES)]) ?? marrow.mob_spawn_entry_empty()
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Runtime implementation of `WorldRead.item_fireworks_info` (common).
+pub fn rtw_item_fireworks_info(b: HostBridge, item_hash: u64, meta_id: u32) -> Option<marrow.FireworksInfo> needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return .None }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return .None }
+        return marrow.sim_item_fireworks_info_locked(b.sim, item_hash, meta_id)
+    }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    let out: [u8; 12] = [0u8; 12]
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ITEM_FIREWORKS_INFO, req, mut out)
+    if rc == 12i32 { marrow.decode_fireworks_info(out) } else { .None }
+}
+
+/// Runtime implementation of `WorldWrite.entity_shear`.
+pub fn rtw_entity_shear(mut b: HostBridge, entity: ai.EntityId, tool_hash: u64, tool_meta: u32, capture_drops: bool, mut out: [marrow.LootStack]) -> i32 needs { sys.SysC } {
+    if entity.bits == 0u64 { return -1i32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return -1i32 }
+        return marrow.sim_entity_shear_locked(mut b.sim, entity, capture_drops, mut out)
+    }
+    if !rt_host_sync_mut_allowed(b) { return -1i32 }
+    let want: u64 = if !capture_drops { 0u64 } else if out.len() < marrow.LOOT_MAX_STACKS { out.len() } else { marrow.LOOT_MAX_STACKS }
+    let req: [u8; 28] = [0u8; 28]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    wire.put_u64_le(mut req, 8u64, tool_hash)
+    wire.put_u32_le(mut req, 16u64, tool_meta)
+    req[20u64] = if capture_drops { 1u8 } else { 0u8 }
+    wire.put_u32_le(mut req, 24u64, want.to_u32())
+    let resp: [u8; 4100] = [0u8; 4100]
+    let rcap: u64 = 4u64 + want * 16u64
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_SHEAR, req, mut resp[0u64..rcap])
+    if rc < 4i32 { return -1i32 }
+    let cnt: i32 = wire.get_i32_le(resp, 0u64)
+    if cnt <= 0i32 { return cnt }
+    let avail: u64 = (rc.to_u64() - 4u64) / 16u64
+    let n0: u64 = if cnt.to_u64() < avail { cnt.to_u64() } else { avail }
+    let n: u64 = if n0 < want { n0 } else { want }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 4u64 + i * 16u64
+        out[i] = marrow.decode_loot_stack(resp[at..(at + 16u64)]) ?? marrow.loot_stack_empty()
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+/// Runtime implementation of `WorldWrite.roll_loot_table`.
+pub fn rtw_roll_loot_table(
+    mut b: HostBridge,
+    dim: i32,
+    table_hash: u64,
+    param_set: u8,
+    origin: marrow.Vec3d,
+    entity: ai.EntityId,
+    tool_hash: u64,
+    tool_meta: u32,
+    luck: f32,
+    flags: u32,
+    mut out: [marrow.LootStack],
+) -> u32 needs { sys.SysC } {
+    if !marrow.roll_loot_table_args_ok(param_set, origin, luck, flags) || out.len() == 0u64 { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_roll_loot_table_locked(b.sim, table_hash, param_set, origin, luck, flags, mut out)
+    }
+    if !rt_host_sync_mut_allowed(b) { return 0u32 }
+    let want: u64 = if out.len() < marrow.LOOT_MAX_STACKS { out.len() } else { marrow.LOOT_MAX_STACKS }
+    let req: [u8; 72] = [0u8; 72]
+    wire.put_i32_le(mut req, 0u64, dim)
+    req[4u64] = param_set
+    wire.put_u64_le(mut req, 8u64, table_hash)
+    wire.put_u64_le(mut req, 16u64, origin.x.to_bits())
+    wire.put_u64_le(mut req, 24u64, origin.y.to_bits())
+    wire.put_u64_le(mut req, 32u64, origin.z.to_bits())
+    wire.put_u64_le(mut req, 40u64, entity.bits)
+    wire.put_u64_le(mut req, 48u64, tool_hash)
+    wire.put_u32_le(mut req, 56u64, tool_meta)
+    wire.put_u32_le(mut req, 60u64, luck.to_bits())
+    wire.put_u32_le(mut req, 64u64, flags)
+    wire.put_u32_le(mut req, 68u64, want.to_u32())
+    let resp: [u8; 4100] = [0u8; 4100]
+    let rcap: u64 = 4u64 + want * 16u64
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ROLL_LOOT_TABLE, req, mut resp[0u64..rcap])
+    if rc < 4i32 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    let avail: u64 = (rc.to_u64() - 4u64) / 16u64
+    let n0: u64 = if cnt < avail { cnt } else { avail }
+    let n: u64 = if n0 < want { n0 } else { want }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 4u64 + i * 16u64
+        out[i] = marrow.decode_loot_stack(resp[at..(at + 16u64)]) ?? marrow.loot_stack_empty()
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Runtime implementation of `WorldWrite.enchant_item_random`.
+pub fn rtw_enchant_item_random(mut b: HostBridge, dim: i32, stack: marrow.StackHandle, level: i32, tag_hash: u64, seed: u64) -> marrow.StackHandle needs { sys.SysC } {
+    if marrow.stack_handle_is_empty(stack) || level <= 0i32 { return marrow.stack_handle_empty() }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return marrow.stack_handle_empty() }
+        return marrow.sim_enchant_item_random_locked(b.sim, stack, level)
+    }
+    if !rt_host_sync_mut_allowed(b) { return marrow.stack_handle_empty() }
+    let req: [u8; 40] = [0u8; 40]
+    wire.put_i32_le(mut req, 0u64, dim)
+    let _a: bool = marrow.encode_stack16(mut req, 4u64, stack)
+    wire.put_i32_le(mut req, 20u64, level)
+    wire.put_u64_le(mut req, 24u64, tag_hash)
+    wire.put_u64_le(mut req, 32u64, seed)
+    let out: [u8; 16] = [0u8; 16]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENCHANT_ITEM_RANDOM, req, mut out)
+    if rc == 16i32 { marrow.decode_stack16(out, 0u64) } else { marrow.stack_handle_empty() }
+}
+
+/// Runtime implementation of `WorldWrite.set_block_destroy_progress`.
+pub fn rtw_set_block_destroy_progress(mut b: HostBridge, dim: i32, breaker_id: i32, x: i32, y: i32, z: i32, stage: i32) -> bool needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_set_block_destroy_progress_locked(mut b.sim, dim, breaker_id, x, y, z, stage)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, breaker_id)
+    wire.put_i32_le(mut req, 8u64, x)
+    wire.put_i32_le(mut req, 12u64, y)
+    wire.put_i32_le(mut req, 16u64, z)
+    wire.put_i32_le(mut req, 20u64, stage)
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_SET_BLOCK_DESTROY_PROGRESS, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+/// Runtime implementation of `WorldWrite.player_spin_attack`.
+pub fn rtw_player_spin_attack(mut b: HostBridge, player_id: u32, ticks: i32, damage: f32) -> bool needs { sys.SysC } {
+    if !marrow.player_spin_attack_args_ok(player_id, ticks, damage) { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_player_spin_attack_locked(mut b.sim, player_id, ticks, damage)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut req, 0u64, player_id)
+    wire.put_i32_le(mut req, 4u64, ticks)
+    wire.put_u32_le(mut req, 8u64, damage.to_bits())
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_PLAYER_SPIN_ATTACK, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rt_dispatch_wr_industry(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WR_ENTITY_XP_REWARD {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[8u64] > 1u8 || in_bytes[9u64] != 0u8 || in_bytes[10u64] != 0u8 || in_bytes[11u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let xp: i32 = rtw_entity_xp_reward(b_sl[0u64], eid, in_bytes[8u64] == 1u8)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut resp, 0u64, xp)
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
+    if op == marrow.OP_WR_MATCH_BREWING {
+        if in_bytes.len() != 36u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 16u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let inp: marrow.StackHandle = marrow.decode_stack16(in_bytes, 4u64)
+        let rg: marrow.StackHandle = marrow.decode_stack16(in_bytes, 20u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: marrow.StackHandle = rtw_match_brewing(b_sl[0u64], dim, inp, rg)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 16] = [0u8; 16]
+        let _ok: bool = marrow.encode_stack16(mut resp, 0u64, res)
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
+    if op == marrow.OP_WR_ITEM_POTION_EFFECTS {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ih: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let mid: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.ENTITY_EFFECT_WIRE_BYTES
+        let w0: u64 = if req_max < fit { req_max } else { fit }
+        let want: u64 = if w0 < 64u64 { w0 } else { 64u64 }
+        let tmp: [marrow.EntityEffect; 64] = [marrow.entity_effect_empty(); 64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let n: u32 = rtw_item_potion_effects(b_sl[0u64], ih, mid, mut tmp[0u64..want])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 1284] = [0u8; 1284]
+        wire.put_u32_le(mut resp, 0u64, n)
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let at: u64 = 4u64 + i * marrow.ENTITY_EFFECT_WIRE_BYTES
+            let _ok: bool = marrow.encode_entity_effect(tmp[i], mut resp[at..(at + marrow.ENTITY_EFFECT_WIRE_BYTES)])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + n.to_u64() * marrow.ENTITY_EFFECT_WIRE_BYTES)])
+    }
+    if op == marrow.OP_WR_BIOME_MOBS_AT {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cat: u8 = in_bytes[16u64]
+        if cat > marrow.MOB_CAT_MAX || in_bytes[17u64] != 0u8 || in_bytes[18u64] != 0u8 || in_bytes[19u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.MOB_SPAWN_ENTRY_BYTES
+        let w0: u64 = if req_max < fit { req_max } else { fit }
+        let want: u64 = if w0 < 128u64 { w0 } else { 128u64 }
+        let tmp: [marrow.MobSpawnEntry; 128] = [marrow.mob_spawn_entry_empty(); 128]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let n: u32 = rtw_biome_mobs_at(b_sl[0u64], dim, x, y, z, cat, mut tmp[0u64..want])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 2052] = [0u8; 2052]
+        wire.put_u32_le(mut resp, 0u64, n)
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let at: u64 = 4u64 + i * 16u64
+            let _ok: bool = marrow.encode_mob_spawn_entry(mut resp[at..(at + 16u64)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + n.to_u64() * 16u64)])
+    }
+    if op == marrow.OP_WR_ITEM_FIREWORKS_INFO {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ih: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let mid: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let info: Option<marrow.FireworksInfo> = rtw_item_fireworks_info(b_sl[0u64], ih, mid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 12] = [0u8; 12]
+        let _ok: bool = marrow.encode_fireworks_info(mut resp, info)
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn rt_dispatch_ww_industry(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WW_ENTITY_SHEAR {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[20u64] > 1u8 || in_bytes[21u64] != 0u8 || in_bytes[22u64] != 0u8 || in_bytes[23u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let th: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let tm: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let cap_drops: bool = in_bytes[20u64] == 1u8
+        let req_max: u64 = wire.get_u32_le(in_bytes, 24u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / 16u64
+        let w0: u64 = if req_max < fit { req_max } else { fit }
+        let want: u64 = if !cap_drops { 0u64 } else if w0 < 256u64 { w0 } else { 256u64 }
+        let tmp: [marrow.LootStack; 256] = [marrow.loot_stack_empty(); 256]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let n: i32 = rtw_entity_shear(mut b_sl[0u64], eid, th, tm, cap_drops, mut tmp[0u64..want])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 4100] = [0u8; 4100]
+        wire.put_i32_le(mut resp, 0u64, n)
+        let cnt: u64 = if n > 0i32 { n.to_u64() } else { 0u64 }
+        let i: u64 = 0u64
+        while i < cnt {
+            let at: u64 = 4u64 + i * 16u64
+            let _ok: bool = marrow.encode_loot_stack(mut resp[at..(at + 16u64)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + cnt * 16u64)])
+    }
+    if op == marrow.OP_WW_ROLL_LOOT_TABLE {
+        if in_bytes.len() != 72u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[5u64] != 0u8 || in_bytes[6u64] != 0u8 || in_bytes[7u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let ps: u8 = in_bytes[4u64]
+        let tbl: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let origin: marrow.Vec3d = marrow.Vec3d {
+            x: f64.from_bits(wire.get_u64_le(in_bytes, 16u64)),
+            y: f64.from_bits(wire.get_u64_le(in_bytes, 24u64)),
+            z: f64.from_bits(wire.get_u64_le(in_bytes, 32u64)),
+        }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 40u64) }
+        let th: u64 = wire.get_u64_le(in_bytes, 48u64)
+        let tm: u32 = wire.get_u32_le(in_bytes, 56u64)
+        let luck: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 60u64))
+        let flags: u32 = wire.get_u32_le(in_bytes, 64u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 68u64).to_u64()
+        if !marrow.roll_loot_table_args_ok(ps, origin, luck, flags) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let fit: u64 = (out_cap.to_u64() - 4u64) / 16u64
+        let w0: u64 = if req_max < fit { req_max } else { fit }
+        let want: u64 = if w0 < 256u64 { w0 } else { 256u64 }
+        let tmp: [marrow.LootStack; 256] = [marrow.loot_stack_empty(); 256]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let n: u32 = rtw_roll_loot_table(mut b_sl[0u64], dim, tbl, ps, origin, eid, th, tm, luck, flags, mut tmp[0u64..want])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 4100] = [0u8; 4100]
+        wire.put_u32_le(mut resp, 0u64, n)
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let at: u64 = 4u64 + i * 16u64
+            let _ok: bool = marrow.encode_loot_stack(mut resp[at..(at + 16u64)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + n.to_u64() * 16u64)])
+    }
+    if op == marrow.OP_WW_ENCHANT_ITEM_RANDOM {
+        if in_bytes.len() != 40u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 16u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let st: marrow.StackHandle = marrow.decode_stack16(in_bytes, 4u64)
+        let lvl: i32 = wire.get_i32_le(in_bytes, 20u64)
+        let tag_h: u64 = wire.get_u64_le(in_bytes, 24u64)
+        let seed: u64 = wire.get_u64_le(in_bytes, 32u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: marrow.StackHandle = rtw_enchant_item_random(mut b_sl[0u64], dim, st, lvl, tag_h, seed)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 16] = [0u8; 16]
+        let _ok: bool = marrow.encode_stack16(mut resp, 0u64, res)
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
+    if op == marrow.OP_WW_SET_BLOCK_DESTROY_PROGRESS {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let bid: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let stage: i32 = wire.get_i32_le(in_bytes, 20u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_set_block_destroy_progress(mut b_sl[0u64], dim, bid, x, y, z, stage)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_PLAYER_SPIN_ATTACK {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let ticks: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let dmg: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
+        if !marrow.player_spin_attack_args_ok(pid, ticks, dmg) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_spin_attack(mut b_sl[0u64], pid, ticks, dmg)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

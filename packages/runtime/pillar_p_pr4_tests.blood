@@ -1,0 +1,67 @@
+namespace runtime
+
+test "pillar_p_pr4_industry_dispatch_and_client_denial" {
+    provide { sys.SysC, RtC } {
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 12u64 }
+        let _ = b.sim.world_ops.industry.xp_rewards.insert(eid.bits, 5i32)
+        let rh: u64 = std.hash.xxh64("minecraft:firework_rocket", 0u64)
+        let _ = b.sim.world_ops.industry.fireworks.insert(
+            marrow.sim_item_meta_key(rh, 1u32),
+            marrow.FireworksInfo { flight_duration: 3u8, explosion_count: 2u16, total_colors: 4u16, total_fade_colors: 1u16, trail_count: 1u16, twinkle_count: 1u16 })
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+
+        let r_xp: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut r_xp, 0u64, eid.bits)
+        r_xp[8u64] = 1u8
+        assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ENTITY_XP_REWARD, r_xp, out_addr, 64u32) == 4i32
+        let ob: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(out_addr, mut ob)
+        assert wire.get_i32_le(ob, 0u64) == 5i32
+
+        let r_fw: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut r_fw, 0u64, rh)
+        wire.put_u32_le(mut r_fw, 8u64, 1u32)
+        assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ITEM_FIREWORKS_INFO, r_fw, out_addr, 64u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut ob)
+        assert ob[0u64] == 1u8 && ob[1u64] == 3u8 && wire.get_u16_le(ob, 2u64) == 2u16
+
+        let r_dp: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut r_dp, 20u64, 6i32)
+        assert rt_dispatch_ww_entity_combat(bh, 1u32, marrow.OP_WW_SET_BLOCK_DESTROY_PROGRESS, r_dp, out_addr, 16u32) == 1i32
+
+        let r_sp: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut r_sp, 0u64, 1u32)
+        wire.put_i32_le(mut r_sp, 4u64, 20i32)
+        wire.put_u32_le(mut r_sp, 8u64, 8.0f32.to_bits())
+        assert rt_dispatch_ww_entity_combat(bh, 1u32, marrow.OP_WW_PLAYER_SPIN_ATTACK, r_sp, out_addr, 16u32) == 1i32
+
+        // Bad arg checks
+        let r_bm: [u8; 24] = [0u8; 24]
+        r_bm[16u64] = 9u8
+        assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_BIOME_MOBS_AT, r_bm, out_addr, 64u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let r_sh: [u8; 28] = [0u8; 28]
+        r_sh[20u64] = 2u8
+        assert rt_dispatch_ww_entity_combat(bh, 1u32, marrow.OP_WW_ENTITY_SHEAR, r_sh, out_addr, 64u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Live client hook denies server-only ops (while common item_fireworks_info is allowed)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_headless_sim = false
+            sl[0u64].frame_addr = 0x1000u64
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ENTITY_XP_REWARD, r_xp, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert rt_dispatch_ww_entity_combat(bh, 1u32, marrow.OP_WW_SET_BLOCK_DESTROY_PROGRESS, r_dp, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
+        assert rt_dispatch_ww_entity_combat(bh, 1u32, marrow.OP_WW_PLAYER_SPIN_ATTACK, r_sp, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
+        assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ITEM_FIREWORKS_INFO, r_fw, out_addr, 64u32) == 12i32
+    }
+}

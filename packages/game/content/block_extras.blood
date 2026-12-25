@@ -83,8 +83,12 @@ pub const MBLX_DYNAMIC_SHAPE: u32 = 1u32 << 31u32
 pub const MBLX_FLAGS_MASK: u32 = 0xFFFF_FFFFu32
 /// High `MBLX` flag (`flags_hi` bit 0): block can host a bound vanilla `Creaking` via `WorldWrite.entity_bind_home` and receives `BEV_CREAKING_HURT`.
 pub const MBLX_HI_CREAKING_HEART: u32 = 1u32 << 0u32
+/// `MBLX` `flags_hi` bit 1: slime-like piston stickiness (sticks to non-sticky, `slime_block`, and other sticky-slime blocks; not `honey_block`).
+pub const MBLX_HI_STICKY_SLIME: u32 = 1u32 << 1u32
+/// `MBLX` `flags_hi` bit 2: allows `NetherFungusBlock` bonemeal and `HugeFungusFeature` placement on top of this block.
+pub const MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL: u32 = 1u32 << 2u32
 /// Bitmask of all defined high `MBLX` flags stored in `flags_hi` at record offset `+28` (unassigned bits fail closed).
-pub const MBLX_FLAGS_HI_MASK: u32 = MBLX_HI_CREAKING_HEART
+pub const MBLX_FLAGS_HI_MASK: u32 = MBLX_HI_CREAKING_HEART | MBLX_HI_STICKY_SLIME | MBLX_HI_SUSTAIN_FUNGUS_BONEMEAL
 
 /// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
 pub const PUSH_DEFAULT: u8 = 0u8

@@ -713,6 +713,13 @@ public final class Mc264BlockOps {
         return reg.get(key).map(h -> EnchantmentHelper.getItemEnchantmentLevel(h, tool)).orElse(0);
     }
 
+    /** Resolves a reloadable server {@link LootTable} by {@code xxh64("ns:path", 0)}, or {@code null}. */
+    static LootTable resolveLootTableByHash(MinecraftServer srv, long tableHash) {
+        if (srv == null || tableHash == 0L) return null;
+        LootTableIndex idx = getLootTableIndex(srv);
+        return idx != null ? idx.tableByHash().get(Long.valueOf(tableHash)) : null;
+    }
+
     private static LootTableIndex getLootTableIndex(MinecraftServer srv) {
         if (srv == null) {
             return null;

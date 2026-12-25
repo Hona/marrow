@@ -757,7 +757,7 @@ public final class McntExtensionsTest {
 
     private static void testMblxFlagsHi() {
         check(McntDefs.MBLX_FLAGS_MASK == 0xFFFF_FFFF, "MBLX_FLAGS_MASK all 32 low bits");
-        check(McntDefs.MBLX_FLAGS_HI_MASK == McntDefs.MBLX_HI_CREAKING_HEART, "MBLX_FLAGS_HI_MASK matches assigned high bits");
+        check(McntDefs.MBLX_FLAGS_HI_MASK == 7, "MBLX_FLAGS_HI_MASK matches assigned high bits");
 
         // 12-arg and 13-arg constructors default flagsHi to 0; 14-arg sets flagsHi directly.
         McntDefs.BlockExtras c12 = new McntDefs.BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "");

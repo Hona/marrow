@@ -3610,6 +3610,20 @@ pub shareable service WorldRead {
     /// UTF-8 byte length, or `-1` when missing, removed, a `Player`, forbidden, non-saveable, or oversized.
     /// Note: `WorldWrite.spawn_entity_nbt` currently accepts up to `SNBT_MAX_BYTES` (`16384`). Server-only.
     fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64
+    /// Returns `LivingEntity.getExperienceReward(level, attacker)` (using a synthetic player when
+    /// `as_player` is `true`), or `-1` when missing, removed, or not a `LivingEntity`. Server-only.
+    fn entity_xp_reward(entity: ai.EntityId, as_player: bool) -> i32
+    /// Matches a `26.4.1` `RecipeType.BREWING` recipe for `(input, reagent)` in `dim` and returns the
+    /// assembled `StackHandle` (with interned `meta_id`), or `stack_handle_empty()` when unmatched. Server-only.
+    fn match_brewing(dim: i32, input: StackHandle, reagent: StackHandle) -> StackHandle
+    /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` resolved `MobEffectInstance`s from
+    /// `DataComponents.POTION_CONTENTS` (`getAllEffects()`, including custom effects) and returns the count written.
+    fn item_potion_effects(item_hash: u64, meta_id: u32, mut out: [EntityEffect]) -> u32
+    /// Copies up to `min(out.len(), BIOME_MOBS_MAX_OUT)` biome- and structure-aware weighted spawn entries
+    /// from `ChunkGenerator.getMobsAt` for `category` (`MOB_CAT_*`) at `(dim, x, y, z)`. Server-only.
+    fn biome_mobs_at(dim: i32, x: i32, y: i32, z: i32, category: u8, mut out: [MobSpawnEntry]) -> u32
+    /// Returns a summary of `DataComponents.FIREWORKS` for `(item_hash, meta_id)`, or `.None` when absent.
+    fn item_fireworks_info(item_hash: u64, meta_id: u32) -> Option<FireworksInfo>
     /// Returns `true` when `entity` is a live adult `Animal` ready to breed (`getAge() == 0`,
     /// `canFallInLove()`, `!isInLove()`, tamed for `AbstractHorse`) and, when `item_hash != 0`,
     /// accepts `(item_hash, meta_id)` as breeding food. Server-only.
@@ -5412,6 +5426,27 @@ pub shareable service WorldWrite {
     /// owning remote client over `marrow:traits` and auto-cleared on disable, quarantine, trap, unload,
     /// disconnect, and shutdown. Unbreakable blocks (`progress <= 0`) stay unbreakable. Server-only.
     fn player_set_break_speed_mult(player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool
+    /// Invokes `Shearable.shear` on a live entity (check readiness via `ED_FLAG_SHEARABLE`). Returns `-1`
+    /// when missing, removed, not `Shearable`, or not ready. `tool_hash == 0` defaults to `minecraft:shears`.
+    /// When `capture_drops` is `true`, captures spawned `ItemEntity` drops into `out` (up to
+    /// `min(out.len(), LOOT_MAX_STACKS)`, dropping any overflow in-world) and returns the count written;
+    /// otherwise spawns drops in-world and returns `0`. Server-only.
+    fn entity_shear(entity: ai.EntityId, tool_hash: u64, tool_meta: u32, capture_drops: bool, mut out: [LootStack]) -> i32
+    /// Rolls a reloadable server `LootTable` (`LOOT_SET_CHEST`/`FISHING`/`ENTITY`/`GIFT`) into `out`
+    /// (up to `min(out.len(), LOOT_MAX_STACKS)`). For `LOOT_SET_ENTITY` with `table_hash == 0`, uses
+    /// `entity.getLootTable()`. `flags` accepts `LOOT_ROLL_AS_PLAYER`. Returns count written. Server-only.
+    fn roll_loot_table(dim: i32, table_hash: u64, param_set: u8, origin: Vec3d, entity: ai.EntityId, tool_hash: u64, tool_meta: u32, luck: f32, flags: u32, mut out: [LootStack]) -> u32
+    /// Rolls `EnchantmentHelper.enchantItem` on a 1-count copy of `stack` at `level` (`1..=ENCHANT_LEVEL_MAX`).
+    /// `tag_hash == 0` passes `Optional.empty()` (all registered enchantments); otherwise restricts to the
+    /// matching enchantment tag (e.g. `minecraft:in_enchanting_table`). `seed == 0` uses the level RNG.
+    /// Returns `minecraft:enchanted_book` for `minecraft:book`, or empty if unenchantable/none selected. Server-only.
+    fn enchant_item_random(dim: i32, stack: StackHandle, level: i32, tag_hash: u64, seed: u64) -> StackHandle
+    /// Sends `ServerLevel.destroyBlockProgress(breaker_id, pos, stage)` (`0..=9` shows crack overlay;
+    /// values outside `0..=9` clear via `-1`). Server-only.
+    fn set_block_destroy_progress(dim: i32, breaker_id: i32, x: i32, y: i32, z: i32, stage: i32) -> bool
+    /// Triggers `Player.startAutoSpinAttack(ticks, damage, mainHand)` (Riptide spin) on `player_id`,
+    /// clamped to `1..=SPIN_ATTACK_MAX_TICKS` and `0..=SPIN_ATTACK_MAX_DAMAGE`. Server-only.
+    fn player_spin_attack(player_id: u32, ticks: i32, damage: f32) -> bool
     /// Attaches, replaces, or clears (`duration_ticks == 0`) a server-authoritative linear
     /// moving-platform carrier on `entity` in `dim` from `start` to `end` over `duration_ticks`
     /// (`1..=CARRIER_MAX_DURATION_TICKS`, bounded by `CARRIER_MAX_STEP_PER_TICK` blocks/tick per axis).

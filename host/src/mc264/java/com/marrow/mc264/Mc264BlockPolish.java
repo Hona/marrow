@@ -106,6 +106,9 @@ public final class Mc264BlockPolish {
         if (ex2.speedFactor() > 0.0f) {
             props.speedFactor(ex2.speedFactor());
         }
+        if (ex2.hasFriction()) {
+            props.friction(ex2.friction());
+        }
     }
 
     /** Indexes a newly registered {@link Block}'s {@code MBX2} graze-revert and rainbow-beacon flags. */

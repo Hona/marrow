@@ -6171,6 +6171,41 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_save_nbt(b_sl[0u64], entity, flags, mut out)
     }
+    fn entity_xp_reward(entity: ai.EntityId, as_player: bool) -> i32 {
+        if h == 0u64 { return -1i32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_xp_reward(b_sl[0u64], entity, as_player)
+    }
+    fn match_brewing(dim: i32, input: marrow.StackHandle, reagent: marrow.StackHandle) -> marrow.StackHandle {
+        if h == 0u64 { return marrow.stack_handle_empty() }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_match_brewing(b_sl[0u64], dim, input, reagent)
+    }
+    fn item_potion_effects(item_hash: u64, meta_id: u32, mut out: [marrow.EntityEffect]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_potion_effects(b_sl[0u64], item_hash, meta_id, mut out)
+    }
+    fn biome_mobs_at(dim: i32, x: i32, y: i32, z: i32, category: u8, mut out: [marrow.MobSpawnEntry]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_biome_mobs_at(b_sl[0u64], dim, x, y, z, category, mut out)
+    }
+    fn item_fireworks_info(item_hash: u64, meta_id: u32) -> Option<marrow.FireworksInfo> {
+        if h == 0u64 { return .None }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_fireworks_info(b_sl[0u64], item_hash, meta_id)
+    }
     fn sample_gen_columns(dim: i32, heightmap_kind: u8, flags: u8, coords_xz: [i32], mut out: [marrow.GenColumnSample]) -> u32 {
         if h == 0u64 { return 0u32 }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -8228,6 +8263,41 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_set_air_supply(mut b_sl[0u64], entity, air_ticks)
+    }
+    fn entity_shear(entity: ai.EntityId, tool_hash: u64, tool_meta: u32, capture_drops: bool, mut out: [marrow.LootStack]) -> i32 {
+        if h == 0u64 { return -1i32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_shear(mut b_sl[0u64], entity, tool_hash, tool_meta, capture_drops, mut out)
+    }
+    fn roll_loot_table(dim: i32, table_hash: u64, param_set: u8, origin: marrow.Vec3d, entity: ai.EntityId, tool_hash: u64, tool_meta: u32, luck: f32, flags: u32, mut out: [marrow.LootStack]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_roll_loot_table(mut b_sl[0u64], dim, table_hash, param_set, origin, entity, tool_hash, tool_meta, luck, flags, mut out)
+    }
+    fn enchant_item_random(dim: i32, stack: marrow.StackHandle, level: i32, tag_hash: u64, seed: u64) -> marrow.StackHandle {
+        if h == 0u64 { return marrow.stack_handle_empty() }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_enchant_item_random(mut b_sl[0u64], dim, stack, level, tag_hash, seed)
+    }
+    fn set_block_destroy_progress(dim: i32, breaker_id: i32, x: i32, y: i32, z: i32, stage: i32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_block_destroy_progress(mut b_sl[0u64], dim, breaker_id, x, y, z, stage)
+    }
+    fn player_spin_attack(player_id: u32, ticks: i32, damage: f32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_spin_attack(mut b_sl[0u64], player_id, ticks, damage)
     }
     fn player_set_break_speed_mult(player: ai.EntityId, dim: i32, x: i32, y: i32, z: i32, mult: f32) -> bool {
         if h == 0u64 { return false }

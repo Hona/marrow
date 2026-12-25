@@ -133,6 +133,10 @@ final class Mc264EntityCombat {
         if (op == CombatEntityCodec.SYNC_OP_ENTITY_SET_SIZE) {
             return Mc264EntityBases.syncEntitySetSize(srv, adapter, in, inLen, out, outCap);
         }
+        if (op >= CombatEntityCodec.SYNC_OP_ENTITY_XP_REWARD
+            && op <= CombatEntityCodec.SYNC_OP_PLAYER_SPIN_ATTACK) {
+            return Mc264IndustryOps.handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
+        }
         return -3;
     }
 

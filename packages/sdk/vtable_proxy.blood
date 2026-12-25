@@ -7072,6 +7072,52 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         res.0
     }
+    fn entity_xp_reward(entity: ai.EntityId, as_player: bool) -> i32 {
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return -1i32 }
+            sim_entity_xp_reward_locked(st, entity, as_player)
+        })
+    }
+    fn match_brewing(_dim: i32, input: StackHandle, reagent: StackHandle) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return stack_handle_empty() }
+            sim_match_brewing_locked(st, input, reagent)
+        })
+    }
+    fn item_potion_effects(item_hash: u64, meta_id: u32, mut out: [EntityEffect]) -> u32 {
+        let want: u64 = if out.len() < 64u64 { out.len() } else { 64u64 }
+        let res: (u32, Vec<EntityEffect>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<EntityEffect>)>(
+            s, |mut st: SimState| -> (u32, Vec<EntityEffect>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return (0u32, Vec.new<EntityEffect>()) }
+                let tmp: Vec<EntityEffect> = Vec.filled<EntityEffect>(want, entity_effect_empty())
+                let tm: [EntityEffect] = tmp.view_of_mut()
+                let n: u32 = sim_item_potion_effects_locked(st, item_hash, meta_id, mut tm)
+                (n, move tmp)
+            })
+        let i: u64 = 0u64
+        while i < res.0.to_u64() { out[i] = res.1[i]; i += 1u64 }
+        res.0
+    }
+    fn biome_mobs_at(_dim: i32, _x: i32, _y: i32, _z: i32, category: u8, mut out: [MobSpawnEntry]) -> u32 {
+        let want: u64 = if out.len() < BIOME_MOBS_MAX_OUT { out.len() } else { BIOME_MOBS_MAX_OUT }
+        let res: (u32, Vec<MobSpawnEntry>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<MobSpawnEntry>)>(
+            s, |mut st: SimState| -> (u32, Vec<MobSpawnEntry>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return (0u32, Vec.new<MobSpawnEntry>()) }
+                let tmp: Vec<MobSpawnEntry> = Vec.filled<MobSpawnEntry>(want, mob_spawn_entry_empty())
+                let tm: [MobSpawnEntry] = tmp.view_of_mut()
+                let n: u32 = sim_biome_mobs_at_locked(st, category, mut tm)
+                (n, move tmp)
+            })
+        let i: u64 = 0u64
+        while i < res.0.to_u64() { out[i] = res.1[i]; i += 1u64 }
+        res.0
+    }
+    fn item_fireworks_info(item_hash: u64, meta_id: u32) -> Option<FireworksInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<FireworksInfo>>(s, |mut st: SimState| -> Option<FireworksInfo> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            sim_item_fireworks_info_locked(st, item_hash, meta_id)
+        })
+    }
     fn entity_save_nbt(entity: ai.EntityId, flags: u32, mut out: [u8]) -> i64 {
         let want: u64 = if out.len() < ENTITY_SAVE_SNBT_MAX_BYTES { out.len() } else { ENTITY_SAVE_SNBT_MAX_BYTES }
         let res: (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(
@@ -10310,6 +10356,54 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
             let slot: u32 = st.active_mod_slot.to_u32()
             sim_player_set_break_speed_mult_locked(mut st, slot, player, dim, x, y, z, mult)
+        })
+    }
+    fn entity_shear(entity: ai.EntityId, _tool_hash: u64, _tool_meta: u32, capture_drops: bool, mut out: [LootStack]) -> i32 {
+        let want: u64 = if !capture_drops { 0u64 } else if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+        let res: (i32, Vec<LootStack>) = std.sync.Shared.with_mutex<SimState, (i32, Vec<LootStack>)>(
+            s, |mut st: SimState| -> (i32, Vec<LootStack>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return (-1i32, Vec.new<LootStack>()) }
+                let tmp: Vec<LootStack> = Vec.filled<LootStack>(want, loot_stack_empty())
+                let tm: [LootStack] = tmp.view_of_mut()
+                let n: i32 = sim_entity_shear_locked(mut st, entity, capture_drops, mut tm)
+                (n, move tmp)
+            })
+        if res.0 > 0i32 {
+            let i: u64 = 0u64
+            while i < res.0.to_u64() { out[i] = res.1[i]; i += 1u64 }
+        }
+        res.0
+    }
+    fn roll_loot_table(_dim: i32, table_hash: u64, param_set: u8, origin: Vec3d, _entity: ai.EntityId, _tool_hash: u64, _tool_meta: u32, luck: f32, flags: u32, mut out: [LootStack]) -> u32 {
+        let want: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
+        let res: (u32, Vec<LootStack>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<LootStack>)>(
+            s, |mut st: SimState| -> (u32, Vec<LootStack>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return (0u32, Vec.new<LootStack>()) }
+                let tmp: Vec<LootStack> = Vec.filled<LootStack>(want, loot_stack_empty())
+                let tm: [LootStack] = tmp.view_of_mut()
+                let n: u32 = sim_roll_loot_table_locked(st, table_hash, param_set, origin, luck, flags, mut tm)
+                (n, move tmp)
+            })
+        let i: u64 = 0u64
+        while i < res.0.to_u64() { out[i] = res.1[i]; i += 1u64 }
+        res.0
+    }
+    fn enchant_item_random(_dim: i32, stack: StackHandle, level: i32, _tag_hash: u64, _seed: u64) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return stack_handle_empty() }
+            sim_enchant_item_random_locked(st, stack, level)
+        })
+    }
+    fn set_block_destroy_progress(dim: i32, breaker_id: i32, x: i32, y: i32, z: i32, stage: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_set_block_destroy_progress_locked(mut st, dim, breaker_id, x, y, z, stage)
+        })
+    }
+    fn player_spin_attack(player_id: u32, ticks: i32, damage: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_player_spin_attack_locked(mut st, player_id, ticks, damage)
         })
     }
 
