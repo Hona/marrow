@@ -707,3 +707,26 @@ test "flatworld_overwrite_guard_and_all_three_versions" {
         bi += 1u64
     }
 }
+
+test "normal_world_files_26_4_1_deterministic_and_distinct_from_flat" {
+    let cfg: ArenaConfig = ArenaConfig.default_26_4_1()
+    cfg.seed = 424242i64
+    let flat: Vec<ArenaFile> = build_quiet_arena_world_files(cfg)
+    let norm1: Vec<ArenaFile> = build_quiet_normal_world_files(cfg)
+    let norm2: Vec<ArenaFile> = build_quiet_normal_world_files(cfg)
+    assert norm1.len() == flat.len() && norm1.len() == 5u64
+    assert norm1[0u64].rel_path == "level.dat"
+    assert norm1[1u64].rel_path == "data/minecraft/world_gen_settings.dat"
+    assert std.bytes.eq(norm1[0u64].bytes.view_of(), norm2[0u64].bytes.view_of())
+    assert std.bytes.eq(norm1[1u64].bytes.view_of(), norm2[1u64].bytes.view_of())
+    assert !std.bytes.eq(norm1[1u64].bytes.view_of(), flat[1u64].bytes.view_of())
+    // Game rules, weather, and clocks stay identical to quiet flat worlds.
+    assert std.bytes.eq(norm1[2u64].bytes.view_of(), flat[2u64].bytes.view_of())
+    assert std.bytes.eq(norm1[3u64].bytes.view_of(), flat[3u64].bytes.view_of())
+    assert std.bytes.eq(norm1[4u64].bytes.view_of(), flat[4u64].bytes.view_of())
+    // Different seed changes world_gen_settings.dat.
+    let cfg2: ArenaConfig = ArenaConfig.default_26_4_1()
+    cfg2.seed = -999i64
+    let norm3: Vec<ArenaFile> = build_quiet_normal_world_files(cfg2)
+    assert !std.bytes.eq(norm1[1u64].bytes.view_of(), norm3[1u64].bytes.view_of())
+}

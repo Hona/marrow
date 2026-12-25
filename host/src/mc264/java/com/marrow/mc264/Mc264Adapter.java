@@ -10957,6 +10957,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverTerrainIngestWasActive = false;
         ad.resetDynamicRegistryIdsLocal();
         Mc264WorldgenAdditions.apply(srv, ad.runtime.getVirtualPack(), ad.runtime.diagnostics());
+        if (srv != null) {
+            java.nio.file.Path wgCfgDir = ad.runtime.gameDir() != null ? ad.runtime.gameDir() : srv.getServerDirectory();
+            Mc264WorldgenConfig wgCfg = Mc264WorldgenConfig.fromGameDir(wgCfgDir, ad.runtime.diagnostics());
+            net.minecraft.core.RegistryAccess wgRegs = srv.registries().compositeAccess();
+            long wgSeed = srv.getWorldGenSettings().options().seed();
+            Mc264BiomeRegions.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
+            Mc264MaterialRules.apply(wgRegs, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
+        }
         ad.runtime.onBeforeWorldLoad();
         ad.clientBlockAcks.markUnpublished();
         if (ad.runtime.isInitialized()) {
@@ -13580,6 +13588,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.packSync.onServerStop();
             ad.timelineSidecar.onServerStop();
             Mc264WorldgenAdditions.reset();
+            Mc264BiomeRegions.reset();
+            Mc264MaterialRules.reset();
             ad.playerOps.onServerStop();
             ad.attributes.reset();
             Mc264BlockExtras.reset();

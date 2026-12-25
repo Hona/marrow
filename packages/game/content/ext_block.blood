@@ -1,7 +1,8 @@
 namespace content
 
-// `MEXT` v1 sub-table `MBTN` for declarative static `BlockTintSource` registrations
-// (`BlockColors.register` on Minecraft `26.4.1`). Keeps `MBLX` v1/v2 binary-compatible.
+// `MEXT` v1 sub-tables `MBTN` (static) and `MBTP` (procedural position-based HSB) for declarative
+// `BlockTintSource` registrations (`BlockColors.register` on Minecraft `26.4.1`).
+// Keeps `MBLX` v1/v2 and `MBTN` v1 binary-compatible.
 //
 // `MBTN` v1 record (16 B, LE, sorted strictly ascending by `(block_hash, tint_index)`):
 //   0..8   block_hash  u64  `xxh64("ns:path", 0)` (non-zero)
@@ -9,6 +10,21 @@ namespace content
 //   9      tint_kind   u8   `BLOCK_TINT_GRASS..=BLOCK_TINT_CONSTANT` (`1..=5`)
 //   10..12 reserved    u16  0
 //   12..16 tint_argb   u32  `0xAARRGGBB` for `BLOCK_TINT_CONSTANT` (`0` for biome kinds)
+//
+// `MBTP` v1 record (48 B, LE, sorted strictly ascending by `(block_hash, tint_index)`):
+//   0..8   block_hash    u64  `xxh64("ns:path", 0)` (non-zero)
+//   8      tint_index    u8   model quad `tintindex` (`0..=BLOCK_TINT_MAX_INDEX`)
+//   9      tint_kind     u8   `BLOCK_TINT_HSB_LINEAR` (`6`) or `BLOCK_TINT_HSB_SINE` (`7`)
+//   10..12 flags         u16  0 (reserved)
+//   12..16 default_argb  u32  `0xAARRGGBB` returned by `BlockTintSource.color(BlockState)`
+//   16..20 p0            f32  LINEAR: `wx`     | SINE: `sx` (non-zero)
+//   20..24 p1            f32  LINEAR: `wy`     | SINE: `sz` (non-zero)
+//   24..28 p2            f32  LINEAR: `wz`     | SINE: `amp_in`
+//   28..32 p3            f32  LINEAR: `period` (non-zero) | SINE: `amp_out`
+//   32..36 hue_offset    f32  added to computed hue (finite)
+//   36..40 saturation    f32  `0.0..=1.0` (finite)
+//   40..44 brightness    f32  `0.0..=1.0` (finite)
+//   44..48 reserved      u32  0
 
 /// `BlockTintDef.tint_kind`: no static tint (rejected inside serialized `MBTN` records).
 pub const BLOCK_TINT_NONE: u8 = 0u8
@@ -22,9 +38,17 @@ pub const BLOCK_TINT_DRY_FOLIAGE: u8 = 3u8
 pub const BLOCK_TINT_WATER: u8 = 4u8
 /// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.constant(tint_argb)`.
 pub const BLOCK_TINT_CONSTANT: u8 = 5u8
-/// Highest valid `BLOCK_TINT_*` kind in `MBTN` v1.
-pub const BLOCK_TINT_MAX: u8 = 5u8
-/// Highest valid `tint_index` layer in `MBTN` v1 (`0..=7`).
+/// Highest valid static `BLOCK_TINT_*` kind in `MBTN` v1 (`1..=5`).
+pub const BLOCK_TINT_STATIC_MAX: u8 = 5u8
+/// `BlockTintProcDef.tint_kind`: linear position-based HSB tint in `MBTP` v1
+/// (`hue = (wx*x + wy*y + wz*z) / period + hue_offset`).
+pub const BLOCK_TINT_HSB_LINEAR: u8 = 6u8
+/// `BlockTintProcDef.tint_kind`: sine-wave position-based HSB tint in `MBTP` v1
+/// (`hue = sin(x/sx + sin((x+z)/sz)*amp_in) * amp_out + hue_offset`).
+pub const BLOCK_TINT_HSB_SINE: u8 = 7u8
+/// Highest valid `BLOCK_TINT_*` kind across `MBTN` v1 and `MBTP` v1.
+pub const BLOCK_TINT_MAX: u8 = 7u8
+/// Highest valid `tint_index` layer in `MBTN` v1 and `MBTP` v1 (`0..=7`).
 pub const BLOCK_TINT_MAX_INDEX: u8 = 7u8
 
 /// One declarative static `BlockTintSource` binding in `MEXT`/`MBTN` v1 (`16` bytes).
@@ -40,10 +64,87 @@ pub struct BlockTintDef {
     pub tint_argb: u32
 }
 
+/// One declarative procedural position-based HSB `BlockTintSource` binding in `MEXT`/`MBTP` v1 (`48` bytes).
+@derive(Copy)
+pub struct BlockTintProcDef {
+    /// Target block `xxh64("ns:path", 0)`.
+    pub block_hash: u64
+    /// Model quad `tintindex` layer (`0..=7`).
+    pub tint_index: u8
+    /// Procedural tint kind (`BLOCK_TINT_HSB_LINEAR` or `BLOCK_TINT_HSB_SINE`).
+    pub tint_kind: u8
+    /// Fallback `0xAARRGGBB` color returned by `BlockTintSource.color(BlockState)` without a block position.
+    pub default_argb: u32
+    /// `wx` for `BLOCK_TINT_HSB_LINEAR`; non-zero `sx` divisor for `BLOCK_TINT_HSB_SINE`.
+    pub p0: f32
+    /// `wy` for `BLOCK_TINT_HSB_LINEAR`; non-zero `sz` divisor for `BLOCK_TINT_HSB_SINE`.
+    pub p1: f32
+    /// `wz` for `BLOCK_TINT_HSB_LINEAR`; inner sine amplitude `amp_in` for `BLOCK_TINT_HSB_SINE`.
+    pub p2: f32
+    /// Non-zero `period` divisor for `BLOCK_TINT_HSB_LINEAR`; outer sine amplitude `amp_out` for `BLOCK_TINT_HSB_SINE`.
+    pub p3: f32
+    /// Finite hue offset added before wrapping into `[0, 1)`.
+    pub hue_offset: f32
+    /// HSB saturation in `0.0..=1.0`.
+    pub saturation: f32
+    /// HSB brightness in `0.0..=1.0`.
+    pub brightness: f32
+}
+
+/// Parameters for a `BLOCK_TINT_HSB_LINEAR` procedural block tint:
+/// `hue = (wx*x + wy*y + wz*z) / period + hue_offset`.
+@derive(Copy)
+pub struct HsbLinearTint {
+    /// Fallback `0xAARRGGBB` color when no world position is available.
+    pub default_argb: u32
+    /// Weight applied to block X.
+    pub wx: f32
+    /// Weight applied to block Y.
+    pub wy: f32
+    /// Weight applied to block Z.
+    pub wz: f32
+    /// Non-zero divisor controlling blocks per full hue cycle.
+    pub period: f32
+    /// Hue offset added to the ratio.
+    pub hue_offset: f32
+    /// HSB saturation in `0.0..=1.0`.
+    pub saturation: f32
+    /// HSB brightness in `0.0..=1.0`.
+    pub brightness: f32
+}
+
+/// Parameters for a `BLOCK_TINT_HSB_SINE` procedural block tint:
+/// `hue = sin(x/sx + sin((x+z)/sz)*amp_in) * amp_out + hue_offset`.
+@derive(Copy)
+pub struct HsbSineTint {
+    /// Fallback `0xAARRGGBB` color when no world position is available.
+    pub default_argb: u32
+    /// Non-zero divisor applied to block X.
+    pub sx: f32
+    /// Non-zero divisor applied to `x + z` inside the inner sine wave.
+    pub sz: f32
+    /// Amplitude multiplying the inner sine wave.
+    pub amp_in: f32
+    /// Amplitude multiplying the outer sine wave.
+    pub amp_out: f32
+    /// Center hue offset added to the outer sine wave.
+    pub hue_offset: f32
+    /// HSB saturation in `0.0..=1.0`.
+    pub saturation: f32
+    /// HSB brightness in `0.0..=1.0`.
+    pub brightness: f32
+}
+
 @derive(Copy)
 priv struct BlockTintEntry {
     pub seq: u64
     pub def: BlockTintDef
+}
+
+@derive(Copy)
+priv struct BlockTintProcEntry {
+    pub seq: u64
+    pub def: BlockTintProcDef
 }
 
 /// Registers a static `BlockTintSource` for `tintindex: 0` on block `ns:path`.
@@ -83,6 +184,80 @@ pub fn ContentPackBuilder.set_block_tint_hash(
     add_block_tint_by_hash(mut b, block_hash, tint_index, tint_kind, tint_argb)
 }
 
+/// Registers a `BLOCK_TINT_HSB_LINEAR` procedural `BlockTintSource` for `tintindex: 0` on block `ns:path`.
+pub fn ContentPackBuilder.set_block_tint_hsb_linear(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    spec: HsbLinearTint,
+) {
+    ContentPackBuilder.set_block_tint_hsb_linear_layer(mut b, ns, path, 0u8, spec)
+}
+
+/// Registers a `BLOCK_TINT_HSB_LINEAR` procedural `BlockTintSource` for `tint_index` (`0..=7`) on block `ns:path`.
+pub fn ContentPackBuilder.set_block_tint_hsb_linear_layer(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    tint_index: u8,
+    spec: HsbLinearTint,
+) {
+    add_block_tint_proc(mut b, BlockTintProcDef {
+        block_hash: id_hash(ns, path)
+        tint_index: tint_index
+        tint_kind: BLOCK_TINT_HSB_LINEAR
+        default_argb: spec.default_argb
+        p0: spec.wx
+        p1: spec.wy
+        p2: spec.wz
+        p3: spec.period
+        hue_offset: spec.hue_offset
+        saturation: spec.saturation
+        brightness: spec.brightness
+    })
+}
+
+/// Registers a `BLOCK_TINT_HSB_SINE` procedural `BlockTintSource` for `tintindex: 0` on block `ns:path`.
+pub fn ContentPackBuilder.set_block_tint_hsb_sine(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    spec: HsbSineTint,
+) {
+    ContentPackBuilder.set_block_tint_hsb_sine_layer(mut b, ns, path, 0u8, spec)
+}
+
+/// Registers a `BLOCK_TINT_HSB_SINE` procedural `BlockTintSource` for `tint_index` (`0..=7`) on block `ns:path`.
+pub fn ContentPackBuilder.set_block_tint_hsb_sine_layer(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    tint_index: u8,
+    spec: HsbSineTint,
+) {
+    add_block_tint_proc(mut b, BlockTintProcDef {
+        block_hash: id_hash(ns, path)
+        tint_index: tint_index
+        tint_kind: BLOCK_TINT_HSB_SINE
+        default_argb: spec.default_argb
+        p0: spec.sx
+        p1: spec.sz
+        p2: spec.amp_in
+        p3: spec.amp_out
+        hue_offset: spec.hue_offset
+        saturation: spec.saturation
+        brightness: spec.brightness
+    })
+}
+
+/// Registers a raw `BlockTintProcDef` (`BLOCK_TINT_HSB_LINEAR` or `BLOCK_TINT_HSB_SINE`) by precomputed `block_hash`.
+pub fn ContentPackBuilder.set_block_tint_proc(
+    mut b: ContentPackBuilder,
+    def: BlockTintProcDef,
+) {
+    add_block_tint_proc(mut b, def)
+}
+
 priv fn add_block_tint_by_hash(
     mut b: ContentPackBuilder,
     block_hash: u64,
@@ -97,6 +272,36 @@ priv fn add_block_tint_by_hash(
         tint_argb: if tint_kind == BLOCK_TINT_CONSTANT { tint_argb } else { 0u32 }
     }
     b.block_tints.push(BlockTintEntry { seq: b.block_tints.len(), def: d })
+}
+
+priv fn add_block_tint_proc(mut b: ContentPackBuilder, d: BlockTintProcDef) {
+    b.block_tint_procs.push(BlockTintProcEntry { seq: b.block_tint_procs.len(), def: d })
+}
+
+priv fn is_valid_block_tint_proc(d: BlockTintProcDef) -> bool {
+    if d.block_hash == 0u64 || d.tint_index > BLOCK_TINT_MAX_INDEX {
+        return false
+    }
+    if !std.f32.is_finite(d.p0)
+        || !std.f32.is_finite(d.p1)
+        || !std.f32.is_finite(d.p2)
+        || !std.f32.is_finite(d.p3)
+        || !std.f32.is_finite(d.hue_offset)
+        || !std.f32.is_finite(d.saturation)
+        || !std.f32.is_finite(d.brightness)
+    {
+        return false
+    }
+    if d.saturation < 0.0f32 || d.saturation > 1.0f32 || d.brightness < 0.0f32 || d.brightness > 1.0f32 {
+        return false
+    }
+    if d.tint_kind == BLOCK_TINT_HSB_LINEAR {
+        return d.p3 != 0.0f32
+    }
+    if d.tint_kind == BLOCK_TINT_HSB_SINE {
+        return d.p0 != 0.0f32 && d.p1 != 0.0f32
+    }
+    false
 }
 
 priv fn append_mbtn_subtable(
@@ -116,7 +321,7 @@ priv fn append_mbtn_subtable(
         if d.block_hash == 0u64
             || d.tint_index > BLOCK_TINT_MAX_INDEX
             || d.tint_kind == BLOCK_TINT_NONE
-            || d.tint_kind > BLOCK_TINT_MAX
+            || d.tint_kind > BLOCK_TINT_STATIC_MAX
         {
             return .Err(.MalformedPacket)
         }
@@ -180,6 +385,106 @@ priv fn append_mbtn_subtable(
     }))
 }
 
+priv fn append_mbtp_subtable(
+    mut b: ContentPackBuilder,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.block_tint_procs.len()
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    if n > BLOCK_TINT_PROC_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_valid_block_tint_proc(b.block_tint_procs[i].def) {
+            return .Err(.MalformedPacket)
+        }
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.block_tint_procs.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: BlockTintProcEntry, c: BlockTintProcEntry| -> Ordering {
+            if a.def.block_hash < c.def.block_hash { .Less }
+            else if a.def.block_hash > c.def.block_hash { .Greater }
+            else if a.def.tint_index < c.def.tint_index { .Less }
+            else if a.def.tint_index > c.def.tint_index { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<BlockTintProcDef> = Vec.with_capacity<BlockTintProcDef>(n)
+    i = 0u64
+    while i < n {
+        let d: BlockTintProcDef = b.block_tint_procs[i].def
+        if uniq.len() > 0u64
+            && uniq[uniq.len() - 1u64].block_hash == d.block_hash
+            && uniq[uniq.len() - 1u64].tint_index == d.tint_index
+        {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    out.push_u32_le(BLOCK_TINT_PROC_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_BLOCK_TINT_PROC)
+    out.push_u32_le(BLOCK_TINT_PROC_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: BlockTintProcDef = uniq[i]
+        out.push_u64_le(d.block_hash)
+        out.push_byte(d.tint_index)
+        out.push_byte(d.tint_kind)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.default_argb)
+        out.push_u32_le(d.p0.to_bits())
+        out.push_u32_le(d.p1.to_bits())
+        out.push_u32_le(d.p2.to_bits())
+        out.push_u32_le(d.p3.to_bits())
+        out.push_u32_le(d.hue_offset.to_bits())
+        out.push_u32_le(d.saturation.to_bits())
+        out.push_u32_le(d.brightness.to_bits())
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(.Some(MextDirRec {
+        tag_magic: BLOCK_TINT_PROC_MAGIC
+        off: start.to_u32()
+        len: len.to_u32()
+        version: BLOCK_TINT_PROC_VERSION.to_u16()
+        flags: 0u16
+    }))
+}
+
+priv fn read_block_tint_proc_at(raw: [u8], at: u64) -> BlockTintProcDef {
+    BlockTintProcDef {
+        block_hash: wire.get_u64_le(raw, at)
+        tint_index: raw[at + 8u64]
+        tint_kind: raw[at + 9u64]
+        default_argb: wire.get_u32_le(raw, at + 12u64)
+        p0: wire.get_f32_le(raw, at + 16u64)
+        p1: wire.get_f32_le(raw, at + 20u64)
+        p2: wire.get_f32_le(raw, at + 24u64)
+        p3: wire.get_f32_le(raw, at + 28u64)
+        hue_offset: wire.get_f32_le(raw, at + 32u64)
+        saturation: wire.get_f32_le(raw, at + 36u64)
+        brightness: wire.get_f32_le(raw, at + 40u64)
+    }
+}
+
 priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), ContentError> {
     if spans.has_mbtn {
         let prev_h: u64 = 0u64
@@ -195,7 +500,7 @@ priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), Cont
             if h == 0u64
                 || idx > BLOCK_TINT_MAX_INDEX
                 || kind == BLOCK_TINT_NONE
-                || kind > BLOCK_TINT_MAX
+                || kind > BLOCK_TINT_STATIC_MAX
                 || rsv != 0u16
                 || (kind != BLOCK_TINT_CONSTANT && argb != 0u32)
             {
@@ -227,6 +532,26 @@ priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), Cont
             i += 1u64
         }
     }
+    if spans.has_mbtp {
+        let prev_h: u64 = 0u64
+        let prev_idx: u8 = 0u8
+        let i: u64 = 0u64
+        while i < spans.mbtp.count {
+            let at: u64 = spans.mbtp.off + i * spans.mbtp.stride
+            let flags: u16 = wire.get_u16_le(raw, at + 10u64)
+            let rsv: u32 = wire.get_u32_le(raw, at + 44u64)
+            let d: BlockTintProcDef = read_block_tint_proc_at(raw, at)
+            if flags != 0u16 || rsv != 0u32 || !is_valid_block_tint_proc(d) {
+                return .Err(.MalformedPacket)
+            }
+            if i > 0u64 && (d.block_hash < prev_h || (d.block_hash == prev_h && d.tint_index <= prev_idx)) {
+                return .Err(.MalformedPacket)
+            }
+            prev_h = d.block_hash
+            prev_idx = d.tint_index
+            i += 1u64
+        }
+    }
     .Ok(())
 }
 
@@ -246,6 +571,14 @@ priv fn merge_mext_block_tables(raw: [u8], view: ContentPackView, mut b: Content
             add_block_anim_particle_by_hash(mut b, d.block_hash, d.particle_hash, d.chance, d.flags)
         }
         i += 1u32
+    }
+    let ntp: u32 = ContentPackView.block_tint_proc_count(view)
+    let j: u32 = 0u32
+    while j < ntp {
+        if ContentPackView.block_tint_proc_at(view, raw, j) is .Some(d) {
+            add_block_tint_proc(mut b, d)
+        }
+        j += 1u32
     }
 }
 
@@ -269,6 +602,23 @@ pub fn ContentPackView.block_tint_at(v: ContentPackView, raw: [u8], idx: u32) ->
         tint_kind: raw[at + 9u64]
         tint_argb: wire.get_u32_le(raw, at + 12u64)
     })
+}
+
+/// Returns the number of procedural HSB `BlockTintSource` bindings in this view's `MEXT`/`MBTP` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_tint_proc_count(v: ContentPackView) -> u32 {
+    v.block_tint_procs.count.to_u32()
+}
+
+/// Returns the `BlockTintProcDef` at sorted index `idx` from this view's `MEXT`/`MBTP` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_tint_proc_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<BlockTintProcDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.block_tint_procs.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.block_tint_procs.off + i * v.block_tint_procs.stride
+    .Some(read_block_tint_proc_at(raw, at))
 }
 
 // ---------------------------------------------------------------------------

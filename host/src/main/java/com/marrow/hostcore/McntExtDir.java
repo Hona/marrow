@@ -124,7 +124,14 @@ public final class McntExtDir {
     public static final int BLOCK_TINT_DRY_FOLIAGE = 3;
     public static final int BLOCK_TINT_WATER = 4;
     public static final int BLOCK_TINT_CONSTANT = 5;
-    public static final int BLOCK_TINT_MAX = 5;
+    /** Highest valid static {@code BLOCK_TINT_*} kind in {@code MBTN} v1 ({@code 1..=5}). */
+    public static final int BLOCK_TINT_STATIC_MAX = 5;
+    /** Procedural position-based linear HSB tint stored in {@code MBTP} v1. */
+    public static final int BLOCK_TINT_HSB_LINEAR = 6;
+    /** Procedural position-based sine-wave HSB tint stored in {@code MBTP} v1. */
+    public static final int BLOCK_TINT_HSB_SINE = 7;
+    /** Highest valid {@code BLOCK_TINT_*} kind across {@code MBTN} and {@code MBTP}. */
+    public static final int BLOCK_TINT_MAX = 7;
     public static final int BLOCK_TINT_MAX_INDEX = 7;
 
     /** Little-endian {@code "MBAP"} magic word ({@code 0x5041424D}) for declarative {@code animateTick} particles. */
@@ -137,6 +144,12 @@ public final class McntExtDir {
     public static final int BLOCK_ANIM_PARTICLE_RAIN_DRIP = 1 << 2;
     public static final int BLOCK_ANIM_PARTICLE_FLAGS_MASK =
         BLOCK_ANIM_PARTICLE_TINT_LEAF | BLOCK_ANIM_PARTICLE_BELOW | BLOCK_ANIM_PARTICLE_RAIN_DRIP;
+
+    /** Little-endian {@code "MBTP"} magic word ({@code 0x5054424D}) for procedural HSB block-tint bindings. */
+    public static final int MBTP_MAGIC = 0x5054_424D;
+    public static final int MBTP_VERSION = 1;
+    public static final int STRIDE_BLOCK_TINT_PROC = 48;
+    public static final int BLOCK_TINT_PROC_MAX_COUNT = 8192;
 
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
@@ -228,6 +241,29 @@ public final class McntExtDir {
     /** Decoded 24-byte {@code MBAP} declarative {@code MarrowBlock.animateTick} particle binding. */
     public record BlockAnimParticleDef(long blockHash, long particleHash, float chance, int flags) {}
 
+    /**
+     * Decoded 48-byte {@code MBTP} declarative procedural position-based HSB {@code BlockTintSource}
+     * binding ({@link #BLOCK_TINT_HSB_LINEAR} or {@link #BLOCK_TINT_HSB_SINE}).
+     *
+     * <p>For {@code BLOCK_TINT_HSB_LINEAR}: {@code (p0, p1, p2, p3) = (wx, wy, wz, period)} with
+     * {@code period != 0}, {@code hue = (wx*x + wy*y + wz*z) / period + hueOffset}.
+     * For {@code BLOCK_TINT_HSB_SINE}: {@code (p0, p1, p2, p3) = (sx, sz, ampIn, ampOut)} with
+     * {@code sx != 0 && sz != 0}, {@code hue = sin(x/sx + sin((x+z)/sz)*ampIn)*ampOut + hueOffset}.
+     */
+    public record BlockTintProcDef(
+        long blockHash,
+        int tintIndex,
+        int tintKind,
+        int defaultArgb,
+        float p0,
+        float p1,
+        float p2,
+        float p3,
+        float hueOffset,
+        float saturation,
+        float brightness
+    ) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -239,13 +275,14 @@ public final class McntExtDir {
         SkullDef[] skulls,
         SmithingTemplateDef[] smithingTemplates,
         BlockTintDef[] blockTints,
-        BlockAnimParticleDef[] blockAnimParticles
+        BlockAnimParticleDef[] blockAnimParticles,
+        BlockTintProcDef[] blockTintProcs
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
             new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0],
             new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0],
-            new BlockAnimParticleDef[0]);
+            new BlockAnimParticleDef[0], new BlockTintProcDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -393,14 +430,16 @@ public final class McntExtDir {
         BlockTintDef[] blockTints = mbtn != null ? parseBlockTints(mcnt, mbtn) : new BlockTintDef[0];
         DirEntry mbap = entries.get(Integer.valueOf(MBAP_MAGIC));
         BlockAnimParticleDef[] blockAnimParticles = mbap != null ? parseBlockAnimParticles(mcnt, mbap) : new BlockAnimParticleDef[0];
+        DirEntry mbtp = entries.get(Integer.valueOf(MBTP_MAGIC));
+        BlockTintProcDef[] blockTintProcs = mbtp != null ? parseBlockTintProcs(mcnt, mbtp) : new BlockTintProcDef[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
-            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles);
+            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles, blockTintProcs);
     }
 
     private static boolean isKnownTag(int tag) {
         return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC
             || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC
-            || tag == MBTN_MAGIC || tag == MBAP_MAGIC;
+            || tag == MBTN_MAGIC || tag == MBAP_MAGIC || tag == MBTP_MAGIC;
     }
 
     private static BlockAnimParticleDef[] parseBlockAnimParticles(byte[] mcnt, DirEntry e) {
@@ -446,7 +485,7 @@ public final class McntExtDir {
             int kind = mcnt[at + 9] & 0xFF;
             int rsv = le16u(mcnt, at + 10);
             int argb = Xxh64.le32(mcnt, at + 12);
-            if (h == 0L || idx > BLOCK_TINT_MAX_INDEX || kind == BLOCK_TINT_NONE || kind > BLOCK_TINT_MAX
+            if (h == 0L || idx > BLOCK_TINT_MAX_INDEX || kind == BLOCK_TINT_NONE || kind > BLOCK_TINT_STATIC_MAX
                 || rsv != 0 || (kind != BLOCK_TINT_CONSTANT && argb != 0)) {
                 throw new IllegalArgumentException("MBTN invalid record at " + i);
             }
@@ -457,6 +496,55 @@ public final class McntExtDir {
                 }
             }
             out[i] = new BlockTintDef(h, idx, kind, argb);
+            prevHash = h;
+            prevIdx = idx;
+        }
+        return out;
+    }
+
+    private static BlockTintProcDef[] parseBlockTintProcs(byte[] mcnt, DirEntry e) {
+        if (e.version() != MBTP_VERSION) {
+            throw new IllegalArgumentException("unsupported MBTP version: " + e.version());
+        }
+        int cnt = validateFixedHeader(
+            mcnt, e, MBTP_MAGIC, STRIDE_BLOCK_TINT_PROC, MBTP_VERSION, BLOCK_TINT_PROC_MAX_COUNT, "MBTP");
+        BlockTintProcDef[] out = new BlockTintProcDef[cnt];
+        long prevHash = 0L;
+        int prevIdx = -1;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_BLOCK_TINT_PROC;
+            long h = le64(mcnt, at);
+            int idx = mcnt[at + 8] & 0xFF;
+            int kind = mcnt[at + 9] & 0xFF;
+            int flags = le16u(mcnt, at + 10);
+            int defArgb = Xxh64.le32(mcnt, at + 12);
+            float p0 = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 16));
+            float p1 = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 20));
+            float p2 = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 24));
+            float p3 = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 28));
+            float hueOff = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 32));
+            float sat = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 36));
+            float bri = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 40));
+            int rsv = Xxh64.le32(mcnt, at + 44);
+            boolean kindOk = kind == BLOCK_TINT_HSB_LINEAR || kind == BLOCK_TINT_HSB_SINE;
+            boolean finiteOk = Float.isFinite(p0) && Float.isFinite(p1) && Float.isFinite(p2)
+                && Float.isFinite(p3) && Float.isFinite(hueOff)
+                && Float.isFinite(sat) && sat >= 0.0f && sat <= 1.0f
+                && Float.isFinite(bri) && bri >= 0.0f && bri <= 1.0f;
+            boolean divOk = (kind == BLOCK_TINT_HSB_LINEAR && p3 != 0.0f)
+                || (kind == BLOCK_TINT_HSB_SINE && p0 != 0.0f && p1 != 0.0f);
+            if (h == 0L || idx > BLOCK_TINT_MAX_INDEX || !kindOk || flags != 0 || rsv != 0
+                || !finiteOk || !divOk) {
+                throw new IllegalArgumentException("MBTP invalid record at " + i);
+            }
+            if (i > 0) {
+                int cmp = Long.compareUnsigned(h, prevHash);
+                if (cmp < 0 || (cmp == 0 && idx <= prevIdx)) {
+                    throw new IllegalArgumentException("MBTP (block_hash, tint_index) unsorted or duplicate at " + i);
+                }
+            }
+            out[i] = new BlockTintProcDef(h, idx, kind, defArgb, p0, p1, p2, p3, hueOff, sat, bri);
             prevHash = h;
             prevIdx = idx;
         }

@@ -224,6 +224,7 @@ pub struct ContentPackBuilder {
     priv smithing_tmpls: Vec<SmithingTemplateEntry>
     priv block_tints: Vec<BlockTintEntry>
     priv block_anim_particles: Vec<BlockAnimParticleEntry>
+    priv block_tint_procs: Vec<BlockTintProcEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -268,6 +269,7 @@ pub struct ContentPackView {
     priv smithing_tmpls: TableSpan
     priv block_tints: TableSpan
     priv block_anim_particles: TableSpan
+    priv block_tint_procs: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +500,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         smithing_tmpls: Vec.new<SmithingTemplateEntry>()
         block_tints: Vec.new<BlockTintEntry>()
         block_anim_particles: Vec.new<BlockAnimParticleEntry>()
+        block_tint_procs: Vec.new<BlockTintProcEntry>()
     }
 }
 
@@ -4863,6 +4866,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         smithing_tmpls: trailing.mext.msmt
         block_tints: trailing.mext.mbtn
         block_anim_particles: trailing.mext.mbap
+        block_tint_procs: trailing.mext.mbtp
     }
 }
 
