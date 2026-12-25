@@ -842,14 +842,23 @@ test "cli_mc_driver_waits_for_the_world_before_scenario_steps" {
     let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "test-token-123456" }
     let polls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move polls)
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let self_pid: u64 = std.sys.Process.pid().to_u64()
+        let dir: str = wb_test_temp_dir("world_wait")
+        let cleanup: str = dir.clone()
+        defer fs_remove_tree_quiet(cleanup)
         provide { MdMockLoadingWorld(polls, 2u64) } {
-            assert md_wait_for_world(self_pid, ctrl, 30u32) is .Ok(_)
+            assert md_wait_for_world(self_pid, ctrl, dir, 30u32) is .Ok(_)
         }
         assert std.sync.Shared.with_mutex(polls) { mut p => p } == 3u64
         provide { MdMockLoadingWorld(polls, std.u64.MAX) } {
-            assert md_wait_for_world(self_pid, ctrl, 1u32) is .Err(_)
+            let why: str = match md_wait_for_world(self_pid, ctrl, dir, 1u32) { .Err(e) => e, .Ok(_) => "" }
+            assert why == "timed out after 1s waiting for the world to load"
+            // A world the game refused to open ends the wait long before the timeout.
+            assert fs_mkdir_all(pjoin(dir, "logs"))
+            assert fs_write_text(pjoin(pjoin(dir, "logs"), "latest.log"), "Failed to load level data or datapacks\n")
+            let refused: str = match md_wait_for_world(self_pid, ctrl, dir, 30u32) { .Err(e) => e, .Ok(_) => "" }
+            assert refused == "the game could not load the world: Failed to load level data or datapacks"
         }
     }
 }
@@ -889,6 +898,16 @@ test "cli_mc_driver_summary_names_every_failed_step" {
     let summary: str = md_checks_summary(7u64, failures.view_of())
     assert summary.starts_with("7 passed, 2 failed: #40 ") && !summary.contains("\n")
     assert summary.contains("mod:a/first") && summary.contains("; #41 ") && summary.contains("mod:a/second")
+}
+
+test "world load errors in the game log end the wait with the cause" {
+    let gave_up: str = "[02:35:34] [Render thread/WARN]: Failed to load level data or datapacks, can't proceed with server load"
+    let errors: str = "[02:35:34] [Worker-Main-22/ERROR]: Registry loading errors:\r\n> Errors in registry minecraft:root:\r\n>> Errors in element minecraft:worldgen/placed_feature:\r\njava.lang.IllegalStateException: Unbound values in registry: [demo:patch]\r\n\tat net.minecraft.Demo.run(Demo.java:1)\r\n"
+    assert mc_driver_world_load_error("[02:35:34] [Render thread/INFO]: Loading world") == .None
+    // Errors alone do not end the wait, the game may still open the world.
+    assert mc_driver_world_load_error(errors) == .None
+    assert mc_driver_world_load_error("${errors}\r\n${gave_up}\r\n") == .Some("the game could not load the world: java.lang.IllegalStateException: Unbound values in registry: [demo:patch]")
+    assert mc_driver_world_load_error(gave_up) == .Some("the game could not load the world: Failed to load level data or datapacks")
 }
 
 test "cli_mc_driver_playtest_multi_clot_scenarios_ready_and_report" {
