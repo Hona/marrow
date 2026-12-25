@@ -1051,6 +1051,7 @@ public final class Mc264PlayerOps {
         } else {
             eq = Inventory.EQUIPMENT_SLOT_MAPPING.get(slot);
         }
+        ItemStack preDamage = adapter.runtime().hasPendingServerCommands() ? stack.copy() : null;
         if (eq != null) {
             stack.hurtAndBreak(amount, sp, eq);
         } else {
@@ -1062,6 +1063,11 @@ public final class Mc264PlayerOps {
         }
         ItemStack after = inv.getItem(slot);
         boolean broke = after == null || after.isEmpty();
+        if (preDamage != null && (broke
+            || after.getDamageValue() != preDamage.getDamageValue()
+            || after.getCount() != preDamage.getCount())) {
+            adapter.runtime().recordPreDamageSlotSnapshot(sp.getId(), slot, preDamage);
+        }
         if (broke) {
             inv.setItem(slot, ItemStack.EMPTY);
         } else {

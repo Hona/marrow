@@ -1334,7 +1334,8 @@ pub shareable service Ui {
     /// `(x, y)` on the next screen extraction pass when no slot lock or vanilla tooltip is active.
     fn tooltip_show_item(item_hash: u64, meta_id: u32, count: u32, x: i32, y: i32) -> bool
     /// Plays vanilla's floating totem-style item activation animation (`LocalPlayer.displayItemActivation`)
-    /// for `(item_hash, meta_id)` on the next client tick. Client-only.
+    /// and 30-tick `minecraft:totem_of_undying` client tracking emitter for `(item_hash, meta_id)` on the
+    /// next client tick. Client-only.
     fn display_item_activation(item_hash: u64, meta_id: u32) -> bool
     /// Returns the current `DebugScreenOverlay` visibility, chart flags, `reducedDebugInfo`,
     /// resolved `debugGuiScale`, and `reset_seq`, or `.None` when unavailable.

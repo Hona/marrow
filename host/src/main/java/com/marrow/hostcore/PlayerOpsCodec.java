@@ -104,6 +104,11 @@ public final class PlayerOpsCodec {
     /** Maximum UTF-8 byte length of an advancement ID or criterion name. */
     public static final int ADVANCEMENT_STR_MAX_BYTES = 256;
 
+    /** Inclusive start of {@link PlayerOpsCodec}'s reserved {@code CFG_HOST_SYNC_CALL} range (see {@link HostCallCodec}). */
+    public static final int PLAYER_SYNC_OP_BASE = 1;
+    /** Inclusive end of {@link PlayerOpsCodec}'s reserved {@code CFG_HOST_SYNC_CALL} range (see {@link HostCallCodec}). */
+    public static final int PLAYER_SYNC_OP_END = 49;
+
     /** Synchronous host upcall opcode: {@code ItemStack.hurtAndBreak}. */
     public static final int SYNC_OP_DAMAGE_PLAYER_ITEM = 1;
     /** Synchronous host upcall opcode: read a player's 27-slot Ender Chest. */
@@ -128,6 +133,11 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_BLOCK_SOUNDS = 11;
     /** Synchronous host upcall opcode: atomically split/take items from a live {@code ItemEntity}. */
     public static final int SYNC_OP_ENTITY_ITEM_TAKE = 12;
+
+    /** Returns {@code true} when {@code op} falls in {@link PlayerOpsCodec}'s reserved {@code 1..49} sync range. */
+    public static boolean isPlayerSyncOp(int op) {
+        return op >= PLAYER_SYNC_OP_BASE && op <= PLAYER_SYNC_OP_END;
+    }
 
     /** Exact request byte size of {@link #SYNC_OP_DAMAGE_PLAYER_ITEM}. */
     public static final int SYNC_DAMAGE_REQ_BYTES = 12;

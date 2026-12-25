@@ -3839,6 +3839,113 @@ public final class HostCoreRuntimeTest {
                     "i454: respawn restores mailbox word " + i);
             }
             checkEq(0, preGlCalls[0], "i454: death/respawn never trigger preGlDispatchHook");
+
+            // Re-entrant dispatchPlayerDeath inside CMD_EXEC (/kill) drains the death hook's own
+            // commands before returning (prior to vanilla dropAllDeathLoot), returns
+            // OUT_SUPPRESS_VANILLA_DROPS, keeps serverCmdScratch and the outer actor intact, and
+            // runs previously queued trailing commands afterwards in strict FIFO order.
+            final List<String> deathOrder = new ArrayList<>();
+            final String[] killScratchAfter = new String[1];
+            final int[] deathRc = new int[1];
+            final long[] deathActor = new long[1];
+            final long[] outerActorAfter = new long[1];
+            final long dyingEid = (1L << 32) | 42L;
+            be.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+            be.onDispatch = () -> {
+                long last = be.dispatchedHooks.get(be.dispatchedHooks.size() - 1);
+                if (last == (HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_PLAYER_DEATH)) {
+                    for (String dc : List.of("/clear-inv", "/clear-xp")) {
+                        byte[] db = dc.getBytes(StandardCharsets.UTF_8);
+                        byte[] drec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, db, 0, db.length);
+                        check(rt.rings().serverCmd.tryPush(drec, 0, drec.length), "death-drain: push " + dc);
+                    }
+                }
+            };
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_EXEC) {
+                        String cmd = new String(payload, offset, length, StandardCharsets.UTF_8);
+                        deathOrder.add(cmd);
+                        if ("/kill".equals(cmd)) {
+                            deathRc[0] = rt.dispatchPlayerDeath(dyingEid, 0, 0, 64, 0, dtHash, 0L, 0L, 0);
+                            deathOrder.add("dropAllDeathLoot");
+                            killScratchAfter[0] = new String(payload, offset, length, StandardCharsets.UTF_8);
+                            outerActorAfter[0] = rt.activeServerCommandActor();
+                        } else if ("/clear-inv".equals(cmd)) {
+                            deathActor[0] = rt.activeServerCommandActor();
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            for (String c : List.of("/kill", "/after1", "/after2")) {
+                byte[] cb = c.getBytes(StandardCharsets.UTF_8);
+                byte[] rec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, cb, 0, cb.length);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "death-drain: push " + c);
+            }
+            int outerDrained = rt.drainServerCommandsForActor(77L);
+            checkEq(3, outerDrained, "death-drain: outer loop ran /kill, /after1, /after2");
+            checkEq(HostAbi.OUT_SUPPRESS_VANILLA_DROPS, deathRc[0], "death-drain: returns OUT_SUPPRESS_VANILLA_DROPS");
+            check(List.of("/kill", "/clear-inv", "/clear-xp", "dropAllDeathLoot", "/after1", "/after2").equals(deathOrder),
+                "death-drain: death cmds run before dropAllDeathLoot and before deferred tail, got " + deathOrder);
+            checkEq("/kill", killScratchAfter[0], "death-drain: serverCmdScratch preserved");
+            checkEq(dyingEid, deathActor[0], "death-drain: death cmds bound to dying player actor");
+            checkEq(77L, outerActorAfter[0], "death-drain: outer actor restored");
+            checkEq(0L, rt.activeServerCommandActor(), "death-drain: actor cleared after drain");
+            be.nextDispatchRc = 0;
+
+            // Pre-damage slot snapshots preserve the tool state seen by CMD_DROP_BLOCK_LOOT records
+            // queued before a synchronous hurtAndBreak upcall without draining inside dispatch.
+            check(!rt.hasPendingServerCommands(), "snap: empty ring");
+            rt.recordPreDamageSlotSnapshot(42, 0, "ignored-when-empty");
+            final List<Object> seenTools = new ArrayList<>();
+            final List<Object> seenOther = new ArrayList<>();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_DROP_BLOCK_LOOT) {
+                        seenTools.add(rt.lookupPreDamageSlotSnapshot(42, 0));
+                        seenOther.add(rt.lookupPreDamageSlotSnapshot(42, 1));
+                        return true;
+                    }
+                    if (opcode == HostAbi.CMD_EXEC) {
+                        rt.invalidatePreDamageSlotSnapshot(42, 0);
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            byte[] lootPayload = new byte[HostAbi.CMD_DROP_BLOCK_LOOT_BYTES];
+            byte[] lootRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_DROP_BLOCK_LOOT, 0, lootPayload, 0, lootPayload.length);
+            check(rt.rings().serverCmd.tryPush(lootRec, 0, lootRec.length), "snap: push loot #1");
+            check(rt.hasPendingServerCommands(), "snap: pending after push");
+            rt.recordPreDamageSlotSnapshot(42, 0, "fortune-dur2");
+            rt.recordPreDamageSlotSnapshot(42, 0, "fortune-dur1-same-head");
+            check(rt.rings().serverCmd.tryPush(lootRec, 0, lootRec.length), "snap: push loot #2");
+            rt.recordPreDamageSlotSnapshot(42, 0, "fortune-dur1");
+            check(rt.rings().serverCmd.tryPush(lootRec, 0, lootRec.length), "snap: push loot #3");
+            checkEq(3, rt.drainServerCommands(), "snap: drain 3 loot cmds");
+            checkEq("fortune-dur2", String.valueOf(seenTools.get(0)), "snap: loot #1 sees earliest pre-damage tool");
+            checkEq("fortune-dur1", String.valueOf(seenTools.get(1)), "snap: loot #2 sees second pre-damage tool");
+            check(seenTools.get(2) == null, "snap: loot #3 queued after break sees live slot");
+            check(seenOther.get(0) == null && seenOther.get(1) == null, "snap: other slot unaffected");
+            check(rt.lookupPreDamageSlotSnapshot(42, 0) == null, "snap: cleared after drain");
+
+            // Invalidation when a queued slot write runs before a later queued loot roll.
+            seenTools.clear();
+            byte[] invBytes = "setslot".getBytes(StandardCharsets.UTF_8);
+            byte[] invRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, invBytes, 0, invBytes.length);
+            check(rt.rings().serverCmd.tryPush(lootRec, 0, lootRec.length), "snap-inv: push loot before");
+            check(rt.rings().serverCmd.tryPush(invRec, 0, invRec.length), "snap-inv: push setslot");
+            check(rt.rings().serverCmd.tryPush(lootRec, 0, lootRec.length), "snap-inv: push loot after");
+            rt.recordPreDamageSlotSnapshot(42, 0, "old-hoe");
+            checkEq(3, rt.drainServerCommands(), "snap-inv: drain 3");
+            checkEq("old-hoe", String.valueOf(seenTools.get(0)), "snap-inv: loot before setslot sees old-hoe");
+            check(seenTools.get(1) == null, "snap-inv: loot after setslot sees live slot");
+            rt.setServerCommandListener(null);
             be.onDispatch = null;
         } finally {
             rt.shutdown();

@@ -522,7 +522,14 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/damagesource/DamageSource;)V",
                 ENTITY_INSPECT, "onLivingDie",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/damagesource/DamageSource;)V",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            // Skip vanilla item/XP drops when onPlayerDeath set OUT_SUPPRESS_VANILLA_DROPS.
+            Hook.headVeto(
+                "dropAllDeathLoot",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;)V",
+                ADAPTER, "shouldSuppressDeathLoot",
+                "(Lnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS)
         )),
         // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
         Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
@@ -785,7 +792,14 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/damagesource/DamageSource;)V",
                 ADAPTER, "onPlayerDeath",
                 "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/damagesource/DamageSource;)V",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            // Always clear any latched OUT_SUPPRESS_VANILLA_DROPS entry when ServerPlayer.die exits.
+            Hook.exit(
+                "die",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)V",
+                ADAPTER, "onAfterPlayerDeath",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_SERVER_PLAYER_GAME_MODE, List.of(
             // Fire EV_BLOCK_BREAK before playerWillDestroy/removeBlock so OUT_CANCEL_EVENT vetoes

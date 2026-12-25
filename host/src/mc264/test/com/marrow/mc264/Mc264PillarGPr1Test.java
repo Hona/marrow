@@ -134,6 +134,15 @@ public final class Mc264PillarGPr1Test {
         checkEq(7, Mc264XpOps.computeClampedScoreDelta(Integer.MAX_VALUE - 7, 0L, 100), "score overflow clamp");
         checkEq(-5, Mc264XpOps.computeClampedScoreDelta(Integer.MIN_VALUE + 5, 100L, 0), "score underflow clamp");
         checkEq(-100, Mc264XpOps.computeClampedScoreDelta(100, 100L, 0), "score symmetric subtract");
+
+        // Vanilla PLAYER_LEVELUP milestone (first crossed multiple of 5).
+        checkEq(0, Mc264XpOps.firstLevelUpSoundMilestone(0, 4), "0->4 no milestone");
+        checkEq(5, Mc264XpOps.firstLevelUpSoundMilestone(0, 5), "0->5 milestone 5");
+        checkEq(5, Mc264XpOps.firstLevelUpSoundMilestone(3, 12), "3->12 first milestone 5");
+        checkEq(10, Mc264XpOps.firstLevelUpSoundMilestone(5, 10), "5->10 milestone 10");
+        checkEq(0, Mc264XpOps.firstLevelUpSoundMilestone(5, 9), "5->9 no milestone");
+        checkEq(0, Mc264XpOps.firstLevelUpSoundMilestone(10, 5), "10->5 level drop no milestone");
+        checkEq(5, Mc264XpOps.firstLevelUpSoundMilestone(-3, 6), "-3->6 clamps base to 0");
     }
 
     private static void testBarWidthMath() {

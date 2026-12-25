@@ -161,7 +161,9 @@ pub const CFG_RENDERED_SECTIONS_REGION: str = "marrow.rendered_sections_region"
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
 
 /// Host-only config key carrying the unsigned decimal C-ABI function pointer address of the
-/// synchronous server-thread FFM upcall (`0` or empty clears it; never stored in `b.config`).
+/// synchronous FFM upcall (`0` or empty clears it; never stored in `b.config`).
+/// Reserved internal opcode ranges (mirroring `HostCallCodec.java`, checked by `SyncOpRegistryTest`):
+/// `1..49` player/entity ops, `50..99` published containers, `100..199` block/port/BE ops, `200..299` debug screen.
 pub const CFG_HOST_SYNC_CALL: str = "marrow.host_sync_call"
 
 /// Config key carrying the unsigned decimal server world seed for `Core.rng_seed()`

@@ -17,8 +17,16 @@ import java.util.Map;
 public final class HostCallCodec {
     private HostCallCodec() {}
 
-    // --- Synchronous FFM host_call opcodes (Blood -> Java on active dispatch thread) ---
+    // --- Canonical CFG_HOST_SYNC_CALL (marrow.host_sync_call) reserved opcode ranges ---
+    // Internal runtime (marrow.dll) <-> host (marrow-agent-core.jar) IDs, NOT mod-facing OP_*.
+    // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
+    //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect/sounds/item take)
+    //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops; 114..199 reserved)
+    //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
+    //   300+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
+    public static final int HC_BLOCK_OPS_END = 199;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;
     public static final int HC_PLACE_BLOCK_AS = 102;
     public static final int HC_BLOCK_TOOL_CHECK = 103;
@@ -32,6 +40,11 @@ public final class HostCallCodec {
     public static final int HC_STORAGE_TRANSFER_EX = 111;
     public static final int HC_REDSTONE_SET_SIDED = 112;
     public static final int HC_MOD_ITEM_PORT_MARK = 113;
+
+    /** Returns {@code true} when {@code op} falls in the {@code 100..199} {@link HostCallCodec} range. */
+    public static boolean isHostCallOp(int op) {
+        return op >= HC_BLOCK_OPS_BASE && op <= HC_BLOCK_OPS_END;
+    }
 
     // --- ContainerInfo flags & storage_transfer_ex sentinel ---
     public static final int CONTAINER_FLAG_HAS_LOOT_TABLE = 1 << 0;

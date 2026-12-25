@@ -4,20 +4,22 @@ namespace runtime
 // ops 58..61: `comparator_set`, `container_publish_slot`, `container_unpublish`,
 // and `container_drain_deltas`.
 
+// Reserved CFG_HOST_SYNC_CALL range 50..99 (canonical table in HostCallCodec.java and state.blood).
+
 /// Synchronous host upcall opcode: publish or CAS-update one exposed container slot.
-pub const SYNC_OP_CONTAINER_PUBLISH_SLOT: u32 = 7u32
+pub const SYNC_OP_CONTAINER_PUBLISH_SLOT: u32 = 50u32
 
 /// Synchronous host upcall opcode: unpublish one slot or an entire position.
-pub const SYNC_OP_CONTAINER_UNPUBLISH: u32 = 8u32
+pub const SYNC_OP_CONTAINER_UNPUBLISH: u32 = 51u32
 
 /// Synchronous host upcall opcode: drain ordered pending hopper/dropper deltas for one owner.
-pub const SYNC_OP_CONTAINER_DRAIN_DELTAS: u32 = 9u32
+pub const SYNC_OP_CONTAINER_DRAIN_DELTAS: u32 = 52u32
 
 /// Synchronous host upcall opcode: suspend/remove active slots for one unloaded owner.
-pub const SYNC_OP_CONTAINER_UNLOAD_OWNER: u32 = 10u32
+pub const SYNC_OP_CONTAINER_UNLOAD_OWNER: u32 = 53u32
 
 /// Synchronous host upcall opcode: suspend/remove all active slots while retaining deltas.
-pub const SYNC_OP_CONTAINER_UNLOAD_ALL: u32 = 11u32
+pub const SYNC_OP_CONTAINER_UNLOAD_ALL: u32 = 54u32
 
 priv const SYNC_CONTAINER_PUBLISH_REQ_BYTES: u64 = 72u64
 priv const SYNC_CONTAINER_UNPUBLISH_REQ_BYTES: u64 = 28u64

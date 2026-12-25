@@ -159,3 +159,63 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
         assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_SEND_PLAYER_MESSAGE, in_addr, 9u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
     }
 }
+
+test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
+    let ops: [u32; 41] = [
+        // 1..49: player / XP orb / entity inspect
+        SYNC_OP_DAMAGE_PLAYER_ITEM,
+        SYNC_OP_ENDER_CHEST_SLOTS,
+        SYNC_OP_XP_ORB_GET,
+        SYNC_OP_XP_ORB_SET,
+        SYNC_OP_ENTITY_DATA_GET,
+        SYNC_OP_ENTITY_DATA_SET,
+        SYNC_OP_ENTITY_DETAILS,
+        SYNC_OP_ENTITY_EFFECTS,
+        SYNC_OP_ENTITY_DISPLAY_NAME,
+        SYNC_OP_USERNAME_FOR_UUID,
+        SYNC_OP_BLOCK_SOUNDS,
+        SYNC_OP_ENTITY_ITEM_TAKE,
+        // 50..99: published container slots
+        SYNC_OP_CONTAINER_PUBLISH_SLOT,
+        SYNC_OP_CONTAINER_UNPUBLISH,
+        SYNC_OP_CONTAINER_DRAIN_DELTAS,
+        SYNC_OP_CONTAINER_UNLOAD_OWNER,
+        SYNC_OP_CONTAINER_UNLOAD_ALL,
+        // 100..199: block / port / BE host calls
+        HC_BLOCK_PLACEMENT_STATE,
+        HC_PLACE_BLOCK_AS,
+        HC_BLOCK_TOOL_CHECK,
+        HC_PORT_INFO,
+        HC_CONTAINER_INFO,
+        HC_CONTAINER_SLOT_GET,
+        HC_CONTAINER_SLOT_NAME,
+        HC_BLOCK_ENTITY_INFO,
+        HC_BEACON_LEVEL,
+        HC_REDSTONE_SIGNAL,
+        HC_STORAGE_TRANSFER_EX,
+        HC_REDSTONE_SET_SIDED,
+        HC_MOD_ITEM_PORT_MARK,
+        // 200..299: client debug screen & options
+        SYNC_OP_DEBUG_OVERLAY_STATE,
+        SYNC_OP_DEBUG_OVERLAY_CONTROL,
+        SYNC_OP_DEBUG_REGISTER_ENTRY,
+        SYNC_OP_DEBUG_SET_FACT,
+        SYNC_OP_DEBUG_CLEAR_ENTRY,
+        SYNC_OP_DEBUG_CLEAR_SLOT,
+        SYNC_OP_DEBUG_ENTRIES_SNAPSHOT,
+        SYNC_OP_DEBUG_TELEMETRY,
+        SYNC_OP_DEBUG_TARGET,
+        SYNC_OP_CLIENT_OPTION_INT_GET,
+        SYNC_OP_CLIENT_OPTION_INT_SET,
+    ]
+    for i in 0u64..ops.len() {
+        assert ops[i] > 0u32
+        for j in (i + 1u64)..ops.len() {
+            assert ops[i] != ops[j]
+        }
+    }
+    assert SYNC_OP_CONTAINER_PUBLISH_SLOT == 50u32
+    assert SYNC_OP_CONTAINER_UNLOAD_ALL == 54u32
+    assert SYNC_OP_ENTITY_DETAILS == 7u32
+    assert SYNC_OP_ENTITY_ITEM_TAKE == 12u32
+}

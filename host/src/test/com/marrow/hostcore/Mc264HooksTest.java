@@ -3724,6 +3724,7 @@ public final class Mc264HooksTest {
                 cb.withField("lastDeathPlayer", cdSp, pubStatic);
                 cb.withField("lastDeathSource", cdDs, pubStatic);
                 cb.withField("deathSawPriorDie", ConstantDescs.CD_boolean, pubStatic);
+                cb.withField("lastAfterDeathPlayer", cdSp, pubStatic);
                 cb.withField("lastRespawnNew", cdSp, pubStatic);
                 cb.withField("lastRespawnOld", cdSp, pubStatic);
                 cb.withField("lastRespawnKeep", ConstantDescs.CD_boolean, pubStatic);
@@ -3745,6 +3746,9 @@ public final class Mc264HooksTest {
                         c.aload(1).putstatic(cdAd, "lastDeathSource", cdDs);
                         c.return_();
                     });
+                cb.withMethodBody("onAfterPlayerDeath",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, cdSp), pubStatic, c ->
+                        c.aload(0).putstatic(cdAd, "lastAfterDeathPlayer", cdSp).return_());
                 cb.withMethodBody("onPlayerRespawn",
                     MethodTypeDesc.of(cdSp, cdSp, cdSp, ConstantDescs.CD_boolean), pubStatic, c -> {
                         c.aload(0).putstatic(cdAd, "lastRespawnNew", cdSp);
@@ -3809,6 +3813,8 @@ public final class Mc264HooksTest {
                     && adCls.getField("lastDeathPlayer").get(null) == rider
                     && adCls.getField("lastDeathSource").get(null) == dsInst,
                 "synthetic ServerPlayer.die invokes onPlayerDeath(player, source) after onServerPlayerDie");
+            check(adCls.getField("lastAfterDeathPlayer").get(null) == rider,
+                "synthetic ServerPlayer.die invokes onAfterPlayerDeath(player) on exit");
 
             // Synthetic PlayerList.respawn verifies tailFilterReturn passes (newPlayer, oldPlayer, keepEverything).
             ClassDesc cdRr = ClassDesc.ofInternalName("net/minecraft/world/entity/Entity$RemovalReason");
@@ -7036,6 +7042,16 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.HEAD
                 && hook.targetName().equals("onPlayerDeath")),
             "server hooks ServerPlayer.die head with onPlayerDeath");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("die")
+                && hook.point() == ClassFileHooker.Point.FINALLY
+                && hook.targetName().equals("onAfterPlayerDeath")),
+            "server hooks ServerPlayer.die exit (FINALLY) with onAfterPlayerDeath");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_LIVING_ENTITY, true).stream().anyMatch(hook ->
+            hook.methodName().equals("dropAllDeathLoot")
+                && hook.point() == ClassFileHooker.Point.HEAD_VETO
+                && hook.targetName().equals("shouldSuppressDeathLoot")),
+            "server hooks LivingEntity.dropAllDeathLoot headVeto with shouldSuppressDeathLoot");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_PLAYER_LIST, true).stream().anyMatch(hook ->
             hook.methodName().equals("respawn")
                 && hook.point() == ClassFileHooker.Point.TAIL_FILTER_RETURN
@@ -7529,6 +7545,10 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/damagesource/DamageSource;)V")
                                 .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingDie"),
                             "patched 26.4.1 LivingEntity.die calls onLivingDie");
+                        check(methodInvokes(patched, "dropAllDeathLoot",
+                                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".shouldSuppressDeathLoot"),
+                            "patched 26.4.1 LivingEntity.dropAllDeathLoot calls shouldSuppressDeathLoot");
                     } else if (Mc264Hooks.CLS_PLAYER.equals(internal)) {
                         Set<String> atkInv = methodInvokes(patched, "attack", "(Lnet/minecraft/world/entity/Entity;)V");
                         check(atkInv.contains(Mc264Hooks.ADAPTER + ".onPlayerAttackBegin")
@@ -7546,8 +7566,9 @@ public final class Mc264HooksTest {
                         Set<String> dieInv = methodInvokes(patched, "die",
                             "(Lnet/minecraft/world/damagesource/DamageSource;)V");
                         check(dieInv.contains(Mc264Hooks.ADAPTER + ".onServerPlayerDie")
-                                && dieInv.contains(Mc264Hooks.ADAPTER + ".onPlayerDeath"),
-                            "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie and onPlayerDeath");
+                                && dieInv.contains(Mc264Hooks.ADAPTER + ".onPlayerDeath")
+                                && dieInv.contains(Mc264Hooks.ADAPTER + ".onAfterPlayerDeath"),
+                            "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie, onPlayerDeath, and onAfterPlayerDeath");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "destroyBlock", "(Lnet/minecraft/core/BlockPos;)Z");
                         check(inv.contains(Mc264Hooks.ADAPTER + ".onBeforeDestroyBlock")

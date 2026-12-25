@@ -213,11 +213,17 @@ public final class Mc264EntityInspect {
         if (len != ServerEventCodec.LIVING_DEATH_EVENT_BYTES) {
             return 0;
         }
+        boolean isDeath = kind == ServerEventCodec.LIVING_DEATH_EV_DEATH;
+        long preHead = isDeath ? runtime.serverCmdHead() : 0L;
         int out = runtime.dispatchServerEvent(
             HostAbi.HOOK_LIVING_DEATH, ServerEventCodec.KIND_LIVING_DEATH, deathScratch, len, dim,
             entity.getBlockX(), entity.getBlockY(), entity.getBlockZ()
         );
-        runtime.drainServerCommandsForActor(eid);
+        if (isDeath) {
+            runtime.drainDeathCommandsForActor(eid, preHead);
+        } else {
+            runtime.drainServerCommandsForActor(eid);
+        }
         return out;
     }
 
@@ -254,11 +260,11 @@ public final class Mc264EntityInspect {
     }
 
     /** Called from {@link Mc264Adapter#onPlayerDeath} before {@code dropAllDeathLoot}. */
-    static void onServerPlayerDeath(Mc264Adapter ad, ServerPlayer player, DamageSource source) {
+    static int onServerPlayerDeath(Mc264Adapter ad, ServerPlayer player, DamageSource source) {
         if ((ad.runtime().activeHooksMask() & HostAbi.HOOK_LIVING_DEATH) == 0L) {
-            return;
+            return 0;
         }
-        ad.entityInspect().dispatchDeathEvent(
+        return ad.entityInspect().dispatchDeathEvent(
             ad, ServerEventCodec.LIVING_DEATH_EV_DEATH, player, source, 0, 0, 0
         );
     }

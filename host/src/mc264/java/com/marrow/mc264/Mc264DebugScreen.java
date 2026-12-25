@@ -272,7 +272,7 @@ public final class Mc264DebugScreen {
         return outFlags > 0 && (outFlags & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
-    // ---- Synchronous host upcall dispatcher (CFG_HOST_SYNC_CALL ops 100..110) ----
+    // ---- Synchronous host upcall dispatcher (CFG_HOST_SYNC_CALL ops 200..210) ----
 
     /** Handles client-only debug-screen sync calls (no client types in signature for dedicated-server safety). */
     static int handleSyncCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
