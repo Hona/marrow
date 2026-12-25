@@ -828,6 +828,8 @@ pub struct HostBridge {
     pub mod_held_union: u32
     /// Last effective mod hold mask pushed to the host via `wire.CMD_INPUT_WRITE`.
     pub last_sent_hold_mask: u32
+    /// Input of the agent's `bot.BotController`, sent together with the mods' input.
+    pub bot_input: wire.InputWriteCmd
     /// Active modifier key bitmask (`marrow.MOD_*`).
     pub key_mods: u8
     /// Unicode scalar values typed during the current frame.
@@ -1752,6 +1754,8 @@ pub struct RuntimeCore {
     pub bot_driving: bool
     /// Hotbar key code currently held by `bot.BotController`, or `0` when none.
     pub bot_hotbar_key: u32
+    /// Held actions, clicks and turn of `bot.BotController` for the host.
+    pub bot_input: wire.InputWriteCmd
     /// Previous tick `HF_TARGET_BLOCK_ID` for falling-edge dig completion detection.
     pub prev_target_block_id: u32
     /// Monotonic nanosecond timestamp captured at `HOOK_FRAME_BEGIN` (`0` when unset).
@@ -1975,6 +1979,7 @@ pub fn HostBridge.new() -> HostBridge {
         mod_turn_dpitch: Vec.filled<f32>(MAX_MOD_SLOTS.to_u64(), 0.0f32),
         mod_held_union: 0u32,
         last_sent_hold_mask: 0u32,
+        bot_input: NO_INPUT,
         key_mods: 0u8,
         typed_chars: Vec.new<u32>(),
         gl_ready: false,
@@ -2878,7 +2883,10 @@ pub fn rt_input_write_turn(mut b: HostBridge, slot: u32, dyaw: f32, dpitch: f32)
     true
 }
 
-/// Flushes effective mod-held logical actions, queued one-shot clicks, and accumulated view turn
+/// No held action, click or turn.
+pub const NO_INPUT: wire.InputWriteCmd = wire.InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }
+
+/// Flushes effective mod-held and bot-held logical actions, queued one-shot clicks, and accumulated view turn
 /// deltas as a single `16 B` `wire.CMD_INPUT_WRITE` on the client command ring when dirty.
 ///
 /// Suppresses holds and drops queued clicks/turns while a GUI screen is open so movement never
@@ -2889,10 +2897,11 @@ pub fn rt_flush_pending_input_write(mut b: HostBridge) -> bool needs { sys.SysC 
     // Screen button presses apply while a vanilla screen is open, so flush them separately.
     let presses_ok: bool = rt_flush_screen_presses(mut b)
     let screen_blocked: bool = b.screen_open || rt_bridge_has_marrow_screen(b)
-    let eff_hold: u32 = if screen_blocked { 0u32 } else { b.mod_held_union & wire.ACTION_VALID_MASK }
-    let click_mask: u32 = 0u32
-    let dyaw: f32 = 0.0f32
-    let dpitch: f32 = 0.0f32
+    if screen_blocked { b.bot_input = NO_INPUT }
+    let eff_hold: u32 = if screen_blocked { 0u32 } else { (b.mod_held_union | b.bot_input.hold_mask) & wire.ACTION_VALID_MASK }
+    let click_mask: u32 = b.bot_input.click_mask
+    let dyaw: f32 = b.bot_input.delta_yaw
+    let dpitch: f32 = b.bot_input.delta_pitch
     let n: u64 = MAX_MOD_SLOTS.to_u64()
     let i: u64 = 0u64
     if screen_blocked {
@@ -2942,6 +2951,7 @@ pub fn rt_flush_pending_input_write(mut b: HostBridge) -> bool needs { sys.SysC 
         return false
     }
     b.last_sent_hold_mask = eff_hold
+    b.bot_input = wire.InputWriteCmd { hold_mask: b.bot_input.hold_mask, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }
     if !screen_blocked {
         let j: u64 = 0u64
         while j < n {
@@ -3179,6 +3189,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         client_tick: 0u64,
         bot_driving: false,
         bot_hotbar_key: 0u32,
+        bot_input: NO_INPUT,
         prev_target_block_id: 0u32,
         frame_begin_ns: 0u64,
         world_mirror: world_mirror.WorldMirror.new(),
