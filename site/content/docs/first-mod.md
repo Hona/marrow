@@ -228,7 +228,7 @@ The hash input is the full packed path `assets/<mod_id>/...`, not a bare file na
 
 ## 6. Capture a screenshot headlessly {#capture}
 
-Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `coords` node appears in `/tree`, and capture the final frame. See [Headless scripting, video & MCP](agents.md) for all drive verbs and [Live reload on save](hot-reload.md) for `marrow dev`.
+Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `coords` node appears in `/tree`, and capture the final frame. See [Headless scripting, video & MCP](agents.md) for all drive verbs, [Live reload on save](hot-reload.md) for `marrow dev`, and [Licenses and publishing](sharing-and-kits.md#licenses) when you are ready to pack and submit your mod.
 
 ![Coordinates HUD panel (top-left)](/media/docs/first-mod-coords-hud.webp)
 
