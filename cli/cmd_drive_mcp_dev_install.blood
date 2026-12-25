@@ -1447,6 +1447,7 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     let log_seq: u64 = 0u64
     let last_fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
     let last_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+    let asset_sync: DevAssetSync = dev_asset_sync_new(last_res)
     let outcome: DevRebuildOutcome = dev_rebuild_once(
         mod_dir,
         sdk_dir,
@@ -1493,6 +1494,7 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             max_debounce_ms.to_u32(),
         )
         let did_work: bool = false
+        let synced_assets: bool = false
         if should_scan {
             let fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
             if fp != last_fp {
@@ -1520,13 +1522,21 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                 last_res = move settled
                 if !dev_resource_diff_is_empty(final_diff) {
                     did_work = true
-                    let _ = dev_handle_resource_diff(final_diff, game_dir, as_json)
+                    synced_assets = dev_asset_sync_on_change(mut asset_sync, last_res, final_diff, game_dir, as_json)
                 }
             }
         }
-        if !did_work && watched_mods.len() > 0u64 {
-            if load_control(game_dir) is .Ok { value: ci } {
-                dev_poll_traps(ci, mut log_seq, watched_mods, as_json)
+        let want_assets: bool = !synced_assets && dev_asset_sync_needs_poll(asset_sync)
+        let want_traps: bool = !did_work && watched_mods.len() > 0u64
+        if want_assets || want_traps {
+            let ctrl_res: Result<DevLoadedControl, str> = dev_load_control_session(game_dir)
+            if want_assets {
+                dev_asset_sync_poll_loaded(mut asset_sync, ctrl_res, game_dir, as_json)
+            }
+            if want_traps {
+                if ctrl_res is .Ok { value: loaded } {
+                    dev_poll_traps(loaded.info, mut log_seq, watched_mods, as_json)
+                }
             }
         }
     }
