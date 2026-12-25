@@ -1,0 +1,165 @@
+namespace marrow
+
+// Tests for `sim_set_entity_flags` and `sim_add_entity` on `SimHost` (#450).
+
+@budget(max_heap_allocs: 0)
+priv fn se450_flags_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    eid: ai.EntityId,
+    mask: u32,
+) -> bool {
+    sim_set_entity_flags(s, eid, mask)
+    provide { SimHost(s) } {
+        let .Some(info) = WorldRead.entity_get(eid) else {
+            return false
+        }
+        info.flags == mask
+    }
+}
+
+test "issue_450_sim_set_entity_flags_round_trip_and_lifecycle" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let pos: Vec3d = Vec3d { x: 2.0f64, y: 64.0f64, z: -3.0f64 }
+    let zombie: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    let wolf: ai.EntityId = sim_add_entity(s, "minecraft:wolf", 0i32, pos, 0.3f32, 0.85f32, 8.0f32)
+    assert !ai.EntityId.is_null(zombie) && !ai.EntityId.is_null(wolf)
+
+    // Default flags start at 0.
+    provide { SimHost(s) } {
+        let .Some(zi) = WorldRead.entity_get(zombie) else { assert false; return }
+        let .Some(wi) = WorldRead.entity_get(wolf) else { assert false; return }
+        assert zi.flags == 0u32 && wi.flags == 0u32
+    }
+
+    // Hostile, tamed, sneaking, hurt, and dead combinations work with zero heap allocation.
+    let hostile_mask: u32 = ENTITY_FLAG_HOSTILE | ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE
+    assert se450_flags_zero_alloc(s, zombie, hostile_mask)
+    let tamed_mask: u32 = ENTITY_FLAG_TAMED | ENTITY_FLAG_SNEAKING
+    assert se450_flags_zero_alloc(s, wolf, tamed_mask)
+
+    // Overwriting replaces the full bitmask without affecting sibling entities.
+    let dead_mask: u32 = ENTITY_FLAG_HOSTILE | ENTITY_FLAG_HURT | ENTITY_FLAG_DEAD
+    sim_set_entity_flags(s, zombie, dead_mask)
+    provide { SimHost(s) } {
+        let .Some(zi) = WorldRead.entity_get(zombie) else { assert false; return }
+        let .Some(wi) = WorldRead.entity_get(wolf) else { assert false; return }
+        assert zi.flags == dead_mask
+        assert (zi.flags & ENTITY_FLAG_ON_FIRE) == 0u32
+        assert wi.flags == tamed_mask
+    }
+
+    // Null and unknown handles are ignored safely.
+    let unknown: ai.EntityId = ai.EntityId.from_parts(999u32, 42u32)
+    sim_set_entity_flags(s, ai.ENTITY_NULL, ENTITY_FLAG_HOSTILE)
+    sim_set_entity_flags(s, unknown, ENTITY_FLAG_HOSTILE)
+
+    // Clearing with 0 resets flags.
+    sim_set_entity_flags(s, wolf, 0u32)
+    provide { SimHost(s) } {
+        let .Some(wi) = WorldRead.entity_get(wolf) else { assert false; return }
+        assert wi.flags == 0u32
+        assert WorldRead.entity_get(unknown) is .None
+    }
+
+    // Despawning and reusing the slot resets flags to 0 and ignores stale handles.
+    let z_idx: u32 = ai.EntityId.index(zombie)
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_despawn(zombie)
+        assert WorldRead.entity_get(zombie) is .None
+    }
+    let cow: ai.EntityId = sim_add_entity(s, "minecraft:cow", 0i32, pos, 0.45f32, 1.4f32, 10.0f32)
+    assert ai.EntityId.index(cow) == z_idx && cow != zombie
+    sim_set_entity_flags(s, zombie, ENTITY_FLAG_DEAD)
+    provide { SimHost(s) } {
+        let .Some(ci) = WorldRead.entity_get(cow) else { assert false; return }
+        assert ci.flags == 0u32
+        assert ci.type_hash == prim.id_hash_full("minecraft:cow")
+    }
+}
+
+test "issue_450_sim_add_entity_registers_and_reuses_canonical_types" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let tbl: u8 = content.TBL_ENTITY.to_u8()
+    let creeper_h: u64 = prim.id_hash_full("minecraft:creeper")
+    let reserved_h: u64 = prim.id_hash_full("demo:reserved_auto_base")
+    let zombie_h: u64 = prim.id_hash_full("minecraft:zombie")
+    let wisp_h: u64 = prim.id_hash_full("ember:cinder_wisp")
+
+    // Pre-register one normal ID and one occupying the start of the auto-assigned range.
+    sim_register_def(s, tbl, creeper_h, 404u32)
+    sim_register_def(s, tbl, reserved_h, SIM_AUTO_ENTITY_DEF_BASE)
+
+    let p1: Vec3d = Vec3d { x: 1.0f64, y: 70.0f64, z: -2.0f64 }
+    let p2: Vec3d = Vec3d { x: 3.0f64, y: 70.0f64, z: -2.0f64 }
+    let c: ai.EntityId = sim_add_entity(s, "minecraft:creeper", -1i32, p1, 0.3f32, 1.7f32, 20.0f32)
+    let z1: ai.EntityId = sim_add_entity(s, "minecraft:zombie", -1i32, p1, 0.5f32, 2.0f32, 20.0f32)
+    let z2: ai.EntityId = sim_add_entity(s, "zombie", -1i32, p2, 0.5f32, 2.0f32, 20.0f32)
+    let w: ai.EntityId = sim_add_entity(s, "ember:cinder_wisp", -1i32, p2, 0.25f32, 0.5f32, 0.0f32)
+    assert !ai.EntityId.is_null(c) && !ai.EntityId.is_null(z1) && !ai.EntityId.is_null(z2) && !ai.EntityId.is_null(w)
+
+    provide { SimHost(s) } {
+        // Pre-registered def_id is reused.
+        assert Data.find_def_id(tbl, creeper_h) == .Some(404u32)
+        assert entity_type(c) == .Some(creeper_h)
+
+        // Auto-assigned IDs skip the occupied base slot and stay distinct.
+        let .Some(z_def) = Data.find_def_id(tbl, zombie_h) else { assert false; return }
+        let .Some(w_def) = Data.find_def_id(tbl, wisp_h) else { assert false; return }
+        assert z_def == SIM_AUTO_ENTITY_DEF_BASE + 1u32
+        assert w_def == SIM_AUTO_ENTITY_DEF_BASE + 2u32
+        assert Data.canonical_hash(tbl, SIM_AUTO_ENTITY_DEF_BASE) == .Some(reserved_h)
+        assert Data.canonical_hash(tbl, z_def) == .Some(zombie_h)
+        assert Data.canonical_hash(tbl, w_def) == .Some(wisp_h)
+
+        // Bounds, dimension, health, and bare-name normalization match.
+        let .Some(zi) = WorldRead.entity_get(z1) else { assert false; return }
+        assert zi.type_hash == zombie_h && zi.dim == -1i32 && zi.health == 20.0f32
+        assert zi.bb_min.x == 0.5f64 && zi.bb_max.x == 1.5f64
+        assert zi.bb_min.y == 70.0f64 && zi.bb_max.y == 72.0f64
+        assert entity_type(z2) == .Some(zombie_h)
+        assert entity_health(w) == .Some(0.0f32)
+
+        // Small unregistered def_ids passed to WorldWrite.spawn_entity do not collide.
+        let plain: ai.EntityId = WorldWrite.spawn_entity(1u32, -1i32, p1, 0.3f32, 1.0f32, 5.0f32)
+        assert entity_type(plain) == .Some(0u64)
+
+        // Visible to entity_query_box.
+        let hits: [ai.EntityId; 8] = [ai.ENTITY_NULL; 8]
+        let n: u32 = WorldRead.entity_query_box(
+            -1i32,
+            Vec3d { x: 0.0f64, y: 69.0f64, z: -3.0f64 },
+            Vec3d { x: 4.0f64, y: 73.0f64, z: -1.0f64 },
+            mut hits,
+        )
+        assert n == 5u32
+    }
+
+    // Both zombie spawns share the exact same def_id.
+    let same_def: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let i1: u64 = ai.EntityId.index(z1).to_u64()
+        let i2: u64 = ai.EntityId.index(z2).to_u64()
+        st.entities.def_id[i1] == st.entities.def_id[i2]
+    })
+    assert same_def
+
+    // Invalid names and non-finite positions return ENTITY_NULL without registering a def.
+    let before_n: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.canonical_hashes.len()
+    })
+    let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf64: f64 = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    assert ai.EntityId.is_null(sim_add_entity(s, "", 0i32, p1, 0.3f32, 1.0f32, 10.0f32))
+    assert ai.EntityId.is_null(sim_add_entity(s, "minecraft:", 0i32, p1, 0.3f32, 1.0f32, 10.0f32))
+    assert ai.EntityId.is_null(sim_add_entity(s, ":", 0i32, p1, 0.3f32, 1.0f32, 10.0f32))
+    assert ai.EntityId.is_null(sim_add_entity(s, "minecraft:ghast", 0i32, Vec3d { x: nan64, y: 64.0f64, z: 0.0f64 }, 2.0f32, 4.0f32, 10.0f32))
+    assert ai.EntityId.is_null(sim_add_entity(s, "minecraft:ghast", 0i32, Vec3d { x: 0.0f64, y: inf64, z: 0.0f64 }, 2.0f32, 4.0f32, 10.0f32))
+    assert ai.EntityId.is_null(sim_add_entity(s, "minecraft:ghast", 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: -inf64 }, 2.0f32, 4.0f32, 10.0f32))
+    let after_n: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.canonical_hashes.len()
+    })
+    assert after_n == before_n
+}

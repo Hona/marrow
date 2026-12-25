@@ -19,6 +19,8 @@ priv const SIM_RAY_MAX_ORIGIN: f64 = 1.0e9f64
 priv const SIM_RAY_INF: f64 = 1.0e30f64
 priv const SIM_MAT_LUT_CAP: u64 = 4095u64
 priv const SIM_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
+priv const SIM_AUTO_ENTITY_DEF_BASE: u32 = 0x0F00_0000u32
+priv const SIM_AUTO_ENTITY_DEF_MAX: u32 = 0x0FFF_FFFFu32
 priv const SIM_I32_MAX_I64: i64 = 2147483647i64
 priv const SIM_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
 priv const SIM_CARRIED_SLOT: u16 = 41u16
@@ -5135,6 +5137,92 @@ priv fn sim_entity_extras_is_empty(ex: SimEntityExtras) -> bool {
         && ex.off_details is .None
 }
 
+priv fn sim_alloc_entity_def_id_locked(st: SimState, type_hash: u64) -> Option<(u32, bool)> {
+    let tbl: u8 = content.TBL_ENTITY.to_u8()
+    if st.def_ids.lookup(def_lookup_key(tbl, type_hash)) is .Some(existing) {
+        if st.canonical_hashes.lookup(def_hash_key(tbl, existing)) == .Some(type_hash) {
+            return .Some((existing, false))
+        }
+    }
+    if content.find_index(st.content_pack.view_of(), tbl.to_u64(), type_hash) is .Some(existing) {
+        match st.canonical_hashes.lookup(def_hash_key(tbl, existing)) {
+            .None => { return .Some((existing, true)) },
+            .Some(h) if h == type_hash => { return .Some((existing, true)) },
+            .Some(_) => {},
+        }
+    }
+    let cand: u32 = SIM_AUTO_ENTITY_DEF_BASE
+    while cand <= SIM_AUTO_ENTITY_DEF_MAX {
+        if !st.canonical_hashes.contains(def_hash_key(tbl, cand)) {
+            return .Some((cand, true))
+        }
+        cand += 1u32
+    }
+    let low: u32 = 1u32
+    while low < SIM_AUTO_ENTITY_DEF_BASE {
+        if !st.canonical_hashes.contains(def_hash_key(tbl, low)) {
+            return .Some((low, true))
+        }
+        low += 1u32
+    }
+    .None
+}
+
+/// Spawns a simulated entity in `SimState.entities` by its canonical type identifier (for example
+/// `"minecraft:zombie"` or `"ember:cinder_wisp"`) and returns its `ai.EntityId`.
+///
+/// Bare names without `:` normalize to `"minecraft:<path>"` via `content.canonical_parse_hash`.
+/// Reuses an existing `content.TBL_ENTITY` definition ID registered via `sim_register_def` or
+/// present in `SimState.content_pack`; otherwise assigns an unused synthetic ID (starting at
+/// `0x0F00_0000`, away from `0` and small test IDs) and registers it in both `def_ids` and
+/// `canonical_hashes` so `WorldRead.entity_get`, `entity_type`, `Data.find_def_id`, and
+/// `Data.canonical_hash` all agree. Returns `ai.ENTITY_NULL` without registering anything when
+/// `type_id` is empty or has an empty path after `:`, or when any coordinate of `pos` is
+/// non-finite.
+pub fn sim_add_entity(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    type_id: str,
+    dim: i32,
+    pos: Vec3d,
+    half_w: f32,
+    height: f32,
+    max_hp: f32,
+) -> ai.EntityId {
+    let type_hash: u64 = content.canonical_parse_hash(type_id)
+    if type_hash == 0u64
+        || !std.f64.is_finite(pos.x)
+        || !std.f64.is_finite(pos.y)
+        || !std.f64.is_finite(pos.z)
+    {
+        return ai.ENTITY_NULL
+    }
+    std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+        let .Some((def_id, needs_reg)) = sim_alloc_entity_def_id_locked(st, type_hash) else {
+            return ai.ENTITY_NULL
+        }
+        let eid: ai.EntityId = ai.EntityWorld.spawn(
+            mut st.entities,
+            def_id,
+            dim,
+            pos.x,
+            pos.y,
+            pos.z,
+            half_w,
+            height,
+            max_hp,
+        )
+        if ai.EntityId.is_null(eid) {
+            return ai.ENTITY_NULL
+        }
+        if needs_reg {
+            let tbl: u8 = content.TBL_ENTITY.to_u8()
+            st.def_ids.insert(def_lookup_key(tbl, type_hash), def_id)
+            st.canonical_hashes.insert(def_hash_key(tbl, def_id), type_hash)
+        }
+        eid
+    })
+}
+
 /// Sets or clears the simulated `(uuid_hi, uuid_lo)` returned by `WorldRead.entity_uuid` for `entity`.
 /// Reads answer only while `entity` is alive in `SimState.entities` (matching `WorldRead.entity_get`).
 pub fn sim_set_entity_uuid(
@@ -5182,6 +5270,26 @@ pub fn sim_set_entity_custom_name(
         }
         if !sim_entity_extras_is_empty(ex) {
             st.entity_extras.insert(bits, move ex)
+        }
+    })
+}
+
+/// Sets the simulated `ENTITY_FLAG_*` bitmask returned in `EntityInfo.flags` by
+/// `WorldRead.entity_get` for `entity` (for example `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`,
+/// `ENTITY_FLAG_SNEAKING`, or `ENTITY_FLAG_DEAD`). Pass `0` to clear all flags. Ignores null,
+/// unknown, and despawned entities; flags reset to `0` when a despawned slot is reused.
+@budget(max_heap_allocs: 0)
+pub fn sim_set_entity_flags(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    flags: u32,
+) {
+    if entity.bits == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if ai.EntityWorld.index_of(st.entities, entity) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = flags
         }
     })
 }
@@ -5307,7 +5415,9 @@ pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u
 }
 
 /// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type
-/// hash is the one registered for its definition with `sim_register_def` under `content.TBL_ENTITY`.
+/// hash comes from `sim_add_entity` or `sim_register_def` under `content.TBL_ENTITY`, and `flags`
+/// reflects `sim_set_entity_flags` (`0` by default).
+@budget(max_heap_allocs: 0)
 pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<EntityInfo> {
     let .Some(idx) = ai.EntityWorld.index_of(st.entities, entity) else {
         return .None
@@ -5331,7 +5441,7 @@ pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<Entity
     .Some(EntityInfo {
         type_hash: st.canonical_hashes.lookup(hash_key) ?? 0u64
         dim: st.entities.dim[i]
-        flags: 0u32
+        flags: st.entities.flags[i]
         pos: Vec3d { x: x, y: y, z: z }
         vel: Vec3d { x: st.entities.vx[i].to_f64(), y: st.entities.vy[i].to_f64(), z: st.entities.vz[i].to_f64() }
         bb_min: Vec3d { x: x - hw, y: y, z: z - hw }

@@ -118,3 +118,26 @@ curl -sf -X POST "http://127.0.0.1:$PORT/record/stop" -H "Authorization: Bearer 
 :::
 
 2-bone animated Cinder Wisp mesh with orbiting shards and rising embers, comparing warm ember versus sky cyan tint. Bobbing height and AStar3D pathing are verified in SimHost tests.
+
+## 4. Test entities in SimHost {#simhost}
+
+Use `marrow.sim_add_entity` to spawn a creature by its canonical name (without calling `sim_register_def` or editing `canonical_hashes`), and `marrow.sim_set_entity_flags` to set `ENTITY_FLAG_*` bits returned by `WorldRead.entity_get` (such as `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`, `ENTITY_FLAG_SNEAKING`, `ENTITY_FLAG_HURT`, or `ENTITY_FLAG_DEAD`).
+
+```blood title=entity_tests.blood
+test "finds hostile zombie in SimHost" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let pos = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 4.0f64 }
+    let zombie = marrow.sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(s, zombie, marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+
+    provide { marrow.SimHost(s) } {
+        let .Some(info) = marrow.WorldRead.entity_get(zombie) else { assert false; return }
+        assert info.type_hash == prim.id_hash_full("minecraft:zombie")
+        assert (info.flags & marrow.ENTITY_FLAG_HOSTILE) != 0u32
+    }
+}
+```
+
+Player sleeping state is tracked separately on `PlayerVitals.flags` (`PLAYER_FLAG_SLEEPING`) via `marrow.sim_set_player_vitals`.
