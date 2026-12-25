@@ -184,6 +184,7 @@ public final class Mc264StackSerializerTest {
             testItemDetailsGlint(worldLookup);
             testAdapterLifecycleMirrorDropsAndMaxStack();
             testRefusedMountIsNotUnhandled();
+            testIssue786EntitySyncRemovedIsNoOp();
             testIssue489PlayerSlotChurnAndMirrorOwnership();
             testItemTooltipsStaticAndDynamic();
             testEntityArmorTrackingAndOwnership();
@@ -1024,6 +1025,214 @@ public final class Mc264StackSerializerTest {
             b.putLong(8, rider);
             b.putLong(16, vehicle);
             b.putInt(24, seat);
+            return b.array();
+        }
+
+        private static final class EntityLookupServerLevel extends net.minecraft.server.level.ServerLevel {
+            Map<Integer, Entity> entities;
+
+            EntityLookupServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override
+            public Entity getEntity(int id) {
+                return entities != null ? entities.get(id) : null;
+            }
+        }
+
+        /**
+         * Issue #786: valid {@code CMD_ENTITY_SYNC} records targeting an absent or already-removed
+         * entity are handled no-ops (no {@code CMD_SERVER_UNHANDLED}), while malformed payloads,
+         * unknown sub-ops, and {@code ServerPlayer} velocity targets still fail closed.
+         */
+        private static void testIssue786EntitySyncRemovedIsNoOp() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-sync-removed-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                java.lang.reflect.Field unsafeField = unsafeCls.getDeclaredField("theUnsafe");
+                unsafeField.setAccessible(true);
+                Object unsafe = unsafeField.get(null);
+                java.lang.reflect.Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+
+                net.minecraft.server.MinecraftServer server = (net.minecraft.server.MinecraftServer)
+                    alloc.invoke(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+                EntityLookupServerLevel srvLevel = (EntityLookupServerLevel)
+                    alloc.invoke(unsafe, EntityLookupServerLevel.class);
+                Map<Integer, Entity> byId = new HashMap<>();
+                srvLevel.entities = byId;
+
+                Level bare = bareLevel();
+                ArmorStand live = armorStand(bare, 101);
+                live.setPos(1.0, 64.0, 2.0);
+                live.needsSync = false;
+                live.syncVelocity = false;
+
+                ArmorStand removed = armorStand(bare, 102);
+                removed.setPos(3.0, 65.0, 4.0);
+                removed.setYRot(15.0f);
+                removed.setXRot(-5.0f);
+                removed.setRemoved(Entity.RemovalReason.KILLED);
+                removed.needsSync = false;
+                removed.syncVelocity = false;
+
+                net.minecraft.server.level.ServerPlayer player = (net.minecraft.server.level.ServerPlayer)
+                    alloc.invoke(unsafe, net.minecraft.server.level.ServerPlayer.class);
+
+                byId.put(101, live);
+                byId.put(102, removed);
+                byId.put(103, player);
+
+                Map<Object, Object> levelMap = new LinkedHashMap<>();
+                levelMap.put(Level.OVERWORLD, srvLevel);
+                java.lang.reflect.Field levelsField =
+                    net.minecraft.server.MinecraftServer.class.getDeclaredField("levels");
+                levelsField.setAccessible(true);
+                levelsField.set(server, levelMap);
+
+                java.lang.reflect.Field serverField = Mc264Adapter.class.getDeclaredField("server");
+                serverField.setAccessible(true);
+                serverField.set(adapter, server);
+                rt.setServerCommandListener(adapter);
+
+                long liveId = Mc264Adapter.liveEntityId(101);
+                long removedId = Mc264Adapter.liveEntityId(102);
+                long playerId = Mc264Adapter.liveEntityId(103);
+                long absentId = Mc264Adapter.liveEntityId(999);
+                long transientRemovedId = (0x8000_0000L << 32) | 77L;
+                adapter.bindTransientEntity(server, transientRemovedId, 102);
+
+                // Valid absent/removed targets drain as silent no-ops without CMD_SERVER_UNHANDLED.
+                pushEntitySync(rt, velocityPayload(absentId, 0.5f, 0.25f, -0.5f));
+                pushEntitySync(rt, velocityPayload(removedId, 0.5f, 0.25f, -0.5f));
+                pushEntitySync(rt, velocityPayload(transientRemovedId, 0.5f, 0.25f, -0.5f));
+                pushEntitySync(rt, dismountPayload(absentId));
+                pushEntitySync(rt, dismountPayload(removedId));
+                pushEntitySync(rt, dismountPayload(liveId)); // not a passenger
+                pushEntitySync(rt, posePayload(absentId, 10.0, 70.0, 20.0, 90.0f, 10.0f));
+                pushEntitySync(rt, posePayload(removedId, 10.0, 70.0, 20.0, 90.0f, 10.0f));
+                pushEntitySync(rt, locomotionPayload(999));
+                pushEntitySync(rt, locomotionPayload(102));
+                rt.drainServerCommands();
+
+                check(!hasDiagCode(rt.diagnostics(), "CMD_SERVER_UNHANDLED"),
+                    "i786: absent/removed CMD_ENTITY_SYNC is not unhandled");
+                checkEq(0, rt.diagnostics().snapshot().size(),
+                    "i786: absent/removed CMD_ENTITY_SYNC emits no diagnostics");
+                checkNear(0.0, removed.getDeltaMovement().x, "i786: removed vx untouched");
+                checkNear(0.0, removed.getDeltaMovement().y, "i786: removed vy untouched");
+                checkNear(0.0, removed.getDeltaMovement().z, "i786: removed vz untouched");
+                check(!removed.needsSync && !removed.syncVelocity, "i786: removed sync flags untouched");
+                checkNear(3.0, removed.getX(), "i786: removed x untouched");
+                checkNear(65.0, removed.getY(), "i786: removed y untouched");
+                checkNear(4.0, removed.getZ(), "i786: removed z untouched");
+                checkNear(15.0, removed.getYRot(), "i786: removed yaw untouched");
+                checkNear(-5.0, removed.getXRot(), "i786: removed pitch untouched");
+
+                // Live non-player target still receives velocity and pose updates.
+                pushEntitySync(rt, velocityPayload(liveId, 0.25f, -0.5f, 0.75f));
+                rt.drainServerCommands();
+                check(!hasDiagCode(rt.diagnostics(), "CMD_SERVER_UNHANDLED"),
+                    "i786: live velocity sync is handled");
+                checkNear(0.25, live.getDeltaMovement().x, "i786: live vx updated");
+                checkNear(-0.5, live.getDeltaMovement().y, "i786: live vy updated");
+                checkNear(0.75, live.getDeltaMovement().z, "i786: live vz updated");
+                check(live.needsSync && live.syncVelocity, "i786: live sync flags set");
+
+                pushEntitySync(rt, posePayload(liveId, 12.5, 66.0, -3.25, 45.0f, -10.0f));
+                rt.drainServerCommands();
+                check(!hasDiagCode(rt.diagnostics(), "CMD_SERVER_UNHANDLED"),
+                    "i786: live pose sync is handled");
+                checkNear(12.5, live.getX(), "i786: live x updated");
+                checkNear(66.0, live.getY(), "i786: live y updated");
+                checkNear(-3.25, live.getZ(), "i786: live z updated");
+                checkNear(45.0, live.getYRot(), "i786: live yaw updated");
+                checkNear(-10.0, live.getXRot(), "i786: live pitch updated");
+
+                // Malformed payloads, unknown sub-ops, and ServerPlayer velocity still fail closed.
+                byte[] validVel = velocityPayload(liveId, 1.0f, 0.0f, 0.0f);
+                byte[] unknownMask = new byte[48];
+                ByteBuffer.wrap(unknownMask).order(ByteOrder.LITTLE_ENDIAN).putShort(4, (short) 0x1000);
+                byte[] zeroMask = new byte[48];
+                byte[][] invalid = {
+                    new byte[5],
+                    zeroMask,
+                    unknownMask,
+                    Arrays.copyOf(validVel, 27),
+                    velocityPayload(0L, 1.0f, 0.0f, 0.0f),
+                    velocityPayload(liveId, Float.NaN, 0.0f, 0.0f),
+                    velocityPayload(liveId, 0.0f, Float.POSITIVE_INFINITY, 0.0f),
+                    velocityPayload(liveId, 0.0f, 0.0f, Float.NEGATIVE_INFINITY),
+                    velocityPayload(playerId, 1.0f, 0.0f, 0.0f),
+                    Arrays.copyOf(dismountPayload(liveId), 15),
+                    dismountPayload(0L),
+                    Arrays.copyOf(posePayload(liveId, 0.0, 64.0, 0.0, 0.0f, 0.0f), 47),
+                    posePayload(0L, 0.0, 64.0, 0.0, 0.0f, 0.0f),
+                    posePayload(liveId, Double.NaN, 64.0, 0.0, 0.0f, 0.0f),
+                    posePayload(liveId, 0.0, 64.0, 0.0, Float.POSITIVE_INFINITY, 0.0f),
+                    Arrays.copyOf(locomotionPayload(101), 33),
+                    locomotionPayload(0),
+                };
+                for (int i = 0; i < invalid.length; i++) {
+                    byte[] bad = invalid[i];
+                    check(!adapter.onServerCommand(HostAbi.CMD_ENTITY_SYNC, 0, bad, 0, bad.length),
+                        "i786: invalid CMD_ENTITY_SYNC case " + i + " fails closed");
+                }
+                check(!player.needsSync && !player.syncVelocity, "i786: player sync flags untouched");
+
+                // Draining a malformed velocity payload still emits CMD_SERVER_UNHANDLED.
+                pushEntitySync(rt, Arrays.copyOf(validVel, 27));
+                rt.drainServerCommands();
+                check(hasDiagCode(rt.diagnostics(), "CMD_SERVER_UNHANDLED"),
+                    "i786: truncated velocity sync emits CMD_SERVER_UNHANDLED");
+
+                serverField.set(adapter, null);
+            } finally {
+                rt.setServerCommandListener(null);
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static byte[] velocityPayload(long entityBits, float vx, float vy, float vz) {
+            ByteBuffer b = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(0, (int) entityBits);
+            b.putShort(4, (short) 0x0800);  // SYNC_ENTITY_VELOCITY
+            b.putLong(8, entityBits);
+            b.putFloat(16, vx);
+            b.putFloat(20, vy);
+            b.putFloat(24, vz);
+            return b.array();
+        }
+
+        private static byte[] dismountPayload(long riderBits) {
+            ByteBuffer b = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(0, (int) riderBits);
+            b.putShort(4, (short) 0x0200);  // SYNC_ENTITY_DISMOUNT
+            b.putLong(8, riderBits);
+            return b.array();
+        }
+
+        private static byte[] posePayload(long entityBits, double x, double y, double z, float yaw, float pitch) {
+            ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(0, (int) entityBits);
+            b.putShort(4, (short) 0x0400);  // SYNC_ENTITY_POSE
+            b.putLong(8, entityBits);
+            b.putDouble(16, x);
+            b.putDouble(24, y);
+            b.putDouble(32, z);
+            b.putFloat(40, yaw);
+            b.putFloat(44, pitch);
+            return b.array();
+        }
+
+        private static byte[] locomotionPayload(int mcId) {
+            ByteBuffer b = ByteBuffer.allocate(34).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(0, mcId);
+            b.putShort(4, (short) 0x4000);  // SYNC_PLAYER_LOCOMOTION
             return b.array();
         }
 

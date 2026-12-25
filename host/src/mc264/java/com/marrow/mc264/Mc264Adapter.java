@@ -3533,9 +3533,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         yield false;
                     }
                     long riderBits = le64(payload, offset + 8);
-                    Entity rider = resolveTargetEntity(srv, riderBits, (int) riderBits);
-                    if (rider == null || !rider.isPassenger()) {
+                    if (riderBits == 0L) {
                         yield false;
+                    }
+                    Entity rider = resolveTargetEntity(srv, riderBits, (int) riderBits);
+                    if (rider == null || rider.isRemoved() || !rider.isPassenger()) {
+                        // Rider was removed or already dismounted before drain; treat as consumed.
+                        yield true;
                     }
                     rider.stopRiding();
                     yield true;
@@ -3550,13 +3554,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     double z = Double.longBitsToDouble(le64(payload, offset + 32));
                     float yaw = Float.intBitsToFloat(le32(payload, offset + 40));
                     float pitch = Float.intBitsToFloat(le32(payload, offset + 44));
-                    if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                    if (entityBits == 0L || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
                         || !Float.isFinite(yaw) || !Float.isFinite(pitch)) {
                         yield false;
                     }
                     Entity target = resolveTargetEntity(srv, entityBits, (int) entityBits);
-                    if (target == null) {
-                        yield false;
+                    if (target == null || target.isRemoved()) {
+                        // Target was removed before the queued command drained; treat as consumed.
+                        yield true;
                     }
                     if (target instanceof ServerPlayer sp) {
                         yield sp.teleportTo(sp.level(), x, y, z, java.util.Set.of(), yaw, pitch, false);
@@ -3587,7 +3592,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         yield false;
                     }
                     Entity target = resolveTargetEntity(srv, entityBits, (int) entityBits);
-                    if (target == null || target.isRemoved() || target instanceof ServerPlayer) {
+                    if (target == null || target.isRemoved()) {
+                        // Target was removed before the queued command drained; treat as consumed.
+                        yield true;
+                    }
+                    if (target instanceof ServerPlayer) {
                         yield false;
                     }
                     target.setDeltaMovement(vx, vy, vz);
@@ -3605,9 +3614,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 float vx = Float.intBitsToFloat(le32(payload, offset + 22));
                 float vy = Float.intBitsToFloat(le32(payload, offset + 26));
                 float vz = Float.intBitsToFloat(le32(payload, offset + 30));
-                Entity target = resolveTargetEntity(srv, Integer.toUnsignedLong(mcId), mcId);
-                if (target == null) {
+                if (mcId == 0) {
                     yield false;
+                }
+                Entity target = resolveTargetEntity(srv, Integer.toUnsignedLong(mcId), mcId);
+                if (target == null || target.isRemoved()) {
+                    // Player disconnected or was removed before drain; treat as consumed.
+                    yield true;
                 }
                 applyPlayerLocomotion(target, moveFlags, flySpeed, walkMult, stepH, vx, vy, vz);
                 yield true;
