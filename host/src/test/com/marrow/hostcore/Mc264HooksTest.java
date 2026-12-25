@@ -7564,13 +7564,17 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 103, "expected 103 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 188,
-            "expected 188 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 190,
+            "expected 190 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 189,
-            "expected 189 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 191,
+            "expected 191 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 190, "expected 190 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 192, "expected 192 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, false), "client targets EffectsInInventory");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, true), "server skips EffectsInInventory");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, false), "client targets RecipeBookComponent");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, true), "server skips RecipeBookComponent");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPLOSION_DAMAGE_CALC, true), "server targets ExplosionDamageCalculator");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_SKULL, true), "server targets WitherSkull");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_BOSS, true), "server targets WitherBoss");

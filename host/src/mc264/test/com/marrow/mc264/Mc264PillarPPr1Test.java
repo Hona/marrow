@@ -1,0 +1,130 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.ClientMediaCodec;
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.HostAssetsCodec;
+import com.marrow.hostcore.HostQueryCodec;
+import com.marrow.hostcore.HudPhaseCodec;
+import com.marrow.hostcore.MenuScreenCodec;
+import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.ScreenMetaCodec;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.List;
+
+/**
+ * Unit tests for Pillar P PR 1 (GAP-EMI-01, GAP-EMI-03, GAP-EMI-06; GAP-EMI-02 landed in #809):
+ * {@code SUPPRESS_INVENTORY_EFFECTS}, {@code SCREEN_FLAG_RECIPE_BOOK_OPEN}/{@code EFFECTS_VISIBLE},
+ * {@code MMX1} companion exclusion rects, {@code EVENT_RECIPE_BOOK_TOGGLE}, {@code mob_effect}
+ * sprite aliases, {@code MAX_CREATIVE_TAB_STACKS = 2048}, and {@link HostQueryCodec} ops 40..42.
+ */
+public final class Mc264PillarPPr1Test {
+    private static int checks;
+
+    private static void check(boolean cond, String msg) {
+        checks++;
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        check(expected == actual, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    public static void main(String[] args) {
+        testFlagsAndCodecs();
+        testMmx1Encoding();
+        testMobEffectAliases();
+        testEffectsHeightMath();
+        testEmiQueryValidation();
+        System.out.println("[Mc264PillarPPr1Test] PASS (" + checks + " checks)");
+    }
+
+    private static void testFlagsAndCodecs() {
+        checkEq(1 << 8, HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS, "SUPPRESS_INVENTORY_EFFECTS bit 8");
+        checkEq(HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS,
+            HudPhaseCodec.SUPPRESS_VALID_MASK & HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS,
+            "SUPPRESS_INVENTORY_EFFECTS in valid mask");
+        checkEq(0, HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS & 0xFF, "disjoint from bits 0..7");
+
+        checkEq(1 << 12, MenuScreenCodec.SCREEN_FLAG_RECIPE_BOOK_OPEN, "SCREEN_FLAG_RECIPE_BOOK_OPEN bit 12");
+        checkEq(1 << 13, MenuScreenCodec.SCREEN_FLAG_EFFECTS_VISIBLE, "SCREEN_FLAG_EFFECTS_VISIBLE bit 13");
+        checkEq(16976, MenuScreenCodec.MMS1_MAX_RECORD_BYTES, "MMS1_MAX_RECORD_BYTES unchanged");
+
+        checkEq(5, ScreenMetaCodec.EVENT_RECIPE_BOOK_TOGGLE, "EVENT_RECIPE_BOOK_TOGGLE == 5");
+        checkEq(1 << 4, ScreenMetaCodec.EV_RECIPE_BOOK_OPEN, "EV_RECIPE_BOOK_OPEN bit 4");
+        check(ScreenMetaCodec.isValidEventKind(ScreenMetaCodec.EVENT_RECIPE_BOOK_TOGGLE), "event 5 valid");
+        check(!ScreenMetaCodec.isValidEventKind(6), "event 6 rejected");
+        byte[] mb = new byte[ScreenMetaCodec.MSL1_MAILBOX_BYTES];
+        check(ScreenMetaCodec.encodeLifecycleMailbox(
+            mb, ScreenMetaCodec.EVENT_RECIPE_BOOK_TOGGLE, ScreenMetaCodec.KIND_OTHER,
+            ScreenMetaCodec.EV_IN_WORLD | ScreenMetaCodec.EV_RECIPE_BOOK_OPEN,
+            640, 360, 123L, 0L, 0L), "encode MSL1 recipe book toggle");
+        ByteBuffer bb = ByteBuffer.wrap(mb).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(ScreenMetaCodec.EVENT_RECIPE_BOOK_TOGGLE, bb.getInt(4), "MSL1 kind");
+        checkEq(ScreenMetaCodec.EV_IN_WORLD | ScreenMetaCodec.EV_RECIPE_BOOK_OPEN, bb.getInt(12), "MSL1 flags");
+
+        checkEq(2048, ClientMediaCodec.MAX_CREATIVE_TAB_STACKS, "MAX_CREATIVE_TAB_STACKS == 2048");
+        checkEq(40, HostQueryCodec.OP_CREATIVE_TAB_STACKS, "HQ op 40");
+        checkEq(41, HostQueryCodec.OP_COMPONENT_INTERN_SNBT_CLIENT, "HQ op 41");
+        checkEq(42, HostQueryCodec.OP_MENU_SELECTABLE_RECIPES, "HQ op 42");
+        checkEq(20, HostQueryCodec.CREATIVE_TAB_ENTRY_BYTES, "creative tab entry 20 B");
+        checkEq(16, HostQueryCodec.SELECTABLE_RECIPE_BYTES, "selectable recipe entry 16 B");
+    }
+
+    private static void testMmx1Encoding() {
+        byte[] buf = new byte[MenuScreenCodec.MMX1_MAX_RECORD_BYTES];
+        checkEq(16, MenuScreenCodec.encodeExclusions(buf, 3, null, 0), "empty MMX1 is 16 B");
+        checkEq(MenuScreenCodec.MMX1_MAGIC, PlayerOpsCodec.le32(buf, 0), "MMX1 magic");
+        checkEq(0, PlayerOpsCodec.le32(buf, 4), "MMX1 count 0");
+        checkEq(3, PlayerOpsCodec.le32(buf, 8), "MMX1 containerId");
+
+        float[] rects = new float[] { 10.0f, 20.0f, 147.0f, 166.0f, 410.0f, 20.0f, 96.0f, 65.0f };
+        int n = MenuScreenCodec.encodeExclusions(buf, 0, rects, 2);
+        checkEq(48, n, "2-rect MMX1 is 48 B");
+        check(Float.intBitsToFloat(PlayerOpsCodec.le32(buf, 16)) == 10.0f, "r0.x");
+        check(Float.intBitsToFloat(PlayerOpsCodec.le32(buf, 24)) == 147.0f, "r0.w");
+        check(Float.intBitsToFloat(PlayerOpsCodec.le32(buf, 32)) == 410.0f, "r1.x");
+        check(Float.intBitsToFloat(PlayerOpsCodec.le32(buf, 44)) == 65.0f, "r1.h");
+
+        checkEq(0, MenuScreenCodec.encodeExclusions(buf, 0, new float[] { 0, 0, 0, 10 }, 1), "zero w rejected");
+        checkEq(0, MenuScreenCodec.encodeExclusions(buf, 0, new float[] { Float.NaN, 0, 10, 10 }, 1), "NaN rejected");
+        checkEq(0, MenuScreenCodec.encodeExclusions(buf, 0, rects, 9), "count > 8 rejected");
+        checkEq(0, MenuScreenCodec.encodeExclusions(new byte[32], 0, rects, 2), "short dst rejected");
+    }
+
+    private static void testMobEffectAliases() {
+        List<String> aliases = HostAssetsCodec.aliasesForResource("minecraft", "textures/mob_effect/speed.png");
+        check(aliases.contains("minecraft:textures/mob_effect/speed.png"), "full alias");
+        check(aliases.contains("assets/minecraft/textures/mob_effect/speed.png"), "asset alias");
+        check(aliases.contains("minecraft:mob_effect/speed"), "short mob_effect alias");
+    }
+
+    private static void testEffectsHeightMath() {
+        checkEq(0, Mc264EmiMenu.computeEffectsHeight(0), "0 effects");
+        checkEq(32, Mc264EmiMenu.computeEffectsHeight(1), "1 effect");
+        checkEq(65, Mc264EmiMenu.computeEffectsHeight(2), "2 effects");
+        checkEq(164, Mc264EmiMenu.computeEffectsHeight(5), "5 effects uncompressed");
+        checkEq(162, Mc264EmiMenu.computeEffectsHeight(6), "6 effects compressed (step=26)");
+    }
+
+    private static void testEmiQueryValidation() {
+        byte[] out = new byte[64];
+        checkEq(HostQueryCodec.ERR_NOT_FOUND, Mc264EmiMenu.handleCreativeTabStacks(new byte[8], out), "bad len 40");
+        checkEq(HostQueryCodec.ERR_NOT_FOUND, Mc264EmiMenu.handleComponentInternSnbtClient(new byte[8], out), "bad len 41");
+        checkEq(HostQueryCodec.ERR_NOT_FOUND, Mc264EmiMenu.handleMenuSelectableRecipes(new byte[2], out), "bad len 42");
+
+        byte[] snbtReq = new byte[14];
+        snbtReq[4] = (byte) PlayerOpsCodec.SNBT_ITEM_COMPONENTS;
+        snbtReq[5] = 1;
+        PlayerOpsCodec.putLe32(snbtReq, 8, 2);
+        snbtReq[12] = '{';
+        snbtReq[13] = '}';
+        checkEq(4L, Mc264EmiMenu.handleComponentInternSnbtClient(snbtReq, out), "bad pad returns 4B");
+        checkEq(ComponentInternBridge.META_ID_INVALID, PlayerOpsCodec.le32(out, 0), "bad pad -> META_ID_INVALID");
+        checkEq(ComponentInternBridge.META_ID_INVALID,
+            Mc264EmiMenu.internSnbtClient(null, null, null, 0, PlayerOpsCodec.SNBT_ITEM_COMPONENTS, snbtReq, 12, 2),
+            "null registries -> META_ID_INVALID");
+    }
+}

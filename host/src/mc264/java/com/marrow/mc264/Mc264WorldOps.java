@@ -473,38 +473,57 @@ public final class Mc264WorldOps {
         return 4;
     }
 
+    /**
+     * Parses and validates a bounded SNBT compound as either {@code minecraft:custom_data} or a
+     * {@link DataComponentPatch} against {@code registries}. Returns {@link DataComponentPatch#EMPTY}
+     * for {@code {}}, or {@code null} on malformed or forbidden input.
+     */
+    static DataComponentPatch parseComponentPatchSnbt(
+        net.minecraft.core.HolderLookup.Provider registries, int kind, byte[] buf, int off, int len
+    ) {
+        if (registries == null) {
+            return null;
+        }
+        CompoundTag parsed = parseBoundedSnbt(buf, off, len);
+        if (parsed == null) {
+            return null;
+        }
+        if (parsed.isEmpty()) {
+            return DataComponentPatch.EMPTY;
+        }
+        if (kind == PlayerOpsCodec.SNBT_ITEM_CUSTOM_DATA) {
+            if (containsMarrowWrapperKey(parsed)) {
+                return null;
+            }
+            return DataComponentPatch.builder()
+                .set(DataComponents.CUSTOM_DATA, CustomData.of(parsed))
+                .build();
+        }
+        if (kind != PlayerOpsCodec.SNBT_ITEM_COMPONENTS || !validateComponentPatchTag(parsed)) {
+            return null;
+        }
+        RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, registries);
+        DataResult<DataComponentPatch> dec = DataComponentPatch.CODEC.parse(ops, parsed);
+        DataComponentPatch patch = dec.result().orElse(null);
+        if (patch == null) {
+            return null;
+        }
+        CustomData cd = patch.split().added().get(DataComponents.CUSTOM_DATA);
+        if (cd != null && containsMarrowWrapperKey(cd.copyTag())) {
+            return null;
+        }
+        return patch;
+    }
+
     private static int internSnbt(
         MinecraftServer srv, Mc264Adapter adapter, int baseMetaId, int kind, byte[] buf, int off, int len
     ) {
-        CompoundTag parsed = parseBoundedSnbt(buf, off, len);
-        if (parsed == null) {
+        DataComponentPatch patch = parseComponentPatchSnbt(srv.registryAccess(), kind, buf, off, len);
+        if (patch == null) {
             return ComponentInternBridge.META_ID_INVALID;
         }
-        if (parsed.isEmpty()) {
+        if (patch.isEmpty()) {
             return baseMetaId;
-        }
-        DataComponentPatch patch;
-        if (kind == PlayerOpsCodec.SNBT_ITEM_CUSTOM_DATA) {
-            if (containsMarrowWrapperKey(parsed)) {
-                return ComponentInternBridge.META_ID_INVALID;
-            }
-            patch = DataComponentPatch.builder()
-                .set(DataComponents.CUSTOM_DATA, CustomData.of(parsed))
-                .build();
-        } else {
-            if (!validateComponentPatchTag(parsed)) {
-                return ComponentInternBridge.META_ID_INVALID;
-            }
-            RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, srv.registryAccess());
-            DataResult<DataComponentPatch> dec = DataComponentPatch.CODEC.parse(ops, parsed);
-            patch = dec.result().orElse(null);
-            if (patch == null) {
-                return ComponentInternBridge.META_ID_INVALID;
-            }
-            CustomData cd = patch.split().added().get(DataComponents.CUSTOM_DATA);
-            if (cd != null && containsMarrowWrapperKey(cd.copyTag())) {
-                return ComponentInternBridge.META_ID_INVALID;
-            }
         }
         byte[] overlay;
         try {

@@ -61,6 +61,7 @@ public final class HostAssetsCodec {
     private static final String GUI_SPRITES_PREFIX = "textures/gui/sprites/";
     private static final String BLOCK_TEX_PREFIX = "textures/block/";
     private static final String FLUID_TEX_PREFIX = "textures/fluid/";
+    private static final String MOB_EFFECT_TEX_PREFIX = "textures/mob_effect/";
     private static final String PNG_SUFFIX = ".png";
 
     private HostAssetsCodec() {
@@ -238,6 +239,9 @@ public final class HostAssetsCodec {
             }
             if (path.startsWith(FLUID_TEX_PREFIX) && stemEnd > FLUID_TEX_PREFIX.length()) {
                 return List.of(full, asset, namespace + ":fluid/" + path.substring(FLUID_TEX_PREFIX.length(), stemEnd));
+            }
+            if (path.startsWith(MOB_EFFECT_TEX_PREFIX) && stemEnd > MOB_EFFECT_TEX_PREFIX.length()) {
+                return List.of(full, asset, namespace + ":mob_effect/" + path.substring(MOB_EFFECT_TEX_PREFIX.length(), stemEnd));
             }
         }
         return List.of(full, asset);

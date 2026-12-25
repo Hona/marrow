@@ -50,7 +50,8 @@ public final class Mc264PillarMPr4Test {
         check(HudPhaseCodec.SUPPRESS_CROSSHAIR == (1 << 5), "SUPPRESS_CROSSHAIR");
         check(HudPhaseCodec.SUPPRESS_HOTBAR == (1 << 6), "SUPPRESS_HOTBAR");
         check(HudPhaseCodec.SUPPRESS_ALL_VANILLA == (1 << 7), "SUPPRESS_ALL_VANILLA");
-        check(HudPhaseCodec.SUPPRESS_VALID_MASK == 0xFF, "SUPPRESS_VALID_MASK == 0xFF");
+        check((HudPhaseCodec.SUPPRESS_VALID_MASK & 0xFF) == 0xFF, "SUPPRESS_VALID_MASK keeps bits 0..7");
+        check(HudPhaseCodec.SUPPRESS_VALID_MASK == 0x1FF, "SUPPRESS_VALID_MASK == 0x1FF");
 
         // 3. UTF-8 truncation never splits a multi-byte sequence.
         byte[] u = "ab\u00E9cd".getBytes(StandardCharsets.UTF_8);

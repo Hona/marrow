@@ -8693,6 +8693,55 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_potion_color_override_locked(mut st.media_extras, slot, potion_id_hash, argb)
         })
     }
+    fn creative_tab_stacks(tab_hash: u64, offset: u32, mut out: [u8]) -> i64 {
+        let fit0: u64 = out.len() / CREATIVE_TAB_ENTRY_WIRE_BYTES
+        let cap: u64 = if fit0 < CREATIVE_TAB_STACKS_MAX_PAGE { fit0 } else { CREATIVE_TAB_STACKS_MAX_PAGE }
+        let (total, data): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return (-1i64, Vec.new<u8>()) }
+            let tmp: Vec<u8> = Vec.filled<u8>(cap * CREATIVE_TAB_ENTRY_WIRE_BYTES, 0u8)
+            let t: i64 = sim_creative_tab_stacks_read(st.menu_ex, tab_hash, offset, mut tmp.view_of_mut())
+            (t, move tmp)
+        })
+        if total > 0i64 && offset.to_u64() < total.to_u64() {
+            let rem: u64 = total.to_u64() - offset.to_u64()
+            let n: u64 = if rem < cap { rem } else { cap }
+            let bytes: u64 = n * CREATIVE_TAB_ENTRY_WIRE_BYTES
+            let dv: [u8] = data.view_of()
+            let i: u64 = 0u64
+            while i < bytes {
+                out[i] = dv[i]
+                i += 1u64
+            }
+        }
+        total
+    }
+    fn component_intern_snbt_client(base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return META_ID_INVALID }
+            sim_component_intern_snbt_locked(mut st, base_meta_id, kind, snbt)
+        })
+    }
+    fn menu_selectable_recipes(mut out: [u8]) -> i64 {
+        let fit0: u64 = out.len() / SELECTABLE_RECIPE_WIRE_BYTES
+        let cap: u64 = if fit0 < SELECTABLE_RECIPES_MAX { fit0 } else { SELECTABLE_RECIPES_MAX }
+        let (total, data): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return (-1i64, Vec.new<u8>()) }
+            let tmp: Vec<u8> = Vec.filled<u8>(cap * SELECTABLE_RECIPE_WIRE_BYTES, 0u8)
+            let t: i64 = sim_menu_selectable_recipes_read(st.menu_ex, mut tmp.view_of_mut())
+            (t, move tmp)
+        })
+        if total > 0i64 {
+            let n: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+            let bytes: u64 = n * SELECTABLE_RECIPE_WIRE_BYTES
+            let dv: [u8] = data.view_of()
+            let i: u64 = 0u64
+            while i < bytes {
+                out[i] = dv[i]
+                i += 1u64
+            }
+        }
+        total
+    }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {
         let .Some((lo, hi)) = client_option_int_bounds(opt_id) else { return false }
         if !client_option_int_is_writable(opt_id) { return false }

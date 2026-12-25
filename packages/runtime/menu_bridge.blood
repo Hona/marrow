@@ -45,6 +45,14 @@ pub const MMS1_HEADER_BYTES: u64 = 16u64
 pub const MMS1_OPEN_PREFIX_BYTES: u64 = 80u64
 /// Maximum byte size of a single `MMS1` record (`80 + 512 * 32 + 256 + 256`).
 pub const MMS1_MAX_RECORD_BYTES: u64 = 16976u64
+/// Four-byte little-endian magic `"MMX1"` (`0x31584D4D`) for companion vanilla container-screen exclusion rects on `CFG_MENU_MIRROR_RING`.
+pub const MMX1_MAGIC: u32 = 0x3158_4D4Du32
+/// Fixed byte size of the `MMX1` header.
+pub const MMX1_HEADER_BYTES: u64 = 16u64
+/// Maximum number of exclusion rects carried in one `MMX1` record.
+pub const MMX1_MAX_RECTS: u64 = 8u64
+/// Maximum byte size of a single `MMX1` record (`16 + 8 * 16`).
+pub const MMX1_MAX_RECORD_BYTES: u64 = 144u64
 /// High-bit tag separating virtual `MarrowScreen` `screen_gen` values from Java's monotonic counter.
 pub const VIRT_MENU_SCREEN_GEN_TAG: u64 = 0x4000_0000_0000_0000u64
 
@@ -104,6 +112,10 @@ pub struct MenuMirrorState {
     pub title: Vec<u8>
     /// Companion `MMS1` UTF-8 translation key (capped at `MENU_TITLE_MAX_BYTES`).
     pub title_key: Vec<u8>
+    /// Companion `MMX1` vanilla container-screen exclusion rects (e.g. `RecipeBookComponent`, `EffectsInInventory`).
+    pub host_exclusions: [marrow.Rect; 8]
+    /// Number of valid entries in `host_exclusions` (`0..=8`).
+    pub host_exclusion_count: u32
     /// Virtual menu snapshot synthesized from an open `MarrowScreen`'s last `Hud2d` `Ui.slot_ex` calls.
     pub virt: VirtualMenuState
 }
@@ -196,6 +208,8 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
         slot_meta: Vec.new<marrow.MenuSlotMeta>(),
         title: Vec.new<u8>(),
         title_key: Vec.new<u8>(),
+        host_exclusions: [marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }; 8],
+        host_exclusion_count: 0u32,
         virt: rt_virt_menu_new(),
     }
 }
@@ -213,6 +227,7 @@ priv fn rt_menu_clear_screen_meta(mut st: MenuMirrorState) {
     st.slot_meta.clear()
     st.title.clear()
     st.title_key.clear()
+    st.host_exclusion_count = 0u32
 }
 
 /// Clears the mirrored open-menu snapshot on `b` and drops all queued `MenuWrite` actions.
@@ -878,6 +893,8 @@ pub fn rt_drain_menu_mirror_ring(
                     rt_menu_apply_snapshot(mut st, rec)
                 } else if magic == MMS1_MAGIC {
                     rt_menu_apply_screen_meta(mut st, rec)
+                } else if magic == MMX1_MAGIC {
+                    rt_menu_apply_exclusions(mut st, rec)
                 } else {
                     false
                 }
@@ -1181,6 +1198,76 @@ pub fn rt_menu_encode_screen_meta(
         ki += 1u64
     }
     total
+}
+
+/// Decodes and applies one `MMX1` companion vanilla container-screen exclusion-rect record.
+/// Returns `false` without mutating `st` when malformed or targeting a different `container_id`.
+@budget(max_heap_allocs: 0)
+pub fn rt_menu_apply_exclusions(mut st: MenuMirrorState, src: [u8]) -> bool {
+    if src.len() < MMX1_HEADER_BYTES || src.len() > MMX1_MAX_RECORD_BYTES {
+        return false
+    }
+    if wire.get_u32_le(src, 0u64) != MMX1_MAGIC {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(src, 4u64)
+    let cid: i32 = wire.get_i32_le(src, 8u64)
+    let reserved: u32 = wire.get_u32_le(src, 12u64)
+    if reserved != 0u32 || count.to_u64() > MMX1_MAX_RECTS {
+        return false
+    }
+    let expected: u64 = MMX1_HEADER_BYTES + count.to_u64() * marrow.RECT_WIRE_BYTES
+    if src.len() != expected {
+        return false
+    }
+    let .Some(minfo) = st.info else {
+        return false
+    }
+    if minfo.container_id != cid {
+        return false
+    }
+    let tmp: [marrow.Rect; 8] = [marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }; 8]
+    let i: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while i < n {
+        let off: u64 = MMX1_HEADER_BYTES + i * marrow.RECT_WIRE_BYTES
+        let r: marrow.Rect = marrow.Rect {
+            x: wire.get_f32_le(src, off),
+            y: wire.get_f32_le(src, off + 4u64),
+            w: wire.get_f32_le(src, off + 8u64),
+            h: wire.get_f32_le(src, off + 12u64),
+        }
+        if !hp_rect_finite(r) || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+            return false
+        }
+        tmp[i] = r
+        i += 1u64
+    }
+    st.host_exclusions = tmp
+    st.host_exclusion_count = count
+    true
+}
+
+/// Copies the current `MMX1` vanilla container-screen exclusion rects from `bh` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_menu_copy_host_exclusions(bh: u64, mut out: [marrow.Rect; 8]) -> u64 {
+    if bh == 0u64 {
+        return 0u64
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let cnt: u64 = if b_sl[0u64].menu.host_exclusion_count.to_u64() <= MMX1_MAX_RECTS {
+        b_sl[0u64].menu.host_exclusion_count.to_u64()
+    } else {
+        0u64
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        out[i] = b_sl[0u64].menu.host_exclusions[i]
+        i += 1u64
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    cnt
 }
 
 /// Decodes and applies one `MMS1` companion screen-metadata record onto `st`.

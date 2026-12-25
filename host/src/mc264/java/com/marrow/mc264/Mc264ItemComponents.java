@@ -273,7 +273,10 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
                  HostQueryCodec.OP_MENU_SLOT_MAY_PLACE,
                  HostQueryCodec.OP_MENU_SCREEN_TEXT,
                  HostQueryCodec.OP_MENU_ITEM_CREATIVE_ORDER,
-                 HostQueryCodec.OP_MENU_CREATIVE_APPLY -> {
+                 HostQueryCodec.OP_MENU_CREATIVE_APPLY,
+                 HostQueryCodec.OP_CREATIVE_TAB_STACKS,
+                 HostQueryCodec.OP_COMPONENT_INTERN_SNBT_CLIENT,
+                 HostQueryCodec.OP_MENU_SELECTABLE_RECIPES -> {
                 HostQueryCodec.Handler h = this.clientMenuHandler;
                 yield h != null ? h.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
             }
@@ -937,6 +940,33 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
             }
         }
         return runtime.componentBridge().internCanonical(toIntern);
+    }
+
+    /**
+     * Merges a canonical {@code MCP1} overlay onto {@code baseMetaId} and interns the result via
+     * {@link #internClientPatch(byte[])} (enforcing {@link HostQueryCodec#CLIENT_INTERN_MAX_BYTES},
+     * container nesting depth, and loot-seed redaction).
+     */
+    int mergeAndInternClient(int baseMetaId, byte[] overlay) {
+        if (runtime.isDedicatedServer()
+            || baseMetaId == ComponentInternBridge.META_ID_INVALID
+            || overlay == null
+            || overlay.length > HostQueryCodec.CLIENT_INTERN_MAX_BYTES
+            || !ComponentInternBridge.isValidCanonicalPatch(overlay, 0, overlay.length)) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        if (baseMetaId == ComponentInternBridge.META_ID_EMPTY) {
+            return internClientPatch(overlay);
+        }
+        byte[] base = runtime.componentBridge().lookupBytes(baseMetaId);
+        if (base == null) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        byte[] merged = mergeCanonicalMcp1(base, overlay);
+        if (merged == null || merged.length > HostQueryCodec.CLIENT_INTERN_MAX_BYTES) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        return internClientPatch(merged);
     }
 
     // -----------------------------------------------------------------------

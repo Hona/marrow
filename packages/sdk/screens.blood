@@ -14,6 +14,9 @@ pub const SCREEN_EVENT_INIT_POST: u32 = 2u32
 pub const SCREEN_EVENT_OPEN_CONFIG: u32 = 3u32
 /// `HOOK_SCREEN_LIFECYCLE` sub-event: fired when a screen is closed or replaced.
 pub const SCREEN_EVENT_CLOSE: u32 = 4u32
+/// `HOOK_SCREEN_LIFECYCLE` sub-event: fired at `RecipeBookComponent.toggleVisibility` head.
+/// Call `Core.cancel_event()` to close the book if open and skip vanilla's toggle.
+pub const SCREEN_EVENT_RECIPE_BOOK_TOGGLE: u32 = 5u32
 
 /// Canonical `ScreenLifecycleEvent.screen_kind`: unclassified screen.
 pub const SCREEN_KIND_OTHER: u32 = 0u32
@@ -52,6 +55,8 @@ pub const SCREEN_EV_IN_WORLD: u32 = 1u32 << 1u32
 pub const SCREEN_EV_PAUSES: u32 = 1u32 << 2u32
 /// `ScreenLifecycleEvent.flags`: the screen's runtime class is the exact canonical class (not a subclass).
 pub const SCREEN_EV_EXACT_CLASS: u32 = 1u32 << 3u32
+/// `ScreenLifecycleEvent.flags`: on `SCREEN_EVENT_RECIPE_BOOK_TOGGLE`, the recipe book was visible before the toggle.
+pub const SCREEN_EV_RECIPE_BOOK_OPEN: u32 = 1u32 << 4u32
 
 /// `Ui.open_local_screen_ex` flag: allow opening over `TitleScreen`, `PauseScreen`, `OptionsScreen`, or `ControlsScreen`.
 pub const SCREEN_FLAG_ALLOW_OVER_MENU: u32 = 1u32 << 0u32
@@ -404,7 +409,7 @@ pub fn decode_screen_event(raw: [u8]) -> Option<ScreenLifecycleEvent> {
         return .None
     }
     let kind: u32 = wire.get_u32_le(raw, 0u64)
-    if kind < SCREEN_EVENT_OPEN_PRE || kind > SCREEN_EVENT_CLOSE {
+    if kind < SCREEN_EVENT_OPEN_PRE || kind > SCREEN_EVENT_RECIPE_BOOK_TOGGLE {
         return .None
     }
     .Some(ScreenLifecycleEvent {

@@ -94,6 +94,7 @@ public final class Mc264ClientMenuEx implements HostQueryCodec.Handler {
         cachedResetEpoch = -1L;
         cachedHasOp = false;
         cachedOrder = null;
+        Mc264EmiMenu.reset();
     }
 
     @Override
@@ -104,6 +105,9 @@ public final class Mc264ClientMenuEx implements HostQueryCodec.Handler {
             case HostQueryCodec.OP_MENU_SCREEN_TEXT -> handleScreenText(in, out);
             case HostQueryCodec.OP_MENU_ITEM_CREATIVE_ORDER -> handleCreativeOrder(in, out);
             case HostQueryCodec.OP_MENU_CREATIVE_APPLY -> handleCreativeApply(in, out);
+            case HostQueryCodec.OP_CREATIVE_TAB_STACKS -> Mc264EmiMenu.handleCreativeTabStacks(in, out);
+            case HostQueryCodec.OP_COMPONENT_INTERN_SNBT_CLIENT -> Mc264EmiMenu.handleComponentInternSnbtClient(in, out);
+            case HostQueryCodec.OP_MENU_SELECTABLE_RECIPES -> Mc264EmiMenu.handleMenuSelectableRecipes(in, out);
             default -> HostQueryCodec.ERR_NOT_FOUND;
         };
     }

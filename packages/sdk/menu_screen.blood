@@ -167,6 +167,10 @@ pub const MENU_SCREEN_FLAG_QUICK_CRAFT_MMB: u32 = 1u32 << 9u32
 pub const MENU_SCREEN_FLAG_INVENTORY_SCREEN: u32 = 1u32 << 10u32
 /// `MenuScreenInfo.flags` bit 11: open screen is an `AbstractMountInventoryScreen` (such as `HorseInventoryScreen`).
 pub const MENU_SCREEN_FLAG_MOUNT: u32 = 1u32 << 11u32
+/// `MenuScreenInfo.flags` bit 12: open `AbstractRecipeBookScreen` currently displays its `RecipeBookComponent`.
+pub const MENU_SCREEN_FLAG_RECIPE_BOOK_OPEN: u32 = 1u32 << 12u32
+/// `MenuScreenInfo.flags` bit 13: vanilla `EffectsInInventory` cards are currently visible (not suppressed, active effects present, and at least 32 px right-side space).
+pub const MENU_SCREEN_FLAG_EFFECTS_VISIBLE: u32 = 1u32 << 13u32
 /// Bitmask of `MENU_SCREEN_FLAG_*` opt-out bits accepted by `Ui.set_screen_menu_meta`.
 pub const MENU_SCREEN_META_OPT_MASK: u32 = MENU_SCREEN_FLAG_DISABLE_TWEAKS | MENU_SCREEN_FLAG_DISABLE_WHEEL
 

@@ -8253,7 +8253,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             // In 26.4.1, item Holder.Reference components bind on world/registry sync (mc.level != null).
             if (!ad.clientVcatPublished && mc.level != null && mc.isGameLoadFinished() && ad.runtime.isInitialized()) {
-                byte[] vcat = Mc264VanillaCatalog.buildVcat();
+                byte[] vcat = Mc264EmiMenu.buildClientVcat(mc);
                 if (vcat != null && ad.runtime.publishVanillaCatalogVcat(vcat)) {
                     ad.clientVcatPublished = true;
                 }

@@ -27,6 +27,7 @@ public final class ScreenMetaCodec {
     public static final int EVENT_INIT_POST = 2;
     public static final int EVENT_OPEN_CONFIG = 3;
     public static final int EVENT_CLOSE = 4;
+    public static final int EVENT_RECIPE_BOOK_TOGGLE = 5;
 
     public static final int KIND_OTHER = 0;
     public static final int KIND_TITLE = 1;
@@ -47,6 +48,7 @@ public final class ScreenMetaCodec {
     public static final int EV_IN_WORLD = 1 << 1;
     public static final int EV_PAUSES = 1 << 2;
     public static final int EV_EXACT_CLASS = 1 << 3;
+    public static final int EV_RECIPE_BOOK_OPEN = 1 << 4;
 
     public static final int REPLACE_RETURN_TO_PARENT = 1 << 0;
     public static final int REPLACE_PAUSE = 1 << 1;
@@ -178,7 +180,7 @@ public final class ScreenMetaCodec {
     ) {}
 
     public static boolean isValidEventKind(int kind) {
-        return kind >= EVENT_OPEN_PRE && kind <= EVENT_CLOSE;
+        return kind >= EVENT_OPEN_PRE && kind <= EVENT_RECIPE_BOOK_TOGGLE;
     }
 
     /** Encodes the 64-byte {@code MSL1} mailbox (leaving bytes {@code 44..64} zeroed for native reply). */
