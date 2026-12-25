@@ -134,6 +134,7 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
 
     private static volatile DynamicNameResolver activeNameResolver;
     private volatile HostQueryCodec.Handler clientTooltipHandler;
+    private volatile HostQueryCodec.Handler clientMenuHandler;
     private final ThreadLocal<StackClickSession> activeStackClick = new ThreadLocal<>();
 
     private final HostCoreRuntime runtime;
@@ -180,6 +181,11 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
     /** Installs or clears the client-only tooltip {@link HostQueryCodec.Handler} (ops 14..22). */
     void setClientTooltipHandler(HostQueryCodec.Handler handler) {
         this.clientTooltipHandler = handler;
+    }
+
+    /** Installs or clears the client-only extended menu {@link HostQueryCodec.Handler} (ops 28..31, 37). */
+    void setClientMenuHandler(HostQueryCodec.Handler handler) {
+        this.clientMenuHandler = handler;
     }
 
     /** Installs or clears the client-only dynamic {@code Item.getName} resolver. */
@@ -262,6 +268,20 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
             case HostQueryCodec.OP_ITEM_STACK_CLICK_CONTEXT -> handleStackClickContext(in, out);
             case HostQueryCodec.OP_ITEM_STACK_CLICK_SET_RESULT -> handleStackClickSetResult(in, out);
             case HostQueryCodec.OP_ENTITY_TYPE_CATEGORIES -> Mc264SpawnHooks.handleEntityTypeCategoriesQuery(in, out);
+            case HostQueryCodec.OP_MENU_SLOT_META_EX,
+                 HostQueryCodec.OP_MENU_SLOT_MAY_PLACE,
+                 HostQueryCodec.OP_MENU_SCREEN_TEXT,
+                 HostQueryCodec.OP_MENU_ITEM_CREATIVE_ORDER,
+                 HostQueryCodec.OP_MENU_CREATIVE_APPLY -> {
+                HostQueryCodec.Handler h = this.clientMenuHandler;
+                yield h != null ? h.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
+            }
+            case HostQueryCodec.OP_PLAYER_MENU_INFO,
+                 HostQueryCodec.OP_PLAYER_MENU_TEXT,
+                 HostQueryCodec.OP_PLAYER_MENU_SLOTS,
+                 HostQueryCodec.OP_PLAYER_MENU_PERMUTE,
+                 HostQueryCodec.OP_PLAYER_MENU_MOVE ->
+                Mc264ServerMenu.handle(op, in, out, serverPlayerResolver, serverPlayerInvChanged);
             default -> HostQueryCodec.ERR_NOT_FOUND;
         };
     }

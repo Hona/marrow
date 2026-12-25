@@ -8,6 +8,7 @@ package com.marrow.bridge;
 public final class MarrowCreativeReset {
     private static volatile Runnable tabsResetter;
     private static volatile Runnable screenResetter;
+    private static final java.util.concurrent.atomic.AtomicLong tabsEpoch = new java.util.concurrent.atomic.AtomicLong();
 
     private MarrowCreativeReset() {}
 
@@ -34,12 +35,18 @@ public final class MarrowCreativeReset {
         return screenResetter != null;
     }
 
+    /** Returns the monotonic count of {@link #resetTabsCache()} calls for downstream caches. */
+    public static long tabsResetEpoch() {
+        return tabsEpoch.get();
+    }
+
     /**
      * Clears {@code CreativeModeTabs.CACHED_PARAMETERS} if {@code CreativeModeTabs} is initialized.
      *
      * @return {@code true} when a registered callback ran.
      */
     public static boolean resetTabsCache() {
+        tabsEpoch.incrementAndGet();
         Runnable r = tabsResetter;
         if (r == null) {
             return false;

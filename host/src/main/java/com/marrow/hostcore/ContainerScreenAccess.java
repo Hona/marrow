@@ -53,4 +53,7 @@ public interface ContainerScreenAccess {
      * virtually so subclass overrides such as {@code CreativeModeInventoryScreen.slotClicked} run.
      */
     void marrow$slotClicked(Object slotWidget, int slotId, int button, Object containerInput);
+
+    /** Returns {@code AbstractContainerScreen.playerInventoryTitle} ({@code Component} or {@code null}). */
+    Object marrow$playerInventoryTitle();
 }

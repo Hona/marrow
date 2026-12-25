@@ -1,0 +1,87 @@
+namespace runtime
+
+test "menu_ex runtime bridge enforces client/server side denial, arg validation, and offline SimState dispatch" {
+    provide { sys.SysC, RtC } {
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        assert out_addr != 0u64
+        defer sys.SysC.msys_mem_free(out_addr)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        let e0: marrow.MenuSlotMetaEx = marrow.menu_slot_meta_ex_empty()
+        e0.container_group = 1u16
+        e0.slot_cap = 64u16
+        e0.flags_ex = marrow.MENU_SLOT_EX_HAS_DYE
+        e0.dye_rgb = 0x0022_4466u32
+        marrow.sim_set_menu_slot_meta_ex(mut b0.sim, [e0])
+        marrow.sim_set_menu_screen_text(mut b0.sim, marrow.MENU_SCREEN_TEXT_PLAYER_INV_TITLE, "Inventory")
+        marrow.sim_set_menu_creative_order(mut b0.sim, [17u32])
+        b0.sim.menu_ex.creative_open = true
+
+        let ok_f: u32 = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_MAY_PICKUP
+        let slots: Vec<marrow.ServerMenuSlot> = Vec.new<marrow.ServerMenuSlot>()
+        let s0: marrow.ServerMenuSlot = marrow.server_menu_slot_empty()
+        s0.container_group = 1u16; s0.container_slot = 0u16; s0.item_hash = 10u64; s0.eq_id = 1u64; s0.count = 5u32; s0.flags = ok_f
+        let s1: marrow.ServerMenuSlot = marrow.server_menu_slot_empty()
+        s1.container_group = 1u16; s1.container_slot = 1u16; s1.item_hash = 20u64; s1.eq_id = 2u64; s1.count = 1u32; s1.flags = ok_f
+        slots.push(s0); slots.push(s1)
+        marrow.sim_set_server_menu(mut b0.sim, marrow.SimServerMenu {
+            player_id: 3u32
+            player_can_mutate: true
+            info: marrow.ServerMenuInfo {
+                container_id: 2i32, state_id: 1i32, slot_count: 2u32,
+                flags: marrow.SERVER_MENU_FLAG_STILL_VALID, menu_type_hash: 0u64,
+            }
+            texts: ["ChestMenu", "ChestBlockEntity", ""]
+            slots: move slots
+            may_place_deny: Vec.new<(u16, u16)>()
+        })
+
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        defer { let _drop: HostBridge = rt_slot_take<HostBridge>(bh) }
+
+        let req4: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+        let req8: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req8, 0u64, 3u32)
+        wire.put_i32_le(mut req8, 4u64, 2i32)
+
+        // Server hook: client-only Ui & MenuWrite ops MUST be denied.
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_SLOT_META_EX, req4, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_SLOT_MAY_PLACE, req8, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_SCREEN_TEXT, req8, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER, req4, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        let c0: [u8; 4] = [0u8; 4]
+        assert svc_mw_creative_apply(bh, c0, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Server hook: WorldRead/WorldWrite ops succeed (and reject bad args / small out).
+        assert svc_wr_menu_ex(bh, marrow.OP_WR_PLAYER_MENU_INFO, req4, out_addr, 64u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_wr_menu_ex(bh, marrow.OP_WR_PLAYER_MENU_INFO, req8, out_addr, 10u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_wr_menu_ex(bh, marrow.OP_WR_PLAYER_MENU_INFO, req8, out_addr, 64u32) == 25i32
+        let perm: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut perm, 0u64, 3u32)
+        wire.put_i32_le(mut perm, 4u64, 2i32)
+        wire.put_u32_le(mut perm, 8u64, 2u32)
+        wire.put_u16_le(mut perm, 12u64, 0u16); wire.put_u16_le(mut perm, 14u64, 1u16)
+        wire.put_u16_le(mut perm, 16u64, 1u16); wire.put_u16_le(mut perm, 18u64, 0u16)
+        assert svc_ww_menu_ex(bh, marrow.OP_WW_PLAYER_MENU_PERMUTE, perm, out_addr, 4u32) == 4i32
+        let r4: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(out_addr, mut r4)
+        assert wire.get_i32_le(r4, 0u64) == 2i32
+
+        // Live client hook: server-only WorldRead/WorldWrite ops MUST be denied; Ui & MenuWrite succeed.
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        b1.is_server_hook = false
+        b1.frame_addr = out_addr
+        rt_slot_put<HostBridge>(bh, move b1)
+        assert svc_wr_menu_ex(bh, marrow.OP_WR_PLAYER_MENU_INFO, req8, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ww_menu_ex(bh, marrow.OP_WW_PLAYER_MENU_PERMUTE, perm, out_addr, 4u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_SLOT_META_EX, req4, out_addr, 64u32) == 20i32
+        let bad_kind: [u8; 8] = [9u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8]
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_SCREEN_TEXT, bad_kind, out_addr, 64u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_ui_menu_ex(bh, marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER, req4, out_addr, 64u32) == 8i32
+        assert svc_mw_creative_apply(bh, c0, out_addr, 1u32) == 1i32
+        let bad_c: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 0u8]
+        assert svc_mw_creative_apply(bh, bad_c, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+    }
+}

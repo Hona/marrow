@@ -245,6 +245,7 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
     }
     // Sibling bridge JAR uses manifest Boot-Class-Path, so no -Xbootclasspath/a:.
     assert !str_vec_contains(jvm26, "-Xbootclasspath/a:host/build/marrow-bridge-core.jar")
+    assert str_vec_contains(jvm26, "-XX:ErrorFile=tmp/gd/hs_err_pid%p.log")
 
     // Non-sibling bridge JAR adds -Xbootclasspath/a:, and headless=false omits -Dmarrow.headless=true.
     let jvm_custom: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {

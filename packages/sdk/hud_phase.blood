@@ -61,8 +61,10 @@ pub const HUD_PHASE_POST_HUD: u8 = 12u8
 pub const HUD_PHASE_PRE_DEBUG: u8 = 13u8
 /// End of `Hud.extractDebugOverlay`, after vanilla debug columns and `F3+1/2/3/4` charts.
 pub const HUD_PHASE_POST_DEBUG: u8 = 14u8
-/// Total number of defined `HUD_PHASE_*` discriminants (`0..14`).
-pub const HUD_PHASE_COUNT: u8 = 15u8
+/// End of `AbstractContainerScreen.extractContents` (after background, widgets, labels, and slots; strictly before carried item and vanilla tooltips, including while F1 `hudHidden` is true). `x`/`y` hold `leftPos`/`topPos`.
+pub const HUD_PHASE_CONTAINER_WIDGETS: u8 = 15u8
+/// Total number of defined `HUD_PHASE_*` discriminants (`0..15`).
+pub const HUD_PHASE_COUNT: u8 = 16u8
 
 /// `HudPhaseContext.flags` bit: vanilla health bar is in its damage/heal blink state.
 pub const HUD_PHASE_FLAG_BLINKING: u8 = 1u8 << 0u8

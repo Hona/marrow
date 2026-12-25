@@ -409,6 +409,14 @@ pub const OP_UI_OPEN_VANILLA_SCREEN: u32 = 0x056Fu32
 pub const OP_UI_SET_ACCEPT_MOD_DROP: u32 = 0x0570u32
 /// Generated SDK vtable opcode for `OP_UI_REQUEST_CURSOR`.
 pub const OP_UI_REQUEST_CURSOR: u32 = 0x0571u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_SLOT_META_EX`.
+pub const OP_UI_MENU_SLOT_META_EX: u32 = 0x0572u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_SLOT_MAY_PLACE`.
+pub const OP_UI_MENU_SLOT_MAY_PLACE: u32 = 0x0573u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_SCREEN_TEXT`.
+pub const OP_UI_MENU_SCREEN_TEXT: u32 = 0x0574u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_ITEM_CREATIVE_ORDER`.
+pub const OP_UI_MENU_ITEM_CREATIVE_ORDER: u32 = 0x0575u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -725,6 +733,12 @@ pub const OP_WR_BEEHIVE_INFO: u32 = 0x076Eu32
 pub const OP_WR_ENTITY_ANGER: u32 = 0x076Fu32
 /// Generated SDK vtable opcode for `OP_WR_BEE_INFO`.
 pub const OP_WR_BEE_INFO: u32 = 0x0770u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_MENU_INFO`.
+pub const OP_WR_PLAYER_MENU_INFO: u32 = 0x0771u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_MENU_TEXT`.
+pub const OP_WR_PLAYER_MENU_TEXT: u32 = 0x0772u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_MENU_SLOTS`.
+pub const OP_WR_PLAYER_MENU_SLOTS: u32 = 0x0773u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -885,6 +899,10 @@ pub const OP_WW_ENTITY_STOP_NAVIGATION: u32 = 0x084Eu32
 pub const OP_WW_ENTITY_LOOK_AT: u32 = 0x084Fu32
 /// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_ANGER`.
 pub const OP_WW_ENTITY_SET_ANGER: u32 = 0x0850u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_MENU_PERMUTE`.
+pub const OP_WW_PLAYER_MENU_PERMUTE: u32 = 0x0851u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_MENU_MOVE`.
+pub const OP_WW_PLAYER_MENU_MOVE: u32 = 0x0852u32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -965,6 +983,8 @@ pub const OP_MW_MENU_CANCEL_QUICK_CRAFT: u32 = 0x0C06u32
 pub const OP_MW_MENU_REQUEST_CONTINUE: u32 = 0x0C07u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_SELECT_BUNDLE_ITEM`.
 pub const OP_MW_MENU_SELECT_BUNDLE_ITEM: u32 = 0x0C08u32
+/// Generated SDK vtable opcode for `OP_MW_MENU_CREATIVE_APPLY`.
+pub const OP_MW_MENU_CREATIVE_APPLY: u32 = 0x0C09u32
 /// Generated SDK vtable opcode for `OP_AUDIO_STREAM_OPEN`.
 pub const OP_AUDIO_STREAM_OPEN: u32 = 0x0D01u32
 /// Generated SDK vtable opcode for `OP_AUDIO_STREAM_WRITE`.
@@ -1015,17 +1035,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 502u32
+pub const SDK_OP_COUNT: u32 = 512u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xC37478B59559681Au64
+pub const SDK_SCHEMA_HASH: u64 = 0x52CC7F83AC81651Fu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[39,25,4,18,4,113,46,112,80,5,14,13,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[39,25,4,18,4,117,46,115,82,5,14,13,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x52CC7F83AC81651Fu64 => true,
         0xC37478B59559681Au64 => true,
         0xCF8F72F250ADBAA8u64 => true,
         0x0B4908A82CFC5FD9u64 => true,
@@ -1107,14 +1128,14 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 4u32,
         3u32 => 18u32,
         4u32 => 4u32,
-        5u32 => 113u32,
+        5u32 => 117u32,
         6u32 => 46u32,
-        7u32 => 112u32,
-        8u32 => 80u32,
+        7u32 => 115u32,
+        8u32 => 82u32,
         9u32 => 5u32,
         10u32 => 14u32,
         11u32 => 13u32,
-        12u32 => 8u32,
+        12u32 => 9u32,
         13u32 => 6u32,
         14u32 => 5u32,
         15u32 => 2u32,

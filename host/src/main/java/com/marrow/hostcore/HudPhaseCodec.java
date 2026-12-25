@@ -88,7 +88,8 @@ public final class HudPhaseCodec {
     public static final int PHASE_POST_HUD = 12;
     public static final int PHASE_PRE_DEBUG = 13;
     public static final int PHASE_POST_DEBUG = 14;
-    public static final int PHASE_COUNT = 15;
+    public static final int PHASE_CONTAINER_WIDGETS = 15;
+    public static final int PHASE_COUNT = 16;
 
     public static final int PHASE_FLAG_BLINKING = 1;
     public static final int PHASE_FLAG_HARDCORE = 1 << 1;

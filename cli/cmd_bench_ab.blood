@@ -8626,6 +8626,20 @@ priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
         if r.code != 0u8 {
             return true
         }
+        let rb: [u8] = r.stdout
+        let has_non_ws: bool = false
+        let ri: u64 = 0u64
+        while ri < rb.len() {
+            let ch: u8 = rb[ri]
+            if ch != 32u8 && ch != 9u8 && ch != 10u8 && ch != 13u8 {
+                has_non_ws = true
+                break
+            }
+            ri += 1u64
+        }
+        if !has_non_ws {
+            return true
+        }
         r.stdout.contains("\"${pid}\"")
     } else {
         let r: CmdResult = run_cmd_capture("ps", ["-o", "stat=", "-p", fmt_u64(pid)], "")

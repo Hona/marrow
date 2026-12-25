@@ -1,0 +1,756 @@
+namespace marrow
+
+// Extended open-container-screen metadata, creative search-tab sort order,
+// server-side open-AbstractContainerMenu inspection and atomic slot mutation,
+// and creative-mode slot apply (strictly additive, zero new hook bits or CMD_*).
+
+/// Fixed little-endian wire byte size of one `MenuSlotMetaEx` record (`16` bytes).
+pub const MENU_SLOT_META_EX_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian wire byte size of one `ServerMenuInfo` record (`24` bytes).
+pub const SERVER_MENU_INFO_WIRE_BYTES: u64 = 24u64
+/// Fixed little-endian wire byte size of one `ServerMenuSlot` record (`32` bytes).
+pub const SERVER_MENU_SLOT_WIRE_BYTES: u64 = 32u64
+/// Fixed little-endian wire byte size of one `CreativeSlotOp` record (`6` bytes).
+pub const CREATIVE_SLOT_OP_WIRE_BYTES: u64 = 6u64
+/// Maximum `CreativeSlotOp` entries accepted in one `MenuWrite.menu_creative_apply` call (`64`).
+pub const CREATIVE_SLOT_OP_MAX: u64 = 64u64
+/// Maximum UTF-8 byte length returned by `Ui.menu_screen_text` and `WorldRead.player_menu_text` (`2048`).
+pub const MENU_TEXT_MAX_BYTES: u64 = 2048u64
+/// Sentinel returned by `Ui.menu_item_creative_order` when a slot is empty or absent from the search tab.
+pub const CREATIVE_ORDER_ABSENT: u32 = 0x7FFF_FFFFu32
+/// Sentinel stored in `target_menu_index` or `container_slot` when a slot is absent or negative.
+pub const MENU_SLOT_INDEX_NONE: u16 = 0xFFFFu16
+
+/// `MenuSlotMetaEx.flags_ex` / `ServerMenuSlot.flags_ex` bit 0: `slot.container instanceof ContainerSingleItem`.
+pub const MENU_SLOT_EX_SINGLE_ITEM: u16 = 1u16 << 0u16
+/// `MenuSlotMetaEx.flags_ex` / `ServerMenuSlot.flags_ex` bit 1: slot accepts a generic `minecraft:light` probe.
+pub const MENU_SLOT_EX_MAY_PLACE_GENERIC: u16 = 1u16 << 1u16
+/// `MenuSlotMetaEx.flags_ex` bit 2: slot is a `CreativeModeInventoryScreen$SlotWrapper` unwrapped to its target.
+pub const MENU_SLOT_EX_WRAPPED: u16 = 1u16 << 2u16
+/// `MenuSlotMetaEx.flags_ex` bit 3: item's default instance carries `minecraft:dyed_color` or is in `#minecraft:cauldron_can_remove_dye`.
+pub const MENU_SLOT_EX_DYEABLE: u16 = 1u16 << 3u16
+/// `MenuSlotMetaEx.flags_ex` bit 4: live stack carries `minecraft:dyed_color`.
+pub const MENU_SLOT_EX_HAS_DYE: u16 = 1u16 << 4u16
+/// Bitmask of all defined `MENU_SLOT_EX_*` bits.
+pub const MENU_SLOT_EX_FLAGS_MASK: u16 = 0x001Fu16
+
+/// `Ui.menu_screen_text` kind 0: `AbstractContainerScreen.playerInventoryTitle.getString()`.
+pub const MENU_SCREEN_TEXT_PLAYER_INV_TITLE: u8 = 0u8
+/// `Ui.menu_screen_text` kind 1: `screen.getClass().getName()`.
+pub const MENU_SCREEN_TEXT_SCREEN_CLASS: u8 = 1u8
+/// `Ui.menu_screen_text` kind 2: `menu.getClass().getName()`.
+pub const MENU_SCREEN_TEXT_MENU_CLASS: u8 = 2u8
+/// `Ui.menu_screen_text` kind 3: primary non-player container class (or `menu` class for `SimpleContainer`/`ContainerSingleItem`).
+pub const MENU_SCREEN_TEXT_CONTAINER_CLASS: u8 = 3u8
+/// `Ui.menu_screen_text` kind 4: newline-separated superclasses of kind 3 (most-specific first, excluding `java.lang.Object`).
+pub const MENU_SCREEN_TEXT_CONTAINER_SUPERS: u8 = 4u8
+/// Total number of `MENU_SCREEN_TEXT_*` kinds (`0..4`).
+pub const MENU_SCREEN_TEXT_KIND_COUNT: u8 = 5u8
+
+/// `WorldRead.player_menu_text` kind 0: `menu.getClass().getName()`.
+pub const SERVER_MENU_TEXT_MENU_CLASS: u8 = 0u8
+/// `WorldRead.player_menu_text` kind 1: primary non-player container class (or `menu` class for `SimpleContainer`/`ContainerSingleItem`).
+pub const SERVER_MENU_TEXT_CONTAINER_CLASS: u8 = 1u8
+/// `WorldRead.player_menu_text` kind 2: newline-separated superclasses of kind 1 (most-specific first, excluding `java.lang.Object`).
+pub const SERVER_MENU_TEXT_CONTAINER_SUPERS: u8 = 2u8
+/// Total number of `SERVER_MENU_TEXT_*` kinds (`0..2`).
+pub const SERVER_MENU_TEXT_KIND_COUNT: u8 = 3u8
+
+/// `ServerMenuInfo.flags` bit 0: `menu.stillValid(player)` is `true`.
+pub const SERVER_MENU_FLAG_STILL_VALID: u32 = 1u32 << 0u32
+/// `ServerMenuInfo.flags` bit 1: `menu == player.inventoryMenu`.
+pub const SERVER_MENU_FLAG_IS_INV_MENU: u32 = 1u32 << 1u32
+/// `ServerMenuInfo.flags` bit 2: host server is a dedicated server (`isDedicatedServer()`).
+pub const SERVER_MENU_FLAG_IS_DEDICATED: u32 = 1u32 << 2u32
+/// Bitmask of all defined `SERVER_MENU_FLAG_*` bits.
+pub const SERVER_MENU_FLAGS_MASK: u32 = 0x7u32
+
+/// `WorldWrite.player_menu_move` flag bit 0: merge partial stacks within overlapping `src`/`dst` toward earlier `dst` slots.
+pub const MENU_MOVE_COLLECT_SAME: u32 = 1u32 << 0u32
+/// `WorldWrite.player_menu_move` flag bit 1: allow placing into empty `dst` slots after filling matching stacks (ignored with `COLLECT_SAME`).
+pub const MENU_MOVE_ALLOW_EMPTY: u32 = 1u32 << 1u32
+/// `WorldWrite.player_menu_move` flag bit 2: iterate `src_slots` from last to first.
+pub const MENU_MOVE_REVERSE_SRC: u32 = 1u32 << 2u32
+/// `WorldWrite.player_menu_move` flag bit 3: verify `dst` keeps matching item and components after `safeInsert`.
+pub const MENU_MOVE_VALIDATE_TYPE: u32 = 1u32 << 3u32
+/// `WorldWrite.player_menu_move` flag bit 4: verify post-insert `src`/`dst` count deltas stay within `validate_threshold`.
+pub const MENU_MOVE_VALIDATE_SIZE: u32 = 1u32 << 4u32
+/// `WorldWrite.player_menu_move` flag bit 5: stop immediately on the first validation mismatch and return `MENU_OP_ERR_MISMATCH`.
+pub const MENU_MOVE_ABORT_ON_MISMATCH: u32 = 1u32 << 5u32
+/// Bitmask of all defined `MENU_MOVE_*` flags.
+pub const MENU_MOVE_FLAGS_MASK: u32 = 0x3Fu32
+
+/// `player_menu_permute` / `player_menu_move` error: player missing, removed, or unavailable.
+pub const MENU_OP_ERR_NO_PLAYER: i32 = -1i32
+/// `player_menu_permute` / `player_menu_move` error: `container_id` does not match the player's open or inventory menu.
+pub const MENU_OP_ERR_NO_MENU: i32 = -2i32
+/// `player_menu_permute` / `player_menu_move` error: player dead/spectator or `!menu.stillValid(player)`.
+pub const MENU_OP_ERR_INVALID_STATE: i32 = -3i32
+/// `player_menu_permute` / `player_menu_move` error: malformed args, out-of-range index, duplicate, non-bijection, or disallowed overlap.
+pub const MENU_OP_ERR_BAD_ARGS: i32 = -4i32
+/// `player_menu_permute` / `player_menu_move` error: fake/result/non-interactive/destroy slot, mixed containers, or failed `mayPickup`/`mayPlace`/cap.
+pub const MENU_OP_ERR_FORBIDDEN_SLOT: i32 = -5i32
+/// `player_menu_move` error: post-insert type or count mismatch detected under `MENU_MOVE_VALIDATE_*`.
+pub const MENU_OP_ERR_MISMATCH: i32 = -6i32
+
+/// Additive per-slot metadata for the open client `AbstractContainerScreen` (`16` bytes LE).
+@derive(Copy, Eq)
+pub struct MenuSlotMetaEx {
+    /// 1-based identity group of the unwrapped `Slot.container` (`0` when null).
+    pub container_group: u16
+    /// `target.index` in `player.inventoryMenu` for `SlotWrapper`, else `slot.index` (`0xFFFF` if absent).
+    pub target_menu_index: u16
+    /// Unwrapped `slot.getContainerSlot()` (`0xFFFF` if absent or negative).
+    pub container_slot: u16
+    /// Bare `slot.getMaxStackSize()` clamped to `0..=65535`.
+    pub slot_cap: u16
+    /// Bitmask of `MENU_SLOT_EX_*` bits.
+    pub flags_ex: u16
+    /// Reserved padding (must be `0` on the wire).
+    pub reserved: u16
+    /// 24-bit `0x00RRGGBB` dye color (`DyedItemColor.getOrDefault(stack, LEATHER_COLOR)`) when `DYEABLE` or `HAS_DYE`, else `0`.
+    pub dye_rgb: u32
+}
+
+/// Returns an empty `MenuSlotMetaEx` with sentinel `0xFFFF` slot indices.
+@budget(max_heap_allocs: 0)
+pub fn menu_slot_meta_ex_empty() -> MenuSlotMetaEx {
+    MenuSlotMetaEx {
+        container_group: 0u16
+        target_menu_index: MENU_SLOT_INDEX_NONE
+        container_slot: MENU_SLOT_INDEX_NONE
+        slot_cap: 0u16
+        flags_ex: 0u16
+        reserved: 0u16
+        dye_rgb: 0u32
+    }
+}
+
+/// Encodes one `MenuSlotMetaEx` into `out[0..16]`. Returns `false` if `out` is short or reserved/flag bits are invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_menu_slot_meta_ex(v: MenuSlotMetaEx, mut out: [u8]) -> bool {
+    if out.len() < MENU_SLOT_META_EX_WIRE_BYTES
+        || (v.flags_ex & (~MENU_SLOT_EX_FLAGS_MASK)) != 0u16
+        || v.reserved != 0u16
+        || (v.dye_rgb & 0xFF00_0000u32) != 0u32
+    {
+        return false
+    }
+    wire.put_u16_le(mut out, 0u64, v.container_group)
+    wire.put_u16_le(mut out, 2u64, v.target_menu_index)
+    wire.put_u16_le(mut out, 4u64, v.container_slot)
+    wire.put_u16_le(mut out, 6u64, v.slot_cap)
+    wire.put_u16_le(mut out, 8u64, v.flags_ex)
+    wire.put_u16_le(mut out, 10u64, 0u16)
+    wire.put_u32_le(mut out, 12u64, v.dye_rgb)
+    true
+}
+
+/// Decodes one `MenuSlotMetaEx` from `src[0..16]`. Returns `.None` if short or reserved/flag bits are invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_menu_slot_meta_ex(src: [u8]) -> Option<MenuSlotMetaEx> {
+    if src.len() < MENU_SLOT_META_EX_WIRE_BYTES {
+        return .None
+    }
+    let flags_ex: u16 = wire.get_u16_le(src, 8u64)
+    let reserved: u16 = wire.get_u16_le(src, 10u64)
+    let dye_rgb: u32 = wire.get_u32_le(src, 12u64)
+    if (flags_ex & (~MENU_SLOT_EX_FLAGS_MASK)) != 0u16 || reserved != 0u16 || (dye_rgb & 0xFF00_0000u32) != 0u32 {
+        return .None
+    }
+    .Some(MenuSlotMetaEx {
+        container_group: wire.get_u16_le(src, 0u64)
+        target_menu_index: wire.get_u16_le(src, 2u64)
+        container_slot: wire.get_u16_le(src, 4u64)
+        slot_cap: wire.get_u16_le(src, 6u64)
+        flags_ex: flags_ex
+        reserved: 0u16
+        dye_rgb: dye_rgb
+    })
+}
+
+/// Server-side summary of a player's `AbstractContainerMenu` (`24` bytes LE).
+@derive(Copy, Eq)
+pub struct ServerMenuInfo {
+    /// `menu.containerId`.
+    pub container_id: i32
+    /// `menu.getStateId()`.
+    pub state_id: i32
+    /// `min(menu.slots.size(), MENU_MAX_SLOTS)`.
+    pub slot_count: u32
+    /// Bitmask of `SERVER_MENU_FLAG_*` bits.
+    pub flags: u32
+    /// `xxh64` of `BuiltInRegistries.MENU.getKey(menu.getType())`, or `0` for typeless menus (e.g. `InventoryMenu`, `HorseInventoryMenu`).
+    pub menu_type_hash: u64
+}
+
+/// Encodes one `ServerMenuInfo` into `out[0..24]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_server_menu_info(v: ServerMenuInfo, mut out: [u8]) -> bool {
+    if out.len() < SERVER_MENU_INFO_WIRE_BYTES || (v.flags & (~SERVER_MENU_FLAGS_MASK)) != 0u32 {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, v.container_id)
+    wire.put_i32_le(mut out, 4u64, v.state_id)
+    wire.put_u32_le(mut out, 8u64, v.slot_count)
+    wire.put_u32_le(mut out, 12u64, v.flags)
+    wire.put_u64_le(mut out, 16u64, v.menu_type_hash)
+    true
+}
+
+/// Decodes one `ServerMenuInfo` from `src[0..24]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_server_menu_info(src: [u8]) -> Option<ServerMenuInfo> {
+    if src.len() < SERVER_MENU_INFO_WIRE_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 12u64)
+    if (flags & (~SERVER_MENU_FLAGS_MASK)) != 0u32 {
+        return .None
+    }
+    .Some(ServerMenuInfo {
+        container_id: wire.get_i32_le(src, 0u64)
+        state_id: wire.get_i32_le(src, 4u64)
+        slot_count: wire.get_u32_le(src, 8u64)
+        flags: flags
+        menu_type_hash: wire.get_u64_le(src, 16u64)
+    })
+}
+
+/// Server-side snapshot of one slot in a player's `AbstractContainerMenu` (`32` bytes LE).
+@derive(Copy, Eq)
+pub struct ServerMenuSlot {
+    /// `xxh64` of the item registry ID (`0` when empty).
+    pub item_hash: u64
+    /// Collision-free 1-based per-call `ItemStack.isSameItemSameComponents` identity (`0` when empty).
+    pub eq_id: u64
+    /// Stack count (`0` when empty).
+    pub count: u32
+    /// Bitmask of `MENU_SLOT_FLAG_*` bits (`PLAYER_INV`, `ACTIVE`, `FAKE`, `RESULT`, `NON_INTERACTIVE`, `MAY_PICKUP`, `DESTROY_ITEM`, `IS_BUNDLE`).
+    pub flags: u32
+    /// 1-based identity group of `slot.container` (`0` when null).
+    pub container_group: u16
+    /// `slot.getContainerSlot()` (`0xFFFF` when absent or negative).
+    pub container_slot: u16
+    /// Effective `slot.getMaxStackSize(stack)` (or bare `slot.getMaxStackSize()` when empty).
+    pub max_stack: u16
+    /// `Slot.Section` ordinal (`MENU_SLOT_SECTION_*`).
+    pub section: u8
+    /// Bitmask of `MENU_SLOT_EX_SINGLE_ITEM | MENU_SLOT_EX_MAY_PLACE_GENERIC`.
+    pub flags_ex: u8
+}
+
+/// Returns an empty `ServerMenuSlot`.
+@budget(max_heap_allocs: 0)
+pub fn server_menu_slot_empty() -> ServerMenuSlot {
+    ServerMenuSlot {
+        item_hash: 0u64
+        eq_id: 0u64
+        count: 0u32
+        flags: 0u32
+        container_group: 0u16
+        container_slot: MENU_SLOT_INDEX_NONE
+        max_stack: 64u16
+        section: MENU_SLOT_SECTION_CONTAINER
+        flags_ex: 0u8
+    }
+}
+
+/// Encodes one `ServerMenuSlot` into `out[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_server_menu_slot(v: ServerMenuSlot, mut out: [u8]) -> bool {
+    if out.len() < SERVER_MENU_SLOT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, v.item_hash)
+    wire.put_u64_le(mut out, 8u64, v.eq_id)
+    wire.put_u32_le(mut out, 16u64, v.count)
+    wire.put_u32_le(mut out, 20u64, v.flags)
+    wire.put_u16_le(mut out, 24u64, v.container_group)
+    wire.put_u16_le(mut out, 26u64, v.container_slot)
+    wire.put_u16_le(mut out, 28u64, v.max_stack)
+    out[30u64] = v.section
+    out[31u64] = v.flags_ex
+    true
+}
+
+/// Decodes one `ServerMenuSlot` from `src[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_server_menu_slot(src: [u8]) -> Option<ServerMenuSlot> {
+    if src.len() < SERVER_MENU_SLOT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ServerMenuSlot {
+        item_hash: wire.get_u64_le(src, 0u64)
+        eq_id: wire.get_u64_le(src, 8u64)
+        count: wire.get_u32_le(src, 16u64)
+        flags: wire.get_u32_le(src, 20u64)
+        container_group: wire.get_u16_le(src, 24u64)
+        container_slot: wire.get_u16_le(src, 26u64)
+        max_stack: wire.get_u16_le(src, 28u64)
+        section: src[30u64]
+        flags_ex: src[31u64]
+    })
+}
+
+/// One snapshot-copied slot write for `MenuWrite.menu_creative_apply` (`6` bytes LE).
+@derive(Copy, Eq)
+pub struct CreativeSlotOp {
+    /// Source index in `player.inventoryMenu.slots` (snapshotted before any write; must be `< slot_count`).
+    pub src_inv_slot: u16
+    /// Destination index in `player.inventoryMenu.slots` (`1..=45`, non-result, unique within one call).
+    pub dst_inv_slot: u16
+    /// Desired stack count (`0` clears `dst_inv_slot`; `1..=min(99, max_stack)` copies `src_inv_slot`).
+    pub count: u16
+}
+
+/// Encodes one `CreativeSlotOp` into `out[0..6]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_creative_slot_op(op: CreativeSlotOp, mut out: [u8]) -> bool {
+    if out.len() < CREATIVE_SLOT_OP_WIRE_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut out, 0u64, op.src_inv_slot)
+    wire.put_u16_le(mut out, 2u64, op.dst_inv_slot)
+    wire.put_u16_le(mut out, 4u64, op.count)
+    true
+}
+
+/// Decodes one `CreativeSlotOp` from `src[0..6]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_creative_slot_op(src: [u8]) -> Option<CreativeSlotOp> {
+    if src.len() < CREATIVE_SLOT_OP_WIRE_BYTES {
+        return .None
+    }
+    .Some(CreativeSlotOp {
+        src_inv_slot: wire.get_u16_le(src, 0u64)
+        dst_inv_slot: wire.get_u16_le(src, 2u64)
+        count: wire.get_u16_le(src, 4u64)
+    })
+}
+
+/// Simulated server-side `AbstractContainerMenu` stored in `SimMenuExState.server_menus`.
+pub struct SimServerMenu {
+    /// Owning player ID.
+    pub player_id: u32
+    /// Whether the simulated player is alive and not a spectator.
+    pub player_can_mutate: bool
+    /// Menu summary header (`slot_count` tracks `slots.len()`).
+    pub info: ServerMenuInfo
+    /// Class/superclass text strings indexed by `SERVER_MENU_TEXT_*` (`0..2`).
+    pub texts: [str; 3]
+    /// Simulated menu slots.
+    pub slots: Vec<ServerMenuSlot>
+    /// Denied `(dst_slot, src_slot)` pairs for `mayPlace` simulation.
+    pub may_place_deny: Vec<(u16, u16)>
+}
+
+/// Simulated extended client-menu and server-menu state held inside `SimState`.
+pub struct SimMenuExState {
+    /// Simulated `Ui.menu_slot_meta_ex` entries.
+    pub slot_meta_ex: Vec<MenuSlotMetaEx>
+    /// Simulated `Ui.menu_screen_text` strings indexed by `MENU_SCREEN_TEXT_*` (`0..4`).
+    pub screen_texts: [str; 5]
+    /// Simulated denied `(dst_slot, src_slot)` pairs for `Ui.menu_slot_may_place`.
+    pub may_place_deny: Vec<(u32, u32)>
+    /// Simulated `Ui.menu_item_creative_order` indices (defaults to `CREATIVE_ORDER_ABSENT`).
+    pub creative_order: Vec<u32>
+    /// Whether `MenuWrite.menu_creative_apply` is permitted in `SimHost`.
+    pub creative_open: bool
+    /// Recorded `CreativeSlotOp` batches accepted by `MenuWrite.menu_creative_apply`.
+    pub creative_applied: Vec<CreativeSlotOp>
+    /// Simulated server-side menus keyed by `(player_id, info.container_id)`.
+    pub server_menus: Vec<SimServerMenu>
+}
+
+/// Creates an empty `SimMenuExState`.
+pub fn SimMenuExState.new() -> SimMenuExState {
+    SimMenuExState {
+        slot_meta_ex: Vec.new<MenuSlotMetaEx>()
+        screen_texts: ["", "", "", "", ""]
+        may_place_deny: Vec.new<(u32, u32)>()
+        creative_order: Vec.new<u32>()
+        creative_open: false
+        creative_applied: Vec.new<CreativeSlotOp>()
+        server_menus: Vec.new<SimServerMenu>()
+    }
+}
+
+/// Sets the simulated `Ui.menu_slot_meta_ex` entries on `st`.
+pub fn sim_set_menu_slot_meta_ex(mut st: SimState, entries: [MenuSlotMetaEx]) {
+    let n: u64 = if entries.len() < MENU_MAX_SLOTS.to_u64() { entries.len() } else { MENU_MAX_SLOTS.to_u64() }
+    let v: Vec<MenuSlotMetaEx> = Vec.with_capacity<MenuSlotMetaEx>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(entries[i])
+        i += 1u64
+    }
+    st.menu_ex.slot_meta_ex = move v
+}
+
+/// Sets one simulated `Ui.menu_screen_text` entry (`kind < MENU_SCREEN_TEXT_KIND_COUNT`).
+pub fn sim_set_menu_screen_text(mut st: SimState, kind: u8, text: str) {
+    if kind < MENU_SCREEN_TEXT_KIND_COUNT {
+        st.menu_ex.screen_texts[kind.to_u64()] = text.clone()
+    }
+}
+
+/// Sets the simulated `Ui.menu_item_creative_order` slice on `st`.
+pub fn sim_set_menu_creative_order(mut st: SimState, order: [u32]) {
+    let n: u64 = if order.len() < MENU_MAX_SLOTS.to_u64() { order.len() } else { MENU_MAX_SLOTS.to_u64() }
+    let v: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(order[i])
+        i += 1u64
+    }
+    st.menu_ex.creative_order = move v
+}
+
+/// Inserts or replaces a simulated server-side menu for `(menu.player_id, menu.info.container_id)`.
+pub fn sim_set_server_menu(mut st: SimState, move menu: SimServerMenu) {
+    let pid: u32 = menu.player_id
+    let cid: i32 = menu.info.container_id
+    let m: SimServerMenu = move menu
+    m.info.slot_count = m.slots.len().to_u32()
+    let i: u64 = 0u64
+    while i < st.menu_ex.server_menus.len() {
+        if st.menu_ex.server_menus[i].player_id == pid && st.menu_ex.server_menus[i].info.container_id == cid {
+            st.menu_ex.server_menus[i] = move m
+            return
+        }
+        i += 1u64
+    }
+    st.menu_ex.server_menus.push(move m)
+}
+
+/// Finds a simulated server menu index for `(player_id, container_id)`; `container_id == -1` picks the first non-inv (or first) menu when `allow_wildcard`.
+pub fn sim_find_server_menu(ex: SimMenuExState, player_id: u32, container_id: i32, allow_wildcard: bool) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < ex.server_menus.len() {
+        let m: SimServerMenu = ex.server_menus[i]
+        if m.player_id == player_id {
+            if allow_wildcard && container_id == -1i32 {
+                if (m.info.flags & SERVER_MENU_FLAG_IS_INV_MENU) == 0u32 {
+                    return .Some(i)
+                }
+                if fallback is .None {
+                    fallback = .Some(i)
+                }
+            } else if m.info.container_id == container_id {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// Evaluates `Ui.menu_slot_may_place` against `SimMenuExState`.
+pub fn sim_menu_slot_may_place(ex: SimMenuExState, dst_slot: u32, src_slot: u32) -> bool {
+    let sc: u64 = ex.slot_meta_ex.len()
+    if sc > 0u64 && (dst_slot.to_u64() >= sc || src_slot.to_u64() >= sc) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ex.may_place_deny.len() {
+        if ex.may_place_deny[i].0 == dst_slot && ex.may_place_deny[i].1 == src_slot {
+            return false
+        }
+        i += 1u64
+    }
+    sc > 0u64
+}
+
+/// Copies up to `min(out.len(), MENU_TEXT_MAX_BYTES)` UTF-8 bytes of `text` and returns clamped total length.
+pub fn menu_text_copy_clamped(text: str, mut out: [u8]) -> u32 {
+    let raw: [u8] = text
+    let total: u64 = if raw.len() < MENU_TEXT_MAX_BYTES { raw.len() } else { MENU_TEXT_MAX_BYTES }
+    while total > 0u64 && total < raw.len() && (raw[total] & 0xC0u8) == 0x80u8 {
+        total -= 1u64
+    }
+    let n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    total.to_u32()
+}
+
+priv fn sim_slot_forbidden(s: ServerMenuSlot) -> bool {
+    let bad_mask: u32 = MENU_SLOT_FLAG_FAKE
+        | MENU_SLOT_FLAG_RESULT
+        | MENU_SLOT_FLAG_NON_INTERACTIVE
+        | MENU_SLOT_FLAG_DESTROY_ITEM
+    s.container_group == 0u16 || (s.flags & bad_mask) != 0u32 || s.section == MENU_SLOT_SECTION_DESTROY_ITEM || s.section == MENU_SLOT_SECTION_RESULT
+}
+
+priv fn sim_srv_may_place(deny: [(u16, u16)], dst: u16, src: u16) -> bool {
+    let i: u64 = 0u64
+    while i < deny.len() {
+        if deny[i].0 == dst && deny[i].1 == src {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_has_player(ex: SimMenuExState, player_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < ex.server_menus.len() {
+        if ex.server_menus[i].player_id == player_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Applies `WorldWrite.player_menu_permute` against `SimMenuExState` with the same validation rules as the live host.
+pub fn sim_server_menu_permute(mut ex: SimMenuExState, player_id: u32, container_id: i32, pairs: [u16]) -> i32 {
+    if (pairs.len() & 1u64) != 0u64 || (pairs.len() / 2u64) > MENU_MAX_SLOTS.to_u64() {
+        return MENU_OP_ERR_BAD_ARGS
+    }
+    if !sim_has_player(ex, player_id) {
+        return MENU_OP_ERR_NO_PLAYER
+    }
+    if container_id < 0i32 {
+        return MENU_OP_ERR_NO_MENU
+    }
+    let .Some(mi) = sim_find_server_menu(ex, player_id, container_id, false) else {
+        return MENU_OP_ERR_NO_MENU
+    }
+    if !ex.server_menus[mi].player_can_mutate || (ex.server_menus[mi].info.flags & SERVER_MENU_FLAG_STILL_VALID) == 0u32 {
+        return MENU_OP_ERR_INVALID_STATE
+    }
+    let pc: u64 = pairs.len() / 2u64
+    if pc == 0u64 {
+        return 0i32
+    }
+    let sc: u64 = ex.server_menus[mi].slots.len()
+    if pc > sc || sc > MENU_MAX_SLOTS.to_u64() {
+        return MENU_OP_ERR_BAD_ARGS
+    }
+    let seen_src: [bool; 512] = [false; 512]
+    let seen_dst: [bool; 512] = [false; 512]
+    let i: u64 = 0u64
+    while i < pc {
+        let s: u64 = pairs[i * 2u64].to_u64()
+        let d: u64 = pairs[i * 2u64 + 1u64].to_u64()
+        if s >= sc || d >= sc || seen_src[s] || seen_dst[d] {
+            return MENU_OP_ERR_BAD_ARGS
+        }
+        seen_src[s] = true
+        seen_dst[d] = true
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < sc {
+        if seen_src[k] != seen_dst[k] {
+            return MENU_OP_ERR_BAD_ARGS
+        }
+        k += 1u64
+    }
+    let shared: u16 = 0u16
+    let snaps: Vec<(u64, u64, u32)> = Vec.with_capacity<(u64, u64, u32)>(pc)
+    let to_write: i32 = 0i32
+    i = 0u64
+    while i < pc {
+        let s: u16 = pairs[i * 2u64]
+        let d: u16 = pairs[i * 2u64 + 1u64]
+        let ss: ServerMenuSlot = ex.server_menus[mi].slots[s.to_u64()]
+        let ds: ServerMenuSlot = ex.server_menus[mi].slots[d.to_u64()]
+        if sim_slot_forbidden(ss) || sim_slot_forbidden(ds) {
+            return MENU_OP_ERR_FORBIDDEN_SLOT
+        }
+        if shared == 0u16 {
+            shared = ss.container_group
+        }
+        if ss.container_group != shared || ds.container_group != shared {
+            return MENU_OP_ERR_FORBIDDEN_SLOT
+        }
+        if s != d && ss.count > 0u32 {
+            if (ss.flags & MENU_SLOT_FLAG_MAY_PICKUP) == 0u32
+                || !sim_srv_may_place(ex.server_menus[mi].may_place_deny.view_of(), d, s)
+                || ss.count > ds.max_stack.to_u32()
+            {
+                return MENU_OP_ERR_FORBIDDEN_SLOT
+            }
+        }
+        if s != d {
+            to_write += 1i32
+        }
+        snaps.push((ss.item_hash, ss.eq_id, ss.count))
+        i += 1u64
+    }
+    if to_write == 0i32 {
+        return 0i32
+    }
+    i = 0u64
+    while i < pc {
+        let s: u16 = pairs[i * 2u64]
+        let d: u16 = pairs[i * 2u64 + 1u64]
+        if s != d {
+            let cur: ServerMenuSlot = ex.server_menus[mi].slots[d.to_u64()]
+            cur.item_hash = snaps[i].0
+            cur.eq_id = snaps[i].1
+            cur.count = snaps[i].2
+            ex.server_menus[mi].slots[d.to_u64()] = cur
+        }
+        i += 1u64
+    }
+    ex.server_menus[mi].info.state_id += 1i32
+    to_write
+}
+
+/// Applies `WorldWrite.player_menu_move` against `SimMenuExState` with the same validation rules as the live host.
+pub fn sim_server_menu_move(
+    mut ex: SimMenuExState,
+    player_id: u32,
+    container_id: i32,
+    src_slots: [u16],
+    dst_slots: [u16],
+    flags: u32,
+    _validate_threshold: u32,
+) -> i32 {
+    if (flags & (~MENU_MOVE_FLAGS_MASK)) != 0u32
+        || src_slots.len() > MENU_MAX_SLOTS.to_u64()
+        || dst_slots.len() > MENU_MAX_SLOTS.to_u64()
+    {
+        return MENU_OP_ERR_BAD_ARGS
+    }
+    if !sim_has_player(ex, player_id) {
+        return MENU_OP_ERR_NO_PLAYER
+    }
+    if container_id < 0i32 {
+        return MENU_OP_ERR_NO_MENU
+    }
+    let .Some(mi) = sim_find_server_menu(ex, player_id, container_id, false) else {
+        return MENU_OP_ERR_NO_MENU
+    }
+    if !ex.server_menus[mi].player_can_mutate || (ex.server_menus[mi].info.flags & SERVER_MENU_FLAG_STILL_VALID) == 0u32 {
+        return MENU_OP_ERR_INVALID_STATE
+    }
+    let collect_same: bool = (flags & MENU_MOVE_COLLECT_SAME) != 0u32
+    let allow_empty: bool = (flags & MENU_MOVE_ALLOW_EMPTY) != 0u32 && !collect_same
+    let reverse_src: bool = (flags & MENU_MOVE_REVERSE_SRC) != 0u32
+    let sc: u64 = ex.server_menus[mi].slots.len()
+    if sc > MENU_MAX_SLOTS.to_u64() || src_slots.len() > sc || dst_slots.len() > sc {
+        return MENU_OP_ERR_BAD_ARGS
+    }
+    let seen_src: [bool; 512] = [false; 512]
+    let dst_pos: [i32; 512] = [-1i32; 512]
+    let i: u64 = 0u64
+    while i < src_slots.len() {
+        let s: u64 = src_slots[i].to_u64()
+        if s >= sc || seen_src[s] {
+            return MENU_OP_ERR_BAD_ARGS
+        }
+        if sim_slot_forbidden(ex.server_menus[mi].slots[s]) {
+            return MENU_OP_ERR_FORBIDDEN_SLOT
+        }
+        seen_src[s] = true
+        i += 1u64
+    }
+    i = 0u64
+    while i < dst_slots.len() {
+        let d: u64 = dst_slots[i].to_u64()
+        if d >= sc || dst_pos[d] >= 0i32 || (!collect_same && seen_src[d]) {
+            return MENU_OP_ERR_BAD_ARGS
+        }
+        if sim_slot_forbidden(ex.server_menus[mi].slots[d]) {
+            return MENU_OP_ERR_FORBIDDEN_SLOT
+        }
+        dst_pos[d] = i.to_i32()
+        i += 1u64
+    }
+    let moved: i32 = 0i32
+    let passes: u32 = if allow_empty { 2u32 } else { 1u32 }
+    let si: u64 = 0u64
+    while si < src_slots.len() {
+        let s_u16: u16 = src_slots[if reverse_src { src_slots.len() - 1u64 - si } else { si }]
+        let s: u64 = s_u16.to_u64()
+        let ss0: ServerMenuSlot = ex.server_menus[mi].slots[s]
+        if ss0.count > 0u32 && (ss0.flags & MENU_SLOT_FLAG_MAY_PICKUP) != 0u32
+            && (!collect_same || ss0.count < ss0.max_stack.to_u32())
+        {
+            let s_dp: i32 = dst_pos[s]
+            let pass: u32 = 0u32
+            while pass < passes {
+                let di: u64 = 0u64
+                while di < dst_slots.len() {
+                    let d_u16: u16 = dst_slots[di]
+                    let d: u64 = d_u16.to_u64()
+                    let ss: ServerMenuSlot = ex.server_menus[mi].slots[s]
+                    if ss.count == 0u32 {
+                        break
+                    }
+                    if d != s && (!collect_same || s_dp < 0i32 || di.to_i32() < s_dp) {
+                        let ds: ServerMenuSlot = ex.server_menus[mi].slots[d]
+                        let ok_pass: bool = if pass == 0u32 {
+                            ds.count > 0u32 && ds.eq_id == ss.eq_id && ds.item_hash == ss.item_hash
+                        } else {
+                            ds.count == 0u32
+                        }
+                        if ok_pass && sim_srv_may_place(ex.server_menus[mi].may_place_deny.view_of(), d_u16, s_u16) {
+                            let cap: u32 = ds.max_stack.to_u32()
+                            if cap > ds.count {
+                                let space: u32 = cap - ds.count
+                                let delta: u32 = if ss.count < space { ss.count } else { space }
+                                if delta > 0u32 {
+                                    ds.item_hash = ss.item_hash
+                                    ds.eq_id = ss.eq_id
+                                    ds.count += delta
+                                    ss.count -= delta
+                                    if ss.count == 0u32 {
+                                        ss.item_hash = 0u64
+                                        ss.eq_id = 0u64
+                                    }
+                                    ex.server_menus[mi].slots[s] = ss
+                                    ex.server_menus[mi].slots[d] = ds
+                                    moved += delta.to_i32()
+                                }
+                            }
+                        }
+                    }
+                    di += 1u64
+                }
+                pass += 1u32
+            }
+        }
+        si += 1u64
+    }
+    if moved > 0i32 {
+        ex.server_menus[mi].info.state_id += 1i32
+    }
+    moved
+}
+
+/// Validates and records `MenuWrite.menu_creative_apply` in `SimMenuExState`.
+pub fn sim_menu_creative_apply(mut ex: SimMenuExState, ops: [CreativeSlotOp]) -> bool {
+    if !ex.creative_open || ops.len() > CREATIVE_SLOT_OP_MAX {
+        return false
+    }
+    let seen: [bool; 46] = [false; 46]
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op: CreativeSlotOp = ops[i]
+        if op.dst_inv_slot < 1u16 || op.dst_inv_slot > 45u16 || op.src_inv_slot > 45u16 || op.count > 99u16 {
+            return false
+        }
+        if seen[op.dst_inv_slot.to_u64()] {
+            return false
+        }
+        seen[op.dst_inv_slot.to_u64()] = true
+        i += 1u64
+    }
+    i = 0u64
+    while i < ops.len() {
+        ex.creative_applied.push(ops[i])
+        i += 1u64
+    }
+    true
+}

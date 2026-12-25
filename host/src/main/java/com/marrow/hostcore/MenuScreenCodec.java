@@ -54,6 +54,7 @@ public final class MenuScreenCodec {
     public static final int SCREEN_FLAG_HOVER_DESTROY_ITEM = 1 << 7;
     public static final int SCREEN_FLAG_KEYBOARD_FOCUS = 1 << 8;
     public static final int SCREEN_FLAG_QUICK_CRAFT_MMB = 1 << 9;
+    public static final int SCREEN_FLAG_INVENTORY_SCREEN = 1 << 10;
 
     // --- MenuScreenInfo.carried_flags ---
     public static final int STACK_FLAG_BUNDLE = 1 << 0;

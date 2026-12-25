@@ -7617,6 +7617,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_ENTITY_SPAWN_EVENT {
         svc_wr_entity_spawn(bh, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_PLAYER_MENU_INFO && op <= marrow.OP_WR_PLAYER_MENU_SLOTS {
+        svc_wr_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PORT_SLOT_COUNT && op <= marrow.OP_WR_PORT_SLOTS_QUERY {
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
@@ -8598,6 +8600,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_SPAWN_PROJECTILE || op == marrow.OP_WW_JIGSAW_POOL_ADD {
         svc_ww_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WW_PLAYER_MENU_PERMUTE || op == marrow.OP_WW_PLAYER_MENU_MOVE {
+        svc_ww_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_STORAGE_TRANSFER_EX && op <= marrow.OP_WW_PORT_IO_REPLY {
         svc_ww_port_be_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
@@ -9001,6 +9005,7 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_HOVERED_TOOLTIP
             || op == marrow.OP_UI_ADD_TOOLTIP_LINE
             || (op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM)
+            || (op >= marrow.OP_UI_MENU_SLOT_META_EX && op <= marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER)
             || is_ui_screen_meta_op(op)
         {
             if bh == 0u64 {
@@ -9053,6 +9058,8 @@ priv fn svc_dispatch_decoded(
                 svc_ui_item_comp(bh, op, in_bytes, out_ptr, out_cap)
             } else if op >= marrow.OP_UI_TOOLTIP_CONTEXT && op <= marrow.OP_UI_TOOLTIP_SHOW_ITEM {
                 svc_ui_tooltip(bh, op, in_bytes, out_ptr, out_cap)
+            } else if op >= marrow.OP_UI_MENU_SLOT_META_EX && op <= marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER {
+                svc_ui_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_OPEN_LOCAL_SCREEN {
                 if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -10409,6 +10416,8 @@ priv fn svc_dispatch_menu_write(
         let ok: bool = rt_menu_enqueue_select_bundle_item(mut b_sl[0u64], mod_slot, container_id, slot, selected_index)
         rt_box_put<HostBridge>(bh, move b_bx)
         svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_MW_MENU_CREATIVE_APPLY {
+        svc_mw_creative_apply(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
