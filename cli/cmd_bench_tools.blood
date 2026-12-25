@@ -1349,7 +1349,7 @@ pub fn format_gen_200_manifest(m: Gen200Mod, dep_format: Gen200DepFormat) -> str
     b.push_str(m.version)
     b.push_str("\"\n    side: ")
     b.push_str(m.side)
-    b.push_str("\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]\n    caps: ")
+    b.push_str("\n    mc: [\"26.4.1\"]\n    caps: ")
     g2m_push_literal_list(mut b, m.caps)
     b.push_str("\n    hooks: ")
     g2m_push_literal_list(mut b, m.hooks)
@@ -1369,12 +1369,12 @@ pub fn format_gen_200_manifest(m: Gen200Mod, dep_format: Gen200DepFormat) -> str
                 .Spec => {
                     b.push_str("        DepSpec { id: \"")
                     b.push_str(m.dep_ids[i])
-                    b.push_str("\", req: \"^0.1.0\" },\n")
+                    b.push_str("\", req: \">=0.1.0\" },\n")
                 },
                 .Dep => {
                     b.push_str("        Dep { id: \"")
                     b.push_str(m.dep_ids[i])
-                    b.push_str("\", req: \"^0.1.0\" },\n")
+                    b.push_str("\", req: \">=0.1.0\" },\n")
                 },
             }
             i += 1u64
@@ -1387,7 +1387,7 @@ pub fn format_gen_200_manifest(m: Gen200Mod, dep_format: Gen200DepFormat) -> str
 
 /// Formats `package.blood` for `m`, matching `tests/bench/gen_200_mods.ts`.
 pub fn format_gen_200_package(m: Gen200Mod) -> str {
-    "Package {\n    name: \"${m.id}\"\n    caps: []\n}\n"
+    "Package {\n    name: \"${m.id}\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n}\n"
 }
 
 /// Formats `lib.blood` for `m`, matching `tests/bench/gen_200_mods.ts`.
@@ -1411,19 +1411,19 @@ pub fn format_gen_200_lib(m: Gen200Mod) -> str {
     if str_vec_contains(m.hooks, ".ClientTick") {
         let a: u64 = (m.index + 17u32).to_u64()
         let c: u64 = (m.index * 31u32 + 7u32).to_u64()
-        b.push_str("pub fn on_client_tick(frame_addr: u64) -> u32 {\n    let mix: u64 = (frame_addr + ${a}u64) ^ ${c}u64\n    if mix == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        b.push_str("pub fn on_client_tick() {\n    let _mix: u64 = (MOD_INDEX.to_u64() + ${a}u64) ^ ${c}u64\n}\n")
         emitted_fn = true
     }
     if str_vec_contains(m.hooks, ".ServerTick") {
         if emitted_fn { b.push_byte('\n') }
         let s1: u64 = (m.index + 101u32).to_u64()
         let s2: u64 = ((m.index % 7u32) + 1u32).to_u64()
-        b.push_str("pub fn on_server_tick(frame_addr: u64) -> u32 {\n    let step: u64 = (frame_addr ^ ${s1}u64) + ${s2}u64\n    if step == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        b.push_str("pub fn on_server_tick() {\n    let _step: u64 = (MOD_INDEX.to_u64() ^ ${s1}u64) + ${s2}u64\n}\n")
         emitted_fn = true
     }
     if str_vec_contains(m.hooks, ".Hud2d") {
         if emitted_fn { b.push_byte('\n') }
-        b.push_str("pub fn on_hud_2d(frame_addr: u64) -> u32 {\n    let tag: u64 = (frame_addr >> 4u32) + ${m.index}u64\n    if tag == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        b.push_str("pub fn on_hud_2d() {\n    let _tag: u64 = (MOD_INDEX.to_u64() >> 4u32) + ${m.index}u64\n}\n")
     }
     if m.hooks.len() == 0u64 {
         b.push_str("pub fn version_tag() -> u32 {\n    ${1000u32 + m.index}u32\n}\n")
@@ -1458,17 +1458,17 @@ pub fn format_gen_200_recipe(m: Gen200Mod, r_idx: u32) -> str {
         b.push_str(g2m_shape_row(s_idx, 1u32))
         b.push_str("\",\n    \"")
         b.push_str(g2m_shape_row(s_idx, 2u32))
-        b.push_str("\"\n  ],\n  \"key\": {\n    \"#\": {\n      \"item\": \"minecraft:")
+        b.push_str("\"\n  ],\n  \"key\": {\n    \"#\": \"minecraft:")
         b.push_str(mat)
-        b.push_str("\"\n    }\n  },\n  \"result\": {\n    \"id\": \"")
+        b.push_str("\"\n  },\n  \"result\": {\n    \"id\": \"")
         b.push_str(item_id)
         b.push_str("\",\n    \"count\": ")
         b.push_u64(count.to_u64())
         b.push_str("\n  }\n}\n")
     } else {
-        b.push_str("{\n  \"type\": \"minecraft:smelting\",\n  \"category\": \"misc\",\n  \"ingredient\": {\n    \"item\": \"minecraft:")
+        b.push_str("{\n  \"type\": \"minecraft:smelting\",\n  \"category\": \"misc\",\n  \"ingredient\": \"minecraft:")
         b.push_str(mat)
-        b.push_str("\"\n  },\n  \"result\": {\n    \"id\": \"")
+        b.push_str("\",\n  \"result\": {\n    \"id\": \"")
         b.push_str(item_id)
         b.push_str("\"\n  },\n  \"experience\": 0.7,\n  \"cookingtime\": 200\n}\n")
     }
