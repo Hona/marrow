@@ -77,6 +77,10 @@ final class MarrowScreen extends Screen {
         return screen instanceof MarrowScreen;
     }
 
+    static boolean hasParent(Object screen) {
+        return screen instanceof MarrowScreen ms && ms.parentScreen != null;
+    }
+
     Screen parentScreen() {
         return parentScreen;
     }

@@ -4439,7 +4439,6 @@ priv fn sync_bridge_from_core(
         b_sl21[0u64].key_mods = if hide_builtin_keys { 0u8 } else { core.key_mods }
         if !is_server {
             let _kb_dr: u32 = rt_drain_keybind_state_if_bound(mut b_sl21[0u64])
-            let _sn_dr: u32 = rt_drain_screen_notifies_if_bound(mut b_sl21[0u64])
         }
         b_sl21[0u64].typed_chars.clear()
         if core.builtin_screen == 0u16 {
@@ -4470,6 +4469,9 @@ priv fn sync_bridge_from_core(
     let _inv_updated: bool = rt_sync_live_world_from_cached_frame(mut core, mut b_sl21[0u64], frame_addr)
     if keep_primary_fa != 0u64 {
         core.frame_addr = keep_primary_fa
+    }
+    if !skip_client_fields && !is_server {
+        let _sn_dr: u32 = rt_drain_screen_notifies_if_bound(mut b_sl21[0u64])
     }
     if core.world_borrowed_to_bridge {
         let dom: u32 = RtC.mrt_active_domain()

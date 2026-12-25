@@ -680,6 +680,18 @@ test "open_screen and close_screen reach the player's own game" {
         assert !rtw_open_screen_for(mut b, 3u32, 70_008u32, 9u16, 0i32, 1i32, 2i32, 3i32)
         assert !rt_close_screen_elsewhere(b, 70_008u64)
         assert dual_ring_cmd_pop(server, mut buf) is .None && dual_ring_cmd_pop(client, mut buf) is .None
+
+        // Forecast and Coalesce suppress remote open_screen and close_screen without touching live rings.
+        b.is_server_hook = true
+        let entries_before: u64 = b.open_menus.entries.len()
+        for mode in [SIM_CMD_FORECAST, SIM_CMD_COALESCE] {
+            rt_sim_sink_enter(mut b, mode)
+            assert !rtw_open_screen_for(mut b, 3u32, 70_008u32, 10u16, 0i32, 1i32, 2i32, 3i32)
+            assert !rt_close_screen_elsewhere(b, 70_008u64)
+            assert dual_ring_cmd_pop(server, mut buf) is .None && dual_ring_cmd_pop(client, mut buf) is .None
+            assert b.open_menus.entries.len() == entries_before
+            rt_sim_sink_leave(mut b)
+        }
     }
 }
 
@@ -725,11 +737,39 @@ test "a screen from the server opens and closes in this game" {
         let .Some((cop, cfl, _)) = dual_ring_cmd_pop(client, mut buf) else { assert false; return }
         assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16
 
-        // The server does not close a built-in screen the player opened.
+        // Invalid MSN1_SERVER_SCREEN flags are ignored instead of treated as close.
+        assert dual_ring_push(notify, omt_server_screen(true, 5u16))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert dual_ring_cmd_pop(client, mut buf) is .Some(_)
+        let bad_fl: [u8; 24] = omt_server_screen(false, 0u16)
+        wire.put_u16_le(mut bad_fl, 8u64, 2u16)
+        assert dual_ring_push(notify, bad_fl)
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert b.marrow_screen_open && b.active_screen_id == 5u32 && dual_ring_cmd_pop(client, mut buf) is .None
+
+        // The server does not replace or close a built-in screen the player opened.
         b.marrow_screen_open = true
         b.active_screen_id = BUILTIN_SCREEN_MIN.to_u32()
+        assert dual_ring_push(notify, omt_server_screen(true, 6u16))
         assert dual_ring_push(notify, omt_server_screen(false, 0u16))
-        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
-        assert b.marrow_screen_open && dual_ring_cmd_pop(client, mut buf) is .None
+        assert rt_drain_screen_notifies_if_bound(mut b) == 2u32
+        assert b.marrow_screen_open && b.active_screen_id == BUILTIN_SCREEN_MIN.to_u32()
+        assert dual_ring_cmd_pop(client, mut buf) is .None
+
+        // The server does not replace or close a locally owned menu or config screen.
+        b.active_screen_id = 12u32
+        b.screen_meta.active_screen_owner = 2u32
+        assert dual_ring_push(notify, omt_server_screen(true, 6u16))
+        assert dual_ring_push(notify, omt_server_screen(false, 0u16))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 2u32
+        assert b.marrow_screen_open && b.active_screen_id == 12u32
+        assert dual_ring_cmd_pop(client, mut buf) is .None
+        b.screen_meta.active_screen_owner = NO_ACTIVE_MOD_SLOT
+        b.screen_meta.has_vanilla_parent = true
+        assert dual_ring_push(notify, omt_server_screen(true, 6u16))
+        assert dual_ring_push(notify, omt_server_screen(false, 0u16))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 2u32
+        assert b.marrow_screen_open && b.active_screen_id == 12u32
+        assert dual_ring_cmd_pop(client, mut buf) is .None
     }
 }

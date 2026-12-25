@@ -47,6 +47,7 @@ import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.CreditsAndAttributionScreen;
 import net.minecraft.client.gui.screens.DeathScreen;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
@@ -123,6 +124,20 @@ public final class Mc264ScreenHooks {
             || screen instanceof ConfirmScreen
             || screen instanceof ChatScreen
             || screen instanceof InBedChatScreen;
+    }
+
+    /**
+     * Returns {@code true} when a remote server's {@code marrow:screen} open request must not replace
+     * {@code screen} (pack consent, disconnect, death, confirmation, chat, or local menu screens).
+     */
+    static boolean isBlockedForServerScreen(Object screen) {
+        if (!(screen instanceof Screen s)) {
+            return false;
+        }
+        return s instanceof MarrowPackConsentScreen
+            || s instanceof DisconnectedScreen
+            || isProtectedScreen(s)
+            || isAllowOverMenuScreen(s);
     }
 
     /** Ensures {@code MSA1}/{@code MSN1} rings are published and drains any queued {@code on_init} actions. */

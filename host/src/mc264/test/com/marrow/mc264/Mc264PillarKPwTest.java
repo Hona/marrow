@@ -189,18 +189,50 @@ public final class Mc264PillarKPwTest {
         check(ops.encodeTrackedOpenMenu(20, true, 4, 0, out, out.length) == 28, "p20 after close len");
         check(PlayerOpsCodec.le16(out, 0) == 1 && PlayerOpsCodec.le32(out, 8) == 2, "screen close counts on once and keeps the container");
 
+        // Expired screen-handshake encoding reports the next sequence without mutating OpenMenuEntry.
+        int third = ops.recordScreenOpened(20);
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, true, out, out.length) == 28, "p20 expired preview len");
+        check(PlayerOpsCodec.le32(out, 8) == 3, "expired screen preview bumps seq");
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, false, out, out.length) == 28, "p20 still unmutated len");
+        check(PlayerOpsCodec.le32(out, 8) == 2, "expired screen preview is strictly read-only");
+        ops.onScreenClosed(20, third);
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, false, out, out.length) == 28, "p20 after third close len");
+        check(PlayerOpsCodec.le32(out, 8) == 3, "token preserved after read-only preview");
+
         ScreenFrame open = new ScreenFrame(true, second, 0xFEFF, -1, 0x1234_5678_9ABCL);
         check(open.equals(ScreenFrame.decode(open.encode())), "MSC1 open round-trips");
+        ScreenFrame openZero = new ScreenFrame(true, second, 0, 0, 0L);
+        check(openZero.equals(ScreenFrame.decode(openZero.encode())), "MSC1 open screenId 0 round-trips");
         ScreenFrame closed = new ScreenFrame(false, second, 0, 0, 0L);
         check(closed.equals(ScreenFrame.decode(closed.encode())), "MSC1 close round-trips");
+        ScreenFrame hello = new ScreenFrame(false, 0, 0, 0, 0L);
+        check(hello.equals(ScreenFrame.decode(hello.encode())), "MSC1 hello round-trips");
         check(ScreenFrame.decode(null) == null && ScreenFrame.decode(new byte[28]) == null, "MSC1 needs its magic");
         check(ScreenFrame.decode(java.util.Arrays.copyOf(open.encode(), 27)) == null, "MSC1 short frame rejected");
+        check(ScreenFrame.decode(java.util.Arrays.copyOf(open.encode(), 29)) == null, "MSC1 long frame rejected");
         check(ScreenFrame.decode(new ScreenFrame(true, 0, 5, 0, 0L).encode()) == null, "MSC1 open needs a token");
-        for (int at : new int[] {4, 6, 14}) {
+        for (int reserved : new int[] {0xFF00, 0xFF01, 0xFF02, 0xFFFF}) {
+            check(ScreenFrame.decode(new ScreenFrame(true, second, reserved, 0, 0L).encode()) == null,
+                "MSC1 reserved screenId " + reserved + " rejected");
+        }
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 1, 0, 0L).encode()) == null, "MSC1 close screenId rejected");
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 1, 0L).encode()) == null, "MSC1 close dim rejected");
+        check(ScreenFrame.decode(new ScreenFrame(false, second, 0, 0, 1L).encode()) == null, "MSC1 close pos rejected");
+        for (int at : new int[] {4, 6, 14, 15}) {
             byte[] bad = open.encode();
             bad[at] = 2;
             check(ScreenFrame.decode(bad) == null, "MSC1 bad byte " + at + " rejected");
         }
+        // Bytecode contract (avoids Mc264ScreenHooks.<clinit> on compile-only MARROW_MC264_CP).
+        check(methodReferences("com/marrow/mc264/Mc264ScreenHooks.class", "isBlockedForServerScreen",
+            "com/marrow/mc264/MarrowPackConsentScreen",
+            "net/minecraft/client/gui/screens/DisconnectedScreen",
+            "isProtectedScreen",
+            "isAllowOverMenuScreen"), "isBlockedForServerScreen guards consent, disconnect, protected, and menu screens");
+        check(methodReferences("com/marrow/mc264/Mc264Adapter.class", "applyServerScreen",
+            "isBlockedForServerScreen", "hasParent"), "applyServerScreen checks blocked and parented screens");
+        check(methodReferences("com/marrow/mc264/Mc264Adapter.class", "applyOpenScreen",
+            "isBlockedForServerScreen"), "applyOpenScreen re-checks blocked screens");
 
         // onWorldLoad clears all tracked entries; handleSyncCall rejects null server.
         ops.onWorldLoad();
@@ -208,6 +240,38 @@ public final class Mc264PillarKPwTest {
         check(PlayerOpsCodec.le32(out, 8) == 0, "post worldLoad seq=0");
         check(ops.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_PLAYER_OPEN_MENU, new byte[4], 4, out, out.length) == -1,
             "null server rejected");
+    }
+
+    private static boolean methodReferences(String resource, String methodName, String... expected) {
+        try (java.io.InputStream in = Mc264PillarKPwTest.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                return false;
+            }
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (!mm.methodName().equalsString(methodName)) {
+                    continue;
+                }
+                mm.code().ifPresent(code -> {
+                    for (java.lang.classfile.CodeElement el : code) {
+                        if (el instanceof java.lang.classfile.instruction.TypeCheckInstruction tc) {
+                            seen.add(tc.type().asInternalName());
+                        } else if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                            seen.add(inv.name().stringValue());
+                        }
+                    }
+                });
+            }
+            for (String want : expected) {
+                if (!seen.contains(want)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (java.io.IOException e) {
+            throw new AssertionError("Failed reading " + resource, e);
+        }
     }
 
     public static void main(String[] args) {

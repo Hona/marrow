@@ -842,27 +842,43 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
             && wire.get_u16_le(buf, 4u64) == MSN1_VERSION
             && wire.get_u16_le(buf, 6u64) == MSN1_SERVER_SCREEN
         {
-            rt_apply_server_screen(
-                mut b,
-                wire.get_u16_le(buf, 8u64) == 1u16,
-                wire.get_u16_le(buf, 10u64),
-                wire.get_i32_le(buf, 12u64),
-                wire.get_u64_le(buf, 16u64),
-            )
+            let fl: u16 = wire.get_u16_le(buf, 8u64)
+            if fl <= 1u16 {
+                rt_apply_server_screen(
+                    mut b,
+                    fl == 1u16,
+                    wire.get_u16_le(buf, 10u64),
+                    wire.get_i32_le(buf, 12u64),
+                    wire.get_u64_le(buf, 16u64),
+                )
+            }
         }
         drained += 1u32
     }
     drained
 }
 
+/// Returns `true` when `b` holds a built-in runtime screen (`0xFF00+`) or a locally owned
+/// menu or config screen (`open_local_screen_ex`, `OPEN_CONFIG`, menu button, or `OPEN_PRE`).
+priv fn rt_has_protected_local_screen(b: HostBridge) -> bool {
+    rt_bridge_has_marrow_screen(b)
+        && (b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32()
+            || b.screen_meta.active_screen_owner != NO_ACTIVE_MOD_SLOT
+            || b.screen_meta.has_vanilla_parent
+            || b.screen_meta.stack.len() > 0u64)
+}
+
 /// Opens or closes a mod screen in this game because the server asked for it. Built-in runtime screens
-/// (`0xFF00+`) are never opened or closed this way.
+/// (`0xFF00+`) and locally owned menu or config screens are never opened, replaced, or closed this way.
 priv fn rt_apply_server_screen(mut b: HostBridge, open: bool, screen_id: u16, dim: i32, pos64: u64) needs { sys.SysC } {
+    if rt_has_protected_local_screen(b) {
+        return
+    }
     if open {
         if !is_reserved_builtin_screen_id(screen_id) {
             let _shown: bool = rtw_show_screen_here(mut b, marrow.LOCAL_PLAYER_ID, screen_id, dim, pos64)
         }
-    } else if rt_bridge_has_marrow_screen(b) && b.active_screen_id < BUILTIN_SCREEN_MIN.to_u32() {
+    } else if rt_bridge_has_marrow_screen(b) {
         let _closed: bool = rtw_close_screen(mut b)
     }
 }

@@ -780,8 +780,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile boolean suspendedForVanillaChild;
     private volatile int pendingOpenScreenFlags;
     private ScreenMetaCodec.ScreenFrame pendingServerScreen;
+    private Object pendingServerScreenConn;
     private Screen screenBeforeServerScreen;
     private int serverScreen;
+    private int serverScreenId;
     private boolean serverScreenShown;
     private boolean closingMarrowScreen;
     /** True on the client thread while {@link #onClientSendCommand(String)} is dispatching. */
@@ -1535,7 +1537,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void applyOpenScreen(Minecraft mc, boolean open, int flags) {
         if (open) {
-            serverScreenShown = serverScreen != 0;
+            boolean isPendingServerOpen = serverScreen != 0
+                && !serverScreenShown
+                && activeMarrowScreenId == serverScreenId
+                && (flags & ~HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN) == 0;
+            if (isPendingServerOpen && mc != null && mc.gui != null) {
+                Screen cur = mc.gui.screen();
+                if (Mc264ScreenHooks.isBlockedForServerScreen(cur)) {
+                    // A protected screen opened after applyServerScreen queued MSN1; reject and clear native state.
+                    int rejectedToken = serverScreen;
+                    serverScreen = 0;
+                    serverScreenId = 0;
+                    serverScreenShown = false;
+                    marrowScreenOpen = false;
+                    activeMarrowScreenId = 0;
+                    runtime.pushScreenNotify(
+                        ScreenMetaCodec.encodeServerScreen(new ScreenMetaCodec.ScreenFrame(false, 0, 0, 0, 0L)),
+                        0, ScreenMetaCodec.MSN1_SCREEN_BYTES);
+                    sendScreenClosed(mc.getConnection(), rejectedToken);
+                    syncScreenOpenFlag(mc);
+                    return;
+                }
+            }
+            if (isPendingServerOpen) {
+                serverScreenShown = true;
+            }
             drawerCursorOwned = false;
             releaseModHolds(mc, false);
             physicalMouseButtons = 0;
@@ -1696,31 +1722,63 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void forgetServerScreen() {
         pendingServerScreen = null;
+        pendingServerScreenConn = null;
         screenBeforeServerScreen = null;
         serverScreen = 0;
+        serverScreenId = 0;
         serverScreenShown = false;
     }
 
     /**
      * Hands the newest screen request of the server to the runtime. Runs after the client tick has given
-     * mods the {@code Net} messages sent before it, and waits for the loading screen to go away. A vanilla
-     * screen that opened since the request came in wins.
+     * mods the {@code Net} messages sent before it, and waits for the loading screen to go away. Protected
+     * screens, built-in or menu-parented Marrow screens, and vanilla screens opened since the request win.
      */
     private void applyServerScreen(Minecraft mc) {
         ScreenMetaCodec.ScreenFrame frame = pendingServerScreen;
-        Screen now = mc.gui != null ? mc.gui.screen() : null;
-        if (frame == null || mc.player == null || now instanceof LevelLoadingScreen) {
+        if (frame == null) {
             return;
         }
-        if (frame.open() && now != null && now != screenBeforeServerScreen && !MarrowScreen.isInstance(now)) {
+        if (server != null) {
+            forgetServerScreen();
+            return;
+        }
+        Screen now = mc.gui != null ? mc.gui.screen() : null;
+        if (mc.player == null || mc.level == null || now instanceof LevelLoadingScreen) {
+            return;
+        }
+        if (mc.getConnection() != pendingServerScreenConn) {
             pendingServerScreen = null;
+            pendingServerScreenConn = null;
             screenBeforeServerScreen = null;
-            sendScreenClosed(mc.getConnection(), frame.token());
+            return;
+        }
+        boolean localProtectedMarrow = marrowScreenOpen
+            && (activeMarrowScreenId >= ScreenMetaCodec.BUILTIN_SCREEN_MIN
+                || MarrowScreen.hasParent(now)
+                || suspendedForVanillaChild);
+        if (frame.open()) {
+            boolean blockedVanilla = now != null && !MarrowScreen.isInstance(now)
+                && (now != screenBeforeServerScreen || Mc264ScreenHooks.isBlockedForServerScreen(now));
+            if (blockedVanilla || localProtectedMarrow) {
+                pendingServerScreen = null;
+                pendingServerScreenConn = null;
+                screenBeforeServerScreen = null;
+                sendScreenClosed(mc.getConnection(), frame.token());
+                return;
+            }
+        } else if (serverScreen == 0 || localProtectedMarrow) {
+            pendingServerScreen = null;
+            pendingServerScreenConn = null;
+            screenBeforeServerScreen = null;
             return;
         }
         if (runtime.pushScreenNotify(ScreenMetaCodec.encodeServerScreen(frame), 0, ScreenMetaCodec.MSN1_SCREEN_BYTES)) {
             forgetServerScreen();
-            serverScreen = frame.open() ? frame.token() : 0;
+            if (frame.open()) {
+                serverScreen = frame.token();
+                serverScreenId = frame.screenId();
+            }
         }
     }
 
@@ -1749,6 +1807,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (onClientThread && serverScreenShown && !marrowOpen) {
             sendScreenClosed(mc != null ? mc.getConnection() : null, serverScreen);
             serverScreen = 0;
+            serverScreenId = 0;
             serverScreenShown = false;
         }
         OffHeapRegion frame = runtime.hostFrame();
@@ -11916,6 +11975,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (newLevel == null) {
             MarrowScreen.clearParent(mc);
+            ad.forgetServerScreen();
             ad.suspendedForVanillaChild = false;
             if (ad.clientRecipes != null) {
                 ad.clientRecipes.clear(ad.runtime);
@@ -14047,10 +14107,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (PackSyncCodec.CHANNEL_SCREEN.equals(channel)) {
             ScreenMetaCodec.ScreenFrame frame = ScreenMetaCodec.ScreenFrame.decode(data);
             MinecraftServer srv = ad.server;
-            if (frame != null && !frame.open() && frame.token() == 0) {
-                ad.playerOps.onScreenClient(player);
-            } else if (frame != null && !frame.open() && srv != null) {
-                srv.execute(() -> ad.playerOps.onScreenClosed(player.getId(), frame.token()));
+            if (frame != null && !frame.open() && srv != null && srv.isRunning() && !srv.isStopped()) {
+                java.util.UUID uuid = player.getUUID();
+                int token = frame.token();
+                srv.execute(() -> {
+                    if (srv.isStopped()) {
+                        return;
+                    }
+                    ServerPlayer live = srv.getPlayerList().getPlayer(uuid);
+                    if (live != player || live.connection == null || live.hasDisconnected()) {
+                        return;
+                    }
+                    if (token == 0) {
+                        ad.playerOps.onScreenClient(live);
+                    } else {
+                        ad.playerOps.onScreenClosed(live.getId(), token);
+                    }
+                });
             }
             return true;
         }
@@ -14517,11 +14590,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (PackSyncCodec.CHANNEL_SCREEN.equals(channel)) {
             Minecraft mc = ad.client;
             ScreenMetaCodec.ScreenFrame frame = ScreenMetaCodec.ScreenFrame.decode(data);
-            if (frame == null) {
+            if (frame == null || (!frame.open() && frame.token() != 0)) {
                 ad.runtime.diagnostics().warn("SCREEN_S2C_INVALID", "Dropped malformed MSC1 frame len=" + data.length);
-            } else if (mc != null && ad.server == null) {
+            } else if (mc != null && ad.server == null && listener instanceof ClientPacketListener game) {
                 mc.execute(() -> {
+                    if (ad.server != null || !game.getConnection().isConnected()) {
+                        return;
+                    }
                     ad.pendingServerScreen = frame;
+                    ad.pendingServerScreenConn = game;
                     ad.screenBeforeServerScreen = mc.gui != null ? mc.gui.screen() : null;
                 });
             }
