@@ -10754,7 +10754,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             boolean wantInst = (mask & HostAbi.HOOK_WORLD_RENDER_INSTANCED) != 0L;
             boolean wantPost = (mask & HostAbi.HOOK_WORLD_POST) != 0L;
             boolean checkedLights = false;
-            ad.worldBridge.beginWorldPostFrame();
+            ad.worldBridge.beginWorldPostFrame(projection, camera != null ? camera.viewRotationMatrix : null);
             if (wantInst || wantPost) {
                 RenderFrameSync rfs = ad.runtime.renderFrameSync();
                 ad.worldBridge.syncCamera(mc, rfs);

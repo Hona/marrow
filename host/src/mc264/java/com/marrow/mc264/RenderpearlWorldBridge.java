@@ -40,6 +40,7 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
 import org.lwjgl.system.MemoryUtil;
 
 /**
@@ -330,6 +331,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     // Render-thread-only scratch (zero per-frame heap allocation).
     private final Matrix4f viewScratch = new Matrix4f();
     private final Matrix4f viewProjScratch = new Matrix4f();
+    // View-projection the world of this frame was drawn with; only valid inside the world-post window.
+    private final Matrix4f worldViewProj = new Matrix4f();
+    private boolean hasWorldViewProj;
     private final float[] mat16Scratch = new float[16];
     private final ByteBuffer frameUboScratch = ByteBuffer.allocateDirect(FRAME_UBO_BYTES).order(ByteOrder.LITTLE_ENDIAN);
 
@@ -2159,8 +2163,18 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         }
     }
 
-    /** Resets per-frame world ring tracking so split {@link #flushWorldPost} calls share one ring slot. */
-    void beginWorldPostFrame() {
+    /**
+     * Resets per-frame world ring tracking so split {@link #flushWorldPost} calls share one ring slot, and takes
+     * the matrices the world was drawn with so mod draws line up with it until {@link #endWorldPostFrame}.
+     *
+     * <p>{@code projection} already includes {@code bobHurt}, {@code bobView}, portal/nausea warp, and the
+     * {@link CameraOffset} and {@code Gpu.set_fov} zoom, and {@code viewRotation} the {@link CameraOffset}
+     * rotation, so none of these may be applied again. When either is {@code null}, {@link #syncCamera}'s
+     * matrix is used.
+     */
+    void beginWorldPostFrame(Matrix4fc projection, Matrix4fc viewRotation) {
+        hasWorldViewProj = projection != null && viewRotation != null
+            && worldViewProj.set(projection).mul(viewRotation).isFinite();
         worldRingAdvancedThisFrame = false;
         sawLightsWriteThisFrame = false;
         if (uboEpochAdvancedByBeginFrame) {
@@ -2177,6 +2191,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
      * disarms and frees the copy after a frame with no request.
      */
     void endWorldPostFrame() {
+        hasWorldViewProj = false;
         opaqueDepthArmedFromPrevFrame = opaqueDepthUsedThisFrame;
         opaqueDepthRequestedThisFrame = false;
         opaqueDepthCopyValid = false;
@@ -2548,7 +2563,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private void writeFrameUbo(CommandEncoder encoder, int width, int height, RenderFrameSync rfs) {
         frameUboScratch.clear();
         if (rfs != null) {
-            rfs.copyViewProj(mat16Scratch, 0);
+            if (hasWorldViewProj) {
+                worldViewProj.get(mat16Scratch);
+            } else {
+                rfs.copyViewProj(mat16Scratch, 0);
+            }
             for (int i = 0; i < 16; i++) frameUboScratch.putFloat(mat16Scratch[i]);
             frameUboScratch.putFloat((float) rfs.getCamX());
             frameUboScratch.putFloat((float) rfs.getCamY());

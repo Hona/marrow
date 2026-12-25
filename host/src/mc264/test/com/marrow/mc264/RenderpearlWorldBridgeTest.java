@@ -1,11 +1,13 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.RenderFrameSync;
 import com.marrow.mc264.bloodstream.BloodstreamMaterialAtlas;
 import com.marrow.mc264.bloodstream.BloodstreamSpirv;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.textures.AddressMode;
@@ -26,6 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.concurrent.CompletableFuture;
+import org.joml.Matrix4f;
 
 /**
  * Standalone, zero-reflection unit tests for {@link RenderpearlWorldBridge} built-in X-Ray
@@ -1410,6 +1413,48 @@ public final class RenderpearlWorldBridgeTest {
             "OPAQUE_DEPTH rejects descriptor array");
         check(!postUniformsAccepted(false, 0x03, 0, fakeRefl(List.of(fakeDesc(1, 3, imgRt, dim2d, 0)), 0)),
             "OPAQUE_DEPTH rejects descriptor set 1");
+    }
+
+    /** Mod meshes, lines, and particles share the FrameUbo, so it must hold the bobbed matrix the world used. */
+    private static void testFrameUboUsesWorldViewProjInsideWorldPost() {
+        var dev = makeRecordingDevice(new ArrayList<>(), new int[1], new int[1], new int[1]);
+        FakeTextureView color = new FakeTextureView(new FakeTexture("main_color", 320, 200));
+        Matrix4f plain = new Matrix4f().perspective(1.2f, 1.6f, 0.05f, 512f);
+        Matrix4f view = new Matrix4f().rotationY(0.7f);
+        Matrix4f bobbed = new Matrix4f(plain).rotateZ(0.05f).translate(0.03f, -0.04f, 0f);
+        RenderFrameSync rfs = new RenderFrameSync();
+        rfs.setViewProj(new Matrix4f(plain).mul(view).get(new float[16]));
+        // A stale zoom or camera offset must not be added to a projection that already has it.
+        rfs.applyFovScale(0.5f);
+
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            bridge.setCameraOffset(new RenderpearlWorldBridge.CameraOffset(
+                true, false, 5f, -2f, 8f, 1.4f, 0f, 0f, 0f));
+            Matrix4f unbobbed = new Matrix4f(plain).mul(view);
+            check(frameUboViewProj(bridge, dev, color, rfs).equals(unbobbed, 1e-6f), "outside world post: RenderFrameSync");
+            bridge.beginWorldPostFrame(bobbed, view);
+            check(frameUboViewProj(bridge, dev, color, rfs).equals(new Matrix4f(bobbed).mul(view), 1e-6f),
+                "inside world post: the projection of the world, once");
+            bridge.endWorldPostFrame();
+            check(frameUboViewProj(bridge, dev, color, rfs).equals(unbobbed, 1e-6f), "endWorldPostFrame drops the matrix");
+            bridge.beginWorldPostFrame(null, view);
+            check(frameUboViewProj(bridge, dev, color, rfs).equals(unbobbed, 1e-6f), "no projection: RenderFrameSync");
+            bridge.beginWorldPostFrame(new Matrix4f().m00(Float.NaN), view);
+            check(frameUboViewProj(bridge, dev, color, rfs).equals(unbobbed, 1e-6f), "non-finite projection is refused");
+        }
+    }
+
+    private static Matrix4f frameUboViewProj(
+        RenderpearlWorldBridge bridge, GpuDevice dev, FakeTextureView color, RenderFrameSync rfs
+    ) {
+        bridge.enqueueStream(MemorySegment.ofArray(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(RenderpearlMrhiReplayer.MRHI_MAGIC).putShort((short) 1).putShort((short) 0)
+            .putInt(0).putInt(16).array()));
+        bridge.flushQueued(dev, color, null, 320, 200, rfs, null, false);
+        RecordingBuffer ubo = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FRAME_UBO);
+        float[] m = new float[16];
+        ByteBuffer.wrap(ubo.bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(m);
+        return new Matrix4f().set(m);
     }
 
     private static void testFrameUboAtmosphereLayoutAndReplayerGuards() throws IOException, InterruptedException {
@@ -4797,6 +4842,7 @@ public final class RenderpearlWorldBridgeTest {
         testPostPassSceneColorCopySplitting();
         testOpaqueDepthCaptureAndLifecycle();
         testFrameUboAtmosphereLayoutAndReplayerGuards();
+        testFrameUboUsesWorldViewProjInsideWorldPost();
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();
         testItemIconBakerReset();
