@@ -528,6 +528,9 @@ pub fn rt_dispatch_gpu_block_tint_raw(
         return bp_reply_u32(out_ptr, out_cap, n)
     }
     if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_u32(out_ptr, out_cap, 0u32) }
+    // Flush any queued slot-reset clear before applying new tints so a deferred
+    // SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT cannot wipe them later in the frame.
+    rt_client_vfx_flush_pending(mut b_sl[0u64])
     let out: [u8; 4] = [0u8; 4]
     let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_BLOCK_TINT_BATCH, buf.view_of(), mut out)
     let n: u32 = if rc == 4i32 { wire.get_u32_le(out, 0u64) } else { 0u32 }

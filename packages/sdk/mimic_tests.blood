@@ -81,4 +81,27 @@ test "SimHost tracks set_block_mimic, set_block_materials, and per-slot clear_bl
         assert st.block_mimics.is_empty()
         assert st.block_materials.is_empty()
     })
+
+    // #839: clear_block_mimics and set_block_tint_batch are independent in SimHost (matching live host).
+    let tint_coords: [i32; 3] = [1i32, 64i32, 2i32]
+    let no_coords: [i32; 0] = []
+    provide { SimHost(sh) } {
+        assert Gpu.clear_block_mimics()
+        assert Gpu.set_block_tint_batch(0i32, 0xFF3366FFu32, tint_coords) == 1u32
+        assert Gpu.set_block_mimic(0i32, 1i32, 64i32, 2i32, 42u32)
+        assert Gpu.clear_block_mimics()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.block_mimics.is_empty()
+        assert st.block_policy.tints.len() == 1u64
+        assert st.block_policy.tints[0u64].tint_rgba == 0xFF3366FFu32
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.set_block_mimic(0i32, 1i32, 64i32, 2i32, 42u32)
+        assert Gpu.set_block_tint_batch(0i32, 0u32, no_coords) == 1u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.block_mimics.lookup(k1) == .Some((0u32, 42u32))
+        assert st.block_policy.tints.is_empty()
+    })
 }

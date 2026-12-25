@@ -31,3 +31,70 @@ test "block_policy_and_tint_predicates_and_slot_clear" {
     // Out-of-range slot is a safe no-op.
     rt_block_policy_clear_slot(mut b, 9999u32)
 }
+
+test "issue_839_clear_block_mimics_and_pending_vfx_clear_preserve_tint_order" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        let cc_cap: u64 = 4096u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(64u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64 && spy_mem != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(spy_mem)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        // Offline sim: OP_GPU_CLEAR_BLOCK_MIMICS before and after OP_GPU_SET_BLOCK_TINT_BATCH
+        // leaves sim tints and active_block_tints untouched.
+        let treq: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut treq, 0u64, 0i32)
+        wire.put_u32_le(mut treq, 4u64, 0xFF3366FFu32)
+        wire.put_u32_le(mut treq, 8u64, 1u32)
+        wire.put_i32_le(mut treq, 12u64, 1i32)
+        wire.put_i32_le(mut treq, 16u64, 64i32)
+        wire.put_i32_le(mut treq, 20u64, 2i32)
+        sys.SysC.msys_mem_write(p_in, treq)
+
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 5u32, marrow.OP_GPU_CLEAR_BLOCK_MIMICS, 0u64, 0u32, p_out, 1u32, 0u64, bh) == 1i32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 5u32, marrow.OP_GPU_SET_BLOCK_TINT_BATCH, p_in, 24u32, p_out, 4u32, 0u64, bh) == 4i32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 5u32, marrow.OP_GPU_CLEAR_BLOCK_MIMICS, 0u64, 0u32, p_out, 1u32, 0u64, bh) == 1i32
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].sim.block_policy.tints.len() == 1u64
+            assert b_sl[0u64].sim.block_policy.tints[0u64].tint_rgba == 0xFF3366FFu32
+            assert (b_sl[0u64].client_vfx.active_block_tints[0u64] & (1u64 << 5u64)) != 0u64
+            // Simulate a reload/reset that queued a pending client-VFX slot clear before the next tint batch.
+            let _ = rt_lod_clear_slot(mut b_sl[0u64], 5u32)
+            assert (b_sl[0u64].client_vfx.pending_clear_filters[0u64] & (1u64 << 5u64)) != 0u64
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Live sync: pending SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT flushes strictly before SYNC_OP_SET_BLOCK_TINT_BATCH.
+        tlt_spy_reset(spy_mem)
+        assert rt_dispatch_gpu_block_tint_raw(bh, 5u32, p_in, 24u32, p_out, 4u32) == 4i32
+        assert tlt_spy_read(spy_mem) == (2u64, SYNC_OP_SET_BLOCK_TINT_BATCH)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].client_vfx.pending_clear_filters[0u64] == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}

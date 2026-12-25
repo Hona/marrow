@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.BlockFactsCodec;
+import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.MimicCodec;
 import com.marrow.hostcore.MimicCodec.SetMaterialsCmd;
 import com.marrow.hostcore.MimicCodec.SetMimicCmd;
@@ -42,6 +43,19 @@ public final class Mc264MimicModelsTest {
         bb.putInt(0, MimicCodec.MRHI_RES_BLOCK_MIMIC_CLEAR);
         bb.putInt(4, slot);
         return bb.array();
+    }
+
+    private static byte[] tintBatchReq(int slot, int dim, int tintRgba, int... coords) {
+        int count = coords.length / 3;
+        byte[] req = new byte[16 + count * 12];
+        HostCallCodec.putLe32(req, 0, slot);
+        HostCallCodec.putLe32(req, 4, dim);
+        HostCallCodec.putLe32(req, 8, tintRgba);
+        HostCallCodec.putLe32(req, 12, count);
+        for (int i = 0; i < count * 3; i++) {
+            HostCallCodec.putLe32(req, 16 + i * 4, coords[i]);
+        }
+        return req;
     }
 
     public static void main(String[] args) {
@@ -103,6 +117,71 @@ public final class Mc264MimicModelsTest {
             bridge.enqueueResourceCommand(mimicPkt(2, 0, 1, 64, 0, 20));
             bridge.enqueueResourceCommand(clearPkt(MimicCodec.ALL_SLOTS));
             check(Mc264MimicModels.totalOverrideCount() == 0 && !Mc264MimicModels.hasAnyOverrides(), "ALL_SLOTS clears");
+
+            // #839: async MRHI_RES_BLOCK_MIMIC_CLEAR draining after synchronous set_block_tint_batch
+            // must preserve per-position block tints (with 0 mimics, with active mimics/materials, and ALL_SLOTS).
+            byte[] out = new byte[4];
+            byte[] t5 = tintBatchReq(5, 0, 0xFF3366FF, 1, 64, 2);
+            byte[] t6 = tintBatchReq(6, 0, 0x96FFC8FF, 3, 64, 4);
+            check(Mc264MimicModels.syncSetBlockTintBatch(null, t5, t5.length, out, out.length) == 4
+                && HostCallCodec.getLe32(out, 0) == 1, "#839 set slot 5 tint");
+            check(Mc264MimicModels.syncSetBlockTintBatch(null, t6, t6.length, out, out.length) == 4
+                && HostCallCodec.getLe32(out, 0) == 1, "#839 set slot 6 tint");
+            bridge.enqueueResourceCommand(clearPkt(5));
+            check(Mc264MimicModels.totalTintCount() == 2 && Mc264MimicModels.hasAnyTints(),
+                "#839 clear_block_mimics with 0 mimics keeps tints");
+            check(new Mc264MimicModels.TintEntry(5, 0xFFFF3366).equals(Mc264MimicModels.tintAt(0, 1, 64, 2)),
+                "#839 slot 5 tint ARGB intact");
+            check(new Mc264MimicModels.TintEntry(6, 0xFF96FFC8).equals(Mc264MimicModels.tintAt(0, 3, 64, 4)),
+                "#839 slot 6 tint ARGB intact");
+
+            // Active mimic + material override on slot 5 (including overlapping coord) and mimic on slot 6.
+            bridge.enqueueResourceCommand(mimicPkt(5, 0, 1, 64, 2, 42));
+            mb.putInt(4, 5);
+            mb.putInt(24, MimicCodec.FLAG_ALLOW_TRANSLUCENT);
+            bridge.enqueueResourceCommand(mb.array().clone());
+            bridge.enqueueResourceCommand(mimicPkt(6, 0, 3, 64, 4, 99));
+            check(Mc264MimicModels.totalOverrideCount() == 3, "#839 3 mimic/material overrides added");
+            bridge.enqueueResourceCommand(clearPkt(5));
+            check(Mc264MimicModels.totalOverrideCount() == 1, "#839 clear slot 5 drops slot 5 mimics only");
+            check(Mc264MimicModels.totalTintCount() == 2
+                && new Mc264MimicModels.TintEntry(5, 0xFFFF3366).equals(Mc264MimicModels.tintAt(0, 1, 64, 2)),
+                "#839 clear slot 5 with active mimics keeps slot 5 tint");
+
+            // Single-position mimic clear (stateId=0) and ALL_SLOTS clear also preserve tints.
+            bridge.enqueueResourceCommand(mimicPkt(6, 0, 3, 64, 4, 0));
+            check(Mc264MimicModels.totalOverrideCount() == 0
+                && new Mc264MimicModels.TintEntry(6, 0xFF96FFC8).equals(Mc264MimicModels.tintAt(0, 3, 64, 4)),
+                "#839 stateId=0 keeps overlapping tint");
+            bridge.enqueueResourceCommand(mimicPkt(5, 0, 1, 64, 2, 42));
+            bridge.enqueueResourceCommand(clearPkt(MimicCodec.ALL_SLOTS));
+            check(Mc264MimicModels.totalOverrideCount() == 0 && !Mc264MimicModels.hasAnyOverrides(),
+                "#839 ALL_SLOTS drops mimics");
+            check(Mc264MimicModels.totalTintCount() == 2 && Mc264MimicModels.hasAnyTints(),
+                "#839 ALL_SLOTS mimic clear keeps tints");
+
+            // Explicit set_block_tint_batch(0, 0, []) clears only slot 5 tints and keeps slot 5 mimics.
+            bridge.enqueueResourceCommand(mimicPkt(5, 0, 1, 64, 2, 42));
+            byte[] clrT5 = tintBatchReq(5, 0, 0);
+            check(Mc264MimicModels.syncSetBlockTintBatch(null, clrT5, clrT5.length, out, out.length) == 4
+                && HostCallCodec.getLe32(out, 0) == 1, "#839 explicit slot 5 tint clear");
+            check(Mc264MimicModels.tintAt(0, 1, 64, 2) == null
+                && Mc264MimicModels.totalTintCount() == 1
+                && Mc264MimicModels.totalOverrideCount() == 1,
+                "#839 explicit tint clear keeps slot 6 tint and slot 5 mimic");
+
+            // Per-slot lifecycle cleanup via Mc264ClientParticles.clearSlot clears slot 6 tints.
+            Mc264ClientParticles.clearSlot(6);
+            check(Mc264MimicModels.totalTintCount() == 0 && !Mc264MimicModels.hasAnyTints()
+                && Mc264MimicModels.totalOverrideCount() == 1,
+                "#839 client VFX clearSlot clears slot 6 tint only");
+
+            // Full reset (disconnect, world swap, pack swap, shutdown, uninstall) clears both tables.
+            check(Mc264MimicModels.syncSetBlockTintBatch(null, t5, t5.length, out, out.length) == 4, "#839 re-add tint");
+            Mc264MimicModels.reset();
+            check(Mc264MimicModels.totalOverrideCount() == 0 && !Mc264MimicModels.hasAnyOverrides()
+                && Mc264MimicModels.totalTintCount() == 0 && !Mc264MimicModels.hasAnyTints(),
+                "#839 reset clears mimics and tints");
         } finally {
             Mc264MimicModels.reset();
         }

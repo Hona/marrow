@@ -1336,6 +1336,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ScreenHooks.reset();
             Mc264Wearables.reset();
             Mc264ClientParticles.reset();
+            Mc264MimicModels.reset();
             Mc264Clipboard.reset();
             Mc264ClientVoices.reset();
         }
