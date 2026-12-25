@@ -51,3 +51,4 @@ pack-noise/
 tests/e2e/report.json
 site/public/data/api/
 site/public/registry/
+/logs/
