@@ -45,7 +45,7 @@ Pack {
     ]
     optional_deps: ["coords"]
     breaks: [Dep { id: "legacy-ember", req: "<1.0.0" }]
-    // Only the root Pack can approve privileged host caps.
+    // Read but not used: only --allow-host-caps approves host caps.
     allow_caps: []
 }
 ```
@@ -53,11 +53,11 @@ Pack {
 
 ## Non-transitive capability firewall {#firewall}
 
-Capabilities never leak across dependencies. If a library asks for `.Fs`, `.NetRaw`, or `.Process`, a downstream mod cannot silently inherit or approve it. Only the user's root `.Pack` can grant privileged caps via `allow_caps`. Nested `Pack` entries are rejected.
+Capabilities never leak across dependencies. If a library asks for `.Fs`, `.NetRaw`, or `.Process`, a downstream mod cannot silently inherit or approve it. No manifest can approve one either, not even the `allow_caps` of the root `Pack`: the person who fuses the pack passes `--allow-host-caps` to `marrow fuse`. Nested `Pack` entries are rejected.
 
 ## Source-only .marrow archives {#archives}
 
-- Every archive begins with the `MRWPKG01` magic header and is bounded to 4,096 entries, 64 MiB uncompressed, and a 100:1 expansion ratio (rejecting zip bombs and path traversal).
+- Every archive begins with the `MRWPKG01` magic header and is bounded to 4,096 entries, 64 MiB uncompressed, and a 25:1 expansion ratio for files over 4 KiB (rejecting zip bombs and path traversal).
 - `manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`). Run `marrow pack [mod-dir]` to build a source-only `.marrow` layer (plus an assets `.zip` layer when `assets/` or `data/` is present), or build directly from source folders with `marrow fuse --compile`.
 - Only Blood source and static assets are distributed. `marrow fuse --compile` accepts a single mod directory or a parent `mods/` directory (run `marrow sdk install` once, or pass `--sdk <dir>` / set `MARROW_SDK` out-of-tree), defaults to `--release`, auto-harvests `MCNT`, supports `--assets-from` and `--merge-clot`, compiles external Blood mods into embedded `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) alongside `MMET` v1 metadata and `ASSET_VFS`, and writes `pack.clot` locally.
 

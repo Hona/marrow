@@ -90,7 +90,7 @@ Package {
 
 ### Capability to SDK v3 service {#cap-service-map}
 
-Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 services requires the matching capability in `marrow.blood` (`.Host` unlocks `marrow.Admin`, `.Save` unlocks `marrow.Save` without world mutation while `.WorldWrite` continues to grant both `marrow.WorldWrite` and `marrow.Save`, and any one of four capabilities unlocks `marrow.Data`):
+Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 services requires the matching capability in `marrow.blood` (`.Host` unlocks `marrow.Admin`, `.Save` unlocks `marrow.Save` without world mutation while `.WorldWrite` continues to grant both `marrow.WorldWrite` and `marrow.Save`, and any one of four capabilities unlocks `marrow.Data`):
 
 | SDK v3 service | marrow.blood capability | What it unlocks |
 |---|---|---|
@@ -161,7 +161,7 @@ marrow inspect pack.clot --json
 
 ## 5. Ship data files with your mod {#data-files}
 
-Put non-code files under `assets/<mod_id>/` in the mod folder. `marrow fuse --compile` packs them into the `.clot` `ASSET_VFS`, and the mod reads them by path hash with `marrow.Assets.read_asset` without a filesystem capability. Add `.Assets` to `marrow.blood` (`caps: [.Assets]`); keep `Dep { name: "marrow", caps: [] }` in `package.blood`.
+Put non-code files under `assets/<mod_id>/` in the mod folder. `marrow fuse --compile` packs them into the `.clot` `ASSET_VFS`, and the mod reads them by path hash with `marrow.Assets.read_asset` without a filesystem capability. In `marrow.blood`, add `.Assets` to `caps` and `.Init` to `hooks`. Without `.Init`, `on_init` is never called. Keep `Dep { name: "marrow", caps: [] }` in `package.blood`.
 
 ```text title=sample/
 sample/
