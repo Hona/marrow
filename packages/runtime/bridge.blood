@@ -1972,6 +1972,39 @@ priv fn apply_virtual_key(mut core: RuntimeCore, code: u32, down: bool) {
     }
 }
 
+const BOT_ACT_ATTACK: u32 = 1u32 << 7u32
+const BOT_ACT_USE: u32 = 1u32 << 8u32
+const BOT_ACT_HOTBAR_SHIFT: u32 = 9u32
+// Minecraft reads these from the press itself, the movement keys only from being held.
+const BOT_CLICK_ACTIONS: u32 = BOT_ACT_ATTACK | BOT_ACT_USE | (0x1FFu32 << BOT_ACT_HOTBAR_SHIFT)
+
+// The held actions, bits in the host's action order.
+fn bot_hold_mask(vi: bot.VirtualInput) -> u32 {
+    let hotbar: u32 = if vi.hotbar_slot >= 0i8 && vi.hotbar_slot <= 8i8 { 1u32 << (BOT_ACT_HOTBAR_SHIFT + vi.hotbar_slot.to_u32()) } else { 0u32 }
+    hotbar
+        | (if vi.forward { 1u32 } else { 0u32 })
+        | (if vi.back { 2u32 } else { 0u32 })
+        | (if vi.left { 4u32 } else { 0u32 })
+        | (if vi.right { 8u32 } else { 0u32 })
+        | (if vi.jump { 16u32 } else { 0u32 })
+        | (if vi.sneak { 32u32 } else { 0u32 })
+        | (if vi.sprint { 64u32 } else { 0u32 })
+        | (if vi.attack_hold { BOT_ACT_ATTACK } else { 0u32 })
+        | (if vi.use_hold { BOT_ACT_USE } else { 0u32 })
+}
+
+// Moves the bot's input to the bridge, which sends it to the host. Clicks and turns are handed over once.
+fn rt_take_bot_input(mut core: RuntimeCore, mut b: HostBridge) {
+    let n: wire.InputWriteCmd = core.bot_input
+    b.bot_input = wire.InputWriteCmd {
+        hold_mask: n.hold_mask,
+        click_mask: b.bot_input.click_mask | n.click_mask,
+        delta_yaw: b.bot_input.delta_yaw + n.delta_yaw,
+        delta_pitch: b.bot_input.delta_pitch + n.delta_pitch,
+    }
+    core.bot_input = wire.InputWriteCmd { hold_mask: n.hold_mask, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }
+}
+
 /// Advances `core.agent.bot_ctrl` by one tick using the live `BotPose` from
 /// `core.frame` and writes `VirtualInput` key bitmap bits, mouse attack/use flags,
 /// modifier mask, and gaze yaw/pitch into `HostFrame` with zero OS cursor steal.
@@ -2030,6 +2063,13 @@ pub fn step_bot_controller(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
         in_water: in_water,
     }
     let vi: bot.VirtualInput = bot.step_tick(mut core.agent.bot_ctrl, pose, block_broken, tick)
+    let hold: u32 = bot_hold_mask(vi)
+    core.bot_input = wire.InputWriteCmd {
+        hold_mask: hold,
+        click_mask: hold & ~core.bot_input.hold_mask & BOT_CLICK_ACTIONS,
+        delta_yaw: if vi.set_angles { bot.wrap_deg(vi.yaw - yaw) } else { 0.0f32 },
+        delta_pitch: if vi.set_angles { math.clamp_f32(vi.pitch, -90.0f32, 90.0f32) - pitch } else { 0.0f32 },
+    }
 
     if core.bot_hotbar_key != 0u32 {
         apply_virtual_key(mut core, core.bot_hotbar_key, false)

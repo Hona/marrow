@@ -4286,6 +4286,7 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].rain = wire.get_f32_le(core.frame.bytes, wire.HF_RAIN_STRENGTH)
     b_sl21[0u64].thunder = wire.get_f32_le(core.frame.bytes, wire.HF_THUNDER_STRENGTH)
     if !skip_client_fields {
+        if !is_server { rt_take_bot_input(mut core, mut b_sl21[0u64]) }
         b_sl21[0u64].frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
         let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
         b_sl21[0u64].dt_sec = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 1.0f32 / 60.0f32 }
@@ -10377,6 +10378,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].client_tick = 0u64
     core_sl56[0u64].bot_driving = false
     core_sl56[0u64].bot_hotbar_key = 0u32
+    core_sl56[0u64].bot_input = NO_INPUT
     core_sl56[0u64].prev_target_block_id = 0u32
     core_sl56[0u64].frame_begin_ns = 0u64
     core_sl56[0u64].last_control_poll_ns = 0u64
@@ -10774,6 +10776,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].agent.pending_input.clear()
     core_sl59[0u64].bot_driving = false
     core_sl59[0u64].bot_hotbar_key = 0u32
+    core_sl59[0u64].bot_input = NO_INPUT
     rt_reset_agent_mouse_mirror()
     rt_reset_runtime_flags()
     core_sl59[0u64].prev_target_block_id = 0u32
@@ -10948,6 +10951,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].view_pitch = 0.0f32
     b_sl62[0u64].has_view_angles = false
     b_sl62[0u64].last_sent_hold_mask = 0u32
+    b_sl62[0u64].bot_input = NO_INPUT
     b_sl62[0u64].prev_keys_down = [0u64; 8]
     b_sl62[0u64].prev_keys_tick = [0u64; 8]
     b_sl62[0u64].prev_actions_tick = 0u32

@@ -883,6 +883,8 @@ test "bot_controller_writes_and_releases_host_frame_virtual_input" {
         let j1: u32 = bot.enqueue_move(mut core.agent.bot_ctrl, true, false, true, false, true, true, true, 1u32)
         assert j1 > 0u32
         let _bf: u32 = step_bot_controller(mut core, f_addr)
+        // forward, left, jump, sneak and sprint are held for the host; none of them is a click
+        assert core.bot_input == wire.InputWriteCmd { hold_mask: 0b1110101u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }
         assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_W)
         assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_A)
         assert wire.key_bitmap_get(core.frame.bytes, marrow.KEY_SPACE)
@@ -900,6 +902,7 @@ test "bot_controller_writes_and_releases_host_frame_virtual_input" {
         assert !wire.key_bitmap_get(core.frame.bytes, marrow.KEY_W)
         assert !wire.key_bitmap_get(core.frame.bytes, marrow.KEY_SPACE)
         assert !core.bot_driving
+        assert core.bot_input == NO_INPUT
 
         // Attack job sets aim angles and primary mouse button (bit 0).
         let j2: u32 = bot.enqueue_attack(mut core.agent.bot_ctrl, 0.0f64, 65.62f64, 5.0f64, 1u32)
@@ -919,6 +922,7 @@ test "bot_controller_writes_and_releases_host_frame_virtual_input" {
         sys.SysC.msys_mem_copy(f_addr, mut raw_snap.bytes)
         assert std.f32.abs(wire.get_f32_le(raw_snap.bytes, wire.HF_CAM_YAW) + 90.0f32) < 1.0f32
         assert std.f32.abs(wire.get_f32_le(raw_snap.bytes, wire.HF_OUT_FREECAM_YAW_PITCH) + 90.0f32) < 1.0f32
+        assert std.f32.abs(core.bot_input.delta_yaw + 90.0f32) < 1.0f32
     }
 }
 

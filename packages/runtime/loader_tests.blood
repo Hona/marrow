@@ -11904,6 +11904,26 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         let .Some(dec2) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
         assert dec2.hold_mask == 0u32 && dec2.click_mask == 0u32 && dec2.delta_yaw == 0.0f32 && dec2.delta_pitch == 0.0f32
 
+        // The bot's input goes out with the mods' (slot_b still holds forward), clicks and turns once; a screen drops it.
+        let use_input: wire.InputWriteCmd = wire.InputWriteCmd { hold_mask: 256u32, click_mask: 256u32, delta_yaw: 30.0f32, delta_pitch: -4.0f32 }
+        let want: [wire.InputWriteCmd; 3] = [
+            wire.InputWriteCmd { hold_mask: 257u32, click_mask: 256u32, delta_yaw: 30.0f32, delta_pitch: -4.0f32 },
+            NO_INPUT,
+            wire.InputWriteCmd { hold_mask: 1u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
+        ]
+        for bi in 0..3u64 {
+            {
+                let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+                if bi < 2u64 { bf.bot_input = use_input }
+                bf.screen_open = bi == 1u64
+                assert rt_flush_pending_input_write(mut bf)
+                bf.screen_open = false
+                rt_slot_put<HostBridge>(bh, move bf)
+            }
+            let .Some(_) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+            assert wire.decode_cmd_input_write(cbuf[0u64..16u64]) == .Some(want[bi])
+        }
+
         // 6b. The hotbar, drop, swap and inventory actions reach the host, and a screen releases them.
         let keys: [u8; 4] = [9u8, 18u8, 19u8, 20u8]
         let ki: u64 = 0u64
