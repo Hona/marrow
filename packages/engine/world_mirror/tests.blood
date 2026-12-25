@@ -4604,7 +4604,7 @@ priv fn i338_wm_zero_alloc_probe(wm: WorldMirror) -> u32 {
     if raycast_shapes(wm, 0i32, 0.5f64, 65.62f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS) is .Some(_) {
         hits += 1u32
     }
-    if raycast_shapes(wm, 0i32, 0.5f64, 65.62f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 8u32) is .None {
+    if raycast_shapes(wm, 0i32, 0.5f64, 65.62f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 16u32) is .None {
         hits += 1u32
     }
     hits
@@ -4757,7 +4757,7 @@ test "issue_338_mbf1_outlines_and_raycast_shapes" {
     assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, -2.0f64, RAYCAST_COLLISION) is .None
     assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, nan, RAYCAST_COLLISION) is .None
     assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, inf, RAYCAST_COLLISION) is .None
-    assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 8u32) is .None
+    assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 16u32) is .None
     assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 0x8000_0000u32) is .None
 }
 

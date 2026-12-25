@@ -44,6 +44,8 @@ pub const MHP1_STREAM_CAP: u64 = HUD_PHASE_REGION_BYTES - MHP1_STREAM_DATA_OFF
 pub const MHP_CMD_HDR_BYTES: u64 = 8u64
 /// Maximum nested scissor depth per mod slot inside a single `HOOK_HUD_PHASE` dispatch.
 pub const MHP_MAX_CLIP_DEPTH: u32 = 32u32
+/// Maximum nested 2D pose depth per mod slot inside a single `HOOK_HUD_PHASE` dispatch.
+pub const MHP_MAX_POSE_DEPTH: u32 = 16u32
 /// Maximum UTF-8 byte length of a single `MHP_CMD_TEXT` payload.
 pub const MHP_MAX_TEXT_BYTES: u64 = 4096u64
 /// Maximum UTF-8 byte length of a single `MHP_CMD_ITEM` fallback registry ID.
@@ -61,11 +63,25 @@ pub const MHP_CMD_ITEM: u8 = 4u8
 pub const MHP_CMD_PUSH_CLIP: u8 = 5u8
 /// `MHP1` draw command: pop scissor rectangle (`8 B`).
 pub const MHP_CMD_POP_CLIP: u8 = 6u8
+/// `MHP1` draw command: 2D player skin head via `PlayerFaceExtractor` (`44 B`).
+pub const MHP_CMD_PLAYER_HEAD: u8 = 7u8
+/// `MHP1` draw command: push 2D affine pose transform (`28 B`).
+pub const MHP_CMD_PUSH_POSE: u8 = 8u8
+/// `MHP1` draw command: pop 2D affine pose transform (`8 B`).
+pub const MHP_CMD_POP_POSE: u8 = 9u8
+/// `MHP1` draw command: extended item stack with tint and size/decoration/pop flags (`60 + id_len B`).
+pub const MHP_CMD_ITEM_EX: u8 = 10u8
 
 /// `MHP_CMD_ITEM` flag bit 0: force enchantment glint overlay.
 pub const MHP_ITEM_FLAG_GLINT: u8 = 1u8 << 0u8
 /// `MHP_CMD_ITEM` flag bit 1: stack represents a fluid rather than an item.
 pub const MHP_ITEM_FLAG_FLUID: u8 = 1u8 << 1u8
+/// `MHP_CMD_ITEM_EX` flag bit 2: scale to exact `dst` without the `>= 18x18 -> 16x16` clamp.
+pub const MHP_ITEM_FLAG_EXACT_SIZE: u8 = 1u8 << 2u8
+/// `MHP_CMD_ITEM_EX` flag bit 3: skip vanilla `itemDecorations`.
+pub const MHP_ITEM_FLAG_NO_DECORATIONS: u8 = 1u8 << 3u8
+/// `MHP_CMD_ITEM_EX` flag bit 4: skip inventory pickup `popTime` squeeze.
+pub const MHP_ITEM_FLAG_NO_POP: u8 = 1u8 << 4u8
 
 /// One queued local-only client message staged by `Ui.add_client_message`.
 pub struct PendingLocalClientMsg {
@@ -97,6 +113,8 @@ pub struct HudPhaseState {
     pub stream_dropped: u32
     /// Open `MHP_CMD_PUSH_CLIP` depth for the currently executing mod slot.
     pub slot_clip_depth: u32
+    /// Open `MHP_CMD_PUSH_POSE` depth for the currently executing mod slot.
+    pub slot_pose_depth: u32
     /// Saved `stream_bytes` before the currently executing mod slot (for trap rollback).
     pub slot_saved_bytes: u64
     /// Saved `stream_count` before the currently executing mod slot (for trap rollback).
@@ -139,6 +157,7 @@ pub fn hud_phase_state_new() -> HudPhaseState {
         stream_count: 0u32,
         stream_dropped: 0u32,
         slot_clip_depth: 0u32,
+        slot_pose_depth: 0u32,
         slot_saved_bytes: 0u64,
         slot_saved_count: 0u32,
         slot_saved_dropped: 0u32,
@@ -308,6 +327,7 @@ pub fn rt_hud_phase_reset_shutdown(mut b: HostBridge) needs { sys.SysC } {
     b.hud_phase.stream_count = 0u32
     b.hud_phase.stream_dropped = 0u32
     b.hud_phase.slot_clip_depth = 0u32
+    b.hud_phase.slot_pose_depth = 0u32
     b.hud_phase.slot_saved_bytes = 0u64
     b.hud_phase.slot_saved_count = 0u32
     b.hud_phase.slot_saved_dropped = 0u32
@@ -416,6 +436,7 @@ pub fn rt_begin_hud_phase() -> Option<marrow.HudPhaseContext> needs { sys.SysC, 
     b_sl[0u64].hud_phase.stream_count = 0u32
     b_sl[0u64].hud_phase.stream_dropped = 0u32
     b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+    b_sl[0u64].hud_phase.slot_pose_depth = 0u32
     b_sl[0u64].hud_phase.slot_saved_bytes = 0u64
     b_sl[0u64].hud_phase.slot_saved_count = 0u32
     b_sl[0u64].hud_phase.slot_saved_dropped = 0u32
@@ -460,6 +481,7 @@ pub fn rt_end_hud_phase() needs { sys.SysC, RtC } {
     }
     b_sl[0u64].hud_phase.current_ctx = .None
     b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+    b_sl[0u64].hud_phase.slot_pose_depth = 0u32
     rt_hud_ctrl_flush(mut b_sl[0u64])
 }
 
@@ -476,9 +498,10 @@ pub fn rt_hud_phase_enter_slot() needs { RtC } {
     b_sl[0u64].hud_phase.slot_saved_count = b_sl[0u64].hud_phase.stream_count
     b_sl[0u64].hud_phase.slot_saved_dropped = b_sl[0u64].hud_phase.stream_dropped
     b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+    b_sl[0u64].hud_phase.slot_pose_depth = 0u32
 }
 
-/// Rolls back partial `MHP1` draws on trap, or auto-balances unclosed `push_clip` calls on normal return.
+/// Rolls back partial `MHP1` draws on trap, or auto-balances unclosed `push_pose` and `push_clip` calls on normal return.
 pub fn rt_hud_phase_leave_slot(trapped: bool) needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -492,7 +515,11 @@ pub fn rt_hud_phase_leave_slot(trapped: bool) needs { sys.SysC, RtC } {
         b_sl[0u64].hud_phase.stream_count = b_sl[0u64].hud_phase.slot_saved_count
         b_sl[0u64].hud_phase.stream_dropped = b_sl[0u64].hud_phase.slot_saved_dropped
         b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+        b_sl[0u64].hud_phase.slot_pose_depth = 0u32
         return
+    }
+    while b_sl[0u64].hud_phase.slot_pose_depth > 0u32 {
+        hp_emit_pop_pose_in(mut b_sl[0u64].hud_phase)
     }
     while b_sl[0u64].hud_phase.slot_clip_depth > 0u32 {
         hp_emit_pop_clip_in(mut b_sl[0u64].hud_phase)
@@ -522,7 +549,7 @@ priv fn hp_reserve(mut st: HudPhaseState, rec_len: u64, extra_clip_reserve: u64)
     if st.current_ctx.is_none() || st.phase_addr == 0u64 || st.phase_len < HUD_PHASE_REGION_BYTES {
         return .None
     }
-    let clip_reserve: u64 = st.slot_clip_depth.to_u64() * MHP_CMD_HDR_BYTES + extra_clip_reserve
+    let clip_reserve: u64 = (st.slot_clip_depth + st.slot_pose_depth).to_u64() * MHP_CMD_HDR_BYTES + extra_clip_reserve
     if rec_len > MHP1_STREAM_CAP || st.stream_bytes > MHP1_STREAM_CAP - rec_len {
         st.stream_dropped = std.u32.saturating_add(st.stream_dropped, 1u32)
         return .None
@@ -752,6 +779,140 @@ pub fn rt_hud_phase_emit_pop_clip(bh: u64) needs { sys.SysC } {
     hp_emit_pop_clip_in(mut b_sl[0u64].hud_phase)
 }
 
+/// Appends an `MHP_CMD_ITEM_EX` record for `Ui.item_ex` during `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_item_ex(
+    bh: u64,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    tint_rgba: u32,
+    ui_flags: u8,
+) needs { sys.SysC } {
+    if bh == 0u64 || !hp_rect_finite(r) || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    if (ui_flags & (~marrow.UI_ITEM_FLAG_MASK)) != 0u8 || (tint_rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let id_raw: [u8] = stack.id
+    let id_len: u64 = if id_raw.len() > MHP_MAX_ITEM_ID_BYTES { 0u64 } else { id_raw.len() }
+    if stack.key == 0u64 && id_len == 0u64 {
+        return
+    }
+    let amt: i64 = if stack.count_i64 != 0i64 { stack.count_i64 } else { stack.count.to_i64() }
+    let cd: f32 = if std.f32.is_finite(stack.cooldown01) && stack.cooldown01 > 0.0f32 {
+        if stack.cooldown01 > 1.0f32 { 1.0f32 } else { stack.cooldown01 }
+    } else {
+        0.0f32
+    }
+    let fl: u8 = (if stack.glint { MHP_ITEM_FLAG_GLINT } else { 0u8 })
+        | (if stack.is_fluid { MHP_ITEM_FLAG_FLUID } else { 0u8 })
+        | (if (ui_flags & marrow.UI_ITEM_FLAG_EXACT_SIZE) != 0u8 { MHP_ITEM_FLAG_EXACT_SIZE } else { 0u8 })
+        | (if (ui_flags & marrow.UI_ITEM_FLAG_NO_DECORATIONS) != 0u8 { MHP_ITEM_FLAG_NO_DECORATIONS } else { 0u8 })
+        | (if (ui_flags & marrow.UI_ITEM_FLAG_NO_POP) != 0u8 { MHP_ITEM_FLAG_NO_POP } else { 0u8 })
+    let rec_len: u64 = 60u64 + id_len
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let .Some(dst) = hp_reserve(mut b_sl[0u64].hud_phase, rec_len, 0u64) else { return }
+    let hdr: [u8; 60] = [0u8; 60]
+    hp_write_hdr(mut hdr, MHP_CMD_ITEM_EX, fl, rec_len.to_u32())
+    wire.put_u64_le(mut hdr, 8u64, stack.key)
+    wire.put_i64_le(mut hdr, 16u64, amt)
+    wire.put_u32_le(mut hdr, 24u64, r.x.to_bits())
+    wire.put_u32_le(mut hdr, 28u64, r.y.to_bits())
+    wire.put_u32_le(mut hdr, 32u64, r.w.to_bits())
+    wire.put_u32_le(mut hdr, 36u64, r.h.to_bits())
+    wire.put_u32_le(mut hdr, 40u64, stack.damage)
+    wire.put_u32_le(mut hdr, 44u64, stack.max_damage)
+    wire.put_u32_le(mut hdr, 48u64, cd.to_bits())
+    wire.put_u32_le(mut hdr, 52u64, id_len.to_u32())
+    wire.put_u32_le(mut hdr, 56u64, tint_rgba)
+    sys.SysC.msys_mem_write(dst, hdr)
+    if id_len > 0u64 {
+        sys.SysC.msys_mem_write(dst + 60u64, id_raw[0u64..id_len])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_emit_player_head_in(
+    mut st: HudPhaseState,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    dst_rect: marrow.Rect,
+    tint_rgba: u32,
+    flags: u8,
+) -> bool needs { sys.SysC } {
+    if (uuid_hi == 0u64 && uuid_lo == 0u64) || (flags & (~marrow.PLAYER_HEAD_FLAG_MASK)) != 0u8 {
+        return false
+    }
+    if !hp_rect_finite(dst_rect) || !(dst_rect.w > 0.0f32) || !(dst_rect.h > 0.0f32) {
+        return false
+    }
+    if st.current_ctx.is_none() || st.phase_addr == 0u64 || st.phase_len < HUD_PHASE_REGION_BYTES {
+        return false
+    }
+    if (tint_rgba & 0xFFu32) == 0u32 {
+        return true
+    }
+    let .Some(dst) = hp_reserve(mut st, 44u64, 0u64) else { return false }
+    let buf: [u8; 44] = [0u8; 44]
+    hp_write_hdr(mut buf, MHP_CMD_PLAYER_HEAD, flags, 44u32)
+    wire.put_u64_le(mut buf, 8u64, uuid_hi)
+    wire.put_u64_le(mut buf, 16u64, uuid_lo)
+    wire.put_u32_le(mut buf, 24u64, dst_rect.x.to_bits())
+    wire.put_u32_le(mut buf, 28u64, dst_rect.y.to_bits())
+    wire.put_u32_le(mut buf, 32u64, dst_rect.w.to_bits())
+    wire.put_u32_le(mut buf, 36u64, dst_rect.h.to_bits())
+    wire.put_u32_le(mut buf, 40u64, tint_rgba)
+    sys.SysC.msys_mem_write(dst, buf)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_emit_push_pose_in(
+    mut st: HudPhaseState,
+    tx: f32,
+    ty: f32,
+    sx: f32,
+    sy: f32,
+    rot_rad: f32,
+) -> bool needs { sys.SysC } {
+    if !marrow.ui_pose_args_valid(tx, ty, sx, sy, rot_rad) {
+        return false
+    }
+    if st.current_ctx.is_none() || st.phase_addr == 0u64 || st.phase_len < HUD_PHASE_REGION_BYTES {
+        return false
+    }
+    if st.slot_pose_depth >= MHP_MAX_POSE_DEPTH {
+        st.stream_dropped = std.u32.saturating_add(st.stream_dropped, 1u32)
+        return false
+    }
+    let .Some(dst) = hp_reserve(mut st, 28u64, MHP_CMD_HDR_BYTES) else { return false }
+    let buf: [u8; 28] = [0u8; 28]
+    hp_write_hdr(mut buf, MHP_CMD_PUSH_POSE, 0u8, 28u32)
+    wire.put_u32_le(mut buf, 8u64, tx.to_bits())
+    wire.put_u32_le(mut buf, 12u64, ty.to_bits())
+    wire.put_u32_le(mut buf, 16u64, sx.to_bits())
+    wire.put_u32_le(mut buf, 20u64, sy.to_bits())
+    wire.put_u32_le(mut buf, 24u64, rot_rad.to_bits())
+    sys.SysC.msys_mem_write(dst, buf)
+    st.slot_pose_depth += 1u32
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_emit_pop_pose_in(mut st: HudPhaseState) needs { sys.SysC } {
+    if st.slot_pose_depth == 0u32 {
+        return
+    }
+    st.slot_pose_depth -= 1u32
+    let .Some(dst) = hp_reserve(mut st, MHP_CMD_HDR_BYTES, 0u64) else { return }
+    let buf: [u8; 8] = [0u8; 8]
+    hp_write_hdr(mut buf, MHP_CMD_POP_POSE, 0u8, MHP_CMD_HDR_BYTES.to_u32())
+    sys.SysC.msys_mem_write(dst, buf)
+}
+
 /// Queues a client-side `SoundEvent` (`wire.CMD_SOUND`) from a `.Client` hook without `CAP_WORLD_WRITE`.
 pub fn rt_ui_play_client_sound(
     mut b: HostBridge,
@@ -942,6 +1103,24 @@ pub fn svc_dispatch_ui_hud_phase(
         }
         b_sl[0u64].hud_phase.pending_local_msgs.push(PendingLocalClientMsg { slot: mod_slot, kind, text: move text })
         svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_UI_PLAYER_HEAD {
+        let .Some((hi, lo, dst, tint, flags)) = marrow.decode_ui_player_head_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = hp_emit_player_head_in(mut b_sl[0u64].hud_phase, hi, lo, dst, tint, flags)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_PUSH_POSE {
+        let .Some((tx, ty, sx, sy, rot)) = marrow.decode_ui_push_pose_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = hp_emit_push_pose_in(mut b_sl[0u64].hud_phase, tx, ty, sx, sy, rot)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_POP_POSE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        hp_emit_pop_pose_in(mut b_sl[0u64].hud_phase)
+        abi_vtable.SVC_ERR_OK
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

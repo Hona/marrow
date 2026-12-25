@@ -177,6 +177,8 @@ pub const OP_NET_SEND_LOSSY_PLAYER: u32 = 0x0310u32
 pub const OP_NET_RECV_LOSSY: u32 = 0x0311u32
 /// Generated SDK vtable opcode for `OP_NET_LOSSY_TRANSPORT`.
 pub const OP_NET_LOSSY_TRANSPORT: u32 = 0x0312u32
+/// Generated SDK vtable opcode for `OP_NET_SEND_SYSTEM_MESSAGE`.
+pub const OP_NET_SEND_SYSTEM_MESSAGE: u32 = 0x0313u32
 /// Generated SDK vtable opcode for `OP_ADMIN_EXEC_CMD`.
 pub const OP_ADMIN_EXEC_CMD: u32 = 0x0401u32
 /// Generated SDK vtable opcode for `OP_ADMIN_SET_WEATHER`.
@@ -421,6 +423,14 @@ pub const OP_UI_MENU_SCREEN_TEXT: u32 = 0x0574u32
 pub const OP_UI_MENU_ITEM_CREATIVE_ORDER: u32 = 0x0575u32
 /// Generated SDK vtable opcode for `OP_UI_MENU_MOUNT_ENTITY`.
 pub const OP_UI_MENU_MOUNT_ENTITY: u32 = 0x0576u32
+/// Generated SDK vtable opcode for `OP_UI_PLAYER_HEAD`.
+pub const OP_UI_PLAYER_HEAD: u32 = 0x0577u32
+/// Generated SDK vtable opcode for `OP_UI_PUSH_POSE`.
+pub const OP_UI_PUSH_POSE: u32 = 0x0578u32
+/// Generated SDK vtable opcode for `OP_UI_POP_POSE`.
+pub const OP_UI_POP_POSE: u32 = 0x0579u32
+/// Generated SDK vtable opcode for `OP_UI_ITEM_EX`.
+pub const OP_UI_ITEM_EX: u32 = 0x057Au32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -545,6 +555,8 @@ pub const OP_GPU_SET_PARTICLE_FILTER: u32 = 0x063Cu32
 pub const OP_GPU_POLL_INTERCEPTED_PARTICLES: u32 = 0x063Du32
 /// Generated SDK vtable opcode for `OP_GPU_PARTICLES_DRAW_TEXTURED`.
 pub const OP_GPU_PARTICLES_DRAW_TEXTURED: u32 = 0x063Eu32
+/// Generated SDK vtable opcode for `OP_GPU_CAMERA_MATRICES`.
+pub const OP_GPU_CAMERA_MATRICES: u32 = 0x063Fu32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -801,6 +813,8 @@ pub const OP_WR_ITEM_ATTRIBUTE_MODIFIER: u32 = 0x077Eu32
 pub const OP_WR_CLIENT_DAMAGE_EVENTS: u32 = 0x077Fu32
 /// Generated SDK vtable opcode for `OP_WR_CLIENT_BLOCK_EVENTS`.
 pub const OP_WR_CLIENT_BLOCK_EVENTS: u32 = 0x0780u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_TEAM`.
+pub const OP_WR_PLAYER_TEAM: u32 = 0x0781u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1145,17 +1159,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 567u32
+pub const SDK_OP_COUNT: u32 = 574u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xEFD215AE648041DDu64
+pub const SDK_SCHEMA_HASH: u64 = 0x1AECB5AA9DDB141Eu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[40,25,4,18,4,118,62,128,106,5,14,13,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[40,25,4,19,4,122,63,129,106,5,14,13,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x1AECB5AA9DDB141Eu64 => true,
         0xEFD215AE648041DDu64 => true,
         0x5A1A4FFEB926E0A9u64 => true,
         0xB19BF5A8C4EF8AD2u64 => true,
@@ -1246,11 +1261,11 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         0u32 => 40u32,
         1u32 => 25u32,
         2u32 => 4u32,
-        3u32 => 18u32,
+        3u32 => 19u32,
         4u32 => 4u32,
-        5u32 => 118u32,
-        6u32 => 62u32,
-        7u32 => 128u32,
+        5u32 => 122u32,
+        6u32 => 63u32,
+        7u32 => 129u32,
         8u32 => 106u32,
         9u32 => 5u32,
         10u32 => 14u32,

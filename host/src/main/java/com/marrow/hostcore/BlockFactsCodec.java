@@ -90,6 +90,10 @@ public final class BlockFactsCodec {
     public static final int BLOCK_SOLID_RENDER = 1 << 24;
     /** {@code BlockFacts.flags} bit 25: {@code BlockState.isAir()} is {@code true}. */
     public static final int BLOCK_AIR = 1 << 25;
+    /** {@code BlockFacts.flags} bit 26: {@code BlockState.getVisualShape} is empty (glass, panes, iron bars, powder snow). */
+    public static final int BLOCK_VISUAL_EMPTY = 1 << 26;
+    /** {@code BlockFacts.flags} bit 27: {@code BlockState.getVisualShape} is non-empty, differs from collision, and matches outline shape. */
+    public static final int BLOCK_VISUAL_OUTLINE = 1 << 27;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
 

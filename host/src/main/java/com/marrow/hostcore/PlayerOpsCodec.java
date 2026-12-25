@@ -175,6 +175,33 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_OPEN_VANILLA_MENU = 28;
     /** Write or clear {@code minecraft:container} while preserving sibling {@code MCP1} entries. */
     public static final int SYNC_OP_COMPONENT_SET_CONTAINER = 29;
+    /** Query vanilla scoreboard {@code PlayerTeam} for an online player UUID (server + client). */
+    public static final int SYNC_OP_PLAYER_TEAM = 30;
+
+    /** Fixed header byte size of a {@link #SYNC_OP_PLAYER_TEAM} response. */
+    public static final int PLAYER_TEAM_HDR_BYTES = 24;
+    /** Maximum total byte size of a {@link #SYNC_OP_PLAYER_TEAM} response. */
+    public static final int PLAYER_TEAM_MAX_BYTES = 1024;
+    /** Maximum UTF-8 byte length of {@code team_name} in {@link #SYNC_OP_PLAYER_TEAM}. */
+    public static final int PLAYER_TEAM_MAX_NAME_BYTES = 128;
+    /** Maximum UTF-8 byte length of {@code prefix} in {@link #SYNC_OP_PLAYER_TEAM}. */
+    public static final int PLAYER_TEAM_MAX_PREFIX_BYTES = 256;
+    /** Maximum UTF-8 byte length of {@code suffix} in {@link #SYNC_OP_PLAYER_TEAM}. */
+    public static final int PLAYER_TEAM_MAX_SUFFIX_BYTES = 256;
+    /** Maximum UTF-8 byte length of {@code formatted_name} in {@link #SYNC_OP_PLAYER_TEAM}. */
+    public static final int PLAYER_TEAM_MAX_FORMATTED_BYTES = 360;
+    /** {@link #SYNC_OP_PLAYER_TEAM} flag bit 0: player is online/known. */
+    public static final int PLAYER_TEAM_FLAG_ONLINE = 1;
+    /** {@link #SYNC_OP_PLAYER_TEAM} flag bit 1: player belongs to a {@code PlayerTeam}. */
+    public static final int PLAYER_TEAM_FLAG_HAS_TEAM = 1 << 1;
+    /** {@link #SYNC_OP_PLAYER_TEAM} flag bit 2: team has an explicit {@code TeamColor}. */
+    public static final int PLAYER_TEAM_FLAG_HAS_COLOR = 1 << 2;
+    /** {@link #SYNC_OP_PLAYER_TEAM} flag bit 3: {@code PlayerTeam.isAllowFriendlyFire()} is {@code true}. */
+    public static final int PLAYER_TEAM_FLAG_ALLOW_FRIENDLY_FIRE = 1 << 3;
+    /** Bitmask of all valid {@link #SYNC_OP_PLAYER_TEAM} flag bits. */
+    public static final int PLAYER_TEAM_FLAG_MASK =
+        PLAYER_TEAM_FLAG_ONLINE | PLAYER_TEAM_FLAG_HAS_TEAM
+            | PLAYER_TEAM_FLAG_HAS_COLOR | PLAYER_TEAM_FLAG_ALLOW_FRIENDLY_FIRE;
 
     /** {@link #SYNC_OP_DEATH_EVENT_TEXT} kind: plain UTF-8 localized death message. */
     public static final int DEATH_TEXT_PLAIN = 0;
@@ -401,6 +428,72 @@ public final class PlayerOpsCodec {
     /** Reads a 64-bit little-endian integer. */
     public static long le64(byte[] src, int off) {
         return (le32(src, off) & 0xFFFF_FFFFL) | ((le32(src, off + 4) & 0xFFFF_FFFFL) << 32);
+    }
+
+    /**
+     * Encodes a {@link #SYNC_OP_PLAYER_TEAM} response (24-byte LE header + 4 UTF-8 slices, each
+     * truncated cleanly on a UTF-8 codepoint boundary to its cap) into {@code dst[off..off+cap)}.
+     * Returns the total encoded byte count ({@code 24..=1024}), or {@code -1} if {@code cap} is too
+     * small or {@code flags} carries unknown bits.
+     */
+    public static int encodePlayerTeam(
+        byte[] dst,
+        int off,
+        int cap,
+        long teamNameHash,
+        int colorRgb,
+        int flags,
+        String teamName,
+        String prefix,
+        String suffix,
+        String formattedName
+    ) {
+        if (dst == null || off < 0 || cap < PLAYER_TEAM_HDR_BYTES || off > dst.length - cap
+            || (flags & ~PLAYER_TEAM_FLAG_MASK) != 0) {
+            return -1;
+        }
+        byte[] nb = utf8Bytes(teamName);
+        byte[] pb = utf8Bytes(prefix);
+        byte[] sb = utf8Bytes(suffix);
+        byte[] fb = utf8Bytes(formattedName);
+        int nlen = clampUtf8Len(nb, PLAYER_TEAM_MAX_NAME_BYTES);
+        int plen = clampUtf8Len(pb, PLAYER_TEAM_MAX_PREFIX_BYTES);
+        int slen = clampUtf8Len(sb, PLAYER_TEAM_MAX_SUFFIX_BYTES);
+        int flen = clampUtf8Len(fb, PLAYER_TEAM_MAX_FORMATTED_BYTES);
+        int total = PLAYER_TEAM_HDR_BYTES + nlen + plen + slen + flen;
+        if (total > PLAYER_TEAM_MAX_BYTES || total > cap) {
+            return -1;
+        }
+        long th = (flags & PLAYER_TEAM_FLAG_HAS_TEAM) != 0 ? teamNameHash : 0L;
+        int rgb = (flags & PLAYER_TEAM_FLAG_HAS_COLOR) != 0 ? (colorRgb & 0x00FF_FFFF) : 0x00FF_FFFF;
+        putLe64(dst, off, th);
+        putLe32(dst, off + 8, rgb);
+        putLe32(dst, off + 12, flags);
+        putLe16(dst, off + 16, nlen);
+        putLe16(dst, off + 18, plen);
+        putLe16(dst, off + 20, slen);
+        putLe16(dst, off + 22, flen);
+        int p = off + PLAYER_TEAM_HDR_BYTES;
+        if (nlen > 0) { System.arraycopy(nb, 0, dst, p, nlen); p += nlen; }
+        if (plen > 0) { System.arraycopy(pb, 0, dst, p, plen); p += plen; }
+        if (slen > 0) { System.arraycopy(sb, 0, dst, p, slen); p += slen; }
+        if (flen > 0) { System.arraycopy(fb, 0, dst, p, flen); }
+        return total;
+    }
+
+    private static byte[] utf8Bytes(String s) {
+        return (s == null || s.isEmpty()) ? new byte[0] : s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private static int clampUtf8Len(byte[] raw, int max) {
+        if (raw.length <= max) {
+            return raw.length;
+        }
+        int n = max;
+        while (n > 0 && (raw[n] & 0xC0) == 0x80) {
+            n--;
+        }
+        return n;
     }
 
     /** Writes a 16-bit little-endian integer. */

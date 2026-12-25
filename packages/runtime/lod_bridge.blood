@@ -465,6 +465,9 @@ pub fn rt_gpu_meta_apply_record(mut st: LodBridgeState, src: [u8]) -> bool {
         }
         return ok
     }
+    if op == MGM1_OP_CAMERA_MATRICES {
+        return rt_cam_apply_mgm1_matrices(mut st.cam, src)
+    }
     false
 }
 

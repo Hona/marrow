@@ -167,6 +167,29 @@ public final class HudPhaseCodecTest {
         // Unknown kind rejected.
         buf[0] = 99;
         checkEq(-1, HudPhaseCodec.validateStream(buf, p, 6), "unknown kind rejected");
+
+        // CMD_PLAYER_HEAD, CMD_PUSH_POSE, CMD_POP_POSE, CMD_ITEM_EX validation.
+        byte[] ext = new byte[256];
+        java.nio.ByteBuffer eb = java.nio.ByteBuffer.wrap(ext).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int ep = 0;
+        eb.put(ep, (byte) HudPhaseCodec.CMD_PUSH_POSE); eb.putInt(ep + 4, HudPhaseCodec.CMD_PUSH_POSE_BYTES); ep += HudPhaseCodec.CMD_PUSH_POSE_BYTES;
+        int headOff = ep;
+        eb.put(ep, (byte) HudPhaseCodec.CMD_PLAYER_HEAD); eb.put(ep + 1, (byte) HudPhaseCodec.PLAYER_HEAD_FLAG_MASK); eb.putInt(ep + 4, HudPhaseCodec.CMD_PLAYER_HEAD_BYTES); ep += HudPhaseCodec.CMD_PLAYER_HEAD_BYTES;
+        int itemOff = ep;
+        eb.put(ep, (byte) HudPhaseCodec.CMD_ITEM_EX); eb.put(ep + 1, (byte) HudPhaseCodec.ITEM_EX_FLAG_MASK); eb.putInt(ep + 4, HudPhaseCodec.CMD_ITEM_EX_HDR_BYTES + id.length); eb.putInt(ep + 52, id.length); eb.putInt(ep + 56, 0xFFFF_FF80);
+        System.arraycopy(id, 0, ext, ep + 60, id.length); ep += HudPhaseCodec.CMD_ITEM_EX_HDR_BYTES + id.length;
+        eb.put(ep, (byte) HudPhaseCodec.CMD_POP_POSE); eb.putInt(ep + 4, HudPhaseCodec.CMD_POP_POSE_BYTES); ep += HudPhaseCodec.CMD_POP_POSE_BYTES;
+        checkEq(4, HudPhaseCodec.validateStream(ext, ep, 4), "valid 4-cmd ext stream");
+        ext[1] = 1;
+        checkEq(-1, HudPhaseCodec.validateStream(ext, ep, 4), "push_pose non-zero flags rejected");
+        ext[1] = 0;
+        ext[headOff + 1] = 0x08;
+        checkEq(-1, HudPhaseCodec.validateStream(ext, ep, 4), "player_head bad flag rejected");
+        ext[headOff + 1] = 0x01;
+        ext[itemOff + 1] = 0x20;
+        checkEq(-1, HudPhaseCodec.validateStream(ext, ep, 4), "item_ex bad flag rejected");
+        checkEq(0x8080_8080, HudPhaseCodec.rgbaToPremultipliedArgb(0xFFFF_FF80), "premul half white");
+        checkEq(0x8080_0000, HudPhaseCodec.rgbaToPremultipliedArgb(0xFF00_0080), "premul half red");
     }
 
     private static void testPngDimensions() {

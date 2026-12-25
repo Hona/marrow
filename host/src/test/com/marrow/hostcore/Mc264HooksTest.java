@@ -7312,13 +7312,17 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 75, "expected 75 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 144,
-            "expected 144 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 146,
+            "expected 146 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 145,
-            "expected 145 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 147,
+            "expected 147 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 146, "expected 146 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 148, "expected 148 client target classes, got " + clientTargets.size());
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDER_STATE, true),
+            "dedicated server skips GuiRenderState");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDERER, true),
+            "dedicated server skips GuiRenderer");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, false, false, false),
             "base client targets ModelBlockRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, true),
@@ -9003,6 +9007,19 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "extractDeferredElements", "()V")
                                 .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onBeforeExtractDeferredElements"),
                             "patched 26.4.1 GuiGraphicsExtractor.extractDeferredElements hooked");
+                    } else if (Mc264Hooks.CLS_GUI_RENDER_STATE.equals(internal)) {
+                        check(methodInvokes(patched, "addItem",
+                                "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;)V")
+                                .contains(Mc264Hooks.HUD_PHASES + ".onGuiRenderStateAddItem"),
+                            "patched 26.4.1 GuiRenderState.addItem calls onGuiRenderStateAddItem");
+                        check(methodInvokes(patched, "reset", "()V")
+                                .contains(Mc264Hooks.HUD_PHASES + ".onGuiRenderStateReset"),
+                            "patched 26.4.1 GuiRenderState.reset calls onGuiRenderStateReset");
+                    } else if (Mc264Hooks.CLS_GUI_RENDERER.equals(internal)) {
+                        check(methodInvokes(patched, "submitBlitFromItemAtlas",
+                                "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;Lnet/minecraft/client/gui/render/GuiItemAtlas$SlotView;)V")
+                                .contains(Mc264Hooks.HUD_PHASES + ".onItemAtlasAddBlit"),
+                            "patched 26.4.1 GuiRenderer.submitBlitFromItemAtlas redirects addBlitToCurrentLayer");
                     } else if (Mc264Hooks.CLS_SHULKER_BOX_SLOT.equals(internal)) {
                         check(methodInvokes(patched, "mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z")
                                 .contains(Mc264Hooks.ITEM_COMPONENTS + ".isBlockedFromContainer"),

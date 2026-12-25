@@ -453,8 +453,12 @@ public final class Mc264Keybinds {
                     if (cat == null) {
                         continue;
                     }
-                    int sdlCode = glfwDefaultToSdl(def.defaultKey());
-                    km = new MarrowKeyMapping(mappingName, InputConstants.Type.KEYBOARD, sdlCode, cat, def.context());
+                    if (def.keyType() == McntDefs.KEYTYPE_MOUSE) {
+                        km = new MarrowKeyMapping(mappingName, InputConstants.Type.MOUSE, def.defaultKey(), cat, def.context());
+                    } else {
+                        int sdlCode = glfwDefaultToSdl(def.defaultKey());
+                        km = new MarrowKeyMapping(mappingName, InputConstants.Type.KEYBOARD, sdlCode, cat, def.context());
+                    }
                 }
                 mb = new ModBinding(def, mappingName, km);
                 if (km instanceof MarrowKeyMapping mk) {

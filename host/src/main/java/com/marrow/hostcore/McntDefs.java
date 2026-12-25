@@ -149,6 +149,12 @@ public final class McntDefs {
     public static final int KEYCTX_GUI = 1;
     public static final int KEYCTX_UNIVERSAL = 2;
     public static final int KEYCTX_ANY = 3;
+    /** {@code TBL_KEYBIND} byte {@code +29}: {@code defaultKey} is a GLFW keyboard keycode ({@code 0} = unbound). */
+    public static final int KEYTYPE_KEYBOARD = 0;
+    /** {@code TBL_KEYBIND} byte {@code +29}: {@code defaultKey} is a 1-based SDL3 mouse button ({@code 1..=32}). */
+    public static final int KEYTYPE_MOUSE = 1;
+    /** Maximum valid 1-based SDL3 mouse button index for {@link #KEYTYPE_MOUSE}. */
+    public static final int KEYBIND_MAX_MOUSE_BUTTON = 32;
     /** {@code MCNT} header flag indicating an optional trailing {@code MBLB} vanilla block-base table. */
     public static final int MCNT_FLAG_BLOCK_BASES = 1 << 4;
     /** Little-endian {@code "MBLB"} magic word ({@code 0x424C424D}). */
@@ -669,12 +675,40 @@ public final class McntDefs {
         String category,
         int defaultKey,
         int modMask,
-        int context
+        int context,
+        int keyType
     ) {
+        public KeybindDef(
+            int defId,
+            String id,
+            long idHash,
+            String category,
+            int defaultKey,
+            int modMask,
+            int context
+        ) {
+            this(defId, id, idHash, category, defaultKey, modMask, context, KEYTYPE_KEYBOARD);
+        }
+
         public KeybindDef {
             id = id == null ? "" : id;
             category = category == null ? "" : category;
+            validateKeybindType(keyType, defaultKey);
         }
+    }
+
+    private static void validateKeybindType(int keyType, int defaultKey) {
+        if (keyType == KEYTYPE_KEYBOARD) {
+            return;
+        }
+        if (keyType == KEYTYPE_MOUSE) {
+            if (defaultKey < 1 || defaultKey > KEYBIND_MAX_MOUSE_BUTTON) {
+                throw new IllegalArgumentException(
+                    "TBL_KEYBIND KEYTYPE_MOUSE default_key out of 1.." + KEYBIND_MAX_MOUSE_BUTTON + ": " + defaultKey);
+            }
+            return;
+        }
+        throw new IllegalArgumentException("TBL_KEYBIND unknown key_type: " + keyType);
     }
 
     /** Decoded 48-byte {@code MCNT} {@code TBL_BLOCK} record plus optional {@code MBLB} and {@code MBSP}. */
@@ -1247,14 +1281,18 @@ public final class McntDefs {
             int catLen = le32(mcntRaw, at + 20);
             String cat = catLen == 0 ? "" : readUtf8Checked(
                 mcntRaw, slice.poolOffset, slice.poolLength, le32(mcntRaw, at + 16), catLen);
+            int defaultKey = le16u(mcntRaw, at + 24);
+            int keyType = mcntRaw[at + 29] & 0xFF;
+            validateKeybindType(keyType, defaultKey);
             out[i] = new KeybindDef(
                 baseDefIndex + i,
                 id,
                 le64(mcntRaw, at),
                 cat,
-                le16u(mcntRaw, at + 24),
+                defaultKey,
                 le16u(mcntRaw, at + 26),
-                mcntRaw[at + 28] & 0xFF);
+                mcntRaw[at + 28] & 0xFF,
+                keyType);
         }
         return out;
     }
@@ -2991,7 +3029,9 @@ public final class McntDefs {
             if (ctx > KEYCTX_ANY) {
                 ctx = KEYCTX_INGAME;
             }
-            out.add(new KeybindDef(baseDefIndex + out.size(), id, keyHash, category, defaultKey, modMask, ctx));
+            int keyType = mcntRaw[at + 29] & 0xFF;
+            validateKeybindType(keyType, defaultKey);
+            out.add(new KeybindDef(baseDefIndex + out.size(), id, keyHash, category, defaultKey, modMask, ctx, keyType));
         }
         return out.toArray(new KeybindDef[0]);
     }

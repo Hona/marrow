@@ -2531,13 +2531,15 @@ public final class RenderpearlTerrainAccel {
         proj.mul(modelView, outMvp);
     }
 
-    private static void applyEntityCameraEffects(
+    static boolean applyEntityCameraEffects(
         Matrix4f proj, CameraEntityRenderState ent, OptionsRenderState opts
     ) {
+        boolean applied = false;
         if (ent.isLiving) {
             if (ent.isDeadOrDying) {
                 float dt = Math.min(ent.deathTime, 20.0f);
                 proj.rotateZ((40.0f - 8000.0f / (dt + 200.0f)) * DEG_TO_RAD);
+                applied = true;
             }
             if (ent.hurtTime >= 0.0f && ent.hurtDuration > 0) {
                 float ht = ent.hurtTime / ent.hurtDuration;
@@ -2547,6 +2549,9 @@ public final class RenderpearlTerrainAccel {
                 proj.rotateY(-dir * DEG_TO_RAD);
                 proj.rotateZ(tilt * DEG_TO_RAD);
                 proj.rotateY(dir * DEG_TO_RAD);
+                if (tilt != 0.0f) {
+                    applied = true;
+                }
             }
         }
         if (opts.bobView && ent.isPlayer && ent.bob != 0.0f) {
@@ -2557,14 +2562,16 @@ public final class RenderpearlTerrainAccel {
             proj.translate(s * bob * 0.5f, -Math.abs(c * bob), 0.0f);
             proj.rotateZ(s * bob * 3.0f * DEG_TO_RAD);
             proj.rotateX(Math.abs(Mth.cos(wp - 0.2f) * bob) * 5.0f * DEG_TO_RAD);
+            applied = true;
         }
+        return applied;
     }
 
-    private static void applyPortalWarp(Matrix4f proj, PlayerRenderState player, OptionsRenderState opts) {
+    static boolean applyPortalWarp(Matrix4f proj, PlayerRenderState player, OptionsRenderState opts) {
         float scale = opts.screenEffectScale;
         float intensity = Math.max(player.portalEffectIntensity, player.nauseaEffectIntensity) * scale * scale;
         if (intensity <= 0.0f) {
-            return;
+            return false;
         }
         float warp = 5.0f / (intensity * intensity + 5.0f) - intensity * 0.04f;
         warp *= warp;
@@ -2574,7 +2581,9 @@ public final class RenderpearlTerrainAccel {
             proj.rotate(angle, 0.0f, axis, axis);
             proj.scale(1.0f / warp, 1.0f, 1.0f);
             proj.rotate(-angle, 0.0f, axis, axis);
+            return true;
         }
+        return false;
     }
 
     /**

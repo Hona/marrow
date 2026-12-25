@@ -13,7 +13,11 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
+import net.minecraft.client.renderer.state.GameRenderState;
+import net.minecraft.client.renderer.state.OptionsRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 
 /**
@@ -42,6 +46,16 @@ public final class Mc264CameraOps {
     private final byte[] lastPublishedState = new byte[LodBridgeCodec.MGM1_CAMERA_STATE_BYTES];
     private final byte[] pktScratch = new byte[LodBridgeCodec.MRHI_RES_CAMERA_CTRL_BYTES];
     private boolean hasPublishedState;
+
+    // Deduplicated MGM1_OP_CAMERA_MATRICES publish buffers (render thread only, zero-alloc).
+    private final byte[] matBuf = new byte[LodBridgeCodec.MGM1_CAMERA_MATRICES_BYTES];
+    private final byte[] lastPublishedMat = new byte[LodBridgeCodec.MGM1_CAMERA_MATRICES_BYTES];
+    private final Matrix4f viewScratch = new Matrix4f();
+    private final Matrix4f projScratch = new Matrix4f();
+    private final float[] view16 = new float[16];
+    private final float[] proj16 = new float[16];
+    private static final float[] ZERO_16 = new float[16];
+    private boolean hasPublishedMat;
 
     /** Returns {@code true} when first-person hands and held items should be suppressed. */
     public boolean isHandHidden() {
@@ -249,6 +263,75 @@ public final class Mc264CameraOps {
     }
 
     /**
+     * Publishes a deduplicated {@link LodBridgeCodec#MGM1_OP_CAMERA_MATRICES} snapshot (168 B)
+     * including {@code CameraOffset} (already applied to {@code state} by {@code onCameraExtract}),
+     * {@code bobHurt}, {@code bobView}, portal/nausea warp, and active {@code Gpu.set_fov} zoom.
+     */
+    public void syncMatrices(Minecraft mc, HostCoreRuntime runtime, CameraRenderState explicitState) {
+        if (mc == null || runtime == null || runtime.isDedicatedServer() || !runtime.isInitialized()) {
+            return;
+        }
+        if (!runtime.isRenderCapActive() && !hasPublishedMat) {
+            return;
+        }
+        GameRenderState grs = mc.gameRenderer != null ? mc.gameRenderer.gameRenderState() : null;
+        LevelRenderState lrs = grs != null ? grs.levelRenderState : null;
+        OptionsRenderState opts = grs != null ? grs.optionsRenderState : null;
+        CameraRenderState state = explicitState != null ? explicitState : (lrs != null ? lrs.cameraRenderState : null);
+        if (mc.level == null || state == null || !state.initialized
+            || state.pos == null || state.viewRotationMatrix == null || state.projectionMatrix == null) {
+            if (hasPublishedMat) {
+                publishClearedMatrices(runtime);
+            }
+            return;
+        }
+        viewScratch.set(state.viewRotationMatrix);
+        projScratch.set(state.projectionMatrix);
+        int flags = LodBridgeCodec.CAM_MAT_VALID;
+        if (opts != null) {
+            if (state.entityRenderState != null
+                && RenderpearlTerrainAccel.applyEntityCameraEffects(projScratch, state.entityRenderState, opts)) {
+                flags |= LodBridgeCodec.CAM_MAT_HAS_BOB;
+            }
+            if (lrs != null && lrs.playerRenderState != null
+                && RenderpearlTerrainAccel.applyPortalWarp(projScratch, lrs.playerRenderState, opts)) {
+                flags |= LodBridgeCodec.CAM_MAT_HAS_WARP;
+            }
+        }
+        RenderFrameSync rfs = runtime.renderFrameSync();
+        Camera cam = mc.gameRenderer != null ? mc.gameRenderer.mainCamera() : null;
+        float baseFov = (cam != null && cam.isInitialized()) ? cam.getFov() : rfs.getFovDeg();
+        float fovPs = computeProjScale(baseFov, rfs.getFovScale());
+        if (Float.floatToIntBits(fovPs) != Float.floatToIntBits(1.0f)) {
+            projScratch.scaleLocal(fovPs, fovPs, 1.0f);
+        }
+        viewScratch.get(view16);
+        projScratch.get(proj16);
+        Vec3 pos = state.pos;
+        float pt = Float.isFinite(state.cameraEntityPartialTicks)
+            ? state.cameraEntityPartialTicks
+            : (mc.getDeltaTracker() != null ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false) : 0.0f);
+        int len = LodBridgeCodec.encodeCameraMatrices(
+            matBuf, 0, pos.x, pos.y, pos.z, view16, proj16, pt, flags);
+        if (len == LodBridgeCodec.MGM1_CAMERA_MATRICES_BYTES) {
+            if (!hasPublishedMat || !Arrays.equals(matBuf, lastPublishedMat)) {
+                if (runtime.publishGpuMetaRecord(matBuf, 0, len)) {
+                    System.arraycopy(matBuf, 0, lastPublishedMat, 0, len);
+                    hasPublishedMat = true;
+                }
+            }
+        }
+    }
+
+    private void publishClearedMatrices(HostCoreRuntime runtime) {
+        int len = LodBridgeCodec.encodeCameraMatrices(matBuf, 0, 0.0, 0.0, 0.0, ZERO_16, ZERO_16, 0.0f, 0);
+        if (len == LodBridgeCodec.MGM1_CAMERA_MATRICES_BYTES && runtime.publishGpuMetaRecord(matBuf, 0, len)) {
+            System.arraycopy(matBuf, 0, lastPublishedMat, 0, len);
+        }
+        hasPublishedMat = false;
+    }
+
+    /**
      * Clears all active camera overrides, restores any saved {@code Options.smoothCamera}, and
      * resets {@code RenderFrameSync} and {@code HF_OUT_FOV_SCALE} to {@code 1.0f}.
      */
@@ -259,6 +342,11 @@ public final class Mc264CameraOps {
         this.lastProjScale = 1.0f;
         this.lastHudFovDeg = 70.0f;
         this.hasPublishedState = false;
+        if (this.hasPublishedMat && runtime != null && !runtime.isDedicatedServer() && runtime.isInitialized()) {
+            publishClearedMatrices(runtime);
+        } else {
+            this.hasPublishedMat = false;
+        }
         if (this.smoothCameraOwned) {
             if (mc != null && mc.options != null) {
                 mc.options.smoothCamera = this.savedSmoothCamera;

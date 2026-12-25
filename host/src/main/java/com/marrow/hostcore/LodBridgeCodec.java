@@ -35,6 +35,8 @@ public final class LodBridgeCodec {
     public static final int MGM1_OP_RENDERED_SECTIONS_EPOCH = 3;
     /** {@code MGM1} opcode: live unscaled {@code CameraState} snapshot ({@code 24} bytes). */
     public static final int MGM1_OP_CAMERA_STATE = 4;
+    /** {@code MGM1} opcode: exact per-frame {@code CameraMatrices} snapshot ({@code 168} bytes). */
+    public static final int MGM1_OP_CAMERA_MATRICES = 5;
 
     /** Four-byte little-endian magic {@code "MRS2"} ({@code 0x3253524D}); distinct from {@code MRS1} redstone. */
     public static final int MRS2_MAGIC = 0x3253_524D;
@@ -266,6 +268,18 @@ public final class LodBridgeCodec {
     public static final int CAMERA_STATE_WIRE_BYTES = 16;
     /** Exact byte size of {@link #MGM1_OP_CAMERA_STATE} ({@code 8 + 16}). */
     public static final int MGM1_CAMERA_STATE_BYTES = MGM1_HEADER_BYTES + CAMERA_STATE_WIRE_BYTES;
+    /** Wire byte size of {@code CameraMatrices} ({@code 24 + 64 + 64 + 4 + 4}). */
+    public static final int CAMERA_MATRICES_WIRE_BYTES = 160;
+    /** Exact byte size of {@link #MGM1_OP_CAMERA_MATRICES} ({@code 8 + 160}). */
+    public static final int MGM1_CAMERA_MATRICES_BYTES = MGM1_HEADER_BYTES + CAMERA_MATRICES_WIRE_BYTES;
+    /** {@code CameraMatrices.flags} bit 0: snapshot is valid for the current in-world frame. */
+    public static final int CAM_MAT_VALID = 1;
+    /** {@code CameraMatrices.flags} bit 1: projection includes {@code bobHurt}/death-tilt/{@code bobView}. */
+    public static final int CAM_MAT_HAS_BOB = 1 << 1;
+    /** {@code CameraMatrices.flags} bit 2: projection includes portal/nausea warp. */
+    public static final int CAM_MAT_HAS_WARP = 1 << 2;
+    /** Bitmask of valid {@code CameraMatrices.flags} bits. */
+    public static final int CAM_MAT_FLAG_MASK = CAM_MAT_VALID | CAM_MAT_HAS_BOB | CAM_MAT_HAS_WARP;
 
     /** Default per-frame LOD vertex upload budget ({@code 16 MiB}). */
     public static final int DEFAULT_UPLOAD_BUDGET_BYTES = 16 * 1024 * 1024;
@@ -830,6 +844,77 @@ public final class LodBridgeCodec {
             return null;
         }
         return new CameraStateSnapshot(fov, opt, hud, ct, src[p + 13] & CAMERA_FLAG_VALID_MASK);
+    }
+
+    /** Decoded {@link #MGM1_OP_CAMERA_MATRICES} snapshot. */
+    public record CameraMatricesSnapshot(
+        double camX, double camY, double camZ,
+        float[] view, float[] proj,
+        float partialTick, int flags
+    ) {}
+
+    /** Encodes a 168-byte {@link #MGM1_OP_CAMERA_MATRICES} record, returning {@code 168} or {@code -1}. */
+    public static int encodeCameraMatrices(
+        byte[] dst, int off,
+        double camX, double camY, double camZ,
+        float[] view16, float[] proj16,
+        float partialTick, int flags
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MGM1_CAMERA_MATRICES_BYTES
+            || view16 == null || view16.length < 16 || proj16 == null || proj16.length < 16
+            || (flags & ~CAM_MAT_FLAG_MASK) != 0
+            || !Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)
+            || !Float.isFinite(partialTick)) {
+            return -1;
+        }
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(view16[i]) || !Float.isFinite(proj16[i])) {
+                return -1;
+            }
+        }
+        putIntLE(dst, off, MGM1_MAGIC);
+        putIntLE(dst, off + 4, MGM1_OP_CAMERA_MATRICES);
+        int p = off + MGM1_HEADER_BYTES;
+        putLongLE(dst, p, Double.doubleToRawLongBits(camX));
+        putLongLE(dst, p + 8, Double.doubleToRawLongBits(camY));
+        putLongLE(dst, p + 16, Double.doubleToRawLongBits(camZ));
+        for (int i = 0; i < 16; i++) {
+            putIntLE(dst, p + 24 + i * 4, Float.floatToRawIntBits(view16[i]));
+            putIntLE(dst, p + 88 + i * 4, Float.floatToRawIntBits(proj16[i]));
+        }
+        putIntLE(dst, p + 152, Float.floatToRawIntBits(partialTick));
+        putIntLE(dst, p + 156, flags);
+        return MGM1_CAMERA_MATRICES_BYTES;
+    }
+
+    /** Decodes a 168-byte {@link #MGM1_OP_CAMERA_MATRICES} record, or {@code null} if invalid. */
+    public static CameraMatricesSnapshot decodeCameraMatrices(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MGM1_CAMERA_MATRICES_BYTES || off > src.length - len) {
+            return null;
+        }
+        if (getIntLE(src, off) != MGM1_MAGIC || getIntLE(src, off + 4) != MGM1_OP_CAMERA_MATRICES) {
+            return null;
+        }
+        int p = off + MGM1_HEADER_BYTES;
+        double cx = Double.longBitsToDouble(getLongLE(src, p));
+        double cy = Double.longBitsToDouble(getLongLE(src, p + 8));
+        double cz = Double.longBitsToDouble(getLongLE(src, p + 16));
+        float pt = Float.intBitsToFloat(getIntLE(src, p + 152));
+        int flags = getIntLE(src, p + 156);
+        if (!Double.isFinite(cx) || !Double.isFinite(cy) || !Double.isFinite(cz)
+            || !Float.isFinite(pt) || (flags & ~CAM_MAT_FLAG_MASK) != 0) {
+            return null;
+        }
+        float[] view = new float[16];
+        float[] proj = new float[16];
+        for (int i = 0; i < 16; i++) {
+            view[i] = Float.intBitsToFloat(getIntLE(src, p + 24 + i * 4));
+            proj[i] = Float.intBitsToFloat(getIntLE(src, p + 88 + i * 4));
+            if (!Float.isFinite(view[i]) || !Float.isFinite(proj[i])) {
+                return null;
+            }
+        }
+        return new CameraMatricesSnapshot(cx, cy, cz, view, proj, pt, flags);
     }
 
     /** Encodes a 16-byte {@link #MRHI_RES_TERRAIN_SUBDIV} payload, returning {@code 16} or {@code -1}. */

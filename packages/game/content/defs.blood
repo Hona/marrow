@@ -419,6 +419,13 @@ pub const KEYCTX_UNIVERSAL: u8 = 2u8
 /// `KeybindDef.context`: active in any context including overlays.
 pub const KEYCTX_ANY: u8 = 3u8
 
+/// `KeybindDef.key_type`: `default_key` is a GLFW keyboard keycode (`0` = unbound).
+pub const KEYTYPE_KEYBOARD: u8 = 0u8
+/// `KeybindDef.key_type`: `default_key` is a 1-based SDL3 mouse button (`1..=32`, e.g. `5` for Mouse 5).
+pub const KEYTYPE_MOUSE: u8 = 1u8
+/// Maximum valid 1-based SDL3 mouse button index for `KEYTYPE_MOUSE` (`32`).
+pub const KEYBIND_MAX_MOUSE_BUTTON: u16 = 32u16
+
 /// `AdvancementDef.frame`: standard task frame.
 pub const ADV_TASK: u8 = 0u8
 /// `AdvancementDef.frame`: rounded goal frame.
@@ -1374,12 +1381,14 @@ pub struct KeybindDef {
     pub category_off: u32
     /// Byte length of UTF-8 category key in the string pool.
     pub category_len: u32
-    /// Default GLFW keycode (or `0` for unbound).
+    /// Default GLFW keycode (`0` = unbound) when `key_type == KEYTYPE_KEYBOARD`, or 1-based SDL3 mouse button (`1..=32`) when `key_type == KEYTYPE_MOUSE`.
     pub default_key: u16
     /// Required modifier bitmask (`KEYMOD_*`).
     pub mod_mask: u16
     /// Activation context (`KEYCTX_INGAME`, `KEYCTX_GUI`, `KEYCTX_UNIVERSAL`, `KEYCTX_ANY`).
     pub context: u8
+    /// Input device kind stored at `TBL_KEYBIND` offset `+29` (`KEYTYPE_KEYBOARD` or `KEYTYPE_MOUSE`).
+    pub key_type: u8 = 0u8
 }
 
 /// Declarative definition for an advancement (`TBL_ADVANCEMENT`).

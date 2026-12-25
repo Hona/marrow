@@ -10,7 +10,7 @@ namespace runtime
 priv const RT_WORLD_MIN_Y: i32 = -2048i32
 priv const RT_WORLD_MAX_Y: i32 = 319i32
 priv const RT_MAX_FILL_BLOCKS: i64 = 262144i64
-priv const RT_MAX_RAYCAST_DIST: f64 = 512.0f64
+priv const RT_MAX_RAYCAST_DIST: f64 = 4096.0f64
 priv const RT_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
 priv const RT_I32_MAX_I64: i64 = 2147483647i64
 priv const RT_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
@@ -6073,6 +6073,11 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_username_for_uuid(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], uuid_hi, uuid_lo, mut out)
+    }
+    fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_player_team(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], uuid_hi, uuid_lo, mut out)
     }
     fn player_fall_distance(player_id: u32) -> f32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

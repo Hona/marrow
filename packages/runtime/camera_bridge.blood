@@ -12,6 +12,10 @@ namespace runtime
 pub const MGM1_OP_CAMERA_STATE: u32 = 4u32
 /// Exact byte size of an `MGM1_OP_CAMERA_STATE` record.
 pub const MGM1_CAMERA_STATE_BYTES: u64 = 24u64
+/// `MGM1` opcode: exact per-frame `CameraMatrices` snapshot (`168` bytes = `8 B` hdr + `160 B` `CameraMatrices`).
+pub const MGM1_OP_CAMERA_MATRICES: u32 = 5u32
+/// Exact byte size of an `MGM1_OP_CAMERA_MATRICES` record.
+pub const MGM1_CAMERA_MATRICES_BYTES: u64 = 168u64
 
 /// `CMD_MRHI_RESOURCE` sub-op: composed camera view-control override (`16` bytes).
 pub const MRHI_RES_CAMERA_CTRL: u32 = 25u32
@@ -49,6 +53,10 @@ pub struct CameraBridgeState {
     pub has_snapshot: bool
     /// Latest unscaled `HF_FOV_DEG` copied from `HostFrame` (used before the first `MGM1_OP_CAMERA_STATE`).
     pub host_frame_fov_deg: f32
+    /// Latest `CameraMatrices` snapshot received from `MGM1_OP_CAMERA_MATRICES`.
+    pub matrices: marrow.CameraMatrices
+    /// `true` when `matrices` holds a valid in-world snapshot.
+    pub has_matrices: bool
 }
 
 /// Creates an empty `CameraBridgeState` with zero heap allocations.
@@ -66,6 +74,8 @@ pub fn rt_cam_state_new() -> CameraBridgeState {
         snapshot: marrow.camera_state_empty(),
         has_snapshot: false,
         host_frame_fov_deg: 0.0f32,
+        matrices: marrow.camera_matrices_empty(),
+        has_matrices: false,
     }
 }
 
@@ -159,10 +169,54 @@ pub fn rt_cam_apply_mgm1(mut cam: CameraBridgeState, src: [u8]) -> bool {
     let now_in_world: bool = (snap.flags & marrow.CAMERA_FLAG_IN_WORLD) != 0u8
     if was_in_world && !now_in_world {
         rt_cam_drop_all_local(mut cam, true)
+        cam.matrices = marrow.camera_matrices_empty()
+        cam.has_matrices = false
     }
     cam.snapshot = snap
     cam.has_snapshot = true
     true
+}
+
+/// Encodes a 168-byte `MGM1_OP_CAMERA_MATRICES` record into `out[0..168]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mgm1_encode_camera_matrices(mut out: [u8], m: marrow.CameraMatrices) -> bool {
+    if out.len() < MGM1_CAMERA_MATRICES_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MGM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MGM1_OP_CAMERA_MATRICES)
+    marrow.encode_camera_matrices(mut out[MGM1_HEADER_BYTES..MGM1_CAMERA_MATRICES_BYTES], m)
+}
+
+/// Applies one decoded `MGM1_OP_CAMERA_MATRICES` record into `cam`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cam_apply_mgm1_matrices(mut cam: CameraBridgeState, src: [u8]) -> bool {
+    if src.len() != MGM1_CAMERA_MATRICES_BYTES {
+        return false
+    }
+    let .Some(m) = marrow.decode_camera_matrices(src[MGM1_HEADER_BYTES..MGM1_CAMERA_MATRICES_BYTES]) else {
+        return false
+    }
+    if (m.flags & marrow.CAM_MAT_VALID) == 0u32 {
+        cam.matrices = marrow.camera_matrices_empty()
+        cam.has_matrices = false
+    } else {
+        cam.matrices = m
+        cam.has_matrices = true
+    }
+    true
+}
+
+/// Returns the latest `CameraMatrices` snapshot after draining `marrow.gpu_meta_ring`.
+pub fn rt_cam_get_matrices(mut b: HostBridge) -> Option<marrow.CameraMatrices> needs { sys.SysC } {
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if b.lod.cam.has_matrices && (b.lod.cam.matrices.flags & marrow.CAM_MAT_VALID) != 0u32 {
+        return .Some(b.lod.cam.matrices)
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return b.sim.camera_matrices
+    }
+    .None
 }
 
 /// Propagates a pending `cam.active_fov_scale` reset (from slot clear or disconnect) into `b.out_fov_scale`.
@@ -370,6 +424,18 @@ pub fn rt_svc_dispatch_gpu_cam(
         let out_buf: [u8; 16] = [0u8; 16]
         let _ok: bool = marrow.encode_camera_state(mut out_buf, st)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_GPU_CAMERA_MATRICES {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 161u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let out_buf: [u8; 161] = [0u8; 161]
+        if rt_cam_get_matrices(mut b_sl[0u64]) is .Some(m) {
+            if marrow.encode_camera_matrices(mut out_buf[1u64..161u64], m) {
+                out_buf[0u64] = 1u8
+                return svc_reply_bytes(out_ptr, out_cap, out_buf)
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..1u64])
     } else if op == marrow.OP_GPU_SET_SMOOTH_CAMERA {
         if in_bytes.len() != 1u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let mode: u8 = in_bytes[0u64]

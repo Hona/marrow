@@ -1520,6 +1520,42 @@ pub fn ContentPackBuilder.add_keybind(
     b.keybinds.push(KeybindEntry { seq: b.keybinds.len(), def: d })
 }
 
+/// Adds a mouse-button-default `KeybindDef` (`KEYTYPE_MOUSE`) keyed by `id_hash(ns, path)`.
+///
+/// `sdl_button` is a 1-based SDL3 mouse button (`1..=32`, e.g. `5` for Mouse 5). Values outside
+/// `1..=32` or an empty `category` are rejected by `finish_checked` with `ContentError.MalformedPacket`.
+pub fn ContentPackBuilder.add_mouse_keybind(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    category: str,
+    sdl_button: u16,
+    mod_mask: u16,
+    context: u8
+) {
+    ContentPackBuilder.add_keybind(mut b, ns, path, category, KeybindDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        category_off: 0u32
+        category_len: 0u32
+        default_key: sdl_button
+        mod_mask: mod_mask
+        context: context
+        key_type: KEYTYPE_MOUSE
+    })
+}
+
+priv fn keybind_type_valid(key_type: u8, default_key: u16) -> bool {
+    if key_type == KEYTYPE_KEYBOARD {
+        return true
+    }
+    if key_type == KEYTYPE_MOUSE {
+        return default_key >= 1u16 && default_key <= KEYBIND_MAX_MOUSE_BUTTON
+    }
+    false
+}
+
 /// Adds an `AdvancementDef` keyed by `id_hash(ns, path)` with deduplicated `title` and `desc` keys.
 pub fn ContentPackBuilder.add_advancement(
     mut b: ContentPackBuilder,
@@ -2098,7 +2134,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     while i < n {
         let sp: StrSpan = resolve_span(spans, b.keybinds[i].def.name_off)
         let cp: StrSpan = resolve_span(spans, b.keybinds[i].def.category_off)
-        if cp.len == 0u32 {
+        if cp.len == 0u32 || !keybind_type_valid(b.keybinds[i].def.key_type, b.keybinds[i].def.default_key) {
             return .Err(.MalformedPacket)
         }
         b.keybinds[i].def.name_off = sp.off
@@ -2126,7 +2162,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         out.push_u16_le(d.default_key)
         out.push_u16_le(d.mod_mask)
         out.push_byte(d.context)
-        out.push_byte(0u8)
+        out.push_byte(d.key_type)
         out.push_u16_le(0u16)
         i += 1u64
     }
@@ -4451,8 +4487,12 @@ priv fn validate_payload_strings(raw: [u8], layout: DirLayout) -> Result<(), Con
                     .Err { error } => return .Err(error),
                     .Ok { value } => { let _ = value },
                 }
-                if t == TBL_KEYBIND && wire.get_u32_le(raw, at + 20u64) == 0u32 {
-                    return .Err(.MalformedPacket)
+                if t == TBL_KEYBIND {
+                    if wire.get_u32_le(raw, at + 20u64) == 0u32
+                        || !keybind_type_valid(raw[at + 29u64], wire.get_u16_le(raw, at + 24u64))
+                    {
+                        return .Err(.MalformedPacket)
+                    }
                 }
             } else if t == TBL_ADVANCEMENT {
                 match check_rec_span(raw, po, pl, at + 24u64) {
@@ -5044,7 +5084,9 @@ priv fn decode_keybind(raw: [u8], at: u64, pool_off: u64, pool_len: u64) -> Opti
         return .None
     }
     let category_len: u32 = wire.get_u32_le(raw, at + 20u64)
-    if category_len == 0u32 {
+    let default_key: u16 = wire.get_u16_le(raw, at + 24u64)
+    let key_type: u8 = raw[at + 29u64]
+    if category_len == 0u32 || !keybind_type_valid(key_type, default_key) {
         return .None
     }
     .Some(KeybindDef {
@@ -5053,9 +5095,10 @@ priv fn decode_keybind(raw: [u8], at: u64, pool_off: u64, pool_len: u64) -> Opti
         name_len: wire.get_u32_le(raw, at + 12u64)
         category_off: wire.get_u32_le(raw, at + 16u64)
         category_len: category_len
-        default_key: wire.get_u16_le(raw, at + 24u64)
+        default_key: default_key
         mod_mask: wire.get_u16_le(raw, at + 26u64)
         context: raw[at + 28u64]
+        key_type: key_type
     })
 }
 

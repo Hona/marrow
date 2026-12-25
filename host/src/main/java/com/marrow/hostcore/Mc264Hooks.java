@@ -264,6 +264,10 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/components/toasts/ToastManager";
     public static final String CLS_GUI_GRAPHICS_EXTRACTOR =
         "net/minecraft/client/gui/GuiGraphicsExtractor";
+    public static final String CLS_GUI_RENDER_STATE =
+        "net/minecraft/client/renderer/state/gui/GuiRenderState";
+    public static final String CLS_GUI_RENDERER =
+        "net/minecraft/client/gui/render/GuiRenderer";
     public static final String CLS_SLOT_WIDGET =
         "net/minecraft/client/gui/components/inventory/SlotWidget";
     public static final String CLS_TOOLTIP_RENDER_UTIL =
@@ -2230,6 +2234,25 @@ public final class Mc264Hooks {
             Hook.head("extractDeferredElements", "()V",
                 TOOLTIP_BRIDGE, "onBeforeExtractDeferredElements", DESC_TOAST_EXTRACT,
                 Arg.THIS)
+        )),
+        // Per-item premultiplied RGBA tint/alpha for MHP1 Ui.item_ex (zero-cost when untinted).
+        Map.entry(CLS_GUI_RENDER_STATE, List.of(
+            Hook.head("addItem",
+                "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;)V",
+                HUD_PHASES, "onGuiRenderStateAddItem",
+                "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;)V",
+                Arg.aload(1)),
+            Hook.head("reset", "()V",
+                HUD_PHASES, "onGuiRenderStateReset", "()V")
+        )),
+        Map.entry(CLS_GUI_RENDERER, List.of(
+            Hook.redirectInvoke("submitBlitFromItemAtlas",
+                "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;Lnet/minecraft/client/gui/render/GuiItemAtlas$SlotView;)V",
+                InvokeMatch.first(CLS_GUI_RENDER_STATE, "addBlitToCurrentLayer",
+                    "(Lnet/minecraft/client/renderer/state/gui/BlitRenderState;)V"),
+                HUD_PHASES, "onItemAtlasAddBlit",
+                "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState;Lnet/minecraft/client/renderer/state/gui/BlitRenderState;Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;)V",
+                Arg.aload(1))
         )),
         // Inject client-side /mod and /marrow tab-completion nodes into SuggestionBox.fromPacket
         // (never fromFullTree) right after CommandDispatcher.<init>(RootCommandNode).

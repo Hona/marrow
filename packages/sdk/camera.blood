@@ -437,3 +437,131 @@ pub fn sim_camera_state_snapshot(st: SimState) -> CameraState {
     out.pad = 0u16
     out
 }
+
+// ---------------------------------------------------------------------------
+// Exact per-frame camera view & projection matrices (`Gpu.camera_matrices`)
+// ---------------------------------------------------------------------------
+
+/// Fixed wire byte size of `CameraMatrices` (`160` bytes).
+pub const CAMERA_MATRICES_WIRE_BYTES: u64 = 160u64
+/// `CameraMatrices.flags` bit 0: snapshot is valid for the current in-world frame.
+pub const CAM_MAT_VALID: u32 = 1u32 << 0u32
+/// `CameraMatrices.flags` bit 1: `proj` includes active `bobHurt` / death-tilt / `bobView` transforms.
+pub const CAM_MAT_HAS_BOB: u32 = 1u32 << 1u32
+/// `CameraMatrices.flags` bit 2: `proj` includes active portal/nausea spinning-effect warp.
+pub const CAM_MAT_HAS_WARP: u32 = 1u32 << 2u32
+/// Bitmask of all valid `CameraMatrices.flags` bits.
+pub const CAM_MAT_FLAG_MASK: u32 = CAM_MAT_VALID | CAM_MAT_HAS_BOB | CAM_MAT_HAS_WARP
+
+/// Exact per-frame camera world position and column-major view/projection matrices (`160` bytes).
+///
+/// Refreshed on `Camera.extractRenderState` and immediately before `HOOK_HUD_PHASE`, so 3D-to-2D
+/// HUD projection matches vanilla rendering with zero 1-frame lag, including `CameraOffset` roll,
+/// `bobHurt`, `bobView`, portal/nausea warp, and active `Gpu.set_fov` zoom.
+@derive(Copy)
+pub struct CameraMatrices {
+    /// Camera world-space position in blocks (including active `CameraOffset`).
+    pub cam_pos: Vec3d
+    /// Column-major 4x4 `viewRotationMatrix` (camera-relative, including `CameraOffset` rotation/roll).
+    pub view: [f32; 16]
+    /// Column-major 4x4 `projectionMatrix` (including `bobHurt`, `bobView`, portal/nausea warp, and `Gpu.set_fov`).
+    pub proj: [f32; 16]
+    /// Frame interpolation fraction used for this snapshot.
+    pub partial_tick: f32
+    /// Bitmask of `CAM_MAT_*`.
+    pub flags: u32
+}
+
+/// Returns a zeroed, invalid `CameraMatrices` value.
+@budget(max_heap_allocs: 0)
+pub fn camera_matrices_empty() -> CameraMatrices {
+    CameraMatrices {
+        cam_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        view: [0.0f32; 16],
+        proj: [0.0f32; 16],
+        partial_tick: 0.0f32,
+        flags: 0u32,
+    }
+}
+
+/// Returns `true` when all coordinates, matrix entries, and `partial_tick` are finite and `flags` is valid.
+@budget(max_heap_allocs: 0)
+pub fn camera_matrices_valid(m: CameraMatrices) -> bool {
+    if (m.flags & (~CAM_MAT_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    if !std.f64.is_finite(m.cam_pos.x)
+        || !std.f64.is_finite(m.cam_pos.y)
+        || !std.f64.is_finite(m.cam_pos.z)
+        || !std.f32.is_finite(m.partial_tick)
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(m.view[i]) || !std.f32.is_finite(m.proj[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes a 160-byte `CameraMatrices` payload into `out[0..160]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_camera_matrices(mut out: [u8], m: CameraMatrices) -> bool {
+    if out.len() < CAMERA_MATRICES_WIRE_BYTES || !camera_matrices_valid(m) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, m.cam_pos.x.to_bits())
+    wire.put_u64_le(mut out, 8u64, m.cam_pos.y.to_bits())
+    wire.put_u64_le(mut out, 16u64, m.cam_pos.z.to_bits())
+    let i: u64 = 0u64
+    while i < 16u64 {
+        wire.put_u32_le(mut out, 24u64 + i * 4u64, m.view[i].to_bits())
+        wire.put_u32_le(mut out, 88u64 + i * 4u64, m.proj[i].to_bits())
+        i += 1u64
+    }
+    wire.put_u32_le(mut out, 152u64, m.partial_tick.to_bits())
+    wire.put_u32_le(mut out, 156u64, m.flags)
+    true
+}
+
+/// Decodes a 160-byte `CameraMatrices` payload from `src`, returning `.None` if malformed or non-finite.
+@budget(max_heap_allocs: 0)
+pub fn decode_camera_matrices(src: [u8]) -> Option<CameraMatrices> {
+    if src.len() != CAMERA_MATRICES_WIRE_BYTES {
+        return .None
+    }
+    let m: CameraMatrices = camera_matrices_empty()
+    m.cam_pos = Vec3d {
+        x: std.f64.from_bits(wire.get_u64_le(src, 0u64)),
+        y: std.f64.from_bits(wire.get_u64_le(src, 8u64)),
+        z: std.f64.from_bits(wire.get_u64_le(src, 16u64)),
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        m.view[i] = std.f32.from_bits(wire.get_u32_le(src, 24u64 + i * 4u64))
+        m.proj[i] = std.f32.from_bits(wire.get_u32_le(src, 88u64 + i * 4u64))
+        i += 1u64
+    }
+    m.partial_tick = std.f32.from_bits(wire.get_u32_le(src, 152u64))
+    m.flags = wire.get_u32_le(src, 156u64)
+    if !camera_matrices_valid(m) {
+        return .None
+    }
+    .Some(m)
+}
+
+/// Sets or clears the simulated `CameraMatrices` returned by `Gpu.camera_matrices()` on `SimHost`.
+pub fn sim_set_camera_matrices(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    m: Option<CameraMatrices>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.camera_matrices = match m {
+            .Some(v) => if camera_matrices_valid(v) && (v.flags & CAM_MAT_VALID) != 0u32 { .Some(v) } else { .None },
+            .None => .None,
+        }
+    })
+}

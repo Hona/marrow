@@ -2666,6 +2666,33 @@ pub layer BmodNetLayer(ctx: VtableCallCtx): Net needs { VtableInvoker } {
         let tr: u8 = bmod_call_u8(ctx, abi_vtable.SVC_NET, OP_NET_LOSSY_TRANSPORT, req)
         if is_valid_net_transport(tr) { tr } else { NET_TRANSPORT_NONE }
     }
+    fn send_system_message(player_id: u32, kind: u8, text: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) { return false }
+        let raw: [u8] = text
+        let n: u64 = raw.len()
+        if !player_msg_kind_valid(kind) || n > CLIENT_MESSAGE_MAX_BYTES.to_u64() {
+            return false
+        }
+        if n <= 256u64 {
+            let sreq: [u8; 264] = [0u8; 264]
+            wire.put_u32_le(mut sreq, 0u64, player_id)
+            sreq[4u64] = kind
+            sreq[5u64] = 0u8
+            wire.put_u16_le(mut sreq, 6u64, n.to_u16())
+            if n > 0u64 {
+                let _: u64 = copy_bytes_into(raw, mut sreq[8u64..(8u64 + n)])
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SEND_SYSTEM_MESSAGE, sreq[0u64..(8u64 + n)])
+        }
+        let req: Vec<u8> = Vec.filled<u8>(8u64 + n, 0u8)
+        let rv = req.view_of_mut()
+        wire.put_u32_le(mut rv, 0u64, player_id)
+        rv[4u64] = kind
+        rv[5u64] = 0u8
+        wire.put_u16_le(mut rv, 6u64, n.to_u16())
+        let _: u64 = copy_bytes_into(raw, mut rv[8u64..(8u64 + n)])
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SEND_SYSTEM_MESSAGE, req.view_of())
+    }
 }
 
 priv fn bmod_decode_bulk_event_list(src: [u8], max_out: u64, mut out: [BulkEvent]) -> u32 {
@@ -4102,6 +4129,55 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         if n != 9u64 || resp[0u64] != 1u8 { return .None }
         .Some(ai.EntityId { bits: wire.get_u64_le(resp, 1u64) })
     }
+    fn player_head(uuid_hi: u64, uuid_lo: u64, dst: Rect, tint_rgba: u32, flags: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return false }
+        if (uuid_hi == 0u64 && uuid_lo == 0u64) || (flags & (~PLAYER_HEAD_FLAG_MASK)) != 0u8 {
+            return false
+        }
+        if !rect_is_finite(dst) || !(dst.w > 0.0f32) || !(dst.h > 0.0f32) {
+            return false
+        }
+        let req: [u8; 40] = [0u8; 40]
+        if !encode_ui_player_head_req(mut req, uuid_hi, uuid_lo, dst, tint_rgba, flags) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_PLAYER_HEAD, req)
+    }
+    fn push_pose(tx: f32, ty: f32, sx: f32, sy: f32, rot_rad: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || !ui_pose_args_valid(tx, ty, sx, sy, rot_rad) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_ui_push_pose_req(mut req, tx, ty, sx, sy, rot_rad) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_PUSH_POSE, req)
+    }
+    fn pop_pose() {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) { return }
+        let empty: [u8; 0] = []
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_POP_POSE, empty)
+    }
+    fn item_ex(id: str, stack: ItemView, r: Rect, tint_rgba: u32, flags: u8) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || (flags & (~UI_ITEM_FLAG_MASK)) != 0u8 {
+            return
+        }
+        if !rect_is_finite(r) || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+            return
+        }
+        let id_b: [u8] = id
+        let st_b: [u8] = stack.id
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(28u64 + ITEM_VIEW_FIXED_WIRE_BYTES + id_b.len() + st_b.len())
+        wr_str_field(mut w, id)
+        bmod_wr_item_view(mut w, stack)
+        bmod_wr_rect(mut w, r)
+        w.push_u32_le(tint_rgba)
+        w.push_u8(flags)
+        w.push_u8(0u8)
+        w.push_u16_le(0u16)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_ITEM_EX, req.view_of())
+    }
 }
 
 priv fn bmod_call_debug_blob(
@@ -4730,6 +4806,18 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
             return camera_state_empty()
         }
         decode_camera_state(out[0u64..n]) ?? camera_state_empty()
+    }
+    fn camera_matrices() -> Option<CameraMatrices> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return .None }
+        let empty: [u8; 0] = []
+        let out: [u8; 161] = [0u8; 161]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_CAMERA_MATRICES, empty, mut out) else {
+            return .None
+        }
+        if n != 161u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_camera_matrices(out[1u64..161u64])
     }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
@@ -6967,6 +7055,19 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_USERNAME_FOR_UUID, req, mut resp[0u64..(12u64 + want)]) else { return -2i64 }
         bmod_decode_read_i64_slice(resp[0u64..n], mut out, want, -2i64, 0u64)
+    }
+    fn player_team(uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i64 }
+        if uuid_hi == 0u64 && uuid_lo == 0u64 { return 0i64 }
+        let want: u64 = if out.len() < PLAYER_TEAM_MAX_BYTES { out.len() } else { PLAYER_TEAM_MAX_BYTES }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, uuid_hi)
+        wire.put_u64_le(mut req, 8u64, uuid_lo)
+        wire.put_u32_le(mut req, 16u64, want.to_u32())
+        let resp: [u8; 1036] = [0u8; 1036]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_TEAM, req, mut resp[0u64..(12u64 + want)]) else { return -1i64 }
+        bmod_decode_read_i64_slice(resp[0u64..n], mut out, want, -1i64, 0u64)
     }
     fn player_fall_distance(player_id: u32) -> f32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0.0f32 }

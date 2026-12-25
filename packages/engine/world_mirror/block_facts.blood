@@ -91,6 +91,10 @@ pub const BLOCK_CONNECT_EXCEPTION: u32 = 1u32 << 23u32
 pub const BLOCK_SOLID_RENDER: u32 = 1u32 << 24u32
 /// `BlockFacts.flags` bit 25: `BlockState.isAir()` is `true`.
 pub const BLOCK_AIR: u32 = 1u32 << 25u32
+/// `BlockFacts.flags` bit 26: `BlockState.getVisualShape` is empty (glass, stained glass, panes, iron bars, powder snow).
+pub const BLOCK_VISUAL_EMPTY: u32 = 1u32 << 26u32
+/// `BlockFacts.flags` bit 27: `BlockState.getVisualShape` is non-empty, differs from collision, and matches the outline shape (fences, mud, soul sand, snow layers).
+pub const BLOCK_VISUAL_OUTLINE: u32 = 1u32 << 27u32
 
 /// Sentinel block-state ID written by `get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32

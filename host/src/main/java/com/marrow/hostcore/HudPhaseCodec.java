@@ -143,6 +143,10 @@ public final class HudPhaseCodec {
     public static final int CMD_ITEM = 4;
     public static final int CMD_PUSH_CLIP = 5;
     public static final int CMD_POP_CLIP = 6;
+    public static final int CMD_PLAYER_HEAD = 7;
+    public static final int CMD_PUSH_POSE = 8;
+    public static final int CMD_POP_POSE = 9;
+    public static final int CMD_ITEM_EX = 10;
 
     public static final int CMD_FILL_BYTES = 36;
     public static final int CMD_SPRITE_BYTES = 52;
@@ -150,6 +154,12 @@ public final class HudPhaseCodec {
     public static final int CMD_ITEM_HDR_BYTES = 56;
     public static final int CMD_PUSH_CLIP_BYTES = 24;
     public static final int CMD_POP_CLIP_BYTES = 8;
+    public static final int CMD_PLAYER_HEAD_BYTES = 44;
+    public static final int CMD_PUSH_POSE_BYTES = 28;
+    public static final int CMD_POP_POSE_BYTES = 8;
+    public static final int CMD_ITEM_EX_HDR_BYTES = 60;
+    /** Maximum nested {@link #CMD_PUSH_POSE} depth per mod slot. */
+    public static final int MHP_MAX_POSE_DEPTH = 16;
 
     public static final int SURF_FLAG_BORDER = 1 << 3;
     public static final int SURF_FLAG_GRAD_H = 1 << 5;
@@ -161,6 +171,17 @@ public final class HudPhaseCodec {
 
     public static final int ITEM_FLAG_GLINT = 1;
     public static final int ITEM_FLAG_FLUID = 1 << 1;
+    public static final int ITEM_FLAG_EXACT_SIZE = 1 << 2;
+    public static final int ITEM_FLAG_NO_DECORATIONS = 1 << 3;
+    public static final int ITEM_FLAG_NO_POP = 1 << 4;
+    public static final int ITEM_EX_FLAG_MASK =
+        ITEM_FLAG_GLINT | ITEM_FLAG_FLUID | ITEM_FLAG_EXACT_SIZE | ITEM_FLAG_NO_DECORATIONS | ITEM_FLAG_NO_POP;
+
+    public static final int PLAYER_HEAD_FLAG_HAT = 1;
+    public static final int PLAYER_HEAD_FLAG_UPSIDE_DOWN = 1 << 1;
+    public static final int PLAYER_HEAD_FLAG_DEFAULT_FALLBACK = 1 << 2;
+    public static final int PLAYER_HEAD_FLAG_MASK =
+        PLAYER_HEAD_FLAG_HAT | PLAYER_HEAD_FLAG_UPSIDE_DOWN | PLAYER_HEAD_FLAG_DEFAULT_FALLBACK;
 
     public static final int SPRITE_ROT_MASK = 0x03;
     public static final int SPRITE_FLIP_X = 1 << 2;
@@ -193,6 +214,24 @@ public final class HudPhaseCodec {
     /** Converts Marrow canonical {@code 0xRRGGBBAA} color to Minecraft {@code 0xAARRGGBB}. */
     public static int rgbaToArgb(int rgba) {
         return ((rgba & 0xFF) << 24) | (rgba >>> 8);
+    }
+
+    /**
+     * Converts Marrow canonical straight-alpha {@code 0xRRGGBBAA} color to premultiplied
+     * {@code 0xAARRGGBB} for {@code GuiPipeline.TEXTURED_PREMULTIPLIED_ALPHA}.
+     */
+    public static int rgbaToPremultipliedArgb(int rgba) {
+        int a = rgba & 0xFF;
+        if (a == 255) {
+            return rgbaToArgb(rgba);
+        }
+        if (a == 0) {
+            return 0;
+        }
+        int r = (((rgba >>> 24) & 0xFF) * a + 127) / 255;
+        int g = (((rgba >>> 16) & 0xFF) * a + 127) / 255;
+        int b = (((rgba >>> 8) & 0xFF) * a + 127) / 255;
+        return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
     /**
@@ -388,6 +427,16 @@ public final class HudPhaseCodec {
                 }
                 case CMD_PUSH_CLIP -> recLen == CMD_PUSH_CLIP_BYTES;
                 case CMD_POP_CLIP -> recLen == CMD_POP_CLIP_BYTES;
+                case CMD_PLAYER_HEAD -> recLen == CMD_PLAYER_HEAD_BYTES && (flags & ~PLAYER_HEAD_FLAG_MASK) == 0;
+                case CMD_PUSH_POSE -> recLen == CMD_PUSH_POSE_BYTES && flags == 0;
+                case CMD_POP_POSE -> recLen == CMD_POP_POSE_BYTES && flags == 0;
+                case CMD_ITEM_EX -> {
+                    if (recLen < CMD_ITEM_EX_HDR_BYTES || (flags & ~ITEM_EX_FLAG_MASK) != 0) {
+                        yield false;
+                    }
+                    int ilen = Xxh64.le32(buf, pos + 52);
+                    yield ilen >= 0 && ilen <= MHP_MAX_ITEM_ID_BYTES && CMD_ITEM_EX_HDR_BYTES + ilen == recLen;
+                }
                 default -> false;
             };
             if (!ok) {

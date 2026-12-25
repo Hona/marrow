@@ -8,11 +8,16 @@ import com.marrow.hostcore.HudPhaseCodec;
 import com.marrow.hostcore.VirtualPackV2;
 import com.marrow.hostcore.Xxh64;
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.AttackIndicatorStatus;
 import net.minecraft.client.Minecraft;
@@ -22,6 +27,13 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.Hud;
 import net.minecraft.client.gui.components.DebugScreenOverlay;
+import net.minecraft.client.gui.components.PlayerFaceExtractor;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.renderer.state.gui.BlitRenderState;
+import net.minecraft.client.renderer.state.gui.GuiItemRenderState;
+import net.minecraft.client.renderer.state.gui.GuiRenderState;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.client.gui.components.debug.DebugScreenEntries;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.gui.screens.LevelLoadingScreen;
@@ -43,10 +55,12 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
+import org.joml.Matrix3x2f;
 import org.joml.Matrix3x2fStack;
 
 /**
@@ -102,6 +116,40 @@ public final class Mc264HudPhases {
     private static int activeReplayPhase;
     private static final HostCoreRuntime.HudPhaseStreamConsumer REPLAY_CONSUMER =
         Mc264HudPhases::replayStream;
+    // Preallocated save stack for MHP1 CMD_PUSH_POSE/CMD_POP_POSE so mods get the full
+    // 16-level depth without consuming any of GuiGraphicsExtractor's Matrix3x2fStack(16) slots.
+    private static final Matrix3x2f[] POSE_SAVE = new Matrix3x2f[HudPhaseCodec.MHP_MAX_POSE_DEPTH];
+    static {
+        for (int i = 0; i < POSE_SAVE.length; i++) {
+            POSE_SAVE[i] = new Matrix3x2f();
+        }
+    }
+    // Per-frame premultiplied ARGB tint table for MHP1 CMD_ITEM_EX (render thread only).
+    private static int pendingItemTintPremulArgb = -1;
+    private static final IdentityHashMap<GuiItemRenderState, Integer> TINTED_ITEMS = new IdentityHashMap<>();
+    // Direct handle to public DefaultPlayerSkin.get(UUID) so javac does not need authlib's
+    // GameProfile on the compile classpath to disambiguate the get(GameProfile) overload.
+    private static final MethodHandle DEFAULT_SKIN_BY_UUID = lookupDefaultSkinByUuid();
+
+    private static MethodHandle lookupDefaultSkinByUuid() {
+        try {
+            return MethodHandles.publicLookup().findStatic(
+                DefaultPlayerSkin.class, "get", MethodType.methodType(PlayerSkin.class, UUID.class));
+        } catch (ReflectiveOperationException ex) {
+            return null;
+        }
+    }
+
+    static PlayerSkin defaultSkinForUuid(UUID uuid) {
+        if (DEFAULT_SKIN_BY_UUID != null && uuid != null) {
+            try {
+                return (PlayerSkin) DEFAULT_SKIN_BY_UUID.invokeExact(uuid);
+            } catch (Throwable ignored) {
+                // Fall through to static default skin.
+            }
+        }
+        return DefaultPlayerSkin.getDefaultSkin();
+    }
 
     private Mc264HudPhases() {}
 
@@ -121,8 +169,62 @@ public final class Mc264HudPhases {
         spriteIndexDirty = true;
     }
 
+    /** {@code HEAD} on {@code GuiRenderState.addItem(GuiItemRenderState)}. */
+    public static void onGuiRenderStateAddItem(GuiItemRenderState state) {
+        int tint = pendingItemTintPremulArgb;
+        if (tint != -1 && state != null) {
+            TINTED_ITEMS.put(state, Integer.valueOf(tint));
+        }
+    }
+
+    /** {@code HEAD} on {@code GuiRenderState.reset()}. */
+    public static void onGuiRenderStateReset() {
+        pendingItemTintPremulArgb = -1;
+        if (!TINTED_ITEMS.isEmpty()) {
+            TINTED_ITEMS.clear();
+        }
+    }
+
+    /**
+     * Redirects {@code GuiRenderState.addBlitToCurrentLayer} inside
+     * {@code GuiRenderer.submitBlitFromItemAtlas} to apply {@code Ui.item_ex}'s premultiplied tint.
+     */
+    public static void onItemAtlasAddBlit(
+        GuiRenderState renderState,
+        BlitRenderState blit,
+        GuiItemRenderState itemState
+    ) {
+        if (renderState == null || blit == null) {
+            return;
+        }
+        if (!TINTED_ITEMS.isEmpty() && itemState != null) {
+            Integer tint = TINTED_ITEMS.remove(itemState);
+            if (tint != null && tint.intValue() != -1) {
+                blit = new BlitRenderState(
+                    blit.pipeline(),
+                    blit.textureSetup(),
+                    blit.pose(),
+                    blit.x0(),
+                    blit.y0(),
+                    blit.x1(),
+                    blit.y1(),
+                    blit.u0(),
+                    blit.u1(),
+                    blit.v0(),
+                    blit.v1(),
+                    tint.intValue(),
+                    blit.scissorArea(),
+                    blit.bounds()
+                );
+            }
+        }
+        renderState.addBlitToCurrentLayer(blit);
+    }
+
     /** Resets cached anchors and replay state on disconnect, uninstall, or shutdown. */
     static void reset() {
+        pendingItemTintPremulArgb = -1;
+        TINTED_ITEMS.clear();
         lastHealthLeft = 0;
         lastHealthTop = 0;
         lastHealthRowHeight = 10;
@@ -319,6 +421,7 @@ public final class Mc264HudPhases {
         }
         ad.syncViewport(mc);
         ad.syncScreenOpenFlag(mc);
+        ad.syncCameraForHud(mc);
         dispatchPhase(ad, rt, mc, hud, graphics, HudPhaseCodec.PHASE_PRE_HUD,
             0, 0, 0, -1, 0, 0, 0, vehicleMaxHearts(cameraPlayer(mc)), 0.0f, false);
     }
@@ -933,6 +1036,7 @@ public final class Mc264HudPhases {
             player = mc.player;
         }
         int scissorDepth = 0;
+        int poseDepth = 0;
         int itemSeed = 1;
         int pos = 0;
         try {
@@ -948,7 +1052,9 @@ public final class Mc264HudPhases {
                             replayText(g, font, buf, pos, flags);
                         }
                     }
-                    case HudPhaseCodec.CMD_ITEM -> replayItem(g, ad, mc, font, player, buf, pos, flags, itemSeed++);
+                    case HudPhaseCodec.CMD_ITEM -> replayItem(g, ad, mc, font, player, buf, pos, flags, itemSeed++, false);
+                    case HudPhaseCodec.CMD_ITEM_EX -> replayItem(g, ad, mc, font, player, buf, pos, flags, itemSeed++, true);
+                    case HudPhaseCodec.CMD_PLAYER_HEAD -> replayPlayerHead(g, mc, buf, pos, flags);
                     case HudPhaseCodec.CMD_PUSH_CLIP -> {
                         float cx = Float.intBitsToFloat(le32(buf, pos + 8));
                         float cy = Float.intBitsToFloat(le32(buf, pos + 12));
@@ -967,6 +1073,33 @@ public final class Mc264HudPhases {
                             scissorDepth--;
                         }
                     }
+                    case HudPhaseCodec.CMD_PUSH_POSE -> {
+                        if (poseDepth < HudPhaseCodec.MHP_MAX_POSE_DEPTH) {
+                            float tx = Float.intBitsToFloat(le32(buf, pos + 8));
+                            float ty = Float.intBitsToFloat(le32(buf, pos + 12));
+                            float sx = Float.intBitsToFloat(le32(buf, pos + 16));
+                            float sy = Float.intBitsToFloat(le32(buf, pos + 20));
+                            float rot = Float.intBitsToFloat(le32(buf, pos + 24));
+                            if (Float.isFinite(tx) && Float.isFinite(ty) && Float.isFinite(sx)
+                                && Float.isFinite(sy) && Float.isFinite(rot)
+                                && sx != 0.0f && sy != 0.0f) {
+                                Matrix3x2fStack pose = g.pose();
+                                POSE_SAVE[poseDepth++].set(pose);
+                                pose.translate(tx, ty);
+                                if (rot != 0.0f) {
+                                    pose.rotate(rot);
+                                }
+                                if (sx != 1.0f || sy != 1.0f) {
+                                    pose.scale(sx, sy);
+                                }
+                            }
+                        }
+                    }
+                    case HudPhaseCodec.CMD_POP_POSE -> {
+                        if (poseDepth > 0) {
+                            g.pose().set(POSE_SAVE[--poseDepth]);
+                        }
+                    }
                     default -> {
                         // Unreachable after validateStream.
                     }
@@ -974,6 +1107,10 @@ public final class Mc264HudPhases {
                 pos += recLen;
             }
         } finally {
+            if (poseDepth > 0) {
+                g.pose().set(POSE_SAVE[0]);
+                poseDepth = 0;
+            }
             while (scissorDepth > 0) {
                 g.disableScissor();
                 scissorDepth--;
@@ -1239,6 +1376,50 @@ public final class Mc264HudPhases {
         g.text(font, comp, x, y, argb, shadow);
     }
 
+    private static void replayPlayerHead(
+        GuiGraphicsExtractor g,
+        Minecraft mc,
+        byte[] buf,
+        int pos,
+        int flags
+    ) {
+        long hi = le64(buf, pos + 8);
+        long lo = le64(buf, pos + 16);
+        float x = Float.intBitsToFloat(le32(buf, pos + 24));
+        float y = Float.intBitsToFloat(le32(buf, pos + 28));
+        float w = Float.intBitsToFloat(le32(buf, pos + 32));
+        float h = Float.intBitsToFloat(le32(buf, pos + 36));
+        int tintRgba = le32(buf, pos + 40);
+        if ((hi == 0L && lo == 0L) || (tintRgba & 0xFF) == 0
+            || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
+            || w <= 0.0f || h <= 0.0f) {
+            return;
+        }
+        UUID uuid = new UUID(hi, lo);
+        ClientPacketListener conn = mc.getConnection();
+        PlayerInfo info = conn != null ? conn.getPlayerInfo(uuid) : null;
+        PlayerSkin skin = info != null ? info.getSkin() : null;
+        if (skin == null && (flags & HudPhaseCodec.PLAYER_HEAD_FLAG_DEFAULT_FALLBACK) != 0) {
+            skin = defaultSkinForUuid(uuid);
+        }
+        if (skin == null || skin.body() == null || skin.body().texturePath() == null) {
+            return;
+        }
+        boolean drawHat = (flags & HudPhaseCodec.PLAYER_HEAD_FLAG_HAT) != 0;
+        boolean upsideDown = (flags & HudPhaseCodec.PLAYER_HEAD_FLAG_UPSIDE_DOWN) != 0;
+        int argb = HudPhaseCodec.rgbaToArgb(tintRgba);
+        Matrix3x2fStack pose = g.pose();
+        pose.pushMatrix();
+        try {
+            pose.translate(x, y);
+            pose.scale(w / 8.0f, h / 8.0f);
+            PlayerFaceExtractor.extractRenderState(
+                g, skin.body().texturePath(), 0, 0, 8, drawHat, upsideDown, argb);
+        } finally {
+            pose.popMatrix();
+        }
+    }
+
     private static void replayItem(
         GuiGraphicsExtractor g,
         Mc264Adapter ad,
@@ -1248,9 +1429,14 @@ public final class Mc264HudPhases {
         byte[] buf,
         int pos,
         int flags,
-        int seed
+        int seed,
+        boolean isEx
     ) {
         if ((flags & HudPhaseCodec.ITEM_FLAG_FLUID) != 0) {
+            return;
+        }
+        int tintRgba = isEx ? le32(buf, pos + 56) : 0xFFFF_FFFF;
+        if ((tintRgba & 0xFF) == 0) {
             return;
         }
         long key = le64(buf, pos + 8);
@@ -1262,6 +1448,7 @@ public final class Mc264HudPhases {
         int damage = le32(buf, pos + 40);
         int maxDamage = le32(buf, pos + 44);
         int idLen = le32(buf, pos + 52);
+        int idOff = isEx ? HudPhaseCodec.CMD_ITEM_EX_HDR_BYTES : HudPhaseCodec.CMD_ITEM_HDR_BYTES;
         if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
             || w <= 0.0f || h <= 0.0f) {
             return;
@@ -1274,7 +1461,7 @@ public final class Mc264HudPhases {
             }
         }
         if (stack.isEmpty() && idLen > 0) {
-            String idStr = new String(buf, pos + 56, idLen, StandardCharsets.UTF_8);
+            String idStr = new String(buf, pos + idOff, idLen, StandardCharsets.UTF_8);
             Identifier id = Identifier.tryParse(idStr);
             if (id != null) {
                 Item item = BuiltInRegistries.ITEM.getValue(id);
@@ -1304,13 +1491,16 @@ public final class Mc264HudPhases {
         float iy = y;
         float iw = w;
         float ih = h;
-        if (w >= 18.0f && h >= 18.0f) {
+        boolean exactSize = isEx && (flags & HudPhaseCodec.ITEM_FLAG_EXACT_SIZE) != 0;
+        boolean noDeco = isEx && (flags & HudPhaseCodec.ITEM_FLAG_NO_DECORATIONS) != 0;
+        boolean noPop = isEx && (flags & HudPhaseCodec.ITEM_FLAG_NO_POP) != 0;
+        if (!exactSize && w >= 18.0f && h >= 18.0f) {
             ix = x + Mth.floor((w - 16.0f) * 0.5f);
             iy = y + Mth.floor((h - 16.0f) * 0.5f);
             iw = 16.0f;
             ih = 16.0f;
         }
-        float pop = findMatchingPopTime(player, stack, mc);
+        float pop = noPop ? 0.0f : findMatchingPopTime(player, stack, mc);
         boolean needPose = iw != 16.0f || ih != 16.0f || !isExactInt(ix) || !isExactInt(iy) || pop > 0.0f;
         int drawX = needPose ? 0 : (int) ix;
         int drawY = needPose ? 0 : (int) iy;
@@ -1328,6 +1518,8 @@ public final class Mc264HudPhases {
                 pose.translate(-8.0f, -12.0f);
             }
         }
+        int premulTint = isEx ? HudPhaseCodec.rgbaToPremultipliedArgb(tintRgba) : -1;
+        pendingItemTintPremulArgb = premulTint;
         try {
             if (player != null) {
                 g.item(player, stack, drawX, drawY, seed);
@@ -1335,11 +1527,12 @@ public final class Mc264HudPhases {
                 g.item(stack, drawX, drawY, seed);
             }
         } finally {
+            pendingItemTintPremulArgb = -1;
             if (needPose) {
                 g.pose().popMatrix();
             }
         }
-        if (font != null) {
+        if (font != null && !noDeco) {
             // Preserve broken-elytra / damage-based item models above, while letting callers hide
             // the vanilla durability bar by passing max_damage == 0 (matching ui.item).
             ItemStack decoStack = stack;
