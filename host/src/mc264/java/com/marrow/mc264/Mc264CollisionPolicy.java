@@ -171,6 +171,7 @@ public final class Mc264CollisionPolicy {
         onTagsUpdated();
         Mc264DynamicShapes.reset();
         Mc264EntityCarrier.reset();
+        Mc264ChunkTickets.reset();
         resetRemoteClient();
     }
 
@@ -199,6 +200,7 @@ public final class Mc264CollisionPolicy {
             case HostCallCodec.HC_SET_BLOCK_SHAPE -> Mc264DynamicShapes.handleSetBlockShape(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_ENTITY_SET_CARRIER -> Mc264EntityCarrier.hcEntitySetCarrier(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_ENTITY_BIND_HOME -> Mc264CreakingHeart.hcEntityBindHome(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_CHUNK_TICKET -> Mc264ChunkTickets.hcChunkTicket(ad, in, inLen, out, outCap);
             default -> Mc264FakePlayer.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
@@ -569,6 +571,7 @@ public final class Mc264CollisionPolicy {
             changed = true;
         }
         Mc264VirtualRedstone.clearSlot(ad, slot);
+        Mc264ChunkTickets.clearSlot(ad, slot);
         if (changed && ad != null) {
             MinecraftServer srv = ad.server();
             if (srv != null) {

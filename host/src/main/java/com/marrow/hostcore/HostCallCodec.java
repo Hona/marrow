@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops, 31 open menu, 32 spawn entity NBT)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate, 169 chunk block entities, 170 entity bind home, 171 block type collision policy, 172 entity set age; 173..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate, 169 chunk block entities, 170 entity bind home, 171 block type collision policy, 172 entity set age, 173 chunk ticket; 174..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -162,6 +162,34 @@ public final class HostCallCodec {
     public static final int HC_SET_BLOCK_TYPE_COLLISION_POLICY = 171;
     /** Set a live {@code AgeableMob}'s growing or breeding age in ticks ({@code 12 B -> 1 B}). */
     public static final int HC_ENTITY_SET_AGE = 172;
+    /** Acquire, extend, or release a temporary non-persistent chunk loading ticket ({@code 24 B -> 1 B}). */
+    public static final int HC_CHUNK_TICKET = 173;
+    /** Exact request byte length for {@link #HC_CHUNK_TICKET} ({@code slot: u32} + 20 B SDK payload). */
+    public static final int CHUNK_TICKET_REQ_WIRE_BYTES = 24;
+    /** Maximum Chebyshev chunk radius accepted by {@link #HC_CHUNK_TICKET} ({@code 0..=4}). */
+    public static final int CHUNK_TICKET_MAX_RADIUS = 4;
+    /** Maximum lifetime in server ticks accepted by {@link #HC_CHUNK_TICKET} ({@code 0} releases, {@code 1..=1200} holds). */
+    public static final int CHUNK_TICKET_MAX_TICKS = 1_200;
+    /** Maximum absolute chunk coordinate accepted by {@link #HC_CHUNK_TICKET} ({@code 30_000_000 >> 4}). */
+    public static final int CHUNK_TICKET_MAX_COORD = 1_875_000;
+    /** Maximum concurrent active temporary chunk tickets owned by one mod slot. */
+    public static final int CHUNK_TICKET_MAX_PER_SLOT = 64;
+    /** Maximum concurrent active temporary chunk tickets across all mod slots. */
+    public static final int CHUNK_TICKET_MAX_GLOBAL = 256;
+    /** Exclusive upper bound on valid owning mod slot indices for {@link #HC_CHUNK_TICKET}. */
+    public static final int CHUNK_TICKET_MAX_SLOTS = 1_024;
+
+    /**
+     * Returns {@code true} when {@code (cx, cz, radius, ticks)} satisfies {@link #HC_CHUNK_TICKET}
+     * bounds (overflow-safe for {@link Integer#MIN_VALUE} and unsigned 32-bit {@code ticks}).
+     */
+    public static boolean isValidChunkTicketArgs(int cx, int cz, int radius, long ticks) {
+        return cx >= -CHUNK_TICKET_MAX_COORD && cx <= CHUNK_TICKET_MAX_COORD
+            && cz >= -CHUNK_TICKET_MAX_COORD && cz <= CHUNK_TICKET_MAX_COORD
+            && radius >= 0 && radius <= CHUNK_TICKET_MAX_RADIUS
+            && ticks >= 0L && ticks <= CHUNK_TICKET_MAX_TICKS;
+    }
+
     /** Maximum total active {@link #HC_ENTITY_BIND_HOME} bindings across all mod slots. */
     public static final int ENTITY_HOME_BIND_MAX_ENTRIES = 4096;
     public static final int ENTITY_CONTAINER_MAX_PAGE = 64;

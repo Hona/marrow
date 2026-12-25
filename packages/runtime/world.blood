@@ -791,7 +791,9 @@ priv fn rtw_is_loaded(b: HostBridge, dim: i32, cx: i32, cz: i32) -> bool {
     if rt_bridge_uses_live_world(b) {
         rt_mirror_is_chunk_loaded(b.world_mirror, b.mc_version, dim, cx, cz)
     } else {
-        if rt_find_dim_idx(b.sim, dim) is .Some(idx) {
+        if marrow.sim_is_chunk_ticketed_locked(b.sim.block_policy, b.sim.frame, dim, cx, cz) {
+            true
+        } else if rt_find_dim_idx(b.sim, dim) is .Some(idx) {
             b.sim.dims[idx].forced_chunks.contains(marrow.pack_chunk_pos(cx, cz))
         } else {
             false
@@ -7777,6 +7779,20 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx77)
         let b_sl77: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx77)
         svc_ww_chunk_force(mut b_sl77[0u64], dim, cx, cz, force)
+    }
+    fn chunk_ticket(dim: i32, cx: i32, cz: i32, radius: u8, ticks: u32) -> bool {
+        if h == 0u64 || !marrow.chunk_ticket_args_valid(cx, cz, radius, ticks) {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = if b_sl[0u64].active_mod_slot < MAX_MOD_SLOTS {
+            b_sl[0u64].active_mod_slot
+        } else {
+            rt_resolve_active_mod_slot(b_sl[0u64]) ?? NO_ACTIVE_MOD_SLOT
+        }
+        rtw_chunk_ticket(mut b_sl[0u64], slot, dim, cx, cz, radius, ticks)
     }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         if !marrow.component_intern_args_valid(meta_id, payload.len()) {

@@ -4797,6 +4797,16 @@ pub fn rider_input_empty() -> RiderInput {
 pub const PLAYER_MAX_HOTBAR_SLOT: u32 = 8u32
 /// Maximum number of force-loaded or queued chunk force requests retained at once (`4096`).
 pub const WORLD_MAX_FORCED_CHUNKS: u64 = 4096u64
+/// Maximum Chebyshev chunk radius accepted by `WorldWrite.chunk_ticket` (`4`, a `9x9` square of `FULL` chunks).
+pub const CHUNK_TICKET_MAX_RADIUS: u8 = 4u8
+/// Maximum lifetime in server ticks accepted by `WorldWrite.chunk_ticket` (`1200`, or `60` seconds at `20` TPS; `0` releases).
+pub const CHUNK_TICKET_MAX_TICKS: u32 = 1200u32
+/// Maximum absolute chunk coordinate accepted by `WorldWrite.chunk_ticket` (`1_875_000`, matching `30_000_000 >> 4`).
+pub const CHUNK_TICKET_MAX_COORD: i32 = 1_875_000i32
+/// Maximum concurrent active temporary chunk tickets owned by one mod slot (`64`).
+pub const CHUNK_TICKET_MAX_PER_SLOT: u64 = 64u64
+/// Maximum concurrent active temporary chunk tickets across all mod slots (`256`).
+pub const CHUNK_TICKET_MAX_GLOBAL: u64 = 256u64
 /// Fixed payload header length of `wire.CMD_COMPONENT_INTERN` (`16` bytes: `meta_id: u32`, `codec_flags: u32`, `blob_hash: u64`).
 pub const CMD_COMPONENT_INTERN_HEADER_BYTES: u64 = 16u64
 /// Maximum raw canonical `MCP1` payload byte length accepted by `WorldWrite.component_intern`
@@ -5006,6 +5016,23 @@ pub shareable service WorldWrite {
     /// Returns `true` when accepted, or `false` when the capacity limit is reached, unimplemented,
     /// or denied by capability checks.
     fn chunk_force(_dim: i32, _cx: i32, _cz: i32, _force: bool) -> bool
+    /// Requests a temporary, non-blocking, non-persistent background chunk loading ticket centered
+    /// at `(cx, cz)` in dimension `dim` covering the `(2 * radius + 1)` square of `FULL` chunks
+    /// (`radius` in `0..=CHUNK_TICKET_MAX_RADIUS` = `4`) for `ticks` server ticks
+    /// (`1..=CHUNK_TICKET_MAX_TICKS` = `1200`). Pass `ticks == 0` to release the calling mod's
+    /// ticket at `(dim, cx, cz)` early without affecting other mods or `chunk_force`.
+    /// Calling again for the same `(dim, cx, cz)` from the same mod extends expiry to at least
+    /// `now + ticks` and keeps the larger radius without consuming an extra ticket slot.
+    /// The host registers `marrow:chunk_ticket` with loading and keep-dimension-active flags only
+    /// (never persisted to disk, never triggering block or entity simulation, and never blocking
+    /// on `getChunk`). Poll `WorldRead.is_loaded` to check when a chunk arrives. Tickets expire
+    /// automatically on server tick and are cleared when the owning mod slot is disabled,
+    /// reloaded, unloaded, or quarantined, or when the server stops.
+    /// Returns `false` when `cx` or `cz` is outside `-CHUNK_TICKET_MAX_COORD..=CHUNK_TICKET_MAX_COORD`,
+    /// `radius` or `ticks` exceeds its limit, `CHUNK_TICKET_MAX_PER_SLOT` (`64`) or
+    /// `CHUNK_TICKET_MAX_GLOBAL` (`256`) is full, `dim` is unknown, the call runs during a
+    /// `ChunkGen` hook, off the server thread, or while stopping, or `.WorldWrite` is denied.
+    fn chunk_ticket(dim: i32, cx: i32, cz: i32, radius: u8, ticks: u32) -> bool
     /// Interns opaque canonical `MCP1` item component bytes under `meta_id` for delivery via
     /// `wire.CMD_COMPONENT_INTERN` (`opcode = 34`, 16-byte LE header `meta_id: u32`,
     /// `codec_flags: u32 = 0`, `blob_hash: u64 = xxh64(payload, 0)` followed by `payload`).

@@ -334,13 +334,306 @@ public final class Mc264WorldOpsTest {
         testSyncSpawnEntityNbtPure();
         testItemCraftedPure();
         testChunkBlockEntitiesPure();
+        testChunkTicketsPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
+            ChunkTicketBootstrapChecks.run();
         }
 
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
             + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP")
             + (ranDigBoot ? ", incl. DigBootstrap" : "; DigBootstrap skipped on compile-only CP") + ")");
+    }
+
+    private static void testChunkTicketsPure() {
+        final int hcOp = com.marrow.hostcore.HostCallCodec.HC_CHUNK_TICKET;
+        checkEq(173, hcOp, "HC_CHUNK_TICKET == 173");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(hcOp), "HC_CHUNK_TICKET in HostCallCodec range");
+        checkEq(24, com.marrow.hostcore.HostCallCodec.CHUNK_TICKET_REQ_WIRE_BYTES, "chunk ticket req bytes");
+        checkEq(4, com.marrow.hostcore.HostCallCodec.CHUNK_TICKET_MAX_RADIUS, "chunk ticket max radius");
+        checkEq(1_200, com.marrow.hostcore.HostCallCodec.CHUNK_TICKET_MAX_TICKS, "chunk ticket max ticks");
+        checkEq(1_875_000, com.marrow.hostcore.HostCallCodec.CHUNK_TICKET_MAX_COORD, "chunk ticket max coord");
+        checkEq(64, com.marrow.hostcore.HostCallCodec.CHUNK_TICKET_MAX_PER_SLOT, "chunk ticket max per slot");
+        checkEq(256, com.marrow.hostcore.HostCallCodec.CHUNK_TICKET_MAX_GLOBAL, "chunk ticket max global");
+        // Compile-time flag constant: FLAG_LOADING (2) | FLAG_KEEP_DIMENSION_ACTIVE (8) = 10; never FLAG_PERSIST (1) or FLAG_SIMULATION (4).
+        checkEq(10, Mc264ChunkTickets.TICKET_FLAGS, "TICKET_FLAGS == LOADING | KEEP_DIMENSION_ACTIVE");
+        check((Mc264ChunkTickets.TICKET_FLAGS & 1) == 0, "TICKET_FLAGS omits FLAG_PERSIST");
+        check((Mc264ChunkTickets.TICKET_FLAGS & 4) == 0, "TICKET_FLAGS omits FLAG_SIMULATION");
+        check((Mc264ChunkTickets.TICKET_FLAGS & 16) == 0, "TICKET_FLAGS omits FLAG_CAN_EXPIRE_IF_UNLOADED");
+
+        // Wire validation through Mc264CollisionPolicy.handleHostCall (no live server required).
+        byte[] req = new byte[24];
+        byte[] out = new byte[1];
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 24, out, 0), "chunk ticket outCap 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 24, null, 1), "chunk ticket null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264CollisionPolicy.handleHostCall(null, hcOp, null, 24, out, 1), "chunk ticket null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 23, out, 1), "chunk ticket short in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264CollisionPolicy.handleHostCall(null, hcOp, new byte[25], 25, out, 1), "chunk ticket long in");
+        for (int pad = 17; pad <= 19; pad++) {
+            req[pad] = 1;
+            checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+                Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 24, out, 1), "chunk ticket nonzero pad " + pad);
+            req[pad] = 0;
+        }
+        // Unsigned ticks = 0xFFFF_FFFF, negative/overflow slot, null adapter -> clean bool false (1 byte).
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 20, -1);
+        checkEq(1, Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 24, out, 1), "chunk ticket u32 max rc");
+        checkEq(0, out[0], "chunk ticket u32 max returns false");
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 20, 10);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 0, 1024);
+        checkEq(1, Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 24, out, 1), "chunk ticket slot 1024 rc");
+        checkEq(0, out[0], "chunk ticket slot 1024 returns false");
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 0, 0);
+        checkEq(1, Mc264CollisionPolicy.handleHostCall(null, hcOp, req, 24, out, 1), "chunk ticket null ad rc");
+        checkEq(0, out[0], "chunk ticket null ad returns false");
+
+        // State machine: bounds, extend, add-before-remove, multi-slot sharing, expiry, deferred clearSlot, caps, stop.
+        Mc264ChunkTickets.reset();
+        List<String> ops = new ArrayList<>();
+        boolean[] failAdd = { false };
+        Mc264ChunkTickets.TicketSink sink = new Mc264ChunkTickets.TicketSink() {
+            @Override
+            public boolean add(int dim, int cx, int cz, int radius) {
+                if (failAdd[0]) return false;
+                ops.add("+" + dim + ":" + cx + "," + cz + ":r" + radius);
+                return true;
+            }
+            @Override
+            public boolean remove(int dim, int cx, int cz, int radius) {
+                ops.add("-" + dim + ":" + cx + "," + cz + ":r" + radius);
+                return true;
+            }
+        };
+        try {
+            check(!Mc264ChunkTickets.hasAny(), "initially idle");
+            check(Mc264ChunkTickets.snapshotCoveredPredicate() == null, "idle snapshot is null");
+            checkEq(0, Mc264ChunkTickets.tick(sink), "idle tick expires 0");
+
+            // Invalid bounds (including Integer.MIN_VALUE and unsigned ticks overflow).
+            check(!Mc264ChunkTickets.apply(-1, 0, 0, 0, 0, 10, sink), "reject slot -1");
+            check(!Mc264ChunkTickets.apply(1024, 0, 0, 0, 0, 10, sink), "reject slot 1024");
+            check(!Mc264ChunkTickets.apply(0, 0, Integer.MIN_VALUE, 0, 0, 10, sink), "reject cx MIN_VALUE");
+            check(!Mc264ChunkTickets.apply(0, 0, 0, Integer.MIN_VALUE, 0, 10, sink), "reject cz MIN_VALUE");
+            check(!Mc264ChunkTickets.apply(0, 0, Integer.MAX_VALUE, 0, 0, 10, sink), "reject cx MAX_VALUE");
+            check(!Mc264ChunkTickets.apply(0, 0, 1_875_001, 0, 0, 10, sink), "reject cx > max");
+            check(!Mc264ChunkTickets.apply(0, 0, -1_875_001, 0, 0, 10, sink), "reject cx < -max");
+            check(!Mc264ChunkTickets.apply(0, 0, 0, 0, -1, 10, sink), "reject radius -1");
+            check(!Mc264ChunkTickets.apply(0, 0, 0, 0, 5, 10, sink), "reject radius 5");
+            check(!Mc264ChunkTickets.apply(0, 0, 0, 0, 0, 1_201, sink), "reject ticks 1201");
+            check(!Mc264ChunkTickets.apply(0, 0, 0, 0, 0, -1, sink), "reject ticks 0xFFFFFFFF");
+            check(ops.isEmpty() && !Mc264ChunkTickets.hasAny(), "rejected calls emit no sink ops");
+
+            // Boundary coords and max radius/ticks accepted; release with ticks == 0.
+            check(Mc264ChunkTickets.apply(0, -1, -1_875_000, 1_875_000, 4, 1_200, sink), "accept boundary coords");
+            checkEq(4, Mc264ChunkTickets.installedRadius(-1, -1_875_000, 1_875_000), "boundary installed r4");
+            var pred = Mc264ChunkTickets.snapshotCoveredPredicate();
+            check(pred != null, "active snapshot non-null");
+            check(pred.isForced(-1, -1_875_004, 1_875_004), "snapshot covers outer corner");
+            check(!pred.isForced(-1, -1_875_005, 1_875_000), "snapshot excludes r+1");
+            check(!pred.isForced(0, -1_875_000, 1_875_000), "snapshot respects dim");
+            check(!pred.isForced(-1, Integer.MIN_VALUE, Integer.MAX_VALUE), "snapshot overflow-safe");
+            check(Mc264ChunkTickets.apply(0, -1, -1_875_000, 1_875_000, 0, 0, sink), "release boundary ticket");
+            check(Mc264ChunkTickets.apply(0, -1, -1_875_000, 1_875_000, 0, 0, sink), "idempotent release");
+            check(!Mc264ChunkTickets.hasAny(), "idle after release");
+            check(ops.equals(List.of("+-1:-1875000,1875000:r4", "--1:-1875000,1875000:r4")),
+                "boundary add/remove ops: " + ops);
+            ops.clear();
+
+            // Multi-slot sharing, non-shortening extension, and add-before-remove on radius upgrade/downgrade.
+            check(Mc264ChunkTickets.apply(1, 0, 5, -7, 1, 5, sink), "slot 1 r1 t5");
+            // Same slot asks for shorter TTL and smaller radius: keeps r1 and expiry +5, zero sink churn.
+            check(Mc264ChunkTickets.apply(1, 0, 5, -7, 0, 2, sink), "slot 1 shorter does not shrink");
+            checkEq(1, ops.size(), "no sink churn on no-op extend");
+            // Slot 2 joins with r3 for 2 ticks: adds r3 BEFORE removing r1.
+            check(Mc264ChunkTickets.apply(2, 0, 5, -7, 3, 2, sink), "slot 2 r3 t2");
+            check(ops.equals(List.of("+0:5,-7:r1", "+0:5,-7:r3", "-0:5,-7:r1")),
+                "upgrade adds before removing: " + ops);
+            checkEq(2, Mc264ChunkTickets.activeLeaseCount(), "2 active leases");
+            ops.clear();
+
+            // Tick 1: both still active. Tick 2: slot 2 expires, downgrades r3 -> r1 (add r1 before remove r3).
+            checkEq(0, Mc264ChunkTickets.tick(sink), "tick 1 expires 0");
+            check(ops.isEmpty(), "tick 1 no sink ops");
+            checkEq(1, Mc264ChunkTickets.tick(sink), "tick 2 expires slot 2");
+            check(ops.equals(List.of("+0:5,-7:r1", "-0:5,-7:r3")),
+                "downgrade adds before removing: " + ops);
+            checkEq(1, Mc264ChunkTickets.installedRadius(0, 5, -7), "slot 1 r1 remains installed");
+            ops.clear();
+
+            // At tick 2, slot 1 extends by 4 ticks (expiry = 6 > 5).
+            check(Mc264ChunkTickets.apply(1, 0, 5, -7, 1, 4, sink), "slot 1 extends to tick 6");
+            check(ops.isEmpty(), "extend same radius emits no sink op");
+            checkEq(0, Mc264ChunkTickets.tick(sink), "tick 3");
+            checkEq(0, Mc264ChunkTickets.tick(sink), "tick 4");
+            checkEq(0, Mc264ChunkTickets.tick(sink), "tick 5 (extended past 5)");
+            checkEq(1, Mc264ChunkTickets.tick(sink), "tick 6 expires slot 1");
+            check(ops.equals(List.of("-0:5,-7:r1")), "tick 6 removes r1: " + ops);
+            check(!Mc264ChunkTickets.hasAny(), "idle after expiry");
+            ops.clear();
+
+            // Deferred (off-thread / mid-chunk-gen) clearSlot leaves DIRTY until next server tick.
+            check(Mc264ChunkTickets.apply(3, 0, 9, 9, 2, 100, sink), "slot 3 r2");
+            check(Mc264ChunkTickets.apply(4, 0, 9, 9, 2, 100, sink), "slot 4 r2");
+            check(Mc264ChunkTickets.apply(3, 0, 10, 10, 0, 100, sink), "slot 3 second chunk");
+            ops.clear();
+            checkEq(2, Mc264ChunkTickets.clearSlot(3, null), "deferred clearSlot(3) removes 2 leases");
+            check(ops.isEmpty(), "deferred clearSlot emits no off-thread sink ops");
+            checkEq(1, Mc264ChunkTickets.pendingDirtyCount(), "only (10,10) is dirty; (9,9) still held by slot 4");
+            checkEq(0, Mc264ChunkTickets.tick(sink), "tick flushes deferred clear without expiring slot 4");
+            check(ops.equals(List.of("-0:10,10:r0")), "deferred clear removed only (10,10): " + ops);
+            checkEq(2, Mc264ChunkTickets.installedRadius(0, 9, 9), "slot 4 (9,9) untouched");
+            checkEq(0, Mc264ChunkTickets.pendingDirtyCount(), "dirty drained");
+            ops.clear();
+
+            // Failed sink.add (unloaded dimension) rolls back lease and returns false.
+            failAdd[0] = true;
+            check(!Mc264ChunkTickets.apply(4, 99, 1, 1, 0, 20, sink), "failed sink.add returns false");
+            failAdd[0] = false;
+            checkEq(1, Mc264ChunkTickets.activeLeaseCount(), "failed add rolled back");
+            checkEq(-1, Mc264ChunkTickets.installedRadius(99, 1, 1), "failed add not installed");
+
+            // releaseAll removes installed tickets before server stop.
+            checkEq(1, Mc264ChunkTickets.releaseAll(sink), "releaseAll removes 1 installed ticket");
+            check(ops.equals(List.of("-0:9,9:r2")), "releaseAll removed (9,9): " + ops);
+            check(!Mc264ChunkTickets.hasAny(), "idle after releaseAll");
+            ops.clear();
+
+            // Per-slot cap (64) and global cap (256), plus renewing an existing ticket while at cap.
+            for (int s = 0; s < 4; s++) {
+                for (int i = 0; i < 64; i++) {
+                    check(Mc264ChunkTickets.apply(s, 0, s * 100 + i, 0, 0, 50, sink),
+                        "fill slot " + s + " idx " + i);
+                }
+                check(!Mc264ChunkTickets.apply(s, 0, 9_999, s, 0, 50, sink), "slot " + s + " rejects 65th");
+                check(Mc264ChunkTickets.apply(s, 0, s * 100, 0, 0, 60, sink), "slot " + s + " renews at cap");
+            }
+            checkEq(256, Mc264ChunkTickets.activeLeaseCount(), "global cap 256 reached");
+            check(!Mc264ChunkTickets.apply(5, 0, 777, 777, 0, 50, sink), "slot 5 rejected at global cap");
+            // Clearing slot 2 via Mc264CollisionPolicy.clearSlot (null adapter -> deferred) frees 64 slots.
+            Mc264CollisionPolicy.clearSlot(null, 2);
+            checkEq(192, Mc264ChunkTickets.activeLeaseCount(), "192 after clearing slot 2");
+            checkEq(0, Mc264ChunkTickets.activeLeaseCountForSlot(2), "slot 2 count 0");
+            check(Mc264ChunkTickets.apply(5, 0, 777, 777, 0, 50, sink), "slot 5 succeeds after slot 2 cleared");
+            checkEq(0, Mc264ChunkTickets.pendingDirtyCount(), "apply flushed deferred slot 2 removals");
+        } finally {
+            Mc264ChunkTickets.reset();
+        }
+
+        // Bytecode audit: Mc264ChunkTickets (and its liveSink inner class) never blocks, reflects, or touches client classes.
+        try {
+            boolean sawAdd = false;
+            boolean sawRemove = false;
+            for (String res : new String[] {
+                "com/marrow/mc264/Mc264ChunkTickets.class",
+                "com/marrow/mc264/Mc264ChunkTickets$1.class"
+            }) {
+                try (java.io.InputStream is = Mc264ChunkTickets.class.getClassLoader().getResourceAsStream(res)) {
+                    check(is != null, "class resource present: " + res);
+                    var cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+                    for (var mm : cm.methods()) {
+                        var codeOpt = mm.code();
+                        if (codeOpt.isEmpty()) continue;
+                        for (var el : codeOpt.get()) {
+                            if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                String owner = inv.owner().asInternalName();
+                                String name = inv.name().stringValue();
+                                check(!owner.startsWith("java/lang/reflect/"), "no reflection in " + res + ": " + owner);
+                                check(!owner.startsWith("net/minecraft/client/"), "no client class in " + res + ": " + owner);
+                                check(!"getChunk".equals(name), "no blocking getChunk in " + res);
+                                check(!"setChunkForced".equals(name), "no setChunkForced in " + res);
+                                check(!"managedBlock".equals(name), "no managedBlock in " + res);
+                                check(!"addTicketAndLoadWithRadius".equals(name), "no eager addTicketAndLoadWithRadius in " + res);
+                                if ("net/minecraft/server/level/ServerChunkCache".equals(owner)) {
+                                    if ("addTicketWithRadius".equals(name)) sawAdd = true;
+                                    if ("removeTicketWithRadius".equals(name)) sawRemove = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            check(sawAdd, "Mc264ChunkTickets invokes ServerChunkCache.addTicketWithRadius");
+            check(sawRemove, "Mc264ChunkTickets invokes ServerChunkCache.removeTicketWithRadius");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] bytecode audit failed", ioe);
+        }
+    }
+
+    /** Isolated so compile-only MARROW_MC264_CP never triggers TicketType/TicketStorage clinit. */
+    private static final class ChunkTicketBootstrapChecks {
+        private ChunkTicketBootstrapChecks() {}
+
+        static void run() {
+            net.minecraft.server.level.TicketType tt = Mc264ChunkTickets.ticketType();
+            check(tt.doesLoad(), "marrow:chunk_ticket doesLoad");
+            check(tt.shouldKeepDimensionActive(), "marrow:chunk_ticket keeps dimension active");
+            check(!tt.persist(), "marrow:chunk_ticket never persists");
+            check(!tt.doesSimulate(), "marrow:chunk_ticket does not simulate");
+            check(!tt.canExpireIfUnloaded(), "marrow:chunk_ticket does not expire while unloaded");
+            check(!tt.hasTimeout(), "marrow:chunk_ticket uses NO_TIMEOUT (host-managed TTL)");
+            check(!tt.equals(net.minecraft.server.level.TicketType.FORCED), "distinct from FORCED");
+            check(!tt.equals(net.minecraft.server.level.TicketType.PLAYER_LOADING), "distinct from PLAYER_LOADING");
+            check(!tt.equals(net.minecraft.server.level.TicketType.DRAGON), "distinct from DRAGON");
+            check(!tt.equals(net.minecraft.server.level.TicketType.ENDER_PEARL), "distinct from ENDER_PEARL");
+            check(!tt.equals(net.minecraft.server.level.TicketType.PORTAL), "distinct from PORTAL");
+
+            // Idempotent pre-freeze registration into a fresh MappedRegistry<TicketType>.
+            MappedRegistry<net.minecraft.server.level.TicketType> reg =
+                new MappedRegistry<>(Registries.TICKET_TYPE, Lifecycle.stable());
+            net.minecraft.server.level.TicketType r1 = Mc264ChunkTickets.registerTypeInto(reg);
+            net.minecraft.server.level.TicketType r2 = Mc264ChunkTickets.registerTypeInto(reg);
+            check(r1 == r2, "registerTypeInto is idempotent before freeze");
+            reg.freeze();
+            net.minecraft.server.level.TicketType r3 = Mc264ChunkTickets.registerTypeInto(reg);
+            check(r1 == r3, "registerTypeInto is idempotent after freeze");
+            Identifier ttId = Identifier.fromNamespaceAndPath("marrow", "chunk_ticket");
+            check(ttId.equals(reg.getKey(r1)), "registered under marrow:chunk_ticket");
+            check(reg.getValue(ttId) == r1, "frozen registry resolves marrow:chunk_ticket");
+
+            // Real TicketStorage: loading-only, non-forced, never serialized (even after deactivateTicketsOnClosing).
+            net.minecraft.world.level.TicketStorage storage = new net.minecraft.world.level.TicketStorage();
+            net.minecraft.world.level.ChunkPos pos = new net.minecraft.world.level.ChunkPos(12, -34);
+            net.minecraft.world.level.ChunkPos forcedPos = new net.minecraft.world.level.ChunkPos(1, 2);
+            storage.addTicketWithRadius(tt, pos, 2);
+            check(storage.hasTickets(), "TicketStorage has temp ticket");
+            check(storage.shouldKeepDimensionActive(), "TicketStorage keeps dim active");
+            checkEq(31, storage.getTicketLevelAt(pos.pack(), false), "loading level == 33 - 2 = 31");
+            check(storage.getTicketLevelAt(pos.pack(), true) > 33, "simulation level untouched");
+            check(storage.getForceLoadedChunks().isEmpty(), "temp ticket not in force-loaded list");
+
+            // Coexists with FORCED and is omitted from TicketStorage.CODEC output.
+            check(storage.updateChunkForced(forcedPos, true), "FORCED added");
+            var encoded = net.minecraft.world.level.TicketStorage.CODEC
+                .encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, storage)
+                .getOrThrow();
+            var decoded = net.minecraft.world.level.TicketStorage.CODEC
+                .parse(net.minecraft.nbt.NbtOps.INSTANCE, encoded)
+                .getOrThrow();
+            decoded.activateAllDeactivatedTickets();
+            check(decoded.getTickets(pos.pack()).isEmpty(), "temp ticket never persisted while active");
+            check(decoded.getForceLoadedChunks().contains(forcedPos.pack()), "FORCED still persisted");
+
+            // Removing temp ticket leaves FORCED intact; deactivateTicketsOnClosing also never persists temp ticket.
+            storage.removeTicketWithRadius(tt, pos, 2);
+            check(storage.getTickets(pos.pack()).isEmpty(), "temp ticket removed cleanly");
+            check(storage.getForceLoadedChunks().contains(forcedPos.pack()), "FORCED untouched by remove");
+            storage.addTicketWithRadius(tt, pos, 0);
+            storage.deactivateTicketsOnClosing();
+            var encodedClosed = net.minecraft.world.level.TicketStorage.CODEC
+                .encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, storage)
+                .getOrThrow();
+            var decodedClosed = net.minecraft.world.level.TicketStorage.CODEC
+                .parse(net.minecraft.nbt.NbtOps.INSTANCE, encodedClosed)
+                .getOrThrow();
+            decodedClosed.activateAllDeactivatedTickets();
+            check(decodedClosed.getTickets(pos.pack()).isEmpty(), "temp ticket never persisted after deactivate");
+            check(decodedClosed.getForceLoadedChunks().contains(forcedPos.pack()), "FORCED persisted after deactivate");
+        }
     }
 
     private static void testChunkBlockEntitiesPure() {

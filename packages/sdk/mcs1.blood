@@ -1292,31 +1292,19 @@ pub fn sim_loaded_chunks_locked(st: SimState, dim: i32, offset: u32, mut out: [C
     if out.len() == 0u64 {
         return 0u32
     }
-    let .Some(idx) = find_dim_idx(st, dim) else {
+    let dim_idx: Option<u64> = find_dim_idx(st, dim)
+    let has_tickets: bool = st.block_policy.chunk_tickets.len() > 0u64
+    if dim_idx.is_none() && !has_tickets {
         return 0u32
     }
     let (min_sy, max_sy): (i32, i32) = sim_dim_section_range(st, dim)
     let sc: u16 = (max_sy - min_sy + 1i32).to_u16()
     let list: Vec<ChunkCoord> = Vec.new<ChunkCoord>()
-    let lc = st.dims[idx].loaded_chunks.items_view()
-    let i: u64 = 0u64
-    while i < lc.len() {
-        let key: u64 = lc[i]
-        let (cx, cz): (i32, i32) = sim_unpack_chunk_pos(key)
-        list.push(ChunkCoord {
-            cx: cx,
-            cz: cz,
-            generation: sim_chunk_gen_get(st, dim, key),
-            section_count: sc,
-            flags: 0u16,
-        })
-        i += 1u64
-    }
-    let fc = st.dims[idx].forced_chunks.items_view()
-    let j: u64 = 0u64
-    while j < fc.len() {
-        let key: u64 = fc[j]
-        if !st.dims[idx].loaded_chunks.contains(key) {
+    if dim_idx is .Some(idx) {
+        let lc = st.dims[idx].loaded_chunks.items_view()
+        let i: u64 = 0u64
+        while i < lc.len() {
+            let key: u64 = lc[i]
             let (cx, cz): (i32, i32) = sim_unpack_chunk_pos(key)
             list.push(ChunkCoord {
                 cx: cx,
@@ -1325,8 +1313,59 @@ pub fn sim_loaded_chunks_locked(st: SimState, dim: i32, offset: u32, mut out: [C
                 section_count: sc,
                 flags: 0u16,
             })
+            i += 1u64
         }
-        j += 1u64
+        let fc = st.dims[idx].forced_chunks.items_view()
+        let j: u64 = 0u64
+        while j < fc.len() {
+            let key: u64 = fc[j]
+            if !st.dims[idx].loaded_chunks.contains(key) {
+                let (cx, cz): (i32, i32) = sim_unpack_chunk_pos(key)
+                list.push(ChunkCoord {
+                    cx: cx,
+                    cz: cz,
+                    generation: sim_chunk_gen_get(st, dim, key),
+                    section_count: sc,
+                    flags: 0u16,
+                })
+            }
+            j += 1u64
+        }
+    }
+    if has_tickets {
+        let seen_t: Set<u64> = Set.new<u64>()
+        let now: u64 = st.frame
+        let ti: u64 = 0u64
+        while ti < st.block_policy.chunk_tickets.len() {
+            let t: SimChunkTicket = st.block_policy.chunk_tickets[ti]
+            if t.expires_at > now && t.dim == dim {
+                let r: i32 = t.radius.to_i32()
+                let tcx: i32 = t.cx - r
+                while tcx <= t.cx + r {
+                    let tcz: i32 = t.cz - r
+                    while tcz <= t.cz + r {
+                        let key: u64 = pack_chunk_pos(tcx, tcz)
+                        let in_dim: bool = if dim_idx is .Some(idx) {
+                            st.dims[idx].loaded_chunks.contains(key) || st.dims[idx].forced_chunks.contains(key)
+                        } else {
+                            false
+                        }
+                        if !in_dim && seen_t.insert(key) {
+                            list.push(ChunkCoord {
+                                cx: tcx,
+                                cz: tcz,
+                                generation: sim_chunk_gen_get(st, dim, key),
+                                section_count: sc,
+                                flags: 0u16,
+                            })
+                        }
+                        tcz += 1i32
+                    }
+                    tcx += 1i32
+                }
+            }
+            ti += 1u64
+        }
     }
     let off: u64 = offset.to_u64()
     if list.len() <= off {

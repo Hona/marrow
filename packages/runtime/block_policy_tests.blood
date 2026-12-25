@@ -202,3 +202,130 @@ test "issue_910_block_type_collision_policy_dispatch_and_reload_order" {
         }
     }
 }
+
+test "issue_1006_chunk_ticket_dispatch_gates_and_reload_order" {
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_CHUNK_TICKET)
+    assert HC_CHUNK_TICKET == 173u32
+    assert rt_host_sync_op_is_mutating(HC_CHUNK_TICKET)
+    assert !rt_host_sync_op_is_read_only(HC_CHUNK_TICKET)
+
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        let p_in: u64 = RtC.mrt_alloc_zero(64u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        assert p_in != 0u64 && p_out != 0u64 && spy_mem != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(spy_mem)
+
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let req: [u8; 20] = [0u8; 20]
+        assert marrow.encode_chunk_ticket_req(mut req, -1i32, 12i32, -34i32, 2u8, 40u32)
+        sys.SysC.msys_mem_write(p_in, req)
+
+        // Wire errors: too-small output, wrong length, null input, non-zero reserved pad.
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 19u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 21u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, 0u64, 20u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_pad: [u8; 20] = req
+        bad_pad[14u64] = 1u8
+        sys.SysC.msys_mem_write(p_in, bad_pad)
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Out-of-range args on valid 20 B wire return clean bool false (0).
+        let bad_args: [u8; 20] = [0u8; 20]
+        assert marrow.encode_chunk_ticket_req(mut bad_args, 0i32, std.i32.MIN, 0i32, 0u8, 10u32)
+        sys.SysC.msys_mem_write(p_in, bad_args)
+        let out_b: [u8; 1] = [9u8; 1]
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+
+        // Cap denial without .WorldWrite.
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline sim dispatch records ticket, marks slot 5 active, and surfaces in RuntimeWorldRead.is_loaded.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 1u8
+        let loaded_ok: bool = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.is_loaded(-1i32, 14i32, -32i32) && !marrow.WorldRead.is_loaded(-1i32, 15i32, -34i32)
+        }
+        assert loaded_ok
+
+        // RuntimeWorldWrite.chunk_ticket rejects unowned NO_ACTIVE_MOD_SLOT and succeeds when slot is set.
+        let unowned_ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.chunk_ticket(0i32, 1i32, 2i32, 0u8, 5u32)
+        }
+        assert !unowned_ok
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        // Clearing slot 5 removes offline ticket and queues HC_BLOCK_POLICY_CLEAR_SLOT.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].sim.block_policy.chunk_tickets.len() == 1u64
+            assert (b_sl[0u64].block_policy.active_slots[0u64] & (1u64 << 5u64)) != 0u64
+            let _ = rt_lod_clear_slot(mut b_sl[0u64], 5u32)
+            assert b_sl[0u64].sim.block_policy.chunk_tickets.len() == 0u64
+            assert (b_sl[0u64].block_policy.pending_clear[0u64] & (1u64 << 5u64)) != 0u64
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].active_mod_slot = 5u32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Client hook (is_server_hook == false) never invokes HC_CHUNK_TICKET.
+        tlt_spy_reset(spy_mem)
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert tlt_spy_read(spy_mem) == (0u64, 0u32)
+
+        // SimCmdSink forecast/coalesce mode blocks mutating HC_CHUNK_TICKET and preserves pending_clear.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert tlt_spy_read(spy_mem) == (0u64, 0u32)
+
+        // Live server hook flushes pending HC_BLOCK_POLICY_CLEAR_SLOT strictly before HC_CHUNK_TICKET.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert rt_dispatch_ww_block_policy_raw(bh, 5u32, marrow.OP_WW_CHUNK_TICKET, p_in, 20u32, p_out, 1u32) == 1i32
+        assert tlt_spy_read(spy_mem) == (2u64, HC_CHUNK_TICKET)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].block_policy.pending_clear[0u64] == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
