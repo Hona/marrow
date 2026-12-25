@@ -491,7 +491,10 @@ priv fn rt_dispatch_gpu_client_vfx(
         let tex_id: u32 = wire.get_u32_le(in_bytes, 4u64)
         let len: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
         if 12u64 + len != in_bytes.len() { return abi_vtable.SVC_ERR_BAD_ARG }
-        if len == 0u64 || (len % gpu.PARTICLE_INSTANCE_BYTES) != 0u64 {
+        if !marrow.particle_blend_valid(blend)
+            || len == 0u64
+            || (len % gpu.PARTICLE_INSTANCE_BYTES) != 0u64
+        {
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let copied: Vec<u8> = svc_copy_vec_from_slice(in_bytes[12u64..(12u64 + len)])

@@ -1218,10 +1218,29 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, 
     }
 }
 
+/// Maps a canonical `particle.BLEND_*` / `PARTICLE_BLEND_*` selector (`0` cutout, `1` alpha,
+/// `2` additive) to its built-in `MRHI` 24-byte VFX material handle, or `.None` if out of range.
+/// `MRHI` has no dedicated cutout VFX pipeline yet, so `0` (cutout) uses `GPU_MAT_VFX_ALPHA`.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_particle_blend_material(blend: u8) -> Option<u32> {
+    let b: u32 = blend.to_u32()
+    if b == marrow.PARTICLE_BLEND_CUTOUT || b == marrow.PARTICLE_BLEND_ALPHA {
+        .Some(marrow.GPU_MAT_VFX_ALPHA)
+    } else if b == marrow.PARTICLE_BLEND_ADDITIVE {
+        .Some(marrow.GPU_MAT_VFX_ADDITIVE)
+    } else {
+        .None
+    }
+}
+
 priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marrow.SimGpuVfxState) {
     let bi: u64 = 0u64
     while bi < batches.len() {
         let n: u64 = batches[bi].instances_32b.len() / 32u64
+        let .Some(mat) = mrhi_particle_blend_material(batches[bi].blend) else {
+            bi += 1u64
+            continue
+        }
         if n > 0u64 {
             let vv: Vec<u8> = Vec.with_capacity<u8>(n * 96u64)
             let iv: Vec<u32> = Vec.with_capacity<u32>(n * 6u64)
@@ -1257,8 +1276,6 @@ priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marr
                 iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
                 pi += 1u64
             }
-            // ParticleDrawBatch.blend: 0 = alpha, 1 = additive, 2 = cutout.
-            let mat: u32 = if batches[bi].blend == 1u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
             let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, batches[bi].tex_id, vv.view_of(), iv.view_of())
         }
         bi += 1u64

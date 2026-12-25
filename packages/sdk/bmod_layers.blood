@@ -4770,7 +4770,11 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_BONES_UPLOAD, req.view_of())
     }
     fn particles_draw(blend: u8, instances_32b: [u8]) -> bool {
-        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU)
+            || !particle_blend_valid(blend)
+            || instances_32b.is_empty()
+            || (instances_32b.len() % PARTICLE_INSTANCE_BYTES) != 0u64
+        {
             return false
         }
         let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + instances_32b.len())
@@ -5756,8 +5760,9 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
     }
     fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU)
+            || !particle_blend_valid(blend)
             || instances_32b.is_empty()
-            || (instances_32b.len() % 32u64) != 0u64
+            || (instances_32b.len() % PARTICLE_INSTANCE_BYTES) != 0u64
         {
             return false
         }

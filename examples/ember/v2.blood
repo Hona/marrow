@@ -137,10 +137,6 @@ priv const V2_INSP_SAVE_V1: u8 = 3u8
 priv const V2_INSP_SAVE_V2: u8 = 4u8
 priv const V2_INSP_SYNC_OUT_OF_RANGE: u8 = 5u8
 
-// `Gpu.particles_draw` blend mode selector (`0` = alpha, `1` = additive, `2` = cutout).
-// Distinct from `particle.BLEND_ADDITIVE` (`2`), which is the `ParticlePool` filter discriminant.
-priv const GPU_PARTICLE_BLEND_ADDITIVE: u8 = 1u8
-
 priv const V2_MESH_FLAG_SKINNED: u16 = 1u16
 priv const V2_LIGHT_FULL: u8 = 240u8
 priv const V2_AO_FULL: u8 = 255u8
@@ -4591,7 +4587,7 @@ pub fn flush_ember_particles(
         return 0u32
     }
     let byte_len: u64 = count.to_u64() * particle.PARTICLE_INSTANCE_BYTES
-    if marrow.Gpu.particles_draw(GPU_PARTICLE_BLEND_ADDITIVE, buf[0u64..byte_len]) {
+    if marrow.Gpu.particles_draw(particle.BLEND_ADDITIVE, buf[0u64..byte_len]) {
         count
     } else {
         0u32
@@ -7046,7 +7042,7 @@ priv fn ehk_submit_particles(raw: [u8]) -> u32 needs { marrow.Gpu } {
         }
         i += 1u64
     }
-    if marrow.Gpu.particles_draw(GPU_PARTICLE_BLEND_ADDITIVE, raw) {
+    if marrow.Gpu.particles_draw(particle.BLEND_ADDITIVE, raw) {
         count.to_u32()
     } else {
         0u32

@@ -14,8 +14,21 @@ pub const BEAM_SEGMENT_BYTES: u64 = wire.BEAM_SEGMENT_BYTES
 /// Exact serialized byte stride of one packed 3D particle instance (32 bytes).
 pub const PARTICLE_INSTANCE_BYTES: u64 = 32u64
 
-/// Particle blend mode selecting additive HDR blending (matches `gpu.PARTICLE_BLEND_ADDITIVE`).
+/// Particle blend mode `0`: alpha-tested cutout (matches `particle.BLEND_CUTOUT` and `gpu.PARTICLE_BLEND_CUTOUT`).
+pub const PARTICLE_BLEND_CUTOUT: u32 = 0u32
+
+/// Particle blend mode `1`: alpha blending (matches `particle.BLEND_ALPHA` and `gpu.PARTICLE_BLEND_ALPHA`).
+pub const PARTICLE_BLEND_ALPHA: u32 = 1u32
+
+/// Particle blend mode `2`: additive HDR blending (matches `particle.BLEND_ADDITIVE` and `gpu.PARTICLE_BLEND_ADDITIVE`).
 pub const PARTICLE_BLEND_ADDITIVE: u32 = 2u32
+
+/// Returns `true` when `blend` is a valid `Gpu.particles_draw` or `Gpu.particles_draw_textured`
+/// blend mode (`0` cutout, `1` alpha, `2` additive; matches `particle.BLEND_*` and `PARTICLE_BLEND_*`).
+@budget(max_heap_allocs: 0)
+pub fn particle_blend_valid(blend: u8) -> bool {
+    blend.to_u32() <= PARTICLE_BLEND_ADDITIVE
+}
 
 /// `MeshInstance.meta[2]` bit 0: enable 4-bone linear-blend skinning via the bone palette.
 pub const MESH_FLAG_SKINNED: u16 = 1u16 << 0u16
@@ -464,7 +477,14 @@ test "sdk_batch3d_codecs_and_wireframe_builder" {
     assert MESH_INSTANCE_BYTES == 64u64
     assert BEAM_SEGMENT_BYTES == 48u64
     assert PARTICLE_INSTANCE_BYTES == 32u64
+    assert PARTICLE_BLEND_CUTOUT == 0u32
+    assert PARTICLE_BLEND_ALPHA == 1u32
     assert PARTICLE_BLEND_ADDITIVE == 2u32
+    assert particle_blend_valid(PARTICLE_BLEND_CUTOUT.to_u8())
+    assert particle_blend_valid(PARTICLE_BLEND_ALPHA.to_u8())
+    assert particle_blend_valid(PARTICLE_BLEND_ADDITIVE.to_u8())
+    assert !particle_blend_valid(3u8)
+    assert !particle_blend_valid(255u8)
     assert encode_hdr_q3_5(-1.0f32) == 0u8
     assert encode_hdr_q3_5(0.0f32) == 0u8
     assert encode_hdr_q3_5(0.0f32 / 0.0f32) == 0u8

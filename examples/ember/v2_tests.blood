@@ -516,7 +516,7 @@ test "ember_v2_slash_particles_respect_color_and_zero_alloc_tick" {
         }
         let ba = s.particle_draws[0u64]
         let bb = s.particle_draws[1u64]
-        if ba.blend != GPU_PARTICLE_BLEND_ADDITIVE || bb.blend != GPU_PARTICLE_BLEND_ADDITIVE {
+        if ba.blend != particle.BLEND_ADDITIVE || bb.blend != particle.BLEND_ADDITIVE {
             return false
         }
         if ba.instances_32b.len() != cnt_a.to_u64() * 32u64 || bb.instances_32b.len() != cnt_b.to_u64() * 32u64 {
