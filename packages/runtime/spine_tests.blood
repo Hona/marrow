@@ -373,7 +373,9 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_CLIENT_NOTICE, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_PORT_BUS_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
-        assert rt_query(32u64, 0u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_CLOT_SLOT_SPANS, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(QUERY_CLOT_SLOT_SPANS, 256u64, 0u64, 0u64) == -1i64
+        assert rt_query(33u64, 0u64, 0u64, 0u64) == -1i64
 
         // Shutdown resets dev_flags_locked; post-init dispatch locks dev_flags even if never set.
         rt_shutdown()
@@ -1267,6 +1269,104 @@ test "spine_pack_swap_staging_and_allowed_svc_mask" {
                 assert (RtC.mrt_slot_caps_get(rc_ok.to_u32()) & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
                 rt_box_put<RuntimeCore>(ch, move c_bx)
             }
+            true
+        } catch {
+            _ => { assert false; false },
+        }
+    }
+}
+
+test "query_clot_slot_spans_reports_verified_mmap_sections_and_clears_on_unmap" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let _ok: bool = try {
+            rt_shutdown()
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow_clot_spans_")?
+            let dir: str = td.path().clone()
+            defer std.r#test.TempDir.close_quiet(move td)
+            defer rt_shutdown()
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let payload: [u8] = "hello-zerocopy"
+            pack.ClotBuilder.add_asset(mut cb, "assets/demo/textures/a.txt", payload)
+            let mcnt_bytes: [u8] = "MCNT-STUB-PAYLOAD-0123456789"
+            pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_CONTENT_DEFS, 1u32, mcnt_bytes)
+            let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let clot_path: str = path_join(dir, "spans.clot")
+            std.sys.Fs.write_atomic(clot_path, clot_bytes.view_of())?
+
+            // Unmounted slot returns 0; out-of-range returns -1.
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 2u64, 0u64, 0u64) == 0i64
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 256u64, 0u64, 0u64) == -1i64
+
+            // Pre-init rt_mmap_clot exposes exact verified (gen, vfs, arena, mcnt, digest) spans.
+            assert test_mmap(2u64, clot_path) == clot_bytes.len().to_i64()
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 2u64, 0u64, 0u64) == CLOT_SLOT_SPANS_BYTES.to_i64()
+
+            let out_addr: u64 = RtC.mrt_alloc_zero(CLOT_SLOT_SPANS_BYTES)
+            assert out_addr != 0u64
+            defer RtC.mrt_free(out_addr)
+
+            // Short buffer acts as a sizing probe without writing partial bytes.
+            let sentinel: [u8; 96] = [0xA5u8; 96]
+            sys.SysC.msys_mem_write(out_addr, sentinel)
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 2u64, out_addr, 64u64) == CLOT_SLOT_SPANS_BYTES.to_i64()
+            let check_short: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_copy(out_addr, mut check_short)
+            assert check_short[0u64] == 0xA5u8
+
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 2u64, out_addr, CLOT_SLOT_SPANS_BYTES) == CLOT_SLOT_SPANS_BYTES.to_i64()
+            let raw: [u8; 96] = [0u8; 96]
+            sys.SysC.msys_mem_copy(out_addr, mut raw)
+            let gen: u64 = std.bytes.load_u64_le(raw, 0u64)
+            let vfs_addr: u64 = std.bytes.load_u64_le(raw, 8u64)
+            let vfs_len: u64 = std.bytes.load_u64_le(raw, 16u64)
+            let vfs_elems: u64 = std.bytes.load_u64_le(raw, 24u64)
+            let arena_addr: u64 = std.bytes.load_u64_le(raw, 32u64)
+            let arena_len: u64 = std.bytes.load_u64_le(raw, 40u64)
+            let mcnt_addr: u64 = std.bytes.load_u64_le(raw, 48u64)
+            let mcnt_len: u64 = std.bytes.load_u64_le(raw, 56u64)
+
+            let base: u64 = sys.SysC.msys_mmap_addr(2u32)
+            let live_gen: u64 = sys.SysC.msys_mmap_gen(2u32)
+            assert gen != 0u64 && gen == live_gen
+            assert vfs_elems == 1u64 && vfs_len == 32u64 && vfs_addr >= base + 320u64
+            assert arena_addr >= base + 320u64 && arena_len > 0u64
+            assert mcnt_addr >= base + 320u64 && mcnt_len == mcnt_bytes.len()
+            let di: u64 = 0u64
+            while di < 32u64 {
+                assert raw[64u64 + di] == clot_bytes[32u64 + di]
+                di += 1u64
+            }
+            let got_mcnt: Vec<u8> = Vec.filled<u8>(mcnt_len, 0u8)
+            sys.SysC.msys_mem_copy(mcnt_addr, mut got_mcnt.view_of_mut())
+            let mi: u64 = 0u64
+            while mi < mcnt_len {
+                assert got_mcnt[mi] == mcnt_bytes[mi]
+                mi += 1u64
+            }
+
+            // Empty .clot (no assets, no MCNT) reports zero section spans and valid gen/digest.
+            let empty_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let empty_bytes: Vec<u8> = pack.ClotBuilder.finish(move empty_cb)
+            let empty_path: str = path_join(dir, "empty.clot")
+            std.sys.Fs.write_atomic(empty_path, empty_bytes.view_of())?
+            assert test_mmap(3u64, empty_path) == empty_bytes.len().to_i64()
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 3u64, out_addr, CLOT_SLOT_SPANS_BYTES) == CLOT_SLOT_SPANS_BYTES.to_i64()
+            let eraw: [u8; 96] = [0u8; 96]
+            sys.SysC.msys_mem_copy(out_addr, mut eraw)
+            assert std.bytes.load_u64_le(eraw, 0u64) != 0u64
+            assert std.bytes.load_u64_le(eraw, 8u64) == 0u64
+            assert std.bytes.load_u64_le(eraw, 16u64) == 0u64
+            assert std.bytes.load_u64_le(eraw, 24u64) == 0u64
+            assert std.bytes.load_u64_le(eraw, 48u64) == 0u64
+            assert std.bytes.load_u64_le(eraw, 56u64) == 0u64
+
+            // Externally closed msys_mmap slot fails closed with QUERY_STATUS_UNAVAILABLE.
+            sys.SysC.msys_mmap_close(2u32)
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 2u64, out_addr, CLOT_SLOT_SPANS_BYTES) == QUERY_STATUS_UNAVAILABLE
+
+            // rt_shutdown clears all slots back to 0.
+            rt_shutdown()
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 3u64, 0u64, 0u64) == 0i64
             true
         } catch {
             _ => { assert false; false },

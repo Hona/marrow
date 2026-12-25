@@ -14,6 +14,11 @@ public interface OffHeapRegion {
     /** Usable byte length of this aligned region. */
     long byteSize();
 
+    /** Returns {@code true} when a scoped region's lifetime has been closed. */
+    default boolean isClosed() {
+        return false;
+    }
+
     byte getByte(long offset);
     short getShort(long offset);
     int getInt(long offset);

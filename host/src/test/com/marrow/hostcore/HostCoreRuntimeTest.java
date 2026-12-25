@@ -93,6 +93,7 @@ public final class HostCoreRuntimeTest {
             testComponentSerializerBindingAndEpoch(tmp);
             testPackSyncCodecRoundTripBoundsAndFuzz();
             testHostSpineCompatFfmMountCliAndControls(tmp);
+            testIssue410ZeroCopyClotMountAndShutdownOrder(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -379,6 +380,10 @@ public final class HostCoreRuntimeTest {
         volatile Runnable onInit;
         volatile Runnable onMmapClot;
         volatile Runnable onPollControl;
+        volatile Runnable onShutdown;
+        volatile Runnable onSetConfig;
+        volatile boolean verifiesDigest;
+        volatile java.util.function.IntFunction<ClotSlotView> clotViewSupplier;
         final AtomicInteger sessionStateInFlight = new AtomicInteger();
         final AtomicInteger sessionStateMaxInFlight = new AtomicInteger();
 
@@ -407,7 +412,17 @@ public final class HostCoreRuntimeTest {
             }
             return 0;
         }
-        @Override public void shutdown() {}
+        @Override public void shutdown() {
+            Runnable cb = onShutdown;
+            if (cb != null) {
+                cb.run();
+            }
+        }
+        @Override public boolean verifiesClotDigest() { return verifiesDigest; }
+        @Override public ClotSlotView openClotSlotView(int slot) {
+            java.util.function.IntFunction<ClotSlotView> fn = clotViewSupplier;
+            return fn != null ? fn.apply(slot) : null;
+        }
         @Override public int dispatch(long frameAddr, long hookBit) {
             dispatchedHooks.add(Long.valueOf(hookBit));
             Runnable cb = onDispatch;
@@ -439,6 +454,10 @@ public final class HostCoreRuntimeTest {
         }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
         @Override public int setConfig(long flags, String key, String val) {
+            Runnable sc = onSetConfig;
+            if (sc != null) {
+                sc.run();
+            }
             boolean isSession = HostCoreRuntime.CTL_SESSION_STATE.equals(key);
             if (isSession) {
                 int cur = sessionStateInFlight.incrementAndGet();
@@ -9278,6 +9297,405 @@ public final class HostCoreRuntimeTest {
         } finally {
             rtCli.shutdown();
             if (prevCli != null) System.setProperty(HostCoreRuntime.PROP_CLI, prevCli);
+        }
+    }
+
+    private static final class FfmClotSpanStub {
+        volatile byte[] nextSpans;
+        volatile long nextQueryRc = -1L;
+        volatile Runnable onMmap;
+        volatile Runnable onSetCfg;
+        volatile Runnable onShutdown;
+
+        static int abi() { return HostAbi.ABI_VERSION; }
+        static int dispatch(long f, long h) { return 0; }
+        static int poll(long f) { return 0; }
+        static int lastTrap() { return 0; }
+
+        void shutdown() {
+            Runnable r = onShutdown;
+            if (r != null) r.run();
+        }
+
+        long mmap(long slot, long p, long len) {
+            Runnable r = onMmap;
+            if (r != null) r.run();
+            return 4096L;
+        }
+
+        int setCfg(long flags, long p1, long l1, long p2, long l2) {
+            Runnable r = onSetCfg;
+            if (r != null) r.run();
+            return 0;
+        }
+
+        @SuppressWarnings("restricted")
+        long query(long kind, long arg, long outAddr, long outCap) {
+            if (kind != HostCoreRuntime.QUERY_CLOT_SLOT_SPANS) {
+                return -1L;
+            }
+            byte[] payload = nextSpans;
+            if (payload == null) {
+                return nextQueryRc;
+            }
+            if (outAddr != 0L && outCap >= payload.length) {
+                java.lang.foreign.MemorySegment dst =
+                    java.lang.foreign.MemorySegment.ofAddress(outAddr).reinterpret(outCap);
+                java.lang.foreign.MemorySegment.copy(
+                    payload, 0, dst, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, payload.length
+                );
+            }
+            return payload.length;
+        }
+    }
+
+    private static byte[] encodeClotSlotSpans(
+        long gen, long vfsAddr, long vfsLen, long vfsElems,
+        long arenaAddr, long arenaLen, long mcntAddr, long mcntLen, byte[] digest
+    ) {
+        ByteBuffer bb = ByteBuffer.allocate(HostCoreRuntime.CLOT_SLOT_SPANS_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putLong(0, gen);
+        bb.putLong(8, vfsAddr);
+        bb.putLong(16, vfsLen);
+        bb.putLong(24, vfsElems);
+        bb.putLong(32, arenaAddr);
+        bb.putLong(40, arenaLen);
+        bb.putLong(48, mcntAddr);
+        bb.putLong(56, mcntLen);
+        if (digest != null) {
+            bb.position(64);
+            bb.put(digest, 0, Blake3.DIGEST_LEN);
+        }
+        return bb.array();
+    }
+
+    private static byte[] buildSingleAssetClotWithMmet(String key, byte[] payload, byte[] mcnt, int[] outOffsets)
+        throws IOException {
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
+        int pOff = arenaOut.size();
+        arenaOut.write(keyBytes);
+        int dOff = arenaOut.size();
+        arenaOut.write(payload);
+        pad64(arenaOut);
+        byte[] arena = arenaOut.toByteArray();
+
+        byte[] vfs = new byte[VirtualPackV2.ASSET_ENTRY_STRIDE];
+        HostCoreRuntime.putLe64(vfs, 0, Xxh64.hash(keyBytes, 0, keyBytes.length, 0L));
+        Xxh64.putLe32(vfs, 8, pOff);
+        Xxh64.putLe32(vfs, 12, keyBytes.length);
+        HostCoreRuntime.putLe64(vfs, 16, dOff);
+        Xxh64.putLe32(vfs, 24, payload.length);
+
+        byte[] binSec = buildMmetBinSection(HostAbi.MC_26_4_1, 0L);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES]);
+        pad64(out);
+        int vfsOff = out.size();
+        out.write(vfs);
+        pad64(out);
+        int binOff = out.size();
+        out.write(binSec);
+        pad64(out);
+        int arenaOff = out.size();
+        out.write(arena);
+        pad64(out);
+        int mcntOff = 0;
+        if (mcnt != null) {
+            mcntOff = out.size();
+            out.write(mcnt);
+            pad64(out);
+        }
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        int sectCount = mcnt != null ? (HostCoreRuntime.SECT_CONTENT_DEFS + 1) : HostCoreRuntime.CLOT_MIN_SECTIONS;
+        Xxh64.putLe32(img, 28, sectCount);
+
+        int vBase = HostCoreRuntime.CLOT_HEADER_BYTES + VirtualPackV2.SECT_ASSET_VFS * 16;
+        Xxh64.putLe32(img, vBase, vfsOff >>> 6);
+        Xxh64.putLe32(img, vBase + 4, 1);
+        HostCoreRuntime.putLe64(img, vBase + 8, vfs.length);
+
+        int bBase = HostCoreRuntime.CLOT_HEADER_BYTES + HostCoreRuntime.SECT_BIN_TABLES * 16;
+        Xxh64.putLe32(img, bBase, binOff >>> 6);
+        Xxh64.putLe32(img, bBase + 4, 1);
+        HostCoreRuntime.putLe64(img, bBase + 8, binSec.length);
+
+        int aBase = HostCoreRuntime.CLOT_HEADER_BYTES + VirtualPackV2.SECT_DATA_ARENA * 16;
+        Xxh64.putLe32(img, aBase, arenaOff >>> 6);
+        Xxh64.putLe32(img, aBase + 4, arena.length);
+        HostCoreRuntime.putLe64(img, aBase + 8, arena.length);
+
+        if (mcnt != null) {
+            int mBase = HostCoreRuntime.CLOT_HEADER_BYTES + HostCoreRuntime.SECT_CONTENT_DEFS * 16;
+            Xxh64.putLe32(img, mBase, mcntOff >>> 6);
+            Xxh64.putLe32(img, mBase + 4, 1);
+            HostCoreRuntime.putLe64(img, mBase + 8, mcnt.length);
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        if (outOffsets != null) {
+            outOffsets[0] = vfsOff;
+            outOffsets[1] = vfs.length;
+            outOffsets[2] = arenaOff;
+            outOffsets[3] = arena.length;
+        }
+        return img;
+    }
+
+    private static void testIssue410ZeroCopyClotMountAndShutdownOrder(Path tmp) throws Exception {
+        checkEq(32L, HostCoreRuntime.QUERY_CLOT_SLOT_SPANS, "i410: QUERY_CLOT_SLOT_SPANS == 32");
+        checkEq(96, HostCoreRuntime.CLOT_SLOT_SPANS_BYTES, "i410: CLOT_SLOT_SPANS_BYTES == 96");
+
+        checkEq(0, HostCoreRuntime.parseClotPathConfigSlot("clot_path"), "i410: parse clot_path");
+        checkEq(1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.1"), "i410: parse clot_path.1");
+        checkEq(255, HostCoreRuntime.parseClotPathConfigSlot("clot_path_255"), "i410: parse clot_path_255");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.0"), "i410: reject clot_path.0");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.01"), "i410: reject clot_path.01");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path.256"), "i410: reject clot_path.256");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path."), "i410: reject clot_path.");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("clot_path_abc"), "i410: reject clot_path_abc");
+        checkEq(-1, HostCoreRuntime.parseClotPathConfigSlot("other"), "i410: reject other");
+
+        Path dir = Files.createDirectories(tmp.resolve("issue-410"));
+        int[] offs = new int[4];
+        byte[] payload = "zero-copy-hello".getBytes(StandardCharsets.UTF_8);
+        byte[] clotBytes = buildSingleAssetClotWithMmet("assets/zc/hello.txt", payload, null, offs);
+        byte[] digest = Arrays.copyOfRange(clotBytes, 32, 64);
+        Path clotFile = dir.resolve("valid.clot");
+        Files.write(clotFile, clotBytes);
+
+        byte[] tampered = clotBytes.clone();
+        tampered[tampered.length - 1] ^= 0x01;
+        Path tamperedFile = dir.resolve("tampered.clot");
+        Files.write(tamperedFile, tampered);
+
+        // 1. Default MockBackend (no native mmap spans, verifiesClotDigest == false):
+        //    uses mountClotFile for valid .clot and still rejects tampered .clot via BLAKE3-256.
+        MockBackend fallback = new MockBackend();
+        HostCoreRuntime rtFb = new HostCoreRuntime(fallback, dir.resolve("game-fb"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            checkEq(1, rtFb.mountClots(List.of(clotFile)), "i410: mock fallback mounts valid clot");
+            check(!rtFb.getVirtualPack().isSlotOffHeap(0), "i410: mock fallback uses heap mountClotFile");
+            check(Arrays.equals(payload, rtFb.getVirtualPack().getResource(false, "zc", "hello.txt")),
+                "i410: mock fallback serves asset");
+            java.io.PrintStream prevErr = System.err;
+            System.setErr(new java.io.PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+            try {
+                checkEq(0, rtFb.mountClots(List.of(tamperedFile)), "i410: mock fallback rejects tampered clot");
+            } finally {
+                System.setErr(prevErr);
+            }
+            check(rtFb.diagnostics().snapshot().stream().anyMatch(e -> "CLOT_MMET_READ_FAIL".equals(e.code())),
+                "i410: tampered clot recorded CLOT_MMET_READ_FAIL");
+        } finally {
+            rtFb.shutdown();
+        }
+
+        // 2. Zero-copy MockBackend: verifies OffHeapSlot mount, no-MCNT skip without re-reading disk,
+        //    remount/setConfig/shutdown ordering (view closed strictly before backend call), and TOCTOU reject.
+        try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+            java.lang.foreign.MemorySegment imgSeg = backing.allocate(clotBytes.length, 64L);
+            java.lang.foreign.MemorySegment.copy(clotBytes, 0, imgSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, clotBytes.length);
+
+            List<String> events = new CopyOnWriteArrayList<>();
+            AtomicInteger viewSeq = new AtomicInteger();
+            AtomicReference<byte[]> viewDigest = new AtomicReference<>(digest);
+            AtomicReference<java.lang.foreign.Arena> activeView = new AtomicReference<>();
+            MockBackend zc = new MockBackend();
+            zc.verifiesDigest = true;
+            zc.clotViewSupplier = slot -> {
+                int id = viewSeq.incrementAndGet();
+                java.lang.foreign.Arena va = java.lang.foreign.Arena.ofShared();
+                activeView.set(va);
+                OffHeapRegion vfsReg = FfmNativeBackend.wrapReadOnly(imgSeg.address() + offs[0], offs[1], va);
+                OffHeapRegion arenaReg = FfmNativeBackend.wrapReadOnly(imgSeg.address() + offs[2], offs[3], va);
+                return new NativeBackend.ClotSlotView(id, vfsReg, 1L, arenaReg, null, viewDigest.get().clone(), () -> {
+                    if (va.scope().isAlive()) {
+                        va.close();
+                    }
+                    events.add("view-close-" + id);
+                });
+            };
+            zc.onMmapClot = () -> events.add("mmap");
+            zc.onSetConfig = () -> events.add("setcfg");
+            HostCoreRuntime rt = new HostCoreRuntime(zc, dir.resolve("game-zc"), HostAbi.MC_26_4_1, true, false, false);
+            AtomicInteger mountedAtShutdown = new AtomicInteger(-1);
+            AtomicBoolean viewAliveAtShutdown = new AtomicBoolean(true);
+            zc.onShutdown = () -> {
+                mountedAtShutdown.set(rt.getVirtualPack().mountedSlotCount());
+                java.lang.foreign.Arena cur = activeView.get();
+                viewAliveAtShutdown.set(cur != null && cur.scope().isAlive());
+                events.add("backend-shutdown");
+            };
+
+            Path deletable = dir.resolve("deletable.clot");
+            Files.write(deletable, clotBytes);
+            checkEq(1, rt.mountClots(List.of(deletable)), "i410: zero-copy mountClots returns 1");
+            check(rt.getVirtualPack().isSlotOffHeap(0), "i410: zero-copy mountClots uses OffHeapSlot");
+            // Remove the file on disk to prove neither getResource nor loadContentDefs re-reads it.
+            Files.delete(deletable);
+            check(Arrays.equals(payload, rt.getVirtualPack().getResource(false, "zc", "hello.txt")),
+                "i410: zero-copy asset served from off-heap view");
+            rt.loadContentDefsFromMountedClots();
+            check(rt.diagnostics().snapshot().stream().noneMatch(e -> "CLOT_MCNT_READ_FAIL".equals(e.code())),
+                "i410: no-MCNT native slot skips redundant disk read");
+
+            // Remount closes view 1 before calling backend.mmapClot for view 2.
+            events.clear();
+            checkEq(1, rt.mountClots(List.of(clotFile)), "i410: remount succeeds");
+            check(events.indexOf("view-close-1") >= 0 && events.indexOf("view-close-1") < events.indexOf("mmap"),
+                "i410: previous view closed before mmapClot: " + events);
+
+            // setConfig("clot_path", "") unmounts and closes view 2 before backend.setConfig.
+            events.clear();
+            rt.setConfig("clot_path", "");
+            check(events.indexOf("view-close-2") >= 0 && events.indexOf("view-close-2") < events.indexOf("setcfg"),
+                "i410: view closed before setConfig(clot_path): " + events);
+            checkEq(0, rt.getVirtualPack().mountedSlotCount(), "i410: slot unmounted on setConfig(clot_path)");
+
+            // TOCTOU digest mismatch closes view and rejects mount.
+            byte[] wrongDigest = digest.clone();
+            wrongDigest[0] ^= 0x7F;
+            viewDigest.set(wrongDigest);
+            java.io.PrintStream prevErr = System.err;
+            System.setErr(new java.io.PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+            try {
+                checkEq(0, rt.mountClots(List.of(clotFile)), "i410: TOCTOU digest mismatch refused");
+            } finally {
+                System.setErr(prevErr);
+            }
+            check(!activeView.get().scope().isAlive(), "i410: mismatched view closed");
+            check(rt.diagnostics().snapshot().stream().anyMatch(e -> "CLOT_MOUNT_FAIL".equals(e.code())),
+                "i410: TOCTOU mismatch records CLOT_MOUNT_FAIL");
+
+            // Mount again and verify shutdown closes view strictly before backend.shutdown().
+            viewDigest.set(digest);
+            checkEq(1, rt.mountClots(List.of(clotFile)), "i410: mount before shutdown");
+            int lastId = viewSeq.get();
+            events.clear();
+            rt.shutdown();
+            checkEq(0, mountedAtShutdown.get(), "i410: VirtualPackV2 empty inside backend.shutdown()");
+            check(!viewAliveAtShutdown.get(), "i410: view Arena closed before backend.shutdown()");
+            check(events.indexOf("view-close-" + lastId) >= 0
+                && events.indexOf("view-close-" + lastId) < events.indexOf("backend-shutdown"),
+                "i410: view closed before backend.shutdown(): " + events);
+
+            // 3. FfmNativeBackend.openClotSlotView bounds validation + direct-call UAF guards.
+            FfmClotSpanStub stub = new FfmClotSpanStub();
+            java.lang.invoke.MethodHandles.Lookup lk = java.lang.invoke.MethodHandles.lookup();
+            java.lang.invoke.MethodHandle mhSetCfg = lk.findVirtual(
+                FfmClotSpanStub.class, "setCfg",
+                java.lang.invoke.MethodType.methodType(int.class, long.class, long.class, long.class, long.class, long.class)
+            ).bindTo(stub);
+            FfmNativeBackend ffm = FfmNativeBackend.forTest(
+                lk.findStatic(FfmClotSpanStub.class, "abi", java.lang.invoke.MethodType.methodType(int.class)),
+                lk.findVirtual(FfmClotSpanStub.class, "shutdown", java.lang.invoke.MethodType.methodType(void.class)).bindTo(stub),
+                lk.findStatic(FfmClotSpanStub.class, "dispatch", java.lang.invoke.MethodType.methodType(int.class, long.class, long.class)),
+                lk.findStatic(FfmClotSpanStub.class, "poll", java.lang.invoke.MethodType.methodType(int.class, long.class)),
+                lk.findVirtual(FfmClotSpanStub.class, "mmap", java.lang.invoke.MethodType.methodType(long.class, long.class, long.class, long.class)).bindTo(stub),
+                mhSetCfg,
+                lk.findVirtual(FfmClotSpanStub.class, "query", java.lang.invoke.MethodType.methodType(long.class, long.class, long.class, long.class, long.class)).bindTo(stub),
+                mhSetCfg,
+                lk.findStatic(FfmClotSpanStub.class, "lastTrap", java.lang.invoke.MethodType.methodType(int.class))
+            );
+            check(ffm.verifiesClotDigest(), "i410: FfmNativeBackend verifiesClotDigest");
+            stub.nextSpans = null;
+            stub.nextQueryRc = -1L;
+            check(ffm.openClotSlotView(0) == null, "i410: unsupported query returns null");
+            stub.nextQueryRc = 0L;
+            check(ffm.openClotSlotView(0) == null, "i410: unmounted query returns null");
+
+            long va = imgSeg.address() + offs[0];
+            long aa = imgSeg.address() + offs[2];
+            byte[][] badPayloads = {
+                new byte[64],
+                encodeClotSlotSpans(0L, va, 32L, 1L, aa, offs[3], 0L, 0L, digest),
+                encodeClotSlotSpans(1L, 0L, 32L, 1L, aa, offs[3], 0L, 0L, digest),
+                encodeClotSlotSpans(1L, va, 0L, 0L, 0L, 0L, 0L, 0L, digest),
+                encodeClotSlotSpans(1L, va, 32L, 2L, aa, offs[3], 0L, 0L, digest),
+                encodeClotSlotSpans(1L, va, VirtualPackV2.MAX_SECTION_BYTES + 32L, (VirtualPackV2.MAX_SECTION_BYTES / 32L) + 1L, aa, offs[3], 0L, 0L, digest),
+                encodeClotSlotSpans(1L, va, 32L, 1L, 0L, 0L, 0L, 0L, digest),
+                encodeClotSlotSpans(1L, va, 32L, 1L, aa, VirtualPackV2.MAX_ARENA_LOAD_BYTES + 64L, 0L, 0L, digest),
+                encodeClotSlotSpans(1L, -16L, 32L, 1L, aa, offs[3], 0L, 0L, digest),
+            };
+            for (int i = 0; i < badPayloads.length; i++) {
+                stub.nextSpans = badPayloads[i];
+                boolean threw = false;
+                try {
+                    ffm.openClotSlotView(0);
+                } catch (IllegalArgumentException expected) {
+                    threw = true;
+                }
+                check(threw, "i410: FfmNativeBackend rejects malformed span descriptor #" + i);
+            }
+
+            // Direct mmapClot, setConfig(clot_path.1), and shutdown close open views before downcall.
+            stub.nextSpans = encodeClotSlotSpans(7L, va, offs[1], 1L, aa, offs[3], 0L, 0L, digest);
+            NativeBackend.ClotSlotView fv0 = ffm.openClotSlotView(0);
+            NativeBackend.ClotSlotView fv1 = ffm.openClotSlotView(1);
+            NativeBackend.ClotSlotView fv2 = ffm.openClotSlotView(2);
+            check(fv0 != null && !fv0.assetVfs().isClosed(), "i410: fv0 open");
+            AtomicBoolean fv0ClosedInMmap = new AtomicBoolean();
+            stub.onMmap = () -> fv0ClosedInMmap.set(fv0.assetVfs().isClosed());
+            ffm.mmapClot(0L, "next.clot");
+            check(fv0ClosedInMmap.get(), "i410: ffm.mmapClot closes slot 0 view before downcall");
+            check(!fv1.assetVfs().isClosed(), "i410: slot 1 view untouched by slot 0 mmapClot");
+
+            AtomicBoolean fv1ClosedInCfg = new AtomicBoolean();
+            stub.onSetCfg = () -> fv1ClosedInCfg.set(fv1.assetVfs().isClosed());
+            ffm.setConfig(0L, "clot_path.1", "");
+            check(fv1ClosedInCfg.get(), "i410: ffm.setConfig(clot_path.1) closes slot 1 view before downcall");
+            check(!fv2.assetVfs().isClosed(), "i410: slot 2 view untouched by clot_path.1");
+
+            AtomicBoolean fv2ClosedInShutdown = new AtomicBoolean();
+            stub.onShutdown = () -> fv2ClosedInShutdown.set(fv2.assetVfs().isClosed());
+            ffm.shutdown();
+            check(fv2ClosedInShutdown.get(), "i410: ffm.shutdown closes slot 2 view before downcall");
+            fv0.close();
+            fv1.close();
+            fv2.close();
+        }
+
+        // 4. Optional real marrow.dll/.so/.dylib FFM smoke test when MARROW_TEST_RT_LIB is provided.
+        String rtLib = System.getenv("MARROW_TEST_RT_LIB");
+        if (rtLib != null && !rtLib.isBlank() && Files.isRegularFile(Path.of(rtLib.trim()))) {
+            byte[] mcnt = buildMcnt(new String[] { "zc:widget" });
+            byte[] realClot = buildSingleAssetClotWithMmet("assets/zc/models/block/widget.json",
+                "{\"parent\":\"minecraft:block/cube_all\"}".getBytes(StandardCharsets.UTF_8), mcnt, null);
+            Path realFile = dir.resolve("real.clot");
+            Files.write(realFile, realClot);
+            NativeBackend real = NativeBackend.create();
+            check(real.bind(Path.of(rtLib.trim()).toAbsolutePath().toString()), "i410-real: bind runtime lib");
+            HostCoreRuntime rtReal = new HostCoreRuntime(real, dir.resolve("game-real"), HostAbi.MC_26_4_1, true, false, false);
+            try {
+                rtReal.verifyNativeAbi();
+                checkEq(1, rtReal.mountClots(List.of(realFile)), "i410-real: mountClots succeeds");
+                check(rtReal.getVirtualPack().isSlotOffHeap(0), "i410-real: mounted zero-copy OffHeapSlot");
+                check(rtReal.getVirtualPack().getResource(false, "zc", "models/block/widget.json") != null,
+                    "i410-real: asset served from native mmap");
+                check(rtReal.getVirtualPack().getResource(false, "zc", "items/widget.json") != null,
+                    "i410-real: MCNT decoded from native mmap span");
+                java.io.PrintStream prevErr = System.err;
+                System.setErr(new java.io.PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+                try {
+                    checkEq(0, rtReal.mountClots(List.of(tamperedFile)), "i410-real: native rejects tampered clot");
+                } finally {
+                    System.setErr(prevErr);
+                }
+                checkEq(1, rtReal.mountClots(List.of(realFile)), "i410-real: remount after reject succeeds");
+            } finally {
+                rtReal.shutdown();
+            }
+            check(rtReal.getVirtualPack().getResource(false, "zc", "models/block/widget.json") == null,
+                "i410-real: getResource null after shutdown");
+            System.out.println("[HostCoreRuntimeTest] i410 real native FFM smoke PASS");
         }
     }
 

@@ -1,7 +1,7 @@
 namespace runtime
 
 // Binary-safe host-only `marrow.ctl.*` control router, additive `marrow_query`
-// opcodes `22..31` (kept outside `AbiSchema` so `ABI_SCHEMA_HASH` stays frozen),
+// opcodes `22..32` (kept outside `AbiSchema` so `ABI_SCHEMA_HASH` stays frozen),
 // public feature-config hooks, control-poll extension hooks, and shutdown hooks
 // for lazily boxed runtime extension slots (`9..13`; `14..15` reserved spare).
 //
@@ -62,6 +62,14 @@ pub const QUERY_CLIENT_NOTICE: u64 = 30u64
 
 /// Additive `marrow_query` opcode `31`: UTF-8 JSON array of live `PortBus` endpoints.
 pub const QUERY_PORT_BUS_JSON: u64 = 31u64
+
+/// Additive `marrow_query` opcode `32`: 96-byte LE verified `.clot` slot span descriptor
+/// `(gen, vfs_addr, vfs_len, vfs_elems, arena_addr, arena_len, mcnt_addr, mcnt_len, digest[32])`
+/// for `arg` in `0..255` (`0` when unmounted or not backed by a live `msys_mmap` slot).
+pub const QUERY_CLOT_SLOT_SPANS: u64 = 32u64
+
+/// Exact byte length of one `QUERY_CLOT_SLOT_SPANS` payload (8 LE `u64` fields + 32-byte digest).
+pub const CLOT_SLOT_SPANS_BYTES: u64 = 96u64
 
 /// Returns `true` when `key` is a control or immutable launch-flag key that
 /// `apply_config_inner` must always reject (`-3`), regardless of caller.
@@ -468,19 +476,90 @@ priv fn rt_dispatch_ctl(
     CTL_ERR_UNSUPPORTED
 }
 
-/// Answers additive `marrow_query` opcodes `22..31` with `SLOT_CORE` held.
+/// Writes the 96-byte LE `QUERY_CLOT_SLOT_SPANS` descriptor for a live, native-verified
+/// `msys_mmap` `.clot` slot (`0` when unmounted or synthetic, `-1` when `slot_arg >= 256`,
+/// `QUERY_STATUS_UNAVAILABLE` when the mapping generation is stale or header check fails).
+priv fn rt_query_clot_slot_spans(
+    core: RuntimeCore,
+    slot_arg: u64,
+    out_ptr: u64,
+    out_len: u64,
+) -> i64 needs { sys.SysC } {
+    if slot_arg >= MAX_MMAP_SLOTS.to_u64() {
+        return -1i64
+    }
+    let base: u64 = core.clot_addrs[slot_arg]
+    let len: u64 = core.clot_lens[slot_arg]
+    let gen: u64 = core.clot_gens[slot_arg]
+    if base == 0u64 || len < CLOT_HEADER_AND_DIR || gen == 0u64 {
+        return 0i64
+    }
+    let slot: u32 = slot_arg.to_u32()
+    let live_addr: u64 = 0u64
+    let live_len: u64 = 0u64
+    let live_gen: u64 = 0u64
+    let active: i32 = sys.SysC.msys_mmap_info(slot, mut live_addr, mut live_len, mut live_gen)
+    if active == 0i32 || live_addr != base || live_len != len || live_gen != gen {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    if len > std.u64.MAX - base {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    let hdr: [u8; 320] = [0u8; 320]
+    if sys.SysC.msys_mmap_copy(slot, gen, 0u64, mut hdr) != CLOT_HEADER_AND_DIR.to_i64() {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    if !pack.verify_header_only(hdr, len) {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    if out_ptr == 0u64 || out_len < CLOT_SLOT_SPANS_BYTES {
+        return CLOT_SLOT_SPANS_BYTES.to_i64()
+    }
+    let (vfs_addr, vfs_elems, vfs_len) = match clot_section_bounds_from_hdr(hdr, len, pack.SECT_ASSET_VFS) {
+        .Some((off, elems, blen)) => (base + off, elems, blen),
+        .None => (0u64, 0u64, 0u64),
+    }
+    let (arena_addr, arena_len) = match clot_section_bounds_from_hdr(hdr, len, pack.SECT_DATA_ARENA) {
+        .Some((off, _elems, blen)) => (base + off, blen),
+        .None => (0u64, 0u64),
+    }
+    let (mcnt_addr, mcnt_len) = match clot_section_bounds_from_hdr(hdr, len, pack.SECT_CONTENT_DEFS) {
+        .Some((off, _elems, blen)) => (base + off, blen),
+        .None => (0u64, 0u64),
+    }
+    if sys.SysC.msys_mmap_gen(slot) != gen {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    let buf: [u8; 96] = [0u8; 96]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, gen)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, vfs_addr)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, vfs_len)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, vfs_elems)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, arena_addr)
+    std.bytes.store_u64_le_slice(mut buf, 40u64, arena_len)
+    std.bytes.store_u64_le_slice(mut buf, 48u64, mcnt_addr)
+    std.bytes.store_u64_le_slice(mut buf, 56u64, mcnt_len)
+    let di: u64 = 0u64
+    while di < 32u64 {
+        buf[64u64 + di] = hdr[32u64 + di]
+        di += 1u64
+    }
+    write_query_bytes(buf, out_ptr, out_len)
+}
+
+/// Answers additive `marrow_query` opcodes `22..32` with `SLOT_CORE` held.
 ///
 /// Follows the two-step `(NULL, 0)` sizing probe: callers must never mutate or
 /// pop queued state when `out_ptr == 0 || out_len < need`.
 priv fn rt_query_ext(
-    mut _core: RuntimeCore,
+    mut core: RuntimeCore,
     kind: u64,
     arg: u64,
-    _out_ptr: u64,
-    _out_len: u64,
+    out_ptr: u64,
+    out_len: u64,
 ) -> i64 needs { sys.SysC, RtC } {
     // =========================================================================
-    // [SECTION: PACK] - Queries 22..24 (cdylib budget, swap status, slot MCNT).
+    // [SECTION: PACK] - Queries 22..24, 32 (budget, swap, slot MCNT/spans).
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Returns QUERY_STATUS_UNAVAILABLE until the pack-swap provider is wired.
     // =========================================================================
@@ -492,6 +571,9 @@ priv fn rt_query_ext(
             return -1i64
         }
         return QUERY_STATUS_UNAVAILABLE
+    }
+    if kind == QUERY_CLOT_SLOT_SPANS {
+        return rt_query_clot_slot_spans(core, arg, out_ptr, out_len)
     }
 
     // =========================================================================

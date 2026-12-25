@@ -101,8 +101,22 @@ final class FfmNativeBackend implements NativeBackend {
         MethodHandle move
     ) {}
 
+    private static final class SlotViewScope {
+        final Arena arena = Arena.ofShared();
+        final AtomicBoolean closed = new AtomicBoolean();
+
+        void close() {
+            if (closed.compareAndSet(false, true)) {
+                arena.close();
+            }
+        }
+    }
+
     private final AtomicBoolean bound = new AtomicBoolean();
     private final AtomicBoolean warnedMissingTls = new AtomicBoolean();
+    // Lock order: always `this` before `clotViewLock`; never acquire `this` while holding `clotViewLock`.
+    private final Object clotViewLock = new Object();
+    private final SlotViewScope[] clotViews = new SlotViewScope[HostCoreRuntime.MAX_CLOT_SLOTS];
     private volatile Handles handles;
     private volatile MoveHandles moves;
 
@@ -433,6 +447,8 @@ final class FfmNativeBackend implements NativeBackend {
         Handles h = this.handles;
         this.handles = null;
         this.moves = null;
+        // Close every shared view Arena (JVM handshake) before rt_shutdown() unmaps .clot slots.
+        closeAllClotViews();
         if (h == null || h.shutdown == null) {
             return;
         }
@@ -485,38 +501,255 @@ final class FfmNativeBackend implements NativeBackend {
     }
 
     @Override
+    public boolean verifiesClotDigest() {
+        return true;
+    }
+
+    @Override
     public long mmapClot(long slot, String clotPath) {
         Handles h = this.handles;
         if (h == null || slot < 0L || clotPath == null || clotPath.isEmpty()) {
             return -1L;
         }
+        synchronized (clotViewLock) {
+            if (slot < clotViews.length) {
+                closeClotViewLocked((int) slot);
+            }
+            if (this.handles != h) {
+                return -1L;
+            }
+            try {
+                if (clotPath.length() <= SCRATCH_BYTES) {
+                    Scratch buf = SCRATCH.get();
+                    if (!buf.inUse) {
+                        buf.inUse = true;
+                        MemorySegment seg = buf.seg;
+                        try {
+                            int len = tryWriteAscii(clotPath, seg, 0L);
+                            if (len >= 0) {
+                                return (long) h.mmap.invokeExact(slot, seg.address(), (long) len);
+                            }
+                            byte[] utf8 = clotPath.getBytes(StandardCharsets.UTF_8);
+                            if (utf8.length <= SCRATCH_BYTES) {
+                                MemorySegment.copy(utf8, 0, seg, JAVA_BYTE, 0L, utf8.length);
+                                return (long) h.mmap.invokeExact(slot, seg.address(), (long) utf8.length);
+                            }
+                            return invokeOneUtf8Spill(h.mmap, slot, utf8);
+                        } finally {
+                            buf.inUse = false;
+                            Reference.reachabilityFence(seg);
+                        }
+                    }
+                }
+                return invokeOneUtf8Spill(h.mmap, slot, clotPath.getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable t) {
+                handleError("mmapClot", t);
+                return -1L;
+            }
+        }
+    }
+
+    @Override
+    public ClotSlotView openClotSlotView(int slot) {
+        if (slot < 0 || slot >= clotViews.length) {
+            throw new IllegalArgumentException("Clot slot out of range: " + slot);
+        }
+        synchronized (clotViewLock) {
+            Handles h = this.handles;
+            if (h == null || h.query == null) {
+                return null;
+            }
+            closeClotViewLocked(slot);
+            final int want = HostCoreRuntime.CLOT_SLOT_SPANS_BYTES;
+            long gen;
+            long vfsAddr;
+            long vfsLen;
+            long vfsElems;
+            long arenaAddr;
+            long arenaLen;
+            long mcntAddr;
+            long mcntLen;
+            byte[] digest = new byte[Blake3.DIGEST_LEN];
+            long got;
+            Scratch scratch = SCRATCH.get();
+            if (!scratch.inUse && want <= SCRATCH_BYTES) {
+                scratch.inUse = true;
+                MemorySegment seg = scratch.seg;
+                try {
+                    got = invokeClotSpansQuery(h.query, slot, seg.address(), want);
+                    if (got <= 0L) {
+                        return null;
+                    }
+                    if (got != want) {
+                        throw new IllegalArgumentException("Unexpected QUERY_CLOT_SLOT_SPANS length: " + got);
+                    }
+                    gen = seg.get(LONG_LE, 0L);
+                    vfsAddr = seg.get(LONG_LE, 8L);
+                    vfsLen = seg.get(LONG_LE, 16L);
+                    vfsElems = seg.get(LONG_LE, 24L);
+                    arenaAddr = seg.get(LONG_LE, 32L);
+                    arenaLen = seg.get(LONG_LE, 40L);
+                    mcntAddr = seg.get(LONG_LE, 48L);
+                    mcntLen = seg.get(LONG_LE, 56L);
+                    MemorySegment.copy(seg, JAVA_BYTE, 64L, digest, 0, Blake3.DIGEST_LEN);
+                } finally {
+                    scratch.inUse = false;
+                    Reference.reachabilityFence(seg);
+                }
+            } else {
+                try (Arena tmp = Arena.ofConfined()) {
+                    MemorySegment seg = tmp.allocate(want, 8L);
+                    got = invokeClotSpansQuery(h.query, slot, seg.address(), want);
+                    if (got <= 0L) {
+                        return null;
+                    }
+                    if (got != want) {
+                        throw new IllegalArgumentException("Unexpected QUERY_CLOT_SLOT_SPANS length: " + got);
+                    }
+                    gen = seg.get(LONG_LE, 0L);
+                    vfsAddr = seg.get(LONG_LE, 8L);
+                    vfsLen = seg.get(LONG_LE, 16L);
+                    vfsElems = seg.get(LONG_LE, 24L);
+                    arenaAddr = seg.get(LONG_LE, 32L);
+                    arenaLen = seg.get(LONG_LE, 40L);
+                    mcntAddr = seg.get(LONG_LE, 48L);
+                    mcntLen = seg.get(LONG_LE, 56L);
+                    MemorySegment.copy(seg, JAVA_BYTE, 64L, digest, 0, Blake3.DIGEST_LEN);
+                }
+            }
+            if (gen == 0L) {
+                throw new IllegalArgumentException("QUERY_CLOT_SLOT_SPANS returned zero generation for slot " + slot);
+            }
+            validateNativeSpan("SECT_ASSET_VFS", vfsAddr, vfsLen, VirtualPackV2.MAX_SECTION_BYTES);
+            if (vfsLen == 0L) {
+                if (vfsElems != 0L) {
+                    throw new IllegalArgumentException("Empty SECT_ASSET_VFS has non-zero elemCount: " + vfsElems);
+                }
+            } else {
+                if (vfsElems <= 0L
+                    || vfsElems > VirtualPackV2.MAX_SECTION_BYTES / VirtualPackV2.ASSET_ENTRY_STRIDE
+                    || vfsElems * VirtualPackV2.ASSET_ENTRY_STRIDE != vfsLen) {
+                    throw new IllegalArgumentException(
+                        "Malformed SECT_ASSET_VFS: elemCount=" + vfsElems + " byteLen=" + vfsLen
+                    );
+                }
+                if (arenaLen == 0L) {
+                    throw new IllegalArgumentException("Non-empty SECT_ASSET_VFS requires SECT_DATA_ARENA");
+                }
+                validateNativeSpan("SECT_DATA_ARENA", arenaAddr, arenaLen, VirtualPackV2.MAX_ARENA_LOAD_BYTES);
+            }
+            boolean wrapMcnt = false;
+            if (mcntLen != 0L) {
+                validateNativeSpan("SECT_CONTENT_DEFS", mcntAddr, mcntLen, Long.MAX_VALUE);
+                wrapMcnt = mcntLen >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES
+                    && mcntLen <= VirtualPackV2.MAX_SECTION_BYTES;
+            } else if (mcntAddr != 0L) {
+                throw new IllegalArgumentException("Empty SECT_CONTENT_DEFS has non-zero address");
+            }
+            if (vfsLen == 0L && !wrapMcnt) {
+                return new ClotSlotView(gen, null, 0L, null, null, digest, null);
+            }
+            SlotViewScope scope = new SlotViewScope();
+            OffHeapRegion vfsReg = null;
+            OffHeapRegion arenaReg = null;
+            OffHeapRegion mcntReg = null;
+            try {
+                if (vfsLen > 0L) {
+                    vfsReg = wrapReadOnly(vfsAddr, vfsLen, scope.arena);
+                    arenaReg = wrapReadOnly(arenaAddr, arenaLen, scope.arena);
+                }
+                if (wrapMcnt) {
+                    mcntReg = wrapReadOnly(mcntAddr, mcntLen, scope.arena);
+                }
+            } catch (RuntimeException ex) {
+                scope.close();
+                throw ex;
+            }
+            clotViews[slot] = scope;
+            return new ClotSlotView(
+                gen,
+                vfsReg,
+                vfsElems,
+                arenaReg,
+                mcntReg,
+                digest,
+                () -> releaseClotView(slot, scope)
+            );
+        }
+    }
+
+    private static long invokeClotSpansQuery(MethodHandle fnQuery, int slot, long outAddr, int outCap) {
         try {
-            if (clotPath.length() <= SCRATCH_BYTES) {
-                Scratch buf = SCRATCH.get();
-                if (!buf.inUse) {
-                    buf.inUse = true;
-                    MemorySegment seg = buf.seg;
+            return (long) fnQuery.invokeExact(
+                HostCoreRuntime.QUERY_CLOT_SLOT_SPANS, (long) slot, outAddr, (long) outCap
+            );
+        } catch (Throwable t) {
+            handleError("openClotSlotView", t);
+            return -1L;
+        }
+    }
+
+    private static void validateNativeSpan(String name, long addr, long len, long maxLen) {
+        if (len == 0L) {
+            if (addr != 0L) {
+                throw new IllegalArgumentException("Empty " + name + " has non-zero address");
+            }
+            return;
+        }
+        if (addr == 0L) {
+            throw new IllegalArgumentException(name + " has null address with len=" + len);
+        }
+        if (len < 0L || len > maxLen) {
+            throw new IllegalArgumentException(name + " length out of range (max " + maxLen + "): " + len);
+        }
+        if (Long.compareUnsigned(len - 1L, -1L - addr) > 0) {
+            throw new IllegalArgumentException(name + " address range overflows 64 bits");
+        }
+    }
+
+    @SuppressWarnings("restricted")
+    static OffHeapRegion wrapReadOnly(long addr, long len, Arena scope) {
+        MemorySegment seg = MemorySegment.ofAddress(addr).reinterpret(len, scope, null).asReadOnly();
+        return new FfmOffHeapRegion(seg);
+    }
+
+    private void releaseClotView(int slot, SlotViewScope expected) {
+        synchronized (clotViewLock) {
+            if (clotViews[slot] == expected) {
+                clotViews[slot] = null;
+            }
+            // Close inside clotViewLock so shutdown()/mmapClot() cannot unmap before the handshake completes.
+            expected.close();
+        }
+    }
+
+    private void closeClotViewLocked(int slot) {
+        SlotViewScope prev = clotViews[slot];
+        if (prev != null) {
+            clotViews[slot] = null;
+            prev.close();
+        }
+    }
+
+    private void closeAllClotViews() {
+        RuntimeException first = null;
+        synchronized (clotViewLock) {
+            for (int i = 0; i < clotViews.length; i++) {
+                SlotViewScope prev = clotViews[i];
+                if (prev != null) {
+                    clotViews[i] = null;
                     try {
-                        int len = tryWriteAscii(clotPath, seg, 0L);
-                        if (len >= 0) {
-                            return (long) h.mmap.invokeExact(slot, seg.address(), (long) len);
+                        prev.close();
+                    } catch (RuntimeException ex) {
+                        if (first == null) {
+                            first = ex;
                         }
-                        byte[] utf8 = clotPath.getBytes(StandardCharsets.UTF_8);
-                        if (utf8.length <= SCRATCH_BYTES) {
-                            MemorySegment.copy(utf8, 0, seg, JAVA_BYTE, 0L, utf8.length);
-                            return (long) h.mmap.invokeExact(slot, seg.address(), (long) utf8.length);
-                        }
-                        return invokeOneUtf8Spill(h.mmap, slot, utf8);
-                    } finally {
-                        buf.inUse = false;
-                        Reference.reachabilityFence(seg);
                     }
                 }
             }
-            return invokeOneUtf8Spill(h.mmap, slot, clotPath.getBytes(StandardCharsets.UTF_8));
-        } catch (Throwable t) {
-            handleError("mmapClot", t);
-            return -1L;
+        }
+        if (first != null) {
+            throw first;
         }
     }
 
@@ -542,6 +775,16 @@ final class FfmNativeBackend implements NativeBackend {
         if (h == null || key == null || key.isEmpty()) {
             return -1;
         }
+        int clotSlot = HostCoreRuntime.parseClotPathConfigSlot(key);
+        if (clotSlot >= 0) {
+            synchronized (clotViewLock) {
+                closeClotViewLocked(clotSlot);
+                if (this.handles != h) {
+                    return -1;
+                }
+                return invokeTwoUtf8("setConfig", h.setCfg, flags, key, val);
+            }
+        }
         return invokeTwoUtf8("setConfig", h.setCfg, flags, key, val);
     }
 
@@ -551,6 +794,20 @@ final class FfmNativeBackend implements NativeBackend {
         if (h == null || key == null || key.isEmpty()) {
             return -1;
         }
+        int clotSlot = HostCoreRuntime.parseClotPathConfigSlot(key);
+        if (clotSlot >= 0) {
+            synchronized (clotViewLock) {
+                closeClotViewLocked(clotSlot);
+                if (this.handles != h) {
+                    return -1;
+                }
+                return setConfigBytesInner(h, flags, key, val);
+            }
+        }
+        return setConfigBytesInner(h, flags, key, val);
+    }
+
+    private static int setConfigBytesInner(Handles h, long flags, String key, byte[] val) {
         byte[] b2 = (val == null || val.length == 0) ? EMPTY_BYTES : val;
         try {
             if ((long) key.length() + (long) b2.length <= SCRATCH_BYTES) {
@@ -792,6 +1049,11 @@ final class FfmNativeBackend implements NativeBackend {
         @Override
         public long byteSize() {
             return seg.byteSize();
+        }
+
+        @Override
+        public boolean isClosed() {
+            return !seg.scope().isAlive();
         }
 
         @Override

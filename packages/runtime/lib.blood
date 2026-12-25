@@ -90,7 +90,7 @@ pub const QUERY_LIGHTS: u64 = 20u64
 /// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_AGENT_ASSET_RELOAD`) returning and claiming
 /// the next queued `POST /assets/reload` request, or `0` when none is ready.
 pub const QUERY_AGENT_ASSET_RELOAD: u64 = 21u64
-// Additive QUERY_* opcodes 22..31 are exported from ctl_router.blood (same namespace runtime).
+// Additive QUERY_* opcodes 22..32 are exported from ctl_router.blood (same namespace runtime).
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
@@ -10968,7 +10968,7 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
             let written: u64 = agent.take_next_asset_reload_bytes(mut core_sl79[0u64].agent, mut buf.view_of_mut())
             write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
         }
-    } else if kind >= QUERY_CDYLIB_BUDGET && kind <= QUERY_PORT_BUS_JSON {
+    } else if kind >= QUERY_CDYLIB_BUDGET && kind <= QUERY_CLOT_SLOT_SPANS {
         rt_query_ext(mut core_sl79[0u64], kind, arg, out_ptr, out_len)
     } else {
         -1i64
