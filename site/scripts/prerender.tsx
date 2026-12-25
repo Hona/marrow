@@ -230,7 +230,7 @@ const ROUTES: RouteSpec[] = [
     url: "/download",
     outFile: "download/index.html",
     title: "Download | Marrow",
-    description: "Download Marrow for Minecraft 26.4.1. CLI and agent quickstart, launcher status, releases, changelog, and supported Minecraft versions.",
+    description: "Download Marrow for Minecraft 26.4.1. Marrow Launcher for Windows, macOS, and Linux. Includes CLI and agent quickstart, releases, and changelog.",
     ogImage: DEFAULT_OG_IMAGE,
   },
   {
@@ -345,6 +345,7 @@ function buildLlmsTxt(): string {
 - Attach to PrismLauncher: \`marrow install --prism <instance-dir> --mc 26.4.1\`
 - Verify & print agent skill guide: \`marrow doctor && marrow skill\`
 - Pin a version with \`MARROW_VERSION=vX.Y.Z\`, or opt into source builds from \`main\` with \`MARROW_CHANNEL=nightly\`.
+- Marrow Launcher (desktop app; SHA-256 checksums in [stable.json](https://update.marrowmc.com/release/marrow/desktop/stable.json) and [releases](https://github.com/MarrowMC/launcher/releases)): [Windows x86_64](https://update.marrowmc.com/download/windows-x86_64), [macOS Apple Silicon](https://update.marrowmc.com/download/macos-arm64), [Linux x86_64](https://update.marrowmc.com/download/linux-x86_64).
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
@@ -391,7 +392,7 @@ Derived directly from \`tests/bench/receipts/*.json\`.
 - Minecraft 26.4.1 unshaded Vessel receipts (\`marrow.mc264_receipt/2\`, commit \`d3f39e78\`, vessel \`2a18606\`, ${vessel.measuredArmCount}/${vessel.armCount} suite-arm slots measured, status \`${vessel.status}\`): RTX 5070 Ti 1080p RD 12 default VK ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.adais?.suites.s1_1080p_rd12_vk?.arms.marrow_vessel_vk?.avgFps, 1, " avg FPS")} vs Sodium 0.9.4 ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.adais?.suites.s1_1080p_rd12_vk?.arms.sodium_vk?.avgFps, 1, "")} (partial 29/94 clean; prior \`df001cf7\` 97/97 complete); RTX 3080 Ti Laptop 1080p RD 12 default VK ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.blade?.suites.S1_rd12_vk?.arms.marrow_vessel_vk?.avgFps, 1, " avg FPS")} vs Sodium ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.blade?.suites.S1_rd12_vk?.arms.sodium_vk?.avgFps, 1, "")} (99/99, 11/11 suites); Apple M4 720p RD 12 native Metal 3 ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.air?.suites.s1_720p_rd12_if2?.arms.marrow_vessel_metal?.avgFps, 1, " avg FPS")} vs Sodium MoltenVK ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.air?.suites.s1_720p_rd12_if2?.arms.sodium_vk?.avgFps, 1, "")} (71/71, 9 suites, CAMetalLayer capped at 120 Hz); 2-vCPU Linux VPS Mesa 25.0.7 software rendering (no GPU) 360p RD 6 ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.vps?.suites.s1_360p_rd6_static?.arms.marrow_vessel_vk?.avgFps, 1, " avg FPS")} vs Sodium Lavapipe ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.vps?.suites.s1_360p_rd6_static?.arms.sodium_vk?.avgFps, 1, "")} / llvmpipe GL ${fmtNum(RECEIPT_SUMMARY.mc264Unshaded.vps?.suites.s1_360p_rd6_static?.arms.sodium_gl?.avgFps, 1, "")} (52/52, 5/5 suites).
 ## Routes
 - ${ORIGIN}/
-- ${ORIGIN}/download/ (launcher status, CLI/agent quickstart, releases, and Minecraft compatibility)
+- ${ORIGIN}/download/ (Marrow Launcher for Windows, macOS, and Linux; CLI/agent quickstart, releases, and Minecraft compatibility)
 - ${ORIGIN}/changelog/ (release notes)
 - ${ORIGIN}/docs/ (all guides in one file: ${ORIGIN}/docs/llms-full.txt)
 - ${ORIGIN}/api/

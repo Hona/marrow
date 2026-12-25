@@ -56,6 +56,7 @@
 .cat-page .mc-row-sub,
 .cat-page .param-k,
 .mc-modal-sub,
+.mc-modal-note,
 .mc-modal-foot {
   -webkit-font-smoothing: antialiased;
 }
@@ -1856,6 +1857,14 @@ button.mc-row[aria-pressed="true"] {
   color: var(--mc-ink-2);
 }
 
+.mc-modal-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--mc-ink-2);
+  text-wrap: pretty;
+}
+
 .mc-modal-list {
   max-height: 280px;
   overflow-y: auto;
@@ -1930,7 +1939,7 @@ button.mc-row[aria-pressed="true"] {
   margin-top: 56px;
 }
 
-/* Launcher placeholder plate */
+/* Launcher plate */
 .dl-launcher {
   display: flex;
   align-items: center;
@@ -1948,7 +1957,7 @@ button.mc-row[aria-pressed="true"] {
 }
 
 .dl-launcher-copy {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -1969,16 +1978,49 @@ button.mc-row[aria-pressed="true"] {
   font-size: 13.5px;
   line-height: 1.45;
   color: #a0a09a;
+  text-wrap: pretty;
 }
 
 .dl-launcher-btn {
   flex-shrink: 0;
 }
 
-.dl-launcher-btn:disabled:hover {
-  background: var(--mc-grain), var(--mc-btn);
-  border-color: var(--mc-outline);
-  color: var(--mc-ink);
+.dl-launcher-meta {
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-launcher-links {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  flex-shrink: 0;
+}
+
+.dl-launcher-links .dl-text-link {
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.dl-launcher-note {
+  margin: 8px 2px 0;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #969690;
+  -webkit-font-smoothing: antialiased;
+}
+
+.dl-launcher-note code {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #e4e4df;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
 }
 
 /* CLI & Agent quickstart */
@@ -2273,6 +2315,11 @@ button.mc-row[aria-pressed="true"] {
   }
   .dl-launcher-btn {
     width: 100%;
+  }
+  .dl-launcher-foot {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
   .dl-ver-row {
     grid-template-columns: minmax(0, 1fr) auto;

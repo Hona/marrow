@@ -12,6 +12,16 @@ import {
 } from "../data/releaseData";
 import type { OsId } from "../data/siteData";
 import { highlightCode } from "../lib/highlight";
+import {
+  LAUNCHER_DOWNLOAD_BASE,
+  LAUNCHER_FEED_URL,
+  LAUNCHER_PLATFORMS,
+  LAUNCHER_RELEASES_URL,
+  detectDesktopOs,
+  formatLauncherMeta,
+  parseLauncherRelease,
+  type LauncherRelease,
+} from "../lib/launcherFeed";
 import { Link } from "../lib/router";
 
 type QuickTab = "cli" | "agent";
@@ -67,20 +77,40 @@ function moveIdx(key: string, idx: number, len: number): number | null {
 export function DownloadPage() {
   const uid = useId();
   const [tab, setTab] = useState<QuickTab>("cli");
-  const [os, setOs] = useState<OsId>("win");
+  const [launcherOs, setLauncherOs] = useState<OsId>("win");
+  const [cliOs, setCliOs] = useState<OsId>("win");
   const [agentSub, setAgentSub] = useState<AgentSub>("prompt");
+  const [launcherRelease, setLauncherRelease] = useState<LauncherRelease | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const subRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
-    const ua = navigator.userAgent.toLowerCase();
-    if (ua.includes("mac")) setOs("mac");
-    else if (ua.includes("linux")) setOs("linux");
-    else setOs("win");
+    const detected = detectDesktopOs(navigator.userAgent, navigator.maxTouchPoints);
+    setLauncherOs(detected);
+    setCliOs(detected);
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(LAUNCHER_FEED_URL, { signal: controller.signal, credentials: "omit" })
+      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
+      .then((data) => {
+        if (controller.signal.aborted || data === null) return;
+        const parsed = parseLauncherRelease(data);
+        if (parsed) setLauncherRelease(parsed);
+      })
+      .catch(() => {
+        // Keep fallback text silently when offline or unavailable.
+      });
+    return () => controller.abort();
+  }, []);
+
+  const activeLauncher = LAUNCHER_PLATFORMS.find((p) => p.os === launcherOs) ?? LAUNCHER_PLATFORMS[0];
+  const otherLaunchers = LAUNCHER_PLATFORMS.filter((p) => p.os !== activeLauncher.os);
+  const launcherMeta = formatLauncherMeta(launcherRelease, activeLauncher.target);
+
   const mc = LATEST_STABLE?.mc ?? RUNTIME_MC;
-  const cmd = useMemo(() => quickCmd(tab, os, agentSub, mc), [tab, os, agentSub, mc]);
+  const cmd = useMemo(() => quickCmd(tab, cliOs, agentSub, mc), [tab, cliOs, agentSub, mc]);
   const cmdHtml = useMemo(() => {
     if (tab === "agent" && agentSub === "prompt") return null;
     if (tab === "agent" && agentSub === "mcp") return highlightCode(cmd, "json");
@@ -101,7 +131,7 @@ export function DownloadPage() {
     if (next === null) return;
     e.preventDefault();
     if (tab === "agent") setAgentSub(AGENT_OPTIONS[next].id);
-    else setOs(OS_OPTIONS[next].id);
+    else setCliOs(OS_OPTIONS[next].id);
     subRefs.current[next]?.focus();
   };
 
@@ -113,20 +143,56 @@ export function DownloadPage() {
           <p className="cat-sub">For Minecraft {mc} only</p>
         </header>
 
-        {/* Launcher placeholder */}
-        <section className="mc-panel dl-launcher" aria-labelledby={`${uid}-launcher-h`}>
-          <div className="mc-well dl-launcher-slot" aria-hidden="true">
-            <LogoMark size={26} />
+        {/* Marrow Launcher */}
+        <section aria-labelledby={`${uid}-launcher-h`}>
+          <div className="mc-panel dl-launcher">
+            <div className="mc-well dl-launcher-slot" aria-hidden="true">
+              <LogoMark size={26} />
+            </div>
+            <div className="dl-launcher-copy">
+              <h2 id={`${uid}-launcher-h`} className="dl-launcher-title">
+                Marrow Launcher
+              </h2>
+              <p className="dl-launcher-desc">Desktop app for mods, packs, and shaders. Updates itself.</p>
+            </div>
+            <a
+              className="mc-btn mc-btn-primary mc-btn-sm dl-launcher-btn"
+              href={`${LAUNCHER_DOWNLOAD_BASE}/${activeLauncher.target}`}
+            >
+              {activeLauncher.cta}
+            </a>
           </div>
-          <div className="dl-launcher-copy">
-            <h2 id={`${uid}-launcher-h`} className="dl-launcher-title">
-              Marrow Launcher
-            </h2>
-            <p className="dl-launcher-desc">Desktop app for mods, packs, and shaders.</p>
+          <div className="dl-qs-foot dl-launcher-foot">
+            <span className="dl-qs-note dl-launcher-meta">{launcherMeta}</span>
+            <span className="dl-launcher-links">
+              {otherLaunchers.map((p) => (
+                <a
+                  key={p.target}
+                  className="dl-text-link"
+                  href={`${LAUNCHER_DOWNLOAD_BASE}/${p.target}`}
+                  aria-label={p.ariaLabel}
+                  title={p.title}
+                >
+                  {p.label}
+                </a>
+              ))}
+              <a
+                className="dl-text-link"
+                href={LAUNCHER_RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Marrow Launcher releases on GitHub"
+              >
+                Releases
+              </a>
+            </span>
           </div>
-          <button type="button" className="mc-btn mc-btn-sm dl-launcher-btn" disabled>
-            Coming soon
-          </button>
+          {launcherOs === "mac" ? (
+            <p className="dl-launcher-note">
+              macOS 15+, Apple Silicon (.app.zip). Unsigned preview: open via Privacy &amp; Security, or run:{" "}
+              <code>xattr -dr com.apple.quarantine /Applications/Marrow.app</code>
+            </p>
+          ) : null}
         </section>
 
         {/* CLI & Agent quickstart */}
@@ -171,7 +237,7 @@ export function DownloadPage() {
                   aria-label={tab === "agent" ? "Agent format" : "Operating system"}
                 >
                   {subItems.map((opt, idx) => {
-                    const selected = tab === "agent" ? agentSub === opt.id : os === opt.id;
+                    const selected = tab === "agent" ? agentSub === opt.id : cliOs === opt.id;
                     return (
                       <button
                         key={opt.id}
@@ -186,7 +252,7 @@ export function DownloadPage() {
                         data-active={selected || undefined}
                         onClick={() => {
                           if (tab === "agent") setAgentSub(opt.id as AgentSub);
-                          else setOs(opt.id as OsId);
+                          else setCliOs(opt.id as OsId);
                         }}
                         onKeyDown={(e) => onSubKey(e, idx)}
                       >

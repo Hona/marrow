@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { emptySubscribe, isMacDesktop } from "../lib/launcherFeed";
 import { Link } from "../lib/router";
 import { MOD_BY_ID, SHADER_BY_ID, SIGNATURE_SHADER_BY_ID } from "../data/catalogData";
 import { lookupOwn } from "../lib/sharedPack";
 import { PxCheck, PxClose, PxCopy } from "./PixelIcons";
+
+const getServerIsMac = () => false;
 
 export interface InstallTarget {
   kind: "mod" | "pack" | "shader";
@@ -24,6 +27,7 @@ export function InstallModal({
 }) {
   const [launched, setLaunched] = useState(false);
   const [copied, setCopied] = useState(false);
+  const isMac = useSyncExternalStore(emptySubscribe, isMacDesktop, getServerIsMac);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -44,13 +48,30 @@ export function InstallModal({
   };
 
   const isPack = target.kind === "pack";
-  const subtitle = launched
-    ? "Your browser should ask to open Marrow. Confirm inside the launcher."
-    : target.subtitle
-      ? target.subtitle
-      : target.kind === "shader"
-      ? "Adds to your shared Bloodstream library for every pack."
-      : "Run the CLI command below to install for Minecraft 26.4.1 (PrismLauncher). Standalone launcher coming soon.";
+  const isSharedPack =
+    target.deepLink === "marrow://install/shared" || target.deepLink.startsWith("marrow://install/shared?");
+  const isShaderLook =
+    target.deepLink === "marrow://install/shader-look" ||
+    target.deepLink.startsWith("marrow://install/shader-look?");
+  const launcherNote = isShaderLook
+    ? "Shared shader settings cannot be imported into Marrow Launcher yet. Install Bloodstream below and copy the settings from the page."
+    : isMac
+      ? isSharedPack
+        ? "On macOS, copy and paste this page link into Marrow Launcher, or run the CLI command below (installs mods and look shaders)."
+        : "On macOS, add it from Browse inside Marrow Launcher, or run the CLI command below."
+      : null;
+  const subtitle =
+    launched && launcherNote === null
+      ? "Your browser should ask to open Marrow. Confirm inside the launcher."
+      : target.subtitle
+        ? target.subtitle
+        : isShaderLook
+          ? "Custom Bloodstream Look for Minecraft 26.4.1."
+          : target.kind === "shader"
+            ? "Adds to your shared Bloodstream library for every pack."
+            : isMac
+              ? "For Minecraft 26.4.1 (Marrow Launcher or PrismLauncher)."
+              : "Open in Marrow Launcher, or run the CLI command below for Minecraft 26.4.1 (PrismLauncher).";
 
   return (
     <div
@@ -111,13 +132,17 @@ export function InstallModal({
           </div>
         )}
 
-        <a
-          href={target.deepLink}
-          className="mc-btn mc-btn-primary"
-          onClick={() => setLaunched(true)}
-        >
-          {launched ? "Open Marrow again" : "Open in Marrow (preview)"}
-        </a>
+        {launcherNote !== null ? (
+          <p className="mc-modal-note">{launcherNote}</p>
+        ) : (
+          <a
+            href={target.deepLink}
+            className="mc-btn mc-btn-primary"
+            onClick={() => setLaunched(true)}
+          >
+            {launched ? "Open Marrow again" : "Open in Marrow"}
+          </a>
+        )}
 
         <div className="mc-cmd-slot">
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
