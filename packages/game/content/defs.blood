@@ -190,12 +190,18 @@ pub const BLOCK_BASE_SKULL: u8 = 16u8
 pub const BLOCK_BASE_WALL_SKULL: u8 = 17u8
 /// `MBLB` block-base kind: vanilla `FlowerPotBlock` (`of` holds the potted plant block ID, registered in `POTTED_BY_CONTENT`).
 pub const BLOCK_BASE_FLOWER_POT: u8 = 18u8
+/// `MBLB` block-base kind: vanilla `ColoredFallingBlock` (`FallingBlock`, optional 24-bit `0x00RRGGBB` dust color in `of_off`).
+pub const BLOCK_BASE_FALLING: u8 = 19u8
 /// Highest valid `MBLB` block-base kind ID.
-pub const BLOCK_BASE_MAX: u8 = 18u8
+pub const BLOCK_BASE_MAX: u8 = 19u8
 /// Sentinel `default_text_color` keeping vanilla's default black sign text.
 pub const SIGN_COLOR_DEFAULT: u8 = 0xFFu8
 /// `MBLB` `param` byte (offset `+6`) bit indicating an explicit `DyeColor` ID (`0..=15`) in the low nibble.
 pub const BLOCK_BASE_SIGN_COLOR_SET: u8 = 0x80u8
+/// `MBLB` `param` byte (offset `+6`) bit on `BLOCK_BASE_FALLING` indicating an explicit 24-bit `0x00RRGGBB` dust color at offset `+8`.
+pub const BLOCK_BASE_FALLING_DUST_COLOR_SET: u8 = 0x01u8
+/// Maximum valid 24-bit RGB dust color for `BlockBase.Falling` (`0x00FFFFFF`).
+pub const BLOCK_BASE_DUST_COLOR_MAX: u32 = 0x00FF_FFFFu32
 
 /// `MBLB` block-base flag: omit this block from synthesized default `minecraft:*` tags for its kind.
 pub const BLOCK_BASE_FLAG_NO_DEFAULT_TAGS: u8 = 1u8 << 0u8
@@ -730,6 +736,13 @@ pub enum BlockBase {
         /// Potted plant block identifier (`"ns:path"`), in this pack or `minecraft:`.
         of: str
     }
+    /// Vanilla gravity-affected `ColoredFallingBlock` (`FallingBlock`) with vanilla 2-tick fall delay, landing, and item drops.
+    ///
+    /// When `dust_color_rgb` is `.None`, falling-dust particles use the block's resolved `MapColor` (matching vanilla `ConcretePowderBlock`).
+    Falling {
+        /// Optional 24-bit RGB falling-dust particle color (`0x000000..=0x00FFFFFF`), or `.None` to use `MapColor`.
+        dust_color_rgb: Option<u32>
+    }
 }
 
 /// Constructs a `BlockBase.Stairs` referencing `of` (`"ns:path"`).
@@ -776,6 +789,14 @@ pub fn BlockBase.wall_skull(of: str) -> BlockBase { .WallSkull { of: of.clone() 
 /// Constructs a `BlockBase.FlowerPot` holding plant block ID `of` (`"ns:path"`).
 pub fn BlockBase.flower_pot(of: str) -> BlockBase { .FlowerPot { of: of.clone() } }
 
+/// Constructs a `BlockBase.Falling` whose falling-dust particles use the block's resolved `MapColor`.
+pub fn BlockBase.falling() -> BlockBase { .Falling { dust_color_rgb: .None } }
+
+/// Constructs a `BlockBase.Falling` with an explicit 24-bit RGB falling-dust particle color (`0x000000..=0x00FFFFFF`).
+pub fn BlockBase.falling_colored(dust_color_rgb: u32) -> BlockBase {
+    .Falling { dust_color_rgb: .Some(dust_color_rgb) }
+}
+
 /// Returns the canonical `MBLB` wire kind byte (`BLOCK_BASE_*`) for `base`.
 pub fn BlockBase.kind(base: BlockBase) -> u8 {
     match base {
@@ -798,6 +819,7 @@ pub fn BlockBase.kind(base: BlockBase) -> u8 {
         .Skull => BLOCK_BASE_SKULL,
         .WallSkull { .. } => BLOCK_BASE_WALL_SKULL,
         .FlowerPot { .. } => BLOCK_BASE_FLOWER_POT,
+        .Falling { .. } => BLOCK_BASE_FALLING,
     }
 }
 
@@ -815,7 +837,7 @@ pub fn BlockBase.of_id(base: BlockBase) -> str {
     }
 }
 
-/// Returns the encoded `MBLB` `param` byte (offset `+6`) for `base` (default sign text color, else `0`).
+/// Returns the encoded `MBLB` `param` byte (offset `+6`) for `base` (sign text color or falling dust-color flag, else `0`).
 pub fn BlockBase.param(base: BlockBase) -> u8 {
     match base {
         .StandingSign { default_text_color, .. } => {
@@ -828,7 +850,19 @@ pub fn BlockBase.param(base: BlockBase) -> u8 {
             else if default_text_color <= 15u8 { BLOCK_BASE_SIGN_COLOR_SET | default_text_color }
             else { 0xFFu8 }
         },
+        .Falling { dust_color_rgb } => {
+            if dust_color_rgb.is_some() { BLOCK_BASE_FALLING_DUST_COLOR_SET }
+            else { 0u8 }
+        },
         _ => 0u8,
+    }
+}
+
+/// Returns the explicit 24-bit RGB falling-dust color for `BlockBase.Falling`, or `.None` otherwise.
+pub fn BlockBase.dust_color_rgb(base: BlockBase) -> Option<u32> {
+    match base {
+        .Falling { dust_color_rgb } => dust_color_rgb,
+        _ => .None,
     }
 }
 
@@ -857,6 +891,9 @@ pub fn block_base_param_valid(kind: u8, param: u8, rsv_hi: u8) -> bool {
     if rsv_hi != 0u8 { return false }
     if kind == BLOCK_BASE_STANDING_SIGN || kind == BLOCK_BASE_CEILING_HANGING_SIGN {
         return param == 0u8 || (param >= BLOCK_BASE_SIGN_COLOR_SET && param <= (BLOCK_BASE_SIGN_COLOR_SET | 0x0Fu8))
+    }
+    if kind == BLOCK_BASE_FALLING {
+        return param == 0u8 || param == BLOCK_BASE_FALLING_DUST_COLOR_SET
     }
     param == 0u8
 }
@@ -918,11 +955,11 @@ pub struct BlockBaseEntry {
     pub kind: u8
     /// Behaviour flags (`BLOCK_BASE_FLAG_*`).
     pub flags: u8
-    /// Kind-specific parameter byte (`0x80 | dye_id` for sign default text color, `0` otherwise).
+    /// Kind-specific parameter byte (`0x80 | dye_id` for sign text color, `BLOCK_BASE_FALLING_DUST_COLOR_SET` for falling dust color, `0` otherwise).
     pub param: u8
-    /// Byte offset of the `of` / `wood_type` `"ns:path"` identifier in the string pool (`0` otherwise).
+    /// Byte offset of the `of` / `wood_type` `"ns:path"` identifier in the string pool, or 24-bit `0x00RRGGBB` dust color for `BLOCK_BASE_FALLING` when `BLOCK_BASE_FALLING_DUST_COLOR_SET` is set (`0` otherwise).
     pub of_off: u32
-    /// Byte length of the `of` / `wood_type` `"ns:path"` identifier in the string pool (`0` otherwise).
+    /// Byte length of the `of` / `wood_type` `"ns:path"` identifier in the string pool (`0` otherwise, including `BLOCK_BASE_FALLING`).
     pub of_len: u32
 }
 
@@ -931,10 +968,21 @@ pub fn BlockBaseEntry.no_default_tags(entry: BlockBaseEntry) -> bool {
     (entry.flags & BLOCK_BASE_FLAG_NO_DEFAULT_TAGS) != 0u8
 }
 
-/// Returns the explicit default sign text `DyeColor` ID (`0..=15`), or `.None` for default black.
+/// Returns the explicit default sign text `DyeColor` ID (`0..=15`), or `.None` for default black or non-sign kinds.
 pub fn BlockBaseEntry.default_text_color(entry: BlockBaseEntry) -> Option<u8> {
-    if (entry.param & BLOCK_BASE_SIGN_COLOR_SET) != 0u8 {
+    if (entry.kind == BLOCK_BASE_STANDING_SIGN || entry.kind == BLOCK_BASE_CEILING_HANGING_SIGN)
+        && (entry.param & BLOCK_BASE_SIGN_COLOR_SET) != 0u8
+    {
         .Some(entry.param & 0x0Fu8)
+    } else {
+        .None
+    }
+}
+
+/// Returns the explicit 24-bit `0x00RRGGBB` falling-dust color for `BLOCK_BASE_FALLING`, or `.None` when using `MapColor` (or for other kinds).
+pub fn BlockBaseEntry.dust_color_rgb(entry: BlockBaseEntry) -> Option<u32> {
+    if entry.kind == BLOCK_BASE_FALLING && (entry.param & BLOCK_BASE_FALLING_DUST_COLOR_SET) != 0u8 {
+        .Some(entry.of_off)
     } else {
         .None
     }

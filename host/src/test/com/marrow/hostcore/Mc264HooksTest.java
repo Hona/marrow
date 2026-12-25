@@ -406,6 +406,7 @@ public final class Mc264HooksTest {
 
         // Reject unknown kind, kind 0, unknown flag, non-zero reserved, bad version, unsorted, stateBits, bad stairs `of`.
         expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 99, 0, 0, -1 } }, new String[0], 1), "unknown kind");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, McntDefs.BLOCK_BASE_MAX + 1, 0, 0, -1 } }, new String[0], 1), "kind MAX+1");
         expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 0, 0, 0, -1 } }, new String[0], 1), "kind NONE in MBLB");
         expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 2, 0x40, 0, -1 } }, new String[0], 1), "unknown flag");
         expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 2, 0, 1, -1 } }, new String[0], 1), "non-zero reserved");

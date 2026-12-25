@@ -135,6 +135,8 @@ public final class Mc264PillarHPr3Test {
         check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_SKULL, false), "skull base always collides");
         check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_PILLAR, true)
             && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_PILLAR, false), "pillar base follows props collision");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_FALLING, true)
+            && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_FALLING, false), "falling base follows props collision");
     }
 
     private static void testFluidAndMflxParse() {

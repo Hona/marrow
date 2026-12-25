@@ -78,6 +78,7 @@ priv struct BlockBaseStaged {
     pub flags: u8
     pub param: u8
     pub of_sid: u32
+    pub data_u32: u32
 }
 
 @derive(Copy, Eq)
@@ -720,7 +721,7 @@ pub fn ContentPackBuilder.set_block_state_props(
     false
 }
 
-priv fn stage_block_base_param(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, param: u8, of_id: str) {
+priv fn stage_block_base_param(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, param: u8, of_id: str, data_u32: u32) {
     let of_sid: u32 = if of_id.len() > 0u64 {
         intern_string(mut b.pool_strs, mut b.pool_map, of_id)
     } else {
@@ -732,11 +733,12 @@ priv fn stage_block_base_param(mut b: ContentPackBuilder, seq: u64, kind: u8, fl
         flags: flags
         param: param
         of_sid: of_sid
+        data_u32: data_u32
     })
 }
 
 priv fn stage_block_base(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, of_id: str) {
-    stage_block_base_param(mut b, seq, kind, flags, 0u8, of_id)
+    stage_block_base_param(mut b, seq, kind, flags, 0u8, of_id, 0u32)
 }
 
 /// Adds a `BlockDef` paired with a vanilla `BlockBase` (with default `minecraft:*` tags enabled).
@@ -767,8 +769,9 @@ pub fn ContentPackBuilder.add_block_with_base_flags(
     let kind: u8 = BlockBase.kind(base)
     let param: u8 = BlockBase.param(base)
     let of_id: str = BlockBase.of_id(base)
-    if kind != BLOCK_BASE_NONE || base_flags != 0u8 || param != 0u8 || of_id.len() > 0u64 {
-        stage_block_base_param(mut b, seq, kind, base_flags, param, of_id)
+    let data_u32: u32 = BlockBase.dust_color_rgb(base).unwrap_or(0u32)
+    if kind != BLOCK_BASE_NONE || base_flags != 0u8 || param != 0u8 || of_id.len() > 0u64 || data_u32 != 0u32 {
+        stage_block_base_param(mut b, seq, kind, base_flags, param, of_id, data_u32)
     }
 }
 
@@ -847,8 +850,9 @@ pub fn ContentPackBuilder.set_block_base_flags(
     let kind: u8 = BlockBase.kind(base)
     let param: u8 = BlockBase.param(base)
     let of_id: str = BlockBase.of_id(base)
+    let data_u32: u32 = BlockBase.dust_color_rgb(base).unwrap_or(0u32)
     if find_latest_block_seq(b, ns, path) is .Some(seq) {
-        stage_block_base_param(mut b, seq, kind, base_flags, param, of_id)
+        stage_block_base_param(mut b, seq, kind, base_flags, param, of_id, data_u32)
         return true
     }
     false
@@ -2611,7 +2615,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             if slot > 0u64 {
                 let st: BlockBaseStaged = b.block_bases[slot - 1u64]
                 if st.kind == BLOCK_BASE_NONE {
-                    if st.flags != 0u8 || st.param != 0u8 || st.of_sid != EMPTY_STR_ID {
+                    if st.flags != 0u8 || st.param != 0u8 || st.of_sid != EMPTY_STR_ID || st.data_u32 != 0u32 {
                         return .Err(.InvalidBlockBase)
                     }
                 } else {
@@ -2626,8 +2630,10 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                     } else {
                         StrSpan { off: 0u32, len: 0u32 }
                     }
+                    let rec_off: u32 = of_sp.off
+                    let rec_len: u32 = of_sp.len
                     if block_base_uses_of(st.kind) {
-                        if of_sp.len == 0u32 {
+                        if st.data_u32 != 0u32 || of_sp.len == 0u32 {
                             return .Err(.InvalidBlockBase)
                         }
                         let of_s: [u8] = pool_view[of_sp.off.to_u64()..of_sp.off.to_u64() + of_sp.len.to_u64()]
@@ -2641,7 +2647,20 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                                 return .Err(.InvalidBlockBase)
                             }
                         }
-                    } else if st.of_sid != EMPTY_STR_ID {
+                    } else if st.kind == BLOCK_BASE_FALLING {
+                        if st.of_sid != EMPTY_STR_ID {
+                            return .Err(.InvalidBlockBase)
+                        }
+                        if st.param == BLOCK_BASE_FALLING_DUST_COLOR_SET {
+                            if st.data_u32 > BLOCK_BASE_DUST_COLOR_MAX {
+                                return .Err(.InvalidBlockBase)
+                            }
+                            rec_off = st.data_u32
+                        } else if st.data_u32 != 0u32 {
+                            return .Err(.InvalidBlockBase)
+                        }
+                        rec_len = 0u32
+                    } else if st.of_sid != EMPTY_STR_ID || st.data_u32 != 0u32 {
                         return .Err(.InvalidBlockBase)
                     }
                     kind_by_idx[bi] = st.kind
@@ -2650,8 +2669,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                         kind: st.kind
                         flags: st.flags
                         param: st.param
-                        of_off: of_sp.off
-                        of_len: of_sp.len
+                        of_off: rec_off
+                        of_len: rec_len
                     })
                 }
             }
@@ -4617,6 +4636,17 @@ priv fn validate_mblb_body(
             let no: u64 = wire.get_u32_le(raw, blk_at + 8u64).to_u64()
             let nl: u64 = wire.get_u32_le(raw, blk_at + 12u64).to_u64()
             if block_base_refs_block(kind) && std.bytes.eq(of_s, raw[po + no..po + no + nl]) {
+                return .Err(.InvalidBlockBase)
+            }
+        } else if kind == BLOCK_BASE_FALLING {
+            if of_len != 0u64 {
+                return .Err(.InvalidBlockBase)
+            }
+            if param == BLOCK_BASE_FALLING_DUST_COLOR_SET {
+                if of_off > BLOCK_BASE_DUST_COLOR_MAX.to_u64() {
+                    return .Err(.InvalidBlockBase)
+                }
+            } else if of_off != 0u64 {
                 return .Err(.InvalidBlockBase)
             }
         } else if of_off != 0u64 || of_len != 0u64 {

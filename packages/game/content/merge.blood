@@ -64,7 +64,8 @@ priv fn copy_block(
         } else {
             ""
         }
-        stage_block_base_param(mut b, seq, be.kind, be.flags, be.param, of_id)
+        let data_u32: u32 = if be.kind == BLOCK_BASE_FALLING { be.of_off } else { 0u32 }
+        stage_block_base_param(mut b, seq, be.kind, be.flags, be.param, of_id, data_u32)
     }
     if view.block_extras(raw, block_idx) is .Some(ex) {
         let tag_id: str = if ex.support_tag_len > 0u32 {
