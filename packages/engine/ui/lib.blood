@@ -6286,12 +6286,53 @@ priv fn item_view_dur01(stack: marrow.ItemView) -> f32 {
 /// Renders a cached item, block, or fluid icon with durability, count, and cooldown
 /// overlays (without a slot frame) and records a `marrow.UiRole.Slot` node.
 pub fn item(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) {
+    item_impl(mut ctx, id, stack, r, COLOR_WHITE, 0u8)
+}
+
+/// Renders a cached item, block, or fluid icon inside `r` with a canonical `0xRRGGBBAA`
+/// `tint_rgba` and `marrow.UI_ITEM_FLAG_*` flags (`EXACT_SIZE`, `NO_DECORATIONS`, `NO_POP`),
+/// and records a `marrow.UiRole.Slot` node.
+///
+/// `UI_ITEM_FLAG_EXACT_SIZE` scales the icon and any enabled decorations to the pixel-snapped
+/// `r.w x r.h` rectangle instead of clamping `>= 18x18` rects to a centered `16x16` icon.
+/// `UI_ITEM_FLAG_NO_DECORATIONS` omits the durability bar, stack count badge, and cooldown
+/// overlay. `UI_ITEM_FLAG_NO_POP` is accepted as a no-op because `UiContext` never applies the
+/// inventory pickup `popTime` squeeze animation. `tint_rgba` tints the item icon only, matching
+/// `MHP1`. Emits nothing and records no node when `flags` has unknown bits, `tint_rgba` alpha
+/// is zero, or `r` is non-finite or non-positive.
+pub fn item_ex(
+    mut ctx: UiContext,
+    id: str,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    tint_rgba: u32,
+    flags: u8,
+) {
+    if (flags & (~marrow.UI_ITEM_FLAG_MASK)) != 0u8
+        || (tint_rgba & 0xFFu32) == 0u32
+        || !is_valid_rect(r)
+    {
+        return
+    }
+    item_impl(mut ctx, id, stack, r, tint_rgba, flags)
+}
+
+priv fn item_impl(
+    mut ctx: UiContext,
+    id: str,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    tint_rgba: u32,
+    flags: u8,
+) {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let key: u64 = item_view_key(stack)
     let amt: i64 = item_view_amount(stack)
+    let exact_size: bool = (flags & marrow.UI_ITEM_FLAG_EXACT_SIZE) != 0u8
+    let draw_deco: bool = (flags & marrow.UI_ITEM_FLAG_NO_DECORATIONS) == 0u8
     if key != 0u64 && sr.w > 0.0f32 && sr.h > 0.0f32 {
-        let icon_r: marrow.Rect = if sr.w >= 18.0f32 && sr.h >= 18.0f32 {
+        let icon_r: marrow.Rect = if !exact_size && sr.w >= 18.0f32 && sr.h >= 18.0f32 {
             marrow.Rect {
                 x: snap_px(sr.x + std.f32.floor((sr.w - 16.0f32) * 0.5f32))
                 y: snap_px(sr.y + std.f32.floor((sr.h - 16.0f32) * 0.5f32))
@@ -6301,7 +6342,19 @@ pub fn item(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect)
         } else {
             sr
         }
-        draw_item_contents_ex(mut ctx, key, amt, item_view_dur01(stack), stack.cooldown01, sr, icon_r, stack.glint)
+        draw_item_contents_ex(
+            mut ctx,
+            key,
+            amt,
+            item_view_dur01(stack),
+            stack.cooldown01,
+            sr,
+            icon_r,
+            stack.glint,
+            tint_rgba,
+            draw_deco,
+            exact_size,
+        )
     }
     record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, amt.to_f32(), false, false, sr)
 }

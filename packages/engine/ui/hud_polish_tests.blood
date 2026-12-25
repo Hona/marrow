@@ -118,3 +118,198 @@ test "text_field_select_all_on_focus_replaces_existing_value" {
     let ev3: TextFieldEvent = draw_text_field_opts(mut ctx, "xoff", r, "", 16u32, false, false, true)
     assert ev3.changed && ev3.text == "123"
 }
+
+test "item_ex_honors_exact_size_tint_flags_clip_and_validation" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    register_item_icon_uv_layer(mut ctx, 0xBEEFu64, 0u8, 0u16, 0u16, 1024u16, 1024u16)
+
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.id = "minecraft:diamond_pickaxe"
+    iv.key = 0xBEEFu64
+    iv.count = 5u32
+    iv.damage = 50u32
+    iv.max_damage = 100u32
+    iv.cooldown01 = 0.5f32
+    iv.glint = true
+
+    // 1. EXACT_SIZE | NO_DECORATIONS | NO_POP on 32x32 with translucent tint emits only the scaled, tinted icon.
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let all_fl: u8 = marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS | marrow.UI_ITEM_FLAG_NO_POP
+    item_ex(mut ctx, "prev32", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32), 0x4080_C080u32, all_fl)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 1u32
+    let r1: [u8] = ctx.inst_bytes_48.view_of()
+    assert r1[31u64] == FLAG_ITEM_TEX
+    assert wire.get_f32_le(r1, 0u64) == 10.0f32
+    assert wire.get_f32_le(r1, 4u64) == 20.0f32
+    assert wire.get_f32_le(r1, 8u64) == 32.0f32
+    assert wire.get_f32_le(r1, 12u64) == 32.0f32
+    assert wire.get_u32_le(r1, 24u64) == pack_rgba_le(0x4080_C080u32)
+    assert r1[24u64] == 0x40u8 && r1[25u64] == 0x80u8 && r1[26u64] == 0xC0u8 && r1[27u64] == 0x80u8
+    assert wire.get_u32_le(r1, 32u64) == pack_rgba_le(COLOR_ITEM_GLINT)
+    assert ctx.nodes.len() == 1u64
+    assert ctx.nodes[0u64].role is .Slot
+    assert ctx.nodes[0u64].bounds.w == 32.0f32 && ctx.nodes[0u64].bounds.h == 32.0f32
+
+    // 2. Non-square EXACT_SIZE (32x24) matches MHP1 exact r.w x r.h scaling.
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    item_ex(mut ctx, "prev_ns", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 24.0f32), 0xFFFF_FFFFu32, marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 1u32
+    let r2: [u8] = ctx.inst_bytes_48.view_of()
+    assert wire.get_f32_le(r2, 8u64) == 32.0f32 && wire.get_f32_le(r2, 12u64) == 24.0f32
+
+    // 3. EXACT_SIZE with decorations enabled on 32x32 scales decorations 2x, keeps them untinted, and honors push_clip.
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ci: u8 = push_clip(mut ctx, marrow.rect(12.0f32, 24.0f32, 20.0f32, 16.0f32))
+    item_ex(mut ctx, "prev_deco", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32), 0xFF00_0080u32, marrow.UI_ITEM_FLAG_EXACT_SIZE)
+    pop_clip(mut ctx)
+    assemble_layers_48(mut ctx)
+    let r3: [u8] = ctx.inst_bytes_48.view_of()
+    let n3: u64 = ctx.inst_count_48.to_u64()
+    assert n3 >= 5u64
+    let seen_icon: bool = false
+    let seen_dur_bg: bool = false
+    let seen_dur_fg: bool = false
+    let seen_glyph_fg: bool = false
+    let seen_glyph_sh: bool = false
+    let seen_cd: bool = false
+    let i3: u64 = 0u64
+    while i3 < n3 {
+        let base: u64 = i3 * UI_INSTANCE_48_BYTES
+        let fl: u8 = r3[base + 31u64]
+        let col: u32 = unpack_rgba_le(wire.get_u32_le(r3, base + 24u64))
+        let qx: f32 = wire.get_f32_le(r3, base)
+        let qy: f32 = wire.get_f32_le(r3, base + 4u64)
+        let qw: f32 = wire.get_f32_le(r3, base + 8u64)
+        let qh: f32 = wire.get_f32_le(r3, base + 12u64)
+        // Every emitted quad must carry the active inline scissor (12, 24, 32, 40).
+        assert wire.get_u16_le(r3, base + 40u64) == 12u16
+        assert wire.get_u16_le(r3, base + 42u64) == 24u16
+        assert wire.get_u16_le(r3, base + 44u64) == 32u16
+        assert wire.get_u16_le(r3, base + 46u64) == 40u16
+        if fl == FLAG_ITEM_TEX {
+            assert qx == 10.0f32 && qy == 20.0f32 && qw == 32.0f32 && qh == 32.0f32
+            assert col == 0xFF00_0080u32
+            seen_icon = true
+        } else if fl == 0u8 && col == 0x0000_00FFu32 {
+            assert qx == 14.0f32 && qy == 46.0f32 && qw == 26.0f32 && qh == 4.0f32
+            seen_dur_bg = true
+        } else if fl == 0u8 && col == 0xFFFF_00FFu32 {
+            assert qx == 14.0f32 && qy == 46.0f32 && qw == 13.0f32 && qh == 2.0f32
+            seen_dur_fg = true
+        } else if fl == FLAG_GLYPH && col == 0xFFFF_FFFFu32 {
+            assert qy == 38.0f32 && qh == 16.0f32
+            seen_glyph_fg = true
+        } else if fl == FLAG_GLYPH && col == mc_shadow_color(0xFFFF_FFFFu32) {
+            assert qy == 40.0f32 && qh == 16.0f32
+            seen_glyph_sh = true
+        } else if fl == FLAG_COOLDOWN {
+            assert qx == 10.0f32 && qy == 20.0f32 && qw == 32.0f32 && qh == 32.0f32
+            assert col == 0xFFFF_FF80u32
+            seen_cd = true
+        }
+        i3 += 1u64
+    }
+    assert seen_icon && seen_dur_bg && seen_dur_fg && seen_glyph_fg && seen_glyph_sh && seen_cd
+
+    // 4. EXACT_SIZE at 16x16 matches ui.item byte-for-byte on UiInstance48.
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 240u64)
+    item(mut ctx, "i16", iv, marrow.rect(4.0f32, 6.0f32, 16.0f32, 16.0f32))
+    assemble_layers_48(mut ctx)
+    let base16: Vec<u8> = Vec.new<u8>()
+    let b16_v: [u8] = ctx.inst_bytes_48.view_of()
+    let k16: u64 = 0u64
+    while k16 < b16_v.len() { base16.push(b16_v[k16]); k16 += 1u64 }
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 240u64)
+    item_ex(mut ctx, "i16", iv, marrow.rect(4.0f32, 6.0f32, 16.0f32, 16.0f32), 0xFFFF_FFFFu32, marrow.UI_ITEM_FLAG_EXACT_SIZE)
+    assemble_layers_48(mut ctx)
+    let ex16_v: [u8] = ctx.inst_bytes_48.view_of()
+    assert ex16_v.len() == base16.len()
+    let m16: u64 = 0u64
+    while m16 < ex16_v.len() { assert ex16_v[m16] == base16[m16]; m16 += 1u64 }
+
+    // 5. Without EXACT_SIZE (flags = 0 or NO_POP), >= 18x18 clamps to centered 16x16 while keeping tint_rgba.
+    //    ui.item and ui.slot stay 16x16 and untinted.
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    item_ex(mut ctx, "c0", iv, marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32), 0x00FF_0080u32, marrow.UI_ITEM_FLAG_NO_DECORATIONS)
+    item_ex(mut ctx, "c1", iv, marrow.rect(10.0f32, 60.0f32, 18.0f32, 18.0f32), 0x0000_FFC0u32, marrow.UI_ITEM_FLAG_NO_DECORATIONS | marrow.UI_ITEM_FLAG_NO_POP)
+    let plain: marrow.ItemView = marrow.item_view_empty()
+    plain.key = 0xBEEFu64
+    plain.count = 1u32
+    item(mut ctx, "c2", plain, marrow.rect(10.0f32, 100.0f32, 32.0f32, 32.0f32))
+    let _sa: marrow.SlotAction = slot(mut ctx, "c3", plain, marrow.rect(60.0f32, 100.0f32, 18.0f32, 18.0f32))
+    assemble_layers_48(mut ctx)
+    let r5: [u8] = ctx.inst_bytes_48.view_of()
+    let icon_seen: u32 = 0u32
+    let i5: u64 = 0u64
+    while i5 < ctx.inst_count_48.to_u64() {
+        let base: u64 = i5 * UI_INSTANCE_48_BYTES
+        if r5[base + 31u64] == FLAG_ITEM_TEX {
+            let qx: f32 = wire.get_f32_le(r5, base)
+            let qy: f32 = wire.get_f32_le(r5, base + 4u64)
+            let qw: f32 = wire.get_f32_le(r5, base + 8u64)
+            let qh: f32 = wire.get_f32_le(r5, base + 12u64)
+            let col: u32 = unpack_rgba_le(wire.get_u32_le(r5, base + 24u64))
+            assert qw == 16.0f32 && qh == 16.0f32
+            if icon_seen == 0u32 {
+                assert qx == 18.0f32 && qy == 28.0f32 && col == 0x00FF_0080u32
+            } else if icon_seen == 1u32 {
+                assert qx == 11.0f32 && qy == 61.0f32 && col == 0x0000_FFC0u32
+            } else if icon_seen == 2u32 {
+                assert qx == 18.0f32 && qy == 108.0f32 && col == 0xFFFF_FFFFu32
+            } else if icon_seen == 3u32 {
+                assert qx == 61.0f32 && qy == 101.0f32 && col == 0xFFFF_FFFFu32
+            }
+            icon_seen += 1u32
+        }
+        i5 += 1u64
+    }
+    assert icon_seen == 4u32
+
+    // 6. Empty nested clip suppresses all item_ex quads.
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ca: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 10.0f32, 10.0f32))
+    let _cb: u8 = push_clip(mut ctx, marrow.rect(50.0f32, 50.0f32, 10.0f32, 10.0f32))
+    item_ex(mut ctx, "clipped", iv, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, marrow.UI_ITEM_FLAG_EXACT_SIZE)
+    pop_clip(mut ctx)
+    pop_clip(mut ctx)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 0u32
+
+    // 7. Validation rejects unknown flags, zero alpha, non-finite/overflowing rects, and non-positive rects.
+    let miss: marrow.ItemView = marrow.item_view_empty()
+    miss.key = 0xDEAD_0752u64
+    miss.count = 2u32
+    let nan: f32 = 0.0f32 / 0.0f32
+    let inf: f32 = 1.0f32 / 0.0f32
+    let ninf: f32 = -1.0f32 / 0.0f32
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    item_ex(mut ctx, "b0", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0x08u8)
+    item_ex(mut ctx, "b1", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0x80u8)
+    item_ex(mut ctx, "b2", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FF00u32, 0u8)
+    item_ex(mut ctx, "b3", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0x0000_0000u32, marrow.UI_ITEM_FLAG_EXACT_SIZE)
+    item_ex(mut ctx, "b4", miss, marrow.rect(nan, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b5", miss, marrow.rect(0.0f32, ninf, 32.0f32, 32.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b6", miss, marrow.rect(0.0f32, 0.0f32, inf, 32.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b7", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, nan), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b8", miss, marrow.rect(3.0e38f32, 0.0f32, 3.0e38f32, 32.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b9", miss, marrow.rect(0.0f32, 0.0f32, 0.0f32, 32.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b10", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, 0.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b11", miss, marrow.rect(0.0f32, 0.0f32, -4.0f32, 32.0f32), 0xFFFF_FFFFu32, 0u8)
+    item_ex(mut ctx, "b12", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, -16.0f32), 0xFFFF_FFFFu32, 0u8)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 0u32
+    assert ctx.nodes.len() == 0u64
+    assert ctx.missing_icons.len() == 0u64
+
+    // 8. Valid missing icon with NO_DECORATIONS queues the key once for baking without emitting quads.
+    item_ex(mut ctx, "m0", miss, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FF80u32, marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS)
+    item_ex(mut ctx, "m1", miss, marrow.rect(40.0f32, 0.0f32, 32.0f32, 32.0f32), 0xFFFF_FF80u32, marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 0u32
+    assert ctx.missing_icons.len() == 1u64 && ctx.missing_icons[0u64] == 0xDEAD_0752u64
+}
