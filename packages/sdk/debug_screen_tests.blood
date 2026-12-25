@@ -14,7 +14,10 @@ priv fn dbg_t_zero_alloc_codecs() -> bool {
     }
     let sb: [u8; 32] = [0u8; 32]
     if !encode_debug_overlay_state(mut sb, st) { return false }
-    decode_debug_overlay_state(sb) == .Some(st)
+    if decode_debug_overlay_state(sb) != .Some(st) { return false }
+    client_option_int_bounds(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some((0i32, 1i32))
+        && !client_option_int_is_writable(CLIENT_OPT_HIDE_LIGHTNING_FLASHES)
+        && client_option_int_is_writable(CLIENT_OPT_BIOME_BLEND_RADIUS)
 }
 
 priv fn dbg_t_push_u16_str(mut w: prim.ByteWriter, s: str) {
@@ -34,7 +37,16 @@ test "debug_screen_codecs_keys_and_sim_host" {
     assert client_option_int_bounds(CLIENT_OPT_SIMULATION_DISTANCE) == .Some((5i32, 32i32))
     assert client_option_int_bounds(CLIENT_OPT_PARTICLES) == .Some((0i32, 2i32))
     assert client_option_int_bounds(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some((0i32, 7i32))
+    assert CLIENT_OPT_HIDE_LIGHTNING_FLASHES == 5u32
+    assert client_option_int_bounds(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some((0i32, 1i32))
     assert client_option_int_bounds(99u32) is .None
+    assert client_option_int_is_writable(CLIENT_OPT_RENDER_DISTANCE)
+    assert client_option_int_is_writable(CLIENT_OPT_SIMULATION_DISTANCE)
+    assert client_option_int_is_writable(CLIENT_OPT_PARTICLES)
+    assert client_option_int_is_writable(CLIENT_OPT_BIOME_BLEND_RADIUS)
+    assert !client_option_int_is_writable(CLIENT_OPT_HIDE_LIGHTNING_FLASHES)
+    assert !client_option_int_is_writable(0u32)
+    assert !client_option_int_is_writable(99u32)
 
     // Build and decode MDE1.
     let ew: prim.ByteWriter = prim.ByteWriter.with_capacity(128u64)
@@ -139,6 +151,21 @@ test "debug_screen_codecs_keys_and_sim_host" {
         assert Ui.client_option_int_get(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(2i32)
         assert Ui.client_option_int_set(CLIENT_OPT_BIOME_BLEND_RADIUS, 12i32)
         assert Ui.client_option_int_get(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(7i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+        assert !Ui.client_option_int_set(CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 1i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(7i32)
+        sim_set_client_opt_hide_lightning_flashes(s, true)
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
+        assert !Ui.client_option_int_set(CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 0i32)
+        assert !Ui.client_option_int_set(CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 1i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
+        sim_set_client_opt_hide_lightning_flashes(s, false)
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(0i32)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.client_opt_hide_lightning_flashes = 7i32
+        })
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
         assert !Ui.client_option_int_set(99u32, 10i32)
         assert Ui.set_hud_suppress(HUD_SUPPRESS_DEBUG_TEXT)
     }
@@ -159,5 +186,15 @@ test "debug_screen_codecs_keys_and_sim_host" {
     provide { SimHost(s) } {
         assert Ui.debug_target(20.0f32, mut buf) == -1i64
         assert Ui.debug_telemetry(mut buf) > 376i64
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) == .Some(1i32)
+    }
+
+    // Without SVC_BIT_UI, client_option_int_get returns .None and _set returns false.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        assert Ui.client_option_int_get(CLIENT_OPT_HIDE_LIGHTNING_FLASHES) is .None
+        assert !Ui.client_option_int_set(CLIENT_OPT_HIDE_LIGHTNING_FLASHES, 0i32)
     }
 }

@@ -7977,6 +7977,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 .Some(st.client_opt_particles)
             } else if opt_id == CLIENT_OPT_BIOME_BLEND_RADIUS {
                 .Some(st.client_opt_biome_blend)
+            } else if opt_id == CLIENT_OPT_HIDE_LIGHTNING_FLASHES {
+                .Some(if st.client_opt_hide_lightning_flashes != 0i32 { 1i32 } else { 0i32 })
             } else {
                 .None
             }
@@ -7989,6 +7991,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {
         let .Some((lo, hi)) = client_option_int_bounds(opt_id) else { return false }
+        if !client_option_int_is_writable(opt_id) { return false }
         let clamped: i32 = if val < lo { lo } else if val > hi { hi } else { val }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
@@ -11861,6 +11864,15 @@ pub fn sim_set_client_opt_particles(s: std.sync.Shared<std.sync.Mutex<SimState>>
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.client_opt_particles = clamped
+    })
+}
+
+/// Sets the simulated read-only `Options.hideLightningFlash()` value (`0` or `1`) on `SimHost`.
+/// `Ui.client_option_int_set` still refuses `CLIENT_OPT_HIDE_LIGHTNING_FLASHES`.
+pub fn sim_set_client_opt_hide_lightning_flashes(s: std.sync.Shared<std.sync.Mutex<SimState>>, enabled: bool) {
+    let v: i32 = if enabled { 1i32 } else { 0i32 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_opt_hide_lightning_flashes = v
     })
 }
 

@@ -1446,12 +1446,18 @@ pub shareable service Ui {
     /// or nothing is hit, total byte length when present, or `-1` when unavailable.
     fn debug_target(max_dist: f32, mut out: [u8]) -> i64
     /// Reads a supported bounded client integer option (`CLIENT_OPT_RENDER_DISTANCE`,
-    /// `CLIENT_OPT_SIMULATION_DISTANCE`, `CLIENT_OPT_PARTICLES`, or `CLIENT_OPT_BIOME_BLEND_RADIUS`).
-    /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
+    /// `CLIENT_OPT_SIMULATION_DISTANCE`, `CLIENT_OPT_PARTICLES`, `CLIENT_OPT_BIOME_BLEND_RADIUS`,
+    /// or read-only `CLIENT_OPT_HIDE_LIGHTNING_FLASHES` where `0` is off and `1` is on).
+    /// Reads live from Minecraft's `Options` so changes in the options screen appear on the next
+    /// read. Available on the client to both local and server-synced mods holding `.Hud`,
+    /// including during `on_init` and before the first frame. Denied on `.Server` hooks and
+    /// dedicated servers with `SVC_ERR_DENIED`. Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
     fn client_option_int_get(opt_id: u32) -> Option<i32>
-    /// Sets a supported client integer option (`CLIENT_OPT_RENDER_DISTANCE`,
+    /// Sets a supported writable client integer option (`CLIENT_OPT_RENDER_DISTANCE`,
     /// `CLIENT_OPT_SIMULATION_DISTANCE`, `CLIENT_OPT_PARTICLES`, or `CLIENT_OPT_BIOME_BLEND_RADIUS`),
-    /// clamped strictly to vanilla `OptionInstance` bounds.
+    /// clamped strictly to vanilla `OptionInstance` bounds. Read-only options such as
+    /// `CLIENT_OPT_HIDE_LIGHTNING_FLASHES` are always refused and return `false` without changing
+    /// the player's setting. Denied on `.Server` hooks and dedicated servers with `SVC_ERR_DENIED`.
     /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
     fn client_option_int_set(opt_id: u32, val: i32) -> bool
     /// Writes up to `min(out.len(), slot_count)` extended `MenuSlotMetaEx` entries (container identity group, unwrapped `SlotWrapper` target, bare `slot_cap`, `SINGLE_ITEM`, `MAY_PLACE_GENERIC`, and `DYED_COLOR`) for the open vanilla `AbstractContainerScreen`. Returns total `slot_count` (`0` when closed; empty `out` probes count). Client-only.

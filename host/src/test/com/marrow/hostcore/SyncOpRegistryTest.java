@@ -234,6 +234,7 @@ public final class SyncOpRegistryTest {
         // 3. Sibling internal opcode namespaces stay collision-free.
         checkUniqueIntPrefix(HostQueryCodec.class, "OP_");
         checkUniqueIntPrefix(PlayerOpsCodec.class, "SUB_");
+        checkUniqueIntPrefix(DebugScreenCodec.class, "OPT_");
 
         // 4. Full-tree Java <-> Blood scan catches newly added codec classes and cross-language drift.
         Path repo = findRepoRoot();

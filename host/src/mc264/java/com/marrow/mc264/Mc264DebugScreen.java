@@ -1022,7 +1022,14 @@ public final class Mc264DebugScreen {
         };
     }
 
-    private static int handleOptionGet(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+    static int encodeBooleanOption(Boolean value) {
+        if (value == null) {
+            return -1;
+        }
+        return value.booleanValue() ? 1 : 0;
+    }
+
+    static int handleOptionGet(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
         if (in == null || inLen != 4 || out == null || outCap < 4) {
             return -1;
         }
@@ -1037,6 +1044,15 @@ public final class Mc264DebugScreen {
                 return -1;
             }
             v = st.ordinal();
+        } else if (optId == DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES) {
+            if (mc == null || mc.options == null) {
+                return -1;
+            }
+            OptionInstance<Boolean> opt = mc.options.hideLightningFlash();
+            v = encodeBooleanOption(opt != null ? opt.get() : null);
+            if (v < 0) {
+                return -1;
+            }
         } else {
             OptionInstance<Integer> opt = resolveIntOption(mc, optId);
             if (opt == null) {
@@ -1051,11 +1067,14 @@ public final class Mc264DebugScreen {
         return 4;
     }
 
-    private static int handleOptionSet(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+    static int handleOptionSet(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
         if (in == null || inLen != 8) {
             return -1;
         }
         int optId = le32(in, 0);
+        if (!DebugScreenCodec.isWritableClientOption(optId)) {
+            return replyBool(out, outCap, false);
+        }
         int val = le32(in, 4);
         if (optId == DebugScreenCodec.OPT_PARTICLES) {
             if (mc == null || mc.options == null || mc.options.particles() == null) {

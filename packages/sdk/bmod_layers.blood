@@ -4086,6 +4086,9 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
             VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_OPTION_INT_SET, abi_vtable.SVC_ERR_BAD_ARG)
             return false
         }
+        if !client_option_int_is_writable(opt_id) {
+            return false
+        }
         let req: [u8; 8] = [0u8; 8]
         wire.put_u32_le(mut req, 0u64, opt_id)
         wire.put_i32_le(mut req, 4u64, val)

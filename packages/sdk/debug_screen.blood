@@ -856,6 +856,8 @@ pub const CLIENT_OPT_SIMULATION_DISTANCE: u32 = 2u32
 pub const CLIENT_OPT_PARTICLES: u32 = 3u32
 /// `Options.biomeBlendRadius()` (`0..=7`).
 pub const CLIENT_OPT_BIOME_BLEND_RADIUS: u32 = 4u32
+/// `Options.hideLightningFlash()` (`0` = off, `1` = on; strictly read-only, refused by `Ui.client_option_int_set`).
+pub const CLIENT_OPT_HIDE_LIGHTNING_FLASHES: u32 = 5u32
 
 /// `CLIENT_OPT_PARTICLES` value matching `ParticleStatus.ALL`.
 pub const PARTICLE_STATUS_ALL: i32 = 0i32
@@ -874,9 +876,20 @@ pub fn client_option_int_bounds(opt_id: u32) -> Option<(i32, i32)> {
         .Some((PARTICLE_STATUS_ALL, PARTICLE_STATUS_MINIMAL))
     } else if opt_id == CLIENT_OPT_BIOME_BLEND_RADIUS {
         .Some((0i32, 7i32))
+    } else if opt_id == CLIENT_OPT_HIDE_LIGHTNING_FLASHES {
+        .Some((0i32, 1i32))
     } else {
         .None
     }
+}
+
+/// Returns `true` when `opt_id` may be modified through `Ui.client_option_int_set`.
+/// Read-only accessibility options such as `CLIENT_OPT_HIDE_LIGHTNING_FLASHES` return `false`.
+pub fn client_option_int_is_writable(opt_id: u32) -> bool {
+    opt_id == CLIENT_OPT_RENDER_DISTANCE
+        || opt_id == CLIENT_OPT_SIMULATION_DISTANCE
+        || opt_id == CLIENT_OPT_PARTICLES
+        || opt_id == CLIENT_OPT_BIOME_BLEND_RADIUS
 }
 
 /// Simulated `DEBUG_SCREEN_ENTRY` record stored in `SimState.debug_entries_reg`.

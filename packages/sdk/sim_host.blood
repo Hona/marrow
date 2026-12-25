@@ -2108,6 +2108,8 @@ pub struct SimState {
     pub client_opt_particles: i32
     /// Simulated `Options.biomeBlendRadius()` value (default `2`, `0..=7`).
     pub client_opt_biome_blend: i32
+    /// Simulated read-only `Options.hideLightningFlash()` value (default `0`, `0..=1`).
+    pub client_opt_hide_lightning_flashes: i32
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2799,6 +2801,7 @@ pub fn SimState.new() -> SimState {
         client_opt_sim_dist: 12i32
         client_opt_particles: PARTICLE_STATUS_ALL
         client_opt_biome_blend: 2i32
+        client_opt_hide_lightning_flashes: 0i32
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()

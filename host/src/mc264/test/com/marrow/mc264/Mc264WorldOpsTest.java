@@ -146,6 +146,76 @@ public final class Mc264WorldOpsTest {
         checkEq(1 << 11, com.marrow.hostcore.ItemExtras.FLAG_NO_REEQUIP_ANIM, "FLAG_NO_REEQUIP_ANIM bit 11");
         checkEq(3, com.marrow.hostcore.DebugScreenCodec.OPT_PARTICLES, "OPT_PARTICLES == 3");
         checkEq(4, com.marrow.hostcore.DebugScreenCodec.OPT_BIOME_BLEND_RADIUS, "OPT_BIOME_BLEND_RADIUS == 4");
+        checkEq(5, com.marrow.hostcore.DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, "OPT_HIDE_LIGHTNING_FLASHES == 5");
+        check(com.marrow.hostcore.DebugScreenCodec.isKnownClientOption(
+            com.marrow.hostcore.DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES), "OPT_HIDE_LIGHTNING_FLASHES known");
+        check(!com.marrow.hostcore.DebugScreenCodec.isWritableClientOption(
+            com.marrow.hostcore.DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES), "OPT_HIDE_LIGHTNING_FLASHES read-only");
+        checkEq(0, Mc264DebugScreen.encodeBooleanOption(Boolean.FALSE), "encodeBooleanOption(false) == 0");
+        checkEq(1, Mc264DebugScreen.encodeBooleanOption(Boolean.TRUE), "encodeBooleanOption(true) == 1");
+        checkEq(-1, Mc264DebugScreen.encodeBooleanOption(null), "encodeBooleanOption(null) == -1");
+        byte[] hlfGet = new byte[] { (byte) com.marrow.hostcore.DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0 };
+        byte[] hlfOut4 = new byte[4];
+        checkEq(-1, Mc264DebugScreen.handleOptionGet(null, hlfGet, 4, hlfOut4, 4), "handleOptionGet null mc fails closed");
+        checkEq(-1, Mc264DebugScreen.handleOptionGet(null, hlfGet, 3, hlfOut4, 4), "handleOptionGet bad inLen");
+        checkEq(-1, Mc264DebugScreen.handleOptionGet(null, hlfGet, 4, hlfOut4, 3), "handleOptionGet bad outCap");
+        byte[] hlfSet0 = new byte[] { (byte) com.marrow.hostcore.DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0, 0, 0, 0, 0 };
+        byte[] hlfSet1 = new byte[] { (byte) com.marrow.hostcore.DebugScreenCodec.OPT_HIDE_LIGHTNING_FLASHES, 0, 0, 0, 1, 0, 0, 0 };
+        byte[] hlfOut1 = new byte[] { 1 };
+        checkEq(1, Mc264DebugScreen.handleOptionSet(null, hlfSet0, 8, hlfOut1, 1), "handleOptionSet(0) reply len");
+        checkEq(0, hlfOut1[0], "handleOptionSet(0) refused");
+        hlfOut1[0] = 1;
+        checkEq(1, Mc264DebugScreen.handleOptionSet(null, hlfSet1, 8, hlfOut1, 1), "handleOptionSet(1) reply len");
+        checkEq(0, hlfOut1[0], "handleOptionSet(1) refused");
+        checkEq(-1, Mc264DebugScreen.handleOptionSet(null, hlfSet0, 4, hlfOut1, 1), "handleOptionSet bad inLen");
+        checkEq(-1, Mc264DebugScreen.handleOptionSet(null, hlfSet0, 8, hlfOut1, 0), "handleOptionSet bad outCap");
+        try (java.io.InputStream is = Mc264DebugScreen.class.getResourceAsStream("Mc264DebugScreen.class")) {
+            check(is != null, "Mc264DebugScreen.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            boolean getCallsHide = false;
+            boolean setCallsWritable = false;
+            boolean setCallsHide = false;
+            boolean resolveCallsHide = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                String mn = mm.methodName().stringValue();
+                if (!mn.equals("handleOptionGet") && !mn.equals("handleOptionSet") && !mn.equals("resolveIntOption")) {
+                    continue;
+                }
+                if (mm.code().isEmpty()) {
+                    continue;
+                }
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        String desc = inv.type().stringValue();
+                        boolean isHide = owner.equals("net/minecraft/client/Options")
+                            && name.equals("hideLightningFlash")
+                            && desc.equals("()Lnet/minecraft/client/OptionInstance;");
+                        if (mn.equals("handleOptionGet") && isHide) {
+                            getCallsHide = true;
+                        } else if (mn.equals("handleOptionSet")) {
+                            if (name.equals("hideLightningFlash")) {
+                                setCallsHide = true;
+                            }
+                            if (owner.equals("com/marrow/hostcore/DebugScreenCodec")
+                                && name.equals("isWritableClientOption")
+                                && desc.equals("(I)Z")) {
+                                setCallsWritable = true;
+                            }
+                        } else if (mn.equals("resolveIntOption") && name.equals("hideLightningFlash")) {
+                            resolveCallsHide = true;
+                        }
+                    }
+                }
+            }
+            check(getCallsHide, "handleOptionGet invokes Options.hideLightningFlash()");
+            check(setCallsWritable, "handleOptionSet checks DebugScreenCodec.isWritableClientOption");
+            check(!setCallsHide, "handleOptionSet never invokes hideLightningFlash");
+            check(!resolveCallsHide, "resolveIntOption never invokes hideLightningFlash");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] failed reading Mc264DebugScreen.class", ioe);
+        }
         checkEq(1 << 13, com.marrow.hostcore.HudPhaseCodec.BAR_FLAG_PAUSED, "BAR_FLAG_PAUSED bit 13");
         checkEq(64, com.marrow.hostcore.LodBridgeCodec.CAMERA_FLAG_PAUSED, "CAMERA_FLAG_PAUSED bit 6");
         check((com.marrow.hostcore.LodBridgeCodec.CAMERA_FLAG_VALID_MASK

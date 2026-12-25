@@ -121,6 +121,7 @@ pub fn rt_debug_reset_shutdown(mut b: HostBridge) {
     b.debug_screen.pending_ops.clear()
     b.debug_screen.active_entry_slots = [0u64; 16]
     b.debug_screen.pending_clear_slots = [0u64; 16]
+    b.sim.client_opt_hide_lightning_flashes = 0i32
 }
 
 /// Flushes deferred `DEBUG_SCREEN_ENTRY` registrations/facts and quarantined-slot clears on the client thread.
@@ -588,8 +589,10 @@ pub fn rt_dispatch_ui_debug_svc(
                 b_sl[0u64].sim.client_opt_sim_dist
             } else if opt_id == marrow.CLIENT_OPT_PARTICLES {
                 b_sl[0u64].sim.client_opt_particles
-            } else {
+            } else if opt_id == marrow.CLIENT_OPT_BIOME_BLEND_RADIUS {
                 b_sl[0u64].sim.client_opt_biome_blend
+            } else {
+                if b_sl[0u64].sim.client_opt_hide_lightning_flashes != 0i32 { 1i32 } else { 0i32 }
             }
             out_buf[0u64] = 1u8
             wire.put_i32_le(mut out_buf, 1u64, v)
@@ -597,11 +600,14 @@ pub fn rt_dispatch_ui_debug_svc(
             let raw: [u8; 4] = [0u8; 4]
             let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_OPTION_INT_GET, in_bytes, mut raw)
             if rc == 4i32 {
-                out_buf[0u64] = 1u8
-                out_buf[1u64] = raw[0u64]
-                out_buf[2u64] = raw[1u64]
-                out_buf[3u64] = raw[2u64]
-                out_buf[4u64] = raw[3u64]
+                let rv: i32 = wire.get_i32_le(raw, 0u64)
+                if opt_id != marrow.CLIENT_OPT_HIDE_LIGHTNING_FLASHES || rv == 0i32 || rv == 1i32 {
+                    out_buf[0u64] = 1u8
+                    out_buf[1u64] = raw[0u64]
+                    out_buf[2u64] = raw[1u64]
+                    out_buf[3u64] = raw[2u64]
+                    out_buf[4u64] = raw[3u64]
+                }
             }
         }
         svc_reply_bytes(out_ptr, out_cap, out_buf)
@@ -613,6 +619,9 @@ pub fn rt_dispatch_ui_debug_svc(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if !marrow.client_option_int_is_writable(opt_id) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
         let clamped: i32 = if val < lo { lo } else if val > hi { hi } else { val }
         if offline {
             if opt_id == marrow.CLIENT_OPT_RENDER_DISTANCE {
@@ -621,8 +630,10 @@ pub fn rt_dispatch_ui_debug_svc(
                 b_sl[0u64].sim.client_opt_sim_dist = clamped
             } else if opt_id == marrow.CLIENT_OPT_PARTICLES {
                 b_sl[0u64].sim.client_opt_particles = clamped
-            } else {
+            } else if opt_id == marrow.CLIENT_OPT_BIOME_BLEND_RADIUS {
                 b_sl[0u64].sim.client_opt_biome_blend = clamped
+            } else {
+                return svc_reply_bool(out_ptr, out_cap, false)
             }
             return svc_reply_bool(out_ptr, out_cap, true)
         }

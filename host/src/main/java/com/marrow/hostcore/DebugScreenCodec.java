@@ -150,6 +150,25 @@ public final class DebugScreenCodec {
     public static final int OPT_SIMULATION_DISTANCE = 2;
     public static final int OPT_PARTICLES = 3;
     public static final int OPT_BIOME_BLEND_RADIUS = 4;
+    /** Read-only {@code Options.hideLightningFlash()} ({@code 0} = off, {@code 1} = on). */
+    public static final int OPT_HIDE_LIGHTNING_FLASHES = 5;
+
+    /** Returns {@code true} when {@code optId} is a supported {@code OPT_*} client integer option. */
+    public static boolean isKnownClientOption(int optId) {
+        return optId >= OPT_RENDER_DISTANCE && optId <= OPT_HIDE_LIGHTNING_FLASHES;
+    }
+
+    /**
+     * Returns {@code true} when {@code optId} may be modified via
+     * {@link #SYNC_OP_CLIENT_OPTION_INT_SET}. Read-only accessibility options such as
+     * {@link #OPT_HIDE_LIGHTNING_FLASHES} always return {@code false}.
+     */
+    public static boolean isWritableClientOption(int optId) {
+        return optId == OPT_RENDER_DISTANCE
+            || optId == OPT_SIMULATION_DISTANCE
+            || optId == OPT_PARTICLES
+            || optId == OPT_BIOME_BLEND_RADIUS;
+    }
 
     /** Returns {@code true} when {@code flags} is a valid {@code ENTRY_FLAG_*} combination. */
     public static boolean isValidEntryFlags(int flags) {

@@ -2385,6 +2385,21 @@ public final class HostCoreRuntime {
         if (shutdownDone) {
             return -1;
         }
+        if (dedicatedServer && DebugScreenCodec.isDebugSyncOp(op)) {
+            return -1;
+        }
+        if (op == DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET) {
+            if (in == null || inLen != 8 || in.length < 8) {
+                return -1;
+            }
+            if (!DebugScreenCodec.isWritableClientOption(Xxh64.le32(in, 0))) {
+                if (out == null || outCap < 1 || out.length < 1) {
+                    return -1;
+                }
+                out[0] = 0;
+                return 1;
+            }
+        }
         NativeBackend.HostSyncCallHandler h = this.hostSyncCallHandler;
         if (h == null) {
             return -1;
@@ -3018,8 +3033,19 @@ public final class HostCoreRuntime {
             chunkMirrorMaxSectionsForwarded = true;
         }
 
+        // Publish CFG_HOST_SYNC_CALL before backend.init so synchronous client-option reads
+        // (such as CLIENT_OPT_HIDE_LIGHTNING_FLASHES) work inside mod on_init before frame 1.
+        NativeBackend.HostSyncCallHandler preInitSyncHandler = this.hostSyncCallHandler;
+        if (preInitSyncHandler != null) {
+            publishHostSyncCall();
+        }
+
         int rc = backend.init(hostFrame.address(), glLoaderAddr);
         if (rc != 0) {
+            if (preInitSyncHandler != null) {
+                backend.bindHostSyncCall(null);
+                backend.setConfig(0L, CFG_HOST_SYNC_CALL, "");
+            }
             String msg = "Native backend init failed with code " + rc;
             diagRing.error("NATIVE_INIT_FAILED", msg);
             throw new IllegalStateException(msg);
@@ -3109,7 +3135,7 @@ public final class HostCoreRuntime {
         if (worldQueryResp.isAllocated()) {
             worldQueryResp.publishIfNeeded();
         }
-        if (hostSyncCallHandler != null) {
+        if (hostSyncCallHandler != preInitSyncHandler) {
             publishHostSyncCall();
         }
         if (!hasContentDefs) {
