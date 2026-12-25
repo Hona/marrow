@@ -6610,6 +6610,8 @@ priv const RT_FONT_INC_KEEP: u8 = 0u8
 priv const RT_FONT_INC_SET: u8 = 1u8
 priv const RT_FONT_INC_CLEAR: u8 = 2u8
 priv const RT_FONT_INC_DEFAULT_ID: str = "minecraft:include/default"
+priv const RT_FONT_ASCII_FILE: str = "minecraft:font/ascii.png"
+priv const RT_FONT_NONLATIN_FILE: str = "minecraft:font/nonlatin_european.png"
 
 priv fn rt_norm_mc_font_id(id: str) -> str {
     let raw: [u8] = id
@@ -6949,12 +6951,74 @@ priv fn rt_mc_font_has_known_cycle(bridge: ui.UiFontBridge, json_bytes: [u8]) ->
     false
 }
 
+priv fn rt_font_pack_sheet(
+    mut bridge: ui.UiFontBridge,
+    file: str,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+) -> bool {
+    if rgba.len() == 0u64 || w == 0u32 || h == 0u32 {
+        return true
+    }
+    if w > 2147483647u32 || h > 2147483647u32 {
+        return false
+    }
+    let res = try {
+        ui.load_bitmap_provider_by_file(mut bridge, file, rgba, w.to_i32(), h.to_i32())?
+    }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn rt_font_has_visible_glyph(bridge: ui.UiFontBridge) -> bool {
+    let n: u64 = bridge.system.atlas.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bridge.system.atlas.entries[i].w > 0u16 && bridge.system.atlas.entries[i].h > 0u16 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Packs every staged RGBA8 font sheet on `core` into matching resolved bitmap providers
+// on `bridge` (provider rank order is enforced by `ui.load_bitmap_provider_by_file`).
+// Returns `true` only when every matched staged sheet packed cleanly and at least one
+// visible (non-zero width and height) glyph is present in the atlas.
+priv fn rt_font_pack_staged_sheets(core: RuntimeCore, mut bridge: ui.UiFontBridge) -> bool {
+    let ok_ascii: bool = rt_font_pack_sheet(
+        mut bridge,
+        RT_FONT_ASCII_FILE,
+        core.mc_font_ascii_rgba.view_of(),
+        core.mc_font_ascii_w,
+        core.mc_font_ascii_h,
+    )
+    if !ok_ascii {
+        return false
+    }
+    let ok_nonlatin: bool = rt_font_pack_sheet(
+        mut bridge,
+        RT_FONT_NONLATIN_FILE,
+        core.mc_font_nonlatin_rgba.view_of(),
+        core.mc_font_nonlatin_w,
+        core.mc_font_nonlatin_h,
+    )
+    ok_nonlatin && rt_font_has_visible_glyph(bridge)
+}
+
 // Transactionally stages include/root font definition updates, reference resolution,
-// and space glyph insertion into a fresh UiFontBridge, committing only on success or
-// an allowed cycle-free MissingReference fallback. Deduplicates root and include
-// definitions on every commit, preserves previously allocated dirty page bits, restores
-// exact prior defs/providers/atlas on hard errors, and restages legacy ASCII/nonlatin
-// pixels when switching back from Unicode after the legacy GPU texture was replaced.
+// space glyph insertion, and staged bitmap sheet packing into a fresh UiFontBridge,
+// committing only on success or an allowed cycle-free MissingReference fallback.
+// Enables `ctx.use_unicode_atlas` only when every matched staged sheet packs cleanly
+// and at least one visible glyph is present, so mod text never turns invisible.
+// Deduplicates root and include definitions on every commit, preserves previously
+// allocated dirty page bits, restores exact prior defs/providers/atlas on hard errors,
+// and restages legacy ASCII/nonlatin pixels when switching back from Unicode after the
+// legacy GPU texture was replaced.
 priv fn rt_font_apply_staged(
     core: RuntimeCore,
     mut ctx: ui.UiContext,
@@ -7016,10 +7080,16 @@ priv fn rt_font_apply_staged(
     }
     match res {
         .Ok { .. } => {
-            staged.dirty_mask = staged.dirty_mask | prev_dirty
-            staged.system.atlas.dirty_mask = staged.system.atlas.dirty_mask | prev_dirty
+            let has_visible: bool = rt_font_pack_staged_sheets(core, mut staged)
+            let dirty: u32 = staged.dirty_mask | staged.system.atlas.dirty_mask | prev_dirty
+            staged.dirty_mask = dirty
+            staged.system.atlas.dirty_mask = dirty
+            let was_uni: bool = ctx.use_unicode_atlas
             let _old: ui.UiFontBridge = std.mem.replace<ui.UiFontBridge>(mut ctx.font_bridge, move staged)
-            ctx.use_unicode_atlas = true
+            ctx.use_unicode_atlas = has_visible
+            if was_uni && !has_visible {
+                rt_restage_legacy_mc_fonts_if_needed(core, mut ctx)
+            }
             true
         },
         .Err(err) => {
@@ -7108,6 +7178,14 @@ priv fn try_load_clot_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext
     }
 }
 
+priv fn rt_font_reapply_active_root(core: RuntimeCore, mut ctx: ui.UiContext) needs { sys.SysC } {
+    if core.mc_font_default_json.len() > 0u64 {
+        let _ok: bool = try_load_mc_default_font_json(core, mut ctx, core.mc_font_default_json.view_of())
+    } else if has_any_clot_slot(core) {
+        try_load_clot_default_font_json(core, mut ctx)
+    }
+}
+
 priv fn has_any_clot_slot(core: RuntimeCore) -> bool {
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
@@ -7123,7 +7201,8 @@ priv fn has_any_clot_slot(core: RuntimeCore) -> bool {
 /// stored on `core` into `UiContext`, always loading `ascii` before `nonlatin` so
 /// `nonlatin` patches into the active `ascii` cell size, then loads
 /// `assets/minecraft/font/default.json` from `rt_set_config` or mounted `.clot` VFS
-/// when present (falling back gracefully to `ascii.png` when absent or invalid).
+/// when present (falling back gracefully to `ascii.png` when absent, invalid, or
+/// packing no visible glyphs).
 pub fn apply_pending_mc_fonts(core: RuntimeCore) needs { sys.SysC, RtC } {
     let uh: u64 = ui_handle()
     if uh == 0u64 {
@@ -11868,14 +11947,22 @@ priv fn apply_config_inner(
                     core.mc_font_nonlatin_h,
                 )
             }
-            rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx82)
             if !ok_a {
+                rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx82)
                 return -2i32
             }
+            core.mc_font_ascii_w = img.width
+            core.mc_font_ascii_h = img.height
+            core.mc_font_ascii_rgba = move img.pixels
+            if ctx_f_sl82[0u64].font_bridge.system.providers.len() > 0u64 {
+                rt_font_reapply_active_root(core, mut ctx_f_sl82[0u64])
+            }
+            rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx82)
+        } else {
+            core.mc_font_ascii_w = img.width
+            core.mc_font_ascii_h = img.height
+            core.mc_font_ascii_rgba = move img.pixels
         }
-        core.mc_font_ascii_w = img.width
-        core.mc_font_ascii_h = img.height
-        core.mc_font_ascii_rgba = move img.pixels
     } else if key == "ui.mc_font_nonlatin_hex" {
         let .Some(png_bytes) = decode_hex_strict(val, MAX_MC_FONT_PNG_BYTES) else {
             return -2i32
@@ -11893,14 +11980,22 @@ priv fn apply_config_inner(
             let ctx_f_bx83: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh_f)
             let ctx_f_sl83: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_f_bx83)
             let ok_n: bool = ui.load_mc_font_nonlatin(mut ctx_f_sl83[0u64], img.pixels.view_of(), img.width, img.height)
-            rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx83)
             if !ok_n {
+                rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx83)
                 return -2i32
             }
+            core.mc_font_nonlatin_w = img.width
+            core.mc_font_nonlatin_h = img.height
+            core.mc_font_nonlatin_rgba = move img.pixels
+            if ctx_f_sl83[0u64].font_bridge.system.providers.len() > 0u64 {
+                rt_font_reapply_active_root(core, mut ctx_f_sl83[0u64])
+            }
+            rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx83)
+        } else {
+            core.mc_font_nonlatin_w = img.width
+            core.mc_font_nonlatin_h = img.height
+            core.mc_font_nonlatin_rgba = move img.pixels
         }
-        core.mc_font_nonlatin_w = img.width
-        core.mc_font_nonlatin_h = img.height
-        core.mc_font_nonlatin_rgba = move img.pixels
     } else if key == "ui.mc_font_include_default_json_hex" {
         if val.len() == 0u64 {
             let uh_f: u64 = ui_handle()
