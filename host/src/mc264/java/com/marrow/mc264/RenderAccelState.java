@@ -75,6 +75,9 @@ public final class RenderAccelState {
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean stateDedup = FORCE;
 
+    /** Set by {@link RenderpearlWorldBridge} while pre-translucent opaque-depth capture is armed so main depth is stored. */
+    public static volatile boolean opaqueDepthCaptureArmed;
+
     /** Set from {@code GpuDebugOptions.useValidationLayers()} during Vulkan device creation. */
     public static volatile boolean validationLayersEnabled;
 

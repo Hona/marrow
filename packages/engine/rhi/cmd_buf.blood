@@ -105,6 +105,10 @@ pub const MRHI_HANDLE_PIPE_VFX_DASH_ALPHA: u64 = 0x4000_000Cu64
 pub const MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE: u64 = 0x4000_000Du64
 /// Built-in `MRHI` buffer handle for the 3-frame ring-buffered 1 MiB per-instance `Vertex32` vertex buffer (slot 1).
 pub const MRHI_HANDLE_DYN_INST_VBO: u64 = 0x4000_000Eu64
+/// Built-in `MRHI` texture-view handle for the lazily captured pre-translucent opaque scene depth
+/// (`GPU_BIND_OPAQUE_DEPTH`); reuses Bloodstream's opaque depth target when a native Look is active
+/// and falls back to `MRHI_HANDLE_MAIN_DEPTH` when unavailable.
+pub const MRHI_HANDLE_OPAQUE_DEPTH_COPY: u64 = 0x4000_000Fu64
 /// Per-slot byte capacity of `MRHI_HANDLE_DYN_INST_VBO` (1 MiB).
 pub const MRHI_DYN_INST_VBO_BYTES: u64 = 1_048_576u64
 /// Per-instance vertex-buffer byte stride for the built-in `Vertex32` pipelines (`mat4 model + vec4 tint + vec4 uvRect + uvec4 flagsPad`).

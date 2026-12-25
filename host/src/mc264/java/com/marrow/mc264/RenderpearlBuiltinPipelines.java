@@ -1045,6 +1045,8 @@ public final class RenderpearlBuiltinPipelines {
     public static final int POST_BIND_TEXTURE = 1;
     /** Extra post-pass binding kind: {@code std140} uniform buffer (matches {@code marrow.GPU_BIND_UBO}). */
     public static final int POST_BIND_UBO = 2;
+    /** Extra post-pass binding kind: pre-translucent opaque scene depth {@code sampler2D} (matches {@code marrow.GPU_BIND_OPAQUE_DEPTH}). */
+    public static final int POST_BIND_OPAQUE_DEPTH = 3;
     /** First {@code set = 0} binding index for {@code Gpu.post_pass_ex} extra resources ({@code u3}). */
     public static final int POST_FIRST_EXTRA_BINDING = 3;
     /** Maximum extra {@code set = 0} bindings for {@code Gpu.post_pass_ex} ({@code u3..u6}). */
@@ -1054,20 +1056,12 @@ public final class RenderpearlBuiltinPipelines {
     private static final int POST_TOTAL_BINDINGS = POST_FIRST_EXTRA_BINDING + POST_MAX_EXTRA_BINDINGS;
 
     /**
-     * Returns {@code true} when {@code extraBindingLayout} fits in 8 bits and every 2-bit slot
-     * ({@code u3..u6}) is {@link #POST_BIND_NONE}, {@link #POST_BIND_TEXTURE}, or {@link #POST_BIND_UBO}.
+     * Returns {@code true} when {@code extraBindingLayout} fits in 8 bits; every 2-bit slot
+     * ({@code u3..u6}) is {@link #POST_BIND_NONE}, {@link #POST_BIND_TEXTURE},
+     * {@link #POST_BIND_UBO}, or {@link #POST_BIND_OPAQUE_DEPTH}.
      */
     public static boolean isValidPostBindingLayout(int extraBindingLayout) {
-        if ((extraBindingLayout & ~0xFF) != 0) {
-            return false;
-        }
-        for (int i = 0; i < POST_MAX_EXTRA_BINDINGS; i++) {
-            int kind = (extraBindingLayout >>> (i * 2)) & 3;
-            if (kind == 3) {
-                return false;
-            }
-        }
-        return true;
+        return (extraBindingLayout & ~0xFF) == 0;
     }
 
     /**
@@ -1102,7 +1096,7 @@ public final class RenderpearlBuiltinPipelines {
         }
         for (int i = 0; i < POST_MAX_EXTRA_BINDINGS; i++) {
             int kind = (extraBindingLayout >>> (i * 2)) & 3;
-            if (kind == POST_BIND_TEXTURE) {
+            if (kind == POST_BIND_TEXTURE || kind == POST_BIND_OPAQUE_DEPTH) {
                 expected[POST_FIRST_EXTRA_BINDING + i] = UniformType.COMBINED_IMAGE_SAMPLER;
             } else if (kind == POST_BIND_UBO) {
                 expected[POST_FIRST_EXTRA_BINDING + i] = UniformType.UNIFORM_BUFFER;

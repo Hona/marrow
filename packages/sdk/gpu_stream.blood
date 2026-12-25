@@ -9,6 +9,10 @@ pub const GPU_BIND_NONE: u8 = 0u8
 pub const GPU_BIND_TEXTURE: u8 = 1u8
 /// Extra binding kind for a live mod-owned or shared uniform buffer (`std140`, `UNIFORM_BUFFER`).
 pub const GPU_BIND_UBO: u8 = 2u8
+/// Extra binding kind for the host's pre-translucent opaque scene depth texture (`sampler2D`,
+/// nearest-sampled, `handle = 0`). Valid only in `Gpu.post_pass_ex` (`u3..u6`); rejected by
+/// `Gpu.terrain_set_bindings`, `Gpu.resource_share`, and `Gpu.resource_lookup`.
+pub const GPU_BIND_OPAQUE_DEPTH: u8 = 3u8
 
 /// First `set = 0` descriptor binding index reserved for `Gpu.post_pass_ex` extra bindings (`u3`).
 pub const GPU_POST_FIRST_EXTRA_BINDING: u8 = 3u8
@@ -66,11 +70,11 @@ pub const GPU_RESOURCE_LOOKUP_REQ_WIRE_BYTES: u64 = 16u64
 pub struct GpuBinding {
     /// Binding index: `3..=6` (`set = 0`, `u3..u6`) for `Gpu.post_pass_ex`, or mod-local slot `0..=3` for `Gpu.terrain_set_bindings`.
     pub binding: u8
-    /// Resource kind: `GPU_BIND_TEXTURE` (`1`) or `GPU_BIND_UBO` (`2`), or `GPU_BIND_NONE` (`0`) in empty array slots.
+    /// Resource kind: `GPU_BIND_TEXTURE` (`1`), `GPU_BIND_UBO` (`2`), `GPU_BIND_OPAQUE_DEPTH` (`3`, `post_pass_ex` only), or `GPU_BIND_NONE` (`0`) in empty array slots.
     pub kind: u8
     /// Reserved flags (must be `0`).
     pub flags: u16
-    /// Live 1-based `tex_id` or `ubo_id` (owned by the calling mod or published via `Gpu.resource_share`).
+    /// Live 1-based `tex_id` or `ubo_id` (owned by the calling mod or published via `Gpu.resource_share`), or `0` for `GPU_BIND_OPAQUE_DEPTH`.
     pub handle: u32
 }
 
@@ -99,6 +103,17 @@ pub fn gpu_bind_ubo(binding: u8, ubo_id: u32) -> GpuBinding {
     GpuBinding { binding: binding, kind: GPU_BIND_UBO, flags: 0u16, handle: ubo_id }
 }
 
+/// Constructs a `GpuBinding` attaching the pre-translucent opaque scene depth texture to `binding`
+/// (`3..=6`, `Gpu.post_pass_ex` only; `handle = 0`). Matches `u2` (`MAIN_DEPTH`) in size, format,
+/// reverse-Z convention, and clamp-to-edge nearest sampling, captured after solid/cutout terrain
+/// and solid features (and before translucent terrain and translucent particles). Reuses
+/// Bloodstream's opaque depth target when a native Look is active, and falls back to `MAIN_DEPTH`
+/// when no pre-translucent copy is available. Rejected by `Gpu.terrain_set_bindings`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_bind_opaque_depth(binding: u8) -> GpuBinding {
+    GpuBinding { binding: binding, kind: GPU_BIND_OPAQUE_DEPTH, flags: 0u16, handle: 0u32 }
+}
+
 /// Hashes a namespaced shared GPU resource ID (for example `"vento:wind_field"`) to a 64-bit key
 /// using `xxh64(name, 0)`, matching `marrow.service_hash`.
 @budget(max_heap_allocs: 0)
@@ -106,7 +121,8 @@ pub fn gpu_resource_key(name: str) -> u64 {
     std.hash.xxh64(name, 0u64)
 }
 
-/// Returns `true` when `kind` is a concrete bindable GPU resource kind (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`).
+/// Returns `true` when `kind` is a handle-backed user GPU resource kind (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`).
+/// Excludes host-provided `GPU_BIND_OPAQUE_DEPTH`, which is only valid in `Gpu.post_pass_ex`.
 @budget(max_heap_allocs: 0)
 pub fn gpu_bind_kind_valid(kind: u8) -> bool {
     kind == GPU_BIND_TEXTURE || kind == GPU_BIND_UBO
@@ -169,7 +185,8 @@ pub fn tex_write_rgba8_bounds_ok(tex_w: u32, tex_h: u32, x: u32, y: u32, width: 
 
 /// Validates and canonicalizes up to 4 extra `Gpu.post_pass_ex` bindings into `(layout_byte, slots[0..4])`,
 /// where `slots[i]` corresponds to `binding = 3 + i` and `layout_byte` packs 2 bits per slot (`kind << (i * 2)`).
-/// Rejects out-of-range bindings, invalid kinds, non-zero `flags`, zero/oversized handles, and duplicates.
+/// Rejects out-of-range bindings, invalid kinds, non-zero `flags`, invalid handles (`0` required for
+/// `GPU_BIND_OPAQUE_DEPTH`, `1..=GPU_STREAM_MAX_HANDLE` for textures/UBOs), and duplicates.
 @budget(max_heap_allocs: 0)
 pub fn gpu_post_bindings_pack(bindings: [GpuBinding]) -> Option<(u8, [GpuBinding; 4])> {
     if bindings.len() > GPU_POST_MAX_EXTRA_BINDINGS {
@@ -183,10 +200,18 @@ pub fn gpu_post_bindings_pack(bindings: [GpuBinding]) -> Option<(u8, [GpuBinding
         if b.binding < GPU_POST_FIRST_EXTRA_BINDING || b.binding > GPU_POST_LAST_EXTRA_BINDING {
             return .None
         }
-        if !gpu_bind_kind_valid(b.kind) || b.flags != 0u16 {
+        if b.flags != 0u16 {
             return .None
         }
-        if b.handle == 0u32 || b.handle > GPU_STREAM_MAX_HANDLE {
+        if b.kind == GPU_BIND_OPAQUE_DEPTH {
+            if b.handle != 0u32 {
+                return .None
+            }
+        } else if gpu_bind_kind_valid(b.kind) {
+            if b.handle == 0u32 || b.handle > GPU_STREAM_MAX_HANDLE {
+                return .None
+            }
+        } else {
             return .None
         }
         let si: u64 = (b.binding - GPU_POST_FIRST_EXTRA_BINDING).to_u64()
@@ -201,17 +226,31 @@ pub fn gpu_post_bindings_pack(bindings: [GpuBinding]) -> Option<(u8, [GpuBinding
     .Some((layout, slots))
 }
 
-/// Returns `true` when every 2-bit slot in a packed `post_pass_ex` `binding_layout` byte is `0`, `1`, or `2`.
+/// Returns `true` when every 2-bit slot in a packed `post_pass_ex` `binding_layout` byte is a valid
+/// post-pass binding kind (`GPU_BIND_NONE`, `GPU_BIND_TEXTURE`, `GPU_BIND_UBO`, or `GPU_BIND_OPAQUE_DEPTH`).
 @budget(max_heap_allocs: 0)
 pub fn gpu_post_binding_layout_ok(layout: u8) -> bool {
     let i: u8 = 0u8
     while i < 4u8 {
-        if ((layout >> (i * 2u8)) & 3u8) == 3u8 {
+        if ((layout >> (i * 2u8)) & 3u8) > GPU_BIND_OPAQUE_DEPTH {
             return false
         }
         i += 1u8
     }
     true
+}
+
+/// Returns `true` when any 2-bit slot in a packed `post_pass_ex` `binding_layout` byte is `GPU_BIND_OPAQUE_DEPTH`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_post_binding_layout_uses_opaque_depth(layout: u8) -> bool {
+    let i: u8 = 0u8
+    while i < 4u8 {
+        if ((layout >> (i * 2u8)) & 3u8) == GPU_BIND_OPAQUE_DEPTH {
+            return true
+        }
+        i += 1u8
+    }
+    false
 }
 
 /// Encodes the 24-byte `Gpu.texture_write_rgba8` request header into `out[0..24]`.
@@ -1091,7 +1130,7 @@ pub fn sim_gpu_push_post_pass_ex(
     }
     let i: u64 = 0u64
     while i < 4u64 {
-        if slots[i].kind != GPU_BIND_NONE {
+        if slots[i].kind != GPU_BIND_NONE && slots[i].kind != GPU_BIND_OPAQUE_DEPTH {
             if !sim_gpu_can_bind(sim, caller_slot, slots[i].kind, slots[i].handle) {
                 return (0u32, false, 0u8)
             }

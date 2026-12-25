@@ -360,6 +360,7 @@ public final class RenderpearlFrameAccel {
             && preparedFrame != null && !preparedFrame.hasAnySeeThrough()
             && !hasActivePostEffects(gameRenderer)
             && !hasActiveWorldDepthHooks()
+            && !RenderAccelState.opaqueDepthCaptureArmed
             && clearDepth != null && clearDepth.isPresent();
         if (!skipColorClear && !skipDepthStore) {
             return encoder.createRenderPass(label, layout, colorView, clearColor, depthView, clearDepth);

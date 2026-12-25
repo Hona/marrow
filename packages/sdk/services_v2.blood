@@ -2572,8 +2572,9 @@ pub shareable service Gpu {
     fn ubo_destroy(ubo_id: u32) -> bool
     /// Validates and queues a fullscreen SPIR-V post-processing pass with up to
     /// `GPU_POST_MAX_EXTRA_BINDINGS` (`4`) extra `set = 0` resource bindings at `u3..u6`
-    /// (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`, owned by the calling mod or currently published
-    /// read-only via `Gpu.resource_share`). Returns the cached or new pipeline handle (`>= 16`),
+    /// (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO` owned by the calling mod or currently published
+    /// read-only via `Gpu.resource_share`, or host-provided `GPU_BIND_OPAQUE_DEPTH` via
+    /// `gpu_bind_opaque_depth` with `handle = 0`). Returns the cached or new pipeline handle (`>= 16`),
     /// or `0` on invalid arguments, duplicate/out-of-range bindings, dead/unowned handles, or denial.
     ///
     /// Built-in bindings remain `u0` (`FrameUbo`, 256-byte `std140`: 128-byte compatible base
@@ -2613,7 +2614,8 @@ pub shareable service Gpu {
     /// `assets/<mod_id>/shaders/terrain_hook.{vsh,fsh}`).
     ///
     /// Pass an empty slice to clear all of the calling mod's terrain bindings. Each entry requires
-    /// `binding` in `0..=3` (no duplicates), `kind` of `GPU_BIND_TEXTURE` or `GPU_BIND_UBO`,
+    /// `binding` in `0..=3` (no duplicates), `kind` of `GPU_BIND_TEXTURE` or `GPU_BIND_UBO`
+    /// (`GPU_BIND_OPAQUE_DEPTH` is rejected),
     /// `flags == 0`, and a live `tex_id` or `ubo_id` owned by the calling mod or currently
     /// published read-only via `Gpu.resource_share`. Updates emitted during `on_frame_begin` drain
     /// before `LevelRenderer.render` on the same frame and apply to vanilla `core/terrain`

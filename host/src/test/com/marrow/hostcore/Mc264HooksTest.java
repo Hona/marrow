@@ -2562,6 +2562,8 @@ public final class Mc264HooksTest {
             "HANDLE_PIPE_VFX_DASH_ADDITIVE == 0x4000_000D");
         check(Long.valueOf(0x4000_000EL).equals(handles.get("HANDLE_DYN_INST_VBO")),
             "HANDLE_DYN_INST_VBO == 0x4000_000E");
+        check(Long.valueOf(0x4000_000FL).equals(handles.get("HANDLE_OPAQUE_DEPTH_COPY")),
+            "HANDLE_OPAQUE_DEPTH_COPY == 0x4000_000F");
 
         Path builtinClass = bridgeClass.resolveSibling("RenderpearlBuiltinPipelines.class");
         check(Files.isRegularFile(builtinClass), "RenderpearlBuiltinPipelines.class compiled alongside bridge");
@@ -8358,23 +8360,45 @@ public final class Mc264HooksTest {
                                         if (Set.of(
                                             "onLodPrepare", "onBloodstreamMainPass", "getImprovedFogTextures",
                                             "executeSolid", "onLodRenderOpaque", "blitSky",
-                                            "onLodRenderTranslucent", "executeClassicTransparency",
+                                            "onCaptureOpaqueDepthClassic", "onLodRenderTranslucent",
+                                            "executeClassicTransparency", "onCaptureOpaqueDepthOit",
                                             "onLodRenderTranslucentOit", "executeOit", "executeOutline"
                                         ).contains(n)) {
                                             seq.add(n);
                                         }
                                     }
                                 }
+                                // Confirm onCaptureOpaqueDepthClassic stores the returned RenderPass back into local 14
+                                // before onLodRenderTranslucent / executeClassicTransparency and try-with-resources close.
+                                boolean sawClassic = false;
+                                boolean storedLocal14 = false;
+                                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        String n = inv.name().stringValue();
+                                        if ("onCaptureOpaqueDepthClassic".equals(n)) {
+                                            sawClassic = true;
+                                        } else if (sawClassic && "onLodRenderTranslucent".equals(n)) {
+                                            break;
+                                        }
+                                    } else if (sawClassic
+                                        && el instanceof java.lang.classfile.instruction.StoreInstruction st
+                                        && st.slot() == 14) {
+                                        storedLocal14 = true;
+                                    }
+                                }
+                                check(sawClassic && storedLocal14,
+                                    "onCaptureOpaqueDepthClassic updates local 14 RenderPass before onLodRenderTranslucent");
                             }
                         }
                         List<String> expected = List.of(
                             "onLodPrepare", "onBloodstreamMainPass", "getImprovedFogTextures",
                             "executeSolid", "onLodRenderOpaque", "blitSky",
-                            "onLodRenderTranslucent", "executeClassicTransparency",
+                            "onCaptureOpaqueDepthClassic", "onLodRenderTranslucent",
+                            "executeClassicTransparency", "onCaptureOpaqueDepthOit",
                             "onLodRenderTranslucentOit", "executeOit", "executeOutline"
                         );
                         check(expected.equals(seq),
-                            "patched 26.4.1 LevelRenderer.lambda$addMainPass$0 LOD hook order: " + seq);
+                            "patched 26.4.1 LevelRenderer.lambda$addMainPass$0 LOD/opaque-depth hook order: " + seq);
                         check(Mc264Hooks.patchLevelRendererMainPass(patched, resolver) == null,
                             "patchLevelRendererMainPass is idempotent");
                     }
@@ -9726,6 +9750,10 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static onLodRenderTranslucent" + Mc264Hooks.DESC_LOD_RENDER_PASS);
             check(adapterExported.contains("onLodRenderTranslucentOit" + Mc264Hooks.DESC_LOD_RENDER_OIT),
                 "Mc264Adapter exports public static onLodRenderTranslucentOit" + Mc264Hooks.DESC_LOD_RENDER_OIT);
+            check(adapterExported.contains("onCaptureOpaqueDepthClassic" + Mc264Hooks.DESC_OPAQUE_DEPTH_CLASSIC),
+                "Mc264Adapter exports public static onCaptureOpaqueDepthClassic" + Mc264Hooks.DESC_OPAQUE_DEPTH_CLASSIC);
+            check(adapterExported.contains("onCaptureOpaqueDepthOit" + Mc264Hooks.DESC_OPAQUE_DEPTH_OIT),
+                "Mc264Adapter exports public static onCaptureOpaqueDepthOit" + Mc264Hooks.DESC_OPAQUE_DEPTH_OIT);
             check(adapterExported.contains("onCameraDepthFar(FF)F"),
                 "Mc264Adapter exports public static onCameraDepthFar(FF)F");
             check(adapterExported.contains("onCameraCullFov(FF)F"),
