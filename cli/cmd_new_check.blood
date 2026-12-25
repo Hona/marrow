@@ -2417,6 +2417,7 @@ pub fn skill_markdown() -> str {
     b.push_str("17. **`marrow.Cache`** *(`.Cache`, Common)*: `get`, `put`, `delete`, `poll`, `take`, `stats`, `clear`, `flush` (async CRC-32-checked 256-shard `MCH1` per-world cache under `<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/`, 4 MiB entry cap, 1 GiB/mod-world and 4 GiB total defaults, no symlinks).\n")
     b.push_str("Test layer **`marrow.SimHost(s)`**: deterministic `< 10 ms` in-memory layer providing all 17 services (zero JVM, zero GPU).\n")
     b.push_str("Helpers: `sim_new`, `sim_close`, `sim_tap_key`, `sim_set_key`, `sim_click`, `sim_set_slider`, `sim_push_packet`, `sim_advance_frame`.\n")
+    b.push_str("To override one op in a test, write `priv layer X: marrow.Ui needs { marrow.Ui } { fn set_clipboard(_text: str) -> bool { false } .. }` and use `provide { marrow.SimHost(s), X }`. The `..` passes every other op on; never list them by hand, or the next SDK op breaks the test.\n")
     b.push_str("\n")
     b.push_str("## 2. Minimal Mod\n")
     b.push_str("\n")
