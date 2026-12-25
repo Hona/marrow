@@ -1702,3 +1702,15 @@ test "mc_driver_preserve_crash_logs_copies_hs_err_and_summarizes_frame" {
         assert fs_exists(pjoin(out, "latest.log"))
     }
 }
+
+test "mc-driver refuses a cases manifest with more than one scenario" {
+    let two: str = "{\"cases\":[{\"id\":\"a\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]},{\"id\":\"b\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}]}"
+    let one: str = "{\"cases\":[{\"id\":\"a\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}]}"
+    let plain: str = "{\"id\":\"a\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}"
+    match md_load_scenarios(["two.json"], [two], false, false) {
+        .Err(msg) => assert msg.contains("2 scenarios"),
+        .Ok(_) => assert false,
+    }
+    assert md_load_scenarios(["one.json"], [one], false, false) is .Ok
+    assert md_load_scenarios(["plain.json"], [plain], false, false) is .Ok
+}
