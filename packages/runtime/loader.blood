@@ -5169,7 +5169,12 @@ priv fn svc_dispatch_input_keybinds(
             .None
         } else {
             let n: u64 = b_sl[0u64].keybinds.active_raw_events.len()
-            if n == 0u64 { .None } else { .Some(b_sl[0u64].keybinds.active_raw_events[n - 1u64]) }
+            if n == 0u64 {
+                .None
+            } else {
+                b_sl[0u64].keybinds.raw_events_read = true
+                .Some(b_sl[0u64].keybinds.active_raw_events[n - 1u64])
+            }
         }
         rt_box_put<HostBridge>(bh, move b_bx)
         let out_buf: [u8; 17] = [0u8; 17]
@@ -5206,6 +5211,9 @@ priv fn svc_dispatch_input_keybinds(
                     mut out_buf[off..(off + marrow.RAW_INPUT_EVENT_WIRE_BYTES)],
                 )
                 i += 1u64
+            }
+            if n > 0u64 {
+                b_sl[0u64].keybinds.raw_events_read = true
             }
             n
         }
