@@ -13269,8 +13269,8 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue477PlayerMirrorCapAndDiagWiring(Path tmp) throws Exception {
-        checkEq(2L * 1024L * 1024L, HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY,
-            "i477: ENTITY_MIRROR_RING_CAPACITY is 2 MiB");
+        checkEq(16L * 1024L * 1024L, HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY,
+            "i477: ENTITY_MIRROR_RING_CAPACITY is 16 MiB");
         MockBackend be = new MockBackend();
         HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i477-srv"), HostAbi.MC_26_4_1, true, false, true);
         check(rt.init(0L), "i477: init");
@@ -13291,10 +13291,10 @@ public final class HostCoreRuntimeTest {
             }
             checkEq(1, fullWarns, "i477: HostCoreRuntime wires edge-triggered PLAYER_MIRROR_FULL WARN");
 
-            // A full 1024-player MEM1 tick (10 x 60 KiB = 600 KiB > old 512 KiB ring) fits without dropping.
-            byte[] batch = new byte[61440];
-            for (int i = 0; i < 10; i++) {
-                check(rt.publishEntityMirrorBatch(batch, 0, batch.length), "i477: publish 60 KiB batch " + i);
+            // One tick with 120,000 entities of 136 bytes fits without dropping.
+            byte[] batch = new byte[16 + 480 * 136];
+            for (int i = 0; i < 250; i++) {
+                check(rt.publishEntityMirrorBatch(batch, 0, batch.length), "i477: publish batch " + i + " of 480 entities");
             }
         } finally {
             rt.shutdown();

@@ -335,7 +335,7 @@ Voice chat and streaming audio mods can add `.AudioTick` to `hooks: [...]` in `m
 
 ## Player mirror limit {#player-mirror-limit}
 
-Marrow mirrors up to **1,024** simultaneous players (`world_mirror.MAX_PLAYERS` in Blood and `PlayerInvSync.MAX_PLAYERS` in Java). Both tables start at `64` slots and double on demand up to `1,024`, so small servers pay no extra heap memory, and live `MEM1` snapshots split across multiple `64 KiB` frames on the `2 MiB` `marrow.entity_mirror_ring` when more than `435` players are online.
+Marrow mirrors up to **1,024** simultaneous players (`world_mirror.MAX_PLAYERS` in Blood and `PlayerInvSync.MAX_PLAYERS` in Java). Both tables start at `64` slots and double on demand up to `1,024`, so small servers pay no extra heap memory, and live `MEM1` snapshots split across multiple `64 KiB` frames on the `16 MiB` `marrow.entity_mirror_ring` when more than `435` players are online.
 
 If a server or client world has more than `1,024` players, extra players are omitted from the mirror: `WorldRead.player_list` leaves them out, `WorldRead.player_slot_get` returns an empty stack, and `WorldWrite.set_player_slot` and other mirrored player actions return `false`. Marrow emits an edge-triggered `PLAYER_MIRROR_FULL` `WARN` diagnostic when overflow starts, when a new peak count is reached, and once more with a summary when the count drops back to `1,024` or fewer (no per-tick log spam).
 
