@@ -36,7 +36,7 @@ priv const SYNC_MAX_PNG_DIM: u64 = 16384u64
 priv const SYNC_MAX_PNG_PIXELS: u64 = 16_777_216u64
 priv const SYNC_MAX_LOCAL_CLOT_SCAN: u64 = 1024u64
 
-priv const SYNC_USAGE: str = "usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--strict-remote] [--registry <url|dir>] [--home <dir>] [--offline] [--json]\n       marrow sync --server-manifest <file> [--plan|--apply] --strict-remote [--registry <dir|url>] [--home <dir>] [--instance <dir>] [--local-clot <path>]... [--offline] [--json]\n       marrow sync --verify-data-clot <file> --blake3 <64-hex> [--store] [--home <dir>] [--json]"
+priv const SYNC_USAGE: str = "usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--strict-remote] [--require-signature] [--registry-pubkey <[key_id:]64-hex>]... [--registry <url|dir>] [--home <dir>] [--offline] [--json]\n       marrow sync --server-manifest <file> [--plan|--apply] --strict-remote [--require-signature] [--registry-pubkey <[key_id:]64-hex>]... [--registry <dir|url>] [--home <dir>] [--instance <dir>] [--local-clot <path>]... [--offline] [--json]\n       marrow sync --verify-data-clot <file> --blake3 <64-hex> [--store] [--home <dir>] [--json]"
 
 /// Entry kind inside an `MPS1` `OFFER.manifest_json` document.
 @derive(Copy, Eq)
@@ -136,6 +136,8 @@ priv struct SyncCliOpts {
     priv has_blake3: bool
     priv store_data: bool
     priv local_clots: Vec<str>
+    priv registry_pubkeys: Vec<str>
+    priv require_signature: bool
     priv strict_remote: bool
     priv plan_only: bool
     priv apply: bool
@@ -1440,6 +1442,8 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
         has_blake3: false
         store_data: false
         local_clots: Vec.new<str>()
+        registry_pubkeys: Vec.new<str>()
+        require_signature: false
         strict_remote: false
         plan_only: false
         apply: false
@@ -1463,6 +1467,11 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
             opts.allow_pc = true
         } else if a == "--strict-remote" {
             opts.strict_remote = true
+        } else if a == "--require-signature" {
+            opts.require_signature = true
+        } else if a == "--registry-pubkey" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.registry_pubkeys.push(move value), .Err { error } => return .Err(move error) }
+            i += 1u64
         } else if a == "--store" {
             opts.store_data = true
         } else if a == "--offline" {
@@ -1517,6 +1526,9 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
         }
         if opts.allow_pc {
             return .Err("--allow-pc-access is forbidden with --verify-data-clot")
+        }
+        if opts.require_signature || !opts.registry_pubkeys.is_empty() {
+            return .Err("--require-signature and --registry-pubkey cannot be combined with --verify-data-clot")
         }
     } else {
         if opts.has_blake3 {
@@ -1637,10 +1649,14 @@ priv fn sync_emit_manifest_result(
     total_data_bytes: u64,
     mods: [SyncModReport],
     errors: [str],
+    sig_report: RegSigReport,
 ) needs { std.sys.Stdio } {
     if !as_json {
         if ok {
             out_line("sync (${mode}): ok, ${mods.len()} mod(s), ${total_download_bytes} B to download (${total_size_bytes} B total)")
+            if sig_report.status is .Verified {
+                out_line("  registry snapshot: verified (serial ${sig_report.serial}, key_id ${sig_report.key_id})")
+            }
             let i: u64 = 0u64
             while i < mods.len() {
                 let state: str = if mods[i].cached { "cached" } else { "pending" }
@@ -1673,6 +1689,14 @@ priv fn sync_emit_manifest_result(
     b.push_u64(total_size_bytes)
     b.push_str(",\"total_data_bytes\":")
     b.push_u64(total_data_bytes)
+    b.push_str(",\"registry_signature\":")
+    json_push_str(mut b, reg_sig_status_str(sig_report.status))
+    if sig_report.status is .Verified {
+        b.push_str(",\"registry_snapshot_serial\":")
+        b.push_u64(sig_report.serial)
+        b.push_str(",\"registry_key_id\":")
+        json_push_str(mut b, sig_report.key_id)
+    }
     b.push_str(",\"mods\":[")
     let i: u64 = 0u64
     while i < mods.len() {
@@ -1735,7 +1759,8 @@ priv fn sync_emit_manifest_result(
 priv fn sync_emit_manifest_err(as_json: bool, mode: str, msg: str) needs { std.sys.Stdio } {
     let empty_mods: Vec<SyncModReport> = Vec.new<SyncModReport>()
     let errs: Vec<str> = [msg.clone()]
-    sync_emit_manifest_result(as_json, false, mode, "", "", "", 0u64, 0u64, 0u64, empty_mods.view_of(), errs.view_of())
+    let sig_na: RegSigReport = RegSigReport { status: .NotApplicable, serial: 0u64, key_id: "" }
+    sync_emit_manifest_result(as_json, false, mode, "", "", "", 0u64, 0u64, 0u64, empty_mods.view_of(), errs.view_of(), sig_na)
 }
 
 priv fn sync_emit_data_clot_result(
@@ -2064,7 +2089,7 @@ priv fn sync_lookup_target_blake3(targets: [ServerTargetDigest], host_target: st
 // Command handlers
 // ---------------------------------------------------------------------------
 
-priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let mode: str = if opts.apply { "apply" } else { "plan" }
     let local_mode: bool = match sync_validate_strict_registry_arg(opts.registry) {
         .Ok { value } => value,
@@ -2107,15 +2132,48 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
         .None => "",
     }
 
-    // Lazily inspect local `.clot`s only when an `unlisted_binary` entry is present.
+    // Resolve registry signature trust config up front so invalid keys or
+    // --require-signature without a key always fail closed.
+    let trust_cfg: RegTrustConfig = match sync_resolve_trust_config(opts, local_mode) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_manifest_err(opts.as_json, mode, error)
+            return 1u8
+        },
+    }
+
+    // Lazily inspect local `.clot`s and fetch the registry snapshot only when needed.
     let has_unlisted: bool = false
+    let has_registry_entries: bool = false
     let ui: u64 = 0u64
     while ui < man.entries.len() {
         if man.entries[ui].kind is .UnlistedBinary {
             has_unlisted = true
-            break
+        } else if man.entries[ui].kind is .Registry {
+            has_registry_entries = true
         }
         ui += 1u64
+    }
+    let verified_snap: Option<RegSnapshot> = .None
+    let sig_report: RegSigReport = RegSigReport { status: .NotApplicable, serial: 0u64, key_id: "" }
+    if has_registry_entries {
+        if trust_cfg.enforce {
+            match sync_load_verified_snapshot(home, opts.registry, local_mode, opts.offline, trust_cfg) {
+                .Ok { value } => {
+                    sig_report = RegSigReport { status: .Verified, serial: value.serial, key_id: value.key_id.clone() }
+                    verified_snap = .Some(move value)
+                },
+                .Err { error } => {
+                    sync_emit_manifest_err(opts.as_json, mode, error)
+                    return 1u8
+                },
+            }
+        } else {
+            sig_report = RegSigReport { status: trust_cfg.status, serial: 0u64, key_id: "" }
+            if trust_cfg.status is .UnverifiedNoRootKey {
+                sync_warn_unverified_no_root_key()
+            }
+        }
     }
     let local_cands: Vec<LocalClotCandidate> = Vec.new<LocalClotCandidate>()
     if has_unlisted {
@@ -2153,6 +2211,13 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
                         i += 1u64
                         continue
                     },
+                }
+                if verified_snap is .Some(snap) {
+                    if verify_snapshot_file_bytes(snap, "mods/${id}.json", raw_mod.view_of()) is .Err { error } {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    }
                 }
                 let m: RegMod = match parse_registry_mod_json(raw_mod.view_of()) {
                     .Ok { value } => move value,
@@ -2499,6 +2564,7 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
             total_data_bytes,
             reports.view_of(),
             errors.view_of(),
+            sig_report,
         )
         return if ok { 0u8 } else { 1u8 }
     }
@@ -2554,6 +2620,7 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
         total_data_bytes,
         reports.view_of(),
         errors.view_of(),
+        sig_report,
     )
     if ok { 0u8 } else { 1u8 }
 }

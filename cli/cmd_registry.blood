@@ -3430,7 +3430,7 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
     .Ok("linked ${ready.len()} mod(s) to '${inst}'; restart PrismLauncher if it is open${bytes_to_str_lossy(notes)}")
 }
 
-priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let want_json_err: bool = args.contains("--json")
     let opts: SyncCliOpts = match parse_sync_opts(args) {
         .Ok { value } => move value,
@@ -3464,11 +3464,21 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     if opts.has_verify_data_clot {
         return run_sync_verify_data_clot(opts)
     }
+    let want_sig_policy: bool = opts.strict_remote || opts.require_signature || !opts.registry_pubkeys.is_empty()
     if opts.strict_remote {
         if sync_validate_strict_registry_arg(opts.registry) is .Err { error } {
             cli_err_out(opts.as_json, error)
             return 1u8
         }
+    }
+    let lock_local_mode: bool = reg_is_local_registry(opts.registry)
+    let lock_trust_cfg: Option<RegTrustConfig> = if want_sig_policy {
+        match sync_resolve_trust_config(opts, lock_local_mode) {
+            .Ok { value } => .Some(move value),
+            .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+        }
+    } else {
+        .None
     }
     let home: str = match sync_resolve_home(opts.home) {
         .Ok { value } => move value,
@@ -3495,6 +3505,20 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             layers: select_layers_for_host(lock.mods[si].layers.view_of(), "", host_kind.clone(), marrow.SDK_SCHEMA_HASH)
         })
         si += 1u64
+    }
+    if lock_trust_cfg is .Some(tcfg) {
+        if tcfg.enforce {
+            let snap: RegSnapshot = match sync_load_verified_snapshot(home, opts.registry, lock_local_mode, opts.offline, tcfg) {
+                .Ok { value } => move value,
+                .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+            }
+            if sync_verify_locked_mods_against_snapshot(home, opts.registry, opts.offline, snap, sync_mods.view_of()) is .Err { error } {
+                cli_err_out(opts.as_json, error)
+                return 1u8
+            }
+        } else if tcfg.status is .UnverifiedNoRootKey && !sync_mods.is_empty() {
+            sync_warn_unverified_no_root_key()
+        }
     }
     let plan: InstallPlan = build_install_plan(home, sync_mods.view_of())
     if opts.strict_remote {

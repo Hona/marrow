@@ -1,0 +1,758 @@
+namespace cli
+
+priv fn rst_hex32(s: str) -> [u8; 32] {
+    match reg_sig_decode_hex32(s, false) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            [0u8; 32]
+        },
+    }
+}
+
+priv fn rst_hex_vec(s: str) -> Vec<u8> {
+    try {
+        std.enc.hex_decode_vec(s)?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv fn rst_parse_ns(s: str) -> i64 {
+    match reg_sig_parse_utc_rfc3339(s, "test") {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            0i64
+        },
+    }
+}
+
+priv fn rst_format_whole_utc(epoch_ns: i64) -> str {
+    let whole_ns: i64 = (epoch_ns / 1_000_000_000i64) * 1_000_000_000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: whole_ns })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rst_verify_zero_alloc(pubkey: [u8; 32], msg: [u8], sig: [u8]) -> bool {
+    ed25519_verify_strict(pubkey, msg, sig)
+}
+
+priv fn rst_build_snapshot(
+    key_id: str,
+    serial: u64,
+    timestamp: str,
+    expires_at: str,
+    revoked: [str],
+    files: [(str, str, u64)],
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"schema\":1,\"kind\":\"marrow-registry-snapshot\",\"key_id\":")
+    json_push_str(mut b, key_id)
+    b.push_str(",\"serial\":")
+    b.push_u64(serial)
+    b.push_str(",\"timestamp\":")
+    json_push_str(mut b, timestamp)
+    b.push_str(",\"expires_at\":")
+    json_push_str(mut b, expires_at)
+    b.push_str(",\"revoked_key_ids\":[")
+    let ri: u64 = 0u64
+    while ri < revoked.len() {
+        if ri > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, revoked[ri])
+        ri += 1u64
+    }
+    b.push_str("],\"files\":{")
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        if fi > 0u64 { b.push_byte(',') }
+        let (path, b3, sz) = files[fi]
+        json_push_str(mut b, path)
+        b.push_str(":{\"blake3\":")
+        json_push_str(mut b, b3)
+        b.push_str(",\"size\":")
+        b.push_u64(sz)
+        b.push_byte('}')
+        fi += 1u64
+    }
+    b.push_str("}}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn rst_sign_snapshot(seed: [u8; 32], key_id: str, snap_json: str) -> str {
+    let raw: [u8] = snap_json
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, raw)
+    let sig_hex: str = std.enc.hex_str(sig)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"schema\":1,\"algorithm\":\"ed25519\",\"key_id\":")
+    json_push_str(mut b, key_id)
+    b.push_str(",\"signature\":")
+    json_push_str(mut b, sig_hex)
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+priv fn rst_write_signed_pair(
+    reg_dir: str,
+    seed: [u8; 32],
+    key_id: str,
+    serial: u64,
+    timestamp: str,
+    expires_at: str,
+    revoked: [str],
+    idx_text: str,
+    mod_rel: str,
+    mod_text: str,
+) -> (str, str) needs { std.sys.Fs } {
+    let idx_b: [u8] = idx_text
+    let mod_b: [u8] = mod_text
+    let files: Vec<(str, str, u64)> = [
+        ("index.json", rs_test_b3(idx_b), idx_b.len()),
+        (mod_rel.clone(), rs_test_b3(mod_b), mod_b.len()),
+    ]
+    let snap: str = rst_build_snapshot(key_id, serial, timestamp, expires_at, revoked, files.view_of())
+    let sig: str = rst_sign_snapshot(seed, key_id, snap)
+    assert fs_write_text(pjoin_os(reg_dir, REG_SNAPSHOT_FILENAME), snap)
+    assert fs_write_text(pjoin_os(reg_dir, REG_SNAPSHOT_SIG_FILENAME), sig)
+    (move snap, move sig)
+}
+
+priv fn rst_env_lookup(name: str, pubkey_val: str, home_val: str) -> std.Option<str> {
+    if name == REGISTRY_PUBKEY_ENV {
+        if pubkey_val.len() > 0u64 { .Some(pubkey_val.clone()) } else { .None }
+    } else if name == "MARROW_HOME" {
+        if home_val.len() > 0u64 { .Some(home_val.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv layer RegSigTestEnv(pubkey_val: str, home_val: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        rst_env_lookup(name, pubkey_val, home_val)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        match rst_env_lookup(name, pubkey_val, home_val) {
+            .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new<std.sys.EnvEntryBytes>() }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "marrow-test" }
+}
+
+test "reg_sig_pinned_root_keys_empty_and_strict_wiring" {
+    // No dummy or test key may be pinned as a production root key.
+    assert REGISTRY_ROOT_KEYS.len() == 0u64
+    assert REGISTRY_REVOKED_KEY_IDS.len() == 0u64
+
+    provide { std.sys.SystemFs } {
+        let src_files: [str; 2] = ["cli/cmd_reg_sig.blood", "cli/cmd_reg_sig_tests.blood"]
+        let i: u64 = 0u64
+        while i < 2u64 {
+            if fs_read_text(src_files[i]) is .Some(src) {
+                let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+                scan_strict_wiring_blood(src_files[i], src, mut vs)
+                assert vs.len() == 0u64
+            }
+            i += 1u64
+        }
+    }
+}
+
+test "reg_sig_ed25519_rfc8032_vectors_and_zero_alloc" {
+    // Official RFC 8032 Section 7.1 Ed25519 test vectors.
+    // TEST 1 (empty message)
+    let sk1: [u8; 32] = rst_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let pk1: [u8; 32] = rst_hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let sig1: Vec<u8> = rst_hex_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    let msg1: [u8; 0] = []
+    assert reg_sig_bytes32_eq(std.crypto.ed25519_public(sk1), pk1)
+    assert std.enc.hex_str(std.crypto.ed25519_sign_bytes(sk1, msg1)) == std.enc.hex_str(sig1.view_of())
+    assert rst_verify_zero_alloc(pk1, msg1, sig1.view_of())
+
+    // TEST 2 (1-byte message 0x72)
+    let sk2: [u8; 32] = rst_hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pk2: [u8; 32] = rst_hex32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    let msg2: Vec<u8> = rst_hex_vec("72")
+    let sig2: Vec<u8> = rst_hex_vec("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    assert reg_sig_bytes32_eq(std.crypto.ed25519_public(sk2), pk2)
+    assert rst_verify_zero_alloc(pk2, msg2.view_of(), sig2.view_of())
+
+    // TEST 3 (2-byte message 0xaf82)
+    let sk3: [u8; 32] = rst_hex32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let pk3: [u8; 32] = rst_hex32("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+    let msg3: Vec<u8> = rst_hex_vec("af82")
+    let sig3: Vec<u8> = rst_hex_vec("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    assert reg_sig_bytes32_eq(std.crypto.ed25519_public(sk3), pk3)
+    assert rst_verify_zero_alloc(pk3, msg3.view_of(), sig3.view_of())
+
+    // TEST SHA(abc) (64-byte message)
+    let sk4: [u8; 32] = rst_hex32("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+    let pk4: [u8; 32] = rst_hex32("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")
+    let msg4: Vec<u8> = rst_hex_vec("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    let sig4: Vec<u8> = rst_hex_vec("dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704")
+    assert reg_sig_bytes32_eq(std.crypto.ed25519_public(sk4), pk4)
+    assert rst_verify_zero_alloc(pk4, msg4.view_of(), sig4.view_of())
+
+    // Multi-block 1024-byte round-trip + bit-flip rejection.
+    let big: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let bi: u64 = 0u64
+    while bi < 1024u64 {
+        big.push((bi % 251u64).to_u8())
+        bi += 1u64
+    }
+    let big_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(sk1, big.view_of())
+    assert rst_verify_zero_alloc(pk1, big.view_of(), big_sig)
+    big[777u64] = big[777u64] ^ 1u8
+    assert !rst_verify_zero_alloc(pk1, big.view_of(), big_sig)
+
+    // Wrong key, tampered message, tampered R/S, wrong signature lengths.
+    assert !ed25519_verify_strict(pk2, msg1, sig1.view_of())
+    assert !ed25519_verify_strict(pk2, msg3.view_of(), sig2.view_of())
+    let bad_r: Vec<u8> = sig1.clone()
+    bad_r[0u64] = bad_r[0u64] ^ 1u8
+    assert !ed25519_verify_strict(pk1, msg1, bad_r.view_of())
+    let bad_s: Vec<u8> = sig1.clone()
+    bad_s[32u64] = bad_s[32u64] ^ 1u8
+    assert !ed25519_verify_strict(pk1, msg1, bad_s.view_of())
+    let empty_sig: [u8; 0] = []
+    assert !ed25519_verify_strict(pk1, msg1, empty_sig)
+    let short_sig: Vec<u8> = sig1.slice(0u64, 63u64)
+    assert !ed25519_verify_strict(pk1, msg1, short_sig.view_of())
+    let long_sig: Vec<u8> = sig1.clone()
+    long_sig.push(0u8)
+    assert !ed25519_verify_strict(pk1, msg1, long_sig.view_of())
+}
+
+test "reg_sig_ed25519_rejects_noncanonical_and_small_order" {
+    let pk1: [u8; 32] = rst_hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let msg_empty: [u8; 0] = []
+    let msg_72: Vec<u8> = rst_hex_vec("72")
+
+    // Scalar boundary around L = 2^252 + 27742317777372353535851937790883648493.
+    let l_minus_1: [u8; 32] = rst_hex32("ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let l_exact: [u8; 32] = rst_hex32("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let l_plus_1: [u8; 32] = rst_hex32("eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let l_s2_set: [u8; 32] = rst_hex32("0000000000000000000000000000000001000000000000000000000000000010")
+    let s_max: [u8; 32] = [0xffu8; 32]
+    assert ed25519_is_canonical_scalar(l_minus_1, 0u64)
+    assert !ed25519_is_canonical_scalar(l_exact, 0u64)
+    assert !ed25519_is_canonical_scalar(l_plus_1, 0u64)
+    assert !ed25519_is_canonical_scalar(l_s2_set, 0u64)
+    assert !ed25519_is_canonical_scalar(s_max, 0u64)
+    assert !ed25519_is_canonical_scalar(l_minus_1, 1u64)
+
+    // RFC 8032 TEST 1 signature malleated to S' = S + L (S' >= L).
+    let sig1_s_plus_l: Vec<u8> = rst_hex_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")
+    assert !ed25519_verify_strict(pk1, msg_empty, sig1_s_plus_l.view_of())
+
+    // All 8 small-order points + non-canonical x=0/sign=1 + non-canonical y >= p.
+    let bad_points: [str; 14] = [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let pt: [u8; 32] = rst_hex32(bad_points[i])
+        assert !ed25519_is_canonical_non_small_order(pt, 0u64)
+        assert parse_registry_pubkey_spec(bad_points[i]) is .Err(_)
+        let sig_buf: [u8; 64] = [0u8; 64]
+        let j: u64 = 0u64
+        while j < 32u64 {
+            sig_buf[j] = pt[j]
+            j += 1u64
+        }
+        // Reject as both A (with R = pt, S = 0) and R (with valid A = pk1).
+        assert !ed25519_verify_strict(pt, msg_empty, sig_buf)
+        assert !ed25519_verify_strict(pk1, msg_empty, sig_buf)
+        i += 1u64
+    }
+
+    // Crafted R = identity (0, 1) with S = k*a1 mod L (satisfies S*B == R + k*A1).
+    let r_id_sig: Vec<u8> = rst_hex_vec("010000000000000000000000000000000000000000000000000000000000000058c417b3a2665269f2291931ff74de319dd45e06323cb6c4dac010d5cd521501")
+    assert !ed25519_verify_strict(pk1, msg_72.view_of(), r_id_sig.view_of())
+
+    // Crafted R = r*B + T2 (satisfies 8*(S*B - k*A1 - R) == 0, fails cofactorless).
+    let r_tors_sig: Vec<u8> = rst_hex_vec("d600527f9723f2166ca2c99c90c52e4a21921cbec4edc771bac4fa0d5b3e2c24fd84b6c2031c323e58756980ffffcd3cb06e59ea2e75b9aaf2baf6109d873108")
+    assert !ed25519_verify_strict(pk1, msg_72.view_of(), r_tors_sig.view_of())
+
+    // Crafted mixed-order A = A1 + T2 with even k (satisfies S*B == R + k*A, fails prime-order A).
+    let a_t2: [u8; 32] = rst_hex32("16a567fe7d4ef5482ab4012c369bf8c5f11e8d0c2559dcda50fde59708f8aee5")
+    let a_t2_sig: Vec<u8> = rst_hex_vec("c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022a8cf7924a7a3750932cd0b49d2ece0bea8b7cb8807a53ce3955e9c0dd3916b09")
+    assert !ed25519_verify_strict(a_t2, msg_72.view_of(), a_t2_sig.view_of())
+
+    // Mixed-order A = A1 + T8 rejected.
+    let a_t8: [u8; 32] = rst_hex32("9158312a9a8d6e3b34c891d6d61444f8b8211c5117ebad15bdb0bd68b07e0245")
+    assert !ed25519_verify_strict(a_t8, msg_72.view_of(), a_t2_sig.view_of())
+}
+
+test "reg_sig_trust_config_policy_matrix" {
+    let pk1_hex: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let pk2_hex: str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let empty: [str; 0] = []
+
+    // Derived key_id matches BLAKE3-256(pubkey)[0..8] hex (cross-checked with sign-feed.ts).
+    match parse_registry_pubkey_spec(pk1_hex) {
+        .Ok { value } => assert value.key_id == "6c31041268f47160",
+        .Err { .. } => assert false,
+    }
+    assert parse_registry_pubkey_spec("") is .Err(_)
+    assert parse_registry_pubkey_spec("a:b:${pk1_hex}") is .Err(_)
+    assert parse_registry_pubkey_spec("Bad:${pk1_hex}") is .Err(_)
+    assert parse_registry_pubkey_spec("-bad:${pk1_hex}") is .Err(_)
+    assert parse_registry_pubkey_spec("k1:abcd") is .Err(_)
+
+    let rem_opt: RegTrustOptions = RegTrustOptions { local_mode: false, require_signature: false }
+    let rem_req: RegTrustOptions = RegTrustOptions { local_mode: false, require_signature: true }
+    let loc_opt: RegTrustOptions = RegTrustOptions { local_mode: true, require_signature: false }
+    let loc_req: RegTrustOptions = RegTrustOptions { local_mode: true, require_signature: true }
+
+    // Empty pinned keys: remote and local stay non-enforcing unless --require-signature is set.
+    match resolve_registry_trust_config(empty, "", empty, empty, rem_opt) {
+        .Ok { value } => assert !value.enforce && value.status == .UnverifiedNoRootKey,
+        .Err { .. } => assert false,
+    }
+    match resolve_registry_trust_config(empty, "   ", empty, empty, loc_opt) {
+        .Ok { value } => assert !value.enforce && value.status == .UnverifiedLocal,
+        .Err { .. } => assert false,
+    }
+    assert resolve_registry_trust_config(empty, "", empty, empty, rem_req) is .Err(_)
+    assert resolve_registry_trust_config(empty, "", empty, empty, loc_req) is .Err(_)
+
+    // Empty pinned keys with non-empty revoked list fails closed on remote.
+    let rev_only: [str; 1] = ["k1"]
+    assert resolve_registry_trust_config(empty, "", empty, rev_only, rem_opt) is .Err(_)
+
+    // Pinned keys enforce on remote, stay optional on local unless --require-signature.
+    let pinned: [str; 1] = ["k1:${pk1_hex}"]
+    match resolve_registry_trust_config(empty, "", pinned, empty, rem_opt) {
+        .Ok { value } => assert value.enforce && !value.explicit_keys && value.status == .Verified && value.keys.len() == 1u64,
+        .Err { .. } => assert false,
+    }
+    match resolve_registry_trust_config(empty, "", pinned, empty, loc_opt) {
+        .Ok { value } => assert !value.enforce && value.status == .UnverifiedLocal,
+        .Err { .. } => assert false,
+    }
+    match resolve_registry_trust_config(empty, "", pinned, empty, loc_req) {
+        .Ok { value } => assert value.enforce && value.status == .Verified,
+        .Err { .. } => assert false,
+    }
+
+    // Precedence: CLI > env > pinned; explicit keys enforce even on local.
+    let env_csv: str = "k1:${pk1_hex}, k2:${pk2_hex}"
+    match resolve_registry_trust_config(empty, env_csv, pinned, empty, loc_opt) {
+        .Ok { value } => assert value.enforce && value.explicit_keys && value.keys.len() == 2u64,
+        .Err { .. } => assert false,
+    }
+    let cli_k2: [str; 2] = ["k2:${pk2_hex}", "k2:${pk2_hex}"]
+    match resolve_registry_trust_config(cli_k2, env_csv, pinned, empty, loc_opt) {
+        .Ok { value } => assert value.enforce && value.keys.len() == 1u64 && value.keys[0u64].key_id == "k2",
+        .Err { .. } => assert false,
+    }
+
+    // Conflicting duplicate key_id and trailing comma fail closed.
+    let conflict: [str; 2] = ["k1:${pk1_hex}", "k1:${pk2_hex}"]
+    assert resolve_registry_trust_config(conflict, "", empty, empty, rem_opt) is .Err(_)
+    assert resolve_registry_trust_config(empty, "k1:${pk1_hex},", empty, empty, rem_opt) is .Err(_)
+}
+
+test "reg_sig_snapshot_verify_rotation_revocation_rollback_and_interop" {
+    let sk1: [u8; 32] = rst_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let pk1: [u8; 32] = std.crypto.ed25519_public(sk1)
+    let sk2: [u8; 32] = rst_hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pk2: [u8; 32] = std.crypto.ed25519_public(sk2)
+    let empty_rev: [str; 0] = []
+
+    // Cross-language fixture produced directly by MarrowMC/registry scripts/sign-feed.ts
+    // using RFC 8032 TEST 1's public test vector seed.
+    let interop_idx: str = "{\"schema\":1,\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"demo\"}],\"packs\":[],\"shaders\":[]}"
+    let interop_mod: str = "{\"schema\":1,\"id\":\"demo\"}"
+    let interop_snap: str = "{\"schema\":1,\"kind\":\"marrow-registry-snapshot\",\"key_id\":\"6c31041268f47160\",\"serial\":1,\"timestamp\":\"2026-12-25T00:00:00Z\",\"expires_at\":\"2027-01-01T00:00:00Z\",\"revoked_key_ids\":[],\"files\":{\"index.json\":{\"blake3\":\"f555f936baadfeb950637aa39e124e492f77011dfb6eb3d127270f5438f96e7d\",\"size\":73},\"mods/demo.json\":{\"blake3\":\"894fc8b96be393cfdf6332053874e023da577f3f30966cee3306d3fb55ce0fea\",\"size\":24}}}"
+    let interop_sig: str = "{\"schema\":1,\"algorithm\":\"ed25519\",\"key_id\":\"6c31041268f47160\",\"signature\":\"6d86b1aad2b38145cb18049efb713da9843160216d91d4e43c44d283a2d3677d845a13b52bea68dc37d37051965a799384355b75de70c02776db5c7fdd1dd30a\"}"
+    let interop_keys: [RegistryRootKey; 1] = [RegistryRootKey { key_id: registry_pubkey_key_id(pk1), pubkey: pk1 }]
+    let now_ns: i64 = rst_parse_ns("2026-12-25T12:00:00Z")
+    let no_prev: Option<RegTrustState> = .None
+    let is_snap: RegSnapshot = match verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, now_ns) {
+        .Ok { value } => move value,
+        .Err { error } => { assert error == ""; return },
+    }
+    assert is_snap.serial == 1u64 && is_snap.key_id == "6c31041268f47160"
+    assert verify_snapshot_file_bytes(is_snap, "index.json", interop_idx) is .Ok(())
+    assert verify_snapshot_file_bytes(is_snap, "mods/demo.json", interop_mod) is .Ok(())
+    assert verify_snapshot_file_bytes(is_snap, "mods/demo.json", "{\"schema\":1,\"id\":\"dem0\"}") is .Err(_)
+    assert verify_snapshot_file_bytes(is_snap, "mods/demo.json", "{}") is .Err(_)
+    assert verify_snapshot_file_bytes(is_snap, "mods/missing.json", interop_mod) is .Err(_)
+
+    // Trailing newline breaks exact-byte Ed25519 signature.
+    let tampered_ws: str = "${interop_snap}\n"
+    assert verify_registry_snapshot(tampered_ws, interop_sig, interop_keys, empty_rev, no_prev, now_ns) is .Err(_)
+
+    // Wrong key (unknown key_id and mismatched pubkey under same key_id).
+    let wrong_id: [RegistryRootKey; 1] = [RegistryRootKey { key_id: "other", pubkey: pk1 }]
+    let wrong_pk: [RegistryRootKey; 1] = [RegistryRootKey { key_id: "6c31041268f47160", pubkey: pk2 }]
+    assert verify_registry_snapshot(interop_snap, interop_sig, wrong_id, empty_rev, no_prev, now_ns) is .Err(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, wrong_pk, empty_rev, no_prev, now_ns) is .Err(_)
+
+    // Pinned revoked key_id rejected.
+    let rev_interop: [str; 1] = ["6c31041268f47160"]
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, rev_interop, no_prev, now_ns) is .Err(_)
+
+    // Freshness boundaries: expiry, future skew (+300s ok, +301s rejected), invalid clock.
+    let exp_ns: i64 = rst_parse_ns("2027-01-01T00:00:00Z")
+    let ts_ns: i64 = rst_parse_ns("2026-12-25T00:00:00Z")
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, exp_ns - 1i64) is .Ok(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, exp_ns) is .Err(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, exp_ns + 1_000_000_000i64) is .Err(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, ts_ns - 300_000_000_000i64) is .Ok(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, ts_ns - 301_000_000_000i64) is .Err(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, 0i64) is .Err(_)
+    assert verify_registry_snapshot(interop_snap, interop_sig, interop_keys, empty_rev, no_prev, -100i64) is .Err(_)
+
+    // Key rotation, revocation persistence, rollback, equivocation, and timestamp rollback.
+    let both_keys: [RegistryRootKey; 2] = [
+        RegistryRootKey { key_id: "k1", pubkey: pk1 },
+        RegistryRootKey { key_id: "k2", pubkey: pk2 },
+    ]
+    let idx_b3: str = rs_test_b3(interop_idx)
+    let mod_b3: str = rs_test_b3(interop_mod)
+    // Intentionally unsorted file order to test sorting + binary search.
+    let files: Vec<(str, str, u64)> = [
+        ("mods/demo.json", mod_b3.clone(), 24u64),
+        ("index.json", idx_b3.clone(), 73u64),
+    ]
+    let origin: str = normalize_registry_origin_raw("https://MarrowMC.COM/registry/v1///", false)
+    assert origin == "https://marrowmc.com/registry/v1"
+    assert normalize_registry_origin_raw("C:\\tmp\\reg\\", true) == "file:C:/tmp/reg"
+    assert registry_trust_state_path("/h", "https://marrowmc.com/registry/v1") != registry_trust_state_path("/h", "https://github.com/MarrowMC/registry")
+
+    let s1_json: str = rst_build_snapshot("k1", 1u64, "2026-12-25T01:00:00Z", "2027-01-01T01:00:00Z", empty_rev, files.view_of())
+    let s1_sig: str = rst_sign_snapshot(sk1, "k1", s1_json)
+    let s1: RegSnapshot = match verify_registry_snapshot(s1_json, s1_sig, both_keys, empty_rev, no_prev, now_ns) {
+        .Ok { value } => move value,
+        .Err { error } => { assert error == ""; return },
+    }
+    let (st1, ch1): (RegTrustState, bool) = match next_registry_trust_state(origin, no_prev, s1) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert ch1 && st1.serial == 1u64
+
+    // Same snapshot at same serial succeeds and reports changed == false.
+    let prev1: Option<RegTrustState> = .Some(st1)
+    let s1_again: RegSnapshot = match verify_registry_snapshot(s1_json, s1_sig, both_keys, empty_rev, prev1, now_ns) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    match next_registry_trust_state(origin, prev1, s1_again) {
+        .Ok { value } => assert !value.1,
+        .Err { .. } => assert false,
+    }
+
+    // Equivocation: different snapshot claiming serial 1 is rejected.
+    let s1_alt: str = rst_build_snapshot("k1", 1u64, "2026-12-25T01:00:01Z", "2027-01-01T01:00:01Z", empty_rev, files.view_of())
+    let s1_alt_sig: str = rst_sign_snapshot(sk1, "k1", s1_alt)
+    match verify_registry_snapshot(s1_alt, s1_alt_sig, both_keys, empty_rev, prev1, now_ns) {
+        .Err { error } => assert error.contains("equivocation"),
+        .Ok { .. } => assert false,
+    }
+
+    // Timestamp rollback: serial 2 with earlier timestamp is rejected.
+    let s2_old_ts: str = rst_build_snapshot("k1", 2u64, "2026-12-25T00:59:59Z", "2027-01-01T00:59:59Z", empty_rev, files.view_of())
+    let s2_old_sig: str = rst_sign_snapshot(sk1, "k1", s2_old_ts)
+    match verify_registry_snapshot(s2_old_ts, s2_old_sig, both_keys, empty_rev, prev1, now_ns) {
+        .Err { error } => assert error.contains("timestamp rollback"),
+        .Ok { .. } => assert false,
+    }
+
+    // Self-revoked signing key and mismatched sig/snapshot key_id are rejected.
+    let rev_k1: [str; 1] = ["k1"]
+    let s_self_rev: str = rst_build_snapshot("k1", 2u64, "2026-12-25T02:00:00Z", "2027-01-01T02:00:00Z", rev_k1, files.view_of())
+    let s_self_sig: str = rst_sign_snapshot(sk1, "k1", s_self_rev)
+    assert verify_registry_snapshot(s_self_rev, s_self_sig, both_keys, empty_rev, prev1, now_ns) is .Err(_)
+    let s_mismatch_sig: str = rst_sign_snapshot(sk2, "k2", s1_json)
+    assert verify_registry_snapshot(s1_json, s_mismatch_sig, both_keys, empty_rev, no_prev, now_ns) is .Err(_)
+
+    // Rotate to k2 at serial 2 and revoke k1.
+    let s2_json: str = rst_build_snapshot("k2", 2u64, "2026-12-25T02:00:00Z", "2027-01-01T02:00:00Z", rev_k1, files.view_of())
+    let s2_sig: str = rst_sign_snapshot(sk2, "k2", s2_json)
+    let s2: RegSnapshot = match verify_registry_snapshot(s2_json, s2_sig, both_keys, empty_rev, prev1, now_ns) {
+        .Ok { value } => move value,
+        .Err { error } => { assert error == ""; return },
+    }
+    let (st2, ch2): (RegTrustState, bool) = match next_registry_trust_state(origin, prev1, s2) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert ch2 && st2.serial == 2u64 && st2.revoked_key_ids.len() == 1u64 && st2.revoked_key_ids[0u64] == "k1"
+
+    // Trust state round-trip + origin mismatch rejection.
+    let enc: str = encode_registry_trust_state(st2)
+    let st2_rt: RegTrustState = match parse_registry_trust_state(enc, origin) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert st2_rt.serial == 2u64 && st2_rt.revoked_key_ids[0u64] == "k1"
+    assert parse_registry_trust_state(enc, "https://github.com/other") is .Err(_)
+
+    // Rollback to serial 1 rejected; k1 signing serial 3 rejected; k2 signing serial 3 accepted.
+    let prev2: Option<RegTrustState> = .Some(st2_rt)
+    let s1_k2: str = rst_build_snapshot("k2", 1u64, "2026-12-25T01:00:00Z", "2027-01-01T01:00:00Z", empty_rev, files.view_of())
+    let s1_k2_sig: str = rst_sign_snapshot(sk2, "k2", s1_k2)
+    match verify_registry_snapshot(s1_k2, s1_k2_sig, both_keys, empty_rev, prev2, now_ns) {
+        .Err { error } => assert error.contains("rollback rejected"),
+        .Ok { .. } => assert false,
+    }
+    let s3_k1: str = rst_build_snapshot("k1", 3u64, "2026-12-25T03:00:00Z", "2027-01-01T03:00:00Z", empty_rev, files.view_of())
+    let s3_k1_sig: str = rst_sign_snapshot(sk1, "k1", s3_k1)
+    match verify_registry_snapshot(s3_k1, s3_k1_sig, both_keys, empty_rev, prev2, now_ns) {
+        .Err { error } => assert error.contains("revoked"),
+        .Ok { .. } => assert false,
+    }
+    let s3_k2: str = rst_build_snapshot("k2", 3u64, "2026-12-25T03:00:00Z", "2027-01-01T03:00:00Z", empty_rev, files.view_of())
+    let s3_k2_sig: str = rst_sign_snapshot(sk2, "k2", s3_k2)
+    assert verify_registry_snapshot(s3_k2, s3_k2_sig, both_keys, empty_rev, prev2, now_ns) is .Ok(_)
+
+    // Strict parser rejections for snapshot.sig and snapshot.json.
+    let sig_hex_ok: str = rs_test_repeat_char('a', 128u64)
+    let sig_hex_up: str = rs_test_repeat_char('A', 128u64)
+    assert parse_registry_snapshot_sig("{\"schema\":1,\"algorithm\":\"ed25519\",\"key_id\":\"k1\",\"signature\":\"${sig_hex_up}\"}") is .Err(_)
+    assert parse_registry_snapshot_sig("{\"schema\":1,\"algorithm\":\"rsa\",\"key_id\":\"k1\",\"signature\":\"${sig_hex_ok}\"}") is .Err(_)
+    assert parse_registry_snapshot_sig("{\"schema\":2,\"algorithm\":\"ed25519\",\"key_id\":\"k1\",\"signature\":\"${sig_hex_ok}\"}") is .Err(_)
+    assert parse_registry_snapshot_sig("{\"schema\":1,\"schema\":1,\"algorithm\":\"ed25519\",\"key_id\":\"k1\",\"signature\":\"${sig_hex_ok}\"}") is .Err(_)
+    assert parse_registry_snapshot_sig("{\"schema\":1,\"algorithm\":\"ed25519\",\"key_id\":\"k1\",\"signature\":\"${sig_hex_ok}\",\"extra\":1}") is .Err(_)
+    assert parse_registry_snapshot_sig("{\"schema\":1,\"algorithm\":\"ed25519\",\"key_id\":\"k1\",\"signature\":\"${sig_hex_ok}\"} {}") is .Err(_)
+
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 0u64, "2026-12-25T00:00:00Z", "2027-01-01T00:00:00Z", empty_rev, files.view_of())) is .Err(_)
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z", empty_rev, files.view_of())) is .Err(_)
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00Z", "2027-04-01T00:00:00Z", empty_rev, files.view_of())) is .Err(_)
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00+00:00", "2027-01-01T00:00:00Z", empty_rev, files.view_of())) is .Err(_)
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00.000Z", "2027-01-01T00:00:00Z", empty_rev, files.view_of())) is .Err(_)
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-02-30T00:00:00Z", "2026-03-05T00:00:00Z", empty_rev, files.view_of())) is .Err(_)
+
+    let no_idx: Vec<(str, str, u64)> = [("mods/demo.json", mod_b3.clone(), 24u64)]
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00Z", "2027-01-01T00:00:00Z", empty_rev, no_idx.view_of())) is .Err(_)
+    let dup_file: Vec<(str, str, u64)> = [("index.json", idx_b3.clone(), 73u64), ("index.json", idx_b3.clone(), 73u64)]
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00Z", "2027-01-01T00:00:00Z", empty_rev, dup_file.view_of())) is .Err(_)
+    let zero_sz: Vec<(str, str, u64)> = [("index.json", idx_b3.clone(), 0u64)]
+    assert parse_registry_snapshot_json(rst_build_snapshot("k1", 1u64, "2026-12-25T00:00:00Z", "2027-01-01T00:00:00Z", empty_rev, zero_sz.view_of())) is .Err(_)
+    assert !is_valid_snapshot_file_path("../index.json")
+    assert !is_valid_snapshot_file_path("snapshot.json")
+    assert !is_valid_snapshot_file_path("snapshot.sig")
+    assert !is_valid_snapshot_file_path("mods/Bad.json")
+    assert !is_valid_snapshot_file_path("mods/con.json")
+    assert is_valid_snapshot_file_path("runtime.json")
+    assert is_valid_snapshot_file_path("packs/marrow-starter.json")
+    assert is_valid_snapshot_file_path("shaders/solstice.json")
+}
+
+test "reg_sig_cmd_sync_e2e_signed_and_rollout" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide { InstallCaptureStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Unconditional flag-gate check runs on every host architecture.
+        let dummy_b3: str = rs_test_repeat_char('0', 64u64)
+        assert cmd_sync(["sync", "--verify-data-clot", "missing.clot", "--blake3", dummy_b3, "--require-signature", "--json"]) == 2u8
+        let _ = install_capture_take(out_cap)
+
+        let os: launcher.OsKind = host_os()
+        let cpu: HostCpu = host_cpu()
+        let .Some(host_kind) = host_clot_layer_kind_for(os, cpu) else { assert false; return }
+        let .Some(host_target) = host_sync_target_for(os, cpu) else { assert false; return }
+
+        let root: str = temp_stage_dir("marrow-reg-sig-e2e", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+
+        let reg: str = pjoin_os(root, "reg")
+        let reg2: str = pjoin_os(root, "reg2")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(pjoin_os(reg, "mods"))
+        assert fs_mkdir_all(pjoin_os(reg, "files"))
+        assert fs_mkdir_all(pjoin_os(reg2, "mods"))
+        assert fs_mkdir_all(pjoin_os(reg2, "files"))
+
+        let sdk_hex: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let mmet_ok: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0x1122_3344_5566_7788u64)
+        let good_clot: Vec<u8> = rs_test_build_clot("good-mod", "0.1.0", manifest.CAP_RENDER, mmet_ok, FOURCC_BWIN, "MZ-sig", false)
+        let good_b3: str = rs_test_b3(good_clot.view_of())
+        assert fs_write_bytes(pjoin_os(pjoin_os(reg, "files"), "good.clot"), good_clot.view_of())
+        assert fs_write_bytes(pjoin_os(pjoin_os(reg2, "files"), "good.clot"), good_clot.view_of())
+
+        let idx_text: str = "{\"schema\":1,\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"good-mod\"}],\"packs\":[],\"shaders\":[]}"
+        let mod_text: str = rs_test_mod_json("good-mod", "Good Mod", "0.1.0", false, "[\"Render\"]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot")
+        assert fs_write_text(pjoin_os(reg, "index.json"), idx_text)
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "good-mod.json"), mod_text)
+        assert fs_write_text(pjoin_os(reg2, "index.json"), idx_text)
+        assert fs_write_text(pjoin_os(pjoin_os(reg2, "mods"), "good-mod.json"), mod_text)
+
+        let man_p: str = pjoin_os(root, "offer.json")
+        let man_text: str = "{\"schema\":1,\"server_name\":\"Signed SMP\",\"entries\":[{\"kind\":\"registry\",\"id\":\"good-mod\",\"version\":\"0.1.0\",\"target_blake3\":{\"${host_target}\":\"${good_b3}\"}}]}"
+        assert fs_write_text(man_p, man_text)
+
+        // Two RFC 8032 test-vector keys used strictly as local test fixtures.
+        let sk1: [u8; 32] = rst_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        let pk1_hex: str = std.enc.hex_str(std.crypto.ed25519_public(sk1))
+        let sk2: [u8; 32] = rst_hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+        let pk2_hex: str = std.enc.hex_str(std.crypto.ed25519_public(sk2))
+        let spec1: str = "k1:${pk1_hex}"
+        let spec2: str = "k2:${pk2_hex}"
+        let empty_rev: [str; 0] = []
+        let rev_k1: [str; 1] = ["k1"]
+
+        let now_ns: i64 = std.sys.Clock.wall().ns
+        let ts1: str = rst_format_whole_utc(now_ns - 60_000_000_000i64)
+        let ts2: str = rst_format_whole_utc(now_ns - 30_000_000_000i64)
+        let ts3: str = rst_format_whole_utc(now_ns)
+        let exp_ok: str = rst_format_whole_utc(now_ns + 86_400i64 * 1_000_000_000i64)
+        let ts_old: str = rst_format_whole_utc(now_ns - 7_200i64 * 1_000_000_000i64)
+        let exp_old: str = rst_format_whole_utc(now_ns - 3_600i64 * 1_000_000_000i64)
+
+        // Isolate env so a developer's MARROW_REGISTRY_PUBKEY cannot leak into assertions.
+        provide { RegSigTestEnv("", home.clone()) } {
+            // 0. Flag incompatibility with --verify-data-clot.
+            assert cmd_sync(["sync", "--verify-data-clot", man_p.clone(), "--blake3", good_b3.clone(), "--require-signature", "--json"]) == 2u8
+            let _ = install_capture_take(out_cap)
+
+            // 1. --require-signature with no key configured fails closed.
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--require-signature", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("no trusted Ed25519")
+
+            // 2. --require-signature with key on unsigned registry fails closed (missing snapshot.json).
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--require-signature", "--registry-pubkey", spec1.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("snapshot.json")
+
+            // 3. snapshot.json without snapshot.sig fails closed.
+            let (s1_snap, s1_sig) = rst_write_signed_pair(reg, sk1, "k1", 1u64, ts1, exp_ok, empty_rev, idx_text, "mods/good-mod.json", mod_text)
+            fs_remove_quiet(pjoin_os(reg, REG_SNAPSHOT_SIG_FILENAME))
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("snapshot.sig")
+
+            // 4. Restore snapshot.sig -> wrong key fails, right key succeeds for --plan and --apply.
+            assert fs_write_text(pjoin_os(reg, REG_SNAPSHOT_SIG_FILENAME), s1_sig)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec2.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("unknown signing key_id")
+
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--require-signature", "--registry-pubkey", spec1.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+            let ok_plan: str = install_capture_take(out_cap)
+            assert is_valid_json_text(ok_plan)
+            assert ok_plan.contains("\"registry_signature\":\"verified\"")
+            assert ok_plan.contains("\"registry_snapshot_serial\":1")
+            assert ok_plan.contains("\"registry_key_id\":\"k1\"")
+
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--apply", "--strict-remote", "--require-signature", "--registry-pubkey", spec1.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+            let _ = install_capture_take(out_cap)
+
+            // 5. Tampered mods/good-mod.json and tampered index.json both fail closed.
+            let mod_tampered: str = mod_text.replace("Good Mod", "Evil Mod")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "good-mod.json"), mod_tampered)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("blake3 mismatch")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "good-mod.json"), mod_text)
+
+            assert fs_write_text(pjoin_os(reg, "index.json"), "${idx_text} ")
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("index.json")
+            assert fs_write_text(pjoin_os(reg, "index.json"), idx_text)
+
+            // 6. Rotate to k2 at serial 2 revoking k1.
+            let _s2 = rst_write_signed_pair(reg, sk2, "k2", 2u64, ts2, exp_ok, rev_k1, idx_text, "mods/good-mod.json", mod_text)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry-pubkey", spec2.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+            let rot_out: str = install_capture_take(out_cap)
+            assert rot_out.contains("\"registry_snapshot_serial\":2") && rot_out.contains("\"registry_key_id\":\"k2\"")
+
+            // 7. Rollback to serial 1 (even signed by k2) fails closed.
+            let _rb = rst_write_signed_pair(reg, sk2, "k2", 1u64, ts1, exp_ok, empty_rev, idx_text, "mods/good-mod.json", mod_text)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry-pubkey", spec2.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("rollback rejected")
+
+            // 8. Revoked k1 signing serial 3 fails closed.
+            let _rk = rst_write_signed_pair(reg, sk1, "k1", 3u64, ts3, exp_ok, empty_rev, idx_text, "mods/good-mod.json", mod_text)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry-pubkey", spec2.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("revoked")
+
+            // 9. Expired snapshot at serial 4 fails closed.
+            let _ex = rst_write_signed_pair(reg, sk2, "k2", 4u64, ts_old, exp_old, rev_k1, idx_text, "mods/good-mod.json", mod_text)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec2.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("expired")
+
+            // 10. Distinct registry origin reg2 starts with its own serial=1 and accepts k1.
+            let _r2 = rst_write_signed_pair(reg2, sk1, "k1", 1u64, ts1, exp_ok, empty_rev, idx_text, "mods/good-mod.json", mod_text)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec1.clone(), "--registry", reg2.clone(), "--home", home.clone(), "--json"]) == 0u8
+            let _ = install_capture_take(out_cap)
+
+            // 11. Plain lockfile sync honors --require-signature and rejects unattested layer blake3.
+            let inst_ok: str = pjoin_os(root, "inst-ok")
+            let inst_bad: str = pjoin_os(root, "inst-bad")
+            assert fs_mkdir_all(inst_ok)
+            assert fs_mkdir_all(inst_bad)
+            let lock_ok: str = "{\"schema\":1,\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"good-mod\",\"version\":\"0.1.0\",\"needs_pc_access\":false,\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${good_b3}\",\"size\":${good_clot.len()},\"sdk_schema_hash\":\"${sdk_hex}\",\"bmod_abi\":4,\"urls\":[\"files/good.clot\"]}]}]}"
+            let fake_b3: str = rs_test_repeat_char('f', 64u64)
+            let lock_bad: str = lock_ok.replace(good_b3, fake_b3)
+            assert fs_write_text(pjoin_os(inst_ok, STORE_LOCK_FILENAME), lock_ok)
+            assert fs_write_text(pjoin_os(inst_bad, STORE_LOCK_FILENAME), lock_bad)
+            assert cmd_sync(["sync", "--instance", inst_ok, "--plan", "--strict-remote", "--require-signature", "--registry-pubkey", spec1.clone(), "--registry", reg2.clone(), "--home", home.clone(), "--json"]) == 0u8
+            let _ = install_capture_take(out_cap)
+            assert cmd_sync(["sync", "--instance", inst_bad, "--plan", "--strict-remote", "--require-signature", "--registry-pubkey", spec1.clone(), "--registry", reg2.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("not attested")
+
+            // 12. Corrupt persisted trust state fails closed.
+            let reg_origin: str = normalize_registry_origin_raw(resolve_abs_path(reg), true)
+            let st_path: str = registry_trust_state_path(home, reg_origin)
+            assert fs_exists(st_path)
+            assert fs_write_text(st_path, "{corrupt")
+            let _ = s1_snap
+            let _s3 = rst_write_signed_pair(reg, sk2, "k2", 3u64, ts3, exp_ok, rev_k1, idx_text, "mods/good-mod.json", mod_text)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry-pubkey", spec2.clone(), "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("untrusted registry state")
+
+            // 13. Remote registry with empty REGISTRY_ROOT_KEYS (offline cached mod) keeps
+            //     working, emits a stderr warning, and keeps stdout a single valid JSON line.
+            let rem_cache: str = pjoin_os(pjoin_os(pjoin_os(home, "registry"), "v1"), "mods")
+            assert fs_mkdir_all(rem_cache)
+            let rem_url: str = "${TRUSTED_CLOT_URL_PREFIX}good-mod-0.1.0/good.clot"
+            let rem_mod: str = rs_test_mod_json("good-mod", "Good Mod", "0.1.0", false, "[\"Render\"]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, rem_url)
+            assert fs_write_text(pjoin_os(rem_cache, "good-mod.json"), rem_mod)
+            let _ = install_capture_take(err_cap)
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--offline", "--home", home.clone(), "--json"]) == 0u8
+            let rem_out: str = install_capture_take(out_cap)
+            let rem_err: str = install_capture_take(err_cap)
+            let rem_lines: Vec<str> = rs_test_nonempty_lines(rem_out)
+            assert rem_lines.len() == 1u64
+            assert is_valid_json_text(rem_lines[0u64])
+            assert rem_lines[0u64].contains("\"registry_signature\":\"unverified_no_root_key\"")
+            assert rem_err.contains("no Ed25519 root key pinned")
+        }
+
+        // 14. MARROW_REGISTRY_PUBKEY env var enforces verification on local registry.
+        provide { RegSigTestEnv(spec1.clone(), home.clone()) } {
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry", reg2.clone(), "--home", home.clone(), "--json"]) == 0u8
+            assert install_capture_take(out_cap).contains("\"registry_signature\":\"verified\"")
+        }
+        provide { RegSigTestEnv(spec2.clone(), home.clone()) } {
+            assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry", reg2.clone(), "--home", home.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("unknown signing key_id")
+        }
+    }
+}
