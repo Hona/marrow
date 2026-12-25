@@ -3756,6 +3756,68 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn world_item_draw(instances: [WorldItemInstance]) -> u32 {
+        if instances.is_empty() { return 0u32 }
+        let valid: Vec<WorldItemInstance> = Vec.new<WorldItemInstance>()
+        let i: u64 = 0u64
+        while i < instances.len() && valid.len() < WORLD_ITEM_MAX_PER_FRAME.to_u64() {
+            if world_item_valid(instances[i]) {
+                valid.push(instances[i])
+            }
+            i += 1u64
+        }
+        if valid.is_empty() { return 0u32 }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let added: u32 = 0u32
+            let hand_cnt: u32 = 0u32
+            let hi: u64 = 0u64
+            while hi < st.world_item_draws.len() {
+                if st.world_item_draws[hi].space != WORLD_ITEM_SPACE_WORLD { hand_cnt += 1u32 }
+                hi += 1u64
+            }
+            let k: u64 = 0u64
+            while k < valid.len() && st.world_item_draws.len() < WORLD_ITEM_MAX_PER_FRAME.to_u64() {
+                let it: WorldItemInstance = valid[k]
+                k += 1u64
+                if it.space != WORLD_ITEM_SPACE_WORLD {
+                    if hand_cnt >= WORLD_ITEM_MAX_HAND_PER_FRAME { continue }
+                    hand_cnt += 1u32
+                }
+                st.world_item_draws.push(it)
+                added += 1u32
+            }
+            added
+        })
+    }
+    fn world_text_draw(cmds: [WorldTextCmd], utf8_pool: [u8]) -> u32 {
+        if cmds.is_empty() || utf8_pool.is_empty() || utf8_pool.len() > WORLD_TEXT_MAX_POOL_BYTES { return 0u32 }
+        let valid: Vec<SimWorldTextDraw> = Vec.new<SimWorldTextDraw>()
+        let i: u64 = 0u64
+        while i < cmds.len() && valid.len() < WORLD_TEXT_MAX_PER_FRAME.to_u64() {
+            let c: WorldTextCmd = cmds[i]
+            i += 1u64
+            if !world_text_valid(c, utf8_pool) { continue }
+            let o: u64 = c.text_off.to_u64()
+            let l: u64 = c.text_len.to_u64()
+            let txt: Option<str> = try { .Some(std.text.from_utf8_slice(utf8_pool[o..(o + l)])?) } catch { std.Malformed { .. } => .None }
+            if txt is .Some(t) {
+                let nc: WorldTextCmd = c
+                nc.text_off = 0u32
+                valid.push(SimWorldTextDraw { cmd: nc, text: move t })
+            }
+        }
+        if valid.is_empty() { return 0u32 }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let added: u32 = 0u32
+            let k: u64 = 0u64
+            while k < valid.len() && st.world_text_draws.len() < WORLD_TEXT_MAX_PER_FRAME.to_u64() {
+                st.world_text_draws.push(SimWorldTextDraw { cmd: valid[k].cmd, text: valid[k].text.clone() })
+                added += 1u32
+                k += 1u64
+            }
+            added
+        })
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
@@ -6091,6 +6153,30 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return META_ID_INVALID
             }
             sim_intern_canonical_locked(mut st, mcp1, CLIENT_COMPONENT_INTERN_MAX_BYTES)
+        })
+    }
+    fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool {
+        if id.len() > UI_ENTITY_MAX_ID_BYTES || !ui_entity_args_valid(entity, type_hash, r, scale, yaw_deg, pitch_deg) {
+            return false
+        }
+        let id_copy: str = id.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            if st.ui_entity_draws.len() >= UI_ENTITY_MAX_PER_FRAME.to_u64() {
+                return false
+            }
+            st.ui_entity_draws.push(SimUiEntityDraw {
+                id: move id_copy,
+                entity: entity,
+                type_hash: type_hash,
+                rect: r,
+                scale: scale,
+                yaw_deg: yaw_deg,
+                pitch_deg: pitch_deg,
+            })
+            true
         })
     }
     fn close_screen(_player_id: u32) -> bool {

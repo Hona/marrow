@@ -247,6 +247,8 @@ pub const OP_UI_PLAYER_TAB_TEXT: u32 = 0x053Fu32
 pub const OP_UI_MENU_ITEM_META: u32 = 0x0540u32
 /// Generated SDK vtable opcode for `OP_UI_COMPONENT_INTERN_CLIENT`.
 pub const OP_UI_COMPONENT_INTERN_CLIENT: u32 = 0x0541u32
+/// Generated SDK vtable opcode for `OP_UI_ENTITY`.
+pub const OP_UI_ENTITY: u32 = 0x0542u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -325,6 +327,10 @@ pub const OP_GPU_SET_SMOOTH_CAMERA: u32 = 0x0625u32
 pub const OP_GPU_SET_HAND_HIDDEN: u32 = 0x0626u32
 /// Generated SDK vtable opcode for `OP_GPU_SET_BLOCK_OUTLINE_HIDDEN`.
 pub const OP_GPU_SET_BLOCK_OUTLINE_HIDDEN: u32 = 0x0627u32
+/// Generated SDK vtable opcode for `OP_GPU_WORLD_ITEM_DRAW`.
+pub const OP_GPU_WORLD_ITEM_DRAW: u32 = 0x0628u32
+/// Generated SDK vtable opcode for `OP_GPU_WORLD_TEXT_DRAW`.
+pub const OP_GPU_WORLD_TEXT_DRAW: u32 = 0x0629u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -677,17 +683,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 333u32
+pub const SDK_OP_COUNT: u32 = 336u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xE9B187D02C71154Au64
+pub const SDK_SCHEMA_HASH: u64 = 0x5B10CFC87C3EC92Au64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,65,39,78,45,5,6,9,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,66,41,78,45,5,6,9,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x5B10CFC87C3EC92Au64 => true,
         0xE9B187D02C71154Au64 => true,
         0x617843B987948C5Au64 => true,
         0x114D896AC5F8569Cu64 => true,
@@ -748,8 +755,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 14u32,
         4u32 => 4u32,
-        5u32 => 65u32,
-        6u32 => 39u32,
+        5u32 => 66u32,
+        6u32 => 41u32,
         7u32 => 78u32,
         8u32 => 45u32,
         9u32 => 5u32,

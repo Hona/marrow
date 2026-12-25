@@ -1,0 +1,131 @@
+namespace runtime
+
+test "world_render_bridge validates, bounds, clips, and enforces caps and client side" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 16384u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(1024u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(64u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.frame_index = 1u64
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut u0, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        // Cap denial and server-side denial.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 4u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 4u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.is_server_hook = false
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+
+        // OP_GPU_WORLD_ITEM_DRAW: 1 valid + 1 invalid (item_hash=0) -> accepts 1 and emits MRHI_RES_WORLD_ITEMS (26).
+        let ireq: [u8; 148] = [0u8; 148]
+        wire.put_u32_le(mut ireq, 0u64, 2u32)
+        let it0: marrow.WorldItemInstance = marrow.WorldItemInstance.at(0x1234u64, 1.5f64, 64.5f64, 3.5f64)
+        let it1: marrow.WorldItemInstance = marrow.WorldItemInstance.at(0u64, 1.5f64, 64.5f64, 3.5f64)
+        assert marrow.encode_world_item(mut ireq, 4u64, it0)
+        assert marrow.encode_world_item(mut ireq, 76u64, it1)
+        sys.SysC.msys_mem_write(p_in, ireq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 148u32, p_out, 4u32, uh, bh) == 4i32
+        let r4: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(p_out, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 1u32
+
+        let out: [u8; 256] = [0u8; 256]
+        let .Some((op_i, _, len_i)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_i == wire.CMD_MRHI_RESOURCE && len_i == 88u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_WORLD_ITEMS
+        assert wire.get_u32_le(out, 4u64) == 1u32
+        assert wire.get_u64_le(out, 16u64) == 0x1234u64
+
+        // OP_GPU_WORLD_TEXT_DRAW: emits MRHI_RES_WORLD_TEXT (27) and compacts valid UTF-8 pool.
+        let treq: [u8; 75] = [0u8; 75]
+        wire.put_u32_le(mut treq, 0u64, 1u32)
+        wire.put_u32_le(mut treq, 4u64, 3u32)
+        let tc: marrow.WorldTextCmd = marrow.WorldTextCmd {
+            pos: [0.5f64, 65.5f64, 4.99f64],
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale: 0.02f32,
+            rgba: 0xFFFF_00FFu32,
+            bg_rgba: 0u32,
+            text_off: 0u32,
+            text_len: 3u16,
+            block_light: 15u8,
+            sky_light: 15u8,
+            flags: marrow.WORLD_TEXT_ALIGN_CENTER | marrow.WORLD_TEXT_FLAG_POLYGON_OFFSET,
+            pad: 0u16,
+        }
+        assert marrow.encode_world_text(mut treq, 8u64, tc)
+        treq[72u64] = '1'; treq[73u64] = '2'; treq[74u64] = 'K'
+        sys.SysC.msys_mem_write(p_in, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW, p_in, 75u32, p_out, 4u32, uh, bh) == 4i32
+        sys.SysC.msys_mem_copy(p_out, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 1u32
+        let .Some((op_t, _, len_t)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_t == wire.CMD_MRHI_RESOURCE && len_t == 83u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_WORLD_TEXT
+        assert wire.get_u32_le(out, 4u64) == 1u32 && wire.get_u32_le(out, 8u64) == 3u32
+
+        // OP_UI_ENTITY: captures active clip rect intersection and enforces 16/frame cap.
+        {
+            let uc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            let _ = ui.push_clip(mut uc, marrow.Rect { x: 10.0f32, y: 10.0f32, w: 20.0f32, h: 20.0f32 })
+            rt_slot_put<ui.UiContext>(uh, move uc)
+        }
+        let ereq: [u8; 48] = [0u8; 48]
+        assert marrow.encode_ui_entity_req_fixed(
+            mut ereq, ai.ENTITY_NULL, 0x9999u64,
+            marrow.Rect { x: 0.0f32, y: 0.0f32, w: 25.0f32, h: 25.0f32 },
+            0.0f32, 45.0f32, 15.0f32, 0u32,
+        )
+        sys.SysC.msys_mem_write(p_in, ereq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == 1i32
+        let .Some((op_e, _, len_e)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_e == wire.CMD_MRHI_RESOURCE && len_e == 72u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_UI_ENTITY
+        assert wire.get_f32_le(out, 40u64) == 10.0f32 && wire.get_f32_le(out, 48u64) == 15.0f32
+
+        // Fill remaining 15 slots, 17th returns false; advancing frame_index resets cap.
+        let k: u32 = 1u32
+        let r1: [u8; 1] = [0u8; 1]
+        while k < marrow.UI_ENTITY_MAX_PER_FRAME {
+            assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == 1i32
+            sys.SysC.msys_mem_copy(p_out, mut r1)
+            assert r1[0u64] == 1u8
+            let _ = dual_ring_cmd_pop(cc, mut out)
+            k += 1u32
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+
+        {
+            let bc2: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc2.frame_index = 2u64
+            rt_slot_put<HostBridge>(bh, move bc2)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 1u8
+    }
+}

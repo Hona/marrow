@@ -62,6 +62,7 @@ public final class Mc264Hooks {
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_FOG_RENDERER = "net/minecraft/client/renderer/fog/FogRenderer";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
+    public static final String CLS_FIRST_PERSON_HANDS = "net/minecraft/client/renderer/FirstPersonHandsAndItemsRenderer";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
@@ -796,6 +797,18 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lorg/joml/Matrix4f;)V",
                 Arg.aload(5), Arg.aload(6)),
             Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V")
+        )),
+        Map.entry(CLS_FIRST_PERSON_HANDS, List.of(
+            Hook.afterInvoke(
+                "submitArmWithItem",
+                "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                InvokeMatch.all(
+                    "net/minecraft/client/renderer/item/ItemStackRenderState",
+                    "submit",
+                    "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"),
+                ADAPTER, "onFirstPersonItemSubmit",
+                "(Lnet/minecraft/world/InteractionHand;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                Arg.aload(5), Arg.aload(9), Arg.aload(10), Arg.iload(11))
         )),
         Map.entry(CLS_LEVEL_RENDERER, List.of(
             Hook.headVeto(

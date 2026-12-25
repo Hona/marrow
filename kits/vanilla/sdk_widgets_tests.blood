@@ -912,6 +912,7 @@ priv layer VtestFracUi(
     fn player_tab_text(kind: u8, mut text: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.player_tab_text(kind, mut text) } }
     fn menu_item_meta(slot: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_meta(slot) } }
     fn component_intern_client(mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.component_intern_client(mcp1) } }
+    fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: marrow.Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.entity(id, entity, type_hash, r, scale, yaw_deg, pitch_deg) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1238,6 +1239,7 @@ priv layer VtestClipUi(
     fn player_tab_text(kind: u8, mut text: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.player_tab_text(kind, mut text) } }
     fn menu_item_meta(slot: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_meta(slot) } }
     fn component_intern_client(mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.component_intern_client(mcp1) } }
+    fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: marrow.Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.entity(id, entity, type_hash, r, scale, yaw_deg, pitch_deg) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

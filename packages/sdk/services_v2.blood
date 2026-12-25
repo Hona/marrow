@@ -990,6 +990,15 @@ pub shareable service Ui {
     /// or `META_ID_INVALID` (`0xFFFF_FFFF`) when malformed, oversized, too deeply nested, full, or denied.
     /// Denied on `.Server` hooks and dedicated servers with `SVC_ERR_DENIED`.
     fn component_intern_client(mcp1: [u8]) -> u32
+    /// Queues a 3D entity model preview inside logical GUI rectangle `r`, clipped to the active
+    /// `Ui.push_clip` rectangle and drawn above `ui48` panels (bounded to `UI_ENTITY_MAX_PER_FRAME` = `16`).
+    ///
+    /// Renders the live client entity when `entity != ai.ENTITY_NULL` exists in the world (preserving
+    /// variants, armor, baby scale, and player skins); otherwise instantiates a cached preview entity
+    /// for `type_hash` (`xxh64("ns:entity_type")`). Pass `scale = 0.0` to auto-fit `r`, or a positive
+    /// GUI-pixels-per-block scale (up to `UI_ENTITY_MAX_SCALE`). Positive `pitch_deg` looks slightly
+    /// down from above. Returns `false` on invalid arguments, exhausted per-frame cap, or denial.
+    fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -1633,6 +1642,20 @@ pub shareable service Gpu {
     /// OR-composed across active mods and auto-cleared on mod disable, reload, unload, quarantine,
     /// disconnect, or shutdown.
     fn set_block_outline_hidden(hidden: bool) -> bool
+    /// Queues in-world (or first-person held-item attached) 3D `ItemStack` instances for the current
+    /// frame, rendered through Minecraft's `ItemModelResolver` and `FeatureRenderDispatcher` with full
+    /// 2D sprite and 3D block support, `meta_id` tints/glint, depth testing, and world lighting.
+    ///
+    /// Call from `on_world_render_instanced`. Returns the number of valid instances accepted within
+    /// `WORLD_ITEM_MAX_PER_FRAME` (`4096`; `64` for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
+    fn world_item_draw(instances: [WorldItemInstance]) -> u32
+    /// Queues crisp in-world 3D text commands backed by Minecraft's real `Font` (including Unicode,
+    /// left/center/right alignment, optional drop shadow, `POLYGON_OFFSET`, `SEE_THROUGH`, billboard,
+    /// and world lighting or fullbright). Each command indexes a valid UTF-8 slice in `utf8_pool`.
+    ///
+    /// Call from `on_world_render_instanced`. Returns the number of valid commands accepted within
+    /// `WORLD_TEXT_MAX_PER_FRAME` (`4096`).
+    fn world_text_draw(cmds: [WorldTextCmd], utf8_pool: [u8]) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

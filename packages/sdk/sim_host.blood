@@ -1758,6 +1758,12 @@ pub struct SimState {
     pub mesh_draws: Vec<MeshDrawCall>
     /// Recorded 3D beam/wireframe draw batches (cleared by `sim_advance_frame`).
     pub beam_draws: Vec<BeamDrawCall>
+    /// Recorded `Gpu.world_item_draw` instances (cleared by `sim_advance_frame`).
+    pub world_item_draws: Vec<WorldItemInstance>
+    /// Recorded `Gpu.world_text_draw` commands with decoded UTF-8 strings (cleared by `sim_advance_frame`).
+    pub world_text_draws: Vec<SimWorldTextDraw>
+    /// Recorded `Ui.entity` 3D preview calls (cleared by `sim_advance_frame`).
+    pub ui_entity_draws: Vec<SimUiEntityDraw>
     /// Recorded chunk dirty marks `(dim, x, y, z)` (cleared by `sim_advance_frame`).
     pub dirty_chunks: Vec<(i32, i32, i32, i32)>
     /// Registered material hints `(target_hash, hint)` (`slot = index + 1`).
@@ -2459,6 +2465,9 @@ pub fn SimState.new() -> SimState {
         mesh_hashes: Vec.new<u64>()
         mesh_draws: Vec.new<MeshDrawCall>()
         beam_draws: Vec.new<BeamDrawCall>()
+        world_item_draws: Vec.new<WorldItemInstance>()
+        world_text_draws: Vec.new<SimWorldTextDraw>()
+        ui_entity_draws: Vec.new<SimUiEntityDraw>()
         dirty_chunks: Vec.with_capacity<(i32, i32, i32, i32)>(32u64)
         material_hints: Vec.new<(u64, MaterialHint)>()
 
@@ -4997,6 +5006,9 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.tree.clear()
         st.mesh_draws.clear()
         st.beam_draws.clear()
+        st.world_item_draws.clear()
+        st.world_text_draws.clear()
+        st.ui_entity_draws.clear()
         st.dirty_chunks.clear()
         st.sprite_draws.clear()
         st.nine_slice_draws.clear()

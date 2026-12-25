@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 333u32
+        assert total_ops == 336u32
 
         // Contiguous Core opcodes through OP_CORE_TERRAIN_PREVIEW_CONFIG (0x0017) and bounds check at 0x0018.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -729,7 +729,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PLAYER_TAB_TEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_META) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_COMPONENT_INTERN_CLIENT) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0542u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_ENTITY) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0543u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_TERRAIN_PREVIEW_INFO (0x073C) and bounds check at 0x073D.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
