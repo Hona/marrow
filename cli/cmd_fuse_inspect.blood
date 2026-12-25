@@ -1372,6 +1372,10 @@ priv fn fuse_mods_from_dir_with_outputs_tasks(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
+    match fuse_stage_apply_manifest_keybinds(mut stage, mods.view_of(), solved.order.view_of()) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
+    }
 
     let c_tag_count: u64 = 0u64
     if want_c_tags || stage.saw_c_tag_ref {
@@ -5765,6 +5769,202 @@ priv fn fuse_stage_seed_mcat(
     }
 }
 
+priv struct FuseExistingKeybind {
+    pub id_hash: u64
+    pub id: str
+    pub mapping_name: str
+    pub category: str
+    pub default_key: u16
+    pub mod_mask: u16
+    pub context: u8
+    pub key_type: u8
+    pub src: str
+}
+
+/// Statically compiles validated `marrow.blood` `keybinds` into an `MCNT` `TBL_KEYBIND`-only blob
+/// and appends it to `st.mcnts` without executing any mod code.
+///
+/// Identical `TBL_KEYBIND` entries already present in `st.mcnts` (for example from `export_content`
+/// or `--merge-clot`) are deduplicated. Differing definitions, cross-mod duplicate declarations,
+/// and `key.<ns>.<path>` translation-key collisions fail closed with a clear error.
+priv fn fuse_stage_apply_manifest_keybinds(
+    mut st: FuseAssetStage,
+    mods: [manifest.ModManifest],
+    order: [u32],
+) -> Result<(), str> {
+    let total_decl: u64 = 0u64
+    let oi_scan: u64 = 0u64
+    while oi_scan < order.len() {
+        let oi: u64 = order[oi_scan].to_u64()
+        if oi < mods.len() && mods[oi].keybinds.len() > 0u64 {
+            if mods[oi].side is manifest.Side.Server {
+                return .Err("mod '${mods[oi].id}': keybinds cannot be declared on side: .Server")
+            }
+            if mods[oi].keybinds.len() > manifest.KEYBIND_MAX_PER_MOD {
+                return .Err("mod '${mods[oi].id}': keybinds exceeds maximum of ${manifest.KEYBIND_MAX_PER_MOD} entries")
+            }
+            total_decl += mods[oi].keybinds.len()
+        }
+        oi_scan += 1u64
+    }
+    if total_decl == 0u64 {
+        return .Ok(())
+    }
+    if total_decl > manifest.KEYBIND_MAX_TOTAL {
+        return .Err("declarative keybinds exceed maximum of ${manifest.KEYBIND_MAX_TOTAL} across fused pack (${total_decl})")
+    }
+
+    let existing: Vec<FuseExistingKeybind> = Vec.new<FuseExistingKeybind>()
+    let existing_hashes: Set<u64> = Set.new<u64>()
+    let mi: u64 = 0u64
+    while mi < st.mcnts.len() {
+        let raw: [u8] = st.mcnts[mi].view_of()
+        let src_label: str = if mi < st.mcnt_paths.len() { pbase(st.mcnt_paths[mi]) } else { "MCNT" }
+        if content.ContentPackView.open(raw) is .Ok { value: view } {
+            let cnt: u32 = view.count(content.TBL_KEYBIND)
+            let ki: u32 = 0u32
+            while ki < cnt {
+                if content.keybind_at(raw, ki) is .Some(d) {
+                    let id_raw: [u8] = view.read_str(raw, d.name_off, d.name_len)
+                    let cat_raw: [u8] = view.read_str(raw, d.category_off, d.category_len)
+                    let id_str: str = std.text.from_utf8_slice(id_raw) ?? ""
+                    let cat_str: str = std.text.from_utf8_slice(cat_raw) ?? ""
+                    let eff_hash: u64 = if d.id_hash != 0u64 {
+                        d.id_hash
+                    } else if content.split_content_id(id_raw) is .Some((ens, epath)) {
+                        content.id_hash(ens, epath)
+                    } else {
+                        0u64
+                    }
+                    if eff_hash != 0u64 {
+                        let _ins: bool = existing_hashes.insert(eff_hash)
+                    }
+                    let emname: str = manifest.keybind_mapping_name(id_str)
+                    existing.push(FuseExistingKeybind {
+                        id_hash: eff_hash
+                        id: move id_str
+                        mapping_name: move emname
+                        category: move cat_str
+                        default_key: d.default_key
+                        mod_mask: d.mod_mask
+                        context: d.context
+                        key_type: d.key_type
+                        src: src_label.clone()
+                    })
+                }
+                ki += 1u32
+            }
+        }
+        mi += 1u64
+    }
+
+    let seen_decl_hash: Map<u64, str> = Map.new<u64, str>()
+    let seen_decl_map_id: Map<str, str> = Map.new<str, str>()
+    let seen_decl_map_mod: Map<str, str> = Map.new<str, str>()
+    let builder: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let added: u64 = 0u64
+
+    let ci: u64 = 0u64
+    while ci < order.len() {
+        let oi: u64 = order[ci].to_u64()
+        if oi < mods.len() {
+            let mid: str = mods[oi].id
+            let k: u64 = 0u64
+            while k < mods[oi].keybinds.len() {
+                let kb: view manifest.KeybindSpec = mods[oi].keybinds[k]
+                if !manifest.validate_keybind_spec(kb) {
+                    return .Err("mod '${mid}': invalid declarative keybind '${kb.id}'")
+                }
+                let .Some((ns, path)) = manifest.split_keybind_id(kb.id) else {
+                    return .Err("mod '${mid}': invalid declarative keybind id '${kb.id}'")
+                }
+                let h: u64 = content.id_hash(ns, path)
+                let mname: str = manifest.keybind_mapping_name(kb.id)
+                if seen_decl_hash.lookup(h) is .Some(prev_mod) {
+                    return .Err("duplicate declarative keybind '${kb.id}' in mod '${mid}' (already declared by mod '${prev_mod}')")
+                }
+                if seen_decl_map_id.lookup(mname) is .Some(prev_id) {
+                    let prev_mod: str = seen_decl_map_mod.lookup(mname) ?? ""
+                    return .Err("declarative keybind '${kb.id}' in mod '${mid}' collides with '${prev_id}' (mod '${prev_mod}') on translation key '${mname}'")
+                }
+                seen_decl_hash.insert(h, mid.clone())
+                seen_decl_map_id.insert(mname.clone(), kb.id.clone())
+                seen_decl_map_mod.insert(mname.clone(), mid.clone())
+
+                let ctx_u8: u8 = manifest.keybind_context_to_u8(kb.context)
+                let kt_u8: u8 = manifest.keybind_key_type_to_u8(kb.key_type)
+
+                // Catch unreadable/empty-category TBL_KEYBIND rows sharing this id_hash.
+                let bmi: u64 = 0u64
+                while bmi < st.mcnts.len() {
+                    let braw: [u8] = st.mcnts[bmi].view_of()
+                    if content.find_index(braw, content.TBL_KEYBIND, h) is .Some(ridx) {
+                        if content.keybind_at(braw, ridx).is_none() {
+                            let bsrc: str = if bmi < st.mcnt_paths.len() { pbase(st.mcnt_paths[bmi]) } else { "MCNT" }
+                            return .Err("declarative keybind '${kb.id}' in mod '${mid}' conflicts with unreadable TBL_KEYBIND entry in '${bsrc}'")
+                        }
+                    }
+                    bmi += 1u64
+                }
+
+                let already_present: bool = false
+                let ei: u64 = 0u64
+                while ei < existing.len() {
+                    let ex: view FuseExistingKeybind = existing[ei]
+                    let same_hash: bool = ex.id_hash != 0u64 && ex.id_hash == h
+                    let same_id: bool = ex.id == kb.id
+                    let same_map: bool = ex.mapping_name.len() > 0u64 && ex.mapping_name == mname
+                    if same_hash || same_id || same_map {
+                        if !same_id {
+                            return .Err("declarative keybind '${kb.id}' in mod '${mid}' conflicts with TBL_KEYBIND entry '${ex.id}' in '${ex.src}' (translation key '${mname}')")
+                        }
+                        if ex.category != kb.category
+                            || ex.default_key != kb.default_key
+                            || ex.mod_mask != kb.mod_mask
+                            || ex.context != ctx_u8
+                            || ex.key_type != kt_u8
+                        {
+                            return .Err("declarative keybind '${kb.id}' in mod '${mid}' conflicts with TBL_KEYBIND entry in '${ex.src}' (differing definition)")
+                        }
+                        already_present = true
+                    }
+                    ei += 1u64
+                }
+
+                if !already_present {
+                    content.ContentPackBuilder.add_keybind(mut builder, ns, path, kb.category, content.KeybindDef {
+                        id_hash: 0u64
+                        name_off: 0u32
+                        name_len: 0u32
+                        category_off: 0u32
+                        category_len: 0u32
+                        default_key: kb.default_key
+                        mod_mask: kb.mod_mask
+                        context: ctx_u8
+                        key_type: kt_u8
+                    })
+                    added += 1u64
+                }
+                k += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    if added == 0u64 {
+        return .Ok(())
+    }
+    let merged_total: u64 = existing_hashes.len() + added
+    if merged_total > manifest.KEYBIND_MAX_TOTAL {
+        return .Err("merged TBL_KEYBIND count (${merged_total}) exceeds maximum of ${manifest.KEYBIND_MAX_TOTAL}")
+    }
+    let mcnt: Vec<u8> = match content.ContentPackBuilder.finish_checked(move builder) {
+        .Ok { value } => move value,
+        .Err { .. } => return .Err("failed to encode declarative manifest keybinds into MCNT"),
+    }
+    fuse_stage_add_mcnt(mut st, "marrow.blood (keybinds)", mcnt.view_of(), "TBL_KEYBIND")
+}
+
 priv fn fuse_union_extra_hooks(mods: [manifest.ModManifest], order: [u32]) -> (u64, bool) {
     let ext_mask: u64 = 0u64
     let audio_tick: bool = false
@@ -7911,6 +8111,10 @@ priv fn assemble_compiled_clot_with_outputs_tasks(
         .Err { error } => return .Err(move error),
     }
     match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver, excluded_keys) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    match fuse_stage_apply_manifest_keybinds(mut stage, mods.view_of(), solved.order.view_of()) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
@@ -13267,6 +13471,209 @@ test "fuse emits MCFG v1 only when client_config is declared and merges across c
         assert dec_b.mods.len() == 2u64
         assert dec_b.mods[0u64].mod_id == "arcana"
         assert dec_b.mods[1u64].mod_id == "earshot"
+    }
+}
+
+test "fuse emits declarative marrow.blood keybinds into MCNT TBL_KEYBIND, merges, and rejects conflicts" {
+    // Wire-constant parity between manifest (core tier) and content (game tier).
+    assert manifest.KEYBIND_MOD_SHIFT == content.KEYMOD_SHIFT
+    assert manifest.KEYBIND_MOD_CTRL == content.KEYMOD_CTRL
+    assert manifest.KEYBIND_MOD_ALT == content.KEYMOD_ALT
+    assert manifest.KEYBIND_MOD_SUPER == content.KEYMOD_SUPER
+    assert manifest.KEYBIND_MAX_MOUSE_BUTTON == content.KEYBIND_MAX_MOUSE_BUTTON
+    assert manifest.keybind_key_type_to_u8(.Keyboard) == content.KEYTYPE_KEYBOARD
+    assert manifest.keybind_key_type_to_u8(.Mouse) == content.KEYTYPE_MOUSE
+    assert manifest.keybind_context_to_u8(.InGame) == content.KEYCTX_INGAME
+    assert manifest.keybind_context_to_u8(.Gui) == content.KEYCTX_GUI
+    assert manifest.keybind_context_to_u8(.Universal) == content.KEYCTX_UNIVERSAL
+    assert manifest.keybind_context_to_u8(.Any) == content.KEYCTX_ANY
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-keybinds-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        // 1. Mod without keybinds omits MCNT completely.
+        let plain_dir: str = pjoin(base, "plain")
+        assert fs_mkdir_all(plain_dir)
+        assert fs_write_text(
+            pjoin(plain_dir, "marrow.blood"),
+            "Mod {\n    id: \"plain\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let plain_run: FuseRunResult = fuse_mods_from_dir_with_opts(plain_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert plain_run.summary.err.len() == 0u64
+        assert inspect_clot_metrics(plain_run.summary.image.view_of()).mcnt == 0u64
+
+        // 2. Jade-style declarative keybinds emit TBL_KEYBIND-only MCNT identical to ContentPackBuilder,
+        //    under both plain fuse and assembled --no-export-content, and pass pack + sandbox checks.
+        let jade_dir: str = pjoin(base, "jade")
+        assert fs_mkdir_all(jade_dir)
+        let jade_manifest: str = "Mod {\n    id: \"jade\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: [.Input, .Hud]\n    hooks: []\n    deps: []\n    keybinds: [\n        Keybind { id: \"jade:config\", category: \"key.category.jade.jade\", default_key: 320 },\n        Keybind { id: \"jade:show_overlay\", category: \"key.categories.jade\", default_key: 321 },\n        Keybind { id: \"jade:show_details\", category: \"jade:jade\", default_key: 340, context: .Universal },\n        Keybind { id: \"jade:profile_1\", category: \"jade:jade\" },\n        Keybind { id: \"jade:profile_2\", category: \"jade:jade\", default_key: 0 },\n        Keybind { id: \"jade:profile_3\", category: \"jade:jade\" },\n        Keybind { id: \"jade:profile_4\", category: \"jade:jade\" },\n        Keybind { id: \"jade:ping\", category: \"jade:jade\", key_type: .Mouse, default_key: 5, mods: [.Shift, .Ctrl], context: .Gui },\n    ]\n}\n"
+        assert fs_write_text(pjoin(jade_dir, "marrow.blood"), jade_manifest)
+        assert fs_write_text(
+            pjoin(jade_dir, "package.blood"),
+            "Package {\n    name: \"jade\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(jade_dir, "lib.blood"), "namespace jade\n")
+
+        let sb_ok: Vec<SandboxViolation> = check_mod_dir_sandbox(jade_dir, SandboxOptions { allow_input_write: false, allow_files: false })
+        assert sb_ok.is_empty()
+        let pack_out: str = pjoin(base, "jade-packed")
+        let .Ok(packed_layers) = pack_mod_layers(jade_dir, pack_out) else { assert false; return }
+        assert packed_layers.len() == 1u64
+
+        let no_exp: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp.no_export_content = true
+        let jade_run: FuseRunResult = fuse_mods_from_dir_with_opts(jade_dir, "", "26.4.1", false, false, no_exp)
+        assert jade_run.summary.err.len() == 0u64
+        assert jade_run.auto_exported_mcnt_mods.is_empty()
+        let s10: [u8] = pack.section_slice(jade_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS)
+        assert content.verify_digest(s10) is .Ok { .. }
+        let .Ok(jv) = content.ContentPackView.open(s10) else { assert false; return }
+        let ti: u64 = 0u64
+        while ti < content.TABLE_COUNT {
+            if ti == content.TBL_KEYBIND {
+                assert jv.count(ti) == 8u32
+            } else {
+                assert jv.count(ti) == 0u32
+            }
+            ti += 1u64
+        }
+        assert jv.custom_stat_count() == 0u32 && jv.game_rule_count() == 0u32 && jv.criterion_trigger_count() == 0u32 && jv.game_event_count() == 0u32
+
+        let exp_b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        exp_b.add_keybind("jade", "config", "key.category.jade.jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 320u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_keybind("jade", "show_overlay", "key.categories.jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 321u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_keybind("jade", "show_details", "jade:jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 340u16, mod_mask: 0u16, context: content.KEYCTX_UNIVERSAL, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_keybind("jade", "profile_1", "jade:jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 0u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_keybind("jade", "profile_2", "jade:jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 0u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_keybind("jade", "profile_3", "jade:jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 0u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_keybind("jade", "profile_4", "jade:jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 0u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        exp_b.add_mouse_keybind("jade", "ping", "jade:jade", 5u16, content.KEYMOD_SHIFT | content.KEYMOD_CTRL, content.KEYCTX_GUI)
+        let exp_mcnt: Vec<u8> = content.ContentPackBuilder.finish(move exp_b)
+        assert std.bytes.eq(s10, exp_mcnt.view_of())
+
+        // Also works in assemble_compiled_clot_with_opts with no_export_content and include_c_tags (MTAG moves to slot 5).
+        let no_exp_asm: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp_asm.no_export_content = true
+        let .Ok(asm_run) = assemble_compiled_clot_with_opts(jade_dir, "26.4.1", "", false, true, [0x4Du8, 0x5Au8], no_exp_asm) else { assert false; return }
+        let asm_s10: [u8] = pack.section_slice(asm_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS)
+        assert std.bytes.eq(asm_s10, exp_mcnt.view_of())
+        let asm_metrics: ClotSectionMetrics = inspect_clot_metrics(asm_run.summary.image.view_of())
+        assert asm_metrics.mcnt == 8u64 && asm_metrics.mtag > 0u64
+
+        // 3. Merging with an auto-exported MCNT: identical keybind deduplicates, disjoint keybind + sound preserved.
+        let auto_ok_b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        auto_ok_b.add_keybind("jade", "config", "key.category.jade.jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 320u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        auto_ok_b.add_keybind("jade", "extra_from_code", "jade:jade", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 72u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        auto_ok_b.add_sound("jade", "ding", "subtitles.jade.ding", content.SoundDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, subtitle_off: 0u32, subtitle_len: 0u32, volume: 1.0f32, pitch: 1.0f32, range: 16.0f32, flags: 0u32 })
+        let auto_ok_mcnt: Vec<u8> = content.ContentPackBuilder.finish(move auto_ok_b)
+        let auto_ok_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        auto_ok_cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 3u32, auto_ok_mcnt.view_of())
+        let auto_ok_path: str = pjoin(base, "auto-mcnt-0-jade.clot")
+        assert fs_write_bytes(auto_ok_path, pack.ClotBuilder.finish(move auto_ok_cb).view_of())
+
+        let merge_ok_opts: FuseExtraOptions = fuse_extra_opts_empty()
+        merge_ok_opts.auto_clots.push(auto_ok_path)
+        let merged_run: FuseRunResult = fuse_mods_from_dir_with_opts(jade_dir, "", "26.4.1", false, false, merge_ok_opts)
+        assert merged_run.summary.err.len() == 0u64
+        let ms10: [u8] = pack.section_slice(merged_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS)
+        assert content.count_of(ms10, content.TBL_KEYBIND) == 9u32
+        assert content.count_of(ms10, content.TBL_SOUND) == 1u32
+        assert content.find_keybind(ms10, content.id_hash("jade", "config")).is_some()
+        assert content.find_keybind(ms10, content.id_hash("jade", "extra_from_code")).is_some()
+
+        // 4. Re-merging the exact same .clot via --merge-clot is idempotent (no duplicates).
+        let jade_clot: str = pjoin(base, "jade.clot")
+        assert fs_write_bytes(jade_clot, jade_run.summary.image.view_of())
+        let idem_opts: FuseExtraOptions = fuse_extra_opts_empty()
+        idem_opts.merge_clots.push(jade_clot)
+        let idem_run: FuseRunResult = fuse_mods_from_dir_with_opts(jade_dir, "", "26.4.1", false, false, idem_opts)
+        assert idem_run.summary.err.len() == 0u64
+        let is10: [u8] = pack.section_slice(idem_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS)
+        assert content.count_of(is10, content.TBL_KEYBIND) == 8u32
+
+        // 5. Conflicting auto-exported keybind (differing default_key, category, mod_mask, context, key_type) fails closed.
+        let bad_defs: Vec<(str, str, u16, u16, u8, u8)> = [
+            ("config", "key.category.jade.jade", 322u16, 0u16, content.KEYCTX_INGAME, content.KEYTYPE_KEYBOARD),
+            ("config", "key.categories.misc", 320u16, 0u16, content.KEYCTX_INGAME, content.KEYTYPE_KEYBOARD),
+            ("config", "key.category.jade.jade", 320u16, content.KEYMOD_ALT, content.KEYCTX_INGAME, content.KEYTYPE_KEYBOARD),
+            ("config", "key.category.jade.jade", 320u16, 0u16, content.KEYCTX_GUI, content.KEYTYPE_KEYBOARD),
+            ("config", "key.category.jade.jade", 1u16, 0u16, content.KEYCTX_INGAME, content.KEYTYPE_MOUSE),
+        ]
+        let bdi: u64 = 0u64
+        while bdi < bad_defs.len() {
+            let (bp, bcat, bkey, bmod, bctx, bkt): (str, str, u16, u16, u8, u8) = (
+                bad_defs[bdi].0.clone(), bad_defs[bdi].1.clone(), bad_defs[bdi].2, bad_defs[bdi].3, bad_defs[bdi].4, bad_defs[bdi].5,
+            )
+            let cb_k: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            cb_k.add_keybind("jade", bp, bcat, content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: bkey, mod_mask: bmod, context: bctx, key_type: bkt })
+            let raw_k: Vec<u8> = content.ContentPackBuilder.finish(move cb_k)
+            let c_bad: pack.ClotBuilder = pack.ClotBuilder.new()
+            c_bad.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, raw_k.view_of())
+            let p_bad: str = pjoin(base, "conflict-${bdi}.clot")
+            assert fs_write_bytes(p_bad, pack.ClotBuilder.finish(move c_bad).view_of())
+            let o_bad: FuseExtraOptions = fuse_extra_opts_empty()
+            o_bad.auto_clots.push(p_bad)
+            let r_bad: FuseRunResult = fuse_mods_from_dir_with_opts(jade_dir, "", "26.4.1", false, false, o_bad)
+            assert r_bad.summary.err.contains("jade:config") && r_bad.summary.err.contains("conflicts with TBL_KEYBIND") && r_bad.summary.err.contains("conflict-${bdi}.clot")
+            bdi += 1u64
+        }
+
+        // 6. Translation-key collision (a/b vs a.b) against existing MCNT fails closed.
+        let slash_dir: str = pjoin(base, "slash")
+        assert fs_mkdir_all(slash_dir)
+        assert fs_write_text(
+            pjoin(slash_dir, "marrow.blood"),
+            "Mod {\n    id: \"slash\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    keybinds: [Keybind { id: \"slash:a/b\", category: \"misc\", default_key: 65 }]\n}\n",
+        )
+        let dot_b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        dot_b.add_keybind("slash", "a.b", "misc", content.KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 65u16, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD })
+        let dot_raw: Vec<u8> = content.ContentPackBuilder.finish(move dot_b)
+        let dot_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        dot_cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, dot_raw.view_of())
+        let dot_path: str = pjoin(base, "dot.clot")
+        assert fs_write_bytes(dot_path, pack.ClotBuilder.finish(move dot_cb).view_of())
+        let dot_opts: FuseExtraOptions = fuse_extra_opts_empty()
+        dot_opts.auto_clots.push(dot_path)
+        let dot_run: FuseRunResult = fuse_mods_from_dir_with_opts(slash_dir, "", "26.4.1", false, false, dot_opts)
+        assert dot_run.summary.err.contains("key.slash.a.b")
+
+        // 7. Multi-mod pack: disjoint merges cleanly; duplicate ID or mapping collision across mods fails closed.
+        let multi_ok: str = pjoin(base, "multi-ok")
+        assert fs_mkdir_all(pjoin(multi_ok, "alpha"))
+        assert fs_mkdir_all(pjoin(multi_ok, "beta"))
+        assert fs_write_text(pjoin(multi_ok, "alpha/marrow.blood"), "Mod { id: \"alpha\", version: \"0.1.0\", side: .Client, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"alpha:one\", category: \"misc\", default_key: 65 }] }\n")
+        assert fs_write_text(pjoin(multi_ok, "beta/marrow.blood"), "Mod { id: \"beta\", version: \"0.1.0\", side: .Both, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"beta:two\", category: \"misc\", default_key: 66 }] }\n")
+        let mok_run: FuseRunResult = fuse_mods_from_dir_with_opts(multi_ok, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert mok_run.summary.err.len() == 0u64
+        assert content.count_of(pack.section_slice(mok_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS), content.TBL_KEYBIND) == 2u32
+
+        let multi_dup: str = pjoin(base, "multi-dup")
+        assert fs_mkdir_all(pjoin(multi_dup, "alpha"))
+        assert fs_mkdir_all(pjoin(multi_dup, "beta"))
+        assert fs_write_text(pjoin(multi_dup, "alpha/marrow.blood"), "Mod { id: \"alpha\", version: \"0.1.0\", side: .Client, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"shared:one\", category: \"misc\", default_key: 65 }] }\n")
+        assert fs_write_text(pjoin(multi_dup, "beta/marrow.blood"), "Mod { id: \"beta\", version: \"0.1.0\", side: .Client, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"shared:one\", category: \"misc\", default_key: 65 }] }\n")
+        let mdup_run: FuseRunResult = fuse_mods_from_dir_with_opts(multi_dup, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert mdup_run.summary.err.contains("duplicate declarative keybind 'shared:one'")
+
+        let multi_col: str = pjoin(base, "multi-col")
+        assert fs_mkdir_all(pjoin(multi_col, "alpha"))
+        assert fs_mkdir_all(pjoin(multi_col, "beta"))
+        assert fs_write_text(pjoin(multi_col, "alpha/marrow.blood"), "Mod { id: \"alpha\", version: \"0.1.0\", side: .Client, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"shared:a/b\", category: \"misc\" }] }\n")
+        assert fs_write_text(pjoin(multi_col, "beta/marrow.blood"), "Mod { id: \"beta\", version: \"0.1.0\", side: .Client, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"shared:a.b\", category: \"misc\" }] }\n")
+        let mcol_run: FuseRunResult = fuse_mods_from_dir_with_opts(multi_col, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert mcol_run.summary.err.contains("key.shared.a.b")
+
+        // 8. Invalid keybinds are rejected by both sandbox check and marrow pack.
+        let bad_dir: str = pjoin(base, "badkb")
+        assert fs_mkdir_all(bad_dir)
+        assert fs_write_text(pjoin(bad_dir, "marrow.blood"), "Mod { id: \"badkb\", version: \"0.1.0\", side: .Client, mc: [\"26.4.1\"], keybinds: [Keybind { id: \"minecraft:jump\", category: \"misc\", default_key: 32 }] }\n")
+        assert fs_write_text(pjoin(bad_dir, "package.blood"), "Package {\n    name: \"badkb\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: []\n}\n")
+        assert fs_write_text(pjoin(bad_dir, "lib.blood"), "namespace badkb\n")
+        let sb_bad: Vec<SandboxViolation> = check_mod_dir_sandbox(bad_dir, SandboxOptions { allow_input_write: false, allow_files: false })
+        assert !sb_bad.is_empty()
+        assert pack_mod_layers(bad_dir, pjoin(base, "badkb-packed")) is .Err { .. }
     }
 }
 

@@ -1,0 +1,363 @@
+namespace manifest
+
+// Declarative native keybind definitions (`marrow.blood` `keybinds: [...]`).
+// Parsed and validated purely statically so `marrow fuse` can emit `MCNT`
+// `TBL_KEYBIND` (table 13) even under `--no-export-content` without executing
+// any mod code at build time.
+
+/// Maximum declarative `Keybind` entries allowed in one `marrow.blood` manifest.
+pub const KEYBIND_MAX_PER_MOD: u64 = 256u64
+/// Maximum total `TBL_KEYBIND` entries across a fused pack (matches `MKB1_MAX_KEYBINDS`).
+pub const KEYBIND_MAX_TOTAL: u64 = 4096u64
+/// Maximum UTF-8 byte length of a keybind ID namespace (`<ns>` in `<ns>:<path>`).
+pub const KEYBIND_MAX_NS_BYTES: u64 = 64u64
+/// Maximum UTF-8 byte length of a keybind ID path (`<path>` in `<ns>:<path>`).
+pub const KEYBIND_MAX_PATH_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length of a full `<ns>:<path>` keybind ID (`64 + 1 + 128`).
+pub const KEYBIND_MAX_ID_BYTES: u64 = 193u64
+/// Maximum UTF-8 byte length of a declarative keybind `category` string.
+pub const KEYBIND_MAX_CATEGORY_BYTES: u64 = 128u64
+/// Maximum valid 1-based SDL3 mouse button index for `KeybindKeyType.Mouse` (matches `content.KEYBIND_MAX_MOUSE_BUTTON`).
+pub const KEYBIND_MAX_MOUSE_BUTTON: u16 = 32u16
+
+/// Modifier bitmask: Shift required (matches `content.KEYMOD_SHIFT`).
+pub const KEYBIND_MOD_SHIFT: u16 = 1u16 << 0u16
+/// Modifier bitmask: Control required (matches `content.KEYMOD_CTRL`).
+pub const KEYBIND_MOD_CTRL: u16 = 1u16 << 1u16
+/// Modifier bitmask: Alt required (matches `content.KEYMOD_ALT`).
+pub const KEYBIND_MOD_ALT: u16 = 1u16 << 2u16
+/// Modifier bitmask: Super/Meta required (matches `content.KEYMOD_SUPER`).
+pub const KEYBIND_MOD_SUPER: u16 = 1u16 << 3u16
+/// Bitmask of all valid `KeybindSpec.mod_mask` bits.
+pub const KEYBIND_MOD_MASK: u16 = 0x0Fu16
+
+/// Input device kind for a declarative `Keybind` entry (matches `content.KEYTYPE_*`).
+@derive(Copy, Eq)
+pub enum KeybindKeyType {
+    /// GLFW keyboard keycode (`0` = unbound, wire byte `0`).
+    Keyboard
+    /// 1-based SDL3 mouse button (`1..=32`, wire byte `1`).
+    Mouse
+}
+
+/// Activation context for a declarative `Keybind` entry (matches `content.KEYCTX_*`).
+@derive(Copy, Eq)
+pub enum KeybindContext {
+    /// Active only while in-game with no screen open (wire byte `0`).
+    InGame
+    /// Active only inside a GUI screen (wire byte `1`).
+    Gui
+    /// Active in both in-game and GUI screens (wire byte `2`).
+    Universal
+    /// Active in any context including overlays and menus without a world (wire byte `3`).
+    Any
+}
+
+/// One static native keybind declared inside `marrow.blood` `keybinds: [...]`.
+pub struct KeybindSpec {
+    /// Canonical lowercase `<ns>:<path>` identifier (hashed via `xxh64(id, 0)` for `Input.keybind_*`).
+    pub id: str
+    /// Non-empty lowercase category identifier or translation key (`key.category.<ns>.<path>`, `key.categories.<name>`, `<ns>:<path>`, or bare `<name>`).
+    pub category: str
+    /// Default GLFW keycode (`0` = unbound) for `.Keyboard`, or 1-based SDL3 mouse button (`1..=32`) for `.Mouse`.
+    pub default_key: u16 = 0u16
+    /// Required modifier bitmask (`KEYBIND_MOD_*`); must be `0` when unbound.
+    pub mod_mask: u16 = 0u16
+    /// Activation context (defaults to `.InGame`).
+    pub context: KeybindContext = KeybindContext.InGame
+    /// Input device kind (defaults to `.Keyboard`).
+    pub key_type: KeybindKeyType = KeybindKeyType.Keyboard
+}
+
+/// Parses a `KeybindKeyType` variant name (with or without a leading `.`).
+@budget(max_heap_allocs: 0)
+pub fn keybind_key_type_from_name(name: str) -> Option<KeybindKeyType> {
+    let k: str = if name.starts_with(".") { name[1u64..name.len()] } else { name }
+    if k == "Keyboard" { .Some(.Keyboard) }
+    else if k == "Mouse" { .Some(.Mouse) }
+    else { .None }
+}
+
+/// Returns the canonical variant name (without leading `.`) for `key_type`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_key_type_name(key_type: KeybindKeyType) -> str {
+    match key_type {
+        .Keyboard => "Keyboard",
+        .Mouse => "Mouse",
+    }
+}
+
+/// Encodes `key_type` to its `MCNT` `TBL_KEYBIND` wire byte (`content.KEYTYPE_*`).
+@budget(max_heap_allocs: 0)
+pub fn keybind_key_type_to_u8(key_type: KeybindKeyType) -> u8 {
+    match key_type {
+        .Keyboard => 0u8,
+        .Mouse => 1u8,
+    }
+}
+
+/// Parses a `KeybindContext` variant name (with or without a leading `.`).
+@budget(max_heap_allocs: 0)
+pub fn keybind_context_from_name(name: str) -> Option<KeybindContext> {
+    let k: str = if name.starts_with(".") { name[1u64..name.len()] } else { name }
+    if k == "InGame" { .Some(.InGame) }
+    else if k == "Gui" { .Some(.Gui) }
+    else if k == "Universal" { .Some(.Universal) }
+    else if k == "Any" { .Some(.Any) }
+    else { .None }
+}
+
+/// Returns the canonical variant name (without leading `.`) for `ctx`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_context_name(ctx: KeybindContext) -> str {
+    match ctx {
+        .InGame => "InGame",
+        .Gui => "Gui",
+        .Universal => "Universal",
+        .Any => "Any",
+    }
+}
+
+/// Encodes `ctx` to its `MCNT` `TBL_KEYBIND` wire byte (`content.KEYCTX_*`).
+@budget(max_heap_allocs: 0)
+pub fn keybind_context_to_u8(ctx: KeybindContext) -> u8 {
+    match ctx {
+        .InGame => 0u8,
+        .Gui => 1u8,
+        .Universal => 2u8,
+        .Any => 3u8,
+    }
+}
+
+/// Parses a declarative keybind modifier variant name (with or without a leading `.`) into its `KEYBIND_MOD_*` bit.
+@budget(max_heap_allocs: 0)
+pub fn keybind_mod_from_name(name: str) -> Option<u16> {
+    let k: str = if name.starts_with(".") { name[1u64..name.len()] } else { name }
+    if k == "Shift" { .Some(KEYBIND_MOD_SHIFT) }
+    else if k == "Ctrl" { .Some(KEYBIND_MOD_CTRL) }
+    else if k == "Alt" { .Some(KEYBIND_MOD_ALT) }
+    else if k == "Super" { .Some(KEYBIND_MOD_SUPER) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kb_starts_with(raw: [u8], prefix: [u8]) -> bool {
+    if raw.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if raw[i] != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kb_find_byte(raw: [u8], needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kb_is_valid_part(raw: [u8], max_len: u64, allow_slash: bool) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > max_len {
+        return false
+    }
+    let prev_sep: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '.' || (allow_slash && c == '/') {
+            if prev_sep {
+                return false
+            }
+            prev_sep = true
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            prev_sep = false
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    !prev_sep
+}
+
+/// Returns `true` when `ns` is reserved and cannot be used as a declarative keybind ID namespace.
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_keybind_namespace(ns: str) -> bool {
+    ns == "minecraft" || ns == "marrow"
+}
+
+/// Returns `true` when `id` is a valid, non-reserved lowercase `<ns>:<path>` keybind identifier.
+///
+/// Requires `ns` in `1..=64` bytes (`[a-z0-9_.-]`, not `"minecraft"` or `"marrow"`) and `path` in
+/// `1..=128` bytes (`[a-z0-9_./-]`), with no leading, trailing, or consecutive `.` or `/` separators.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_keybind_id(id: str) -> bool {
+    let raw: [u8] = id
+    if raw.len() == 0u64 || raw.len() > KEYBIND_MAX_ID_BYTES {
+        return false
+    }
+    let .Some(colon) = kb_find_byte(raw, ':') else {
+        return false
+    }
+    let ns: [u8] = raw[0u64..colon]
+    let path: [u8] = raw[(colon + 1u64)..raw.len()]
+    if !kb_is_valid_part(ns, KEYBIND_MAX_NS_BYTES, false) {
+        return false
+    }
+    if bytes_eq(ns, "minecraft") || bytes_eq(ns, "marrow") {
+        return false
+    }
+    kb_is_valid_part(path, KEYBIND_MAX_PATH_BYTES, true)
+}
+
+/// Returns `true` when `category` is a valid lowercase `TBL_KEYBIND` category string (`1..=128` bytes).
+///
+/// Matches `McntDefs.parseKeybindCategory` without silent character rewriting: accepts
+/// `key.category.<ns>.<path>`, `key.category.<name>`, `key.categories.<name>`, `<ns>:<path>`, and
+/// bare lowercase names (including vanilla categories such as `key.categories.misc` or `minecraft:misc`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_keybind_category(category: str) -> bool {
+    let raw: [u8] = category
+    let n: u64 = raw.len()
+    if n == 0u64 || n > KEYBIND_MAX_CATEGORY_BYTES {
+        return false
+    }
+    if kb_starts_with(raw, "key.category.") {
+        let rest: [u8] = raw[13u64..n]
+        if kb_find_byte(rest, '.') is .Some(dot) {
+            let ns: [u8] = rest[0u64..dot]
+            let path: [u8] = rest[(dot + 1u64)..rest.len()]
+            return kb_is_valid_part(ns, KEYBIND_MAX_NS_BYTES, false)
+                && kb_is_valid_part(path, KEYBIND_MAX_CATEGORY_BYTES, true)
+        }
+        return kb_is_valid_part(rest, KEYBIND_MAX_CATEGORY_BYTES, true)
+    }
+    if kb_starts_with(raw, "key.categories.") {
+        return kb_is_valid_part(raw[15u64..n], KEYBIND_MAX_CATEGORY_BYTES, true)
+    }
+    if kb_find_byte(raw, ':') is .Some(colon) {
+        let ns: [u8] = raw[0u64..colon]
+        let path: [u8] = raw[(colon + 1u64)..n]
+        return kb_is_valid_part(ns, KEYBIND_MAX_NS_BYTES, false)
+            && kb_is_valid_part(path, KEYBIND_MAX_CATEGORY_BYTES, true)
+    }
+    kb_is_valid_part(raw, KEYBIND_MAX_CATEGORY_BYTES, true)
+}
+
+/// Returns `true` when `key` is `0` (unbound) or a GLFW keyboard keycode mapped by
+/// `InputDpiNormalizer.glfwToSdlScancode` on Minecraft `26.4.1`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_keybind_glfw_key(key: u16) -> bool {
+    key == 0u16
+        || key == 32u16
+        || key == 39u16
+        || (key >= 44u16 && key <= 57u16)
+        || key == 59u16
+        || key == 61u16
+        || (key >= 65u16 && key <= 90u16)
+        || (key >= 91u16 && key <= 93u16)
+        || key == 96u16
+        || (key >= 256u16 && key <= 269u16)
+        || (key >= 280u16 && key <= 284u16)
+        || (key >= 290u16 && key <= 313u16)
+        || (key >= 320u16 && key <= 336u16)
+        || (key >= 340u16 && key <= 348u16)
+}
+
+/// Returns `true` when `default_key` is valid for `key_type`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_keybind_default_key(key_type: KeybindKeyType, default_key: u16) -> bool {
+    match key_type {
+        .Keyboard => is_valid_keybind_glfw_key(default_key),
+        .Mouse => default_key >= 1u16 && default_key <= KEYBIND_MAX_MOUSE_BUTTON,
+    }
+}
+
+/// Returns `true` when every field of `spec` passes static declarative keybind validation.
+@budget(max_heap_allocs: 0)
+pub fn validate_keybind_spec(spec: KeybindSpec) -> bool {
+    if !is_valid_keybind_id(spec.id) || !is_valid_keybind_category(spec.category) {
+        return false
+    }
+    if !is_valid_keybind_default_key(spec.key_type, spec.default_key) {
+        return false
+    }
+    if (spec.mod_mask & (~KEYBIND_MOD_MASK)) != 0u16 {
+        return false
+    }
+    if (spec.key_type is KeybindKeyType.Keyboard) && spec.default_key == 0u16 && spec.mod_mask != 0u16 {
+        return false
+    }
+    true
+}
+
+/// Splits a validated `<ns>:<path>` keybind ID into owned `(ns, path)` strings.
+pub fn split_keybind_id(id: str) -> Option<(str, str)> {
+    if !is_valid_keybind_id(id) {
+        return .None
+    }
+    let raw: [u8] = id
+    let .Some(colon) = kb_find_byte(raw, ':') else {
+        return .None
+    }
+    .Some((id[0u64..colon].clone(), id[(colon + 1u64)..id.len()].clone()))
+}
+
+/// Maps a `<ns>:<path>` keybind ID to its vanilla `KeyMapping` translation key `key.<ns>.<path>`
+/// (replacing `/` with `.`, matching `McntDefs.keyMappingName`), or `""` when `id` has no valid split.
+pub fn keybind_mapping_name(id: str) -> str {
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    let .Some(colon) = kb_find_byte(raw, ':') else {
+        return ""
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return ""
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
+    b.push_str("key.")
+    b.push_bytes(raw[0u64..colon])
+    b.push_byte('.')
+    let i: u64 = colon + 1u64
+    while i < n {
+        let c: u8 = raw[i]
+        b.push_byte(if c == '/' { '.' } else { c })
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+/// Deep-clones a `KeybindSpec`.
+pub fn clone_keybind_spec(k: KeybindSpec) -> KeybindSpec {
+    KeybindSpec {
+        id: k.id.clone()
+        category: k.category.clone()
+        default_key: k.default_key
+        mod_mask: k.mod_mask
+        context: k.context
+        key_type: k.key_type
+    }
+}
+
+/// Deep-clones a `Vec<KeybindSpec>`.
+pub fn clone_keybind_vec(xs: Vec<KeybindSpec>) -> Vec<KeybindSpec> {
+    let out: Vec<KeybindSpec> = Vec.with_capacity<KeybindSpec>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(clone_keybind_spec(xs[i]))
+        i += 1u64
+    }
+    out
+}

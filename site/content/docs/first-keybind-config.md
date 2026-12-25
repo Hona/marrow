@@ -209,6 +209,38 @@ Mod {
 - **Hold-to-charge keys and focus loss:** When the player switches windows (for example with Alt+Tab), SDL3 releases held keys. Check `marrow.Input.window_focused()` (requires `.Input`, client-only) when handling `key_just_released` or a `key_down` drop to cancel instead of firing. It is already `false` on the first `HOOK_INPUT`, frame, or `.ClientTick` that sees those releases, and returns `false` on dedicated servers (use `marrow.sim_set_window_focused` in `SimHost` tests; defaults to `true`).
 - **Validation:** `client_config` rejects `side: .Server` (when non-empty), duplicate keys, `__`-prefixed session-only keys, shared ephemeral `jei.*` UI intent keys, and invalid `.bcfg` identifiers (up to 1024 keys per mod).
 
+## 2c. Declare native Controls keybinds in marrow.blood {#declarative-keybinds}
+
+To register bindings directly in Minecraft's native Controls screen (with `options.txt` persistence, rebinding, and `marrow.Input.keybind_down` / `keybind_just_pressed`) without running build-time mod code, declare `keybinds` in `marrow.blood`. `marrow fuse` parses and validates this list statically and writes standard `MCNT` `TBL_KEYBIND` rows, including when `--no-export-content` is passed (such as community registry CI builds for `official: false` mods). No other `MCNT` tables are emitted under `--no-export-content`, and `register_content` is never invoked.
+
+```blood title=ember/marrow.blood
+Mod {
+    id: "ember"
+    name: "Ember"
+    version: "0.1.0"
+    side: .Client
+    mc: ["26.4.1"]
+    caps: [.Input, .Hud]
+    hooks: [.Init, .ClientTick, .Hud2d]
+    keybinds: [
+        Keybind { id: "ember:config", category: "key.category.ember.main", default_key: 320 },
+        Keybind { id: "ember:overlay", category: "key.category.ember.main", default_key: 321 },
+        Keybind { id: "ember:details", category: "key.category.ember.main", default_key: 340, context: .Universal },
+        Keybind { id: "ember:profile_1", category: "key.category.ember.main" },
+        Keybind { id: "ember:ping", category: "key.category.ember.main", key_type: .Mouse, default_key: 5, mods: [.Shift] },
+    ]
+}
+```
+
+- **`id` (required):** Lowercase `<ns>:<path>` (`ns` `1..=64` bytes, `[a-z0-9_.-]`, not `minecraft` or `marrow`; `path` `1..=128` bytes, `[a-z0-9_./-]`; no leading, trailing, or consecutive `.` or `/`). Maps to the translation key `key.<ns>.<path>` (`/` replaced with `.`) and lookup hash `xxh64("<ns>:<path>", 0)`.
+- **`category` (required):** Lowercase category string (`1..=128` bytes) in `key.category.<ns>.<path>`, `key.category.<name>`, `key.categories.<name>`, `<ns>:<path>`, or bare `<name>` form (including vanilla categories such as `key.categories.misc` or `minecraft:misc`).
+- **`key_type` (optional, default `.Keyboard`):** `.Keyboard` or `.Mouse`.
+- **`default_key` (optional, default `0`):** For `.Keyboard`, `0` (unbound) or a supported GLFW keycode mapped to SDL3 on Minecraft `26.4.1` (for example `320` Numpad 0, `321` Numpad 1, `340` Left Shift; unmapped codes such as `161`, `162`, or `314` are rejected instead of silently becoming unbound). For `.Mouse`, a 1-based SDL3 mouse button in `1..=32`.
+- **`mods` (optional, default `[]`):** Unique modifier list from `.Shift`, `.Ctrl`, `.Alt`, `.Super`. Rejected on unbound keys (`default_key: 0`).
+- **`context` (optional, default `.InGame`):** `.InGame`, `.Gui`, `.Universal`, or `.Any`.
+- **Bounds and side:** Up to `256` entries per mod (`4096` total across a fused pack). Non-empty `keybinds` is rejected on `side: .Server`; `keybinds: []` is allowed. Duplicate IDs and `key.<ns>.<path>` collisions (such as `ember:a/b` and `ember:a.b`) are rejected.
+- **Merging with `register_content` and `--merge-clot`:** When content export runs, disjoint `TBL_KEYBIND` entries merge cleanly, exact-match entries deduplicate to one row, and differing definitions (or duplicate declarations across two mods' manifests) fail the fuse with an error naming the keybind ID and source.
+
 ## 3. Test and fuse {#build}
 
 ```sh title=Terminal
