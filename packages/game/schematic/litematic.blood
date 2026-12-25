@@ -19,6 +19,12 @@ priv struct AreaMeta {
     pub min_y: i64
     /// Minimum Z coordinate in schematic space.
     pub min_z: i64
+    /// `Position.x`, the corner entity `Pos` values are relative to.
+    pub pos_x: i64
+    /// `Position.y`, the corner entity `Pos` values are relative to.
+    pub pos_y: i64
+    /// `Position.z`, the corner entity `Pos` values are relative to.
+    pub pos_z: i64
     /// Extent along X.
     pub abs_x: u64
     /// Extent along Y.
@@ -397,6 +403,9 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
             min_x: ax.0,
             min_y: ay.0,
             min_z: az.0,
+            pos_x: apos.0,
+            pos_y: apos.1,
+            pos_z: apos.2,
             abs_x: ax.1,
             abs_y: ay.1,
             abs_z: az.1,
@@ -504,7 +513,15 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
             append_litematic_tile_entities(doc, te_list, shift_x, shift_y, shift_z, mut s.block_entities, mut budget)?
         }
         if doc.get_field(subvol.node, "Entities") is .Some(ent_list) {
-            append_litematic_entities(doc, ent_list, shift_x, shift_y, shift_z, mut s.entities, mut budget)?
+            append_litematic_entities(
+                doc,
+                ent_list,
+                subvol.pos_x - origin_x,
+                subvol.pos_y - origin_y,
+                subvol.pos_z - origin_z,
+                mut s.entities,
+                mut budget,
+            )?
         }
         ai += 1u64
     }
