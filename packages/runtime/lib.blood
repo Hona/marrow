@@ -2211,7 +2211,7 @@ priv fn rt_hook_bit_to_id(hook_bit: u64) -> u16 {
 
 // Canonical domain bitmasks matching HostAbi.HOOK_DOMAIN_CLIENT_MASK / HOOK_DOMAIN_SERVER_MASK.
 priv const RT_HOOK_DOMAIN_CLIENT_MASK: u64 = 0x00A4_FF00_0807_C3F4u64
-priv const RT_HOOK_DOMAIN_SERVER_MASK: u64 = 0x0043_00BF_F7F0_3C08u64
+priv const RT_HOOK_DOMAIN_SERVER_MASK: u64 = 0x005B_00BF_F7F0_3C08u64
 // HOOK_WORLD_LOAD and HOOK_WORLD_SAVE stay exclusive (domain 0 -> domain 1 -> g_mrt_lock)
 // because they reset or serialize the shared live WorldMirror and save blobs.
 priv const RT_HOOK_DOMAIN_SERVER_CONCURRENT_MASK: u64 =
@@ -14077,6 +14077,12 @@ priv fn rt_apply_server_event_region(val: str) -> bool needs { RtC } {
             b_sl[0u64].parked_ctx[2u64].current_entity_spawn_event = .None
             b_sl[0u64].current_living_death_event = .None
             b_sl[0u64].current_entity_interact_event = .None
+            b_sl[0u64].parked_ctx[0u64].current_living_death_event = .None
+            b_sl[0u64].parked_ctx[0u64].current_entity_interact_event = .None
+            b_sl[0u64].parked_ctx[1u64].current_living_death_event = .None
+            b_sl[0u64].parked_ctx[1u64].current_entity_interact_event = .None
+            b_sl[0u64].parked_ctx[2u64].current_living_death_event = .None
+            b_sl[0u64].parked_ctx[2u64].current_entity_interact_event = .None
         }
         return true
     }
