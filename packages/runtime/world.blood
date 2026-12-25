@@ -756,7 +756,11 @@ priv fn rt_block_write_room(b: HostBridge) -> u64 needs { sys.SysC } {
         return std.u64.MAX
     }
     let ring: u64 = b.ring_routes.server_cmd
-    let max: u64 = std.num.min<u64>(dual_ring_cap(ring), RT_BLOCK_WRITES_MAX_BYTES)
+    let cap: u64 = dual_ring_cap(ring)
+    if !dual_ring_is_valid_cap(cap) {
+        return 0u64
+    }
+    let max: u64 = std.num.min<u64>(cap, RT_BLOCK_WRITES_MAX_BYTES)
     std.u64.saturating_sub(max, u64_wrap_sub(dual_ring_head(ring), dual_ring_tail(ring)))
 }
 
@@ -770,7 +774,7 @@ priv fn rt_note_lost_blocks(mut b: HostBridge, call: str, count: u64) needs { sy
     if b.sim_cmd_mode != SIM_CMD_LIVE {
         return
     }
-    if dual_ring_hdr_valid_addr(b.ring_routes.server_cmd) {
+    if dual_ring_is_valid_cap(dual_ring_cap(b.ring_routes.server_cmd)) {
         dual_ring_inc_dropped(b.ring_routes.server_cmd)
     }
     for i in 0u64..b.lost_blocks.len() {

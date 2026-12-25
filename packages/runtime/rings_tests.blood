@@ -3663,7 +3663,7 @@ test "blocks past the room of one hook stay out of the mirror and in the log, an
         let _of: u32 = flush_bridge_outputs(mut core, 0u64)
         let n: u64 = core.agent.logs.len()
         assert n >= 2u64 && core.agent.logs[n - 1u64].mod_id == "builder"
-        assert core.agent.logs[n - 2u64].msg.starts_with("fill_box lost 1809 blocks.")
+        assert core.agent.logs[n - 2u64].msg == "fill_box lost 1809 blocks. One fill_box places up to 262144, and block writes stop once 4160 KiB of server commands wait."
         assert core.agent.logs[n - 1u64].msg.starts_with("set_block lost 2 blocks.")
 
         let out: [u8; 4112] = [0u8; 4112]
@@ -3679,6 +3679,22 @@ test "blocks past the room of one hook stay out of the mirror and in the log, an
         }
         assert seen.len() == 2u64 && seen[0u64] == 262144u64 && seen[1u64] == 264431u64
         assert blocks == 264431u64
+        assert dual_ring_dropped(sc) == 3u64
+
+        // Invalid (non-power-of-two) CAP fails closed without touching the mirror,
+        // and flush_pending_logs_from_bridge emits the queued lost-block summary.
+        sys.SysC.msys_atomic_store_u64_rel(sc + wire.RING_OFF_CAP, 100u64)
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let before_bad: u32 = marrow.WorldRead.get_block(0i32, 22i32, 0i32, 0i32)
+            marrow.WorldWrite.set_block(0i32, 22i32, 0i32, 0i32, 99u32)
+            assert marrow.WorldRead.get_block(0i32, 22i32, 0i32, 0i32) == before_bad
+        }
+        let b_bad: HostBridge = rt_slot_take<HostBridge>(bh)
+        flush_pending_logs_from_bridge(mut core, mut b_bad)
+        assert b_bad.lost_blocks.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move b_bad)
+        assert core.agent.logs.len() == n + 1u64
+        assert core.agent.logs[n].msg.starts_with("set_block lost 1 blocks.")
         assert dual_ring_dropped(sc) == 3u64
     }
 }

@@ -7116,6 +7116,45 @@ public final class HostCoreRuntimeTest {
             checkEq(1502, applied.size(), "server cmds of a death hook lose nothing");
             checkEq(1599, applied.get(1500).intValue(), "server cmds of a death hook keep their order");
             checkEq(2, applied.get(1501).intValue(), "server cmds that waited come after those of the death hook");
+
+            // Nested death drain parking 1,025 commands queued during the drain leaves serverCmd empty
+            // while 1 parked command remains; onServerTick must hold drainEpoch until it drains.
+            applied.clear();
+            long epBeforeDeferred = rt.componentBridge().drainEpoch();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    int number = Xxh64.le32(payload, offset);
+                    applied.add(Integer.valueOf(number));
+                    if (number == 50) {
+                        for (int i = 0; i < 1025; i++) {
+                            pushNumberedCommand(ring, 10000 + i);
+                        }
+                        long preHead = rt.serverCmdHead();
+                        pushNumberedCommand(ring, 51);
+                        checkEq(1, rt.drainDeathCommandsForActor(0L, preHead), "deferred epoch: death cmd runs");
+                    }
+                    return true;
+                }
+            });
+            pushNumberedCommand(ring, 50);
+            rt.onServerTick();
+            check(ring.isEmpty(), "deferred epoch: serverCmd ring is empty");
+            check(rt.hasPendingServerCommands(), "deferred epoch: 1 parked command remains");
+            checkEq(epBeforeDeferred, rt.componentBridge().drainEpoch(), "deferred epoch: drainEpoch held while deferred non-empty");
+            checkEq(1 + 1 + 1024, applied.size(), "deferred epoch: trigger, death cmd, and 1,024 parked cmds ran");
+            rt.onServerTick();
+            check(!rt.hasPendingServerCommands(), "deferred epoch: parked command drained on next tick");
+            checkEq(epBeforeDeferred + 1L, rt.componentBridge().drainEpoch(), "deferred epoch: drainEpoch advances once empty");
+            checkEq(11024, applied.get(applied.size() - 1).intValue(), "deferred epoch: last parked cmd ran in order");
+
+            // Zero-length records are also discarded cleanly on stop without allocating or looping.
+            long droppedBeforeEmpty = countDiagCode(rt, "SERVER_CMDS_DROPPED");
+            check(ring.tryPush(new byte[0]), "server cmds push empty record 1 before stop");
+            check(ring.tryPush(new byte[0]), "server cmds push empty record 2 before stop");
+            rt.onServerStop();
+            check(ring.isEmpty(), "server cmds empty records discarded on stop");
+            checkEq(droppedBeforeEmpty + 1L, countDiagCode(rt, "SERVER_CMDS_DROPPED"), "server cmds empty records logged as dropped");
         } finally {
             rt.shutdown();
         }
