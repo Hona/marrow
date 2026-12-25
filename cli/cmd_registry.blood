@@ -3322,6 +3322,16 @@ priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
+    for id in opts.positional {
+        let installed: bool = false
+        for m in lock.mods {
+            if m.id == id { installed = true }
+        }
+        if !installed {
+            cli_err_out(opts.as_json, "mod '${id}' is not in '${lock_path}'")
+            return 1u8
+        }
+    }
     let updates: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
     let from_vers: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
