@@ -204,6 +204,7 @@ priv fn rtw_block_meta(b: HostBridge, state_id: u32) -> Option<marrow.BlockMeta>
             host_state_id: m.host_state_id,
             light_emission: m.light_emission,
             flags: m.flags,
+            map_color_id: m.map_color_id,
         })
     }
     b.sim.block_ops.block_meta.lookup(state_id)

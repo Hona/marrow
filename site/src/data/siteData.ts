@@ -88,7 +88,7 @@ export const SITE_COUNTS = {
   workspacePackages: 67,
   workspaceEdges: 258,
   hooks: 56,
-  sdkV2Opcodes: 591,
+  sdkV2Opcodes: 594,
   hostCoreSuites: 21,
   crossLangWireChecks: 952,
   clotSections: 16,
@@ -96,7 +96,7 @@ export const SITE_COUNTS = {
   gradingPresets: 30,
   builtinShaders: 44,
   modPorts: 5,
-  conventionalTags: 314,
+  conventionalTags: 320,
 } as const;
 
 export interface ComingFromLink {

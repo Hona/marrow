@@ -50,9 +50,12 @@ public final class WorldRenderCodec {
     public static final int ITEM_FLAG_AUTO_LIGHT = 1 << 2;
     public static final int ITEM_FLAG_DEPTH_BIAS = 1 << 3;
     public static final int ITEM_FLAG_MIN_LIGHT = 1 << 4;
+    public static final int ITEM_FLAG_BLOCK_STATE = 1 << 5;
+    public static final int ITEM_FLAG_BLOCK_CORNER_ORIGIN = 1 << 6;
     public static final int ITEM_FLAG_VALID_MASK =
         ITEM_FLAG_FULLBRIGHT | ITEM_FLAG_FLAT_LIGHT | ITEM_FLAG_AUTO_LIGHT
-            | ITEM_FLAG_DEPTH_BIAS | ITEM_FLAG_MIN_LIGHT;
+            | ITEM_FLAG_DEPTH_BIAS | ITEM_FLAG_MIN_LIGHT
+            | ITEM_FLAG_BLOCK_STATE | ITEM_FLAG_BLOCK_CORNER_ORIGIN;
 
     public static final int TEXT_ALIGN_MASK = 3;
     public static final int TEXT_ALIGN_LEFT = 0;
@@ -158,7 +161,8 @@ public final class WorldRenderCodec {
             float sy = bb.getFloat(o + 60);
             float sz = bb.getFloat(o + 64);
             int flags = bb.getShort(o + 68) & 0xFFFF;
-            if (itemHash == 0L || metaId == -1 || dctx > ITEM_DISPLAY_MAX
+            boolean isBlockById = (flags & ITEM_FLAG_BLOCK_STATE) != 0 && metaId != 0;
+            if ((itemHash == 0L && !isBlockById) || metaId == -1 || dctx > ITEM_DISPLAY_MAX
                 || space > SPACE_FIRST_PERSON_OFF_HAND
                 || (flags & ~ITEM_FLAG_VALID_MASK) != 0
                 || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)

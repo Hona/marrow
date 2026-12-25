@@ -1825,7 +1825,7 @@ public final class CrossLangWireTest {
                 javaOpts.put(f.getName().substring(4), Integer.valueOf(f.getInt(null)));
             }
         }
-        checkEq(5L, bloodOpts.size(), "C11 Blood CLIENT_OPT_* count");
+        checkEq(6L, bloodOpts.size(), "C11 Blood CLIENT_OPT_* count");
         checkEq(bloodOpts.size(), javaOpts.size(), "C11 Java DebugScreenCodec.OPT_* count");
         for (Map.Entry<String, Integer> e : bloodOpts.entrySet()) {
             Integer jv = javaOpts.get(e.getKey());

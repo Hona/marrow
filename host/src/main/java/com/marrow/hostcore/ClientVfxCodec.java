@@ -16,7 +16,7 @@ public final class ClientVfxCodec {
     /** Inclusive end of the {@link ClientVfxCodec} {@code CFG_HOST_SYNC_CALL} range. */
     public static final int CLIENT_VFX_SYNC_OP_END = 499;
 
-    // ---- Client-only sync ops (400..406) ----
+    // ---- Client-only sync ops (400..409) ----
 
     /** Spawn one client-only particle via {@code ClientLevel.addParticle} with filter re-entry bypass. */
     public static final int SYNC_OP_SPAWN_CLIENT_PARTICLE = 400;
@@ -32,6 +32,12 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_CLIENT_DAMAGE_EVENTS = 405;
     /** Read bounded client-side block attack/destroy/leaf-decay events with {@code seq > afterSeq}. */
     public static final int SYNC_OP_CLIENT_BLOCK_EVENTS = 406;
+    /** Set or clear one mod slot's vanilla weather suppression bitmask. */
+    public static final int SYNC_OP_SET_WEATHER_SUPPRESS = 407;
+    /** Set or clear one mod slot's client {@code SingleQuadParticle} tint rule. */
+    public static final int SYNC_OP_SET_PARTICLE_TINT_RULE = 408;
+    /** Set one mod slot's per-tick client particle wind acceleration and optional clear flags. */
+    public static final int SYNC_OP_SET_CLIENT_PARTICLE_WIND = 409;
 
     // ---- Common (client + server) sync ops (410..413) ----
 
@@ -46,7 +52,7 @@ public final class ClientVfxCodec {
 
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
-        return op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_CLIENT_BLOCK_EVENTS;
+        return op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND;
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -61,11 +67,43 @@ public final class ClientVfxCodec {
     public static final int PARTICLE_FLAG_BLOCK = ServerEventCodec.PARTICLE_FLAG_BLOCK;
     public static final int PARTICLE_FLAG_TINT = 1 << 3;
     public static final int PARTICLE_FLAG_ALWAYS_SHOW = 1 << 4;
+    public static final int PARTICLE_FLAG_WIND_COUPLED = 1 << 5;
     public static final int CLIENT_PARTICLE_FLAG_MASK =
         PARTICLE_FLAG_ITEM | PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_BLOCK
-            | PARTICLE_FLAG_TINT | PARTICLE_FLAG_ALWAYS_SHOW;
+            | PARTICLE_FLAG_TINT | PARTICLE_FLAG_ALWAYS_SHOW | PARTICLE_FLAG_WIND_COUPLED;
     public static final int CLIENT_PARTICLE_MAX_PER_TICK = 1024;
     public static final int SPAWN_CLIENT_PARTICLE_REQ_BYTES = 72;
+
+    // ---- Gpu.set_weather_suppress (407) ----
+
+    public static final int WEATHER_SUPPRESS_RAIN_RENDER = 1 << 0;
+    public static final int WEATHER_SUPPRESS_SNOW_RENDER = 1 << 1;
+    public static final int WEATHER_SUPPRESS_SPLASH_PARTICLES = 1 << 2;
+    public static final int WEATHER_SUPPRESS_RAIN_SOUND = 1 << 3;
+    public static final int WEATHER_SUPPRESS_VALID_MASK =
+        WEATHER_SUPPRESS_RAIN_RENDER | WEATHER_SUPPRESS_SNOW_RENDER
+            | WEATHER_SUPPRESS_SPLASH_PARTICLES | WEATHER_SUPPRESS_RAIN_SOUND;
+    public static final int SET_WEATHER_SUPPRESS_SYNC_BYTES = 8;
+
+    // ---- Gpu.set_particle_tint_rule (408) ----
+
+    public static final int PARTICLE_TINT_CLEAR = 0;
+    public static final int PARTICLE_TINT_FIXED_RGB = 1;
+    public static final int PARTICLE_TINT_BIOME_WATER_LERP = 2;
+    public static final int PARTICLE_TINT_MAX_RULES_PER_SLOT = 64;
+    public static final int SET_PARTICLE_TINT_RULE_SYNC_BYTES = 24;
+
+    // ---- Gpu.set_client_particle_wind (409) ----
+
+    public static final int PARTICLE_WIND_FLAG_CLEAR_TRACKED = 1 << 0;
+    public static final int PARTICLE_WIND_FLAG_CLEAR_ALL = 1 << 1;
+    public static final int PARTICLE_WIND_FLAG_MASK =
+        PARTICLE_WIND_FLAG_CLEAR_TRACKED | PARTICLE_WIND_FLAG_CLEAR_ALL;
+    public static final int PARTICLE_WIND_MAX_TRACKED_PER_SLOT = 1024;
+    public static final int PARTICLE_WIND_MAX_AGE_TICKS = 6000;
+    public static final float PARTICLE_WIND_MAX_ACCEL = 16.0f;
+    public static final float PARTICLE_WIND_MAX_SCALE = 16.0f;
+    public static final int SET_CLIENT_PARTICLE_WIND_SYNC_BYTES = 20;
 
     // ---- Gpu.set_particle_filter / poll_intercepted_particles ----
 
@@ -152,6 +190,48 @@ public final class ClientVfxCodec {
         }
         int kindBits = flags & (PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK | PARTICLE_FLAG_TINT);
         return (kindBits & (kindBits - 1)) == 0;
+    }
+
+    /** Returns {@code true} when {@code (particleHash, mode, mix)} is a valid particle tint rule. */
+    public static boolean isValidParticleTintRule(long particleHash, int mode, float mix) {
+        if (mode == PARTICLE_TINT_CLEAR) {
+            return true;
+        }
+        if (particleHash == 0L || mode < PARTICLE_TINT_CLEAR || mode > PARTICLE_TINT_BIOME_WATER_LERP) {
+            return false;
+        }
+        return Float.isFinite(mix) && mix >= 0.0f && mix <= 1.0f;
+    }
+
+    /** Returns {@code true} when {@code (ax, ay, az, flags)} is a valid particle wind request. */
+    public static boolean isValidParticleWind(float ax, float ay, float az, int flags) {
+        return (flags & ~PARTICLE_WIND_FLAG_MASK) == 0
+            && Float.isFinite(ax) && Math.abs(ax) <= PARTICLE_WIND_MAX_ACCEL
+            && Float.isFinite(ay) && Math.abs(ay) <= PARTICLE_WIND_MAX_ACCEL
+            && Float.isFinite(az) && Math.abs(az) <= PARTICLE_WIND_MAX_ACCEL;
+    }
+
+    /**
+     * Decodes the optional {@code f32} wind scale packed into {@code extra} for
+     * {@link #PARTICLE_FLAG_WIND_COUPLED} ({@code 0} bits = {@code 1.0f}; fixed {@code 1.0f} when
+     * {@link #PARTICLE_FLAG_ITEM} is set; high 32 bits when {@link #PARTICLE_FLAG_BLOCK} or
+     * {@link #PARTICLE_FLAG_TINT} is set; low 32 bits otherwise).
+     */
+    public static float decodeWindScale(long extra, int flags) {
+        if ((flags & PARTICLE_FLAG_ITEM) != 0) {
+            return 1.0f;
+        }
+        int bits = (flags & (PARTICLE_FLAG_BLOCK | PARTICLE_FLAG_TINT)) != 0
+            ? (int) (extra >>> 32)
+            : (int) extra;
+        if (bits == 0) {
+            return 1.0f;
+        }
+        float s = Float.intBitsToFloat(bits);
+        if (!Float.isFinite(s)) {
+            return 1.0f;
+        }
+        return Math.clamp(s, -PARTICLE_WIND_MAX_SCALE, PARTICLE_WIND_MAX_SCALE);
     }
 
     /** Converts {@code 0xRRGGBBAA} to {@code 0xAARRGGBB}. */

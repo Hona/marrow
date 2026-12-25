@@ -53,6 +53,14 @@ pub const WORLD_ITEM_FLAG_DEPTH_BIAS: u16 = 1u16 << 3u16
 /// `WorldItemInstance.flags` bit 4: with `WORLD_ITEM_FLAG_AUTO_LIGHT`, take
 /// `max(sampled, block_light/sky_light)` (for example `illumination_upgrade` minimum light `13`).
 pub const WORLD_ITEM_FLAG_MIN_LIGHT: u16 = 1u16 << 4u16
+/// `WorldItemInstance.flags` bit 5: render a 3D `BlockState` model (via `BlockModelResolver` and
+/// `DisplayRenderer.BLOCK_DISPLAY_CONTEXT`) instead of an `ItemModel`. Resolves `Block.stateById(meta_id)`
+/// when `meta_id != 0` (allowing `item_hash == 0`), else `BuiltInRegistries.BLOCK` by `item_hash`
+/// (`.defaultBlockState()`). Centered at `(-0.5, -0.5, -0.5)` unless `WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN` is set.
+pub const WORLD_ITEM_FLAG_BLOCK_STATE: u16 = 1u16 << 5u16
+/// `WorldItemInstance.flags` bit 6: with `WORLD_ITEM_FLAG_BLOCK_STATE`, keep the `[0, 1]^3` corner
+/// origin matching `Display.BlockDisplay` instead of centering at `(-0.5, -0.5, -0.5)`.
+pub const WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN: u16 = 1u16 << 6u16
 /// Bitmask of all recognized `WorldItemInstance.flags` bits.
 pub const WORLD_ITEM_FLAG_VALID_MASK: u16 =
     WORLD_ITEM_FLAG_FULLBRIGHT
@@ -60,6 +68,8 @@ pub const WORLD_ITEM_FLAG_VALID_MASK: u16 =
     | WORLD_ITEM_FLAG_AUTO_LIGHT
     | WORLD_ITEM_FLAG_DEPTH_BIAS
     | WORLD_ITEM_FLAG_MIN_LIGHT
+    | WORLD_ITEM_FLAG_BLOCK_STATE
+    | WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN
 
 /// Maximum `WorldTextCmd` records accepted across all mods per frame.
 pub const WORLD_TEXT_MAX_PER_FRAME: u32 = 4096u32
@@ -362,7 +372,8 @@ priv fn wr_pos_valid(p: [f64; 3]) -> bool {
 /// Returns `true` when `inst` has a non-zero item hash, valid enums/flags, and finite transform.
 @budget(max_heap_allocs: 0)
 pub fn world_item_valid(inst: WorldItemInstance) -> bool {
-    if inst.item_hash == 0u64 || inst.meta_id == 0xFFFF_FFFFu32 {
+    let is_block_by_id: bool = (inst.flags & WORLD_ITEM_FLAG_BLOCK_STATE) != 0u16 && inst.meta_id != 0u32
+    if (inst.item_hash == 0u64 && !is_block_by_id) || inst.meta_id == 0xFFFF_FFFFu32 {
         return false
     }
     if inst.display_ctx > ITEM_DISPLAY_ON_SHELF || inst.space > WORLD_ITEM_SPACE_FIRST_PERSON_OFF_HAND {

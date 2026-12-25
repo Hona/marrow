@@ -122,6 +122,7 @@ pub fn rt_debug_reset_shutdown(mut b: HostBridge) {
     b.debug_screen.active_entry_slots = [0u64; 16]
     b.debug_screen.pending_clear_slots = [0u64; 16]
     b.sim.client_opt_hide_lightning_flashes = 0i32
+    b.sim.client_opt_weather_radius = 10i32
 }
 
 /// Flushes deferred `DEBUG_SCREEN_ENTRY` registrations/facts and quarantined-slot clears on the client thread.
@@ -599,6 +600,8 @@ pub fn rt_dispatch_ui_debug_svc(
                 b_sl[0u64].sim.client_opt_particles
             } else if opt_id == marrow.CLIENT_OPT_BIOME_BLEND_RADIUS {
                 b_sl[0u64].sim.client_opt_biome_blend
+            } else if opt_id == marrow.CLIENT_OPT_WEATHER_RADIUS {
+                b_sl[0u64].sim.client_opt_weather_radius
             } else {
                 if b_sl[0u64].sim.client_opt_hide_lightning_flashes != 0i32 { 1i32 } else { 0i32 }
             }

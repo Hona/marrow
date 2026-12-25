@@ -2597,6 +2597,24 @@ pub shareable service Gpu {
     /// Rejects `NaN`, infinities, and values `> 16.0`. Composed by max across active mod slots and
     /// auto-reset on disable, reload, unload, quarantine, disconnect, level change, and shutdown.
     fn set_lightmap_brightness(brightness: f32) -> bool
+    /// Sets the calling mod's vanilla weather suppression bitmask (`WEATHER_SUPPRESS_*`; `0` clears).
+    /// Independently suppresses rain columns, snow columns, `tickWeatherEffects` splash/smoke particles,
+    /// and `WEATHER_RAIN` / `WEATHER_RAIN_ABOVE` sounds. OR-composed per mod slot and auto-reset on
+    /// disable, reload, unload, quarantine, disconnect, and shutdown. Client-only.
+    fn set_weather_suppress(mask: u32) -> bool
+    /// Sets or clears a per-mod-slot tint rule applied to matching `SingleQuadParticle` instances
+    /// (including `WaterDropParticle`, `SplashParticle`, and `DripParticle`) when created by
+    /// `ParticleEngine.createParticle`. `mode` is `PARTICLE_TINT_CLEAR` (`particle_hash == 0` clears
+    /// all rules owned by this mod), `PARTICLE_TINT_FIXED_RGB`, or `PARTICLE_TINT_BIOME_WATER_LERP`
+    /// (`lerp(mix, rgb, biome_water_rgb)`, `mix` in `0.0..=1.0`). Auto-reset on disable, reload,
+    /// unload, quarantine, disconnect, and shutdown. Client-only.
+    fn set_particle_tint_rule(particle_hash: u64, mode: u8, rgb: u32, mix: f32) -> bool
+    /// Sets the calling mod's per-tick wind acceleration `(ax, ay, az)` (blocks/tick^2, each within
+    /// `[-16.0, 16.0]`) applied to particles spawned by this mod with `PARTICLE_FLAG_WIND_COUPLED`,
+    /// and optionally clears tracked (`PARTICLE_WIND_FLAG_CLEAR_TRACKED`) or all
+    /// (`PARTICLE_WIND_FLAG_CLEAR_ALL`) client particles. Auto-reset on disable, reload, unload,
+    /// quarantine, disconnect, and shutdown. Client-only.
+    fn set_client_particle_wind(ax: f32, ay: f32, az: f32, flags: u32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

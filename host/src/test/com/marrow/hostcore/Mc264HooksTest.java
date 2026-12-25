@@ -7440,13 +7440,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 79, "expected 79 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 155,
-            "expected 155 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 157,
+            "expected 157 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 156,
-            "expected 156 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 158,
+            "expected 158 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 157, "expected 157 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 159, "expected 159 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, false), "client targets RedstoneWireBlock");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true).size() == 4,
@@ -7608,6 +7608,8 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_AVATAR_RENDERER,
             Mc264Hooks.CLS_FIRST_PERSON_HANDS_STATE,
             Mc264Hooks.CLS_LEAVES_BLOCK,
+            Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER,
+            Mc264Hooks.CLS_PARTICLE_ENGINE,
             Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER
@@ -7760,6 +7762,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264Wearables: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.CLIENT_PARTICLES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264ClientParticles: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.WEATHER_CTRL.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264WeatherControl: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.FLUIDS_CLIENT.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264FluidsClient: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.TERRAIN_MATERIAL.equals(h.targetOwner()),
@@ -7941,8 +7945,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 12,
-            "ClientLevel has 12 client hooks (incl. block-ack prediction, mimic particle, and particle-filter hooks)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 15,
+            "ClientLevel has 15 client hooks (incl. block-ack prediction, mimic particle, particle-filter, and weather hooks)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
             "dedicated server has 0 ClientLevel hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");

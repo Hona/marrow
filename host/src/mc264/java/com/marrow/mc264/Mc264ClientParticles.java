@@ -165,9 +165,10 @@ public final class Mc264ClientParticles {
         });
     }
 
-    /** Resets the per-tick {@code Gpu.spawn_client_particle} budget. */
+    /** Resets the per-tick {@code Gpu.spawn_client_particle} budget and steps wind-coupled particles. */
     static void onClientTick() {
         spawnedThisTick = 0;
+        Mc264WeatherControl.onClientTick();
     }
 
     /** Clears transient client event rings and queued intercepts on dimension swap, keeping active filters. */
@@ -183,6 +184,7 @@ public final class Mc264ClientParticles {
             }
         }
         Mc264BiomeClimate.clearRings();
+        Mc264WeatherControl.onWorldSwap();
     }
 
     /** Clears all per-mod particle filters, queued intercepts, and client event rings (disconnect/shutdown). */
@@ -203,15 +205,21 @@ public final class Mc264ClientParticles {
         cachedRegistrySize = -1;
         cachedPackEpoch = -1L;
         Mc264BiomeClimate.clearRings();
+        Mc264WeatherControl.reset();
     }
 
-    /** Thread-safely removes one mod slot's particle filter and queued intercepts (quarantine/disable/unload). */
-    static void clearSlot(int slot) {
+    private static void clearFilterOnly(int slot) {
         synchronized (FILTER_LOCK) {
             if (FILTERS.remove(Integer.valueOf(slot)) != null) {
                 rebuildSnapshotLocked();
             }
         }
+    }
+
+    /** Thread-safely removes one mod slot's particle filter, queued intercepts, and weather/tint/wind state. */
+    static void clearSlot(int slot) {
+        clearFilterOnly(slot);
+        Mc264WeatherControl.clearSlot(slot);
     }
 
     static boolean hasAnyFilter() {
@@ -239,7 +247,7 @@ public final class Mc264ClientParticles {
             return false;
         }
         if (mode == ClientVfxCodec.FILTER_MODE_OFF || hashes == null || hashes.length == 0) {
-            clearSlot(slot);
+            clearFilterOnly(slot);
             return true;
         }
         if (hashes.length > ClientVfxCodec.FILTER_MAX_HASHES) {
@@ -467,7 +475,7 @@ public final class Mc264ClientParticles {
         Mc264BiomeClimate.onLeafDecayBeforeRemove(state, level, pos);
     }
 
-    // ---- Client-only sync-op dispatcher (400..406) ----
+    // ---- Client-only sync-op dispatcher (400..409) ----
 
     /** Handles client-only {@link ClientVfxCodec} sync calls (no client types in signature). */
     static int handleSyncCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
@@ -490,6 +498,9 @@ public final class Mc264ClientParticles {
             case ClientVfxCodec.SYNC_OP_BLOCK_TINT_AT -> syncBlockTintAt(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_CLIENT_DAMAGE_EVENTS -> syncReadDamageEvents(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_CLIENT_BLOCK_EVENTS -> syncReadBlockEvents(in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_WEATHER_SUPPRESS -> Mc264WeatherControl.syncSetWeatherSuppress(in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_PARTICLE_TINT_RULE -> Mc264WeatherControl.syncSetParticleTintRule(in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND -> Mc264WeatherControl.syncSetClientParticleWind(mc, in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -514,8 +525,8 @@ public final class Mc264ClientParticles {
         double zd = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 48));
         long extra = PlayerOpsCodec.le64(in, 56);
         int flags = PlayerOpsCodec.le32(in, 64);
-        int pad = PlayerOpsCodec.le32(in, 68);
-        if (pad != 0 || !ClientVfxCodec.isValidClientParticleFlags(flags)
+        int modSlot = PlayerOpsCodec.le32(in, 68);
+        if (modSlot < 0 || modSlot >= MAX_MOD_SLOTS || !ClientVfxCodec.isValidClientParticleFlags(flags)
             || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
             || !Double.isFinite(xd) || !Double.isFinite(yd) || !Double.isFinite(zd)) {
             out[0] = 0;
@@ -528,12 +539,19 @@ public final class Mc264ClientParticles {
         }
         boolean overrideLimiter = (flags & ClientVfxCodec.PARTICLE_FLAG_OVERRIDE_LIMITER) != 0;
         boolean alwaysShow = (flags & ClientVfxCodec.PARTICLE_FLAG_ALWAYS_SHOW) != 0;
+        boolean windCoupled = (flags & ClientVfxCodec.PARTICLE_FLAG_WIND_COUPLED) != 0;
         boolean prev = spawningFromMod;
         spawningFromMod = true;
+        if (windCoupled) {
+            Mc264WeatherControl.beginWindSpawn(modSlot, ClientVfxCodec.decodeWindScale(extra, flags));
+        }
         try {
             mc.level.addParticle(opts, overrideLimiter, alwaysShow, x, y, z, xd, yd, zd);
             spawnedThisTick++;
         } finally {
+            if (windCoupled) {
+                Mc264WeatherControl.endWindSpawn();
+            }
             spawningFromMod = prev;
         }
         out[0] = 1;
@@ -690,7 +708,7 @@ public final class Mc264ClientParticles {
         return Mc264BiomeClimate.readBlockEvents(afterSeq, maxCount, out, outCap);
     }
 
-    private static long hashOfParticleType(ParticleType<?> type) {
+    static long hashOfParticleType(ParticleType<?> type) {
         Long cached = HASH_BY_TYPE.get(type);
         if (cached != null) {
             return cached.longValue();

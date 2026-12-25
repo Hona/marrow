@@ -58,9 +58,9 @@ priv fn t_contains_u32(xs: [u32], len: u32, want: u32) -> bool {
 }
 
 test "conventional_c_tags_314_coverage_and_no_hardcoded_mods" {
-    assert C_TAG_COUNT == 314u64
+    assert C_TAG_COUNT == 320u64
     let entries: Vec<CTagEntry> = build_conventional_c_tags()
-    assert entries.len() == 314u64
+    assert entries.len() == 320u64
 
     // Strictly ascending paths, valid JSON objects, and exact lookup round-trip.
     let i: u64 = 0u64
@@ -95,7 +95,7 @@ test "conventional_c_tags_314_coverage_and_no_hardcoded_mods" {
     assert verify_mtag(mtag.view_of())
     assert mtag_kind_tag_count(mtag.view_of(), .EntityType) == 5u32
     assert mtag_kind_tag_count(mtag.view_of(), .Fluid) == 1u32
-    assert mtag_kind_tag_count(mtag.view_of(), .Biome) == 1u32
+    assert mtag_kind_tag_count(mtag.view_of(), .Biome) == 6u32
 
     // Transitive `#c:*` expansion and optional post-1.21.1 vanilla entry retention.
     assert tag_has(mtag.view_of(), .Item, id_hash("c:ingots"), id_hash("minecraft:iron_ingot"))
@@ -111,6 +111,12 @@ test "conventional_c_tags_314_coverage_and_no_hardcoded_mods" {
     assert !tag_has(mtag.view_of(), .Fluid, id_hash("c:water"), id_hash("minecraft:flowing_water"))
     assert tag_member_count(mtag.view_of(), .Fluid, id_hash("c:water")) == 1u32
     assert tag_exists(mtag.view_of(), .Biome, id_hash("c:is_overworld"))
+    assert tag_exists(mtag.view_of(), .Biome, id_hash("c:in_overworld"))
+    assert tag_has(mtag.view_of(), .Biome, id_hash("c:is_wet"), id_hash("minecraft:swamp"))
+    assert tag_has(mtag.view_of(), .Biome, id_hash("c:climate_wet"), id_hash("minecraft:lush_caves"))
+    assert tag_has(mtag.view_of(), .Biome, id_hash("c:is_spooky"), id_hash("minecraft:pale_garden"))
+    assert tag_has(mtag.view_of(), .Biome, id_hash("c:is_windswept"), id_hash("minecraft:windswept_hills"))
+    assert tag_has(mtag.view_of(), .Block, id_hash("c:sandstone_blocks"), id_hash("minecraft:red_sandstone"))
     assert tag_is_empty(mtag.view_of(), .Item, id_hash("c:silicon"))
     assert tag_is_empty(mtag.view_of(), .Item, id_hash("c:tools/wrench"))
     assert (mtag_flags(mtag.view_of()) & MTAG_FLAG_OREDICT) != 0u32

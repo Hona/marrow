@@ -14,6 +14,11 @@ pub const PARTICLE_FLAG_OVERRIDE_LIMITER: u32 = PARTICLE_FLAG_FORCE
 pub const PARTICLE_FLAG_TINT: u32 = 1u32 << 3u32
 /// `Gpu.spawn_client_particle` flag bit 4: pass `alwaysShow = true` to `ClientLevel.addParticle`.
 pub const PARTICLE_FLAG_ALWAYS_SHOW: u32 = 1u32 << 4u32
+/// `Gpu.spawn_client_particle` flag bit 5: track the spawned particle (up to `PARTICLE_WIND_MAX_TRACKED_PER_SLOT`
+/// per mod slot, `6000` ticks) for per-tick acceleration from `Gpu.set_client_particle_wind`. Optional `f32`
+/// wind scale (`0` bits = `1.0`) is read from `extra` low 32 bits (or high 32 bits when `BLOCK`/`TINT` is set;
+/// fixed `1.0` when `ITEM` is set).
+pub const PARTICLE_FLAG_WIND_COUPLED: u32 = 1u32 << 5u32
 /// Bitmask of all valid `Gpu.spawn_client_particle` flags.
 pub const CLIENT_PARTICLE_FLAG_MASK: u32 =
     PARTICLE_FLAG_ITEM
@@ -21,6 +26,7 @@ pub const CLIENT_PARTICLE_FLAG_MASK: u32 =
     | PARTICLE_FLAG_BLOCK
     | PARTICLE_FLAG_TINT
     | PARTICLE_FLAG_ALWAYS_SHOW
+    | PARTICLE_FLAG_WIND_COUPLED
 /// Maximum client particles accepted per client tick across `Gpu.spawn_client_particle`.
 pub const CLIENT_PARTICLE_MAX_PER_TICK: u32 = 1024u32
 /// Fixed wire byte length of an `OP_GPU_SPAWN_CLIENT_PARTICLE` request (`72` bytes).
@@ -663,6 +669,16 @@ pub struct SimClientVfxState {
     pub next_blk_seq: u64
     /// Next sequence number assigned by `sim_push_intercepted_particle`.
     pub next_intercept_seq: u64
+    /// Per-mod-slot `WEATHER_SUPPRESS_*` bitmasks.
+    pub weather_suppress_by_slot: Map<u32, u32>
+    /// OR-composed `WEATHER_SUPPRESS_*` bitmask across active mod slots.
+    pub weather_suppress_mask: u32
+    /// Active per-mod-slot particle tint rules in insertion/update order.
+    pub tint_rules: Vec<SimParticleTintRule>
+    /// Active per-mod-slot client particle wind acceleration vectors `(ax, ay, az)`.
+    pub wind_by_slot: Map<u32, (f32, f32, f32)>
+    /// Number of `PARTICLE_WIND_FLAG_CLEAR_*` requests recorded on `SimHost`.
+    pub wind_clear_count: u32
 }
 
 /// Constructs an empty `SimClientVfxState`.
@@ -680,6 +696,11 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         block_events: Vec.new<ClientBlockEvent>(),
         next_blk_seq: 1u64,
         next_intercept_seq: 1u64,
+        weather_suppress_by_slot: Map.new<u32, u32>(),
+        weather_suppress_mask: 0u32,
+        tint_rules: Vec.new<SimParticleTintRule>(),
+        wind_by_slot: Map.new<u32, (f32, f32, f32)>(),
+        wind_clear_count: 0u32,
     }
 }
 

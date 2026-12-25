@@ -4367,6 +4367,30 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn set_weather_suppress(mask: u32) -> bool {
+        if (mask & (~WEATHER_SUPPRESS_VALID_MASK)) != 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_weather_suppress_locked(mut st, slot, mask)
+        })
+    }
+    fn set_particle_tint_rule(particle_hash: u64, mode: u8, rgb: u32, mix: f32) -> bool {
+        if !particle_tint_rule_valid(particle_hash, mode, mix) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_particle_tint_rule_locked(mut st, slot, particle_hash, mode, rgb, mix)
+        })
+    }
+    fn set_client_particle_wind(ax: f32, ay: f32, az: f32, flags: u32) -> bool {
+        if !particle_wind_valid(ax, ay, az, flags) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_client_particle_wind_locked(mut st, slot, ax, ay, az, flags)
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false
@@ -8122,6 +8146,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 .Some(st.client_opt_biome_blend)
             } else if opt_id == CLIENT_OPT_HIDE_LIGHTNING_FLASHES {
                 .Some(if st.client_opt_hide_lightning_flashes != 0i32 { 1i32 } else { 0i32 })
+            } else if opt_id == CLIENT_OPT_WEATHER_RADIUS {
+                .Some(st.client_opt_weather_radius)
             } else {
                 .None
             }

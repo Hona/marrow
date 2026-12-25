@@ -35,6 +35,9 @@ import net.minecraft.client.renderer.ProjectionMatrixBuffer;
 import net.minecraft.client.renderer.RenderPassLayouts;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeStorage;
+import net.minecraft.client.renderer.block.BlockModelRenderState;
+import net.minecraft.client.renderer.block.BlockModelResolver;
+import net.minecraft.client.renderer.entity.DisplayRenderer;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.entity.state.BoatRenderState;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
@@ -45,6 +48,7 @@ import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.resources.model.ModelManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -59,6 +63,8 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fStack;
@@ -103,6 +109,12 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private SubmitNodeStorage gui3dNodes;
     private final ArrayList<ItemStackRenderState> itemStatePool = new ArrayList<>();
     private int itemStateCursor;
+    private final ArrayList<BlockModelRenderState> blockStatePool = new ArrayList<>();
+    private int blockStateCursor;
+    private BlockModelResolver blockModelResolver;
+    private ModelManager boundModelManager;
+    private final HashMap<Long, Block> blockByHash = new HashMap<>();
+    private int indexedBlockCount = -1;
     private PoseStack poseStack;
     private final Quaternionf quatScratch = new Quaternionf();
     private BlockPos.MutableBlockPos posScratch;
@@ -303,6 +315,52 @@ public final class Mc264WorldItemText implements AutoCloseable {
         return st;
     }
 
+    private BlockModelRenderState nextBlockState() {
+        if (blockStateCursor < blockStatePool.size()) {
+            BlockModelRenderState st = blockStatePool.get(blockStateCursor++);
+            st.clear();
+            return st;
+        }
+        BlockModelRenderState st = new BlockModelRenderState();
+        blockStatePool.add(st);
+        blockStateCursor++;
+        return st;
+    }
+
+    private BlockModelResolver resolveBlockModelResolver(Minecraft mc) {
+        ModelManager mm = mc.getModelManager();
+        if (mm == null) return null;
+        if (blockModelResolver == null || boundModelManager != mm) {
+            blockModelResolver = new BlockModelResolver(mm);
+            boundModelManager = mm;
+        }
+        return blockModelResolver;
+    }
+
+    BlockState resolveBlockState(long blockHash, int stateId) {
+        if (stateId != 0) {
+            if (stateId < 0) return null;
+            BlockState st = Block.stateById(stateId);
+            return (st == null || st.isAir()) ? null : st;
+        }
+        if (blockHash == 0L) return null;
+        int sz = BuiltInRegistries.BLOCK.size();
+        if (indexedBlockCount != sz) {
+            blockByHash.clear();
+            for (Block b : BuiltInRegistries.BLOCK) {
+                Identifier key = BuiltInRegistries.BLOCK.getKey(b);
+                if (key != null) {
+                    blockByHash.putIfAbsent(Long.valueOf(Xxh64.hash(key.toString())), b);
+                }
+            }
+            indexedBlockCount = sz;
+        }
+        Block b = blockByHash.get(Long.valueOf(blockHash));
+        if (b == null) return null;
+        BlockState st = b.defaultBlockState();
+        return st.isAir() ? null : st;
+    }
+
     private ItemStack lookupStack(long itemHash, int metaId) {
         if (stackResolver == null || itemHash == 0L) return ItemStack.EMPTY;
         StackKey key = new StackKey(itemHash, metaId);
@@ -358,6 +416,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
             flatNodes.setUseImprovedTransparency(false);
             gui3dNodes.setUseImprovedTransparency(false);
             itemStateCursor = 0;
+            blockStateCursor = 0;
 
             int levelCount = 0;
             int flatCount = 0;
@@ -365,12 +424,24 @@ public final class Mc264WorldItemText implements AutoCloseable {
 
             for (int i = 0, n = worldItems.size(); i < n; i++) {
                 WorldItem wi = worldItems.get(i);
-                ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
-                if (stack.isEmpty()) continue;
-                ItemStackRenderState state = nextItemState();
-                int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
-                imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), level, null, seed);
-                if (state.isEmpty()) continue;
+                boolean isBlock = (wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_STATE) != 0;
+                ItemStackRenderState state = null;
+                BlockModelRenderState blockState = null;
+                if (isBlock) {
+                    BlockModelResolver bmr = resolveBlockModelResolver(mc);
+                    BlockState bs = bmr != null ? resolveBlockState(wi.itemHash(), wi.metaId()) : null;
+                    if (bs == null) continue;
+                    blockState = nextBlockState();
+                    bmr.update(blockState, bs, DisplayRenderer.BLOCK_DISPLAY_CONTEXT);
+                    if (blockState.isEmpty()) continue;
+                } else {
+                    ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
+                    if (stack.isEmpty()) continue;
+                    state = nextItemState();
+                    int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
+                    imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), level, null, seed);
+                    if (state.isEmpty()) continue;
+                }
 
                 double dx = wi.x() - camPos.x;
                 double dy = wi.y() - camPos.y;
@@ -393,7 +464,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
 
                 SubmitNodeStorage target;
                 if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT) != 0) {
-                    if (state.usesBlockLight()) {
+                    if (isBlock || state.usesBlockLight()) {
                         target = gui3dNodes;
                         gui3dCount++;
                     } else {
@@ -417,7 +488,14 @@ public final class Mc264WorldItemText implements AutoCloseable {
                     poseStack.translate(dx, dy, dz);
                     poseStack.rotate(quatScratch);
                     poseStack.scale(wi.sx(), wi.sy(), wi.sz());
-                    state.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
+                    if (isBlock) {
+                        if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_CORNER_ORIGIN) == 0) {
+                            poseStack.translate(-0.5f, -0.5f, -0.5f);
+                        }
+                        blockState.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
+                    } else {
+                        state.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
+                    }
                 } finally {
                     poseStack.popPose();
                 }
@@ -512,6 +590,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
             worldItems.clear();
             worldTexts.clear();
             itemStateCursor = 0;
+            blockStateCursor = 0;
         }
     }
 
@@ -550,12 +629,24 @@ public final class Mc264WorldItemText implements AutoCloseable {
         try {
             for (int i = 0, n = list.size(); i < n; i++) {
                 WorldItem wi = list.get(i);
-                ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
-                if (stack.isEmpty()) continue;
-                ItemStackRenderState state = new ItemStackRenderState();
-                int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
-                imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), mc.level, mc.player, seed);
-                if (state.isEmpty()) continue;
+                boolean isBlock = (wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_STATE) != 0;
+                ItemStackRenderState state = null;
+                BlockModelRenderState blockState = null;
+                if (isBlock) {
+                    BlockModelResolver bmr = resolveBlockModelResolver(mc);
+                    BlockState bs = bmr != null ? resolveBlockState(wi.itemHash(), wi.metaId()) : null;
+                    if (bs == null) continue;
+                    blockState = new BlockModelRenderState();
+                    bmr.update(blockState, bs, DisplayRenderer.BLOCK_DISPLAY_CONTEXT);
+                    if (blockState.isEmpty()) continue;
+                } else {
+                    ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
+                    if (stack.isEmpty()) continue;
+                    state = new ItemStackRenderState();
+                    int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
+                    imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), mc.level, mc.player, seed);
+                    if (state.isEmpty()) continue;
+                }
 
                 int light;
                 if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_FULLBRIGHT) != 0) {
@@ -578,7 +669,14 @@ public final class Mc264WorldItemText implements AutoCloseable {
                     handPose.translate(wi.x(), wi.y(), wi.z());
                     handPose.rotate(quatScratch);
                     handPose.scale(wi.sx(), wi.sy(), wi.sz());
-                    state.submit(handPose, collector, light, OverlayTexture.NO_OVERLAY, 0);
+                    if (isBlock) {
+                        if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_CORNER_ORIGIN) == 0) {
+                            handPose.translate(-0.5f, -0.5f, -0.5f);
+                        }
+                        blockState.submit(handPose, collector, light, OverlayTexture.NO_OVERLAY, 0);
+                    } else {
+                        state.submit(handPose, collector, light, OverlayTexture.NO_OVERLAY, 0);
+                    }
                 } finally {
                     handPose.popPose();
                 }
@@ -730,6 +828,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         worldTexts.clear();
         uiEntities.clear();
         itemStateCursor = 0;
+        blockStateCursor = 0;
     }
 
     /** Clears queued commands and level-scoped caches on world change or disconnect. */
@@ -739,6 +838,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         previewEntities.clear();
         previewEntityLevel = null;
         itemStatePool.clear();
+        blockStatePool.clear();
         warnedWorldFail = false;
         warnedEntityFail = false;
     }
@@ -748,6 +848,10 @@ public final class Mc264WorldItemText implements AutoCloseable {
         reset();
         entityTypeByHash.clear();
         indexedEntityTypeCount = -1;
+        blockByHash.clear();
+        indexedBlockCount = -1;
+        blockModelResolver = null;
+        boundModelManager = null;
         if (entityGuiRenderer != null) {
             entityGuiRenderer.close();
             entityGuiRenderer = null;

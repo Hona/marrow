@@ -1018,6 +1018,7 @@ public final class Mc264DebugScreen {
             case DebugScreenCodec.OPT_RENDER_DISTANCE -> mc.options.renderDistance();
             case DebugScreenCodec.OPT_SIMULATION_DISTANCE -> mc.options.simulationDistance();
             case DebugScreenCodec.OPT_BIOME_BLEND_RADIUS -> mc.options.biomeBlendRadius();
+            case DebugScreenCodec.OPT_WEATHER_RADIUS -> mc.options.weatherRadius();
             default -> null;
         };
     }

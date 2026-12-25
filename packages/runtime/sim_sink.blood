@@ -1405,11 +1405,14 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_TRIGGER_CRITERION
         || op == SYNC_OP_ATTRS_CLEAR_SLOT
         || op == SYNC_OP_DISPENSE_SET_RESULT
-        // 400..499: ClientVfxCodec (4 mutating; poll_intercepted drains the host queue)
+        // 400..499: ClientVfxCodec (7 mutating; poll_intercepted drains the host queue)
         || op == SYNC_OP_SPAWN_CLIENT_PARTICLE
         || op == SYNC_OP_SET_PARTICLE_FILTER
         || op == SYNC_OP_POLL_INTERCEPTED_PARTICLES
         || op == SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT
+        || op == SYNC_OP_SET_WEATHER_SUPPRESS
+        || op == SYNC_OP_SET_PARTICLE_TINT_RULE
+        || op == SYNC_OP_SET_CLIENT_PARTICLE_WIND
 }
 
 /// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.
