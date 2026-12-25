@@ -10043,6 +10043,12 @@ pub fn compute_active_caps(
                 && !core.loader.slots[idx].quarantined
             {
                 let gc: u64 = core.loader.slots[idx].granted_caps
+                if (gc & abi_vtable.SVC_BIT_GPU) != 0u64 {
+                    caps = caps | wire.ABI_CAP_RENDER
+                }
+                if (gc & abi_vtable.SVC_BIT_NET) != 0u64 {
+                    caps = caps | wire.ABI_CAP_NET
+                }
                 if (gc & abi_vtable.SVC_BIT_WORLD_READ) != 0u64 {
                     caps = caps | wire.ABI_CAP_WORLD_READ
                 }
@@ -10074,6 +10080,12 @@ pub fn compute_active_caps(
             && idx < mods_meta.len()
         {
             let mc: u64 = mods_meta[idx].caps_mask
+            if (mc & manifest.CAP_RENDER) != 0u64 {
+                caps = caps | wire.ABI_CAP_RENDER
+            }
+            if (mc & manifest.CAP_NET) != 0u64 {
+                caps = caps | wire.ABI_CAP_NET
+            }
             if (mc & manifest.CAP_WORLD_READ) != 0u64 {
                 caps = caps | wire.ABI_CAP_WORLD_READ
             }

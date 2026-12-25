@@ -529,14 +529,14 @@ test "rt_copy_host_frame_for_hook_copies_only_needed_slices" {
     }
 }
 
-test "the audio, mic and menu write bits are set only while an enabled mod may use them" {
+test "the render, net, audio, mic and menu write bits are set only while an enabled mod may use them" {
     let core: RuntimeCore = RuntimeCore.new()
     let none: Vec<ModMeta> = Vec.new<ModMeta>()
-    let granted: [u64; 3] = [abi_vtable.SVC_BIT_AUDIO, abi_vtable.SVC_BIT_MIC, abi_vtable.SVC_BIT_MENU_WRITE]
-    let declared: [u64; 3] = [manifest.CAP_AUDIO, manifest.CAP_MIC, manifest.CAP_MENU_WRITE]
-    let active: [u64; 3] = [wire.ABI_CAP_AUDIO, wire.ABI_CAP_MIC, wire.ABI_CAP_MENU_WRITE]
+    let granted: [u64; 5] = [abi_vtable.SVC_BIT_GPU, abi_vtable.SVC_BIT_NET, abi_vtable.SVC_BIT_AUDIO, abi_vtable.SVC_BIT_MIC, abi_vtable.SVC_BIT_MENU_WRITE]
+    let declared: [u64; 5] = [manifest.CAP_RENDER, manifest.CAP_NET, manifest.CAP_AUDIO, manifest.CAP_MIC, manifest.CAP_MENU_WRITE]
+    let active: [u64; 5] = [wire.ABI_CAP_RENDER, wire.ABI_CAP_NET, wire.ABI_CAP_AUDIO, wire.ABI_CAP_MIC, wire.ABI_CAP_MENU_WRITE]
     let i: u64 = 0u64
-    while i < 3u64 {
+    while i < 5u64 {
         // A loaded mod library.
         core.loader.slots[0u64].active = true
         core.loader.slots[0u64].enabled = true
