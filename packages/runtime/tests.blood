@@ -4379,22 +4379,29 @@ test "prim_hex_nibble_parity_and_mc_default_font_json" {
         assert !ctx_bad.use_unicode_atlas
         rt_slot_put<ui.UiContext>(uh, move ctx_bad)
 
+        // Space-only default.json resolves into font_bridge while keeping use_unicode_atlas off (no visible glyphs).
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", valid_json.clone()) == 0i32
         let ctx_ok: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_ok.use_unicode_atlas
+        assert !ctx_ok.use_unicode_atlas
+        assert ctx_ok.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_ok.font_bridge, " ", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
 
         // apply_pending_mc_fonts reapplies staged default.json to a fresh UiContext.
         apply_pending_mc_fonts(core)
         let ctx_re: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_re.use_unicode_atlas
+        assert !ctx_re.use_unicode_atlas
+        assert ctx_re.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_re.font_bridge, " ", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
 
         // Hex-encoded default.json also loads cleanly.
         let vj_b: [u8] = valid_json
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json_hex", test_encode_hex(vj_b, false)) == 0i32
         let ctx_hx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_hx.use_unicode_atlas
+        assert !ctx_hx.use_unicode_atlas
+        assert ctx_hx.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_hx.font_bridge, " ", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
 
         // .clot VFS assets/minecraft/font/default.json loads when no explicit config JSON is staged.
@@ -4402,7 +4409,7 @@ test "prim_hex_nibble_parity_and_mc_default_font_json" {
         let vfs_core: RuntimeCore = RuntimeCore.new()
         apply_pending_mc_fonts(vfs_core)
         let ctx_abs: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert !ctx_abs.use_unicode_atlas
+        assert !ctx_abs.use_unicode_atlas && ctx_abs.font_bridge.system.providers.len() == 0u64
         rt_slot_put<ui.UiContext>(uh, move ctx_abs)
 
         let cb: pack.ClotBuilder = pack.ClotBuilder.new()
@@ -4414,7 +4421,9 @@ test "prim_hex_nibble_parity_and_mc_default_font_json" {
         vfs_core.clot_lens[0u64] = clot_raw.len()
         apply_pending_mc_fonts(vfs_core)
         let ctx_vfs: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_vfs.use_unicode_atlas
+        assert !ctx_vfs.use_unicode_atlas
+        assert ctx_vfs.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_vfs.font_bridge, " ", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, move prev_ctx)
 
         core.mc_font_default_json = move prev_json
@@ -8152,7 +8161,9 @@ test "v13_mc_font_default_json_reference_providers" {
         let ref_inc_default: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", ref_inc_default.clone()) == 0i32
         let ctx_inc: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_inc.use_unicode_atlas
+        assert !ctx_inc.use_unicode_atlas
+        assert ctx_inc.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_inc.font_bridge, " ", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, move ctx_inc)
 
         // Empty hex clears minecraft:include/default and re-evaluates default.json without stale providers.
@@ -8186,10 +8197,12 @@ test "v13_mc_font_default_json_reference_providers" {
         assert !ctx_unreg.use_unicode_atlas
         rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
 
-        // Inline space provider still resolves and activates use_unicode_atlas.
+        // Inline space-only provider still resolves while keeping use_unicode_atlas off (no visible glyphs).
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}") == 0i32
         let ctx_ok: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_ok.use_unicode_atlas
+        assert !ctx_ok.use_unicode_atlas
+        assert ctx_ok.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_ok.font_bridge, " ", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, move prev_ctx)
 
         core.mc_font_default_json = move prev_json
@@ -8647,11 +8660,11 @@ test "v23_mc_font_include_clear_and_replace_invalidates_glyph_atlas_and_keeps_as
         let inc9_b: [u8] = inc9
         let inc11_b: [u8] = inc11
 
-        // 1. Register U+E000 advance 4 and resolve root -> measures 4.
+        // 1. Register U+E000 advance 4 and resolve root -> measures 4; space-only keeps use_unicode_atlas off.
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc4_b, false)) == 0i32
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", root_json.clone()) == 0i32
         let ctx4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx4.use_unicode_atlas
+        assert !ctx4.use_unicode_atlas
         assert ui.measure_utf8(ctx4.font_bridge, "\u{E000}", false) == 4i32
         if ui.lookup_glyph_uv(ctx4.font_bridge, 0xE000u32) is .Some(g4) {
             assert g4.advance == 4u16
@@ -8677,7 +8690,7 @@ test "v23_mc_font_include_clear_and_replace_invalidates_glyph_atlas_and_keeps_as
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc9_b, false)) == 0i32
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", root_json.clone()) == 0i32
         let ctx9: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx9.use_unicode_atlas
+        assert !ctx9.use_unicode_atlas
         assert ui.measure_utf8(ctx9.font_bridge, "\u{E000}", false) == 9i32
         if ui.lookup_glyph_uv(ctx9.font_bridge, 0xE000u32) is .Some(g9) {
             assert g9.advance == 9u16
@@ -8689,14 +8702,14 @@ test "v23_mc_font_include_clear_and_replace_invalidates_glyph_atlas_and_keeps_as
         // 4. Invalid replacement is rejected (-2) and leaves cached advance 9 intact.
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", "7b626164") == -2i32
         let ctx_bad: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx_bad.use_unicode_atlas
+        assert !ctx_bad.use_unicode_atlas
         assert ui.measure_utf8(ctx_bad.font_bridge, "\u{E000}", false) == 9i32
         rt_slot_put<ui.UiContext>(uh, move ctx_bad)
 
         // 5. Direct replacement without clearing invalidates cache, reloads root, and deduplicates include/default defs.
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc11_b, false)) == 0i32
         let ctx11: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert ctx11.use_unicode_atlas
+        assert !ctx11.use_unicode_atlas
         assert ui.measure_utf8(ctx11.font_bridge, "\u{E000}", false) == 11i32
         let inc_defs: u64 = 0u64
         let di: u64 = 0u64
@@ -9413,34 +9426,243 @@ test "v41_rt_mounted_clot_font_include_replace" {
         core.clot_lens[0u64] = clot_raw.len()
         core.clot_gens[0u64] = 0u64
 
-        // Root comes only from mounted .clot (core.mc_font_default_json is empty).
+        // Root comes only from mounted .clot (core.mc_font_default_json is empty); space-only keeps Unicode atlas off.
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc4_b, false)) == 0i32
         apply_pending_mc_fonts(core)
         let c1: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert c1.use_unicode_atlas && ui.measure_utf8(c1.font_bridge, "\u{E000}", false) == 4i32
+        assert !c1.use_unicode_atlas && ui.measure_utf8(c1.font_bridge, "\u{E000}", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, move c1)
 
         // Replacing include re-reads mounted root and updates glyph advance to 9.
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc9_b, false)) == 0i32
         let c2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert c2.use_unicode_atlas && ui.measure_utf8(c2.font_bridge, "\u{E000}", false) == 9i32
+        assert !c2.use_unicode_atlas && ui.measure_utf8(c2.font_bridge, "\u{E000}", false) == 9i32
         rt_slot_put<ui.UiContext>(uh, move c2)
 
-        // Clearing include disables Unicode; restoring inc4 brings advance 4 back.
+        // Clearing include drops resolved providers; restoring inc4 brings advance 4 back.
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
         let c3: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         assert !c3.use_unicode_atlas
+        assert c3.font_bridge.system.providers.len() == 0u64
+        assert ui.lookup_glyph_uv(c3.font_bridge, 0xE000u32) is .None
         rt_slot_put<ui.UiContext>(uh, move c3)
 
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc4_b, false)) == 0i32
         let c4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-        assert c4.use_unicode_atlas && ui.measure_utf8(c4.font_bridge, "\u{E000}", false) == 4i32
+        assert !c4.use_unicode_atlas && ui.measure_utf8(c4.font_bridge, "\u{E000}", false) == 4i32
         rt_slot_put<ui.UiContext>(uh, move prev_ctx)
 
         core.clot_addrs[0u64] = prev_addr
         core.clot_lens[0u64] = prev_len
         core.clot_gens[0u64] = prev_gen
         core.mc_font_default_json = move prev_json
+        rt_slot_put<RuntimeCore>(ch, move core)
+    }
+}
+
+test "mc_font_default_json_packs_staged_sheets_and_keeps_text_visible" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let uh: u64 = ui_handle()
+        let prev_ctx: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        let core: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let prev_json: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_default_json, Vec.new<u8>())
+        let prev_ascii: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_ascii_rgba, Vec.new<u8>())
+        let prev_ascii_w: u32 = core.mc_font_ascii_w
+        let prev_ascii_h: u32 = core.mc_font_ascii_h
+        let prev_nl: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_nonlatin_rgba, Vec.new<u8>())
+        let prev_nl_w: u32 = core.mc_font_nonlatin_w
+        let prev_nl_h: u32 = core.mc_font_nonlatin_h
+        let prev_addr: u64 = core.clot_addrs[0u64]
+        let prev_len: u64 = core.clot_lens[0u64]
+        let prev_gen: u64 = core.clot_gens[0u64]
+        core.mc_font_ascii_w = 0u32
+        core.mc_font_ascii_h = 0u32
+        core.mc_font_nonlatin_w = 0u32
+        core.mc_font_nonlatin_h = 0u32
+        core.clot_addrs[0u64] = 0u64
+        core.clot_lens[0u64] = 0u64
+        core.clot_gens[0u64] = 0u64
+
+        // 128x128 ascii.png with lit pixels at (10, 34) (printable 'A', left half x < 64)
+        // and (66, 34) (printable 'H', right half x >= 64); bottom half y >= 64 stays blank.
+        let ascii_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
+        let h_off: u64 = (34u64 * 128u64 + 10u64) * 4u64
+        ascii_px[h_off] = 255u8
+        ascii_px[h_off + 1u64] = 255u8
+        ascii_px[h_off + 2u64] = 255u8
+        ascii_px[h_off + 3u64] = 255u8
+        let i_off: u64 = (34u64 * 128u64 + 66u64) * 4u64
+        ascii_px[i_off] = 255u8
+        ascii_px[i_off + 1u64] = 255u8
+        ascii_px[i_off + 2u64] = 255u8
+        ascii_px[i_off + 3u64] = 255u8
+        let ascii_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 128u32, ascii_px.view_of(), false)
+        let ascii_hex: str = test_encode_hex(ascii_png.view_of(), false)
+
+        // 128x72 nonlatin_european.png with one lit pixel at (2, 2).
+        let nl_px: Vec<u8> = Vec.filled<u8>(128u64 * 72u64 * 4u64, 0u8)
+        let nl_off: u64 = (2u64 * 128u64 + 2u64) * 4u64
+        nl_px[nl_off] = 255u8
+        nl_px[nl_off + 1u64] = 255u8
+        nl_px[nl_off + 2u64] = 255u8
+        nl_px[nl_off + 3u64] = 255u8
+        let nl_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 72u32, nl_px.view_of(), false)
+        let nl_hex: str = test_encode_hex(nl_png.view_of(), false)
+
+        let hi_json: str = r#"{"providers":[{"type":"space","advances":{" ":4}},{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":["Hi"]}]}"#
+        let space_json: str = r#"{"providers":[{"type":"space","advances":{" ":4}}]}"#
+        let missing_json: str = r#"{"providers":[{"type":"bitmap","file":"minecraft:font/missing.png","ascent":7,"height":8,"chars":["Hi"]}]}"#
+        let blank_cells_json: str = r#"{"providers":[{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":["\u0000\u0000","Hi"]}]}"#
+        let both_json: str = r#"{"providers":[{"type":"space","advances":{" ":4}},{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":["Hi"]},{"type":"bitmap","file":"font/nonlatin_european.png","ascent":7,"height":8,"chars":["\u0416"]}]}"#
+
+        // (a) Stage ascii.png, then apply a font with space + one row of ascii.png:
+        // Unicode atlas turns on and drawing "Hi" emits 2 glyph instances.
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_ascii_hex", ascii_hex.clone()) == 0i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", hi_json.clone()) == 0i32
+        let ctx_hi: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_hi.use_unicode_atlas
+        assert ui.font_atlas_page_count(ctx_hi.font_bridge.system.atlas) >= 1u64
+        assert (ctx_hi.font_bridge.system.atlas.dirty_mask & 1u32) != 0u32
+        if ui.lookup_glyph_uv(ctx_hi.font_bridge, 0x0048u32) is .Some(gh) {
+            assert gh.w > 0u16 && gh.h > 0u16
+        } else {
+            assert false
+        }
+        if ui.lookup_glyph_uv(ctx_hi.font_bridge, 0x0069u32) is .Some(gi) {
+            assert gi.w > 0u16 && gi.h > 0u16
+        } else {
+            assert false
+        }
+        ui.begin_frame(mut ctx_hi, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_hi, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_hi.inst_count == 2u32
+        // Simulate legacy pending pixels having been drained before switching back to ASCII.
+        ctx_hi.font_dirty = false
+        ctx_hi.font_pixels_pending.clear()
+        rt_slot_put<ui.UiContext>(uh, move ctx_hi)
+
+        // (b) Space-only font turns use_unicode_atlas off, restages legacy ascii.png,
+        // and still draws "Hi" via the ASCII atlas.
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", space_json.clone()) == 0i32
+        let ctx_sp: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert !ctx_sp.use_unicode_atlas
+        assert ctx_sp.mc_font_loaded && ctx_sp.font_dirty && ctx_sp.font_pixels_pending.len() > 0u64
+        assert ctx_sp.font_bridge.system.providers.len() == 1u64
+        assert ui.measure_utf8(ctx_sp.font_bridge, " ", false) == 4i32
+        ui.begin_frame(mut ctx_sp, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_sp, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_sp.inst_count == 2u32
+        rt_slot_put<ui.UiContext>(uh, move ctx_sp)
+
+        // (c1) Missing/unstaged bitmap sheet keeps use_unicode_atlas off and text visible.
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", missing_json.clone()) == 0i32
+        let ctx_ms: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert !ctx_ms.use_unicode_atlas
+        ui.begin_frame(mut ctx_ms, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_ms, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_ms.inst_count == 2u32
+        rt_slot_put<ui.UiContext>(uh, move ctx_ms)
+
+        // (c2) Bitmap provider whose mapped cells are all transparent packs zero visible glyphs,
+        // so use_unicode_atlas stays off and "Hi" still draws via the ASCII atlas.
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", blank_cells_json.clone()) == 0i32
+        let ctx_bl: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert !ctx_bl.use_unicode_atlas
+        ui.begin_frame(mut ctx_bl, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_bl, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_bl.inst_count == 2u32
+        rt_slot_put<ui.UiContext>(uh, move ctx_bl)
+
+        // (c3) nonlatin_european.png (including unprefixed "font/nonlatin_european.png") packs
+        // and repacks when uploaded after default.json, and apply_pending_mc_fonts reproduces it.
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", both_json.clone()) == 0i32
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_nonlatin_hex", nl_hex.clone()) == 0i32
+        let ctx_nl: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_nl.use_unicode_atlas
+        ui.begin_frame(mut ctx_nl, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_nl, "lbl", "Hi\u{0416}", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_nl.inst_count == 3u32
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        apply_pending_mc_fonts(core)
+        let ctx_re: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_re.use_unicode_atlas
+        ui.begin_frame(mut ctx_re, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_re, "lbl", "Hi\u{0416}", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_re.inst_count == 3u32
+        rt_slot_put<ui.UiContext>(uh, move ctx_re)
+
+        // (c4) Incompatible ascii.png grid (129 cols on a 128px sheet) fails closed to the ASCII atlas
+        // even when a sibling nonlatin_european.png provider is valid.
+        let wide_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        wide_b.push_str(r#"{"providers":[{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":[""#)
+        let wi: u64 = 0u64
+        while wi < 129u64 {
+            wide_b.push_byte('A')
+            wi += 1u64
+        }
+        wide_b.push_str(r#""]},{"type":"bitmap","file":"minecraft:font/nonlatin_european.png","ascent":7,"height":8,"chars":["\u0416"]}]}"#)
+        let wide_json: str = try { wide_b.to_str()? } catch { std.Malformed { .. } => "" }
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_default_json", wide_json) == 0i32
+        let ctx_wd: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert !ctx_wd.use_unicode_atlas
+        ui.begin_frame(mut ctx_wd, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_wd, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_wd.inst_count == 2u32
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        // (c5) Mod-shipped .clot default.json loaded before ascii.png arrives keeps Unicode off,
+        // then packs and activates once ui.mc_font_ascii_hex is staged.
+        core.mc_font_default_json.clear()
+        core.mc_font_ascii_rgba.clear()
+        core.mc_font_ascii_w = 0u32
+        core.mc_font_ascii_h = 0u32
+        core.mc_font_nonlatin_rgba.clear()
+        core.mc_font_nonlatin_w = 0u32
+        core.mc_font_nonlatin_h = 0u32
+        let hi_b: [u8] = hi_json
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, MC_FONT_DEFAULT_VFS_PATH, hi_b)
+        let clot_raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let clot_addr: u64 = test_alloc_copy(clot_raw.view_of())
+        defer RtC.mrt_free(clot_addr)
+        core.clot_addrs[0u64] = clot_addr
+        core.clot_lens[0u64] = clot_raw.len()
+        core.clot_gens[0u64] = 0u64
+
+        apply_pending_mc_fonts(core)
+        let ctx_pre: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert !ctx_pre.use_unicode_atlas
+        assert ctx_pre.font_bridge.system.providers.len() == 2u64
+        ui.begin_frame(mut ctx_pre, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_pre, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_pre.inst_count == 2u32
+        rt_slot_put<ui.UiContext>(uh, move ctx_pre)
+
+        assert apply_config_inner(mut core, 0u64, "ui.mc_font_ascii_hex", ascii_hex) == 0i32
+        let ctx_post: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_post.use_unicode_atlas
+        ui.begin_frame(mut ctx_post, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.glyph_run(mut ctx_post, "lbl", "Hi", 4.0f32, 4.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, 0u8)
+        assert ctx_post.inst_count == 2u32
+        rt_slot_put<ui.UiContext>(uh, move prev_ctx)
+
+        core.clot_addrs[0u64] = prev_addr
+        core.clot_lens[0u64] = prev_len
+        core.clot_gens[0u64] = prev_gen
+        core.mc_font_default_json = move prev_json
+        core.mc_font_ascii_rgba = move prev_ascii
+        core.mc_font_ascii_w = prev_ascii_w
+        core.mc_font_ascii_h = prev_ascii_h
+        core.mc_font_nonlatin_rgba = move prev_nl
+        core.mc_font_nonlatin_w = prev_nl_w
+        core.mc_font_nonlatin_h = prev_nl_h
         rt_slot_put<RuntimeCore>(ch, move core)
     }
 }
