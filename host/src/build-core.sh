@@ -184,11 +184,23 @@ SRC_LIST_DIR="${TMPDIR:-/tmp}"
 SRC_LIST_TMP="$(mktemp "${SRC_LIST_DIR%/}/marrow-build-core.XXXXXX")"
 trap 'rm -f "$SRC_LIST_TMP"' EXIT
 
+# javac reads its arguments from a file, as in build-core.ps1, where the command line would pass the limit of Windows.
+# javac_args NAME ARGUMENT...
+javac_args() {
+    local file="$BUILD_DIR/javac-$1.args" a
+    shift
+    for a in "$@"; do
+        a=${a//\\/\\\\}
+        printf '"%s"\n' "${a//\"/\\\"}"
+    done > "$file"
+    "$JAVAC" "@$file"
+}
+
 # 1. Compile marrow-bridge-core.jar (JDK 25, java.base only).
 BRIDGE_SRC=()
 find "$SRC_DIR/bridge" -name '*.java' | sort > "$SRC_LIST_TMP"
 while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < "$SRC_LIST_TMP"
-"$JAVAC" "${JAVAC_FLAGS[@]}" -d "$BRIDGE_CLASSES" "${BRIDGE_SRC[@]}"
+javac_args bridge "${JAVAC_FLAGS[@]}" -d "$BRIDGE_CLASSES" "${BRIDGE_SRC[@]}"
 "$JAR" --create --file "$BRIDGE_JAR" -C "$BRIDGE_CLASSES" .
 "$JAR" --validate --file "$BRIDGE_JAR"
 
@@ -196,14 +208,14 @@ while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < "$SRC_LIST_TMP"
 MAIN_SRC=()
 find "$SRC_DIR/main/java" -name '*.java' | sort > "$SRC_LIST_TMP"
 while IFS= read -r f; do MAIN_SRC+=("$f"); done < "$SRC_LIST_TMP"
-"$JAVAC" "${JAVAC_FLAGS[@]}" -cp "$BRIDGE_JAR" -d "$AGENT_CLASSES" "${MAIN_SRC[@]}"
+javac_args main "${JAVAC_FLAGS[@]}" -cp "$BRIDGE_JAR" -d "$AGENT_CLASSES" "${MAIN_SRC[@]}"
 
 # 2b. Optionally compile direct-typed Minecraft 26.4.1 adapter when MARROW_MC264_CP is set.
 if [ -n "${MARROW_MC264_CP:-}" ]; then
     MC264_SRC=()
     find "$SRC_DIR/mc264/java" -name '*.java' | sort > "$SRC_LIST_TMP"
     while IFS= read -r f; do MC264_SRC+=("$f"); done < "$SRC_LIST_TMP"
-    "$JAVAC" --release 25 -Xlint:all,-classfile -Werror -cp "$BRIDGE_JAR:$AGENT_CLASSES:$MARROW_MC264_CP" -d "$AGENT_CLASSES" "${MC264_SRC[@]}"
+    javac_args mc264 --release 25 -Xlint:all,-classfile -Werror -cp "$BRIDGE_JAR:$AGENT_CLASSES:$MARROW_MC264_CP" -d "$AGENT_CLASSES" "${MC264_SRC[@]}"
     BS_SHADER_DST="$AGENT_CLASSES/META-INF/marrow/shaders/bs"
     mkdir -p "$BS_SHADER_DST"
     for sf in bs_common.glsl bs_terrain.glsl terrain_gbuf.vert terrain_gbuf_solid.frag terrain_gbuf_cutout.frag shadow_terrain.vert shadow_terrain_solid.vert shadow_cutout.frag; do
@@ -222,7 +234,7 @@ printf 'Manifest-Version: 1.0\nPremain-Class: com.marrow.hostcore.HostCoreAgent\
 TEST_SRC=()
 find "$SRC_DIR/test" -name '*.java' | sort > "$SRC_LIST_TMP"
 while IFS= read -r f; do TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
-"$JAVAC" "${JAVAC_FLAGS[@]}" -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
+javac_args test "${JAVAC_FLAGS[@]}" -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
 
 # Every *Test.java with a main method is a suite.
 SUITES=()
@@ -265,7 +277,7 @@ if [ -n "${MARROW_MC264_CP:-}" ] && [ -d "$MC264_TEST_DIR" ]; then
     while IFS= read -r f; do MC264_TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
     if [ "${#MC264_TEST_SRC[@]}" -gt 0 ]; then
         mkdir -p "$MC264_TEST_CLASSES"
-        "$JAVAC" --release 25 -Xlint:all,-classfile -Werror -cp "$BRIDGE_JAR:$AGENT_JAR:$MARROW_MC264_CP" -d "$MC264_TEST_CLASSES" "${MC264_TEST_SRC[@]}"
+        javac_args mc264-test --release 25 -Xlint:all,-classfile -Werror -cp "$BRIDGE_JAR:$AGENT_JAR:$MARROW_MC264_CP" -d "$MC264_TEST_CLASSES" "${MC264_TEST_SRC[@]}"
         MC264_RUN_CP="$BRIDGE_JAR:$AGENT_JAR:$MC264_TEST_CLASSES:$MARROW_MC264_CP"
         if [ -n "${MARROW_MC264_RUNTIME_CP:-}" ]; then
             MC264_RUN_CP="$MC264_RUN_CP:$MARROW_MC264_RUNTIME_CP"

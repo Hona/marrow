@@ -96,6 +96,16 @@ function Find-BloodExe([string]$Root) {
     return $null
 }
 
+# javac reads its arguments from a file: Windows allows 32,767 characters on a command line, which the sources of the
+# Minecraft adapter and its classpath pass. The file is UTF-8 without a BOM, and it is named relative to the repository
+# root, as the javac launcher opens it only by a name in the system code page.
+function Invoke-Javac([string]$Name, [string[]]$Arguments) {
+    $rel = "host/build/javac-$Name.args"
+    $lines = [string[]]@($Arguments | ForEach-Object { '"' + $_.Replace('\', '/') + '"' })
+    [IO.File]::WriteAllLines((Join-Path $RepoRoot $rel), $lines, (New-Object Text.UTF8Encoding $false))
+    & $Javac "@$rel"
+}
+
 Push-Location -LiteralPath $RepoRoot
 try {
     $JdkInfo = Find-Jdk25Info
@@ -147,7 +157,7 @@ try {
 
     # 1. Compile marrow-bridge-core.jar (JDK 25, java.base only).
     $BridgeSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "bridge") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-    & $Javac @JavacFlags -d $BridgeClasses @BridgeSrc
+    Invoke-Javac "bridge" ($JavacFlags + @("-d", $BridgeClasses) + $BridgeSrc)
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $Jar --create --file $BridgeJar -C $BridgeClasses .
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -156,13 +166,13 @@ try {
 
     # 2. Compile hostcore classes (JDK 25, FFM-only).
     $MainSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "main\java") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-    & $Javac @JavacFlags -cp $BridgeJar -d $AgentClasses @MainSrc
+    Invoke-Javac "main" ($JavacFlags + @("-cp", $BridgeJar, "-d", $AgentClasses) + $MainSrc)
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     # 2b. Optionally compile direct-typed Minecraft 26.4.1 adapter when MARROW_MC264_CP is set.
     if ($env:MARROW_MC264_CP) {
         $Mc264Src = @(Get-ChildItem -Path (Join-Path $SrcDir "mc264\java") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-        & $Javac --release 25 -Xlint:all,-classfile -Werror -cp "$BridgeJar;$AgentClasses;$($env:MARROW_MC264_CP)" -d $AgentClasses @Mc264Src
+        Invoke-Javac "mc264" (@("--release", "25", "-Xlint:all,-classfile", "-Werror", "-cp", "$BridgeJar;$AgentClasses;$($env:MARROW_MC264_CP)", "-d", $AgentClasses) + $Mc264Src)
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $BsShaderSrc = Join-Path $SrcDir "mc264\shaders\bs"
         $BsShaderDst = Join-Path $AgentClasses "META-INF\marrow\shaders\bs"
@@ -195,7 +205,7 @@ try {
 
     # 4. Compile all hostcore test suites (JDK 25).
     $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-    & $Javac @JavacFlags -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
+    Invoke-Javac "test" ($JavacFlags + @("-cp", "$BridgeJar;$AgentJar", "-d", $TestClasses) + $TestSrc)
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     # Every *Test.java with a main method is a suite.
@@ -235,7 +245,7 @@ try {
         $Mc264TestSrc = @(Get-ChildItem -Path $Mc264TestDir -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
         if ($Mc264TestSrc.Count -gt 0) {
             New-Item -ItemType Directory -Force -Path $Mc264TestClasses | Out-Null
-            & $Javac --release 25 -Xlint:all,-classfile -Werror -cp "$BridgeJar;$AgentJar;$($env:MARROW_MC264_CP)" -d $Mc264TestClasses @Mc264TestSrc
+            Invoke-Javac "mc264-test" (@("--release", "25", "-Xlint:all,-classfile", "-Werror", "-cp", "$BridgeJar;$AgentJar;$($env:MARROW_MC264_CP)", "-d", $Mc264TestClasses) + $Mc264TestSrc)
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $Mc264RunCp = "$BridgeJar;$AgentJar;$Mc264TestClasses;$($env:MARROW_MC264_CP)"
             if ($env:MARROW_MC264_RUNTIME_CP) {
