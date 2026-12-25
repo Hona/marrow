@@ -103,25 +103,6 @@ public final class Mc264ItemProps {
         }
     }
 
-    static MarrowBlockItem createDoubleHighBlockItem(
-        ItemDef88 it,
-        Block paired,
-        Item.Properties props,
-        HostCoreRuntime runtime
-    ) {
-        ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
-        boolean canNest = (it.flags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0
-            && !ex.hasFlag(ItemExtras.FLAG_NO_CONTAINER_NEST);
-        int contTicks = Math.max(0, ex.continuousUseTicks);
-        ItemUseAnimation animOverride = (contTicks > 0 && ex.useAnim != ItemExtras.USE_ANIM_NONE)
-            ? resolveUseAnimation(ex.useAnim) : null;
-        ItemDisplay.BarDef bar = it.display != null ? it.display.bar : null;
-        DoubleHighMarrowBlockItem bi = new DoubleHighMarrowBlockItem(
-            it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar);
-        bi.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
-        return bi;
-    }
-
     /** Resolves the paired {@link Block} for {@code it} (including {@code MITX.block_id}) and registers the item. */
     static Item registerModItem(
         ItemDef88 it,
@@ -151,6 +132,24 @@ public final class Mc264ItemProps {
         if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
             paired = byDefId.get(it.blockId);
         }
+        return registerResolvedItem(it, parsed, paired, props, runtime);
+    }
+
+    /**
+     * Registers {@code it} with an already-resolved {@code paired} block (or {@code null} for
+     * standalone items) and pre-built {@code props}. Shared by boot-time {@link #registerModItem}
+     * and hot-join {@link Mc264Adapter#registerItemDef} so sign, double-high, projectile, and
+     * {@code MITX} item behavior stays identical on both paths.
+     */
+    static Item registerResolvedItem(
+        ItemDef88 it,
+        Identifier parsed,
+        Block paired,
+        Item.Properties props,
+        HostCoreRuntime runtime
+    ) {
+        ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
+        ItemDisplay.BarDef bar = it.display != null ? it.display.bar : null;
         boolean canNest = (it.flags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0
             && !ex.hasFlag(ItemExtras.FLAG_NO_CONTAINER_NEST);
         int contTicks = Math.max(0, ex.continuousUseTicks);
@@ -166,12 +165,25 @@ public final class Mc264ItemProps {
                     props.useBlockDescriptionPrefix();
                 }
             }
-            boolean doubleHigh = paired instanceof net.minecraft.world.level.block.DoorBlock
-                || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
-            MarrowBlockItem bi = doubleHigh
-                ? new DoubleHighMarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar)
-                : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar);
-            bi.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
+            // Leave SIGN_TEXT_FRONT/SIGN_TEXT_BACK unset on sign Item.Properties: SignText.createTooltip
+            // prints blank Front:/Back: lines whenever a component differs from SignText.EMPTY (including
+            // color-only defaults). MarrowBlockBases applies defaultTextColor in onPlace and setPlacedBy.
+            net.minecraft.world.item.BlockItem bi;
+            if (paired instanceof MarrowBlockBases.MarrowStandingSignBlock ss && ss.pairedWallBlock() != null) {
+                bi = new net.minecraft.world.item.StandingAndWallBlockItem(
+                    ss, ss.pairedWallBlock(), net.minecraft.core.Direction.DOWN, props);
+            } else if (paired instanceof MarrowBlockBases.MarrowCeilingHangingSignBlock cs && cs.pairedWallBlock() != null) {
+                bi = new net.minecraft.world.item.HangingSignItem(
+                    cs, cs.pairedWallBlock(), props);
+            } else {
+                boolean doubleHigh = paired instanceof net.minecraft.world.level.block.DoorBlock
+                    || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
+                MarrowBlockItem mbi = doubleHigh
+                    ? new DoubleHighMarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar)
+                    : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar);
+                mbi.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
+                bi = mbi;
+            }
             net.minecraft.world.item.BlockItem reg = net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, bi);
             // Do not overwrite an existing primary Block -> Item mapping when a secondary item aliases a block.
             if (ex.blockId.isEmpty() || !Item.BY_BLOCK.containsKey(paired)) {
@@ -185,8 +197,8 @@ public final class Mc264ItemProps {
             props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.DEFAULT_PROJECTILE);
         }
         MarrowItem item = isProj
-            ? new MarrowProjectileItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar)
-            : new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar);
+            ? new MarrowProjectileItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, bar)
+            : new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, bar);
         item.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
         return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
     }

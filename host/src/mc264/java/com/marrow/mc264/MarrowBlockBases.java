@@ -7,6 +7,8 @@ import com.marrow.hostcore.WorldEventGate;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -153,6 +155,49 @@ public final class MarrowBlockBases {
         if (level.getBlockEntity(pos) instanceof SignBlockEntity sbe) {
             sbe.setText(sbe.getText(SignTextSlot.FRONT).withColor(color), SignTextSlot.FRONT);
             sbe.setText(sbe.getText(SignTextSlot.BACK).withColor(color), SignTextSlot.BACK);
+        }
+    }
+
+    /**
+     * Re-applies {@code color} after {@code BlockItem.updateBlockEntityComponents} resets a freshly
+     * placed {@link SignBlockEntity} to {@code SignText.EMPTY} (black), preserving any face that
+     * {@code stack} explicitly supplies via {@link DataComponents#SIGN_TEXT_FRONT} or
+     * {@link DataComponents#SIGN_TEXT_BACK}.
+     */
+    static void applyDefaultSignColorOnPlacedBy(
+        Level level,
+        BlockPos pos,
+        LivingEntity placer,
+        ItemStack stack,
+        DyeColor color
+    ) {
+        if (color == null || color == DyeColor.BLACK || level.isClientSide()) {
+            return;
+        }
+        if (!(level.getBlockEntity(pos) instanceof SignBlockEntity sbe)) {
+            return;
+        }
+        boolean changed = false;
+        if (stack == null || !stack.has(DataComponents.SIGN_TEXT_FRONT)) {
+            var front = sbe.getText(SignTextSlot.FRONT);
+            if (front.getColor() != color) {
+                sbe.setText(front.withColor(color), SignTextSlot.FRONT);
+                changed = true;
+            }
+        }
+        if (stack == null || !stack.has(DataComponents.SIGN_TEXT_BACK)) {
+            var back = sbe.getText(SignTextSlot.BACK);
+            if (back.getColor() != color) {
+                sbe.setText(back.withColor(color), SignTextSlot.BACK);
+                changed = true;
+            }
+        }
+        // ServerPlayer.openTextEdit sends ClientboundBlockUpdatePacket and ClientboundOpenSignEditorPacket
+        // immediately, before ChunkHolder flushes sendBlockUpdated's block-entity update. Send the block
+        // state and block-entity packet first so AbstractSignEditScreen reads the default color on open.
+        if (changed && placer instanceof ServerPlayer sp && sp.connection != null) {
+            sp.connection.send(new ClientboundBlockUpdatePacket(level, pos));
+            sp.connection.send(sbe.getUpdatePacket());
         }
     }
 
@@ -789,6 +834,7 @@ public final class MarrowBlockBases {
             super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
             super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
@@ -812,6 +858,7 @@ public final class MarrowBlockBases {
             super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
             super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
@@ -838,6 +885,7 @@ public final class MarrowBlockBases {
             super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
             super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
@@ -861,6 +909,7 @@ public final class MarrowBlockBases {
             super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
             super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {

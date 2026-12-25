@@ -181,6 +181,25 @@ priv fn fuse_is_tag_pack_path(pack_path: str) -> bool {
     std.bytes.starts_with(tail, "tags/") && tail.len() > 5u64
 }
 
+/// Returns `true` when `pack_path` is a tag for a data-driven registry that has no
+/// `MCNT` table (such as Minecraft 26.4.1 `data/<ns>/tags/villager_trade/**/*.json`),
+/// so JSON structure is still checked without emitting false missing-`MCNT` warnings.
+priv fn fuse_tag_has_no_mcnt_table(pack_path: str) -> bool {
+    if !pack_path.starts_with("data/") || !pack_path.ends_with(".json") {
+        return false
+    }
+    let n: u64 = pack_path.len()
+    let sep: u64 = 5u64
+    while sep < n && pack_path.byte(sep) != '/' {
+        sep += 1u64
+    }
+    if sep <= 5u64 || sep + 1u64 >= n - 5u64 {
+        return false
+    }
+    let tail: [u8] = pack_path[(sep + 1u64)..(n - 5u64)]
+    std.bytes.starts_with(tail, "tags/villager_trade/") && tail.len() > 20u64
+}
+
 priv fn fuse_push_diag(mut out: Vec<FuseDataDiag>, path: str, reason: str, is_error: bool) {
     out.push(FuseDataDiag {
         path: path.clone()
@@ -523,6 +542,9 @@ priv fn fuse_validate_tag_json(
     }
     if !vals.is_array() {
         warnings.push("${pack_path}: 'values' must be a JSON array")
+        return
+    }
+    if fuse_tag_has_no_mcnt_table(pack_path) {
         return
     }
     let n: u64 = vals.len()
@@ -1552,6 +1574,19 @@ test "cli_fuse_recipe_and_tag_validation_164" {
     assert tw.len() == 2u64
     assert tw[0u64].contains("demo:missing_gem") && tw[0u64].contains("\"required\": false")
     assert tw[1u64].contains("other:req") && tw[1u64].contains("\"required\": false")
+
+    // Data-driven 26.4.1 villager_trade tags have no MCNT table: skip missing-MCNT warnings,
+    // while still flagging invalid JSON and non-array `values`.
+    let vt_ok: str = "{\"replace\":false,\"values\":[\"demo:emerald_for_cabbage\",{\"id\":\"demo:cabbage_for_emerald\",\"required\":true}]}"
+    let vtw: Vec<str> = Vec.new<str>()
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/level_1.json", vt_ok, known, true, mut vtw)
+    fuse_validate_tag_json("data/demo/tags/villager_trade/custom.json", vt_ok, known, true, mut vtw)
+    assert vtw.len() == 0u64
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/bad_vals.json", "{\"values\":\"nope\"}", known, true, mut vtw)
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/bad_json.json", "{", known, true, mut vtw)
+    assert vtw.len() == 2u64
+    assert vtw[0u64].contains("'values' must be a JSON array")
+    assert vtw[1u64].contains("invalid tag JSON")
 
     // ItemDef with both durability > 0 and max_stack > 1 emits a preflight warning.
     let cp2: content.ContentPackBuilder = content.ContentPackBuilder.new()

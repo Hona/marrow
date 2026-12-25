@@ -7229,39 +7229,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         List<McntDefs.ItemTooltipLine> tooltips
     ) {
         Item.Properties props = Mc264ItemProps.buildItemProperties(it, meta, runtime.diagnostics());
-        Item regItem;
-        if (paired != null && (paired instanceof net.minecraft.world.level.block.DoorBlock
-            || (it.extras != null && it.extras.hasFlag(com.marrow.hostcore.ItemExtras.FLAG_DOUBLE_HIGH)))) {
-            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
-            MarrowBlockItem doorItem = Mc264ItemProps.createDoubleHighBlockItem(
-                it, paired, props.setId(key).useBlockDescriptionPrefix(), runtime);
-            MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
-            reg.registerBlocks(Item.BY_BLOCK, reg);
-            registeredItemsByDefId.put(it.defId, reg);
-            regItem = reg;
-        } else if (paired instanceof MarrowBlockBases.MarrowStandingSignBlock ss && ss.pairedWallBlock() != null) {
-            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
-            net.minecraft.world.item.StandingAndWallBlockItem signItem =
-                new net.minecraft.world.item.StandingAndWallBlockItem(
-                    ss, ss.pairedWallBlock(), Direction.DOWN, props.setId(key).useBlockDescriptionPrefix());
-            net.minecraft.world.item.StandingAndWallBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, signItem);
-            reg.registerBlocks(Item.BY_BLOCK, reg);
-            registeredItemsByDefId.put(it.defId, reg);
-            regItem = reg;
-        } else if (paired instanceof MarrowBlockBases.MarrowCeilingHangingSignBlock cs && cs.pairedWallBlock() != null) {
-            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
-            net.minecraft.world.item.HangingSignItem signItem =
-                new net.minecraft.world.item.HangingSignItem(
-                    cs, cs.pairedWallBlock(), props.setId(key).useBlockDescriptionPrefix());
-            net.minecraft.world.item.HangingSignItem reg = Registry.register(BuiltInRegistries.ITEM, key, signItem);
-            reg.registerBlocks(Item.BY_BLOCK, reg);
-            registeredItemsByDefId.put(it.defId, reg);
-            regItem = reg;
-        } else if (paired != null) {
-            regItem = registerBlockItem(it.defId, it.flags, it.id, paired, props);
-        } else {
-            regItem = registerItem(it.defId, it.flags, it.id, props);
-        }
+        Item regItem = Mc264ItemProps.registerResolvedItem(it, parsed, paired, props, runtime);
+        registeredItemsByDefId.put(it.defId, regItem);
         if (!runtime.isDedicatedServer()) {
             Mc264ItemTooltips.setStaticTooltips(regItem, tooltips);
         }

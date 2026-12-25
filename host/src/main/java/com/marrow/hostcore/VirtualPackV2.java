@@ -412,6 +412,8 @@ public final class VirtualPackV2 {
     }
     private static final int MAX_MCNT_BLOCKS = 1_000_000;
     private static final String PFX_TEXTURES = "textures/";
+    private static final String PFX_TEX_GUI_SIGNS = "textures/gui/signs/";
+    private static final String PFX_TEX_GUI_HANGING_SIGNS = "textures/gui/hanging_signs/";
     private static final String PFX_BLOCKSTATES = "blockstates/";
     private static final String PFX_MODELS = "models/";
     private static final String PFX_ITEMS = "items/";
@@ -3906,7 +3908,14 @@ public final class VirtualPackV2 {
     }
 
     private static boolean isSynthesizableClientAssetPath(String path) {
-        if (path == null || !path.endsWith(SFX_JSON)) {
+        if (path == null) {
+            return false;
+        }
+        if (path.endsWith(SFX_PNG)) {
+            return (path.startsWith(PFX_TEX_GUI_SIGNS) && path.length() > PFX_TEX_GUI_SIGNS.length() + SFX_PNG.length())
+                || (path.startsWith(PFX_TEX_GUI_HANGING_SIGNS) && path.length() > PFX_TEX_GUI_HANGING_SIGNS.length() + SFX_PNG.length());
+        }
+        if (!path.endsWith(SFX_JSON)) {
             return false;
         }
         return isClientItemDefPath(path)
@@ -3997,9 +4006,9 @@ public final class VirtualPackV2 {
             String wns = wt.substring(0, colon);
             String wp = wt.substring(colon + 1);
             if (NS_MINECRAFT.equals(wns) || !isSafeNamespace(wns)) continue;
-            String folder = k == McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN ? "hanging_signs" : "signs";
-            String srcRel = "textures/gui/" + folder + "/" + wp + ".png";
-            String dstRel = "textures/gui/" + folder + "/" + wns + "/" + wp + ".png";
+            String pfx = k == McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN ? PFX_TEX_GUI_HANGING_SIGNS : PFX_TEX_GUI_SIGNS;
+            String srcRel = pfx + wp + SFX_PNG;
+            String dstRel = pfx + wns + "/" + wp + SFX_PNG;
             if (!isSafePath(srcRel) || !isSafePath(dstRel)) continue;
             TreeSet<String> mcExisting = clientMap.get(NS_MINECRAFT);
             if (mcExisting != null && mcExisting.contains(dstRel)) continue;
@@ -14536,11 +14545,9 @@ public final class VirtualPackV2 {
             return out;
         }
         for (Map.Entry<String, JsonVal> e : texObj.fields.entrySet()) {
-            if (e.getValue() instanceof JsonStr) {
-                String v = ((JsonStr) e.getValue()).value;
-                if (!v.isEmpty()) {
-                    out.put(e.getKey(), v);
-                }
+            String v = extractTextureSprite(e.getValue());
+            if (v != null && !v.isEmpty()) {
+                out.put(e.getKey(), v);
             }
         }
         return out;
