@@ -315,7 +315,7 @@ priv fn rt_sb_apply_pending_traps(
             let msg: str = traps[i].msg.clone()
             core.last_error = msg.clone()
             let was_q: bool = core.loader.slots[li].quarantined
-            let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, now_ns, msg.clone())
+            let newly_q: bool = !was_q && record_slot_trap_raw(mut core.loader, slot_u, now_ns, msg.clone())
             agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
             if newly_q {
                 let _d: bool = rt_emit_diag(
@@ -494,6 +494,7 @@ priv fn sb_invoke_one(
         is_srv_hook = b_sl[0u64].is_server_hook
         prev_mod_slot = b_sl[0u64].active_mod_slot
         b_sl[0u64].active_mod_slot = target.mod_slot
+        rt_svc_error_clear_last_in(mut b_sl[0u64], target.mod_slot)
         let tu: u64 = target.mod_slot.to_u64()
         let next_id: str = if tu < b_sl[0u64].mod_ids.len() && b_sl[0u64].mod_ids[tu].len() > 0u64 {
             b_sl[0u64].mod_ids[tu].clone()
@@ -563,7 +564,7 @@ priv fn sb_invoke_one(
         b_sl2[0u64].active_mod_slot = prev_mod_slot
         b_sl2[0u64].active_mod_id = move prev_mod_id
         if trapped {
-            let msg: str = cbuf_to_str(trap_buf)
+            let msg: str = rt_attach_last_svc_error_in(mut b_sl2[0u64], target.mod_slot, cbuf_to_str(trap_buf))
             let sbx: std.Box<ServiceBusState> = sb_ensure_box(mut b_sl2[0u64])
             let ssl: [ServiceBusState] = std.Box.view_of_mut<ServiceBusState>(mut sbx)
             if ssl[0u64].pending_traps.len() < SB_MAX_PENDING_TRAPS {

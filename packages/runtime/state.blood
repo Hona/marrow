@@ -315,6 +315,62 @@ pub const NET_C2S_MAX_PAYLOAD_BYTES: u64 = wire.NET_C2S_MAX_PAYLOAD_BYTES
 /// Sentinel `active_mod_slot` value when no explicit slot index is latched on `HostBridge`.
 pub const NO_ACTIVE_MOD_SLOT: u32 = 0xFFFF_FFFFu32
 
+/// Sentinel `active_hook_id` value when no hook dispatch is currently latched on `HostBridge`.
+pub const NO_ACTIVE_HOOK_ID: u16 = 0xFFFFu16
+
+/// Duration of each per-slot service-error diagnostic rate-limit window in nanoseconds (1 second).
+pub const SVC_ERR_RATE_WINDOW_NS: u64 = 1_000_000_000u64
+/// Maximum service-error diagnostic lines queued per mod slot within one `SVC_ERR_RATE_WINDOW_NS` window.
+pub const SVC_ERR_MAX_PER_WINDOW: u32 = 8u32
+/// `SvcErrorRecord.flags` bit marking the record as valid to attach to a trap in the current `bmod_entry` call.
+pub const SVC_ERR_FLAG_LAST: u8 = 1u8 << 0u8
+/// `SvcErrorRecord.flags` bit marking the record as awaiting emission by `queue_svc_error_logs`.
+pub const SVC_ERR_FLAG_PENDING: u8 = 1u8 << 1u8
+/// `SvcErrorRecord.flags` bit set when `HostBridge.is_server_hook` was `true` on the failing call.
+pub const SVC_ERR_FLAG_SERVER_HOOK: u8 = 1u8 << 2u8
+/// Sentinel domain argument instructing `note_svc_error` to infer the active domain from `HostBridge`.
+pub const SVC_ERR_DOMAIN_AUTO: u8 = 255u8
+
+/// Compact per-mod-slot record of the last negative `SVC_ERR_*` (excluding `SVC_ERR_TOO_SMALL`)
+/// and its diagnostic rate-limit window. Stored in a pre-sized heap `Vec` on `HostBridge`.
+@derive(Copy, Eq)
+pub struct SvcErrorRecord {
+    /// Target service ID (`abi_vtable.SVC_*`).
+    pub svc_id: u32
+    /// Target opcode (`OP_*`).
+    pub op: u32
+    /// Raw negative `abi_vtable.SVC_ERR_*` status code (`0` when unset).
+    pub code: i32
+    /// Active hook ID (`0..63`, `EXT_HOOK_EVENT_ID_BASE + ext_id`, `AUDIO_TICK_EVENT_ID`, or `NO_ACTIVE_HOOK_ID`).
+    pub hook_id: u16
+    /// Active dispatch domain (`MRT_DOMAIN_CLIENT`, `MRT_DOMAIN_SERVER`, `MRT_DOMAIN_AUDIO`, or `MRT_DOMAIN_EXCLUSIVE`).
+    pub domain: u8
+    /// Bitmask of `SVC_ERR_FLAG_*` state bits.
+    pub flags: u8
+    /// Monotonic start timestamp of the active per-slot rate-limit window in nanoseconds.
+    pub window_start_ns: u64
+    /// Number of diagnostic lines queued during the active rate-limit window.
+    pub sent: u32
+    /// Number of failed calls coalesced or suppressed since the last queued diagnostic line.
+    pub suppressed: u32
+}
+
+/// Returns an empty, zeroed `SvcErrorRecord` with `hook_id` set to `NO_ACTIVE_HOOK_ID`.
+@budget(max_heap_allocs: 0)
+pub fn svc_error_record_empty() -> SvcErrorRecord {
+    SvcErrorRecord {
+        svc_id: 0u32,
+        op: 0u32,
+        code: 0i32,
+        hook_id: NO_ACTIVE_HOOK_ID,
+        domain: 0u8,
+        flags: 0u8,
+        window_start_ns: 0u64,
+        sent: 0u32,
+        suppressed: 0u32,
+    }
+}
+
 /// Byte size of the little-endian unsigned record length prefix in a v2 `DualSpscRing`.
 pub const DUAL_RING_PREFIX_BYTES: u64 = 4u64
 
@@ -949,6 +1005,8 @@ pub struct HostBridge {
     pub local_player_entity_id: u64
     /// Cached slot index of `active_mod_id`, or `NO_ACTIVE_MOD_SLOT` when resolved by name scan.
     pub active_mod_slot: u32
+    /// Active hook ID for the mounted domain (`NO_ACTIVE_HOOK_ID` when idle), used for service-error diagnostics.
+    pub active_hook_id: u16
     /// Monotonic counter used to allocate non-null transient `EntityId`s for live spawn commands.
     pub next_pending_entity_id: u32
     /// Decoded 41-slot plus carried local player inventory mirror synchronized from `HostFrame`.
@@ -973,6 +1031,10 @@ pub struct HostBridge {
     pub denied_svcs: Vec<u64>
     /// `true` while `denied_svcs` holds a service that is not in the log yet.
     pub has_unlogged_denials: bool
+    /// Per-mod-slot last negative `SVC_ERR_*` (excluding `SVC_ERR_TOO_SMALL`) and diagnostic rate-limit state.
+    pub svc_errors: Vec<SvcErrorRecord>
+    /// `true` while `svc_errors` holds at least one entry with `SVC_ERR_FLAG_PENDING` set.
+    pub has_unlogged_svc_errors: bool
     /// Per-mod-slot canonical UTF-8 mod IDs indexed by `0..MAX_MOD_SLOTS` (empty when unset),
     /// populated for fused sibling slots before `BMOD_OP_INIT` so service dispatch attributes
     /// logs, `Save`, and `Ui` `owner_mod` to the active child mod.
@@ -1377,6 +1439,8 @@ pub struct DomainCallCtx {
     pub is_server_hook: bool
     /// Active mod slot for the parked domain (`NO_ACTIVE_MOD_SLOT` when idle).
     pub active_mod_slot: u32
+    /// Active hook ID for the parked domain (`NO_ACTIVE_HOOK_ID` when idle).
+    pub active_hook_id: u16
     /// Active mod identifier for the parked domain (swapped in O(1), zero clones).
     pub active_mod_id: str
     /// Active `EventContext` for the parked domain.
@@ -1410,6 +1474,7 @@ pub fn DomainCallCtx.new() -> DomainCallCtx {
     DomainCallCtx {
         is_server_hook: false,
         active_mod_slot: NO_ACTIVE_MOD_SLOT,
+        active_hook_id: NO_ACTIVE_HOOK_ID,
         active_mod_id: "runtime",
         current_event: marrow.event_context_empty(),
         current_command_text: "",
@@ -1430,6 +1495,7 @@ pub fn DomainCallCtx.new() -> DomainCallCtx {
 priv fn rt_bridge_swap_parked_ctx(mut b: HostBridge, idx: u64) {
     std.mem.swap<bool>(mut b.is_server_hook, mut b.parked_ctx[idx].is_server_hook)
     std.mem.swap<u32>(mut b.active_mod_slot, mut b.parked_ctx[idx].active_mod_slot)
+    std.mem.swap<u16>(mut b.active_hook_id, mut b.parked_ctx[idx].active_hook_id)
     std.mem.swap<str>(mut b.active_mod_id, mut b.parked_ctx[idx].active_mod_id)
     std.mem.swap<marrow.EventContext>(mut b.current_event, mut b.parked_ctx[idx].current_event)
     std.mem.swap<str>(mut b.current_command_text, mut b.parked_ctx[idx].current_command_text)
@@ -1449,6 +1515,7 @@ priv fn rt_bridge_swap_parked_ctx(mut b: HostBridge, idx: u64) {
 priv fn rt_bridge_reset_domains(mut b: HostBridge) needs { RtC } {
     b.ctx_domain = 0u8
     b.domain_active_mask = 0u8
+    b.active_hook_id = NO_ACTIVE_HOOK_ID
     b.audio_c2s_bell_pending = false
     b.parked_ctx[0u64] = DomainCallCtx.new()
     b.parked_ctx[1u64] = DomainCallCtx.new()
@@ -1485,6 +1552,7 @@ priv fn rt_bridge_mount_domain_boxed(bh: u64, want: u8) needs { RtC } {
 priv fn rt_bridge_reset_alt_ctx(mut ctx: DomainCallCtx, is_srv: bool, dim: i32, frame_addr: u64, cmd_ring_addr: u64) {
     ctx.is_server_hook = is_srv
     ctx.active_mod_slot = NO_ACTIVE_MOD_SLOT
+    ctx.active_hook_id = NO_ACTIVE_HOOK_ID
     if !std.bytes.eq(ctx.active_mod_id, "runtime") {
         ctx.active_mod_id = "runtime"
     }
@@ -2068,6 +2136,7 @@ pub fn HostBridge.new() -> HostBridge {
         diag_ring_addr: 0u64,
         local_player_entity_id: 0u64,
         active_mod_slot: NO_ACTIVE_MOD_SLOT,
+        active_hook_id: NO_ACTIVE_HOOK_ID,
         next_pending_entity_id: 1u32,
         inv: RtInvState.new(),
         world_mirror: world_mirror.WorldMirror.with_section_capacity(1u64),
@@ -2080,6 +2149,8 @@ pub fn HostBridge.new() -> HostBridge {
         server_state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         denied_svcs: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         has_unlogged_denials: false,
+        svc_errors: Vec.filled<SvcErrorRecord>(MAX_MOD_SLOTS.to_u64(), svc_error_record_empty()),
+        has_unlogged_svc_errors: false,
         mod_ids: empty_slot_mod_ids(),
         port_bus: world_mirror.PortBus.with_capacity(4u64),
         pending_mesh_uploads: Vec.new<marrow.MeshUploadV32>(),

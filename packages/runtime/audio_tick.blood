@@ -222,6 +222,8 @@ priv fn rt_audio_tick_prepare_slot_locked(ch: u64, slot_u: u32) -> (bool, u32, u
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         b_sl[0u64].is_server_hook = false
         b_sl[0u64].active_mod_slot = slot_u
+        b_sl[0u64].active_hook_id = wire.AUDIO_TICK_EVENT_ID
+        rt_svc_error_clear_last_in(mut b_sl[0u64], slot_u)
         b_sl[0u64].active_mod_id = move mid
         rt_box_put<HostBridge>(bh, move b_bx)
     }
@@ -239,6 +241,7 @@ priv fn rt_audio_tick_finish_slot_locked(
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         b_sl[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+        b_sl[0u64].active_hook_id = NO_ACTIVE_HOOK_ID
         if !std.bytes.eq(b_sl[0u64].active_mod_id, "runtime") {
             b_sl[0u64].active_mod_id = "runtime"
         }
@@ -255,10 +258,10 @@ priv fn rt_audio_tick_finish_slot_locked(
         return
     }
     let mid: str = resolve_dynamic_mod_label(core_sl[0u64], slot_u)
-    let msg: str = cbuf_to_str(trap_buf)
+    let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
     core_sl[0u64].last_error = msg.clone()
     let was_q: bool = core_sl[0u64].loader.slots[li].quarantined
-    let newly_q: bool = !was_q && record_slot_trap(mut core_sl[0u64].loader, slot_u, t1, msg.clone())
+    let newly_q: bool = !was_q && record_slot_trap_raw(mut core_sl[0u64].loader, slot_u, t1, msg.clone())
     agent.note_loader_trap(mut core_sl[0u64].agent, slot_u, mid, msg, newly_q)
     if newly_q {
         let _d: bool = rt_emit_diag(

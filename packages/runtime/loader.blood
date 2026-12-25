@@ -969,6 +969,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
     rt_screen_meta_clear_slot(mut b, slot)
+    rt_svc_error_reset_slot_in(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -1039,6 +1040,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_tp_clear_provider_cfg(mut b_sl5[0u64], slot)
     rt_hud_phase_clear_slot(mut b_sl5[0u64], slot)
     rt_screen_meta_clear_slot(mut b_sl5[0u64], slot)
+    rt_svc_error_reset_slot_in(mut b_sl5[0u64], slot)
     RtC.mrt_job_state_invalidate_slot(slot)
     rt_cache_drop_slot(slot)
 }
@@ -1088,6 +1090,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_cache_drop_all_slots()
     RtC.mrt_job_state_invalidate_all()
     rt_state_handles_reset_all(mut b_sl7[0u64])
+    rt_svc_errors_reset_all(mut b_sl7[0u64])
     rt_slot_mod_ids_reset_all(mut b_sl7[0u64])
     rt_input_write_clear_all(mut b_sl7[0u64])
     world_mirror.PortBus.clear(mut b_sl7[0u64].port_bus)
@@ -1538,6 +1541,16 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
 /// Automatically quarantines the slot and returns `true` once `3` traps occur within
 /// a rolling 60-second (`BMOD_TRAP_WINDOW_NS`) window.
 pub fn record_slot_trap(mut ldr: BmodLoader, slot: u32, now_ns: u64, reason: str) -> bool needs { RtC } {
+    if slot.to_u64() >= ldr.slots.len() {
+        return false
+    }
+    let full_reason: str = rt_attach_last_svc_error(slot, reason.clone())
+    record_slot_trap_raw(mut ldr, slot, now_ns, full_reason)
+}
+
+// Records a trap whose reason was already enriched at capture time (or came from a deferred
+// background job worker) so it never consumes a later or concurrent hook's `last` svc error.
+priv fn record_slot_trap_raw(mut ldr: BmodLoader, slot: u32, now_ns: u64, reason: str) -> bool needs { RtC } {
     let idx: u64 = slot.to_u64()
     if idx >= ldr.slots.len() {
         return false
@@ -2110,23 +2123,37 @@ priv fn start_module(
     state: [u8],
 ) -> Result<(), BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let bh: u64 = bridge_handle()
+    let set_init_hook: bool = false
     if bh != 0u64 {
         let b_bx9: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl9: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx9)
+        if b_sl9[0u64].active_hook_id == NO_ACTIVE_HOOK_ID {
+            b_sl9[0u64].active_hook_id = 0u16
+            set_init_hook = true
+        }
         let i: u32 = 0u32
         while i < run_len {
             rt_state_handle_reset(mut b_sl9[0u64], slot + i)
             b_sl9[0u64].denied_svcs[(slot + i).to_u64()] = 0u64
+            rt_svc_error_reset_slot_in(mut b_sl9[0u64], slot + i)
             i += 1u32
         }
         rt_box_put<HostBridge>(bh, move b_bx9)
+    }
+    defer {
+        if bh != 0u64 && set_init_hook {
+            let b_r_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_r_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_r_bx)
+            b_r_sl[0u64].active_hook_id = NO_ACTIVE_HOOK_ID
+            rt_box_put<HostBridge>(bh, move b_r_bx)
+        }
     }
     let trap_buf: [u8; 256] = [0u8; 256]
     let init_rc: i64 =
         LoaderDyn.call(dyn_slot, wire.BMOD_OP_INIT, frame_addr, RtC.mrt_vtable_addr(slot), mut trap_buf)
     if trap_buf[0u64] != 0u8 || init_rc != 0i64 {
         let msg: str = if trap_buf[0u64] != 0u8 {
-            cbuf_to_str(trap_buf)
+            rt_attach_last_svc_error(slot, cbuf_to_str(trap_buf))
         } else {
             "bmod BMOD_OP_INIT failed (${init_rc})"
         }
@@ -2139,6 +2166,16 @@ priv fn start_module(
                 msg: "bmod BMOD_OP_DESERIALIZE failed on ${state.len()} bytes of saved state: exceeds scratch capacity",
             })
         }
+        if bh != 0u64 {
+            let b_ds_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_ds_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_ds_bx)
+            let di: u32 = 0u32
+            while di < run_len {
+                rt_svc_error_clear_last_in(mut b_ds_sl[0u64], slot + di)
+                di += 1u32
+            }
+            rt_box_put<HostBridge>(bh, move b_ds_bx)
+        }
         sys.SysC.msys_mem_write(RtC.mrt_scratch_addr(), state)
         let rc: i64 = LoaderDyn.call(
             dyn_slot,
@@ -2148,7 +2185,11 @@ priv fn start_module(
             mut trap_buf,
         )
         if trap_buf[0u64] != 0u8 || rc != 0i64 {
-            let why: str = if trap_buf[0u64] != 0u8 { cbuf_to_str(trap_buf) } else { "returned ${rc}" }
+            let why: str = if trap_buf[0u64] != 0u8 {
+                rt_attach_last_svc_error(slot, cbuf_to_str(trap_buf))
+            } else {
+                "returned ${rc}"
+            }
             return .Err(BmodLoadError {
                 code: LOADER_ERR_INIT,
                 msg: "bmod BMOD_OP_DESERIALIZE failed on ${state.len()} bytes of saved state: ${why}",
@@ -2214,6 +2255,7 @@ priv fn rehearse_module(
     let host_copy_bx: std.Box<HostBridge> = {
         let host_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut host_bx)
         queue_denial_logs(mut host_sl[0u64])
+        queue_svc_error_logs(mut host_sl[0u64])
         host_copy_boxed(host_sl[0u64], slot, run_len, scratch)
     }
     rt_box_put<HostBridge>(bh, move host_copy_bx)
@@ -2337,6 +2379,7 @@ priv fn rehearse_module(
         let used_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut used_bx)
         let host_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut host_bx)
         queue_denial_logs(mut used_sl[0u64])
+        queue_svc_error_logs(mut used_sl[0u64])
         host_sl2[0u64].pending_logs = std.mem.take<Vec<PendingLog>>(mut used_sl[0u64].pending_logs)
     }
     rt_box_put<HostBridge>(bh, move host_bx)
@@ -2834,11 +2877,14 @@ priv fn dispatch_hook_with_dyn(
     let bh: u64 = bridge_handle()
     let has_saved_combat: bool = false
     let prev_in_combat: bool = false
+    let prev_hook_id: u16 = NO_ACTIVE_HOOK_ID
     let prev_combat_info: marrow.CombatEventInfo = marrow.combat_event_info_empty()
     let saved_ev: Option<marrow.EventContext> = if bh != 0u64 {
         let b_bx12: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl12: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx12)
         has_saved_combat = true
+        prev_hook_id = b_sl12[0u64].active_hook_id
+        b_sl12[0u64].active_hook_id = rt_hook_arg_to_diag_id(hook_bit)
         prev_in_combat = b_sl12[0u64].in_combat_damage
         prev_combat_info = b_sl12[0u64].current_combat_info
         if hook_bit == wire.HOOK_COMBAT_DAMAGE && frame_addr != 0u64 {
@@ -2875,6 +2921,7 @@ priv fn dispatch_hook_with_dyn(
                 b_rest_sl13[0u64].current_event = prev
             }
             if has_saved_combat {
+                b_rest_sl13[0u64].active_hook_id = prev_hook_id
                 b_rest_sl13[0u64].in_combat_damage = prev_in_combat
                 b_rest_sl13[0u64].current_combat_info = prev_combat_info
             }
@@ -2916,6 +2963,9 @@ priv fn dispatch_hook_with_dyn(
             if side_caps != prev_caps {
                 let prev_flags: u32 = RtC.mrt_slot_flags_get(slot_u32)
                 RtC.mrt_slot_caps_set(slot_u32, side_caps, prev_flags)
+            }
+            if bh != 0u64 {
+                rt_svc_error_clear_last_boxed(bh, slot_u32)
             }
             trap_buf[0u64] = 0u8
             // Reuse the previous mod's end timestamp as the next mod's start (N+1 vs 2N reads).
@@ -11099,6 +11149,304 @@ priv fn queue_denial_logs(mut b: HostBridge) {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_hook_arg_to_diag_id(hook_bit: u64) -> u16 {
+    if hook_bit == 0u64 {
+        return NO_ACTIVE_HOOK_ID
+    }
+    if wire.is_ext_hook_dispatch(hook_bit) {
+        let ext_id: u64 = hook_bit & wire.EXT_HOOK_ID_MASK
+        if ext_id < 64u64 {
+            return wire.EXT_HOOK_EVENT_ID_BASE + ext_id.to_u16()
+        }
+        return wire.EXT_HOOK_EVENT_ID_BASE
+    }
+    std.u64.trailing_zeros(hook_bit).to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_svc_error_clear_last_in(mut b: HostBridge, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= b.svc_errors.len() {
+        return
+    }
+    let fl: u8 = b.svc_errors[idx].flags
+    if (fl & SVC_ERR_FLAG_LAST) != 0u8 {
+        b.svc_errors[idx].flags = fl & (~SVC_ERR_FLAG_LAST)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_svc_error_clear_last_boxed(bh: u64, slot: u32) {
+    if bh == 0u64 || slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_svc_error_clear_last_in(mut b_sl[0u64], slot)
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_svc_error_reset_slot_in(mut b: HostBridge, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= b.svc_errors.len() {
+        return
+    }
+    b.svc_errors[idx] = svc_error_record_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_svc_errors_reset_all(mut b: HostBridge) {
+    let i: u64 = 0u64
+    let n: u64 = b.svc_errors.len()
+    while i < n {
+        b.svc_errors[i] = svc_error_record_empty()
+        i += 1u64
+    }
+    b.has_unlogged_svc_errors = false
+}
+
+// Records the last negative `SVC_ERR_*` (excluding `SVC_ERR_TOO_SMALL`) for `mod_slot` in place
+// with zero heap allocation and zero recursion. Formatting is deferred to `queue_svc_error_logs`
+// and `rt_attach_last_svc_error` so `@budget(max_heap_allocs: 0)` service callers stay clean.
+@budget(max_heap_allocs: 0)
+priv fn note_svc_error_in(
+    mut b: HostBridge,
+    mod_slot: u32,
+    svc_id: u32,
+    op: u32,
+    code: i32,
+    hook_id: u16,
+    domain: u8,
+    is_server_hook: bool,
+) {
+    let idx: u64 = mod_slot.to_u64()
+    if code >= 0i32 || code == abi_vtable.SVC_ERR_TOO_SMALL || mod_slot >= MAX_MOD_SLOTS || idx >= b.svc_errors.len() {
+        return
+    }
+    let rec: SvcErrorRecord = b.svc_errors[idx]
+    if (rec.flags & SVC_ERR_FLAG_PENDING) != 0u8 {
+        rec.suppressed = std.u32.saturating_add(rec.suppressed, 1u32)
+    }
+    rec.svc_id = svc_id
+    rec.op = op
+    rec.code = code
+    rec.hook_id = hook_id
+    rec.domain = domain
+    rec.flags = SVC_ERR_FLAG_LAST
+        | SVC_ERR_FLAG_PENDING
+        | (if is_server_hook { SVC_ERR_FLAG_SERVER_HOOK } else { 0u8 })
+    b.svc_errors[idx] = rec
+    b.has_unlogged_svc_errors = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn note_svc_error(
+    bh: u64,
+    mod_slot: u32,
+    svc_id: u32,
+    op: u32,
+    code: i32,
+    dom_override: u8,
+) {
+    if bh == 0u64 || code >= 0i32 || code == abi_vtable.SVC_ERR_TOO_SMALL || mod_slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let hook_id: u16 = if b_sl[0u64].active_hook_id != NO_ACTIVE_HOOK_ID {
+        b_sl[0u64].active_hook_id
+    } else if b_sl[0u64].current_event.hook_id != 0u16 {
+        b_sl[0u64].current_event.hook_id
+    } else {
+        NO_ACTIVE_HOOK_ID
+    }
+    let is_srv: bool = b_sl[0u64].is_server_hook
+    let dom: u8 = if dom_override <= MRT_DOMAIN_EXCLUSIVE.to_u8() {
+        dom_override
+    } else if b_sl[0u64].domain_active_mask != 0u8 || b_sl[0u64].ctx_domain == MRT_DOMAIN_AUDIO.to_u8() {
+        b_sl[0u64].ctx_domain
+    } else if is_srv {
+        MRT_DOMAIN_SERVER.to_u8()
+    } else {
+        b_sl[0u64].ctx_domain
+    }
+    note_svc_error_in(mut b_sl[0u64], mod_slot, svc_id, op, code, hook_id, dom, is_srv)
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn note_svc_error_explicit(
+    bh: u64,
+    mod_slot: u32,
+    svc_id: u32,
+    op: u32,
+    code: i32,
+    hook_id: u16,
+    domain: u8,
+    is_server_hook: bool,
+) {
+    if bh == 0u64 || code >= 0i32 || code == abi_vtable.SVC_ERR_TOO_SMALL || mod_slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    note_svc_error_in(mut b_sl[0u64], mod_slot, svc_id, op, code, hook_id, domain, is_server_hook)
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_svc_err_domain_name(domain: u8) -> str {
+    match domain {
+        0u8 => "client",
+        1u8 => "server",
+        2u8 => "audio",
+        3u8 => "exclusive",
+        _ => "unknown",
+    }
+}
+
+priv fn rt_format_op_hex(op: u32) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    if op <= 0xFFFFu32 {
+        let out: [u8; 6] = [0u8; 6]
+        out[0u64] = 0x30u8
+        out[1u64] = 0x78u8
+        out[2u64] = hex[((op >> 12u32) & 0xFu32).to_u64()]
+        out[3u64] = hex[((op >> 8u32) & 0xFu32).to_u64()]
+        out[4u64] = hex[((op >> 4u32) & 0xFu32).to_u64()]
+        out[5u64] = hex[(op & 0xFu32).to_u64()]
+        bytes_to_str(out)
+    } else {
+        let out: [u8; 10] = [0u8; 10]
+        out[0u64] = 0x30u8
+        out[1u64] = 0x78u8
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let shift: u32 = ((7u64 - i) * 4u64).to_u32()
+            out[2u64 + i] = hex[((op >> shift) & 0xFu32).to_u64()]
+            i += 1u64
+        }
+        bytes_to_str(out)
+    }
+}
+
+priv fn rt_format_svc_error_hook(hook_id: u16) -> str {
+    if hook_id == NO_ACTIVE_HOOK_ID {
+        return "none"
+    }
+    if hook_id == wire.AUDIO_TICK_EVENT_ID {
+        return "${hook_id}(AudioTick)"
+    }
+    if hook_id < 64u16 {
+        let name: str = manifest.hook_name(hook_id.to_u32())
+        if name.len() > 0u64 {
+            return "${hook_id}(${name})"
+        }
+        return "${hook_id}"
+    }
+    if hook_id >= wire.EXT_HOOK_EVENT_ID_BASE && hook_id < wire.EXT_HOOK_EVENT_ID_BASE + 64u16 {
+        let ext_id: u16 = hook_id - wire.EXT_HOOK_EVENT_ID_BASE
+        return "${hook_id}(ext:${ext_id})"
+    }
+    "${hook_id}"
+}
+
+priv fn rt_format_svc_error_detail(rec: SvcErrorRecord) -> str {
+    let sname: str = abi_vtable.svc_name(rec.svc_id)
+    let svc_part: str = if sname.len() > 0u64 { "${rec.svc_id}(${sname})" } else { "${rec.svc_id}" }
+    let op_hex: str = rt_format_op_hex(rec.op)
+    let cname: str = marrow.sdk_error_name(marrow.sdk_error_from_code(rec.code))
+    let hook_part: str = rt_format_svc_error_hook(rec.hook_id)
+    let dname: str = rt_svc_err_domain_name(rec.domain)
+    let dom_part: str = if rec.domain == MRT_DOMAIN_EXCLUSIVE.to_u8() && (rec.flags & SVC_ERR_FLAG_SERVER_HOOK) != 0u8 {
+        "${dname}(server_hook)"
+    } else {
+        dname
+    }
+    "svc_id=${svc_part} op=${op_hex} code=${rec.code}(${cname}) hook=${hook_part} domain=${dom_part}"
+}
+
+// Consumes `SVC_ERR_FLAG_LAST` for `slot` (leaving `SVC_ERR_FLAG_PENDING` intact for log flush)
+// and appends the failing `(svc_id, op, code, hook, domain)` to `reason`.
+priv fn rt_attach_last_svc_error_in(mut b: HostBridge, slot: u32, move reason: str) -> str {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= b.svc_errors.len() {
+        return reason
+    }
+    let rec: SvcErrorRecord = b.svc_errors[idx]
+    if (rec.flags & SVC_ERR_FLAG_LAST) == 0u8 || rec.code >= 0i32 || rec.code == abi_vtable.SVC_ERR_TOO_SMALL {
+        return reason
+    }
+    b.svc_errors[idx].flags = rec.flags & (~SVC_ERR_FLAG_LAST)
+    let detail: str = rt_format_svc_error_detail(rec)
+    "${reason} [last svc error: ${detail}]"
+}
+
+priv fn rt_attach_last_svc_error(slot: u32, move reason: str) -> str needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 || slot >= MAX_MOD_SLOTS {
+        return reason
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let out: str = rt_attach_last_svc_error_in(mut b_sl[0u64], slot, move reason)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    out
+}
+
+priv fn queue_svc_error_logs_at(mut b: HostBridge, now_ns: u64) {
+    if !b.has_unlogged_svc_errors {
+        return
+    }
+    b.has_unlogged_svc_errors = false
+    let n: u64 = b.svc_errors.len()
+    let lim: u64 = if n < MAX_MOD_SLOTS.to_u64() { n } else { MAX_MOD_SLOTS.to_u64() }
+    let idx: u64 = 0u64
+    while idx < lim {
+        let rec: SvcErrorRecord = b.svc_errors[idx]
+        if (rec.flags & SVC_ERR_FLAG_PENDING) == 0u8 {
+            idx += 1u64
+            continue
+        }
+        rec.flags = rec.flags & (~SVC_ERR_FLAG_PENDING)
+        if rec.code < 0i32 && rec.code != abi_vtable.SVC_ERR_TOO_SMALL {
+            if rec.sent == 0u32 && rec.window_start_ns == 0u64 {
+                rec.window_start_ns = now_ns
+            } else if now_ns >= rec.window_start_ns && now_ns - rec.window_start_ns >= SVC_ERR_RATE_WINDOW_NS {
+                rec.window_start_ns = now_ns
+                rec.sent = 0u32
+            }
+            if rec.sent < SVC_ERR_MAX_PER_WINDOW {
+                let slot: u32 = idx.to_u32()
+                let raw_id: str = rt_slot_mod_id_get(b, slot)
+                let label: str = if raw_id.len() > 0u64 { raw_id.clone() } else { "slot_${slot}" }
+                let detail: str = rt_format_svc_error_detail(rec)
+                let sup_note: str = if rec.suppressed > 0u32 { " suppressed=${rec.suppressed}" } else { "" }
+                b.pending_logs.push(PendingLog {
+                    level: DIAG_SEV_WARN,
+                    mod_id: move raw_id,
+                    msg: "svc call failed: mod=${label} slot=${slot} ${detail}${sup_note}",
+                    diag_emitted: false,
+                })
+                rec.sent += 1u32
+                rec.suppressed = 0u32
+            } else {
+                rec.suppressed = std.u32.saturating_add(rec.suppressed, 1u32)
+            }
+        }
+        b.svc_errors[idx] = rec
+        idx += 1u64
+    }
+}
+
+priv fn queue_svc_error_logs(mut b: HostBridge) needs { sys.SysC } {
+    if !b.has_unlogged_svc_errors {
+        return
+    }
+    queue_svc_error_logs_at(mut b, sys.SysC.msys_monotonic_ns())
+}
+
 priv fn rt_resolve_dev_emit_mod_id(b: HostBridge, mod_slot: u32) -> str {
     let su: u64 = mod_slot.to_u64()
     if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
@@ -11196,6 +11544,31 @@ priv fn rt_dispatch_core_note_sim_activity(bh: u64, in_len: u32) -> i32 {
 }
 
 priv fn svc_dispatch_with_handles_aux(
+    svc_id: u32,
+    granted_caps: u64,
+    slot_flags: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+    uh: u64,
+    bh: u64,
+    ah: u64,
+) -> i32 needs { sys.SysC } {
+    let rc: i32 = svc_dispatch_with_handles_aux_raw(
+        svc_id, granted_caps, slot_flags, host_ctx, mod_slot, op,
+        in_ptr, in_len, out_ptr, out_cap, uh, bh, ah,
+    )
+    if rc < 0i32 && rc != abi_vtable.SVC_ERR_TOO_SMALL && bh != 0u64 && mod_slot < MAX_MOD_SLOTS {
+        note_svc_error(bh, mod_slot, svc_id, op, rc, SVC_ERR_DOMAIN_AUTO)
+    }
+    rc
+}
+
+priv fn svc_dispatch_with_handles_aux_raw(
     svc_id: u32,
     granted_caps: u64,
     slot_flags: u32,
@@ -11598,6 +11971,22 @@ priv fn mrt_svc_dispatch_inner(
     }
     let dom: u32 = RtC.mrt_active_domain()
     if dom == MRT_DOMAIN_AUDIO && !rt_audio_tick_svc_op_allowed(svc_id, op) {
+        if mod_slot < MAX_MOD_SLOTS {
+            let alocked: bool = RtC.mrt_state_lock_if_needed() != 0i32
+            note_svc_error_explicit(
+                bridge_handle(),
+                mod_slot,
+                svc_id,
+                op,
+                abi_vtable.SVC_ERR_DENIED,
+                wire.AUDIO_TICK_EVENT_ID,
+                MRT_DOMAIN_AUDIO.to_u8(),
+                false,
+            )
+            if alocked {
+                RtC.mrt_state_unlock()
+            }
+        }
         return abi_vtable.SVC_ERR_DENIED
     }
     let locked_here: bool = RtC.mrt_state_lock_if_needed() != 0i32
@@ -11617,56 +12006,64 @@ priv fn mrt_svc_dispatch_inner(
     } else {
         raw_granted
     }
-    if svc_id == abi_vtable.SVC_CORE && rt_sb_is_core_service_op(op) {
-        return provide { LoaderDyn = LiveLoaderDyn } {
+    let rc: i32 = if svc_id == abi_vtable.SVC_CORE && rt_sb_is_core_service_op(op) {
+        provide { LoaderDyn = LiveLoaderDyn } {
             rt_sb_dispatch_with_dyn(bh, dom, locked_here, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
         }
+    } else if rt_try_svc_dynamic_port_io(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(drc) {
+        drc
+    } else if rt_try_svc_match_crafting(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(crc) {
+        crc
+    } else {
+        let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
+            rt_gl_aux_ensure_slot()
+        } else if (svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))
+            || (svc_id == abi_vtable.SVC_WORLD_READ
+                && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
+        {
+            job_pool_handle()
+        } else if svc_id == abi_vtable.SVC_CORE
+            && (op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN)
+        {
+            let is_excl: bool = dom >= 3u32
+                || RtC.mrt_is_entered() != 0i32
+                || (RtC.mrt_domain_is_entered(MRT_DOMAIN_CLIENT) != 0i32
+                    && RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) != 0i32)
+            if is_excl { 0u64 } else { (dom + 1u32).to_u64() }
+        } else if svc_id == abi_vtable.SVC_CACHE
+            && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
+            && (flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32
+            && (flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
+        {
+            rt_cache_ensure_store()
+        } else {
+            0u64
+        }
+        svc_dispatch_with_handles_aux_raw(
+            svc_id,
+            granted,
+            flags,
+            host_ctx,
+            mod_slot,
+            op,
+            in_ptr,
+            in_len,
+            out_ptr,
+            out_cap,
+            ui_handle(),
+            bh,
+            ah,
+        )
     }
-    if rt_try_svc_dynamic_port_io(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(drc) {
-        return drc
-    }
-    if rt_try_svc_match_crafting(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(crc) {
-        return crc
-    }
-    let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
-        rt_gl_aux_ensure_slot()
-    } else if (svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))
-        || (svc_id == abi_vtable.SVC_WORLD_READ
-            && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
-    {
-        job_pool_handle()
-    } else if svc_id == abi_vtable.SVC_CORE
-        && (op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN)
-    {
-        let is_excl: bool = dom >= 3u32
+    if rc < 0i32 && rc != abi_vtable.SVC_ERR_TOO_SMALL && bh != 0u64 && mod_slot < MAX_MOD_SLOTS {
+        let is_excl_err: bool = dom >= 3u32
             || RtC.mrt_is_entered() != 0i32
             || (RtC.mrt_domain_is_entered(MRT_DOMAIN_CLIENT) != 0i32
                 && RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) != 0i32)
-        if is_excl { 0u64 } else { (dom + 1u32).to_u64() }
-    } else if svc_id == abi_vtable.SVC_CACHE
-        && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
-        && (flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32
-        && (flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
-    {
-        rt_cache_ensure_store()
-    } else {
-        0u64
+        let eff_dom: u8 = if is_excl_err { MRT_DOMAIN_EXCLUSIVE.to_u8() } else { dom.to_u8() }
+        note_svc_error(bh, mod_slot, svc_id, op, rc, eff_dom)
     }
-    svc_dispatch_with_handles_aux(
-        svc_id,
-        granted,
-        flags,
-        host_ctx,
-        mod_slot,
-        op,
-        in_ptr,
-        in_len,
-        out_ptr,
-        out_cap,
-        ui_handle(),
-        bh,
-        ah,
-    )
+    rc
 }
 
 test "op_ui_drag_axis_applies_an_injected_slider_value_once" {

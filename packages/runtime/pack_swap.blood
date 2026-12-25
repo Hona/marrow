@@ -2116,7 +2116,7 @@ priv fn ps_dispatch_shutdown_hook_with(mut core: RuntimeCore) needs { sys.SysC, 
             rt_leave_dynamic_mod_context_cached(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped)
             if trapped {
                 let mid: str = resolve_dynamic_mod_label(core, slot_u)
-                let msg: str = cbuf_to_str(trap_buf)
+                let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
                 agent.record_log(mut core.agent, 1u8, mid, "HOOK_SHUTDOWN trapped during pack swap: ${msg}", "")
             }
         }

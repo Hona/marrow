@@ -1938,6 +1938,7 @@ priv fn rt_flush_pending_dev_events_from_bridge(mut core: RuntimeCore, mut b: Ho
 
 priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
     queue_denial_logs(mut b)
+    queue_svc_error_logs(mut b)
     rt_log_lost_blocks(mut b)
     if b.pending_logs.len() == 0u64 {
         if core.mod_log_has_suppressed {
@@ -4493,7 +4494,7 @@ priv fn commit_bridge_live_world(mut core: RuntimeCore) needs { RtC } {
     }
 }
 
-priv fn set_active_mod_slot_and_id(slot: u32, mod_id: str) needs { RtC } {
+priv fn set_active_mod_slot_id_and_hook(slot: u32, mod_id: str, hook_id: u16, clear_svc_err: bool) needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return
@@ -4504,9 +4505,21 @@ priv fn set_active_mod_slot_and_id(slot: u32, mod_id: str) needs { RtC } {
     if b_sl23[0u64].active_mod_slot != slot {
         b_sl23[0u64].active_mod_slot = slot
     }
+    if slot == NO_ACTIVE_MOD_SLOT {
+        b_sl23[0u64].active_hook_id = NO_ACTIVE_HOOK_ID
+    } else if hook_id != NO_ACTIVE_HOOK_ID {
+        b_sl23[0u64].active_hook_id = hook_id
+    }
+    if clear_svc_err {
+        rt_svc_error_clear_last_in(mut b_sl23[0u64], slot)
+    }
     if !std.bytes.eq(b_sl23[0u64].active_mod_id, mod_id) {
         b_sl23[0u64].active_mod_id = mod_id.clone()
     }
+}
+
+priv fn set_active_mod_slot_and_id(slot: u32, mod_id: str) needs { RtC } {
+    set_active_mod_slot_id_and_hook(slot, mod_id, NO_ACTIVE_HOOK_ID, false)
 }
 
 priv fn set_active_mod_id(mod_id: str) needs { RtC } {
@@ -4550,7 +4563,7 @@ priv fn resolve_dynamic_mod_label(core: RuntimeCore, slot: u32) -> str needs { R
 
 priv fn prepare_dynamic_mod_context(core: RuntimeCore, slot: u32, hook_bit: u64) -> str needs { RtC } {
     let label: str = resolve_dynamic_mod_label(core, slot)
-    set_active_mod_slot_and_id(slot, label)
+    set_active_mod_slot_id_and_hook(slot, label, rt_hook_arg_to_diag_id(hook_bit), true)
     if hook_bit == wire.HOOK_HUD_2D {
         set_ui_owner(label)
     }
@@ -4836,6 +4849,8 @@ priv fn rt_enter_dynamic_mod_context_cached(
     defer rt_box_put<HostBridge>(bh, move b_bx)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     b_sl[0u64].active_mod_slot = slot
+    b_sl[0u64].active_hook_id = rt_hook_arg_to_diag_id(hook_bit)
+    rt_svc_error_clear_last_in(mut b_sl[0u64], slot)
     if hook_bit == wire.HOOK_INPUT {
         b_sl[0u64].keybinds.raw_events_read = false
     }
@@ -4905,6 +4920,7 @@ priv fn rt_leave_dynamic_mod_context_cached_gen(
             }
         }
         b_sl[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+        b_sl[0u64].active_hook_id = NO_ACTIVE_HOOK_ID
         if !std.bytes.eq(b_sl[0u64].active_mod_id, "runtime") {
             b_sl[0u64].active_mod_id = "runtime"
         }
@@ -6134,6 +6150,7 @@ priv fn flush_bridge_outputs(
     }
 
     queue_denial_logs(mut b_sl37[0u64])
+    queue_svc_error_logs(mut b_sl37[0u64])
     rt_log_lost_blocks(mut b_sl37[0u64])
     let logs_diag_hint: u64 = b_sl37[0u64].diag_ring_addr
     let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b_sl37[0u64].pending_logs, Vec.new<PendingLog>())
@@ -6746,10 +6763,10 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
                 rt_leave_dynamic_mod_context_cached(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped)
                 if trapped {
                     let mid: str = resolve_dynamic_mod_label(core, slot_u)
-                    let msg: str = cbuf_to_str(trap_buf)
+                    let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
                     core.last_error = msg.clone()
                     let was_q: bool = core.loader.slots[li].quarantined
-                    let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, trap_ns, msg.clone())
+                    let newly_q: bool = !was_q && record_slot_trap_raw(mut core.loader, slot_u, trap_ns, msg.clone())
                     agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
                     if newly_q {
                         let _d: bool = rt_emit_diag(
@@ -7140,10 +7157,10 @@ priv fn dispatch_dynamic_mods_mode(
                     rt_clear_stack_click_on_trap()
                 }
                 let mid: str = resolve_dynamic_mod_label(core, slot_u)
-                let msg: str = cbuf_to_str(trap_buf)
+                let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
                 core.last_error = msg.clone()
                 let was_q: bool = core.loader.slots[li].quarantined
-                let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
+                let newly_q: bool = !was_q && record_slot_trap_raw(mut core.loader, slot_u, t1, msg.clone())
                 agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
                 if newly_q {
                     let _d: bool = rt_emit_diag(
@@ -7678,10 +7695,10 @@ priv fn rt_dyn_finish_slot_boxed(
             rt_clear_stack_click_on_trap()
         }
         let mid: str = resolve_dynamic_mod_label(core_sl[0u64], slot_u)
-        let msg: str = cbuf_to_str(trap_buf)
+        let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
         core_sl[0u64].last_error = msg.clone()
         let was_q: bool = li < core_sl[0u64].loader.slots.len() && core_sl[0u64].loader.slots[li].quarantined
-        let newly_q: bool = !was_q && record_slot_trap(mut core_sl[0u64].loader, slot_u, t1, msg.clone())
+        let newly_q: bool = !was_q && record_slot_trap_raw(mut core_sl[0u64].loader, slot_u, t1, msg.clone())
         agent.note_loader_trap(mut core_sl[0u64].agent, slot_u, mid, msg, newly_q)
         if newly_q {
             let _d: bool = rt_emit_diag(
@@ -7985,10 +8002,10 @@ priv fn dispatch_dynamic_ext_mods_with(
             }
             if trapped {
                 let mid: str = resolve_dynamic_mod_label(core, slot_u)
-                let msg: str = cbuf_to_str(trap_buf)
+                let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
                 core.last_error = msg.clone()
                 let was_q: bool = core.loader.slots[li].quarantined
-                let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
+                let newly_q: bool = !was_q && record_slot_trap_raw(mut core.loader, slot_u, t1, msg.clone())
                 agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
                 if newly_q {
                     let _d: bool = rt_emit_diag(
@@ -11136,8 +11153,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].pending_logs.clear()
     b_sl62[0u64].agent_ready = false
     b_sl62[0u64].pending_dev_events = Vec.new<agent.DevEventRing>()
+    rt_svc_errors_reset_all(mut b_sl62[0u64])
     b_sl62[0u64].active_mod_id = "runtime"
     b_sl62[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+    b_sl62[0u64].active_hook_id = NO_ACTIVE_HOOK_ID
     b_sl62[0u64].partial_tick = 0.0f32
     b_sl62[0u64].current_event = marrow.event_context_empty()
     b_sl62[0u64].current_command_text = ""
@@ -13536,10 +13555,10 @@ priv fn rt_drain_pending_open_config_boxed(
     let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
     if trapped {
         let mid: str = resolve_dynamic_mod_label(core_sl[0u64], slot_u)
-        let msg: str = cbuf_to_str(trap_buf)
+        let msg: str = rt_attach_last_svc_error(slot_u, cbuf_to_str(trap_buf))
         core_sl[0u64].last_error = msg.clone()
         let was_q: bool = core_sl[0u64].loader.slots[li].quarantined
-        let newly_q: bool = !was_q && record_slot_trap(mut core_sl[0u64].loader, slot_u, trap_ns, msg.clone())
+        let newly_q: bool = !was_q && record_slot_trap_raw(mut core_sl[0u64].loader, slot_u, trap_ns, msg.clone())
         agent.note_loader_trap(mut core_sl[0u64].agent, slot_u, mid, msg, newly_q)
         if newly_q {
             rt_sync_after_dyn_quarantine(mut core_sl[0u64], frame_addr)

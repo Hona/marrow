@@ -235,6 +235,7 @@ priv fn rt_invoke_port_io_slot_with_dyn(
     let prev_reply_amt: i64 = 0i64
     let prev_reply_slots: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
     let prev_active_slot: u32 = 0u32
+    let prev_hook_id: u16 = NO_ACTIVE_HOOK_ID
     let prev_is_srv: bool = false
     let caller_was_in_flight: bool = false
     let payload_ptr: u64 = 1u64
@@ -263,6 +264,7 @@ priv fn rt_invoke_port_io_slot_with_dyn(
         prev_reply_amt = b_sl[0u64].port_io.reply_amount
         prev_reply_slots = std.mem.replace<Vec<marrow.PortSlotView>>(mut b_sl[0u64].port_io.reply_slots, Vec.new<marrow.PortSlotView>())
         prev_active_slot = b_sl[0u64].active_mod_slot
+        prev_hook_id = b_sl[0u64].active_hook_id
         prev_is_srv = b_sl[0u64].is_server_hook
         b_sl[0u64].port_io.active_req = .Some(req)
         b_sl[0u64].port_io.reply_set = false
@@ -271,6 +273,8 @@ priv fn rt_invoke_port_io_slot_with_dyn(
             payload_ptr = b_sl[0u64].frame_addr + wire.HF_COMBAT_LOOT_MAILBOX
         }
         b_sl[0u64].active_mod_slot = owner_slot
+        b_sl[0u64].active_hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_PORT_IO.to_u16()
+        rt_svc_error_clear_last_in(mut b_sl[0u64], owner_slot)
         b_sl[0u64].is_server_hook = true
     }
 
@@ -334,6 +338,9 @@ priv fn rt_invoke_port_io_slot_with_dyn(
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         defer rt_box_put<HostBridge>(bh, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if trapped {
+            trap_msg = rt_attach_last_svc_error_in(mut b_sl[0u64], owner_slot, move trap_msg)
+        }
         if invoked && !trapped && b_sl[0u64].port_io.reply_set {
             ok = true
             res_amt = b_sl[0u64].port_io.reply_amount
@@ -353,6 +360,7 @@ priv fn rt_invoke_port_io_slot_with_dyn(
         b_sl[0u64].port_io.reply_amount = prev_reply_amt
         b_sl[0u64].port_io.reply_slots = move prev_reply_slots
         b_sl[0u64].active_mod_slot = prev_active_slot
+        b_sl[0u64].active_hook_id = prev_hook_id
         b_sl[0u64].is_server_hook = prev_is_srv
         if b_sl[0u64].port_io.depth > 0u32 {
             b_sl[0u64].port_io.depth -= 1u32
@@ -573,7 +581,7 @@ priv fn rt_handle_host_port_io(
         let mid: str = resolve_dynamic_mod_label(core, trap_owner)
         core.last_error = trap_msg.clone()
         let was_q: bool = core.loader.slots[trap_owner.to_u64()].quarantined
-        let newly_q: bool = !was_q && record_slot_trap(mut core.loader, trap_owner, now_ns, trap_msg.clone())
+        let newly_q: bool = !was_q && record_slot_trap_raw(mut core.loader, trap_owner, now_ns, trap_msg.clone())
         agent.note_loader_trap(mut core.agent, trap_owner, mid, trap_msg, newly_q)
         if newly_q {
             rt_sync_after_dyn_quarantine(mut core, frame_addr)
