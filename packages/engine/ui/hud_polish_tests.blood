@@ -107,14 +107,14 @@ test "text_field_select_all_on_focus_replaces_existing_value" {
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 16.0f32, false, false, 0.0f32)
     ctx.char_queue[0u64] = 49u32 // '1'
     ctx.char_queue[1u64] = 50u32 // '2'
-    ctx.char_count = 2u8
+    ctx.char_count = 2u16
     let ev2: TextFieldEvent = draw_text_field_opts(mut ctx, "xoff", r, "", 16u32, false, false, true)
     assert ev2.changed && ev2.text == "12"
 
     // Frame 3: already focused, typing "3" appends -> "123".
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 16.0f32, false, false, 0.0f32)
     ctx.char_queue[0u64] = 51u32 // '3'
-    ctx.char_count = 1u8
+    ctx.char_count = 1u16
     let ev3: TextFieldEvent = draw_text_field_opts(mut ctx, "xoff", r, "", 16u32, false, false, true)
     assert ev3.changed && ev3.text == "123"
 }

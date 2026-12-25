@@ -346,22 +346,23 @@ test "bad sense batches change nothing" {
     let out: [MirroredNews; 1] = [mirrored_news_empty(); 1]
     assert sense_news(log, 7u64, mut out) == 0u32
     // More players than there is room for: whoever was quiet longest makes room.
-    for i in 1u64..258u64 {
+    let over_id: u64 = MAX_PLAYERS + 1u64
+    for i in 1u64..(over_id + 1u64) {
         let one: Vec<u8> = sense_test_batch([(i, sense_test_news(1u32, 1u32, 0u8), 0.0f32)])
         assert decode_sense_batch(mut log, one.view_of()) == .Some(1u32)
     }
-    assert sense_news(log, 1u64, mut out) == 0u32 && sense_news(log, 2u64, mut out) == 1u32 && sense_news(log, 257u64, mut out) == 1u32
+    assert sense_news(log, 1u64, mut out) == 0u32 && sense_news(log, 2u64, mut out) == 1u32 && sense_news(log, over_id, mut out) == 1u32
     // Negative guard clamps to 0, huge finite f64 rain clamps to 1, and cleared slots never match entity 0.
     let clamp_rec: MirroredNews = sense_test_news(0u32, 0u32, SNS1_KIND_AROUND)
     clamp_rec.amount = -2.0f32
     clamp_rec.at = [1.0e300, 0.0, 0.0]
-    let clamp_raw: Vec<u8> = sense_test_batch([(257u64, clamp_rec, -5.0f32)])
+    let clamp_raw: Vec<u8> = sense_test_batch([(over_id, clamp_rec, -5.0f32)])
     assert decode_sense_batch(mut log, clamp_raw.view_of()) == .Some(1u32)
-    let .Some(ca) = sense_around(log, 257u64) else { assert false; return }
+    let .Some(ca) = sense_around(log, over_id) else { assert false; return }
     assert ca.day == 0.0f32 && ca.rain == 1.0f32 && ca.guard == 0.0f32
-    let rst_raw: Vec<u8> = sense_test_batch([(257u64, sense_test_news(0u32, 0u32, SNS1_KIND_RESET), 9.0f32)])
+    let rst_raw: Vec<u8> = sense_test_batch([(over_id, sense_test_news(0u32, 0u32, SNS1_KIND_RESET), 9.0f32)])
     assert decode_sense_batch(mut log, rst_raw.view_of()) == .Some(1u32)
-    assert sense_around(log, 257u64) is .None && sense_news(log, 257u64, mut out) == 0u32
+    assert sense_around(log, over_id) is .None && sense_news(log, over_id, mut out) == 0u32
     sense_clear(mut log)
     assert sense_around(log, 0u64) is .None && sense_news(log, 0u64, mut out) == 0u32
     // New ENTITY_FLAG_* bits stay above bits 0..7 without overlapping.

@@ -13448,6 +13448,7 @@ priv fn rt_apply_server_event_region(val: str) -> bool needs { RtC } {
             b_sl[0u64].server_event_mailbox_addr = 0u64
             b_sl[0u64].server_event_mailbox_len = 0u64
             b_sl[0u64].current_xp_orb_event = .None
+            b_sl[0u64].alt_ctx.current_xp_orb_event = .None
         }
         return true
     }

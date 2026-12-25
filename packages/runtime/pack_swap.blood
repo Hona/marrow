@@ -2026,6 +2026,8 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].menu_continue_slots = [0u64; 4]
         b_sl[0u64].in_combat_damage = false
         b_sl[0u64].current_combat_info = marrow.combat_event_info_empty()
+        b_sl[0u64].current_xp_orb_event = .None
+        b_sl[0u64].alt_ctx.current_xp_orb_event = .None
         b_sl[0u64].screen_open = false
         b_sl[0u64].marrow_screen_open = false
         b_sl[0u64].marrow_screen_host_acked = false

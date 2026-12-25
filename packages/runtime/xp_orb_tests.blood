@@ -113,7 +113,9 @@ test "xp_orb MSE1 mailbox, hook classification, mod-scoped entity_data, and clie
         sys.SysC.msys_mem_copy(out_addr, mut g0)
         assert wire.get_i64_le(g0, 0u64) == -2i64
 
-        // 4. Live client-hook denial on OP_WR_XP_ORB_GET and OP_WR_ENTITY_DATA_GET.
+        // 4. Live client-hook gating on OP_WR_XP_ORB_EVENT, OP_WR_XP_ORB_GET, and OP_WR_ENTITY_DATA_GET,
+        //    plus DomainCallCtx isolation when a client domain overlaps an active server HOOK_XP_ORB.
+        let empty_in: [u8; 0] = []
         {
             let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
@@ -121,12 +123,37 @@ test "xp_orb MSE1 mailbox, hook classification, mod-scoped entity_data, and clie
             sl[0u64].is_headless_sim = false
             sl[0u64].frame_addr = f_addr
             sl[0u64].is_server_hook = false
+            sl[0u64].current_xp_orb_event = .Some(ev)
             rt_box_put<HostBridge>(bh, move bx)
         }
         let req8: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req8, 0u64, ev.orb_id.bits)
         assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_XP_ORB_GET, req8, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
         assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_ENTITY_DATA_GET, get_req, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_XP_ORB_EVENT, empty_in, out_addr, 128u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut b1)
+        assert b1[0u64] == 0u8
+
+        rt_bridge_begin_domain_boxed(MRT_DOMAIN_SERVER)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            sl[0u64].current_xp_orb_event = .Some(ev)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_XP_ORB_EVENT, empty_in, out_addr, 128u32) == 89i32
+        rt_bridge_begin_domain_boxed(MRT_DOMAIN_CLIENT)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].current_xp_orb_event is .None
+            assert rtw_xp_orb_event(sl[0u64]) is .None
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        rt_bridge_end_domain_boxed(MRT_DOMAIN_CLIENT)
+        assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_XP_ORB_EVENT, empty_in, out_addr, 128u32) == 89i32
+        rt_bridge_end_domain_boxed(MRT_DOMAIN_SERVER)
 
         // 5. Clear mailbox config cleanly.
         assert apply_config_inner(mut core, 0u64, CFG_SERVER_EVENT_REGION.clone(), "") == 0i32
