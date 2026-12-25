@@ -2,6 +2,121 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-26 v0.3.10
+
+### Highlights
+
+- **SDK v3 Grows from 661 to 721 Opcodes (Zero Breaking ABI Changes)**: `ABI_SCHEMA_HASH` stays `0x85489C13272F9C82` with zero new primary hook bits (extended hooks grow from `14` to `18`), and `SDK_SCHEMA_HASH = 0xAB1CF759741AB108` keeps all `110` prior additive ABI v4 hashes compatible, including `v0.3.9`. You can now build deeper automation, entity, and content mods with `entity_save_nbt`, `entity_shear`, `roll_loot_table`, `tick_block_entity`, `custom_smithing`, `match_brewing`, `match_stonecutting`, `.ExplosionDetonate`, `.EffectApply`, `MPOI`/`MVPR` villagers (including `MVPR` v2 hero gift loot tables), inverted fluids, `MPOT` potions, and custom boats and zombies. ([#840](https://github.com/MarrowMC/marrow/pull/840), [#884](https://github.com/MarrowMC/marrow/pull/884), [#885](https://github.com/MarrowMC/marrow/pull/885), [#891](https://github.com/MarrowMC/marrow/pull/891), [#893](https://github.com/MarrowMC/marrow/pull/893), [#904](https://github.com/MarrowMC/marrow/pull/904), [#909](https://github.com/MarrowMC/marrow/pull/909))
+- **Composable Worldgen, Biome Regions, and Staged Chunk Decoration**: You can now add composable biome regions, material rules, biome modifiers, aquifer exclusions, repalettes, data overlays, worldgen removals and swaps, `concentric_rings`, and `marrow:feature` with `WorldWrite.place_feature`. Staged `HOOK_CHUNK_DECORATE`, `write_chunk_sections`, `sample_gen_columns`, `chunk_structure_refs`, `set_spawner_entity`, `set_world_spawn`, and `.WorldSpawn` support custom terrain and structure generation on `26.4.1`. ([#834](https://github.com/MarrowMC/marrow/pull/834), [#856](https://github.com/MarrowMC/marrow/pull/856), [#894](https://github.com/MarrowMC/marrow/pull/894), [#898](https://github.com/MarrowMC/marrow/pull/898))
+- **Common-Side Sandboxed `Files`, Export Read-Back, and `CreateWorldScreen` Buttons**: `marrow.Files` now works on both client and server sides (`.png` export stays client-only), adding `Files.list_exports`, `Files.read_export`, and UTF-8 `.json`-only `Files.write_config_json` under `<gameDir>/config/<mod_id>/`. Mods can also place menu buttons in `CreateWorldScreen`'s `More` tab (`MENU_TARGET_CREATE_WORLD_MORE`) and react to `BEV_START_SLEEP`. ([#900](https://github.com/MarrowMC/marrow/pull/900), [#908](https://github.com/MarrowMC/marrow/pull/908))
+- **Connected, Layered, and Fluid-Tank Models Plus In-World Entities**: You can render `marrow:layered_item`, `marrow:armor_layers`, `marrow:connected`, `connected_radius`, and `marrow:fluid_box`/`fluid_tank` models with HSB and per-layer block tints, draw in-world entities via `Gpu.world_entity_draw`, and set per-entity glow overrides. ([#826](https://github.com/MarrowMC/marrow/pull/826), [#834](https://github.com/MarrowMC/marrow/pull/834), [#840](https://github.com/MarrowMC/marrow/pull/840), [#845](https://github.com/MarrowMC/marrow/pull/845), [#885](https://github.com/MarrowMC/marrow/pull/885), [#898](https://github.com/MarrowMC/marrow/pull/898))
+- **External Registry Dependencies, 256 MiB Asset Packs, and Quieter Catch-Up**: Fuse standalone single-mod `.clot` archives with `marrow fuse --allow-external-deps` and let `marrow add` and `marrow play` resolve required transitive `versions[].deps` automatically, allow `.Files` in sandbox checks with `--allow-files`, and ship companion `assets` `.zip` archives up to `256 MiB` unpacked. Singleplayer offline catch-up now triggers only when a world has recorded simulation activity or registered `PortBus` ports. ([#861](https://github.com/MarrowMC/marrow/pull/861), [#879](https://github.com/MarrowMC/marrow/pull/879), [#896](https://github.com/MarrowMC/marrow/pull/896), [#915](https://github.com/MarrowMC/marrow/pull/915))
+
+### Core & Runtime
+
+#### Improvements
+
+- Only offer or run singleplayer offline catch-up when a world has at least one `HOOK_SERVER_TICK` mod and either persisted `has_sim_activity` (from `Core.note_sim_activity()` or `PortBus` ports in `timeline.bcfg`) or `PortBus` ports registered on load. ([#896](https://github.com/MarrowMC/marrow/pull/896))
+- Promote `MBLX` offset `+28` to `flags_hi` for additional block-extra flags, and expand `EXT_HOOK_COUNT` from `14` to `18` (`FEATURE_PLACE`, `EXPLOSION_DETONATE`, `WORLD_SPAWN`, `EFFECT_APPLY`) with `ABI_SCHEMA_HASH` unchanged at `0x85489C13272F9C82`. ([#856](https://github.com/MarrowMC/marrow/pull/856), [#864](https://github.com/MarrowMC/marrow/pull/864), [#885](https://github.com/MarrowMC/marrow/pull/885), [#893](https://github.com/MarrowMC/marrow/pull/893), [#894](https://github.com/MarrowMC/marrow/pull/894))
+- Widen `marrow.Files` (`SVC_FILES`) from client-only to common-side while keeping it excluded from remote-base and workbench masks. ([#908](https://github.com/MarrowMC/marrow/pull/908))
+
+#### Bug fixes
+
+- Size the x-ray overlay budget by the real byte count of non-empty `Vertex32` mesh draws, including mixed-pass batches and pass headers. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#874](https://github.com/MarrowMC/marrow/pull/874))
+- Flush pending wearable clears before resetting `is_server_hook`. ([#872](https://github.com/MarrowMC/marrow/pull/872))
+- Fail closed on `POST /record/start` when unsupported, returning HTTP `501` for unimplemented codecs or missing live frame-readback backends (including `26.4.1` Renderpearl), HTTP `409` on dedicated servers, and actionable JSON messages on `400`/`403`. ([#871](https://github.com/MarrowMC/marrow/pull/871))
+- Wait for teleport acknowledgment and client load before dispatching agent world clicks. ([#876](https://github.com/MarrowMC/marrow/pull/876))
+
+### SDK
+
+#### Improvements
+
+- Add entity and item tag collision matchers plus per-block-type default collision policies. ([#934](https://github.com/MarrowMC/marrow/pull/934))
+- Add `DMG_EX_SUPPRESS_DROPS` to `WorldWrite.apply_damage_ex` so synchronous lethal hits can suppress vanilla mob item drops and XP orbs without blocking death hooks or animations. ([#933](https://github.com/MarrowMC/marrow/pull/933))
+- Support `16` to `64 KiB` entity SNBT payloads in `WorldWrite.spawn_entity_nbt`. ([#918](https://github.com/MarrowMC/marrow/pull/918))
+- Allow `.AnvilEval` handlers to veto and clear vanilla anvil output. ([#917](https://github.com/MarrowMC/marrow/pull/917))
+- Add `Files.list_exports` and `Files.read_export` for sandboxed `<gameDir>/exports/<mod_id>/` (`.png`, `.json`, `.txt`, `.csv`), plus `Files.write_config_json` for UTF-8 `.json` files under `<gameDir>/config/<mod_id>/` (up to `1 MiB` per file; `.png` export stays client-only). ([#900](https://github.com/MarrowMC/marrow/pull/900), [#908](https://github.com/MarrowMC/marrow/pull/908))
+- Add `MENU_TARGET_CREATE_WORLD_MORE` menu buttons for `CreateWorldScreen`'s `More` tab and the `BEV_START_SLEEP` block event. ([#908](https://github.com/MarrowMC/marrow/pull/908))
+- Add `WorldWrite.entity_shear`, `roll_loot_table`, `enchant_item_random`, `set_block_destroy_progress`, and `player_spin_attack`, plus `WorldRead.entity_xp_reward`, `match_brewing`, `item_potion_effects`, `biome_mobs_at`, `item_fireworks_info`, `MBLX_HI` sticky/fungus flags, and `MBX2` friction. ([#904](https://github.com/MarrowMC/marrow/pull/904))
+- Add `WorldRead.entity_save_nbt`, `custom_smithing`, `WorldWrite.tick_block_entity`, `entity_set_flags`, `entity_set_target`, `entity_set_air_supply`, `player_set_break_speed_mult`, `TRAIT_PHASE_WALLS`, `TRAIT_NO_AIR_MINE_PENALTY`, dynamic fuel, `MITD` v2, and item-in-fluid events. ([#891](https://github.com/MarrowMC/marrow/pull/891))
+- Add inverted fluids, `MPOT` potions, flower pots, `MBX2` sticky/dampen, `MENB`/`MENX` entity bases, piggyback sync, `WorldWrite.entity_set_size`, `.EffectApply` (`effect_apply_set_result`), and additional `TRAIT_STAT_*` scalars (`TRAIT_STAT_MAX = 21`). ([#893](https://github.com/MarrowMC/marrow/pull/893))
+- Add `.ExplosionDetonate` (`explosion_targets`, `explosion_remove`), animal breeding (`animal_can_breed_with`, `animal_set_in_love`), `MPOI`/`MVPR` villager POIs and professions, optional `MVPR` v2 Hero of the Village gift loot tables, portable crafting menus, and zero-cost anvil pickup. ([#885](https://github.com/MarrowMC/marrow/pull/885), [#909](https://github.com/MarrowMC/marrow/pull/909))
+- Add custom boats, zombies, `MSPN`, colored particles, and `MBX2` block polish. ([#884](https://github.com/MarrowMC/marrow/pull/884))
+- Add staged `HOOK_CHUNK_DECORATE`, `WorldWrite.write_chunk_sections`, `set_spawner_entity`, `set_world_spawn`, `WorldRead.sample_gen_columns`, `chunk_structure_refs`, `.WorldSpawn`, `WorldWrite.place_feature`, `marrow:feature`, and Creaking heart binding (`WorldWrite.entity_bind_home`, `BEV_CREAKING_HURT`). ([#856](https://github.com/MarrowMC/marrow/pull/856), [#894](https://github.com/MarrowMC/marrow/pull/894), [#898](https://github.com/MarrowMC/marrow/pull/898))
+- Add `WorldRead.block_entities`, server-authoritative `WorldWrite.entity_set_carrier`, and partial blockstate string resolution in `WorldRead.block_state_id`. ([#838](https://github.com/MarrowMC/marrow/pull/838), [#878](https://github.com/MarrowMC/marrow/pull/878), [#889](https://github.com/MarrowMC/marrow/pull/889))
+- Add `WorldRead.entity_sounds`, `entity_container_slots`, `world_telemetry`, `item_meta_ex`, `item_destroy_speed`, `item_components_snbt`, `item_tooltip_lines_server`, `block_possible_props`, extra entity flags, `Ui.narrate`, and `Data.fluid_info`. ([#870](https://github.com/MarrowMC/marrow/pull/870))
+- Add `MIT2` v2 rod, shears, and ranged scaling, `item_fuel_info`, `enchantment_check`, `item_craft_props`, `match_stonecutting`, `random_tick_block`, `apply_bonemeal_ex`, crop queries, and the item-break hook. ([#840](https://github.com/MarrowMC/marrow/pull/840))
+- Add virtual redstone, `WorldRead.comparator_signal`, `WorldWrite.set_block_flag_override`, `BEV_NOTE_BLOCK_PLAY`, `BEV_FALL_ON`, `MBLX` flags, `MBAP`, sound/particle support, `MBLX_DYNAMIC_SHAPE`, `WorldWrite.set_block_shape`, and `MITX_FLAG_NO_BREAK_RESET`. ([#831](https://github.com/MarrowMC/marrow/pull/831), [#845](https://github.com/MarrowMC/marrow/pull/845))
+- Add inventory effect suppression, recipe book toggle and exclusions, `Ui.creative_tab_stacks`, `Ui.component_intern_snbt_client`, and `Ui.menu_selectable_recipes` (stonecutter recipes). ([#825](https://github.com/MarrowMC/marrow/pull/825))
+
+#### Bug fixes
+
+- Stop `EventContext.meta_id` from falling back to `state_meta_12` on bare block events, and export `EV_FLAG_ITEM_META`, `EV_FLAG_COMMITTED`, and `EV_FLAG_CREATIVE` from `packages/sdk`. ([#921](https://github.com/MarrowMC/marrow/pull/921))
+- Return `.Some` from `entity_player_id` only for real players. ([#873](https://github.com/MarrowMC/marrow/pull/873))
+- Sync the backing entity on `SimHost` `player_teleport`, and enforce live `MCP1` parity (validation, normalization, deduplication, and `!key:{}` removal tombstones) in `SimHost` `component_intern_snbt`. ([#869](https://github.com/MarrowMC/marrow/pull/869), [#880](https://github.com/MarrowMC/marrow/pull/880))
+- Add `SKULL_PRESET_SPIDER` and re-export `SOUND_*` flags. ([#841](https://github.com/MarrowMC/marrow/pull/841))
+
+### Host
+
+#### Improvements
+
+- Add additive biome mob spawn injection (`add_spawns`) via `ChunkGenerator.getMobsAt` for Minecraft `26.4.1`. ([#924](https://github.com/MarrowMC/marrow/pull/924))
+- Add composable biome regions, material rule additions, biome modifiers, aquifer exclusions, repalettes, data overlays, worldgen removals and swaps, and `concentric_rings` placement on `26.4.1`. ([#834](https://github.com/MarrowMC/marrow/pull/834), [#856](https://github.com/MarrowMC/marrow/pull/856), [#898](https://github.com/MarrowMC/marrow/pull/898))
+
+#### Bug fixes
+
+- Read `WorldRead.heightmap_y` and `biome_climate_at` from `activeChunkGenTarget` during `HOOK_CHUNK_GEN` instead of returning `None`. ([#930](https://github.com/MarrowMC/marrow/pull/930))
+- Drain deferred post-dispatch tasks iteratively outside `eventContextLock` to avoid crashes on back-to-back `marrow:feature` placements. ([#929](https://github.com/MarrowMC/marrow/pull/929))
+- Pass `javac` arguments via an argument file under `host/build` in `build-core.ps1` and `build-core.sh` to avoid Windows command-line length limits. Thanks [@andresmarpz](https://github.com/andresmarpz). ([#863](https://github.com/MarrowMC/marrow/pull/863))
+- Allow `marrow` placement modifiers in `26.4.1` inline placement lists. ([#899](https://github.com/MarrowMC/marrow/pull/899))
+- Avoid reading unbound tags in `MarrowCustomRecipe`, and always clear `IN_SYNTH` and synthetic inventory in `hcSyntheticPlayerAct`. ([#881](https://github.com/MarrowMC/marrow/pull/881), [#882](https://github.com/MarrowMC/marrow/pull/882))
+- Skip synthetic and re-entrant player mirror refreshes and defer ring publish. ([#866](https://github.com/MarrowMC/marrow/pull/866))
+- Reset the anvil `EditBox` cursor before shrinking `maxLength`, and avoid stale prefixes or split UTF-16 surrogates. ([#858](https://github.com/MarrowMC/marrow/pull/858), [#868](https://github.com/MarrowMC/marrow/pull/868))
+- Avoid a `HOOK_CHUNK_GEN` deadlock and treat missing targets as a no-op in `set_container_loot_table`. ([#835](https://github.com/MarrowMC/marrow/pull/835))
+- Keep `> 1.0`-tall `IMITATE_COLLISION_SHAPE` blocks in `BlockCollisions`, respect `MBLX_LIGHT_DAMPEN_WHEN_ACTIVE` in `propagatesSkylightDown`, fix `LivingEntity` invulnerability time, and cancel ranged `onUseTick`. ([#836](https://github.com/MarrowMC/marrow/pull/836), [#841](https://github.com/MarrowMC/marrow/pull/841), [#842](https://github.com/MarrowMC/marrow/pull/842))
+
+### Renderer
+
+#### Improvements
+
+- Add an optional top-level `when` predicate to `marrow:connected_radius` model specs. ([#925](https://github.com/MarrowMC/marrow/pull/925))
+- Add the declarative `marrow:entity_item` `SpecialModelRenderer` for miniature captured-entity item icons. ([#922](https://github.com/MarrowMC/marrow/pull/922))
+- Add `marrow:layered_item`, `marrow:armor_layers`, `marrow:connected`, `connected_radius`, and `marrow:fluid_box`/`fluid_tank` models, plus HSB block tints and `Gpu.set_block_tint_layer_batch`. ([#826](https://github.com/MarrowMC/marrow/pull/826), [#834](https://github.com/MarrowMC/marrow/pull/834), [#845](https://github.com/MarrowMC/marrow/pull/845), [#898](https://github.com/MarrowMC/marrow/pull/898))
+- Add `Gpu.world_entity_draw` and `Gpu.set_entity_glow_overrides`. ([#840](https://github.com/MarrowMC/marrow/pull/840), [#885](https://github.com/MarrowMC/marrow/pull/885))
+
+#### Bug fixes
+
+- Align `Gpu.particles_draw` blend modes with `particle.BLEND_*`. ([#875](https://github.com/MarrowMC/marrow/pull/875))
+- Keep block tints when clearing block mimics. ([#848](https://github.com/MarrowMC/marrow/pull/848))
+
+### CLI & Installers
+
+#### Improvements
+
+- Add `marrow fuse --allow-external-deps` (preserving external dependencies in `MCAT` and `marrow.lock` while still failing closed on missing `marrow/*` deps, self-deps, cycles, invalid SemVer, and conflicts), and resolve required transitive `versions[].deps` in `marrow add` and `marrow play`. ([#879](https://github.com/MarrowMC/marrow/pull/879))
+- Raise the companion `assets` `.zip` unpacked cap to `256 MiB` (`128 MiB` packed, `64 MiB` per file), print unpacked asset usage in `marrow check`, and warn at 80% of the limit in `marrow check` and `marrow fuse`. ([#915](https://github.com/MarrowMC/marrow/pull/915))
+- Add `--allow-files` to `marrow check --sandbox` and `marrow fuse --sandbox` to opt in to `.Files`. ([#861](https://github.com/MarrowMC/marrow/pull/861))
+- Support `normal`, `default`, and `deep_flat` `world.preset` values in `mc-driver`, and report exit code, lifetime, and last log line on early `mc-driver` exit. ([#834](https://github.com/MarrowMC/marrow/pull/834), [#837](https://github.com/MarrowMC/marrow/pull/837), [#857](https://github.com/MarrowMC/marrow/pull/857))
+
+#### Bug fixes
+
+- Align `CS_MAX_ZIP_ENTRIES` with `MAX_ASSETS_ARCHIVE_ENTRIES` (`32,768`) in CLI and launcher capture/archive handling. ([#928](https://github.com/MarrowMC/marrow/pull/928))
+- Stage `world.difficulty` and make `/difficulty` idempotent on `26.4.1`. ([#888](https://github.com/MarrowMC/marrow/pull/888))
+
+### Site & Docs
+
+#### Improvements
+
+- Clarify `spawn_entity` `def_id` and live-host bounds across SDK, CLI, and site docs. ([#926](https://github.com/MarrowMC/marrow/pull/926))
+- Document `include_c_tags: true`, `marrow.pack_mesh_light`, the mandatory two-seed `marrow fuzz` conservation gate, `--allow-files`/`--allow-input-write`/`--allow-external-deps`, `POST /record/start` fail-closed behavior, and `MarrowMC/registry` oldest-first `versions` ordering and player-facing `versions[].notes` in `MOD_PORTING_PLAYBOOK.md`. ([#916](https://github.com/MarrowMC/marrow/pull/916))
+- Document that `item_set_default_components_snbt` only affects new or reloaded stacks. ([#887](https://github.com/MarrowMC/marrow/pull/887))
+
+#### Bug fixes
+
+- Retry transient HTTP `429`, HTTP `5xx`, and network errors (up to 3 attempts with backoff, never retrying `404`) when mirroring registry media in `site/scripts/gen_registry.ts`. ([#916](https://github.com/MarrowMC/marrow/pull/916))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.9...v0.3.10
+
 ## 2026-12-26 v0.3.9
 
 ### Highlights
