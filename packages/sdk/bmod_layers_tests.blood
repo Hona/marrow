@@ -3554,6 +3554,11 @@ priv layer BlockFactsMockInvoker(st_ref: std.sync.Shared<std.sync.Mutex<BlockFac
                 wire.put_u32_le(mut out_buf, 1u64, 1u32)
                 return 5i32
             }
+            if nm == "minecraft:oak_stairs[facing=east]" {
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, 70001u32)
+                return 5i32
+            }
             out_buf[0u64] = 0u8
             return 1i32
         }
@@ -3611,6 +3616,8 @@ test "bmod_world_read_block_facts_and_chunked_get_blocks" {
             assert std.text.from_utf8_lossy(nb[0u64..15u64]) == "minecraft:stone"
             assert WorldRead.block_state_name(2u32, mut nb) == -1i64
             assert WorldRead.block_state_id("minecraft:stone") == .Some(1u32)
+            assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east]") == .Some(70001u32)
+            assert WorldRead.block_state_id("minecraft:oak_stairs[]") is .None
             assert WorldRead.block_state_id("minecraft:dirt") is .None
 
             let tq: Vec<u32> = Vec.filled<u32>(40u64, 10u32)

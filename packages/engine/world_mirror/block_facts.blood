@@ -797,10 +797,131 @@ priv fn mbf_lookup_exact(tbl: BlockFactsTable, key: [u8]) -> Option<u32> {
     .None
 }
 
+// Overlays sorted, duplicate-free `k=v` spans from `raw` onto `def_name` (the
+// canonical `ns:path[k=v,...]` name of the block's default state), writing the
+// merged canonical name into `out` and returning its byte length.
+@budget(max_heap_allocs: 0)
+priv fn mbf_merge_block_state_props(
+    raw: [u8],
+    lb: u64,
+    p_start: [u16],
+    p_eq: [u16],
+    p_end: [u16],
+    p_cnt: u64,
+    def_name: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    if p_cnt == 0u64 || p_cnt > MBF1_MAX_CANON_PROPS || lb + 1u64 >= out.len() {
+        return .None
+    }
+    let dn: u64 = def_name.len()
+    if dn <= lb + 2u64 || def_name[lb] != '[' || def_name[dn - 1u64] != ']' {
+        return .None
+    }
+    if !mbf_bytes_eq(def_name[0u64..lb], raw[0u64..lb]) {
+        return .None
+    }
+    let out_i: u64 = 0u64
+    while out_i <= lb {
+        out[out_i] = raw[out_i]
+        out_i += 1u64
+    }
+    let matched_mask: u64 = 0u64
+    let def_cnt: u64 = 0u64
+    let d_cur: u64 = lb + 1u64
+    let d_end: u64 = dn - 1u64
+    while d_cur < d_end {
+        let d_seg_end: u64 = d_cur
+        let d_eq: u64 = d_end
+        while d_seg_end < d_end && def_name[d_seg_end] != ',' {
+            let ch: u8 = def_name[d_seg_end]
+            if ch == '[' || ch == ']' {
+                return .None
+            }
+            if ch == '=' {
+                if d_eq != d_end {
+                    return .None
+                }
+                d_eq = d_seg_end
+            }
+            d_seg_end += 1u64
+        }
+        if d_eq == d_end || d_eq == d_cur || d_eq + 1u64 >= d_seg_end {
+            return .None
+        }
+        let dk: [u8] = def_name[d_cur..d_eq]
+        let use_ov: bool = false
+        let ov_a: u64 = 0u64
+        let ov_b: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < p_cnt {
+            let pk: [u8] = raw[p_start[pi].to_u64()..p_eq[pi].to_u64()]
+            if mbf_bytes_eq(dk, pk) {
+                let bit: u64 = 1u64 << pi
+                if (matched_mask & bit) != 0u64 {
+                    return .None
+                }
+                matched_mask = matched_mask | bit
+                use_ov = true
+                ov_a = p_start[pi].to_u64()
+                ov_b = p_end[pi].to_u64()
+                break
+            }
+            if mbf_bytes_lt(dk, pk) {
+                break
+            }
+            pi += 1u64
+        }
+        let seg_len: u64 = if use_ov { ov_b - ov_a } else { d_seg_end - d_cur }
+        let comma: u64 = if def_cnt > 0u64 { 1u64 } else { 0u64 }
+        let rem: u64 = out.len() - out_i
+        if rem <= comma || seg_len >= rem - comma {
+            return .None
+        }
+        if comma == 1u64 {
+            out[out_i] = ','
+            out_i += 1u64
+        }
+        if use_ov {
+            let k: u64 = ov_a
+            while k < ov_b {
+                out[out_i] = raw[k]
+                out_i += 1u64
+                k += 1u64
+            }
+        } else {
+            let k: u64 = d_cur
+            while k < d_seg_end {
+                out[out_i] = def_name[k]
+                out_i += 1u64
+                k += 1u64
+            }
+        }
+        def_cnt += 1u64
+        if d_seg_end == d_end {
+            break
+        }
+        if d_seg_end + 1u64 >= d_end {
+            return .None
+        }
+        d_cur = d_seg_end + 1u64
+    }
+    let all_mask: u64 = (1u64 << p_cnt) - 1u64
+    if def_cnt == 0u64 || matched_mask != all_mask || out_i >= out.len() {
+        return .None
+    }
+    out[out_i] = ']'
+    .Some(out_i + 1u64)
+}
+
 /// Resolves a block-state name (`ns:path` for the default state, or `ns:path[k=v,...]`
-/// for an exact state, in sorted or unsorted property order) to its global state ID.
+/// in any property order, filling omitted properties from the block's default state)
+/// to its global state ID.
 ///
-/// Returns `.None` when unknown, empty, or malformed (including duplicate properties).
+/// Exact canonical and bare `ns:path` names hit the index directly. Returns `.None`
+/// when the block, any property key, or any property value is unknown, on duplicate
+/// keys, empty (`[]`) or malformed brackets, or when a non-canonical or merged name
+/// exceeds 32 properties or 512 UTF-8 bytes.
 @budget(max_heap_allocs: 0)
 pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
     let raw: [u8] = name
@@ -810,8 +931,8 @@ pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
     if mbf_lookup_exact(tbl, raw) is .Some(sid) {
         return .Some(sid)
     }
-    // If the caller supplied `ns:path[k=v,...]` with unsorted properties, sort
-    // the `k=v` pairs on the stack and retry without allocating.
+    // On an exact miss, parse `ns:path[k=v,...]` on the stack to handle unsorted
+    // and/or partial property lists without allocating.
     let n: u64 = raw.len()
     if n > MBF1_MAX_CANON_NAME_BYTES || raw[n - 1u64] != ']' {
         return .None
@@ -819,9 +940,13 @@ pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
     let lb: u64 = n
     let i: u64 = 0u64
     while i < n {
-        if raw[i] == '[' {
+        let ch: u8 = raw[i]
+        if ch == '[' {
             lb = i
             break
+        }
+        if ch == ']' {
+            return .None
         }
         i += 1u64
     }
@@ -841,7 +966,11 @@ pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
         let seg_end: u64 = cur
         let eq_pos: u64 = inner_end
         while seg_end < inner_end && raw[seg_end] != ',' {
-            if raw[seg_end] == '=' {
+            let ch: u8 = raw[seg_end]
+            if ch == '[' || ch == ']' {
+                return .None
+            }
+            if ch == '=' {
                 if eq_pos != inner_end {
                     return .None
                 }
@@ -864,10 +993,10 @@ pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
         }
         cur = seg_end + 1u64
     }
-    if p_cnt < 2u64 {
+    if p_cnt == 0u64 {
         return .None
     }
-    // Insertion sort by property key; reject duplicate keys and skip if already sorted.
+    // Insertion sort by property key and reject duplicate keys.
     let swapped: bool = false
     let si: u64 = 1u64
     while si < p_cnt {
@@ -896,34 +1025,67 @@ pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
         p_end[j] = kv
         si += 1u64
     }
-    if !swapped {
+    let buf: [u8; 512] = [0u8; 512]
+    if swapped {
+        let out_i: u64 = 0u64
+        while out_i <= lb {
+            buf[out_i] = raw[out_i]
+            out_i += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < p_cnt {
+            if pi > 0u64 {
+                buf[out_i] = ','
+                out_i += 1u64
+            }
+            let a: u64 = p_start[pi].to_u64()
+            let b: u64 = p_end[pi].to_u64()
+            let k: u64 = a
+            while k < b {
+                buf[out_i] = raw[k]
+                out_i += 1u64
+                k += 1u64
+            }
+            pi += 1u64
+        }
+        buf[out_i] = ']'
+        out_i += 1u64
+        if mbf_lookup_exact(tbl, buf[0u64..out_i]) is .Some(sid) {
+            return .Some(sid)
+        }
+    }
+    // Partial property list: overlay caller overrides onto the block's default state.
+    let .Some(def_sid) = mbf_lookup_exact(tbl, raw[0u64..lb]) else {
         return .None
     }
-    let buf: [u8; 512] = [0u8; 512]
-    let out_i: u64 = 0u64
-    while out_i <= lb {
-        buf[out_i] = raw[out_i]
-        out_i += 1u64
+    if def_sid >= tbl.state_count {
+        return .None
     }
-    let pi: u64 = 0u64
-    while pi < p_cnt {
-        if pi > 0u64 {
-            buf[out_i] = ','
-            out_i += 1u64
-        }
-        let a: u64 = p_start[pi].to_u64()
-        let b: u64 = p_end[pi].to_u64()
-        let k: u64 = a
-        while k < b {
-            buf[out_i] = raw[k]
-            out_i += 1u64
-            k += 1u64
-        }
-        pi += 1u64
+    let view: [u8] = tbl.raw.view_of()
+    let fo: u64 = tbl.facts_off + def_sid.to_u64() * MBF1_FACT_BYTES
+    if (wire.get_u32_le(view, fo) & BLOCK_KNOWN) == 0u32 {
+        return .None
     }
-    buf[out_i] = ']'
-    out_i += 1u64
-    mbf_lookup_exact(tbl, buf[0u64..out_i])
+    let so: u64 = tbl.spans_off + def_sid.to_u64() * MBF1_SPAN_BYTES
+    let noff: u64 = wire.get_u32_le(view, so).to_u64()
+    let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+    let src_base: u64 = tbl.names_off + noff
+    if nlen == 0u64 || src_base > view.len() || nlen > view.len() - src_base {
+        return .None
+    }
+    let .Some(merged_len) = mbf_merge_block_state_props(
+        raw,
+        lb,
+        p_start,
+        p_eq,
+        p_end,
+        p_cnt,
+        view[src_base..(src_base + nlen)],
+        mut buf,
+    ) else {
+        return .None
+    }
+    mbf_lookup_exact(tbl, buf[0u64..merged_len])
 }
 
 /// Replaces `cm`'s fluid-state bitset from `tbl` so `raycast(..., hit_fluids: false)`

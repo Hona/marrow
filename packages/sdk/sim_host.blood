@@ -4538,7 +4538,8 @@ priv fn sim_pow_03_f32(exp: u64) -> f32 {
 /// `boxes` holds `6 * k` floats (`min_x, min_y, min_z, max_x, max_y, max_z` per box;
 /// trailing floats beyond a multiple of 6 are ignored). Always sets `BLOCK_KNOWN`.
 /// When `is_default` is `true` and `name` contains `[`, the bare `ns:path` prefix is
-/// also mapped to `state` for `WorldRead.block_state_id`.
+/// also mapped to `state` for `WorldRead.block_state_id` and supplies default values
+/// for partial `ns:path[k=v,...]` lookups.
 pub fn sim_register_block_state(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     state: u32,
@@ -4753,7 +4754,130 @@ pub fn sim_block_state_name_locked(st: SimState, state: u32, mut out: [u8]) -> i
     raw.len().to_i64()
 }
 
-/// Resolves a simulated block-state name (`ns:path` or `ns:path[k=v,...]`) directly from a locked `SimState`.
+// Overlays sorted, duplicate-free `k=v` spans from `raw` onto `def_name` (the
+// canonical `ns:path[k=v,...]` name of the block's default state), matching
+// `world_mirror.find_block_state_id`.
+@budget(max_heap_allocs: 0)
+priv fn sim_merge_block_state_props(
+    raw: [u8],
+    lb: u64,
+    p_start: [u16],
+    p_eq: [u16],
+    p_end: [u16],
+    p_cnt: u64,
+    def_name: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    if p_cnt == 0u64 || p_cnt > 32u64 || lb + 1u64 >= out.len() {
+        return .None
+    }
+    let dn: u64 = def_name.len()
+    if dn <= lb + 2u64 || def_name[lb] != '[' || def_name[dn - 1u64] != ']' {
+        return .None
+    }
+    if !sim_bytes_eq(def_name[0u64..lb], raw[0u64..lb]) {
+        return .None
+    }
+    let out_i: u64 = 0u64
+    while out_i <= lb {
+        out[out_i] = raw[out_i]
+        out_i += 1u64
+    }
+    let matched_mask: u64 = 0u64
+    let def_cnt: u64 = 0u64
+    let d_cur: u64 = lb + 1u64
+    let d_end: u64 = dn - 1u64
+    while d_cur < d_end {
+        let d_seg_end: u64 = d_cur
+        let d_eq: u64 = d_end
+        while d_seg_end < d_end && def_name[d_seg_end] != ',' {
+            let ch: u8 = def_name[d_seg_end]
+            if ch == '[' || ch == ']' {
+                return .None
+            }
+            if ch == '=' {
+                if d_eq != d_end {
+                    return .None
+                }
+                d_eq = d_seg_end
+            }
+            d_seg_end += 1u64
+        }
+        if d_eq == d_end || d_eq == d_cur || d_eq + 1u64 >= d_seg_end {
+            return .None
+        }
+        let dk: [u8] = def_name[d_cur..d_eq]
+        let use_ov: bool = false
+        let ov_a: u64 = 0u64
+        let ov_b: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < p_cnt {
+            let pk: [u8] = raw[p_start[pi].to_u64()..p_eq[pi].to_u64()]
+            if sim_bytes_eq(dk, pk) {
+                let bit: u64 = 1u64 << pi
+                if (matched_mask & bit) != 0u64 {
+                    return .None
+                }
+                matched_mask = matched_mask | bit
+                use_ov = true
+                ov_a = p_start[pi].to_u64()
+                ov_b = p_end[pi].to_u64()
+                break
+            }
+            if sim_bytes_lt(dk, pk) {
+                break
+            }
+            pi += 1u64
+        }
+        let seg_len: u64 = if use_ov { ov_b - ov_a } else { d_seg_end - d_cur }
+        let comma: u64 = if def_cnt > 0u64 { 1u64 } else { 0u64 }
+        let rem: u64 = out.len() - out_i
+        if rem <= comma || seg_len >= rem - comma {
+            return .None
+        }
+        if comma == 1u64 {
+            out[out_i] = ','
+            out_i += 1u64
+        }
+        if use_ov {
+            let k: u64 = ov_a
+            while k < ov_b {
+                out[out_i] = raw[k]
+                out_i += 1u64
+                k += 1u64
+            }
+        } else {
+            let k: u64 = d_cur
+            while k < d_seg_end {
+                out[out_i] = def_name[k]
+                out_i += 1u64
+                k += 1u64
+            }
+        }
+        def_cnt += 1u64
+        if d_seg_end == d_end {
+            break
+        }
+        if d_seg_end + 1u64 >= d_end {
+            return .None
+        }
+        d_cur = d_seg_end + 1u64
+    }
+    let all_mask: u64 = (1u64 << p_cnt) - 1u64
+    if def_cnt == 0u64 || matched_mask != all_mask || out_i >= out.len() {
+        return .None
+    }
+    out[out_i] = ']'
+    .Some(out_i + 1u64)
+}
+
+/// Resolves a simulated block-state name (`ns:path` or `ns:path[k=v,...]`, in any property
+/// order with omitted properties filled from the registered default state) directly from a
+/// locked `SimState`.
+///
+/// Returns `.None` on unknown blocks, unknown property keys or values, duplicate keys,
+/// empty (`[]`) or malformed brackets, or non-canonical or merged names over 32 properties
+/// or 512 UTF-8 bytes.
 pub fn sim_block_state_id_locked(st: SimState, name: str) -> Option<u32> {
     if name.len() == 0u64 {
         return .None
@@ -4769,9 +4893,13 @@ pub fn sim_block_state_id_locked(st: SimState, name: str) -> Option<u32> {
     let lb: u64 = n
     let i: u64 = 0u64
     while i < n {
-        if raw[i] == '[' {
+        let ch: u8 = raw[i]
+        if ch == '[' {
             lb = i
             break
+        }
+        if ch == ']' {
+            return .None
         }
         i += 1u64
     }
@@ -4789,7 +4917,9 @@ pub fn sim_block_state_id_locked(st: SimState, name: str) -> Option<u32> {
         let seg_end: u64 = cur
         let eq_pos: u64 = inner_end
         while seg_end < inner_end && raw[seg_end] != ',' {
-            if raw[seg_end] == '=' {
+            let ch: u8 = raw[seg_end]
+            if ch == '[' || ch == ']' { return .None }
+            if ch == '=' {
                 if eq_pos != inner_end { return .None }
                 eq_pos = seg_end
             }
@@ -4806,7 +4936,7 @@ pub fn sim_block_state_id_locked(st: SimState, name: str) -> Option<u32> {
         if seg_end + 1u64 >= inner_end { return .None }
         cur = seg_end + 1u64
     }
-    if p_cnt < 2u64 { return .None }
+    if p_cnt == 0u64 { return .None }
     let swapped: bool = false
     let si: u64 = 1u64
     while si < p_cnt {
@@ -4833,32 +4963,57 @@ pub fn sim_block_state_id_locked(st: SimState, name: str) -> Option<u32> {
         p_end[j] = kv
         si += 1u64
     }
-    if !swapped { return .None }
     let buf: [u8; 512] = [0u8; 512]
-    let oi: u64 = 0u64
-    while oi <= lb {
-        buf[oi] = raw[oi]
+    if swapped {
+        let oi: u64 = 0u64
+        while oi <= lb {
+            buf[oi] = raw[oi]
+            oi += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < p_cnt {
+            if pi > 0u64 {
+                buf[oi] = ','
+                oi += 1u64
+            }
+            let k: u64 = p_start[pi].to_u64()
+            let end_k: u64 = p_end[pi].to_u64()
+            while k < end_k {
+                buf[oi] = raw[k]
+                oi += 1u64
+                k += 1u64
+            }
+            pi += 1u64
+        }
+        buf[oi] = ']'
         oi += 1u64
-    }
-    let pi: u64 = 0u64
-    while pi < p_cnt {
-        if pi > 0u64 {
-            buf[oi] = ','
-            oi += 1u64
+        let canon: str = try { std.text.from_utf8_slice(buf[0u64..oi])? } catch { std.Malformed { .. } => return .None }
+        if st.block_state_ids.lookup(canon) is .Some(sid) {
+            return .Some(sid)
         }
-        let k: u64 = p_start[pi].to_u64()
-        let end_k: u64 = p_end[pi].to_u64()
-        while k < end_k {
-            buf[oi] = raw[k]
-            oi += 1u64
-            k += 1u64
-        }
-        pi += 1u64
     }
-    buf[oi] = ']'
-    oi += 1u64
-    let canon: str = try { std.text.from_utf8_slice(buf[0u64..oi])? } catch { std.Malformed { .. } => return .None }
-    st.block_state_ids.lookup(canon)
+    let base: str = try { std.text.from_utf8_slice(raw[0u64..lb])? } catch { std.Malformed { .. } => return .None }
+    let .Some(def_sid) = st.block_state_ids.lookup(base) else {
+        return .None
+    }
+    let .Some(def_name) = st.block_state_names.get_view(def_sid) else {
+        return .None
+    }
+    let def_raw: [u8] = def_name
+    let .Some(merged_len) = sim_merge_block_state_props(
+        raw,
+        lb,
+        p_start,
+        p_eq,
+        p_end,
+        p_cnt,
+        def_raw,
+        mut buf,
+    ) else {
+        return .None
+    }
+    let merged: str = try { std.text.from_utf8_slice(buf[0u64..merged_len])? } catch { std.Malformed { .. } => return .None }
+    st.block_state_ids.lookup(merged)
 }
 
 /// Evaluates simulated break ticks (explicit overrides, else bare-hand `26.4.1` formula with

@@ -14118,6 +14118,175 @@ test "world_read_block_facts_mbf1_mtl1_and_vtable_round_trip" {
     }
 }
 
+priv fn lt_build_partial_high_id_mbf1() -> Vec<u8> {
+    // 65540 slots: 1=stone, 65536..65539=modpack:pillar (default 65537 has lit=true).
+    let sc: u64 = 65540u64
+    let sids: [u32; 5] = [1u32, 65536u32, 65537u32, 65538u32, 65539u32]
+    let ns: [str; 5] = [
+        "minecraft:stone",
+        "modpack:pillar[axis=x,lit=false,waterlogged=false]",
+        "modpack:pillar[axis=y,lit=true,waterlogged=false]",
+        "modpack:pillar[axis=z,lit=true,waterlogged=false]",
+        "modpack:pillar[axis=x,lit=true,waterlogged=true]",
+    ]
+    let offs: [u32; 5] = [0u32; 5]
+    let lens: [u32; 5] = [0u32; 5]
+    let nbuf: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let nb: [u8] = ns[i]
+        offs[i] = nbuf.len().to_u32()
+        lens[i] = nb.len().to_u32()
+        let j: u64 = 0u64
+        while j < nb.len() { nbuf.push(nb[j]); j += 1u64 }
+        i += 1u64
+    }
+    let ic: u64 = 16u64
+    let nl: u64 = nbuf.len()
+    let facts_off: u64 = world_mirror.MBF1_HEADER_BYTES
+    let spans_off: u64 = facts_off + sc * 16u64 + sc * 4u64
+    let defs_off: u64 = spans_off + sc * 8u64
+    let idx_off: u64 = defs_off + 12u64
+    let names_off: u64 = idx_off + ic * 4u64
+    let total: u64 = names_off + nl
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, world_mirror.MBF1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, world_mirror.MBF1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, sc.to_u32())
+    wire.put_u32_le(mut sl, 16u64, 4u32)
+    wire.put_u32_le(mut sl, 24u64, 1u32)
+    wire.put_u32_le(mut sl, 32u64, nl.to_u32())
+    wire.put_u32_le(mut sl, 36u64, ic.to_u32())
+    i = 0u64
+    while i < 5u64 {
+        let su: u64 = sids[i].to_u64()
+        wire.put_u32_le(mut sl, facts_off + su * 16u64, marrow.BLOCK_KNOWN)
+        wire.put_u32_le(mut sl, spans_off + su * 8u64, offs[i])
+        wire.put_u32_le(mut sl, spans_off + su * 8u64 + 4u64, lens[i])
+        i += 1u64
+    }
+    // Default 0: "modpack:pillar" (14 B prefix of state 65537).
+    let base: [u8] = "modpack:pillar"
+    wire.put_u32_le(mut sl, defs_off, offs[2u64])
+    wire.put_u32_le(mut sl, defs_off + 4u64, base.len().to_u32())
+    wire.put_u32_le(mut sl, defs_off + 8u64, 65537u32)
+    let idx: [u32; 16] = [world_mirror.MBF1_INDEX_EMPTY; 16]
+    let mask: u64 = 15u64
+    i = 0u64
+    while i < 5u64 {
+        let nb: [u8] = ns[i]
+        let s: u64 = std.hash.xxh64(nb, 0u64) & mask
+        while idx[s] != world_mirror.MBF1_INDEX_EMPTY { s = (s + 1u64) & mask }
+        idx[s] = sids[i]
+        i += 1u64
+    }
+    let ds: u64 = std.hash.xxh64(base, 0u64) & mask
+    while idx[ds] != world_mirror.MBF1_INDEX_EMPTY { ds = (ds + 1u64) & mask }
+    idx[ds] = world_mirror.MBF1_INDEX_DEFAULT_BIT | 0u32
+    i = 0u64
+    while i < ic { wire.put_u32_le(mut sl, idx_off + i * 4u64, idx[i]); i += 1u64 }
+    i = 0u64
+    while i < nl { sl[names_off + i] = nbuf[i]; i += 1u64 }
+    out
+}
+
+priv fn lt_query_block_state_id(bh: u64, in_addr: u64, out_addr: u64, spec: str) -> Option<u32> needs { sys.SysC } {
+    let q: [u8] = spec
+    raw_write_u32(in_addr, q.len().to_u32())
+    if q.len() > 0u64 {
+        sys.SysC.msys_mem_write(in_addr + 4u64, q)
+    }
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_READ,
+        abi_vtable.SVC_BIT_WORLD_READ,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        0u32,
+        marrow.OP_WR_BLOCK_STATE_ID,
+        in_addr,
+        (4u64 + q.len()).to_u32(),
+        out_addr,
+        5u32,
+        0u64,
+        bh,
+    )
+    let got: [u8; 5] = [0u8; 5]
+    if rc == 1i32 {
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..1u64])
+        assert got[0u64] == 0u8
+        return .None
+    }
+    assert rc == 5i32
+    sys.SysC.msys_mem_copy(out_addr, mut got)
+    assert got[0u64] == 1u8
+    .Some(wire.get_u32_le(got, 1u64))
+}
+
+test "issue_830_world_read_partial_block_state_id_vtable" {
+    provide { sys.SysC, RtC } {
+        let mbf: Vec<u8> = lt_build_partial_high_id_mbf1()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        assert f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        // Live MBF1 path through OP_WR_BLOCK_STATE_ID (including state IDs > 65535).
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        assert world_mirror.apply_block_facts_mbf1(mut b.world_mirror, move mbf)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer { let _d: bool = rt_slot_try_drop<HostBridge>(bh) }
+
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "minecraft:stone") == .Some(1u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar") == .Some(65537u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=x,lit=false,waterlogged=false]") == .Some(65536u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[waterlogged=true,axis=x,lit=true]") == .Some(65539u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=z]") == .Some(65538u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[waterlogged=true,axis=x]") == .Some(65539u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[lit=false,axis=x]") == .Some(65536u32)
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=z,axis=z]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[bogus=1]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=w]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "minecraft:stone[]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "minecraft:stone[axis=y]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=z,") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=z,]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:pillar[axis=z][lit=true]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "modpack:missing[axis=z]") is .None
+        assert lt_query_block_state_id(bh, in_addr, out_addr, "") is .None
+
+        // Capability-denied and undersized output buffer checks on a partial hit.
+        let pq: [u8] = "modpack:pillar[axis=z]"
+        raw_write_u32(in_addr, pq.len().to_u32())
+        sys.SysC.msys_mem_write(in_addr + 4u64, pq)
+        let plen: u32 = (4u64 + pq.len()).to_u32()
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_ID, in_addr, plen, out_addr, 5u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_ID, in_addr, plen, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Headless-sim RuntimeWorldRead fallback path shares the same partial resolution.
+        let bs: HostBridge = HostBridge.new()
+        bs.is_headless_sim = true
+        bs.sim.block_state_names.insert(70010u32, "modpack:pillar[axis=y,lit=true,waterlogged=false]".clone())
+        bs.sim.block_state_ids.insert("modpack:pillar[axis=y,lit=true,waterlogged=false]".clone(), 70010u32)
+        bs.sim.block_state_ids.insert("modpack:pillar".clone(), 70010u32)
+        bs.sim.block_state_names.insert(70011u32, "modpack:pillar[axis=z,lit=true,waterlogged=false]".clone())
+        bs.sim.block_state_ids.insert("modpack:pillar[axis=z,lit=true,waterlogged=false]".clone(), 70011u32)
+        let bsh: u64 = rt_slot_new<HostBridge>(move bs)
+        defer { let _ds: bool = rt_slot_try_drop<HostBridge>(bsh) }
+        assert lt_query_block_state_id(bsh, in_addr, out_addr, "modpack:pillar[axis=z]") == .Some(70011u32)
+        assert lt_query_block_state_id(bsh, in_addr, out_addr, "modpack:pillar[axis=w]") is .None
+        assert lt_query_block_state_id(bsh, in_addr, out_addr, "modpack:pillar[]") is .None
+    }
+}
+
 test "issue_244_hud_mirror_and_block_changes_vtable" {
     provide { sys.SysC, RtC } {
         let hm_cap: u64 = 32768u64

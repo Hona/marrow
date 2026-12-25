@@ -2977,8 +2977,14 @@ pub shareable service WorldRead {
     /// sorted by name) into `out` and returns the full byte length, or `-1` for an unknown state.
     /// Pass an empty `out` to query the required length. Resolves `MOD_BLOCK_STATE_BIT`.
     fn block_state_name(state: u32, mut out: [u8]) -> i64
-    /// Resolves `ns:path` to its default block-state ID, or `ns:path[k=v,...]` (sorted or unsorted
-    /// property order) to its exact block-state ID. Returns `.None` when unknown or malformed.
+    /// Resolves `ns:path` to its default block-state ID, or `ns:path[k=v,...]` to its exact
+    /// block-state ID. Properties may appear in any order, and omitted properties take their
+    /// values from the block's default state.
+    ///
+    /// Returns `.None` (never falling back to the default state) when the block is unknown,
+    /// any property name or value is unknown, a property key is duplicated, brackets are
+    /// empty (`ns:path[]`) or malformed, or a non-canonical or merged name exceeds 32
+    /// properties or 512 UTF-8 bytes.
     fn block_state_id(name: str) -> Option<u32>
     /// Writes survival ticks to break each state in `states` using the stack in `slot` (`0..=41`)
     /// of `player_id` (pass `LOCAL_PLAYER_ID` (`0`) for the local player), standing on the ground
