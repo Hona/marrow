@@ -500,6 +500,22 @@ test "registry_add_clot_layer_e2e_local" {
     }
 }
 
+test "update names a mod that is not installed" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { E2eCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-update-id") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+        assert save_lock(root, StoreLock { mc: "26.4.1", mods: Vec.new<LockedStoreMod>() }) is .Ok
+        assert cmd_update(["update", "sipon", "--instance", root.clone(), "--home", root.clone(), "--registry", root.clone(), "--json"]) == 1u8
+        assert e2e_test_take(cap).contains("'sipon'")
+    }
+}
+
 test "registry_play_layer_selection_and_clot_join" {
     let h_code: str = "1111111111111111111111111111111111111111111111111111111111111111"
     let h_art: str = "2222222222222222222222222222222222222222222222222222222222222222"
