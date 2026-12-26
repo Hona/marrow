@@ -4533,7 +4533,18 @@ priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             }
             inst = pjoin_os(pjoin_os(prism_root, "instances"), inst_name)
         }
-        let existing_pack: str = fs_read_text(pjoin_os(inst, "mmc-pack.json")) ?? ""
+        let existing_inst: PrismExistingInstance = match prism_load_existing_instance(inst) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                cli_err_out(opts.as_json, error)
+                return 1u8
+            },
+        }
+        if existing_inst.mc_ver is .Some(have) && have != PLAY_SUPPORTED_MC {
+            cli_err_out(opts.as_json, "refusing to install into ${inst}: this instance is Minecraft ${have}, not ${PLAY_SUPPORTED_MC}")
+            return 1u8
+        }
+        let existing_pack: str = existing_inst.pack_raw
         if find_third_party_loader_in_mmc_pack(existing_pack) is .Some(loader_desc) {
             cli_err_out(opts.as_json, "refusing to install into ${inst}: mmc-pack.json contains third-party loader ${loader_desc} (Marrow runs on unmodified vanilla Minecraft only)")
             return 1u8
