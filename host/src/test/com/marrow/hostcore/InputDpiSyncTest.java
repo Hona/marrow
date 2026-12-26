@@ -333,6 +333,35 @@ public final class InputDpiSyncTest {
         eq(readU16Le(btnBuf, 0), InputDpiNormalizer.EV_MOUSE_BTN, "EV_MOUSE_BTN kind");
         eq(readU16Le(btnBuf, 2), InputDpiNormalizer.MOD_SUPER, "EV_MOUSE_BTN mods");
         check(!InputDpiNormalizer.encodeMouseButtonEvent(-1, 1, 0, btnBuf, 0), "EV_MOUSE_BTN rejects negative button");
+
+        // Packed bound ACTION_* bitmask in EventRecord.b bits 2..31 (#1040).
+        int multiMask = (1 << 0) | (1 << 7) | (1 << 20);
+        eq(InputDpiNormalizer.packInputEventAction(0, 0), 0, "pack (0, 0) stays 0");
+        eq(InputDpiNormalizer.packInputEventAction(1, 0), 1, "pack (1, 0) stays 1");
+        eq(InputDpiNormalizer.packInputEventAction(2, 0), 2, "pack (2, 0) stays 2");
+        for (int act = 0; act <= 2; act++) {
+            int packed = InputDpiNormalizer.packInputEventAction(act, multiMask | ~HostAbi.ACTION_VALID_MASK);
+            eq(InputDpiNormalizer.unpackInputEventAction(packed), act, "unpack action " + act);
+            eq(InputDpiNormalizer.unpackInputEventActionMask(packed), multiMask, "unpack masked actionMask " + act);
+        }
+        eq(InputDpiNormalizer.unpackInputEventAction(-4), 0, "unpack negative b action");
+        eq(InputDpiNormalizer.unpackInputEventActionMask(-4), HostAbi.ACTION_VALID_MASK, "unpack negative b mask");
+        check(InputDpiNormalizer.encodeKeyEvent(82, InputDpiNormalizer.KEY_ACTION_PRESS, 21, 0,
+                multiMask | 0x8000_0000, keyBuf, 0), "EV_KEY with actionMask encoded");
+        eq(InputDpiNormalizer.unpackInputEventAction(readI32Le(keyBuf, 8)),
+                InputDpiNormalizer.KEY_ACTION_PRESS, "EV_KEY packed action");
+        eq(InputDpiNormalizer.unpackInputEventActionMask(readI32Le(keyBuf, 8)),
+                multiMask, "EV_KEY packed actionMask");
+        check(!InputDpiNormalizer.encodeKeyEvent(82, 3, 21, 0, multiMask, keyBuf, 0),
+                "EV_KEY with actionMask rejects action 3");
+        check(InputDpiNormalizer.encodeMouseButtonEvent(0, InputDpiNormalizer.KEY_ACTION_RELEASE, 0,
+                HostAbi.ACTION_VALID_MASK, btnBuf, 0), "EV_MOUSE_BTN release with actionMask encoded");
+        eq(InputDpiNormalizer.unpackInputEventAction(readI32Le(btnBuf, 8)),
+                InputDpiNormalizer.KEY_ACTION_RELEASE, "EV_MOUSE_BTN packed release");
+        eq(InputDpiNormalizer.unpackInputEventActionMask(readI32Le(btnBuf, 8)),
+                HostAbi.ACTION_VALID_MASK, "EV_MOUSE_BTN packed full actionMask");
+        check(!InputDpiNormalizer.encodeMouseButtonEvent(0, 2, 0, multiMask, btnBuf, 0),
+                "EV_MOUSE_BTN with actionMask rejects action 2");
     }
 
     private static void testEscapeSinglePressConsume() {
@@ -1053,6 +1082,10 @@ public final class InputDpiSyncTest {
         eq(HostAbi.CAP_VALID_MASK, 0x000F_FFFFL, "CAP_VALID_MASK includes bits 0..15, 16..18, and 19");
         eq(HostAbi.ACTION_COUNT, 21, "ACTION_COUNT");
         eq(HostAbi.ACTION_VALID_MASK, 0x1FFFFF, "ACTION_VALID_MASK");
+        eq(HostAbi.EV_INPUT_ACTION_CODE_MASK, 3, "EV_INPUT_ACTION_CODE_MASK");
+        eq(HostAbi.EV_INPUT_ACTION_MASK_SHIFT, 2, "EV_INPUT_ACTION_MASK_SHIFT");
+        check(HostAbi.ACTION_COUNT <= 32 - HostAbi.EV_INPUT_ACTION_MASK_SHIFT,
+                "ACTION_COUNT fits in EventRecord.b bits 2..31");
         eq(HostAbi.EV_ACTION_STATE, 24, "EV_ACTION_STATE opcode");
         eq(HostAbi.CMD_INPUT_WRITE, 40, "CMD_INPUT_WRITE opcode");
         eq(HostAbi.CMD_INPUT_WRITE_BYTES, 16, "CMD_INPUT_WRITE_BYTES");

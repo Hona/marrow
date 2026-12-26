@@ -874,9 +874,29 @@ public final class InputDpiNormalizer {
     }
 
     /**
+     * Packs an {@code EV_KEY} or {@code EV_MOUSE_BTN} action code ({@code 0..2}) into bits
+     * {@code 0..1} and a bound {@code ACTION_*} bitmask (masked to {@link HostAbi#ACTION_VALID_MASK})
+     * into bits {@code 2..31} of {@code EventRecord.b}.
+     */
+    public static int packInputEventAction(int action, int actionMask) {
+        return (action & HostAbi.EV_INPUT_ACTION_CODE_MASK)
+                | ((actionMask & HostAbi.ACTION_VALID_MASK) << HostAbi.EV_INPUT_ACTION_MASK_SHIFT);
+    }
+
+    /** Extracts the {@code EV_KEY} or {@code EV_MOUSE_BTN} action code from {@code EventRecord.b} bits {@code 0..1}. */
+    public static int unpackInputEventAction(int packedB) {
+        return packedB & HostAbi.EV_INPUT_ACTION_CODE_MASK;
+    }
+
+    /** Extracts the bound {@code ACTION_*} bitmask from {@code EventRecord.b} bits {@code 2..31}. */
+    public static int unpackInputEventActionMask(int packedB) {
+        return (packedB >>> HostAbi.EV_INPUT_ACTION_MASK_SHIFT) & HostAbi.ACTION_VALID_MASK;
+    }
+
+    /**
      * Encodes an {@code EV_KEY} 16-byte little-endian {@code EventRecord}
-     * ({@code a = keyCode}, {@code b = action}, {@code c = scancode}). Returns
-     * {@code false} if {@code action} is outside {@code 0..2}.
+     * ({@code a = keyCode}, {@code b = action}, {@code c = scancode}) with {@code actionMask = 0}.
+     * Returns {@code false} if {@code action} is outside {@code 0..2}.
      */
     public static boolean encodeKeyEvent(
             int keyCode,
@@ -885,18 +905,35 @@ public final class InputDpiNormalizer {
             int mods,
             byte[] out,
             int offset) {
+        return encodeKeyEvent(keyCode, action, scancode, mods, 0, out, offset);
+    }
+
+    /**
+     * Encodes an {@code EV_KEY} 16-byte little-endian {@code EventRecord} with a packed bound
+     * {@code ACTION_*} bitmask in {@code b} bits {@code 2..31}. Returns {@code false} if
+     * {@code action} is outside {@code 0..2}.
+     */
+    public static boolean encodeKeyEvent(
+            int keyCode,
+            int action,
+            int scancode,
+            int mods,
+            int actionMask,
+            byte[] out,
+            int offset) {
         checkEventBuffer(out, offset);
         if (action < KEY_ACTION_RELEASE || action > KEY_ACTION_REPEAT) {
             return false;
         }
-        writeEventRecord(out, offset, EV_KEY, maskKeyMods(mods), keyCode, action, scancode);
+        writeEventRecord(out, offset, EV_KEY, maskKeyMods(mods), keyCode,
+                packInputEventAction(action, actionMask), scancode);
         return true;
     }
 
     /**
      * Encodes an {@code EV_MOUSE_BTN} 16-byte little-endian {@code EventRecord}
-     * ({@code a = button}, {@code b = action}, {@code c = 0}). Returns
-     * {@code false} if {@code button < 0} or {@code action} is outside {@code 0..1}.
+     * ({@code a = button}, {@code b = action}, {@code c = 0}) with {@code actionMask = 0}.
+     * Returns {@code false} if {@code button < 0} or {@code action} is outside {@code 0..1}.
      */
     public static boolean encodeMouseButtonEvent(
             int button,
@@ -904,11 +941,27 @@ public final class InputDpiNormalizer {
             int mods,
             byte[] out,
             int offset) {
+        return encodeMouseButtonEvent(button, action, mods, 0, out, offset);
+    }
+
+    /**
+     * Encodes an {@code EV_MOUSE_BTN} 16-byte little-endian {@code EventRecord} with a packed bound
+     * {@code ACTION_*} bitmask in {@code b} bits {@code 2..31}. Returns {@code false} if
+     * {@code button < 0} or {@code action} is outside {@code 0..1}.
+     */
+    public static boolean encodeMouseButtonEvent(
+            int button,
+            int action,
+            int mods,
+            int actionMask,
+            byte[] out,
+            int offset) {
         checkEventBuffer(out, offset);
         if (button < 0 || (action != KEY_ACTION_RELEASE && action != KEY_ACTION_PRESS)) {
             return false;
         }
-        writeEventRecord(out, offset, EV_MOUSE_BTN, maskKeyMods(mods), button, action, 0);
+        writeEventRecord(out, offset, EV_MOUSE_BTN, maskKeyMods(mods), button,
+                packInputEventAction(action, actionMask), 0);
         return true;
     }
 

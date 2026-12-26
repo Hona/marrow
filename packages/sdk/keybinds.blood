@@ -315,6 +315,33 @@ pub struct RawInputEvent {
     pub code: i32
     /// Raw SDL3 USB scancode (`KEY`), raw SDL3 mouse button `1..=32` (`MOUSE_BTN`), `0` (`CHAR`), or `dy` raw `f32` bits (`SCROLL`).
     pub native_code: i32
+    /// Bitmask of canonical logical player actions (`ACTION_*`) bound to this key or mouse button:
+    /// bit `n` is set when `ACTION_*` number `n` matches (multiple actions bound to the same key are
+    /// OR'd together). Always `0` for `RAW_INPUT_CHAR` and `RAW_INPUT_SCROLL`, and masked to
+    /// `ACTION_VALID_MASK`. Stored in bytes `12..16` of the 16-byte wire record.
+    pub action_mask: u32 = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_input_action_mask_for(kind: u8, mask: u32) -> u32 {
+    if kind == RAW_INPUT_KEY || kind == RAW_INPUT_MOUSE_BTN {
+        mask & ACTION_VALID_MASK
+    } else {
+        0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_input_event_normalize(ev: RawInputEvent) -> RawInputEvent {
+    RawInputEvent {
+        kind: ev.kind
+        action: ev.action
+        mods: ev.mods
+        flags: ev.flags
+        code: ev.code
+        native_code: ev.native_code
+        action_mask: raw_input_action_mask_for(ev.kind, ev.action_mask)
+    }
 }
 
 /// Returns a zeroed `RawInputEvent`.
@@ -327,10 +354,12 @@ pub fn raw_input_event_empty() -> RawInputEvent {
         flags: 0u8
         code: 0i32
         native_code: 0i32
+        action_mask: 0u32
     }
 }
 
 /// Encodes one `RawInputEvent` into `dst[0..16]` in little-endian order. Returns `16` or `0` when `dst` is too small.
+/// Writes `action_mask` (masked to `ACTION_VALID_MASK`, or `0` for char/scroll) into bytes `12..16`.
 @budget(max_heap_allocs: 0)
 pub fn encode_raw_input_event(ev: RawInputEvent, mut dst: [u8]) -> u64 {
     if dst.len() < RAW_INPUT_EVENT_WIRE_BYTES {
@@ -342,11 +371,12 @@ pub fn encode_raw_input_event(ev: RawInputEvent, mut dst: [u8]) -> u64 {
     dst[3u64] = ev.flags
     wire.put_i32_le(mut dst, 4u64, ev.code)
     wire.put_i32_le(mut dst, 8u64, ev.native_code)
-    wire.put_i32_le(mut dst, 12u64, 0i32)
+    wire.put_u32_le(mut dst, 12u64, raw_input_action_mask_for(ev.kind, ev.action_mask))
     RAW_INPUT_EVENT_WIRE_BYTES
 }
 
 /// Decodes one `RawInputEvent` from a 16-byte little-endian slice.
+/// Reads `action_mask` from bytes `12..16`, masked to `ACTION_VALID_MASK` for key/mouse events and `0` for char/scroll.
 @budget(max_heap_allocs: 0)
 pub fn decode_raw_input_event(src: [u8]) -> Option<RawInputEvent> {
     if src.len() < RAW_INPUT_EVENT_WIRE_BYTES {
@@ -363,6 +393,7 @@ pub fn decode_raw_input_event(src: [u8]) -> Option<RawInputEvent> {
         flags: src[3u64]
         code: wire.get_i32_le(src, 4u64)
         native_code: wire.get_i32_le(src, 8u64)
+        action_mask: raw_input_action_mask_for(kind, wire.get_u32_le(src, 12u64))
     })
 }
 
@@ -570,20 +601,22 @@ pub fn sim_tap_keybind(mut st: SimState, id_hash: u64) {
 }
 
 /// Sets (or clears with `.None`) the single simulated `RawInputEvent` returned by `Input.raw_event`.
+/// Normalizes `action_mask` to `ACTION_VALID_MASK` for key/mouse events and `0` for char/scroll.
 pub fn sim_set_raw_input_event(mut st: SimState, ev: Option<RawInputEvent>) {
     st.keybinds.raw_events.clear()
     if ev is .Some(v) {
-        st.keybinds.raw_events.push(v)
+        st.keybinds.raw_events.push(raw_input_event_normalize(v))
     }
 }
 
 /// Replaces the simulated `RawInputEvent` batch returned by `Input.raw_events` (capped at `MAX_RAW_INPUT_EVENTS`).
+/// Normalizes each `action_mask` to `ACTION_VALID_MASK` for key/mouse events and `0` for char/scroll.
 pub fn sim_set_raw_input_events(mut st: SimState, events: [RawInputEvent]) {
     st.keybinds.raw_events.clear()
     let n: u64 = if events.len() < MAX_RAW_INPUT_EVENTS { events.len() } else { MAX_RAW_INPUT_EVENTS }
     let i: u64 = 0u64
     while i < n {
-        st.keybinds.raw_events.push(events[i])
+        st.keybinds.raw_events.push(raw_input_event_normalize(events[i]))
         i += 1u64
     }
 }

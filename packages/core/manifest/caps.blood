@@ -92,7 +92,9 @@ pub const HOOK_WORLD_POST: u64 = 1u64 << 5u32
 pub const HOOK_HUD_2D: u64 = 1u64 << 6u32
 /// Hook bit: end of a client render frame.
 pub const HOOK_FRAME_END: u64 = 1u64 << 7u32
-/// Hook bit: input event drain/dispatch.
+/// Hook bit: input event drain/dispatch. Cancelling with `Core.cancel_event()` keeps the press from
+/// vanilla Minecraft, while `Input.action_raw_down` still sees the physical hold in-world with no
+/// screen open (updated before `HOOK_INPUT` when no render hook is active, or on the next frame or `.ClientTick`).
 pub const HOOK_INPUT: u64 = 1u64 << 8u32
 /// Hook bit: framebuffer resize callback.
 pub const HOOK_RESIZE: u64 = 1u64 << 9u32

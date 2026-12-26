@@ -939,8 +939,12 @@ pub shareable service Input {
     /// Returns `true` when logical player `action` (`ACTION_*`) is effectively held down
     /// (physical bound key OR any active mod hold). Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_down(action: u32) -> bool
-    /// Returns `true` only when the physical player is holding the key bound to logical `action`
-    /// (`ACTION_*`), ignoring mod holds so mods can yield control. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    /// Returns `true` only when the physical player is holding the key or mouse button bound to logical
+    /// `action` (`ACTION_*`), ignoring mod holds so mods can yield control. Still sees a press cancelled
+    /// with `Core.cancel_event()` in `.Input` while in-world with no screen open (sampled from SDL3 key
+    /// state and pre-dispatch mouse button state for SDL3 buttons `1..=31`, ignoring presses while the
+    /// drawer cursor is active; updated before `HOOK_INPUT` when no render hook is active, or on the next
+    /// frame or `.ClientTick` otherwise). Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_raw_down(action: u32) -> bool
     /// Returns `true` once, on the frame or tick logical `action` (`ACTION_*`) transitioned from
     /// released to effectively pressed. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
@@ -984,11 +988,14 @@ pub shareable service Input {
     /// Denied on `.Server` hooks.
     fn known_key_text(index: u32, kind: u8, mut out: [u8]) -> u32
     /// Returns the latest `RawInputEvent` that triggered the active `HOOK_INPUT` dispatch (including
-    /// unmapped SDL3 scancodes with `code == -1` and mouse buttons `0..=31`), or `.None` outside
-    /// `HOOK_INPUT`. Denied on `.Server` hooks.
+    /// unmapped SDL3 scancodes with `code == -1`, mouse buttons `0..=31`, and `action_mask` for bound
+    /// `ACTION_*` keys and buttons), or `.None` outside `HOOK_INPUT`. Cancelling `.Input` with
+    /// `Core.cancel_event()` keeps the press from vanilla Minecraft, while `Input.action_raw_down`
+    /// still sees the physical hold in-world with no screen open. Denied on `.Server` hooks.
     fn raw_event() -> Option<RawInputEvent>
     /// Copies up to `out.len()` `RawInputEvent` records drained for the active `HOOK_INPUT` dispatch
-    /// in FIFO order and returns the count written (`0` outside `HOOK_INPUT`). Denied on `.Server` hooks.
+    /// in FIFO order (each carrying `action_mask`, `0` for char and scroll) and returns the count
+    /// written (`0` outside `HOOK_INPUT`). Denied on `.Server` hooks.
     fn raw_events(mut out: [RawInputEvent]) -> u32
     /// Returns the active normalized `DebugKeyEvent` during `HOOK_DEBUG_KEY` (`F3+<key>`),
     /// or `.None` outside `HOOK_DEBUG_KEY` and on dedicated servers.

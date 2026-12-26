@@ -78,6 +78,7 @@ import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MenuAccess;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
@@ -2004,12 +2005,54 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             case 6 -> opts.keySprint;
             case 7 -> opts.keyAttack;
             case 8 -> opts.keyUse;
-            case 9, 10, 11, 12, 13, 14, 15, 16, 17 -> opts.keyHotbarSlots[action - 9];
+            case 9, 10, 11, 12, 13, 14, 15, 16, 17 ->
+                opts.keyHotbarSlots != null && action - 9 < opts.keyHotbarSlots.length
+                    ? opts.keyHotbarSlots[action - 9]
+                    : null;
             case 18 -> opts.keyDrop;
             case 19 -> opts.keySwapOffhand;
             case 20 -> opts.keyInventory;
             default -> null;
         };
+    }
+
+    /**
+     * Returns the bitmask of canonical {@code ACTION_*} bindings matching {@code event} (by SDL3
+     * scancode via {@link KeyMapping#matches(KeyEvent)}, including unmapped scancodes and OR-ing
+     * every matching action).
+     */
+    static int actionMaskForKey(Options opts, KeyEvent event) {
+        if (opts == null || event == null) {
+            return 0;
+        }
+        int mask = 0;
+        for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
+            KeyMapping km = actionKeyMapping(opts, i);
+            if (km != null && km.matches(event)) {
+                mask |= (1 << i);
+            }
+        }
+        return mask & HostAbi.ACTION_VALID_MASK;
+    }
+
+    /**
+     * Returns the bitmask of canonical {@code ACTION_*} bindings matching {@code info} (by SDL3
+     * mouse button via {@link KeyMapping#matchesMouse(MouseButtonEvent)}, OR-ing every matching
+     * action).
+     */
+    static int actionMaskForMouse(Options opts, MouseButtonInfo info) {
+        if (opts == null || info == null) {
+            return 0;
+        }
+        MouseButtonEvent event = new MouseButtonEvent(0.0, 0.0, info);
+        int mask = 0;
+        for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
+            KeyMapping km = actionKeyMapping(opts, i);
+            if (km != null && km.matchesMouse(event)) {
+                mask |= (1 << i);
+            }
+        }
+        return mask & HostAbi.ACTION_VALID_MASK;
     }
 
     private InputConstants.Key resolveBoundKey(int action, KeyMapping km) {
@@ -11240,7 +11283,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             && Mc264ContainerScreen.isTextFocusStale(ad.client)) {
             ad.syncMenuMirror(ad.client);
         }
-        boolean cancelled = ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
+        Minecraft keyMc = ad.client;
+        int actionMask = keyMc != null ? actionMaskForKey(keyMc.options, event) : 0;
+        int packedAction = InputDpiNormalizer.packInputEventAction(wireAction, actionMask);
+        boolean cancelled = ad.dispatchInput(HostAbi.EV_KEY, mods, key, packedAction, event.key());
         // Keep F2/F3/F11 working while MarrowScreen absorbs gameplay keys; swallow the key if it
         // just closed the Marrow screen (so Esc does not open the pause menu) or before attach.
         return cancelled || (wasMarrow && (!ad.marrowScreenOpen || ad.isVanillaScreenAbsent()));
@@ -11288,7 +11334,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncWindowFocus(ad.client);
             smCancelled = Mc264ContainerScreen.onMarrowScreenButton(ad, ad.client, button, mods, action == InputConstants.PRESS);
         }
-        boolean cancelled = smCancelled || ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, btn);
+        boolean cancelled = smCancelled;
+        if (!cancelled) {
+            Minecraft btnMc = ad.client;
+            int wireAction = action == InputConstants.PRESS
+                ? InputDpiNormalizer.KEY_ACTION_PRESS
+                : InputDpiNormalizer.KEY_ACTION_RELEASE;
+            int actionMask = btnMc != null ? actionMaskForMouse(btnMc.options, info) : 0;
+            int packedAction = InputDpiNormalizer.packInputEventAction(wireAction, actionMask);
+            cancelled = ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, packedAction, btn);
+        }
         boolean consume = cancelled || wasMarrow || ad.isMarrowScreenActive()
             || ad.isDrawerCursorActive(ad.client)
             || (wasDrawer && action == InputConstants.PRESS && !ad.isScreenOpen(ad.client));

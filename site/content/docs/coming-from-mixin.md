@@ -12,7 +12,7 @@ Mixin lets any mod rewrite any Minecraft method at launch. That power comes with
 | In Mixin | In Marrow | Key difference |
 |---|---|---|
 | @Mixin + @Inject | 55 typed engine hooks (`hooks: [...]`) | Shared contract across all mods; `0.3 ns` skip when unused. |
-| @Inject(..., cancellable = true) | `marrow.Core.cancel_event()` on vetoable hooks | Supported on `BlockPlace`, `BlockBreak`, `BlockInteract`, `CommandExec`, `ClientCommand`, and `ScreenMouse`. |
+| @Inject(..., cancellable = true) | `marrow.Core.cancel_event()` on vetoable hooks | Supported on `Input`, `BlockPlace`, `BlockBreak`, `BlockInteract`, `CommandExec`, `ClientCommand`, and `ScreenMouse`. |
 | @Redirect / @ModifyVariable | Typed overrides & runtime config | Use `Gpu.set_fov`, `Gpu.set_camera`, `WorldWrite.player_set_move`, or `fog.rgba`. |
 | @Accessor / @Invoker | `needs { ... }` + `caps: [...]` | Explicit, audited access through the 17 SDK v3 services (733 opcodes). |
 | refmap.json | None | Mods never name an obfuscated or Mojang-mapped JVM class. |
@@ -27,7 +27,7 @@ Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame
 | Category | Manifest hook variants (marrow.blood) | Live host status |
 |---|---|---|
 | Lifecycle & ticks | `.Init`, `.Shutdown`, `.ClientTick`, `.ServerTick`, `.PlayerJoin`, `.PlayerLeave` | All 6 dispatched |
-| Frame & rendering | `.FrameBegin`, `.WorldPost`, `.Hud2d`, `.FrameEnd`, `.Input`, `.Resize`, `.WorldRenderInstanced` | All 7 dispatched |
+| Frame & rendering | `.FrameBegin`, `.WorldPost`, `.Hud2d`, `.FrameEnd`, `.Input`, `.Resize`, `.WorldRenderInstanced` | All 7 dispatched (cancelling `.Input` keeps the press from vanilla Minecraft, while `Input.action_raw_down` still sees the physical hold in-world with no screen open) |
 | Shader passes | `.WorldShadow`, `.WorldGbuffer`, `.WorldDeferred`, `.WorldTranslucent` | All 4 `SimHost`-only today |
 | World & blocks | `.RegisterContent`, `.BlockPlace`, `.BlockBreak`, `.BlockInteract`, `.ChunkLoad`, `.ChunkUnload`, `.WorldLoad`, `.WorldSave` | `.BlockPlace` (Marrow and vanilla `BlockItem.place`, post-`setPlacedBy`; for Marrow blocks also `/setblock`, `/fill`, `/clone`, structures, pistons, and `WorldWrite.set_block`), `.BlockBreak`, `.BlockInteract`, `.ChunkLoad`, `.ChunkUnload`, `.WorldLoad`, `.WorldSave` dispatched; `.RegisterContent` is `SimHost`-only today |
 | Worldgen & portals | `.ChunkGen`, `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, `.ChunkDecorate`, `.PortalIgnite` | `.ChunkGen` and `.ChunkDecorate` dispatched; `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, `.PortalIgnite` are `SimHost`-only today |

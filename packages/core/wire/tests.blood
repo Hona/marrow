@@ -1622,6 +1622,51 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     assert java_src.contains("public static final int EV_ACTION_STATE = 24;")
     assert java_src.contains("public static final int CMD_INPUT_WRITE = 40;")
     assert java_src.contains("case 40: return CMD_INPUT_WRITE_BYTES;")
+    assert blood_src.contains("pub const EV_INPUT_ACTION_CODE_MASK: u32 = 0x3u32")
+    assert blood_src.contains("pub const EV_INPUT_ACTION_MASK_SHIFT: u32 = 2u32")
+    assert java_src.contains("public static final int EV_INPUT_ACTION_CODE_MASK = 3;")
+    assert java_src.contains("public static final int EV_INPUT_ACTION_MASK_SHIFT = 2;")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_test_input_event_b_zero_alloc() -> bool {
+    if EV_INPUT_ACTION_CODE_MASK != 3u32 || EV_INPUT_ACTION_MASK_SHIFT != 2u32 { return false }
+    if ACTION_COUNT > 32u32 - EV_INPUT_ACTION_MASK_SHIFT { return false }
+    // Zero mask preserves legacy plain action values 0, 1, 2.
+    if pack_input_event_b(0u32, 0u32) != 0i32 { return false }
+    if pack_input_event_b(1u32, 0u32) != 1i32 { return false }
+    if pack_input_event_b(2u32, 0u32) != 2i32 { return false }
+    let masks: [u32; 5] = [
+        0u32,
+        1u32 << 0u32,
+        1u32 << 7u32,
+        (1u32 << 0u32) | (1u32 << 7u32) | (1u32 << 20u32),
+        ACTION_VALID_MASK,
+    ]
+    let act: u32 = 0u32
+    while act <= 2u32 {
+        let mi: u64 = 0u64
+        while mi < 5u64 {
+            let b: i32 = pack_input_event_b(act, masks[mi])
+            if unpack_input_event_action(b) != act { return false }
+            if unpack_input_event_action_mask(b) != masks[mi] { return false }
+            mi += 1u64
+        }
+        act += 1u32
+    }
+    // Out-of-range bits above ACTION_VALID_MASK and above 2-bit action code are stripped.
+    let dirty: i32 = pack_input_event_b(0xFFu32, 0xFFFF_FFFFu32)
+    if unpack_input_event_action(dirty) != 3u32 { return false }
+    if unpack_input_event_action_mask(dirty) != ACTION_VALID_MASK { return false }
+    // Negative i32 (bit 31 set) unpacks as unsigned without sign-extending into ACTION_VALID_MASK.
+    if unpack_input_event_action(-4i32) != 0u32 { return false }
+    if unpack_input_event_action_mask(-4i32) != ACTION_VALID_MASK { return false }
+    true
+}
+
+test "EV_KEY and EV_MOUSE_BTN pack_input_event_b roundtrips zero-alloc and preserves ABI_SCHEMA_HASH" {
+    assert wire_test_input_event_b_zero_alloc()
+    assert compute_abi_schema_hash(canonical_abi_schema()) == ABI_SCHEMA_HASH
 }
 
 test "CMD_ACT is a server command that preserves ABI_SCHEMA_HASH" {

@@ -3394,7 +3394,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, Option<RawInputEvent>>(s, |mut st: SimState| -> Option<RawInputEvent> {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 { return .None }
             let n: u64 = st.keybinds.raw_events.len()
-            if n == 0u64 { .None } else { .Some(st.keybinds.raw_events[n - 1u64]) }
+            if n == 0u64 { .None } else { .Some(raw_input_event_normalize(st.keybinds.raw_events[n - 1u64])) }
         })
     }
     fn raw_events(mut out: [RawInputEvent]) -> u32 {
@@ -3407,7 +3407,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let n: u64 = if cap < total { cap } else { total }
             let i: u64 = 0u64
             while i < n {
-                res.push(st.keybinds.raw_events[i])
+                res.push(raw_input_event_normalize(st.keybinds.raw_events[i]))
                 i += 1u64
             }
             res
