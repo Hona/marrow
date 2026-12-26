@@ -58,6 +58,7 @@ import net.minecraft.core.particles.ParticleType;
 import net.minecraft.core.particles.SimpleParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -2202,7 +2203,174 @@ public final class Mc264RegistrySwapTest {
             assertExactVanillaSizes(vBlocks, vItems, vEntities, vSounds, vTabs, vRenderers, vStates, vDci, vByBlock,
                 "after rejected revertAndUnfreeze calls");
 
+            // 15. MEXT/MVBL vanilla block light overrides: apply, per-state restore, remote-vanilla
+            //     suppression, pack swap, higher-value-wins merge, rollback, and canonical hash.
+            testVanillaBlockLightLifecycle(adapter, runtime);
+
             return checks;
+        }
+
+        private static byte[] buildMvblOnlyMcnt(String[] ids, int[] lights) {
+            ByteArrayOutputStream pool = new ByteArrayOutputStream();
+            int n = ids.length;
+            int[] offs = new int[n];
+            int[] lens = new int[n];
+            long[] hashes = new long[n];
+            Integer[] order = new Integer[n];
+            for (int i = 0; i < n; i++) {
+                byte[] b = ids[i].getBytes(StandardCharsets.UTF_8);
+                offs[i] = pool.size();
+                lens[i] = b.length;
+                pool.writeBytes(b);
+                hashes[i] = Xxh64.hash(ids[i]);
+                order[i] = Integer.valueOf(i);
+            }
+            java.util.Arrays.sort(order, (a, b) -> Long.compareUnsigned(hashes[a.intValue()], hashes[b.intValue()]));
+            byte[] poolBytes = pool.toByteArray();
+            int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+            int mvblOff = (poolOff + poolBytes.length + 7) & ~7;
+            int mvblLen = 16 + n * com.marrow.hostcore.McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT;
+            int mextOff = (mvblOff + mvblLen + 7) & ~7;
+            int total = mextOff + com.marrow.hostcore.McntExtDir.MEXT_HEADER_BYTES
+                + com.marrow.hostcore.McntExtDir.MEXT_ENTRY_BYTES;
+            byte[] raw = new byte[total];
+            ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(0, ItemDef88.MCNT_MAGIC);
+            bb.putInt(4, ItemDef88.MCNT_VERSION);
+            bb.putInt(8, 1 | com.marrow.hostcore.McntExtDir.MCNT_FLAG_EXT_DIR);
+            bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+            bb.putLong(16, total);
+            bb.putInt(24, poolOff);
+            bb.putInt(28, poolBytes.length);
+            System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+            bb.putInt(com.marrow.hostcore.McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mextOff);
+            bb.putInt(mvblOff, com.marrow.hostcore.McntExtDir.MVBL_MAGIC);
+            bb.putInt(mvblOff + 4, n);
+            bb.putInt(mvblOff + 8, com.marrow.hostcore.McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT);
+            bb.putInt(mvblOff + 12, com.marrow.hostcore.McntExtDir.MVBL_VERSION);
+            for (int i = 0; i < n; i++) {
+                int s = order[i].intValue();
+                int at = mvblOff + 16 + i * com.marrow.hostcore.McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT;
+                bb.putLong(at, hashes[s]);
+                bb.putInt(at + 8, offs[s]);
+                bb.putInt(at + 12, lens[s]);
+                raw[at + 16] = (byte) lights[s];
+            }
+            bb.putInt(mextOff, com.marrow.hostcore.McntExtDir.MEXT_MAGIC);
+            bb.putShort(mextOff + 4, (short) com.marrow.hostcore.McntExtDir.MEXT_VERSION);
+            bb.putShort(mextOff + 6, (short) 1);
+            bb.putInt(mextOff + 16, com.marrow.hostcore.McntExtDir.MVBL_MAGIC);
+            bb.putInt(mextOff + 20, mvblOff);
+            bb.putInt(mextOff + 24, mvblLen);
+            bb.putShort(mextOff + 28, (short) com.marrow.hostcore.McntExtDir.MVBL_VERSION);
+            return raw;
+        }
+
+        private static void testVanillaBlockLightLifecycle(Mc264Adapter adapter, HostCoreRuntime runtime) {
+            check(Mc264VanillaBlockLight.isInstrumented(),
+                "i1071 BlockStateBase carries MarrowBlockStateLightAccess under -javaagent");
+            BlockState tfState = Blocks.TORCHFLOWER.defaultBlockState();
+            BlockState airState = Blocks.AIR.defaultBlockState();
+            BlockState lampOff = Blocks.REDSTONE_LAMP.defaultBlockState()
+                .setValue(BlockStateProperties.LIT, Boolean.FALSE);
+            BlockState lampOn = Blocks.REDSTONE_LAMP.defaultBlockState()
+                .setValue(BlockStateProperties.LIT, Boolean.TRUE);
+            int origTf = tfState.getLightEmission();
+            int origAir = airState.getLightEmission();
+            int origLampOff = lampOff.getLightEmission();
+            int origLampOn = lampOn.getLightEmission();
+            check(origTf == 0 && origAir == 0 && origLampOff == 0 && origLampOn == 15,
+                "i1071 vanilla baseline light levels (tf=0, air=0, lamp=0/15)");
+
+            try {
+                byte[] mcntA = buildMvblOnlyMcnt(
+                    new String[] { "minecraft:torchflower", "minecraft:redstone_lamp", "minecraft:no_such_block_1071" },
+                    new int[] { 10, 7, 14 });
+                byte[] mcntB = buildMvblOnlyMcnt(
+                    new String[] { "minecraft:torchflower" },
+                    new int[] { 4 });
+                byte[] mcntC = buildMvblOnlyMcnt(
+                    new String[] { "minecraft:torchflower" },
+                    new int[] { 12 });
+
+                long hEmpty = Mc264RegistrySwap.computeCanonicalContentHash(List.of(), null);
+                long hA = Mc264RegistrySwap.computeCanonicalContentHash(List.of(), mcntA);
+                long hB = Mc264RegistrySwap.computeCanonicalContentHash(List.of(), mcntB);
+                check(hEmpty == 0L && hA != 0L && hB != 0L && hA != hB,
+                    "i1071 canonical_content_hash distinguishes MVBL-only MCNT payloads");
+
+                // Apply pack A via fullRebuild.
+                runtime.loadContentDefs(mcntA);
+                Mc264RegistrySwap.FullRebuildResult resA = Mc264ClientRegistrySwap.fullRebuild(adapter);
+                check(resA.registeredCount() == 0 && resA.registryIdDigest() == 0L,
+                    "i1071 MVBL-only fullRebuild adds zero registry IDs");
+                check(tfState.getLightEmission() == 10, "i1071 torchflower light == 10");
+                check(lampOff.getLightEmission() == 7 && lampOn.getLightEmission() == 7,
+                    "i1071 all redstone_lamp states overridden to 7");
+                check(airState.getLightEmission() == 0,
+                    "i1071 unknown minecraft: ID does not mutate DefaultedRegistry AIR");
+                check(Mc264VanillaBlockLight.activeOverrides().equals(
+                        Map.of("minecraft:torchflower", 10, "minecraft:redstone_lamp", 7)),
+                    "i1071 activeOverrides records only known vanilla blocks");
+
+                // Suppress for remote vanilla server: restores exact per-state originals and survives fullRebuild.
+                check(Mc264VanillaBlockLight.suppressForRemoteVanilla(), "i1071 suppressForRemoteVanilla changed");
+                check(tfState.getLightEmission() == origTf
+                        && lampOff.getLightEmission() == origLampOff
+                        && lampOn.getLightEmission() == origLampOn,
+                    "i1071 suppress restores exact per-state vanilla light");
+                check(Mc264VanillaBlockLight.modifiedStateCount() == 0, "i1071 zero modified states while suppressed");
+                Mc264ClientRegistrySwap.fullRebuild(adapter);
+                check(tfState.getLightEmission() == origTf && lampOn.getLightEmission() == origLampOn,
+                    "i1071 fullRebuild keeps vanilla light while suppressed for remote vanilla server");
+
+                // Clearing suppression (disconnect from vanilla / same-pack Marrow join) re-applies local overrides.
+                Mc264VanillaBlockLight.clearRemoteVanillaSuppression(
+                    runtime.vanillaBlockLightDefs(), runtime.diagnostics());
+                check(tfState.getLightEmission() == 10 && lampOff.getLightEmission() == 7,
+                    "i1071 clearRemoteVanillaSuppression re-applies overrides");
+
+                // Swap to pack B (torchflower=4, redstone_lamp removed).
+                runtime.loadContentDefs(mcntB);
+                Mc264ClientRegistrySwap.fullRebuild(adapter);
+                check(tfState.getLightEmission() == 4, "i1071 pack swap updates torchflower to 4");
+                check(lampOff.getLightEmission() == origLampOff && lampOn.getLightEmission() == origLampOn,
+                    "i1071 pack swap restores removed redstone_lamp per-state originals");
+
+                // Higher-value-wins merge when combining pack B (4) and pack C (12), then B (4) again.
+                runtime.mergeExtBlockDefs(com.marrow.hostcore.McntExtDir.parse(mcntC));
+                runtime.mergeExtBlockDefs(com.marrow.hostcore.McntExtDir.parse(mcntB));
+                Mc264ClientRegistrySwap.fullRebuild(adapter);
+                check(tfState.getLightEmission() == 12, "i1071 merged MVBL keeps higher value 12");
+
+                // Rollback during failed fullRebuild restores original vanilla values.
+                boolean threw = false;
+                try {
+                    Mc264RegistrySwap.fullRebuild(adapter, () -> {
+                        throw new IllegalStateException("synthetic MVBL rollback");
+                    });
+                } catch (IllegalStateException expected) {
+                    threw = true;
+                }
+                check(threw, "i1071 failed fullRebuild propagates");
+                check(tfState.getLightEmission() == origTf && Mc264VanillaBlockLight.modifiedStateCount() == 0,
+                    "i1071 failed fullRebuild rollback restores vanilla light");
+
+                // Re-apply, then clearContentDefs + fullRebuild (disconnect / unload to vanilla).
+                Mc264ClientRegistrySwap.fullRebuild(adapter);
+                check(tfState.getLightEmission() == 12, "i1071 re-applied before clear");
+                runtime.clearContentDefs();
+                Mc264ClientRegistrySwap.fullRebuild(adapter);
+                check(tfState.getLightEmission() == origTf
+                        && lampOff.getLightEmission() == origLampOff
+                        && lampOn.getLightEmission() == origLampOn
+                        && Mc264VanillaBlockLight.modifiedStateCount() == 0
+                        && Mc264VanillaBlockLight.activeOverrides().isEmpty(),
+                    "i1071 clearContentDefs + fullRebuild restores all vanilla lights");
+            } finally {
+                runtime.clearContentDefs();
+                Mc264VanillaBlockLight.reset();
+            }
         }
 
         private static void testFullClasspathVerify() throws IOException {
@@ -2213,7 +2381,8 @@ public final class Mc264RegistrySwapTest {
                 Mc264Hooks.CLS_ID_MAPPER,
                 Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS,
                 Mc264Hooks.CLS_STAT_TYPE,
-                Mc264Hooks.CLS_CREATIVE_MODE_TABS
+                Mc264Hooks.CLS_CREATIVE_MODE_TABS,
+                Mc264Hooks.CLS_BLOCK_STATE_BASE
             );
             for (String internal : common) {
                 byte[] raw = readResource(cl, internal + ".class");

@@ -70,6 +70,12 @@ pack.add_block_spec("ember", "oak_slab", slab_def().with_base(.Slab).sound(.Wood
 let _ = pack.set_block_sound("ember", "pedestal", .Deepslate)
 ```
 
+To change the emitted light level (`0..=15`) of a vanilla block without adding a new block, call `set_vanilla_block_light` with a lowercase `minecraft:<path>` ID (stored in the optional `MEXT`/`MVBL` v1 sub-table, up to `1024` blocks per pack). It returns `false` on invalid IDs, values above `15`, or a full table. When two mods set the same block, the higher value wins, and both `marrow fuse` and `marrow doctor` report the overlap. The host applies the override before the first world loads, syncs it with server `MCNT` content, keeps remote vanilla servers untouched, and restores the original per-state light levels on pack swap, disconnect, or unload:
+
+```blood
+let _ = pack.set_vanilla_block_light("minecraft:torchflower", 10)
+```
+
 :::details Show manifest, package.blood, model, blockstate & lang JSON
 ```text title="ember/marrow.blood, package.blood & assets/ember/ JSON files"
 // ember/marrow.blood

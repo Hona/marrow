@@ -633,6 +633,7 @@ public final class Mc264RegistrySwap {
                 .marrow$truncate(snap.dataComponentInitializerCount()));
         rollbackRegistryToVanilla(primary, BuiltInRegistries.ENTITY_TYPE, snap.entityType());
         runRollbackStep(primary, Mc264FlowerPots::revertToVanilla);
+        runRollbackStep(primary, Mc264VanillaBlockLight::revertToVanilla);
         rollbackRegistryToVanilla(primary, BuiltInRegistries.POTION, snap.potion());
         rollbackRegistryToVanilla(primary, BuiltInRegistries.MOB_EFFECT, snap.mobEffect());
         rollbackRegistryToVanilla(primary, BuiltInRegistries.SOUND_EVENT, snap.soundEvent());
@@ -686,6 +687,7 @@ public final class Mc264RegistrySwap {
         revertAndUnfreeze(BuiltInRegistries.ITEM, snap.item());
         revertAndUnfreeze(BuiltInRegistries.ENTITY_TYPE, snap.entityType());
         Mc264FlowerPots.revertToVanilla();
+        Mc264VanillaBlockLight.revertToVanilla();
         revertAndUnfreeze(BuiltInRegistries.POTION, snap.potion());
         revertAndUnfreeze(BuiltInRegistries.MOB_EFFECT, snap.mobEffect());
         revertAndUnfreeze(BuiltInRegistries.SOUND_EVENT, snap.soundEvent());

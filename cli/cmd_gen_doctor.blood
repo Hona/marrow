@@ -1033,6 +1033,134 @@ priv fn doctor_print_usage() needs { std.sys.Stdio } {
     out_line("  -h, --help        show this help message")
 }
 
+priv const DOCTOR_MAX_CLOT_FILES: u64 = 1024u64
+priv const DOCTOR_MAX_CLOT_BYTES: u64 = 134_217_728u64
+
+priv fn doctor_extract_clot_mcnt(raw: [u8]) -> Option<Vec<u8>> {
+    let min_hdr: u64 = pack.HEADER_BYTES + pack.DIR_BYTES
+    if raw.len() < min_hdr {
+        return .None
+    }
+    if pack.verify_header(raw) is .Err { .. } {
+        return .None
+    }
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    if content.ContentPackView.open(s10) is .Ok { .. } {
+        return .Some(fuse_clone_slice(s10))
+    }
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    if lookup_bin_subtable(s5, content.CONTENT_MAGIC) is .Some((off, len)) {
+        let sub: [u8] = s5[off..off + len]
+        if content.ContentPackView.open(sub) is .Ok { .. } {
+            return .Some(fuse_clone_slice(sub))
+        }
+    }
+    .None
+}
+
+priv fn doctor_collect_dir_clots(dir: str, prefix: str, mut paths: Vec<str>, mut labels: Vec<str>) needs { std.sys.Fs } {
+    if !fs_is_dir(dir) {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(dir)
+    let names: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if nm.ends_with(".clot") {
+            names.push(move nm)
+        }
+        i += 1u64
+    }
+    if names.len() > 1u64 {
+        names.sort()
+    }
+    let ni: u64 = 0u64
+    while ni < names.len() && paths.len() < DOCTOR_MAX_CLOT_FILES {
+        let full: str = pjoin(dir, names[ni])
+        if !fs_is_dir(full) {
+            paths.push(move full)
+            labels.push("${prefix}${names[ni]}")
+        }
+        ni += 1u64
+    }
+}
+
+/// Inspects installed `.clot` packs under `game_dir` for overlapping `MEXT`/`MVBL` vanilla block
+/// light overrides (higher value wins).
+priv fn doctor_check_vanilla_block_light(game_dir: str) -> DoctorCheck needs { std.sys.Fs } {
+    let paths: Vec<str> = Vec.new<str>()
+    let labels: Vec<str> = Vec.new<str>()
+    let marrow_sub: str = pjoin(game_dir, ".marrow")
+    doctor_collect_dir_clots(pjoin(game_dir, "mods"), "mods/", mut paths, mut labels)
+    doctor_collect_dir_clots(pjoin(marrow_sub, "mods"), ".marrow/mods/", mut paths, mut labels)
+    doctor_collect_dir_clots(pjoin(pjoin(game_dir, "marrow"), "mods"), "marrow/mods/", mut paths, mut labels)
+    if paths.len() == 0u64 {
+        let p0: str = pjoin(game_dir, "pack.clot")
+        let p1: str = pjoin(marrow_sub, "pack.clot")
+        if fs_exists(p0) && !fs_is_dir(p0) {
+            paths.push(move p0)
+            labels.push("pack.clot")
+        } else if fs_exists(p1) && !fs_is_dir(p1) {
+            paths.push(move p1)
+            labels.push(".marrow/pack.clot")
+        }
+    }
+    let mcnt_labels: Vec<str> = Vec.new<str>()
+    let mcnts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let override_count: u64 = 0u64
+    let skipped_large: u64 = 0u64
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let sz: u64 = fs_file_size(paths[i])
+        if sz > DOCTOR_MAX_CLOT_BYTES {
+            skipped_large += 1u64
+        } else if fs_read_bytes(paths[i]) is .Some(raw) {
+            if doctor_extract_clot_mcnt(raw.view_of()) is .Some(mcnt) {
+                if content.ContentPackView.open_fast(mcnt.view_of()) is .Ok { value: v } {
+                    let cnt: u64 = v.vanilla_block_light_count().to_u64()
+                    if cnt > 0u64 {
+                        override_count += cnt
+                        mcnt_labels.push(labels[i].clone())
+                        mcnts.push(move mcnt)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let overlaps: Vec<str> = collect_vanilla_block_light_overlaps(mcnt_labels.view_of(), mcnts.view_of())
+    if overlaps.len() > 0u64 {
+        let det: std.bytes.Bytes = std.bytes.Bytes.new()
+        det.push_u64(overlaps.len())
+        det.push_str(" overlap(s): ")
+        let show: u64 = if overlaps.len() > 8u64 { 8u64 } else { overlaps.len() }
+        let oi: u64 = 0u64
+        while oi < show {
+            if oi > 0u64 { det.push_str("; ") }
+            det.push_str(overlaps[oi])
+            oi += 1u64
+        }
+        if overlaps.len() > show {
+            det.push_str("; +")
+            det.push_u64(overlaps.len() - show)
+            det.push_str(" more")
+        }
+        return DoctorCheck {
+            name: "vanilla_light"
+            status: "warn"
+            detail: bytes_to_str_lossy(det)
+            fix: "higher light value wins automatically; remove or align duplicate set_vanilla_block_light entries if unintended"
+        }
+    }
+    let suffix: str = if skipped_large > 0u64 { ", ${skipped_large} oversized skipped" } else { "" }
+    DoctorCheck {
+        name: "vanilla_light"
+        status: "ok"
+        detail: "0 overlaps across ${paths.len()} .clot file(s) (${override_count} override(s)${suffix})"
+        fix: ""
+    }
+}
 priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -1245,6 +1373,9 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
             fix: "close Minecraft and remove retired bmod_*${ext} files in ${dev_dir}"
         })
     }
+
+    // 5b. overlapping MEXT/MVBL vanilla block light overrides across installed .clot packs
+    push_doctor_check(mut checks, doctor_check_vanilla_block_light(game_dir))
 
     // 6. control.json reachability (never echo bearer token)
     let ctrl_path: str = control_json_path(game_dir)
@@ -1851,6 +1982,7 @@ test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
         assert js.contains("\"name\":\"bridge_jar\"")
         assert !js.contains("\"name\":\"mvmap\"")
         assert js.contains("\"name\":\"sdk\"")
+        assert js.contains("\"name\":\"vanilla_light\"")
         assert js.contains("\"name\":\"control_json\"")
         assert js.contains("marrow-agent-core.jar")
         assert js.contains("marrow-bridge-core.jar")
@@ -1868,6 +2000,100 @@ test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
     }
 }
 
+
+test "cli_fuse_and_doctor_vanilla_block_light_overlap_1071" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = temp_stage_dir("mvbl-1071", std.sys.Clock.now())
+        fs_remove_tree_quiet(base)
+        let cleanup: str = base.clone()
+        defer fs_remove_tree_quiet(cleanup)
+
+        let cp1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        assert cp1.set_vanilla_block_light("minecraft:torchflower", 6u8)
+        assert cp1.set_vanilla_block_light("minecraft:potted_torchflower", 10u8)
+        let .Ok { value: mcnt1 } = content.ContentPackBuilder.finish_checked(move cp1) else { assert false; return }
+        assert fuse_mcnt_total_records(mcnt1.view_of()) == 2u64
+
+        let cp2: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        assert cp2.set_vanilla_block_light("minecraft:torchflower", 10u8)
+        assert cp2.set_vanilla_block_light("minecraft:potted_torchflower", 10u8)
+        assert cp2.set_vanilla_block_light("minecraft:glow_lichen", 12u8)
+        let .Ok { value: mcnt2 } = content.ContentPackBuilder.finish_checked(move cp2) else { assert false; return }
+
+        let topo: [u16; 1] = [0u16]
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _: u32 = cb1.add_mod("glow_a", "0.1.0", 2u8, 0u64, 0u64)
+        cb1.set_topo_order(topo)
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 2u32, mcnt1.view_of())
+        let clot1_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb1)
+
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _: u32 = cb2.add_mod("glow_b", "0.1.0", 2u8, 0u64, 0u64)
+        cb2.set_topo_order(topo)
+        cb2.set_section_bytes(pack.SECT_CONTENT_DEFS, 3u32, mcnt2.view_of())
+        let clot2_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb2)
+
+        // 1. marrow fuse merges MVBL-only packs with higher value winning and emits overlap warnings.
+        let mod_dir: str = pjoin(base, "glow_a")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"glow_a\"\n    version: \"0.1.0\"\n    mc: [\"26.4.1\"]\n    side: .Both\n    caps: []\n    hooks: []\n}\n",
+        )
+        let c1_path: str = pjoin(base, "glow_a.clot")
+        let c2_path: str = pjoin(base, "glow_b.clot")
+        assert fs_write_bytes(c1_path, clot1_bytes.view_of())
+        assert fs_write_bytes(c2_path, clot2_bytes.view_of())
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.auto_clots.push(c1_path)
+        extra.merge_clots.push(c2_path)
+        let run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mod_dir, "", "26.4.1", false, false, extra, Vec.new<str>(),
+        )
+        assert run.summary.err.len() == 0u64
+        assert inspect_clot_metrics(run.summary.image.view_of()).mcnt == 3u64
+        let s10: [u8] = pack.section_slice(run.summary.image.view_of(), pack.SECT_CONTENT_DEFS)
+        let .Ok { value: mv } = content.ContentPackView.open(s10) else { assert false; return }
+        assert mv.vanilla_block_light_count() == 3u32
+        assert mv.vanilla_block_light_for(s10, content.id_hash_full("minecraft:torchflower")) == .Some(10u8)
+        assert mv.vanilla_block_light_for(s10, content.id_hash_full("minecraft:potted_torchflower")) == .Some(10u8)
+        assert mv.vanilla_block_light_for(s10, content.id_hash_full("minecraft:glow_lichen")) == .Some(12u8)
+        let saw_tf: bool = false
+        let saw_ptf: bool = false
+        let wi: u64 = 0u64
+        while wi < run.warnings.len() {
+            if run.warnings[wi].contains("minecraft:torchflower") && run.warnings[wi].contains("using 10, higher value wins") {
+                saw_tf = true
+            }
+            if run.warnings[wi].contains("minecraft:potted_torchflower") && run.warnings[wi].contains("using 10, matching values") {
+                saw_ptf = true
+            }
+            assert !run.warnings[wi].contains("minecraft:glow_lichen")
+            wi += 1u64
+        }
+        assert saw_tf && saw_ptf
+
+        // 2. marrow doctor reports ok for single/fused pack, and warn for overlapping mods/*.clot.
+        let gd_ok: str = pjoin(base, "gd_ok")
+        assert fs_mkdir_all(gd_ok)
+        assert fs_write_bytes(pjoin(gd_ok, "pack.clot"), run.summary.image.view_of())
+        let chk_ok: DoctorCheck = doctor_check_vanilla_block_light(gd_ok)
+        assert chk_ok.name == "vanilla_light" && chk_ok.status == "ok"
+        assert chk_ok.detail.contains("0 overlaps across 1 .clot file(s) (3 override(s))")
+
+        let gd_warn: str = pjoin(base, "gd_warn")
+        let mods_sub: str = pjoin(gd_warn, "mods")
+        assert fs_mkdir_all(mods_sub)
+        assert fs_write_bytes(pjoin(mods_sub, "glow_a.clot"), clot1_bytes.view_of())
+        assert fs_write_bytes(pjoin(mods_sub, "glow_b.clot"), clot2_bytes.view_of())
+        let chk_warn: DoctorCheck = doctor_check_vanilla_block_light(gd_warn)
+        assert chk_warn.name == "vanilla_light" && chk_warn.status == "warn"
+        assert chk_warn.detail.contains("2 overlap(s)")
+        assert chk_warn.detail.contains("minecraft:torchflower: mods/glow_a.clot=6, mods/glow_b.clot=10 (using 10, higher value wins)")
+        assert chk_warn.detail.contains("minecraft:potted_torchflower: mods/glow_a.clot=10, mods/glow_b.clot=10 (using 10, matching values)")
+    }
+}
 test "cmd_doctor_blood_version_support" {
     assert parse_blood_semver("blood 0.0.18") == .Some((0u32, 0u32, 18u32))
     assert parse_blood_semver("blood 0.0.19 (#dee9d7ba)") == .Some((0u32, 0u32, 19u32))

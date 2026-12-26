@@ -725,3 +725,161 @@ test "MEXT MPOT, MENX, BLOCK_BASE_FLOWER_POT, MFLX_INVERTED_FLOW, and MBX2 stick
     bad_pot.add_potion_simple("tc", "bad", "bad", "minecraft:speed", -2i32, 0u8)
     assert bad_pot.finish_checked() is .Err { .. }
 }
+
+test "mext_mvbl_vanilla_block_light_roundtrip_merge_and_validation" {
+    // 1. Validation rejects invalid IDs, non-minecraft namespaces, and light > 15.
+    let b_bad: ContentPackBuilder = ContentPackBuilder.new()
+    assert !b_bad.set_vanilla_block_light("minecraft:torchflower", 16u8)
+    assert !b_bad.set_vanilla_block_light("minecraft:torchflower", 255u8)
+    assert !b_bad.set_vanilla_block_light("ember:torchflower", 10u8)
+    assert !b_bad.set_vanilla_block_light("torchflower", 10u8)
+    assert !b_bad.set_vanilla_block_light("minecraft:", 10u8)
+    assert !b_bad.set_vanilla_block_light("", 10u8)
+    assert !b_bad.set_vanilla_block_light("minecraft:Torchflower", 10u8)
+    assert !b_bad.set_vanilla_block_light("minecraft:torch flower", 10u8)
+    assert !b_bad.set_vanilla_block_light("minecraft:a:b", 10u8)
+    assert !b_bad.set_vanilla_block_light("minecraft:torch\n", 10u8)
+    let long_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_ok.push_str("minecraft:")
+    while long_ok.len() < VANILLA_BLOCK_LIGHT_MAX_ID_BYTES {
+        long_ok.push_byte('a')
+    }
+    let long_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_bad.push_bytes(long_ok.view_of())
+    long_bad.push_byte('a')
+    assert is_valid_vanilla_block_id(long_ok.view_of())
+    assert !is_valid_vanilla_block_id(long_bad.view_of())
+    let long_bad_s: str = try { long_bad.to_str()? } catch { std.Malformed { .. } => "" }
+    assert !b_bad.set_vanilla_block_light(long_bad_s, 1u8)
+    // Rejected calls leave the builder empty (no MEXT emitted).
+    let raw_empty: Vec<u8> = ContentPackBuilder.finish(move b_bad)
+    assert (wire.get_u32_le(raw_empty.view_of(), 8u64) & CONTENT_FLAG_EXT_DIR) == 0u32
+
+    // 2. Round-trip, canonical sorting, 0..=15 endpoints, and same-builder overwrite.
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    assert b1.set_vanilla_block_light("minecraft:torchflower", 12u8)
+    assert b1.set_vanilla_block_light("minecraft:torchflower", 10u8)
+    assert b1.set_vanilla_block_light("minecraft:potted_torchflower", 0u8)
+    assert b1.set_vanilla_block_light("minecraft:jack_o_lantern", 15u8)
+    let .Ok { value: r1 } = ContentPackBuilder.finish_checked(move b1) else { assert false; return }
+
+    let b1_rev: ContentPackBuilder = ContentPackBuilder.new()
+    assert b1_rev.set_vanilla_block_light("minecraft:jack_o_lantern", 15u8)
+    assert b1_rev.set_vanilla_block_light("minecraft:potted_torchflower", 0u8)
+    assert b1_rev.set_vanilla_block_light("minecraft:torchflower", 10u8)
+    let .Ok { value: r1_rev } = ContentPackBuilder.finish_checked(move b1_rev) else { assert false; return }
+
+    let .Ok { value: v1 } = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.vanilla_block_light_count() == 3u32
+    assert v1.vanilla_block_light_for(r1.view_of(), id_hash_full("minecraft:torchflower")) == .Some(10u8)
+    assert v1.vanilla_block_light_for(r1.view_of(), id_hash_full("minecraft:potted_torchflower")) == .Some(0u8)
+    assert v1.vanilla_block_light_for(r1.view_of(), id_hash_full("minecraft:jack_o_lantern")) == .Some(15u8)
+    assert v1.vanilla_block_light_for(r1.view_of(), id_hash_full("minecraft:stone")) is .None
+    assert v1.vanilla_block_light_for(r1.view_of(), 0u64) is .None
+    assert v1.vanilla_block_light_at(r1.view_of(), 3u32) is .None
+    let prev_h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 3u32 {
+        let .Some(d) = v1.vanilla_block_light_at(r1.view_of(), i) else { assert false; return }
+        if i > 0u32 { assert d.block_hash > prev_h }
+        let .Ok { value: vr } = ContentPackView.open(r1_rev.view_of()) else { assert false; return }
+        let .Some(dr) = vr.vanilla_block_light_at(r1_rev.view_of(), i) else { assert false; return }
+        assert d.block_hash == dr.block_hash && d.light == dr.light
+        prev_h = d.block_hash
+        i += 1u32
+    }
+    assert r1 == r1_rev
+
+    // 3. Multi-pack merge: higher value wins in both strict and keep_first, regardless of order.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    assert b2.set_vanilla_block_light("minecraft:torchflower", 6u8)
+    assert b2.set_vanilla_block_light("minecraft:potted_torchflower", 8u8)
+    assert b2.set_vanilla_block_light("minecraft:glow_lichen", 11u8)
+    let .Ok { value: r2 } = ContentPackBuilder.finish_checked(move b2) else { assert false; return }
+
+    let .Ok { value: m_fwd } = merge_content_packs_keep_first([r1.clone(), r2.clone()]) else { assert false; return }
+    let .Ok { value: m_rev } = merge_content_packs_keep_first([r2.clone(), r1.clone()]) else { assert false; return }
+    let .Ok { value: m_str } = merge_content_packs_strict([r1.clone(), r2.clone()]) else { assert false; return }
+    assert m_fwd == m_rev
+    assert m_fwd == m_str
+    let .Ok { value: vm } = ContentPackView.open(m_fwd.view_of()) else { assert false; return }
+    assert vm.vanilla_block_light_count() == 4u32
+    assert vm.vanilla_block_light_for(m_fwd.view_of(), id_hash_full("minecraft:torchflower")) == .Some(10u8)
+    assert vm.vanilla_block_light_for(m_fwd.view_of(), id_hash_full("minecraft:potted_torchflower")) == .Some(8u8)
+    assert vm.vanilla_block_light_for(m_fwd.view_of(), id_hash_full("minecraft:jack_o_lantern")) == .Some(15u8)
+    assert vm.vanilla_block_light_for(m_fwd.view_of(), id_hash_full("minecraft:glow_lichen")) == .Some(11u8)
+
+    // 4. Corrupt wire rejection via open_fast.
+    let mext_off: u64 = wire.get_u32_le(r1.view_of(), MCNT_MEXT_DIR_EXT_OFF).to_u64()
+    assert wire.get_u32_le(r1.view_of(), mext_off + 16u64) == VANILLA_BLOCK_LIGHT_MAGIC
+    let mvbl_off: u64 = wire.get_u32_le(r1.view_of(), mext_off + 20u64).to_u64()
+    let rec0: u64 = mvbl_off + 16u64
+
+    let bad_light: Vec<u8> = r1.clone()
+    bad_light[rec0 + 16u64] = 16u8
+    assert ContentPackView.open_fast(bad_light.view_of()) is .Err(.MalformedPacket)
+
+    let bad_flags: Vec<u8> = r1.clone()
+    bad_flags[rec0 + 17u64] = 1u8
+    assert ContentPackView.open_fast(bad_flags.view_of()) is .Err(.MalformedPacket)
+
+    let bad_rsv0: Vec<u8> = r1.clone()
+    bad_rsv0[rec0 + 18u64] = 1u8
+    assert ContentPackView.open_fast(bad_rsv0.view_of()) is .Err(.MalformedPacket)
+
+    let bad_rsv1: Vec<u8> = r1.clone()
+    bad_rsv1[rec0 + 20u64] = 1u8
+    assert ContentPackView.open_fast(bad_rsv1.view_of()) is .Err(.MalformedPacket)
+
+    let bad_ver: Vec<u8> = r1.clone()
+    let bv_sl = bad_ver.items.slice_mut(0u64, bad_ver.len())
+    wire.put_u16_le(mut bv_sl, mext_off + 28u64, 2u16)
+    assert ContentPackView.open_fast(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_stride: Vec<u8> = r1.clone()
+    let bs_sl = bad_stride.items.slice_mut(0u64, bad_stride.len())
+    wire.put_u32_le(mut bs_sl, mvbl_off + 8u64, 16u32)
+    assert ContentPackView.open_fast(bad_stride.view_of()) is .Err(.BadStride)
+
+    let bad_hash: Vec<u8> = r1.clone()
+    let bh_sl = bad_hash.items.slice_mut(0u64, bad_hash.len())
+    wire.put_u64_le(mut bh_sl, rec0, 1u64)
+    assert ContentPackView.open_fast(bad_hash.view_of()) is .Err(.MalformedPacket)
+
+    let bad_order: Vec<u8> = r1.clone()
+    let k: u64 = 0u64
+    while k < 24u64 {
+        let tmp: u8 = bad_order[rec0 + k]
+        bad_order[rec0 + k] = bad_order[rec0 + 24u64 + k]
+        bad_order[rec0 + 24u64 + k] = tmp
+        k += 1u64
+    }
+    assert ContentPackView.open_fast(bad_order.view_of()) is .Err(.TableOutOfBounds)
+
+    // 5. 1024-entry cap in builder (updates allowed at cap) and across merge.
+    let b_cap: ContentPackBuilder = ContentPackBuilder.new()
+    let ci: u64 = 0u64
+    while ci < VANILLA_BLOCK_LIGHT_MAX_COUNT {
+        assert b_cap.set_vanilla_block_light("minecraft:blk_${ci}", (ci % 16u64).to_u8())
+        ci += 1u64
+    }
+    assert b_cap.set_vanilla_block_light("minecraft:blk_0", 14u8)
+    assert !b_cap.set_vanilla_block_light("minecraft:blk_overflow", 5u8)
+    let .Ok { value: r_cap } = ContentPackBuilder.finish_checked(move b_cap) else { assert false; return }
+    let .Ok { value: v_cap } = ContentPackView.open(r_cap.view_of()) else { assert false; return }
+    assert v_cap.vanilla_block_light_count() == 1024u32
+    assert v_cap.vanilla_block_light_for(r_cap.view_of(), id_hash_full("minecraft:blk_0")) == .Some(14u8)
+
+    let b_extra_dup: ContentPackBuilder = ContentPackBuilder.new()
+    assert b_extra_dup.set_vanilla_block_light("minecraft:blk_0", 15u8)
+    let .Ok { value: r_extra_dup } = ContentPackBuilder.finish_checked(move b_extra_dup) else { assert false; return }
+    let .Ok { value: m_cap_ok } = merge_content_packs_keep_first([r_cap.clone(), r_extra_dup]) else { assert false; return }
+    let .Ok { value: vm_cap } = ContentPackView.open(m_cap_ok.view_of()) else { assert false; return }
+    assert vm_cap.vanilla_block_light_count() == 1024u32
+    assert vm_cap.vanilla_block_light_for(m_cap_ok.view_of(), id_hash_full("minecraft:blk_0")) == .Some(15u8)
+
+    let b_extra_new: ContentPackBuilder = ContentPackBuilder.new()
+    assert b_extra_new.set_vanilla_block_light("minecraft:blk_overflow", 5u8)
+    let .Ok { value: r_extra_new } = ContentPackBuilder.finish_checked(move b_extra_new) else { assert false; return }
+    assert merge_content_packs_keep_first([r_cap, r_extra_new]) is .Err(.InvalidInput { error: .TableOutOfBounds, .. })
+}

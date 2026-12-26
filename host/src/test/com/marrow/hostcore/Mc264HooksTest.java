@@ -8922,6 +8922,72 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static void testBlockStateLightAccessSynthetic() throws Exception {
+        ClassFile cf = ClassFile.of();
+        String bsbInt = Mc264Hooks.CLS_BLOCK_STATE_BASE;
+        ClassDesc cdBsb = ClassDesc.ofInternalName(bsbInt);
+        byte[] missingField = buildEmptyStub(bsbInt);
+        byte[] staticField = cf.build(cdBsb, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
+            cb.withField("lightEmission", ConstantDescs.CD_int,
+                ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_FINAL);
+            cb.withMethodBody(ConstantDescs.INIT_NAME, ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void)
+                    .return_());
+        });
+        byte[] raw = cf.build(cdBsb, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
+            cb.withField("lightEmission", ConstantDescs.CD_int, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody(ConstantDescs.INIT_NAME, MethodTypeDesc.ofDescriptor("(I)V"), ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void)
+                    .aload(0).iload(1).putfield(cdBsb, "lightEmission", ConstantDescs.CD_int)
+                    .return_());
+            cb.withMethodBody("getLightEmission", MethodTypeDesc.ofDescriptor("()I"), ClassFile.ACC_PUBLIC,
+                c -> c.aload(0).getfield(cdBsb, "lightEmission", ConstantDescs.CD_int).ireturn());
+        });
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(null);
+        expectIae(() -> Mc264Hooks.patchBlockStateLightAccess(missingField, resolver),
+            "i1071 BlockStateBase missing lightEmission fails closed");
+        expectIae(() -> Mc264Hooks.patchBlockStateLightAccess(staticField, resolver),
+            "i1071 BlockStateBase static lightEmission fails closed");
+
+        byte[] patched = Mc264Hooks.patchBlockStateLightAccess(raw, resolver);
+        check(patched != null && patched.length > 0, "i1071 synthetic BlockStateBase patched");
+        check(Mc264Hooks.patchBlockStateLightAccess(patched, resolver) == null,
+            "i1071 synthetic BlockStateBase patch idempotent");
+        ClassModel pm = cf.parse(patched);
+        boolean nonFinal = pm.fields().stream().anyMatch(fm ->
+            "lightEmission".equals(fm.fieldName().stringValue())
+                && "I".equals(fm.fieldType().stringValue())
+                && (fm.flags().flagsMask() & ClassFile.ACC_FINAL) == 0
+                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0);
+        check(nonFinal, "i1071 synthetic lightEmission has ACC_FINAL cleared");
+        check(ClassFileHooker.verify(patched, resolver).isEmpty(),
+            "i1071 synthetic BlockStateBase verifies cleanly");
+
+        String binName = bsbInt.replace('/', '.');
+        ClassLoader cl = new ClassLoader(Mc264HooksTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (binName.equals(name)) {
+                    return defineClass(name, patched, 0, patched.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        Class<?> cls = cl.loadClass(binName);
+        Object inst = cls.getDeclaredConstructor(int.class).newInstance(Integer.valueOf(3));
+        check(inst instanceof com.marrow.bridge.MarrowBlockStateLightAccess,
+            "i1071 synthetic instance implements MarrowBlockStateLightAccess");
+        Method getter = cls.getMethod("getLightEmission");
+        check(Integer.valueOf(3).equals(getter.invoke(inst)), "i1071 initial lightEmission == 3");
+        com.marrow.bridge.MarrowBlockStateLightAccess acc =
+            (com.marrow.bridge.MarrowBlockStateLightAccess) inst;
+        acc.marrow$setLightEmission(10);
+        check(Integer.valueOf(10).equals(getter.invoke(inst)), "i1071 updated lightEmission == 10");
+        acc.marrow$setLightEmission(3);
+        check(Integer.valueOf(3).equals(getter.invoke(inst)), "i1071 restored lightEmission == 3");
+    }
     private static void testWorldDimensionsBakeHookSynthetic() throws Exception {
         ClassFile cf = ClassFile.of();
         ClassDesc cdWd = ClassDesc.ofInternalName(Mc264Hooks.CLS_WORLD_DIMENSIONS);
@@ -10334,6 +10400,7 @@ public final class Mc264HooksTest {
         testNonSaveableMountHooksSynthetic();
         testWorldDimensionsBakeHookSynthetic();
         testPalettedContainerAccessSynthetic();
+        testBlockStateLightAccessSynthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
         HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
         try {
@@ -10769,6 +10836,31 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 LecternBlockEntity.getPageCount calls Mc264Lectern.filterGetPageCount");
                         check(ClassFile.of().parse(patched).interfaces().stream().anyMatch(ie -> Mc264Hooks.LECTERN_ACCESS.equals(ie.asInternalName())),
                             "patched 26.4.1 LecternBlockEntity implements LecternAccess");
+                    } else if (Mc264Hooks.CLS_BLOCK_STATE_BASE.equals(internal)) {
+                        ClassModel bsbModel = ClassFile.of().parse(patched);
+                        check(bsbModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_BLOCK_STATE_LIGHT_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 BlockStateBase implements MarrowBlockStateLightAccess");
+                        check(bsbModel.fields().stream().anyMatch(fm ->
+                                "lightEmission".equals(fm.fieldName().stringValue())
+                                    && "I".equals(fm.fieldType().stringValue())
+                                    && (fm.flags().flagsMask() & ClassFile.ACC_FINAL) == 0
+                                    && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0),
+                            "patched 26.4.1 BlockStateBase.lightEmission has ACC_FINAL cleared");
+                        check(bsbModel.methods().stream().anyMatch(mm ->
+                                "marrow$setLightEmission".equals(mm.methodName().stringValue())
+                                    && "(I)V".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 BlockStateBase exposes marrow$setLightEmission(I)V");
+                        check(methodInvokes(patched, "getSignal",
+                                "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I")
+                                .contains(Mc264Hooks.VIRTUAL_REDSTONE + ".filterGetSignal"),
+                            "patched 26.4.1 BlockStateBase keeps getSignal hook");
+                        check(Mc264Hooks.patchBlockStateLightAccess(patched, resolver) == null,
+                            "BlockStateBase light-access patch is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_BLOCK_STATE_LIGHT_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 BlockStateBase implements MarrowBlockStateLightAccess");
                     } else if (Mc264Hooks.CLS_PALETTED_CONTAINER.equals(internal)) {
                         check(ClassFile.of().parse(patched).interfaces().stream()
                                 .anyMatch(ie -> Mc264Hooks.IFACE_PALETTED_CONTAINER_ACCESS.equals(ie.asInternalName())),

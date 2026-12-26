@@ -163,6 +163,15 @@ public final class McntExtDir {
     public static final int MENX_FLAG_EXPLOSION_IMMUNE = 1 << 10;
     public static final int MENX_FLAG_SHOW_NAME_ALWAYS = 1 << 11;
     public static final int MENX_FLAGS_MASK = (1 << 12) - 1;
+
+    /** Little-endian {@code "MVBL"} magic word ({@code 0x4C42564D}) for vanilla block light overrides. */
+    public static final int MVBL_MAGIC = 0x4C42_564D;
+    public static final int MVBL_VERSION = 1;
+    public static final int STRIDE_VANILLA_BLOCK_LIGHT = 24;
+    public static final int VANILLA_BLOCK_LIGHT_MAX_COUNT = 1024;
+    public static final int VANILLA_BLOCK_LIGHT_MAX = 15;
+    public static final int VANILLA_BLOCK_LIGHT_MIN_ID_BYTES = 11;
+    public static final int VANILLA_BLOCK_LIGHT_MAX_ID_BYTES = 256;
     public static final int STRIDE_BLOCK_TINT = 16;
     public static final int BLOCK_TINT_MAX_COUNT = 8192;
     public static final int BLOCK_TINT_NONE = 0;
@@ -466,6 +475,9 @@ public final class McntExtDir {
         }
     }
 
+    /** Decoded 24-byte {@code MVBL} vanilla block light-emission override ({@code 0..=15}). */
+    public record VanillaBlockLightDef(long blockHash, String blockId, int light) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -485,7 +497,8 @@ public final class McntExtDir {
         PoiTypeDef[] poiTypes,
         VillagerProfDef[] villagerProfs,
         PotionDef[] potions,
-        EntityExtDef[] entityExts
+        EntityExtDef[] entityExts,
+        VanillaBlockLightDef[] vanillaBlockLights
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
@@ -494,7 +507,7 @@ public final class McntExtDir {
             new BlockAnimParticleDef[0], new BlockTintProcDef[0],
             new SpawnPlacementDef[0], new ZombieDef[0], new BlockExt2Def[0],
             new PoiTypeDef[0], new VillagerProfDef[0],
-            new PotionDef[0], new EntityExtDef[0]);
+            new PotionDef[0], new EntityExtDef[0], new VanillaBlockLightDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -662,9 +675,13 @@ public final class McntExtDir {
         EntityExtDef[] entityExts = menx != null
             ? parseEntityExts(mcnt, menx, (int) poolOff, (int) poolLen)
             : new EntityExtDef[0];
+        DirEntry mvbl = entries.get(Integer.valueOf(MVBL_MAGIC));
+        VanillaBlockLightDef[] vanillaBlockLights = mvbl != null
+            ? parseVanillaBlockLights(mcnt, mvbl, (int) poolOff, (int) poolLen)
+            : new VanillaBlockLightDef[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
             projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles, blockTintProcs,
-            spawnPlacements, zombies, blockExt2, poiTypes, villagerProfs, potions, entityExts);
+            spawnPlacements, zombies, blockExt2, poiTypes, villagerProfs, potions, entityExts, vanillaBlockLights);
     }
 
     private static boolean isKnownTag(int tag) {
@@ -673,7 +690,7 @@ public final class McntExtDir {
             || tag == MBTN_MAGIC || tag == MBAP_MAGIC || tag == MBTP_MAGIC
             || tag == MSPN_MAGIC || tag == MZMB_MAGIC || tag == MBX2_MAGIC
             || tag == MPOI_MAGIC || tag == MVPR_MAGIC
-            || tag == MPOT_MAGIC || tag == MENX_MAGIC;
+            || tag == MPOT_MAGIC || tag == MENX_MAGIC || tag == MVBL_MAGIC;
     }
 
     private static SpawnPlacementDef[] parseSpawnPlacements(byte[] mcnt, DirEntry e) {
@@ -1012,6 +1029,52 @@ public final class McntExtDir {
         return out;
     }
 
+    /** Returns {@code true} when {@code s} is a valid lowercase {@code minecraft:<path>} block ID (11..=256 bytes). */
+    public static boolean isValidVanillaBlockId(String s) {
+        return s != null
+            && s.length() >= VANILLA_BLOCK_LIGHT_MIN_ID_BYTES
+            && s.length() <= VANILLA_BLOCK_LIGHT_MAX_ID_BYTES
+            && s.startsWith("minecraft:")
+            && ItemExtras.isValidNsId(s);
+    }
+
+    private static VanillaBlockLightDef[] parseVanillaBlockLights(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MVBL_VERSION) {
+            throw new IllegalArgumentException("unsupported MVBL version: " + e.version());
+        }
+        int cnt = validateFixedHeader(
+            mcnt, e, MVBL_MAGIC, STRIDE_VANILLA_BLOCK_LIGHT, MVBL_VERSION, VANILLA_BLOCK_LIGHT_MAX_COUNT, "MVBL");
+        VanillaBlockLightDef[] out = new VanillaBlockLightDef[cnt];
+        long prevHash = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_VANILLA_BLOCK_LIGHT;
+            long h = le64(mcnt, at);
+            if (h == 0L || (i > 0 && Long.compareUnsigned(h, prevHash) <= 0)) {
+                throw new IllegalArgumentException("MVBL block_hash unsorted or duplicate at " + i);
+            }
+            int nOff = Xxh64.le32(mcnt, at + 8);
+            int nLen = Xxh64.le32(mcnt, at + 12);
+            int light = mcnt[at + 16] & 0xFF;
+            int flags = mcnt[at + 17] & 0xFF;
+            int rsv0 = le16u(mcnt, at + 18);
+            int rsv1 = Xxh64.le32(mcnt, at + 20);
+            if (nLen < VANILLA_BLOCK_LIGHT_MIN_ID_BYTES || nLen > VANILLA_BLOCK_LIGHT_MAX_ID_BYTES
+                || light > VANILLA_BLOCK_LIGHT_MAX || flags != 0 || rsv0 != 0 || rsv1 != 0) {
+                throw new IllegalArgumentException("MVBL invalid record at " + i);
+            }
+            String id = readUtf8(mcnt, poolOff, poolLen, nOff, nLen);
+            if (!isValidVanillaBlockId(id)) {
+                throw new IllegalArgumentException("MVBL invalid vanilla block identifier at " + i);
+            }
+            if (Xxh64.hash(id) != h) {
+                throw new IllegalArgumentException("MVBL block_hash mismatch at " + i);
+            }
+            out[i] = new VanillaBlockLightDef(h, id, light);
+            prevHash = h;
+        }
+        return out;
+    }
     private static BlockTintDef[] parseBlockTints(byte[] mcnt, DirEntry e) {
         if (e.version() != MBTN_VERSION) {
             throw new IllegalArgumentException("unsupported MBTN version: " + e.version());
