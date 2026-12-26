@@ -47,6 +47,8 @@ pub const BEV_FALL_ON: u8 = 11u8
 pub const BEV_CREAKING_HURT: u8 = 12u8
 /// `BlockHookEvent.kind`: vanilla `ServerPlayer.startSleepInBed` on the server after alive, not-sleeping, and bed-range checks and before `setRespawnPosition` or `BedRule` daytime rejection (`entity_id` = player, `face` = bed `FACING` or `255`, `aux` bit 0 = `canSleep`, bit 1 = `canSetSpawn`). Cancel with `Core.cancel_event()` or `BEV_REPLY_CANCEL` to silently return `BedSleepingProblem.OTHER_PROBLEM`.
 pub const BEV_START_SLEEP: u8 = 13u8
+/// `BlockHookEvent.kind`: post-change, non-cancellable server notification when a vanilla or mod-base `DoorBlock`, `TrapDoorBlock`, or `FenceGateBlock` flips its `OPEN` state without a player click (redstone `neighborChanged`, `DoorBlock.setOpen`, or a block-triggering `onExplosionHit` such as a wind charge). `state` is the new `Block.getId(state)`, `face` is `FACING` (`0..=5` or `255`), `aux` is `OPEN_CAUSE_*`, `slot` is redstone signal strength `0..=15` for `OPEN_CAUSE_REDSTONE` (max of both halves for doors; `0` otherwise), `entity_id` is the triggering entity or `0`, `def_id` is the 0-based Marrow block definition ID (`0` for vanilla), and `flags` carries `BEV_FLAG_OPEN` when the new state is open plus the triggering entity's `BEV_FLAG_*` bits.
+pub const BEV_OPEN_CHANGED: u8 = 14u8
 
 /// Returns the blamed player `ai.EntityId` for a `BEV_CREAKING_HURT` event, or null (`bits: 0`) when none.
 @budget(max_heap_allocs: 0)
@@ -63,6 +65,13 @@ pub const BONEMEAL_SRC_INTERACTION: u8 = 0u8
 /// `BlockHookEvent.aux` for `BEV_BONEMEAL_*`: `BonemealSource.MOB` (for example a pollinating bee).
 pub const BONEMEAL_SRC_MOB: u8 = 1u8
 
+/// `BlockHookEvent.aux` for `BEV_OPEN_CHANGED`: opened or closed by a redstone change in `neighborChanged` (`slot` holds signal strength `0..=15`, `entity_id` is `0`).
+pub const OPEN_CAUSE_REDSTONE: u8 = 0u8
+/// `BlockHookEvent.aux` for `BEV_OPEN_CHANGED`: opened or closed through `DoorBlock.setOpen` (for example a villager or mob; `entity_id` is the acting entity, or `0` when `null`).
+pub const OPEN_CAUSE_ENTITY: u8 = 1u8
+/// `BlockHookEvent.aux` for `BEV_OPEN_CHANGED`: toggled by a block-triggering explosion in `onExplosionHit` (for example a wind charge; `entity_id` is the indirect source entity when present, else the direct source entity, else `0`).
+pub const OPEN_CAUSE_EXPLOSION: u8 = 2u8
+
 /// `BlockHookEvent.flags` bit: entity is sneaking/crouching (`isShiftKeyDown()`).
 pub const BEV_FLAG_SNEAKING: u32 = 1u32 << 0u32
 /// `BlockHookEvent.flags` bit: entity is fire-immune (`fireImmune()`).
@@ -77,6 +86,8 @@ pub const BEV_FLAG_STEPPING_CAREFULLY: u32 = 1u32 << 4u32
 pub const BEV_FLAG_FROST_WALKER: u32 = 1u32 << 5u32
 /// `BlockHookEvent.flags` bit: entity is currently on fire (`isOnFire()`).
 pub const BEV_FLAG_ON_FIRE: u32 = 1u32 << 6u32
+/// `BlockHookEvent.flags` bit for `BEV_OPEN_CHANGED`: set when the new block state has `OPEN == true`, clear when closed.
+pub const BEV_FLAG_OPEN: u32 = 1u32 << 7u32
 
 /// `WorldWrite.block_event_reply` flag: allow default vanilla behaviour.
 pub const BEV_REPLY_PASS: u32 = 0u32
@@ -136,9 +147,9 @@ pub struct BlockHookEvent {
     pub kind: u8
     /// Facing direction (`0..=5`, or `prim.FACE_NONE` when unused).
     pub face: u8
-    /// Dispenser inventory slot (`0..=8`) for `BEV_DISPENSE`, else `0`.
+    /// Dispenser inventory slot (`0..=8`) for `BEV_DISPENSE`, note (`0..=24`) for `BEV_NOTE_BLOCK_PLAY`, or redstone signal (`0..=15`) for `BEV_OPEN_CHANGED` (`0` otherwise).
     pub slot: u8
-    /// Kind-specific byte (`BONEMEAL_SRC_*` for `BEV_BONEMEAL_*`, else `0`).
+    /// Kind-specific byte (`BONEMEAL_SRC_*` for `BEV_BONEMEAL_*`, `OPEN_CAUSE_*` for `BEV_OPEN_CHANGED`, else kind-specific or `0`).
     pub aux: u8
     /// Entity/context flags (`BEV_FLAG_*`).
     pub flags: u32
@@ -162,7 +173,7 @@ pub struct BlockHookEvent {
     pub state: u32
     /// Target block `xxh64("ns:path", 0)` ID hash.
     pub block_hash: u64
-    /// Live entity ID for `BEV_STEP_ON` or placing player for `BEV_PLACE_CHECK` (`0` otherwise).
+    /// Live entity ID for `BEV_STEP_ON`, `BEV_OPEN_CHANGED`, or placing player for `BEV_PLACE_CHECK` (`0` otherwise).
     pub entity_id: u64
     /// Relevant item stack (`BEV_DISPENSE` chosen slot or `BEV_PLACE_CHECK` held stack; empty otherwise).
     pub item: StackHandle
@@ -303,7 +314,7 @@ pub fn encode_block_hook_event(mut out: [u8], ev: BlockHookEvent) -> bool {
 pub fn decode_block_hook_event(src: [u8]) -> Option<BlockHookEvent> {
     if src.len() < BLOCK_EVENT_WIRE_BYTES { return .None }
     let kind: u8 = src[0u64]
-    if kind == 0u8 || kind > BEV_START_SLEEP { return .None }
+    if kind == 0u8 || kind > BEV_OPEN_CHANGED { return .None }
     .Some(BlockHookEvent {
         kind: kind,
         face: src[1u64],
@@ -354,6 +365,25 @@ pub fn block_event_fall_distance(ev: BlockHookEvent) -> f32 {
 @budget(max_heap_allocs: 0)
 pub fn block_event_fall_vel_y_milli(ev: BlockHookEvent) -> i32 {
     if ev.kind == BEV_FALL_ON { ev.src_y } else { 0i32 }
+}
+
+/// Returns the `OPEN_CAUSE_*` value for a `BEV_OPEN_CHANGED` event (`0` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn block_event_open_cause(ev: BlockHookEvent) -> u8 {
+    if ev.kind == BEV_OPEN_CHANGED { ev.aux } else { 0u8 }
+}
+
+/// Returns the redstone signal strength (`0..=15`) for a `BEV_OPEN_CHANGED` event (`0` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn block_event_open_signal(ev: BlockHookEvent) -> u8 {
+    if ev.kind != BEV_OPEN_CHANGED { return 0u8 }
+    if ev.slot > 15u8 { 15u8 } else { ev.slot }
+}
+
+/// Returns `true` when `ev` is a `BEV_OPEN_CHANGED` event whose new block state is open.
+@budget(max_heap_allocs: 0)
+pub fn block_event_is_open(ev: BlockHookEvent) -> bool {
+    ev.kind == BEV_OPEN_CHANGED && (ev.flags & BEV_FLAG_OPEN) != 0u32
 }
 
 /// Merges a new `block_event_reply` into `prev` (taking the minimum `damage` when `BEV_REPLY_SET_FALL_DIST` is set).

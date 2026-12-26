@@ -454,3 +454,212 @@ test "craft_block_bridge match_crafting handles >255, >510 grow retry, and 32768
         }
     }
 }
+
+priv struct I1089BevObs {
+    pub slot: u32
+    pub calls: u32
+    pub got_ev: Option<marrow.BlockHookEvent>
+    pub got_block: u32
+}
+
+priv layer I1089BevDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op != wire.BMOD_OP_EXT_HOOK { return 0i64 }
+        let st0: I1089BevObs = std.hot.box_take<I1089BevObs>(sh)
+        let want: u32 = st0.slot
+        std.hot.box_put<I1089BevObs>(sh, move st0)
+        if slot != want { return 0i64 }
+
+        let bh: u64 = bridge_handle()
+        let ev_opt: Option<marrow.BlockHookEvent> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rtw_block_event(b_sl[0u64])
+        }
+        let blk: u32 = match ev_opt {
+            .Some(ev) => provide { RuntimeWorldRead(bh) } {
+                marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+            },
+            .None => 0u32,
+        }
+        let st1: I1089BevObs = std.hot.box_take<I1089BevObs>(sh)
+        st1.calls = st1.calls + 1u32
+        st1.got_ev = ev_opt
+        st1.got_block = blk
+        std.hot.box_put<I1089BevObs>(sh, move st1)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "issue_1089_bev_open_changed_active_bit_and_sync_ingest_drain" {
+    assert wire.BLOCK_EVENT_ACTIVE_BIT == (1u64 << 60u64)
+    assert (abi_vtable.VALID_HOOKS_MASK & wire.BLOCK_EVENT_ACTIVE_BIT) == 0u64
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        {
+            let dir: str = test_temp_subdir("rt-i1089-bev-open")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let cap: u64 = 131_072u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            let mbox_addr: u64 = RtC.mrt_alloc_zero(BEV1_MAILBOX_BYTES)
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ring_addr)
+            defer RtC.mrt_free(mbox_addr)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            {
+                let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+                let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+                ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+                c0.mod_count = slot + 1u32
+                c0.loader.slots[slot.to_u64()].active = true
+                c0.loader.slots[slot.to_u64()].enabled = true
+                c0.loader.slots[slot.to_u64()].quarantined = false
+                c0.loader.slots[slot.to_u64()].dyn_slot = slot
+                c0.loader.slots[slot.to_u64()].hooks_mask = 0u64
+                b0.mods[slot.to_u64()].id = "i1089_mod"
+                c0.agent.mod_enabled[slot.to_u64()] = true
+                sync_mod_tables(mut c0, mut b0)
+
+                // No ext hooks -> neither bit set.
+                loader_refresh_hooks(mut c0.loader)
+                let m_none: u64 = compute_active_hooks(c0, b0.mods)
+                assert (m_none & wire.EXT_HOOK_ACTIVE_BIT) == 0u64
+                assert (m_none & wire.BLOCK_EVENT_ACTIVE_BIT) == 0u64
+
+                // Unrelated ext hook (.PlayerDeath) -> EXT_HOOK_ACTIVE_BIT only.
+                c0.loader.slots[slot.to_u64()].ext_hooks_mask = wire.EXT_HOOK_PLAYER_DEATH
+                loader_refresh_hooks(mut c0.loader)
+                let m_other: u64 = compute_active_hooks(c0, b0.mods)
+                assert (m_other & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+                assert (m_other & wire.BLOCK_EVENT_ACTIVE_BIT) == 0u64
+
+                // .BlockEvent -> both bits set on integrated client and dedicated server.
+                c0.loader.slots[slot.to_u64()].ext_hooks_mask = wire.EXT_HOOK_BLOCK_EVENT
+                loader_refresh_hooks(mut c0.loader)
+                let m_cli: u64 = compute_active_hooks(c0, b0.mods)
+                assert (m_cli & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+                assert (m_cli & wire.BLOCK_EVENT_ACTIVE_BIT) != 0u64
+                let prev_hf: u32 = c0.host_flags
+                c0.host_flags = prev_hf | wire.HOST_FLAG_SERVER
+                let m_srv: u64 = compute_active_hooks(c0, b0.mods)
+                assert (m_srv & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+                assert (m_srv & wire.BLOCK_EVENT_ACTIVE_BIT) != 0u64
+                c0.host_flags = prev_hf
+
+                // Quarantined slot clears BLOCK_EVENT_ACTIVE_BIT.
+                c0.loader.slots[slot.to_u64()].quarantined = true
+                loader_refresh_hooks(mut c0.loader)
+                let m_q: u64 = compute_active_hooks(c0, b0.mods)
+                assert (m_q & wire.BLOCK_EVENT_ACTIVE_BIT) == 0u64
+                c0.loader.slots[slot.to_u64()].quarantined = false
+                loader_refresh_hooks(mut c0.loader)
+
+                c0.active_hooks_mask = m_cli | wire.HOOK_VESSEL_TERRAIN_DRAW
+                c0.active_caps_mask = wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE
+                write_active_masks(f_addr, c0.active_hooks_mask, c0.active_caps_mask)
+                b0.craft_block.block_event_mailbox_addr = mbox_addr
+                assert world_mirror.load_section_empty(mut c0.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+                rt_slot_put<HostBridge>(bh, move b0)
+                rt_slot_put<RuntimeCore>(ch, move c0)
+            }
+
+            // Push 550 backlog sections (> 512 batch) + updated door state (18432) at (3, 64, 5).
+            let bi: i32 = 0i32
+            while bi < 550i32 {
+                let bg: Vec<u8> = test_build_uniform_ingest_rec(0i32, 200i32 + bi, 0i32, 0i32, 1u16, 15u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, bg.view_of())
+                bi += 1i32
+            }
+            let r_door: Vec<u8> = i948_build_single_voxel_u32_rec(0i32, 0i32, 4i32, 0i32, 3u32, 0u32, 5u32, 18_432u32, 10u32)
+            assert test_push_ingest_rec(ring_addr, r_door.view_of())
+
+            // Stage BEV_OPEN_CHANGED in BEV1 mailbox.
+            let ev: marrow.BlockHookEvent = marrow.block_hook_event_empty()
+            ev.kind = marrow.BEV_OPEN_CHANGED
+            ev.face = 4u8
+            ev.slot = 13u8
+            ev.aux = marrow.OPEN_CAUSE_REDSTONE
+            ev.flags = marrow.BEV_FLAG_OPEN
+            ev.dim = 0i32
+            ev.x = 3i32
+            ev.y = 64i32
+            ev.z = 5i32
+            ev.src_x = 3i32
+            ev.src_y = 64i32
+            ev.src_z = 5i32
+            ev.state = 18_432u32
+            ev.block_hash = std.hash.xxh64("minecraft:oak_door", 0u64)
+            let raw: [u8; 104] = [0u8; 104]
+            wire.put_u32_le(mut raw, 0u64, BEV1_MAGIC)
+            wire.put_u32_le(mut raw, 4u64, BEV1_VERSION)
+            assert marrow.encode_block_hook_event(mut raw[BEV1_EVENT_OFF..104u64], ev)
+            sys.SysC.msys_mem_write(mbox_addr, raw)
+
+            let sh: u64 = std.hot.box_new_shared<I1089BevObs>(I1089BevObs {
+                slot: slot,
+                calls: 0u32,
+                got_ev: .None,
+                got_block: 0u32,
+            })
+            let bev_hook: u64 = wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_EVENT.to_u64()
+            provide { I1089BevDyn(sh) } {
+                let _of: u32 = rt_dispatch_inner(f_addr, bev_hook)
+            }
+            let (more, _c, _h, _t): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, 1u32)
+            assert !more
+
+            // Unknown kind above BEV_OPEN_CHANGED fails closed without calling the mod.
+            raw[BEV1_EVENT_OFF] = marrow.BEV_OPEN_CHANGED + 1u8
+            sys.SysC.msys_mem_write(mbox_addr, raw)
+            provide { I1089BevDyn(sh) } {
+                let _of2: u32 = rt_dispatch_inner(f_addr, bev_hook)
+            }
+
+            let obs: I1089BevObs = std.hot.box_take<I1089BevObs>(sh)
+            assert obs.calls == 1u32
+            assert obs.got_ev == .Some(ev)
+            assert obs.got_block == 18_432u32
+
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].craft_block.bev_active
+            assert rtw_block_event(b_sl[0u64]).is_none()
+        }
+    }
+}

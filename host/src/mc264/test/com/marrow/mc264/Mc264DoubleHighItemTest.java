@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemDisplay;
@@ -66,6 +67,8 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
+import net.minecraft.core.Registry;
+import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.AbstractBedBlock;
 import net.minecraft.world.level.block.Block;
@@ -73,9 +76,11 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.DoublePlantBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
@@ -339,10 +344,13 @@ public final class Mc264DoubleHighItemTest {
                 rt.shutdown();
             }
             testIssue954BlockPlaceCancelRollback();
+            testIssue1089BevOpenChanged();
         }
 
         private static final class StubPlaceBackend implements NativeBackend {
             private final NativeBackend delegate;
+            final Map<Long, OffHeapRegion> allocs = new HashMap<>();
+            OffHeapRegion blockEventRegion;
             LongToIntFunction onDispatch = hb -> 0;
 
             StubPlaceBackend(NativeBackend delegate) {
@@ -353,7 +361,13 @@ public final class Mc264DoubleHighItemTest {
             @Override public long hostCapBit() { return delegate.hostCapBit(); }
             @Override public boolean bind(String absDllPath) { return true; }
             @Override public boolean isBound() { return true; }
-            @Override public OffHeapRegion allocAligned(long bytes, long align) { return delegate.allocAligned(bytes, align); }
+            @Override public OffHeapRegion allocAligned(long bytes, long align) {
+                OffHeapRegion r = delegate.allocAligned(bytes, align);
+                if (r != null && r.address() != 0L) {
+                    allocs.put(r.address(), r);
+                }
+                return r;
+            }
             @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
             @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
             @Override public void shutdown() {}
@@ -362,7 +376,16 @@ public final class Mc264DoubleHighItemTest {
             @Override public void onResize(long frameAddr, int width, int height) {}
             @Override public long mmapClot(long slot, String clotPath) { return 0L; }
             @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
-            @Override public int setConfig(long flags, String key, String val) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) {
+                if (HostCoreRuntime.CFG_BLOCK_EVENT_REGION.equals(key) && val != null) {
+                    int colon = val.indexOf(':');
+                    if (colon > 0) {
+                        long addr = Long.parseUnsignedLong(val.substring(0, colon));
+                        blockEventRegion = allocs.get(addr);
+                    }
+                }
+                return 0;
+            }
             @Override public long query(long kind, long arg, long outAddr, long outCap) {
                 if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
                     delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
@@ -388,6 +411,8 @@ public final class Mc264DoubleHighItemTest {
             StubChunk chunk;
             boolean fireChunkHooks;
             int signal;
+            long gameTime;
+            Map<BlockPos, Integer> signals;
 
             MapServerLevel() {
                 super(null, null, null, null, null, null, null, false);
@@ -407,6 +432,10 @@ public final class Mc264DoubleHighItemTest {
             @Override public boolean isWaterAt(BlockPos pos) { return getBlockState(pos).is(Blocks.WATER); }
             @Override public BlockEntity getBlockEntity(BlockPos pos) { return bes.get(pos); }
             @Override public int getBestOwnOrNeighbourSignal(BlockPos pos) { return signal; }
+            @Override public int getBestNeighborSignal(BlockPos pos) {
+                return signals != null ? signals.getOrDefault(pos, signal) : signal;
+            }
+            @Override public long getGameTime() { return gameTime; }
             @Override public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {}
             @Override public void blockEntityChanged(BlockPos pos) {}
             @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) {}
@@ -1047,6 +1076,368 @@ public final class Mc264DoubleHighItemTest {
 
                 checkEq(0, breakCount[0], "i954: zero spurious EV_BLOCK_BREAK across all rollbacks");
             } finally {
+                adapter.uninstall();
+                rt.shutdown();
+            }
+        }
+
+        private record CapturedBev(
+            int kind, int face, int slot, int aux, int flags,
+            int dim, int x, int y, int z,
+            int defId, int stateId, long blockHash, long entityId
+        ) {}
+
+        private static Explosion stubExplosion(ServerLevel sl, Entity direct, LivingEntity indirect) {
+            return new Explosion() {
+                @Override public ServerLevel level() { return sl; }
+                @Override public BlockInteraction getBlockInteraction() { return BlockInteraction.TRIGGER_BLOCK; }
+                @Override public LivingEntity getIndirectSourceEntity() { return indirect; }
+                @Override public Entity getDirectSourceEntity() { return direct; }
+                @Override public float radius() { return 1.2f; }
+                @Override public Vec3 center() { return Vec3.ZERO; }
+                @Override public boolean canTriggerBlocks() { return true; }
+                @Override public boolean shouldAffectBlocklikeEntities() { return false; }
+            };
+        }
+
+        private static final class HookedDoorBlock extends DoorBlock {
+            HookedDoorBlock(BlockSetType setType, BlockBehaviour.Properties props) {
+                super(setType, props);
+            }
+
+            @Override
+            public void setOpen(Entity entity, Level level, BlockState state, BlockPos pos, boolean open) {
+                if (!state.is(this) || state.getValue(OPEN).booleanValue() == open) {
+                    return;
+                }
+                level.setBlock(pos, state.setValue(OPEN, open), 10);
+                Mc264BlockLifecycle.onDoorSetOpen(entity, level, state, pos);
+            }
+        }
+
+        private static void testIssue1089BevOpenChanged() throws Exception {
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            Mc264BlockLifecycle.reset();
+            StubPlaceBackend be = new StubPlaceBackend(NativeBackend.create());
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, Files.createTempDirectory("mc264-i1089"),
+                HostAbi.MC_26_4_1, true, false, true
+            );
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            adapter.install();
+            try {
+                check(rt.init(0L), "i1089: runtime init");
+                OffHeapRegion frame = rt.hostFrame();
+                Field capsOffF = HostCoreRuntime.class.getDeclaredField("HF_ACTIVE_CAPS_MASK");
+                capsOffF.setAccessible(true);
+                long capsOff = ((Number) capsOffF.get(null)).longValue();
+                frame.putInt(capsOff, (int) HostAbi.CAP_WORLD_READ);
+
+                Field ciqField = Mc264Adapter.class.getDeclaredField("chunkIngestQueue");
+                ciqField.setAccessible(true);
+                ChunkIngestQueue ciq = (ChunkIngestQueue) ciqField.get(adapter);
+                OffHeapRegion ciqRing = rt.initChunkIngestRing(65536L);
+                Runnable resetLoadedCol = () -> {
+                    ciq.reset();
+                    ciq.enqueueColumnLoad(0, 0, 0, 0, 8);
+                    ciq.drainFlagged(ciqRing, 16, 32, List.of(),
+                        (r, d, sx, sy, sz, gen, pe, extra) -> ChunkIngestQueue.WriteOutcome.WRITTEN);
+                };
+                resetLoadedCol.run();
+
+                DedicatedServer srv = allocUnsafe(unsafe, DedicatedServer.class);
+                setField(srv, MinecraftServer.class, "serverThread", Thread.currentThread());
+
+                MapServerLevel sl = allocUnsafe(unsafe, MapServerLevel.class);
+                setField(sl, Level.class, "isClientSide", false);
+                setField(sl, Level.class, "random", RandomSource.create(1089L));
+                setField(sl, Level.class, "dimension", Level.OVERWORLD);
+                sl.srv = srv;
+                sl.blocks = new HashMap<>();
+                sl.bes = new HashMap<>();
+                sl.setFlags = new ArrayList<>();
+                sl.setPositions = new ArrayList<>();
+                sl.signals = new HashMap<>();
+                sl.gameTime = 100L;
+
+                RecordingLevel clientLvl = allocUnsafe(unsafe, RecordingLevel.class);
+                setField(clientLvl, Level.class, "isClientSide", true);
+                setField(clientLvl, Level.class, "random", RandomSource.create(2L));
+                setField(clientLvl, Level.class, "dimension", Level.OVERWORLD);
+                setField(clientLvl, RecordingLevel.class, "placedPos", new ArrayList<>());
+                setField(clientLvl, RecordingLevel.class, "placedState", new ArrayList<>());
+                setField(clientLvl, RecordingLevel.class, "placedFlags", new ArrayList<>());
+
+                MarrowEntity mob = new MarrowEntity(EntityTypes.PIG, clientLvl, 1089, 0L, List.of(), false);
+                setField(mob, Entity.class, "id", 77);
+                setField(mob, Entity.class, "level", sl);
+                MarrowEntity proj = new MarrowEntity(EntityTypes.PIG, clientLvl, 1090, 0L, List.of(), false);
+                setField(proj, Entity.class, "id", 88);
+                setField(proj, Entity.class, "level", sl);
+
+                List<CapturedBev> events = new ArrayList<>();
+                List<String> order = new ArrayList<>();
+                List<Integer> flushedSections = new ArrayList<>();
+                Runnable[] insideDispatch = new Runnable[1];
+                rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                    order.add("flush:" + kind);
+                    int sx = WorldEventGate.unpackX(pos64) >> 4;
+                    int sy = WorldEventGate.unpackY(pos64) >> 4;
+                    int sz = WorldEventGate.unpackZ(pos64) >> 4;
+                    ciq.flushSectionAndPriorityNow(ciqRing, dim, sx, sy, sz, 16,
+                        (r, d, rx, ry, rz, gen, pe, extra) -> {
+                            flushedSections.add(ry);
+                            return ChunkIngestQueue.WriteOutcome.WRITTEN;
+                        });
+                });
+                final long bevHook = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_BLOCK_EVENT;
+                be.onDispatch = hb -> {
+                    if (hb == bevHook) {
+                        order.add("dispatch");
+                        OffHeapRegion reg = be.blockEventRegion;
+                        check(reg != null, "i1089: BEV1 mailbox published");
+                        long b = 8L;
+                        events.add(new CapturedBev(
+                            reg.getByte(b) & 0xFF,
+                            reg.getByte(b + 1L) & 0xFF,
+                            reg.getByte(b + 2L) & 0xFF,
+                            reg.getByte(b + 3L) & 0xFF,
+                            reg.getIntLE(b + 4L),
+                            reg.getIntLE(b + 8L),
+                            reg.getIntLE(b + 12L),
+                            reg.getIntLE(b + 16L),
+                            reg.getIntLE(b + 20L),
+                            reg.getIntLE(b + 36L),
+                            reg.getIntLE(b + 40L),
+                            reg.getLongLE(b + 48L),
+                            reg.getLongLE(b + 56L)
+                        ));
+                        if (insideDispatch[0] != null) {
+                            insideDispatch[0].run();
+                        }
+                    }
+                    return 0;
+                };
+
+                BlockState oakLowClosed = Blocks.OAK_DOOR.defaultBlockState()
+                    .setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER)
+                    .setValue(DoorBlock.FACING, Direction.EAST)
+                    .setValue(DoorBlock.OPEN, false)
+                    .setValue(DoorBlock.POWERED, false);
+                BlockState oakLowOpenPow = oakLowClosed.setValue(DoorBlock.OPEN, true).setValue(DoorBlock.POWERED, true);
+                BlockState oakUpClosed = oakLowClosed.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
+                BlockState oakUpOpenPow = oakLowOpenPow.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
+                BlockPos dLow = new BlockPos(2, 63, 3);
+                BlockPos dUp = new BlockPos(2, 64, 3);
+
+                // 1. Unsubscribed (0, then EXT_HOOK_ACTIVE_BIT only): setBlock succeeds, zero events/dirty.
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+                rt.syncHooksMask();
+                sl.blocks.put(dLow, oakLowClosed);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dLow, oakLowOpenPow, 2), "i1089: unsub setBlock");
+                checkEq(0, events.size(), "i1089: zero events when mask=0");
+                check(!ciq.hasPendingSectionOrPriority(0, 0, 3, 0), "i1089: no dirty section when mask=0");
+
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT);
+                rt.syncHooksMask();
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dLow, oakLowClosed, 2), "i1089: ext-only setBlock");
+                checkEq(0, events.size(), "i1089: zero events without BLOCK_EVENT_ACTIVE_BIT");
+                check(!ciq.hasPendingSectionOrPriority(0, 0, 3, 0), "i1089: no dirty section without BLOCK_EVENT_ACTIVE_BIT");
+
+                // Subscribe to .BlockEvent.
+                long subMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT | HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT;
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, subMask);
+                rt.syncHooksMask();
+
+                // 2. Client-side level is a no-op for BEV_OPEN_CHANGED.
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(clientLvl, dLow, oakLowOpenPow, 2), "i1089: client setBlock");
+                Mc264BlockLifecycle.onDoorSetOpen(mob, clientLvl, oakLowClosed, dLow);
+                checkEq(0, events.size(), "i1089: zero events on client level");
+
+                // 3. DoorBlock redstone open across y=63/64 section boundary; signal is max of both halves.
+                sl.blocks.put(dLow, oakLowClosed);
+                sl.blocks.put(dUp, oakUpClosed);
+                sl.signals.put(dLow, 0);
+                sl.signals.put(dUp, 11);
+                resetLoadedCol.run();
+                order.clear();
+                flushedSections.clear();
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dLow, oakLowOpenPow, 2), "i1089: door lower open");
+                checkEq(1, events.size(), "i1089: one event for door lower open");
+                checkEq(List.of("flush:14", "dispatch"), order, "i1089: flush before dispatch");
+                check(flushedSections.contains(3) && flushedSections.contains(4),
+                    "i1089: both y=63 (sy=3) and y=64 (sy=4) sections flushed, got " + flushedSections);
+                CapturedBev e0 = events.get(0);
+                checkEq(HostCallCodec.BEV_OPEN_CHANGED, e0.kind(), "i1089: kind");
+                checkEq(Direction.EAST.get3DDataValue(), e0.face(), "i1089: face");
+                checkEq(11, e0.slot(), "i1089: signal max of both halves");
+                checkEq(HostCallCodec.OPEN_CAUSE_REDSTONE, e0.aux(), "i1089: cause redstone");
+                checkEq(HostCallCodec.BEV_FLAG_OPEN, e0.flags(), "i1089: BEV_FLAG_OPEN set");
+                checkEq(2, e0.x(), "i1089: x");
+                checkEq(63, e0.y(), "i1089: y");
+                checkEq(3, e0.z(), "i1089: z");
+                checkEq(0, e0.defId(), "i1089: vanilla defId=0");
+                checkEq(Block.getId(oakLowOpenPow), e0.stateId(), "i1089: new stateId");
+                checkEq(Xxh64.hash("minecraft:oak_door"), e0.blockHash(), "i1089: oak_door hash");
+                checkEq(0L, e0.entityId(), "i1089: redstone entityId=0");
+
+                // 4. Same-tick upper half redstone transition is deduplicated; 0-tick close emits; next tick upper emits.
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dUp, oakUpOpenPow, 2), "i1089: door upper setBlock");
+                checkEq(1, events.size(), "i1089: upper half duplicate suppressed in same tick");
+
+                sl.signals.put(dUp, 0);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dLow, oakLowClosed, 2), "i1089: 0-tick close");
+                checkEq(2, events.size(), "i1089: 0-tick close emits");
+                checkEq(0, events.get(1).slot(), "i1089: close signal=0");
+                checkEq(0, events.get(1).flags() & HostCallCodec.BEV_FLAG_OPEN, "i1089: BEV_FLAG_OPEN clear on close");
+
+                sl.gameTime = 101L;
+                sl.blocks.put(dUp, oakUpClosed);
+                sl.signals.put(dUp, 7);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dUp, oakUpOpenPow, 2), "i1089: next tick upper open");
+                checkEq(3, events.size(), "i1089: next tick upper open emits");
+                checkEq(64, events.get(2).y(), "i1089: upper pos reported");
+                checkEq(7, events.get(2).slot(), "i1089: upper signal=7");
+
+                // reset() clears dedup ring.
+                Mc264BlockLifecycle.reset();
+                sl.blocks.put(dLow, oakLowClosed);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dLow, oakLowOpenPow, 2), "i1089: post-reset lower open");
+                checkEq(4, events.size(), "i1089: reset clears door dedup ring");
+
+                // 5. POWERED-only change (OPEN unchanged) emits nothing.
+                BlockState oakLowOpenUnpow = oakLowClosed.setValue(DoorBlock.OPEN, true).setValue(DoorBlock.POWERED, false);
+                sl.blocks.put(dLow, oakLowOpenUnpow);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, dLow, oakLowOpenPow, 2), "i1089: powered-only setBlock");
+                checkEq(4, events.size(), "i1089: powered-only change does not emit");
+
+                // 6. TrapDoorBlock & FenceGateBlock redstone open/close.
+                BlockPos tdPos = new BlockPos(4, 64, 3);
+                BlockState tdClosed = Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(TrapDoorBlock.OPEN, false);
+                BlockState tdOpen = tdClosed.setValue(TrapDoorBlock.OPEN, true).setValue(TrapDoorBlock.POWERED, true);
+                sl.blocks.put(tdPos, tdClosed);
+                sl.signals.put(tdPos, 15);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, tdPos, tdOpen, 2), "i1089: trapdoor open");
+                checkEq(5, events.size(), "i1089: trapdoor open event");
+                checkEq(Xxh64.hash("minecraft:oak_trapdoor"), events.get(4).blockHash(), "i1089: trapdoor hash");
+                checkEq(15, events.get(4).slot(), "i1089: trapdoor signal=15");
+                // Trapdoor already open, only POWERED flips -> no event.
+                sl.blocks.put(tdPos, tdClosed.setValue(TrapDoorBlock.OPEN, true));
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, tdPos, tdOpen, 2), "i1089: trapdoor pow-only");
+                checkEq(5, events.size(), "i1089: trapdoor pow-only skipped");
+
+                BlockPos fgPos = new BlockPos(5, 64, 3);
+                BlockState fgClosed = Blocks.OAK_FENCE_GATE.defaultBlockState().setValue(FenceGateBlock.OPEN, false);
+                BlockState fgOpen = fgClosed.setValue(FenceGateBlock.OPEN, true).setValue(FenceGateBlock.POWERED, true);
+                sl.blocks.put(fgPos, fgClosed);
+                sl.signals.put(fgPos, 3);
+                check(Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, fgPos, fgOpen, 2), "i1089: fence gate open");
+                checkEq(6, events.size(), "i1089: fence gate open event");
+                checkEq(Xxh64.hash("minecraft:oak_fence_gate"), events.get(5).blockHash(), "i1089: fence gate hash");
+                checkEq(3, events.get(5).slot(), "i1089: fence gate signal=3");
+
+                // 7. DoorBlock.setOpen by entity (mob) and null entity.
+                sl.blocks.put(dLow, oakLowOpenUnpow);
+                Mc264BlockLifecycle.onDoorSetOpen(mob, sl, oakLowClosed, dLow);
+                checkEq(7, events.size(), "i1089: entity open event");
+                CapturedBev eMob = events.get(6);
+                checkEq(HostCallCodec.OPEN_CAUSE_ENTITY, eMob.aux(), "i1089: cause entity");
+                checkEq(0, eMob.slot(), "i1089: entity signal=0");
+                checkEq(Mc264Adapter.liveEntityId(77), eMob.entityId(), "i1089: mob entityId");
+                check((eMob.flags() & (HostCallCodec.BEV_FLAG_LIVING | HostCallCodec.BEV_FLAG_OPEN))
+                        == (HostCallCodec.BEV_FLAG_LIVING | HostCallCodec.BEV_FLAG_OPEN),
+                    "i1089: mob flags include LIVING|OPEN");
+
+                sl.blocks.put(dLow, oakLowClosed);
+                Mc264BlockLifecycle.onDoorSetOpen(null, sl, oakLowOpenUnpow, dLow);
+                checkEq(8, events.size(), "i1089: null-entity close event");
+                checkEq(HostCallCodec.OPEN_CAUSE_ENTITY, events.get(7).aux(), "i1089: null-entity cause");
+                checkEq(0L, events.get(7).entityId(), "i1089: null-entity id=0");
+
+                // 8. Explosion (wind charge) on DoorBlock, TrapDoorBlock, and FenceGateBlock.
+                HookedDoorBlock hookedDoor = new HookedDoorBlock(BlockSetType.STONE, props("i1089_hooked_door"));
+                Registry.register(BuiltInRegistries.BLOCK, Identifier.parse("dh:i1089_hooked_door"), hookedDoor);
+                BlockPos hdPos = new BlockPos(6, 64, 3);
+                BlockState hdClosed = hookedDoor.defaultBlockState().setValue(DoorBlock.OPEN, false);
+                sl.blocks.put(hdPos, hdClosed);
+                Mc264BlockLifecycle.onDoorExplosionSetOpen(
+                    hookedDoor, null, sl, hdClosed, hdPos, true, stubExplosion(sl, proj, mob));
+                checkEq(9, events.size(), "i1089: door explosion emits once");
+                checkEq(HostCallCodec.OPEN_CAUSE_EXPLOSION, events.get(8).aux(), "i1089: door explosion cause");
+                checkEq(Mc264Adapter.liveEntityId(77), events.get(8).entityId(), "i1089: prefers indirect entity");
+
+                // Direct entity fallback when indirect is null; no leaked explosion on subsequent setOpen.
+                sl.blocks.put(tdPos, tdClosed);
+                Mc264BlockLifecycle.onExplosionOpenChanged(tdOpen, sl, tdPos, stubExplosion(sl, proj, null));
+                checkEq(10, events.size(), "i1089: trapdoor explosion emits");
+                checkEq(HostCallCodec.OPEN_CAUSE_EXPLOSION, events.get(9).aux(), "i1089: trapdoor explosion cause");
+                checkEq(Mc264Adapter.liveEntityId(88), events.get(9).entityId(), "i1089: direct entity fallback");
+
+                sl.blocks.put(fgPos, fgClosed);
+                Mc264BlockLifecycle.onExplosionOpenChanged(fgOpen, sl, fgPos, stubExplosion(sl, null, null));
+                checkEq(11, events.size(), "i1089: fence gate explosion emits");
+                checkEq(0L, events.get(10).entityId(), "i1089: null explosion entity=0");
+
+                sl.blocks.put(dLow, oakLowOpenUnpow);
+                Mc264BlockLifecycle.onDoorSetOpen(null, sl, oakLowClosed, dLow);
+                checkEq(12, events.size(), "i1089: post-explosion setOpen emits");
+                checkEq(HostCallCodec.OPEN_CAUSE_ENTITY, events.get(11).aux(), "i1089: no leaked explosion scope");
+
+                // 9. MarrowBlockBases subclasses report their 0-based defId and registered block hash.
+                MarrowBlockBases.MarrowDoorBlock mDoor =
+                    new MarrowBlockBases.MarrowDoorBlock(21, BlockSetType.STONE, props("i1089_door"), rt, null);
+                MarrowBlockBases.MarrowTrapDoorBlock mTrap =
+                    new MarrowBlockBases.MarrowTrapDoorBlock(22, BlockSetType.STONE, props("i1089_trap"), rt, null);
+                MarrowBlockBases.MarrowFenceGateBlock mGate =
+                    new MarrowBlockBases.MarrowFenceGateBlock(23, WoodType.OAK, props("i1089_gate"), rt, null);
+                Registry.register(BuiltInRegistries.BLOCK, Identifier.parse("dh:i1089_door"), mDoor);
+                Registry.register(BuiltInRegistries.BLOCK, Identifier.parse("dh:i1089_trap"), mTrap);
+                Registry.register(BuiltInRegistries.BLOCK, Identifier.parse("dh:i1089_gate"), mGate);
+                for (BlockState st : mDoor.getStateDefinition().getPossibleStates()) Block.BLOCK_STATE_REGISTRY.add(st);
+                for (BlockState st : mTrap.getStateDefinition().getPossibleStates()) Block.BLOCK_STATE_REGISTRY.add(st);
+                for (BlockState st : mGate.getStateDefinition().getPossibleStates()) Block.BLOCK_STATE_REGISTRY.add(st);
+
+                BlockPos mp = new BlockPos(7, 64, 3);
+                sl.blocks.put(mp, mDoor.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, mp, mDoor.defaultBlockState().setValue(DoorBlock.OPEN, true), 2);
+                checkEq(21, events.get(12).defId(), "i1089: MarrowDoorBlock defId");
+                checkEq(Xxh64.hash("dh:i1089_door"), events.get(12).blockHash(), "i1089: MarrowDoorBlock hash");
+
+                sl.blocks.put(mp, mTrap.defaultBlockState().setValue(TrapDoorBlock.OPEN, false));
+                Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, mp, mTrap.defaultBlockState().setValue(TrapDoorBlock.OPEN, true), 2);
+                checkEq(22, events.get(13).defId(), "i1089: MarrowTrapDoorBlock defId");
+                checkEq(Xxh64.hash("dh:i1089_trap"), events.get(13).blockHash(), "i1089: MarrowTrapDoorBlock hash");
+
+                sl.blocks.put(mp, mGate.defaultBlockState().setValue(FenceGateBlock.OPEN, false));
+                Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, mp, mGate.defaultBlockState().setValue(FenceGateBlock.OPEN, true), 2);
+                checkEq(23, events.get(14).defId(), "i1089: MarrowFenceGateBlock defId");
+                checkEq(Xxh64.hash("dh:i1089_gate"), events.get(14).blockHash(), "i1089: MarrowFenceGateBlock hash");
+
+                // 10. Re-entrant deferred chain inside on_block_event is capped cleanly and resets afterward.
+                events.clear();
+                BlockPos loopPos = new BlockPos(8, 64, 3);
+                sl.blocks.put(loopPos, tdClosed);
+                boolean[] nextOpen = new boolean[] { false };
+                insideDispatch[0] = () -> {
+                    BlockState target = nextOpen[0] ? tdOpen : tdClosed;
+                    nextOpen[0] = !nextOpen[0];
+                    Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, loopPos, target, 2);
+                };
+                Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, loopPos, tdOpen, 2);
+                insideDispatch[0] = null;
+                checkEq(1 + Mc264BlockLifecycle.MAX_OPEN_CHANGED_CHAIN, events.size(),
+                    "i1089: re-entrant chain capped at 1 + MAX_OPEN_CHANGED_CHAIN");
+
+                // Subsequent normal transition still emits after guard resets.
+                events.clear();
+                sl.blocks.put(loopPos, tdClosed);
+                Mc264BlockLifecycle.onRedstoneOpenSetBlock(sl, loopPos, tdOpen, 2);
+                checkEq(1, events.size(), "i1089: guard resets after capped chain");
+            } finally {
+                Mc264BlockLifecycle.reset();
                 adapter.uninstall();
                 rt.shutdown();
             }

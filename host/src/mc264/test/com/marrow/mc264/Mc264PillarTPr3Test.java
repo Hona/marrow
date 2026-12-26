@@ -83,6 +83,12 @@ public final class Mc264PillarTPr3Test {
         checkEq(14, ScreenMetaCodec.KIND_CREATE_WORLD, "KIND_CREATE_WORLD");
         checkEq(6, ScreenMetaCodec.FOLDER_MOD_CONFIG, "FOLDER_MOD_CONFIG");
         checkEq(13, HostCallCodec.BEV_START_SLEEP, "BEV_START_SLEEP");
+        checkEq(14, HostCallCodec.BEV_OPEN_CHANGED, "BEV_OPEN_CHANGED");
+        checkEq(0, HostCallCodec.OPEN_CAUSE_REDSTONE, "OPEN_CAUSE_REDSTONE");
+        checkEq(1, HostCallCodec.OPEN_CAUSE_ENTITY, "OPEN_CAUSE_ENTITY");
+        checkEq(2, HostCallCodec.OPEN_CAUSE_EXPLOSION, "OPEN_CAUSE_EXPLOSION");
+        checkEq(1 << 7, HostCallCodec.BEV_FLAG_OPEN, "BEV_FLAG_OPEN");
+        checkEq(1L << 60, HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT, "BLOCK_EVENT_ACTIVE_BIT");
         checkEq(43, HostQueryCodec.OP_FILES_WRITE_CONFIG, "OP_FILES_WRITE_CONFIG");
         checkEq(1024 * 1024, ModExportWriter.MAX_CONFIG_FILE_BYTES, "MAX_CONFIG_FILE_BYTES");
         checkEq(-12, ModExportWriter.ERR_BAD_UTF8, "ERR_BAD_UTF8");
@@ -99,6 +105,12 @@ public final class Mc264PillarTPr3Test {
             "client targets CreateWorldScreen$MoreTab");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_PLAYER, true),
             "dedicated server targets ServerPlayer");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true),
+            "dedicated server targets DoorBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true),
+            "dedicated server targets TrapDoorBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, true),
+            "dedicated server targets FenceGateBlock");
     }
 
     private static void testScreenMetaCreateWorldAndModConfig() {
