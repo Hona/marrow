@@ -331,6 +331,7 @@ public final class SyncOpRegistryTest {
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CAMPFIRE_INFO), "campfire_info routed to hostCall");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_BLOCK_DESTROY_INFO), "block_destroy_info routed to hostCall");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_SIGN_IS_WAXED), "sign_is_waxed routed to hostCall");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_TRIAL_SPAWNER_COOLDOWN_TICKS), "trial_spawner_cooldown_ticks routed to hostCall");
         check(!HostCallCodec.isHostCallOp(300), "op 300 not swallowed by hostCall range");
 
         // 3. Sibling internal opcode namespaces stay collision-free.
@@ -428,6 +429,7 @@ public final class SyncOpRegistryTest {
         check(readOnlyOps.contains("HC_CAMPFIRE_INFO"), "campfire_info must stay read-only");
         check(readOnlyOps.contains("HC_BLOCK_DESTROY_INFO"), "block_destroy_info must stay read-only");
         check(readOnlyOps.contains("HC_SIGN_IS_WAXED"), "sign_is_waxed must stay read-only");
+        check(readOnlyOps.contains("HC_TRIAL_SPAWNER_COOLDOWN_TICKS"), "trial_spawner_cooldown_ticks must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_DAMAGE_EVENTS"), "client_damage_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_BLOCK_EVENTS"), "client_block_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_ENTITY_EVENTS"), "client_entity_events is a read-only ring read");

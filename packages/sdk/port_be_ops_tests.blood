@@ -835,3 +835,116 @@ test "issue_1171_sign_is_waxed_codec_and_sim_host" {
         assert WorldRead.sign_is_waxed(-1i32, -5i32, 64i32, -17i32) == .Some(true)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_trial_spawner_cooldown_roundtrip_no_alloc(ticks: Option<i32>) -> Option<i32> {
+    let buf: [u8; 5] = [0u8; 5]
+    let n: u64 = encode_trial_spawner_cooldown_ticks_resp(ticks, mut buf)
+    if n == 0u64 { return .None }
+    decode_trial_spawner_cooldown_ticks_resp(buf[0u64..n])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_decode_trial_spawner_cooldown_no_alloc(src: [u8]) -> Option<i32> {
+    decode_trial_spawner_cooldown_ticks_resp(src)
+}
+
+test "issue_1170_trial_spawner_cooldown_ticks_codec_and_sim_host" {
+    assert TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES == 16u64
+    assert TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES == 5u64
+    assert OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS == 0x07C1u32
+
+    let i32_max: i32 = 2147483647i32
+    let i32_min: i32 = -2147483647i32 - 1i32
+
+    // Codec: absent, non-positive normalization, buffer-too-small, malformed tag, truncated, oversized.
+    let out0: [u8; 0] = []
+    let out1: [u8; 1] = [9u8]
+    let out4: [u8; 4] = [0u8; 4]
+    let out5: [u8; 5] = [0u8; 5]
+    let out6: [u8; 6] = [0u8; 6]
+    assert encode_trial_spawner_cooldown_ticks_resp(.None, mut out0) == 0u64
+    assert encode_trial_spawner_cooldown_ticks_resp(.Some(0i32), mut out0) == 0u64
+    assert encode_trial_spawner_cooldown_ticks_resp(.None, mut out1) == 1u64
+    assert out1[0u64] == 0u8
+    out1[0u64] = 9u8
+    assert encode_trial_spawner_cooldown_ticks_resp(.Some(0i32), mut out1) == 1u64
+    assert out1[0u64] == 0u8
+    out1[0u64] = 9u8
+    assert encode_trial_spawner_cooldown_ticks_resp(.Some(-1i32), mut out1) == 1u64
+    assert out1[0u64] == 0u8
+    out1[0u64] = 9u8
+    assert encode_trial_spawner_cooldown_ticks_resp(.Some(i32_min), mut out1) == 1u64
+    assert out1[0u64] == 0u8
+    assert encode_trial_spawner_cooldown_ticks_resp(.Some(1i32), mut out4) == 0u64
+
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.None) is .None
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.Some(0i32)) is .None
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.Some(-5i32)) is .None
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.Some(i32_min)) is .None
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.Some(1i32)) == .Some(1i32)
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.Some(36000i32)) == .Some(36000i32)
+    assert pbe_trial_spawner_cooldown_roundtrip_no_alloc(.Some(i32_max)) == .Some(i32_max)
+
+    assert encode_trial_spawner_cooldown_ticks_resp(.Some(36000i32), mut out5) == 5u64
+    assert out5[0u64] == 1u8
+    assert wire.get_i32_le(out5, 1u64) == 36000i32
+
+    assert pbe_decode_trial_spawner_cooldown_no_alloc([]) is .None
+    assert pbe_decode_trial_spawner_cooldown_no_alloc([0u8]) is .None
+    assert pbe_decode_trial_spawner_cooldown_no_alloc([0u8, 1u8, 0u8, 0u8, 0u8]) is .None
+    assert pbe_decode_trial_spawner_cooldown_no_alloc([2u8]) is .None
+    assert pbe_decode_trial_spawner_cooldown_no_alloc([2u8, 1u8, 0u8, 0u8, 0u8]) is .None
+    assert pbe_decode_trial_spawner_cooldown_no_alloc([1u8, 1u8, 0u8, 0u8]) is .None
+    out6[0u64] = 1u8
+    wire.put_i32_le(mut out6, 1u64, 10i32)
+    assert pbe_decode_trial_spawner_cooldown_no_alloc(out6) is .None
+    out5[0u64] = 1u8
+    wire.put_i32_le(mut out5, 1u64, 0i32)
+    assert pbe_decode_trial_spawner_cooldown_no_alloc(out5) is .None
+    wire.put_i32_le(mut out5, 1u64, -1i32)
+    assert pbe_decode_trial_spawner_cooldown_no_alloc(out5) is .None
+    wire.put_i32_le(mut out5, 1u64, i32_min)
+    assert pbe_decode_trial_spawner_cooldown_no_alloc(out5) is .None
+
+    // SimHost parity: absent, set/replace, dim isolation, non-positive clears, raw <= 0 guard, clear.
+    let s = sim_new()
+    sim_clear_trial_spawner_cooldown_ticks(s, 0i32, 5i32, 64i32, -3i32)
+    provide { SimHost(s) } {
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 5i32, 64i32, -3i32) is .None
+    }
+    sim_set_trial_spawner_cooldown_ticks(s, 0i32, 5i32, 64i32, -3i32, 12345i32)
+    sim_set_trial_spawner_cooldown_ticks(s, -1i32, 5i32, 64i32, -3i32, i32_max)
+    sim_set_trial_spawner_cooldown_ticks(s, 0i32, -1i32, -20i32, -1i32, 1i32)
+    provide { SimHost(s) } {
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 5i32, 64i32, -3i32) == .Some(12345i32)
+        assert WorldRead.trial_spawner_cooldown_ticks(-1i32, 5i32, 64i32, -3i32) == .Some(i32_max)
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, -1i32, -20i32, -1i32) == .Some(1i32)
+        assert WorldRead.trial_spawner_cooldown_ticks(1i32, 5i32, 64i32, -3i32) is .None
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 6i32, 64i32, -3i32) is .None
+    }
+    sim_set_trial_spawner_cooldown_ticks(s, 0i32, 5i32, 64i32, -3i32, 99i32)
+    provide { SimHost(s) } {
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 5i32, 64i32, -3i32) == .Some(99i32)
+    }
+    // Setting <= 0 clears any existing entry.
+    sim_set_trial_spawner_cooldown_ticks(s, 0i32, 5i32, 64i32, -3i32, 0i32)
+    sim_set_trial_spawner_cooldown_ticks(s, 0i32, -1i32, -20i32, -1i32, -42i32)
+    // Directly pushed non-positive entry still fails closed to .None in locked lookup.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.port_be.trial_spawner_cooldowns.push(SimPosI32Entry { dim: 0i32, x: 9i32, y: 10i32, z: 11i32, val: 0i32 })
+        st.port_be.trial_spawner_cooldowns.push(SimPosI32Entry { dim: 0i32, x: 9i32, y: 10i32, z: 12i32, val: i32_min })
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 5i32, 64i32, -3i32) is .None
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, -1i32, -20i32, -1i32) is .None
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 9i32, 10i32, 11i32) is .None
+        assert WorldRead.trial_spawner_cooldown_ticks(0i32, 9i32, 10i32, 12i32) is .None
+        assert WorldRead.trial_spawner_cooldown_ticks(-1i32, 5i32, 64i32, -3i32) == .Some(i32_max)
+    }
+    sim_clear_trial_spawner_cooldown_ticks(s, -1i32, 5i32, 64i32, -3i32)
+    provide { SimHost(s) } {
+        assert WorldRead.trial_spawner_cooldown_ticks(-1i32, 5i32, 64i32, -3i32) is .None
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

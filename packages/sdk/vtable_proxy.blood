@@ -7322,6 +7322,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_campfire_info_locked(st, dim, x, y, z)
         })
     }
+    fn trial_spawner_cooldown_ticks(dim: i32, x: i32, y: i32, z: i32) -> Option<i32> {
+        std.sync.Shared.with_mutex<SimState, Option<i32>>(s, |mut st: SimState| -> Option<i32> {
+            sim_trial_spawner_cooldown_ticks_locked(st, dim, x, y, z)
+        })
+    }
     fn sign_is_waxed(dim: i32, x: i32, y: i32, z: i32) -> Option<bool> {
         std.sync.Shared.with_mutex<SimState, Option<bool>>(s, |mut st: SimState| -> Option<bool> {
             sim_sign_is_waxed_locked(st, dim, x, y, z)

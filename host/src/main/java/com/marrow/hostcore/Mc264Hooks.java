@@ -95,6 +95,8 @@ public final class Mc264Hooks {
     public static final String IFACE_TADPOLE_ACCESS = "com/marrow/bridge/MarrowTadpoleAccess";
     public static final String IFACE_ARMADILLO_ACCESS = "com/marrow/bridge/MarrowArmadilloAccess";
     public static final String IFACE_CAMPFIRE_ACCESS = "com/marrow/bridge/MarrowCampfireAccess";
+    public static final String IFACE_TRIAL_SPAWNER_STATE_DATA_ACCESS =
+        "com/marrow/bridge/MarrowTrialSpawnerStateDataAccess";
     public static final String IFACE_VILLAGER_ACCESS = "com/marrow/bridge/MarrowVillagerAccess";
     public static final String IFACE_ZOMBIE_VILLAGER_ACCESS = "com/marrow/bridge/MarrowZombieVillagerAccess";
     public static final String IFACE_MOB_EFFECT_INSTANCE_ACCESS = "com/marrow/bridge/MarrowMobEffectInstanceAccess";
@@ -391,6 +393,8 @@ public final class Mc264Hooks {
     public static final String CLS_ARMADILLO = "net/minecraft/world/entity/animal/armadillo/Armadillo";
     public static final String CLS_ZOMBIE_VILLAGER = "net/minecraft/world/entity/monster/zombie/ZombieVillager";
     public static final String CLS_CAMPFIRE_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/CampfireBlockEntity";
+    public static final String CLS_TRIAL_SPAWNER_STATE_DATA =
+        "net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerStateData";
     public static final String CLS_PALETTED_CONTAINER = "net/minecraft/world/level/chunk/PalettedContainer";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
@@ -4567,6 +4571,7 @@ public final class Mc264Hooks {
         srv.add(CLS_ARMADILLO);
         srv.add(CLS_ZOMBIE_VILLAGER);
         srv.add(CLS_CAMPFIRE_BLOCK_ENTITY);
+        srv.add(CLS_TRIAL_SPAWNER_STATE_DATA);
         srv.add(CLS_MOB_EFFECT_INSTANCE);
         srv.add(CLS_ITEM_DISPLAY);
         srv.add(CLS_BLOCK_DISPLAY);
@@ -4905,6 +4910,15 @@ public final class Mc264Hooks {
                     new ClassFileHooker.FieldAccessor(
                         "cookingTime", "[I", "marrow$getCookingTime", null)
                 ),
+                resolver
+            );
+        }
+        if (CLS_TRIAL_SPAWNER_STATE_DATA.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                IFACE_TRIAL_SPAWNER_STATE_DATA_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "cooldownEndsAt", "J", "marrow$getCooldownEndsAt", null)),
                 resolver
             );
         }

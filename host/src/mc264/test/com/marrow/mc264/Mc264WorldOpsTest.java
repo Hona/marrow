@@ -337,6 +337,7 @@ public final class Mc264WorldOpsTest {
         testContainerInUsePure();
         testContainerNamePure();
         testCampfireInfoPure();
+        testTrialSpawnerCooldownPure();
         testSignIsWaxedPure();
         testChunkTicketsPure();
         testPlayerItemCooldownPure();
@@ -348,6 +349,7 @@ public final class Mc264WorldOpsTest {
             ChunkTicketBootstrapChecks.run();
             PlayerItemCooldownBootstrapChecks.run();
             CampfireInfoBootstrapChecks.run();
+            TrialSpawnerCooldownBootstrapChecks.run();
             BlockDestroyInfoBootstrapChecks.run();
             SignIsWaxedBootstrapChecks.run();
         }
@@ -3294,6 +3296,613 @@ public final class Mc264WorldOpsTest {
                 dedRt.shutdown();
                 try {
                     java.nio.file.Files.deleteIfExists(cliTmp);
+                    java.nio.file.Files.deleteIfExists(tmpDir);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+            }
+        }
+    }
+
+    private static byte[] trialSpawnerReq(int dim, int x, int y, int z) {
+        byte[] req = new byte[com.marrow.hostcore.HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES];
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 0, dim);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 4, x);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 8, y);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 12, z);
+        return req;
+    }
+
+    private static void testTrialSpawnerCooldownPure() {
+        final int op = com.marrow.hostcore.HostCallCodec.HC_TRIAL_SPAWNER_COOLDOWN_TICKS;
+        final int respBytes = com.marrow.hostcore.HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES;
+        checkEq(181, op, "HC_TRIAL_SPAWNER_COOLDOWN_TICKS == 181");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(op), "HC_TRIAL_SPAWNER_COOLDOWN_TICKS in HostCallCodec range");
+        checkEq(16, com.marrow.hostcore.HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES, "TS req wire bytes == 16");
+        checkEq(5, respBytes, "TS resp wire bytes == 5");
+
+        byte[] req = trialSpawnerReq(0, 1, 64, 2);
+        byte[] out = new byte[respBytes];
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, null, 16, out, out.length), "TS null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, null, out.length), "TS null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 15, out, out.length), "TS short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[17], 17, out, out.length), "TS long inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[8], 16, out, out.length), "TS short in backing");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, out, 0), "TS outCap == 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, new byte[2], 5), "TS short out backing");
+        out[0] = 9;
+        checkEq(1, Mc264PortBeOps.handleHostCall(null, op, req, 16, out, out.length), "TS null adapter len");
+        checkEq(0, out[0], "TS null adapter absent");
+
+        check(Mc264PortBeOps.resolveTrialSpawner(null, null) == null, "TS resolve null level");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(null, null, null, 1), "TS encode null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(null, null, out, 0), "TS encode outCap 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(null, null, new byte[2], 4), "TS encode short out backing");
+        out[0] = 7;
+        checkEq(1, Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(null, null, out, 1), "TS encode null sl/be len");
+        checkEq(0, out[0], "TS encode null sl/be absent");
+
+        // Overflow-safe remaining-tick boundary matrix across all signed 64-bit extremes.
+        long[][] cases = {
+            { 0L, 0L, 0L },
+            { 100L, 100L, 0L },
+            { 99L, 100L, 0L },
+            { Long.MIN_VALUE, 0L, 0L },
+            { Long.MIN_VALUE, Long.MAX_VALUE, 0L },
+            { 101L, 100L, 1L },
+            { 36_100L, 100L, 36_000L },
+            { Integer.MAX_VALUE, 0L, Integer.MAX_VALUE },
+            { (long) Integer.MAX_VALUE + 1L, 0L, 0L },
+            { Long.MAX_VALUE, 0L, 0L },
+            { Long.MAX_VALUE, Long.MAX_VALUE, 0L },
+            { Long.MAX_VALUE, Long.MAX_VALUE - 1L, 1L },
+            { Long.MAX_VALUE, Long.MAX_VALUE - Integer.MAX_VALUE, Integer.MAX_VALUE },
+            { Long.MAX_VALUE, Long.MAX_VALUE - Integer.MAX_VALUE - 1L, 0L },
+            { 5L, -10L, 15L },
+            { -5L, -10L, 5L },
+            { -10L, -10L, 0L },
+            { -11L, -10L, 0L },
+            { (long) Integer.MAX_VALUE - 1L, -1L, Integer.MAX_VALUE },
+            { Integer.MAX_VALUE, -1L, 0L },
+            { Long.MAX_VALUE, -1L, 0L },
+            { Long.MAX_VALUE, Long.MIN_VALUE, 0L },
+            { 0L, Long.MIN_VALUE, 0L },
+            { Long.MIN_VALUE, Long.MIN_VALUE, 0L },
+            { Long.MIN_VALUE + 1L, Long.MIN_VALUE, 1L },
+            { Long.MIN_VALUE + Integer.MAX_VALUE, Long.MIN_VALUE, Integer.MAX_VALUE },
+            { Long.MIN_VALUE + Integer.MAX_VALUE + 1L, Long.MIN_VALUE, 0L },
+        };
+        for (long[] c : cases) {
+            checkEq((int) c[2], Mc264PortBeOps.computeRemainingCooldownTicks(c[0], c[1]),
+                "TS diff(" + c[0] + ", " + c[1] + ")");
+        }
+
+        // Bytecode audit: non-blocking, CHECK-only, reflection-free, NBT-free, config-free, mutation-free.
+        try (java.io.InputStream is = Mc264PortBeOps.class.getResourceAsStream("Mc264PortBeOps.class")) {
+            check(is != null, "TS Mc264PortBeOps.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            java.util.Set<String> forbidden = java.util.Set.of(
+                "getChunk", "getChunkAt", "getUpdateTag", "store", "load", "pack", "apply",
+                "activeConfig", "normalConfig", "ominousConfig", "getTargetCooldownLength",
+                "getRequiredPlayerRange", "getOrCreateNextSpawnData", "getOrCreateDisplayEntity",
+                "getDispensingItems", "isOminous", "setState", "markUpdated", "applyOminous",
+                "removeOminous", "reset", "resetStatistics", "tickServer", "tickClient",
+                "spawnMob", "ejectReward", "overrideEntityToSpawn", "overridePeacefulAndMobSpawnRule",
+                "setPlayerDetector", "setChanged"
+            );
+            boolean sawGetChunkNow = false;
+            boolean sawCheckType = false;
+            boolean sawCooldownAcc = false;
+            boolean sawCanSpawn = false;
+            boolean sawGetState = false;
+            boolean sawGetStateData = false;
+            boolean sawGetGameTime = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                String mn = mm.methodName().stringValue();
+                if (!"resolveTrialSpawner".equals(mn)
+                    && !"encodeTrialSpawnerCooldownTicks".equals(mn)
+                    && !"hcTrialSpawnerCooldownTicks".equals(mn)
+                    && !"computeRemainingCooldownTicks".equals(mn)) {
+                    continue;
+                }
+                for (java.lang.classfile.CodeElement ce : mm.code().orElseThrow()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String owner = ii.owner().asInternalName();
+                        String name = ii.name().stringValue();
+                        check(!owner.startsWith("java/lang/reflect/"), "TS no reflection in " + mn + ": " + owner);
+                        check(!forbidden.contains(name)
+                                && !name.startsWith("saveCustom")
+                                && !name.startsWith("saveWith"),
+                            "TS forbidden call in " + mn + ": " + owner + "." + name);
+                        if ("getChunkNow".equals(name)) sawGetChunkNow = true;
+                        if ("marrow$getCooldownEndsAt".equals(name)) sawCooldownAcc = true;
+                        if ("canSpawnInLevel".equals(name)) sawCanSpawn = true;
+                        if ("getState".equals(name)) sawGetState = true;
+                        if ("getStateData".equals(name)) sawGetStateData = true;
+                        if ("getGameTime".equals(name)) sawGetGameTime = true;
+                    } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                        if ("net/minecraft/world/level/chunk/LevelChunk$EntityCreationType"
+                                .equals(fi.owner().asInternalName())) {
+                            check("CHECK".equals(fi.name().stringValue()),
+                                "TS must only use EntityCreationType.CHECK, saw " + fi.name().stringValue());
+                            sawCheckType = true;
+                        }
+                    }
+                }
+            }
+            check(sawGetChunkNow, "TS resolveTrialSpawner uses getChunkNow");
+            check(sawCheckType, "TS resolveTrialSpawner uses EntityCreationType.CHECK");
+            check(sawCooldownAcc, "TS encode uses MarrowTrialSpawnerStateDataAccess getter");
+            check(sawCanSpawn && sawGetState && sawGetStateData && sawGetGameTime,
+                "TS encode checks getState, getStateData, canSpawnInLevel, and getGameTime");
+        } catch (java.io.IOException e) {
+            throw new AssertionError("[Mc264WorldOpsTest] TS bytecode audit failed", e);
+        }
+    }
+
+    private static final class TrialSpawnerCooldownBootstrapChecks {
+        private TrialSpawnerCooldownBootstrapChecks() {}
+
+        private static final class SingleClassLoader extends ClassLoader {
+            SingleClassLoader(ClassLoader parent) {
+                super(parent);
+            }
+
+            Class<?> define(String binaryName, byte[] bytes) {
+                return defineClass(binaryName, bytes, 0, bytes.length);
+            }
+        }
+
+        private static final class TestStateData
+            extends net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerStateData
+            implements com.marrow.bridge.MarrowTrialSpawnerStateDataAccess {
+            long cooldownEndsAtVal;
+
+            @Override
+            public long marrow$getCooldownEndsAt() {
+                return cooldownEndsAtVal;
+            }
+        }
+
+        private static final class StubChunk extends net.minecraft.world.level.chunk.LevelChunk {
+            Map<net.minecraft.core.BlockPos, BlockState> states;
+            Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> bes;
+            boolean empty;
+
+            StubChunk() {
+                super(null, null);
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return empty;
+            }
+
+            @Override
+            public BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+                return states.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(
+                net.minecraft.core.BlockPos pos,
+                net.minecraft.world.level.chunk.LevelChunk.EntityCreationType type
+            ) {
+                check(type == net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.CHECK,
+                    "TS must use EntityCreationType.CHECK");
+                return bes.get(pos);
+            }
+        }
+
+        private static final class StubChunkCache extends net.minecraft.server.level.ServerChunkCache {
+            Map<Long, net.minecraft.world.level.chunk.LevelChunk> loaded;
+
+            StubChunkCache() {
+                super(null, null, null, null, null, null, 0, 0, false, null);
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkNow(int cx, int cz) {
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunk(
+                int cx, int cz, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load
+            ) {
+                throw new AssertionError("TS unexpected synchronous getChunk(" + cx + ", " + cz + ")");
+            }
+        }
+
+        private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
+            StubChunkCache cache;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+            net.minecraft.world.level.gamerules.GameRules rules;
+            net.minecraft.world.Difficulty difficulty;
+            long gameTime;
+            int blockEntityChangedCalls;
+
+            StubLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return cache; }
+            @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dimKey; }
+            @Override public net.minecraft.world.level.gamerules.GameRules getGameRules() { return rules; }
+            @Override public net.minecraft.world.Difficulty getDifficulty() { return difficulty; }
+            @Override public long getGameTime() { return gameTime; }
+            @Override public int getMinY() { return -64; }
+            @Override public int getHeight() { return 384; }
+
+            @Override
+            public void blockEntityChanged(net.minecraft.core.BlockPos pos) {
+                blockEntityChangedCalls++;
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkAt(net.minecraft.core.BlockPos pos) {
+                throw new AssertionError("TS unexpected getChunkAt(" + pos + ")");
+            }
+        }
+
+        private static final class StubServer extends net.minecraft.server.dedicated.DedicatedServer {
+            net.minecraft.core.RegistryAccess.Frozen regAccess;
+
+            StubServer() {
+                super(null, null, null, null, java.util.Optional.empty(), null, null, null, null, null);
+            }
+
+            @Override
+            public net.minecraft.core.RegistryAccess.Frozen registryAccess() {
+                return regAccess;
+            }
+        }
+
+        private static net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity makeSpawner(
+            net.minecraft.core.BlockPos pos, BlockState state, TestStateData data
+        ) throws Exception {
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity be =
+                new net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity(pos, state);
+            ContainerInUseBootstrapChecks.setField(
+                be.getTrialSpawner(),
+                net.minecraft.world.level.block.entity.trialspawner.TrialSpawner.class,
+                "data",
+                data);
+            return be;
+        }
+
+        private static void checkAbsent(int len, byte[] out, String label) {
+            checkEq(1, len, label + " len");
+            checkEq(0, out[0], label + " absent tag");
+        }
+
+        private static void checkPresent(int len, byte[] out, int expectedTicks, String label) {
+            checkEq(com.marrow.hostcore.HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES, len, label + " len");
+            checkEq(1, out[0] & 0xFF, label + " present tag");
+            checkEq(expectedTicks, com.marrow.hostcore.HostCallCodec.getLe32(out, 1), label + " ticks");
+        }
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] TrialSpawnerCooldownBootstrapChecks failed", e);
+            }
+        }
+
+        private static void runChecked() throws Exception {
+            final int op = com.marrow.hostcore.HostCallCodec.HC_TRIAL_SPAWNER_COOLDOWN_TICKS;
+            final int respBytes = com.marrow.hostcore.HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES;
+            net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(2, 64, 3);
+            BlockState cooldownState = Blocks.TRIAL_SPAWNER.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.TrialSpawnerBlock.STATE,
+                    net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerState.COOLDOWN);
+            BlockState ominousCooldownState = cooldownState
+                .setValue(net.minecraft.world.level.block.TrialSpawnerBlock.OMINOUS, true);
+
+            // 1. Vanilla TrialSpawnerBlock produces TrialSpawnerBlockEntity.
+            check(((net.minecraft.world.level.block.TrialSpawnerBlock) Blocks.TRIAL_SPAWNER)
+                    .newBlockEntity(pos, cooldownState)
+                    instanceof net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity,
+                "TS block creates TrialSpawnerBlockEntity");
+
+            // 2. Real Mc264Hooks-patched 26.4.1 TrialSpawnerStateData exposes cooldownEndsAt via bridge interface.
+            ClassLoader baseCl =
+                net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerStateData.class.getClassLoader();
+            byte[] rawBytes;
+            try (java.io.InputStream in = baseCl.getResourceAsStream(
+                com.marrow.hostcore.Mc264Hooks.CLS_TRIAL_SPAWNER_STATE_DATA + ".class")) {
+                check(in != null, "TS TrialSpawnerStateData.class resource present");
+                rawBytes = in.readAllBytes();
+            }
+            byte[] patchedBytes = com.marrow.hostcore.Mc264Hooks.patchClass(
+                com.marrow.hostcore.Mc264Hooks.CLS_TRIAL_SPAWNER_STATE_DATA,
+                rawBytes,
+                true,
+                com.marrow.hostcore.ClassFileHooker.resolverFor(baseCl));
+            check(patchedBytes != null, "TS Mc264Hooks patches real TrialSpawnerStateData on dedicated server");
+            SingleClassLoader tsLoader = new SingleClassLoader(baseCl);
+            Class<?> patchedCls = tsLoader.define(
+                "net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerStateData", patchedBytes);
+            Object patchedData = patchedCls.getConstructor().newInstance();
+            check(patchedData instanceof com.marrow.bridge.MarrowTrialSpawnerStateDataAccess,
+                "TS patched TrialSpawnerStateData implements MarrowTrialSpawnerStateDataAccess");
+            com.marrow.bridge.MarrowTrialSpawnerStateDataAccess acc =
+                (com.marrow.bridge.MarrowTrialSpawnerStateDataAccess) patchedData;
+            for (long probe : new long[] { 0L, 1L, 36_000L, 1_234_567_890_123L, Long.MAX_VALUE, Long.MIN_VALUE }) {
+                ContainerInUseBootstrapChecks.setField(patchedData, patchedCls, "cooldownEndsAt", probe);
+                checkEq(probe, acc.marrow$getCooldownEndsAt(), "TS patched getter returns " + probe);
+            }
+
+            // 3. Direct encodeTrialSpawnerCooldownTicks + end-to-end handleHostCall over stub ServerLevel.
+            Object unsafe = ContainerInUseBootstrapChecks.getUnsafe();
+            StubLevel overworld = ContainerInUseBootstrapChecks.alloc(unsafe, StubLevel.class);
+            overworld.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+            overworld.rules = new net.minecraft.world.level.gamerules.GameRules(
+                net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS);
+            overworld.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWNER_BLOCKS_WORK, Boolean.TRUE, null);
+            overworld.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, Boolean.TRUE, null);
+            overworld.difficulty = net.minecraft.world.Difficulty.NORMAL;
+            overworld.gameTime = 1_000L;
+
+            TestStateData data = new TestStateData();
+            data.cooldownEndsAtVal = 37_000L;
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity tsBe =
+                makeSpawner(pos, cooldownState, data);
+            byte[] out = new byte[respBytes];
+
+            checkPresent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, 36_000, "TS normal cooldown");
+            checkEq(37_000L, data.cooldownEndsAtVal, "TS cooldownEndsAt untouched");
+            checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+                Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes - 1),
+                "TS outCap 4 too small when present");
+
+            // Ominous cooldown at negative coords.
+            net.minecraft.core.BlockPos negPos = new net.minecraft.core.BlockPos(-1, -16, -1);
+            TestStateData negData = new TestStateData();
+            negData.cooldownEndsAtVal = 1_001L;
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity ominousBe =
+                makeSpawner(negPos, ominousCooldownState, negData);
+            checkPresent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, ominousBe, out, respBytes),
+                out, 1, "TS ominous cooldown 1 tick");
+
+            // Boundary, expired, and overflow intervals through encodeTrialSpawnerCooldownTicks.
+            data.cooldownEndsAtVal = 1_000L + Integer.MAX_VALUE;
+            checkPresent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, Integer.MAX_VALUE, "TS max i32");
+            data.cooldownEndsAtVal = 1_000L + Integer.MAX_VALUE + 1L;
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, 1),
+                out, "TS i32.MAX + 1");
+            data.cooldownEndsAtVal = 1_000L;
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, 1),
+                out, "TS exact expiry");
+            data.cooldownEndsAtVal = 999L;
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, 1),
+                out, "TS past expiry");
+            overworld.gameTime = -10L;
+            data.cooldownEndsAtVal = 5L;
+            checkPresent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, 15, "TS negative now crossing zero");
+            data.cooldownEndsAtVal = Long.MAX_VALUE;
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, "TS negative now overflow");
+            overworld.gameTime = Long.MIN_VALUE;
+            data.cooldownEndsAtVal = Long.MAX_VALUE;
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, "TS MIN to MAX overflow");
+            data.cooldownEndsAtVal = Long.MIN_VALUE + 7L;
+            checkPresent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, 7, "TS near Long.MIN_VALUE");
+            overworld.gameTime = 1_000L;
+            data.cooldownEndsAtVal = 37_000L;
+
+            // Every non-COOLDOWN state returns absent.
+            for (net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerState st
+                : net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerState.values()) {
+                if (st == net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerState.COOLDOWN) {
+                    continue;
+                }
+                BlockState otherState = Blocks.TRIAL_SPAWNER.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.TrialSpawnerBlock.STATE, st);
+                net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity otherBe =
+                    makeSpawner(pos, otherState, data);
+                out[0] = 9;
+                checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, otherBe, out, respBytes),
+                    out, "TS state " + st);
+            }
+
+            // canSpawnInLevel gates: PEACEFUL, SPAWN_MOBS=false, SPAWNER_BLOCKS_WORK=false, and override.
+            overworld.difficulty = net.minecraft.world.Difficulty.PEACEFUL;
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, "TS peaceful");
+            overworld.difficulty = net.minecraft.world.Difficulty.HARD;
+            overworld.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, Boolean.FALSE, null);
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, tsBe, out, respBytes),
+                out, "TS SPAWN_MOBS false");
+
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity overrideBe =
+                makeSpawner(pos, cooldownState, data);
+            ContainerInUseBootstrapChecks.setField(
+                overrideBe.getTrialSpawner(),
+                net.minecraft.world.level.block.entity.trialspawner.TrialSpawner.class,
+                "overridePeacefulAndMobSpawnRule",
+                Boolean.TRUE);
+            overworld.difficulty = net.minecraft.world.Difficulty.PEACEFUL;
+            checkPresent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, overrideBe, out, respBytes),
+                out, 36_000, "TS override peaceful and SPAWN_MOBS");
+            overworld.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWNER_BLOCKS_WORK, Boolean.FALSE, null);
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, overrideBe, out, respBytes),
+                out, "TS SPAWNER_BLOCKS_WORK false even with override");
+            overworld.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWNER_BLOCKS_WORK, Boolean.TRUE, null);
+            overworld.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, Boolean.TRUE, null);
+            overworld.difficulty = net.minecraft.world.Difficulty.NORMAL;
+
+            // Unpatched, null data, null spawner, and wrong BE types return absent.
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity unpatched =
+                new net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity(pos, cooldownState);
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, unpatched, out, respBytes),
+                out, "TS unpatched");
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity nullDataBe =
+                makeSpawner(pos, cooldownState, null);
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, nullDataBe, out, respBytes),
+                out, "TS null data");
+            net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity nullSpawnerBe =
+                new net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity(pos, cooldownState);
+            ContainerInUseBootstrapChecks.setField(nullSpawnerBe,
+                net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity.class, "trialSpawner", null);
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, nullSpawnerBe, out, respBytes),
+                out, "TS null spawner");
+            net.minecraft.world.level.block.entity.ChestBlockEntity chest =
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState());
+            net.minecraft.world.level.block.entity.SpawnerBlockEntity mobSpawner =
+                new net.minecraft.world.level.block.entity.SpawnerBlockEntity(pos, Blocks.SPAWNER.defaultBlockState());
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, chest, out, respBytes),
+                out, "TS chest");
+            out[0] = 9;
+            checkAbsent(Mc264PortBeOps.encodeTrialSpawnerCooldownTicks(overworld, mobSpawner, out, respBytes),
+                out, "TS mob spawner");
+
+            // End-to-end Mc264BlockOps -> Mc264PortBeOps dispatch.
+            java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("marrow-wops-ts-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpDir, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter ad = new Mc264Adapter(rt);
+                StubChunk chunk00 = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                chunk00.states = new HashMap<>();
+                chunk00.bes = new HashMap<>();
+                chunk00.states.put(pos, cooldownState);
+                chunk00.bes.put(pos, tsBe);
+
+                net.minecraft.core.BlockPos stonePos = new net.minecraft.core.BlockPos(3, 64, 3);
+                chunk00.states.put(stonePos, Blocks.STONE.defaultBlockState());
+                net.minecraft.core.BlockPos chestPos = new net.minecraft.core.BlockPos(4, 64, 3);
+                chunk00.states.put(chestPos, Blocks.CHEST.defaultBlockState());
+                chunk00.bes.put(chestPos, chest);
+                net.minecraft.core.BlockPos spawnerPos = new net.minecraft.core.BlockPos(5, 64, 3);
+                chunk00.states.put(spawnerPos, Blocks.SPAWNER.defaultBlockState());
+                chunk00.bes.put(spawnerPos, mobSpawner);
+                net.minecraft.core.BlockPos remPos = new net.minecraft.core.BlockPos(6, 64, 3);
+                net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity remBe =
+                    makeSpawner(remPos, cooldownState, data);
+                remBe.setRemoved();
+                chunk00.states.put(remPos, cooldownState);
+                chunk00.bes.put(remPos, remBe);
+                net.minecraft.core.BlockPos unpatchedPos = new net.minecraft.core.BlockPos(7, 64, 3);
+                chunk00.states.put(unpatchedPos, cooldownState);
+                chunk00.bes.put(unpatchedPos, unpatched);
+                net.minecraft.core.BlockPos activePos = new net.minecraft.core.BlockPos(8, 64, 3);
+                BlockState activeState = Blocks.TRIAL_SPAWNER.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.TrialSpawnerBlock.STATE,
+                        net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerState.ACTIVE);
+                chunk00.states.put(activePos, activeState);
+                chunk00.bes.put(activePos, makeSpawner(activePos, activeState, data));
+
+                StubChunk chunkNeg = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                chunkNeg.states = new HashMap<>();
+                chunkNeg.bes = new HashMap<>();
+                chunkNeg.states.put(negPos, ominousCooldownState);
+                chunkNeg.bes.put(negPos, ominousBe);
+
+                StubChunk emptyChunk = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                emptyChunk.states = new HashMap<>();
+                emptyChunk.bes = new HashMap<>();
+                emptyChunk.empty = true;
+
+                StubChunkCache cache = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunkCache.class);
+                cache.loaded = new HashMap<>();
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(0, 0), chunk00);
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(-1, -1), chunkNeg);
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(2, 0), emptyChunk);
+                overworld.cache = cache;
+
+                byte[] reqNormal = trialSpawnerReq(0, 2, 64, 3);
+                out[0] = 9;
+                checkAbsent(Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes),
+                    out, "TS null server");
+
+                StubServer srv = ContainerInUseBootstrapChecks.alloc(unsafe, StubServer.class);
+                srv.regAccess = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, overworld));
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", new Thread("marrow-ts-other-thread"));
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "server", srv);
+
+                out[0] = 9;
+                checkAbsent(Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes),
+                    out, "TS off-thread");
+
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", Thread.currentThread());
+                int changedBefore = overworld.blockEntityChangedCalls;
+                checkPresent(Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes),
+                    out, 36_000, "TS e2e normal");
+                checkPresent(Mc264BlockOps.handleHostCall(ad, op, trialSpawnerReq(0, -1, -16, -1), 16, out, respBytes),
+                    out, 1, "TS e2e negative coords");
+                checkEq(changedBefore, overworld.blockEntityChangedCalls, "TS read never marks BE changed");
+
+                int[][] absentCoords = {
+                    { 0, 0, 64, 0 },           // air
+                    { 0, 3, 64, 3 },           // stone
+                    { 0, 4, 64, 3 },           // chest
+                    { 0, 5, 64, 3 },           // regular mob spawner
+                    { 0, 6, 64, 3 },           // removed trial spawner
+                    { 0, 7, 64, 3 },           // unpatched trial spawner
+                    { 0, 8, 64, 3 },           // ACTIVE trial spawner
+                    { 0, 32, 64, 0 },          // empty chunk (2, 0)
+                    { 0, 160, 64, 160 },       // unloaded chunk (10, 10)
+                    { 0, 2, -65, 3 },          // below minY
+                    { 0, 2, 320, 3 },          // at/above maxY
+                    { 0, 30_000_001, 64, 3 },  // out-of-bounds X
+                    { 0, 2, 64, -30_000_001 }, // out-of-bounds Z
+                    { -1, 2, 64, 3 },          // unregistered nether
+                    { 999, 2, 64, 3 },         // unknown dim
+                };
+                for (int[] c : absentCoords) {
+                    out[0] = 9;
+                    checkAbsent(Mc264BlockOps.handleHostCall(ad, op,
+                            trialSpawnerReq(c[0], c[1], c[2], c[3]), 16, out, respBytes),
+                        out, "TS absent (" + c[0] + "," + c[1] + "," + c[2] + "," + c[3] + ")");
+                }
+
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopping", true);
+                out[0] = 9;
+                checkAbsent(Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes),
+                    out, "TS stopping");
+
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopping", false);
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopped", true);
+                out[0] = 9;
+                checkAbsent(Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes),
+                    out, "TS stopped");
+            } finally {
+                rt.shutdown();
+                try {
                     java.nio.file.Files.deleteIfExists(tmpDir);
                 } catch (java.io.IOException ignored) {
                     // Best-effort temp directory cleanup.

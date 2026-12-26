@@ -81,6 +81,10 @@ pub const CAMPFIRE_INFO_REQ_WIRE_BYTES: u64 = 16u64
 pub const CAMPFIRE_SLOT_WIRE_BYTES: u64 = 32u64
 /// Fixed little-endian wire size of a present `OP_WR_CAMPFIRE_INFO` reply (`1` B tag + `4 * 32` B slots).
 pub const CAMPFIRE_INFO_RESP_WIRE_BYTES: u64 = 129u64
+/// Fixed little-endian request size for `OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS` (`dim, x, y, z: i32`).
+pub const TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian wire size of a present `OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS` reply (`1` B tag + `ticks: i32` LE).
+pub const TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES: u64 = 5u64
 /// Fixed little-endian request size for `OP_WR_SIGN_IS_WAXED` (`dim, x, y, z: i32`).
 pub const SIGN_IS_WAXED_REQ_WIRE_BYTES: u64 = 16u64
 /// Fixed little-endian wire size of a present `OP_WR_SIGN_IS_WAXED` reply (`present: u8 = 1`, `waxed: u8 = 0 | 1`).
@@ -343,6 +347,39 @@ pub fn decode_sign_is_waxed_resp(src: [u8]) -> Option<bool> {
     if b == 0u8 { return .Some(false) }
     if b == 1u8 { return .Some(true) }
     .None
+}
+
+/// Encodes an `OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS` response into `out` (`0` = `1` B for `.None` or
+/// non-positive `ticks`, `1` + `ticks: i32` LE = `5` B for `.Some(ticks)` with `ticks > 0`).
+/// Returns `0` when `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_trial_spawner_cooldown_ticks_resp(ticks: Option<i32>, mut out: [u8]) -> u64 {
+    if ticks is .Some(v) {
+        if v > 0i32 {
+            if out.len() < TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES { return 0u64 }
+            out[0u64] = 1u8
+            wire.put_i32_le(mut out, 1u64, v)
+            return TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES
+        }
+    }
+    if out.len() < 1u64 { return 0u64 }
+    out[0u64] = 0u8
+    1u64
+}
+
+/// Decodes an `OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS` response (`0` for `.None`, exact `5` B with tag `1`
+/// and strictly positive `ticks: i32` LE for `.Some`). Returns `.None` when absent, truncated,
+/// oversized, carrying an unknown tag, or carrying `ticks <= 0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_trial_spawner_cooldown_ticks_resp(src: [u8]) -> Option<i32> {
+    if src.len() != TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let ticks: i32 = wire.get_i32_le(src, 1u64)
+    if ticks <= 0i32 {
+        return .None
+    }
+    .Some(ticks)
 }
 
 /// Snapshot of one slot exposed by a `PortBus` endpoint (`WorldRead.port_slots_query` / `port_io_reply`).
@@ -798,7 +835,7 @@ pub struct SimRedstoneSidedEntry {
     pub strong: [u8; 6]
 }
 
-/// One simulated scalar block-position entry (comparator or beacon level).
+/// One simulated scalar block-position entry (comparator, beacon level, or trial spawner cooldown ticks).
 @derive(Copy, Eq)
 pub struct SimPosI32Entry {
     /// Dimension identifier.
@@ -837,6 +874,8 @@ pub struct SimPortBeState {
     pub block_entities: Vec<SimBlockEntityEntry>
     /// Simulated normal and soul campfire snapshots.
     pub campfires: Vec<SimCampfireEntry>
+    /// Simulated remaining trial spawner cooldown ticks (strictly positive `1..=i32.MAX`).
+    pub trial_spawner_cooldowns: Vec<SimPosI32Entry>
     /// Simulated standing, wall, and hanging sign wax states.
     pub sign_waxed: Vec<SimSignWaxedEntry>
     /// Simulated beacon active levels (`0..=4`).
@@ -857,6 +896,7 @@ pub fn SimPortBeState.new() -> SimPortBeState {
         containers: Vec.new<SimContainerEntry>(),
         block_entities: Vec.new<SimBlockEntityEntry>(),
         campfires: Vec.new<SimCampfireEntry>(),
+        trial_spawner_cooldowns: Vec.new<SimPosI32Entry>(),
         sign_waxed: Vec.new<SimSignWaxedEntry>(),
         beacons: Vec.new<SimPosI32Entry>(),
         redstone_sided: Vec.new<SimRedstoneSidedEntry>(),
@@ -878,6 +918,7 @@ priv fn spbe_find_container(st: SimPortBeState, dim: i32, x: i32, y: i32, z: i32
     .None
 }
 
+@budget(max_heap_allocs: 0)
 priv fn spbe_find_pos_i32(list: Vec<SimPosI32Entry>, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
     let i: u64 = 0u64
     while i < list.len() {
@@ -1239,6 +1280,54 @@ pub fn sim_clear_sign_waxed(
     })
 }
 
+priv fn spbe_remove_pos_i32(mut list: Vec<SimPosI32Entry>, dim: i32, x: i32, y: i32, z: i32) {
+    if spbe_find_pos_i32(list, dim, x, y, z) is .None {
+        return
+    }
+    let kept: Vec<SimPosI32Entry> = Vec.with_capacity<SimPosI32Entry>(list.len() - 1u64)
+    let i: u64 = 0u64
+    while i < list.len() {
+        let e: SimPosI32Entry = list[i]
+        if !(e.dim == dim && e.x == x && e.y == y && e.z == z) {
+            kept.push(e)
+        }
+        i += 1u64
+    }
+    list = move kept
+}
+
+/// Sets or replaces the simulated remaining trial spawner cooldown ticks at `(dim, x, y, z)`.
+/// Values `<= 0` remove any existing entry so `WorldRead.trial_spawner_cooldown_ticks` returns `.None`.
+pub fn sim_set_trial_spawner_cooldown_ticks(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    ticks: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if ticks <= 0i32 {
+            spbe_remove_pos_i32(mut st.port_be.trial_spawner_cooldowns, dim, x, y, z)
+            return
+        }
+        spbe_set_pos_i32(mut st.port_be.trial_spawner_cooldowns, dim, x, y, z, ticks)
+    })
+}
+
+/// Removes any simulated remaining trial spawner cooldown ticks entry at `(dim, x, y, z)`.
+pub fn sim_clear_trial_spawner_cooldown_ticks(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        spbe_remove_pos_i32(mut st.port_be.trial_spawner_cooldowns, dim, x, y, z)
+    })
+}
+
 /// Sets the simulated active beacon level at `(dim, x, y, z)` (`-1` removes, else clamped `0..=4`).
 pub fn sim_set_beacon_level(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
@@ -1556,6 +1645,18 @@ pub fn sim_campfire_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) 
 pub fn sim_sign_is_waxed_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<bool> {
     if spbe_find_sign_waxed(st.port_be, dim, x, y, z) is .Some(idx) {
         return .Some(st.port_be.sign_waxed[idx].waxed)
+    }
+    .None
+}
+
+/// Locked `SimHost` implementation of `WorldRead.trial_spawner_cooldown_ticks`.
+@budget(max_heap_allocs: 0)
+pub fn sim_trial_spawner_cooldown_ticks_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<i32> {
+    if spbe_find_pos_i32(st.port_be.trial_spawner_cooldowns, dim, x, y, z) is .Some(idx) {
+        let ticks: i32 = st.port_be.trial_spawner_cooldowns[idx].val
+        if ticks > 0i32 {
+            return .Some(ticks)
+        }
     }
     .None
 }

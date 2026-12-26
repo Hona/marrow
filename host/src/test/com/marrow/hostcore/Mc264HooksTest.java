@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 163, "expected 163 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 164, "expected 164 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9578,13 +9578,13 @@ public final class Mc264HooksTest {
             "server does not target MinecartSpawner");
         check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
             "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 264,
-            "expected 264 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 265,
+            "expected 265 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 265,
-            "expected 265 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 266,
+            "expected 266 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 266, "expected 266 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 267, "expected 267 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9819,6 +9819,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ZOMBIE_VILLAGER, false, false, false), "base client targets ZombieVillager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY, true), "server targets CampfireBlockEntity");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY, false, false, false), "base client targets CampfireBlockEntity");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRIAL_SPAWNER_STATE_DATA, true), "server targets TrialSpawnerStateData");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRIAL_SPAWNER_STATE_DATA, false, false, false), "base client targets TrialSpawnerStateData");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, true), "server targets AbstractVillager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, false, false, false), "base client targets AbstractVillager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VILLAGER, true), "server targets Villager");
@@ -11402,6 +11404,39 @@ public final class Mc264HooksTest {
                             "dedicated-server 26.4.1 CampfireBlockEntity implements MarrowCampfireAccess");
                         check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
                             "dedicated-server patched 26.4.1 CampfireBlockEntity passes ClassFile.verify");
+                    } else if (Mc264Hooks.CLS_TRIAL_SPAWNER_STATE_DATA.equals(internal)) {
+                        ClassModel tsModel = ClassFile.of().parse(patched);
+                        check(tsModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_TRIAL_SPAWNER_STATE_DATA_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 TrialSpawnerStateData implements MarrowTrialSpawnerStateDataAccess");
+                        check(tsModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getCooldownEndsAt".equals(mm.methodName().stringValue())
+                                    && "()J".equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                            && Mc264Hooks.CLS_TRIAL_SPAWNER_STATE_DATA.equals(fi.owner().asInternalName())
+                                            && "cooldownEndsAt".equals(fi.name().stringValue())
+                                            && "J".equals(fi.type().stringValue()))),
+                            "patched 26.4.1 TrialSpawnerStateData exposes marrow$getCooldownEndsAt()J via GETFIELD");
+                        check(tsModel.methods().stream()
+                                .filter(mm -> mm.methodName().stringValue().startsWith("marrow$"))
+                                .noneMatch(mm -> mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && !"cooldownEndsAt".equals(fi.name().stringValue()))),
+                            "patched 26.4.1 TrialSpawnerStateData only reads cooldownEndsAt");
+                        check(methodInvokes(patched, "marrow$getCooldownEndsAt", "()J").isEmpty(),
+                            "patched 26.4.1 TrialSpawnerStateData.marrow$getCooldownEndsAt invokes no methods");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "MarrowTrialSpawnerStateDataAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_TRIAL_SPAWNER_STATE_DATA_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 TrialSpawnerStateData implements MarrowTrialSpawnerStateDataAccess");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 TrialSpawnerStateData passes ClassFile.verify");
                     } else if (Mc264Hooks.CLS_ABSTRACT_VILLAGER.equals(internal)) {
                         ClassModel avModel = ClassFile.of().parse(patched);
                         check(avModel.interfaces().stream()
