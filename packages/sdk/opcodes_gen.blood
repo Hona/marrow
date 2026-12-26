@@ -643,6 +643,8 @@ pub const OP_GPU_SET_ENTITY_GLOW_OVERRIDES: u32 = 0x0655u32
 pub const OP_GPU_SET_BLOCK_TINT_LAYER_BATCH: u32 = 0x0656u32
 /// Generated SDK vtable opcode for `OP_GPU_DROPPED_INSTANCES`.
 pub const OP_GPU_DROPPED_INSTANCES: u32 = 0x0657u32
+/// Generated SDK vtable opcode for `OP_GPU_TEX_FROM_SPRITE`.
+pub const OP_GPU_TEX_FROM_SPRITE: u32 = 0x0658u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -1479,17 +1481,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 734u32
+pub const SDK_OP_COUNT: u32 = 735u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xE697C55B60AFE20Au64
+pub const SDK_SCHEMA_HASH: u64 = 0x3A8F23A34A1AF429u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,27,4,22,6,133,87,170,170,6,18,15,9,7,5,6,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,27,4,22,6,133,88,170,170,6,18,15,9,7,5,6,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x3A8F23A34A1AF429u64 => true,
         0xE697C55B60AFE20Au64 => true,
         0x02D515E260EC9DB3u64 => true,
         0xAFA0AF54B0A3FEB9u64 => true,
@@ -1635,7 +1638,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         3u32 => 22u32,
         4u32 => 6u32,
         5u32 => 133u32,
-        6u32 => 87u32,
+        6u32 => 88u32,
         7u32 => 170u32,
         8u32 => 170u32,
         9u32 => 6u32,

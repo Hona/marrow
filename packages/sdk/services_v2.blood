@@ -2571,6 +2571,32 @@ pub shareable service Gpu {
     /// its 1-based handle (`0` on invalid dimensions, overflow, cap exhaustion, or denial).
     /// Sampling flags are masked to `GPU_TEX_FLAG_MASK`.
     fn texture_upload_rgba8(_width: u32, _height: u32, _rgba: [u8], _flags: u32) -> u32
+    /// Creates a custom RGBA8 2D GPU texture from a host-published sprite (`sprite_key` is the
+    /// same `xxh64(id, 0)` key accepted by `Ui.sprite`, such as `minecraft:hud/heart/full`,
+    /// `minecraft:mob_effect/speed`, or `minecraft:textures/gui/sprites/hud/heart/full.png`),
+    /// honoring the active resource pack, and returns its 1-based handle.
+    ///
+    /// Animated sprites (fluid strips and sprites with `.png.mcmeta` `animation` metadata) upload
+    /// static frame 0 (the top-left frame using the sprite's resolved frame size, or `w x w` for
+    /// square vertical strips). `flags` accepts only `GPU_TEX_FLAG_MASK` (`TEX_FLAG_NEAREST`,
+    /// `TEX_FLAG_LINEAR`, `TEX_FLAG_REPEAT`); unknown flag bits are rejected and return `0`.
+    ///
+    /// Shares the `GPU_TEX_MAX_DIM` (`2048`) per-axis limit, `GPU_TEX_MAX_LIVE` (`256`) live
+    /// custom texture quota, per-mod ownership, and automatic cleanup on unload, reload,
+    /// quarantine, pack swap, and shutdown with `Gpu.texture_upload_rgba8`. Release the returned
+    /// handle with `Gpu.tex_destroy`.
+    ///
+    /// Resource reloads do not clear or update existing handles; an earlier handle stays valid
+    /// with the previous pack's pixels. After a resource reload (for example when
+    /// `WorldRead.appearance_epoch()` changes), destroy the old handle with `Gpu.tex_destroy` and
+    /// call `Gpu.texture_from_sprite` again.
+    ///
+    /// Returns `0` when `sprite_key == 0`, the sprite is missing or unreadable, `flags` has
+    /// unknown bits, dimensions exceed `GPU_TEX_MAX_DIM` (or the raw PNG exceeds
+    /// `GPU_TEX_MAX_DIM * GPU_TEX_MAX_DIM` pixels), the live texture quota is full, or when
+    /// called on a dedicated server, `.Server` hook, off-thread, or without `.Render`.
+    /// Client-only.
+    fn texture_from_sprite(sprite_key: u64, flags: u32) -> u32
     /// Attaches a live 1-based custom `tex_id` to a live `mesh_id`, or detaches back to the
     /// default atlas when `tex_id == 0`. Returns `false` if `mesh_id` is not live or `tex_id`
     /// is non-zero and not live.

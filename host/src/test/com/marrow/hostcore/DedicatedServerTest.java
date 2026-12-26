@@ -94,6 +94,7 @@ public final class DedicatedServerTest {
         "Mc264EntityBasesClient",
         "Mc264SkullsClient",
         "Mc264Wearables",
+        "Mc264HostAssets",
         "Mc264HudPhases",
         "Mc264ItemTooltips",
         "Mc264LodRenderer",

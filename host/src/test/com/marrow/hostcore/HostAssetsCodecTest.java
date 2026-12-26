@@ -196,5 +196,47 @@ public final class HostAssetsCodecTest {
         byte[] badEpoch = raw.clone();
         ByteBuffer.wrap(badEpoch).order(ByteOrder.LITTLE_ENDIAN).putInt(20, 0);
         check(!HostAssetsCodec.hasValidMsprHeader(badEpoch, 4096), "zero epoch rejected");
+
+        // Issue #1050: packFrameDims, peekPngDimensions, and explicit animated frame-0 dims in MSPR.
+        check(HostAssetsCodec.packFrameDims(7, 5) == (7 | (5 << 16)), "packFrameDims 7x5");
+        check(HostAssetsCodec.packFrameDims(65535, 65535) == 0xFFFF_FFFF, "packFrameDims max u16");
+        check(HostAssetsCodec.packFrameDims(0, 5) == 0, "packFrameDims zero w");
+        check(HostAssetsCodec.packFrameDims(7, 0) == 0, "packFrameDims zero h");
+        check(HostAssetsCodec.packFrameDims(-1, 5) == 0, "packFrameDims neg w");
+        check(HostAssetsCodec.packFrameDims(65536, 1) == 0, "packFrameDims overflow w");
+        check(HostAssetsCodec.packFrameDims(1, 65536) == 0, "packFrameDims overflow h");
+
+        byte[] ihdr = new byte[] {
+            (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0, 0, 0, 13, 'I', 'H', 'D', 'R',
+            0, 0, 0, 7, 0, 0, 0, 10
+        };
+        check(HostAssetsCodec.peekPngDimensions(ihdr) == ((7L << 32) | 10L), "peekPngDimensions 7x10");
+        check(HostAssetsCodec.peekPngDimensions(null) == 0L, "peekPngDimensions null");
+        check(HostAssetsCodec.peekPngDimensions(pngA) == 0L, "peekPngDimensions short");
+        byte[] badIhdr = ihdr.clone();
+        badIhdr[16] = (byte) 0x80; // negative signed width
+        check(HostAssetsCodec.peekPngDimensions(badIhdr) == 0L, "peekPngDimensions high-bit w rejected");
+        byte[] zeroIhdr = ihdr.clone();
+        zeroIhdr[23] = 0;
+        check(HostAssetsCodec.peekPngDimensions(zeroIhdr) == 0L, "peekPngDimensions zero h rejected");
+
+        HostAssetsCodec.SpriteBundleBuilder anim = new HostAssetsCodec.SpriteBundleBuilder(9, 4096);
+        check(!anim.add("minecraft", "textures/gui/sprites/hud/arrow.png", ihdr, 0, 7, 5),
+            "frameDims without FIRST_FRAME rejected");
+        check(!anim.add("minecraft", "textures/gui/sprites/hud/arrow.png", ihdr,
+            HostAssetsCodec.MSPR_FLAG_FIRST_FRAME, 7, 0), "half-zero frameDims rejected");
+        check(!anim.add("minecraft", "textures/gui/sprites/hud/arrow.png", ihdr,
+            HostAssetsCodec.MSPR_FLAG_FIRST_FRAME, 70000, 5), "oversized frameDims rejected");
+        check(anim.add("minecraft", "textures/gui/sprites/hud/arrow.png", ihdr,
+            HostAssetsCodec.MSPR_FLAG_FIRST_FRAME, 7, 5), "animated 7x5 added");
+        byte[] animRaw = anim.build();
+        check(HostAssetsCodec.hasValidMsprHeader(animRaw, 4096), "animated MSPR valid");
+        ByteBuffer abb = ByteBuffer.wrap(animRaw).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 3; i++) {
+            int eo = 24 + i * 24;
+            check(abb.getInt(eo + 16) == HostAssetsCodec.MSPR_FLAG_FIRST_FRAME, "anim flag set");
+            check(abb.getInt(eo + 20) == (7 | (5 << 16)), "anim frameDims packed");
+        }
     }
 }

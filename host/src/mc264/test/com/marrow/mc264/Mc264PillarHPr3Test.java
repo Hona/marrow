@@ -117,6 +117,7 @@ public final class Mc264PillarHPr3Test {
             testBlockExtrasOffsetTypeDynamicShape();
             testBlockExtrasSkylightDampenWhenActive();
             EntityInsideRuntime.run();
+            testAnimatedGuiSpriteFrameDims();
             check(!net.minecraft.world.entity.LivingEntity.class.isAssignableFrom(MarrowPlainEntity.class),
                 "MarrowPlainEntity must not extend LivingEntity");
             System.out.println("[Mc264PillarHPr3Test] PASS (" + checks + " checks, including bootstrap)");
@@ -248,6 +249,56 @@ public final class Mc264PillarHPr3Test {
         boolean rejected = false;
         try { McntDefs.parseFluids(raw, 0); } catch (IllegalArgumentException expected) { rejected = true; }
         check(rejected, "MFLX rejects dropOff == 0");
+    }
+
+    private static void testAnimatedGuiSpriteFrameDims() throws Exception {
+        ClassLoader cl = Mc264PillarHPr3Test.class.getClassLoader();
+        // Real 26.4.1 animated GUI sprites (square and non-square) and static heart sprite.
+        check(readJarAnimDims(cl, "assets/minecraft/textures/gui/sprites/hud/locator_bar_arrow_down.png")
+            == com.marrow.hostcore.HostAssetsCodec.packFrameDims(7, 5), "locator_bar_arrow_down -> 7x5");
+        check(readJarAnimDims(cl, "assets/minecraft/textures/gui/sprites/icon/music_notes.png")
+            == com.marrow.hostcore.HostAssetsCodec.packFrameDims(16, 16), "music_notes -> 16x16");
+        check(readJarAnimDims(cl, "assets/minecraft/textures/gui/sprites/realm_status/expires_soon.png")
+            == com.marrow.hostcore.HostAssetsCodec.packFrameDims(10, 28), "expires_soon -> 10x28");
+        check(readJarAnimDims(cl, "assets/minecraft/textures/gui/sprites/widget/loading.png")
+            == com.marrow.hostcore.HostAssetsCodec.packFrameDims(5, 2), "loading -> 5x2");
+        try (java.io.InputStream in = cl.getResourceAsStream("assets/minecraft/textures/gui/sprites/hud/heart/full.png")) {
+            check(in != null, "heart/full.png present in 26.4.1 jar");
+            byte[] heart = in.readAllBytes();
+            check(com.marrow.hostcore.HostAssetsCodec.peekPngDimensions(heart) == ((9L << 32) | 9L), "heart/full.png is 9x9");
+            check(Mc264HostAssets.computeAnimatedFrameDims(null, heart) == 0, "null anim -> 0");
+            // Single-frame 9x9 animation returns 0 (no crop needed).
+            var single = new net.minecraft.client.resources.metadata.animation.AnimationMetadataSection(
+                Optional.empty(), Optional.of(9), Optional.of(9), 1, false);
+            check(Mc264HostAssets.computeAnimatedFrameDims(single, heart) == 0, "single-frame -> 0");
+            // Non-divisible frame size returns 0.
+            var bad = new net.minecraft.client.resources.metadata.animation.AnimationMetadataSection(
+                Optional.empty(), Optional.of(4), Optional.of(4), 1, false);
+            check(Mc264HostAssets.computeAnimatedFrameDims(bad, heart) == 0, "non-divisible -> 0");
+            // Multi-column 2x2 animated grid (18x18 with 9x9 frames).
+            byte[] grid18 = new byte[] {
+                (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+                0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                0, 0, 0, 18, 0, 0, 0, 18
+            };
+            check(Mc264HostAssets.computeAnimatedFrameDims(single, grid18)
+                == com.marrow.hostcore.HostAssetsCodec.packFrameDims(9, 9), "18x18 grid -> 9x9");
+        }
+    }
+
+    private static int readJarAnimDims(ClassLoader cl, String pngPath) throws Exception {
+        byte[] png;
+        try (java.io.InputStream in = cl.getResourceAsStream(pngPath)) {
+            check(in != null, pngPath + " present");
+            png = in.readAllBytes();
+        }
+        try (java.io.InputStream metaIn = cl.getResourceAsStream(pngPath + ".mcmeta")) {
+            check(metaIn != null, pngPath + ".mcmeta present");
+            var meta = net.minecraft.server.packs.resources.ResourceMetadata.fromJsonStream(metaIn);
+            var anim = meta.getSection(net.minecraft.client.resources.metadata.animation.AnimationMetadataSection.TYPE);
+            check(anim.isPresent(), pngPath + " has animation metadata");
+            return Mc264HostAssets.computeAnimatedFrameDims(anim.get(), png);
+        }
     }
 
     private static void testFourWayRotateMirror() {

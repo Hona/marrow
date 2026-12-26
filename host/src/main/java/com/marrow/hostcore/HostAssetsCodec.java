@@ -305,9 +305,52 @@ public final class HostAssetsCodec {
         return entryCount != 0L || poolBytes == 0L;
     }
 
+    /**
+     * Packs animated frame-0 dimensions {@code (frameWidth, frameHeight)} into the {@code MSPR} v1
+     * entry word at offset 20 ({@code frameWidth | (frameHeight << 16)}). Returns {@code 0} when
+     * either axis lies outside {@code 1..=65535}.
+     */
+    public static int packFrameDims(int frameWidth, int frameHeight) {
+        if (frameWidth <= 0 || frameHeight <= 0 || frameWidth > 0xFFFF || frameHeight > 0xFFFF) {
+            return 0;
+        }
+        return (frameWidth & 0xFFFF) | ((frameHeight & 0xFFFF) << 16);
+    }
+
+    /**
+     * Reads big-endian PNG {@code IHDR} dimensions from {@code pngBytes} without decoding pixels.
+     * Returns {@code ((long) width << 32) | (height & 0xFFFF_FFFFL)} when the 8-byte PNG signature
+     * and 13-byte {@code IHDR} header are valid and both axes are positive, or {@code 0L} otherwise.
+     */
+    public static long peekPngDimensions(byte[] pngBytes) {
+        if (pngBytes == null || pngBytes.length < 24) {
+            return 0L;
+        }
+        if ((pngBytes[0] & 0xFF) != 0x89 || pngBytes[1] != 'P' || pngBytes[2] != 'N' || pngBytes[3] != 'G'
+            || pngBytes[4] != 0x0D || pngBytes[5] != 0x0A || pngBytes[6] != 0x1A || pngBytes[7] != 0x0A) {
+            return 0L;
+        }
+        if (pngBytes[8] != 0 || pngBytes[9] != 0 || pngBytes[10] != 0 || pngBytes[11] != 13
+            || pngBytes[12] != 'I' || pngBytes[13] != 'H' || pngBytes[14] != 'D' || pngBytes[15] != 'R') {
+            return 0L;
+        }
+        int w = ((pngBytes[16] & 0xFF) << 24)
+            | ((pngBytes[17] & 0xFF) << 16)
+            | ((pngBytes[18] & 0xFF) << 8)
+            | (pngBytes[19] & 0xFF);
+        int h = ((pngBytes[20] & 0xFF) << 24)
+            | ((pngBytes[21] & 0xFF) << 16)
+            | ((pngBytes[22] & 0xFF) << 8)
+            | (pngBytes[23] & 0xFF);
+        if (w <= 0 || h <= 0) {
+            return 0L;
+        }
+        return (((long) w) << 32) | (h & 0xFFFF_FFFFL);
+    }
+
     /** Deterministic, bounded builder for {@code MSPR} v1 host sprite PNG bundles. */
     public static final class SpriteBundleBuilder {
-        private record AliasEntry(long hash, int dataOff, int dataLen, int flags) {
+        private record AliasEntry(long hash, int dataOff, int dataLen, int flags, int frameDims) {
         }
 
         private final int epoch;
@@ -335,8 +378,35 @@ public final class HostAssetsCodec {
          * copy of {@code pngBytes}. Earlier insertions win on alias collision.
          */
         public boolean add(String namespace, String path, byte[] pngBytes, int flags) {
+            return add(namespace, path, pngBytes, flags, 0, 0);
+        }
+
+        /**
+         * Adds a PNG resource with optional explicit animated frame-0 dimensions
+         * ({@code frameWidth, frameHeight} in {@code 1..=65535}, allowed only when
+         * {@link #MSPR_FLAG_FIRST_FRAME} is set; pass {@code 0, 0} for static sprites or the
+         * default square {@code w x w} vertical-strip crop).
+         */
+        public boolean add(
+            String namespace,
+            String path,
+            byte[] pngBytes,
+            int flags,
+            int frameWidth,
+            int frameHeight
+        ) {
             if (pngBytes == null || pngBytes.length == 0 || (flags & ~MSPR_FLAG_MASK) != 0) {
                 return false;
+            }
+            int frameDims = 0;
+            if (frameWidth != 0 || frameHeight != 0) {
+                if ((flags & MSPR_FLAG_FIRST_FRAME) == 0) {
+                    return false;
+                }
+                frameDims = packFrameDims(frameWidth, frameHeight);
+                if (frameDims == 0) {
+                    return false;
+                }
             }
             if (pngBytes.length > MSPR_MAX_PNG_BYTES) {
                 skippedOverBudget++;
@@ -382,7 +452,7 @@ public final class HostAssetsCodec {
             for (int i = 0; i < newCount; i++) {
                 long h = newHashes[i];
                 seenHashes.add(h);
-                entries.add(new AliasEntry(h, off, copy.length, flags));
+                entries.add(new AliasEntry(h, off, copy.length, flags, frameDims));
             }
             return true;
         }
@@ -419,7 +489,7 @@ public final class HostAssetsCodec {
                 bb.putInt(e.dataOff);
                 bb.putInt(e.dataLen);
                 bb.putInt(e.flags);
-                bb.putInt(0);
+                bb.putInt(e.frameDims);
             }
             int poolBase = MSPR_HEADER_BYTES + entries.size() * MSPR_ENTRY_BYTES;
             int cursor = 0;

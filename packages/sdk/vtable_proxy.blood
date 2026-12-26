@@ -217,6 +217,29 @@ pub fn mesh_upload_v32_dims_ok(asset_hash: u64, vert_bytes: u64, index_count: u6
 /// Encoded header byte length of a `Gpu.texture_upload_rgba8` request (`16` bytes:
 /// `width: u32`, `height: u32`, `flags: u32`, `byte_len: u32`).
 pub const TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of a `Gpu.texture_from_sprite` request (`12` bytes:
+/// `sprite_key: u64`, `flags: u32`, little-endian).
+pub const TEX_FROM_SPRITE_REQ_WIRE_BYTES: u64 = 12u64
+
+/// Encodes a `Gpu.texture_from_sprite` request (`12` bytes: `sprite_key: u64`, `flags: u32`) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tex_from_sprite_req(mut out: [u8], sprite_key: u64, flags: u32) -> bool {
+    if out.len() < TEX_FROM_SPRITE_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, sprite_key)
+    wire.put_u32_le(mut out, 8u64, flags)
+    true
+}
+
+/// Decodes a `Gpu.texture_from_sprite` request `(sprite_key, flags)` from `src` (`12` bytes exact).
+@budget(max_heap_allocs: 0)
+pub fn decode_tex_from_sprite_req(src: [u8]) -> Option<(u64, u32)> {
+    if src.len() != TEX_FROM_SPRITE_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), wire.get_u32_le(src, 8u64)))
+}
 /// Encoded byte length of a `Gpu.mesh_set_texture` request (`8` bytes: `mesh_id: u32`, `tex_id: u32`).
 pub const MESH_SET_TEX_REQ_WIRE_BYTES: u64 = 8u64
 /// Encoded header byte length of a `Gpu.terrain_region_submit` request (`8` bytes:
@@ -4448,6 +4471,43 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 height
                 format: TEX_FMT_RGBA8
                 flags: norm_flags
+                pixels: move pixels
+                uploads: 1u32
+            })
+            st.custom_tex_ids.insert(id)
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let _ = st.gpu_stream.tex_owners.insert(id, owner)
+            id
+        })
+    }
+    fn texture_from_sprite(sprite_key: u64, flags: u32) -> u32 {
+        if sprite_key == 0u64 || (flags & (~GPU_TEX_FLAG_MASK)) != 0u32 {
+            return 0u32
+        }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 {
+                return 0u32
+            }
+            if st.custom_tex_ids.len() >= GPU_TEX_MAX_LIVE.to_u64() || st.next_tex_id == 0u32 {
+                return 0u32
+            }
+            let .Some(idx) = find_host_sprite_idx(st, sprite_key) else {
+                return 0u32
+            }
+            let width: u32 = st.host_sprites[idx].width
+            let height: u32 = st.host_sprites[idx].height
+            if !tex_upload_rgba8_dims_ok(width, height, st.host_sprites[idx].rgba.len()) {
+                return 0u32
+            }
+            let pixels: Vec<u8> = copy_slice_to_vec(st.host_sprites[idx].rgba.view_of())
+            let id: u32 = st.next_tex_id
+            st.next_tex_id = if id == 0xFFFF_FFFFu32 { 0u32 } else { id + 1u32 }
+            st.textures.push(SimTexture {
+                id
+                width
+                height
+                format: TEX_FMT_RGBA8
+                flags
                 pixels: move pixels
                 uploads: 1u32
             })
@@ -13979,6 +14039,75 @@ pub fn sim_mesh_texture(s: std.sync.Shared<std.sync.Mutex<SimState>>, mesh_id: u
 pub fn sim_live_custom_tex_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
     std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
         st.custom_tex_ids.len().to_u32()
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_host_sprite_idx(st: SimState, sprite_key: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.host_sprites.len() {
+        if st.host_sprites[i].sprite_key == sprite_key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Publishes or replaces a simulated host RGBA8 sprite read by `Gpu.texture_from_sprite` on `SimHost`.
+///
+/// Returns `false` when `sprite_key == 0` or `(width, height, rgba.len())` fails
+/// `tex_upload_rgba8_dims_ok`. Existing textures created from an earlier version of the sprite
+/// remain unchanged until destroyed and recreated.
+pub fn sim_set_host_sprite(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    sprite_key: u64,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+) -> bool {
+    if sprite_key == 0u64 || !tex_upload_rgba8_dims_ok(width, height, rgba.len()) {
+        return false
+    }
+    let copied: Vec<u8> = copy_slice_to_vec(rgba)
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let entry: SimHostSprite = SimHostSprite {
+            sprite_key
+            width
+            height
+            rgba: move copied
+        }
+        if find_host_sprite_idx(st, sprite_key) is .Some(idx) {
+            st.host_sprites[idx] = move entry
+        } else {
+            st.host_sprites.push(move entry)
+        }
+        true
+    })
+}
+
+/// Removes one simulated host sprite from `SimHost`; returns `true` when it was present.
+pub fn sim_remove_host_sprite(s: std.sync.Shared<std.sync.Mutex<SimState>>, sprite_key: u64) -> bool {
+    if sprite_key == 0u64 {
+        return false
+    }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let .Some(idx) = find_host_sprite_idx(st, sprite_key) else {
+            return false
+        }
+        try {
+            let _old: SimHostSprite = st.host_sprites.swap_remove(idx)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    })
+}
+
+/// Clears all simulated host sprites from `SimHost` without destroying existing GPU textures.
+pub fn sim_clear_host_sprites(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_sprites.clear()
     })
 }
 
