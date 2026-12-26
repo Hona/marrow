@@ -2756,3 +2756,188 @@ test "issue_1168_zombie_villager_conversion_runtime_dispatch" {
         }
     }
 }
+
+priv shareable extern service Ei1172SyncMockSym {
+    @c_symbol("mrt_ei_1172_sync_mock")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `SYNC_OP_ENTITY_POSE_INFO`.
+@c_fn("mrt_ei_1172_sync_mock")
+priv fn mrt_ei_1172_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC } {
+        if in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 {
+            return -2i32
+        }
+        if op != SYNC_OP_ENTITY_POSE_INFO.to_i32() || out_cap < 6i32 {
+            return -2i32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req)
+        let id_lo: u32 = wire.get_u32_le(req, 0u64)
+        let resp: [u8; 6] = [0u8; 6]
+        if id_lo == 1u32 {
+            let _ = marrow.encode_entity_pose_info(mut resp, marrow.EntityPoseInfo {
+                pose_id: marrow.ENTITY_POSE_STANDING,
+                flags: marrow.ENTITY_POSTURE_SITTING,
+            })
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 6i32
+        }
+        if id_lo == 2u32 {
+            // Unknown future flags bit and pose_id preserved end-to-end.
+            let _ = marrow.encode_entity_pose_info(mut resp, marrow.EntityPoseInfo {
+                pose_id: 24u8,
+                flags: marrow.ENTITY_POSTURE_SLEEPING | (1u32 << 30u32),
+            })
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 6i32
+        }
+        if id_lo == 3u32 {
+            // Truncated present reply.
+            resp[0u64] = 1u8
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..5u64])
+            return 5i32
+        }
+        if id_lo == 4u32 {
+            // Bad present tag.
+            resp[0u64] = 2u8
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 6i32
+        }
+        sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+        1i32
+    }
+}
+
+test "issue_1172_entity_pose_info_runtime_dispatch" {
+    assert SYNC_OP_ENTITY_POSE_INFO == 44u32
+    assert rt_host_sync_op_is_read_only(SYNC_OP_ENTITY_POSE_INFO)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_ENTITY_POSE_INFO)
+
+    provide { sys.SysC, RtC, Ei1172SyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 29u32
+        let slot_nocap: u32 = 30u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        // Sim-mode RuntimeWorld.entity_despawn clears pose_info, independent of ED_FLAG_SITTING.
+        let sim_pet: ai.EntityId = ai.ENTITY_NULL
+        let sim_info: marrow.EntityPoseInfo = marrow.EntityPoseInfo {
+            pose_id: marrow.ENTITY_POSE_STANDING,
+            flags: marrow.ENTITY_POSTURE_SITTING,
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            sim_pet = ai.EntityWorld.spawn(mut b_sl[0u64].sim.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.25f32, 0.9f32, 6.0f32)
+            b_sl[0u64].sim.ei.pose_info.insert(sim_pet.bits, sim_info)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_pose_info(sim_pet) == .Some(sim_info)
+        }
+        provide { RuntimeWorld(bh) } {
+            assert RtWorld.entity_despawn(sim_pet)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_pose_info(sim_pet) is .None
+        }
+
+        let e_sit: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+        let e_fut: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        let bad3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 3u64 }
+        let bad4: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 4u64 }
+        let miss: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9u64 }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, e_sit.bits)
+        let out5: [u8; 5] = [0u8; 5]
+        let out6: [u8; 6] = [0u8; 6]
+
+        // Capability, argument-length, and output-capacity checks.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_ENTITY_POSE_INFO, req, mut out6) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_POSE_INFO, [0u8; 7], mut out6) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_POSE_INFO, [0u8; 9], mut out6) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_POSE_INFO, req, mut out5) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Live world with unbound host_sync_call_fn returns absent (1 B, tag 0).
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = 0u64
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_POSE_INFO, req, mut out6) == 1i32
+        assert out6[0u64] == 0u8
+
+        // Bind mock sync call on live server hook.
+        let mock_fn: u64 = std.ffi.CFn.raw(Ei1172SyncMockSym.entry())
+        assert mock_fn != 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+
+        let fut_info: marrow.EntityPoseInfo = marrow.EntityPoseInfo {
+            pose_id: 24u8,
+            flags: marrow.ENTITY_POSTURE_SLEEPING | (1u32 << 30u32),
+        }
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_pose_info(e_sit) == .Some(sim_info)
+                assert marrow.WorldRead.entity_pose_info(e_fut) == .Some(fut_info)
+                assert marrow.WorldRead.entity_pose_info(bad3) is .None
+                assert marrow.WorldRead.entity_pose_info(bad4) is .None
+                assert marrow.WorldRead.entity_pose_info(miss) is .None
+                assert marrow.WorldRead.entity_pose_info(ai.ENTITY_NULL) is .None
+                assert marrow.WorldRead.entity_pose_info(ai.EntityId { bits: 1u64 }) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_pose_info(e_sit) == .Some(sim_info)
+            assert marrow.WorldRead.entity_pose_info(e_fut) == .Some(fut_info)
+        }
+
+        // Live client hook (including remote_session): common op stays allowed.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_pose_info(e_sit) == .Some(sim_info)
+                assert marrow.WorldRead.entity_pose_info(e_fut) == .Some(fut_info)
+                assert marrow.WorldRead.entity_pose_info(miss) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_pose_info(e_sit) == .Some(sim_info)
+        }
+    }
+}

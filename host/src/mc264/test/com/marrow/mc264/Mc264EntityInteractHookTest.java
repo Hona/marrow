@@ -77,6 +77,7 @@ import net.minecraft.world.entity.animal.camel.Camel;
 import net.minecraft.world.entity.animal.cow.Cow;
 import net.minecraft.world.entity.animal.equine.Horse;
 import net.minecraft.world.entity.animal.equine.Llama;
+import net.minecraft.world.entity.animal.fox.Fox;
 import net.minecraft.world.entity.animal.frog.Frog;
 import net.minecraft.world.entity.animal.frog.Tadpole;
 import net.minecraft.world.entity.animal.goat.Goat;
@@ -2865,6 +2866,302 @@ public final class Mc264EntityInteractHookTest {
                     checkEq(5432, zvAcc.marrow$getVillagerConversionTime(), "patched ZombieVillager 5432");
                     setField(pZv, pZvCls, "villagerConversionTime", -1);
                     checkEq(-1, zvAcc.marrow$getVillagerConversionTime(), "patched ZombieVillager -1");
+                }
+
+                // #1172: WorldRead.entity_pose_info (44, common: synced Pose.id() + visible posture flags).
+                {
+                    byte[] epBuf = new byte[PlayerOpsCodec.ENTITY_POSE_INFO_RESP_BYTES];
+                    byte[] epIn = new byte[8];
+                    byte[] epEd = new byte[1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES];
+
+                    // Verify all 18 Minecraft 26.4.1 Pose.id() values match ENTITY_POSE_* (0..17).
+                    Pose[] expectedPoses = new Pose[] {
+                        Pose.STANDING, Pose.FALL_FLYING, Pose.SLEEPING, Pose.SWIMMING,
+                        Pose.SPIN_ATTACK, Pose.CROUCHING, Pose.LONG_JUMPING, Pose.DYING,
+                        Pose.CROAKING, Pose.USING_TONGUE, Pose.SITTING, Pose.ROARING,
+                        Pose.SNIFFING, Pose.EMERGING, Pose.DIGGING, Pose.SLIDING,
+                        Pose.SHOOTING, Pose.INHALING,
+                    };
+                    checkEq(expectedPoses.length, Pose.values().length, "i1172: 26.4.1 Pose count == 18");
+                    for (int i = 0; i < expectedPoses.length; i++) {
+                        checkEq(i, expectedPoses[i].id(), "i1172: Pose.id() for " + expectedPoses[i].name());
+                    }
+
+                    // Parrot (TamableAnimal): inSittingPose != orderedToSit in both directions; ED_FLAG_SITTING unchanged.
+                    Parrot posePet = new Parrot(EntityTypes.PARROT, serverMob.level());
+                    posePet.setId(511);
+                    posePet.setTame(true, false);
+                    setField(posePet, Entity.class, "level", serverLevel);
+
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePet, epBuf, 6), "i1172: parrot default len");
+                    checkEq(1, epBuf[0] & 0xFF, "i1172: parrot default present");
+                    checkEq(Pose.STANDING.id(), epBuf[1] & 0xFF, "i1172: parrot default pose STANDING");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: parrot default flags 0");
+
+                    // Direction 1: inSittingPose=true, orderedToSit=false.
+                    posePet.setInSittingPose(true);
+                    posePet.setOrderedToSit(false);
+                    check(posePet.isInSittingPose() && !posePet.isOrderedToSit(), "i1172: parrot pose-only");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePet, epBuf, 6), "i1172: parrot pose-only len");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2),
+                        "i1172: parrot pose-only sets ENTITY_POSTURE_SITTING");
+                    checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                        Mc264EntityInspect.encodeEntityDetails(posePet, epEd, epEd.length), "i1172: parrot pose-only ed len");
+                    checkEq(0, PlayerOpsCodec.le32(epEd, 1) & ServerEventCodec.ED_FLAG_SITTING,
+                        "i1172: parrot pose-only keeps ED_FLAG_SITTING clear");
+                    check(posePet.isInSittingPose() && !posePet.isOrderedToSit(), "i1172: parrot pose-only unmutated");
+
+                    // Direction 2: inSittingPose=false, orderedToSit=true.
+                    posePet.setInSittingPose(false);
+                    posePet.setOrderedToSit(true);
+                    check(!posePet.isInSittingPose() && posePet.isOrderedToSit(), "i1172: parrot order-only");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePet, epBuf, 6), "i1172: parrot order-only len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2),
+                        "i1172: parrot order-only leaves ENTITY_POSTURE_SITTING clear");
+                    checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                        Mc264EntityInspect.encodeEntityDetails(posePet, epEd, epEd.length), "i1172: parrot order-only ed len");
+                    checkEq(ServerEventCodec.ED_FLAG_SITTING,
+                        PlayerOpsCodec.le32(epEd, 1) & ServerEventCodec.ED_FLAG_SITTING,
+                        "i1172: parrot order-only keeps ED_FLAG_SITTING set");
+                    check(!posePet.isInSittingPose() && posePet.isOrderedToSit(), "i1172: parrot order-only unmutated");
+
+                    // Both true.
+                    posePet.setInSittingPose(true);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePet, epBuf, 6), "i1172: parrot both len");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2),
+                        "i1172: parrot both sets ENTITY_POSTURE_SITTING");
+                    posePet.setOrderedToSit(false);
+
+                    // Cycle every Pose value on a live entity.
+                    for (Pose pVal : expectedPoses) {
+                        posePet.setPose(pVal);
+                        checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePet, epBuf, 6),
+                            "i1172: pose cycle len " + pVal.name());
+                        checkEq(pVal.id(), epBuf[1] & 0xFF, "i1172: pose cycle id " + pVal.name());
+                        checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2),
+                            "i1172: pose cycle keeps sitting flag " + pVal.name());
+                    }
+                    posePet.setPose(Pose.STANDING);
+
+                    // Panda: isSitting() sets SITTING; isRolling() does NOT set ROLLING (Armadillo-only).
+                    Panda posePanda = new Panda(EntityTypes.PANDA, serverMob.level());
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePanda, epBuf, 6), "i1172: panda default len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: panda default flags 0");
+                    posePanda.sit(true);
+                    check(posePanda.isSitting(), "i1172: panda isSitting");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePanda, epBuf, 6), "i1172: panda sit len");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2), "i1172: panda sit flag");
+                    posePanda.sit(false);
+                    posePanda.roll(true);
+                    check(posePanda.isRolling() && !posePanda.isSitting(), "i1172: panda rolling only");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(posePanda, epBuf, 6), "i1172: panda roll len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: panda roll does not set ENTITY_POSTURE_ROLLING");
+
+                    // Camel: isCamelSitting() reads synced LAST_POSE_CHANGE_TICK < 0.
+                    Camel poseCamel = new Camel(EntityTypes.CAMEL, serverMob.level());
+                    check(!poseCamel.isCamelSitting(), "i1172: camel default standing");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseCamel, epBuf, 6), "i1172: camel default len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: camel default flags 0");
+                    poseCamel.resetLastPoseChangeTick(-10L);
+                    check(poseCamel.isCamelSitting(), "i1172: camel sitting");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseCamel, epBuf, 6), "i1172: camel sit len");
+                    checkEq(Pose.STANDING.id(), epBuf[1] & 0xFF, "i1172: camel pose still STANDING");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2), "i1172: camel sit flag");
+                    poseCamel.setPose(Pose.SITTING);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseCamel, epBuf, 6), "i1172: camel pose+sit len");
+                    checkEq(Pose.SITTING.id(), epBuf[1] & 0xFF, "i1172: camel pose SITTING");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2), "i1172: camel pose+sit flag");
+                    poseCamel.resetLastPoseChangeTick(0L);
+                    poseCamel.setPose(Pose.STANDING);
+                    check(!poseCamel.isCamelSitting(), "i1172: camel tick 0 not sitting");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseCamel, epBuf, 6), "i1172: camel stand len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: camel stand flags 0");
+
+                    // Fox: isSitting() and overridden isSleeping() (DATA_FLAGS_ID bit 5, not SLEEPING_POS_ID).
+                    Fox poseFox = new Fox(EntityTypes.FOX, serverMob.level());
+                    java.lang.reflect.Method foxSetSleeping = Fox.class.getDeclaredMethod("setSleeping", boolean.class);
+                    foxSetSleeping.setAccessible(true);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseFox, epBuf, 6), "i1172: fox default len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: fox default flags 0");
+                    poseFox.setSitting(true);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseFox, epBuf, 6), "i1172: fox sit len");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2), "i1172: fox sit flag");
+                    poseFox.setSitting(false);
+                    foxSetSleeping.invoke(poseFox, Boolean.TRUE);
+                    check(poseFox.isSleeping() && poseFox.getPose() == Pose.STANDING, "i1172: fox sleeping in STANDING pose");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseFox, epBuf, 6), "i1172: fox sleep len");
+                    checkEq(Pose.STANDING.id(), epBuf[1] & 0xFF, "i1172: fox sleep pose STANDING");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SLEEPING, PlayerOpsCodec.le32(epBuf, 2), "i1172: fox sleep flag");
+                    poseFox.setSitting(true);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseFox, epBuf, 6), "i1172: fox sit+sleep len");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING | PlayerOpsCodec.ENTITY_POSTURE_SLEEPING,
+                        PlayerOpsCodec.le32(epBuf, 2), "i1172: fox reports both sitting and sleeping");
+                    poseFox.setSitting(false);
+                    foxSetSleeping.invoke(poseFox, Boolean.FALSE);
+                    poseFox.setSleepingPos(new BlockPos(1, 64, 1));
+                    check(!poseFox.isSleeping(), "i1172: fox ignores SLEEPING_POS_ID via override");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseFox, epBuf, 6), "i1172: fox sleepPos-only len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: fox sleepPos-only flags 0");
+
+                    // Non-Fox LivingEntity (Villager): LivingEntity.isSleeping() via synced SLEEPING_POS_ID.
+                    Villager poseVil = new Villager(EntityTypes.VILLAGER, serverMob.level());
+                    poseVil.setSleepingPos(new BlockPos(2, 64, 2));
+                    poseVil.setPose(Pose.SLEEPING);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseVil, epBuf, 6), "i1172: villager sleep len");
+                    checkEq(Pose.SLEEPING.id(), epBuf[1] & 0xFF, "i1172: villager sleep pose");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_SLEEPING, PlayerOpsCodec.le32(epBuf, 2), "i1172: villager sleep flag");
+                    poseVil.clearSleepingPos();
+                    poseVil.setPose(Pose.STANDING);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseVil, epBuf, 6), "i1172: villager awake len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: villager awake flags 0");
+
+                    // Axolotl: isPlayingDead().
+                    Axolotl poseAxo = new Axolotl(EntityTypes.AXOLOTL, serverMob.level());
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseAxo, epBuf, 6), "i1172: axolotl default len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: axolotl default flags 0");
+                    poseAxo.setPlayingDead(true);
+                    check(poseAxo.isPlayingDead(), "i1172: axolotl playing dead");
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseAxo, epBuf, 6), "i1172: axolotl dead len");
+                    checkEq(PlayerOpsCodec.ENTITY_POSTURE_PLAYING_DEAD, PlayerOpsCodec.le32(epBuf, 2), "i1172: axolotl dead flag");
+                    poseAxo.setPlayingDead(false);
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseAxo, epBuf, 6), "i1172: axolotl alive len");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: axolotl alive flags 0");
+
+                    // Armadillo: only ArmadilloState.ROLLING sets ENTITY_POSTURE_ROLLING (not IDLE/SCARED/UNROLLING).
+                    Armadillo poseArm = new Armadillo(EntityTypes.ARMADILLO, serverMob.level());
+                    for (Armadillo.ArmadilloState st : Armadillo.ArmadilloState.values()) {
+                        poseArm.switchToState(st);
+                        checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(poseArm, epBuf, 6),
+                            "i1172: armadillo len " + st.name());
+                        int want = (st == Armadillo.ArmadilloState.ROLLING) ? PlayerOpsCodec.ENTITY_POSTURE_ROLLING : 0;
+                        checkEq(want, PlayerOpsCodec.le32(epBuf, 2), "i1172: armadillo flags " + st.name());
+                    }
+
+                    // Non-living entity (ItemEntity) returns its synced pose with 0 posture flags.
+                    checkEq(6, Mc264EntityInspect.encodeEntityPoseInfo(itemEnt, epBuf, 6), "i1172: itemEnt len");
+                    checkEq(itemEnt.getPose().id(), epBuf[1] & 0xFF, "i1172: itemEnt pose");
+                    checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: itemEnt flags 0");
+
+                    // Server-thread live, transient alias, invalid IDs, stopping/stopped, dedicated-server safety, and client-thread routing.
+                    serverLevel.entitiesById.put(511, posePet);
+                    Mc264PlayerOps epSrvOps = new Mc264PlayerOps(rt);
+                    try {
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        PlayerOpsCodec.putLe64(epIn, 0, Mc264Adapter.liveEntityId(511));
+                        checkEq(6, epSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, epIn, 8, epBuf, 6),
+                            "i1172: srv live hit");
+                        checkEq(1, epBuf[0] & 0xFF, "i1172: srv live present");
+                        checkEq(Pose.STANDING.id(), epBuf[1] & 0xFF, "i1172: srv live pose");
+                        checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2), "i1172: srv live sitting");
+
+                        long epAlias = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 511L;
+                        adapter.bindTransientEntity(fakeSrv, epAlias, 511);
+                        PlayerOpsCodec.putLe64(epIn, 0, epAlias);
+                        checkEq(6, epSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, epIn, 8, epBuf, 6),
+                            "i1172: srv transient hit");
+                        checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2), "i1172: srv transient sitting");
+
+                        for (long missId : new long[] { 0L, 511L, 1L << 32, (2L << 32) | 511L, Mc264Adapter.liveEntityId(9997) }) {
+                            PlayerOpsCodec.putLe64(epIn, 0, missId);
+                            checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(fakeSrv, adapter, epIn, 8, epBuf, 6),
+                                "i1172: srv miss id=" + missId);
+                            checkEq(0, epBuf[0] & 0xFF, "i1172: srv miss tag 0");
+                        }
+
+                        PlayerOpsCodec.putLe64(epIn, 0, Mc264Adapter.liveEntityId(511));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(fakeSrv, adapter, epIn, 8, epBuf, 6), "i1172: stopping absent");
+                        checkEq(0, epBuf[0] & 0xFF, "i1172: stopping tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(fakeSrv, adapter, epIn, 8, epBuf, 6), "i1172: stopped absent");
+                        checkEq(0, epBuf[0] & 0xFF, "i1172: stopped tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        // Client-thread lookup via Mc264BiomeClimate.ClientLookup.
+                        Field clF = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+                        clF.setAccessible(true);
+                        Object savedCl = clF.get(null);
+                        boolean[] onCli = { true };
+                        int[] cliHits = { 0 };
+                        Parrot cliPet = new Parrot(EntityTypes.PARROT, serverMob.level());
+                        cliPet.setId(611);
+                        cliPet.setTame(true, false);
+                        cliPet.setInSittingPose(true);
+                        cliPet.setOrderedToSit(false);
+                        cliPet.setPose(Pose.CROUCHING);
+                        Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                            @Override public boolean isClientThread() { return onCli[0]; }
+                            @Override public Level clientLevelForDim(int dim) { return null; }
+                            @Override public Entity clientEntityById(int mcId) {
+                                cliHits[0]++;
+                                return mcId == 611 ? cliPet : null;
+                            }
+                            @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                            @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                        });
+                        Path epCliTmp = Files.createDirectories(tmp.resolve("client-pose-1172"));
+                        HostCoreRuntime epCliRt = new HostCoreRuntime(mod, epCliTmp, HostAbi.MC_26_4_1, true, false, false);
+                        try {
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1172"));
+                            PlayerOpsCodec.putLe64(epIn, 0, Mc264Adapter.liveEntityId(611));
+                            checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(fakeSrv, adapter, epIn, 8, epBuf, 6),
+                                "i1172: ded off-thread absent");
+                            checkEq(0, epBuf[0] & 0xFF, "i1172: ded off-thread tag 0");
+                            checkEq(0, cliHits[0], "i1172: ded never calls clientLookup");
+
+                            Mc264Adapter epCliAd = alloc(Mc264Adapter.class);
+                            setField(epCliAd, Mc264Adapter.class, "runtime", epCliRt);
+                            Mc264PlayerOps epCliOps = new Mc264PlayerOps(epCliRt);
+                            checkEq(6, epCliOps.handleSyncCall(null, epCliAd, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, epIn, 8, epBuf, 6),
+                                "i1172: client-thread hit (null srv)");
+                            checkEq(Pose.CROUCHING.id(), epBuf[1] & 0xFF, "i1172: client-thread pose CROUCHING");
+                            checkEq(PlayerOpsCodec.ENTITY_POSTURE_SITTING, PlayerOpsCodec.le32(epBuf, 2),
+                                "i1172: client-thread sitting");
+
+                            cliPet.setInSittingPose(false);
+                            cliPet.setOrderedToSit(true);
+                            checkEq(6, epCliOps.handleSyncCall(fakeSrv, epCliAd, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, epIn, 8, epBuf, 6),
+                                "i1172: client-thread hit (integrated other-thread srv)");
+                            checkEq(0, PlayerOpsCodec.le32(epBuf, 2), "i1172: client-thread order-only flags 0");
+
+                            PlayerOpsCodec.putLe64(epIn, 0, Mc264Adapter.liveEntityId(612));
+                            checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(null, epCliAd, epIn, 8, epBuf, 6),
+                                "i1172: client unknown absent");
+                            checkEq(0, epBuf[0] & 0xFF, "i1172: client unknown tag 0");
+
+                            PlayerOpsCodec.putLe64(epIn, 0, (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 611L);
+                            checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(null, epCliAd, epIn, 8, epBuf, 6),
+                                "i1172: client transient gen absent");
+
+                            setField(cliPet, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                            PlayerOpsCodec.putLe64(epIn, 0, Mc264Adapter.liveEntityId(611));
+                            checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(null, epCliAd, epIn, 8, epBuf, 6),
+                                "i1172: client removed absent");
+                            checkEq(0, epBuf[0] & 0xFF, "i1172: client removed tag 0");
+
+                            setField(cliPet, Entity.class, "removalReason", null);
+                            onCli[0] = false;
+                            checkEq(1, Mc264EntityInspect.syncEntityPoseInfo(null, epCliAd, epIn, 8, epBuf, 6),
+                                "i1172: off-client-thread absent");
+                            checkEq(0, epBuf[0] & 0xFF, "i1172: off-client-thread tag 0");
+                        } finally {
+                            epCliRt.shutdown();
+                            clF.set(null, savedCl);
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        }
+
+                        // Removed server entity returns absent.
+                        setField(posePet, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        check(posePet.isRemoved(), "i1172: parrot marked removed");
+                        checkEq(1, Mc264EntityInspect.encodeEntityPoseInfo(posePet, epBuf, 6), "i1172: removed parrot absent");
+                        checkEq(0, epBuf[0] & 0xFF, "i1172: removed parrot tag 0");
+                    } finally {
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(511);
+                    }
                 }
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.

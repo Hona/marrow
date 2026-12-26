@@ -377,6 +377,28 @@ public final class PlayerOpsCodec {
     /** Exact response byte size of {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS} when present. */
     public static final int ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES = 5;
 
+    /**
+     * Common (server and client thread), read-only: read synced {@code Entity.getPose().id()} and
+     * visible posture flags without loading chunks, reading AI orders or NBT, or mutating state.
+     * Request is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent, or 6 B
+     * ({@code present:u8=1, pose_id:u8, flags:u32} LE) when present.
+     */
+    public static final int SYNC_OP_ENTITY_POSE_INFO = 44;
+
+    /** Exact request byte size of {@link #SYNC_OP_ENTITY_POSE_INFO} ({@code entity_id:u64}). */
+    public static final int ENTITY_POSE_INFO_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_ENTITY_POSE_INFO} when present ({@code present:u8, pose_id:u8, flags:u32}). */
+    public static final int ENTITY_POSE_INFO_RESP_BYTES = 6;
+
+    /** {@link #SYNC_OP_ENTITY_POSE_INFO} flag bit 0: synced visible sitting posture ({@code TamableAnimal.isInSittingPose}, {@code Panda.isSitting}, {@code Camel.isCamelSitting}, {@code Fox.isSitting}). */
+    public static final int ENTITY_POSTURE_SITTING = 1 << 0;
+    /** {@link #SYNC_OP_ENTITY_POSE_INFO} flag bit 1: synced {@code LivingEntity.isSleeping()} (overridden by {@code Fox.isSleeping()}). */
+    public static final int ENTITY_POSTURE_SLEEPING = 1 << 1;
+    /** {@link #SYNC_OP_ENTITY_POSE_INFO} flag bit 2: synced {@code Axolotl.isPlayingDead()}. */
+    public static final int ENTITY_POSTURE_PLAYING_DEAD = 1 << 2;
+    /** {@link #SYNC_OP_ENTITY_POSE_INFO} flag bit 3: synced {@code Armadillo.getState() == ArmadilloState.ROLLING}. */
+    public static final int ENTITY_POSTURE_ROLLING = 1 << 3;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */
@@ -950,6 +972,23 @@ public final class PlayerOpsCodec {
         dst[off] = 1;
         putLe32(dst, off + 1, ticks);
         return ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES;
+    }
+
+    /**
+     * Encodes a present 6-byte {@link #SYNC_OP_ENTITY_POSE_INFO} response into
+     * {@code dst[off..off+cap)}. Returns {@link #ENTITY_POSE_INFO_RESP_BYTES} ({@code 6}), or
+     * {@code -1} on invalid bounds or when {@code poseId} is outside {@code 0..255}. Preserves all
+     * 32 {@code flags} bits for forward-compatible additive posture flags.
+     */
+    public static int encodeEntityPoseInfo(byte[] dst, int off, int cap, int poseId, int flags) {
+        if (dst == null || off < 0 || cap < ENTITY_POSE_INFO_RESP_BYTES
+            || off > dst.length - cap || poseId < 0 || poseId > 0xFF) {
+            return -1;
+        }
+        dst[off] = 1;
+        dst[off + 1] = (byte) poseId;
+        putLe32(dst, off + 2, flags);
+        return ENTITY_POSE_INFO_RESP_BYTES;
     }
 
     private static byte[] utf8Bytes(String s) {

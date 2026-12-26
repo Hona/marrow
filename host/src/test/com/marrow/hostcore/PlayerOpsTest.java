@@ -599,6 +599,42 @@ public final class PlayerOpsTest {
         checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, Integer.MAX_VALUE, 5, 10), "zv ticks overflow");
     }
 
+    private static void testEntityPoseInfoSyncCodec() {
+        checkEq(44, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, "SYNC_OP_ENTITY_POSE_INFO == 44");
+        checkEq(8, PlayerOpsCodec.ENTITY_POSE_INFO_REQ_BYTES, "entity pose info req == 8");
+        checkEq(6, PlayerOpsCodec.ENTITY_POSE_INFO_RESP_BYTES, "entity pose info resp == 6");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO), "44 in player sync op range");
+        checkEq(1, PlayerOpsCodec.ENTITY_POSTURE_SITTING, "ENTITY_POSTURE_SITTING bit 0");
+        checkEq(2, PlayerOpsCodec.ENTITY_POSTURE_SLEEPING, "ENTITY_POSTURE_SLEEPING bit 1");
+        checkEq(4, PlayerOpsCodec.ENTITY_POSTURE_PLAYING_DEAD, "ENTITY_POSTURE_PLAYING_DEAD bit 2");
+        checkEq(8, PlayerOpsCodec.ENTITY_POSTURE_ROLLING, "ENTITY_POSTURE_ROLLING bit 3");
+
+        byte[] buf = new byte[12];
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        int flags = PlayerOpsCodec.ENTITY_POSTURE_SITTING | PlayerOpsCodec.ENTITY_POSTURE_ROLLING | (1 << 31);
+        checkEq(6, PlayerOpsCodec.encodeEntityPoseInfo(buf, 2, 6, 10, flags), "pose info len");
+        checkEq(0x5A, buf[1] & 0xFF, "pose info prefix untouched");
+        checkEq(1, buf[2] & 0xFF, "pose info present");
+        checkEq(10, buf[3] & 0xFF, "pose info poseId 10");
+        checkEq(flags, PlayerOpsCodec.le32(buf, 4), "pose info flags preserved including high bit");
+        checkEq(0x5A, buf[8] & 0xFF, "pose info suffix untouched");
+
+        checkEq(6, PlayerOpsCodec.encodeEntityPoseInfo(buf, 0, 6, 0, 0), "pose info min poseId 0");
+        checkEq(0, buf[1] & 0xFF, "pose info poseId 0");
+        checkEq(0, PlayerOpsCodec.le32(buf, 2), "pose info flags 0");
+        checkEq(6, PlayerOpsCodec.encodeEntityPoseInfo(buf, 0, 6, 255, -1), "pose info max poseId 255");
+        checkEq(255, buf[1] & 0xFF, "pose info poseId 255");
+        checkEq(-1, PlayerOpsCodec.le32(buf, 2), "pose info all flags bits");
+
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, 0, 6, -1, 0), "pose info neg poseId rejected");
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, 0, 6, 256, 0), "pose info poseId 256 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(null, 0, 6, 0, 0), "pose info null dst");
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, -1, 6, 0, 0), "pose info neg off");
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, 0, 5, 0, 0), "pose info short cap");
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, 7, 6, 0, 0), "pose info off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, Integer.MAX_VALUE, 6, 0, 0), "pose info overflow");
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
@@ -609,6 +645,7 @@ public final class PlayerOpsTest {
         testVillagerSyncCodecs();
         testEntityDropTimerSyncCodec();
         testZombieVillagerConversionSyncCodecs();
+        testEntityPoseInfoSyncCodec();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

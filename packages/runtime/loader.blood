@@ -8030,6 +8030,7 @@ priv fn svc_dispatch_world_read(
         || op == marrow.OP_WR_ENTITY_BLOCK_STATE
         || op == marrow.OP_WR_ZOMBIE_VILLAGER_CONVERTING
         || op == marrow.OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS
+        || op == marrow.OP_WR_ENTITY_POSE_INFO
         || op == marrow.OP_WR_BLOCK_STATE_WITH
     {
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)

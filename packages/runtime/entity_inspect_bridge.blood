@@ -50,6 +50,8 @@ pub const SYNC_OP_ENTITY_BLOCK_STATE: u32 = 41u32
 pub const SYNC_OP_ZOMBIE_VILLAGER_CONVERTING: u32 = 42u32
 /// Synchronous host upcall opcode: read server-only positive `ZombieVillager.villagerConversionTime`.
 pub const SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS: u32 = 43u32
+/// Synchronous host upcall opcode: read synced `Entity.getPose().id()` and visible posture flags (server and client).
+pub const SYNC_OP_ENTITY_POSE_INFO: u32 = 44u32
 
 /// Runtime implementation of `Ui.display_item_activation` (client-only).
 pub fn rtu_display_item_activation(mut b: HostBridge, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
@@ -194,6 +196,22 @@ pub fn rtw_zombie_villager_conversion_ticks(b: HostBridge, entity: ai.EntityId) 
         return marrow.decode_zombie_villager_conversion_ticks(resp)
     }
     marrow.sim_zombie_villager_conversion_ticks_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.entity_pose_info` (server and client hooks).
+@budget(max_heap_allocs: 0)
+pub fn rtw_entity_pose_info(b: HostBridge, entity: ai.EntityId) -> Option<marrow.EntityPoseInfo> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 6] = [0u8; 6]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_POSE_INFO, req, mut resp)
+        if rc != 6i32 { return .None }
+        return marrow.decode_entity_pose_info(resp)
+    }
+    marrow.sim_entity_pose_info_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.entity_drop_timer` (server-only on live hosts).
@@ -831,6 +849,21 @@ priv fn svc_wr_entity_inspect(
         let buf: [u8; 5] = [0u8; 5]
         if r is .Some(ticks) {
             if marrow.encode_zombie_villager_conversion_ticks(mut buf, ticks) {
+                return svc_reply_bytes(out_ptr, out_cap, buf)
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
+    } else if op == marrow.OP_WR_ENTITY_POSE_INFO {
+        if in_bytes.len() != marrow.ENTITY_POSE_INFO_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 6u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<marrow.EntityPoseInfo> = rtw_entity_pose_info(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 6] = [0u8; 6]
+        if v is .Some(info) {
+            if marrow.encode_entity_pose_info(mut buf, info) {
                 return svc_reply_bytes(out_ptr, out_cap, buf)
             }
         }

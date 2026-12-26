@@ -17095,7 +17095,14 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-764.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x7F4F8C1AB3A125D2L, 0L, 5141, "0.3.14"),
             HostAbi.MC_26_4_1, true).ok(), "i1168: prior 764-op v0.3.14 SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 150, "i1168: at least 150 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-766.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xA8B183E58C8B046DL, 0L, 5141, "0.3.14"),
+            HostAbi.MC_26_4_1, true).ok(), "i1172: prior 766-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 151, "i1172: at least 151 compatible ABI v4 hashes");
+        checkEq(44, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, "i1172: SYNC_OP_ENTITY_POSE_INFO == 44");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO), "i1172: 44 in playerOps range");
+        checkEq(8, PlayerOpsCodec.ENTITY_POSE_INFO_REQ_BYTES, "i1172: entity pose info req == 8");
+        checkEq(6, PlayerOpsCodec.ENTITY_POSE_INFO_RESP_BYTES, "i1172: entity pose info resp == 6");
         checkEq(42, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, "i1168: SYNC_OP_ZOMBIE_VILLAGER_CONVERTING == 42");
         checkEq(43, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, "i1168: SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS == 43");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING), "i1168: 42 in playerOps range");

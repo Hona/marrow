@@ -4986,6 +4986,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
                 let _ = b_sl35[0u64].sim.ei.villager_info.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.villager_restock.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.zombie_villager_conversion.remove(resolved.bits)
+                let _ = b_sl35[0u64].sim.ei.pose_info.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.effects.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.effects_ex.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.drop_timers.remove(resolved.bits)
@@ -6961,6 +6962,11 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_zombie_villager_conversion_ticks(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
+    fn entity_pose_info(entity: ai.EntityId) -> Option<marrow.EntityPoseInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_pose_info(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
     }
     fn entity_drop_timer(entity: ai.EntityId) -> Option<marrow.EntityDropTimer> {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
