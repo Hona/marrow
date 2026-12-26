@@ -6471,6 +6471,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_eye_height_locked(st, entity)
         })
     }
+    fn entity_block_state(entity: ai.EntityId) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            sim_entity_block_state_locked(st, entity)
+        })
+    }
     fn villager_info(entity: ai.EntityId) -> Option<VillagerInfo> {
         std.sync.Shared.with_mutex<SimState, Option<VillagerInfo>>(s, |mut st: SimState| -> Option<VillagerInfo> {
             sim_villager_info_locked(st, entity)
@@ -10087,6 +10092,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 sim_remove_ride_links_for_locked(mut st, resolved)
                 sim_remove_entity_extras_locked(mut st, resolved)
                 let _ = st.ei.eye_heights.remove(resolved.bits)
+                let _ = st.ei.block_states.remove(resolved.bits)
                 let _ = st.ei.villager_info.remove(resolved.bits)
                 let _ = st.ei.villager_restock.remove(resolved.bits)
                 let _ = st.ei.effects.remove(resolved.bits)

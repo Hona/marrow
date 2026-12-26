@@ -2018,6 +2018,13 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 10i32
         }
+        if op_u == SYNC_OP_ENTITY_BLOCK_STATE && out_cap >= 5i32 {
+            let r: [u8; 5] = [0u8; 5]
+            r[0u64] = 1u8
+            wire.put_u32_le(mut r, 1u64, 0u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 5i32
+        }
         if op_u == SYNC_OP_ATTR_BASE_VALUE && out_cap >= 9i32 {
             let r: [u8; 9] = [0u8; 9]
             r[0u64] = 1u8
@@ -2243,7 +2250,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 92] = [
+        let read_ops: [u32; 93] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2266,6 +2273,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_VILLAGER_RESTOCK,
             SYNC_OP_ENTITY_EFFECTS_EX,
             SYNC_OP_ENTITY_DROP_TIMER,
+            SYNC_OP_ENTITY_BLOCK_STATE,
             HC_BLOCK_PLACEMENT_STATE,
             HC_BLOCK_TOOL_CHECK,
             HC_PORT_INFO,
@@ -2889,8 +2897,9 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 let eff_ex: [marrow.EntityEffectEx; 2] = [marrow.entity_effect_ex_empty(); 2]
                 assert marrow.WorldRead.entity_effects_ex(eid, mut eff_ex) == 1u32
                 assert marrow.WorldRead.entity_drop_timer(eid) == .Some(marrow.EntityDropTimer { kind: marrow.ENTITY_DROP_TIMER_EGG, ticks: 0i64 })
+                assert marrow.WorldRead.entity_block_state(eid) == .Some(0u32)
             }
-            assert tlt_spy_read(spy_mem).0 == 24u64
+            assert tlt_spy_read(spy_mem).0 == 25u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

@@ -49,6 +49,7 @@ import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Avatar;
+import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
 import net.minecraft.world.entity.Leashable;
@@ -75,6 +76,7 @@ import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerData;
@@ -89,6 +91,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.block.BeehiveBlock;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.sounds.BlockSoundSet;
@@ -1039,6 +1042,102 @@ public final class Mc264EntityInspect {
         out[0] = 1;
         PlayerOpsCodec.putLe32(out, 1, Float.floatToRawIntBits(clean));
         return PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES;
+    }
+
+    /**
+     * Handles {@link PlayerOpsCodec#SYNC_OP_ENTITY_BLOCK_STATE} ({@code WorldRead.entity_block_state})
+     * on either the server thread or the client thread (never loading client classes on a dedicated
+     * server). Returns {@code -1} on malformed buffers or insufficient {@code outCap}, {@code 1}
+     * with {@code out[0] == 0} when absent/invalid/removed/unsupported/unpatched/off-thread, or
+     * {@code 5} ({@code 1}, {@code state_id: u32} LE, including {@code 0} for {@code minecraft:air})
+     * when present.
+     */
+    static int syncEntityBlockState(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ENTITY_BLOCK_STATE_REQ_BYTES
+            || in.length < PlayerOpsCodec.ENTITY_BLOCK_STATE_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.ENTITY_BLOCK_STATE_RESP_BYTES
+            || out.length < PlayerOpsCodec.ENTITY_BLOCK_STATE_RESP_BYTES) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e;
+        if (srv != null && srv.isSameThread()) {
+            if (adapter == null || adapter.isServerStoppingOrStopped()
+                || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                out[0] = 0;
+                return 1;
+            }
+            e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        } else {
+            if (gen != 1L || adapter == null) {
+                out[0] = 0;
+                return 1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            e = Mc264BiomeClimate.clientEntityOnClientThread(lowId);
+        }
+        return encodeEntityBlockState(e, out);
+    }
+
+    /**
+     * Encodes {@link Block#getId(BlockState)} for a live {@link Display.BlockDisplay} (via
+     * zero-reflection {@link BlockDisplayAccess}) or {@link FallingBlockEntity} into {@code out}
+     * (at least {@link PlayerOpsCodec#ENTITY_BLOCK_STATE_RESP_BYTES} bytes). Preserves {@code 0}
+     * ({@code minecraft:air}) as present ({@code out[0] == 1}, length {@code 5}). Returns
+     * {@code -1} when {@code out} is null or shorter than
+     * {@link PlayerOpsCodec#ENTITY_BLOCK_STATE_RESP_BYTES}, or {@code 1} with {@code out[0] == 0}
+     * for null, removed, unsupported, or unpatched entities, or a {@code null} {@link BlockState}.
+     */
+    static int encodeEntityBlockState(Entity e, byte[] out) {
+        if (out == null || out.length < PlayerOpsCodec.ENTITY_BLOCK_STATE_RESP_BYTES) {
+            return -1;
+        }
+        if (e == null || e.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockState state;
+        if (e instanceof Display.BlockDisplay) {
+            if (!(e instanceof BlockDisplayAccess acc)) {
+                out[0] = 0;
+                return 1;
+            }
+            state = acc.marrow$getBlockState();
+        } else if (e instanceof FallingBlockEntity falling) {
+            state = falling.getBlockState();
+        } else {
+            out[0] = 0;
+            return 1;
+        }
+        if (state == null) {
+            out[0] = 0;
+            return 1;
+        }
+        int stateId = Block.getId(state);
+        if (stateId < 0) {
+            out[0] = 0;
+            return 1;
+        }
+        out[0] = 1;
+        PlayerOpsCodec.putLe32(out, 1, stateId);
+        return PlayerOpsCodec.ENTITY_BLOCK_STATE_RESP_BYTES;
     }
 
     /**

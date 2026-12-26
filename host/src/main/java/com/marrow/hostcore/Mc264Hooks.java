@@ -126,6 +126,8 @@ public final class Mc264Hooks {
     public static final String LIVING_ENTITY_SOUND_ACCESS = "com/marrow/mc264/LivingEntitySoundAccess";
     public static final String HORSE_INVENTORY_ACCESS = "com/marrow/mc264/HorseInventoryAccess";
     public static final String ABSTRACT_VILLAGER_OFFERS_ACCESS = "com/marrow/mc264/AbstractVillagerOffersAccess";
+    public static final String ITEM_DISPLAY_ACCESS = "com/marrow/mc264/ItemDisplayAccess";
+    public static final String BLOCK_DISPLAY_ACCESS = "com/marrow/mc264/BlockDisplayAccess";
     public static final String TRAPDOOR_ACCESS = "com/marrow/mc264/TrapDoorAccess";
     public static final String SERVER_GAME_NET_ACCESS = "com/marrow/mc264/ServerGameNetAccess";
     public static final String HELD_CANVAS = "com/marrow/mc264/Mc264HeldCanvas";
@@ -410,6 +412,8 @@ public final class Mc264Hooks {
     public static final String CLS_ABSTRACT_VILLAGER = "net/minecraft/world/entity/npc/villager/AbstractVillager";
     public static final String CLS_VILLAGER = "net/minecraft/world/entity/npc/villager/Villager";
     public static final String CLS_MOB_EFFECT_INSTANCE = "net/minecraft/world/effect/MobEffectInstance";
+    public static final String CLS_ITEM_DISPLAY = "net/minecraft/world/entity/Display$ItemDisplay";
+    public static final String CLS_BLOCK_DISPLAY = "net/minecraft/world/entity/Display$BlockDisplay";
     public static final String CLS_CREEPER = "net/minecraft/world/entity/monster/Creeper";
     public static final String CLS_NEAREST_ATTACKABLE_TARGET_GOAL =
         "net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal";
@@ -4561,6 +4565,8 @@ public final class Mc264Hooks {
         srv.add(CLS_ARMADILLO);
         srv.add(CLS_CAMPFIRE_BLOCK_ENTITY);
         srv.add(CLS_MOB_EFFECT_INSTANCE);
+        srv.add(CLS_ITEM_DISPLAY);
+        srv.add(CLS_BLOCK_DISPLAY);
         srv.add(CLS_PALETTED_CONTAINER);
         srv.add(CLS_ANVIL_MENU);
         srv.add(CLS_VILLAGE_SIEGE);
@@ -4844,6 +4850,26 @@ public final class Mc264Hooks {
                 IFACE_ARMADILLO_ACCESS,
                 List.of(new ClassFileHooker.FieldAccessor(
                     "scuteTime", "I", "marrow$getScuteTime", null)),
+                resolver
+            );
+        }
+        if (CLS_ITEM_DISPLAY.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                ITEM_DISPLAY_ACCESS,
+                List.of(),
+                List.of(new ClassFileHooker.MethodInvoker(
+                    "getItemStack", "()Lnet/minecraft/world/item/ItemStack;", "marrow$getItemStack")),
+                resolver
+            );
+        }
+        if (CLS_BLOCK_DISPLAY.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                BLOCK_DISPLAY_ACCESS,
+                List.of(),
+                List.of(new ClassFileHooker.MethodInvoker(
+                    "getBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;", "marrow$getBlockState")),
                 resolver
             );
         }

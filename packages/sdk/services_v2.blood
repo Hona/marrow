@@ -3723,9 +3723,10 @@ pub shareable service WorldRead {
     /// a UTF-8 code-point boundary), or `-1` when `entity` is null, unknown, or has no custom
     /// name. An explicit empty custom name returns `0`. Pass an empty `out` to query the length.
     fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64
-    /// Returns the mirrored `StackHandle` (same encoding as `player_slot_get`) held by, worn by, or
-    /// dropped as `entity` for `hand`: `ENTITY_HAND_MAIN` (`0`) selects a living entity's main
-    /// hand or an item entity's dropped stack, `ENTITY_HAND_OFF` (`1`) selects a living entity's
+    /// Returns the mirrored `StackHandle` (same encoding as `player_slot_get`) held by, worn by,
+    /// dropped as, framed in, or displayed by `entity` for `hand`: `ENTITY_HAND_MAIN` (`0`) selects
+    /// a living entity's main hand, an `ItemEntity`'s dropped stack, an `ItemFrame`'s framed stack,
+    /// or a `Display.ItemDisplay`'s displayed stack, `ENTITY_HAND_OFF` (`1`) selects a living entity's
     /// off hand, and `ENTITY_ARMOR_FEET`, `ENTITY_ARMOR_LEGS`, `ENTITY_ARMOR_CHEST`,
     /// `ENTITY_ARMOR_HEAD`, `ENTITY_ARMOR_BODY`, and `ENTITY_SADDLE` (`2..=7`) select what a living
     /// entity (armor stands included) wears. Returns `stack_handle_empty()` when `entity` is
@@ -4050,6 +4051,13 @@ pub shareable service WorldRead {
     /// Returns `.None` for null, invalid, unknown, or removed entities, off-thread calls, or
     /// non-finite/negative values.
     fn entity_eye_height(entity: ai.EntityId) -> Option<f32>
+    /// Returns the numeric `Block.getId(BlockState)` displayed by a loaded `Display.BlockDisplay`
+    /// or carried by a loaded `FallingBlockEntity` on both server and client hooks, matching
+    /// `get_block`, `block_facts`, `block_state_*`, and `block_to_item`, without loading chunks or
+    /// reading NBT. Returns `.Some(0)` for `minecraft:air`, and `.None` for unsupported entity
+    /// types, null, invalid, unknown, or removed handles, off-thread calls, or stopping/stopped
+    /// servers.
+    fn entity_block_state(entity: ai.EntityId) -> Option<u32>
     /// Returns synced `VillagerData` (profession and type `xxh64` IDs, merchant level, work-sound
     /// presence, plain-text profession name, and translation key when translatable) for a tracked
     /// `Villager` or `ZombieVillager` on both server and client hooks without loading chunks or
@@ -5315,8 +5323,8 @@ pub const ENTITY_FLAG_INVISIBLE_TO_LOCAL: u32 = 1u32 << 23u32
 /// dedicated servers, and for entities outside the local player's dimension.
 pub const ENTITY_FLAG_NAME_TAG_HIDDEN: u32 = 1u32 << 24u32
 
-/// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand
-/// or item entity dropped stack (`0`).
+/// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand,
+/// `ItemEntity` dropped stack, `ItemFrame` framed stack, or `Display.ItemDisplay` displayed stack (`0`).
 pub const ENTITY_HAND_MAIN: u8 = 0u8
 /// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity off hand (`1`).
 pub const ENTITY_HAND_OFF: u8 = 1u8

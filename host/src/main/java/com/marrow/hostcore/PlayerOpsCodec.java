@@ -336,6 +336,20 @@ public final class PlayerOpsCodec {
     /** {@link #SYNC_OP_ENTITY_DROP_TIMER} kind: {@code Sniffer} {@code SNIFF_COOLDOWN} remaining TTL. */
     public static final int ENTITY_DROP_TIMER_SNIFF = 3;
 
+    /**
+     * Common (server and client thread), read-only: read {@code Block.getId(BlockState)} for a
+     * loaded {@code Display.BlockDisplay} or {@code FallingBlockEntity} without loading chunks or
+     * reading NBT. Request is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent
+     * or 5 B ({@code 1}, {@code state_id:u32} LE, including {@code 0} for {@code minecraft:air})
+     * when present.
+     */
+    public static final int SYNC_OP_ENTITY_BLOCK_STATE = 41;
+
+    /** Exact request byte size of {@link #SYNC_OP_ENTITY_BLOCK_STATE} ({@code entity_id:u64}). */
+    public static final int ENTITY_BLOCK_STATE_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_ENTITY_BLOCK_STATE} when present ({@code present:u8, state_id:u32}). */
+    public static final int ENTITY_BLOCK_STATE_RESP_BYTES = 5;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */

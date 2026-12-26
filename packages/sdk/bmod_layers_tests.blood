@@ -920,6 +920,39 @@ priv fn mock_dispatch(
             })
             mock_finish(lm, 10u64)
         },
+        0x07B9u32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let low: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if low == 4u32 {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            if low == 5u32 {
+                out[0u64] = 0u8
+                wire.put_u32_le(mut out, 1u64, 1u32)
+                return mock_finish(lm, 5u64)
+            }
+            if low == 6u32 {
+                out[0u64] = 2u8
+                wire.put_u32_le(mut out, 1u64, 1u32)
+                return mock_finish(lm, 5u64)
+            }
+            if low == 7u32 {
+                out[0u64] = 1u8
+                return mock_finish(lm, 4u64)
+            }
+            if low == 8u32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let sid: u32 = match low {
+                1u32 => 0u32,
+                2u32 => 1u32,
+                _ => 0xFFFF_FFFFu32,
+            }
+            out[0u64] = 1u8
+            wire.put_u32_le(mut out, 1u64, sid)
+            mock_finish(lm, 5u64)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -7099,6 +7132,49 @@ test "issue_1160_bmod_entity_drop_timer_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.entity_drop_timer(mob) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1162_bmod_entity_block_state_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            let e_air: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+            assert WorldRead.entity_block_state(e_air) == .Some(0u32)
+            let r1: Vec<u8> = mock_last_req(s)
+            assert r1.len() == ENTITY_BLOCK_STATE_REQ_WIRE_BYTES
+            assert wire.get_u64_le(r1.view_of(), 0u64) == e_air.bits
+
+            assert WorldRead.entity_block_state(ai.EntityId { bits: (1u64 << 32u64) | 2u64 }) == .Some(1u32)
+            assert WorldRead.entity_block_state(ai.EntityId { bits: (1u64 << 32u64) | 3u64 }) == .Some(0xFFFF_FFFFu32)
+            for bad in 4u64..=8u64 {
+                assert WorldRead.entity_block_state(ai.EntityId { bits: (1u64 << 32u64) | bad }) is .None
+            }
+
+            // Null and gen-0 handles fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.entity_block_state(ai.ENTITY_NULL) is .None
+            assert WorldRead.entity_block_state(ai.EntityId { bits: 2u64 }) is .None
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        let e_stone: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.entity_block_state(e_stone) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.entity_block_state(e_stone) is .None
         }
         assert mock_call_count(s) == before_no
     }

@@ -1547,3 +1547,105 @@ test "issue_1160_entity_drop_timer_codec_and_sim_host" {
         assert st.ei.drop_timers.lookup(arm.bits) == .Some(scute)
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_block_state_zero_alloc(st: SimState, eid: ai.EntityId, raw: [u8]) -> (Option<u32>, Option<u32>) {
+    (sim_entity_block_state_locked(st, eid), decode_entity_block_state(raw))
+}
+
+test "issue_1162_entity_block_state_codec_and_sim_host" {
+    assert OP_WR_ENTITY_BLOCK_STATE == 0x07B9u32
+    assert ENTITY_BLOCK_STATE_REQ_WIRE_BYTES == 8u64
+    assert ENTITY_BLOCK_STATE_RESP_WIRE_BYTES == 5u64
+    assert ENTITY_VISUAL_META_WIRE_BYTES == 16u64
+
+    // decode_entity_block_state: air (0) stays .Some(0), distinct from absent/malformed .None.
+    let buf: [u8; 6] = [0u8; 6]
+    buf[0u64] = 1u8
+    wire.put_u32_le(mut buf, 1u64, 0u32)
+    assert decode_entity_block_state(buf[0u64..5u64]) == .Some(0u32)
+    wire.put_u32_le(mut buf, 1u64, 1u32)
+    assert decode_entity_block_state(buf[0u64..5u64]) == .Some(1u32)
+    wire.put_u32_le(mut buf, 1u64, 0x0001_2345u32)
+    assert decode_entity_block_state(buf[0u64..5u64]) == .Some(0x0001_2345u32)
+    wire.put_u32_le(mut buf, 1u64, 0xFFFF_FFFFu32)
+    assert decode_entity_block_state(buf[0u64..5u64]) == .Some(0xFFFF_FFFFu32)
+    // Short and trailing-byte slices fail closed.
+    assert decode_entity_block_state(buf[0u64..0u64]) is .None
+    assert decode_entity_block_state(buf[0u64..1u64]) is .None
+    assert decode_entity_block_state(buf[0u64..4u64]) is .None
+    assert decode_entity_block_state(buf[0u64..6u64]) is .None
+    // Absent (0) and invalid (2, 255) tags fail closed even with non-zero payload.
+    buf[0u64] = 0u8
+    assert decode_entity_block_state(buf[0u64..1u64]) is .None
+    assert decode_entity_block_state(buf[0u64..5u64]) is .None
+    buf[0u64] = 2u8
+    assert decode_entity_block_state(buf[0u64..5u64]) is .None
+    buf[0u64] = 255u8
+    assert decode_entity_block_state(buf[0u64..5u64]) is .None
+
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let disp: ai.EntityId = ai.ENTITY_NULL
+    let falling: ai.EntityId = ai.ENTITY_NULL
+    let other: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        disp = WorldWrite.spawn_entity(1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.5f32, 1.0f32, 1.0f32)
+        falling = WorldWrite.spawn_entity(2u32, 0i32, Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 }, 0.49f32, 0.98f32, 1.0f32)
+        other = WorldWrite.spawn_entity(3u32, 0i32, Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32)
+        assert WorldRead.entity_block_state(disp) is .None
+        assert WorldRead.entity_block_state(falling) is .None
+        assert WorldRead.entity_block_state(other) is .None
+        assert WorldRead.entity_block_state(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_block_state(ai.EntityId { bits: 7u64 }) is .None
+        assert WorldRead.entity_block_state(ai.EntityId { bits: (9u64 << 32u64) | 99u64 }) is .None
+    }
+
+    // Null and gen-0 handles are ignored by set/clear.
+    sim_set_entity_block_state(s, ai.ENTITY_NULL, 1u32)
+    sim_set_entity_block_state(s, ai.EntityId { bits: 7u64 }, 1u32)
+    sim_clear_entity_block_state(s, ai.ENTITY_NULL)
+    sim_clear_entity_block_state(s, ai.EntityId { bits: 7u64 })
+
+    // Air (.Some(0)), stone, change, and falling sand.
+    sim_set_entity_block_state(s, disp, 0u32)
+    sim_set_entity_block_state(s, falling, 118u32)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_block_state(disp) == .Some(0u32)
+        assert WorldRead.entity_block_state(falling) == .Some(118u32)
+        assert WorldRead.entity_block_state(other) is .None
+    }
+
+    buf[0u64] = 1u8
+    wire.put_u32_le(mut buf, 1u64, 0u32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert ei_block_state_zero_alloc(st, disp, buf[0u64..5u64]) == (.Some(0u32), .Some(0u32))
+        assert st.ei.block_states.lookup(0u64) is .None
+        assert st.ei.block_states.lookup(7u64) is .None
+    })
+
+    sim_set_entity_block_state(s, disp, 1u32)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_block_state(disp) == .Some(1u32)
+    }
+
+    // Explicit clear returns .None.
+    sim_clear_entity_block_state(s, disp)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_block_state(disp) is .None
+    }
+
+    // Despawn clears stored state (including .Some(0)).
+    sim_set_entity_block_state(s, disp, 0u32)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_block_state(disp) == .Some(0u32)
+        assert WorldWrite.entity_despawn(disp)
+        assert WorldRead.entity_block_state(disp) is .None
+        assert WorldWrite.entity_despawn(falling)
+        assert WorldRead.entity_block_state(falling) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.block_states.lookup(disp.bits) is .None
+        assert st.ei.block_states.lookup(falling.bits) is .None
+    })
+}

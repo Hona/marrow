@@ -2319,3 +2319,205 @@ test "issue_1160_entity_drop_timer_runtime_dispatch" {
         }
     }
 }
+
+priv shareable extern service EitBlockStateSpySym {
+    @c_symbol("mrt_eit_block_state_spy")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+@c_fn("mrt_eit_block_state_spy")
+priv fn mrt_eit_block_state_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC, RtC } {
+        let base: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        let op_u: u32 = if op >= 0i32 { op.to_u32() } else { 0xFFFF_FFFFu32 }
+        if base != 0u64 {
+            let hdr: [u8; 16] = [0u8; 16]
+            sys.SysC.msys_mem_copy(base, mut hdr)
+            let prev: u64 = wire.get_u64_le(hdr, 0u64)
+            wire.put_u64_le(mut hdr, 0u64, prev + 1u64)
+            wire.put_u32_le(mut hdr, 8u64, op_u)
+            let il: u32 = if in_len >= 0i32 { in_len.to_u32() } else { 0u32 }
+            wire.put_u32_le(mut hdr, 12u64, il)
+            sys.SysC.msys_mem_write(base, hdr)
+        }
+        if op_u != SYNC_OP_ENTITY_BLOCK_STATE || in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 || out_cap < 5i32 {
+            return -1i32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req)
+        let low: u32 = wire.get_u32_le(req, 0u64)
+        let r: [u8; 5] = [0u8; 5]
+        if low == 4u32 {
+            sys.SysC.msys_mem_write(out_addr, r[0u64..1u64])
+            return 1i32
+        }
+        if low == 5u32 {
+            r[0u64] = 0u8
+            wire.put_u32_le(mut r, 1u64, 1u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 5i32
+        }
+        if low == 6u32 {
+            r[0u64] = 2u8
+            wire.put_u32_le(mut r, 1u64, 1u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 5i32
+        }
+        if low == 7u32 {
+            r[0u64] = 1u8
+            sys.SysC.msys_mem_write(out_addr, r[0u64..4u64])
+            return 4i32
+        }
+        if low == 8u32 {
+            return -1i32
+        }
+        let sid: u32 = match low {
+            1u32 => 0u32,
+            2u32 => 1u32,
+            _ => 0xFFFF_FFFFu32,
+        }
+        r[0u64] = 1u8
+        wire.put_u32_le(mut r, 1u64, sid)
+        sys.SysC.msys_mem_write(out_addr, r)
+        5i32
+    }
+}
+
+test "issue_1162_entity_block_state_runtime_dispatch_and_sides" {
+    assert SYNC_OP_ENTITY_BLOCK_STATE == 41u32
+    assert rt_host_sync_op_is_read_only(SYNC_OP_ENTITY_BLOCK_STATE)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_ENTITY_BLOCK_STATE)
+
+    provide { sys.SysC, RtC, EitBlockStateSpySym } {
+        let p_in: u64 = RtC.mrt_alloc_zero(16u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        assert p_in != 0u64 && p_out != 0u64 && spy_mem != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(spy_mem)
+
+        let b0: HostBridge = HostBridge.new()
+        let air_disp: ai.EntityId = ai.EntityId { bits: (2u64 << 32u64) | 77u64 }
+        let stone_disp: ai.EntityId = ai.EntityId { bits: (2u64 << 32u64) | 78u64 }
+        b0.sim.ei.block_states.insert(air_disp.bits, 0u32)
+        b0.sim.ei.block_states.insert(stone_disp.bits, 1u32)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, air_disp.bits)
+        sys.SysC.msys_mem_write(p_in, req)
+
+        // Wire validation and capability gating.
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_ENTITY_BLOCK_STATE, req[0u64..7u64], p_out, 5u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let req9: [u8; 9] = [0u8; 9]
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_ENTITY_BLOCK_STATE, req9, p_out, 5u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_ENTITY_BLOCK_STATE, req, p_out, 4u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_READ, 0u64, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 1u32, marrow.OP_WR_ENTITY_BLOCK_STATE, p_in, 8u32, p_out, 5u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline sim vtable dispatch preserves .Some(0) (air) and .None (missing).
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 1u32, marrow.OP_WR_ENTITY_BLOCK_STATE, p_in, 8u32, p_out, 5u32, 0u64, bh
+        ) == 5i32
+        let obuf: [u8; 5] = [0u8; 5]
+        sys.SysC.msys_mem_copy(p_out, mut obuf)
+        assert marrow.decode_entity_block_state(obuf) == .Some(0u32)
+
+        let missing: ai.EntityId = ai.EntityId { bits: (2u64 << 32u64) | 79u64 }
+        wire.put_u64_le(mut req, 0u64, missing.bits)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 1u32, marrow.OP_WR_ENTITY_BLOCK_STATE, p_in, 8u32, p_out, 5u32, 0u64, bh
+        ) == 5i32
+        sys.SysC.msys_mem_copy(p_out, mut obuf)
+        assert obuf[0u64] == 0u8
+        assert marrow.decode_entity_block_state(obuf) is .None
+
+        // RuntimeWorldRead / RuntimeWorldWrite despawn cleanup.
+        let spawned: ai.EntityId = ai.ENTITY_NULL
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldRead.entity_block_state(air_disp) == .Some(0u32)
+            assert marrow.WorldRead.entity_block_state(stone_disp) == .Some(1u32)
+            assert marrow.WorldRead.entity_block_state(missing) is .None
+            assert marrow.WorldRead.entity_block_state(ai.ENTITY_NULL) is .None
+            spawned = marrow.WorldWrite.spawn_entity(1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.5f32, 1.0f32, 1.0f32)
+            assert !ai.EntityId.is_null(spawned)
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].sim.ei.block_states.insert(spawned.bits, 0u32)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldRead.entity_block_state(spawned) == .Some(0u32)
+            assert marrow.WorldWrite.entity_despawn(spawned)
+            assert marrow.WorldRead.entity_block_state(spawned) is .None
+        }
+
+        // Live world without host_sync_call_fn returns .None (5 B with present=0).
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].world_borrowed = true
+            sl[0u64].is_headless_sim = false
+            sl[0u64].host_sync_call_fn = 0u64
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        wire.put_u64_le(mut req, 0u64, stone_disp.bits)
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_ENTITY_BLOCK_STATE, req, p_out, 5u32) == 5i32
+        assert tlt_read_u8(p_out) == 0u8
+
+        // Live host_sync_call works on client (local and remote_session) and server hooks.
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(EitBlockStateSpySym.entry())
+        assert spy_fn != 0u64
+
+        let sides: [(bool, bool); 3] = [(false, false), (false, true), (true, false)]
+        for si in 0u64..3u64 {
+            let (is_srv, is_remote): (bool, bool) = sides[si]
+            {
+                let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+                sl[0u64].host_sync_call_fn = spy_fn
+                sl[0u64].is_server_hook = is_srv
+                sl[0u64].mod_cfg.remote_session = is_remote
+                rt_box_put<HostBridge>(bh, move bx)
+            }
+            let e_air: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+            wire.put_u64_le(mut req, 0u64, e_air.bits)
+            sys.SysC.msys_mem_write(p_in, req)
+            tlt_spy_reset(spy_mem)
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE,
+                0u64, 1u32, marrow.OP_WR_ENTITY_BLOCK_STATE, p_in, 8u32, p_out, 5u32, 0u64, bh
+            ) == 5i32
+            assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_ENTITY_BLOCK_STATE)
+            assert raw_read_u32(spy_mem + 12u64) == 8u32
+            sys.SysC.msys_mem_copy(p_out, mut obuf)
+            assert marrow.decode_entity_block_state(obuf) == .Some(0u32)
+
+            provide { RuntimeWorldRead(bh) } {
+                assert marrow.WorldRead.entity_block_state(ai.EntityId { bits: (1u64 << 32u64) | 2u64 }) == .Some(1u32)
+                assert marrow.WorldRead.entity_block_state(ai.EntityId { bits: (1u64 << 32u64) | 3u64 }) == .Some(0xFFFF_FFFFu32)
+                for bad in 4u64..=8u64 {
+                    assert marrow.WorldRead.entity_block_state(ai.EntityId { bits: (1u64 << 32u64) | bad }) is .None
+                }
+                // Null and gen-0 handles never invoke host_sync_call.
+                tlt_spy_reset(spy_mem)
+                assert marrow.WorldRead.entity_block_state(ai.ENTITY_NULL) is .None
+                assert marrow.WorldRead.entity_block_state(ai.EntityId { bits: 2u64 }) is .None
+                assert tlt_spy_read(spy_mem).0 == 0u64
+            }
+        }
+    }
+}

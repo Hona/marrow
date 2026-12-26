@@ -17089,7 +17089,14 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-762.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xD5FC3FAF89FDA6D0L, 0L, 5141, "0.3.13"),
             HostAbi.MC_26_4_1, true).ok(), "i1160: prior 762-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 148, "i1160: at least 148 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-763.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x11BB1CE3A692712FL, 0L, 5141, "0.3.13"),
+            HostAbi.MC_26_4_1, true).ok(), "i1162: prior 763-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 149, "i1162: at least 149 compatible ABI v4 hashes");
+        checkEq(41, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, "i1162: SYNC_OP_ENTITY_BLOCK_STATE == 41");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE), "i1162: 41 in playerOps range");
+        checkEq(8, PlayerOpsCodec.ENTITY_BLOCK_STATE_REQ_BYTES, "i1162: ENTITY_BLOCK_STATE_REQ_BYTES == 8");
+        checkEq(5, PlayerOpsCodec.ENTITY_BLOCK_STATE_RESP_BYTES, "i1162: ENTITY_BLOCK_STATE_RESP_BYTES == 5");
         checkEq(40, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, "i1160: SYNC_OP_ENTITY_DROP_TIMER == 40");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER), "i1160: 40 in playerOps range");
         checkEq(8, PlayerOpsCodec.ENTITY_DROP_TIMER_REQ_BYTES, "i1160: ENTITY_DROP_TIMER_REQ_BYTES == 8");
