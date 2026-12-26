@@ -132,4 +132,58 @@ pub fn on_client_command() needs { marrow.Core } {
 }
 ```
 
-`on_client_command` is never dispatched on dedicated servers, does not fire for server-sent click-event commands (`sendUnattendedCommand`), and skips commands sent by mods via `Ui.send_chat("/...")` so forwarding cannot loop. It reads from a separate client mailbox, so it never collides with server-side `on_command_exec` in singleplayer. Tab completion and printing a reply into local chat are not included yet.
+`on_client_command` is never dispatched on dedicated servers, does not fire for server-sent click-event commands (`sendUnattendedCommand`), and skips commands sent by mods via `Ui.send_chat("/...")` so forwarding cannot loop. It reads from a separate client mailbox, so it never collides with server-side `on_command_exec` in singleplayer.
+
+## 6. Tab completion in `marrow.blood` and at runtime {#tab-completion}
+
+Declare your command tree in `marrow.blood` under `commands` so Minecraft registers it into Brigadier (server `Commands` or client `SuggestionBox`). Each `Arg` accepts a fixed `suggestions` list (up to `128` words, `128` UTF-8 bytes each), a built-in `suggest` source (`.Items`, `.Entities`, `.Players`, or `.Blocks`), or both:
+
+```blood title=marrow.blood
+commands: [
+    Command {
+        name: "home"
+        side: .Server
+        children: [
+            Arg { name: "name", kind: .Word, executable: true }
+        ]
+    },
+    Command {
+        name: "inspect"
+        side: .Server
+        children: [
+            Arg { name: "item", kind: .Ident, suggest: .Items, executable: true }
+        ]
+    },
+    Command {
+        name: "calc"
+        side: .Client
+        children: [
+            Literal { name: "custom", children: [
+                Literal { name: "remove", children: [
+                    Arg { name: "name", kind: .Word, executable: true }
+                ] }
+            ] }
+        ]
+    }
+]
+```
+
+Use `kind: .Ident` (or `.String` / `.Greedy`) with `suggest: .Items`, `.Entities`, or `.Blocks` because `.Word` does not accept `:` in `namespace:path` identifiers.
+
+For words only known while the game runs, call `marrow.Core.command_suggestions_set(command, argument, player_id, words)` with one word per line (`\n` or `\r\n`, empty lines skipped). It lives on `Core` instead of `WorldWrite` so client-only mods (with only `.Input`) and read-only server command mods (with only `.WorldRead`) can update their own completions without requesting `.WorldWrite`. The host answers Tab from its cached copy without calling your mod per key press:
+
+```blood title=homes/hooks.blood
+// Per-player server override for /home <name> (cleared automatically when the player leaves).
+let _ok: bool = marrow.Core.command_suggestions_set("home", "name", player_id, "base\nmine\n")
+
+// Shared client-only list scoped to one subcommand path (player_id must be 0 on .Client commands).
+let _ok_cli: bool = marrow.Core.command_suggestions_set("calc custom remove", "name", 0u32, "tau\nphi")
+
+// Empty string clears the override and falls back to the shared list or manifest suggestions.
+let _cleared: bool = marrow.Core.command_suggestions_set("home", "name", player_id, "")
+```
+
+- **Ownership and side:** A mod may only update commands it owns in `marrow.blood`, on the matching side (`side: .Server` on server hooks when not connected to a remote server, `side: .Client` on client or lifecycle hooks with `player_id == 0`). Denied in `.AudioTick` and background `on_job` workers.
+- **Precedence:** Exact parent path beats the root name, and a non-zero `player_id` override beats the shared `0` default. Aliases inherit the canonical root's completions.
+- **Supported argument kinds:** `.Word`, `.String`, `.Greedy`, `.Ident`, `.Int`, `.Long`, `.Float`, `.Double`, and `.Uuid`, plus any `Arg` that declares static `suggestions` or `suggest`. Plain `.Bool`, `.BlockPos`, `.Vec3`, `.Player`, `.Players`, `.Entity`, and `.Entities` keep vanilla's client-side completions.
+- **Limits and cleanup:** Up to `128` words, `128` UTF-8 bytes per word, and `16,640` raw bytes per call; control characters and invalid UTF-8 are rejected without changing the existing list. Cached entries are capped at `512` (`1 MiB`) per mod slot and `4,096` (`8 MiB`) globally. Per-player entries clear on player leave, server entries clear on server stop and world load, and all entries for a slot clear on unload, reload, disable, quarantine, pack swap, and shutdown.

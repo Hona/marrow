@@ -3206,6 +3206,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         })
     }
+    fn command_suggestions_set(command: str, argument: str, player_id: u32, words: str) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let side: u8 = if st.active_state_domain == STATE_DOMAIN_CLIENT {
+                CMD_SUGGEST_SIDE_CLIENT
+            } else {
+                CMD_SUGGEST_SIDE_SERVER
+            }
+            let slot: u32 = st.screen_meta.self_slot
+            sim_cmd_suggest_set_locked(mut st, slot, side, command, argument, player_id, words)
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {

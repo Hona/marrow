@@ -960,6 +960,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_acts_cancel_slot(mut b, slot)
     rt_container_unload_slot(mut b, slot)
     rt_cmd_result_clear_slot(mut b, slot)
+    rt_cmd_suggest_clear_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
     rt_world_query_close_slot(mut b, slot)
     rt_sb_close_slot(mut b, slot)
@@ -1037,6 +1038,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
     rt_container_unload_slot(mut b_sl5[0u64], slot)
     rt_cmd_result_clear_slot(mut b_sl5[0u64], slot)
+    rt_cmd_suggest_clear_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
     rt_world_query_close_slot(mut b_sl5[0u64], slot)
     rt_rwe_clear_slot(mut b_sl5[0u64], slot)
@@ -1072,6 +1074,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         rt_container_unload_slot(mut b_sl6[0u64], base_slot + i)
         rt_cmd_result_clear_slot(mut b_sl6[0u64], base_slot + i)
+        rt_cmd_suggest_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_rwe_clear_slot(mut b_sl6[0u64], base_slot + i)
@@ -1118,6 +1121,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_hud_phase_clear_all_controls(mut b_sl7[0u64])
     rt_container_unload_all(mut b_sl7[0u64], true)
     rt_cmd_result_clear_all(mut b_sl7[0u64], true)
+    rt_cmd_suggest_clear_all(mut b_sl7[0u64], true)
     rt_bulk_net_close_all(mut b_sl7[0u64], true)
     rt_world_query_close_all(mut b_sl7[0u64], true)
     rt_rwe_clear_all(mut b_sl7[0u64], true)
@@ -11991,6 +11995,9 @@ priv fn svc_dispatch_with_handles_aux_raw(
     if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_NOTE_SIM_ACTIVITY {
         return rt_dispatch_core_note_sim_activity(bh, in_len)
     }
+    if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_COMMAND_SUGGESTIONS_SET {
+        return rt_dispatch_core_command_suggestions_set(bh, ah, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
         return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
@@ -12495,7 +12502,9 @@ priv fn mrt_svc_dispatch_inner(
         {
             job_pool_handle()
         } else if svc_id == abi_vtable.SVC_CORE
-            && (op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN)
+            && (op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN
+                || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN
+                || op == marrow.OP_CORE_COMMAND_SUGGESTIONS_SET)
         {
             let is_excl: bool = dom >= 3u32
                 || RtC.mrt_is_entered() != 0i32

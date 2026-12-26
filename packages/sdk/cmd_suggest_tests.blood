@@ -1,0 +1,201 @@
+namespace marrow
+
+// Unit and edge-case tests for `Core.command_suggestions_set` (`OP_CORE_COMMAND_SUGGESTIONS_SET = 0x002A`),
+// zero-allocation validators, wire codec, and `SimHost` parity.
+
+priv fn cst_repeat(ch: u8, n: u64) -> str {
+    let b: Vec<u8> = Vec.filled<u8>(n, ch)
+    try {
+        std.text.from_utf8_slice(b.view_of())?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cst_validate_zero_alloc() {
+    assert cmd_suggest_command_is_valid("home")
+    assert cmd_suggest_command_is_valid("calc custom remove")
+    assert cmd_suggest_command_is_valid("my_mod:cmd sub-1 v2.0")
+    assert !cmd_suggest_command_is_valid("")
+    assert !cmd_suggest_command_is_valid("/home")
+    assert !cmd_suggest_command_is_valid(" home")
+    assert !cmd_suggest_command_is_valid("home ")
+    assert !cmd_suggest_command_is_valid("calc  custom")
+    assert !cmd_suggest_command_is_valid("mod")
+    assert !cmd_suggest_command_is_valid("mod list")
+    assert !cmd_suggest_command_is_valid("marrow")
+    assert !cmd_suggest_command_is_valid("marrow status")
+    assert cmd_suggest_command_is_valid("home mod")
+    assert cmd_suggest_command_is_valid("home marrow")
+    assert cmd_suggest_command_is_valid("mod2")
+    assert !cmd_suggest_command_is_valid("bad\tcmd")
+    assert !cmd_suggest_command_is_valid("bad/cmd")
+    assert cmd_suggest_root_len("home") == 4u64
+    assert cmd_suggest_root_len("calc custom remove") == 4u64
+
+    assert cmd_suggest_arg_is_valid("name")
+    assert cmd_suggest_arg_is_valid("item_id:0")
+    assert !cmd_suggest_arg_is_valid("")
+    assert !cmd_suggest_arg_is_valid("two words")
+    assert !cmd_suggest_arg_is_valid("/arg")
+
+    assert cmd_suggest_words_are_valid("")
+    assert cmd_suggest_words_are_valid("\n\r\n")
+    assert cmd_suggest_words_are_valid("base\nmine\r\nfarm\r\n")
+    assert cmd_suggest_words_are_valid("hello world\ncaf\u{00E9}")
+    assert !cmd_suggest_words_are_valid("bad\tword")
+    assert !cmd_suggest_words_are_valid("bad\rword")
+    assert !cmd_suggest_words_are_valid("bad\r\r\n")
+    assert !cmd_suggest_words_are_valid("bad\u{0000}word")
+    assert !cmd_suggest_words_are_valid("bad\u{007F}word")
+    assert !cmd_suggest_words_are_valid("bad\u{0085}word")
+    assert !cmd_suggest_words_are_valid("bad\u{009F}word")
+
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = encode_cmd_suggest_req_into(mut buf, "calc custom remove", "name", 0u32, "pi2\r\ntau\n")
+    assert n == 16u64 + 18u64 + 4u64 + 9u64
+    let .Some((pid, cl, al, wl)) = decode_cmd_suggest_req_hdr(buf[0u64..n], n) else {
+        assert false
+        return
+    }
+    assert pid == 0u32 && cl == 18u64 && al == 4u64 && wl == 9u64
+    assert decode_cmd_suggest_req_hdr(buf[0u64..n], n + 1u64).is_none()
+    assert decode_cmd_suggest_req_hdr(buf[0u64..n], n - 1u64).is_none()
+}
+
+test "cmd_suggest_validators_bounds_and_wire_codec" {
+    assert OP_CORE_COMMAND_SUGGESTIONS_SET == 0x002Au32
+    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_COMMAND_SUGGESTIONS_SET)
+    assert !op_is_valid(abi_vtable.SVC_CORE, 0x002Bu32)
+    assert op_count_for_service(abi_vtable.SVC_CORE) == 42u32
+    assert CMD_SUGGEST_MAX_REQ_BYTES
+        == CMD_SUGGEST_REQ_HDR_BYTES + CMD_SUGGEST_MAX_COMMAND_BYTES + CMD_SUGGEST_MAX_ARG_BYTES + CMD_SUGGEST_MAX_WORDS_BYTES
+
+    cst_validate_zero_alloc()
+
+    // Segment count limit: 15 allowed, 16 rejected.
+    assert cmd_suggest_command_is_valid("a b c d e f g h i j k l m n o")
+    assert !cmd_suggest_command_is_valid("a b c d e f g h i j k l m n o p")
+    // Token length: 128 ok, 129 rejected.
+    let tok128: str = cst_repeat('a', 128u64)
+    let tok129: str = cst_repeat('a', 129u64)
+    assert cmd_suggest_arg_is_valid(tok128)
+    assert !cmd_suggest_arg_is_valid(tok129)
+    assert cmd_suggest_command_is_valid(tok128)
+    assert !cmd_suggest_command_is_valid(tok129)
+
+    // Total command path length: 512 ok, 513 rejected.
+    let p512: str = "${tok128} ${tok128} ${tok128} ${cst_repeat('b', 125u64)}"
+    assert p512.len() == 512u64 && cmd_suggest_command_is_valid(p512)
+    let p513: str = "${tok128} ${tok128} ${tok128} ${cst_repeat('b', 126u64)}"
+    assert p513.len() == 513u64 && !cmd_suggest_command_is_valid(p513)
+
+    // Word length: 128 ok, 129 rejected.
+    assert cmd_suggest_words_are_valid(tok128)
+    assert !cmd_suggest_words_are_valid(tok129)
+
+    // Word count: 128 max-length CRLF words fit exactly in CMD_SUGGEST_MAX_WORDS_BYTES (16,640).
+    let w128: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CMD_SUGGEST_MAX_WORDS_BYTES)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        w128.push_str(tok128)
+        w128.push_str("\r\n")
+        i += 1u64
+    }
+    let w128_s: str = w128.to_str()?
+    assert w128_s.len() == CMD_SUGGEST_MAX_WORDS_BYTES
+    let .Some((parsed128, bytes128)) = cmd_suggest_parse_words(w128_s) else {
+        assert false
+        return
+    }
+    assert parsed128.len() == 128u64 && bytes128 == 16_384u64
+
+    // 129 short words rejected; 16,641 raw bytes rejected.
+    let w129: std.bytes.Bytes = std.bytes.Bytes.new()
+    i = 0u64
+    while i < 129u64 {
+        w129.push_str("w\n")
+        i += 1u64
+    }
+    assert !cmd_suggest_words_are_valid(w129.to_str()?)
+    assert !cmd_suggest_words_are_valid(cst_repeat('\n', CMD_SUGGEST_MAX_WORDS_BYTES + 1u64))
+
+    // Wire round-trip and invalid UTF-8 rejection.
+    let raw: [u8; 128] = [0u8; 128]
+    let n: u64 = encode_cmd_suggest_req_into(mut raw, "home", "name", 42u32, "base\r\n\nmine\n")
+    let .Some((dc, da, dp, dw)) = decode_cmd_suggest_req(raw[0u64..n]) else {
+        assert false
+        return
+    }
+    assert dc == "home" && da == "name" && dp == 42u32 && dw == "base\r\n\nmine\n"
+    let bad_utf8: [u8; 128] = raw
+    bad_utf8[n - 2u64] = 0xFFu8
+    assert decode_cmd_suggest_req(bad_utf8[0u64..n]).is_none()
+    let tiny: [u8; 8] = [0u8; 8]
+    assert encode_cmd_suggest_req_into(mut tiny, "home", "name", 0u32, "a") == 0u64
+}
+
+test "cmd_suggest_sim_host_parity_precedence_and_caps" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    provide { SimHost(s) } {
+        // Shared default + per-player override + exact path precedence.
+        assert Core.command_suggestions_set("calc", "name", 0u32, "root_shared\n")
+        assert Core.command_suggestions_set("calc", "name", 7u32, "root_p7")
+        assert Core.command_suggestions_set("calc custom remove", "name", 0u32, "sub_shared\r\n\r\n")
+        assert Core.command_suggestions_set("calc custom remove", "name", 7u32, "sub_p7")
+
+        let .Some(r1) = sim_command_suggestions_resolve(s, "calc custom remove", "name", 7u32) else { assert false; return }
+        assert r1.len() == 1u64 && r1[0u64] == "sub_p7"
+        let .Some(r2) = sim_command_suggestions_resolve(s, "calc custom remove", "name", 9u32) else { assert false; return }
+        assert r2.len() == 1u64 && r2[0u64] == "sub_shared"
+        let .Some(r3) = sim_command_suggestions_resolve(s, "calc custom add", "name", 7u32) else { assert false; return }
+        assert r3.len() == 1u64 && r3[0u64] == "root_p7"
+        let .Some(r4) = sim_command_suggestions_resolve(s, "calc custom add", "name", 9u32) else { assert false; return }
+        assert r4.len() == 1u64 && r4[0u64] == "root_shared"
+
+        // Invalid update leaves existing override untouched.
+        assert !Core.command_suggestions_set("calc custom remove", "name", 7u32, "bad\tword")
+        let .Some(r5) = sim_command_suggestions_get(s, "calc custom remove", "name", 7u32) else { assert false; return }
+        assert r5[0u64] == "sub_p7"
+
+        // Empty / blank-only words clear the override and fall back.
+        assert Core.command_suggestions_set("calc custom remove", "name", 7u32, "\r\n\n")
+        let .Some(r6) = sim_command_suggestions_resolve(s, "calc custom remove", "name", 7u32) else { assert false; return }
+        assert r6[0u64] == "sub_shared"
+
+        // Player leave clears only that player's server overrides.
+        sim_command_suggestions_clear_player(s, 7u32)
+        assert sim_command_suggestions_get(s, "calc", "name", 7u32).is_none()
+        assert sim_command_suggestions_get(s, "calc", "name", 0u32).is_some()
+
+        // Client domain requires player_id == 0 and is isolated from server entries.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_state_domain = STATE_DOMAIN_CLIENT
+        })
+        assert !Core.command_suggestions_set("calc", "name", 7u32, "nope")
+        assert Core.command_suggestions_set("calc", "name", 0u32, "cli_fn")
+        let .Some(rc) = sim_command_suggestions_get(s, "calc", "name", 0u32) else { assert false; return }
+        assert rc[0u64] == "cli_fn"
+
+        // Per-slot entry cap (512): updating an existing entry at capacity still succeeds; clearing frees a slot.
+        sim_command_suggestions_clear_all(s)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_state_domain = STATE_DOMAIN_SERVER
+        })
+        let p: u32 = 1u32
+        while p.to_u64() <= CMD_SUGGEST_MAX_ENTRIES_PER_SLOT {
+            assert Core.command_suggestions_set("home", "name", p, "base")
+            p += 1u32
+        }
+        assert sim_command_suggestions_count(s) == CMD_SUGGEST_MAX_ENTRIES_PER_SLOT
+        assert !Core.command_suggestions_set("home", "name", 9999u32, "base")
+        assert Core.command_suggestions_set("home", "name", 1u32, "updated")
+        assert Core.command_suggestions_set("home", "name", 1u32, "")
+        assert Core.command_suggestions_set("home", "name", 9999u32, "base")
+        sim_command_suggestions_clear_all(s)
+        assert sim_command_suggestions_count(s) == 0u64
+    }
+}

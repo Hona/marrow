@@ -69,6 +69,22 @@ pub enum CommandArgKind {
     Uuid
 }
 
+/// Built-in registry or player-list tab-completion source for a declarative `Arg` node.
+/// Stored in the `MCMD` v1 node header's 8th byte (`0` for `None`, matching prior `MCMD` v1 images).
+@derive(Copy, Eq)
+pub enum CommandSuggestSource {
+    /// No built-in registry source (`0`).
+    None
+    /// Registered item identifiers (`BuiltInRegistries.ITEM`, `1`).
+    Items
+    /// Registered entity-type identifiers (`BuiltInRegistries.ENTITY_TYPE`, `2`).
+    Entities
+    /// Currently online player names (`3`).
+    Players
+    /// Registered block identifiers (`BuiltInRegistries.BLOCK`, `4`).
+    Blocks
+}
+
 /// One node in a flat, arena-indexed declarative command tree (index `0` is always the root literal).
 pub struct CommandNodeSpec {
     /// Parent node index inside `CommandSpec.nodes`, or `0xFFFF_FFFF` for the root node (`0`).
@@ -95,6 +111,8 @@ pub struct CommandNodeSpec {
     pub max_f64: f64 = 0.0f64
     /// Optional static tab-completion suggestions for argument nodes.
     pub suggestions: Vec<str> = []
+    /// Optional built-in registry or online-player suggestion source for argument nodes.
+    pub suggest: CommandSuggestSource = CommandSuggestSource.None
 }
 
 /// One declarative root Brigadier command declared in `marrow.blood`.
@@ -206,6 +224,60 @@ pub fn command_arg_kind_from_u8(b: u8) -> Option<CommandArgKind> {
     }
 }
 
+/// Parses a `CommandSuggestSource` manifest variant name (with or without leading `.`).
+/// Accepts `Items`, `Entities`, `Players`, and `Blocks`.
+pub fn command_suggest_source_from_name(name: str) -> Option<CommandSuggestSource> {
+    let k: str = if name.starts_with(".") { name[1u64..name.len()] } else { name }
+    if k == "Items" { .Some(.Items) }
+    else if k == "Entities" { .Some(.Entities) }
+    else if k == "Players" { .Some(.Players) }
+    else if k == "Blocks" { .Some(.Blocks) }
+    else { .None }
+}
+
+/// Encodes a `CommandSuggestSource` to its `MCMD` v1 node-header byte.
+@budget(max_heap_allocs: 0)
+pub fn command_suggest_source_to_u8(s: CommandSuggestSource) -> u8 {
+    match s {
+        .None => 0u8,
+        .Items => 1u8,
+        .Entities => 2u8,
+        .Players => 3u8,
+        .Blocks => 4u8,
+    }
+}
+
+/// Decodes an `MCMD` v1 node-header byte into a `CommandSuggestSource`.
+@budget(max_heap_allocs: 0)
+pub fn command_suggest_source_from_u8(b: u8) -> Option<CommandSuggestSource> {
+    match b {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Items),
+        2u8 => .Some(.Entities),
+        3u8 => .Some(.Players),
+        4u8 => .Some(.Blocks),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when `k` has no built-in client-side Brigadier suggestions and therefore
+/// always attaches a host-backed suggestion provider for `Core.command_suggestions_set`.
+@budget(max_heap_allocs: 0)
+pub fn command_arg_supports_dynamic_suggestions(k: CommandArgKind) -> bool {
+    match k {
+        .Int => true,
+        .Long => true,
+        .Float => true,
+        .Double => true,
+        .Word => true,
+        .String => true,
+        .Greedy => true,
+        .Ident => true,
+        .Uuid => true,
+        _ => false,
+    }
+}
+
 /// Returns `true` when `s` is a valid Brigadier literal or argument token (no spaces, `/`, or control bytes).
 @budget(max_heap_allocs: 0)
 pub fn is_valid_command_token(s: str) -> bool {
@@ -253,6 +325,7 @@ pub fn clone_command_spec(c: CommandSpec) -> CommandSpec {
             min_f64: n.min_f64,
             max_f64: n.max_f64,
             suggestions: clone_str_vec(n.suggestions),
+            suggest: n.suggest,
         })
         i += 1u64
     }
@@ -302,6 +375,9 @@ pub fn validate_command_spec(c: CommandSpec) -> bool {
             return false
         }
         if n.suggestions.len() > MCMD_MAX_SUGGESTIONS.to_u64() {
+            return false
+        }
+        if n.kind is .Literal && !(n.suggest is .None) {
             return false
         }
         if (n.has_min || n.has_max) && !mcmd_is_int_kind(n.kind) && !mcmd_is_float_kind(n.kind) {
@@ -386,7 +462,7 @@ pub fn encode_mcmd_v1(commands: [CommandSpec]) -> Vec<u8> {
             w.push_u8(command_arg_kind_to_u8(nd.kind))
             w.push_u8(nd.perm_level)
             w.push_u8(fl)
-            w.push_u8(0u8)
+            w.push_u8(command_suggest_source_to_u8(nd.suggest))
             mcmd_w_str(mut w, nd.name)
             if mcmd_is_int_kind(nd.kind) {
                 if nd.has_min { w.push_u64_le(nd.min_i64.to_u64()) }
@@ -456,9 +532,11 @@ pub fn decode_mcmd_v1(raw: [u8]) -> Result<McmdTable, McmdError> {
             let .Some(kb) = r.read_u8() else { return .Err(.Truncated) }
             let .Some(perm) = r.read_u8() else { return .Err(.Truncated) }
             let .Some(fl) = r.read_u8() else { return .Err(.Truncated) }
-            let .Some(npad) = r.read_u8() else { return .Err(.Truncated) }
-            if npad != 0u8 || (fl & (~7u8)) != 0u8 { return .Err(.InvalidTree) }
+            let .Some(sug_b) = r.read_u8() else { return .Err(.Truncated) }
+            if (fl & (~7u8)) != 0u8 { return .Err(.InvalidTree) }
             let .Some(kind) = command_arg_kind_from_u8(kb) else { return .Err(.InvalidTree) }
+            let .Some(suggest) = command_suggest_source_from_u8(sug_b) else { return .Err(.InvalidTree) }
+            if kind is .Literal && !(suggest is .None) { return .Err(.InvalidTree) }
             let name: str = match mcmd_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
             let has_min: bool = (fl & MCMD_NODE_HAS_MIN) != 0u8
             let has_max: bool = (fl & MCMD_NODE_HAS_MAX) != 0u8
@@ -497,6 +575,7 @@ pub fn decode_mcmd_v1(raw: [u8]) -> Result<McmdTable, McmdError> {
                 min_f64: min_f,
                 max_f64: max_f,
                 suggestions: move sugs,
+                suggest: suggest,
             })
             ni += 1u32
         }
@@ -585,6 +664,47 @@ test "manifest commands parse, clone, merge, and round-trip through MCMD v1" {
     // Client-only mod defaults Command side to .Client.
     let cm: ModManifest = parse_manifest("Mod { id: \"bf3\", version: \"1.0.0\", side: .Client, commands: [Command { name: \"betterf3\", children: [\"config\"] }] }")?
     assert cm.commands[0u64].side is Side.Client
+}
+
+test "manifest command Arg suggest sources parse, clone, round-trip, and fail closed" {
+    let src: str = "Mod { id: \"sg\", version: \"1.0.0\", commands: [Command { name: \"pick\", children: [Arg { name: \"item\", kind: .Ident, suggest: .Items }, Arg { name: \"ent\", kind: .Ident, suggest: .Entities }, Arg { name: \"who\", kind: .Word, suggest: .Players }, Arg { name: \"blk\", kind: .Ident, suggest: .Blocks, suggestions: [\"minecraft:air\"] }] }] }"
+    let m: ModManifest = parse_manifest(src)?
+    let mc: ModManifest = clone_manifest(m)
+    assert mc.commands[0u64].nodes[0u64].suggest is CommandSuggestSource.None
+    assert mc.commands[0u64].nodes[1u64].suggest is CommandSuggestSource.Items
+    assert mc.commands[0u64].nodes[2u64].suggest is CommandSuggestSource.Entities
+    assert mc.commands[0u64].nodes[3u64].suggest is CommandSuggestSource.Players
+    assert mc.commands[0u64].nodes[4u64].suggest is CommandSuggestSource.Blocks
+    let raw: Vec<u8> = encode_mcmd_v1(mc.commands.view_of())
+    let .Ok(dec) = decode_mcmd_v1(raw.view_of()) else { assert false; return }
+    assert dec.commands[0u64].nodes[1u64].suggest is CommandSuggestSource.Items
+    assert dec.commands[0u64].nodes[2u64].suggest is CommandSuggestSource.Entities
+    assert dec.commands[0u64].nodes[3u64].suggest is CommandSuggestSource.Players
+    assert dec.commands[0u64].nodes[4u64].suggest is CommandSuggestSource.Blocks
+    assert dec.commands[0u64].nodes[4u64].suggestions.len() == 1u64
+
+    // Root literal node header starts at 12 (hdr) + 8 (cmd) + 4 ("sg") = 24; suggest byte is +7 = 31.
+    let bad_lit: Vec<u8> = raw.clone()
+    bad_lit[31u64] = 1u8
+    assert decode_mcmd_v1(bad_lit.view_of()) is .Err(.InvalidTree)
+    // First arg node starts after root (8 + 2 + 4 + 2 = 16 -> 40); suggest byte is 47.
+    let bad_tag: Vec<u8> = raw.clone()
+    assert bad_tag[47u64] == 1u8
+    bad_tag[47u64] = 5u8
+    assert decode_mcmd_v1(bad_tag.view_of()) is .Err(.InvalidTree)
+
+    let bad_cases: [str; 4] = [
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"x\", children: [Arg { name: \"i\", suggest: .Biomes }] }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"x\", children: [Arg { name: \"i\", suggest: .None }] }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"x\", children: [Arg { name: \"i\", suggest: .Items, suggest: .Blocks }] }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"x\", children: [Literal { name: \"sub\", suggest: .Items }] }] }",
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let failed: bool = try { let _ = parse_manifest(bad_cases[i])?; false } catch { _ => true }
+        assert failed
+        i += 1u64
+    }
 }
 
 test "manifest commands reject reserved roots, side mismatch, greedy children, and bad bounds" {

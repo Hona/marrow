@@ -491,6 +491,7 @@ test "audio_tick_config_allowlist_and_zero_tax" {
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_CANCEL_EVENT)
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_SUPPRESS_VANILLA_DROPS)
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_NOTE_SIM_ACTIVITY)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMMAND_SUGGESTIONS_SET)
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMMAND_TEXT)
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMBAT_INFO)
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_SUBMIT)

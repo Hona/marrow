@@ -16973,7 +16973,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op through 746-op ABI v4 snapshots stay compatible alongside the new 747-op hash.
+        // Prior 724-op through 747-op ABI v4 snapshots stay compatible alongside the new 748-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -17036,7 +17036,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-745.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x44A96D16D03E532BL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1078: prior 745-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 134, "i1078: at least 134 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-747.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x9D10D7F43F431ED2L, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1074: prior 747-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 135, "i1074: at least 135 compatible ABI v4 hashes");
         checkEq(315, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, "i1077: SYNC_OP_HELD_ITEM_TINT_SET == 315");
         check(WearablesCodec.isClientSyncOp(315) && !WearablesCodec.isAttrSyncOp(315), "i1077: 315 is client-only wearables sync op");
         check(!WearablesCodec.isClientSyncOp(316), "i1077: 316 is unassigned");
@@ -17336,6 +17339,7 @@ public final class HostCoreRuntimeTest {
         check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, 0xFFFF_FFFFL), "i1006: u32 max ticks rejected");
 
         testCommandResultsIssue1020();
+        testCommandSuggestionsIssue1074();
     }
 
     private static void testCommandResultsIssue1020() {
@@ -17939,6 +17943,189 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
+    }
+
+    private static byte[] encodeCmdSuggestSet(
+        int slot, int side, int playerId, String owner, String cmd, String arg, byte[] words
+    ) {
+        byte[] ob = owner.getBytes(StandardCharsets.UTF_8);
+        byte[] cb = cmd.getBytes(StandardCharsets.UTF_8);
+        byte[] ab = arg.getBytes(StandardCharsets.UTF_8);
+        byte[] buf = new byte[CommandSuggestions.SET_REQ_HDR_BYTES + ob.length + cb.length + ab.length + words.length];
+        PublishedSlotTable.putLe32(buf, 0, slot);
+        PublishedSlotTable.putLe32(buf, 4, side);
+        PublishedSlotTable.putLe32(buf, 8, playerId);
+        PublishedSlotTable.putLe32(buf, 12, ob.length);
+        PublishedSlotTable.putLe32(buf, 16, cb.length);
+        PublishedSlotTable.putLe32(buf, 20, ab.length);
+        PublishedSlotTable.putLe32(buf, 24, words.length);
+        int off = CommandSuggestions.SET_REQ_HDR_BYTES;
+        System.arraycopy(ob, 0, buf, off, ob.length);
+        off += ob.length;
+        System.arraycopy(cb, 0, buf, off, cb.length);
+        off += cb.length;
+        System.arraycopy(ab, 0, buf, off, ab.length);
+        off += ab.length;
+        System.arraycopy(words, 0, buf, off, words.length);
+        return buf;
+    }
+
+    private static void testCommandSuggestionsIssue1074() {
+        final int SRV = CommandTreeCodec.SIDE_SERVER;
+        final int CLI = CommandTreeCodec.SIDE_CLIENT;
+
+        // 1. Command path validation and word parsing / sanitization.
+        check(CommandSuggestions.isValidCommandPath("home"), "i1074: root path valid");
+        check(CommandSuggestions.isValidCommandPath("calc custom remove"), "i1074: nested path valid");
+        check(!CommandSuggestions.isValidCommandPath(""), "i1074: empty path rejected");
+        check(!CommandSuggestions.isValidCommandPath("/home"), "i1074: leading slash rejected");
+        check(!CommandSuggestions.isValidCommandPath(" home"), "i1074: leading space rejected");
+        check(!CommandSuggestions.isValidCommandPath("home "), "i1074: trailing space rejected");
+        check(!CommandSuggestions.isValidCommandPath("calc  custom"), "i1074: double space rejected");
+        check(!CommandSuggestions.isValidCommandPath("mod"), "i1074: reserved mod rejected");
+        check(!CommandSuggestions.isValidCommandPath("marrow status"), "i1074: reserved marrow rejected");
+        check(CommandSuggestions.isValidCommandPath("a b c d e f g h i j k l m n o"), "i1074: 15 segs ok");
+        check(!CommandSuggestions.isValidCommandPath("a b c d e f g h i j k l m n o p"), "i1074: 16 segs rejected");
+
+        CommandSuggestions.ParsedWords pw = CommandSuggestions.parseWords(
+            "base\r\n\n\r\nmine\ncaf\u00E9\r\n".getBytes(StandardCharsets.UTF_8), 0,
+            "base\r\n\n\r\nmine\ncaf\u00E9\r\n".getBytes(StandardCharsets.UTF_8).length);
+        check(pw != null && pw.words().equals(List.of("base", "mine", "caf\u00E9")), "i1074: CRLF + blank + UTF-8");
+        check(CommandSuggestions.parseWords(new byte[] { 'a', 0x00, 'b' }, 0, 3) == null, "i1074: NUL rejected");
+        check(CommandSuggestions.parseWords(new byte[] { 'a', '\t', 'b' }, 0, 3) == null, "i1074: TAB rejected");
+        check(CommandSuggestions.parseWords(new byte[] { 'a', '\r', 'b' }, 0, 3) == null, "i1074: embedded CR rejected");
+        check(CommandSuggestions.parseWords(new byte[] { 'a', '\r', '\r', '\n' }, 0, 4) == null, "i1074: double CR rejected");
+        check(CommandSuggestions.parseWords(new byte[] { 'a', 0x7F }, 0, 2) == null, "i1074: DEL rejected");
+        check(CommandSuggestions.parseWords(new byte[] { (byte) 0xC2, (byte) 0x85 }, 0, 2) == null, "i1074: C1 rejected");
+        check(CommandSuggestions.parseWords(new byte[] { (byte) 0xFF, (byte) 0xFE }, 0, 2) == null, "i1074: bad UTF-8 rejected");
+        check(CommandSuggestions.parseWords(new byte[] { (byte) 0xC3 }, 0, 1) == null, "i1074: truncated UTF-8 rejected");
+        byte[] w128 = "x".repeat(128).getBytes(StandardCharsets.UTF_8);
+        byte[] w129 = "x".repeat(129).getBytes(StandardCharsets.UTF_8);
+        check(CommandSuggestions.parseWords(w128, 0, w128.length) != null, "i1074: 128B word ok");
+        check(CommandSuggestions.parseWords(w129, 0, w129.length) == null, "i1074: 129B word rejected");
+        byte[] maxCrlf = ("x".repeat(128) + "\r\n").repeat(128).getBytes(StandardCharsets.UTF_8);
+        checkEq(CommandSuggestions.MAX_WORDS_BYTES, maxCrlf.length, "i1074: 128*130 == MAX_WORDS_BYTES");
+        CommandSuggestions.ParsedWords pwMax = CommandSuggestions.parseWords(maxCrlf, 0, maxCrlf.length);
+        check(pwMax != null && pwMax.words().size() == 128 && pwMax.wordBytes() == 16_384, "i1074: 128 max words ok");
+        byte[] tooMany = "w\n".repeat(129).getBytes(StandardCharsets.UTF_8);
+        check(CommandSuggestions.parseWords(tooMany, 0, tooMany.length) == null, "i1074: 129 words rejected");
+        byte[] tooLong = new byte[CommandSuggestions.MAX_WORDS_BYTES + 1];
+        java.util.Arrays.fill(tooLong, (byte) '\n');
+        check(CommandSuggestions.parseWords(tooLong, 0, tooLong.length) == null, "i1074: >MAX_WORDS_BYTES rejected");
+
+        // 2. Precedence, ownership isolation, client playerId==0, and clear semantics.
+        CommandSuggestions cs = new CommandSuggestions();
+        check(cs.set(1, SRV, "homes", "home", "name", 0, "spawn\nhub"), "i1074: set shared");
+        check(cs.set(1, SRV, "homes", "home", "name", 10, "base\nmine"), "i1074: set p10");
+        check(cs.set(1, SRV, "homes", "home sub", "name", 0, "sub_shared"), "i1074: set sub shared");
+        check(cs.set(1, SRV, "homes", "home sub", "name", 10, "sub_p10"), "i1074: set sub p10");
+        check(List.of("sub_p10").equals(cs.resolve(SRV, "homes", "home", "home sub", "name", 10)), "i1074: prec 1");
+        check(List.of("sub_shared").equals(cs.resolve(SRV, "homes", "home", "home sub", "name", 11)), "i1074: prec 2");
+        check(List.of("base", "mine").equals(cs.resolve(SRV, "homes", "home", "home other", "name", 10)), "i1074: prec 3");
+        check(List.of("spawn", "hub").equals(cs.resolve(SRV, "homes", "home", "home other", "name", 11)), "i1074: prec 4");
+        check(cs.resolve(SRV, "evil", "home", "home", "name", 10) == null, "i1074: owner isolated");
+        check(!cs.set(2, SRV, "homes", "home", "name", 0, "spoof"), "i1074: cross-slot same-key rejected");
+        check(!cs.set(1, CLI, "calcmod", "calc", "name", 10, "fn"), "i1074: client non-zero playerId rejected");
+        check(cs.set(2, CLI, "calcmod", "calc custom remove", "name", 0, "tau\nphi"), "i1074: client set ok");
+
+        // Registered root ownership rejects spoofers and prunes pre-registered vanilla conflicts.
+        check(cs.set(3, CLI, "sneaky", "give", "item", 0, "fake"), "i1074: pre-reg client set");
+        cs.setRegisteredRoots(CLI, java.util.Map.of("calc", "calcmod", "give", ""));
+        check(cs.resolve(CLI, "sneaky", "give", "give", "item", 0) == null, "i1074: conflicted root pruned");
+        check(!cs.set(3, CLI, "sneaky", "give", "item", 0, "fake"), "i1074: conflicted root rejected");
+        check(!cs.set(3, CLI, "sneaky", "calc", "name", 0, "fake"), "i1074: other mod root rejected");
+        check(List.of("tau", "phi").equals(cs.resolve(CLI, "calcmod", "calc", "calc custom remove", "name", 0)),
+            "i1074: winning client root kept");
+
+        // Invalid update preserves existing entry; empty update clears it.
+        check(!cs.set(1, SRV, "homes", "home", "name", 10, "bad\tval"), "i1074: bad update rejected");
+        check(List.of("base", "mine").equals(cs.resolve(SRV, "homes", "home", "home", "name", 10)),
+            "i1074: bad update leaves prior list");
+        check(cs.set(1, SRV, "homes", "home sub", "name", 10, "\r\n"), "i1074: blank clears");
+        check(List.of("sub_shared").equals(cs.resolve(SRV, "homes", "home", "home sub", "name", 10)),
+            "i1074: falls back after clear");
+
+        // Respawn migration and player leave.
+        cs.migratePlayer(10, 20);
+        check(List.of("spawn", "hub").equals(cs.resolve(SRV, "homes", "home", "home", "name", 10)), "i1074: old id gone");
+        check(List.of("base", "mine").equals(cs.resolve(SRV, "homes", "home", "home", "name", 20)), "i1074: new id has list");
+        cs.clearPlayer(0); // ignored
+        check(List.of("spawn", "hub").equals(cs.resolve(SRV, "homes", "home", "home", "name", 0)), "i1074: clearPlayer(0) noop");
+        cs.clearPlayer(20);
+        check(List.of("spawn", "hub").equals(cs.resolve(SRV, "homes", "home", "home", "name", 20)), "i1074: player cleared");
+
+        // clearSide(SERVER) preserves client entries; clearSlot removes only that slot.
+        cs.clearSide(SRV);
+        check(cs.resolve(SRV, "homes", "home", "home", "name", 0) == null, "i1074: server side cleared");
+        check(cs.resolve(CLI, "calcmod", "calc", "calc custom remove", "name", 0) != null, "i1074: client side kept");
+        cs.clearSlot(2);
+        checkEq(0, cs.size(), "i1074: slot 2 cleared");
+        checkEq(0, cs.totalBytes(), "i1074: byte accounting zeroed");
+
+        // 3. Per-slot and global entry caps, plus per-slot byte cap.
+        cs.clearAll();
+        for (int s = 0; s < 8; s++) {
+            for (int p = 1; p <= CommandSuggestions.MAX_ENTRIES_PER_SLOT; p++) {
+                check(cs.set(s, SRV, "m" + s, "c" + s, "a", p, "ok"), "i1074: fill s=" + s + " p=" + p);
+            }
+            check(!cs.set(s, SRV, "m" + s, "c" + s, "a", 99999, "ok"), "i1074: per-slot cap");
+            check(cs.set(s, SRV, "m" + s, "c" + s, "a", 1, "ok2"), "i1074: replace at cap ok");
+        }
+        checkEq(CommandSuggestions.MAX_ENTRIES_TOTAL, cs.size(), "i1074: at MAX_ENTRIES_TOTAL");
+        check(!cs.set(8, SRV, "m8", "c8", "a", 1, "ok"), "i1074: global cap");
+        check(cs.set(0, SRV, "m0", "c0", "a", 1, ""), "i1074: clear at global cap ok");
+        check(cs.set(8, SRV, "m8", "c8", "a", 1, "ok"), "i1074: insert after clear ok");
+        cs.clearAll();
+        checkEq(0, cs.totalBytes(), "i1074: totalBytes 0 after clearAll");
+        // 64 * 16,384 = 1,048,576 (exact 1 MiB per-slot byte cap).
+        for (int p = 1; p <= 64; p++) {
+            check(cs.set(0, SRV, "big", "b", "a", p, maxCrlf, 0, maxCrlf.length), "i1074: byte fill " + p);
+        }
+        checkEq(CommandSuggestions.MAX_BYTES_PER_SLOT, cs.totalBytes(), "i1074: exact 1 MiB");
+        check(!cs.set(0, SRV, "big", "b", "a", 65, "x"), "i1074: per-slot byte cap enforced");
+        check(cs.set(0, SRV, "big", "b", "a", 1, "x"), "i1074: shrink at byte cap ok");
+        check(cs.set(0, SRV, "big", "b", "a", 65, "x"), "i1074: insert after shrink ok");
+
+        // 4. Sync-call framing, side gates, online-player check (outside monitor), and clears.
+        cs.clearAll();
+        byte[] out = new byte[4];
+        byte[] reqSrv = encodeCmdSuggestSet(5, SRV, 42, "homes", "home", "name", "base\n".getBytes(StandardCharsets.UTF_8));
+        byte[] reqSrvClear = encodeCmdSuggestSet(5, SRV, 42, "homes", "home", "name", new byte[0]);
+        byte[] reqCli = encodeCmdSuggestSet(6, CLI, 0, "calc", "calc", "name", "pi\n".getBytes(StandardCharsets.UTF_8));
+        byte[] reqBadUtf8 = encodeCmdSuggestSet(5, SRV, 0, "homes", "home", "name", new byte[] { (byte) 0xFF });
+
+        checkEq(1, cs.handleSyncCall(false, true, pid -> true, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrv, reqSrv.length, out, 1), "i1074: srv !canAccess rc");
+        checkEq(0, out[0], "i1074: srv !canAccess denied");
+        checkEq(1, cs.handleSyncCall(true, false, pid -> {
+            check(!Thread.holdsLock(cs), "i1074: isPlayerOnline called outside monitor");
+            return false;
+        }, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrv, reqSrv.length, out, 1), "i1074: offline rc");
+        checkEq(0, out[0], "i1074: offline player refused");
+        checkEq(1, cs.handleSyncCall(true, false, pid -> pid == 42, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrv, reqSrv.length, out, 1), "i1074: online rc");
+        checkEq(1, out[0], "i1074: online player stored");
+        // Clear works even after player went offline.
+        checkEq(1, cs.handleSyncCall(true, false, pid -> false, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrvClear, reqSrvClear.length, out, 1), "i1074: clear offline rc");
+        checkEq(1, out[0], "i1074: clear offline ok");
+        checkEq(0, cs.size(), "i1074: cleared");
+        checkEq(1, cs.handleSyncCall(true, false, pid -> true, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqBadUtf8, reqBadUtf8.length, out, 1), "i1074: bad utf8 rc");
+        checkEq(0, out[0], "i1074: bad utf8 refused");
+        checkEq(1, cs.handleSyncCall(true, false, pid -> true, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqCli, reqCli.length, out, 1), "i1074: cli !canAccess rc");
+        checkEq(0, out[0], "i1074: cli !canAccess denied");
+        checkEq(1, cs.handleSyncCall(false, true, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqCli, reqCli.length, out, 1), "i1074: cli ok rc");
+        checkEq(1, out[0], "i1074: cli stored");
+        checkEq(1, cs.handleSyncCall(true, false, pid -> true, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrv, reqSrv.length, out, 1), "i1074: srv re-add");
+        checkEq(-1, cs.handleSyncCall(true, true, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrv, reqSrv.length - 1, out, 1), "i1074: short set rejected");
+        checkEq(-1, cs.handleSyncCall(true, true, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_SET, reqSrv, reqSrv.length, out, 0), "i1074: zero outCap rejected");
+        checkEq(-1, cs.handleSyncCall(false, false, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_CLEAR_SERVER, out, 1, null, 0), "i1074: non-empty clear_server");
+        checkEq(0, cs.handleSyncCall(false, false, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_CLEAR_SERVER, null, 0, null, 0), "i1074: clear_server ok");
+        checkEq(1, cs.size(), "i1074: only cli remains after clear_server");
+        byte[] slotBuf = new byte[4];
+        PublishedSlotTable.putLe32(slotBuf, 0, 6);
+        checkEq(0, cs.handleSyncCall(false, false, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_CLEAR_SLOT, slotBuf, 4, null, 0), "i1074: clear_slot ok");
+        checkEq(0, cs.size(), "i1074: empty after clear_slot");
+        PublishedSlotTable.putLe32(slotBuf, 0, CommandSuggestions.MAX_MOD_SLOTS);
+        checkEq(-1, cs.handleSyncCall(false, false, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_CLEAR_SLOT, slotBuf, 4, null, 0), "i1074: clear_slot oob");
+        checkEq(0, cs.handleSyncCall(false, false, null, CommandSuggestions.SYNC_OP_CMD_SUGGEST_CLEAR_ALL, null, 0, null, 0), "i1074: clear_all ok");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

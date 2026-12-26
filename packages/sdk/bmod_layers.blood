@@ -1924,6 +1924,46 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         bmod_call_void(ctx, abi_vtable.SVC_CORE, OP_CORE_NOTE_SIM_ACTIVITY, "")
     }
+    fn command_suggestions_set(command: str, argument: str, player_id: u32, words: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE)
+            || !cmd_suggest_command_is_valid(command)
+            || !cmd_suggest_arg_is_valid(argument)
+            || !cmd_suggest_words_are_valid(words)
+        {
+            return false
+        }
+        let total: u64 = CMD_SUGGEST_REQ_HDR_BYTES + command.len() + argument.len() + words.len()
+        if total <= 256u64 {
+            let req: [u8; 256] = [0u8; 256]
+            if encode_cmd_suggest_req_into(mut req, command, argument, player_id, words) != total {
+                return false
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_COMMAND_SUGGESTIONS_SET, req[0u64..total])
+        }
+        if total <= 2048u64 {
+            return bmod_call_cmd_suggest_2k(ctx, command, argument, player_id, words)
+        }
+        let req_v: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        if encode_cmd_suggest_req_into(mut req_v.view_of_mut(), command, argument, player_id, words) != total {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_COMMAND_SUGGESTIONS_SET, req_v.view_of())
+    }
+}
+
+priv fn bmod_call_cmd_suggest_2k(
+    ctx: VtableCallCtx,
+    command: str,
+    argument: str,
+    player_id: u32,
+    words: str,
+) -> bool needs { VtableInvoker } {
+    let req: [u8; 2048] = [0u8; 2048]
+    let total: u64 = encode_cmd_suggest_req_into(mut req, command, argument, player_id, words)
+    if total == 0u64 {
+        return false
+    }
+    bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_COMMAND_SUGGESTIONS_SET, req[0u64..total])
 }
 
 priv fn bmod_call_dev_emit_2k(ctx: VtableCallCtx, tag: u32, payload: [u8]) -> bool needs { VtableInvoker } {

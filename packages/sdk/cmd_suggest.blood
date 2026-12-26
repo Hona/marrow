@@ -1,0 +1,595 @@
+namespace marrow
+
+// Dynamic runtime command-argument tab-completion suggestions (`Core.command_suggestions_set`,
+// `OP_CORE_COMMAND_SUGGESTIONS_SET = 0x002A`): shared bounds, zero-allocation validators,
+// vtable wire codec, and deterministic `SimHost` state.
+
+/// Maximum tab-completion words accepted per `Core.command_suggestions_set` call (matches static `suggestions`).
+pub const CMD_SUGGEST_MAX_WORDS: u64 = 128u64
+/// Maximum UTF-8 byte length of a single suggestion word (matches `MCMD` v1 string limit).
+pub const CMD_SUGGEST_MAX_WORD_BYTES: u64 = 128u64
+/// Maximum raw UTF-8 byte length of the newline-separated `words` argument (`128 * (128 + 2)` for CRLF).
+pub const CMD_SUGGEST_MAX_WORDS_BYTES: u64 = 16_640u64
+/// Maximum UTF-8 byte length of the `command` root or space-separated ancestor path.
+pub const CMD_SUGGEST_MAX_COMMAND_BYTES: u64 = 512u64
+/// Maximum space-separated path segments in `command` (`MCMD_MAX_DEPTH - 1`, leaving room for the argument node).
+pub const CMD_SUGGEST_MAX_COMMAND_SEGMENTS: u32 = 15u32
+/// Maximum UTF-8 byte length of the `argument` node name.
+pub const CMD_SUGGEST_MAX_ARG_BYTES: u64 = 128u64
+/// Maximum cached `(side, command, argument, player_id)` suggestion entries per mod slot.
+pub const CMD_SUGGEST_MAX_ENTRIES_PER_SLOT: u64 = 512u64
+/// Maximum cached `(side, command, argument, player_id)` suggestion entries across all mod slots.
+pub const CMD_SUGGEST_MAX_ENTRIES_TOTAL: u64 = 4096u64
+/// Maximum cached UTF-8 word bytes retained per mod slot (`1 MiB`).
+pub const CMD_SUGGEST_MAX_BYTES_PER_SLOT: u64 = 1_048_576u64
+/// Maximum cached UTF-8 word bytes retained across all mod slots (`8 MiB`).
+pub const CMD_SUGGEST_MAX_BYTES_TOTAL: u64 = 8_388_608u64
+/// Fixed little-endian request header size for `OP_CORE_COMMAND_SUGGESTIONS_SET`
+/// (`player_id: u32, cmd_len: u32, arg_len: u32, words_len: u32`).
+pub const CMD_SUGGEST_REQ_HDR_BYTES: u64 = 16u64
+/// Maximum total wire byte length of an `OP_CORE_COMMAND_SUGGESTIONS_SET` request.
+pub const CMD_SUGGEST_MAX_REQ_BYTES: u64 = 17_296u64
+/// Side tag for client-side declarative commands (`MCMD` `SIDE_CLIENT`).
+pub const CMD_SUGGEST_SIDE_CLIENT: u8 = 0u8
+/// Side tag for server-side declarative commands (`MCMD` `SIDE_SERVER`).
+pub const CMD_SUGGEST_SIDE_SERVER: u8 = 1u8
+
+/// Returns `true` when `b` is an allowed ASCII byte in a Brigadier command literal or argument token.
+@budget(max_heap_allocs: 0)
+priv fn cmd_suggest_is_token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_' || c == '-' || c == '.' || c == ':'
+}
+
+/// Returns `true` when `s` is a valid Brigadier command argument token (`1..=128` bytes of `[A-Za-z0-9_.:-]`).
+@budget(max_heap_allocs: 0)
+pub fn cmd_suggest_arg_is_valid(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > CMD_SUGGEST_MAX_ARG_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if !cmd_suggest_is_token_byte(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `command` is a valid canonical root command name (such as `"home"`) or a
+/// single-space-separated ancestor path (such as `"calc custom remove"`), with no leading `/`,
+/// no leading/trailing/repeated spaces, at most `15` segments of `1..=128` token bytes, total
+/// length `<= 512` bytes, and a non-reserved root (not `"mod"` or `"marrow"`).
+@budget(max_heap_allocs: 0)
+pub fn cmd_suggest_command_is_valid(command: str) -> bool {
+    let raw: [u8] = command
+    if raw.len() == 0u64 || raw.len() > CMD_SUGGEST_MAX_COMMAND_BYTES {
+        return false
+    }
+    let segs: u32 = 0u32
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        let at_end: bool = i == raw.len()
+        if at_end || raw[i] == ' ' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 || seg_len > CMD_SUGGEST_MAX_ARG_BYTES {
+                return false
+            }
+            if segs == 0u32 {
+                if (seg_len == 3u64 && raw[0u64] == 'm' && raw[1u64] == 'o' && raw[2u64] == 'd')
+                    || (seg_len == 6u64 && raw[0u64] == 'm' && raw[1u64] == 'a' && raw[2u64] == 'r'
+                        && raw[3u64] == 'r' && raw[4u64] == 'o' && raw[5u64] == 'w')
+                {
+                    return false
+                }
+            }
+            segs += 1u32
+            if segs > CMD_SUGGEST_MAX_COMMAND_SEGMENTS {
+                return false
+            }
+            seg_start = i + 1u64
+        } else if !cmd_suggest_is_token_byte(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the byte length of the leading root segment of `command` (up to the first `' '`).
+@budget(max_heap_allocs: 0)
+pub fn cmd_suggest_root_len(command: str) -> u64 {
+    let raw: [u8] = command
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == ' ' {
+            return i
+        }
+        i += 1u64
+    }
+    raw.len()
+}
+
+/// Returns `true` when `line` contains any ASCII C0 control byte (`< 0x20`), DEL (`0x7F`), or
+/// UTF-8-encoded C1 control scalar (`U+0080..=U+009F`, bytes `0xC2 0x80..=0x9F`).
+@budget(max_heap_allocs: 0)
+priv fn cmd_suggest_line_has_control(line: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < line.len() {
+        let c: u8 = line[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        if c == 0xC2u8 && i + 1u64 < line.len() {
+            let next: u8 = line[i + 1u64]
+            if next >= 0x80u8 && next <= 0x9Fu8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a raw UTF-8 newline-separated `words` payload without allocating.
+/// Splits on `\n`, strips a single trailing `\r` per line, skips empty lines, and rejects
+/// payloads over `CMD_SUGGEST_MAX_WORDS_BYTES`, more than `CMD_SUGGEST_MAX_WORDS` non-empty
+/// lines, any word over `CMD_SUGGEST_MAX_WORD_BYTES`, or any C0/DEL/C1 control character
+/// (including embedded `\r`).
+@budget(max_heap_allocs: 0)
+pub fn cmd_suggest_words_are_valid(words: str) -> bool {
+    let raw: [u8] = words
+    if raw.len() > CMD_SUGGEST_MAX_WORDS_BYTES {
+        return false
+    }
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '\n' {
+            let end: u64 = if i > start && raw[i - 1u64] == '\r' { i - 1u64 } else { i }
+            let len: u64 = end - start
+            if len > 0u64 {
+                if len > CMD_SUGGEST_MAX_WORD_BYTES {
+                    return false
+                }
+                if cmd_suggest_line_has_control(raw[start..end]) {
+                    return false
+                }
+                count += 1u64
+                if count > CMD_SUGGEST_MAX_WORDS {
+                    return false
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses and validates a newline-separated `words` string into `(parsed_words, total_word_bytes)`.
+/// Returns `.None` when `words` violates any length, count, or control-character limit.
+/// An empty `words` string (or only blank lines) returns `.Some(([], 0))` to clear an override.
+pub fn cmd_suggest_parse_words(words: str) -> Option<(Vec<str>, u64)> {
+    if !cmd_suggest_words_are_valid(words) {
+        return .None
+    }
+    let raw: [u8] = words
+    let out: Vec<str> = Vec.new<str>()
+    let total: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '\n' {
+            let end: u64 = if i > start && raw[i - 1u64] == '\r' { i - 1u64 } else { i }
+            if end > start {
+                let w: str = try {
+                    std.text.from_utf8_slice(raw[start..end])?
+                } catch {
+                    std.Malformed { .. } => return .None,
+                }
+                total += end - start
+                out.push(move w)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some((move out, total))
+}
+
+/// Encodes an `OP_CORE_COMMAND_SUGGESTIONS_SET` request into `dst` and returns the total byte
+/// length written, or `0` when bounds are exceeded or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_cmd_suggest_req_into(
+    mut dst: [u8],
+    command: str,
+    argument: str,
+    player_id: u32,
+    words: str,
+) -> u64 {
+    let cb: [u8] = command
+    let ab: [u8] = argument
+    let wb: [u8] = words
+    if cb.len() == 0u64 || cb.len() > CMD_SUGGEST_MAX_COMMAND_BYTES
+        || ab.len() == 0u64 || ab.len() > CMD_SUGGEST_MAX_ARG_BYTES
+        || wb.len() > CMD_SUGGEST_MAX_WORDS_BYTES
+    {
+        return 0u64
+    }
+    let total: u64 = CMD_SUGGEST_REQ_HDR_BYTES + cb.len() + ab.len() + wb.len()
+    if dst.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut dst, 0u64, player_id)
+    wire.put_u32_le(mut dst, 4u64, cb.len().to_u32())
+    wire.put_u32_le(mut dst, 8u64, ab.len().to_u32())
+    wire.put_u32_le(mut dst, 12u64, wb.len().to_u32())
+    let off: u64 = CMD_SUGGEST_REQ_HDR_BYTES
+    let i: u64 = 0u64
+    while i < cb.len() {
+        dst[off + i] = cb[i]
+        i += 1u64
+    }
+    off += cb.len()
+    i = 0u64
+    while i < ab.len() {
+        dst[off + i] = ab[i]
+        i += 1u64
+    }
+    off += ab.len()
+    i = 0u64
+    while i < wb.len() {
+        dst[off + i] = wb[i]
+        i += 1u64
+    }
+    total
+}
+
+/// Decodes the 16-byte `OP_CORE_COMMAND_SUGGESTIONS_SET` header `(player_id, cmd_len, arg_len, words_len)`
+/// and verifies that the lengths fit within `CMD_SUGGEST_MAX_*` and match `total_len` exactly.
+@budget(max_heap_allocs: 0)
+pub fn decode_cmd_suggest_req_hdr(src: [u8], total_len: u64) -> Option<(u32, u64, u64, u64)> {
+    if src.len() < CMD_SUGGEST_REQ_HDR_BYTES || total_len < CMD_SUGGEST_REQ_HDR_BYTES
+        || total_len > CMD_SUGGEST_MAX_REQ_BYTES
+    {
+        return .None
+    }
+    let player_id: u32 = wire.get_u32_le(src, 0u64)
+    let cmd_len: u64 = wire.get_u32_le(src, 4u64).to_u64()
+    let arg_len: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    let words_len: u64 = wire.get_u32_le(src, 12u64).to_u64()
+    if cmd_len == 0u64 || cmd_len > CMD_SUGGEST_MAX_COMMAND_BYTES
+        || arg_len == 0u64 || arg_len > CMD_SUGGEST_MAX_ARG_BYTES
+        || words_len > CMD_SUGGEST_MAX_WORDS_BYTES
+    {
+        return .None
+    }
+    if CMD_SUGGEST_REQ_HDR_BYTES + cmd_len + arg_len + words_len != total_len {
+        return .None
+    }
+    .Some((player_id, cmd_len, arg_len, words_len))
+}
+
+/// Decodes a complete `OP_CORE_COMMAND_SUGGESTIONS_SET` request into `(command, argument, player_id, words)`.
+/// Returns `.None` on malformed framing, out-of-bounds lengths, or invalid UTF-8.
+pub fn decode_cmd_suggest_req(src: [u8]) -> Option<(str, str, u32, str)> {
+    let .Some((player_id, cmd_len, arg_len, words_len)) = decode_cmd_suggest_req_hdr(src, src.len()) else {
+        return .None
+    }
+    let c0: u64 = CMD_SUGGEST_REQ_HDR_BYTES
+    let c1: u64 = c0 + cmd_len
+    let a1: u64 = c1 + arg_len
+    let w1: u64 = a1 + words_len
+    try {
+        let cmd: str = std.text.from_utf8_slice(src[c0..c1])?
+        let arg: str = std.text.from_utf8_slice(src[c1..a1])?
+        let words: str = std.text.from_utf8_slice(src[a1..w1])?
+        .Some((move cmd, move arg, player_id, move words))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// One cached dynamic command-suggestion entry inside `SimCmdSuggestState`.
+pub struct SimCmdSuggestEntry {
+    /// Owning zero-based mod slot.
+    pub slot: u32
+    /// Command side (`CMD_SUGGEST_SIDE_CLIENT` or `CMD_SUGGEST_SIDE_SERVER`).
+    pub side: u8
+    /// Canonical root command name or space-separated ancestor path.
+    pub command: str
+    /// Argument node name.
+    pub argument: str
+    /// Target player entity ID (`0` for the shared default list).
+    pub player_id: u32
+    /// Parsed, validated suggestion words (always non-empty).
+    pub words: Vec<str>
+    /// Sum of UTF-8 byte lengths of `words`.
+    pub word_bytes: u64
+}
+
+/// Deterministic in-memory `Core.command_suggestions_set` table used by `SimHost` and headless runtime tests.
+pub struct SimCmdSuggestState {
+    /// Active suggestion overrides across all mod slots.
+    pub entries: Vec<SimCmdSuggestEntry>
+    /// Total cached UTF-8 word bytes across `entries`.
+    pub total_bytes: u64
+}
+
+/// Creates an empty `SimCmdSuggestState`.
+pub fn sim_cmd_suggest_state_new() -> SimCmdSuggestState {
+    SimCmdSuggestState {
+        entries: Vec.new<SimCmdSuggestEntry>(),
+        total_bytes: 0u64,
+    }
+}
+
+priv fn cmd_suggest_remove_at(mut st: SimCmdSuggestState, idx: u64) {
+    let removed: Option<SimCmdSuggestEntry> = try {
+        .Some(st.entries.swap_remove(idx)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if removed is .Some(rm) {
+        st.total_bytes -= rm.word_bytes
+    }
+}
+
+priv fn cmd_suggest_clone_words(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Stores or clears one dynamic command-suggestion override in `st` for `(slot, side)`.
+/// Mirrors the live host's validation, per-slot/global entry caps, and byte caps.
+pub fn sim_cmd_suggest_set_locked(
+    mut st: SimState,
+    slot: u32,
+    side: u8,
+    command: str,
+    argument: str,
+    player_id: u32,
+    words: str,
+) -> bool {
+    if side != CMD_SUGGEST_SIDE_CLIENT && side != CMD_SUGGEST_SIDE_SERVER {
+        return false
+    }
+    if side == CMD_SUGGEST_SIDE_CLIENT && player_id != 0u32 {
+        return false
+    }
+    if !cmd_suggest_command_is_valid(command) || !cmd_suggest_arg_is_valid(argument) {
+        return false
+    }
+    let .Some((parsed, new_bytes)) = cmd_suggest_parse_words(words) else {
+        return false
+    }
+    let found: Option<u64> = .None
+    let slot_count: u64 = 0u64
+    let slot_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.cmd_suggest.entries.len() {
+        let e: view SimCmdSuggestEntry = st.cmd_suggest.entries[i]
+        if e.slot == slot {
+            slot_count += 1u64
+            slot_bytes += e.word_bytes
+            if e.side == side && e.player_id == player_id && e.command == command && e.argument == argument {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    if parsed.is_empty() {
+        if found is .Some(idx) {
+            cmd_suggest_remove_at(mut st.cmd_suggest, idx)
+        }
+        return true
+    }
+    let add_entry: u64 = if found.is_some() { 0u64 } else { 1u64 }
+    let prev_bytes: u64 = match found {
+        .Some(idx) => st.cmd_suggest.entries[idx].word_bytes,
+        .None => 0u64,
+    }
+    if slot_count + add_entry > CMD_SUGGEST_MAX_ENTRIES_PER_SLOT {
+        return false
+    }
+    if st.cmd_suggest.entries.len() + add_entry > CMD_SUGGEST_MAX_ENTRIES_TOTAL {
+        return false
+    }
+    if (slot_bytes - prev_bytes) + new_bytes > CMD_SUGGEST_MAX_BYTES_PER_SLOT {
+        return false
+    }
+    if (st.cmd_suggest.total_bytes - prev_bytes) + new_bytes > CMD_SUGGEST_MAX_BYTES_TOTAL {
+        return false
+    }
+    if found is .Some(idx) {
+        st.cmd_suggest.entries[idx].words = move parsed
+        st.cmd_suggest.entries[idx].word_bytes = new_bytes
+        st.cmd_suggest.total_bytes = (st.cmd_suggest.total_bytes - prev_bytes) + new_bytes
+    } else {
+        st.cmd_suggest.entries.push(SimCmdSuggestEntry {
+            slot: slot,
+            side: side,
+            command: command.clone(),
+            argument: argument.clone(),
+            player_id: player_id,
+            words: move parsed,
+            word_bytes: new_bytes,
+        })
+        st.cmd_suggest.total_bytes += new_bytes
+    }
+    true
+}
+
+/// Removes all cached dynamic command suggestions owned by `slot` in `st`.
+pub fn sim_cmd_suggest_clear_slot_locked(mut st: SimState, slot: u32) {
+    let i: u64 = 0u64
+    while i < st.cmd_suggest.entries.len() {
+        if st.cmd_suggest.entries[i].slot == slot {
+            cmd_suggest_remove_at(mut st.cmd_suggest, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Removes all cached dynamic command suggestions on `side` (`CMD_SUGGEST_SIDE_*`) in `st`.
+pub fn sim_cmd_suggest_clear_side_locked(mut st: SimState, side: u8) {
+    let i: u64 = 0u64
+    while i < st.cmd_suggest.entries.len() {
+        if st.cmd_suggest.entries[i].side == side {
+            cmd_suggest_remove_at(mut st.cmd_suggest, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Removes all per-player server-side dynamic command suggestions for `player_id` (`0` is ignored).
+pub fn sim_cmd_suggest_clear_player_locked(mut st: SimState, player_id: u32) {
+    if player_id == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.cmd_suggest.entries.len() {
+        if st.cmd_suggest.entries[i].side == CMD_SUGGEST_SIDE_SERVER
+            && st.cmd_suggest.entries[i].player_id == player_id
+        {
+            cmd_suggest_remove_at(mut st.cmd_suggest, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Removes all cached dynamic command suggestions across all slots and sides in `st`.
+pub fn sim_cmd_suggest_clear_all_locked(mut st: SimState) {
+    st.cmd_suggest.entries.clear()
+    st.cmd_suggest.total_bytes = 0u64
+}
+
+priv fn sim_cmd_suggest_find_exact(
+    st: SimCmdSuggestState,
+    slot: u32,
+    side: u8,
+    command: str,
+    argument: str,
+    player_id: u32,
+) -> Option<Vec<str>> {
+    let i: u64 = 0u64
+    while i < st.entries.len() {
+        let e: view SimCmdSuggestEntry = st.entries[i]
+        if e.slot == slot && e.side == side && e.player_id == player_id
+            && e.command == command && e.argument == argument
+        {
+            return .Some(cmd_suggest_clone_words(e.words.view_of()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves the active dynamic suggestion override in `st` for `(slot, side, command_path, argument, player_id)`
+/// using the live host's precedence: `(command_path, player_id)`, `(command_path, 0)`,
+/// `(root, player_id)`, `(root, 0)`. Returns `.None` when no override is set.
+pub fn sim_cmd_suggest_resolve_locked(
+    st: SimState,
+    slot: u32,
+    side: u8,
+    command_path: str,
+    argument: str,
+    player_id: u32,
+) -> Option<Vec<str>> {
+    if player_id != 0u32 {
+        if sim_cmd_suggest_find_exact(st.cmd_suggest, slot, side, command_path, argument, player_id) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    if sim_cmd_suggest_find_exact(st.cmd_suggest, slot, side, command_path, argument, 0u32) is .Some(v) {
+        return .Some(move v)
+    }
+    let rlen: u64 = cmd_suggest_root_len(command_path)
+    if rlen > 0u64 && rlen < command_path.len() {
+        let root: str = command_path[0u64..rlen]
+        if player_id != 0u32 {
+            if sim_cmd_suggest_find_exact(st.cmd_suggest, slot, side, root, argument, player_id) is .Some(v) {
+                return .Some(move v)
+            }
+        }
+        if sim_cmd_suggest_find_exact(st.cmd_suggest, slot, side, root, argument, 0u32) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    .None
+}
+
+/// Returns the exact cached dynamic suggestion list set on `SimHost` for the active `self_mod_slot`
+/// and active side (`STATE_DOMAIN_CLIENT` -> client, otherwise server), or `.None` if unset.
+pub fn sim_command_suggestions_get(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    command: str,
+    argument: str,
+    player_id: u32,
+) -> Option<Vec<str>> {
+    std.sync.Shared.with_mutex<SimState, Option<Vec<str>>>(s, |mut st: SimState| -> Option<Vec<str>> {
+        let side: u8 = if st.active_state_domain == STATE_DOMAIN_CLIENT {
+            CMD_SUGGEST_SIDE_CLIENT
+        } else {
+            CMD_SUGGEST_SIDE_SERVER
+        }
+        sim_cmd_suggest_find_exact(st.cmd_suggest, st.screen_meta.self_slot, side, command, argument, player_id)
+    })
+}
+
+/// Resolves the effective dynamic suggestion override on `SimHost` for `(command_path, argument, player_id)`
+/// using the live host's precedence (exact path before root, per-player before shared `0`).
+pub fn sim_command_suggestions_resolve(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    command_path: str,
+    argument: str,
+    player_id: u32,
+) -> Option<Vec<str>> {
+    std.sync.Shared.with_mutex<SimState, Option<Vec<str>>>(s, |mut st: SimState| -> Option<Vec<str>> {
+        let side: u8 = if st.active_state_domain == STATE_DOMAIN_CLIENT {
+            CMD_SUGGEST_SIDE_CLIENT
+        } else {
+            CMD_SUGGEST_SIDE_SERVER
+        }
+        sim_cmd_suggest_resolve_locked(st, st.screen_meta.self_slot, side, command_path, argument, player_id)
+    })
+}
+
+/// Clears all per-player server-side dynamic command suggestions for `player_id` on `SimHost`.
+pub fn sim_command_suggestions_clear_player(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_cmd_suggest_clear_player_locked(mut st, player_id)
+    })
+}
+
+/// Clears all cached dynamic command suggestions on `SimHost`.
+pub fn sim_command_suggestions_clear_all(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_cmd_suggest_clear_all_locked(mut st)
+    })
+}
+
+/// Returns the total number of cached dynamic command-suggestion entries on `SimHost`.
+pub fn sim_command_suggestions_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.cmd_suggest.entries.len()
+    })
+}
