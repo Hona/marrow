@@ -630,3 +630,101 @@ test "issue_847_live_mirror_entity_player_id_and_flag_parity" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_1058_warm_zero_alloc(
+    bh: u64,
+    slime_eid: u64,
+    pushed_eid: u64,
+    player_eid: u64,
+    item_eid: u64,
+    expect_slime_flags: u32,
+    expect_pushed_flags: u32,
+    expect_player_flags: u32,
+) -> bool needs { sys.SysC } {
+    provide { RuntimeWorldRead(bh) } {
+        let .Some(si) = marrow.WorldRead.entity_get(ai.EntityId { bits: slime_eid }) else { return false }
+        let .Some(pi) = marrow.WorldRead.entity_get(ai.EntityId { bits: pushed_eid }) else { return false }
+        let .Some(pl) = marrow.WorldRead.entity_get(ai.EntityId { bits: player_eid }) else { return false }
+        let .Some(it) = marrow.WorldRead.entity_get(ai.EntityId { bits: item_eid }) else { return false }
+        si.flags == expect_slime_flags
+            && pi.flags == expect_pushed_flags
+            && pl.flags == expect_player_flags
+            && it.flags == 0u32
+    }
+}
+
+test "issue_1058_live_mirror_entity_flag_jumping_round_trip" {
+    provide { sys.SysC, RtC } {
+        let em_cap: u64 = 4096u64
+        let em_len: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc_addr: u64 = lt_alloc_ring(2048u64)
+        assert em_addr != 0u64 && sc_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc_addr)
+        assert dual_ring_init(em_addr, em_cap)
+
+        let slime_eid: u64 = (1u64 << 32u64) | 51u64
+        let pushed_eid: u64 = (1u64 << 32u64) | 52u64
+        let player_eid: u64 = (1u64 << 32u64) | 53u64
+        let item_eid: u64 = (1u64 << 32u64) | 54u64
+
+        let base_mob: u32 = marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE
+        let jump_mob: u32 = base_mob | marrow.ENTITY_FLAG_JUMPING
+        let jump_player: u32 = marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_JUMPING
+
+        // Tick 1: 0 players + 4 entities = 16 + 4 * 136 = 560 B.
+        let batch: [u8; 560] = [0u8; 560]
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR, 0u16, 4u32, 1u32)
+
+        let e_sl: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(slime_eid, 0x5151u64, 0i32, 0.0f64, 64.42f64, 0.0f64, 0.52f64, 1.04f64, 4.0f32)
+        e_sl.vy = 0.42f64
+        e_sl.flags = jump_mob
+        let e_pu: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(pushed_eid, 0x5151u64, 0i32, 2.0f64, 64.42f64, 0.0f64, 0.52f64, 1.04f64, 4.0f32)
+        e_pu.vy = 0.42f64
+        e_pu.flags = base_mob
+        let e_pl: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(player_eid, 0x1111u64, 0i32, 4.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32)
+        e_pl.flags = jump_player
+        let e_it: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(item_eid, 0x4444u64, 0i32, 6.0f64, 64.0f64, 0.0f64, 0.125f64, 0.25f64, 0.0f32)
+        e_it.flags = 0u32
+
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 16u64, e_sl)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 152u64, e_pu)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 288u64, e_pl)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 424u64, e_it)
+        assert dual_ring_push(em_addr, batch)
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc_addr
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _drop: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // Cold read drains MEM1; warm read verifies zero heap allocations.
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(si) = marrow.WorldRead.entity_get(ai.EntityId { bits: slime_eid }) else { assert false; return }
+            assert (si.flags & marrow.ENTITY_FLAG_JUMPING) != 0u32
+            assert (si.flags & marrow.ENTITY_FLAG_ON_GROUND) == 0u32
+        }
+        assert emdr_1058_warm_zero_alloc(bh, slime_eid, pushed_eid, player_eid, item_eid, jump_mob, base_mob, jump_player)
+
+        // Tick 2: single-entity upsert clears ENTITY_FLAG_JUMPING once JumpControl resets it.
+        let next_batch: [u8; 152] = [0u8; 152]
+        assert world_mirror.encode_entity_mirror_header(mut next_batch, 0u64, 0u16, 0u16, 1u32, 2u32)
+        e_sl.flags = base_mob
+        assert world_mirror.encode_entity_mirror_entity(mut next_batch, 16u64, e_sl)
+        assert dual_ring_push(em_addr, next_batch)
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(si2) = marrow.WorldRead.entity_get(ai.EntityId { bits: slime_eid }) else { assert false; return }
+            assert si2.flags == base_mob
+            assert (si2.flags & marrow.ENTITY_FLAG_JUMPING) == 0u32
+        }
+    }
+}

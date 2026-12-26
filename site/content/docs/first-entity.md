@@ -123,7 +123,7 @@ curl -sf -X POST "http://127.0.0.1:$PORT/record/stop" -H "Authorization: Bearer 
 
 ## 4. Test entities in SimHost {#simhost}
 
-Use `marrow.sim_add_entity` to spawn a creature by its canonical name (without calling `sim_register_def` or editing `canonical_hashes`), and `marrow.sim_set_entity_flags` to set `ENTITY_FLAG_*` bits returned by `WorldRead.entity_get` (such as `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`, `ENTITY_FLAG_SNEAKING`, `ENTITY_FLAG_HURT`, or `ENTITY_FLAG_DEAD`).
+Use `marrow.sim_add_entity` to spawn a creature by its canonical name (without calling `sim_register_def` or editing `canonical_hashes`), and `marrow.sim_set_entity_flags` to set `ENTITY_FLAG_*` bits returned by `WorldRead.entity_get` (such as `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`, `ENTITY_FLAG_SNEAKING`, `ENTITY_FLAG_JUMPING`, `ENTITY_FLAG_HURT`, or `ENTITY_FLAG_DEAD`).
 
 ```blood title=entity_tests.blood
 test "finds hostile zombie in SimHost" {
@@ -142,7 +142,7 @@ test "finds hostile zombie in SimHost" {
 }
 ```
 
-Player sleeping state is tracked separately on `PlayerVitals.flags` (`PLAYER_FLAG_SLEEPING`) via `marrow.sim_set_player_vitals`.
+On a live server, `ENTITY_FLAG_JUMPING` is set from `LivingEntity.isJumping()` (including mobs driven by `JumpControl`, such as slimes, magma cubes, and rabbits) plus held `ServerPlayer` jump input to match `PLAYER_FLAG_JUMPING`. The host samples it at the end of the server tick after movement, so `ENTITY_FLAG_ON_GROUND` may already be clear on the jump tick; vanilla does not sync it to clients for remote entities, and velocity-only leaps such as frog or goat long jumps do not set it. Player sleeping state is tracked separately on `PlayerVitals.flags` (`PLAYER_FLAG_SLEEPING`) via `marrow.sim_set_player_vitals`.
 
 ## 5. Read what an entity holds and wears {#worn}
 

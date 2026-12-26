@@ -3635,7 +3635,7 @@ pub shareable service WorldRead {
     /// Client-only on live hosts.
     fn block_tint_at(dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32>
     /// Returns synced variant registry-key hash, `AbstractCubeMob.getSize()`, and extra `ENTITY_FLAG_*`
-    /// bits (`11..=20`) for `entity`, or `.None` when absent. Works on both client and server hooks.
+    /// bits (`11..=22`) for `entity`, or `.None` when absent. Works on both client and server hooks.
     fn entity_visual_meta(entity: ai.EntityId) -> Option<EntityVisualMeta>
     /// Returns the effective `DataComponents.ATTRIBUTE_MODIFIERS` delta (from base `0.0`, including
     /// prototype defaults) for `(item_hash, meta_id, attr_hash, slot)` (`0..=7` or `ITEM_ATTR_SLOT_ANY`),
@@ -4695,6 +4695,15 @@ pub const ENTITY_FLAG_IN_LAVA: u32 = 1u32 << 19u32
 pub const ENTITY_FLAG_UNDER_WATER: u32 = 1u32 << 20u32
 /// `EntityInfo.flags` bit 21: the entity is a real (non-synthetic) `Player` (server or client).
 pub const ENTITY_FLAG_PLAYER: u32 = 1u32 << 21u32
+/// `EntityInfo.flags` bit 22: the entity is a `LivingEntity` that is jumping
+/// (`LivingEntity.isJumping()`, plus held `ServerPlayer` jump input on the server to match
+/// `PLAYER_FLAG_JUMPING`). On the server, `Mob` AI (including slimes, magma cubes, and rabbits)
+/// sets `jumping` through `JumpControl` during `aiStep()`, and it stays set when `MEM1` is
+/// sampled at the end of `tickServer` (after `travel()`, so `ENTITY_FLAG_ON_GROUND` may already
+/// be clear) until the next tick clears it. Velocity-only leaps such as frog or goat long jumps
+/// do not set `LivingEntity.jumping`. Vanilla does not sync `jumping` to clients for remote
+/// entities, so on a client only the local player sets it.
+pub const ENTITY_FLAG_JUMPING: u32 = 1u32 << 22u32
 
 /// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand
 /// or item entity dropped stack (`0`).

@@ -2425,7 +2425,7 @@ test "mem1 batch round-trip preserves player inventory and sweeps entities on ti
         bb_max_y: 66.95f64,
         bb_max_z: 8.3f64,
         health: 18.5f32,
-        flags: ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE,
+        flags: ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE | (1u32 << 22u32),
         generation: 0u32,
     }
     assert encode_entity_mirror_entity(mut buf, 80u64, mob1)
@@ -2448,7 +2448,7 @@ test "mem1 batch round-trip preserves player inventory and sweeps entities on ti
     // Mob 12 fields round-tripped.
     let .Some(got_m1) = get_entity(em, mob1.entity_id) else { assert false; return }
     assert got_m1.type_hash == 0xBEEFu64 && got_m1.health == 18.5f32
-    assert got_m1.flags == (ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE)
+    assert got_m1.flags == (ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE | (1u32 << 22u32))
     assert got_m1.vx == 0.1f64 && got_m1.vy == -0.2f64 && got_m1.vz == 0.3f64
     assert got_m1.yaw == 12.5f32 && got_m1.pitch == -3.5f32
 
