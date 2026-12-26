@@ -9730,6 +9730,13 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 4u64, health.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_HEALTH, req)
     }
+    fn player_set_game_mode(player_id: u32, mode: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || mode > GAME_MODE_SPECTATOR { return false }
+        let req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        req[4u64] = mode
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_GAME_MODE, req)
+    }
     fn player_clear_effects(player_id: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
         let req: [u8; 4] = [0u8; 4]

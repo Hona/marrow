@@ -753,6 +753,46 @@ pub fn sim_player_set_health_locked(mut st: SimState, player_id: u32, health: f3
     true
 }
 
+@budget(max_heap_allocs: 0)
+priv fn spo_flags_for_game_mode(flags: u32, mode: u8) -> u32 {
+    if mode == GAME_MODE_SPECTATOR {
+        (flags | PLAYER_FLAG_INVULNERABLE | PLAYER_FLAG_FLYING) & (0xFFFF_FFFFu32 ^ PLAYER_FLAG_USING_ITEM)
+    } else if mode == GAME_MODE_CREATIVE {
+        let next: u32 = flags | PLAYER_FLAG_INVULNERABLE
+        if (flags & PLAYER_FLAG_ON_GROUND) != 0u32 {
+            next & (0xFFFF_FFFFu32 ^ PLAYER_FLAG_FLYING)
+        } else {
+            next
+        }
+    } else {
+        flags & (0xFFFF_FFFFu32 ^ (PLAYER_FLAG_INVULNERABLE | PLAYER_FLAG_FLYING))
+    }
+}
+
+/// Applies simulated `WorldWrite.player_set_game_mode` on a locked `SimState`.
+/// Idempotent when `player_id` is already in `mode`; rejects unknown players and
+/// values outside `GAME_MODE_SURVIVAL..=GAME_MODE_SPECTATOR`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_set_game_mode_locked(mut st: SimState, player_id: u32, mode: u8) -> bool {
+    if mode > GAME_MODE_SPECTATOR {
+        return false
+    }
+    let .Some(v0) = spo_get_or_init_vitals(st, player_id) else {
+        return false
+    }
+    if v0.game_mode == mode {
+        return true
+    }
+    let v: PlayerVitals = v0
+    v.game_mode = mode
+    v.flags = spo_flags_for_game_mode(v.flags, mode)
+    if mode == GAME_MODE_SPECTATOR {
+        v.vehicle = ai.ENTITY_NULL
+    }
+    spo_store_vitals(mut st, player_id, v)
+    true
+}
+
 /// Applies simulated `WorldWrite.player_clear_effects` on a locked `SimState`.
 pub fn sim_player_clear_effects_locked(mut st: SimState, player_id: u32) -> bool {
     if !spo_player_known(st, player_id) {

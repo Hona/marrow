@@ -2006,6 +2006,20 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 8i32
         }
+        if op_u == SYNC_OP_PLAYER_SET_GAME_MODE && out_cap >= 1i32 {
+            let r: [u8; 1] = [0u8; 1]
+            if in_addr != 0u64 && in_len == 5i32 {
+                let req: [u8; 5] = [0u8; 5]
+                sys.SysC.msys_mem_copy(in_addr, mut req)
+                let mc_id: u32 = wire.get_u32_le(req, 0u64)
+                let mode: u8 = req[4u64]
+                if mc_id != 0u32 && mc_id != 0xBADu32 && mode <= marrow.GAME_MODE_SPECTATOR {
+                    r[0u64] = 1u8
+                }
+            }
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 1i32
+        }
         let one: [u8; 1] = [1u8]
         sys.SysC.msys_mem_write(out_addr, one)
         1i32
@@ -2133,7 +2147,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CHUNK_STRUCTURE_REFS,
             SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 126] = [
+        let mut_ops: [u32; 127] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2150,6 +2164,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_OPEN_VANILLA_MENU,
             SYNC_OP_COMPONENT_SET_CONTAINER,
             SYNC_OP_SPAWN_ENTITY_NBT,
+            SYNC_OP_PLAYER_SET_GAME_MODE,
             SYNC_OP_CONTAINER_PUBLISH_SLOT,
             SYNC_OP_CONTAINER_UNPUBLISH,
             SYNC_OP_CONTAINER_DRAIN_DELTAS,

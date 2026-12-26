@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 176] = [
+    let ops: [u32; 177] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -232,6 +232,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_COMPONENT_SET_CONTAINER,
         SYNC_OP_PLAYER_TEAM,
         SYNC_OP_SPAWN_ENTITY_NBT,
+        SYNC_OP_PLAYER_SET_GAME_MODE,
         // 50..99: published container slots
         SYNC_OP_CONTAINER_PUBLISH_SLOT,
         SYNC_OP_CONTAINER_UNPUBLISH,
@@ -403,6 +404,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
     assert SYNC_OP_ENTITY_DETAILS == 7u32
     assert SYNC_OP_ENTITY_ITEM_TAKE == 12u32
     assert SYNC_OP_SPAWN_ENTITY_NBT == 32u32
+    assert SYNC_OP_PLAYER_SET_GAME_MODE == 33u32
     assert SYNC_OP_EXEC_CMD_RESERVE == 800u32
     assert SYNC_OP_EXEC_CMD_CLEAR_ALL == 804u32
 }
@@ -615,5 +617,161 @@ test "issue_907_spawn_entity_nbt_64k_routing_and_guards" {
         }
         let n32c: u32 = pot_write_spawn_vtable_req(in_addr, 0i32, pos, v_h, s_32k)
         assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_SPAWN_ENTITY_NBT, in_addr, n32c, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "issue_1025_player_set_game_mode_bridge_and_guards" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        assert frame_addr != 0u64 && spy_mem != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(frame_addr)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = frame_addr
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.host_sync_call_fn = spy_fn
+
+        let eid7: u64 = (1u64 << 32u64) | 7u64
+        let eid_bad: u64 = (1u64 << 32u64) | 0xBADu64
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid7, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL)
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid_bad, 3u64, 4u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL)
+        let mv7: world_mirror.MirroredPlayerVitals = world_mirror.mirrored_player_vitals_empty()
+        mv7.health = 20.0f32
+        mv7.max_health = 20.0f32
+        mv7.game_mode = world_mirror.GAME_MODE_SURVIVAL
+        mv7.flags = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_USING_ITEM
+        mv7.vehicle = (1u64 << 32u64) | 55u64
+        assert world_mirror.set_player_vitals(mut b0.world_mirror.players, eid7, mv7)
+        let mvb: world_mirror.MirroredPlayerVitals = world_mirror.mirrored_player_vitals_empty()
+        mvb.game_mode = world_mirror.GAME_MODE_SURVIVAL
+        assert world_mirror.set_player_vitals(mut b0.world_mirror.players, eid_bad, mvb)
+        b0.local_player_entity_id = eid7
+
+        // world_mirror.set_player_game_mode rejects invalid modes and unknown players.
+        assert !world_mirror.set_player_game_mode(mut b0.world_mirror.players, eid7, 4u8)
+        assert !world_mirror.set_player_game_mode(mut b0.world_mirror.players, 999u64, 1u8)
+
+        // 1. Live sync call updates both MirroredPlayer and same-tick player_vitals.
+        tlt_spy_reset(spy_mem)
+        assert rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_ADVENTURE)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_PLAYER_SET_GAME_MODE)
+        let .Some(va) = rtw_player_vitals(mut b0, 7u32) else { assert false; return }
+        assert va.game_mode == marrow.GAME_MODE_ADVENTURE
+        let .Some(p7a) = world_mirror.get_player(b0.world_mirror.players, eid7) else { assert false; return }
+        assert p7a.game_mode == world_mirror.GAME_MODE_ADVENTURE
+
+        // 2. Spectator via LOCAL_PLAYER_ID updates flags and clears vehicle.
+        assert rtw_player_set_game_mode(mut b0, marrow.LOCAL_PLAYER_ID, marrow.GAME_MODE_SPECTATOR)
+        assert tlt_spy_read(spy_mem) == (2u64, SYNC_OP_PLAYER_SET_GAME_MODE)
+        let .Some(vsp) = rtw_player_vitals(mut b0, 7u32) else { assert false; return }
+        assert vsp.game_mode == marrow.GAME_MODE_SPECTATOR
+        assert (vsp.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32
+        assert (vsp.flags & marrow.PLAYER_FLAG_FLYING) != 0u32
+        assert (vsp.flags & marrow.PLAYER_FLAG_USING_ITEM) == 0u32
+        assert ai.EntityId.is_null(vsp.vehicle)
+
+        // 3. Idempotent repeat returns true and keeps mode.
+        assert rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_SPECTATOR)
+        assert tlt_spy_read(spy_mem) == (3u64, SYNC_OP_PLAYER_SET_GAME_MODE)
+
+        // 4. Host refusal (mc_id == 0xBAD) returns false and leaves mirror unchanged.
+        tlt_spy_reset(spy_mem)
+        assert !rtw_player_set_game_mode(mut b0, 0xBADu32, marrow.GAME_MODE_CREATIVE)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_PLAYER_SET_GAME_MODE)
+        let .Some(vb) = rtw_player_vitals(mut b0, 0xBADu32) else { assert false; return }
+        assert vb.game_mode == marrow.GAME_MODE_SURVIVAL
+
+        // 5. Invalid mode and unknown player fail closed without invoking host.
+        tlt_spy_reset(spy_mem)
+        assert !rtw_player_set_game_mode(mut b0, 7u32, 4u8)
+        assert !rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_UNKNOWN)
+        assert !rtw_player_set_game_mode(mut b0, 999u32, marrow.GAME_MODE_SURVIVAL)
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // 6. Client hook, remote_session, and unbound sync fn fail closed without invoking host.
+        b0.is_server_hook = false
+        assert !rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_SURVIVAL)
+        b0.is_server_hook = true
+        b0.mod_cfg.remote_session = true
+        assert !rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_SURVIVAL)
+        b0.mod_cfg.remote_session = false
+        b0.host_sync_call_fn = 0u64
+        assert !rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_SURVIVAL)
+        b0.host_sync_call_fn = spy_fn
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // 7. SimCmdSink Forecast and Coalesce suppress SYNC_OP_PLAYER_SET_GAME_MODE.
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b0, modes[mi])
+            tlt_spy_reset(spy_mem)
+            assert !rtw_player_set_game_mode(mut b0, 7u32, marrow.GAME_MODE_SURVIVAL)
+            assert tlt_spy_read(spy_mem).0 == 0u64
+            assert rt_sim_sink_stats().suppressed == 1u64
+            rt_sim_sink_leave(mut b0)
+        }
+
+        // 8. Vtable dispatch (OP_WW_PLAYER_SET_GAME_MODE) validates lengths, caps, side, and remote_session.
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let ww_bit: u64 = abi_vtable.SVC_BIT_WORLD_WRITE
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let req: [u8; 6] = [0u8; 6]
+        wire.put_u32_le(mut req, 0u64, 7u32)
+        req[4u64] = marrow.GAME_MODE_SURVIVAL
+        sys.SysC.msys_mem_write(in_addr, req)
+        let rbuf: [u8; 1] = [0u8; 1]
+
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 6u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 5u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 5u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 5u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert rbuf[0u64] == 1u8
+
+        req[4u64] = 4u8
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 5u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert rbuf[0u64] == 0u8
+
+        req[4u64] = marrow.GAME_MODE_ADVENTURE
+        sys.SysC.msys_mem_write(in_addr, req)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mod_cfg.remote_session = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 5u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mod_cfg.remote_session = false
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_SET_GAME_MODE, in_addr, 5u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
     }
 }

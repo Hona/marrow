@@ -207,6 +207,17 @@ public final class PlayerOpsCodec {
      * response is 8 B live {@code EntityId} ({@code 0} on refusal).
      */
     public static final int SYNC_OP_SPAWN_ENTITY_NBT = 32;
+    /**
+     * Server-only: synchronously set a {@code ServerPlayer}'s game mode via
+     * {@code ServerPlayer.setGameMode} (idempotent when already in that mode).
+     * Request is 5 B ({@code mc_id:u32 @ 0, mode:u8 @ 4}); response is 1 B ({@code 1} ok, {@code 0} refused).
+     */
+    public static final int SYNC_OP_PLAYER_SET_GAME_MODE = 33;
+
+    /** Exact request byte size of {@link #SYNC_OP_PLAYER_SET_GAME_MODE} ({@code mc_id:u32, mode:u8}). */
+    public static final int PLAYER_SET_GAME_MODE_REQ_BYTES = 5;
+    /** Exact response byte size of {@link #SYNC_OP_PLAYER_SET_GAME_MODE} ({@code ok:u8}). */
+    public static final int PLAYER_SET_GAME_MODE_RESP_BYTES = 1;
 
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
@@ -402,6 +413,11 @@ public final class PlayerOpsCodec {
         double z = Double.longBitsToDouble(le64(in, 24));
         long typeHash = le64(in, 32);
         return typeHash != 0L && Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z);
+    }
+
+    /** Returns {@code true} when {@code mode} is in {@code GAME_MODE_SURVIVAL..=GAME_MODE_SPECTATOR} ({@code 0..3}). */
+    public static boolean isValidGameMode(int mode) {
+        return mode >= PlayerInvSync.GAME_MODE_SURVIVAL && mode <= PlayerInvSync.GAME_MODE_SPECTATOR;
     }
 
     /** Returns {@code true} when {@code op} falls in {@link PlayerOpsCodec}'s reserved {@code 1..49} sync range. */

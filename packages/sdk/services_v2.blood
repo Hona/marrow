@@ -5137,6 +5137,13 @@ pub shareable service WorldWrite {
     fn player_heal(player_id: u32, amount: f32) -> bool
     /// Sets `player_id`'s health to `health` (`>= 0.0`, clamped to `max_health`) via `LivingEntity.setHealth`. Server-only.
     fn player_set_health(player_id: u32, health: f32) -> bool
+    /// Sets `player_id`'s game mode to `mode` (`GAME_MODE_SURVIVAL..=GAME_MODE_SPECTATOR`) via
+    /// `ServerPlayer.setGameMode`, notifying connected clients and updating
+    /// `WorldRead.player_vitals(player_id)` in the same tick. Server-only; gated on `.WorldWrite`.
+    /// Idempotent: returns `true` when the player is already in `mode`. Returns `false` for an
+    /// invalid `mode`, an unknown, removed, synthetic, or disconnected player, a client hook, a
+    /// remote session, an off-thread or stopping server, or during chunk generation.
+    fn player_set_game_mode(player_id: u32, mode: u8) -> bool
     /// Removes all active status effects from `player_id` via `LivingEntity.removeAllEffects`. Server-only.
     fn player_clear_effects(player_id: u32) -> bool
     /// Extinguishes `player_id` via `Entity.clearFire`. Server-only.

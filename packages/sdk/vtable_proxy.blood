@@ -9699,6 +9699,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_player_set_health_locked(mut st, player_id, health)
         })
     }
+    fn player_set_game_mode(player_id: u32, mode: u8) -> bool {
+        if mode > GAME_MODE_SPECTATOR {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return false
+            }
+            sim_player_set_game_mode_locked(mut st, player_id, mode)
+        })
+    }
     fn player_clear_effects(player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_player_clear_effects_locked(mut st, player_id)

@@ -1644,6 +1644,25 @@ priv fn player_vitals_finite(v: MirroredPlayerVitals) -> bool {
         && std.f64.is_finite(v.target_z)
 }
 
+/// Updates the mirrored `MirroredPlayer.game_mode` for an existing player keyed by `entity_id`.
+/// Rejects absent players and values outside `GAME_MODE_SURVIVAL..=GAME_MODE_SPECTATOR`.
+/// Does not overwrite `MirroredPlayerVitals`; callers updating vitals call `set_player_vitals`.
+@budget(max_heap_allocs: 0)
+pub fn set_player_game_mode(mut pm: PlayerMirror, entity_id: u64, game_mode: u8) -> bool {
+    if game_mode > GAME_MODE_SPECTATOR {
+        return false
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    pm.players[du].game_mode = game_mode
+    true
+}
+
 /// Updates the mirrored vitals, movement state, and crosshair target for an existing player
 /// keyed by `entity_id`. Rejects absent players and non-finite float fields; normalizes
 /// unknown `game_mode` to `GAME_MODE_UNKNOWN`, unknown `target_kind` to `TARGET_NONE`, and

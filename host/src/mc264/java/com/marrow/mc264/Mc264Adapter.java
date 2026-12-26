@@ -2679,6 +2679,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         forceRepublishServerPlayerInventory(player, liveEntityId(player.getId()));
     }
 
+    void publishServerPlayerVitals(ServerPlayer sp) {
+        if (sp == null || Mc264FakePlayer.isSyntheticPlayer(sp) || !runtime.isEntityMirrorActive()) {
+            return;
+        }
+        CrosshairSnapshot crosshair = runtime.isDedicatedServer() ? CrosshairSnapshot.NONE : this.localCrosshair;
+        publishPlayerVitals(List.of(sp), mirrorBatchBuf, mirrorTick, null, null, false, crosshair, 0);
+    }
+
     private void publishServerPlayerDetails(List<ServerPlayer> players, int tick) {
         CrosshairSnapshot crosshair = runtime.isDedicatedServer() ? CrosshairSnapshot.NONE : this.localCrosshair;
         publishPlayerVitals(players, mirrorBatchBuf, tick, null, null, false, crosshair, 0);
