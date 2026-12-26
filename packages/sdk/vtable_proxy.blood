@@ -8900,7 +8900,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn add_client_message(text: str, kind: u8) -> bool {
-        if kind >= CLIENT_MSG_KIND_COUNT || text.len() == 0u64 || text.len() > CLIENT_MSG_MAX_BYTES {
+        if !client_msg_kind_valid(kind) || text.len() == 0u64 || text.len() > client_msg_max_bytes(kind) {
+            return false
+        }
+        if (kind & MSG_FLAG_JSON) != 0u8 && !client_msg_json_valid(text) {
             return false
         }
         let owned: str = text.clone()

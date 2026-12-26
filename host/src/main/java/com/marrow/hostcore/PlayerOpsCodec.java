@@ -465,6 +465,8 @@ public final class PlayerOpsCodec {
 
     /** Maximum nesting depth allowed when validating JSON text components. */
     public static final int JSON_COMPONENT_MAX_DEPTH = 16;
+    /** Maximum total JSON value nodes allowed when validating JSON text components. */
+    public static final int JSON_COMPONENT_MAX_NODES = 256;
 
     /** Encodes one 32-byte little-endian {@code ContainerSlot} into {@code dst} at {@code off}. */
     public static int encodeContainerSlot(

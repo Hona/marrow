@@ -12162,14 +12162,14 @@ priv fn svc_dispatch_with_handles_aux_raw(
         } else if op == marrow.OP_INPUT_WRITE_BOOK_DONE {
             marrow.BOOK_TITLE_MAX_BYTES
         } else if op == marrow.OP_UI_ADD_CLIENT_MESSAGE {
-            if hdr8[0u64] >= marrow.CLIENT_MSG_KIND_COUNT
+            if !marrow.client_msg_kind_valid(hdr8[0u64])
                 || hdr8[1u64] != 0u8
                 || hdr8[2u64] != 0u8
                 || hdr8[3u64] != 0u8
             {
                 return abi_vtable.SVC_ERR_BAD_ARG
             }
-            marrow.CLIENT_MSG_MAX_BYTES
+            marrow.client_msg_max_bytes(hdr8[0u64])
         } else {
             marrow.ANVIL_NAME_MAX_BYTES
         }

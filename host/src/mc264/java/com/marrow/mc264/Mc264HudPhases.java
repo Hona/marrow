@@ -1,6 +1,9 @@
 package com.marrow.mc264;
 
+import com.google.gson.JsonElement;
 import com.marrow.hostcore.HostAbi;
+import com.mojang.serialization.DynamicOps;
+import com.mojang.serialization.JsonOps;
 import com.marrow.hostcore.HostAssetsCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
@@ -1996,8 +1999,9 @@ public final class Mc264HudPhases {
             return false;
         }
         int kind = HudPhaseCodec.decodeLocalChatKind(flags);
+        int maxBytes = HudPhaseCodec.maxLocalChatBytes(flags);
         if (kind < 0 || payload == null || offset < 0 || length <= 0
-            || length > HudPhaseCodec.CLIENT_MSG_MAX_BYTES || offset > payload.length - length) {
+            || length > maxBytes || offset > payload.length - length) {
             if (diag != null) {
                 diag.warn("CMD_LOCAL_MSG_BAD", "Dropped malformed local client message flags=" + flags + " len=" + length);
             }
@@ -2007,9 +2011,23 @@ public final class Mc264HudPhases {
             return true;
         }
         String text = new String(payload, offset, length, StandardCharsets.UTF_8);
-        Component comp = text.indexOf('\u00a7') >= 0
-            ? parseFormattedText(text, false, false)
-            : Component.literal(text);
+        final Component comp;
+        if (HudPhaseCodec.isLocalChatJson(flags)) {
+            DynamicOps<JsonElement> ops = JsonOps.INSTANCE;
+            if (mc.level != null) {
+                ops = mc.level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+            } else if (mc.getConnection() != null) {
+                ops = mc.getConnection().registryAccess().createSerializationContext(JsonOps.INSTANCE);
+            }
+            comp = Mc264PlayerOps.parseClientJsonComponent(ops, text, diag);
+            if (comp == null) {
+                return true;
+            }
+        } else {
+            comp = text.indexOf('\u00a7') >= 0
+                ? parseFormattedText(text, false, false)
+                : Component.literal(text);
+        }
         switch (kind) {
             case HudPhaseCodec.CLIENT_MSG_SYSTEM -> mc.gui.hud.getChat().addClientSystemMessage(comp);
             case HudPhaseCodec.CLIENT_MSG_DEBUG -> {

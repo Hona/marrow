@@ -352,6 +352,8 @@ pub const SOUND_SRC_RECORDS: u16 = SOUND_HAS_SOURCE | (2u16 << SOUND_SOURCE_SHIF
 pub const CHAT_FLAG_LOCAL: u16 = 1u16 << 4u16
 /// Bitmask of the local client message kind in `CMD_CHAT` flags when `CHAT_FLAG_LOCAL` is set.
 pub const CHAT_LOCAL_KIND_MASK: u16 = 0x000Fu16
+/// `CMD_CHAT` client-ring flag bit (paired with `CHAT_FLAG_LOCAL`) marking a JSON text component payload (matches `marrow.MSG_FLAG_JSON`). Additive constant: preserves `ABI_SCHEMA_HASH`.
+pub const CHAT_FLAG_LOCAL_JSON: u16 = 1u16 << 6u16
 
 /// Exact byte size of one `CMD_SYNTH_MOUSE` (`opcode = 36`) payload.
 pub const CMD_SYNTH_MOUSE_BYTES: u64 = 16u64

@@ -65,6 +65,33 @@ public final class HudPhaseCodecTest {
         checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HostAbi.CHAT_FLAG_LOCAL | 3), "kind 3 rejected");
         checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HostAbi.CHAT_FLAG_LOCAL | 0x0100), "reserved bit rejected");
 
+        // Local JSON CMD_CHAT flag (MSG_FLAG_JSON = 0x40) never collides with CHAT_FLAG_LOCAL or kind mask.
+        checkEq(0x40, HudPhaseCodec.CHAT_FLAG_LOCAL_JSON, "CHAT_FLAG_LOCAL_JSON == 0x40");
+        checkEq(0, HudPhaseCodec.CHAT_FLAG_LOCAL_JSON & HostAbi.CHAT_FLAG_LOCAL, "no collision with CHAT_FLAG_LOCAL");
+        checkEq(0, HudPhaseCodec.CHAT_FLAG_LOCAL_JSON & HostAbi.CHAT_LOCAL_KIND_MASK, "no collision with kind mask");
+        checkEq(PlayerOpsCodec.MSG_MAX_BYTES, HudPhaseCodec.CLIENT_MSG_JSON_MAX_BYTES, "JSON max matches server 4096");
+        checkEq(4096, HudPhaseCodec.CLIENT_MSG_JSON_MAX_BYTES, "JSON max == 4096");
+        checkEq(16, PlayerOpsCodec.JSON_COMPONENT_MAX_DEPTH, "JSON max depth == 16");
+        checkEq(256, PlayerOpsCodec.JSON_COMPONENT_MAX_NODES, "JSON max nodes == 256");
+        check(!HudPhaseCodec.isLocalChatCommand(HudPhaseCodec.CHAT_FLAG_LOCAL_JSON), "JSON bit alone not local");
+        checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HudPhaseCodec.CHAT_FLAG_LOCAL_JSON), "JSON bit alone rejected");
+        check(!HudPhaseCodec.isLocalChatJson(HudPhaseCodec.CHAT_FLAG_LOCAL_JSON), "isLocalChatJson rejects missing local bit");
+        check(!HudPhaseCodec.isLocalChatJson(HostAbi.CHAT_FLAG_LOCAL), "plain system is not JSON");
+        checkEq(1024, HudPhaseCodec.maxLocalChatBytes(HostAbi.CHAT_FLAG_LOCAL), "plain max 1024");
+        for (int k = 0; k < HudPhaseCodec.CLIENT_MSG_KIND_COUNT; k++) {
+            int jfl = HostAbi.CHAT_FLAG_LOCAL | HudPhaseCodec.CHAT_FLAG_LOCAL_JSON | k;
+            check(HudPhaseCodec.isLocalChatCommand(jfl), "json local cmd kind " + k);
+            checkEq(k, HudPhaseCodec.decodeLocalChatKind(jfl), "json decode kind " + k);
+            check(HudPhaseCodec.isLocalChatJson(jfl), "isLocalChatJson kind " + k);
+            checkEq(4096, HudPhaseCodec.maxLocalChatBytes(jfl), "json max 4096 kind " + k);
+        }
+        checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HostAbi.CHAT_FLAG_LOCAL | HudPhaseCodec.CHAT_FLAG_LOCAL_JSON | 3), "json kind 3 rejected");
+        check(!HudPhaseCodec.isLocalChatJson(HostAbi.CHAT_FLAG_LOCAL | HudPhaseCodec.CHAT_FLAG_LOCAL_JSON | 3), "isLocalChatJson kind 3 rejected");
+        checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HostAbi.CHAT_FLAG_LOCAL | 0x20), "bit 5 rejected");
+        checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HostAbi.CHAT_FLAG_LOCAL | 0x80), "MSG_FLAG_TRANSLATABLE rejected");
+        checkEq(-1, HudPhaseCodec.decodeLocalChatKind(HostAbi.CHAT_FLAG_LOCAL | HudPhaseCodec.CHAT_FLAG_LOCAL_JSON | 0x80), "JSON+TRANSLATABLE rejected");
+        check(!HudPhaseCodec.isLocalChatJson(HostAbi.CHAT_FLAG_LOCAL | HudPhaseCodec.CHAT_FLAG_LOCAL_JSON | 0x0100), "isLocalChatJson reserved bit rejected");
+
         // Inset clamping.
         checkEq(0, HudPhaseCodec.clampInset(-50), "clamp neg");
         checkEq(0, HudPhaseCodec.clampInset(0), "clamp 0");

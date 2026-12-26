@@ -44,10 +44,14 @@ pub const STAT_CUSTOM: u8 = 6u8
 /// Highest valid `STAT_*` discriminant accepted by `WorldWrite.player_award_stat`.
 pub const STAT_TYPE_MAX: u8 = 6u8
 
-/// Low-nibble mask extracting `MSG_KIND_SYSTEM` or `MSG_KIND_ACTIONBAR` from `send_player_message`'s `kind`.
+/// Low-nibble mask extracting the base message kind from `send_player_message`, `send_system_message`, or `Ui.add_client_message`'s `kind`.
 pub const MSG_KIND_MASK: u8 = 0x0Fu8
-/// `WorldWrite.send_player_message` format flag: parse `text` as a Minecraft JSON text component
-/// (click events are rejected so `.WorldWrite` cannot spoof clickable commands).
+/// Format flag for `WorldWrite.send_player_message`, `Net.send_system_message`, and `Ui.add_client_message`:
+/// parse `text` as a strict Minecraft `26.4.1` JSON text component. On server-sent messages, all click
+/// events are rejected so `.WorldWrite`/`.Net` cannot spoof clickable commands. On local
+/// `Ui.add_client_message`, only `copy_to_clipboard`, `suggest_command`, `change_page`, and `http`/`https`
+/// `open_url` are allowed; `open_file`, `run_command`, `show_dialog`, `custom`, and legacy `clickEvent`
+/// are rejected.
 pub const MSG_FLAG_JSON: u8 = 0x40u8
 /// `WorldWrite.send_player_message` format flag: treat `text` as a translation key (`Component.translatable`).
 pub const MSG_FLAG_TRANSLATABLE: u8 = 0x80u8

@@ -248,3 +248,255 @@ test "hud_phase_sim_host_and_cap_denial" {
         assert !Ui.add_client_message("nope", CLIENT_MSG_SYSTEM)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hp_t_client_msg_kind_zero_alloc() -> bool {
+    if MSG_FLAG_JSON != 0x40u8 || CLIENT_MSG_FLAG_MASK != MSG_FLAG_JSON {
+        return false
+    }
+    if wire.CHAT_FLAG_LOCAL_JSON != MSG_FLAG_JSON.to_u16() {
+        return false
+    }
+    if (wire.CHAT_FLAG_LOCAL_JSON & wire.CHAT_FLAG_LOCAL) != 0u16
+        || (wire.CHAT_FLAG_LOCAL_JSON & wire.CHAT_LOCAL_KIND_MASK) != 0u16
+    {
+        return false
+    }
+    if CLIENT_MSG_JSON_MAX_BYTES != CLIENT_MESSAGE_MAX_BYTES.to_u64() {
+        return false
+    }
+    let i: u32 = 0u32
+    let valid_count: u32 = 0u32
+    while i < 256u32 {
+        let k: u8 = i.to_u8()
+        let expect: bool = k == CLIENT_MSG_SYSTEM
+            || k == CLIENT_MSG_DEBUG
+            || k == CLIENT_MSG_ACTIONBAR
+            || k == (CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+            || k == (CLIENT_MSG_DEBUG | MSG_FLAG_JSON)
+            || k == (CLIENT_MSG_ACTIONBAR | MSG_FLAG_JSON)
+        if client_msg_kind_valid(k) != expect {
+            return false
+        }
+        if expect {
+            valid_count += 1u32
+            let want_max: u64 = if (k & MSG_FLAG_JSON) != 0u8 { 4096u64 } else { 1024u64 }
+            if client_msg_max_bytes(k) != want_max {
+                return false
+            }
+        }
+        i += 1u32
+    }
+    valid_count == 6u32
+}
+
+priv fn hp_t_nested_array_json(depth: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(depth * 2u64 + 3u64)
+    let i: u64 = 0u64
+    while i < depth {
+        b.push_byte('[')
+        i += 1u64
+    }
+    b.push_byte('"')
+    b.push_byte('x')
+    b.push_byte('"')
+    let j: u64 = 0u64
+    while j < depth {
+        b.push_byte(']')
+        j += 1u64
+    }
+    std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn hp_t_flat_array_json(elems: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(elems * 3u64 + 2u64)
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < elems {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        b.push_byte('"')
+        b.push_byte('"')
+        i += 1u64
+    }
+    b.push_byte(']')
+    std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn hp_t_padded_text_json(total_bytes: u64) -> str {
+    // {"text":"..."} has 11 wrapper bytes.
+    let prefix: [u8] = "{\"text\":\""
+    let suffix: [u8] = "\"}"
+    let fill: u64 = total_bytes - prefix.len() - suffix.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let p: u64 = 0u64
+    while p < prefix.len() { b.push_byte(prefix[p]); p += 1u64 }
+    let i: u64 = 0u64
+    while i < fill { b.push_byte('a'); i += 1u64 }
+    let s: u64 = 0u64
+    while s < suffix.len() { b.push_byte(suffix[s]); s += 1u64 }
+    std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+test "hud_phase_client_message_json_and_sim_host" {
+    assert hp_t_client_msg_kind_zero_alloc()
+
+    // Valid 26.4.1 JSON components and allowlisted click/hover events.
+    let calc: str = "{\"text\":\"42\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"42\"}}"
+    assert client_msg_json_valid(calc)
+    assert client_msg_json_valid("  {\"click_event\":{\"value\":\"42\",\"action\":\"copy_to_clipboard\"},\"text\":\"42\"} \n")
+    assert client_msg_json_valid("\"hello\"")
+    assert client_msg_json_valid("[\"a\",{\"text\":\"b\",\"color\":\"#55FF55\",\"bold\":true,\"italic\":false,\"underlined\":true,\"strikethrough\":false,\"obfuscated\":false}]")
+    assert client_msg_json_valid("{\"type\":\"text\",\"text\":\"ok\",\"color\":\"aqua\",\"shadow_color\":-16777216,\"insertion\":\"42\",\"font\":\"minecraft:default\"}")
+    assert client_msg_json_valid("{\"text\":\"ok\",\"color\":\"#0\",\"shadow_color\":[1.0,0.5,0.0,1.0]}")
+    assert client_msg_json_valid("{\"type\":\"translatable\",\"translate\":\"calc.res\",\"fallback\":\"= %s\",\"with\":[\"x\",42,true,{\"text\":\"y\"}]}")
+    assert client_msg_json_valid("{\"translate\":\"calc.empty\",\"with\":[]}")
+    assert client_msg_json_valid("{\"type\":\"keybind\",\"keybind\":\"key.jump\"}")
+    assert client_msg_json_valid("{\"text\":\"run?\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/calc 2+2\"}}")
+    assert client_msg_json_valid("{\"text\":\"p1\",\"click_event\":{\"action\":\"change_page\",\"page\":1}}")
+    assert client_msg_json_valid("{\"text\":\"pmax\",\"click_event\":{\"action\":\"change_page\",\"page\":2147483647}}")
+    assert client_msg_json_valid("{\"text\":\"docs\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://marrowmc.com/docs\"}}")
+    assert client_msg_json_valid("{\"text\":\"docs\",\"click_event\":{\"action\":\"open_url\",\"url\":\"http://example.com:8080/a?b=1#c\"}}")
+    assert client_msg_json_valid("{\"text\":\"docs\",\"click_event\":{\"action\":\"open_url\",\"url\":\"HTTPS://example.com/@ok\"}}")
+    assert client_msg_json_valid("{\"text\":\"42\",\"hover_event\":{\"action\":\"show_text\",\"value\":{\"text\":\"Click to copy\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"42\"}}}}")
+    assert client_msg_json_valid("{\"text\":\"pig\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\",\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"name\":\"Pig\"}}")
+    assert client_msg_json_valid("{\"text\":\"pig\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\",\"uuid\":[0,0,0,1]}}")
+    assert client_msg_json_valid("{\"text\":\"gem\",\"hover_event\":{\"action\":\"show_item\",\"id\":\"minecraft:diamond\",\"count\":2,\"components\":{\"minecraft:custom_data\":{\"score\":1}}}}")
+    // Valid surrogate pair and escaped backslash preceding uD800.
+    assert client_msg_json_valid("{\"text\":\"\\uD83D\\uDE00\"}")
+    assert client_msg_json_valid("{\"text\":\"\\\\uD800\"}")
+
+    // Malformed JSON and invalid 26.4.1 component shapes.
+    assert !client_msg_json_valid("")
+    assert !client_msg_json_valid("   ")
+    assert !client_msg_json_valid("{")
+    assert !client_msg_json_valid("{text:\"a\"}")
+    assert !client_msg_json_valid("{'text':'a'}")
+    assert !client_msg_json_valid("{\"text\":\"a\",}")
+    assert !client_msg_json_valid("{\"text\":\"a\"} trailing")
+    assert !client_msg_json_valid("null")
+    assert !client_msg_json_valid("42")
+    assert !client_msg_json_valid("true")
+    assert !client_msg_json_valid("[]")
+    assert !client_msg_json_valid("{}")
+    assert !client_msg_json_valid("{\"color\":\"red\"}")
+    assert !client_msg_json_valid("{\"text\":42}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"extra\":[]}")
+    assert !client_msg_json_valid("{\"type\":\"text\",\"translate\":\"k\"}")
+    assert !client_msg_json_valid("{\"type\":\"translatable\",\"text\":\"k\"}")
+    assert !client_msg_json_valid("{\"type\":\"keybind\",\"text\":\"k\"}")
+    assert !client_msg_json_valid("{\"translate\":\"k\",\"with\":[null]}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"bold\":\"yes\"}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"color\":\"not_a_color\"}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"color\":\"#\"}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"color\":\"#1234567\"}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"color\":\"#12345g\"}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"shadow_color\":[1,2,3]}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"font\":\"\"}")
+    assert !client_msg_json_valid("{\"text\":\"\\uD800\"}")
+    assert !client_msg_json_valid("{\"text\":\"\\uDC00\"}")
+    assert !client_msg_json_valid("{\"text\":\"\\uD800\\u0041\"}")
+    assert !client_msg_json_valid("{\"text\":\"\\uDC00\\uD800\"}")
+
+    // Disallowed click_event actions, malformed payloads, duplicates, legacy keys, and unicode escapes.
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_file\",\"path\":\"/etc/passwd\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op evil\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"show_dialog\",\"dialog\":\"minecraft:notice\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"custom\",\"id\":\"minecraft:test\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"unknown\",\"value\":\"1\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"value\":\"1\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"command\":\"1\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"value\":\"/hi\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"value\":\"https://example.com\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"1\",\"extra\":\"2\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"action\":\"copy_to_clipboard\",\"value\":\"1\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"1\"},\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"2\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"clickEvent\":{\"action\":\"copy_to_clipboard\",\"value\":\"1\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"hoverEvent\":{\"action\":\"show_text\",\"value\":\"hi\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"hover_event\":{\"action\":\"show_text\",\"contents\":\"hi\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"\\u0063lick_event\":{\"action\":\"\\u0072un_command\",\"command\":\"/op evil\"}}")
+
+    // Recursive click_event rejection across extra, array, with, show_text, show_entity.name, and show_item.components.
+    assert !client_msg_json_valid("{\"text\":\"a\",\"extra\":[{\"text\":\"b\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/kill\"}}]}")
+    assert !client_msg_json_valid("[\"a\",{\"text\":\"b\",\"click_event\":{\"action\":\"open_file\",\"path\":\"x\"}}]")
+    assert !client_msg_json_valid("{\"translate\":\"%s\",\"with\":[{\"text\":\"b\",\"click_event\":{\"action\":\"custom\",\"id\":\"a:b\"}}]}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"hover_event\":{\"action\":\"show_text\",\"value\":{\"text\":\"b\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}}}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\",\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"name\":{\"text\":\"b\",\"click_event\":{\"action\":\"show_dialog\",\"dialog\":\"a:b\"}}}}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"hover_event\":{\"action\":\"show_item\",\"id\":\"minecraft:diamond\",\"components\":{\"minecraft:custom_name\":{\"text\":\"b\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}}}}")
+
+    // URL, suggest_command, and change_page edge cases.
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"file:///etc/passwd\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"javascript:alert(1)\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"mailto:dev@example.com\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://user@example.com\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://example.com\\\\x\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"http://:80\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://exa mple.com\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a\\nb\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a\\u0000b\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a\\u007fb\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a\\u00a7cb\"}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":0}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":-1}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":1.5}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":1e2}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":2147483648}}")
+    assert !client_msg_json_valid("{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":\"1\"}}")
+
+    // Disallowed server-resolved / object component contents (top-level and nested).
+    assert !client_msg_json_valid("{\"nbt\":\"Items\",\"block\":\"0 0 0\"}")
+    assert !client_msg_json_valid("{\"type\":\"nbt\",\"nbt\":\"Items\",\"entity\":\"@s\"}")
+    assert !client_msg_json_valid("{\"selector\":\"@a\"}")
+    assert !client_msg_json_valid("{\"type\":\"selector\",\"selector\":\"@a\"}")
+    assert !client_msg_json_valid("{\"score\":{\"name\":\"@p\",\"objective\":\"kills\"}}")
+    assert !client_msg_json_valid("{\"type\":\"score\",\"score\":{\"name\":\"@p\",\"objective\":\"kills\"}}")
+    assert !client_msg_json_valid("{\"type\":\"object\",\"object\":\"player\",\"player\":\"Notch\"}")
+    assert !client_msg_json_valid("{\"player\":\"Notch\"}")
+    assert !client_msg_json_valid("{\"sprite\":\"minecraft:block/stone\"}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"extra\":[{\"selector\":\"@e\"}]}")
+    assert !client_msg_json_valid("{\"text\":\"a\",\"hover_event\":{\"action\":\"show_text\",\"value\":{\"nbt\":\"x\",\"storage\":\"a:b\"}}}")
+
+    // Exact depth (16), node (256), and byte (4096) limits.
+    assert client_msg_json_valid(hp_t_nested_array_json(16u64))
+    assert !client_msg_json_valid(hp_t_nested_array_json(17u64))
+    assert !client_msg_json_valid(hp_t_nested_array_json(200u64))
+    // Root array (1) + 255 string elements = 256 nodes.
+    assert client_msg_json_valid(hp_t_flat_array_json(255u64))
+    assert !client_msg_json_valid(hp_t_flat_array_json(256u64))
+    let j4096: str = hp_t_padded_text_json(4096u64)
+    let j4097: str = hp_t_padded_text_json(4097u64)
+    assert j4096.len() == 4096u64 && j4097.len() == 4097u64
+    assert client_msg_json_valid(j4096)
+    assert !client_msg_json_valid(j4097)
+
+    // SimHost parity: accepts valid JSON across all 3 kinds, rejects bad JSON/flags/plain > 1024, honors cap denial.
+    let s = sim_new()
+    defer sim_close(move s)
+    provide { SimHost(s) } {
+        assert Ui.add_client_message(calc, CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+        assert Ui.add_client_message("{\"text\":\"dbg\"}", CLIENT_MSG_DEBUG | MSG_FLAG_JSON)
+        assert Ui.add_client_message(j4096, CLIENT_MSG_ACTIONBAR | MSG_FLAG_JSON)
+        assert !Ui.add_client_message(j4097, CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+        assert !Ui.add_client_message(j4096, CLIENT_MSG_SYSTEM)
+        assert !Ui.add_client_message("{bad", CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+        assert !Ui.add_client_message("{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}", CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+        assert !Ui.add_client_message("{\"text\":\"x\"}", CLIENT_MSG_SYSTEM | MSG_FLAG_TRANSLATABLE)
+        assert !Ui.add_client_message("{\"text\":\"x\"}", CLIENT_MSG_SYSTEM | MSG_FLAG_JSON | MSG_FLAG_TRANSLATABLE)
+        assert !Ui.add_client_message("{\"text\":\"x\"}", CLIENT_MSG_KIND_COUNT | MSG_FLAG_JSON)
+        assert !Ui.add_client_message("{\"text\":\"x\"}", CLIENT_MSG_SYSTEM | 0x20u8)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.local_messages.len() == 3u64
+        assert st.local_messages[0u64].kind == (CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+        assert st.local_messages[0u64].text == calc
+        assert st.local_messages[1u64].kind == (CLIENT_MSG_DEBUG | MSG_FLAG_JSON)
+        assert st.local_messages[2u64].kind == (CLIENT_MSG_ACTIONBAR | MSG_FLAG_JSON)
+        assert st.local_messages[2u64].text.len() == 4096u64
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        assert !Ui.add_client_message(calc, CLIENT_MSG_SYSTEM | MSG_FLAG_JSON)
+    }
+}

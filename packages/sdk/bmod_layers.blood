@@ -4123,12 +4123,15 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return false
         }
-        if kind >= CLIENT_MSG_KIND_COUNT {
+        if !client_msg_kind_valid(kind) {
             VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_ADD_CLIENT_MESSAGE, abi_vtable.SVC_ERR_BAD_ARG)
             return false
         }
         let raw: [u8] = text
-        if raw.len() == 0u64 || raw.len() > CLIENT_MSG_MAX_BYTES {
+        if raw.len() == 0u64 || raw.len() > client_msg_max_bytes(kind) {
+            return false
+        }
+        if (kind & MSG_FLAG_JSON) != 0u8 && !client_msg_json_valid(text) {
             return false
         }
         let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + raw.len())

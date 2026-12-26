@@ -395,12 +395,384 @@ public final class Mc264PillarKPwTest {
         }
     }
 
+    private static String nestedArrayJson(int depth) {
+        return "[".repeat(depth) + "\"x\"" + "]".repeat(depth);
+    }
+
+    private static String flatArrayJson(int elems) {
+        StringBuilder sb = new StringBuilder(elems * 3 + 2);
+        sb.append('[');
+        for (int i = 0; i < elems; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("\"\"");
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static boolean hasDiagCode(com.marrow.hostcore.HostDiagRing diag, String code) {
+        for (var e : diag.snapshot()) {
+            if (code.equals(e.code())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasClientJsonBootstrapDeps() {
+        try {
+            Class.forName("com.mojang.logging.LogUtils");
+            Class.forName("org.slf4j.LoggerFactory");
+            Class.forName("io.netty.handler.codec.DecoderException");
+            Class.forName("org.apache.commons.lang3.StringEscapeUtils");
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static void testClientJsonMessages() {
+        // Depth pre-scan handles extreme nesting without StackOverflowError and ignores brackets in strings.
+        check(Mc264PlayerOps.withinJsonNestingDepth(nestedArrayJson(16), 16), "depth pre-scan allows 16");
+        check(Mc264PlayerOps.withinJsonNestingDepth("[".repeat(17) + "]".repeat(17), 16), "depth pre-scan allows 17 open");
+        check(!Mc264PlayerOps.withinJsonNestingDepth("[".repeat(18) + "]".repeat(18), 16), "depth pre-scan rejects 18 open");
+        check(!Mc264PlayerOps.withinJsonNestingDepth("[".repeat(2048) + "]".repeat(2048), 16), "depth pre-scan rejects 2048");
+        check(Mc264PlayerOps.withinJsonNestingDepth("{\"text\":\"\\\"\\\\\\\\" + "[".repeat(64) + "\"}", 16),
+            "depth pre-scan ignores brackets inside escaped strings");
+        check(!Mc264PlayerOps.withinJsonNestingDepth(null, 16), "depth pre-scan rejects null");
+
+        // Server path still rejects ALL click_event/clickEvent and enforces depth/node bounds.
+        String calc = "{\"text\":\"42\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"42\"}}";
+        check(!Mc264PlayerOps.isSafeJsonComponent(net.minecraft.util.StrictJsonParser.parse(calc), 0),
+            "server rejects copy_to_clipboard");
+        check(!Mc264PlayerOps.isSafeJsonComponent(
+            net.minecraft.util.StrictJsonParser.parse("{\"text\":\"42\",\"clickEvent\":{\"action\":\"copy_to_clipboard\",\"value\":\"42\"}}"), 0),
+            "server rejects legacy clickEvent");
+        check(Mc264PlayerOps.isSafeJsonComponent(
+            net.minecraft.util.StrictJsonParser.parse("{\"text\":\"ok\",\"color\":\"green\"}"), 0),
+            "server allows plain styled component");
+        check(Mc264PlayerOps.isSafeJsonComponent(net.minecraft.util.StrictJsonParser.parse(nestedArrayJson(16)), 0),
+            "server allows depth 16");
+        check(!Mc264PlayerOps.isSafeJsonComponent(net.minecraft.util.StrictJsonParser.parse(nestedArrayJson(17)), 0),
+            "server rejects depth 17");
+        check(Mc264PlayerOps.isSafeJsonComponent(net.minecraft.util.StrictJsonParser.parse(flatArrayJson(255)), 0),
+            "server allows 256 nodes");
+        check(!Mc264PlayerOps.isSafeJsonComponent(net.minecraft.util.StrictJsonParser.parse(flatArrayJson(256)), 0),
+            "server rejects 257 nodes");
+
+        // Client pre-codec JSON validator (runs on compile-only CP in CI).
+        String[] allowed = {
+            calc,
+            "\"hello\"",
+            "[\"a\",{\"text\":\"b\"}]",
+            "{\"type\":\"translatable\",\"translate\":\"calc.res\",\"fallback\":\"= %s\",\"with\":[\"x\",1,true,{\"text\":\"y\"}]}",
+            "{\"translate\":\"k\",\"with\":[]}",
+            "{\"type\":\"keybind\",\"keybind\":\"key.jump\"}",
+            "{\"text\":\"s\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/calc 2+2\"}}",
+            "{\"text\":\"p\",\"click_event\":{\"action\":\"change_page\",\"page\":1}}",
+            "{\"text\":\"p\",\"click_event\":{\"action\":\"change_page\",\"page\":2147483647}}",
+            "{\"text\":\"u\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://marrowmc.com/docs\"}}",
+            "{\"text\":\"u\",\"click_event\":{\"action\":\"open_url\",\"url\":\"http://example.com:8080/a?b=1#c\"}}",
+            "{\"text\":\"h\",\"hover_event\":{\"action\":\"show_text\",\"value\":{\"text\":\"tip\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"1\"}}}}",
+            "{\"text\":\"e\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\",\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"name\":\"Pig\"}}",
+            "{\"text\":\"e\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\",\"uuid\":[0,0,0,1]}}",
+            "{\"text\":\"i\",\"hover_event\":{\"action\":\"show_item\",\"id\":\"minecraft:diamond\",\"count\":2,\"components\":{\"minecraft:custom_data\":{\"score\":1}}}}",
+            nestedArrayJson(16),
+            flatArrayJson(255),
+        };
+        for (String ok : allowed) {
+            check(Mc264PlayerOps.isSafeClientJsonComponent(net.minecraft.util.StrictJsonParser.parse(ok)),
+                "client JSON allowed: " + ok);
+        }
+
+        String[] rejected = {
+            "null",
+            "42",
+            "true",
+            "[]",
+            "{}",
+            "{\"color\":\"red\"}",
+            "{\"text\":42}",
+            "{\"text\":\"a\",\"extra\":[]}",
+            "{\"type\":\"text\",\"translate\":\"k\"}",
+            "{\"translate\":\"k\",\"with\":[null]}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_file\",\"path\":\"/etc/passwd\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op evil\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"show_dialog\",\"dialog\":\"minecraft:notice\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"custom\",\"id\":\"minecraft:test\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"1\",\"extra\":\"2\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"value\":\"/hi\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a\\nb\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a\\u00a7cb\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":0}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":-1}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":1.5}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":1e2}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"change_page\",\"page\":2147483648}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"file:///etc/passwd\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"javascript:alert(1)\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"mailto:dev@example.com\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://user@example.com\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://example.com\\\\x\"}}",
+            "{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"http://:80\"}}",
+            "{\"text\":\"x\",\"clickEvent\":{\"action\":\"copy_to_clipboard\",\"value\":\"1\"}}",
+            "{\"text\":\"x\",\"hoverEvent\":{\"action\":\"show_text\",\"value\":\"hi\"}}",
+            "{\"text\":\"x\",\"hover_event\":{\"action\":\"show_text\",\"contents\":\"hi\"}}",
+            "{\"text\":\"x\",\"\\u0063lick_event\":{\"action\":\"\\u0072un_command\",\"command\":\"/op\"}}",
+            "{\"text\":\"a\",\"extra\":[{\"text\":\"b\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}]}",
+            "[\"a\",{\"text\":\"b\",\"click_event\":{\"action\":\"open_file\",\"path\":\"x\"}}]",
+            "{\"translate\":\"%s\",\"with\":[{\"text\":\"b\",\"click_event\":{\"action\":\"custom\",\"id\":\"a:b\"}}]}",
+            "{\"text\":\"a\",\"hover_event\":{\"action\":\"show_text\",\"value\":{\"text\":\"b\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}}}",
+            "{\"text\":\"a\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\",\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"name\":{\"text\":\"b\",\"click_event\":{\"action\":\"show_dialog\",\"dialog\":\"a:b\"}}}}",
+            "{\"text\":\"a\",\"hover_event\":{\"action\":\"show_item\",\"id\":\"minecraft:diamond\",\"components\":{\"minecraft:custom_name\":{\"text\":\"b\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}}}}",
+            "{\"nbt\":\"Items\",\"block\":\"0 0 0\"}",
+            "{\"selector\":\"@a\"}",
+            "{\"score\":{\"name\":\"@p\",\"objective\":\"kills\"}}",
+            "{\"type\":\"object\",\"object\":\"player\",\"player\":\"Notch\"}",
+            "{\"player\":\"Notch\"}",
+            "{\"sprite\":\"minecraft:block/stone\"}",
+            "{\"text\":\"a\",\"extra\":[{\"selector\":\"@e\"}]}",
+            nestedArrayJson(17),
+            flatArrayJson(256),
+        };
+        for (String bad : rejected) {
+            check(!Mc264PlayerOps.isSafeClientJsonComponent(net.minecraft.util.StrictJsonParser.parse(bad)),
+                "client JSON rejected: " + bad);
+        }
+
+        // handleLocalClientMessage flag/length guards with mc == null.
+        int localPlain = com.marrow.hostcore.HostAbi.CHAT_FLAG_LOCAL;
+        int localJson = localPlain | HudPhaseCodec.CHAT_FLAG_LOCAL_JSON;
+        byte[] sample = calc.getBytes(StandardCharsets.UTF_8);
+        var diag0 = new com.marrow.hostcore.HostDiagRing(16, 0L);
+        check(!Mc264HudPhases.handleLocalClientMessage(null, 0, sample, 0, sample.length, diag0),
+            "flags=0 not handled as local");
+        check(!Mc264HudPhases.handleLocalClientMessage(null, HudPhaseCodec.CHAT_FLAG_LOCAL_JSON, sample, 0, sample.length, diag0),
+            "JSON bit without CHAT_FLAG_LOCAL not handled as local");
+        check(Mc264HudPhases.handleLocalClientMessage(null, localJson, new byte[4096], 0, 4096, diag0),
+            "local JSON 4096 B consumed");
+        check(diag0.size() == 0, "local JSON 4096 B emits no CMD_LOCAL_MSG_BAD");
+
+        var diagOverJson = new com.marrow.hostcore.HostDiagRing(16, 0L);
+        check(Mc264HudPhases.handleLocalClientMessage(null, localJson, new byte[4097], 0, 4097, diagOverJson),
+            "local JSON 4097 B consumed");
+        check(hasDiagCode(diagOverJson, "CMD_LOCAL_MSG_BAD"), "local JSON 4097 B warns CMD_LOCAL_MSG_BAD");
+
+        var diagOverPlain = new com.marrow.hostcore.HostDiagRing(16, 0L);
+        check(Mc264HudPhases.handleLocalClientMessage(null, localPlain, new byte[1025], 0, 1025, diagOverPlain),
+            "local plain 1025 B consumed");
+        check(hasDiagCode(diagOverPlain, "CMD_LOCAL_MSG_BAD"), "local plain 1025 B warns CMD_LOCAL_MSG_BAD");
+
+        var diagBadFlag = new com.marrow.hostcore.HostDiagRing(16, 0L);
+        check(Mc264HudPhases.handleLocalClientMessage(null, localPlain | 0x80, sample, 0, sample.length, diagBadFlag),
+            "local 0x80 consumed");
+        check(hasDiagCode(diagBadFlag, "CMD_LOCAL_MSG_BAD"), "local 0x80 warns CMD_LOCAL_MSG_BAD");
+
+        // Bytecode contract: shared StrictJsonParser + ComponentSerialization.CODEC, never resolves contents.
+        check(methodReferences("com/marrow/mc264/Mc264HudPhases.class", "handleLocalClientMessage",
+            "maxLocalChatBytes", "isLocalChatJson", "parseClientJsonComponent"),
+            "handleLocalClientMessage routes JSON via parseClientJsonComponent");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "parseJsonComponent",
+            "withinJsonNestingDepth", "parse", "isSafeClientJsonComponent", "isSafeJsonComponent",
+            "CODEC", "isSafeClientComponent"),
+            "parseJsonComponent enforces pre-scan, strict parse, codec, and post-codec check");
+        check(!methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "parseJsonComponent", "resolve"),
+            "parseJsonComponent never calls ComponentContents.resolve");
+        check(!methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "parseJsonComponent", "updateForEntity"),
+            "parseJsonComponent never calls ComponentUtils.updateForEntity");
+        check(!methodReferences("com/marrow/mc264/Mc264HudPhases.class", "handleLocalClientMessage", "updateForEntity"),
+            "handleLocalClientMessage never calls ComponentUtils.updateForEntity");
+    }
+
+    /** Isolated so compile-only MARROW_MC264_CP never initializes ComponentSerialization or Bootstrap. */
+    private static final class ClientJsonBootstrapChecks {
+        private ClientJsonBootstrapChecks() {}
+
+        static void run() {
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+            var regs = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+            var regOps = regs.createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE);
+            var plainOps = com.mojang.serialization.JsonOps.INSTANCE;
+
+            // Guard against new ClickEvent.Action variants landing in future MC releases.
+            check(net.minecraft.network.chat.ClickEvent.Action.values().length == 8,
+                "26.4.1 ClickEvent.Action has 8 variants");
+
+            // Exact issue #1073 example on both plain JsonOps and RegistryOps.
+            String calc = "{\"text\":\"42\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"42\"}}";
+            for (var ops : java.util.List.of(plainOps, regOps)) {
+                Component c = Mc264PlayerOps.parseClientJsonComponent(ops, calc, null);
+                check(c != null && "42".equals(c.getString()), "calc example parses to 42");
+                check(c != null && c.getStyle().getClickEvent() instanceof net.minecraft.network.chat.ClickEvent.CopyToClipboard cp
+                    && "42".equals(cp.value()), "calc example carries CopyToClipboard(42)");
+            }
+
+            // Other allowlisted click_event variants.
+            Component sug = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"s\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/calc 2+2\"}}", null);
+            check(sug != null && sug.getStyle().getClickEvent() instanceof net.minecraft.network.chat.ClickEvent.SuggestCommand sc
+                && "/calc 2+2".equals(sc.command()), "suggest_command parses");
+
+            Component pg = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"p\",\"click_event\":{\"action\":\"change_page\",\"page\":3}}", null);
+            check(pg != null && pg.getStyle().getClickEvent() instanceof net.minecraft.network.chat.ClickEvent.ChangePage cp
+                && cp.page() == 3, "change_page parses");
+
+            Component url = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"docs\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://marrowmc.com/docs\"}}", null);
+            check(url != null && url.getStyle().getClickEvent() instanceof net.minecraft.network.chat.ClickEvent.OpenUrl ou
+                && "https://marrowmc.com/docs".equals(ou.uri().toString()), "https open_url parses");
+
+            Component httpUrl = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"docs\",\"click_event\":{\"action\":\"open_url\",\"url\":\"http://example.com:8080/x\"}}", null);
+            check(httpUrl != null && httpUrl.getStyle().getClickEvent() instanceof net.minecraft.network.chat.ClickEvent.OpenUrl,
+                "http open_url parses");
+
+            // Hover events, styling, translatable, keybind, extra, array, and string forms.
+            Component rich = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"2+2 = \",\"color\":\"#55FF55\",\"shadow_color\":-16777216,\"extra\":["
+                    + "{\"text\":\"4\",\"bold\":true,\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"4\"},"
+                    + "\"hover_event\":{\"action\":\"show_text\",\"value\":\"Click to copy\"}}]}", null);
+            check(rich != null && "2+2 = 4".equals(rich.getString()), "rich extra+hover parses");
+            check(rich != null && rich.getSiblings().size() == 1
+                && rich.getSiblings().get(0).getStyle().getHoverEvent() instanceof net.minecraft.network.chat.HoverEvent.ShowText,
+                "show_text preserved");
+
+            Component tr = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"translate\":\"calc.missing\",\"fallback\":\"ans=%s\",\"with\":[42]}", null);
+            check(tr != null && "ans=42".equals(tr.getString()), "translatable fallback+with parses");
+
+            Component kb = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"keybind\":\"key.jump\"}", null);
+            check(kb != null && kb.getContents() instanceof net.minecraft.network.chat.contents.KeybindContents,
+                "keybind parses");
+
+            Component showEnt = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"pig\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:pig\","
+                    + "\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"name\":\"Pig\"}}", null);
+            check(showEnt != null && showEnt.getStyle().getHoverEvent() instanceof net.minecraft.network.chat.HoverEvent.ShowEntity,
+                "show_entity parses");
+
+            Component showItem = Mc264PlayerOps.parseClientJsonComponent(regOps,
+                "{\"text\":\"gem\",\"hover_event\":{\"action\":\"show_item\",\"id\":\"minecraft:diamond\",\"count\":2}}", null);
+            check(showItem != null && showItem.getStyle().getHoverEvent() instanceof net.minecraft.network.chat.HoverEvent.ShowItem,
+                "show_item parses");
+
+            // Strict JSON & codec rejections (with diagnostics).
+            String[] badInputs = {
+                "",
+                "{text:\"42\"}",
+                "{'text':'42'}",
+                "{\"text\":\"42\",}",
+                "{\"text\":\"42\"} /*comment*/",
+                "null",
+                "null garbage",
+                "{\"text\":\"x\",\"color\":\"not_a_color\"}",
+                "{\"text\":\"x\",\"font\":\"BAD FONT!\"}",
+                "{\"text\":\"x\",\"hover_event\":{\"action\":\"show_item\",\"id\":\"minecraft:does_not_exist\"}}",
+                "{\"text\":\"x\",\"hover_event\":{\"action\":\"show_entity\",\"id\":\"minecraft:does_not_exist\",\"uuid\":\"00000000-0000-0000-0000-000000000001\"}}",
+            };
+            for (String bad : badInputs) {
+                var d = new com.marrow.hostcore.HostDiagRing(8, 0L);
+                check(Mc264PlayerOps.parseClientJsonComponent(regOps, bad, d) == null, "parse rejects bad: " + bad);
+                check(hasDiagCode(d, "CMD_LOCAL_MSG_JSON_BAD"), "bad emits CMD_LOCAL_MSG_JSON_BAD: " + bad);
+            }
+
+            String[] deniedInputs = {
+                "{\"text\":\"x\",\"click_event\":{\"action\":\"open_file\",\"path\":\"/etc/passwd\"}}",
+                "{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op evil\"}}",
+                "{\"text\":\"x\",\"click_event\":{\"action\":\"show_dialog\",\"dialog\":\"minecraft:notice\"}}",
+                "{\"text\":\"x\",\"click_event\":{\"action\":\"custom\",\"id\":\"minecraft:test\"}}",
+                "{\"text\":\"x\",\"extra\":[{\"text\":\"y\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}]}",
+                "{\"text\":\"x\",\"hover_event\":{\"action\":\"show_text\",\"value\":{\"text\":\"y\",\"click_event\":{\"action\":\"open_file\",\"path\":\"x\"}}}}",
+                "{\"nbt\":\"Items\",\"block\":\"0 0 0\"}",
+                "{\"selector\":\"@a\"}",
+                "{\"score\":{\"name\":\"@p\",\"objective\":\"kills\"}}",
+                "{\"sprite\":\"minecraft:block/stone\"}",
+                "{\"player\":\"Notch\"}",
+                "[".repeat(2048) + "]".repeat(2048),
+            };
+            for (String denied : deniedInputs) {
+                var d = new com.marrow.hostcore.HostDiagRing(8, 0L);
+                check(Mc264PlayerOps.parseClientJsonComponent(regOps, denied, d) == null, "parse rejects denied");
+                check(hasDiagCode(d, "CMD_LOCAL_MSG_JSON_REJECTED"), "denied emits CMD_LOCAL_MSG_JSON_REJECTED");
+            }
+
+            // Server path via shared parseJsonComponent still rejects copy_to_clipboard, allows styled text.
+            check(Mc264PlayerOps.parseJsonComponent(regOps, calc, false, null, "R", "B") == null,
+                "server parseJsonComponent rejects copy_to_clipboard");
+            Component srvOk = Mc264PlayerOps.parseJsonComponent(regOps, "{\"text\":\"hello\",\"color\":\"green\"}", false, null, "R", "B");
+            check(srvOk != null && "hello".equals(srvOk.getString()), "server parseJsonComponent allows styled text");
+
+            // Direct post-codec isSafeClientComponent defense-in-depth checks.
+            check(Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("ok").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.CopyToClipboard("42")))),
+                "post-codec allows CopyToClipboard");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.OpenFile("/etc/passwd")))),
+                "post-codec rejects OpenFile");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.RunCommand("/op")))),
+                "post-codec rejects RunCommand");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.ShowDialog(null)))),
+                "post-codec rejects ShowDialog");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.Custom(
+                    net.minecraft.resources.Identifier.withDefaultNamespace("test"), java.util.Optional.empty())))),
+                "post-codec rejects Custom");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.OpenUrl(
+                    java.net.URI.create("file:///etc/passwd"))))),
+                "post-codec rejects file: OpenUrl");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.OpenUrl(
+                    java.net.URI.create("https://user@example.com"))))),
+                "post-codec rejects userinfo OpenUrl");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.ChangePage(0)))),
+                "post-codec rejects ChangePage(0)");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("x").withStyle(Style.EMPTY.withHoverEvent(new net.minecraft.network.chat.HoverEvent.ShowText(
+                    Component.literal("y").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.RunCommand("/op"))))))),
+                "post-codec rejects RunCommand inside ShowText");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.translatable("%s",
+                    Component.literal("y").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.OpenFile("x"))))),
+                "post-codec rejects OpenFile inside TranslatableContents arg");
+            check(!Mc264PlayerOps.isSafeClientComponent(
+                Component.literal("a").append(
+                    Component.literal("b").withStyle(Style.EMPTY.withClickEvent(new net.minecraft.network.chat.ClickEvent.Custom(
+                        net.minecraft.resources.Identifier.withDefaultNamespace("q"), java.util.Optional.empty()))))),
+                "post-codec rejects Custom inside sibling");
+
+            for (String raw : new String[] {
+                "{\"score\":{\"name\":\"Steve\",\"objective\":\"kills\"}}",
+                "{\"selector\":\"@a\"}",
+                "{\"nbt\":\"Items\",\"block\":\"0 0 0\"}",
+                "{\"sprite\":\"minecraft:block/stone\"}",
+            }) {
+                Component decoded = net.minecraft.network.chat.ComponentSerialization.CODEC
+                    .parse(regOps, net.minecraft.util.StrictJsonParser.parse(raw)).getOrThrow();
+                check(!Mc264PlayerOps.isSafeClientComponent(decoded), "post-codec rejects content: " + raw);
+            }
+        }
+    }
+
     public static void main(String[] args) {
         testPlayerTeamCodecAndFormatting();
         testCameraMatricesAndEffects();
         testMouseKeybindAndVisualFlags();
         testPlayerOpenMenuTracker();
         testPlayerSetGameMode();
-        System.out.println("[Mc264PillarKPwTest] PASS (" + checks + " checks)");
+        testClientJsonMessages();
+        boolean ranBoot = false;
+        if (hasClientJsonBootstrapDeps()) {
+            ClientJsonBootstrapChecks.run();
+            ranBoot = true;
+        }
+        System.out.println("[Mc264PillarKPwTest] PASS (" + checks + " checks, clientJsonBootstrap=" + ranBoot + ")");
     }
 }
