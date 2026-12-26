@@ -1,11 +1,13 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ClientVfxCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -122,6 +124,33 @@ public final class Mc264BlockOpsClient {
             );
         }
         return defer;
+    }
+
+    /**
+     * Records {@code CLIENT_BLK_EV_PLACE_LOCAL} after the local player's {@code BlockItem.place}
+     * prediction ran {@code Block.setPlacedBy}. Reads the state back from the {@code ClientLevel},
+     * so slab merges, waterlogging, and item block-state components are included.
+     */
+    static void onClientBlockPlaced(Level level, BlockPos pos, LivingEntity placer) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || pos == null || !(placer instanceof LocalPlayer player)
+            || player != mc.player || level != mc.level) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null || !ad.runtime().isWorldReadActive()) {
+            return;
+        }
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) {
+            return;
+        }
+        int flags = (player.getAbilities().instabuild ? ClientVfxCodec.CLIENT_BLK_FLAG_CREATIVE : 0)
+            | (player.isShiftKeyDown() ? ClientVfxCodec.CLIENT_BLK_FLAG_SNEAKING : 0);
+        Mc264BiomeClimate.pushBlockEvent(
+            Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
+            Block.getId(state), ClientVfxCodec.CLIENT_BLK_EV_PLACE_LOCAL, 255, flags
+        );
     }
 
     /**

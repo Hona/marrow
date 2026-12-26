@@ -245,6 +245,7 @@ public final class ClientVfxCodec {
     public static final int CLIENT_BLK_EV_ATTACK_START = 1;
     public static final int CLIENT_BLK_EV_LEAF_DECAY = 2;
     public static final int CLIENT_BLK_EV_DESTROY_LOCAL = 3;
+    public static final int CLIENT_BLK_EV_PLACE_LOCAL = 4;
 
     public static final int CLIENT_BLK_FLAG_CREATIVE = 1 << 0;
     public static final int CLIENT_BLK_FLAG_SNEAKING = 1 << 1;
