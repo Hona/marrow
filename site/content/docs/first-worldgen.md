@@ -6,8 +6,8 @@ description: Generate an Emberite ore vein and biome height curve using Xoroshir
 > [!IMPORTANT] Status
 > Targets Minecraft 26.4.1 (JDK 25, SDK v3).
 
-> [!WARNING] Staged worldgen hooks are SimHost-only on 26.4.1
-> The live `26.4.1` host dispatches `.ChunkGen` once per newly generated chunk and exposes the server world seed through `marrow.Core.rng_seed()`. The staged worker hooks (`.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, and `.ChunkDecorate`) still run in `SimHost` only, so `marrow fuse` and `marrow check` emit a non-fatal warning when a mod declares them for `26.4.1`.
+> [!WARNING] Noise, surface, and carve hooks are SimHost-only on 26.4.1
+> The live `26.4.1` host dispatches `.ChunkGen` once per newly generated chunk and exposes the server world seed through `marrow.Core.rng_seed()`. `.ChunkDecorate` is dispatched too, usually on a worldgen worker thread, twice per chunk: before and after vanilla decoration (`marrow.chunk_gen_stage` returns `CHUNK_STAGE_RAW_GEN` or `CHUNK_STAGE_TOP_LAYER`). The staged hooks `.ChunkNoise`, `.ChunkSurface`, and `.ChunkCarve` still run in `SimHost` only, so `marrow fuse` and `marrow check` emit a non-fatal warning when a mod declares them for `26.4.1`.
 
 **Goal:** Add the **Emberite** ore vein and a rolling **Cinder Flats** biome height curve using `marrow/noise`. Every generator in `marrow/noise` is strictly deterministic and iterative (zero recursion), so the same seed produces the exact same blocks bit-for-bit on Windows, macOS, and Linux.
 
