@@ -274,7 +274,7 @@ test "MBLB survives multi-pack merge_content_packs_strict and keep_first alongsi
 
 test "MBLB BLOCK_BASE_FALLING round-trip, optional dust color, validation, and merge" {
     assert BLOCK_BASE_FALLING == 19u8
-    assert BLOCK_BASE_MAX == 19u8
+    assert BLOCK_BASE_MAX == 21u8
     assert BLOCK_BASE_FALLING_DUST_COLOR_SET == 0x01u8
     assert BLOCK_BASE_DUST_COLOR_MAX == 0x00FF_FFFFu32
     assert !block_base_uses_of(BLOCK_BASE_FALLING)
@@ -480,4 +480,85 @@ test "MBLB BLOCK_BASE_FALLING round-trip, optional dust color, validation, and m
         return
     }
     assert find_block_base_by_hash(kf.view_of(), id_hash("other", "grit")) is .Some(e) && e.dust_color_rgb() == .Some(0x807C7Bu32)
+}
+
+test "MBLB BLOCK_BASE_CHEST and BLOCK_BASE_SHULKER_BOX round-trip, validation, and merge" {
+    assert BLOCK_BASE_CHEST == 20u8
+    assert BLOCK_BASE_SHULKER_BOX == 21u8
+    assert BLOCK_BASE_MAX == 21u8
+    assert BLOCK_BASE_CHEST_DOUBLE == 0x01u8
+    assert !block_base_uses_of(BLOCK_BASE_CHEST) && !block_base_refs_block(BLOCK_BASE_CHEST)
+    assert !block_base_uses_of(BLOCK_BASE_SHULKER_BOX) && !block_base_refs_block(BLOCK_BASE_SHULKER_BOX)
+    assert block_base_param_valid(BLOCK_BASE_CHEST, 0u8, 0u8)
+    assert block_base_param_valid(BLOCK_BASE_CHEST, BLOCK_BASE_CHEST_DOUBLE, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_CHEST, 2u8, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_CHEST, BLOCK_BASE_SIGN_COLOR_SET, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_CHEST, 0u8, 1u8)
+    assert !block_base_param_valid(BLOCK_BASE_CHEST, BLOCK_BASE_CHEST_DOUBLE, 1u8)
+    assert block_base_param_valid(BLOCK_BASE_SHULKER_BOX, 0u8, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_SHULKER_BOX, 1u8, 0u8)
+    assert !block_base_param_valid(BLOCK_BASE_SHULKER_BOX, 0u8, 1u8)
+
+    assert !BlockBase.chest().is_double_chest()
+    assert BlockBase.double_chest().is_double_chest()
+    assert (BlockBase.Chest { double: true }).is_double_chest()
+    assert !(BlockBase.Chest { double: false }).is_double_chest()
+    assert !BlockBase.shulker_box().is_double_chest()
+    assert !BlockBase.falling_colored(0x112233u32).is_double_chest()
+
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_block_with_base("ex", "iron_chest", bb_plain_def(), BlockBase.chest())
+    b.add_block_spec("ex", "oak_var_chest", bb_plain_def().with_base(BlockBase.double_chest()).sound(.Wood))
+    b.add_block_spec("ex", "iron_shulker", bb_plain_def().with_base(BlockBase.shulker_box()).without_default_tags())
+    let .Ok(raw) = b.finish_checked() else {
+        assert false
+        return
+    }
+    let sl: [u8] = raw.view_of()
+    let .Some(ic) = find_block_base_by_hash(sl, id_hash("ex", "iron_chest")) else { assert false; return }
+    assert ic.kind == BLOCK_BASE_CHEST && ic.param == 0u8 && !ic.is_double_chest() && !ic.no_default_tags()
+    assert ic.dust_color_rgb().is_none() && ic.default_text_color().is_none() && ic.of_off == 0u32 && ic.of_len == 0u32
+    let .Some(dc) = find_block_base_by_hash(sl, id_hash("ex", "oak_var_chest")) else { assert false; return }
+    assert dc.kind == BLOCK_BASE_CHEST && dc.param == BLOCK_BASE_CHEST_DOUBLE && dc.is_double_chest()
+    assert dc.dust_color_rgb().is_none() && dc.default_text_color().is_none()
+    let .Some(sb) = find_block_base_by_hash(sl, id_hash("ex", "iron_shulker")) else { assert false; return }
+    assert sb.kind == BLOCK_BASE_SHULKER_BOX && sb.param == 0u8 && !sb.is_double_chest() && sb.no_default_tags()
+
+    // Reject `of` string, non-zero state_bits, and malformed wire param/rsv_hi/of_off.
+    let b_of: ContentPackBuilder = ContentPackBuilder.new()
+    b_of.add_block("ex", "bad", bb_plain_def())
+    assert b_of.set_block_base_raw("ex", "bad", BLOCK_BASE_CHEST, 0u8, "minecraft:chest")
+    assert b_of.finish_checked() is .Err(.InvalidBlockBase)
+
+    let b_sof: ContentPackBuilder = ContentPackBuilder.new()
+    b_sof.add_block("ex", "bad", bb_plain_def())
+    assert b_sof.set_block_base_raw("ex", "bad", BLOCK_BASE_SHULKER_BOX, 0u8, "minecraft:shulker_box")
+    assert b_sof.finish_checked() is .Err(.InvalidBlockBase)
+
+    let d_sb: BlockDef = bb_plain_def()
+    d_sb.state_bits = STATE_FACING
+    let b_sb: ContentPackBuilder = ContentPackBuilder.new()
+    b_sb.add_block_with_base("ex", "bad", d_sb, BlockBase.chest())
+    assert b_sb.finish_checked() is .Err(.InvalidBlockBase)
+
+    let mblb_off: u64 = wire.get_u32_le(sl, CONTENT_HEADER_BYTES + TBL_FLUID * 16u64 + 12u64).to_u64()
+    let rec0: u64 = mblb_off + BLOCK_BASE_HEADER_BYTES
+    let bad_p: Vec<u8> = raw.clone()
+    bad_p[rec0 + 6u64] = 2u8
+    assert ContentPackView.open_fast(bad_p.view_of()) is .Err(.InvalidBlockBase)
+    let bad_off: Vec<u8> = raw.clone()
+    bad_off[rec0 + 8u64] = 1u8
+    assert ContentPackView.open_fast(bad_off.view_of()) is .Err(.InvalidBlockBase)
+
+    // Merge preserves single/double chest param and shulker box kind.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_block_with_base("other", "gold_chest", bb_plain_def(), .Chest { double: true })
+    let .Ok(raw2) = b2.finish_checked() else { assert false; return }
+    let m_in: [Vec<u8>; 2] = [raw, raw2]
+    let .Ok(merged) = merge_content_packs_strict(m_in) else { assert false; return }
+    let msl: [u8] = merged.view_of()
+    assert find_block_base_by_hash(msl, id_hash("ex", "iron_chest")) is .Some(e) && e.kind == BLOCK_BASE_CHEST && !e.is_double_chest()
+    assert find_block_base_by_hash(msl, id_hash("ex", "oak_var_chest")) is .Some(e) && e.kind == BLOCK_BASE_CHEST && e.is_double_chest()
+    assert find_block_base_by_hash(msl, id_hash("ex", "iron_shulker")) is .Some(e) && e.kind == BLOCK_BASE_SHULKER_BOX && e.no_default_tags()
+    assert find_block_base_by_hash(msl, id_hash("other", "gold_chest")) is .Some(e) && e.kind == BLOCK_BASE_CHEST && e.is_double_chest()
 }

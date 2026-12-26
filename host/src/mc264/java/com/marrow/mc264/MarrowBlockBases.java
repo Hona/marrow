@@ -81,6 +81,28 @@ public final class MarrowBlockBases {
     /** Marker implemented by Marrow standing and wall skulls for {@code BlockEntityTypes.SKULL.isValid}. */
     public interface MarrowSkullRef extends MarrowBlockRef {}
 
+    /** Common marker for Marrow container block bases supporting {@code container_publish_slot} and {@code comparator_set}. */
+    public interface MarrowContainerBaseRef extends MarrowBlockRef {
+        /** Returns {@code true} when {@code WorldWrite.comparator_set} overrides vanilla comparator output. */
+        boolean hasDynamicAnalogOutput();
+        /** Enables {@code WorldWrite.comparator_set} override for this block. */
+        void markDynamicAnalogOutput();
+    }
+
+    /** Marker implemented by Marrow chests for {@code BlockEntityTypes.CHEST.isValid} and {@code Mc264ChestsClient}. */
+    public interface MarrowChestRef extends MarrowContainerBaseRef {
+        /** Block identifier resolved through {@code Sheets.CHEST_MAPPER} ({@code entity/chest/<path>[_left|_right]}). */
+        net.minecraft.resources.Identifier chestTextureId();
+        /** Returns {@code true} when this chest joins into a double chest with the exact same {@link Block}. */
+        boolean allowsDouble();
+    }
+
+    /** Marker implemented by Marrow shulker boxes for {@code BlockEntityTypes.SHULKER_BOX.isValid} and {@code Mc264ChestsClient}. */
+    public interface MarrowShulkerBoxRef extends MarrowContainerBaseRef {
+        /** Block identifier resolved through {@code Sheets.SHULKER_MAPPER} ({@code entity/shulker/<path>}). */
+        net.minecraft.resources.Identifier shulkerTextureId();
+    }
+
     /** Internal post-construction hook implemented by every vanilla-base subclass in this file. */
     private interface EntityInsideTarget {
         void configureEntityInside(long blockHash, boolean enabled);
@@ -138,6 +160,14 @@ public final class MarrowBlockBases {
                     .pushReaction(PushReaction.POPPED);
             case McntDefs.BLOCK_BASE_FLOWER_POT ->
                 props.noOcclusion().pushReaction(PushReaction.POPPED);
+            case McntDefs.BLOCK_BASE_CHEST ->
+                props.noOcclusion();
+            case McntDefs.BLOCK_BASE_SHULKER_BOX ->
+                props.forceSolidOn().dynamicShape().noOcclusion()
+                    .isSuffocating((st, lvl, pos) ->
+                        !(lvl.getBlockEntity(pos) instanceof net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity sbe)
+                            || sbe.isClosed())
+                    .pushReaction(PushReaction.POPPED);
             default -> {}
         }
     }
@@ -381,6 +411,21 @@ public final class MarrowBlockBases {
             }
             case McntDefs.BLOCK_BASE_FALLING ->
                 new MarrowFallingBlock(defId, bd.base().dustColorRgb(), props, runtime);
+            case McntDefs.BLOCK_BASE_CHEST ->
+                new MarrowChestBlock(
+                    defId,
+                    net.minecraft.resources.Identifier.parse(bd.id()),
+                    bd.base().isDoubleChest(),
+                    (bd.flags() & McntDefs.BLK_HAS_COMPARATOR) != 0,
+                    props,
+                    runtime);
+            case McntDefs.BLOCK_BASE_SHULKER_BOX ->
+                new MarrowShulkerBoxBlock(
+                    defId,
+                    net.minecraft.resources.Identifier.parse(bd.id()),
+                    (bd.flags() & McntDefs.BLK_HAS_COMPARATOR) != 0,
+                    props,
+                    runtime);
             default -> throw new IllegalArgumentException("Unsupported MBLB block base kind " + kind + " for '" + bd.id() + "'");
         };
         ((EntityInsideTarget) block).configureEntityInside(blockHash, entityInsideEvent);
@@ -571,6 +616,262 @@ public final class MarrowBlockBases {
         if (v == Mc264CollisionPolicy.Verdict.SOLID_INSET) return Mc264CollisionPolicy.insetShape();
         if (v == Mc264CollisionPolicy.Verdict.SOLID) return base.isEmpty() ? Shapes.block() : base;
         return base;
+    }
+
+    private static void clearContainerBaseState(HostCoreRuntime runtime, Block self, ServerLevel level, BlockPos pos) {
+        if (level == null || pos == null) {
+            return;
+        }
+        if (runtime != null) {
+            int dim = Mc264Adapter.dimensionId(level);
+            if (runtime.setEmittedComparator(dim, pos.getX(), pos.getY(), pos.getZ(), 0) != 0) {
+                level.updateNeighbourForOutputSignal(pos, self);
+            }
+        }
+        Mc264Adapter.onMarrowBlockRemoved(level, pos);
+    }
+
+    static final class MarrowChestBlock extends net.minecraft.world.level.block.ChestBlock
+            implements MarrowChestRef, net.minecraft.world.WorldlyContainerHolder, EntityInsideTarget {
+        private final int defId;
+        private final net.minecraft.resources.Identifier textureId;
+        private final boolean allowDouble;
+        private final HostCoreRuntime runtime;
+        private volatile boolean dynamicAnalogOutput;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
+
+        MarrowChestBlock(
+            int defId,
+            net.minecraft.resources.Identifier textureId,
+            boolean allowDouble,
+            boolean hasComparator,
+            BlockBehaviour.Properties props,
+            HostCoreRuntime runtime
+        ) {
+            super(
+                () -> net.minecraft.world.level.block.entity.BlockEntityTypes.CHEST,
+                net.minecraft.sounds.SoundEvents.CHEST_OPEN,
+                net.minecraft.sounds.SoundEvents.CHEST_CLOSE,
+                props
+            );
+            this.defId = defId;
+            this.textureId = textureId;
+            this.allowDouble = allowDouble;
+            this.dynamicAnalogOutput = hasComparator;
+            this.runtime = runtime;
+        }
+
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        @Override public net.minecraft.resources.Identifier chestTextureId() { return textureId; }
+        @Override public boolean allowsDouble() { return allowDouble; }
+        @Override public boolean hasDynamicAnalogOutput() { return dynamicAnalogOutput; }
+        @Override public void markDynamicAnalogOutput() { this.dynamicAnalogOutput = true; }
+
+        @Override public boolean chestCanConnectTo(BlockState state) {
+            return allowDouble && state != null && state.is(this);
+        }
+
+        @Override public BlockState getStateForPlacement(net.minecraft.world.item.context.BlockPlaceContext ctx) {
+            BlockState placed = super.getStateForPlacement(ctx);
+            if (!allowDouble && placed != null) {
+                return placed.setValue(TYPE, net.minecraft.world.level.block.state.properties.ChestType.SINGLE);
+            }
+            return placed;
+        }
+
+        @Override protected BlockState updateShape(
+            BlockState state,
+            net.minecraft.world.level.LevelReader level,
+            net.minecraft.world.level.ScheduledTickAccess ticks,
+            BlockPos pos,
+            net.minecraft.core.Direction dir,
+            BlockPos neighborPos,
+            BlockState neighborState,
+            net.minecraft.util.RandomSource random
+        ) {
+            BlockState next = super.updateShape(state, level, ticks, pos, dir, neighborPos, neighborState, random);
+            if (!allowDouble && next.hasProperty(TYPE)
+                && next.getValue(TYPE) != net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+                return next.setValue(TYPE, net.minecraft.world.level.block.state.properties.ChestType.SINGLE);
+            }
+            return next;
+        }
+
+        @Override public net.minecraft.world.level.block.DoubleBlockCombiner.NeighborCombineResult<
+            ? extends net.minecraft.world.level.block.entity.ChestBlockEntity> combine(
+            BlockState state, Level level, BlockPos pos, boolean ignoreBlocked
+        ) {
+            BlockState eff = (!allowDouble && state.hasProperty(TYPE))
+                ? state.setValue(TYPE, net.minecraft.world.level.block.state.properties.ChestType.SINGLE)
+                : state;
+            return super.combine(eff, level, pos, ignoreBlocked);
+        }
+
+        @Override public net.minecraft.world.WorldlyContainer getContainer(
+            BlockState state, net.minecraft.world.level.LevelAccessor level, BlockPos pos
+        ) {
+            if (!(level instanceof ServerLevel sl) || pos == null) {
+                return null;
+            }
+            if (runtime != null) {
+                net.minecraft.world.WorldlyContainer pub = Mc264Adapter.getPublishedContainer(sl, pos);
+                if (pub != null) return pub;
+                net.minecraft.world.WorldlyContainer port = MarrowPortWorldlyContainer.forBlock(runtime, sl, pos);
+                if (port != null) return port;
+            }
+            return Mc264PublishedContainers.wrapAsWorldly(
+                net.minecraft.world.level.block.ChestBlock.getContainer(this, state, sl, pos, true));
+        }
+
+        @Override protected int getAnalogOutputSignal(
+            BlockState state, Level level, BlockPos pos, net.minecraft.core.Direction direction
+        ) {
+            if (dynamicAnalogOutput) {
+                if (runtime == null || level == null || level.isClientSide() || pos == null) return 0;
+                return Math.clamp(
+                    runtime.getEmittedComparator(Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ()),
+                    0, 15);
+            }
+            return super.getAnalogOutputSignal(state, level, pos, direction);
+        }
+
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
+        @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY)
+                ? InteractionResult.SUCCESS_SERVER
+                : super.useWithoutItem(s, l, p, pl, h);
+        }
+        @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS_SERVER;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m);
+            clearContainerBaseState(runtime, this, l, p);
+            fireRemoved(runtime, this, l, p);
+        }
+        @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
+            super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
+        }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
+    }
+
+    static final class MarrowShulkerBoxBlock extends net.minecraft.world.level.block.ShulkerBoxBlock
+            implements MarrowShulkerBoxRef, net.minecraft.world.WorldlyContainerHolder, EntityInsideTarget {
+        private final int defId;
+        private final net.minecraft.resources.Identifier textureId;
+        private final HostCoreRuntime runtime;
+        private volatile boolean dynamicAnalogOutput;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
+
+        MarrowShulkerBoxBlock(
+            int defId,
+            net.minecraft.resources.Identifier textureId,
+            boolean hasComparator,
+            BlockBehaviour.Properties props,
+            HostCoreRuntime runtime
+        ) {
+            super(null, props);
+            this.defId = defId;
+            this.textureId = textureId;
+            this.dynamicAnalogOutput = hasComparator;
+            this.runtime = runtime;
+        }
+
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        @Override public net.minecraft.resources.Identifier shulkerTextureId() { return textureId; }
+        @Override public boolean hasDynamicAnalogOutput() { return dynamicAnalogOutput; }
+        @Override public void markDynamicAnalogOutput() { this.dynamicAnalogOutput = true; }
+
+        @Override public net.minecraft.world.WorldlyContainer getContainer(
+            BlockState state, net.minecraft.world.level.LevelAccessor level, BlockPos pos
+        ) {
+            if (!(level instanceof ServerLevel sl) || pos == null) {
+                return null;
+            }
+            if (runtime != null) {
+                net.minecraft.world.WorldlyContainer pub = Mc264Adapter.getPublishedContainer(sl, pos);
+                if (pub != null) return pub;
+                net.minecraft.world.WorldlyContainer port = MarrowPortWorldlyContainer.forBlock(runtime, sl, pos);
+                if (port != null) return port;
+            }
+            return sl.getBlockEntity(pos) instanceof net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity sbe
+                ? sbe : null;
+        }
+
+        @Override protected int getAnalogOutputSignal(
+            BlockState state, Level level, BlockPos pos, net.minecraft.core.Direction direction
+        ) {
+            if (dynamicAnalogOutput) {
+                if (runtime == null || level == null || level.isClientSide() || pos == null) return 0;
+                return Math.clamp(
+                    runtime.getEmittedComparator(Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ()),
+                    0, 15);
+            }
+            return super.getAnalogOutputSignal(state, level, pos, direction);
+        }
+
+        @Override protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext ctx) {
+            return applyCollisionPolicy(this, l, p, ctx, super.getCollisionShape(s, l, p, ctx));
+        }
+        @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY)
+                ? InteractionResult.SUCCESS_SERVER
+                : super.useWithoutItem(s, l, p, pl, h);
+        }
+        @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS_SERVER;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m);
+            clearContainerBaseState(runtime, this, l, p);
+            fireRemoved(runtime, this, l, p);
+        }
+        @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
+            super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
+        }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
     static final class MarrowFallingBlock extends ColoredFallingBlock implements MarrowBlockRef, EntityInsideTarget {

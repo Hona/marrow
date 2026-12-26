@@ -841,6 +841,8 @@ public final class Mc264RegistrySwap {
                 case McntDefs.BLOCK_BASE_WALL_SKULL -> Blocks.SKELETON_WALL_SKULL;
                 case McntDefs.BLOCK_BASE_FLOWER_POT -> Blocks.POTTED_POPPY;
                 case McntDefs.BLOCK_BASE_FALLING -> Blocks.GRAVEL;
+                case McntDefs.BLOCK_BASE_CHEST -> Blocks.CHEST;
+                case McntDefs.BLOCK_BASE_SHULKER_BOX -> Blocks.SHULKER_BOX;
                 default -> throw new IllegalArgumentException(
                     "Unsupported MBLB block base kind " + bd.base().kind() + " for '" + bd.id() + "'");
             };
@@ -1908,6 +1910,11 @@ public final class Mc264RegistrySwap {
             if (prev.base().kind() != incoming.base().kind()) {
                 return "Block '" + incoming.id() + "' changed base kind from "
                     + prev.base().kind() + " to " + incoming.base().kind();
+            }
+            if (prev.base().kind() == McntDefs.BLOCK_BASE_CHEST
+                && prev.base().isDoubleChest() != incoming.base().isDoubleChest()) {
+                return "Block '" + incoming.id() + "' changed chest double flag from "
+                    + prev.base().isDoubleChest() + " to " + incoming.base().isDoubleChest();
             }
             if (prev.stateBits() != incoming.stateBits()) {
                 return "Block '" + incoming.id() + "' changed state_bits from 0x"

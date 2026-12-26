@@ -7257,6 +7257,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         } else {
             MarrowBlockBases.applyBaseProperties(bd.base().kind(), props);
+            if ((bd.flags() & McntDefs.BLK_NO_SUFFOCATE) != 0) {
+                props.isSuffocating((st, lvl, pos) -> false);
+            }
         }
         boolean canCollide = (bd.flags() & (McntDefs.BLK_NO_COLLISION | McntDefs.BLK_AIR)) == 0
             && !emptyMsh2Collision;
@@ -12338,13 +12341,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 readState = true;
             }
             Block block = st != null ? st.getBlock() : null;
-            if (block instanceof MarrowBlock mb) {
-                int curDef = mb.defId();
+            if (block instanceof MarrowBlock || block instanceof MarrowBlockBases.MarrowContainerBaseRef) {
+                int curDef = ((MarrowBlockBases.MarrowBlockRef) block).defId();
                 int compDef = ad.runtime.getEmittedComparatorDefId(dim, bx, by, bz);
                 if (compDef >= 0 && compDef != curDef
                     && ad.runtime.setEmittedComparator(dim, bx, by, bz, 0) != 0
                     && level instanceof ServerLevel sl) {
-                    sl.updateNeighbourForOutputSignal(pos, mb);
+                    sl.updateNeighbourForOutputSignal(pos, block);
                 }
                 int pubDef = ad.runtime.publishedSlots().blockDefIdAt(dim, bx, by, bz);
                 if (pubDef >= 0 && pubDef != curDef) {
@@ -14358,6 +14361,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     int prev = runtime.setEmittedComparator(dim, x, y, z, clamped, mb.defId());
                     if (prev != clamped || !wasAnalog) {
                         lvl.updateNeighbourForOutputSignal(pos, mb);
+                    }
+                } else if (bs.getBlock() instanceof MarrowBlockBases.MarrowContainerBaseRef cb) {
+                    boolean wasAnalog = cb.hasDynamicAnalogOutput();
+                    cb.markDynamicAnalogOutput();
+                    int prev = runtime.setEmittedComparator(dim, x, y, z, clamped, cb.defId());
+                    if (prev != clamped || !wasAnalog) {
+                        lvl.updateNeighbourForOutputSignal(pos, bs.getBlock());
                     }
                 } else {
                     if (runtime.setEmittedComparator(dim, x, y, z, 0) != 0) {

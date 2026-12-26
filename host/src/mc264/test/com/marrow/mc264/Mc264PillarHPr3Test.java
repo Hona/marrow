@@ -158,6 +158,10 @@ public final class Mc264PillarHPr3Test {
             && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_PILLAR, false), "pillar base follows props collision");
         check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_FALLING, true)
             && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_FALLING, false), "falling base follows props collision");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_CHEST, true)
+            && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_CHEST, false), "chest base follows props collision");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_SHULKER_BOX, true)
+            && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_SHULKER_BOX, false), "shulker base follows props collision");
     }
 
     private static void testFluidAndMflxParse() {
@@ -910,7 +914,9 @@ public final class Mc264PillarHPr3Test {
             "com/marrow/mc264/MarrowBlockBases$MarrowBlockRef",
             "com/marrow/mc264/MarrowBlockBases$MarrowSignRef",
             "com/marrow/mc264/MarrowBlockBases$MarrowHangingSignRef",
-            "com/marrow/mc264/MarrowBlockBases$MarrowSkullRef"
+            "com/marrow/mc264/MarrowBlockBases$MarrowSkullRef",
+            "com/marrow/mc264/MarrowBlockBases$MarrowChestRef",
+            "com/marrow/mc264/MarrowBlockBases$MarrowShulkerBoxRef"
         );
 
         ClassModel bases = parseClassResource(cl, "com/marrow/mc264/MarrowBlockBases");

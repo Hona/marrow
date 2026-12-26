@@ -93,6 +93,8 @@ public final class DedicatedServerTest {
         "Mc264EntityTraitsClient",
         "Mc264ProjectilesClient",
         "Mc264EntityBasesClient",
+        "BlockEntityRenderStateAccess",
+        "Mc264ChestsClient",
         "Mc264SkullsClient",
         "Mc264Wearables",
         "Mc264HeldItemTint",

@@ -109,6 +109,8 @@ public final class Mc264Hooks {
     public static final String RECIPE_CONDITIONS = "com/marrow/mc264/MarrowRecipeConditions";
     public static final String PICKUP_ANVIL = "com/marrow/mc264/Mc264PickupAnvil";
     public static final String SKULLS_CLIENT = "com/marrow/mc264/Mc264SkullsClient";
+    public static final String CHESTS_CLIENT = "com/marrow/mc264/Mc264ChestsClient";
+    public static final String BLOCK_ENTITY_RENDER_STATE_ACCESS = "com/marrow/mc264/BlockEntityRenderStateAccess";
     public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
@@ -356,6 +358,12 @@ public final class Mc264Hooks {
         "net/minecraft/world/item/consume_effects/TeleportRandomlyConsumeEffect";
     public static final String CLS_SKULL_BLOCK_RENDERER =
         "net/minecraft/client/renderer/blockentity/SkullBlockRenderer";
+    public static final String CLS_BLOCK_ENTITY_RENDER_STATE =
+        "net/minecraft/client/renderer/blockentity/state/BlockEntityRenderState";
+    public static final String CLS_CHEST_RENDERER =
+        "net/minecraft/client/renderer/blockentity/ChestRenderer";
+    public static final String CLS_SHULKER_BOX_RENDERER =
+        "net/minecraft/client/renderer/blockentity/ShulkerBoxRenderer";
     public static final String CLS_NODE_EVALUATOR = "net/minecraft/world/level/pathfinder/NodeEvaluator";
     public static final String CLS_ABSTRACT_THROWN_POTION =
         "net/minecraft/world/entity/projectile/throwableitemprojectile/AbstractThrownPotion";
@@ -3803,6 +3811,26 @@ public final class Mc264Hooks {
                 HUD_PHASES, "onEffectsExtractExit", DESC_TOAST_EXTRACT,
                 Arg.aload(1))
         )),
+        Map.entry(CLS_CHEST_RENDERER, List.of(
+            Hook.redirectInvoke(
+                "submit",
+                "(Lnet/minecraft/client/renderer/blockentity/state/ChestRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/Sheets",
+                    "chooseSprite",
+                    "(Lnet/minecraft/client/renderer/blockentity/state/ChestRenderState$ChestMaterialType;Lnet/minecraft/world/level/block/state/properties/ChestType;)Lnet/minecraft/client/resources/model/sprite/SpriteId;"),
+                CHESTS_CLIENT, "chooseChestSprite",
+                "(Lnet/minecraft/client/renderer/blockentity/state/ChestRenderState$ChestMaterialType;Lnet/minecraft/world/level/block/state/properties/ChestType;Lnet/minecraft/client/renderer/blockentity/state/ChestRenderState;)Lnet/minecraft/client/resources/model/sprite/SpriteId;",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_SHULKER_BOX_RENDERER, List.of(
+            Hook.headVeto(
+                "submit",
+                "(Lnet/minecraft/client/renderer/blockentity/state/ShulkerBoxRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                CHESTS_CLIENT, "submitCustomShulkerBox",
+                "(Lnet/minecraft/client/renderer/blockentity/ShulkerBoxRenderer;Lnet/minecraft/client/renderer/blockentity/state/ShulkerBoxRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;)Z",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.aload(3))
+        )),
         Map.entry(CLS_SKULL_BLOCK_RENDERER, List.of(
             Hook.headOverrideRef(
                 "createModel",
@@ -4475,6 +4503,7 @@ public final class Mc264Hooks {
         cli.add(CLS_CREATIVE_SLOT_WRAPPER);
         cli.add(CLS_PLAYER_TAB_OVERLAY);
         cli.add(CLS_LIVING_ENTITY_RENDER_STATE);
+        cli.add(CLS_BLOCK_ENTITY_RENDER_STATE);
         cli.add(CLS_OPTIONS_SUB_SCREEN);
         cli.add(CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN);
         cli.add(CLS_CHAT_SCREEN);
@@ -4663,6 +4692,15 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_LIVING_ENTITY_RENDER_STATE.equals(internalName)) {
             return patchLivingEntityRenderStateAccess(classBytes, resolver);
+        }
+        if (!dedicatedServer && CLS_BLOCK_ENTITY_RENDER_STATE.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                BLOCK_ENTITY_RENDER_STATE_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "blockState", "Lnet/minecraft/world/level/block/state/BlockState;", "marrow$getBlockState", null)),
+                resolver
+            );
         }
         if (!dedicatedServer && CLS_OPTIONS_SUB_SCREEN.equals(internalName)) {
             return patchOptionsSubScreenAccess(classBytes, resolver);

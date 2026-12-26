@@ -196,13 +196,17 @@ public final class McntDefs {
     public static final int BLOCK_BASE_WALL_SKULL = 17;
     public static final int BLOCK_BASE_FLOWER_POT = 18;
     public static final int BLOCK_BASE_FALLING = 19;
-    public static final int BLOCK_BASE_MAX = 19;
+    public static final int BLOCK_BASE_CHEST = 20;
+    public static final int BLOCK_BASE_SHULKER_BOX = 21;
+    public static final int BLOCK_BASE_MAX = 21;
     /** {@code MBLB} {@code param} byte bit indicating an explicit {@code DyeColor} ID ({@code 0..15}) in bits {@code 0..3}. */
     public static final int BLOCK_BASE_SIGN_COLOR_SET = 0x80;
     /** {@code MBLB} {@code param} byte bit on {@link #BLOCK_BASE_FALLING} indicating an explicit 24-bit {@code 0x00RRGGBB} dust color at offset {@code +8}. */
     public static final int BLOCK_BASE_FALLING_DUST_COLOR_SET = 0x01;
     /** Maximum valid 24-bit RGB dust color for {@link #BLOCK_BASE_FALLING} ({@code 0x00FFFFFF}). */
     public static final int BLOCK_BASE_DUST_COLOR_MAX = 0x00FF_FFFF;
+    /** {@code MBLB} {@code param} byte bit on {@link #BLOCK_BASE_CHEST} enabling same-block double-chest joining. */
+    public static final int BLOCK_BASE_CHEST_DOUBLE = 0x01;
 
     /** {@code MCNT} header flag indicating an optional trailing {@code MBLX} block-extras table. */
     public static final int MCNT_FLAG_BLOCK_EXTRAS = 1 << 13;
@@ -307,6 +311,9 @@ public final class McntDefs {
         }
         if (kind == BLOCK_BASE_FALLING) {
             return param == 0 || param == BLOCK_BASE_FALLING_DUST_COLOR_SET;
+        }
+        if (kind == BLOCK_BASE_CHEST) {
+            return param == 0 || param == BLOCK_BASE_CHEST_DOUBLE;
         }
         return param == 0;
     }
@@ -560,6 +567,11 @@ public final class McntDefs {
                 return -1;
             }
             return data & BLOCK_BASE_DUST_COLOR_MAX;
+        }
+
+        /** Returns {@code true} when this is a {@link #BLOCK_BASE_CHEST} with {@link #BLOCK_BASE_CHEST_DOUBLE} enabled. */
+        public boolean isDoubleChest() {
+            return kind == BLOCK_BASE_CHEST && (param & BLOCK_BASE_CHEST_DOUBLE) != 0;
         }
 
         /** Returns {@code true} when this block uses the default standalone {@code MarrowBlock}. */

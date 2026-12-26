@@ -9112,6 +9112,14 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_u32_le(mut req, 20u64, data)
         rtw_hc_bool(rt_host_sync_ctx_take(h), HC_LEVEL_EVENT, req)
     }
+    fn block_lid_set(dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = rtw_block_lid_set(mut b_sl[0u64], dim, x, y, z, open)
+        rt_box_put<HostBridge>(h, move b_bx)
+        ok
+    }
     fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
         if h == 0u64 || !max_destroy_progress.is_finite() || max_destroy_progress < 0.0f32
             || (flags & (~marrow.IMITATE_FLAGS_MASK)) != 0u32

@@ -14383,6 +14383,7 @@ public final class VirtualPackV2 {
         "straight", "inner_left", "inner_right", "outer_left", "outer_right"
     );
     private static final Set<String> PROP_SLAB_TYPE = Set.of("top", "bottom", "double");
+    private static final Set<String> PROP_CHEST_TYPE = Set.of("single", "left", "right");
     private static final Set<String> PROP_WALL_SIDE = Set.of("none", "low", "tall");
     private static final Set<String> PROP_HINGE = Set.of("left", "right");
     private static final Set<String> PROP_ATTACH_FACE = Set.of("floor", "wall", "ceiling");
@@ -14524,6 +14525,14 @@ public final class VirtualPackV2 {
                     break;
                 case McntDefs.BLOCK_BASE_FLOWER_POT:
                 case McntDefs.BLOCK_BASE_FALLING:
+                    break;
+                case McntDefs.BLOCK_BASE_CHEST:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("type", PROP_CHEST_TYPE);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_SHULKER_BOX:
+                    out.put("facing", PROP_FACING_6);
                     break;
                 default:
                     break;

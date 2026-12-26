@@ -1386,7 +1386,7 @@ public final class McntExtensionsTest {
     private static void testMblbFallingBlock() {
         int k = McntDefs.BLOCK_BASE_FALLING;
         int set = McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET;
-        check(k == 19 && McntDefs.BLOCK_BASE_MAX == 19, "BLOCK_BASE_FALLING == 19 == BLOCK_BASE_MAX");
+        check(k == 19 && McntDefs.BLOCK_BASE_MAX == 21, "BLOCK_BASE_FALLING == 19, BLOCK_BASE_MAX == 21");
 
         McntDefs.BlockDef[] def = McntDefs.decodeBlocksFromMcnt(
             buildSingleMblbMcnt("ex:dust", 0, k, 0, 0, 0, 0, 0), 0);
@@ -1453,6 +1453,81 @@ public final class McntExtensionsTest {
         check(!withItemModel.containsKey("items/dust.json"), "falling skips items/*.json when models/item exists");
         check(BlockBaseAssets.synthesizeDefaultTags(List.of(def[0]), Set.of("ex:dust")).isEmpty(),
             "falling synthesizes no default minecraft:* tags");
+
+        // BLOCK_BASE_CHEST (20) and BLOCK_BASE_SHULKER_BOX (21) (#1095).
+        int ck = McntDefs.BLOCK_BASE_CHEST;
+        int sk = McntDefs.BLOCK_BASE_SHULKER_BOX;
+        int dbl = McntDefs.BLOCK_BASE_CHEST_DOUBLE;
+        check(ck == 20 && sk == 21 && dbl == 0x01 && McntDefs.BLOCK_BASE_MAX == 21,
+            "BLOCK_BASE_CHEST == 20, BLOCK_BASE_SHULKER_BOX == 21 == BLOCK_BASE_MAX");
+
+        McntDefs.BlockDef[] singleChest = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:iron_chest", 0, ck, 0, 0, 0, 0, 0), 0);
+        check(singleChest[0].base().kind() == ck && !singleChest[0].base().isDoubleChest()
+            && singleChest[0].base().dustColorRgb() == -1 && singleChest[0].base().defaultTextColorId() == -1,
+            "single chest base decoded");
+        McntDefs.BlockDef[] doubleChest = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:oak_var_chest", 0, ck, 0, dbl, 0, 0, 0), 0);
+        check(doubleChest[0].base().kind() == ck && doubleChest[0].base().isDoubleChest()
+            && doubleChest[0].base().dustColorRgb() == -1,
+            "double chest base decoded");
+        McntDefs.BlockDef[] shulker = McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:iron_shulker", 0, sk, 0, 0, 0, 0, 0), 0);
+        check(shulker[0].base().kind() == sk && !shulker[0].base().isDoubleChest(),
+            "shulker box base decoded");
+        check(!sand[0].base().isDoubleChest() && !signBase.isDoubleChest(),
+            "non-chest param bit 0 does not leak into isDoubleChest");
+
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, ck, 0, 2, 0, 0, 0), 0), "chest param 2");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, ck, 0, dbl, 1, 0, 0), 0), "chest rsvHi 1");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, ck, 0, 0, 0, 1, 0), 0), "chest non-zero of_off");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, ck, 0, 0, 0, 0, 1), 0), "chest non-zero of_len");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", McntDefs.STATE_FACING, ck, 0, 0, 0, 0, 0), 0), "chest stateBits");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, sk, 0, 1, 0, 0, 0), 0), "shulker param 1");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, sk, 0, 0, 1, 0, 0), 0), "shulker rsvHi 1");
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(
+            buildSingleMblbMcnt("ex:bad", 0, sk, 0, 0, 0, 1, 0), 0), "shulker non-zero of_off");
+
+        Map<String, String> cAssets = BlockBaseAssets.synthesizeClientAssets(singleChest[0], Set.of());
+        check("{\"variants\":{\"\":{\"model\":\"ex:block/iron_chest\"}}}".equals(cAssets.get("blockstates/iron_chest.json")),
+            "chest blockstate synthesized");
+        check("{\"textures\":{\"particle\":\"minecraft:block/oak_planks\"}}".equals(cAssets.get("models/block/iron_chest.json")),
+            "chest default particle model synthesized");
+        check(cAssets.get("items/iron_chest.json").contains("\"type\":\"minecraft:chest\"")
+            && cAssets.get("items/iron_chest.json").contains("\"texture\":\"ex:iron_chest\""),
+            "chest 3D special item synthesized");
+        Map<String, String> cPart = BlockBaseAssets.synthesizeClientAssets(
+            singleChest[0], Set.of("textures/block/iron_chest.png"));
+        check("{\"textures\":{\"particle\":\"ex:block/iron_chest\"}}".equals(cPart.get("models/block/iron_chest.json")),
+            "chest uses custom block particle texture when present");
+        Map<String, String> cExplicit = BlockBaseAssets.synthesizeClientAssets(
+            singleChest[0], Set.of("models/item/iron_chest.json"));
+        check(!cExplicit.containsKey("items/iron_chest.json") && !cExplicit.containsKey("models/item/iron_chest.json"),
+            "chest skips item synthesis when models/item exists");
+
+        Map<String, String> sAssets = BlockBaseAssets.synthesizeClientAssets(shulker[0], Set.of());
+        check("{\"textures\":{\"particle\":\"minecraft:block/shulker_box\"}}".equals(sAssets.get("models/block/iron_shulker.json")),
+            "shulker default particle model synthesized");
+        check(sAssets.get("items/iron_shulker.json").contains("\"type\":\"minecraft:shulker_box\"")
+            && sAssets.get("items/iron_shulker.json").contains("\"texture\":\"ex:iron_shulker\"")
+            && sAssets.get("items/iron_shulker.json").contains("\"translation\":[0.5,1.4995,0.5]"),
+            "shulker 3D special item synthesized with 26.4.1 transform");
+
+        Map<String, String> csTags = BlockBaseAssets.synthesizeDefaultTags(
+            List.of(singleChest[0], shulker[0]), Set.of("ex:iron_chest", "ex:iron_shulker"));
+        check(csTags.get("tags/block/guarded_by_piglins.json").contains("\"ex:iron_chest\""),
+            "chest added to block/guarded_by_piglins");
+        check(csTags.get("tags/block/shulker_boxes.json").contains("\"ex:iron_shulker\""),
+            "shulker added to block/shulker_boxes");
+        check(!csTags.containsKey("tags/item/shulker_boxes.json"),
+            "shulker omitted from item/shulker_boxes to avoid vanilla dye downgrade");
     }
 
     private static byte[] buildMvblMcnt(

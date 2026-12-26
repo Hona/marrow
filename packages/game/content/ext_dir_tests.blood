@@ -197,7 +197,7 @@ test "MEXT MPRJ, MIT2, MIAM and MENB arrow/thrown_weapon/fused_thrown round-trip
 
 test "MEXT MSKL, MSMT, BLOCK_BASE_SKULL/WALL_SKULL, and EFF_FLAG_PREVENT_TELEPORT" {
     assert EFF_FLAG_PREVENT_TELEPORT == 2u32
-    assert BLOCK_BASE_SKULL == 16u8 && BLOCK_BASE_WALL_SKULL == 17u8 && BLOCK_BASE_FLOWER_POT == 18u8 && BLOCK_BASE_FALLING == 19u8 && BLOCK_BASE_MAX == 19u8
+    assert BLOCK_BASE_SKULL == 16u8 && BLOCK_BASE_WALL_SKULL == 17u8 && BLOCK_BASE_FLOWER_POT == 18u8 && BLOCK_BASE_FALLING == 19u8 && BLOCK_BASE_CHEST == 20u8 && BLOCK_BASE_SHULKER_BOX == 21u8 && BLOCK_BASE_MAX == 21u8
     assert !block_base_uses_of(BLOCK_BASE_SKULL) && block_base_uses_of(BLOCK_BASE_WALL_SKULL) && block_base_refs_block(BLOCK_BASE_WALL_SKULL)
     let b: ContentPackBuilder = ContentPackBuilder.new()
     b.set_block_skull("sw", "enderman_head", "minecraft:textures/entity/enderman/enderman.png", "minecraft:textures/entity/enderman/enderman_eyes.png", SKULL_PRESET_MOB, SKULL_FLAG_OVERLAY_EMISSIVE, 64u16, 32u16, "minecraft:entity.enderman.ambient")

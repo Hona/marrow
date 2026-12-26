@@ -429,6 +429,55 @@ pub fn published_owner_key_for_mod_id(mod_id: str) -> u64 {
 // SimHost in-memory parity model (mirrors PublishedSlotTable.java)
 // ---------------------------------------------------------------------------
 
+/// Exact little-endian wire byte length of a `WorldWrite.block_lid_set` (`OP_WW_BLOCK_LID_SET` / `HC_BLOCK_LID_SET`) request (`dim, x, y, z: i32`, `open: u8`).
+pub const BLOCK_LID_SET_REQ_WIRE_BYTES: u64 = 17u64
+
+/// Encodes a 17-byte `WorldWrite.block_lid_set` request into `out[0..17]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_lid_set_req(mut out: [u8], dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool {
+    if out.len() < BLOCK_LID_SET_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    out[16u64] = if open { 1u8 } else { 0u8 }
+    true
+}
+
+/// Decodes and validates a 17-byte `WorldWrite.block_lid_set` request (rejects wrong length or `open > 1`).
+@budget(max_heap_allocs: 0)
+pub fn decode_block_lid_set_req(raw: [u8]) -> Option<(i32, i32, i32, i32, bool)> {
+    if raw.len() != BLOCK_LID_SET_REQ_WIRE_BYTES {
+        return .None
+    }
+    let ob: u8 = raw[16u64]
+    if ob > 1u8 {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(raw, 0u64),
+        wire.get_i32_le(raw, 4u64),
+        wire.get_i32_le(raw, 8u64),
+        wire.get_i32_le(raw, 12u64),
+        ob == 1u8,
+    ))
+}
+
+/// One currently open simulated chest/shulker-box lid in `SimPublishedContainers`.
+@derive(Copy, Eq)
+pub struct SimBlockLidEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
 /// One stored comparator output level in `SimPublishedContainers`.
 @derive(Copy, Eq)
 pub struct SimComparatorEntry {
@@ -511,6 +560,8 @@ pub struct SimPublishedExtracted {
 pub struct SimPublishedContainers {
     /// Active non-zero comparator output signals.
     pub comparators: Vec<SimComparatorEntry>
+    /// Positions whose simulated chest/shulker-box lid is currently open via `WorldWrite.block_lid_set`.
+    pub open_lids: Vec<SimBlockLidEntry>
     /// Active published container slots across all positions and owners.
     pub slots: Vec<SimPublishedSlot>
     /// FIFO queue of undrained vanilla deltas across all owners (retained across unload/evict).
@@ -527,6 +578,7 @@ pub struct SimPublishedContainers {
 pub fn SimPublishedContainers.new() -> SimPublishedContainers {
     SimPublishedContainers {
         comparators: Vec.new<SimComparatorEntry>(),
+        open_lids: Vec.new<SimBlockLidEntry>(),
         slots: Vec.new<SimPublishedSlot>(),
         deltas: Vec.new<SimQueuedDelta>(),
         next_seq: 0u64,
@@ -697,6 +749,50 @@ pub fn sim_comparator_get_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32)
         i += 1u64
     }
     0u8
+}
+
+priv fn spc_remove_lid_swap(mut v: Vec<SimBlockLidEntry>, idx: u64) {
+    let last: u64 = v.len() - 1u64
+    if idx < last {
+        v[idx] = v[last]
+    }
+    let _ = try { v.pop()? } catch { NotFound { .. } => SimBlockLidEntry { dim: 0i32, x: 0i32, y: 0i32, z: 0i32 } }
+}
+
+/// Sets or clears the simulated open-lid state at `(dim, x, y, z)` for `WorldWrite.block_lid_set`.
+pub fn sim_block_lid_set_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool {
+    let i: u64 = 0u64
+    while i < st.containers.open_lids.len() {
+        let e: SimBlockLidEntry = st.containers.open_lids[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            if !open {
+                spc_remove_lid_swap(mut st.containers.open_lids, i)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !open {
+        return true
+    }
+    if st.containers.open_lids.len() >= MAX_EMITTED_COMPARATOR.to_u64() {
+        return false
+    }
+    st.containers.open_lids.push(SimBlockLidEntry { dim, x, y, z })
+    true
+}
+
+/// Returns `true` when the simulated chest/shulker-box lid at `(dim, x, y, z)` is open.
+pub fn sim_block_lid_is_open_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let i: u64 = 0u64
+    while i < st.containers.open_lids.len() {
+        let e: SimBlockLidEntry = st.containers.open_lids[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Publishes or CAS-updates one slot on `st.containers` for `owner_key`.
@@ -930,6 +1026,7 @@ pub fn sim_container_unload_all_locked(mut st: SimState) -> u32 {
 /// Evicts active slots and comparator output at `(dim, x, y, z)` while retaining undrained deltas.
 pub fn sim_container_evict_pos_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 {
     sim_comparator_set_locked(mut st, dim, x, y, z, 0u8)
+    let _ = sim_block_lid_set_locked(mut st, dim, x, y, z, false)
     let removed: u32 = 0u32
     let i: u64 = 0u64
     while i < st.containers.slots.len() {
@@ -972,6 +1069,7 @@ pub fn sim_container_evict_chunk_locked(mut st: SimState, dim: i32, cx: i32, cz:
 /// Clears all simulated comparator outputs, active slots, and pending deltas (world reset).
 pub fn sim_container_clear_all_locked(mut st: SimState) {
     st.containers.comparators.clear()
+    st.containers.open_lids.clear()
     st.containers.slots.clear()
     st.containers.deltas.clear()
 }
@@ -1109,6 +1207,13 @@ pub fn sim_container_hopper_extract_locked(
 pub fn sim_comparator_get(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> u8 {
     std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
         sim_comparator_get_locked(st, dim, x, y, z)
+    })
+}
+
+/// Returns `true` when the simulated chest/shulker-box lid at `(dim, x, y, z)` is open on a `SimHost` handle.
+pub fn sim_block_lid_is_open(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        sim_block_lid_is_open_locked(st, dim, x, y, z)
     })
 }
 

@@ -97,7 +97,10 @@ public class MarrowBlockItem extends BlockItem {
         Item.Properties properties,
         HostCoreRuntime runtime
     ) {
-        this(defId, itemFlags, block, properties, runtime, (itemFlags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0, 0, null);
+        this(defId, itemFlags, block, properties, runtime,
+            (itemFlags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0
+                && !(block instanceof net.minecraft.world.level.block.ShulkerBoxBlock),
+            0, null);
     }
 
     public MarrowBlockItem(
