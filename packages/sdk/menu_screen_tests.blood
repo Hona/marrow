@@ -484,3 +484,118 @@ test "menu_screen_non_container_flags_and_sim_host_parity" {
         assert Ui.menu_screen_info() is .None
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ms_test_text_focused_zero_alloc() -> bool {
+    let si: MenuScreenInfo = menu_screen_info_empty()
+    if menu_screen_text_focused(si) { return false }
+    si.flags = MENU_SCREEN_FLAG_CREATIVE | MENU_SCREEN_FLAG_TEXT_FOCUSED
+    if !menu_screen_text_focused(si) { return false }
+    if !menu_screen_allows_overlays(si) { return false }
+    let buf: [u8; 64] = [0u8; 64]
+    if !encode_menu_screen_info(mut buf, si) { return false }
+    let .Some(dec) = decode_menu_screen_info(buf) else { return false }
+    if dec != si || !menu_screen_text_focused(dec) { return false }
+    let opt: u32 = marrow_screen_menu_flags(0u32, false, MENU_SCREEN_FLAG_TEXT_FOCUSED)
+    opt == 0u32
+}
+
+test "menu_screen_text_focused_flag_and_sim_host_parity" {
+    assert MENU_SCREEN_FLAG_TEXT_FOCUSED == (1u32 << 17u32)
+    assert (MENU_SCREEN_FLAG_TEXT_FOCUSED & 0x1_FFFFu32) == 0u32
+    assert (MENU_SCREEN_META_OPT_MASK & MENU_SCREEN_FLAG_TEXT_FOCUSED) == 0u32
+    assert ms_test_text_focused_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let r: Rect = rect(10.0f32, 10.0f32, 100.0f32, 18.0f32)
+    let no_data: [i32; 0] = []
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(1u64), amount: 1i64, aux_val: 0u64 }
+
+    // 1. Vanilla container screen preserves host-published TEXT_FOCUSED and ORs focused Marrow overlay text_edit.
+    sim_set_menu(s, 0u64, 3i32, 0i32, 0u32, [sh], stack_handle_empty(), no_data)
+    let vsi: MenuScreenInfo = menu_screen_info_empty()
+    vsi.screen_gen = 1u64
+    vsi.container_id = 3i32
+    vsi.flags = MENU_SCREEN_FLAG_CREATIVE | MENU_SCREEN_FLAG_TEXT_FOCUSED
+    sim_set_menu_screen_meta(s, vsi, [menu_slot_meta_empty()])
+    provide { SimHost(s) } {
+        let .Some(v0) = Ui.menu_screen_info() else { assert false; return }
+        assert menu_screen_text_focused(v0)
+        assert menu_screen_allows_overlays(v0)
+    }
+
+    vsi.flags = MENU_SCREEN_FLAG_CREATIVE
+    sim_set_menu_screen_meta(s, vsi, [menu_slot_meta_empty()])
+    provide { SimHost(s) } {
+        let .Some(v1) = Ui.menu_screen_info() else { assert false; return }
+        assert !menu_screen_text_focused(v1)
+
+        // Focusing a non-input widget does not set TEXT_FOCUSED.
+        Ui.set_focus(prim.id_hash_full("btn"))
+        let _b = Ui.sense("btn", UiRole.Button, "OK", r)
+        let .Some(v_btn) = Ui.menu_screen_info() else { assert false; return }
+        assert !menu_screen_text_focused(v_btn)
+
+        // Focusing a read-only text_edit does not set TEXT_FOCUSED.
+        Ui.set_focus(prim.id_hash_full("ro"))
+        let ro_res: InputResult = Ui.text_edit("ro", "locked", "", 64u32, r, EDIT_FLAG_READ_ONLY)
+        assert ro_res.focused
+        let .Some(v_ro) = Ui.menu_screen_info() else { assert false; return }
+        assert !menu_screen_text_focused(v_ro)
+
+        // Focusing an editable text_edit sets TEXT_FOCUSED; set_focus(0) clears it.
+        Ui.set_focus(prim.id_hash_full("search"))
+        let ed_res: InputResult = Ui.text_edit("search", "iron", "", 64u32, r, 0u8)
+        assert ed_res.focused
+        let .Some(v_ed) = Ui.menu_screen_info() else { assert false; return }
+        assert menu_screen_text_focused(v_ed)
+        assert menu_screen_allows_overlays(v_ed)
+
+        // set_screen_menu_meta rejects TEXT_FOCUSED as a non-opt-out flag.
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_TEXT_FOCUSED, item_view_empty())
+        Ui.set_focus(0u64)
+        let .Some(v_clr) = Ui.menu_screen_info() else { assert false; return }
+        assert !menu_screen_text_focused(v_clr)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.menu_last_error == abi_vtable.SVC_ERR_BAD_ARG
+        assert st.screen_menu_flags == 0u32
+    })
+
+    // 2. Submitting without KEEP_FOCUS_ON_SUBMIT clears TEXT_FOCUSED on a non-container MarrowScreen.
+    provide { SimHost(s) } {
+        assert Ui.close_local_screen()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.menu_info = .None
+        st.menu_screen_info = .None
+        st.gui_screen_open = false
+        st.gui_screen_id = 0u32
+        let _ = st.clicks.insert("cfg_search")
+    })
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen_ex(21u16, SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG)
+        let _e0: InputResult = Ui.text_edit("cfg_search", "", "", 64u32, r, 0u8)
+        let .Some(m0) = Ui.menu_screen_info() else { assert false; return }
+        assert menu_screen_text_focused(m0)
+        assert !menu_screen_allows_overlays(m0)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _ = st.submitted_inputs.insert("cfg_search")
+    })
+    provide { SimHost(s) } {
+        let _e1: InputResult = Ui.text_edit("cfg_search", "abc", "", 64u32, r, 0u8)
+        let .Some(m1) = Ui.menu_screen_info() else { assert false; return }
+        assert !menu_screen_text_focused(m1)
+        assert Ui.close_local_screen()
+
+        // 3. Slotless plain MarrowScreen remains .None even while a text_edit is focused.
+        assert Ui.open_local_screen_ex(22u16, 0u32)
+        Ui.set_focus(prim.id_hash_full("plain_box"))
+        let _e2: InputResult = Ui.text_edit("plain_box", "", "", 64u32, r, 0u8)
+        assert Ui.menu_screen_info() is .None
+        assert Ui.close_local_screen()
+    }
+}

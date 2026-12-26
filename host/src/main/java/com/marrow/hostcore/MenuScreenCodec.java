@@ -61,6 +61,7 @@ public final class MenuScreenCodec {
     public static final int SCREEN_FLAG_PAUSES = 1 << 14;
     public static final int SCREEN_FLAG_NON_CONTAINER = 1 << 15;
     public static final int SCREEN_FLAG_DISABLE_OVERLAYS = 1 << 16;
+    public static final int SCREEN_FLAG_TEXT_FOCUSED = 1 << 17;
     public static final int SCREEN_META_OPT_MASK =
         SCREEN_FLAG_DISABLE_TWEAKS | SCREEN_FLAG_DISABLE_WHEEL | SCREEN_FLAG_DISABLE_OVERLAYS;
 
@@ -107,6 +108,14 @@ public final class MenuScreenCodec {
      */
     public static boolean allowsOverlays(int screenFlags) {
         return (screenFlags & (SCREEN_FLAG_NON_CONTAINER | SCREEN_FLAG_DISABLE_OVERLAYS)) == 0;
+    }
+
+    /**
+     * Returns {@code true} when an input-accepting text box holds focus on a screen carrying
+     * {@code screenFlags} ({@link #SCREEN_FLAG_TEXT_FOCUSED} is set).
+     */
+    public static boolean isTextFocused(int screenFlags) {
+        return (screenFlags & SCREEN_FLAG_TEXT_FOCUSED) != 0;
     }
 
     /** Encodes a 48-byte {@code MSM1} mailbox record into {@code dst[0..48)}. */

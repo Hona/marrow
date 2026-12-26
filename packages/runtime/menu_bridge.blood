@@ -116,6 +116,9 @@ pub struct MenuMirrorState {
     pub host_exclusions: [marrow.Rect; 8]
     /// Number of valid entries in `host_exclusions` (`0..=8`).
     pub host_exclusion_count: u32
+    /// `true` when a live, enabled, visible Marrow `Ui` `.Input` widget held focus on the latest
+    /// `HOOK_HUD_2D` pass (cleared immediately on blur, screen transition, or hidden HUD).
+    pub ui_text_focused: bool
     /// Virtual menu snapshot synthesized from an open `MarrowScreen`'s last `Hud2d` `Ui.slot_ex` calls.
     pub virt: VirtualMenuState
 }
@@ -235,6 +238,7 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
         title_key: Vec.new<u8>(),
         host_exclusions: [marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }; 8],
         host_exclusion_count: 0u32,
+        ui_text_focused: false,
         virt: rt_virt_menu_new(),
     }
 }
@@ -266,6 +270,7 @@ pub fn rt_menu_close_local(mut b: HostBridge) {
     world_mirror.item_details_clear_all(mut b.menu.item_details)
     b.menu.pending.clear()
     b.menu.pending_rename_bytes.clear()
+    b.menu.ui_text_focused = false
     rt_virt_menu_clear(mut b.menu.virt)
 }
 
@@ -1536,8 +1541,18 @@ pub fn rt_marrow_screen_is_non_container(b: HostBridge) -> bool {
 /// have synced the vanilla menu mirror and excluded dedicated servers).
 @budget(max_heap_allocs: 0)
 pub fn rt_active_menu_screen_info(b: HostBridge) -> Option<marrow.MenuScreenInfo> {
+    let text_bit: u32 = if b.menu.ui_text_focused {
+        marrow.MENU_SCREEN_FLAG_TEXT_FOCUSED
+    } else {
+        0u32
+    }
     if b.menu.info.is_some() {
-        return b.menu.screen_info
+        if b.menu.screen_info is .Some(si) {
+            let out: marrow.MenuScreenInfo = si
+            out.flags = out.flags | text_bit
+            return .Some(out)
+        }
+        return .None
     }
     if !rt_bridge_has_marrow_screen(b) {
         return .None
@@ -1558,7 +1573,12 @@ pub fn rt_active_menu_screen_info(b: HostBridge) -> Option<marrow.MenuScreenInfo
         && b.menu.virt.last_owner_slot == owner_slot
         && b.menu.virt.last_owner_hash == sowner_hash
     {
-        return b.menu.virt.screen_info
+        if b.menu.virt.screen_info is .Some(vsi) {
+            let out: marrow.MenuScreenInfo = vsi
+            out.flags = out.flags | text_bit
+            return .Some(out)
+        }
+        return .None
     }
     let report_mask: u32 = marrow.MENU_SCREEN_FLAG_PAUSES
         | marrow.MENU_SCREEN_FLAG_NON_CONTAINER
@@ -1566,7 +1586,7 @@ pub fn rt_active_menu_screen_info(b: HostBridge) -> Option<marrow.MenuScreenInfo
     if (extra & report_mask) != 0u32 {
         let si: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
         si.container_id = marrow.marrow_screen_container_id(sid)
-        si.flags = marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | extra
+        si.flags = marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | extra | text_bit
         return .Some(si)
     }
     .None
@@ -1674,6 +1694,7 @@ priv fn rt_virt_menu_pick_owner(slots: [ui.PublishedSlot], meta_owner: u64, prev
 pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
     ctx.publish_screen_slots = false
     ctx.publish_screen_owner_hash = 0u64
+    b.menu.ui_text_focused = rt_wants_text_input(ctx)
     let has_ms: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
     let non_container: bool = has_ms && rt_marrow_screen_is_non_container(b)
     let open: bool = has_ms && !non_container

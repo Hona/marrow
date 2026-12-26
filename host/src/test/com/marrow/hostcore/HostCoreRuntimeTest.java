@@ -3417,6 +3417,18 @@ public final class HostCoreRuntimeTest {
         checkEq(16, MenuScreenCodec.encodeClear(utf), "mms1: clear record len");
         checkEq(MenuScreenCodec.MMS1_MAGIC, Xxh64.le32(utf, 0), "mms1: clear magic");
         checkEq(0, Xxh64.le32(utf, 4), "mms1: clear flags");
+        checkEq(1 << 17, MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED, "mms1: SCREEN_FLAG_TEXT_FOCUSED bit 17");
+        checkEq(0, MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED & 0x1_FFFF, "mms1: TEXT_FOCUSED disjoint from bits 0..16");
+        checkEq(0, MenuScreenCodec.SCREEN_META_OPT_MASK & MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED,
+            "mms1: TEXT_FOCUSED excluded from SCREEN_META_OPT_MASK");
+        check(!MenuScreenCodec.isTextFocused(0), "mms1: isTextFocused false when clear");
+        check(MenuScreenCodec.isTextFocused(MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED), "mms1: isTextFocused true when set");
+        check(MenuScreenCodec.allowsOverlays(MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED),
+            "mms1: TEXT_FOCUSED does not block overlays");
+        byte[] siTf = new byte[MenuScreenCodec.MENU_SCREEN_INFO_BYTES];
+        int tfFlags = MenuScreenCodec.SCREEN_FLAG_CREATIVE | MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED;
+        MenuScreenCodec.putScreenInfo(siTf, 0, 7L, 3, 0, 0, 176, 166, -1, -1, tfFlags, 0L, 0, 0, 0, 0);
+        checkEq(tfFlags, Xxh64.le32(siTf, 36), "mms1: putScreenInfo preserves SCREEN_FLAG_TEXT_FOCUSED");
 
         // Dedicated server never dispatches or allocates mailbox, and menu-meta mirror stays off.
         {

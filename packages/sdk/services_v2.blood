@@ -1400,7 +1400,9 @@ pub shareable service Ui {
     /// snapshot with `screen_gen == 0`, `MENU_SCREEN_FLAG_MARROW_SCREEN`, and the matching
     /// `MENU_SCREEN_FLAG_PAUSES` / `MENU_SCREEN_FLAG_NON_CONTAINER` /
     /// `MENU_SCREEN_FLAG_DISABLE_OVERLAYS` bits while `Ui.menu_info()` stays `.None`. Container
-    /// overlays should check `menu_screen_allows_overlays(info)`.
+    /// overlays should check `menu_screen_allows_overlays(info)`. Shortcut keys on an open screen
+    /// should check `menu_screen_text_focused(info)` (`MENU_SCREEN_FLAG_TEXT_FOCUSED`) so they do
+    /// not fire while the player types into a focused vanilla `EditBox` or Marrow `Ui` text input.
     ///
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn menu_screen_info() -> Option<MenuScreenInfo>

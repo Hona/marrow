@@ -2478,6 +2478,11 @@ priv fn sim_sense_locked(
         st.ui_focused_id = 0u64
     }
     let focused: bool = enabled && !st.focused_id.is_empty() && st.focused_id == id
+    if focused && role is .Input {
+        st.screen_meta.focused_text_id = id.clone()
+    } else if st.screen_meta.focused_text_id == id {
+        st.screen_meta.focused_text_id = ""
+    }
     let hms: u32 = if hovered { st.hover_ms } else { 0u32 }
     let node_checked: bool = if role == UiRole.Toggle {
         if clicked { !checked } else { checked }
@@ -3842,6 +3847,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if submitted && (opts & EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT) == 0u8 && st.focused_id == id {
                 st.focused_id = ""
                 focused = false
+            }
+            if focused && !read_only {
+                st.screen_meta.focused_text_id = id.clone()
+            } else if st.screen_meta.focused_text_id == id {
+                st.screen_meta.focused_text_id = ""
             }
             let next_val: str = if !read_only && st.input_values.remove(id) is .Some(injected) {
                 truncate_utf8_bytes(injected, max_bytes)
@@ -8281,14 +8291,19 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return .None
             }
             let is_builtin: bool = st.gui_screen_id >= 0xFF00u32
+            let text_bit: u32 = if !st.focused_id.is_empty() && st.focused_id == st.screen_meta.focused_text_id {
+                MENU_SCREEN_FLAG_TEXT_FOCUSED
+            } else {
+                0u32
+            }
             if st.menu_info.is_some() {
                 if st.menu_screen_info is .Some(si) {
+                    let out: MenuScreenInfo = si
                     if (si.flags & MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 {
-                        let out: MenuScreenInfo = si
                         out.flags = out.flags | marrow_screen_menu_flags(st.screen_meta.screen_flags, is_builtin, st.screen_menu_flags)
-                        return .Some(out)
                     }
-                    return .Some(si)
+                    out.flags = out.flags | text_bit
+                    return .Some(out)
                 }
                 return .None
             }
@@ -8300,7 +8315,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 if (extra & report_mask) != 0u32 {
                     let si: MenuScreenInfo = menu_screen_info_empty()
                     si.container_id = marrow_screen_container_id(st.gui_screen_id)
-                    si.flags = MENU_SCREEN_FLAG_MARROW_SCREEN | extra
+                    si.flags = MENU_SCREEN_FLAG_MARROW_SCREEN | extra | text_bit
                     return .Some(si)
                 }
             }

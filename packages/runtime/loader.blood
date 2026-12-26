@@ -4312,6 +4312,9 @@ priv fn svc_stage_ui_focus(bh: u64, id: u64, sync_sim_always: bool) {
     let b_bx18: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
     b_sl18[0u64].pending_ui_focus_id = id
+    if id == 0u64 {
+        b_sl18[0u64].menu.ui_text_focused = false
+    }
     if sync_sim_always || b_sl18[0u64].frame_addr == 0u64 {
         b_sl18[0u64].sim.ui_focused_id = id
         if id == 0u64 || (b_sl18[0u64].sim.focused_id.len() > 0u64 && prim.id_hash_full(b_sl18[0u64].sim.focused_id) != id) {
@@ -9506,6 +9509,9 @@ priv fn svc_dispatch_decoded(
                     && !is_srv
                     && (b_sl79[0u64].screen_meta.clear_focus_pending
                         || b_sl79[0u64].screen_meta.stack.len() < stack_before)
+                if clear_ui {
+                    b_sl79[0u64].menu.ui_text_focused = false
+                }
                 rt_box_put<HostBridge>(bh, move b_bx79)
                 if clear_ui {
                     rt_clear_ui_handle_on_screen_transition(uh)

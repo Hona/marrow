@@ -177,6 +177,8 @@ pub const MENU_SCREEN_FLAG_PAUSES: u32 = 1u32 << 14u32
 pub const MENU_SCREEN_FLAG_NON_CONTAINER: u32 = 1u32 << 15u32
 /// `MenuScreenInfo.flags` bit 16: screen opted out of external container and recipe-viewer overlays via `Ui.set_screen_menu_meta`, `SCREEN_FLAG_NO_OVERLAYS`, or `SCREEN_REPLACE_NO_OVERLAYS`.
 pub const MENU_SCREEN_FLAG_DISABLE_OVERLAYS: u32 = 1u32 << 16u32
+/// `MenuScreenInfo.flags` bit 17: an input-accepting text box currently holds focus on the open screen (a vanilla `EditBox` such as creative search, anvil rename, or recipe book search, or a live focused Marrow `Ui` text input).
+pub const MENU_SCREEN_FLAG_TEXT_FOCUSED: u32 = 1u32 << 17u32
 /// Bitmask of `MENU_SCREEN_FLAG_*` opt-out bits accepted by `Ui.set_screen_menu_meta`.
 pub const MENU_SCREEN_META_OPT_MASK: u32 = MENU_SCREEN_FLAG_DISABLE_TWEAKS
     | MENU_SCREEN_FLAG_DISABLE_WHEEL
@@ -346,6 +348,13 @@ pub fn marrow_screen_menu_flags(screen_flags: u32, is_builtin: bool, meta_flags:
 @budget(max_heap_allocs: 0)
 pub fn menu_screen_allows_overlays(info: MenuScreenInfo) -> bool {
     (info.flags & (MENU_SCREEN_FLAG_NON_CONTAINER | MENU_SCREEN_FLAG_DISABLE_OVERLAYS)) == 0u32
+}
+
+/// Returns `true` when an input-accepting text box currently holds focus on the screen described by
+/// `info` (`MENU_SCREEN_FLAG_TEXT_FOCUSED` is set).
+@budget(max_heap_allocs: 0)
+pub fn menu_screen_text_focused(info: MenuScreenInfo) -> bool {
+    (info.flags & MENU_SCREEN_FLAG_TEXT_FOCUSED) != 0u32
 }
 
 /// Returns `true` when `button` is valid for `MenuWrite.menu_cancel_quick_craft` (`-1` any, `0` LMB, `1` RMB, `2` MMB).
