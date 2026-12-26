@@ -2646,6 +2646,10 @@ pub shareable service Gpu {
     /// left/center/right alignment, optional drop shadow, `POLYGON_OFFSET`, `SEE_THROUGH`, billboard,
     /// and world lighting or fullbright). Each command indexes a valid UTF-8 slice in `utf8_pool`.
     ///
+    /// Commands are not always drawn in the order given. Minecraft draws all `SEE_THROUGH` text after all other
+    /// text, sorted by distance, so the `bg_rgba` box of a see-through copy covers opaque letters at the same
+    /// place. Give the box to the opaque command instead.
+    ///
     /// Call from `on_world_render_instanced`. Returns the number of valid commands accepted within
     /// `WORLD_TEXT_MAX_PER_FRAME` (`4096`).
     fn world_text_draw(cmds: [WorldTextCmd], utf8_pool: [u8]) -> u32

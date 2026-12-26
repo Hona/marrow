@@ -106,7 +106,7 @@ pub const WORLD_TEXT_FLAG_SHADOW: u16 = 1u16 << 2u16
 pub const WORLD_TEXT_FLAG_FULLBRIGHT: u16 = 1u16 << 3u16
 /// `WorldTextCmd.flags` bit 4: use `Font.DisplayMode.POLYGON_OFFSET` to prevent Z-fighting on flush faces.
 pub const WORLD_TEXT_FLAG_POLYGON_OFFSET: u16 = 1u16 << 4u16
-/// `WorldTextCmd.flags` bit 5: use `Font.DisplayMode.SEE_THROUGH` (renders through occluding blocks).
+/// `WorldTextCmd.flags` bit 5: use `Font.DisplayMode.SEE_THROUGH` (renders through occluding blocks, after all other world text).
 pub const WORLD_TEXT_FLAG_SEE_THROUGH: u16 = 1u16 << 5u16
 /// `WorldTextCmd.flags` bit 6: orient text to face the camera (ignores `quat`).
 pub const WORLD_TEXT_FLAG_BILLBOARD: u16 = 1u16 << 6u16
