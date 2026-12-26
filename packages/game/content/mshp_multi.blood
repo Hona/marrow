@@ -17,7 +17,7 @@ namespace content
 //
 //   Index (`entry_count * 16` bytes, strictly ascending by `(block_idx, state_key, channel)`):
 //     +0x00..+0x04  block_idx  u32 LE   zero-based sorted block index
-//     +0x04..+0x06  state_key  u16 LE   state selector (`0..=63`, `0xFFFF` default)
+//     +0x04..+0x06  state_key  u16 LE   state selector (see `set_block_shape_msh2_channel`, `0xFFFF` default)
 //     +0x06         channel    u8       shape channel (`MSH2_CH_OUTLINE`, `COLLISION`, `RAYCAST`)
 //     +0x07         reserved   u8       `0` (reserved, must be `0`)
 //     +0x08..+0x0C  first_box  u32 LE   start box index in pool (`0` when `box_count == 0`)
@@ -131,9 +131,9 @@ pub struct QuarterBox {
 
 /// Lookup key pairing a sorted block index with a per-state shape selector.
 ///
-/// Standard keys use `state_key` in `0..=63` (for example 6-way facing, active, and
-/// waterlogged bits). `MSH2_STATE_DEFAULT` (`0xFFFF`) selects the fallback shape shared
-/// across all states without an explicit entry.
+/// `ContentPackBuilder.set_block_shape_msh2_channel` says how a state is packed into `state_key`.
+/// `MSH2_STATE_DEFAULT` (`0xFFFF`) selects the fallback shape shared across all states
+/// without an explicit entry.
 @derive(Copy, Eq)
 pub struct ShapeKey {
     /// Zero-based block index in the sorted block definition table.
