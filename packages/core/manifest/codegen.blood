@@ -868,6 +868,8 @@ priv fn push_bmod_shim_prelude(
     b.push_str("pub const BMOD_OP_AUDIO_TICK: u64 = 11u64\n")
     b.push_str("/// Opcode 12: invoke cross-mod service/topic handler (`wire.BMOD_OP_SERVICE_CALL`).\n")
     b.push_str("pub const BMOD_OP_SERVICE_CALL: u64 = 12u64\n")
+    b.push_str("/// Opcode 13: export build-time mod content payload (`wire.BMOD_OP_EXPORT_CONTENT`).\n")
+    b.push_str("pub const BMOD_OP_EXPORT_CONTENT: u64 = 13u64\n")
     b.push_str("/// Upper-32-bit magic tag (`\"BMF1\"`) for `bmod_entry(0, 4, slot_off)` feature queries.\n")
     b.push_str("pub const BMOD_SLOT_FEAT_TAG: u64 = 0x424D_4631_0000_0000u64\n")
     b.push_str("/// Per-slot feature bit marking `has_jobs: true`.\n")
@@ -1848,6 +1850,7 @@ priv fn push_bmod_entry_fn(
     has_ext_hooks: bool,
     has_audio_tick: bool,
     has_services: bool,
+    has_content_export: bool,
 ) {
     b.push_str("/// Dynamic `.bmod` C-ABI entrypoint resolved by `msys_dyn_load_slot` in `dynload.c`.\n")
     b.push_str("@export(\"bmod_entry\")\n")
@@ -1938,6 +1941,9 @@ priv fn push_bmod_entry_fn(
     if has_services {
         b.push_str("        12u64 => provide { BmodC } { bmod_run_service_call(a0, a1) },\n")
     }
+    if has_content_export {
+        b.push_str("        13u64 => provide { BmodC } { bmod_export_content(a0, a1) },\n")
+    }
     b.push_str("        _ => BMOD_ERR_UNKNOWN_OP.to_i64(),\n")
     b.push_str("    }\n")
     b.push_str("}\n")
@@ -2027,7 +2033,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
         b.push_str("}\n\n")
     }
 
-    push_bmod_entry_fn(mut b, clean_hooks, false, false, false, false, false, false)
+    push_bmod_entry_fn(mut b, clean_hooks, false, false, false, false, false, false, false)
     finish_utf8(b)
 }
 
@@ -2070,6 +2076,20 @@ pub fn emit_fused_bmod_shim_checked(
     mods: Vec<ModManifest>,
     order: [u32],
     mod_namespaces: Vec<str>,
+) -> Result<str, str> {
+    emit_fused_bmod_shim_with_content_export(pkg_ns, pack_id, mods, order, mod_namespaces, false)
+}
+
+/// Same as `emit_fused_bmod_shim_checked`, optionally routing `wire.BMOD_OP_EXPORT_CONTENT`
+/// (`13`) to a sibling `bmod_export_content(desc_ptr: u64, builder_idx: u64) -> i64` helper
+/// in the same generated `fused_pack` package.
+pub fn emit_fused_bmod_shim_with_content_export(
+    pkg_ns: str,
+    pack_id: str,
+    mods: Vec<ModManifest>,
+    order: [u32],
+    mod_namespaces: Vec<str>,
+    has_content_export: bool,
 ) -> Result<str, str> {
     let n_mods: u64 = mods.len()
     let seen: Vec<bool> = Vec.filled<bool>(n_mods, false)
@@ -2224,6 +2244,6 @@ pub fn emit_fused_bmod_shim_checked(
     if has_jobs || has_preview {
         push_bmod_job_fns(mut b, mods, valid_slots, slot_ns, has_jobs, has_preview)
     }
-    push_bmod_entry_fn(mut b, union_hooks, keeps_state, has_jobs, has_preview, has_ext_hooks, has_audio_tick, has_services)
+    push_bmod_entry_fn(mut b, union_hooks, keeps_state, has_jobs, has_preview, has_ext_hooks, has_audio_tick, has_services, has_content_export)
     .Ok(finish_utf8(b))
 }

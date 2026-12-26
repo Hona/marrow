@@ -1950,6 +1950,16 @@ pub const BMOD_MAX_SERVICES_PER_SLOT: u32 = 64u32
 /// Fixed little-endian byte size of one `BMOD_OP_SERVICE_CALL` descriptor (`64` bytes).
 pub const SERVICE_CALL_DESC_BYTES: u64 = 64u64
 
+/// Export one fused mod's build-time content payload (raw `MCNT` for a registrar, or a full
+/// `.clot` image for a `build_*_clot` builder) with `a0 = ContentExportDesc*` (32 B) and
+/// `a1 = builder_idx`.
+/// Additive CLI-only opcode kept outside `AbiSchema.bmod_ops` to preserve `ABI_SCHEMA_HASH`.
+pub const BMOD_OP_EXPORT_CONTENT: u64 = 13u64
+
+/// Fixed little-endian byte size of one `BMOD_OP_EXPORT_CONTENT` descriptor (`32` bytes:
+/// `out_ptr: u64`, `out_cap: u64`, `out_len: u64`, `kind: u32`, `err_code: u32`).
+pub const CONTENT_EXPORT_DESC_BYTES: u64 = 32u64
+
 /// `ServiceCallDesc.flags` bit 0: dispatched via `Core.service_emit` topic fan-out.
 pub const SERVICE_CALL_FLAG_EMIT: u16 = 1u16 << 0u16
 

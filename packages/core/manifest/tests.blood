@@ -3733,6 +3733,29 @@ test "has_services and EntityTrack parse, round-trip, and wire BMOD_OP_SERVICE_C
     assert fused.contains("accessories.on_service_call(caller_slot, caller_caps, service_hash, svc_op, req_vec.view_of())")
     assert fused.contains("marrow.decode_entity_track_event(raw)")
     assert fused.contains("accessories.on_entity_track(ev)")
+    assert fused.contains("pub const BMOD_OP_EXPORT_CONTENT: u64 = 13u64")
+    assert !fused.contains("bmod_export_content(")
+}
+
+test "emit_fused_bmod_shim_with_content_export wires BMOD_OP_EXPORT_CONTENT only when enabled" {
+    let m: ModManifest = parse_manifest(
+        "Mod { id: \"ember\", version: \"0.1.0\", side: .Both, caps: [], hooks: [] }",
+    )?
+    let off: str = match emit_fused_bmod_shim_with_content_export("fused_pack", "ember", [clone_manifest(m)], [0u32], ["ember"], false) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; "" },
+    }
+    assert off.contains("pub const BMOD_OP_EXPORT_CONTENT: u64 = 13u64")
+    assert !off.contains("13u64 =>")
+    assert !off.contains("bmod_export_content")
+
+    let on: str = match emit_fused_bmod_shim_with_content_export("fused_pack", "ember", [m], [0u32], ["ember"], true) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; "" },
+    }
+    assert on.contains("pub const BMOD_OP_EXPORT_CONTENT: u64 = 13u64")
+    assert on.contains("13u64 => provide { BmodC } { bmod_export_content(a0, a1) },")
+    assert !on.contains("std.sys.")
 }
 
 test "include_c_tags defaults to false, parses across sides, round-trips, and rejects invalid values" {

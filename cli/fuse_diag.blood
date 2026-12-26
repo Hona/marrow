@@ -16,7 +16,7 @@ priv struct FuseTimings {
     pub stage_workspace_ns: u64
     /// Running `blood build fused_pack --cdylib` and reading the `.bmod` (`--compile` only).
     pub compile_blood_ns: u64
-    /// Building and running the content exporter for `MCNT` (`--compile` only).
+    /// Running the isolated content export worker against the compiled `.bmod` for `MCNT` (`--compile` only).
     pub export_content_ns: u64
     /// Ingesting assets/data, validating recipes/tags, and finalizing binary pack sections.
     pub assets_data_ns: u64
