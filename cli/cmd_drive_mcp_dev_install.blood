@@ -3275,6 +3275,190 @@ priv fn find_third_party_loader_in_mmc_pack(raw: str) -> Option<str> {
     .None
 }
 
+priv struct PrismExistingInstance {
+    priv pack_raw: str,
+    priv cfg_raw: str,
+    priv mc_ver: Option<str>,
+}
+
+/// Validates an existing `mmc-pack.json` and returns its `net.minecraft` version, or `.None`
+/// when no `net.minecraft` component is listed.
+priv fn prism_parse_mmc_pack_mc_version(raw: str) -> Result<Option<str>, str> {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 {
+        return .Err("file is empty")
+    }
+    let bytes: [u8] = trimmed
+    let found: Option<str> = .None
+    let res: Result<Option<str>, str> = try {
+        let chk: std.json.Cursor = std.json.Cursor.new(bytes)
+        if chk.kind()? != .Object {
+            return .Err("expected a JSON object")
+        }
+        chk.skip_value()?
+        if !chk.at_end() {
+            return .Err("trailing data after JSON object")
+        }
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let .Some(comps) = root.opt_field("components")? else {
+            return .Err("missing \"components\" array")
+        }
+        if comps.kind()? != .Array {
+            return .Err("\"components\" is not an array")
+        }
+        let it: std.json.Cursor = comps
+        while true {
+            let .Some(el) = it.next_elem()? else { break }
+            if el.kind()? != .Object {
+                return .Err("component entry is not a JSON object")
+            }
+            let uid: str = match el.opt_field("uid")? {
+                .Some(uf) => {
+                    if uf.kind()? != .Str {
+                        return .Err("component \"uid\" is not a string")
+                    }
+                    uf.as_str()?
+                },
+                .None => "",
+            }
+            if uid == "net.minecraft" {
+                let ver: str = match el.opt_field("version")? {
+                    .Some(vf) => {
+                        if vf.kind()? != .Str {
+                            return .Err("net.minecraft \"version\" is not a string")
+                        }
+                        let v: str = vf.as_str()?
+                        if v.trim().len() == 0u64 {
+                            return .Err("net.minecraft \"version\" is empty")
+                        }
+                        move v
+                    },
+                    .None => match el.opt_field("cachedVersion")? {
+                        .Some(cvf) => {
+                            if cvf.kind()? != .Str {
+                                return .Err("net.minecraft \"cachedVersion\" is not a string")
+                            }
+                            let cv: str = cvf.as_str()?
+                            if cv.trim().len() == 0u64 {
+                                return .Err("net.minecraft \"cachedVersion\" is empty")
+                            }
+                            move cv
+                        },
+                        .None => return .Err("net.minecraft component has no version"),
+                    },
+                }
+                if found is .Some(prev) {
+                    if prev != ver {
+                        return .Err("conflicting net.minecraft versions ('${prev}' and '${ver}')")
+                    }
+                } else {
+                    found = .Some(move ver)
+                }
+            }
+        }
+        .Ok(found)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON"),
+    }
+    res
+}
+
+priv fn prism_check_instance_dir(inst_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    match parity_lstat_res(inst_dir) {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                .Ok(())
+            } else {
+                .Err("cannot read ${inst_dir}, so nothing was installed")
+            }
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                .Ok(())
+            } else if st.kind == std.sys.FileKind.Symlink {
+                let is_dir: bool = try {
+                    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(inst_dir))?.kind == std.sys.FileKind.Dir
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if is_dir {
+                    .Ok(())
+                } else {
+                    .Err("instance path exists and is not a directory: '${inst_dir}'")
+                }
+            } else {
+                .Err("instance path exists and is not a directory: '${inst_dir}'")
+            }
+        },
+    }
+}
+
+priv fn prism_read_optional_instance_file(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    match parity_lstat_res(path) {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Ok(.None)
+            }
+            return .Err("cannot read ${path}, so nothing was installed")
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                return .Err("cannot read ${path} (it is a directory), so nothing was installed")
+            }
+            if st.kind == std.sys.FileKind.Symlink {
+                let target_ok: bool = try {
+                    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == std.sys.FileKind.File
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !target_ok {
+                    return .Err("cannot read ${path}, so nothing was installed")
+                }
+            } else if st.kind != std.sys.FileKind.File {
+                return .Err("cannot read ${path} (not a regular file), so nothing was installed")
+            }
+        },
+    }
+    try {
+        .Ok(.Some(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot read ${path}, so nothing was installed"),
+        std.Malformed { .. } => .Err("cannot read ${path} (invalid UTF-8), so nothing was installed"),
+    }
+}
+
+/// Reads and validates an existing PrismLauncher instance's `mmc-pack.json` and `instance.cfg`
+/// once before any files are written. Only truly missing files resolve to empty text.
+priv fn prism_load_existing_instance(inst_dir: str) -> Result<PrismExistingInstance, str> needs { std.sys.Fs } {
+    if prism_check_instance_dir(inst_dir) is .Err { error } {
+        return .Err(move error)
+    }
+    let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
+    let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
+    let pack_opt: Option<str> = match prism_read_optional_instance_file(pack_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let cfg_opt: Option<str> = match prism_read_optional_instance_file(cfg_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let pack_raw: str = ""
+    let pack_mc: Option<str> = .None
+    if pack_opt is .Some(raw) {
+        pack_mc = match prism_parse_mmc_pack_mc_version(raw) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err("cannot parse ${pack_path} (${error}), so nothing was installed"),
+        }
+        pack_raw = move raw
+    }
+    .Ok(PrismExistingInstance {
+        pack_raw: move pack_raw,
+        cfg_raw: cfg_opt ?? "",
+        mc_ver: move pack_mc,
+    })
+}
+
 priv fn format_prism_install_json(rep: PrismInstallReport) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\"instance\":")
@@ -4134,7 +4318,22 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
     let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
 
-    let existing_pack: str = fs_read_text(pack_path) ?? ""
+    // Read and validate existing instance metadata once before creating directories or staging
+    // files, so unreadable or corrupt files are never treated as missing and replaced by defaults.
+    let existing_inst: PrismExistingInstance = match prism_load_existing_instance(inst_dir) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+    if existing_inst.mc_ver is .Some(have) && have != mc_ver {
+        err_line("error: refusing to install into ${inst_dir}: this instance is Minecraft ${have}, not ${mc_ver}")
+        err_line("Change its Minecraft version in PrismLauncher first, or pick another instance or --mc.")
+        return 1u8
+    }
+    let existing_pack: str = existing_inst.pack_raw
+    let existing_cfg: str = existing_inst.cfg_raw
     match find_third_party_loader_in_mmc_pack(existing_pack) {
         .Some(loader_desc) => {
             if !force {
@@ -4368,7 +4567,6 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         },
     }
 
-    let existing_cfg: str = fs_read_text(cfg_path) ?? ""
     let default_pack_dst: str = pjoin_os(marrow_dir, "pack.clot")
     if built_pack {
         if !fs_write_bytes(default_pack_dst, verified_pack_bytes.view_of()) {
@@ -5455,6 +5653,200 @@ test "cli_user_artifact_cands_match_installer_lib_dir" {
 
             assert fs_write_text(home_jar, "PK-home")
             assert (find_first_existing(cands) ?? "") == home_jar
+        }
+    }
+}
+
+priv layer DenyInstanceFile(target: str, mode: u8): std.sys.Fs needs { std.sys.Fs } {
+    // mode: 0 = deny read_text, 1 = deny stat, 2 = dangling symlink, 3 = symlink to existing file.
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == target {
+            if mode == 1u8 {
+                fail std.sys.io(std.sys.IoKind.Denied, path)
+            }
+            if mode == 2u8 || mode == 3u8 {
+                let st: std.sys.Stat = std.sys.Fs.stat(path)?
+                return std.sys.Stat {
+                    kind: std.sys.FileKind.Symlink,
+                    len: st.len,
+                    modified: st.modified,
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                    mode: st.mode,
+                    dev: st.dev,
+                    changed: st.changed,
+                }
+            }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if mode == 2u8 {
+            let shown: str = path.to_str_lossy()
+            if shown == target {
+                fail std.sys.io(std.sys.IoKind.NotFound, shown)
+            }
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if mode == 0u8 && path == target {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "cli_install_prism_keeps_unreadable_corrupt_and_other_version_instances" {
+    // Parser unit and edge cases.
+    assert prism_parse_mmc_pack_mc_version("") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("   \n\t ") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{bad") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("[]") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":\"oops\"}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[null]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":42}]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[]} trailing") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\"}]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"\"}]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"version\":26}]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"cachedVersion\":\"  \"}]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.4.1\"},{\"uid\":\"net.minecraft\",\"version\":\"1.21.1\"}]}") is .Err(_)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"org.lwjgl3\",\"version\":\"3.4.1\"}]}\n") == .Ok(.None)
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.4.1\"}]}\n") == .Ok(.Some("26.4.1"))
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"cachedVersion\":\"1.21.1\"}]}") == .Ok(.Some("1.21.1"))
+    assert prism_parse_mmc_pack_mc_version("{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.4.1\",\"cachedVersion\":\"26.1.2\"}]}") == .Ok(.Some("26.4.1"))
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = temp_stage_dir("install-keeps-inst", std.sys.Clock.now())
+        fs_remove_tree_quiet(base)
+        let cleanup: str = base.clone()
+        defer fs_remove_tree_quiet(cleanup)
+
+        let agent_jar: str = pjoin_os(base, "marrow-agent-core.jar")
+        assert fs_write_text(agent_jar, "PK-agent")
+        let prism_root: str = pjoin_os(base, "prism")
+        let insts: str = pjoin_os(prism_root, "instances")
+
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move out_cap)
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+
+        provide { InstallCaptureStdio(out_cap, err_cap) } {
+            // 1. Mismatched Minecraft version is refused (including with --force, --dry-run, and direct --prism <dir>).
+            let old: str = pjoin_os(insts, "Old")
+            let old_pack: str = "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.1.2\"}],\"formatVersion\":1}\n"
+            let old_cfg: str = "[General]\nname=Old\nnotes=keep-me\n"
+            assert fs_write_text(pjoin_os(old, "mmc-pack.json"), old_pack)
+            assert fs_write_text(pjoin_os(old, "instance.cfg"), old_cfg)
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Old", "--agent-jar", agent_jar.clone()]) == 1u8
+            assert install_capture_take(err_cap).contains("this instance is Minecraft 26.1.2, not 26.4.1")
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Old", "--agent-jar", agent_jar.clone(), "--force"]) == 1u8
+            assert install_capture_take(err_cap).contains("this instance is Minecraft 26.1.2, not 26.4.1")
+            assert cmd_install(["install", "--prism", old.clone(), "--mc", "26.4.1", "--dry-run"]) == 1u8
+            assert install_capture_take(err_cap).contains("this instance is Minecraft 26.1.2, not 26.4.1")
+            assert (fs_read_text(pjoin_os(old, "mmc-pack.json")) ?? "") == old_pack
+            assert (fs_read_text(pjoin_os(old, "instance.cfg")) ?? "") == old_cfg
+            assert !fs_exists(pjoin_os(old, "patches"))
+            assert !fs_exists(pjoin_os(old, "minecraft")) && !fs_exists(pjoin_os(old, ".minecraft"))
+
+            // 2. cachedVersion-only mismatch (1.21.1 vs 26.4.1) is also refused before any write.
+            let cached_old: str = pjoin_os(insts, "CachedOld")
+            let cached_pack: str = "{\"components\":[{\"uid\":\"net.minecraft\",\"cachedVersion\":\"1.21.1\"}],\"formatVersion\":1}\n"
+            assert fs_write_text(pjoin_os(cached_old, "mmc-pack.json"), cached_pack)
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "CachedOld", "--agent-jar", agent_jar.clone()]) == 1u8
+            assert install_capture_take(err_cap).contains("this instance is Minecraft 1.21.1, not 26.4.1")
+            assert !fs_exists(pjoin_os(cached_old, "instance.cfg")) && !fs_exists(pjoin_os(cached_old, "patches"))
+
+            // 3. Directory in place of instance.cfg or mmc-pack.json stops before writing anything.
+            let dir_cfg: str = pjoin_os(insts, "DirCfg")
+            let ok_pack: str = "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.4.1\"}],\"formatVersion\":1}\n"
+            assert fs_write_text(pjoin_os(dir_cfg, "mmc-pack.json"), ok_pack)
+            assert fs_mkdir_all(pjoin_os(dir_cfg, "instance.cfg"))
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "DirCfg", "--agent-jar", agent_jar.clone()]) == 1u8
+            assert install_capture_take(err_cap).contains("so nothing was installed")
+            assert (fs_read_text(pjoin_os(dir_cfg, "mmc-pack.json")) ?? "") == ok_pack
+            assert fs_is_dir(pjoin_os(dir_cfg, "instance.cfg"))
+            assert !fs_exists(pjoin_os(dir_cfg, "patches"))
+            assert !fs_exists(pjoin_os(dir_cfg, "minecraft")) && !fs_exists(pjoin_os(dir_cfg, ".minecraft"))
+
+            let dir_pack: str = pjoin_os(insts, "DirPack")
+            assert fs_mkdir_all(pjoin_os(dir_pack, "mmc-pack.json"))
+            assert fs_write_text(pjoin_os(dir_pack, "instance.cfg"), old_cfg)
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "DirPack", "--agent-jar", agent_jar.clone()]) == 1u8
+            assert install_capture_take(err_cap).contains("so nothing was installed")
+            assert fs_is_dir(pjoin_os(dir_pack, "mmc-pack.json"))
+            assert (fs_read_text(pjoin_os(dir_pack, "instance.cfg")) ?? "") == old_cfg
+            assert !fs_exists(pjoin_os(dir_pack, "patches"))
+
+            // 4. Permission-denied on read_text or stat (where fs_exists returns false) and dangling symlinks fail closed;
+            //    a symlink pointing to a readable regular file is followed via stat_follow_os.
+            let denied: str = pjoin_os(insts, "Denied")
+            let denied_pack: str = pjoin_os(denied, "mmc-pack.json")
+            let denied_cfg: str = pjoin_os(denied, "instance.cfg")
+            assert fs_write_text(denied_pack, ok_pack)
+            assert fs_write_text(denied_cfg, old_cfg)
+            provide { DenyInstanceFile(denied_cfg.clone(), 0u8) } {
+                assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Denied", "--agent-jar", agent_jar.clone()]) == 1u8
+            }
+            assert install_capture_take(err_cap).contains("so nothing was installed")
+            provide { DenyInstanceFile(denied_pack.clone(), 1u8) } {
+                assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Denied", "--agent-jar", agent_jar.clone()]) == 1u8
+            }
+            assert install_capture_take(err_cap).contains("so nothing was installed")
+            provide { DenyInstanceFile(denied_cfg.clone(), 2u8) } {
+                assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Denied", "--agent-jar", agent_jar.clone()]) == 1u8
+            }
+            assert install_capture_take(err_cap).contains("so nothing was installed")
+            provide { DenyInstanceFile(denied_cfg.clone(), 3u8) } {
+                assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Denied", "--dry-run"]) == 0u8
+            }
+            let _ = install_capture_take(out_cap)
+            assert (fs_read_text(denied_pack) ?? "") == ok_pack
+            assert (fs_read_text(denied_cfg) ?? "") == old_cfg
+            assert !fs_exists(pjoin_os(denied, "patches"))
+            assert !fs_exists(pjoin_os(denied, "minecraft")) && !fs_exists(pjoin_os(denied, ".minecraft"))
+
+            // 5. Corrupt or empty mmc-pack.json and invalid UTF-8 instance.cfg fail closed without modifying files.
+            let corrupt: str = pjoin_os(insts, "Corrupt")
+            let bad_pack: str = "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"1.21.1\""
+            assert fs_write_text(pjoin_os(corrupt, "mmc-pack.json"), bad_pack)
+            assert fs_write_text(pjoin_os(corrupt, "instance.cfg"), old_cfg)
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Corrupt", "--agent-jar", agent_jar.clone()]) == 1u8
+            let cerr: str = install_capture_take(err_cap)
+            assert cerr.contains("cannot parse") && cerr.contains("so nothing was installed")
+            assert (fs_read_text(pjoin_os(corrupt, "mmc-pack.json")) ?? "") == bad_pack
+            assert (fs_read_text(pjoin_os(corrupt, "instance.cfg")) ?? "") == old_cfg
+            assert !fs_exists(pjoin_os(corrupt, "patches"))
+
+            let bad_utf8: str = pjoin_os(insts, "BadUtf8")
+            let raw_bad: Vec<u8> = [0xFFu8, 0xFEu8, 0x0Au8]
+            assert fs_write_bytes(pjoin_os(bad_utf8, "instance.cfg"), raw_bad.view_of())
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "BadUtf8", "--agent-jar", agent_jar.clone()]) == 1u8
+            let uerr: str = install_capture_take(err_cap)
+            assert uerr.contains("invalid UTF-8") && uerr.contains("so nothing was installed")
+            assert std.bytes.eq((fs_read_bytes(pjoin_os(bad_utf8, "instance.cfg")) ?? Vec.new<u8>()).view_of(), raw_bad.view_of())
+            assert !fs_exists(pjoin_os(bad_utf8, "mmc-pack.json")) && !fs_exists(pjoin_os(bad_utf8, "patches"))
+
+            // 6. Regular file at --prism-dir/instances/<name> is rejected before writing (even on --dry-run).
+            let file_inst: str = pjoin_os(insts, "FileInst")
+            assert fs_write_text(file_inst, "not-a-dir")
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "FileInst", "--dry-run"]) == 1u8
+            assert install_capture_take(err_cap).contains("not a directory")
+            assert (fs_read_text(file_inst) ?? "") == "not-a-dir"
+
+            // 7. Fresh missing instance and matching 26.4.1 instance still install cleanly.
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Fresh", "--agent-jar", agent_jar.clone()]) == 0u8
+            let fresh: str = pjoin_os(insts, "Fresh")
+            assert fs_exists(pjoin_os(fresh, "mmc-pack.json")) && fs_exists(pjoin_os(fresh, "instance.cfg"))
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "Fresh", "--agent-jar", agent_jar.clone()]) == 0u8
+            let _ = install_capture_take(out_cap)
+            let _ = install_capture_take(err_cap)
         }
     }
 }
