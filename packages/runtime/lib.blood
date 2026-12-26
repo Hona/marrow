@@ -260,6 +260,8 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.warned_terrain_region_unwired = false
     b.sim.light_draws.clear()
     b.light_draw_owners.clear()
+    b.mesh_draw_owners.clear()
+    rt_gpu_dropped_instances_clear_all(mut b)
     rt_clear_bridge_custom_textures(mut b)
     rt_gpu_stream_clear_all(mut b, false)
 }
@@ -6247,11 +6249,17 @@ priv fn flush_bridge_outputs(
     } else {
         std.mem.replace<Vec<marrow.MeshDrawCall>>(mut b_sl37[0u64].sim.mesh_draws, Vec.new<marrow.MeshDrawCall>())
     }
+    let raw_mesh_owners: Vec<u32> = if defer_client_out {
+        Vec.new<u32>()
+    } else {
+        std.mem.replace<Vec<u32>>(mut b_sl37[0u64].mesh_draw_owners, Vec.new<u32>())
+    }
     let has_deferred_b3d_mesh: bool = false
     let mesh_draws: Vec<marrow.MeshDrawCall> = if raw_mesh_draws.len() > 0u64
         && (b_sl37[0u64].pending_mesh_uploads.len() > 0u64 || rt_gl_aux_has_mapped_meshes())
     {
         let keep_b3d: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+        let keep_b3d_owners: Vec<u32> = Vec.new<u32>()
         let to_core: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
         let mi: u64 = 0u64
         while mi < raw_mesh_draws.len() {
@@ -6262,6 +6270,7 @@ priv fn flush_bridge_outputs(
                     instances: Vec.new<marrow.MeshInstance>(),
                 },
             )
+            let owner: u32 = if mi < raw_mesh_owners.len() { raw_mesh_owners[mi] } else { MESH_DRAW_OWNER_NONE }
             let is_pending: bool = false
             let pi_u: u64 = 0u64
             while pi_u < b_sl37[0u64].pending_mesh_uploads.len() {
@@ -6273,6 +6282,7 @@ priv fn flush_bridge_outputs(
             }
             if is_pending || rt_gl_aux_has_mapped_mesh(call.mesh_id) {
                 keep_b3d.push(move call)
+                keep_b3d_owners.push(owner)
             } else {
                 to_core.push(move call)
             }
@@ -6280,6 +6290,7 @@ priv fn flush_bridge_outputs(
         }
         if keep_b3d.len() > 0u64 {
             b_sl37[0u64].sim.mesh_draws = move keep_b3d
+            b_sl37[0u64].mesh_draw_owners = move keep_b3d_owners
             has_deferred_b3d_mesh = true
         }
         to_core
@@ -11304,6 +11315,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].sim.beam_draws.clear()
     b_sl62[0u64].sim.volumetric_beams.clear()
     b_sl62[0u64].sim.mesh_draws.clear()
+    b_sl62[0u64].mesh_draw_owners.clear()
     b_sl62[0u64].sim.particle_draws.clear()
     b_sl62[0u64].sim.bone_uploads.clear()
     b_sl62[0u64].pending_mesh_uploads.clear()
@@ -12336,6 +12348,7 @@ priv fn rt_dispatch_world_render_instanced_boxed(
     let b_clr_bx64: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_clr_sl64: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_clr_bx64)
     b_clr_sl64[0u64].sim.mesh_draws.clear()
+    b_clr_sl64[0u64].mesh_draw_owners.clear()
     b_clr_sl64[0u64].sim.beam_draws.clear()
     b_clr_sl64[0u64].sim.volumetric_beams.clear()
     b_clr_sl64[0u64].sim.particle_draws.clear()

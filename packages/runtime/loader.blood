@@ -2143,6 +2143,7 @@ priv fn start_module(
             rt_state_handle_reset(mut b_sl9[0u64], slot + i)
             b_sl9[0u64].denied_svcs[(slot + i).to_u64()] = 0u64
             rt_svc_error_reset_slot_in(mut b_sl9[0u64], slot + i)
+            rt_gpu_dropped_instances_clear_slot(mut b_sl9[0u64], slot + i)
             i += 1u32
         }
         rt_box_put<HostBridge>(bh, move b_bx9)
@@ -6745,8 +6746,24 @@ priv fn svc_dispatch_gpu(
         let .Some((mesh_id, instances)) = marrow.decode_mesh_draw_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        provide { RuntimeGpu(bh) } { RtGpu.mesh_draw_instanced(mesh_id, instances.view_of()) }
+        let b_bx_md: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_md: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_md)
+        rt_gpu_queue_mesh_draw(mut b_sl_md[0u64], mod_slot, mesh_id, move instances)
+        rt_box_put<HostBridge>(bh, move b_bx_md)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_GPU_DROPPED_INSTANCES {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx_di: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_di: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_di)
+        if b_sl_di[0u64].is_server_hook || (b_sl_di[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            rt_box_put<HostBridge>(bh, move b_bx_di)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let dropped: u32 = rt_gpu_dropped_instances(b_sl_di[0u64], mod_slot)
+        rt_box_put<HostBridge>(bh, move b_bx_di)
+        svc_reply_u32(out_ptr, out_cap, dropped)
     } else if op == marrow.OP_GPU_BONES_UPLOAD {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
         let .Some(first_bone) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }

@@ -567,6 +567,7 @@ pub fn rt_mrhi_reset_for_pack_swap(mut b: HostBridge, mut ctx: ui.UiContext) {
     b.sim.mesh_uploads.clear()
     b.sim.mesh_textures.clear()
     b.sim.mesh_draws.clear()
+    b.mesh_draw_owners.clear()
     b.sim.beam_draws.clear()
     b.sim.volumetric_beams.clear()
     b.sim.particle_draws.clear()
@@ -1459,14 +1460,116 @@ priv fn mrhi_call_has_pass(call: marrow.MeshDrawCall, mflags: u32, pass: u32) ->
     false
 }
 
+/// Sentinel owner stored in `HostBridge.mesh_draw_owners` for unowned or cleared mesh draw calls.
+pub const MESH_DRAW_OWNER_NONE: u32 = 0xFFFF_FFFFu32
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_zero_u32_slice(mut dst: [u32]) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        dst[i] = 0u32
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_add_slot_drop(mut slot_drops: [u32], owners: [u32], call_idx: u64, count: u64) {
+    if count == 0u64 || call_idx >= owners.len() {
+        return
+    }
+    let owner: u32 = owners[call_idx]
+    if owner >= MAX_MOD_SLOTS {
+        return
+    }
+    let idx: u64 = owner.to_u64()
+    if idx >= slot_drops.len() {
+        return
+    }
+    let add: u32 = if count >= std.u32.MAX.to_u64() { std.u32.MAX } else { count.to_u32() }
+    slot_drops[idx] = std.u32.saturating_add(slot_drops[idx], add)
+}
+
+/// Appends one `Gpu.mesh_draw_instanced` batch to `b.sim.mesh_draws` and records `owner_slot`
+/// (`MESH_DRAW_OWNER_NONE` when out of range) in the parallel `b.mesh_draw_owners` vector.
+pub fn rt_gpu_queue_mesh_draw(
+    mut b: HostBridge,
+    owner_slot: u32,
+    mesh_id: u32,
+    move instances: Vec<marrow.MeshInstance>,
+) {
+    let before: u64 = b.sim.mesh_draws.len()
+    if b.mesh_draw_owners.len() > before {
+        b.mesh_draw_owners.truncate(before)
+    }
+    while b.mesh_draw_owners.len() < before {
+        b.mesh_draw_owners.push(MESH_DRAW_OWNER_NONE)
+    }
+    let owner: u32 = if owner_slot < MAX_MOD_SLOTS { owner_slot } else { MESH_DRAW_OWNER_NONE }
+    b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id, instances: move instances })
+    b.mesh_draw_owners.push(owner)
+}
+
+/// Returns the saturating count of ready `Vertex32` mesh instances owned by `slot` that were
+/// dropped from the last finished `MRHI` world frame (`0` on server, before the first frame,
+/// when all fit, or when `slot >= MAX_MOD_SLOTS`).
+@budget(max_heap_allocs: 0)
+pub fn rt_gpu_dropped_instances(b: HostBridge, slot: u32) -> u32 {
+    if b.is_server_hook || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return 0u32
+    }
+    if slot >= MAX_MOD_SLOTS {
+        return 0u32
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= b.mrhi_dropped_instances.len() {
+        return 0u32
+    }
+    b.mrhi_dropped_instances[idx]
+}
+
+/// Clears the latched last-frame dropped-instance count for `slot` and disowns any still-queued
+/// `mesh_draw_owners` entries for `slot` so a reloaded mod never inherits prior drops.
+@budget(max_heap_allocs: 0)
+pub fn rt_gpu_dropped_instances_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    if idx < b.mrhi_dropped_instances.len() {
+        b.mrhi_dropped_instances[idx] = 0u32
+    }
+    let i: u64 = 0u64
+    while i < b.mesh_draw_owners.len() {
+        if b.mesh_draw_owners[i] == slot {
+            b.mesh_draw_owners[i] = MESH_DRAW_OWNER_NONE
+        }
+        i += 1u64
+    }
+}
+
+/// Clears the latched last-frame dropped-instance counts for all mod slots and disowns any
+/// still-queued `mesh_draw_owners` entries.
+@budget(max_heap_allocs: 0)
+pub fn rt_gpu_dropped_instances_clear_all(mut b: HostBridge) {
+    mrhi_zero_u32_slice(mut b.mrhi_dropped_instances)
+    b.mrhi_dropped_instances_any = false
+    let i: u64 = 0u64
+    while i < b.mesh_draw_owners.len() {
+        b.mesh_draw_owners[i] = MESH_DRAW_OWNER_NONE
+        i += 1u64
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn mrhi_v32_count_ready_in_pass(
     pass: u32,
     mesh_draws: [marrow.MeshDrawCall],
+    mesh_draw_owners: [u32],
     mesh_indices: Map<u32, u32>,
     mesh_flags: Map<u32, u32>,
     mesh_textures: [marrow.MeshTexBind],
     ready_textures: Set<u32>,
+    mut slot_drops: [u32],
 ) -> u64 {
     let cnt: u64 = 0u64
     let mi: u64 = 0u64
@@ -1475,13 +1578,18 @@ priv fn mrhi_v32_count_ready_in_pass(
         if mesh_draws[mi].instances.len() > 0u64 && mesh_indices.lookup(mid) is .Some(ic) && ic > 0u32 {
             if mrhi_find_mesh_tex(mesh_textures, mid, ready_textures).is_some() {
                 let mflags: u32 = mesh_flags.lookup(mid) ?? 0u32
+                let call_cnt: u64 = 0u64
                 let ii: u64 = 0u64
                 while ii < mesh_draws[mi].instances.len() {
                     let eff: u32 = mflags | mesh_draws[mi].instances[ii].meta[2u64].to_u32()
                     if mrhi_v32_pass_for_flags(eff) == pass {
-                        cnt = std.u64.saturating_add(cnt, 1u64)
+                        call_cnt = std.u64.saturating_add(call_cnt, 1u64)
                     }
                     ii += 1u64
+                }
+                if call_cnt > 0u64 {
+                    cnt = std.u64.saturating_add(cnt, call_cnt)
+                    mrhi_add_slot_drop(mut slot_drops, mesh_draw_owners, mi, call_cnt)
                 }
             }
         }
@@ -1493,9 +1601,11 @@ priv fn mrhi_v32_count_ready_in_pass(
 @budget(max_heap_allocs: 0)
 priv fn mrhi_v32_count_all_ready(
     mesh_draws: [marrow.MeshDrawCall],
+    mesh_draw_owners: [u32],
     mesh_indices: Map<u32, u32>,
     mesh_textures: [marrow.MeshTexBind],
     ready_textures: Set<u32>,
+    mut slot_drops: [u32],
 ) -> u64 {
     let cnt: u64 = 0u64
     let mi: u64 = 0u64
@@ -1506,6 +1616,7 @@ priv fn mrhi_v32_count_all_ready(
             if mesh_indices.lookup(mid) is .Some(ic) && ic > 0u32 {
                 if mrhi_find_mesh_tex(mesh_textures, mid, ready_textures).is_some() {
                     cnt = std.u64.saturating_add(cnt, n)
+                    mrhi_add_slot_drop(mut slot_drops, mesh_draw_owners, mi, n)
                 }
             }
         }
@@ -1649,6 +1760,7 @@ priv fn mrhi_v32_stage_instances(
     out_cap: u64,
     inst_buf_cap: u64,
     mesh_draws: [marrow.MeshDrawCall],
+    mesh_draw_owners: [u32],
     mesh_indices: Map<u32, u32>,
     mesh_flags: Map<u32, u32>,
     mesh_textures: [marrow.MeshTexBind],
@@ -1656,6 +1768,7 @@ priv fn mrhi_v32_stage_instances(
     ready_textures: Set<u32>,
     bb: MrhiBillboardBasis,
     mut scratch: MrhiWorldScratch,
+    mut slot_drops: [u32],
 ) -> (u64, u64, u64) {
     scratch.batches.clear()
     let stride: u64 = rhi.MRHI_V32_INSTANCE_BYTES
@@ -1671,7 +1784,10 @@ priv fn mrhi_v32_stage_instances(
         if overflow {
             dropped = std.u64.saturating_add(
                 dropped,
-                mrhi_v32_count_ready_in_pass(pass, mesh_draws, mesh_indices, mesh_flags, mesh_textures, ready_textures),
+                mrhi_v32_count_ready_in_pass(
+                    pass, mesh_draws, mesh_draw_owners, mesh_indices, mesh_flags,
+                    mesh_textures, ready_textures, mut slot_drops,
+                ),
             )
         } else {
             mrhi_v32_build_pass_groups(pass, mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures, mut scratch)
@@ -1685,6 +1801,7 @@ priv fn mrhi_v32_stage_instances(
                 let ci: u32 = g.head
                 while ci != std.u32.MAX {
                     let ci_u: u64 = ci.to_u64()
+                    let call_dropped: u64 = 0u64
                     let ii: u64 = 0u64
                     while ii < mesh_draws[ci_u].instances.len() {
                         let inst: marrow.MeshInstance = mesh_draws[ci_u].instances[ii]
@@ -1692,7 +1809,7 @@ priv fn mrhi_v32_stage_instances(
                         if mrhi_v32_pass_for_flags(eff_flags) == pass {
                             if overflow || total_insts >= max_by_buf || (batch_started && batch_count == std.u32.MAX) {
                                 overflow = true
-                                dropped = std.u64.saturating_add(dropped, 1u64)
+                                call_dropped = std.u64.saturating_add(call_dropped, 1u64)
                             } else {
                                 let cmd_add: u64 = if !batch_started {
                                     let env_add: u64 = if total_insts == 0u64 { MRHI_PASS_ENVELOPE_BYTES } else { 0u64 }
@@ -1705,7 +1822,7 @@ priv fn mrhi_v32_stage_instances(
                                 let next_res: u64 = std.u64.saturating_add(pass_cmd_reserve, cmd_add)
                                 if std.u64.saturating_add(next_data_end, next_res) > out_cap {
                                     overflow = true
-                                    dropped = std.u64.saturating_add(dropped, 1u64)
+                                    call_dropped = std.u64.saturating_add(call_dropped, 1u64)
                                 } else {
                                     mrhi_pack_instance_into(inst, eff_flags, bb, mut out, data_start + total_insts * stride)
                                     if !batch_started {
@@ -1722,6 +1839,10 @@ priv fn mrhi_v32_stage_instances(
                             }
                         }
                         ii += 1u64
+                    }
+                    if call_dropped > 0u64 {
+                        dropped = std.u64.saturating_add(dropped, call_dropped)
+                        mrhi_add_slot_drop(mut slot_drops, mesh_draw_owners, ci_u, call_dropped)
                     }
                     ci = scratch.call_next[ci_u]
                 }
@@ -1751,7 +1872,11 @@ priv fn mrhi_v32_stage_instances(
         }
         if rhi.CmdWriter.reserve_write_buffer(mut w, mut out, isl, data_len) is .None {
             scratch.batches.clear()
-            return (0u64, std.u64.saturating_add(dropped, total_insts), 0u64)
+            mrhi_zero_u32_slice(mut slot_drops)
+            let all_dropped: u64 = mrhi_v32_count_all_ready(
+                mesh_draws, mesh_draw_owners, mesh_indices, mesh_textures, ready_textures, mut slot_drops,
+            )
+            return (0u64, all_dropped, 0u64)
         }
     }
     (total_insts, dropped, pass_cmd_reserve)
@@ -1827,6 +1952,36 @@ priv fn build_mrhi_world_stream_ex(
     mut scratch: MrhiWorldScratch,
     mut out: [u8],
 ) -> MrhiWorldStreamResult {
+    let no_owners: [u32; 0] = []
+    let no_drops: [u32; 0] = []
+    build_mrhi_world_stream_owned(
+        vfx, bones, mesh_draws, no_owners, mesh_indices, mesh_flags, mesh_textures, tex_flags,
+        ready_textures, width, height, cam_yaw, cam_pitch, inst_buf_cap,
+        mut scratch, mut no_drops, mut out,
+    )
+}
+
+// Encodes one coalesced MRHI v1 world stream and adds dropped ready Vertex32 instance counts per
+// owning mod slot into `slot_drops` (caller zeroes `slot_drops` beforehand; saturating `u32`).
+priv fn build_mrhi_world_stream_owned(
+    vfx: marrow.SimGpuVfxState,
+    bones: [marrow.BoneUpload],
+    mesh_draws: [marrow.MeshDrawCall],
+    mesh_draw_owners: [u32],
+    mesh_indices: Map<u32, u32>,
+    mesh_flags: Map<u32, u32>,
+    mesh_textures: [marrow.MeshTexBind],
+    tex_flags: Map<u32, u32>,
+    ready_textures: Set<u32>,
+    width: u32,
+    height: u32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    inst_buf_cap: u64,
+    mut scratch: MrhiWorldScratch,
+    mut slot_drops: [u32],
+    mut out: [u8],
+) -> MrhiWorldStreamResult {
     let has_draws: bool = vfx.vfx_draws.len() > 0u64 || vfx.decals_64b.len() > 0u64 || mesh_draws.len() > 0u64
     let has_lights: bool = vfx.lights_32b.len() > 0u64
     let has_bones: bool = bones.len() > 0u64
@@ -1849,7 +2004,7 @@ priv fn build_mrhi_world_stream_ex(
         }
         if has_lights { res.dropped_uploads += 1u64 }
         if has_draws && width > 0u32 && height > 0u32 {
-            res.dropped_instances = mrhi_v32_count_all_ready(mesh_draws, mesh_indices, mesh_textures, ready_textures)
+            res.dropped_instances = mrhi_v32_count_all_ready(mesh_draws, mesh_draw_owners, mesh_indices, mesh_textures, ready_textures, mut slot_drops)
             res.dropped_decals = vfx.decals_64b.len() / 64u64
             let vi0: u64 = 0u64
             while vi0 < vfx.vfx_draws.len() {
@@ -1932,8 +2087,8 @@ priv fn build_mrhi_world_stream_ex(
         let bb: MrhiBillboardBasis = mrhi_billboard_basis(cam_yaw, cam_pitch)
         let (emitted_insts, dropped_insts, v32_res): (u64, u64, u64) = mrhi_v32_stage_instances(
             mut w, mut out, out_cap, inst_buf_cap,
-            mesh_draws, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures,
-            bb, mut scratch,
+            mesh_draws, mesh_draw_owners, mesh_indices, mesh_flags, mesh_textures, tex_flags, ready_textures,
+            bb, mut scratch, mut slot_drops,
         )
         res.dropped_instances = dropped_insts
         if emitted_insts > 0u64 {
@@ -2115,6 +2270,10 @@ priv fn build_mrhi_world_stream_ex(
         clear_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
     }]
     if !rhi.CmdWriter.begin_render_pass(mut w, mut out, rpd, col) {
+        if scratch.batches.len() > 0u64 {
+            mrhi_zero_u32_slice(mut slot_drops)
+            res.dropped_instances = mrhi_v32_count_all_ready(mesh_draws, mesh_draw_owners, mesh_indices, mesh_textures, ready_textures, mut slot_drops)
+        }
         res.byte_len = if w.cmd_count > 0u32 { w.byte_len() } else { 0u64 }
         return res
     }
@@ -2159,6 +2318,10 @@ priv fn build_mrhi_world_stream_ex(
     }
 
     if !rhi.CmdWriter.end_render_pass(mut w, mut out) {
+        if scratch.batches.len() > 0u64 {
+            mrhi_zero_u32_slice(mut slot_drops)
+            res.dropped_instances = mrhi_v32_count_all_ready(mesh_draws, mesh_draw_owners, mesh_indices, mesh_textures, ready_textures, mut slot_drops)
+        }
         res.byte_len = 0u64
         return res
     }
@@ -2876,6 +3039,12 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
     mrhi_fold_beams_and_particles(mut b_sl3[0u64], fbh, want_cap)
 
+    // Reset the previous frame's latched per-slot dropped-instance counts before latching this frame.
+    if b_sl3[0u64].mrhi_dropped_instances_any {
+        mrhi_zero_u32_slice(mut b_sl3[0u64].mrhi_dropped_instances)
+        b_sl3[0u64].mrhi_dropped_instances_any = false
+    }
+
     if fbw > 0i32 && fbh > 0i32 {
         let has_world: bool = b_sl3[0u64].sim.vfx.vfx_draws.len() > 0u64
             || b_sl3[0u64].sim.vfx.decals_64b.len() > 0u64
@@ -2889,19 +3058,38 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
             }
             if has_world {
                 let wscratch: MrhiWorldScratch = std.mem.replace<MrhiWorldScratch>(mut b_sl3[0u64].mrhi_world_scratch, MrhiWorldScratch.new())
-                let wres: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+                let slot_drops: Vec<u32> = std.mem.replace<Vec<u32>>(mut b_sl3[0u64].mrhi_dropped_instances, Vec.new<u32>())
+                let wres: MrhiWorldStreamResult = build_mrhi_world_stream_owned(
                     b_sl3[0u64].sim.vfx, b_sl3[0u64].sim.bone_uploads.view_of(),
-                    b_sl3[0u64].sim.mesh_draws.view_of(), b_sl3[0u64].mrhi_mesh_indices,
+                    b_sl3[0u64].sim.mesh_draws.view_of(), b_sl3[0u64].mesh_draw_owners.view_of(),
+                    b_sl3[0u64].mrhi_mesh_indices,
                     b_sl3[0u64].mrhi_mesh_flags, b_sl3[0u64].sim.mesh_textures.view_of(),
                     b_sl3[0u64].mrhi_tex_flags, b_sl3[0u64].mrhi_ready_textures,
                     fbw.to_u32(), fbh.to_u32(),
                     b_sl3[0u64].cam_yaw, b_sl3[0u64].cam_pitch,
-                    rhi.MRHI_DYN_INST_VBO_BYTES, mut wscratch, mut buf,
+                    rhi.MRHI_DYN_INST_VBO_BYTES, mut wscratch, mut slot_drops, mut buf,
                 )
                 b_sl3[0u64].mrhi_world_scratch = move wscratch
+                let any_dropped: bool = wres.dropped_instances > 0u64
                 if wres.byte_len >= rhi.MRHI_HEADER_BYTES {
-                    let _ok: bool = mrhi_push_submit(mut b_sl3[0u64], 0u16, buf[0u64..wres.byte_len])
+                    let ok: bool = mrhi_push_submit(mut b_sl3[0u64], 0u16, buf[0u64..wres.byte_len])
+                    if !ok && mrhi_has_client_ring(b_sl3[0u64]) && b_sl3[0u64].sim.mesh_draws.len() > 0u64 {
+                        mrhi_zero_u32_slice(mut slot_drops)
+                        let all_d: u64 = mrhi_v32_count_all_ready(
+                            b_sl3[0u64].sim.mesh_draws.view_of(),
+                            b_sl3[0u64].mesh_draw_owners.view_of(),
+                            b_sl3[0u64].mrhi_mesh_indices,
+                            b_sl3[0u64].sim.mesh_textures.view_of(),
+                            b_sl3[0u64].mrhi_ready_textures,
+                            mut slot_drops,
+                        )
+                        if all_d > 0u64 {
+                            any_dropped = true
+                        }
+                    }
                 }
+                b_sl3[0u64].mrhi_dropped_instances = move slot_drops
+                b_sl3[0u64].mrhi_dropped_instances_any = any_dropped
                 mrhi_record_world_overflow(mut b_sl3[0u64], wres, want_cap)
             } else if b_sl3[0u64].mrhi_overflow_active {
                 mrhi_clear_world_overflow(mut b_sl3[0u64])
@@ -2922,6 +3110,7 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     b_sl3[0u64].sim.vfx.impulse = saved_imp
     b_sl3[0u64].sim.bone_uploads.clear()
     b_sl3[0u64].sim.mesh_draws.clear()
+    b_sl3[0u64].mesh_draw_owners.clear()
     rt_box_put<HostBridge>(bh, move b_bx3)
 }
 

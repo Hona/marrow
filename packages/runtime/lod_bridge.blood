@@ -747,6 +747,7 @@ pub fn rt_lod_clear_slot(mut b: HostBridge, slot: u32) -> u32 {
     rt_client_vfx_clear_slot(mut b, slot)
     rt_client_media_clear_slot(mut b, slot)
     rt_block_policy_clear_slot(mut b, slot)
+    rt_gpu_dropped_instances_clear_slot(mut b, slot)
     removed
 }
 
@@ -784,6 +785,7 @@ pub fn rt_lod_clear_all(mut b: HostBridge, emit_host_clear: bool) {
     rt_banner_cloth_drop_all_local(mut b.lod.banner_cloth, emit_host_clear)
     rt_be_pose_drop_all_local(mut b.lod.be_pose, emit_host_clear)
     rt_mimic_clear_all(mut b.lod.mimic, emit_host_clear)
+    rt_gpu_dropped_instances_clear_all(mut b)
 }
 
 /// Flushes any pending `MLD1_OP_CLEAR_ALL` / `MLD1_OP_CLEAR_MOD` records onto `marrow.lod_cmd_ring`.

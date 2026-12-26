@@ -2495,6 +2495,20 @@ pub shareable service Gpu {
     /// Registers a baked `.clot` mesh by `asset_hash` and returns its dense `u32` handle (`0` if invalid).
     fn mesh_register(asset_hash: u64) -> u32
     /// Queues instanced 3D draws of `mesh_id` for the post-opaque world instanced pass.
+    ///
+    /// All mods share one per-frame `1 MiB` (`1,048,576 B`) instance buffer (`112 B` per instance,
+    /// `9,362` max) and one `MRHI` world stream of `1 MiB` (`1,048,576 B`) with the shared arena
+    /// (`61,440 B` inline without one), which also holds the `16 B` header, `32 B` instance-write
+    /// prefix, `88 B` pass envelope, `136 B` per active pass, `168 B` per merged batch, and any
+    /// `bones_upload` or `light_emit` uploads (at most `9,358` instances in one batch with no bone
+    /// or light uploads, or `544` inline). Ready instances are packed without distance sorting in
+    /// pass order: opaque, then cutout (`MESH_FLAG_CUTOUT`), then translucent
+    /// (`MESH_FLAG_TRANSLUCENT`, which wins if both flags are set); opaque and cutout merge calls
+    /// by `mesh_id` in first-seen order, translucent merges only consecutive calls for the same
+    /// `mesh_id` in submission order, and once the next instance does not fit, every remaining
+    /// instance in the tail is dropped (so translucent is cut before cutout, and cutout before
+    /// opaque). Call `Gpu.dropped_instances` on the next frame to check how many of this mod's
+    /// ready instances were dropped.
     fn mesh_draw_instanced(mesh_id: u32, instances: [MeshInstance])
     /// Uploads 3x4 row-major float bone matrices starting at `first_bone`; returns `true` if accepted.
     fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool
@@ -3020,6 +3034,24 @@ pub shareable service Gpu {
     /// with `set_block_tint_batch` and auto-clears on disable, reload, quarantine, unload, world
     /// change, disconnect, and shutdown. Client-only.
     fn set_block_tint_layer_batch(dim: i32, tint_index: u8, tint_rgba: u32, coords: [i32]) -> u32
+    /// Returns how many ready `Vertex32` mesh instances submitted by the calling mod via
+    /// `mesh_draw_instanced` were dropped from the last finished world frame (saturating at
+    /// `u32.MAX`).
+    ///
+    /// Counts instances omitted when the shared per-frame `MRHI` world stream or `1 MiB` instance
+    /// buffer fills up, plus all of this mod's ready instances when the encoded `CMD_MRHI_SUBMIT`
+    /// is dropped because the shared arena slab or client command ring is full (or the host is 3
+    /// frames behind). Does not count draws skipped because a mesh or its bound custom texture is
+    /// not yet uploaded, draws cleared on a zero-sized framebuffer, or whole-stream discards and
+    /// quarantines on the Java host after submission (no device or render target, unloaded level,
+    /// malformed submit, or replay error; the Java host adds no separate per-instance cap beyond
+    /// the matching `1 MiB` instance buffer).
+    ///
+    /// Returns `0` when all ready instances fit, before the first finished frame, for an invalid
+    /// slot, or on the server (denied with `SVC_ERR_DENIED` on server hooks and dedicated servers).
+    /// Replaced on the next finished frame and cleared on mod disable, reload, unload, quarantine,
+    /// pack swap, world clear, or shutdown. Client-only.
+    fn dropped_instances() -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

@@ -1048,6 +1048,8 @@ pub struct HostBridge {
     pub pending_mesh_uploads: Vec<marrow.MeshUploadV32>
     /// Owning mod slot for each entry in `sim.light_draws` (`0xFFFF_FFFF` when pushed directly).
     pub light_draw_owners: Vec<u32>
+    /// Owning mod slot for each entry in `sim.mesh_draws` (`MESH_DRAW_OWNER_NONE` when unowned or cleared).
+    pub mesh_draw_owners: Vec<u32>
     /// Queued 1-based `mesh_id` handles removed by `Gpu.mesh_unregister` for `gl_live` to free on the GPU thread.
     pub pending_mesh_unregisters: Vec<u32>
     /// Queued custom RGBA8 2D texture uploads staged by `Gpu.texture_upload_rgba8` for the GL thread to drain into `Batch3D`.
@@ -1113,6 +1115,11 @@ pub struct HostBridge {
     pub mrhi_overflow_peak: u64
     /// Monotonic count of `MRHI` world-stream items (instances, decals, VFX draws, uploads) dropped on overflow.
     pub mrhi_overflow_dropped_total: u64
+    /// Latched per-mod-slot count (length `MAX_MOD_SLOTS`, saturating `u32`) of ready `Vertex32`
+    /// mesh instances dropped from the last finished `MRHI` world frame.
+    pub mrhi_dropped_instances: Vec<u32>
+    /// `true` when any entry in `mrhi_dropped_instances` may be non-zero (fast-path O(1) clear on clean frames).
+    pub mrhi_dropped_instances_any: bool
     /// `true` when a host terrain pipeline is active for `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` requests.
     pub terrain_host_pass_active: bool
     /// `true` once the one-time `GPU_TERRAIN_REGION_UNWIRED` diagnostic warning has been emitted this session.
@@ -2170,6 +2177,7 @@ pub fn HostBridge.new() -> HostBridge {
         port_bus: world_mirror.PortBus.with_capacity(4u64),
         pending_mesh_uploads: Vec.new<marrow.MeshUploadV32>(),
         light_draw_owners: Vec.new<u32>(),
+        mesh_draw_owners: Vec.new<u32>(),
         pending_mesh_unregisters: Vec.new<u32>(),
         pending_tex_uploads: Vec.new<marrow.TexUploadRgba8>(),
         pending_mesh_tex_binds: Vec.new<marrow.MeshTexBind>(),
@@ -2202,6 +2210,8 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_overflow_frames: 0u64,
         mrhi_overflow_peak: 0u64,
         mrhi_overflow_dropped_total: 0u64,
+        mrhi_dropped_instances: Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32),
+        mrhi_dropped_instances_any: false,
         terrain_host_pass_active: false,
         warned_terrain_region_unwired: false,
         pending_terrain_host_pass_mask: 0u8,

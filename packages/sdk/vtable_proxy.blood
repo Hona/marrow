@@ -4745,6 +4745,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_block_tint_layer_batch_locked(mut st.block_policy, slot, dim, tint_index, tint_rgba, coords)
         })
     }
+    fn dropped_instances() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u32 }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS { return 0u32 }
+            st.dropped_instances.lookup(slot) ?? 0u32
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false

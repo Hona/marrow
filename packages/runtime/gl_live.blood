@@ -1363,6 +1363,7 @@ priv fn rt_gl_aux_restore_bridge_3d(
     br_sl18[0u64].pending_mesh_uploads = move uploads
     br_sl18[0u64].pending_mesh_unregisters = move unregs
     br_sl18[0u64].sim.mesh_draws = move mesh_draws
+    br_sl18[0u64].mesh_draw_owners.clear()
     br_sl18[0u64].sim.beam_draws = move beam_draws
     br_sl18[0u64].sim.volumetric_beams = move vol_beams
     br_sl18[0u64].sim.particle_draws = move particle_draws

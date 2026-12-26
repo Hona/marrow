@@ -4115,3 +4115,320 @@ test "xray overlay budget ignores zero-instance mesh draws" {
     assert dropped == 0u64
     assert quads == XRAY_MAX_PASS_QUADS
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_t_encode_owned_warm_zero_alloc(
+    vfx: marrow.SimGpuVfxState,
+    bones: [marrow.BoneUpload],
+    draws: [marrow.MeshDrawCall],
+    owners: [u32],
+    indices: Map<u32, u32>,
+    flags: Map<u32, u32>,
+    binds: [marrow.MeshTexBind],
+    tf: Map<u32, u32>,
+    ready: Set<u32>,
+    inst_buf_cap: u64,
+    mut scratch: MrhiWorldScratch,
+    mut slot_drops: [u32],
+    mut out: [u8],
+) -> MrhiWorldStreamResult {
+    mrhi_zero_u32_slice(mut slot_drops)
+    build_mrhi_world_stream_owned(
+        vfx, bones, draws, owners, indices, flags, binds, tf, ready,
+        1280u32, 720u32, 0.0f32, 0.0f32, inst_buf_cap,
+        mut scratch, mut slot_drops, mut out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_t_dropped_read_zero_alloc(b: HostBridge, slot: u32) -> u32 {
+    rt_gpu_dropped_instances(b, slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_t_dropped_clear_slot_zero_alloc(mut b: HostBridge, slot: u32) {
+    rt_gpu_dropped_instances_clear_slot(mut b, slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_t_dropped_clear_all_zero_alloc(mut b: HostBridge) {
+    rt_gpu_dropped_instances_clear_all(mut b)
+}
+
+test "mrhi v32 per-slot dropped_instances pass order, coalescing, saturation, and zero alloc" {
+    // Verify exact budget constants documented on Gpu.mesh_draw_instanced.
+    let single_batch_hdr: u64 = rhi.MRHI_HEADER_BYTES
+        + rhi.MRHI_WRITE_BUFFER_PREFIX_BYTES
+        + MRHI_PASS_ENVELOPE_BYTES
+        + MRHI_V32_PASS_CMD_BYTES
+        + MRHI_V32_BATCH_CMD_BYTES
+    assert single_batch_hdr == 440u64
+    assert rhi.MRHI_V32_INSTANCE_BYTES == 112u64
+    assert rhi.MRHI_DYN_INST_VBO_BYTES == 1_048_576u64
+    assert rhi.MRHI_DYN_INST_VBO_BYTES / rhi.MRHI_V32_INSTANCE_BYTES == 9362u64
+    assert (MRHI_ARENA_EMIT_BUF_BYTES - single_batch_hdr) / rhi.MRHI_V32_INSTANCE_BYTES == 9358u64
+    assert (MRHI_EMIT_BUF_BYTES - single_batch_hdr) / rhi.MRHI_V32_INSTANCE_BYTES == 544u64
+
+    // Saturating u32 accumulation and invalid/unowned slot safety.
+    let sat_drops: [u32; 4] = [0u32, std.u32.MAX - 2u32, 0u32, 0u32]
+    let sat_owners: [u32; 4] = [1u32, MESH_DRAW_OWNER_NONE, MAX_MOD_SLOTS, 2u32]
+    mrhi_add_slot_drop(mut sat_drops, sat_owners, 0u64, 10u64)
+    mrhi_add_slot_drop(mut sat_drops, sat_owners, 1u64, 50u64)
+    mrhi_add_slot_drop(mut sat_drops, sat_owners, 2u64, 50u64)
+    mrhi_add_slot_drop(mut sat_drops, sat_owners, 3u64, std.u64.MAX)
+    mrhi_add_slot_drop(mut sat_drops, sat_owners, 99u64, 7u64)
+    assert sat_drops[0u64] == 0u32
+    assert sat_drops[1u64] == std.u32.MAX
+    assert sat_drops[2u64] == std.u32.MAX
+    assert sat_drops[3u64] == 0u32
+
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let no_bones: [marrow.BoneUpload; 0] = []
+    let indices: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = indices.insert(1u32, 6u32)
+    let _ = indices.insert(2u32, 6u32)
+    let _ = indices.insert(3u32, 6u32)
+    // Mesh 4 is bound to an unready custom texture; mesh 5 is not uploaded at all.
+    let _ = indices.insert(4u32, 6u32)
+    let flags: Map<u32, u32> = Map.new<u32, u32>()
+    let binds: [marrow.MeshTexBind; 1] = [marrow.MeshTexBind { mesh_id: 4u32, tex_id: 77u32 }]
+    let tf: Map<u32, u32> = Map.new<u32, u32>()
+    let ready: Set<u32> = Set.new<u32>()
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+
+    // Submit translucent first (slot 3), cutout second (slot 2), opaque shared mesh 1 from
+    // slot 0 (2 insts) and slot 1 (3 insts), plus unready mesh/texture (slot 4) and unowned (1 inst).
+    // Pack order is opaque (slot 0: 2, slot 1: 3) -> cutout (slot 2: 4) -> translucent (slot 3: 2, unowned: 1).
+    let draws: [marrow.MeshDrawCall; 7] = [
+        marrow.MeshDrawCall { mesh_id: 3u32, instances: Vec.filled<marrow.MeshInstance>(2u64, mrhi_t_make_inst(1.0f32, full_uv, 0x80FF_FFFFu32, gpu.MESH_FLAG_TRANSLUCENT)) },
+        marrow.MeshDrawCall { mesh_id: 2u32, instances: Vec.filled<marrow.MeshInstance>(4u64, mrhi_t_make_inst(2.0f32, full_uv, 0xFFFF_FFFFu32, gpu.MESH_FLAG_CUTOUT)) },
+        marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.filled<marrow.MeshInstance>(2u64, mrhi_t_make_inst(3.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) },
+        marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.filled<marrow.MeshInstance>(3u64, mrhi_t_make_inst(4.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) },
+        marrow.MeshDrawCall { mesh_id: 4u32, instances: Vec.filled<marrow.MeshInstance>(5u64, mrhi_t_make_inst(5.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) },
+        marrow.MeshDrawCall { mesh_id: 5u32, instances: Vec.filled<marrow.MeshInstance>(6u64, mrhi_t_make_inst(6.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) },
+        marrow.MeshDrawCall { mesh_id: 3u32, instances: Vec.filled<marrow.MeshInstance>(1u64, mrhi_t_make_inst(7.0f32, full_uv, 0x80FF_FFFFu32, gpu.MESH_FLAG_TRANSLUCENT)) },
+    ]
+    let owners: [u32; 7] = [3u32, 2u32, 0u32, 1u32, 4u32, 4u32, MESH_DRAW_OWNER_NONE]
+    let scratch: MrhiWorldScratch = MrhiWorldScratch.new()
+    let buf: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let slot_drops: Vec<u32> = Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32)
+
+    // Cap at 6 instances: all 5 opaque fit (slot 0: 2, slot 1: 3), 1 of 4 cutout fits (slot 2 drops 3),
+    // 0 of 3 translucent fit (slot 3 drops 2, unowned drops 1). Unready slot 4 stays 0.
+    let r_warm: MrhiWorldStreamResult = build_mrhi_world_stream_owned(
+        vfx, no_bones, draws, owners, indices, flags, binds, tf, ready,
+        1280u32, 720u32, 0.0f32, 0.0f32, 6u64 * 112u64,
+        mut scratch, mut slot_drops, mut buf,
+    )
+    assert r_warm.dropped_instances == 6u64
+    assert slot_drops[0u64] == 0u32
+    assert slot_drops[1u64] == 0u32
+    assert slot_drops[2u64] == 3u32
+    assert slot_drops[3u64] == 2u32
+    assert slot_drops[4u64] == 0u32
+
+    // Warm-frame overflow cutting inside the coalesced opaque mesh 1 batch (cap 4):
+    // slot 0 keeps 2 (drops 0), slot 1 keeps 2 (drops 1), slot 2 drops 4, slot 3 drops 2, unowned drops 1.
+    let r_cut: MrhiWorldStreamResult = mrhi_t_encode_owned_warm_zero_alloc(
+        vfx, no_bones, draws, owners, indices, flags, binds, tf, ready,
+        4u64 * 112u64, mut scratch, mut slot_drops, mut buf,
+    )
+    assert r_cut.dropped_instances == 8u64
+    assert slot_drops[0u64] == 0u32
+    assert slot_drops[1u64] == 1u32
+    assert slot_drops[2u64] == 4u32
+    assert slot_drops[3u64] == 2u32
+    assert slot_drops[4u64] == 0u32
+
+    // Buffer too small for MRHI header (CmdWriter.begin fails): all 12 ready instances credited per slot.
+    let tiny: [u8; 8] = [0u8; 8]
+    mrhi_zero_u32_slice(mut slot_drops)
+    let r_tiny: MrhiWorldStreamResult = build_mrhi_world_stream_owned(
+        vfx, no_bones, draws, owners, indices, flags, binds, tf, ready,
+        1280u32, 720u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES,
+        mut scratch, mut slot_drops, mut tiny,
+    )
+    assert r_tiny.byte_len == 0u64 && r_tiny.dropped_instances == 12u64
+    assert slot_drops[0u64] == 2u32 && slot_drops[1u64] == 3u32
+    assert slot_drops[2u64] == 4u32 && slot_drops[3u64] == 2u32
+    assert slot_drops[4u64] == 0u32
+}
+
+priv fn mrhi_t_dispatch_draw(bh: u64, slot: u32, mesh_id: u32, insts: [marrow.MeshInstance]) -> i32 needs { sys.SysC, RtC } {
+    let req: Vec<u8> = marrow.encode_mesh_draw_req(mesh_id, insts)
+    let p_in: u64 = RtC.mrt_alloc_zero(req.len())
+    assert p_in != 0u64
+    defer RtC.mrt_free(p_in)
+    sys.SysC.msys_mem_write(p_in, req.view_of())
+    svc_dispatch_with_handles(
+        abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE,
+        0u64, slot, marrow.OP_GPU_MESH_DRAW_INSTANCED,
+        p_in, req.len().to_u32(), 0u64, 0u32, 0u64, bh,
+    )
+}
+
+priv fn mrhi_t_dispatch_dropped(bh: u64, slot: u32, p_out: u64) -> (i32, u32) needs { sys.SysC } {
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE,
+        0u64, slot, marrow.OP_GPU_DROPPED_INSTANCES,
+        0u64, 0u32, p_out, 4u32, 0u64, bh,
+    )
+    if rc == 4i32 {
+        let raw: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(p_out, mut raw)
+        (rc, wire.get_u32_le(raw, 0u64))
+    } else {
+        (rc, 0u32)
+    }
+}
+
+test "mrhi OP_GPU_DROPPED_INSTANCES vtable isolation, server gate, submit drop, and reload clear" {
+    provide { sys.SysC, RtC } {
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(131072u64))
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let p_in: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_out != 0u64 && p_in != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(p_in)
+        assert dual_ring_init(cc, 131072u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        let _ = b0.mrhi_mesh_indices.insert(1u32, 6u32)
+        let _ = b0.mrhi_mesh_indices.insert(2u32, 6u32)
+        // Before first frame and invalid slots -> 0.
+        assert mrhi_t_dropped_read_zero_alloc(b0, 0u32) == 0u32
+        assert mrhi_t_dropped_read_zero_alloc(b0, MAX_MOD_SLOTS) == 0u32
+        assert mrhi_t_dropped_read_zero_alloc(b0, MESH_DRAW_OWNER_NONE) == 0u32
+
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let last_slot: u32 = MAX_MOD_SLOTS - 1u32
+        assert mrhi_t_dispatch_dropped(bh, 1u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, last_slot, p_out) == (4i32, 0u32)
+
+        // Wire validation and capability/null-handle gates.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_DROPPED_INSTANCES, p_in, 1u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_DROPPED_INSTANCES, 0u64, 0u32, p_out, 3u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_DROPPED_INSTANCES, 0u64, 0u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_DROPPED_INSTANCES, 0u64, 0u32, p_out, 4u32, 0u64, 0u64) == abi_vtable.SVC_ERR_UNSUPPORTED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, MAX_MOD_SLOTS, marrow.OP_GPU_DROPPED_INSTANCES, 0u64, 0u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Frame 1 (inline 61,440 B -> 544 opaque instances in 1 coalesced batch):
+        // last_slot submits 5 translucent first, slot 1 submits 400 opaque (mesh 1),
+        // slot 7 submits 200 opaque (mesh 1), slot 9 submits 10 unready (mesh 99).
+        let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+        let tr5: Vec<marrow.MeshInstance> = Vec.filled<marrow.MeshInstance>(5u64, mrhi_t_make_inst(1.0f32, full_uv, 0x80FF_FFFFu32, gpu.MESH_FLAG_TRANSLUCENT))
+        let op400: Vec<marrow.MeshInstance> = Vec.filled<marrow.MeshInstance>(400u64, mrhi_test_unit_instance())
+        let op200: Vec<marrow.MeshInstance> = Vec.filled<marrow.MeshInstance>(200u64, mrhi_test_unit_instance())
+        let unready10: Vec<marrow.MeshInstance> = Vec.filled<marrow.MeshInstance>(10u64, mrhi_test_unit_instance())
+        assert mrhi_t_dispatch_draw(bh, last_slot, 2u32, tr5.view_of()) == abi_vtable.SVC_ERR_OK
+        assert mrhi_t_dispatch_draw(bh, 1u32, 1u32, op400.view_of()) == abi_vtable.SVC_ERR_OK
+        assert mrhi_t_dispatch_draw(bh, 7u32, 1u32, op200.view_of()) == abi_vtable.SVC_ERR_OK
+        assert mrhi_t_dispatch_draw(bh, 9u32, 99u32, unready10.view_of()) == abi_vtable.SVC_ERR_OK
+
+        // Still 0 until the frame finishes.
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (4i32, 0u32)
+
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let ring_out: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+        let _ = dual_ring_cmd_pop(cc, mut ring_out)
+
+        assert mrhi_t_dispatch_dropped(bh, 0u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, 1u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (4i32, 56u32)
+        assert mrhi_t_dispatch_dropped(bh, 9u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, last_slot, p_out) == (4i32, 5u32)
+
+        // Server hook and dedicated server deny vtable call and return 0 from helper.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            assert mrhi_t_dropped_read_zero_alloc(sl[0u64], 7u32) == 0u32
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (abi_vtable.SVC_ERR_DENIED, 0u32)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            assert mrhi_t_dropped_read_zero_alloc(sl[0u64], 7u32) == 0u32
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (abi_vtable.SVC_ERR_DENIED, 0u32)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].host_flags = 0u32
+            // Reload/unload clear via rt_lod_clear_slot clears slot 7 only, leaving last_slot intact.
+            let _ = rt_lod_clear_slot(mut sl[0u64], 7u32)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, last_slot, p_out) == (4i32, 5u32)
+
+        // Mid-frame slot clear disowns already-queued draws so a reloaded mod does not inherit them.
+        assert mrhi_t_dispatch_draw(bh, 1u32, 1u32, op400.view_of()) == abi_vtable.SVC_ERR_OK
+        assert mrhi_t_dispatch_draw(bh, 7u32, 1u32, op200.view_of()) == abi_vtable.SVC_ERR_OK
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            mrhi_t_dropped_clear_slot_zero_alloc(mut sl[0u64], 7u32)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let _ = dual_ring_cmd_pop(cc, mut ring_out)
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, last_slot, p_out) == (4i32, 0u32)
+
+        // Full/undersized client_cmd ring (MRHI_SUBMIT_DROPPED) counts all ready instances per slot.
+        let tiny_cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(256u64))
+        assert tiny_cc != 0u64
+        defer RtC.mrt_free(tiny_cc)
+        assert dual_ring_init(tiny_cc, 256u64)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].ring_routes.client_cmd = tiny_cc
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert mrhi_t_dispatch_draw(bh, 1u32, 1u32, op400.view_of()) == abi_vtable.SVC_ERR_OK
+        assert mrhi_t_dispatch_draw(bh, 7u32, 1u32, op200.view_of()) == abi_vtable.SVC_ERR_OK
+        assert mrhi_t_dispatch_draw(bh, 9u32, 99u32, unready10.view_of()) == abi_vtable.SVC_ERR_OK
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        assert mrhi_t_dispatch_dropped(bh, 1u32, p_out) == (4i32, 400u32)
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (4i32, 200u32)
+        assert mrhi_t_dispatch_dropped(bh, 9u32, p_out) == (4i32, 0u32)
+
+        // Zero-sized framebuffer clears latched counts without reporting overflow drops.
+        assert mrhi_t_dispatch_draw(bh, 1u32, 1u32, op400.view_of()) == abi_vtable.SVC_ERR_OK
+        rt_flush_mrhi_vfx(bh, 0i32, 480i32)
+        assert mrhi_t_dispatch_dropped(bh, 1u32, p_out) == (4i32, 0u32)
+        assert mrhi_t_dispatch_dropped(bh, 7u32, p_out) == (4i32, 0u32)
+
+        // rt_lod_clear_all and rt_clear_bridge_gpu_v2_queues clear all slots (including zero-alloc clear_all).
+        assert mrhi_t_dispatch_draw(bh, 1u32, 1u32, [mrhi_test_unit_instance()]) == abi_vtable.SVC_ERR_OK
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        assert mrhi_t_dispatch_dropped(bh, 1u32, p_out) == (4i32, 1u32)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_lod_clear_all(mut sl[0u64], false)
+            assert mrhi_t_dropped_read_zero_alloc(sl[0u64], 1u32) == 0u32
+            sl[0u64].mrhi_dropped_instances[3u64] = 12u32
+            mrhi_t_dropped_clear_all_zero_alloc(mut sl[0u64])
+            assert mrhi_t_dropped_read_zero_alloc(sl[0u64], 3u32) == 0u32
+            sl[0u64].mrhi_dropped_instances[4u64] = 9u32
+            sl[0u64].mrhi_dropped_instances_any = true
+            rt_clear_bridge_gpu_v2_queues(mut sl[0u64])
+            assert mrhi_t_dropped_read_zero_alloc(sl[0u64], 4u32) == 0u32
+            assert sl[0u64].mesh_draw_owners.len() == 0u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}

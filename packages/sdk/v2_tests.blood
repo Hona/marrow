@@ -4662,7 +4662,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 731u32
+    assert SDK_OP_COUNT == 732u32
+    assert is_compatible_sdk_schema_hash(0x6C7BB546975F9E1Au64)
     assert is_compatible_sdk_schema_hash(0x4318E46E5D79D369u64)
     assert is_compatible_sdk_schema_hash(0x2713BB0C21AC53BAu64)
     assert is_compatible_sdk_schema_hash(0xAA4D8A43C45D537Bu64)
@@ -5153,4 +5154,63 @@ test "issue_999_event_crafted_count_and_flags" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x47C895948F105D80u64)
     assert wire.ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_read_dropped_instances_zero_alloc() -> u32 needs { Gpu } {
+    Gpu.dropped_instances()
+}
+
+test "issue_1028_sim_host_gpu_dropped_instances" {
+    assert OP_GPU_DROPPED_INSTANCES == 0x0657u32
+    assert op_count_for_service(abi_vtable.SVC_GPU) == 87u32
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    // Default before any drop is 0, and reading performs zero heap allocations.
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == 0u32
+    }
+
+    // Per-slot isolation via active_mod_slot.
+    sim_set_dropped_instances(s, 42u32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.active_mod_slot = 5u16
+    })
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == 0u32
+    }
+    sim_set_dropped_instances(s, std.u32.MAX)
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == std.u32.MAX
+    }
+
+    // Missing SVC_BIT_GPU (e.g. server-scoped SimHost) returns 0.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+    })
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_GPU
+        st.active_mod_slot = abi_vtable.BMOD_MAX_MOD_SLOTS.to_u16()
+    })
+    // Invalid slot is ignored and returns 0.
+    sim_set_dropped_instances(s, 99u32)
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == 0u32
+    }
+
+    // Slot 0 still holds 42 until cleared with 0.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.active_mod_slot = 0u16
+    })
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == 42u32
+    }
+    sim_set_dropped_instances(s, 0u32)
+    provide { SimHost(s) } {
+        assert v2t_read_dropped_instances_zero_alloc() == 0u32
+    }
 }
