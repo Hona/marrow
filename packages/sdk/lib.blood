@@ -701,6 +701,8 @@ pub const KEY_ENTER: u32 = 257u32
 pub const KEY_TAB: u32 = 258u32
 /// GLFW-compatible key code for the Backspace key (`259`).
 pub const KEY_BACKSPACE: u32 = 259u32
+/// GLFW key code for Insert (`260`).
+pub const KEY_INSERT: u32 = 260u32
 /// GLFW-compatible key code for the Delete key (`261`).
 pub const KEY_DELETE: u32 = 261u32
 /// GLFW-compatible key code for the Right Arrow key (`262`).
@@ -715,6 +717,10 @@ pub const KEY_UP: u32 = 265u32
 pub const KEY_PAGE_UP: u32 = 266u32
 /// GLFW key code for Page Down (`267`).
 pub const KEY_PAGE_DOWN: u32 = 267u32
+/// GLFW key code for Home (`268`).
+pub const KEY_HOME: u32 = 268u32
+/// GLFW key code for End (`269`).
+pub const KEY_END: u32 = 269u32
 /// GLFW-compatible key code for the `F1` function key (`290`).
 pub const KEY_F1: u32 = 290u32
 /// GLFW-compatible key code for the `F2` function key (`291`).
