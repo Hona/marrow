@@ -7,6 +7,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
+import net.minecraft.client.AttackIndicatorStatus;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.contextualbar.ContextualBar;
+import net.minecraft.client.gui.contextualbar.ExperienceBar;
+import net.minecraft.client.gui.contextualbar.LocatorBar;
 
 /**
  * Unit tests for Pillar N PR 2 (GAP-EXP-01..03): {@link Mc264FrameReadback} crop/downsample/flip,
@@ -64,6 +69,96 @@ public final class Mc264PillarNPr2Test {
         int newBits = HudPhaseCodec.SUPPRESS_CROSSHAIR | HudPhaseCodec.SUPPRESS_HOTBAR | HudPhaseCodec.SUPPRESS_ALL_VANILLA;
         checkEq(newBits, HudPhaseCodec.SUPPRESS_VALID_MASK & newBits, "new suppress bits in valid mask");
         checkEq(0, newBits & HudPhaseCodec.SUPPRESS_TEXTURE_OVERLAY, "disjoint from TEXTURE_OVERLAY");
+
+        // Per-bar HUD suppress bits 9..15 (#1068).
+        checkEq(1 << 9, HudPhaseCodec.SUPPRESS_HEALTH, "SUPPRESS_HEALTH bit 9");
+        checkEq(1 << 10, HudPhaseCodec.SUPPRESS_ARMOR, "SUPPRESS_ARMOR bit 10");
+        checkEq(1 << 11, HudPhaseCodec.SUPPRESS_FOOD, "SUPPRESS_FOOD bit 11");
+        checkEq(1 << 12, HudPhaseCodec.SUPPRESS_AIR, "SUPPRESS_AIR bit 12");
+        checkEq(1 << 13, HudPhaseCodec.SUPPRESS_VEHICLE_HEALTH, "SUPPRESS_VEHICLE_HEALTH bit 13");
+        checkEq(1 << 14, HudPhaseCodec.SUPPRESS_XP, "SUPPRESS_XP bit 14");
+        checkEq(1 << 15, HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR, "SUPPRESS_ATTACK_INDICATOR bit 15");
+        int barBits = HudPhaseCodec.SUPPRESS_HEALTH | HudPhaseCodec.SUPPRESS_ARMOR
+            | HudPhaseCodec.SUPPRESS_FOOD | HudPhaseCodec.SUPPRESS_AIR
+            | HudPhaseCodec.SUPPRESS_VEHICLE_HEALTH | HudPhaseCodec.SUPPRESS_XP
+            | HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR;
+        checkEq(0, barBits & 0x1FF, "per-bar bits disjoint from bits 0..8");
+        checkEq(barBits, HudPhaseCodec.SUPPRESS_VALID_MASK & barBits, "per-bar bits in valid mask");
+        checkEq(0xFFFF, HudPhaseCodec.SUPPRESS_VALID_MASK, "SUPPRESS_VALID_MASK == 0xFFFF");
+        checkEq(0, HudPhaseCodec.SUPPRESS_VALID_MASK & (1 << 16), "bit 16 not in valid mask");
+
+        // No active adapter: all per-bar suppress checks and HEAD_VETO hooks fail open to vanilla (false).
+        check(!Mc264HudPhases.shouldSuppressHealth(), "no adapter: health not suppressed");
+        check(!Mc264HudPhases.shouldSuppressArmor(), "no adapter: armor not suppressed");
+        check(!Mc264HudPhases.shouldSuppressFood(), "no adapter: food not suppressed");
+        check(!Mc264HudPhases.shouldSuppressAir(), "no adapter: air not suppressed");
+        check(!Mc264HudPhases.shouldSuppressVehicleHealth(), "no adapter: vehicle health not suppressed");
+        check(!Mc264HudPhases.shouldSuppressXp(), "no adapter: xp not suppressed");
+        check(!Mc264HudPhases.shouldSuppressAttackIndicator(), "no adapter: attack indicator not suppressed");
+        check(!Mc264HudPhases.onArmorHead(null, null, 0, 1, 10, 0), "no adapter: onArmorHead false");
+        check(!Mc264HudPhases.onHeartsHead(null, null, null, 0, 0, 10, -1, 20.0f, 20, 20, 0, false),
+            "no adapter: onHeartsHead false");
+        check(!Mc264HudPhases.onFoodHead(null, null, null, 0, 0), "no adapter: onFoodHead false");
+        check(!Mc264HudPhases.onAirHead(null, null, null, 0, 0, 0), "no adapter: onAirHead false");
+
+        // ContextualBar filtering: non-ExperienceBar bars stay visible even with SUPPRESS_XP set.
+        int[] calls = new int[2];
+        ContextualBar otherBar = new ContextualBar() {
+            @Override
+            public void extractBackground(GuiGraphicsExtractor g) {
+                calls[0]++;
+            }
+
+            @Override
+            public void extractRenderState(GuiGraphicsExtractor g) {
+                calls[1]++;
+            }
+        };
+        check(!Mc264HudPhases.shouldSuppressContextualBar(null, HudPhaseCodec.SUPPRESS_XP),
+            "null contextual bar not suppressed");
+        check(!Mc264HudPhases.shouldSuppressContextualBar(ContextualBar.EMPTY, HudPhaseCodec.SUPPRESS_XP),
+            "EMPTY contextual bar not suppressed");
+        check(!Mc264HudPhases.shouldSuppressContextualBar(otherBar, HudPhaseCodec.SUPPRESS_XP),
+            "non-XP contextual bar not suppressed");
+        Mc264HudPhases.extractContextualBarBackground(otherBar, null);
+        Mc264HudPhases.extractContextualBarRenderState(otherBar, null);
+        checkEq(1, calls[0], "otherBar.extractBackground forwarded");
+        checkEq(1, calls[1], "otherBar.extractRenderState forwarded");
+
+        // AttackIndicatorStatus.<clinit> needs commons-lang3 and ExperienceBar/LocatorBar.<clinit>
+        // call Identifier.withDefaultNamespace (needs netty-codec), absent on compile-only CP.
+        boolean hasRuntimeLibs = false;
+        try {
+            Class.forName("io.netty.handler.codec.DecoderException");
+            Class.forName("org.apache.commons.lang3.StringEscapeUtils");
+            hasRuntimeLibs = true;
+        } catch (ClassNotFoundException ignored) {
+            // compile-only MARROW_MC264_CP
+        }
+        if (hasRuntimeLibs) {
+            HudSuppressRuntimeChecks.run();
+        }
+    }
+
+    /**
+     * Isolated so compile-only {@code MARROW_MC264_CP} never triggers {@code Identifier.<clinit>}
+     * or {@code AttackIndicatorStatus.<clinit>}.
+     */
+    private static final class HudSuppressRuntimeChecks {
+        static void run() {
+            checkEq(AttackIndicatorStatus.OFF,
+                Mc264HudPhases.resolveHudAttackIndicator(null, HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR),
+                "SUPPRESS_ATTACK_INDICATOR resolves to OFF");
+            ExperienceBar xpBar = new ExperienceBar(null);
+            LocatorBar locatorBar = new LocatorBar(null);
+            check(Mc264HudPhases.shouldSuppressContextualBar(xpBar, HudPhaseCodec.SUPPRESS_XP),
+                "ExperienceBar suppressed when SUPPRESS_XP set");
+            check(!Mc264HudPhases.shouldSuppressContextualBar(
+                    xpBar, HudPhaseCodec.SUPPRESS_VALID_MASK & ~HudPhaseCodec.SUPPRESS_XP),
+                "ExperienceBar kept when SUPPRESS_XP clear");
+            check(!Mc264HudPhases.shouldSuppressContextualBar(locatorBar, HudPhaseCodec.SUPPRESS_XP),
+                "LocatorBar kept when SUPPRESS_XP set");
+        }
     }
 
     private static void testCropAndDownsampleFlip() {

@@ -144,14 +144,15 @@ test "rt_hud_controls_multimod_quarantine_disconnect_and_denial" {
         provide { ScratchZeroAllocInvoker(in_s, out_s) } {
             provide { marrow.Ui = marrow.BmodUiLayer(va) } {
                 assert marrow.Ui.hud_bars() == .Some(bars)
-                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_BOSSBAR)
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_BOSSBAR | marrow.HUD_SUPPRESS_HEALTH | marrow.HUD_SUPPRESS_XP)
                 assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_BOSSBAR_TOP, 20i32)
                 assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_SUBTITLES_BOTTOM, 14i32)
                 assert marrow.Ui.play_client_sound(0xCAFEu64, marrow.SOUND_SOURCE_PLAYERS, 0.5f32, 1.0f32, true, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
                 assert marrow.Ui.add_client_message("/local-only", marrow.CLIENT_MSG_SYSTEM)
             }
             provide { marrow.Ui = marrow.BmodUiLayer(vb) } {
-                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_DEBUG_TEXT | marrow.HUD_SUPPRESS_SIDEBAR | marrow.HUD_SUPPRESS_DEBUG_CROSSHAIR | marrow.HUD_SUPPRESS_TEXTURE_OVERLAY | marrow.HUD_SUPPRESS_CROSSHAIR | marrow.HUD_SUPPRESS_HOTBAR | marrow.HUD_SUPPRESS_ALL_VANILLA | marrow.HUD_SUPPRESS_INVENTORY_EFFECTS)
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_DEBUG_TEXT | marrow.HUD_SUPPRESS_SIDEBAR | marrow.HUD_SUPPRESS_DEBUG_CROSSHAIR | marrow.HUD_SUPPRESS_TEXTURE_OVERLAY | marrow.HUD_SUPPRESS_CROSSHAIR | marrow.HUD_SUPPRESS_HOTBAR | marrow.HUD_SUPPRESS_ALL_VANILLA | marrow.HUD_SUPPRESS_INVENTORY_EFFECTS | marrow.HUD_SUPPRESS_ARMOR | marrow.HUD_SUPPRESS_FOOD | marrow.HUD_SUPPRESS_AIR | marrow.HUD_SUPPRESS_VEHICLE_HEALTH | marrow.HUD_SUPPRESS_ATTACK_INDICATOR)
+                assert !marrow.Ui.set_hud_suppress(1u32 << 16u32)
                 assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_BOSSBAR_TOP, 48i32)
                 assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_EFFECTS_TOP, 9999i32)
                 assert marrow.Ui.add_client_message("drop-me", marrow.CLIENT_MSG_ACTIONBAR)
@@ -159,11 +160,20 @@ test "rt_hud_controls_multimod_quarantine_disconnect_and_denial" {
         }
 
         // Combined MHC1: OR of suppress, MAX of insets (clamped to 2048).
+        let slot_a_sup: u32 = marrow.HUD_SUPPRESS_BOSSBAR | marrow.HUD_SUPPRESS_HEALTH | marrow.HUD_SUPPRESS_XP
         assert raw_read_u32(st_addr + MHC1_OFF) == MHC1_MAGIC
         assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == marrow.HUD_SUPPRESS_VALID_MASK
+        assert marrow.HUD_SUPPRESS_VALID_MASK == 0xFFFFu32
         assert raw_read_u32(st_addr + MHC1_OFF + 12u64) == 48u32
         assert raw_read_u32(st_addr + MHC1_OFF + 16u64) == 2048u32
         assert raw_read_u32(st_addr + MHC1_OFF + 20u64) == 14u32
+
+        // Raw vtable dispatch also rejects unknown bit (1 << 16) without altering MHC1.
+        let bad_sup: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut bad_sup, 0u64, 1u32 << 16u32)
+        sys.SysC.msys_mem_write(in_s, bad_sup)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sb, marrow.OP_UI_SET_HUD_SUPPRESS, in_s, 4u32, out_s, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == marrow.HUD_SUPPRESS_VALID_MASK
 
         // Quarantine/clear slot B: slot A's suppress, inset (20), and queued message survive; slot B's are dropped.
         let b1: HostBridge = rt_slot_take<HostBridge>(bh)
@@ -171,7 +181,33 @@ test "rt_hud_controls_multimod_quarantine_disconnect_and_denial" {
         rt_hud_ctrl_flush(mut b1)
         assert rt_flush_pending_local_msgs(mut b1) == 1u64
         rt_slot_put<HostBridge>(bh, move b1)
-        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == marrow.HUD_SUPPRESS_BOSSBAR
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == slot_a_sup
+
+        // Unload (reset_bridge_slot_in) and reload (clear_bridge_input_write_range) clear slot B's
+        // per-bar suppress bits while keeping slot A's bits intact (including overlapping HEALTH).
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vb) } {
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_HEALTH | marrow.HUD_SUPPRESS_ARMOR | marrow.HUD_SUPPRESS_ATTACK_INDICATOR)
+            }
+        }
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == (slot_a_sup | marrow.HUD_SUPPRESS_ARMOR | marrow.HUD_SUPPRESS_ATTACK_INDICATOR)
+        let b_unl: HostBridge = rt_slot_take<HostBridge>(bh)
+        reset_bridge_slot_in(mut b_unl, sb)
+        rt_hud_ctrl_flush(mut b_unl)
+        rt_slot_put<HostBridge>(bh, move b_unl)
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == slot_a_sup
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vb) } {
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_FOOD | marrow.HUD_SUPPRESS_AIR | marrow.HUD_SUPPRESS_VEHICLE_HEALTH)
+            }
+        }
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == (slot_a_sup | marrow.HUD_SUPPRESS_FOOD | marrow.HUD_SUPPRESS_AIR | marrow.HUD_SUPPRESS_VEHICLE_HEALTH)
+        clear_bridge_input_write_range(sb, 1u32)
+        let b_rel: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_hud_ctrl_flush(mut b_rel)
+        rt_slot_put<HostBridge>(bh, move b_rel)
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == slot_a_sup
         assert raw_read_u32(st_addr + MHC1_OFF + 12u64) == 20u32
         assert raw_read_u32(st_addr + MHC1_OFF + 16u64) == 0u32
         assert raw_read_u32(st_addr + MHC1_OFF + 20u64) == 14u32

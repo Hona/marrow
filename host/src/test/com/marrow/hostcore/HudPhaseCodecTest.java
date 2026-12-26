@@ -70,6 +70,35 @@ public final class HudPhaseCodecTest {
         checkEq(0, HudPhaseCodec.clampInset(0), "clamp 0");
         checkEq(24, HudPhaseCodec.clampInset(24), "clamp 24");
         checkEq(2048, HudPhaseCodec.clampInset(9999), "clamp max");
+
+        // HUD_SUPPRESS_* bits 0..15 are pairwise disjoint and exactly fill SUPPRESS_VALID_MASK.
+        int[] suppressBits = {
+            HudPhaseCodec.SUPPRESS_DEBUG_TEXT,
+            HudPhaseCodec.SUPPRESS_DEBUG_CROSSHAIR,
+            HudPhaseCodec.SUPPRESS_BOSSBAR,
+            HudPhaseCodec.SUPPRESS_SIDEBAR,
+            HudPhaseCodec.SUPPRESS_TEXTURE_OVERLAY,
+            HudPhaseCodec.SUPPRESS_CROSSHAIR,
+            HudPhaseCodec.SUPPRESS_HOTBAR,
+            HudPhaseCodec.SUPPRESS_ALL_VANILLA,
+            HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS,
+            HudPhaseCodec.SUPPRESS_HEALTH,
+            HudPhaseCodec.SUPPRESS_ARMOR,
+            HudPhaseCodec.SUPPRESS_FOOD,
+            HudPhaseCodec.SUPPRESS_AIR,
+            HudPhaseCodec.SUPPRESS_VEHICLE_HEALTH,
+            HudPhaseCodec.SUPPRESS_XP,
+            HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR,
+        };
+        int combined = 0;
+        for (int i = 0; i < suppressBits.length; i++) {
+            checkEq(1 << i, suppressBits[i], "SUPPRESS bit " + i);
+            checkEq(0, combined & suppressBits[i], "SUPPRESS bit " + i + " disjoint");
+            combined |= suppressBits[i];
+        }
+        checkEq(0xFFFF, combined, "SUPPRESS bits 0..15 == 0xFFFF");
+        checkEq(combined, HudPhaseCodec.SUPPRESS_VALID_MASK, "SUPPRESS_VALID_MASK exact");
+        checkEq(0, HudPhaseCodec.SUPPRESS_VALID_MASK & (1 << 16), "bit 16 excluded");
     }
 
     private static void testPhaseContextCodec() {

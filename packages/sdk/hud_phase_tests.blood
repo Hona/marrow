@@ -150,8 +150,39 @@ test "hud_phase_sim_host_and_cap_denial" {
         Ui.glyph_run("t", "hi", 1.0f32, 2.0f32, 0u8, 0.75f32, 0xFFFF_FFFFu32, GLYPH_FLAG_SHADOW)
         Ui.push_clip(r)
         Ui.pop_clip()
-        assert Ui.set_hud_suppress(HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA | HUD_SUPPRESS_INVENTORY_EFFECTS)
-        assert !Ui.set_hud_suppress(1u32 << 9u32)
+        assert HUD_SUPPRESS_HEALTH == (1u32 << 9u32)
+        assert HUD_SUPPRESS_ARMOR == (1u32 << 10u32)
+        assert HUD_SUPPRESS_FOOD == (1u32 << 11u32)
+        assert HUD_SUPPRESS_AIR == (1u32 << 12u32)
+        assert HUD_SUPPRESS_VEHICLE_HEALTH == (1u32 << 13u32)
+        assert HUD_SUPPRESS_XP == (1u32 << 14u32)
+        assert HUD_SUPPRESS_ATTACK_INDICATOR == (1u32 << 15u32)
+        assert HUD_SUPPRESS_VALID_MASK == 0xFFFFu32
+        let bar_bits: [u32; 7] = [
+            HUD_SUPPRESS_HEALTH,
+            HUD_SUPPRESS_ARMOR,
+            HUD_SUPPRESS_FOOD,
+            HUD_SUPPRESS_AIR,
+            HUD_SUPPRESS_VEHICLE_HEALTH,
+            HUD_SUPPRESS_XP,
+            HUD_SUPPRESS_ATTACK_INDICATOR,
+        ]
+        let seen_bits: u32 = 0x01FFu32
+        let bi: u64 = 0u64
+        while bi < 7u64 {
+            let bit: u32 = bar_bits[bi]
+            assert (seen_bits & bit) == 0u32
+            seen_bits = seen_bits | bit
+            assert Ui.set_hud_suppress(bit)
+            assert sim_hud_suppress_mask(s) == bit
+            bi += 1u64
+        }
+        assert seen_bits == HUD_SUPPRESS_VALID_MASK
+        assert Ui.set_hud_suppress(0u32)
+        assert sim_hud_suppress_mask(s) == 0u32
+        assert Ui.set_hud_suppress(HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA | HUD_SUPPRESS_INVENTORY_EFFECTS | HUD_SUPPRESS_HEALTH | HUD_SUPPRESS_ARMOR | HUD_SUPPRESS_FOOD | HUD_SUPPRESS_AIR | HUD_SUPPRESS_VEHICLE_HEALTH | HUD_SUPPRESS_XP | HUD_SUPPRESS_ATTACK_INDICATOR)
+        assert !Ui.set_hud_suppress(1u32 << 16u32)
+        assert !Ui.set_hud_suppress(1u32 << 31u32)
         assert Ui.set_hud_inset(HUD_INSET_BOSSBAR_TOP, 30i32)
         assert Ui.set_hud_inset(HUD_INSET_EFFECTS_TOP, 5000i32)
         assert Ui.set_hud_inset(HUD_INSET_SUBTITLES_BOTTOM, -10i32)
@@ -186,6 +217,7 @@ test "hud_phase_sim_host_and_cap_denial" {
         assert Ui.hud_bars() is .None
         assert !Ui.sprite_ex(0x99u64, r, r, 0xFFFF_FFFFu32, 0u8)
         assert !Ui.set_hud_suppress(HUD_SUPPRESS_BOSSBAR)
+        assert !Ui.set_hud_suppress(HUD_SUPPRESS_HEALTH)
         assert !Ui.set_hud_inset(HUD_INSET_BOSSBAR_TOP, 5i32)
         assert !Ui.play_client_sound(0xBEEFu64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, true, z)
         assert !Ui.add_client_message("nope", CLIENT_MSG_SYSTEM)

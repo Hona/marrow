@@ -1522,7 +1522,12 @@ pub shareable service Ui {
     fn hud_bars() -> Option<HudBarsInfo>
     /// Sets this mod slot's vanilla HUD suppression bitmask (`HUD_SUPPRESS_*`), OR-combined
     /// across all active non-quarantined mods and cleared automatically on quarantine, disable,
-    /// unload, shutdown, or disconnect. Fails with `SVC_ERR_BAD_ARG` on unknown bits.
+    /// unload, shutdown, or disconnect. Per-bar bits (`HUD_SUPPRESS_HEALTH`, `HUD_SUPPRESS_ARMOR`,
+    /// `HUD_SUPPRESS_FOOD`, `HUD_SUPPRESS_AIR`) still fire their `HUD_PHASE_PRE_*` and
+    /// `HUD_PHASE_POST_*` hooks and preserve vanilla bar Y offsets; `HUD_SUPPRESS_XP` leaves the
+    /// jump and locator bars visible; `HUD_SUPPRESS_ATTACK_INDICATOR` hides both crosshair and
+    /// hotbar indicators while keeping `Ui.hud_bars().attack_indicator` unchanged. Fails with
+    /// `SVC_ERR_BAD_ARG` on unknown bits.
     fn set_hud_suppress(mask: u32) -> bool
     /// Sets this mod slot's vertical HUD inset offset in logical GUI pixels (clamped to
     /// `0..=HUD_INSET_MAX_PX`) for `target` (`HUD_INSET_*`). Combined across active

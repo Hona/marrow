@@ -21,12 +21,15 @@ import java.util.UUID;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.AttackIndicatorStatus;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.Hud;
 import net.minecraft.client.gui.components.DebugScreenOverlay;
+import net.minecraft.client.gui.contextualbar.ContextualBar;
+import net.minecraft.client.gui.contextualbar.ExperienceBar;
 import net.minecraft.client.gui.components.PlayerFaceExtractor;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.PlayerInfo;
@@ -346,9 +349,109 @@ public final class Mc264HudPhases {
 
     /** {@code HEAD_VETO} on {@code EffectsInInventory.extractRenderState(GuiGraphicsExtractor)}. */
     public static boolean shouldSuppressInventoryEffects() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS) != 0;
+    }
+
+    /** Returns {@code true} when {@link HudPhaseCodec#SUPPRESS_HEALTH} is active. */
+    public static boolean shouldSuppressHealth() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_HEALTH) != 0;
+    }
+
+    /** Returns {@code true} when {@link HudPhaseCodec#SUPPRESS_ARMOR} is active. */
+    public static boolean shouldSuppressArmor() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_ARMOR) != 0;
+    }
+
+    /** Returns {@code true} when {@link HudPhaseCodec#SUPPRESS_FOOD} is active. */
+    public static boolean shouldSuppressFood() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_FOOD) != 0;
+    }
+
+    /** Returns {@code true} when {@link HudPhaseCodec#SUPPRESS_AIR} is active. */
+    public static boolean shouldSuppressAir() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_AIR) != 0;
+    }
+
+    /** {@code HEAD_VETO} on {@code Hud.extractVehicleHealth(GuiGraphicsExtractor)}. */
+    public static boolean shouldSuppressVehicleHealth() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_VEHICLE_HEALTH) != 0;
+    }
+
+    /** Returns {@code true} when {@link HudPhaseCodec#SUPPRESS_XP} is active. */
+    public static boolean shouldSuppressXp() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_XP) != 0;
+    }
+
+    /** Returns {@code true} when {@link HudPhaseCodec#SUPPRESS_ATTACK_INDICATOR} is active. */
+    public static boolean shouldSuppressAttackIndicator() {
+        return (activeSuppressMask() & HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR) != 0;
+    }
+
+    /** Returns {@code true} only for {@link ExperienceBar} when {@link HudPhaseCodec#SUPPRESS_XP} is set. */
+    static boolean shouldSuppressContextualBar(ContextualBar bar, int suppressMask) {
+        return (suppressMask & HudPhaseCodec.SUPPRESS_XP) != 0 && bar instanceof ExperienceBar;
+    }
+
+    /**
+     * {@code redirectInvoke} for {@code ContextualBar.extractBackground(GuiGraphicsExtractor)} in
+     * {@code Hud.extractHotbarAndDecorations}. Skips only {@link ExperienceBar} when
+     * {@link HudPhaseCodec#SUPPRESS_XP} is active, keeping {@code JumpableVehicleBar} and
+     * {@code LocatorBar} visible.
+     */
+    public static void extractContextualBarBackground(ContextualBar bar, GuiGraphicsExtractor graphics) {
+        if (shouldSuppressContextualBar(bar, activeSuppressMask())) {
+            return;
+        }
+        bar.extractBackground(graphics);
+    }
+
+    /**
+     * {@code redirectInvoke} for {@code ContextualBar.extractRenderState(GuiGraphicsExtractor)} in
+     * {@code Hud.extractHotbarAndDecorations}. Skips only {@link ExperienceBar} when
+     * {@link HudPhaseCodec#SUPPRESS_XP} is active, keeping {@code JumpableVehicleBar} and
+     * {@code LocatorBar} visible.
+     */
+    public static void extractContextualBarRenderState(ContextualBar bar, GuiGraphicsExtractor graphics) {
+        if (shouldSuppressContextualBar(bar, activeSuppressMask())) {
+            return;
+        }
+        bar.extractRenderState(graphics);
+    }
+
+    /**
+     * {@code redirectInvoke} for {@code ContextualBar.extractExperienceLevel} in
+     * {@code Hud.extractHotbarAndDecorations}.
+     */
+    public static void extractExperienceLevel(GuiGraphicsExtractor graphics, Font font, int level) {
+        if (shouldSuppressXp()) {
+            return;
+        }
+        ContextualBar.extractExperienceLevel(graphics, font, level);
+    }
+
+    /** Resolves the HUD-only attack indicator option without mutating {@code Options.attackIndicator()}. */
+    static Object resolveHudAttackIndicator(OptionInstance<?> option, int suppressMask) {
+        if ((suppressMask & HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR) != 0) {
+            return AttackIndicatorStatus.OFF;
+        }
+        return option.get();
+    }
+
+    /**
+     * {@code redirectInvoke} for {@code Options.attackIndicator().get()} in
+     * {@code Hud.extractCrosshair} and {@code Hud.extractItemHotbar}. Returns
+     * {@link AttackIndicatorStatus#OFF} when {@link HudPhaseCodec#SUPPRESS_ATTACK_INDICATOR} is
+     * active so both indicator styles are skipped while {@link #publishBars} still reports the
+     * player's configured setting.
+     */
+    public static Object getHudAttackIndicator(OptionInstance<?> option) {
+        return resolveHudAttackIndicator(option, activeSuppressMask());
+    }
+
+    private static int activeSuppressMask() {
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         HostCoreRuntime rt = ad != null ? ad.hostRuntime() : null;
-        return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS) != 0;
+        return rt != null ? rt.hudSuppressMask() : 0;
     }
 
     /** {@code HEAD_VETO} on {@code BossHealthOverlay.extractRenderState(GuiGraphicsExtractor)}. */
@@ -517,8 +620,13 @@ public final class Mc264HudPhases {
             vehicleMaxHearts(cameraPlayer(mc)), lastHealthMax, lastHealthBlinking);
     }
 
-    /** {@code HEAD} on static {@code Hud.extractArmor(GuiGraphicsExtractor, Player, int, int, int, int)}. */
-    public static void onArmorHead(
+    /**
+     * {@code HEAD_VETO} on static {@code Hud.extractArmor(GuiGraphicsExtractor, Player, int, int, int, int)}.
+     * Always runs {@link HudPhaseCodec#PHASE_PRE_ARMOR}; when {@link HudPhaseCodec#SUPPRESS_ARMOR}
+     * is active, also runs {@link #onArmorTail} ({@link HudPhaseCodec#PHASE_POST_ARMOR}) and
+     * returns {@code true} to skip the vanilla armor draw (since {@code HEAD_VETO} bypasses {@code TAIL}).
+     */
+    public static boolean onArmorHead(
         GuiGraphicsExtractor graphics,
         Player player,
         int healthTop,
@@ -527,6 +635,11 @@ public final class Mc264HudPhases {
         int left
     ) {
         onArmor(graphics, player, healthTop, heartRows, rowHeight, left, HudPhaseCodec.PHASE_PRE_ARMOR);
+        if (shouldSuppressArmor()) {
+            onArmorTail(graphics, player, healthTop, heartRows, rowHeight, left);
+            return true;
+        }
+        return false;
     }
 
     /** {@code TAIL} on static {@code Hud.extractArmor(GuiGraphicsExtractor, Player, int, int, int, int)}. */
@@ -577,8 +690,13 @@ public final class Mc264HudPhases {
             vehicleMaxHearts(player), lastHealthMax, lastHealthBlinking);
     }
 
-    /** {@code HEAD} on {@code Hud.extractHearts(...)}. */
-    public static void onHeartsHead(
+    /**
+     * {@code HEAD_VETO} on {@code Hud.extractHearts(...)}. Always runs
+     * {@link HudPhaseCodec#PHASE_PRE_HEALTH}; when {@link HudPhaseCodec#SUPPRESS_HEALTH} is active,
+     * also runs {@link #onHeartsTail} ({@link HudPhaseCodec#PHASE_POST_HEALTH}) and returns
+     * {@code true} to skip vanilla hearts while keeping {@code extractPlayerHealth}'s layout intact.
+     */
+    public static boolean onHeartsHead(
         Hud hud,
         GuiGraphicsExtractor graphics,
         Player player,
@@ -594,6 +712,12 @@ public final class Mc264HudPhases {
     ) {
         onHearts(hud, graphics, player, left, top, rowHeight, regenHeartIndex,
             maxHealth, health, displayHealth, absorption, blinking, HudPhaseCodec.PHASE_PRE_HEALTH);
+        if (shouldSuppressHealth()) {
+            onHeartsTail(hud, graphics, player, left, top, rowHeight, regenHeartIndex,
+                maxHealth, health, displayHealth, absorption, blinking);
+            return true;
+        }
+        return false;
     }
 
     /** {@code TAIL} on {@code Hud.extractHearts(...)}. */
@@ -663,9 +787,19 @@ public final class Mc264HudPhases {
             vehicleMaxHearts(player), maxHealth, blinking);
     }
 
-    /** {@code HEAD} on {@code Hud.extractFood(GuiGraphicsExtractor, Player, int top, int right)}. */
-    public static void onFoodHead(Hud hud, GuiGraphicsExtractor graphics, Player player, int top, int right) {
+    /**
+     * {@code HEAD_VETO} on {@code Hud.extractFood(GuiGraphicsExtractor, Player, int top, int right)}.
+     * Always runs {@link HudPhaseCodec#PHASE_PRE_FOOD}; when {@link HudPhaseCodec#SUPPRESS_FOOD} is
+     * active, also runs {@link #onFoodTail} ({@link HudPhaseCodec#PHASE_POST_FOOD}) and returns
+     * {@code true} to skip the vanilla food bar while keeping the caller's air-bubble Y offset.
+     */
+    public static boolean onFoodHead(Hud hud, GuiGraphicsExtractor graphics, Player player, int top, int right) {
         onFood(hud, graphics, player, top, right, HudPhaseCodec.PHASE_PRE_FOOD);
+        if (shouldSuppressFood()) {
+            onFoodTail(hud, graphics, player, top, right);
+            return true;
+        }
+        return false;
     }
 
     /** {@code TAIL} on {@code Hud.extractFood(GuiGraphicsExtractor, Player, int top, int right)}. */
@@ -701,8 +835,30 @@ public final class Mc264HudPhases {
             vehicleMaxHearts(player), lastHealthMax, lastHealthBlinking);
     }
 
-    /** {@code HEAD} on {@code Hud.extractAirBubbles(GuiGraphicsExtractor, Player, int, int, int)}. */
-    public static void onAirHead(
+    /**
+     * {@code HEAD_VETO} on {@code Hud.extractAirBubbles(GuiGraphicsExtractor, Player, int, int, int)}.
+     * Always runs {@link HudPhaseCodec#PHASE_PRE_AIR}; when {@link HudPhaseCodec#SUPPRESS_AIR} is
+     * active, also runs {@link #onAirTail} ({@link HudPhaseCodec#PHASE_POST_AIR}) and returns
+     * {@code true} to skip the vanilla air-bubble bar (even when no mod subscribes to
+     * {@code HOOK_HUD_PHASE}).
+     */
+    public static boolean onAirHead(
+        Hud hud,
+        GuiGraphicsExtractor graphics,
+        Player player,
+        int vehicleHearts,
+        int yLine,
+        int right
+    ) {
+        onAirPre(hud, graphics, player, vehicleHearts, yLine, right);
+        if (shouldSuppressAir()) {
+            onAirTail(hud, graphics, player, vehicleHearts, yLine, right);
+            return true;
+        }
+        return false;
+    }
+
+    private static void onAirPre(
         Hud hud,
         GuiGraphicsExtractor graphics,
         Player player,
