@@ -9890,6 +9890,17 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         req[4u64] = mode
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_GAME_MODE, req)
     }
+    fn player_use_block(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || face > prim.FACE_EAST { return false }
+        let req: [u8; 21] = [0u8; 21]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        req[20u64] = face
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_USE_BLOCK, req)
+    }
     fn player_clear_effects(player_id: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
         let req: [u8; 4] = [0u8; 4]

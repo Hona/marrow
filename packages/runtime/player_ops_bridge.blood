@@ -23,12 +23,20 @@ pub const SYNC_OP_ENDER_CHEST_SLOTS: u32 = 2u32
 /// Response (`1 B`): `ok: u8 @ 0` (`1` applied or already in `mode`, `0` refused).
 pub const SYNC_OP_PLAYER_SET_GAME_MODE: u32 = 33u32
 
+/// Synchronous host upcall opcode: use a loaded block as a `ServerPlayer` on the server thread
+/// via `ServerPlayerGameMode.useItemOn` with `ItemStack.EMPTY` and `MAIN_HAND`.
+/// Request (`21 B`): `mc_id: u32 @ 0, dim: i32 @ 4, x: i32 @ 8, y: i32 @ 12, z: i32 @ 16, face: u8 @ 20`.
+/// Response (`1 B`): `ok: u8 @ 0` (`1` when `InteractionResult.consumesAction()`, `0` otherwise).
+pub const SYNC_OP_PLAYER_USE_BLOCK: u32 = 35u32
+
 priv const SYNC_DAMAGE_REQ_BYTES: u64 = 12u64
 priv const SYNC_DAMAGE_RESP_BYTES: u64 = 36u64
 priv const SYNC_ENDER_REQ_BYTES: u64 = 8u64
 priv const SYNC_ENDER_RESP_MAX_BYTES: u64 = 872u64
 priv const SYNC_SET_GAME_MODE_REQ_BYTES: u64 = 5u64
 priv const SYNC_SET_GAME_MODE_RESP_BYTES: u64 = 1u64
+priv const SYNC_USE_BLOCK_REQ_BYTES: u64 = 21u64
+priv const SYNC_USE_BLOCK_RESP_BYTES: u64 = 1u64
 
 priv fn rtp_resolve_live_player(mut b: HostBridge, player_id: u32) -> Option<(u64, u32)> needs { sys.SysC } {
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
@@ -479,6 +487,45 @@ pub fn rtw_player_set_game_mode(mut b: HostBridge, player_id: u32, mode: u8) -> 
         return true
     }
     marrow.sim_player_set_game_mode_locked(mut b.sim, player_id, mode)
+}
+
+/// Runtime implementation of `WorldWrite.player_use_block`.
+pub fn rtw_player_use_block(
+    mut b: HostBridge,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+) -> bool needs { sys.SysC } {
+    if face > prim.FACE_EAST {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.mod_cfg.remote_session || !rt_host_sync_mut_allowed(b) {
+            return false
+        }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let req: [u8; 21] = [0u8; 21]
+        wire.put_u32_le(mut req, 0u64, mc_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        req[20u64] = face
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
+            SYNC_OP_PLAYER_USE_BLOCK,
+            req[0u64..SYNC_USE_BLOCK_REQ_BYTES],
+            mut resp,
+        )
+        return rc == SYNC_USE_BLOCK_RESP_BYTES.to_i32() && resp[0u64] == 1u8
+    }
+    marrow.sim_player_use_block_locked(mut b.sim, player_id, dim, x, y, z, face)
 }
 
 /// Runtime implementation of `WorldWrite.player_clear_effects`.
@@ -949,6 +996,26 @@ priv fn svc_ww_player_ops(
             return abi_vtable.SVC_ERR_DENIED
         }
         let ok: bool = rtw_player_set_game_mode(mut b_sl[0u64], pid, mode)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_PLAYER_USE_BLOCK {
+        if in_bytes.len() != 21u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let face: u8 = in_bytes[20u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64])
+            && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session)
+        {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_use_block(mut b_sl[0u64], pid, dim, x, y, z, face)
         rt_box_put<HostBridge>(bh, move b_bx)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_PLAYER_CLEAR_EFFECTS || op == marrow.OP_WW_PLAYER_CLEAR_FIRE {

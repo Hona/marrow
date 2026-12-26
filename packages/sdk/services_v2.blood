@@ -5473,6 +5473,29 @@ pub shareable service WorldWrite {
     /// invalid `mode`, an unknown, removed, synthetic, or disconnected player, a client hook, a
     /// remote session, an off-thread or stopping server, or during chunk generation.
     fn player_set_game_mode(player_id: u32, mode: u8) -> bool
+    /// Synchronously uses the loaded block at `(dim, x, y, z)` on `face` (`0..=5`, `prim.FACE_DOWN..=prim.FACE_EAST`)
+    /// as `player_id` via `ServerPlayerGameMode.useItemOn` with `ItemStack.EMPTY` and `MAIN_HAND`
+    /// at the center of `face`. Server-only; gated on `.WorldWrite`.
+    ///
+    /// Returns `true` when `InteractionResult.consumesAction()` is `true`, and `false` otherwise.
+    /// Because the passed stack is empty, `ItemStack.useOn` never runs (held blocks are not placed
+    /// and held tools are not used on the block). Vanilla `useItemOn` still reads the player's real
+    /// hands for `isSecondaryUseActive()` (sneaking while holding an item in either hand skips the
+    /// block and returns `false`), for `BlockState.useItemOn`, and for container locks
+    /// (`LockCode.canUnlock`). Spectators may open `MenuProvider` blocks without modifying the
+    /// world; spectator `Portal` teleportation is refused so no cross-dimension chunk load occurs.
+    ///
+    /// When called from inside a server hook, any nested `.BlockInteract` for the target block is
+    /// deferred until the outer hook exits (Marrow's native server dispatch is non-re-entrant), so
+    /// other mods observe it after the call and cannot synchronously veto the vanilla `useItemOn`.
+    /// Direct and deferred-chain nesting is capped at `PLAYER_USE_BLOCK_MAX_DEPTH` (`4`).
+    ///
+    /// Returns `false` for an invalid `face`, an unknown, removed, dead, disconnected, or synthetic
+    /// player, a player in a different dimension, an unloaded chunk (never loads chunks), a position
+    /// outside build height, world bounds, or world border, spawn protection (`ServerLevel.mayInteract`),
+    /// a block beyond `isWithinBlockInteractionRange(pos, 1.0)`, depth overflow, a client hook, a
+    /// remote session, an off-thread or stopping server, or during chunk generation.
+    fn player_use_block(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8) -> bool
     /// Removes all active status effects from `player_id` via `LivingEntity.removeAllEffects`. Server-only.
     fn player_clear_effects(player_id: u32) -> bool
     /// Extinguishes `player_id` via `Entity.clearFire`. Server-only.

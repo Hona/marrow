@@ -280,3 +280,98 @@ test "issue_1025_sim_player_set_game_mode" {
 
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "issue_1064_sim_player_use_block" {
+    let s = sim_new()
+    let pid: u32 = 7u32
+    let pid_dead: u32 = 8u32
+    let pid_low: u32 = 9u32
+    let _ = sim_add_player(s, pid, 0i32, Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let _ = sim_add_player(s, pid_dead, 0i32, Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let _ = sim_add_player(s, pid_low, 0i32, Vec3d { x: 0.5f64, y: -64.0f64, z: 0.5f64 })
+    let vd: PlayerVitals = player_vitals_empty()
+    vd.health = 0.0f32
+    vd.max_health = 20.0f32
+    vd.flags = PLAYER_FLAG_DEAD
+    sim_set_player_vitals(s, pid_dead, .Some(vd))
+
+    sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    sim_set_chunk_loaded(s, -1i32, 0i32, 0i32, true)
+    provide { SimHost(s) } {
+        let _ = WorldWrite.set_block(0i32, 2i32, 65i32, 0i32, 54u32)
+        let _ = WorldWrite.set_block(0i32, 6i32, 65i32, 0i32, 54u32)
+        let _ = WorldWrite.set_block(0i32, 10i32, 65i32, 0i32, 54u32)
+        let _ = WorldWrite.set_block(-1i32, 2i32, 65i32, 0i32, 54u32)
+        let _ = WorldWrite.set_block(0i32, -2i32, 65i32, 0i32, 54u32)
+    }
+    // Keep chunk (-1, 0) unloaded to verify negative-coordinate floor division and no sync load.
+    sim_set_chunk_loaded(s, 0i32, -1i32, 0i32, false)
+
+    provide { SimHost(s) } {
+        // Non-air block in reach succeeds for all valid faces 0..=5.
+        for face in [prim.FACE_DOWN, prim.FACE_UP, prim.FACE_NORTH, prim.FACE_SOUTH, prim.FACE_WEST, prim.FACE_EAST] {
+            assert WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, face)
+        }
+        // Air defaults to false (not consumed) and still records the valid attempt.
+        assert !WorldWrite.player_use_block(pid, 0i32, 3i32, 65i32, 0i32, prim.FACE_WEST)
+        // Invalid faces, unknown/dead players, wrong dim, unloaded chunk, out-of-build-height, out-of-reach.
+        assert !WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, 6u8)
+        assert !WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, 255u8)
+        assert !WorldWrite.player_use_block(999u32, 0i32, 2i32, 65i32, 0i32, prim.FACE_NORTH)
+        assert !WorldWrite.player_use_block(pid_dead, 0i32, 2i32, 65i32, 0i32, prim.FACE_NORTH)
+        assert !WorldWrite.player_use_block(pid, -1i32, 2i32, 65i32, 0i32, prim.FACE_NORTH)
+        assert !WorldWrite.player_use_block(pid, 0i32, -2i32, 65i32, 0i32, prim.FACE_EAST)
+        assert !WorldWrite.player_use_block(pid_low, 0i32, 0i32, -65i32, 0i32, prim.FACE_UP)
+        assert !WorldWrite.player_use_block(pid, 0i32, 10i32, 65i32, 0i32, prim.FACE_WEST)
+        // Survival reach is 4.5 + 1.0 = 5.5 (strictly < 5.5); x=6 is exactly 5.5 from x=0.5.
+        assert !WorldWrite.player_use_block(pid, 0i32, 6i32, 65i32, 0i32, prim.FACE_WEST)
+        // Creative reach is 5.0 + 1.0 = 6.0, so x=6 succeeds.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_CREATIVE)
+        assert WorldWrite.player_use_block(pid, 0i32, 6i32, 65i32, 0i32, prim.FACE_WEST)
+        // Spectator can still interact with configured/non-air targets in SimHost.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_SPECTATOR)
+        assert WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, prim.FACE_WEST)
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_SURVIVAL)
+    }
+
+    // Per-position override simulates non-consuming blocks (e.g. stone or blocked/locked chest).
+    sim_set_player_use_block_result(s, 0i32, 2i32, 65i32, 0i32, .Some(false))
+    provide { SimHost(s) } {
+        assert !WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, prim.FACE_WEST)
+    }
+    sim_set_player_use_block_result(s, 0i32, 2i32, 65i32, 0i32, .None)
+
+    // World border and nesting-depth overflow guards.
+    let wb: WorldBorderInfo = world_border_default()
+    wb.min_x = -1.0f64
+    wb.max_x = 1.0f64
+    wb.min_z = -1.0f64
+    wb.max_z = 1.0f64
+    sim_set_world_border(s, 0i32, wb)
+    provide { SimHost(s) } {
+        assert !WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, prim.FACE_WEST)
+    }
+    sim_set_world_border(s, 0i32, world_border_default())
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.player_ops.use_block_depth = PLAYER_USE_BLOCK_MAX_DEPTH
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, prim.FACE_WEST)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.player_ops.use_block_depth = 0u32
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.player_use_block(pid, 0i32, 2i32, 65i32, 0i32, prim.FACE_WEST)
+    }
+
+    let log: Vec<SimPlayerUseBlock> = sim_player_used_blocks(s)
+    assert log.len() == 10u64
+    assert log[0u64].face == prim.FACE_DOWN && log[0u64].consumed
+    assert log[6u64].x == 3i32 && !log[6u64].consumed
+    assert log[9u64].x == 2i32 && !log[9u64].consumed
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

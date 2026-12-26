@@ -10019,6 +10019,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_player_set_game_mode_locked(mut st, player_id, mode)
         })
     }
+    fn player_use_block(player_id: u32, dim: i32, x: i32, y: i32, z: i32, face: u8) -> bool {
+        if face > prim.FACE_EAST {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_use_block_locked(mut st, player_id, dim, x, y, z, face)
+        })
+    }
     fn player_clear_effects(player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_player_clear_effects_locked(mut st, player_id)

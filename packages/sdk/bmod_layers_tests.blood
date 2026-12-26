@@ -677,6 +677,12 @@ priv fn mock_dispatch(
             mock_finish(lm, 1u64)
         },
 
+        0x08ADu32 => {
+            if in_bytes.len() != 21u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let _ = encode_bool_resp(mut out, in_bytes[20u64] <= prim.FACE_EAST && wire.get_u32_le(in_bytes, 0u64) != 999u32)
+            mock_finish(lm, 1u64)
+        },
+
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0902u32 => {
@@ -6047,6 +6053,50 @@ test "issue_1026_bmod_world_write_set_sign_text_wire_and_guards" {
         }
         provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
             assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 0u32, "Exit")
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1064_bmod_player_use_block_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            for face in [prim.FACE_DOWN, prim.FACE_UP, prim.FACE_NORTH, prim.FACE_SOUTH, prim.FACE_WEST, prim.FACE_EAST] {
+                assert WorldWrite.player_use_block(42u32, -1i32, -12i32, 64i32, 105i32, face)
+                let req: Vec<u8> = mock_last_req(s)
+                assert req.len() == 21u64
+                assert wire.get_u32_le(req.view_of(), 0u64) == 42u32
+                assert wire.get_i32_le(req.view_of(), 4u64) == -1i32
+                assert wire.get_i32_le(req.view_of(), 8u64) == -12i32
+                assert wire.get_i32_le(req.view_of(), 12u64) == 64i32
+                assert wire.get_i32_le(req.view_of(), 16u64) == 105i32
+                assert req[20u64] == face
+            }
+            assert !WorldWrite.player_use_block(999u32, 0i32, 0i32, 64i32, 0i32, prim.FACE_NORTH)
+
+            // Invalid faces fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert !WorldWrite.player_use_block(42u32, 0i32, 0i32, 64i32, 0i32, 6u8)
+            assert !WorldWrite.player_use_block(42u32, 0i32, 0i32, 64i32, 0i32, 127u8)
+            assert !WorldWrite.player_use_block(42u32, 0i32, 0i32, 64i32, 0i32, 255u8)
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.player_use_block(42u32, 0i32, 0i32, 64i32, 0i32, prim.FACE_UP)
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.player_use_block(42u32, 0i32, 0i32, 64i32, 0i32, prim.FACE_UP)
         }
         assert mock_call_count(s) == before_no
     }

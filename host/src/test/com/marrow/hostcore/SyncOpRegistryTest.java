@@ -306,6 +306,7 @@ public final class SyncOpRegistryTest {
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT), "spawn_entity_nbt routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE), "player_set_game_mode routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT), "entity_eye_height routed to playerOps");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK), "player_use_block routed to playerOps");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details not shadowed");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS), "block_sounds not shadowed");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "container_name routed to hostCall");
@@ -382,6 +383,7 @@ public final class SyncOpRegistryTest {
         check(mutatingOps.contains("SYNC_OP_EXPLODE"), "explode must be mutating");
         check(mutatingOps.contains("SYNC_OP_SPAWN_ENTITY_NBT"), "spawn_entity_nbt must be mutating");
         check(mutatingOps.contains("SYNC_OP_PLAYER_SET_GAME_MODE"), "player_set_game_mode must be mutating");
+        check(mutatingOps.contains("SYNC_OP_PLAYER_USE_BLOCK"), "player_use_block must be mutating");
         check(mutatingOps.contains("SYNC_OP_SET_BIOME"), "set_biome must be mutating");
         check(mutatingOps.contains("SYNC_OP_SET_SIGN_TEXT"), "set_sign_text must be mutating");
         check(mutatingOps.contains("HC_CHUNK_TICKET"), "chunk_ticket must be mutating");

@@ -1420,7 +1420,7 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
 /// by `SyncOpRegistryTest`.
 @budget(max_heap_allocs: 0)
 priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
-    // 1..49: PlayerOpsCodec (17 mutating)
+    // 1..49: PlayerOpsCodec (18 mutating)
     op == SYNC_OP_DAMAGE_PLAYER_ITEM
         || op == SYNC_OP_XP_ORB_SET
         || op == SYNC_OP_ENTITY_DATA_SET
@@ -1438,6 +1438,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_COMPONENT_SET_CONTAINER
         || op == SYNC_OP_SPAWN_ENTITY_NBT
         || op == SYNC_OP_PLAYER_SET_GAME_MODE
+        || op == SYNC_OP_PLAYER_USE_BLOCK
         // 50..99: PublishedSlotTable (5 mutating)
         || op == SYNC_OP_CONTAINER_PUBLISH_SLOT
         || op == SYNC_OP_CONTAINER_UNPUBLISH

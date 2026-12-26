@@ -1454,6 +1454,7 @@ public final class HostCoreRuntime {
     private final ThreadLocal<java.util.ArrayDeque<Runnable>> deferredPostDispatch =
         ThreadLocal.withInitial(java.util.ArrayDeque::new);
     private final ThreadLocal<int[]> deferredPostDispatchGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private final ThreadLocal<int[]> playerUseBlockDepth = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion blockAppearanceRegion = new RetainedRegion(CFG_BLOCK_APPEARANCE_REGION, "BLOCK_APPEARANCE");
     private final RetainedRegion biomeTintsRegion = new RetainedRegion(CFG_BIOME_TINTS_REGION, "BIOME_TINTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
@@ -7108,11 +7109,29 @@ public final class HostCoreRuntime {
         if (!isClientSide && isInHostCall()) {
             final long explicitHash = pendingBlockEventHash.get()[0];
             final int explicitStateId = pendingBlockEventStateId.get()[0];
-            deferPostDispatch(() -> onBlockEvent(
-                false, fromPassiveRemoval, eventKind, playerEntityId, dimId,
-                x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags,
-                explicitHash, explicitStateId
-            ));
+            final int useDepth = playerUseBlockDepth.get()[0];
+            if (useDepth > 0) {
+                deferPostDispatch(() -> {
+                    int[] slot = playerUseBlockDepth.get();
+                    int prevDepth = slot[0];
+                    slot[0] = useDepth;
+                    try {
+                        onBlockEvent(
+                            false, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+                            x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags,
+                            explicitHash, explicitStateId
+                        );
+                    } finally {
+                        slot[0] = prevDepth;
+                    }
+                });
+            } else {
+                deferPostDispatch(() -> onBlockEvent(
+                    false, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+                    x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags,
+                    explicitHash, explicitStateId
+                ));
+            }
             return 0;
         }
         return worldEventGate.fireAt(
@@ -7750,6 +7769,7 @@ public final class HostCoreRuntime {
         clearAllHandledItemUseOn();
         activeServerCommandActor.remove();
         deferredPostDispatch.get().clear();
+        playerUseBlockDepth.get()[0] = 0;
         registeredNetChannels.clear();
         pendingItemActionSnapshot.remove();
         this.lastNativeShaderSyncFrame = Long.MIN_VALUE;
@@ -19877,6 +19897,34 @@ public final class HostCoreRuntime {
     /** Returns {@code true} while the calling thread is executing inside a synchronous {@code host_call} upcall. */
     public boolean isInHostCall() {
         return Boolean.TRUE.equals(inHostCall.get());
+    }
+
+    /** Returns the calling thread's active {@code WorldWrite.player_use_block} nesting depth. */
+    public int playerUseBlockDepth() {
+        return playerUseBlockDepth.get()[0];
+    }
+
+    /**
+     * Enters one bounded {@code WorldWrite.player_use_block} scope on the calling thread, or
+     * returns {@code false} when {@link PlayerOpsCodec#PLAYER_USE_BLOCK_MAX_DEPTH} is reached.
+     * Block events deferred while inside this scope inherit the captured depth so chained
+     * {@code .BlockInteract} callbacks cannot recurse past the cap after the outer hook returns.
+     */
+    public boolean tryEnterPlayerUseBlock() {
+        int[] slot = playerUseBlockDepth.get();
+        if (slot[0] >= PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH) {
+            return false;
+        }
+        slot[0]++;
+        return true;
+    }
+
+    /** Exits one {@code WorldWrite.player_use_block} scope entered via {@link #tryEnterPlayerUseBlock()}. */
+    public void exitPlayerUseBlock() {
+        int[] slot = playerUseBlockDepth.get();
+        if (slot[0] > 0) {
+            slot[0]--;
+        }
     }
 
     /** Queues {@code task} to run on the calling thread immediately after the active {@code dispatchIfActive} returns. */

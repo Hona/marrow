@@ -220,6 +220,20 @@ public final class PlayerOpsCodec {
     public static final int PLAYER_SET_GAME_MODE_REQ_BYTES = 5;
     /** Exact response byte size of {@link #SYNC_OP_PLAYER_SET_GAME_MODE} ({@code ok:u8}). */
     public static final int PLAYER_SET_GAME_MODE_RESP_BYTES = 1;
+    /**
+     * Server-only: synchronously use a loaded block as a {@code ServerPlayer} via
+     * {@code ServerPlayerGameMode.useItemOn} with {@code ItemStack.EMPTY} and {@code MAIN_HAND}.
+     * Request is 21 B ({@code mc_id:u32 @ 0, dim:i32 @ 4, x:i32 @ 8, y:i32 @ 12, z:i32 @ 16, face:u8 @ 20});
+     * response is 1 B ({@code 1} when {@code InteractionResult.consumesAction()}, {@code 0} otherwise).
+     */
+    public static final int SYNC_OP_PLAYER_USE_BLOCK = 35;
+
+    /** Exact request byte size of {@link #SYNC_OP_PLAYER_USE_BLOCK} ({@code mc_id:u32, dim/x/y/z:i32, face:u8}). */
+    public static final int PLAYER_USE_BLOCK_REQ_BYTES = 21;
+    /** Exact response byte size of {@link #SYNC_OP_PLAYER_USE_BLOCK} ({@code ok:u8}). */
+    public static final int PLAYER_USE_BLOCK_RESP_BYTES = 1;
+    /** Maximum nested (and deferred block-event-chained) {@link #SYNC_OP_PLAYER_USE_BLOCK} depth per thread. */
+    public static final int PLAYER_USE_BLOCK_MAX_DEPTH = 4;
 
     /**
      * Read-only query for {@code Entity.getEyeHeight()} on the server or client thread.
@@ -432,6 +446,11 @@ public final class PlayerOpsCodec {
     /** Returns {@code true} when {@code mode} is in {@code GAME_MODE_SURVIVAL..=GAME_MODE_SPECTATOR} ({@code 0..3}). */
     public static boolean isValidGameMode(int mode) {
         return mode >= PlayerInvSync.GAME_MODE_SURVIVAL && mode <= PlayerInvSync.GAME_MODE_SPECTATOR;
+    }
+
+    /** Returns {@code true} when {@code face} is in {@code FACE_DOWN..=FACE_EAST} ({@code 0..5}). */
+    public static boolean isValidBlockFace(int face) {
+        return face >= 0 && face <= 5;
     }
 
     /** Returns {@code true} when {@code op} falls in {@link PlayerOpsCodec}'s reserved {@code 1..49} sync range. */
