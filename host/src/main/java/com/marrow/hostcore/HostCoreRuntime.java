@@ -1507,6 +1507,7 @@ public final class HostCoreRuntime {
             }
         };
     private final PlayerInvSync playerInvSync;
+    private final CommandSuggestions commandSuggestions = new CommandSuggestions();
     private final PortMirrorContainer.Store portStore;
     private final InputDpiNormalizer inputNormalizer;
     private final RenderFrameSync renderFrameSync;
@@ -7738,6 +7739,7 @@ public final class HostCoreRuntime {
             clearPendingStagedAssetsLocked();
             clearPendingStagedDataLocked();
         }
+        commandSuggestions.clearAll();
         clientResourceReloader = null;
         serverDataReloadGate = null;
         serverDataReloader = null;
@@ -16027,6 +16029,8 @@ public final class HostCoreRuntime {
     public WorldEventGate worldEventGate() { return worldEventGate; }
     public ComponentInternBridge componentBridge() { return componentBridge; }
     public PlayerInvSync playerInvSync() { return playerInvSync; }
+    /** Returns the bounded, mod-slot-isolated dynamic command-suggestion cache. */
+    public CommandSuggestions commandSuggestions() { return commandSuggestions; }
     public Msh2ShapeReader shapeReader() { return shapeReader; }
     /** Combined {@code required_pack_hash} across mounted {@code .clot} {@code MMET} records (excludes client-only mods). */
     public long requiredPackHash() { return requiredPackHash; }

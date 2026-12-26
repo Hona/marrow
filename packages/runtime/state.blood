@@ -1166,6 +1166,8 @@ pub struct HostBridge {
     pub pending_container_unload_all: bool
     /// Per-slot ownership and deferred host-clear state for `Admin.exec_cmd_req` / `exec_cmd_take`.
     pub cmd_results: CmdResultBridgeState
+    /// Cached `MCMD` v1 ownership table and deferred host-clear state for `Core.command_suggestions_set`.
+    pub cmd_suggest: CmdSuggestBridgeState
     /// Whether a host-side cancel-all `wire.CMD_ACT` frame is awaiting flush.
     pub pending_act_cancel_all: bool
     /// Pending numeric widget focus ID staged by `Ui.set_focus` (`0` when unset or cleared).
@@ -2254,6 +2256,7 @@ pub fn HostBridge.new() -> HostBridge {
         container_unscoped_seen: false,
         pending_container_unload_all: false,
         cmd_results: cmd_result_bridge_state_new(),
+        cmd_suggest: cmd_suggest_bridge_state_new(),
         pending_act_cancel_all: false,
         pending_ui_focus_id: 0u64,
         pending_clipboard: .None,

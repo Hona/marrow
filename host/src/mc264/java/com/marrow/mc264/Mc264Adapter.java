@@ -7,6 +7,8 @@ import com.marrow.hostcore.ChunkIngestBridge;
 import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.ClientText;
 import com.marrow.hostcore.CommandResults;
+import com.marrow.hostcore.CommandSuggestions;
+import com.marrow.hostcore.CommandTreeCodec;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.DualSpscRing;
@@ -1162,6 +1164,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 boolean canAccess = srv != null && !isServerStoppingOrStopped() && srv.isSameThread();
                 return commandResults.handleSyncCall(canAccess, op, in, inLen, out, outCap);
             }
+            if (CommandSuggestions.isSuggestSyncOp(op)) {
+                MinecraftServer srv = this.server;
+                boolean canAccessServer = srv != null && !isServerStoppingOrStopped() && srv.isSameThread();
+                boolean canAccessClient = !runtime.isDedicatedServer() && (srv == null || !srv.isSameThread());
+                return runtime.commandSuggestions().handleSyncCall(
+                    canAccessServer,
+                    canAccessClient,
+                    pid -> canAccessServer && hasOnlineServerPlayer(srv, pid),
+                    op, in, inLen, out, outCap);
+            }
             if (PublishedSlotTable.isContainerSyncOp(op)) {
                 return publishedContainers.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
             }
@@ -1358,6 +1370,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lossyNet.shutdown();
         worldQuery.shutdown();
         commandResults.closeAndClear();
+        runtime.commandSuggestions().clearAll();
         packSync.onServerStop();
         if (packSyncClient != null) {
             packSyncClient.close();
@@ -11517,6 +11530,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.acts.stop(ad.server != null ? ad.server : srv);
         Mc264ChunkTickets.reset();
         ad.commandResults.resetAndOpen();
+        ad.runtime.commandSuggestions().clearSide(CommandTreeCodec.SIDE_SERVER);
         ad.server = srv;
         ad.serverWorldLoaded = false;
         ad.serverStopping = false;
@@ -14572,6 +14586,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.acts.stop(srv);
         ad.worldQuery.onServerStop();
         ad.commandResults.closeAndClear();
+        ad.runtime.commandSuggestions().clearSide(CommandTreeCodec.SIDE_SERVER);
     }
 
     /**
@@ -14685,6 +14700,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.damageTypeByHash = null;
             ad.server = null;
             ad.commandResults.closeAndClear();
+            ad.runtime.commandSuggestions().clearSide(CommandTreeCodec.SIDE_SERVER);
             if (ad.runtime.isInitialized()) {
                 ad.runtime.publishSessionState(false, false);
             }
@@ -17021,6 +17037,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264EntityCarrier.onPlayerRespawn(ad, newPlayer, oldPlayer);
         ad.playerOps.onPlayerRespawn(newPlayer, oldPlayer);
+        if (oldPlayer != null && newPlayer != null && oldPlayer.getId() != newPlayer.getId()) {
+            ad.runtime.commandSuggestions().migratePlayer(oldPlayer.getId(), newPlayer.getId());
+        }
         Mc264EntityInspect.onPlayerRespawn(ad, newPlayer, oldPlayer, keepEverything);
         if (!ad.runtime.hasActiveExtHooks()) {
             return newPlayer;
@@ -17079,6 +17098,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return true;
     }
 
+    private static boolean hasOnlineServerPlayer(MinecraftServer srv, int playerId) {
+        if (srv == null || playerId == 0) {
+            return false;
+        }
+        var list = srv.getPlayerList();
+        if (list == null) {
+            return false;
+        }
+        for (ServerPlayer sp : list.getPlayers()) {
+            if (sp != null && sp.getId() == playerId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static void onPlayerLeave(ServerPlayer player) {
         if (player == null) {
             return;
@@ -17105,6 +17140,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.packSync.onPlayerLeave(player);
             Mc264EntityCarrier.onPlayerLeave(player);
             ad.playerOps.onPlayerLeave(player);
+            ad.runtime.commandSuggestions().clearPlayer(player.getId());
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.onPlayerLeaving(
                     ad.server != null ? ad.server : player.level().getServer(), player);

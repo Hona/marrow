@@ -1521,6 +1521,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
     sync_mod_tables(mut core, mut b)
     rt_sync_clot_mcat(core, mut b)
     rt_sync_clot_mcfg(core, mut b)
+    rt_sync_clot_mcmd(core, mut b)
     rt_tp_sync_from_loader(core.loader, mut b)
     rt_sb_sync_from_loader(core.loader, mut b)
     rt_rebuild_active_dyn_slots(mut core)
@@ -2001,6 +2002,7 @@ priv fn find_free_clot_bmod_base_slot(core: RuntimeCore, clot_slot: u32) -> u32 
         if !core.pack_swap_staging {
             rt_sync_clot_mcat(core, mut b_sl7[0u64])
             rt_sync_clot_mcfg(core, mut b_sl7[0u64])
+            rt_sync_clot_mcmd(core, mut b_sl7[0u64])
         }
         let found: Option<u32> = loader_find_free_slot_run(core.loader, b_sl7[0u64], run_len)
         rt_box_put<HostBridge>(bh, move b_bx7)
@@ -2075,6 +2077,7 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
         let b_bx_pre: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_pre)
         let b_sl_pre: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_pre)
         rt_sync_clot_mcfg(core, mut b_sl_pre[0u64])
+        rt_sync_clot_mcmd(core, mut b_sl_pre[0u64])
         rt_box_put<HostBridge>(bh_pre, move b_bx_pre)
     }
     let _loaded_cfg: u32 = rt_load_all_mod_configs(core.game_dir)
@@ -5342,6 +5345,7 @@ priv fn reload_slot_with_dyn(
             rt_acts_cancel_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_container_unload_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_cmd_result_clear_range(mut b_sl32[0u64], root, reload_drop_len)
+            rt_cmd_suggest_clear_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_bulk_net_close_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_world_query_close_range(mut b_sl32[0u64], root, reload_drop_len)
             let _af: u64 = rt_flush_pending_audio(mut b_sl32[0u64])
@@ -5349,6 +5353,7 @@ priv fn reload_slot_with_dyn(
             let _acf: u64 = rt_flush_pending_act_cancels(mut b_sl32[0u64])
             let _cuf: u64 = rt_flush_pending_container_unloads(mut b_sl32[0u64])
             let _crf: u64 = rt_flush_pending_cmd_result_clears(mut b_sl32[0u64])
+            let _csf: u64 = rt_flush_pending_cmd_suggest_clears(mut b_sl32[0u64])
             let _bnf: u64 = rt_flush_pending_bulk_net(mut b_sl32[0u64])
             let _wqf: u64 = rt_flush_pending_world_query(mut b_sl32[0u64])
         }
@@ -6015,6 +6020,7 @@ priv fn drain_agent_actions(
                     rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
                     rt_container_unload_slot(mut tb_sl35[0u64], slot)
                     rt_cmd_result_clear_slot(mut tb_sl35[0u64], slot)
+                    rt_cmd_suggest_clear_slot(mut tb_sl35[0u64], slot)
                     rt_bulk_net_close_slot(mut tb_sl35[0u64], slot)
                     rt_world_query_close_slot(mut tb_sl35[0u64], slot)
                     rt_rwe_clear_slot(mut tb_sl35[0u64], slot)
@@ -6030,6 +6036,7 @@ priv fn drain_agent_actions(
                     let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl35[0u64])
                     let _cuf: u64 = rt_flush_pending_container_unloads(mut tb_sl35[0u64])
                     let _crf: u64 = rt_flush_pending_cmd_result_clears(mut tb_sl35[0u64])
+                    let _csf: u64 = rt_flush_pending_cmd_suggest_clears(mut tb_sl35[0u64])
                     let _bnf: u64 = rt_flush_pending_bulk_net(mut tb_sl35[0u64])
                     let _wqf: u64 = rt_flush_pending_world_query(mut tb_sl35[0u64])
                     if !rt_shader_host_active(core)
@@ -6377,6 +6384,7 @@ priv fn flush_bridge_outputs(
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_container_unload_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_cmd_result_clear_slot(mut b_sl37[0u64], toggles[mti].0)
+            rt_cmd_suggest_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_bulk_net_close_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_world_query_close_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_rwe_clear_slot(mut b_sl37[0u64], toggles[mti].0)
@@ -6430,6 +6438,7 @@ priv fn flush_bridge_outputs(
         let _wq_dr: u32 = rt_drain_world_query_if_bound(mut b_sl37[0u64])
         let _tp_dr: u32 = rt_tp_pump(mut b_sl37[0u64], job_pool_handle())
     }
+    let _cs_n: u64 = rt_flush_pending_cmd_suggest_clears(mut b_sl37[0u64])
     let _bn_fl: u64 = rt_flush_pending_bulk_net(mut b_sl37[0u64])
     let _bn_dr: u32 = rt_drain_bulk_net_if_bound(mut b_sl37[0u64])
     let _ln_dr: u32 = rt_drain_lossy_net_if_bound(mut b_sl37[0u64])
@@ -6541,6 +6550,7 @@ priv fn flush_bridge_outputs(
                 rt_acts_cancel_slot(mut tb_sl38[0u64], s)
                 rt_container_unload_slot(mut tb_sl38[0u64], s)
                 rt_cmd_result_clear_slot(mut tb_sl38[0u64], s)
+                rt_cmd_suggest_clear_slot(mut tb_sl38[0u64], s)
                 rt_bulk_net_close_slot(mut tb_sl38[0u64], s)
                 rt_world_query_close_slot(mut tb_sl38[0u64], s)
                 rt_rwe_clear_slot(mut tb_sl38[0u64], s)
@@ -6556,6 +6566,7 @@ priv fn flush_bridge_outputs(
                 let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl38[0u64])
                 let _cuf: u64 = rt_flush_pending_container_unloads(mut tb_sl38[0u64])
                 let _crf: u64 = rt_flush_pending_cmd_result_clears(mut tb_sl38[0u64])
+                let _csf: u64 = rt_flush_pending_cmd_suggest_clears(mut tb_sl38[0u64])
                 let _bnf: u64 = rt_flush_pending_bulk_net(mut tb_sl38[0u64])
                 let _wqf: u64 = rt_flush_pending_world_query(mut tb_sl38[0u64])
                 if !rt_shader_host_active(core)
@@ -8035,6 +8046,7 @@ priv fn rt_sync_after_dyn_quarantine(mut core: RuntimeCore, frame_addr: u64) nee
             }
         }
         rt_rwe_flush_pending(mut b_sl49[0u64])
+        let _cs49: u64 = rt_flush_pending_cmd_suggest_clears(mut b_sl49[0u64])
         core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl49[0u64])
         core.active_caps_mask = compute_active_caps(core, b_sl49[0u64].mods)
     }
@@ -11375,6 +11387,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_cmd_result_clear_all(mut b_sl62[0u64], true)
     let _cr_shut: u64 = rt_flush_pending_cmd_result_clears(mut b_sl62[0u64])
     rt_cmd_result_clear_all(mut b_sl62[0u64], false)
+    rt_cmd_suggest_clear_all(mut b_sl62[0u64], true)
+    let _cs_shut: u64 = rt_flush_pending_cmd_suggest_clears(mut b_sl62[0u64])
+    rt_cmd_suggest_clear_all(mut b_sl62[0u64], false)
     rt_rwe_clear_all(mut b_sl62[0u64], true)
     rt_rwe_flush_pending(mut b_sl62[0u64])
     b_sl62[0u64].redstone_wire.buf_addr = 0u64
@@ -15852,6 +15867,8 @@ priv fn apply_config_inner(
             let _cu_wd: u64 = rt_flush_pending_container_unloads(mut b_sl87[0u64])
             rt_cmd_result_clear_all(mut b_sl87[0u64], true)
             let _cr_wd: u64 = rt_flush_pending_cmd_result_clears(mut b_sl87[0u64])
+            rt_cmd_suggest_clear_server(mut b_sl87[0u64], true)
+            let _cs_wd: u64 = rt_flush_pending_cmd_suggest_clears(mut b_sl87[0u64])
             marrow.sim_container_clear_all_locked(mut b_sl87[0u64].sim)
             rt_bulk_net_reset_world(mut b_sl87[0u64])
             rt_lossy_net_reset_world(mut b_sl87[0u64])

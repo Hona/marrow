@@ -910,6 +910,39 @@ pub shareable service Core {
     /// stops the run. Unlike this hint, `Save.mark_dirty` never resets the quiet
     /// window.
     fn note_sim_activity()
+    /// Replaces or clears the host-cached tab-completion words for one `Arg` node of a
+    /// declarative command owned by this mod in `marrow.blood` (`commands: [...]`).
+    ///
+    /// Lives on `Core` (rather than server-only `WorldWrite`) so both client-only commands
+    /// (such as `/calc custom remove <name>` with only `.Input`) and read-only server commands
+    /// (with only `.WorldRead`) can update their own completions without requesting world-write
+    /// access. The host answers Tab directly from its cached copy without calling the mod per key.
+    ///
+    /// - `command`: canonical root name without a leading `/` (for example `"home"`, matching
+    ///   every `Arg` named `argument` under that command and its aliases), or the exact
+    ///   single-space-separated ancestor path (for example `"calc custom remove"`, up to `15`
+    ///   segments and `CMD_SUGGEST_MAX_COMMAND_BYTES` = `512` bytes). Exact paths override
+    ///   root-scoped entries.
+    /// - `argument`: declared `Arg` node name (`1..=128` token bytes). Supported on `.Word`,
+    ///   `.String`, `.Greedy`, `.Ident`, `.Int`, `.Long`, `.Float`, `.Double`, and `.Uuid`
+    ///   arguments, plus any `Arg` that declares static `suggestions` or `suggest`.
+    /// - `player_id`: `0` sets the shared default list for all players (required for `side: .Client`
+    ///   commands). On `side: .Server` commands, a non-zero entity ID sets an override for that
+    ///   online player, cleared automatically when the player leaves.
+    /// - `words`: one suggestion per line (`\n`, stripping a single trailing `\r`, skipping empty
+    ///   lines). Passing `""` (or only blank lines) clears the override so completion falls back
+    ///   to the shared list, root-scoped list, or manifest `suggestions` / `suggest`. Accepts at
+    ///   most `CMD_SUGGEST_MAX_WORDS` (`128`) words, `CMD_SUGGEST_MAX_WORD_BYTES` (`128`) UTF-8
+    ///   bytes per word, and `CMD_SUGGEST_MAX_WORDS_BYTES` (`16,640`) raw bytes; rejects C0, DEL,
+    ///   and C1 control characters and invalid UTF-8 without modifying any existing override.
+    ///
+    /// Bounded to `CMD_SUGGEST_MAX_ENTRIES_PER_SLOT` (`512`) entries / `1 MiB` per mod slot and
+    /// `CMD_SUGGEST_MAX_ENTRIES_TOTAL` (`4,096`) entries / `8 MiB` globally. Server-command
+    /// entries clear on server stop and world load; all entries for a slot clear on unload,
+    /// reload, disable, quarantine, pack swap, and shutdown. Side-gated to match the command's
+    /// declared `side` (denied on `.AudioTick`, background `on_job` workers, and remote clients
+    /// for server commands). Returns `true` when stored or cleared, or `false` when refused.
+    fn command_suggestions_set(command: str, argument: str, player_id: u32, words: str) -> bool
 }
 
 /// Maximum payload byte length accepted by `Core.dev_emit` (`16 KiB`).

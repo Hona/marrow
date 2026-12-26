@@ -86,6 +86,7 @@ public final class Mc264CommandsTest {
         testPackLoadRequestResultAndEffectParticleGuard();
         testCommandTreeCodecAndBrigadier();
         testTrackedCommandResultsWiring();
+        testDynamicCommandSuggestionsWiring();
         if (hasRuntimeDeps()) {
             testSuggestionBoxRegistration();
             System.out.println("Mc264CommandsTest: ALL PASSED (" + checks + " checks, incl. SuggestionBox)");
@@ -994,6 +995,130 @@ public final class Mc264CommandsTest {
         check(com.marrow.hostcore.CommandTreeCodec.isReservedRoot("marrow"), "mcmd: marrow reserved");
         check(!com.marrow.hostcore.CommandTreeCodec.isValidToken("bad name"), "mcmd: space rejected");
         check(!com.marrow.hostcore.CommandTreeCodec.isValidToken("/slash"), "mcmd: slash rejected");
+
+        // MCMD v1 suggest source byte (0..=4 on Arg, rejected on Literal or >4).
+        ByteBuffer sb = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
+        sb.putInt(com.marrow.hostcore.CommandTreeCodec.FOURCC_MCMD);
+        sb.putShort((short) 1).putShort((short) 0).putInt(1);
+        sb.put((byte) 1).put((byte) 0).putShort((short) 0).putInt(5);
+        putMcmdStr(sb, "sg");
+        int rootSugOff = sb.position() + 7;
+        sb.putInt(-1).put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0);
+        putMcmdStr(sb, "pick"); sb.putShort((short) 0);
+        int arg1SugOff = sb.position() + 7;
+        sb.putInt(0).put((byte) 9).put((byte) 0).put((byte) 1).put((byte) 1);
+        putMcmdStr(sb, "item"); sb.putShort((short) 0);
+        sb.putInt(0).put((byte) 9).put((byte) 0).put((byte) 1).put((byte) 2);
+        putMcmdStr(sb, "ent"); sb.putShort((short) 0);
+        sb.putInt(0).put((byte) 6).put((byte) 0).put((byte) 1).put((byte) 3);
+        putMcmdStr(sb, "who"); sb.putShort((short) 0);
+        sb.putInt(0).put((byte) 9).put((byte) 0).put((byte) 1).put((byte) 4);
+        putMcmdStr(sb, "blk"); sb.putShort((short) 1); putMcmdStr(sb, "minecraft:air");
+        byte[] sraw = java.util.Arrays.copyOf(sb.array(), sb.position());
+        List<com.marrow.hostcore.CommandTreeCodec.CommandDef> sdefs = com.marrow.hostcore.CommandTreeCodec.decode(sraw);
+        check(sdefs.get(0).nodes().get(0).suggest() == com.marrow.hostcore.CommandTreeCodec.SUGGEST_NONE, "mcmd: root suggest none");
+        check(sdefs.get(0).nodes().get(1).suggest() == com.marrow.hostcore.CommandTreeCodec.SUGGEST_ITEMS, "mcmd: suggest items");
+        check(sdefs.get(0).nodes().get(2).suggest() == com.marrow.hostcore.CommandTreeCodec.SUGGEST_ENTITIES, "mcmd: suggest entities");
+        check(sdefs.get(0).nodes().get(3).suggest() == com.marrow.hostcore.CommandTreeCodec.SUGGEST_PLAYERS, "mcmd: suggest players");
+        check(sdefs.get(0).nodes().get(4).suggest() == com.marrow.hostcore.CommandTreeCodec.SUGGEST_BLOCKS, "mcmd: suggest blocks");
+        byte[] badLit = sraw.clone();
+        badLit[rootSugOff] = 1;
+        threw = false;
+        try { com.marrow.hostcore.CommandTreeCodec.decode(badLit); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "mcmd: suggest on literal rejected");
+        byte[] badTag = sraw.clone();
+        badTag[arg1SugOff] = 5;
+        threw = false;
+        try { com.marrow.hostcore.CommandTreeCodec.decode(badTag); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "mcmd: unknown suggest tag rejected");
+
+        // Dynamic suggestion provider attachment policy preserves vanilla client-side completions
+        // for Bool/BlockPos/Vec3/Player/Entity unless static suggestions or suggest: is declared.
+        check(com.marrow.hostcore.CommandTreeCodec.supportsDynamicSuggestions(com.marrow.hostcore.CommandTreeCodec.KIND_WORD), "mcmd: word dynamic");
+        check(com.marrow.hostcore.CommandTreeCodec.supportsDynamicSuggestions(com.marrow.hostcore.CommandTreeCodec.KIND_IDENT), "mcmd: ident dynamic");
+        check(!com.marrow.hostcore.CommandTreeCodec.supportsDynamicSuggestions(com.marrow.hostcore.CommandTreeCodec.KIND_BLOCK_POS), "mcmd: blockpos keeps vanilla");
+        check(!com.marrow.hostcore.CommandTreeCodec.supportsDynamicSuggestions(com.marrow.hostcore.CommandTreeCodec.KIND_PLAYER), "mcmd: player keeps vanilla");
+        check(!com.marrow.hostcore.CommandTreeCodec.supportsDynamicSuggestions(com.marrow.hostcore.CommandTreeCodec.KIND_BOOL), "mcmd: bool keeps vanilla");
+        var plainPos = new com.marrow.hostcore.CommandTreeCodec.NodeDef(
+            0, "pos", com.marrow.hostcore.CommandTreeCodec.KIND_BLOCK_POS, 0, true, false, false, 0L, 0L, 0.0, 0.0, List.of());
+        var sugPos = new com.marrow.hostcore.CommandTreeCodec.NodeDef(
+            0, "pos", com.marrow.hostcore.CommandTreeCodec.KIND_BLOCK_POS, 0, true, false, false, 0L, 0L, 0.0, 0.0, List.of("0 64 0"));
+        check(!Mc264Brigadier.shouldAttachSuggestionProvider(plainPos), "mcmd: plain blockpos unattached");
+        check(Mc264Brigadier.shouldAttachSuggestionProvider(sugPos), "mcmd: static-sug blockpos attached");
+    }
+
+    private static void testDynamicCommandSuggestionsWiring() throws Exception {
+        ClassLoader cl = Mc264CommandsTest.class.getClassLoader();
+        ClassModel cm = ClassFile.of().parse(readClassBytes(cl, "com/marrow/mc264/Mc264Adapter.class"));
+        boolean sawPred = false;
+        boolean sawHandle = false;
+        boolean sawClearAllUninstall = false;
+        boolean sawClearSrvLoad = false;
+        boolean sawClearSrvBeforeStop = false;
+        boolean sawClearSrvStop = false;
+        boolean sawClearPlayerLeave = false;
+        boolean sawMigrateRespawn = false;
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isEmpty()) continue;
+            String mname = mm.methodName().stringValue();
+            for (CodeElement ce : mm.code().get()) {
+                if (!(ce instanceof InvokeInstruction inv)) continue;
+                if (!inv.owner().asInternalName().equals("com/marrow/hostcore/CommandSuggestions")) continue;
+                String name = inv.name().stringValue();
+                if (name.equals("isSuggestSyncOp")) sawPred = true;
+                if (name.equals("handleSyncCall")) sawHandle = true;
+                if (name.equals("clearAll") && mname.equals("uninstall")) sawClearAllUninstall = true;
+                if (name.equals("clearSide") && mname.equals("onBeforeServerLoadLevel")) sawClearSrvLoad = true;
+                if (name.equals("clearSide") && mname.equals("onBeforeServerStop")) sawClearSrvBeforeStop = true;
+                if (name.equals("clearSide") && mname.equals("onServerStop")) sawClearSrvStop = true;
+                if (name.equals("clearPlayer") && mname.equals("onPlayerLeave")) sawClearPlayerLeave = true;
+                if (name.equals("migratePlayer") && mname.equals("onPlayerRespawn")) sawMigrateRespawn = true;
+            }
+        }
+        check(sawPred && sawHandle, "i1074: Mc264Adapter routes CommandSuggestions sync ops");
+        check(sawClearAllUninstall, "i1074: uninstall clears all CommandSuggestions");
+        check(sawClearSrvLoad && sawClearSrvBeforeStop && sawClearSrvStop,
+            "i1074: server load/stop clears server CommandSuggestions");
+        check(sawClearPlayerLeave, "i1074: onPlayerLeave clears per-player CommandSuggestions");
+        check(sawMigrateRespawn, "i1074: onPlayerRespawn migrates per-player CommandSuggestions");
+
+        // Verify Mc264Brigadier.suggestForNodeWithPlayer answers from cache with zero mod calls,
+        // supports exact-path + per-player precedence, and falls back to static + .Players source.
+        var store = new com.marrow.hostcore.CommandSuggestions();
+        store.set(1, com.marrow.hostcore.CommandTreeCodec.SIDE_SERVER, "homes", "home", "name", 0, "spawn\nhub");
+        store.set(1, com.marrow.hostcore.CommandTreeCodec.SIDE_SERVER, "homes", "home", "name", 7, "base\nbarn");
+        var sP7 = Mc264Brigadier.suggestForNodeWithPlayer(
+            store, com.marrow.hostcore.CommandTreeCodec.SIDE_SERVER, "homes", "home", "home", "name",
+            List.of("static"), com.marrow.hostcore.CommandTreeCodec.SUGGEST_NONE, 7, null, null,
+            new com.mojang.brigadier.suggestion.SuggestionsBuilder("home ba", 5)).join();
+        check(sP7.getList().stream().map(com.mojang.brigadier.suggestion.Suggestion::getText).toList()
+            .equals(List.of("barn", "base")), "i1074: per-player dynamic filtered");
+        var sP9 = Mc264Brigadier.suggestForNodeWithPlayer(
+            store, com.marrow.hostcore.CommandTreeCodec.SIDE_SERVER, "homes", "home", "home", "name",
+            List.of("static"), com.marrow.hostcore.CommandTreeCodec.SUGGEST_NONE, 9, null, null,
+            new com.mojang.brigadier.suggestion.SuggestionsBuilder("home ", 5)).join();
+        check(sP9.getList().stream().map(com.mojang.brigadier.suggestion.Suggestion::getText).toList()
+            .equals(List.of("hub", "spawn")), "i1074: shared dynamic fallback");
+        SuggestionContext fakeCtx = (SuggestionContext) java.lang.reflect.Proxy.newProxyInstance(
+            cl, new Class<?>[] { SuggestionContext.class },
+            (proxy, method, args) -> "onlinePlayerNames".equals(method.getName())
+                ? List.of("Alice", "Bob")
+                : null);
+        var sPlayers = Mc264Brigadier.suggestForNodeWithPlayer(
+            store, com.marrow.hostcore.CommandTreeCodec.SIDE_SERVER, "other", "msg", "msg", "who",
+            List.of("all"), com.marrow.hostcore.CommandTreeCodec.SUGGEST_PLAYERS, 0, null, fakeCtx,
+            new com.mojang.brigadier.suggestion.SuggestionsBuilder("msg a", 4)).join();
+        check(sPlayers.getList().stream().map(com.mojang.brigadier.suggestion.Suggestion::getText).toList()
+            .equals(List.of("Alice", "all")), "i1074: static + .Players combined");
+
+        // Verify Mc264Brigadier has zero net.minecraft.client.* references in bytecode.
+        ClassModel bcm = ClassFile.of().parse(readClassBytes(cl, "com/marrow/mc264/Mc264Brigadier.class"));
+        for (var entry : bcm.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                check(!ce.asInternalName().startsWith("net/minecraft/client/"),
+                    "i1074: Mc264Brigadier must not reference client class " + ce.asInternalName());
+            }
+        }
     }
 
     private static void testTrackedCommandResultsWiring() throws Exception {

@@ -1569,6 +1569,10 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_EXEC_CMD_TAKE
         || op == SYNC_OP_EXEC_CMD_CLEAR_SLOT
         || op == SYNC_OP_EXEC_CMD_CLEAR_ALL
+        || op == SYNC_OP_CMD_SUGGEST_SET
+        || op == SYNC_OP_CMD_SUGGEST_CLEAR_SLOT
+        || op == SYNC_OP_CMD_SUGGEST_CLEAR_ALL
+        || op == SYNC_OP_CMD_SUGGEST_CLEAR_SERVER
 }
 
 /// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.

@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.CommandSuggestions;
 import com.marrow.hostcore.CommandTreeCodec;
 import com.marrow.hostcore.CommandTreeCodec.CommandDef;
 import com.marrow.hostcore.CommandTreeCodec.NodeDef;
@@ -12,8 +13,14 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ParsedCommandNode;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SuggestionBox;
@@ -30,6 +37,9 @@ import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.Vec3Argument;
 import net.minecraft.commands.suggestions.SuggestionContext;
 import net.minecraft.commands.suggestions.SuggestionProviders;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permission;
 import net.minecraft.server.permissions.PermissionCheck;
 import net.minecraft.server.permissions.PermissionProviderCheck;
@@ -69,34 +79,58 @@ public final class Mc264Brigadier {
         List<CommandDef> defs,
         HostCoreRuntime rt
     ) {
+        return registerServerCommands(dispatcher, defs, rt, rt != null ? rt.commandSuggestions() : null);
+    }
+
+    static int registerServerCommands(
+        CommandDispatcher<CommandSourceStack> dispatcher,
+        List<CommandDef> defs,
+        HostCoreRuntime rt,
+        CommandSuggestions store
+    ) {
         if (dispatcher == null || defs == null || defs.isEmpty()) {
             registeredServerRoots = java.util.Set.of();
+            if (store != null) {
+                store.setRegisteredRoots(CommandTreeCodec.SIDE_SERVER, Map.of());
+            }
             return 0;
         }
         java.util.Set<String> roots = new java.util.LinkedHashSet<>();
+        Map<String, String> rootOwners = new LinkedHashMap<>();
         int count = 0;
         for (CommandDef def : defs) {
             if (def.side() != CommandTreeCodec.SIDE_SERVER || def.nodes().isEmpty()) continue;
+            String canonicalRoot = def.rootName();
+            String ownerMod = def.ownerMod();
             List<String> names = new ArrayList<>(1 + def.aliases().size());
-            names.add(def.rootName());
+            names.add(canonicalRoot);
             names.addAll(def.aliases());
             List<List<Integer>> children = buildChildren(def.nodes());
+            boolean registeredAny = false;
             for (String rootName : names) {
                 if (!CommandTreeCodec.isValidToken(rootName) || CommandTreeCodec.isReservedRoot(rootName)) continue;
                 if (dispatcher.getRoot().getChild(rootName) != null) {
                     if (rt != null) {
                         rt.diagnostics().warn("CMD_ROOT_CONFLICT",
-                            "Skipped server command /" + rootName + " from " + def.ownerMod() + ": root already registered");
+                            "Skipped server command /" + rootName + " from " + ownerMod + ": root already registered");
                     }
                     continue;
                 }
-                LiteralArgumentBuilder<CommandSourceStack> root = buildServerLiteral(def.nodes(), children, 0, rootName);
+                LiteralArgumentBuilder<CommandSourceStack> root = buildServerLiteral(
+                    def.nodes(), children, 0, rootName, ownerMod, canonicalRoot, canonicalRoot, store);
                 dispatcher.register(root);
                 roots.add(rootName);
+                registeredAny = true;
                 count++;
+            }
+            if (CommandTreeCodec.isValidToken(canonicalRoot)) {
+                rootOwners.putIfAbsent(canonicalRoot, registeredAny ? ownerMod : "");
             }
         }
         registeredServerRoots = java.util.Set.copyOf(roots);
+        if (store != null) {
+            store.setRegisteredRoots(CommandTreeCodec.SIDE_SERVER, rootOwners);
+        }
         return count;
     }
 
@@ -106,30 +140,55 @@ public final class Mc264Brigadier {
         List<CommandDef> defs,
         HostCoreRuntime rt
     ) {
-        if (dispatcher == null || defs == null || defs.isEmpty()) return 0;
+        return registerClientCommands(dispatcher, defs, rt, rt != null ? rt.commandSuggestions() : null);
+    }
+
+    static int registerClientCommands(
+        CommandDispatcher<SuggestionContext> dispatcher,
+        List<CommandDef> defs,
+        HostCoreRuntime rt,
+        CommandSuggestions store
+    ) {
+        if (dispatcher == null || defs == null || defs.isEmpty()) {
+            if (store != null) {
+                store.setRegisteredRoots(CommandTreeCodec.SIDE_CLIENT, Map.of());
+            }
+            return 0;
+        }
         PermissionProviderCheck<SuggestionContext> restricted =
             Commands.hasPermission(SuggestionBox.RESTRICTED_COMMAND_CHECK);
+        Map<String, String> rootOwners = new LinkedHashMap<>();
         int count = 0;
         for (CommandDef def : defs) {
             if (def.side() != CommandTreeCodec.SIDE_CLIENT || def.nodes().isEmpty()) continue;
+            String canonicalRoot = def.rootName();
+            String ownerMod = def.ownerMod();
             List<String> names = new ArrayList<>(1 + def.aliases().size());
-            names.add(def.rootName());
+            names.add(canonicalRoot);
             names.addAll(def.aliases());
             List<List<Integer>> children = buildChildren(def.nodes());
+            boolean registeredAny = false;
             for (String rootName : names) {
                 if (!CommandTreeCodec.isValidToken(rootName) || CommandTreeCodec.isReservedRoot(rootName)) continue;
                 if (dispatcher.getRoot().getChild(rootName) != null) {
                     if (rt != null) {
                         rt.diagnostics().warn("CMD_ROOT_CONFLICT",
-                            "Skipped client command /" + rootName + " from " + def.ownerMod() + ": root already registered");
+                            "Skipped client command /" + rootName + " from " + ownerMod + ": root already registered");
                     }
                     continue;
                 }
-                LiteralArgumentBuilder<SuggestionContext> root =
-                    buildClientLiteral(def.nodes(), children, 0, rootName, restricted);
+                LiteralArgumentBuilder<SuggestionContext> root = buildClientLiteral(
+                    def.nodes(), children, 0, rootName, ownerMod, canonicalRoot, canonicalRoot, store, restricted);
                 dispatcher.register(root);
+                registeredAny = true;
                 count++;
             }
+            if (CommandTreeCodec.isValidToken(canonicalRoot)) {
+                rootOwners.putIfAbsent(canonicalRoot, registeredAny ? ownerMod : "");
+            }
+        }
+        if (store != null) {
+            store.setRegisteredRoots(CommandTreeCodec.SIDE_CLIENT, rootOwners);
         }
         return count;
     }
@@ -144,6 +203,85 @@ public final class Mc264Brigadier {
         java.util.Set<String> roots = registeredServerRoots;
         if (roots.isEmpty()) return false;
         return roots.contains(CommandTreeCodec.extractRoot(command));
+    }
+
+    static boolean shouldAttachSuggestionProvider(NodeDef nd) {
+        if (nd.kind() == CommandTreeCodec.KIND_LITERAL) {
+            return false;
+        }
+        return !nd.suggestions().isEmpty()
+            || nd.suggest() != CommandTreeCodec.SUGGEST_NONE
+            || CommandTreeCodec.supportsDynamicSuggestions(nd.kind());
+    }
+
+    /**
+     * Answers Brigadier tab completion directly from the host's cached {@link CommandSuggestions},
+     * falling back to static manifest {@code suggestions} and built-in {@code suggest} sources.
+     * Never invokes native or mod code.
+     */
+    static CompletableFuture<Suggestions> suggestForNode(
+        CommandSuggestions store,
+        int side,
+        String ownerMod,
+        String canonicalRoot,
+        String parentPath,
+        String argName,
+        List<String> staticSugs,
+        int suggestSource,
+        MinecraftServer srv,
+        SuggestionContext source,
+        SuggestionsBuilder builder
+    ) {
+        int playerId = 0;
+        if (side == CommandTreeCodec.SIDE_SERVER && source != null && source.entity() instanceof ServerPlayer sp) {
+            playerId = sp.getId();
+        }
+        return suggestForNodeWithPlayer(
+            store, side, ownerMod, canonicalRoot, parentPath, argName,
+            staticSugs, suggestSource, playerId, srv, source, builder);
+    }
+
+    static CompletableFuture<Suggestions> suggestForNodeWithPlayer(
+        CommandSuggestions store,
+        int side,
+        String ownerMod,
+        String canonicalRoot,
+        String parentPath,
+        String argName,
+        List<String> staticSugs,
+        int suggestSource,
+        int playerId,
+        MinecraftServer srv,
+        SuggestionContext source,
+        SuggestionsBuilder builder
+    ) {
+        if (store != null) {
+            List<String> dyn = store.resolve(side, ownerMod, canonicalRoot, parentPath, argName, playerId);
+            if (dyn != null) {
+                return SuggestionContext.suggest(dyn, builder);
+            }
+        }
+        if (suggestSource == CommandTreeCodec.SUGGEST_NONE) {
+            return staticSugs.isEmpty() ? builder.buildFuture() : SuggestionContext.suggest(staticSugs, builder);
+        }
+        if (!staticSugs.isEmpty()) {
+            SuggestionContext.suggest(staticSugs, builder);
+        }
+        return switch (suggestSource) {
+            case CommandTreeCodec.SUGGEST_ITEMS ->
+                SuggestionContext.suggestResource(BuiltInRegistries.ITEM.keySet(), builder);
+            case CommandTreeCodec.SUGGEST_ENTITIES ->
+                SuggestionContext.suggestResource(BuiltInRegistries.ENTITY_TYPE.keySet(), builder);
+            case CommandTreeCodec.SUGGEST_BLOCKS ->
+                SuggestionContext.suggestResource(BuiltInRegistries.BLOCK.keySet(), builder);
+            case CommandTreeCodec.SUGGEST_PLAYERS -> {
+                Collection<String> names = source != null
+                    ? source.onlinePlayerNames()
+                    : (srv != null ? List.of(srv.getPlayerNames()) : List.of());
+                yield SuggestionContext.suggest(names, builder);
+            }
+            default -> builder.buildFuture();
+        };
     }
 
     private static int executeServer(CommandContext<CommandSourceStack> ctx) {
@@ -166,7 +304,14 @@ public final class Mc264Brigadier {
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildServerLiteral(
-        List<NodeDef> nodes, List<List<Integer>> children, int idx, String nameOverride
+        List<NodeDef> nodes,
+        List<List<Integer>> children,
+        int idx,
+        String nameOverride,
+        String ownerMod,
+        String canonicalRoot,
+        String nodePath,
+        CommandSuggestions store
     ) {
         NodeDef nd = nodes.get(idx);
         LiteralArgumentBuilder<CommandSourceStack> b = Commands.literal(nameOverride);
@@ -175,36 +320,54 @@ public final class Mc264Brigadier {
             b.executes(Mc264Brigadier::executeServer);
         }
         for (int ci : children.get(idx)) {
-            b.then(buildServerNode(nodes, children, ci));
+            b.then(buildServerNode(nodes, children, ci, ownerMod, canonicalRoot, nodePath, store));
         }
         return b;
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static ArgumentBuilder<CommandSourceStack, ?> buildServerNode(
-        List<NodeDef> nodes, List<List<Integer>> children, int idx
+        List<NodeDef> nodes,
+        List<List<Integer>> children,
+        int idx,
+        String ownerMod,
+        String canonicalRoot,
+        String parentPath,
+        CommandSuggestions store
     ) {
         NodeDef nd = nodes.get(idx);
+        String nodePath = parentPath + " " + nd.name();
         if (nd.kind() == CommandTreeCodec.KIND_LITERAL) {
-            return buildServerLiteral(nodes, children, idx, nd.name());
+            return buildServerLiteral(nodes, children, idx, nd.name(), ownerMod, canonicalRoot, nodePath, store);
         }
         RequiredArgumentBuilder b = Commands.argument(nd.name(), (ArgumentType) toArgumentType(nd));
         applyServerPerm(b, nd.permLevel());
-        if (!nd.suggestions().isEmpty()) {
+        if (shouldAttachSuggestionProvider(nd)) {
+            final String argName = nd.name();
             final List<String> sugs = nd.suggestions();
-            b.suggests(SuggestionProviders.serverOnly((srv, ctx, builder) -> SuggestionContext.suggest(sugs, builder)));
+            final int suggestSrc = nd.suggest();
+            b.suggests(SuggestionProviders.serverOnly((srv, ctx, builder) ->
+                suggestForNode(store, CommandTreeCodec.SIDE_SERVER, ownerMod, canonicalRoot,
+                    parentPath, argName, sugs, suggestSrc, srv, ctx.getSource(), builder)));
         }
         if (nd.executable()) {
             b.executes(Mc264Brigadier::executeServer);
         }
         for (int ci : children.get(idx)) {
-            b.then(buildServerNode(nodes, children, ci));
+            b.then(buildServerNode(nodes, children, ci, ownerMod, canonicalRoot, nodePath, store));
         }
         return b;
     }
 
     private static LiteralArgumentBuilder<SuggestionContext> buildClientLiteral(
-        List<NodeDef> nodes, List<List<Integer>> children, int idx, String nameOverride,
+        List<NodeDef> nodes,
+        List<List<Integer>> children,
+        int idx,
+        String nameOverride,
+        String ownerMod,
+        String canonicalRoot,
+        String nodePath,
+        CommandSuggestions store,
         PermissionProviderCheck<SuggestionContext> restricted
     ) {
         NodeDef nd = nodes.get(idx);
@@ -214,31 +377,46 @@ public final class Mc264Brigadier {
             b.executes(CLIENT_NOOP);
         }
         for (int ci : children.get(idx)) {
-            b.then(buildClientNode(nodes, children, ci, restricted));
+            b.then(buildClientNode(nodes, children, ci, ownerMod, canonicalRoot, nodePath, store, restricted));
         }
         return b;
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static ArgumentBuilder<SuggestionContext, ?> buildClientNode(
-        List<NodeDef> nodes, List<List<Integer>> children, int idx,
+        List<NodeDef> nodes,
+        List<List<Integer>> children,
+        int idx,
+        String ownerMod,
+        String canonicalRoot,
+        String parentPath,
+        CommandSuggestions store,
         PermissionProviderCheck<SuggestionContext> restricted
     ) {
         NodeDef nd = nodes.get(idx);
+        String nodePath = parentPath + " " + nd.name();
         if (nd.kind() == CommandTreeCodec.KIND_LITERAL) {
-            return buildClientLiteral(nodes, children, idx, nd.name(), restricted);
+            return buildClientLiteral(
+                nodes, children, idx, nd.name(), ownerMod, canonicalRoot, nodePath, store, restricted);
         }
         RequiredArgumentBuilder b = RequiredArgumentBuilder.argument(nd.name(), (ArgumentType) toArgumentType(nd));
         b.requires(restricted);
-        if (!nd.suggestions().isEmpty()) {
+        if (shouldAttachSuggestionProvider(nd)) {
+            final String argName = nd.name();
             final List<String> sugs = nd.suggestions();
-            b.suggests((ctx, builder) -> SuggestionContext.suggest(sugs, builder));
+            final int suggestSrc = nd.suggest();
+            b.suggests((ctx, builder) -> {
+                Object rawSrc = ctx.getSource();
+                SuggestionContext src = rawSrc instanceof SuggestionContext sc ? sc : null;
+                return suggestForNode(store, CommandTreeCodec.SIDE_CLIENT, ownerMod, canonicalRoot,
+                    parentPath, argName, sugs, suggestSrc, null, src, builder);
+            });
         }
         if (nd.executable()) {
             b.executes(CLIENT_NOOP);
         }
         for (int ci : children.get(idx)) {
-            b.then(buildClientNode(nodes, children, ci, restricted));
+            b.then(buildClientNode(nodes, children, ci, ownerMod, canonicalRoot, nodePath, store, restricted));
         }
         return b;
     }

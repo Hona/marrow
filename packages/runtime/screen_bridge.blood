@@ -586,7 +586,7 @@ priv fn rt_apply_mod_updates_region(val: str) -> bool needs { sys.SysC, RtC } {
 }
 
 /// Reads and merges `MCMD` v1 declarative Brigadier command trees across all mounted `.clot` slots.
-pub fn rt_build_merged_mcmd_bytes(core: RuntimeCore) -> Vec<u8> needs { sys.SysC } {
+pub fn rt_build_merged_mcmd_table(core: RuntimeCore) -> manifest.McmdTable needs { sys.SysC } {
     let merged: manifest.McmdTable = manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() }
     let cs: u32 = 0u32
     while cs < MAX_MMAP_SLOTS {
@@ -625,6 +625,12 @@ pub fn rt_build_merged_mcmd_bytes(core: RuntimeCore) -> Vec<u8> needs { sys.SysC
         }
         cs += 1u32
     }
+    merged
+}
+
+/// Encodes the merged `MCMD` v1 declarative Brigadier command trees across all mounted `.clot` slots.
+pub fn rt_build_merged_mcmd_bytes(core: RuntimeCore) -> Vec<u8> needs { sys.SysC } {
+    let merged: manifest.McmdTable = rt_build_merged_mcmd_table(core)
     if merged.commands.is_empty() {
         return Vec.new<u8>()
     }

@@ -720,6 +720,7 @@ priv fn parse_cmd_children(
             let has_min: bool = false
             let has_max: bool = false
             let has_sugs: bool = false
+            let has_suggest: bool = false
             let has_ch: bool = false
             loop {
                 skip_trivia(src, mut pos, mut line)
@@ -782,6 +783,15 @@ priv fn parse_cmd_children(
                     let sg: Vec<str> = parse_str_list(src, mut pos, mut line)?
                     nodes[my_idx.to_u64()].suggestions = move sg
                     has_sugs = true
+                } else if k == "suggest" && is_arg {
+                    if has_suggest { fail_dup_field(collect, mut detail, head, "suggest", kl)? }
+                    let v: str = read_dot_variant(src, mut pos, kl)?
+                    let .Some(ss) = command_suggest_source_from_name(v) else {
+                        if collect { detail = "unknown Arg suggest source '.${v}' at line ${kl} (expected .Items, .Entities, .Players, or .Blocks)" }
+                        fail ManifestError.Syntax { line: kl }
+                    }
+                    nodes[my_idx.to_u64()].suggest = ss
+                    has_suggest = true
                 } else if k == "children" {
                     if has_ch { fail_dup_field(collect, mut detail, head, "children", kl)? }
                     parse_cmd_children(src, mut pos, mut line, my_idx, depth + 1u32, mut nodes, collect, mut detail)?

@@ -59,8 +59,9 @@ priv fn sdk_sa_sim_zero_alloc() needs { Core } {
 test "note_sim_activity_opcode_and_bmod_layer_zero_alloc" {
     assert OP_CORE_NOTE_SIM_ACTIVITY == 0x0029u32
     assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_NOTE_SIM_ACTIVITY)
-    assert !op_is_valid(abi_vtable.SVC_CORE, 0x002Au32)
-    assert op_count_for_service(abi_vtable.SVC_CORE) == 41u32
+    assert op_is_valid(abi_vtable.SVC_CORE, 0x002Au32)
+    assert !op_is_valid(abi_vtable.SVC_CORE, 0x002Bu32)
+    assert op_count_for_service(abi_vtable.SVC_CORE) == 42u32
 
     let hits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex<u64>(move hits)

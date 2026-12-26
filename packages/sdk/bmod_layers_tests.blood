@@ -202,6 +202,7 @@ priv fn mock_dispatch(
         0x0525u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0010u32 => abi_vtable.SVC_ERR_OK,
         0x0011u32 => { let _ = encode_u64_resp(mut out, 1_234_567_890u64); mock_finish(lm, 8u64) },
+        0x002Au32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
 
         // 1: Input
         0x0101u32 => {
@@ -952,6 +953,8 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert Ui.send_chat("hello")
             Core.suppress_vanilla_drops()
             assert Core.monotonic_ns() == 1_234_567_890u64
+            assert Core.command_suggestions_set("home", "name", 7u32, "base\nmine")
+            assert decode_cmd_suggest_req(mock_last_req(s).view_of()) == .Some(("home", "name", 7u32, "base\nmine"))
 
             // 1: Input (8)
             assert Input.key_down(KEY_SPACE)
@@ -1197,9 +1200,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 146 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 147 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 146u64 {
+        if st.calls.len() != 147u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1284,6 +1287,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Core.combat_info() == combat_event_info_empty()
                         Core.suppress_vanilla_drops()
                         assert Core.monotonic_ns() == 0u64
+                        assert !Core.command_suggestions_set("home", "name", 0u32, "base")
                     },
                     1u32 => {
                         assert !Input.key_down(KEY_SPACE)

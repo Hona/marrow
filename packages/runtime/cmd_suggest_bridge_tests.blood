@@ -1,0 +1,303 @@
+namespace runtime
+
+// Runtime tests for `Core.command_suggestions_set` (`OP_CORE_COMMAND_SUGGESTIONS_SET = 0x002A`):
+// MCMD ownership isolation, side-domain gating, unsupported arg kinds, sim_cmd_mode suppression,
+// vtable framing/UTF-8 rejection, and live `CFG_HOST_SYNC_CALL` (`805..808`) framing + clear staging.
+
+priv fn csb_call(
+    bh: u64,
+    dom_tag: u64,
+    slot: u32,
+    flags: u32,
+    caps: u64,
+    command: str,
+    argument: str,
+    player_id: u32,
+    words: str,
+    in_addr: u64,
+    out_addr: u64,
+) -> (i32, bool) needs { sys.SysC } {
+    let req: [u8; 256] = [0u8; 256]
+    let n: u64 = marrow.encode_cmd_suggest_req_into(mut req, command, argument, player_id, words)
+    assert n > 0u64
+    sys.SysC.msys_mem_write(in_addr, req[0u64..n])
+    let zero: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_write(out_addr, zero)
+    let rc: i32 = svc_dispatch_with_handles_aux(
+        abi_vtable.SVC_CORE,
+        caps,
+        flags,
+        0u64,
+        slot,
+        marrow.OP_CORE_COMMAND_SUGGESTIONS_SET,
+        in_addr,
+        n.to_u32(),
+        out_addr,
+        1u32,
+        0u64,
+        bh,
+        dom_tag,
+    )
+    let ob: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut ob)
+    (rc, ob[0u64] == 1u8)
+}
+
+priv fn csb_sample_mcmd() -> manifest.McmdTable fails { manifest.ManifestError } {
+    let m_homes: manifest.ModManifest = manifest.parse_manifest(
+        "Mod { id: \"homes\", version: \"1.0.0\", side: .Server, commands: [Command { name: \"home\", aliases: [\"h\"], children: [Arg { name: \"name\", kind: .Word, executable: true }, Arg { name: \"pos\", kind: .BlockPos, executable: true }, Arg { name: \"who\", kind: .Player, suggest: .Players, executable: true }] }] }"
+    )?
+    let m_calc: manifest.ModManifest = manifest.parse_manifest(
+        "Mod { id: \"calcmod\", version: \"1.0.0\", side: .Client, commands: [Command { name: \"calc\", children: [Literal { name: \"custom\", children: [Literal { name: \"remove\", children: [Arg { name: \"name\", kind: .Word, executable: true }] }, Literal { name: \"add\", children: [Arg { name: \"name\", kind: .Word, children: [Arg { name: \"expr\", kind: .Greedy, executable: true }] }] }] }] }] }"
+    )?
+    let tbl: manifest.McmdTable = manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() }
+    manifest.merge_mcmd_into(mut tbl, manifest.McmdTable { commands: m_homes.commands })
+    manifest.merge_mcmd_into(mut tbl, manifest.McmdTable { commands: m_calc.commands })
+    tbl
+}
+
+@budget(max_heap_allocs: 0)
+priv fn csb_clear_slot_zero_alloc(mut b: HostBridge, slot: u32) {
+    rt_cmd_suggest_clear_slot(mut b, slot)
+}
+
+test "cmd_suggest_bridge_ownership_side_gating_and_validation" {
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMMAND_SUGGESTIONS_SET)
+    assert !rt_job_worker_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_COMMAND_SUGGESTIONS_SET)
+
+    let tbl: manifest.McmdTable = csb_sample_mcmd()?
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(512u64)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(64u64)
+        assert in_addr != 0u64 && out_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(in_addr)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = true
+        rt_slot_mod_id_set(mut b, 2u32, "homes")
+        rt_slot_mod_id_set(mut b, 3u32, "calcmod")
+        rt_slot_mod_id_set(mut b, 4u32, "other")
+        b.cmd_suggest.mcmd = move tbl
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b)
+        defer {
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let core_cap: u64 = abi_vtable.SVC_BIT_CORE
+        let on: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let quar: u32 = BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED
+        let dom_excl: u64 = 0u64
+        let dom_cli: u64 = (MRT_DOMAIN_CLIENT + 1u32).to_u64()
+        let dom_srv: u64 = (MRT_DOMAIN_SERVER + 1u32).to_u64()
+        let dom_aud: u64 = (MRT_DOMAIN_AUDIO + 1u32).to_u64()
+
+        // Cap, active, quarantine, and bad framing checks.
+        assert csb_call(bh, dom_srv, 2u32, on, 0u64, "home", "name", 0u32, "base", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+        assert csb_call(bh, dom_srv, 2u32, quar, core_cap, "home", "name", 0u32, "base", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+        assert csb_call(bh, dom_srv, 2u32, 0u32, core_cap, "home", "name", 0u32, "base", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles_aux(abi_vtable.SVC_CORE, core_cap, on, 0u64, 2u32, marrow.OP_CORE_COMMAND_SUGGESTIONS_SET, in_addr, 8u32, out_addr, 1u32, 0u64, bh, dom_srv) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles_aux(abi_vtable.SVC_CORE, core_cap, on, 0u64, 2u32, marrow.OP_CORE_COMMAND_SUGGESTIONS_SET, in_addr, 28u32, out_addr, 0u32, 0u64, bh, dom_srv) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Invalid UTF-8 rejected with SVC_ERR_BAD_ARG.
+        let bad: [u8; 32] = [0u8; 32]
+        let bn: u64 = marrow.encode_cmd_suggest_req_into(mut bad, "home", "name", 0u32, "ok")
+        bad[bn - 1u64] = 0xFFu8
+        sys.SysC.msys_mem_write(in_addr, bad[0u64..bn])
+        assert svc_dispatch_with_handles_aux(abi_vtable.SVC_CORE, core_cap, on, 0u64, 2u32, marrow.OP_CORE_COMMAND_SUGGESTIONS_SET, in_addr, bn.to_u32(), out_addr, 1u32, 0u64, bh, dom_srv) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Owner server mod succeeds on server domain (with only SVC_BIT_CORE, no WorldWrite!).
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "name", 0u32, "spawn\nhub", in_addr, out_addr) == (1i32, true)
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "name", 11u32, "base\r\nmine", in_addr, out_addr) == (1i32, true)
+        // Plain .BlockPos refused (keeps vanilla crosshair completion); .Player with suggest: accepted.
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "pos", 0u32, "0 64 0", in_addr, out_addr) == (1i32, false)
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "who", 0u32, "Alice", in_addr, out_addr) == (1i32, true)
+        // Unknown arg and alias name refused (must pass canonical root).
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "nope", 0u32, "x", in_addr, out_addr) == (1i32, false)
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "h", "name", 0u32, "x", in_addr, out_addr) == (1i32, false)
+        // Other mod and vanilla command refused (cannot spoof).
+        assert csb_call(bh, dom_srv, 4u32, on, core_cap, "home", "name", 0u32, "spoof", in_addr, out_addr) == (1i32, false)
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "give", "item", 0u32, "spoof", in_addr, out_addr) == (1i32, false)
+        assert csb_call(bh, dom_cli, 2u32, on, core_cap, "calc", "name", 0u32, "spoof", in_addr, out_addr) == (1i32, false)
+        // Server command denied on client and audio domains.
+        assert csb_call(bh, dom_cli, 2u32, on, core_cap, "home", "name", 0u32, "x", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+        assert csb_call(bh, dom_aud, 2u32, on, core_cap, "home", "name", 0u32, "x", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+
+        // Client-only mod succeeds on client and exclusive (on_init) domains with exact path or root.
+        assert csb_call(bh, dom_cli, 3u32, on, core_cap, "calc custom remove", "name", 0u32, "tau\nphi", in_addr, out_addr) == (1i32, true)
+        assert csb_call(bh, dom_excl, 3u32, on, core_cap, "calc", "name", 0u32, "pi", in_addr, out_addr) == (1i32, true)
+        // Partial non-parent path and non-zero player_id refused on client command.
+        assert csb_call(bh, dom_cli, 3u32, on, core_cap, "calc custom", "name", 0u32, "x", in_addr, out_addr) == (1i32, false)
+        assert csb_call(bh, dom_cli, 3u32, on, core_cap, "calc custom remove", "name", 5u32, "x", in_addr, out_addr) == (1i32, false)
+        // Client command denied on server domain and dedicated server.
+        assert csb_call(bh, dom_srv, 3u32, on, core_cap, "calc", "name", 0u32, "x", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert csb_call(bh, dom_excl, 3u32, on, core_cap, "calc", "name", 0u32, "x", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+
+        // Remote session denies server command even on exclusive/server domain; client command still works.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].host_flags = 0u32
+            sl[0u64].mod_cfg.remote_session = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "name", 0u32, "x", in_addr, out_addr).0 == abi_vtable.SVC_ERR_DENIED
+        assert csb_call(bh, dom_cli, 3u32, on, core_cap, "calc custom remove", "name", 0u32, "tau", in_addr, out_addr) == (1i32, true)
+
+        // Forecast/coalesce modes suppress updates; clear_server preserves client entries; clear_slot removes slot.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].mod_cfg.remote_session = false
+            sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert csb_call(bh, dom_srv, 2u32, on, core_cap, "home", "name", 0u32, "forecast", in_addr, out_addr) == (1i32, false)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+            rt_cmd_suggest_clear_server(mut sl[0u64], false)
+            assert marrow.sim_cmd_suggest_resolve_locked(sl[0u64].sim, 2u32, marrow.CMD_SUGGEST_SIDE_SERVER, "home", "name", 11u32).is_none()
+            assert marrow.sim_cmd_suggest_resolve_locked(sl[0u64].sim, 3u32, marrow.CMD_SUGGEST_SIDE_CLIENT, "calc custom remove", "name", 0u32).is_some()
+            csb_clear_slot_zero_alloc(mut sl[0u64], 3u32)
+            assert sl[0u64].sim.cmd_suggest.entries.is_empty()
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}
+
+priv shareable extern service CsbSyncSpySym {
+    @c_symbol("mrt_csb_sync_spy")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+@c_fn("mrt_csb_sync_spy")
+priv fn mrt_csb_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC, RtC } {
+        let base: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        if base == 0u64 || op < 0i32 {
+            return -1i32
+        }
+        let op_u: u32 = op.to_u32()
+        let st: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(base, mut st)
+        let prev_calls: u32 = wire.get_u32_le(st, 0u64)
+        wire.put_u32_le(mut st, 0u64, prev_calls + 1u32)
+        wire.put_u32_le(mut st, 4u64, op_u)
+        let fail_clear: bool = wire.get_u32_le(st, 8u64) != 0u32
+        if op_u == SYNC_OP_CMD_SUGGEST_SET {
+            if in_len < 28i32 || out_cap < 1i32 {
+                return -1i32
+            }
+            let hdr: [u8; 28] = [0u8; 28]
+            sys.SysC.msys_mem_copy(in_addr, mut hdr)
+            let slot: u32 = wire.get_u32_le(hdr, 0u64)
+            let side: u32 = wire.get_u32_le(hdr, 4u64)
+            let pid: u32 = wire.get_u32_le(hdr, 8u64)
+            let ol: u32 = wire.get_u32_le(hdr, 12u64)
+            let cl: u32 = wire.get_u32_le(hdr, 16u64)
+            let al: u32 = wire.get_u32_le(hdr, 20u64)
+            let wl: u32 = wire.get_u32_le(hdr, 24u64)
+            if 28u32 + ol + cl + al + wl != in_len.to_u32() {
+                return -1i32
+            }
+            wire.put_u32_le(mut st, 12u64, slot)
+            wire.put_u32_le(mut st, 16u64, side)
+            wire.put_u32_le(mut st, 20u64, pid)
+            wire.put_u32_le(mut st, 24u64, wl)
+            let prev_sets: u32 = wire.get_u32_le(st, 28u64)
+            wire.put_u32_le(mut st, 28u64, prev_sets + 1u32)
+            sys.SysC.msys_mem_write(base, st)
+            let ob: [u8; 1] = [1u8; 1]
+            sys.SysC.msys_mem_write(out_addr, ob)
+            return 1i32
+        }
+        if op_u == SYNC_OP_CMD_SUGGEST_CLEAR_SLOT {
+            if in_len != 4i32 { return -1i32 }
+            let ib: [u8; 4] = [0u8; 4]
+            sys.SysC.msys_mem_copy(in_addr, mut ib)
+            wire.put_u32_le(mut st, 32u64, wire.get_u32_le(ib, 0u64))
+            sys.SysC.msys_mem_write(base, st)
+            return if fail_clear { -1i32 } else { 0i32 }
+        }
+        if op_u == SYNC_OP_CMD_SUGGEST_CLEAR_SERVER || op_u == SYNC_OP_CMD_SUGGEST_CLEAR_ALL {
+            if in_len != 0i32 { return -1i32 }
+            sys.SysC.msys_mem_write(base, st)
+            return if fail_clear { -1i32 } else { 0i32 }
+        }
+        -1i32
+    }
+}
+
+test "cmd_suggest_bridge_live_sync_framing_and_pending_clear_fail_closed" {
+    let tbl: manifest.McmdTable = csb_sample_mcmd()?
+    provide { sys.SysC, RtC, CsbSyncSpySym } {
+        let spy_mem: u64 = RtC.mrt_alloc_zero(48u64)
+        defer RtC.mrt_free(spy_mem)
+        let saved: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved)
+
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.host_sync_call_fn = std.ffi.CFn.raw(CsbSyncSpySym.entry())
+        assert b.host_sync_call_fn != 0u64
+        rt_slot_mod_id_set(mut b, 2u32, "homes")
+        rt_slot_mod_id_set(mut b, 3u32, "calcmod")
+        b.cmd_suggest.mcmd = move tbl
+
+        // Client mod works during on_init (frame_addr == 0, host_sync_call_fn bound, exclusive domain).
+        assert rt_cmd_suggest_set_for(mut b, 3u32, 0u64, "calc custom remove", "name", 0u32, "tau\nphi") == 1i32
+        let st: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 4u64) == SYNC_OP_CMD_SUGGEST_SET
+        assert wire.get_u32_le(st, 12u64) == 3u32
+        assert wire.get_u32_le(st, 16u64) == 0u32
+        assert wire.get_u32_le(st, 20u64) == 0u32
+        assert wire.get_u32_le(st, 24u64) == 7u32
+
+        // Server mod sends SIDE_SERVER and marks server_seen.
+        let dom_srv: u64 = (MRT_DOMAIN_SERVER + 1u32).to_u64()
+        b.is_server_hook = true
+        assert rt_cmd_suggest_set_for(mut b, 2u32, dom_srv, "home", "name", 42u32, "base") == 1i32
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 12u64) == 2u32
+        assert wire.get_u32_le(st, 16u64) == 1u32
+        assert wire.get_u32_le(st, 20u64) == 42u32
+        assert b.cmd_suggest.server_seen
+
+        // Failed CLEAR_SLOT keeps slot pending and fails closed on subsequent set until acknowledged.
+        wire.put_u32_le(mut st, 8u64, 1u32)
+        sys.SysC.msys_mem_write(spy_mem, st)
+        rt_cmd_suggest_clear_slot(mut b, 2u32)
+        assert rt_cmd_suggest_set_for(mut b, 2u32, dom_srv, "home", "name", 42u32, "new") == 0i32
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 28u64) == 2u32 // no new SET issued
+        wire.put_u32_le(mut st, 8u64, 0u32)
+        sys.SysC.msys_mem_write(spy_mem, st)
+        assert rt_cmd_suggest_set_for(mut b, 2u32, dom_srv, "home", "name", 42u32, "new") == 1i32
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 32u64) == 2u32
+        assert wire.get_u32_le(st, 28u64) == 3u32
+
+        // clear_server emits SYNC_OP_CMD_SUGGEST_CLEAR_SERVER; clear_all emits CLEAR_ALL.
+        rt_cmd_suggest_clear_server(mut b, true)
+        assert rt_flush_pending_cmd_suggest_clears(mut b) == 1u64
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 4u64) == SYNC_OP_CMD_SUGGEST_CLEAR_SERVER
+
+        rt_cmd_suggest_clear_all(mut b, true)
+        assert rt_flush_pending_cmd_suggest_clears(mut b) == 1u64
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 4u64) == SYNC_OP_CMD_SUGGEST_CLEAR_ALL
+        assert rt_flush_pending_cmd_suggest_clears(mut b) == 0u64
+    }
+}

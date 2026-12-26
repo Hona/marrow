@@ -1,0 +1,550 @@
+namespace runtime
+
+// Runtime bridge for `Core.command_suggestions_set` (`OP_CORE_COMMAND_SUGGESTIONS_SET = 0x002A`).
+//
+// Enforces ownership against the merged `MCMD` v1 command table from mounted `.clot` images,
+// side-gates server vs client commands using the active dispatch domain, rejects updates during
+// `SIM_CMD_FORECAST` / `SIM_CMD_COALESCE`, and stages deferred per-slot / server-side / all-slot
+// clears through `CFG_HOST_SYNC_CALL` (`805..808`) on unload, reload, disable, quarantine, pack
+// swap, world clear, and shutdown.
+//
+// Lock order: `mrt_state_lock` (and borrowed `SLOT_BRIDGE`) -> `CommandSuggestions.this` (strict leaf lock).
+
+/// Internal `CFG_HOST_SYNC_CALL` opcode: store or clear one command-suggestion override (`805`).
+pub const SYNC_OP_CMD_SUGGEST_SET: u32 = 805u32
+/// Internal `CFG_HOST_SYNC_CALL` opcode: clear all command-suggestion overrides for one slot (`806`).
+pub const SYNC_OP_CMD_SUGGEST_CLEAR_SLOT: u32 = 806u32
+/// Internal `CFG_HOST_SYNC_CALL` opcode: clear all command-suggestion overrides across all slots (`807`).
+pub const SYNC_OP_CMD_SUGGEST_CLEAR_ALL: u32 = 807u32
+/// Internal `CFG_HOST_SYNC_CALL` opcode: clear all server-side command-suggestion overrides (`808`).
+pub const SYNC_OP_CMD_SUGGEST_CLEAR_SERVER: u32 = 808u32
+
+/// Fixed little-endian header size for `SYNC_OP_CMD_SUGGEST_SET`
+/// (`slot: u32, side: u32, player_id: u32, owner_len: u32, cmd_len: u32, arg_len: u32, words_len: u32`).
+priv const CMD_SUGGEST_SYNC_HDR_BYTES: u64 = 28u64
+/// Maximum owner `mod_id` UTF-8 byte length sent to `CommandSuggestions` (matches `MCMD_MAX_STR_BYTES`).
+priv const CMD_SUGGEST_MAX_OWNER_BYTES: u64 = 128u64
+
+/// Per-bridge cached `MCMD` v1 ownership table and deferred host-clear bitmasks for `Core.command_suggestions_set`.
+pub struct CmdSuggestBridgeState {
+    /// Merged `MCMD` v1 command definitions across all mounted `.clot` images (first-wins per `(side, root)`).
+    pub mcmd: manifest.McmdTable
+    /// Bitmask of mod slots that have pushed at least one live suggestion override since their last clear.
+    pub slots_seen: [u64; 16]
+    /// Bitmask of mod slots awaiting a host-side `SYNC_OP_CMD_SUGGEST_CLEAR_SLOT`.
+    pub pending_clears: [u64; 16]
+    /// Whether a host-side `SYNC_OP_CMD_SUGGEST_CLEAR_ALL` is awaiting flush.
+    pub pending_clear_all: bool
+    /// Whether a host-side `SYNC_OP_CMD_SUGGEST_CLEAR_SERVER` is awaiting flush.
+    pub pending_clear_server: bool
+    /// Whether any server-side live suggestion override was pushed since the last server/all clear.
+    pub server_seen: bool
+}
+
+/// Creates an empty `CmdSuggestBridgeState`.
+pub fn cmd_suggest_bridge_state_new() -> CmdSuggestBridgeState {
+    CmdSuggestBridgeState {
+        mcmd: manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() },
+        slots_seen: [0u64; 16],
+        pending_clears: [0u64; 16],
+        pending_clear_all: false,
+        pending_clear_server: false,
+        server_seen: false,
+    }
+}
+
+/// Reads and merges `MCMD` v1 subtables across all mounted `.clot` slots into `b.cmd_suggest.mcmd`.
+pub fn rt_sync_clot_mcmd(core: RuntimeCore, mut b: HostBridge) needs { sys.SysC } {
+    b.cmd_suggest.mcmd = rt_build_merged_mcmd_table(core)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_uses_live_host(b: HostBridge) -> bool {
+    rt_bridge_uses_live_world(b) || (!b.is_headless_sim && b.host_sync_call_fn != 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_mark_slot_seen(mut b: HostBridge, slot: u32, side: u8) {
+    let word: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if word < MOD_SLOT_MASK_WORDS {
+        b.cmd_suggest.slots_seen[word] = b.cmd_suggest.slots_seen[word] | bit
+    }
+    if side == marrow.CMD_SUGGEST_SIDE_SERVER {
+        b.cmd_suggest.server_seen = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_has_pending_clear(b: HostBridge, slot: u32, side: u8) -> bool {
+    if b.cmd_suggest.pending_clear_all {
+        return true
+    }
+    if side == marrow.CMD_SUGGEST_SIDE_SERVER && b.cmd_suggest.pending_clear_server {
+        return true
+    }
+    let word: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if word < MOD_SLOT_MASK_WORDS {
+        return (b.cmd_suggest.pending_clears[word] & bit) != 0u64
+    }
+    false
+}
+
+/// Clears all dynamic command suggestions owned by `slot` (both sides) and stages a host clear when live.
+pub fn rt_cmd_suggest_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    marrow.sim_cmd_suggest_clear_slot_locked(mut b.sim, slot)
+    let word: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if word >= MOD_SLOT_MASK_WORDS {
+        return
+    }
+    if (b.cmd_suggest.slots_seen[word] & bit) == 0u64 {
+        return
+    }
+    b.cmd_suggest.slots_seen[word] = b.cmd_suggest.slots_seen[word] & (~bit)
+    if rtcs_uses_live_host(b) && !b.cmd_suggest.pending_clear_all {
+        b.cmd_suggest.pending_clears[word] = b.cmd_suggest.pending_clears[word] | bit
+    }
+}
+
+/// Clears dynamic command suggestions for `[base_slot, base_slot + count)`.
+pub fn rt_cmd_suggest_clear_range(mut b: HostBridge, base_slot: u32, count: u32) {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let i: u32 = 0u32
+    while i < lim {
+        rt_cmd_suggest_clear_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+}
+
+/// Clears all server-side dynamic command suggestions (preserving client-only command completions
+/// across singleplayer world transitions) and stages a host-side clear when `emit_host_clear` is set.
+pub fn rt_cmd_suggest_clear_server(mut b: HostBridge, emit_host_clear: bool) {
+    marrow.sim_cmd_suggest_clear_side_locked(mut b.sim, marrow.CMD_SUGGEST_SIDE_SERVER)
+    let had_srv: bool = b.cmd_suggest.server_seen || b.cmd_suggest.pending_clear_server
+    b.cmd_suggest.server_seen = false
+    if !rtcs_uses_live_host(b) {
+        b.cmd_suggest.pending_clear_server = false
+        return
+    }
+    if !b.cmd_suggest.pending_clear_all {
+        b.cmd_suggest.pending_clear_server = emit_host_clear && had_srv
+    }
+}
+
+/// Clears all dynamic command suggestions across all slots and sides, staging a host-side clear when requested.
+pub fn rt_cmd_suggest_clear_all(mut b: HostBridge, emit_host_clear: bool) {
+    let had_any: bool = rt_slot_mask_any(b.cmd_suggest.slots_seen)
+        || rt_slot_mask_any(b.cmd_suggest.pending_clears)
+        || b.cmd_suggest.pending_clear_all
+        || b.cmd_suggest.pending_clear_server
+        || b.cmd_suggest.server_seen
+    b.cmd_suggest.slots_seen = [0u64; 16]
+    b.cmd_suggest.pending_clears = [0u64; 16]
+    b.cmd_suggest.pending_clear_server = false
+    b.cmd_suggest.server_seen = false
+    marrow.sim_cmd_suggest_clear_all_locked(mut b.sim)
+    if !rtcs_uses_live_host(b) {
+        b.cmd_suggest.pending_clear_all = false
+        return
+    }
+    b.cmd_suggest.pending_clear_all = emit_host_clear && had_any
+}
+
+/// Flushes staged dynamic command-suggestion clears through `b.host_sync_call_fn`.
+/// Returns the number of sync calls acknowledged by the host.
+@budget(max_heap_allocs: 0)
+pub fn rt_flush_pending_cmd_suggest_clears(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.cmd_suggest.pending_clear_all
+        && !b.cmd_suggest.pending_clear_server
+        && !rt_slot_mask_any(b.cmd_suggest.pending_clears)
+    {
+        return 0u64
+    }
+    if b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u64
+    }
+    let dummy_in: [u8; 1] = [0u8; 1]
+    let dummy_out: [u8; 1] = [0u8; 1]
+    if b.cmd_suggest.pending_clear_all {
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
+            SYNC_OP_CMD_SUGGEST_CLEAR_ALL,
+            dummy_in[0u64..0u64],
+            mut dummy_out[0u64..0u64],
+        )
+        if rc < 0i32 {
+            return 0u64
+        }
+        b.cmd_suggest.pending_clear_all = false
+        b.cmd_suggest.pending_clear_server = false
+        b.cmd_suggest.pending_clears = [0u64; 16]
+        return 1u64
+    }
+    let sent: u64 = 0u64
+    if b.cmd_suggest.pending_clear_server {
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
+            SYNC_OP_CMD_SUGGEST_CLEAR_SERVER,
+            dummy_in[0u64..0u64],
+            mut dummy_out[0u64..0u64],
+        )
+        if rc >= 0i32 {
+            b.cmd_suggest.pending_clear_server = false
+            sent += 1u64
+        }
+    }
+    let req: [u8; 4] = [0u8; 4]
+    let w: u64 = 0u64
+    while w < MOD_SLOT_MASK_WORDS {
+        let mask: u64 = b.cmd_suggest.pending_clears[w]
+        if mask != 0u64 {
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let bit: u64 = 1u64 << k
+                if (mask & bit) != 0u64 {
+                    let slot: u32 = (w * 64u64 + k).to_u32()
+                    wire.put_u32_le(mut req, 0u64, slot)
+                    let rc: i32 = rt_host_sync_call_mut(
+                        b,
+                        SYNC_OP_CMD_SUGGEST_CLEAR_SLOT,
+                        req,
+                        mut dummy_out[0u64..0u64],
+                    )
+                    if rc >= 0i32 {
+                        b.cmd_suggest.pending_clears[w] = b.cmd_suggest.pending_clears[w] & (~bit)
+                        sent += 1u64
+                    }
+                }
+                k += 1u64
+            }
+        }
+        w += 1u64
+    }
+    sent
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_node_accepts_dynamic(nd: manifest.CommandNodeSpec) -> bool {
+    if nd.kind is manifest.CommandArgKind.Literal {
+        return false
+    }
+    manifest.command_arg_supports_dynamic_suggestions(nd.kind)
+        || !nd.suggestions.is_empty()
+        || !(nd.suggest is manifest.CommandSuggestSource.None)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_parent_path_matches(spec: manifest.CommandSpec, parent_idx: u32, command: str) -> bool {
+    let raw: [u8] = command
+    let chain: [u32; 16] = [0u32; 16]
+    let depth: u64 = 0u64
+    let cur: u32 = parent_idx
+    while cur != 0xFFFF_FFFFu32 {
+        if depth >= 16u64 || cur.to_u64() >= spec.nodes.len() {
+            return false
+        }
+        chain[depth] = cur
+        depth += 1u64
+        cur = spec.nodes[cur.to_u64()].parent
+    }
+    if depth == 0u64 {
+        return false
+    }
+    let pos: u64 = 0u64
+    let step: u64 = depth
+    while step > 0u64 {
+        step -= 1u64
+        let nraw: [u8] = spec.nodes[chain[step].to_u64()].name
+        if pos + nraw.len() > raw.len() {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < nraw.len() {
+            if raw[pos + j] != nraw[j] {
+                return false
+            }
+            j += 1u64
+        }
+        pos += nraw.len()
+        if step > 0u64 {
+            if pos >= raw.len() || raw[pos] != ' ' {
+                return false
+            }
+            pos += 1u64
+        }
+    }
+    pos == raw.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_spec_has_target_arg(spec: manifest.CommandSpec, command: str, is_root_only: bool, argument: str) -> bool {
+    let i: u64 = 1u64
+    while i < spec.nodes.len() {
+        let nd: view manifest.CommandNodeSpec = spec.nodes[i]
+        if nd.name == argument && rtcs_node_accepts_dynamic(nd) {
+            if is_root_only || rtcs_parent_path_matches(spec, nd.parent, command) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcs_encode_sync_set_into(
+    mut dst: [u8],
+    slot: u32,
+    side: u8,
+    player_id: u32,
+    owner: str,
+    command: str,
+    argument: str,
+    words: str,
+) -> u64 {
+    let ob: [u8] = owner
+    let cb: [u8] = command
+    let ab: [u8] = argument
+    let wb: [u8] = words
+    let total: u64 = CMD_SUGGEST_SYNC_HDR_BYTES + ob.len() + cb.len() + ab.len() + wb.len()
+    if dst.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut dst, 0u64, slot)
+    wire.put_u32_le(mut dst, 4u64, side.to_u32())
+    wire.put_u32_le(mut dst, 8u64, player_id)
+    wire.put_u32_le(mut dst, 12u64, ob.len().to_u32())
+    wire.put_u32_le(mut dst, 16u64, cb.len().to_u32())
+    wire.put_u32_le(mut dst, 20u64, ab.len().to_u32())
+    wire.put_u32_le(mut dst, 24u64, wb.len().to_u32())
+    let off: u64 = CMD_SUGGEST_SYNC_HDR_BYTES
+    let _c0: u64 = rt_copy_bytes_into(ob, mut dst[off..(off + ob.len())])
+    off += ob.len()
+    let _c1: u64 = rt_copy_bytes_into(cb, mut dst[off..(off + cb.len())])
+    off += cb.len()
+    let _c2: u64 = rt_copy_bytes_into(ab, mut dst[off..(off + ab.len())])
+    off += ab.len()
+    let _c3: u64 = rt_copy_bytes_into(wb, mut dst[off..(off + wb.len())])
+    total
+}
+
+priv fn rtcs_send_sync_set(
+    b: HostBridge,
+    slot: u32,
+    side: u8,
+    player_id: u32,
+    owner: str,
+    command: str,
+    argument: str,
+    words: str,
+) -> bool needs { sys.SysC } {
+    let total: u64 = CMD_SUGGEST_SYNC_HDR_BYTES + owner.len() + command.len() + argument.len() + words.len()
+    let resp: [u8; 1] = [0u8; 1]
+    if total <= 512u64 {
+        let req: [u8; 512] = [0u8; 512]
+        if rtcs_encode_sync_set_into(mut req, slot, side, player_id, owner, command, argument, words) != total {
+            return false
+        }
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_CMD_SUGGEST_SET, req[0u64..total], mut resp)
+        return rc == 1i32 && resp[0u64] == 1u8
+    }
+    let req_v: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    if rtcs_encode_sync_set_into(mut req_v.view_of_mut(), slot, side, player_id, owner, command, argument, words) != total {
+        return false
+    }
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_CMD_SUGGEST_SET, req_v.view_of(), mut resp)
+    rc == 1i32 && resp[0u64] == 1u8
+}
+
+/// Outcome of `rt_cmd_suggest_set_for`: `1` stored/cleared, `0` refused (returns `false` to mod),
+/// `-1` denied on the active side domain (`SVC_ERR_DENIED`).
+pub fn rt_cmd_suggest_set_for(
+    mut b: HostBridge,
+    mod_slot: u32,
+    dom_tag: u64,
+    command: str,
+    argument: str,
+    player_id: u32,
+    words: str,
+) -> i32 needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return 0i32
+    }
+    if !marrow.cmd_suggest_command_is_valid(command)
+        || !marrow.cmd_suggest_arg_is_valid(argument)
+        || !marrow.cmd_suggest_words_are_valid(words)
+    {
+        return 0i32
+    }
+    let is_excl: bool = dom_tag == 0u64 || dom_tag > 3u64
+    let active_dom: u32 = if is_excl { MRT_DOMAIN_EXCLUSIVE } else { (dom_tag - 1u64).to_u32() }
+    if !is_excl && active_dom == MRT_DOMAIN_AUDIO {
+        return -1i32
+    }
+    let mod_id: str = rt_slot_mod_id_get(b, mod_slot)
+    if mod_id.is_empty() || mod_id.len() > CMD_SUGGEST_MAX_OWNER_BYTES {
+        return 0i32
+    }
+    let rlen: u64 = marrow.cmd_suggest_root_len(command)
+    let is_root_only: bool = rlen == command.len()
+    let root: str = command[0u64..rlen]
+
+    let has_srv: bool = false
+    let srv_arg_ok: bool = false
+    let has_cli: bool = false
+    let cli_arg_ok: bool = false
+    let ci: u64 = 0u64
+    while ci < b.cmd_suggest.mcmd.commands.len() {
+        let spec: view manifest.CommandSpec = b.cmd_suggest.mcmd.commands[ci]
+        if !spec.nodes.is_empty() && spec.nodes[0u64].name == root && spec.owner_mod == mod_id {
+            if spec.side is manifest.Side.Server {
+                has_srv = true
+                srv_arg_ok = rtcs_spec_has_target_arg(spec, command, is_root_only, argument)
+            } else if spec.side is manifest.Side.Client {
+                has_cli = true
+                cli_arg_ok = rtcs_spec_has_target_arg(spec, command, is_root_only, argument)
+            }
+        }
+        ci += 1u64
+    }
+    if !has_srv && !has_cli {
+        return 0i32
+    }
+
+    let is_dedicated: bool = (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    let cli_allowed: bool = rt_state_domain_allowed(
+        active_dom, is_excl, b.is_server_hook, b.host_flags, marrow.STATE_DOMAIN_CLIENT,
+    )
+    let srv_allowed: bool = !b.mod_cfg.remote_session && rt_state_domain_allowed(
+        active_dom, is_excl, b.is_server_hook, b.host_flags, marrow.STATE_DOMAIN_SERVER,
+    )
+
+    let target_side: u8 = 255u8
+    let arg_ok: bool = false
+    if has_srv && has_cli {
+        if b.is_server_hook || is_dedicated || (!is_excl && active_dom == MRT_DOMAIN_SERVER) {
+            if !srv_allowed { return -1i32 }
+            target_side = marrow.CMD_SUGGEST_SIDE_SERVER
+            arg_ok = srv_arg_ok
+        } else if !is_excl && active_dom == MRT_DOMAIN_CLIENT {
+            if !cli_allowed { return -1i32 }
+            target_side = marrow.CMD_SUGGEST_SIDE_CLIENT
+            arg_ok = cli_arg_ok
+        } else if player_id != 0u32 && srv_allowed {
+            target_side = marrow.CMD_SUGGEST_SIDE_SERVER
+            arg_ok = srv_arg_ok
+        } else if cli_allowed {
+            target_side = marrow.CMD_SUGGEST_SIDE_CLIENT
+            arg_ok = cli_arg_ok
+        } else if srv_allowed {
+            target_side = marrow.CMD_SUGGEST_SIDE_SERVER
+            arg_ok = srv_arg_ok
+        } else {
+            return -1i32
+        }
+    } else if has_srv {
+        if !srv_allowed { return -1i32 }
+        target_side = marrow.CMD_SUGGEST_SIDE_SERVER
+        arg_ok = srv_arg_ok
+    } else {
+        if !cli_allowed { return -1i32 }
+        target_side = marrow.CMD_SUGGEST_SIDE_CLIENT
+        arg_ok = cli_arg_ok
+    }
+
+    if !arg_ok {
+        return 0i32
+    }
+    if target_side == marrow.CMD_SUGGEST_SIDE_CLIENT && player_id != 0u32 {
+        return 0i32
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return 0i32
+    }
+    if !rtcs_uses_live_host(b) {
+        let ok: bool = marrow.sim_cmd_suggest_set_locked(
+            mut b.sim, mod_slot, target_side, command, argument, player_id, words,
+        )
+        if ok {
+            rtcs_mark_slot_seen(mut b, mod_slot, target_side)
+            return 1i32
+        }
+        return 0i32
+    }
+    if !rt_host_sync_mut_allowed(b) {
+        return 0i32
+    }
+    let _fl: u64 = rt_flush_pending_cmd_suggest_clears(mut b)
+    if rtcs_has_pending_clear(b, mod_slot, target_side) {
+        return 0i32
+    }
+    let ok: bool = rtcs_send_sync_set(b, mod_slot, target_side, player_id, mod_id, command, argument, words)
+    if ok {
+        rtcs_mark_slot_seen(mut b, mod_slot, target_side)
+        return 1i32
+    }
+    0i32
+}
+
+/// Vtable dispatcher for `OP_CORE_COMMAND_SUGGESTIONS_SET` (`0x002A`).
+priv fn rt_dispatch_core_command_suggestions_set(
+    bh: u64,
+    dom_tag: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if mod_slot >= MAX_MOD_SLOTS {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let total: u64 = in_len.to_u64()
+    if total < marrow.CMD_SUGGEST_REQ_HDR_BYTES || total > marrow.CMD_SUGGEST_MAX_REQ_BYTES || in_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    if marrow.decode_cmd_suggest_req_hdr(hdr, total).is_none() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let decoded: Option<(str, str, u32, str)> = if total <= 256u64 {
+        let buf: [u8; 256] = [0u8; 256]
+        sys.SysC.msys_mem_copy(in_ptr, mut buf[0u64..total])
+        marrow.decode_cmd_suggest_req(buf[0u64..total])
+    } else {
+        let buf_v: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        sys.SysC.msys_mem_copy(in_ptr, mut buf_v.view_of_mut())
+        marrow.decode_cmd_suggest_req(buf_v.view_of())
+    }
+    let .Some((command, argument, player_id, words)) = decoded else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let rc: i32 = rt_cmd_suggest_set_for(mut b_sl[0u64], mod_slot, dom_tag, command, argument, player_id, words)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if rc < 0i32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    svc_reply_bool(out_ptr, out_cap, rc > 0i32)
+}

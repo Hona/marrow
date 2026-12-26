@@ -47,7 +47,25 @@ public final class CommandTreeCodec {
     public static final int KIND_ENTITIES = 15;
     public static final int KIND_UUID = 16;
 
+    public static final int SUGGEST_NONE = 0;
+    public static final int SUGGEST_ITEMS = 1;
+    public static final int SUGGEST_ENTITIES = 2;
+    public static final int SUGGEST_PLAYERS = 3;
+    public static final int SUGGEST_BLOCKS = 4;
+
     private CommandTreeCodec() {}
+
+    /**
+     * Returns {@code true} when {@code kind} has no built-in client-side Brigadier suggestions and
+     * therefore always attaches a host-backed provider for {@code Core.command_suggestions_set}.
+     */
+    public static boolean supportsDynamicSuggestions(int kind) {
+        return switch (kind) {
+            case KIND_INT, KIND_LONG, KIND_FLOAT, KIND_DOUBLE,
+                 KIND_WORD, KIND_STRING, KIND_GREEDY, KIND_IDENT, KIND_UUID -> true;
+            default -> false;
+        };
+    }
 
     /** One node inside a {@link CommandDef}'s flat pre-order arena ({@code parent == -1} for root). */
     public record NodeDef(
@@ -62,8 +80,27 @@ public final class CommandTreeCodec {
         long maxLong,
         double minDouble,
         double maxDouble,
-        List<String> suggestions
-    ) {}
+        List<String> suggestions,
+        int suggest
+    ) {
+        public NodeDef(
+            int parent,
+            String name,
+            int kind,
+            int permLevel,
+            boolean executable,
+            boolean hasMin,
+            boolean hasMax,
+            long minLong,
+            long maxLong,
+            double minDouble,
+            double maxDouble,
+            List<String> suggestions
+        ) {
+            this(parent, name, kind, permLevel, executable, hasMin, hasMax,
+                minLong, maxLong, minDouble, maxDouble, suggestions, SUGGEST_NONE);
+        }
+    }
 
     /** One root declarative Brigadier command (server or client). */
     public record CommandDef(
@@ -137,8 +174,9 @@ public final class CommandTreeCodec {
                 int kind = bb.get() & 0xFF;
                 int perm = bb.get() & 0xFF;
                 int flags = bb.get() & 0xFF;
-                int npad = bb.get() & 0xFF;
-                if (kind > KIND_UUID || perm > 4 || (flags & ~7) != 0 || npad != 0) {
+                int suggest = bb.get() & 0xFF;
+                if (kind > KIND_UUID || perm > 4 || (flags & ~7) != 0
+                    || suggest > SUGGEST_BLOCKS || (kind == KIND_LITERAL && suggest != SUGGEST_NONE)) {
                     throw new IllegalArgumentException("invalid MCMD node header");
                 }
                 String name = readStr(bb);
@@ -180,7 +218,7 @@ public final class CommandTreeCodec {
                 }
                 nodes.add(new NodeDef(
                     parent, name, kind, perm, (flags & FLAG_EXECUTABLE) != 0,
-                    hasMin, hasMax, minL, maxL, minD, maxD, List.copyOf(sugs)));
+                    hasMin, hasMax, minL, maxL, minD, maxD, List.copyOf(sugs), suggest));
             }
             out.add(new CommandDef(owner, side, List.copyOf(aliases), List.copyOf(nodes)));
         }

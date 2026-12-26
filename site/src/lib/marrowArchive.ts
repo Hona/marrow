@@ -773,6 +773,7 @@ const COMMAND_ARG_KINDS = new Map<string, string>([
   ["Selector", "Entities"],
   ["Uuid", "Uuid"],
 ]);
+const COMMAND_SUGGEST_SOURCES = new Set(["Items", "Entities", "Players", "Blocks"]);
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const U32_MAX = 0xffff_ffffn;
 const I64_MAX = 9223372036854775807n;
@@ -1343,6 +1344,14 @@ function parseCmdChildren(
           node.maxF64 = num.fv;
         } else if (k === "suggestions" && isArg) {
           node.suggestionCount = parseStrList(cur).length;
+        } else if (k === "suggest" && isArg) {
+          const v = cur.readDotVariant();
+          if (!COMMAND_SUGGEST_SOURCES.has(v)) {
+            throw new ParseError(
+              `unknown Arg suggest source '.${v}' at line ${kLine} (expected .Items, .Entities, .Players, or .Blocks)`,
+              kLine
+            );
+          }
         } else if (k === "children") {
           parseCmdChildren(cur, myIdx, depth + 1, nodes);
         } else {
