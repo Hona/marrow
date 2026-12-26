@@ -2215,6 +2215,17 @@ pub layer BmodInputLayer(ctx: VtableCallCtx): Input needs { VtableInvoker } {
         let empty: [u8; 0] = []
         bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_WINDOW_FOCUSED, empty)
     }
+    fn chat_input() -> Option<ChatInput> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return .None
+        }
+        let empty: [u8; 0] = []
+        let resp: [u8; 780] = [0u8; 780]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_INPUT, OP_INPUT_CHAT_INPUT, empty, mut resp) else {
+            return .None
+        }
+        decode_chat_input(resp[0u64..n])
+    }
     fn keybind_down(id_hash: u64) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
             return false
@@ -12697,6 +12708,17 @@ pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvo
             return false
         }
         bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY, req)
+    }
+    fn chat_input_set(text: str, cursor: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let raw: [u8] = text
+        if !chat_input_valid(raw) {
+            return false
+        }
+        let clamped: u32 = chat_input_clamp_cursor(raw, cursor)
+        bmod_call_bool_u32_str(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_CHAT_INPUT_SET, clamped, text)
     }
 }
 

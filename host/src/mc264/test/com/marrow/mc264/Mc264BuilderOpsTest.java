@@ -140,14 +140,183 @@ public final class Mc264BuilderOpsTest {
         // 6. Issue #939: BlockMiningOverride.min_tool_tier parity with BlockDef.min_tool_tier (0..=5).
         testToolTierParityAndValidation();
         testToolTierExemplarBytecodeContract();
+        testChatInputContract();
         if (hasBootstrapRuntimeDeps()) {
             ToolTierBootstrapChecks.run();
             AdventurePlaceBootstrapChecks.run();
+            ChatInputEditBoxChecks.run();
         } else {
             System.out.println("[Mc264BuilderOpsTest] NOTE: skipped ToolTierBootstrapChecks and AdventurePlaceBootstrapChecks (compile-only MARROW_MC264_CP)");
         }
 
         System.out.println("[Mc264BuilderOpsTest] PASS (" + checks + " checks)");
+    }
+
+    /**
+     * Issue #1098 pure checks (runs on the 18-JAR compile-only {@code MARROW_MC264_CP}):
+     * sync-op gating, vanilla {@code SharedConstants.MAX_CHAT_LENGTH} / {@code StringUtil} parity,
+     * and bytecode verification that {@link Mc264ScreenText} uses zero reflection, checks
+     * {@code isSameThread()}, and never submits chat or closes {@code ChatScreen}.
+     */
+    private static void testChatInputContract() throws IOException {
+        check(DebugScreenCodec.isDebugSyncOp(DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET), "213 in debug sync range");
+        check(DebugScreenCodec.isDebugSyncOp(DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET), "214 in debug sync range");
+        check(!DebugScreenCodec.isDebugSyncOp(215), "215 outside debug sync range");
+        checkEq(net.minecraft.SharedConstants.MAX_CHAT_LENGTH,
+            com.marrow.hostcore.HudBridgeCodec.CHAT_INPUT_MAX_CHARS, "MAX_CHAT_LENGTH == 256");
+
+        String[] samples = {
+            "", "hello", "/tp @s 1 2 3",
+            "a".repeat(256), "a".repeat(257),
+            "\u4E2D".repeat(256), "\u4E2D".repeat(256) + "a",
+            "\uD83D\uDE00".repeat(128), "\uD83D\uDE00".repeat(128) + "a",
+            "a\nb", "a\rb", "a\tb", "a\0b", "a\u007Fb", "a\u00A7b",
+            "\uD83D", "\uDE00", null
+        };
+        for (String s : samples) {
+            check(Mc264ScreenText.isAllowedVanillaChatText(s)
+                    == com.marrow.hostcore.HudBridgeCodec.isValidChatInput(s),
+                "vanilla/codec chat validity parity for len=" + (s == null ? -1 : s.length()));
+        }
+
+        byte[] out = new byte[com.marrow.hostcore.HudBridgeCodec.CHAT_INPUT_MAX_WIRE_BYTES];
+        checkEq(12, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, null, 0, out, out.length), "get null -> closed 12 B");
+        checkEq(0, out[0], "get null present=0");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, new byte[1], 1, out, out.length), "get bad inLen");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, null, 0, out, 11), "get short out");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, null, 0, null, 12), "get null out");
+
+        byte[] setReq = new byte[10];
+        HostCallCodec.putLe32(setReq, 0, 2);
+        HostCallCodec.putLe32(setReq, 4, 2);
+        setReq[8] = 'h';
+        setReq[9] = 'i';
+        out[0] = 9;
+        checkEq(1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, setReq, 10, out, 1), "set null -> 1 B");
+        checkEq(0, out[0], "set null -> false");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, setReq, 7, out, 1), "set short hdr");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, setReq, 9, out, 1), "set len mismatch");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, setReq, 10, out, 0), "set short out");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, null, 10, out, 1), "set null in");
+        checkEq(-1, Mc264ScreenText.handleChatInputSyncCall(
+            null, null, 215, null, 0, out, out.length), "unknown op -> -1");
+        checkEq(12, Mc264ScreenText.readChatInput(null, out, out.length), "readChatInput(null) -> closed");
+        check(!Mc264ScreenText.applyChatInput(null, null, "hi", 0), "applyChatInput(null) -> false");
+
+        byte[] clsBytes;
+        try (InputStream in = Mc264BuilderOpsTest.class.getClassLoader()
+            .getResourceAsStream("com/marrow/mc264/Mc264ScreenText.class")) {
+            check(in != null, "Mc264ScreenText.class readable");
+            clsBytes = in.readAllBytes();
+        }
+        ClassModel cm = ClassFile.of().parse(clsBytes);
+        boolean getChecksThread = false;
+        boolean setChecksThread = false;
+        boolean applySetsValue = false;
+        boolean applyMovesCursor = false;
+        boolean applyUpdatesSuggestions = false;
+        for (MethodModel mm : cm.methods()) {
+            String mn = mm.methodName().stringValue();
+            boolean isChatMethod = mn.equals("handleChatInputSyncCall")
+                || mn.equals("handleChatInputGet")
+                || mn.equals("handleChatInputSet")
+                || mn.equals("readChatInput")
+                || mn.equals("applyChatInput");
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String name = inv.name().stringValue();
+                    check(!owner.startsWith("java/lang/reflect/")
+                            && !owner.equals("java/lang/invoke/MethodHandles")
+                            && !(owner.equals("java/lang/Class") && name.startsWith("getDeclared")),
+                        "Mc264ScreenText zero reflection: " + mn + " -> " + owner + "." + name);
+                    if (isChatMethod) {
+                        check(!name.equals("handleChatInput")
+                                && !name.equals("sendChat")
+                                && !name.equals("sendCommand")
+                                && !name.equals("sendUnvalidatedCommand")
+                                && !name.equals("onClose")
+                                && !name.equals("setScreen"),
+                            "chat input never submits or closes: " + mn + " -> " + owner + "." + name);
+                    }
+                    if (mn.equals("handleChatInputGet") && name.equals("isSameThread")) getChecksThread = true;
+                    if (mn.equals("handleChatInputSet") && name.equals("isSameThread")) setChecksThread = true;
+                    if (mn.equals("applyChatInput") && owner.equals("net/minecraft/client/gui/components/EditBox")
+                        && name.equals("setValue")) applySetsValue = true;
+                    if (mn.equals("applyChatInput") && owner.equals("net/minecraft/client/gui/components/EditBox")
+                        && name.equals("moveCursorTo")) applyMovesCursor = true;
+                    if (mn.equals("applyChatInput")
+                        && owner.equals("net/minecraft/client/gui/components/CommandSuggestions")
+                        && name.equals("updateCommandInfo")) applyUpdatesSuggestions = true;
+                }
+            }
+        }
+        check(getChecksThread, "handleChatInputGet checks isSameThread");
+        check(setChecksThread, "handleChatInputSet checks isSameThread");
+        check(applySetsValue, "applyChatInput calls EditBox.setValue");
+        check(applyMovesCursor, "applyChatInput calls EditBox.moveCursorTo");
+        check(applyUpdatesSuggestions, "applyChatInput calls CommandSuggestions.updateCommandInfo");
+    }
+
+    /** Isolated so compile-only 18-JAR {@code MARROW_MC264_CP} never triggers {@code EditBox.<clinit>}. */
+    private static final class ChatInputEditBoxChecks {
+        static void run() {
+            net.minecraft.client.gui.components.EditBox box = new net.minecraft.client.gui.components.EditBox(
+                null, 0, 0, 200, 12, net.minecraft.network.chat.Component.translatable("chat.editBox"));
+            box.setMaxLength(net.minecraft.SharedConstants.MAX_CHAT_LENGTH);
+            java.util.List<String> edits = new java.util.ArrayList<>();
+            box.setResponder(edits::add);
+
+            // Seed a selection, then replace with mixed ASCII + 2B + 3B + 4B emoji and mid-surrogate cursor.
+            box.setValue("old text");
+            box.setCursorPosition(0);
+            box.setHighlightPos(3);
+            edits.clear();
+
+            String mixed = "a\u00E9\u4E2D\uD83D\uDE00z";
+            check(Mc264ScreenText.applyChatInput(box, null, mixed, 4), "applyChatInput mixed ok");
+            check(mixed.equals(box.getValue()), "EditBox value updated");
+            checkEq(3, box.getCursorPosition(), "mid-surrogate cursor stepped back to 3");
+            check("".equals(box.getHighlighted()), "selection cleared");
+            checkEq(1, edits.size(), "responder invoked once");
+            check(mixed.equals(edits.get(0)), "responder received new text");
+
+            byte[] out = new byte[com.marrow.hostcore.HudBridgeCodec.CHAT_INPUT_MAX_WIRE_BYTES];
+            int n = Mc264ScreenText.readChatInput(box, out, out.length);
+            checkEq(23, n, "readChatInput len");
+            checkEq(1, out[0], "readChatInput present=1");
+            checkEq(6, HostCallCodec.getLe32(out, 4), "readChatInput utf8 cursor=6");
+            checkEq(11, HostCallCodec.getLe32(out, 8), "readChatInput utf8 len=11");
+            check(mixed.equals(new String(out, 12, 11, StandardCharsets.UTF_8)), "readChatInput text");
+
+            // Disallowed input is rejected without modifying EditBox or firing responder.
+            edits.clear();
+            check(!Mc264ScreenText.applyChatInput(box, null, "bad\nline", 0), "newline rejected");
+            check(!Mc264ScreenText.applyChatInput(box, null, "bad\u00A7c", 0), "section sign rejected");
+            check(!Mc264ScreenText.applyChatInput(box, null, "x".repeat(257), 0), "257 chars rejected");
+            check(mixed.equals(box.getValue()), "rejected edit leaves value intact");
+            checkEq(3, box.getCursorPosition(), "rejected edit leaves cursor intact");
+            checkEq(0, edits.size(), "rejected edit does not fire responder");
+
+            // 256-char BMP draft (768 UTF-8 bytes) and cursor at end.
+            String bmp256 = "\u4E2D".repeat(256);
+            check(Mc264ScreenText.applyChatInput(box, null, bmp256, 999), "applyChatInput 256 bmp ok");
+            checkEq(256, box.getCursorPosition(), "cursor clamped to 256");
+            checkEq(780, Mc264ScreenText.readChatInput(box, out, out.length), "readChatInput 780 B");
+            checkEq(768, HostCallCodec.getLe32(out, 4), "readChatInput utf8 cursor=768");
+        }
     }
 
     private static final String[] REQUIRED_RUNTIME_RESOURCES = {

@@ -3717,6 +3717,10 @@ public final class HostCoreRuntimeTest {
                 "i663: dedicated server denies GET");
             checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET, setReq, 8, new byte[1], 1),
                 "i663: dedicated server denies SET");
+            checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, new byte[0], 0, new byte[12], 12),
+                "i1098: dedicated server denies CHAT_INPUT_GET");
+            checkEq(-1, h.onHostSyncCall(DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, new byte[8], 8, new byte[1], 1),
+                "i1098: dedicated server denies CHAT_INPUT_SET");
             checkEq(0, calls.get(), "i663: dedicated server never invokes adapter handler");
             rt.shutdown();
         }
@@ -16973,7 +16977,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op through 747-op ABI v4 snapshots stay compatible alongside the new 748-op hash.
+        // Prior 724-op through 748-op ABI v4 snapshots stay compatible alongside the new 750-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -17039,12 +17043,19 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-747.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x9D10D7F43F431ED2L, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1074: prior 747-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 135, "i1074: at least 135 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-748.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x4D901B3A5CC7919DL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1098: prior 748-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 137, "i1098: at least 137 compatible ABI v4 hashes");
         checkEq(315, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, "i1077: SYNC_OP_HELD_ITEM_TINT_SET == 315");
         check(WearablesCodec.isClientSyncOp(315) && !WearablesCodec.isAttrSyncOp(315), "i1077: 315 is client-only wearables sync op");
         check(!WearablesCodec.isClientSyncOp(316), "i1077: 316 is unassigned");
         check(WearablesCodec.isHeldItemTintClear(0) && WearablesCodec.isHeldItemTintClear(0xFFFF_FFFF), "i1077: 0 and 0xFFFFFFFF clear");
         check(!WearablesCodec.isHeldItemTintClear(0x00FF_00FF) && !WearablesCodec.isHeldItemTintClear(0xFF00_0000), "i1077: active tints do not clear");
+        check(VersionPolicy.checkClotCompat("prev-746.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5961592EE06F8A13L, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1098: prior 746-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 135, "i1098: at least 135 compatible ABI v4 hashes");
         checkEq(424, ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS, "i1072: SYNC_OP_CLIENT_ENTITY_EVENTS == 424");
         check(ClientVfxCodec.isClientSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 is client sync op");
         check(!ClientVfxCodec.isCommonSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 not common sync op");
@@ -17080,7 +17091,6 @@ public final class HostCoreRuntimeTest {
         checkEq(35, entRec[16] & 0xFF, "i1072: ent event_id == 35");
         check(entRec[17] == 0 && entRec[18] == 0 && entRec[19] == 0 && PlayerOpsCodec.le32(entRec, 20) == 0,
             "i1072: ent reserved padding zeroed");
-
         // #1026: WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, decodeValidSignTextLine, and findPendingBlockWrite.
         checkEq(708, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, "i1026: SYNC_OP_SET_SIGN_TEXT == 708");
         checkEq(32, PlayerOpsCodec.SUB_SET_SIGN_TEXT, "i1026: SUB_SET_SIGN_TEXT == 32");
@@ -17134,7 +17144,6 @@ public final class HostCoreRuntimeTest {
                 checkEq(1234L, pRt.findPendingBlockWrite(-1, -5, 64, 17), "i1026: finds 20 B CMD_SET_BLOCK");
                 checkEq(-1L, pRt.findPendingBlockWrite(0, -5, 64, 17), "i1026: wrong dim returns -1");
                 checkEq(tailBefore, pRt.rings().serverCmd.tail(), "i1026: scan does not advance tail");
-
                 byte[] sb16 = new byte[16];
                 PlayerOpsCodec.putLe32(sb16, 0, 3);
                 PlayerOpsCodec.putLe32(sb16, 4, 70);
@@ -17143,7 +17152,6 @@ public final class HostCoreRuntimeTest {
                 check(pRt.rings().serverCmd.tryPush(
                     HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sb16, 0, 16)), "i1026: push sb16");
                 checkEq(-1L, pRt.findPendingBlockWrite(0, 3, 70, -9), "i1026: short 16 B CMD_SET_BLOCK ignored (min=20)");
-
                 int modState = HostCoreRuntime.MOD_BLOCK_STATE_BIT | 9;
                 byte[] batch = new byte[16 + 2 * 16];
                 PlayerOpsCodec.putLe32(batch, 0, -1);
@@ -17157,14 +17165,12 @@ public final class HostCoreRuntimeTest {
                     "i1026: push batch");
                 checkEq(Integer.toUnsignedLong(modState), pRt.findPendingBlockWrite(-1, -5, 64, 17),
                     "i1026: latest CMD_BLOCK_BATCH wins and keeps mod bit");
-
                 // Negative (bit-31) stateId is returned unsigned and stays distinct from -1L.
                 PlayerOpsCodec.putLe32(sb20, 16, -1);
                 check(pRt.rings().serverCmd.tryPush(
                     HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sb20, 0, 20)), "i1026: push neg state");
                 checkEq(0xFFFF_FFFFL, pRt.findPendingBlockWrite(-1, -5, 64, 17),
                     "i1026: 0xFFFFFFFF stateId distinct from -1L");
-
                 final int[] seen = { 0 };
                 pRt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
                     @Override
@@ -17176,7 +17182,6 @@ public final class HostCoreRuntimeTest {
                 pRt.drainServerCommands();
                 checkEq(4, seen[0], "i1026: all 4 valid records still drained in FIFO (short 16 B dropped)");
                 checkEq(-1L, pRt.findPendingBlockWrite(-1, -5, 64, 17), "i1026: cleared after drain");
-
                 // Wrap-around check on a small DualSpscRing.
                 DualSpscRing small = DualSpscRing.allocate(pRt.backend(), 64L);
                 {
@@ -17206,6 +17211,10 @@ public final class HostCoreRuntimeTest {
             }
             checkEq(-1L, pRt.findPendingBlockWrite(-1, -5, 64, 17), "i1026: shutdown returns -1");
         }
+        check(VersionPolicy.checkClotCompat("prev-742.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5A5C144F78B1B70AL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1098: prior 742-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 131, "i1098: at least 131 compatible ABI v4 hashes");
         checkEq(175, HostCallCodec.HC_CONTAINER_NAME, "i1038: HC_CONTAINER_NAME == 175");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "i1038: HC_CONTAINER_NAME in range");
         checkEq(16, HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES, "i1038: req wire bytes == 16");
@@ -17228,7 +17237,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-746.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5961592EE06F8A13L, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1080: prior 746-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 135, "i1080: at least 135 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-748.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x4D901B3A5CC7919DL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1098: prior 748-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 137, "i1098: at least 137 compatible ABI v4 hashes");
         checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "i1031: SYNC_OP_ENTITY_EYE_HEIGHT == 34");
         checkEq(8, PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES, "i1031: ENTITY_EYE_HEIGHT_REQ_BYTES == 8");
         checkEq(5, PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES, "i1031: ENTITY_EYE_HEIGHT_RESP_BYTES == 5");

@@ -294,6 +294,8 @@ public final class Mc264DebugScreen {
             case DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET -> handleOptionSet(mc, in, inLen, out, outCap);
             case DebugScreenCodec.SYNC_OP_CLIPBOARD_GET, DebugScreenCodec.SYNC_OP_CLIPBOARD_SET ->
                 Mc264Clipboard.handleSyncCall(ad, mc, op, in, inLen, out, outCap);
+            case DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET ->
+                Mc264ScreenText.handleChatInputSyncCall(ad, mc, op, in, inLen, out, outCap);
             default -> -1;
         };
     }

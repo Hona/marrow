@@ -146,6 +146,16 @@ public final class HudBridgeCodec {
     public static final int BOOK_TITLE_MAX_CHARS = 15;
     /** Maximum UTF-8 bytes of any valid book signing title ({@code BOOK_TITLE_MAX_CHARS * 3}). */
     public static final int BOOK_TITLE_MAX_BYTES = BOOK_TITLE_MAX_CHARS * 3;
+    /** Maximum UTF-16 code units in the vanilla chat box ({@code SharedConstants.MAX_CHAT_LENGTH}). */
+    public static final int CHAT_INPUT_MAX_CHARS = 256;
+    /** Maximum UTF-8 bytes of any valid chat box draft ({@code CHAT_INPUT_MAX_CHARS * 3}). */
+    public static final int CHAT_INPUT_MAX_BYTES = CHAT_INPUT_MAX_CHARS * 3;
+    /** Fixed header byte size of a {@code SYNC_OP_CHAT_INPUT_GET} / {@code OP_INPUT_CHAT_INPUT} response. */
+    public static final int CHAT_INPUT_HDR_BYTES = 12;
+    /** Maximum wire byte size of a {@code SYNC_OP_CHAT_INPUT_GET} / {@code OP_INPUT_CHAT_INPUT} response. */
+    public static final int CHAT_INPUT_MAX_WIRE_BYTES = CHAT_INPUT_HDR_BYTES + CHAT_INPUT_MAX_BYTES;
+    /** Fixed header byte size of a {@code SYNC_OP_CHAT_INPUT_SET} request ({@code cursor:u32, text_len:u32}). */
+    public static final int CHAT_INPUT_SET_HDR_BYTES = 8;
 
     /** Decoded {@code CMD_OPEN_SCREEN} ({@code OPEN_SCREEN_FLAG_TEXT}) action. */
     public record ScreenTextAction(int op, int index, long screenGen, String text) {}
@@ -692,6 +702,157 @@ public final class HudBridgeCodec {
     /** Returns {@code true} when {@code name} is valid for {@code MenuWrite.menu_rename}. */
     public static boolean isValidAnvilName(String name) {
         return isAllowedScreenText(name, ANVIL_NAME_MAX_CHARS, false, 1);
+    }
+
+    /** Returns {@code true} when {@code s} contains an unpaired UTF-16 surrogate code unit. */
+    public static boolean hasUnpairedSurrogate(String s) {
+        if (s == null) {
+            return false;
+        }
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= n || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                    return true;
+                }
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when {@code text} is valid for {@code InputWrite.chat_input_set}:
+     * well-formed UTF-16 of at most {@link #CHAT_INPUT_MAX_CHARS} code units containing only
+     * {@link #isAllowedChatChar(char)} characters (no line breaks, control chars, DEL, or section sign).
+     */
+    public static boolean isValidChatInput(String text) {
+        return isAllowedScreenText(text, CHAT_INPUT_MAX_CHARS, false, 1) && !hasUnpairedSurrogate(text);
+    }
+
+    /**
+     * Strictly decodes and validates a UTF-8 draft for {@code InputWrite.chat_input_set}.
+     * Returns {@code null} on malformed UTF-8, length over {@link #CHAT_INPUT_MAX_CHARS} UTF-16
+     * code units, or disallowed chat characters.
+     */
+    public static String decodeChatInputText(byte[] buf, int off, int len) {
+        if (len < 0 || len > CHAT_INPUT_MAX_BYTES) {
+            return null;
+        }
+        String text = decodeStrictUtf8(buf, off, len);
+        return isValidChatInput(text) ? text : null;
+    }
+
+    /**
+     * Converts a UTF-16 {@code EditBox} cursor index in well-formed {@code text} to a UTF-8 byte
+     * offset, clamping to {@code [0, text.length()]} and stepping back to the start of a surrogate
+     * pair if {@code utf16Cursor} lands between a high and low surrogate.
+     */
+    public static int utf16ToUtf8Cursor(String text, int utf16Cursor) {
+        if (text == null || text.isEmpty() || utf16Cursor <= 0) {
+            return 0;
+        }
+        int n = text.length();
+        int pos = Math.min(utf16Cursor, n);
+        if (pos < n && Character.isHighSurrogate(text.charAt(pos - 1)) && Character.isLowSurrogate(text.charAt(pos))) {
+            pos--;
+        }
+        int bytes = 0;
+        for (int i = 0; i < pos; i++) {
+            char c = text.charAt(i);
+            if (c < 0x80) {
+                bytes += 1;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < pos && Character.isLowSurrogate(text.charAt(i + 1))) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
+    /**
+     * Converts an unsigned UTF-8 byte offset inside already-validated UTF-8 {@code utf8[off..off+len)}
+     * to a UTF-16 {@code EditBox} cursor index, clamping to the nearest valid UTF-8 boundary at or
+     * before {@code min(utf8CursorUnsigned, len)}.
+     */
+    public static int utf8ToUtf16Cursor(byte[] utf8, int off, int len, long utf8CursorUnsigned) {
+        if (utf8 == null || len <= 0 || utf8CursorUnsigned <= 0L) {
+            return 0;
+        }
+        int target = utf8CursorUnsigned >= (long) len ? len : (int) utf8CursorUnsigned;
+        if (target < len) {
+            while (target > 0 && (utf8[off + target] & 0xC0) == 0x80) {
+                target--;
+            }
+        }
+        int u16 = 0;
+        int i = 0;
+        while (i < target) {
+            int b0 = utf8[off + i] & 0xFF;
+            if (b0 < 0x80) {
+                i += 1;
+                u16 += 1;
+            } else if ((b0 & 0xE0) == 0xC0) {
+                i += 2;
+                u16 += 1;
+            } else if ((b0 & 0xF0) == 0xE0) {
+                i += 3;
+                u16 += 1;
+            } else {
+                i += 4;
+                u16 += 2;
+            }
+        }
+        return u16;
+    }
+
+    /**
+     * Encodes a {@code SYNC_OP_CHAT_INPUT_GET} / {@code OP_INPUT_CHAT_INPUT} response
+     * ({@code present:u8 @ 0, pad:[u8;3] @ 1, cursor:u32 @ 4, text_len:u32 @ 8, utf8 @ 12}).
+     * Encodes a closed {@code 12}-byte record when {@code !present}, {@code text == null},
+     * {@code text} exceeds {@link #CHAT_INPUT_MAX_CHARS} UTF-16 code units, or {@code text}
+     * contains unpaired surrogates. Returns {@code -1} when {@code out} is too small.
+     */
+    public static int encodeChatInput(byte[] out, int outCap, boolean present, String text, int utf16Cursor) {
+        int cap = out == null ? 0 : Math.min(outCap, out.length);
+        if (cap < CHAT_INPUT_HDR_BYTES) {
+            return -1;
+        }
+        if (!present || text == null || text.length() > CHAT_INPUT_MAX_CHARS || hasUnpairedSurrogate(text)) {
+            putLe32(out, 0, 0);
+            putLe32(out, 4, 0);
+            putLe32(out, 8, 0);
+            return CHAT_INPUT_HDR_BYTES;
+        }
+        byte[] raw = text.isEmpty() ? new byte[0] : text.getBytes(StandardCharsets.UTF_8);
+        if (raw.length > CHAT_INPUT_MAX_BYTES) {
+            putLe32(out, 0, 0);
+            putLe32(out, 4, 0);
+            putLe32(out, 8, 0);
+            return CHAT_INPUT_HDR_BYTES;
+        }
+        int total = CHAT_INPUT_HDR_BYTES + raw.length;
+        if (cap < total) {
+            return -1;
+        }
+        int utf8Cursor = utf16ToUtf8Cursor(text, utf16Cursor);
+        out[0] = 1;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        putLe32(out, 4, utf8Cursor);
+        putLe32(out, 8, raw.length);
+        if (raw.length > 0) {
+            System.arraycopy(raw, 0, out, CHAT_INPUT_HDR_BYTES, raw.length);
+        }
+        return total;
     }
 
     /**

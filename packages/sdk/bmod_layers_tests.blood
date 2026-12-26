@@ -1297,6 +1297,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !Input.key_just_pressed(KEY_SPACE)
                         assert !Input.key_just_released(KEY_SPACE)
                         assert !Input.window_focused()
+                        assert Input.chat_input() is .None
                         assert !Input.action_down(ACTION_FORWARD)
                         assert !Input.action_raw_down(ACTION_FORWARD)
                         assert !Input.action_just_pressed(ACTION_FORWARD)
@@ -1452,6 +1453,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !InputWrite.sign_done()
                         assert !InputWrite.book_set_page(0u32, "x")
                         assert !InputWrite.book_done("")
+                        assert !InputWrite.chat_input_set("x", 0u32)
                     },
                     12u32 => {
                         assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)
@@ -6176,4 +6178,121 @@ test "issue_1080_bmod_player_respawn_wire_and_gates" {
         }
         assert mock_call_count(s) == before_no
     }
+}
+
+priv struct Ci1098MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+    priv last_in_len: u64
+    priv last_cursor: u32
+}
+
+priv layer Ci1098MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Ci1098MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Ci1098MockState, ()>(ms, |mut st: Ci1098MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let cur: u32 = if in_bytes.len() >= 4u64 { wire.get_u32_le(in_bytes, 0u64) } else { 0u32 }
+        let mode: u32 = std.sync.Shared.with_mutex<Ci1098MockState, u32>(ms, |mut st: Ci1098MockState| -> u32 {
+            st.calls += 1u32
+            st.last_in_len = in_bytes.len()
+            st.last_cursor = cur
+            st.mode
+        })
+        if svc_id == abi_vtable.SVC_INPUT && op == OP_INPUT_CHAT_INPUT {
+            assert in_bytes.len() == 0u64 && out_buf.len() == CHAT_INPUT_MAX_WIRE_BYTES
+            if mode == 0u32 {
+                return encode_chat_input_none(mut out_buf).to_i32()
+            }
+            if mode == 1u32 {
+                return encode_chat_input(mut out_buf, true, "hi \u{00E9}", 5u32).to_i32()
+            }
+            // Malformed mid-codepoint cursor from host must decode to .None.
+            let n: u64 = encode_chat_input(mut out_buf, true, "hi \u{00E9}", 5u32)
+            wire.put_u32_le(mut out_buf, 4u64, 4u32)
+            return n.to_i32()
+        }
+        if svc_id == abi_vtable.SVC_INPUT_WRITE && op == OP_INPUT_WRITE_CHAT_INPUT_SET {
+            assert in_bytes.len() >= 8u64 && 8u64 + wire.get_u32_le(in_bytes, 4u64).to_u64() == in_bytes.len()
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ci1098_bmod_zero_alloc_probe(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide {
+        Input = BmodInputLayer(ctx),
+        InputWrite = BmodInputWriteLayer(ctx),
+    } {
+        (Input.chat_input() is .None) && InputWrite.chat_input_set("hi \u{00E9}", 4u32)
+    }
+}
+
+test "issue_1098_bmod_chat_input_wire_and_zero_alloc" {
+    let ctx_both: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_INPUT_WRITE)
+    let ctx_hud: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+    let ctx_in: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT)
+    let ctx_iw: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT_WRITE)
+    let ms = std.sync.Shared.new_mutex<Ci1098MockState>(
+        Ci1098MockState { calls: 0u32, denied: 0u32, mode: 0u32, last_in_len: 0u64, last_cursor: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Ci1098MockState>(move ms)
+    let bmp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(768u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        bmp_b.push_byte(0xE4u8)
+        bmp_b.push_byte(0xB8u8)
+        bmp_b.push_byte(0xADu8)
+        i += 1u64
+    }
+    let bmp_str: str = try { bmp_b.to_str()? } catch { std.Malformed { .. } => "" }
+    provide { VtableInvoker = Ci1098MockInvoker(ms) } {
+        assert ci1098_bmod_zero_alloc_probe(ctx_both)
+        // Cursor 4 inside "é" (bytes 3..5) was clamped to 3 before crossing the vtable.
+        assert std.sync.Shared.with_mutex<Ci1098MockState, (u32, u64, u32)>(ms, |mut st: Ci1098MockState| -> (u32, u64, u32) {
+            st.mode = 1u32
+            (st.calls, st.last_in_len, st.last_cursor)
+        }) == (2u32, 13u64, 3u32)
+
+        provide {
+            Input = BmodInputLayer(ctx_both),
+            InputWrite = BmodInputWriteLayer(ctx_both),
+        } {
+            assert Input.chat_input() == .Some(ChatInput { text: "hi \u{00E9}", cursor: 5u32 })
+            std.sync.Shared.with_mutex<Ci1098MockState, ()>(ms, |mut st: Ci1098MockState| { st.mode = 2u32 })
+            assert Input.chat_input() is .None
+            // 256 BMP chars (768 UTF-8 bytes) takes the >256 B path cleanly.
+            assert InputWrite.chat_input_set(bmp_str, 999u32)
+            assert std.sync.Shared.with_mutex<Ci1098MockState, (u64, u32)>(ms, |mut st: Ci1098MockState| -> (u64, u32) {
+                (st.last_in_len, st.last_cursor)
+            }) == (776u64, 768u32)
+            // Invalid text short-circuits without calling the host.
+            assert !InputWrite.chat_input_set("a\nb", 0u32)
+            assert !InputWrite.chat_input_set("a\u{00A7}b", 0u32)
+            assert std.sync.Shared.with_mutex<Ci1098MockState, u32>(ms, |mut st: Ci1098MockState| -> u32 { st.calls }) == 5u32
+        }
+
+        // Strict capability split: .Hud denied both, .Input denied write, .InputWrite denied read.
+        provide { Input = BmodInputLayer(ctx_hud), InputWrite = BmodInputWriteLayer(ctx_hud) } {
+            assert Input.chat_input() is .None
+            assert !InputWrite.chat_input_set("x", 0u32)
+        }
+        provide { InputWrite = BmodInputWriteLayer(ctx_in) } {
+            assert !InputWrite.chat_input_set("x", 0u32)
+        }
+        provide { Input = BmodInputLayer(ctx_iw) } {
+            assert Input.chat_input() is .None
+        }
+    }
+    assert std.sync.Shared.with_mutex<Ci1098MockState, (u32, u32)>(ms, |mut st: Ci1098MockState| -> (u32, u32) {
+        (st.calls, st.denied)
+    }) == (5u32, 4u32)
 }

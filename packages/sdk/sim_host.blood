@@ -2502,6 +2502,8 @@ pub struct SimHudState {
     pub book_editor_title: Option<str>
     /// Whether `InputWrite.book_done()` submitted the most recently opened simulated book editor.
     pub book_editor_done: bool
+    /// Currently open simulated vanilla chat box draft and caret offset (`.None` when closed).
+    pub chat_input: Option<ChatInput>
 }
 
 /// Returns an empty `SimHudState` with `next_msg_seq = 1`.
@@ -2527,6 +2529,7 @@ pub fn SimHudState.new() -> SimHudState {
         book_editor_pages: Vec.new<str>()
         book_editor_title: .None
         book_editor_done: false
+        chat_input: .None
     }
 }
 
