@@ -9739,6 +9739,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Tail hook on {@code ClientPacketListener.handleUpdateTags}; re-resolves tag-backed recipe ingredients. */
     public static void onClientTagsUpdated() {
         Mc264CollisionPolicy.onTagsUpdated();
+        Mc264EmiMenu.invalidateSearchTreeSync();
         Mc264Adapter ad = active;
         if (ad != null) {
             if (ad.clientRecipes != null) {

@@ -327,9 +327,16 @@ public final class Mc264ClientMenuEx implements HostQueryCodec.Handler {
             && Objects.equals(cachedFeatures, features)) {
             return cachedOrder;
         }
-        boolean rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
+        boolean rebuilt = false;
+        boolean rebuildFailed = false;
         CreativeOrderIndex built;
         try {
+            try {
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
+            } catch (RuntimeException ex) {
+                rebuildFailed = true;
+                throw ex;
+            }
             CreativeModeTab search = CreativeModeTabs.searchTab();
             Collection<ItemStack> items = search.getDisplayItems();
             if (items == null || items.isEmpty()) {
@@ -337,9 +344,9 @@ public final class Mc264ClientMenuEx implements HostQueryCodec.Handler {
             }
             built = new CreativeOrderIndex(items);
         } finally {
-            if (rebuilt && !playerHasOp) {
-                CreativeModeTabs.tryRebuildTabContents(features, false, holders);
-            }
+            Mc264EmiMenu.finishCreativeTabRebuild(
+                Mc264EmiMenu.searchTreesOf(mc), features, playerHasOp, holders,
+                rebuilt, rebuildFailed, epoch);
         }
         cachedFeatures = features;
         cachedHolders = new WeakReference<>(holders);

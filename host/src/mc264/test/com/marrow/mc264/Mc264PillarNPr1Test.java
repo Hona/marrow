@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
 import net.minecraft.advancements.Advancement;
+import net.minecraft.client.multiplayer.SessionSearchTrees;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
@@ -353,6 +354,48 @@ public final class Mc264PillarNPr1Test {
             "Mc264EmiMenu.buildClientVcat guards on Minecraft.isSameThread");
         check(emiInv.contains("com/marrow/mc264/Mc264VanillaCatalog.buildVcatWithSnapshot"),
             "Mc264EmiMenu.buildClientVcat captures snapshot via buildVcatWithSnapshot");
+        check(emiInv.contains("com/marrow/mc264/Mc264EmiMenu.finishCreativeTabRebuild"),
+            "Mc264EmiMenu.buildClientVcat calls finishCreativeTabRebuild (#1153)");
+        check(emiInv.contains("com/marrow/mc264/Mc264EmiMenu.searchTreesOf"),
+            "Mc264EmiMenu.buildClientVcat passes searchTreesOf (#1153)");
+
+        Set<String> snapInv = methodInvokes("com/marrow/mc264/Mc264EmiMenu.class", "getOrBuildTabSnapshot");
+        check(snapInv.contains("com/marrow/mc264/Mc264EmiMenu.finishCreativeTabRebuild"),
+            "Mc264EmiMenu.getOrBuildTabSnapshot calls finishCreativeTabRebuild (#1153)");
+        Set<String> orderInv = methodInvokes("com/marrow/mc264/Mc264ClientMenuEx.class", "ensureCreativeOrder");
+        check(orderInv.contains("com/marrow/mc264/Mc264EmiMenu.finishCreativeTabRebuild"),
+            "Mc264ClientMenuEx.ensureCreativeOrder calls finishCreativeTabRebuild (#1153)");
+        Set<String> syncInv = methodInvokes("com/marrow/mc264/Mc264EmiMenu.class", "syncCreativeSearchTrees");
+        check(syncInv.contains("java/util/List.copyOf"),
+            "syncCreativeSearchTrees snapshots searchTab display items via List.copyOf");
+        check(syncInv.contains("net/minecraft/client/multiplayer/SessionSearchTrees.updateCreativeTooltips"),
+            "syncCreativeSearchTrees updates creative tooltip/name search tree");
+        check(syncInv.contains("net/minecraft/client/multiplayer/SessionSearchTrees.updateCreativeTags"),
+            "syncCreativeSearchTrees updates creative tag search tree");
+        Set<String> finishInv = methodInvokes("com/marrow/mc264/Mc264EmiMenu.class", "finishCreativeTabRebuild");
+        check(finishInv.contains("com/marrow/mc264/Mc264EmiMenu.syncCreativeSearchTrees"),
+            "finishCreativeTabRebuild delegates to syncCreativeSearchTrees");
+        check(finishInv.contains("com/marrow/bridge/MarrowCreativeReset.resetTabsCache"),
+            "finishCreativeTabRebuild clears CACHED_PARAMETERS on failure or missing searchTrees");
+        Set<String> tagsInv = methodInvokes("com/marrow/mc264/Mc264Adapter.class", "onClientTagsUpdated");
+        check(tagsInv.contains("com/marrow/mc264/Mc264EmiMenu.invalidateSearchTreeSync"),
+            "onClientTagsUpdated invalidates search-tree sync dedup key (#1153)");
+
+        // Guard across every compiled com.marrow.mc264 class: no caller may warm
+        // CreativeModeTabs.CACHED_PARAMETERS without also calling finishCreativeTabRebuild.
+        checkAllCreativeTabRebuildCallersSyncSearchTrees();
+
+        // Null-safe and failure-path checks (no Bootstrap needed).
+        check(Mc264EmiMenu.searchTreesOf(null) == null, "searchTreesOf(null) returns null");
+        check(!Mc264EmiMenu.syncCreativeSearchTrees(null, null), "syncCreativeSearchTrees(null, null) returns false");
+        long resetEp0 = MarrowCreativeReset.tabsResetEpoch();
+        Mc264EmiMenu.finishCreativeTabRebuild(null, null, false, null, false, false, resetEp0);
+        checkEq(resetEp0, MarrowCreativeReset.tabsResetEpoch(), "!rebuilt && !hasOp does not reset tabs cache");
+        Mc264EmiMenu.finishCreativeTabRebuild(null, null, false, null, false, true, resetEp0);
+        checkEq(resetEp0 + 1L, MarrowCreativeReset.tabsResetEpoch(), "rebuildFailed resets tabs cache");
+        Mc264EmiMenu.finishCreativeTabRebuild(null, null, true, null, true, false, resetEp0 + 1L);
+        checkEq(resetEp0 + 2L, MarrowCreativeReset.tabsResetEpoch(), "rebuilt with null searchTrees resets tabs cache");
+        Mc264EmiMenu.reset();
 
         // Snapshot clear monotonicity and publishVcatOrdered watermark/epoch checks (no Bootstrap needed).
         var s0 = Mc264VanillaCatalog.currentCreativeTabSnapshot();
@@ -731,6 +774,69 @@ public final class Mc264PillarNPr1Test {
         check(mrcReflect.isEmpty(), "MarrowRecipeConditions uses zero reflection (found " + mrcReflect + ")");
     }
 
+    private static void checkAllCreativeTabRebuildCallersSyncSearchTrees() throws Exception {
+        java.security.CodeSource cs = Mc264EmiMenu.class.getProtectionDomain().getCodeSource();
+        check(cs != null && cs.getLocation() != null, "Mc264EmiMenu code source present");
+        Path loc = Path.of(cs.getLocation().toURI());
+        List<String> callers = new ArrayList<>();
+        List<String> unsynced = new ArrayList<>();
+        if (Files.isRegularFile(loc)) {
+            try (java.util.jar.JarFile jf = new java.util.jar.JarFile(loc.toFile())) {
+                var entries = jf.entries();
+                while (entries.hasMoreElements()) {
+                    var je = entries.nextElement();
+                    String name = je.getName();
+                    if (name.startsWith("com/marrow/mc264/") && name.endsWith(".class")) {
+                        try (InputStream is = jf.getInputStream(je)) {
+                            scanRebuildCallers(is.readAllBytes(), callers, unsynced);
+                        }
+                    }
+                }
+            }
+        } else {
+            Path pkg = loc.resolve("com").resolve("marrow").resolve("mc264");
+            try (Stream<Path> walk = Files.walk(pkg)) {
+                for (Path p : walk.filter(f -> f.toString().endsWith(".class")).toList()) {
+                    scanRebuildCallers(Files.readAllBytes(p), callers, unsynced);
+                }
+            }
+        }
+        check(callers.size() >= 3, "found >= 3 tryRebuildTabContents callers (got " + callers + ")");
+        check(unsynced.isEmpty(),
+            "every tryRebuildTabContents caller calls finishCreativeTabRebuild (unsynced=" + unsynced + ")");
+    }
+
+    private static void scanRebuildCallers(byte[] bytes, List<String> callers, List<String> unsynced) {
+        ClassModel cm = ClassFile.of().parse(bytes);
+        String owner = cm.thisClass().asInternalName();
+        for (MethodModel mm : cm.methods()) {
+            String mn = mm.methodName().stringValue();
+            if ("com/marrow/mc264/Mc264EmiMenu".equals(owner) && "finishCreativeTabRebuild".equals(mn)) {
+                continue;
+            }
+            boolean[] flags = new boolean[2];
+            mm.code().ifPresent(code -> {
+                for (CodeElement el : code) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String ref = inv.owner().asInternalName() + "." + inv.name().stringValue();
+                        if ("net/minecraft/world/item/CreativeModeTabs.tryRebuildTabContents".equals(ref)) {
+                            flags[0] = true;
+                        } else if ("com/marrow/mc264/Mc264EmiMenu.finishCreativeTabRebuild".equals(ref)) {
+                            flags[1] = true;
+                        }
+                    }
+                }
+            });
+            if (flags[0]) {
+                String id = owner + "." + mn;
+                callers.add(id);
+                if (!flags[1]) {
+                    unsynced.add(id);
+                }
+            }
+        }
+    }
+
     private static Set<String> methodInvokes(String resource, String methodName) throws Exception {
         byte[] bytes;
         try (InputStream is = Mc264PillarNPr1Test.class.getClassLoader().getResourceAsStream(resource)) {
@@ -1088,6 +1194,9 @@ public final class Mc264PillarNPr1Test {
             // parity, disconnect/registry-swap reset, and concurrent CreativeModeTabs rebuild +
             // in-place ObjectLinkedOpenCustomHashSet rehash stress test.
             testVanillaCatalogCreativeTabIsolationAndConcurrency();
+
+            // 8. Issue #1153: syncing SessionSearchTrees whenever Marrow warms CreativeModeTabs.
+            testCreativeSearchTreeSyncAfterTabRebuild();
         }
 
         private static Map<String, String> decodeVcatTabs(byte[] raw, Map<String, Integer> maxStacks) {
@@ -1379,6 +1488,196 @@ public final class Mc264PillarNPr1Test {
                 rt.shutdown();
                 Mc264VanillaCatalog.clearCreativeTabSnapshot();
                 deleteTree(tmp);
+            }
+        }
+
+        private static final class CountingSearchTrees extends SessionSearchTrees {
+            int tooltipUpdates;
+            int tagUpdates;
+            boolean throwOnSync;
+            List<ItemStack> lastTagItems = List.of();
+
+            @Override
+            public void updateCreativeTooltips(HolderLookup.Provider holders, List<ItemStack> items) {
+                if (throwOnSync) {
+                    throw new IllegalStateException("simulated search-tree sync failure");
+                }
+                tooltipUpdates++;
+                super.updateCreativeTooltips(holders, items);
+            }
+
+            @Override
+            public void updateCreativeTags(List<ItemStack> items) {
+                if (throwOnSync) {
+                    throw new IllegalStateException("simulated tag-tree sync failure");
+                }
+                tagUpdates++;
+                lastTagItems = items;
+                super.updateCreativeTags(items);
+            }
+        }
+
+        private static boolean containsItem(List<ItemStack> stacks, Item item) {
+            for (ItemStack st : stacks) {
+                if (st.getItem() == item) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void testCreativeSearchTreeSyncAfterTabRebuild() {
+            HolderLookup.Provider worldLookup = VanillaRegistries.createWorldLookup();
+            HolderLookup.Provider reloadableLookup = VanillaRegistries.createReloadableLookup(worldLookup);
+            // Omit optional PAINTING_VARIANT and INSTRUMENT, and swap ENCHANTMENT for a frozen
+            // empty registry so ItemEnchantments.getTagOrEmpty does not dereference synthetic
+            // unbound VanillaRegistries tags (minecraft:tooltip_order).
+            MappedRegistry<net.minecraft.world.item.enchantment.Enchantment> emptyEnch =
+                new MappedRegistry<>(Registries.ENCHANTMENT, Lifecycle.stable());
+            emptyEnch.freeze();
+            HolderLookup.Provider tabLookup = HolderLookup.Provider.create(
+                Stream.concat(
+                    reloadableLookup.listRegistries().filter(
+                        r -> !r.key().equals(Registries.PAINTING_VARIANT)
+                            && !r.key().equals(Registries.INSTRUMENT)
+                            && !r.key().equals(Registries.ENCHANTMENT)),
+                    Stream.of(emptyEnch)));
+
+            Map<TagKey<Item>, List<Holder<Item>>> savedTags = new LinkedHashMap<>();
+            BuiltInRegistries.ITEM.getTags().forEach(named -> {
+                List<Holder<Item>> vals = new ArrayList<>();
+                named.forEach(vals::add);
+                savedTags.put(named.key(), vals);
+            });
+            TagKey<Item> logsTag = TagKey.create(Registries.ITEM, Identifier.withDefaultNamespace("logs"));
+            Map<TagKey<Item>, List<Holder<Item>>> withLogs = new LinkedHashMap<>(savedTags);
+            withLogs.put(logsTag, List.of(
+                BuiltInRegistries.ITEM.wrapAsHolder(Items.OAK_LOG),
+                BuiltInRegistries.ITEM.wrapAsHolder(Items.BIRCH_LOG)));
+            BuiltInRegistries.ITEM.prepareTagReload(new TagLoader.LoadResult<>(Registries.ITEM, withLogs)).apply();
+
+            Mc264EmiMenu.reset();
+            try {
+                // 1. Reproduce #1153: raw tryRebuildTabContents warms CACHED_PARAMETERS while leaving
+                // a fresh SessionSearchTrees empty, so a subsequent screen open gets false and skips sync.
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup);
+                check(!CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                    "i1153: repeat tryRebuildTabContents returns false once CACHED_PARAMETERS is warm");
+                CountingSearchTrees trees = new CountingSearchTrees();
+                check(trees.creativeNameSearch().search("stone").isEmpty(),
+                    "i1153: unsynced SessionSearchTrees returns empty for stone");
+                check(trees.creativeTagSearch().search("logs").isEmpty(),
+                    "i1153: unsynced SessionSearchTrees returns empty for #logs");
+
+                // 2. hasOp=false, rebuilt=true: restores hasPermissions=false and populates both trees
+                // without leaking operator-only items.
+                long ep = MarrowCreativeReset.tabsResetEpoch();
+                boolean rebuilt = CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                check(rebuilt, "i1153: flip false->true rebuilds tabs");
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    trees, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, rebuilt, false, ep);
+                check(!CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                    "i1153: finishCreativeTabRebuild restores hasPermissions=false");
+                checkEq(1, trees.tooltipUpdates, "i1153: tooltip tree synced once");
+                checkEq(1, trees.tagUpdates, "i1153: tag tree synced once");
+                List<ItemStack> stoneHits = trees.creativeNameSearch().search("stone");
+                check(containsItem(stoneHits, Items.STONE), "i1153: stone search includes minecraft:stone");
+                check(containsItem(stoneHits, Items.SMOOTH_STONE), "i1153: stone search includes smooth_stone");
+                check(containsItem(stoneHits, Items.STONE_BRICKS), "i1153: stone search includes stone_bricks");
+                check(!containsItem(trees.creativeNameSearch().search("command"), Items.COMMAND_BLOCK),
+                    "i1153: hasOp=false excludes command_block from name search");
+                List<ItemStack> logHits = trees.creativeTagSearch().search("logs");
+                check(containsItem(logHits, Items.OAK_LOG) && containsItem(logHits, Items.BIRCH_LOG),
+                    "i1153: #logs tag search returns oak_log and birch_log");
+                check(!containsItem(logHits, Items.STONE), "i1153: #logs tag search excludes stone");
+                check(!trees.lastTagItems.isEmpty(), "i1153: tag tree received non-empty searchTab snapshot");
+
+                // 3. Repeated rebuild with unchanged key deduplicates async search-tree rebuilds.
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    trees, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, rebuilt, false, ep);
+                checkEq(1, trees.tooltipUpdates, "i1153: unchanged key skips duplicate tooltip sync");
+                checkEq(1, trees.tagUpdates, "i1153: unchanged key skips duplicate tag sync");
+
+                // 4. Tag reload invalidation forces the next rebuild to re-sync.
+                Mc264EmiMenu.invalidateSearchTreeSync();
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    trees, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, rebuilt, false, ep);
+                checkEq(2, trees.tooltipUpdates, "i1153: invalidateSearchTreeSync triggers re-sync");
+                checkEq(2, trees.tagUpdates, "i1153: invalidateSearchTreeSync triggers tag re-sync");
+
+                // 5. Mid-rebuild resetEpoch bump (e.g. skipped unbound variant) syncs without caching.
+                long epBeforeBump = MarrowCreativeReset.tabsResetEpoch();
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                MarrowCreativeReset.resetTabsCache();
+                long epAfterBump = MarrowCreativeReset.tabsResetEpoch();
+                check(epAfterBump > epBeforeBump, "i1153: simulated mid-rebuild reset bumped epoch");
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    trees, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, rebuilt, false, epBeforeBump);
+                checkEq(3, trees.tooltipUpdates, "i1153: unstable rebuild still syncs current items");
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    trees, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, rebuilt, false, epAfterBump);
+                checkEq(4, trees.tooltipUpdates, "i1153: unstable rebuild was not cached as synced");
+
+                // 6. hasOp=true, rebuilt=true: keeps operator items indexed in search trees.
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+                check(rebuilt, "i1153: flip false->true for hasOp=true");
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    trees, FeatureFlags.DEFAULT_FLAGS, true, tabLookup, rebuilt, false, epAfterBump);
+                checkEq(5, trees.tooltipUpdates, "i1153: hasOp=true re-syncs search tree");
+                check(containsItem(trees.creativeNameSearch().search("command"), Items.COMMAND_BLOCK),
+                    "i1153: hasOp=true includes command_block in name search");
+
+                // 7. !rebuilt && !hasOp while CACHED_PARAMETERS is true: never leaks operator items.
+                CountingSearchTrees nonOpTrees = new CountingSearchTrees();
+                check(!CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, true, tabLookup),
+                    "i1153: CACHED_PARAMETERS already true");
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    nonOpTrees, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, false, false, epAfterBump);
+                checkEq(0, nonOpTrees.tooltipUpdates, "i1153: !rebuilt && !hasOp skips syncing op-tab cache");
+                check(nonOpTrees.creativeNameSearch().search("command").isEmpty(),
+                    "i1153: !rebuilt && !hasOp keeps non-op tree free of op items");
+
+                // 8. !rebuilt && hasOp on a brand-new SessionSearchTrees sharing the same holders syncs once.
+                CountingSearchTrees freshOpTrees = new CountingSearchTrees();
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    freshOpTrees, FeatureFlags.DEFAULT_FLAGS, true, tabLookup, false, false, epAfterBump);
+                checkEq(1, freshOpTrees.tooltipUpdates, "i1153: fresh SessionSearchTrees synced when !rebuilt && hasOp");
+                check(containsItem(freshOpTrees.creativeNameSearch().search("stone"), Items.STONE),
+                    "i1153: fresh op tree finds stone");
+                check(containsItem(freshOpTrees.creativeNameSearch().search("command"), Items.COMMAND_BLOCK),
+                    "i1153: fresh op tree finds command_block");
+
+                // 9. rebuildFailed=true and throwing sync both clear cache and avoid poisoning dedup.
+                long epFail0 = MarrowCreativeReset.tabsResetEpoch();
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    freshOpTrees, FeatureFlags.DEFAULT_FLAGS, true, tabLookup, false, true, epFail0);
+                checkEq(epFail0 + 1L, MarrowCreativeReset.tabsResetEpoch(), "i1153: rebuildFailed bumps resetEpoch");
+                checkEq(1, freshOpTrees.tooltipUpdates, "i1153: rebuildFailed does not sync half-built tabs");
+
+                freshOpTrees.throwOnSync = true;
+                long epThrow0 = MarrowCreativeReset.tabsResetEpoch();
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    freshOpTrees, FeatureFlags.DEFAULT_FLAGS, true, tabLookup, true, false, epThrow0);
+                checkEq(epThrow0 + 1L, MarrowCreativeReset.tabsResetEpoch(), "i1153: throwing sync bumps resetEpoch");
+                freshOpTrees.throwOnSync = false;
+
+                // 10. Mc264EmiMenu.reset() clears dedup state.
+                long epReset = MarrowCreativeReset.tabsResetEpoch();
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    freshOpTrees, FeatureFlags.DEFAULT_FLAGS, true, tabLookup, false, false, epReset);
+                checkEq(2, freshOpTrees.tooltipUpdates, "i1153: sync recovers after throwing attempt");
+                Mc264EmiMenu.reset();
+                Mc264EmiMenu.finishCreativeTabRebuild(
+                    freshOpTrees, FeatureFlags.DEFAULT_FLAGS, true, tabLookup, false, false, epReset);
+                checkEq(3, freshOpTrees.tooltipUpdates, "i1153: reset() clears search-tree dedup key");
+            } finally {
+                BuiltInRegistries.ITEM.prepareTagReload(new TagLoader.LoadResult<>(Registries.ITEM, savedTags)).apply();
+                CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup);
+                Mc264EmiMenu.reset();
             }
         }
 
