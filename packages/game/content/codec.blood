@@ -647,7 +647,15 @@ pub fn ContentPackBuilder.with_shape_box(
 /// again for the same `(ns, path, state_key, channel)` replaces the prior shape. Passing an
 /// empty slice records an explicit zero-box shape (distinct from an omitted entry).
 ///
-/// Returns `true` when a matching block exists and `channel < MSH2_CH_COUNT`, or `false` otherwise.
+/// `state_key` packs the state of the block, from the lowest bit up. What the block does not have takes no bits:
+/// facing (3 bits, `FACE_DOWN..=FACE_EAST`), axis (2 bits, x, y, z), open, lit, powered, active (1 bit each),
+/// tier (2 bits), double half (1 bit, upper is `1`), then its linked state properties in the order they were
+/// linked, as many bits each as their `bit_width`, up to 15 bits in all. `waterlogged` is never part of the key.
+/// A block with a facing and a number `n` that faces north (`2`) with `n = 1` has the key `2 | (1 << 3)`, `10`.
+/// A state without a shape of its own takes the shape of its facing alone, then that of `MSH2_STATE_DEFAULT`.
+///
+/// Returns `true` when a matching block exists and `channel < MSH2_CH_COUNT`, or `false` otherwise. It does not
+/// check that the block has a state with this key.
 pub fn ContentPackBuilder.set_block_shape_msh2_channel(
     mut b: ContentPackBuilder,
     ns: str,
