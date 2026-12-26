@@ -4919,6 +4919,29 @@ pub shareable service WorldWrite {
     /// Block writes of all mods stop once about 4 MiB of server commands wait. That is `133,120` calls of
     /// `set_block` when nothing else waits. The log says how many more were lost.
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32)
+    /// Queues many scattered block writes in `dim` and returns how many were taken from index `0`.
+    ///
+    /// `coords` holds `(x, y, z)` triples, one per entry in `states` (same layout as
+    /// `Gpu.set_block_tint_batch`). Each entry uses the same `state_id` encoding and `set_block`
+    /// behavior (`0` = air, untagged `1..=0x3FFF_FFFF` = global `BlockState` ID,
+    /// `marrow.mod_block_state(def_idx)` = 0-based `MCNT` mod block definition index), applied in
+    /// order so later duplicates overwrite earlier ones.
+    ///
+    /// Stops at the first entry that does not fit in the server command ring or the shared
+    /// `4,160 KiB` block-write budget (`133,120` blocks when nothing else waits), and returns the
+    /// exact contiguous prefix count `taken`. Send `coords[(taken * 3)..]` and `states[taken..]`
+    /// on a later tick. Trailing entries past `taken` are neither queued nor written to
+    /// `WorldRead`'s mirror, and they are not counted as dropped or logged as lost.
+    ///
+    /// Returns `0` when the slices are empty, when `coords.len() % 3 != 0` or
+    /// `coords.len() / 3 != states.len()`, when `.WorldWrite` is denied, when called outside a
+    /// server hook (or on a remote session) on a live host, or when no server command ring is
+    /// bound. Outside `.ChunkGen`, writes to unloaded chunks load or generate those chunks when
+    /// drained, matching `set_block`. Inside `.FeaturePlace`, writes go straight to the active
+    /// `WorldGenLevel` (bounded to `32,768` writes per feature) and stop at the first entry the
+    /// host rejects or leaves unchanged. `SimHost` has no command ring and applies every entry in
+    /// order (up to `u32` max) when `WorldWrite` is allowed.
+    fn set_blocks(dim: i32, coords: [i32], states: [u32]) -> u32
     /// Fills the inclusive box `[x0..=x1] x [y0..=y1] x [z0..=z1]` in `dim` using the same
     /// `state_id` encoding as `set_block` (`0` = air, untagged `1..=0x3FFF_FFFF` = global
     /// `BlockState` ID, `marrow.mod_block_state(def_idx)` = 0-based `MCNT` mod block definition index).

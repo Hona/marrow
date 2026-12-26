@@ -589,6 +589,16 @@ priv fn mock_dispatch(
             let _ = encode_bool_resp(mut out, in_bytes[4u64] <= GAME_MODE_SPECTATOR && wire.get_u32_le(in_bytes, 0u64) != 999u32)
             mock_finish(lm, 1u64)
         },
+        0x08AAu32 => {
+            let .Some((_dim, cnt)) = decode_set_blocks_hdr(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+            let rem: u64 = in_bytes.len() - SET_BLOCKS_REQ_HDR_WIRE_BYTES
+            let cu: u64 = cnt.to_u64()
+            if cu > rem / SET_BLOCKS_ENTRY_WIRE_BYTES || cu * SET_BLOCKS_ENTRY_WIRE_BYTES != rem {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let _ = encode_u32_resp(mut out, cnt)
+            mock_finish(lm, 4u64)
+        },
 
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -5420,5 +5430,201 @@ test "issue_1025_bmod_player_set_game_mode_wire_and_gates" {
             assert !WorldWrite.player_set_game_mode(42u32, GAME_MODE_ADVENTURE)
         }
         assert mock_call_count(s) == before_no
+    }
+}
+
+priv layer SetBlocksZeroAllocInvoker(cap_per_call: u32): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_WORLD_WRITE || op != OP_WW_SET_BLOCKS {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some((_dim, cnt)) = decode_set_blocks_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let rem: u64 = in_bytes.len() - SET_BLOCKS_REQ_HDR_WIRE_BYTES
+        let cu: u64 = cnt.to_u64()
+        if cu > SET_BLOCKS_CHUNK_MAX || cu > rem / SET_BLOCKS_ENTRY_WIRE_BYTES || cu * SET_BLOCKS_ENTRY_WIRE_BYTES != rem {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let take: u32 = if cnt < cap_per_call { cnt } else { cap_per_call }
+        let _ = encode_u32_resp(mut out, take)
+        4i32
+    }
+}
+
+priv struct SetBlocksCapState {
+    priv remaining: u32
+    priv calls: u32
+    priv fail_on_call: u32
+    priv over_report: u32
+}
+
+priv layer SetBlocksCapInvoker(st: std.sync.Shared<std.sync.Mutex<SetBlocksCapState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_WORLD_WRITE || op != OP_WW_SET_BLOCKS {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some((_dim, cnt)) = decode_set_blocks_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let rem: u64 = in_bytes.len() - SET_BLOCKS_REQ_HDR_WIRE_BYTES
+        let cu: u64 = cnt.to_u64()
+        if cu > SET_BLOCKS_CHUNK_MAX || cu > rem / SET_BLOCKS_ENTRY_WIRE_BYTES || cu * SET_BLOCKS_ENTRY_WIRE_BYTES != rem {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let reply: Option<u32> = std.sync.Shared.with_mutex<SetBlocksCapState, Option<u32>>(st, |mut cs: SetBlocksCapState| -> Option<u32> {
+            cs.calls += 1u32
+            if cs.fail_on_call != 0u32 && cs.calls == cs.fail_on_call {
+                return .None
+            }
+            if cs.over_report != 0u32 {
+                return .Some(cs.over_report)
+            }
+            let take: u32 = if cnt < cs.remaining { cnt } else { cs.remaining }
+            cs.remaining -= take
+            .Some(take)
+        })
+        let .Some(v) = reply else {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _ = encode_u32_resp(mut out, v)
+        4i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_set_blocks_probe(coords400: [i32], states400: [u32]) -> bool {
+    let ok: bool = true
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    let empty_c: [i32; 0] = []
+    let empty_s: [u32; 0] = []
+    let bad_c: [i32; 2] = [1i32, 2i32]
+    let one_s: [u32; 1] = [7u32]
+    provide { marrow.VtableInvoker = SetBlocksZeroAllocInvoker(1000u32) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(granted) } {
+            if WorldWrite.set_blocks(0i32, empty_c, empty_s) != 0u32 { ok = false }
+            if WorldWrite.set_blocks(0i32, bad_c, one_s) != 0u32 { ok = false }
+            if WorldWrite.set_blocks(0i32, coords400[0u64..3u64], states400[0u64..1u64]) != 1u32 { ok = false }
+            if WorldWrite.set_blocks(0i32, coords400, states400) != 400u32 { ok = false }
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(denied) } {
+            if WorldWrite.set_blocks(0i32, coords400, states400) != 0u32 { ok = false }
+        }
+    }
+    provide { marrow.VtableInvoker = SetBlocksZeroAllocInvoker(100u32) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(granted) } {
+            if WorldWrite.set_blocks(0i32, coords400, states400) != 100u32 { ok = false }
+        }
+    }
+    ok
+}
+
+test "issue_1027_bmod_set_blocks_chunking_gates_and_zero_alloc" {
+    let coords: Vec<i32> = Vec.with_capacity<i32>(1800u64)
+    let states: Vec<u32> = Vec.with_capacity<u32>(600u64)
+    for i in 0u64..600u64 {
+        let ii: i32 = i.to_i32()
+        coords.push(ii - 100i32)
+        coords.push(64i32 + (ii % 16i32))
+        coords.push(ii * 2i32)
+        states.push((i + 1u64).to_u32())
+    }
+    let c400: [i32] = coords.view_of()[0u64..1200u64]
+    let s400: [u32] = states.view_of()[0u64..400u64]
+    assert bmod_zero_alloc_set_blocks_probe(c400, s400)
+
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            // 400 blocks split cleanly into 256 + 144 stack-buffered chunks.
+            assert WorldWrite.set_blocks(-1i32, c400, s400) == 400u32
+            assert mock_call_count(s) == 2u64
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCKS)
+            let last: Vec<u8> = mock_last_req(s)
+            assert last.len() == SET_BLOCKS_REQ_HDR_WIRE_BYTES + 144u64 * SET_BLOCKS_ENTRY_WIRE_BYTES
+            assert decode_set_blocks_hdr(last.view_of()) == .Some((-1i32, 144u32))
+            assert decode_set_blocks_entry(last.view_of(), 8u64) == .Some((156i32, 64i32, 512i32, 257u32))
+            let tail_off: u64 = 8u64 + 143u64 * 16u64
+            assert decode_set_blocks_entry(last.view_of(), tail_off) == .Some((299i32, 79i32, 798i32, 400u32))
+
+            // Empty and mismatched lengths fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            let ec: [i32; 0] = []
+            let es: [u32; 0] = []
+            assert WorldWrite.set_blocks(0i32, ec, es) == 0u32
+            assert WorldWrite.set_blocks(0i32, c400[0u64..2u64], s400[0u64..1u64]) == 0u32
+            assert WorldWrite.set_blocks(0i32, c400[0u64..4u64], s400[0u64..1u64]) == 0u32
+            assert WorldWrite.set_blocks(0i32, c400[0u64..3u64], s400[0u64..2u64]) == 0u32
+            assert WorldWrite.set_blocks(0i32, c400[0u64..6u64], s400[0u64..1u64]) == 0u32
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert WorldWrite.set_blocks(0i32, c400[0u64..3u64], s400[0u64..1u64]) == 0u32
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert WorldWrite.set_blocks(0i32, c400[0u64..3u64], s400[0u64..1u64]) == 0u32
+        }
+        assert mock_call_count(s) == before_no
+    }
+
+    // Partial-prefix stop, error on second chunk, and defensive clamp on over-report.
+    let cap_s = std.sync.Shared.new_mutex<SetBlocksCapState>(SetBlocksCapState {
+        remaining: 100u32,
+        calls: 0u32,
+        fail_on_call: 0u32,
+        over_report: 0u32,
+    })
+    defer std.sync.Shared.release_mutex(move cap_s)
+    provide { marrow.VtableInvoker = SetBlocksCapInvoker(cap_s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.set_blocks(0i32, c400, s400) == 100u32
+            assert std.sync.Shared.with_mutex<SetBlocksCapState, u32>(cap_s, |mut cs: SetBlocksCapState| -> u32 {
+                let c: u32 = cs.calls
+                cs.remaining = 300u32
+                cs.calls = 0u32
+                c
+            }) == 1u32
+
+            assert WorldWrite.set_blocks(0i32, coords.view_of(), states.view_of()) == 300u32
+            assert std.sync.Shared.with_mutex<SetBlocksCapState, u32>(cap_s, |mut cs: SetBlocksCapState| -> u32 {
+                let c: u32 = cs.calls
+                cs.remaining = 0u32
+                cs.calls = 0u32
+                c
+            }) == 2u32
+
+            assert WorldWrite.set_blocks(0i32, c400, s400) == 0u32
+            assert std.sync.Shared.with_mutex<SetBlocksCapState, u32>(cap_s, |mut cs: SetBlocksCapState| -> u32 {
+                let c: u32 = cs.calls
+                cs.remaining = 1000u32
+                cs.calls = 0u32
+                cs.fail_on_call = 2u32
+                c
+            }) == 1u32
+
+            assert WorldWrite.set_blocks(0i32, coords.view_of(), states.view_of()) == 256u32
+            assert std.sync.Shared.with_mutex<SetBlocksCapState, u32>(cap_s, |mut cs: SetBlocksCapState| -> u32 {
+                let c: u32 = cs.calls
+                cs.calls = 0u32
+                cs.fail_on_call = 0u32
+                cs.over_report = 999u32
+                c
+            }) == 2u32
+
+            assert WorldWrite.set_blocks(0i32, c400[0u64..9u64], s400[0u64..3u64]) == 3u32
+        }
     }
 }

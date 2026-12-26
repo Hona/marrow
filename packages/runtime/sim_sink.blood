@@ -683,6 +683,28 @@ pub fn rt_sim_sink_has_space(opcode: u16) -> bool {
     sim_sink_is_coalesced_opcode(opcode) || sim_sink_is_cosmetic_opcode(opcode)
 }
 
+/// Returns `true` when `SimCmdSink` at `h` can accept one `CMD_SET_BLOCK` at `(dim, x, y, z)`
+/// in `mode` (`SIM_CMD_COALESCE` or `SIM_CMD_FORECAST`) without mutating sink state.
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_can_put_block(h: u64, mode: u8, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if h == 0u64 {
+        return false
+    }
+    if mode == SIM_CMD_FORECAST {
+        return true
+    }
+    if mode != SIM_CMD_COALESCE {
+        return false
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let live_len: u64 = std.u64.saturating_sub(sl[0u64].blocks.len(), sl[0u64].block_cursor)
+    let ok: bool = live_len < SIM_SET_BLOCK_MAX_ENTRIES
+        || sl[0u64].block_idx.contains(SimBlockKey { dim, x, y, z })
+    rt_box_put<SimCmdSink>(h, move bx)
+    ok
+}
+
 priv fn sim_sink_put_block(mut s: SimCmdSink, key: SimBlockKey, state_id: u32) -> bool {
     if s.block_idx.lookup(key) is .Some(idx) {
         if s.blocks[idx].state_id != state_id {

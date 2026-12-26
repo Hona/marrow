@@ -1319,6 +1319,8 @@ pub const OP_WW_SET_BIOME: u32 = 0x08A7u32
 pub const OP_WW_CHUNK_TICKET: u32 = 0x08A8u32
 /// Generated SDK vtable opcode for `OP_WW_PLAYER_SET_GAME_MODE`.
 pub const OP_WW_PLAYER_SET_GAME_MODE: u32 = 0x08A9u32
+/// Generated SDK vtable opcode for `OP_WW_SET_BLOCKS`.
+pub const OP_WW_SET_BLOCKS: u32 = 0x08AAu32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1475,17 +1477,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 732u32
+pub const SDK_OP_COUNT: u32 = 733u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xAFA0AF54B0A3FEB9u64
+pub const SDK_SCHEMA_HASH: u64 = 0x02D515E260EC9DB3u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,27,4,22,6,133,87,169,169,6,18,15,9,7,5,6,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,27,4,22,6,133,87,169,170,6,18,15,9,7,5,6,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x02D515E260EC9DB3u64 => true,
         0xAFA0AF54B0A3FEB9u64 => true,
         0x6C7BB546975F9E1Au64 => true,
         0x4318E46E5D79D369u64 => true,
@@ -1631,7 +1634,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         5u32 => 133u32,
         6u32 => 87u32,
         7u32 => 169u32,
-        8u32 => 169u32,
+        8u32 => 170u32,
         9u32 => 6u32,
         10u32 => 18u32,
         11u32 => 15u32,

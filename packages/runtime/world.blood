@@ -893,6 +893,218 @@ priv fn rtw_set_block(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state
     }
 }
 
+// Pushes one CMD_SET_BLOCK in SIM_CMD_LIVE without bumping DROPPED or emitting diagnostics when
+// the ring is unbound, invalid, or out of room (including the shared RT_BLOCK_WRITES_MAX_BYTES cap).
+@budget(max_heap_allocs: 0)
+priv fn rt_try_push_set_block_live(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        if rt_block_write_room(b) < RT_SET_BLOCK_BYTES {
+            return false
+        }
+        let ring: u64 = b.ring_routes.server_cmd
+        if !dual_ring_cmd_has_space(ring, 20u64, 0u64) {
+            return false
+        }
+        let payload: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut payload, 0u64, dim)
+        wire.put_i32_le(mut payload, 4u64, x)
+        wire.put_i32_le(mut payload, 8u64, y)
+        wire.put_i32_le(mut payload, 12u64, z)
+        wire.put_u32_le(mut payload, 16u64, state_id)
+        return dual_ring_cmd_push(ring, wire.CMD_SET_BLOCK, 0u16, payload)
+    }
+    let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+    if ring == 0u64 || !legacy_cmd_has_space(ring, 16u64) {
+        return false
+    }
+    let payload: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut payload, 0u64, x)
+    wire.put_i32_le(mut payload, 4u64, y)
+    wire.put_i32_le(mut payload, 8u64, z)
+    wire.put_u32_le(mut payload, 12u64, state_id)
+    legacy_cmd_push(ring, wire.CMD_SET_BLOCK, 0u16, payload)
+}
+
+// Attempts one atomic block write for WorldWrite.set_blocks. Returns false without mutating
+// world_mirror, b.sim, lost_blocks, or ring drop counters when the write cannot be queued.
+priv fn rtw_try_set_block_one(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> bool needs { sys.SysC } {
+    if rt_in_feature_place(b) {
+        return rtw_feature_set_block(b, dim, x, y, z, state_id)
+    }
+    let live: bool = rt_bridge_uses_live_world(b)
+    let has_ring: bool = rt_bridge_has_cmd_ring(b)
+    let mode: u8 = b.sim_cmd_mode
+    if mode == SIM_CMD_LIVE {
+        if live || has_ring {
+            if !rt_try_push_set_block_live(b, dim, x, y, z, state_id) {
+                return false
+            }
+        }
+        if live {
+            world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
+            let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, x, y, z, state_id)
+        } else {
+            let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
+            b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(x, y, z), state_id)
+        }
+        return true
+    }
+    if live && mode == SIM_CMD_COALESCE && !rt_bridge_has_server_cmd_ring(b) {
+        return false
+    }
+    let use_sink: bool = live || has_ring
+    if use_sink {
+        let sink_dim: i32 = if b.ring_routes.is_dual { dim } else { 0i32 }
+        if !rt_sim_sink_can_put_block(b.sim_sink_handle, mode, sink_dim, x, y, z) {
+            return false
+        }
+    }
+    if live {
+        let old_state: u32 = world_mirror.get_block(b.world_mirror.chunks, dim, x, y, z)
+        world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
+        let ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, x, y, z, state_id)
+        if ok {
+            rt_sim_sink_record_block_before(b.sim_sink_handle, mode, dim, x, y, z, old_state, state_id)
+        }
+    } else {
+        let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
+        b.sim.dims[idx].blocks.insert(marrow.pack_block_pos(x, y, z), state_id)
+    }
+    if use_sink {
+        if b.ring_routes.is_dual {
+            let payload: [u8; 20] = [0u8; 20]
+            wire.put_i32_le(mut payload, 0u64, dim)
+            wire.put_i32_le(mut payload, 4u64, x)
+            wire.put_i32_le(mut payload, 8u64, y)
+            wire.put_i32_le(mut payload, 12u64, z)
+            wire.put_u32_le(mut payload, 16u64, state_id)
+            return rt_bridge_cmd_push(b, wire.CMD_SET_BLOCK, 0u16, payload)
+        }
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut payload, 0u64, x)
+        wire.put_i32_le(mut payload, 4u64, y)
+        wire.put_i32_le(mut payload, 8u64, z)
+        wire.put_u32_le(mut payload, 12u64, state_id)
+        return rt_bridge_cmd_push(b, wire.CMD_SET_BLOCK, 0u16, payload)
+    }
+    true
+}
+
+priv fn rtw_set_blocks(mut b: HostBridge, dim: i32, coords: [i32], states: [u32]) -> u32 needs { sys.SysC } {
+    let .Some(total) = marrow.set_blocks_count(coords.len(), states.len()) else {
+        return 0u32
+    }
+    if total == 0u64 {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) && (!b.is_server_hook || b.mod_cfg.remote_session) {
+        return 0u32
+    }
+    let cap: u64 = if rt_in_feature_place(b) { FEATURE_FILL_BOX_MAX } else { 0xFFFF_FFFFu64 }
+    let limit: u64 = std.num.min<u64>(total, cap)
+    let i: u64 = 0u64
+    while i < limit {
+        let base: u64 = i * 3u64
+        if !rtw_try_set_block_one(mut b, dim, coords[base], coords[base + 1u64], coords[base + 2u64], states[i]) {
+            break
+        }
+        i += 1u64
+    }
+    i.to_u32()
+}
+
+/// Raw-pointer dispatcher for `OP_WW_SET_BLOCKS`, streaming entries through a 1 KiB stack buffer
+/// before the generic `in_len > 256` heap spill.
+pub fn rt_dispatch_ww_set_blocks_raw(
+    bh: u64,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 || in_ptr == 0u64 || in_len > SVC_MAX_IN_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let il: u64 = in_len.to_u64()
+    if il < marrow.SET_BLOCKS_REQ_HDR_WIRE_BYTES || in_ptr > std.u64.MAX - il {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    let .Some((dim, count_u32)) = marrow.decode_set_blocks_hdr(hdr) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let count: u64 = count_u32.to_u64()
+    let rem_bytes: u64 = il - marrow.SET_BLOCKS_REQ_HDR_WIRE_BYTES
+    if count > rem_bytes / marrow.SET_BLOCKS_ENTRY_WIRE_BYTES
+        || count * marrow.SET_BLOCKS_ENTRY_WIRE_BYTES != rem_bytes
+    {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if count == 0u64 {
+        return svc_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    let limit: u64 = if rt_in_feature_place(b_sl[0u64]) {
+        std.num.min<u64>(count, FEATURE_FILL_BOX_MAX)
+    } else {
+        count
+    }
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let entries_base: u64 = in_ptr + marrow.SET_BLOCKS_REQ_HDR_WIRE_BYTES
+    let taken: u64 = 0u64
+    while taken < limit {
+        let batch_n: u64 = std.num.min<u64>(limit - taken, 64u64)
+        let batch_bytes: u64 = batch_n * marrow.SET_BLOCKS_ENTRY_WIRE_BYTES
+        let src_addr: u64 = entries_base + taken * marrow.SET_BLOCKS_ENTRY_WIRE_BYTES
+        sys.SysC.msys_mem_copy(src_addr, mut scratch[0u64..batch_bytes])
+        let j: u64 = 0u64
+        let stopped: bool = false
+        while j < batch_n {
+            let off: u64 = j * marrow.SET_BLOCKS_ENTRY_WIRE_BYTES
+            let x: i32 = wire.get_i32_le(scratch, off)
+            let y: i32 = wire.get_i32_le(scratch, off + 4u64)
+            let z: i32 = wire.get_i32_le(scratch, off + 8u64)
+            let state_id: u32 = wire.get_u32_le(scratch, off + 12u64)
+            if !rtw_try_set_block_one(mut b_sl[0u64], dim, x, y, z, state_id) {
+                stopped = true
+                break
+            }
+            taken += 1u64
+            j += 1u64
+        }
+        if stopped {
+            break
+        }
+    }
+    svc_reply_u32(out_ptr, out_cap, taken.to_u32())
+}
+
 priv fn rtw_fill_box(
     mut b: HostBridge,
     dim: i32,
@@ -7486,6 +7698,15 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx57)
         let b_sl57: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx57)
         rtw_set_block(mut b_sl57[0u64], dim, x, y, z, state_id)
+    }
+    fn set_blocks(dim: i32, coords: [i32], states: [u32]) -> u32 {
+        if h == 0u64 {
+            return 0u32
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_blocks(mut b_sl[0u64], dim, coords, states)
     }
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
         let b_bx58: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

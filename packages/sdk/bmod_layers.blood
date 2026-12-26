@@ -9185,6 +9185,33 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         bmod_call_void(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK, req)
     }
+    fn set_blocks(dim: i32, coords: [i32], states: [u32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return 0u32
+        }
+        let .Some(total) = set_blocks_count(coords.len(), states.len()) else {
+            return 0u32
+        }
+        if total == 0u64 {
+            return 0u32
+        }
+        let limit: u64 = std.num.min<u64>(total, 0xFFFF_FFFFu64)
+        let req: [u8; 4104] = [0u8; 4104]
+        let taken: u64 = 0u64
+        while taken < limit {
+            let n: u64 = std.num.min<u64>(limit - taken, SET_BLOCKS_CHUNK_MAX)
+            let .Some(wire_len) = encode_set_blocks_chunk(mut req, dim, coords, states, taken, n) else {
+                break
+            }
+            let got: u64 = bmod_call_u32(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCKS, req[0u64..wire_len]).to_u64()
+            let accepted: u64 = if got > n { n } else { got }
+            taken += accepted
+            if accepted < n {
+                break
+            }
+        }
+        taken.to_u32()
+    }
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
             return
