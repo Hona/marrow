@@ -172,3 +172,111 @@ test "player_ops SimHost vitals, gamerules, tools, stats, messages, ender chest,
     assert sim_advancement_grants(s).len() == 1u64
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "issue_1025_sim_player_set_game_mode" {
+    let s = sim_new()
+    let pid: u32 = 7u32
+    let pid_bare: u32 = 8u32
+    let _ = sim_add_player(s, pid, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let _ = sim_add_player(s, pid_bare, 0i32, Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 })
+    let v0: PlayerVitals = player_vitals_empty()
+    v0.health = 18.0f32
+    v0.max_health = 20.0f32
+    v0.food = 20u32
+    v0.saturation = 5.0f32
+    v0.game_mode = GAME_MODE_SURVIVAL
+    v0.flags = PLAYER_FLAG_ON_GROUND | PLAYER_FLAG_USING_ITEM
+    v0.vehicle = ai.EntityId { bits: (1u64 << 32u64) | 99u64 }
+    sim_set_player_vitals(s, pid, .Some(v0))
+
+    let vl: PlayerVitals = player_vitals_empty()
+    vl.health = 20.0f32
+    vl.max_health = 20.0f32
+    vl.game_mode = GAME_MODE_SURVIVAL
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(vl))
+
+    provide { SimHost(s) } {
+        // Idempotent when already in mode: preserves existing flags and vehicle.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_SURVIVAL)
+        let .Some(vs0) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vs0.game_mode == GAME_MODE_SURVIVAL
+        assert (vs0.flags & PLAYER_FLAG_USING_ITEM) != 0u32
+        assert vs0.vehicle.bits == ((1u64 << 32u64) | 99u64)
+
+        // Survival -> Adventure in same tick.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_ADVENTURE)
+        let .Some(va) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert va.game_mode == GAME_MODE_ADVENTURE
+        assert va.health == 18.0f32
+        assert (va.flags & (PLAYER_FLAG_INVULNERABLE | PLAYER_FLAG_FLYING)) == 0u32
+
+        // Adventure -> Spectator sets invulnerable + flying, stops riding and using item.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_SPECTATOR)
+        let .Some(vsp) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vsp.game_mode == GAME_MODE_SPECTATOR
+        assert (vsp.flags & PLAYER_FLAG_INVULNERABLE) != 0u32
+        assert (vsp.flags & PLAYER_FLAG_FLYING) != 0u32
+        assert (vsp.flags & PLAYER_FLAG_USING_ITEM) == 0u32
+        assert ai.EntityId.is_null(vsp.vehicle)
+        assert WorldRead.player_can_eat(pid, false)
+
+        // Spectator -> Creative while on ground keeps invulnerable and clears flying.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_CREATIVE)
+        let .Some(vc) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vc.game_mode == GAME_MODE_CREATIVE
+        assert (vc.flags & PLAYER_FLAG_INVULNERABLE) != 0u32
+        assert (vc.flags & PLAYER_FLAG_FLYING) == 0u32
+
+        // Creative -> Survival clears invulnerable and flying; exhaustion applies again.
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_SURVIVAL)
+        let .Some(vs1) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vs1.game_mode == GAME_MODE_SURVIVAL
+        assert (vs1.flags & (PLAYER_FLAG_INVULNERABLE | PLAYER_FLAG_FLYING)) == 0u32
+        assert !WorldRead.player_can_eat(pid, false)
+
+        // Known player without pre-seeded vitals initializes vitals with the new mode.
+        assert WorldWrite.player_set_game_mode(pid_bare, GAME_MODE_ADVENTURE)
+        let .Some(vb) = WorldRead.player_vitals(pid_bare) else { assert false; return }
+        assert vb.game_mode == GAME_MODE_ADVENTURE
+
+        // LOCAL_PLAYER_ID backed by local_player_vitals updates in place.
+        assert WorldWrite.player_set_game_mode(LOCAL_PLAYER_ID, GAME_MODE_CREATIVE)
+        let .Some(vl1) = WorldRead.player_vitals(LOCAL_PLAYER_ID) else { assert false; return }
+        assert vl1.game_mode == GAME_MODE_CREATIVE
+
+        // Invalid modes and unknown players return false without mutating vitals.
+        for bad in [4u8, 5u8, 127u8, 254u8, GAME_MODE_UNKNOWN] {
+            assert !WorldWrite.player_set_game_mode(pid, bad)
+        }
+        assert !WorldWrite.player_set_game_mode(999u32, GAME_MODE_ADVENTURE)
+        let .Some(vs2) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vs2.game_mode == GAME_MODE_SURVIVAL
+    }
+
+    // Client-only host_caps_mask (no SVC_BIT_WORLD_WRITE) rejects player_set_game_mode.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.player_set_game_mode(pid, GAME_MODE_ADVENTURE)
+        let .Some(vs3) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vs3.game_mode == GAME_MODE_SURVIVAL
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+
+    // Airborne Spectator -> Creative preserves flying.
+    let vair: PlayerVitals = player_vitals_empty()
+    vair.game_mode = GAME_MODE_SPECTATOR
+    vair.flags = PLAYER_FLAG_INVULNERABLE | PLAYER_FLAG_FLYING
+    sim_set_player_vitals(s, pid, .Some(vair))
+    provide { SimHost(s) } {
+        assert WorldWrite.player_set_game_mode(pid, GAME_MODE_CREATIVE)
+        let .Some(vca) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vca.game_mode == GAME_MODE_CREATIVE
+        assert (vca.flags & PLAYER_FLAG_FLYING) != 0u32
+    }
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

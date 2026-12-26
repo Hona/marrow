@@ -73,6 +73,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.item.component.TooltipDisplay;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -1405,6 +1406,8 @@ public final class Mc264PlayerOps {
                 syncEnderChestSlots(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_PLAYER_OPEN_MENU ->
                 syncPlayerOpenMenu(srv, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE ->
+                syncPlayerSetGameMode(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
                  PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,
@@ -1438,6 +1441,69 @@ public final class Mc264PlayerOps {
                 Mc264WorldOps.handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             default -> -1;
         };
+    }
+
+    /** Maps a {@code GAME_MODE_*} wire code ({@code 0..3}) to {@link GameType}, or {@code null} if invalid. */
+    static GameType gameTypeForCode(int mode) {
+        return switch (mode) {
+            case PlayerInvSync.GAME_MODE_SURVIVAL -> GameType.SURVIVAL;
+            case PlayerInvSync.GAME_MODE_CREATIVE -> GameType.CREATIVE;
+            case PlayerInvSync.GAME_MODE_ADVENTURE -> GameType.ADVENTURE;
+            case PlayerInvSync.GAME_MODE_SPECTATOR -> GameType.SPECTATOR;
+            default -> null;
+        };
+    }
+
+    /**
+     * Applies {@code target} to a live, connected {@link ServerPlayer}. Returns {@code true}
+     * idempotently when the player is already in {@code target} without sending duplicate packets,
+     * and {@code false} for null, removed, synthetic, or disconnected players.
+     */
+    static boolean applyPlayerSetGameMode(ServerPlayer sp, GameType target) {
+        if (sp == null || target == null || sp.isRemoved() || sp.gameMode == null
+            || sp.connection == null || Mc264FakePlayer.isSyntheticPlayer(sp)) {
+            return false;
+        }
+        if (sp.gameMode.getGameModeForPlayer() == target) {
+            return true;
+        }
+        return sp.setGameMode(target);
+    }
+
+    /** Synchronous server-thread handler for {@link PlayerOpsCodec#SYNC_OP_PLAYER_SET_GAME_MODE}. */
+    static int syncPlayerSetGameMode(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.PLAYER_SET_GAME_MODE_REQ_BYTES || in.length < inLen
+            || out == null || outCap < PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES
+            || out.length < PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null
+            || adapter.isServerStoppingOrStopped() || Mc264StagedChunkGen.isInChunkGen(adapter)) {
+            out[0] = 0;
+            return PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        int rawMode = in[4] & 0xFF;
+        GameType target = gameTypeForCode(rawMode);
+        if (target == null || srv.getPlayerList() == null) {
+            out[0] = 0;
+            return PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES;
+        }
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        GameType before = (sp != null && sp.gameMode != null) ? sp.gameMode.getGameModeForPlayer() : null;
+        boolean ok = applyPlayerSetGameMode(sp, target);
+        if (ok && before != target) {
+            adapter.publishServerPlayerVitals(sp);
+        }
+        out[0] = (byte) (ok ? 1 : 0);
+        return PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES;
     }
 
     private int syncDamagePlayerItem(

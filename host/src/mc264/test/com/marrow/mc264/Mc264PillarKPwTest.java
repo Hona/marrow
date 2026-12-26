@@ -293,6 +293,8 @@ public final class Mc264PillarKPwTest {
                             seen.add(tc.type().asInternalName());
                         } else if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
                             seen.add(inv.name().stringValue());
+                        } else if (el instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                            seen.add(fi.name().stringValue());
                         }
                     }
                 });
@@ -308,11 +310,97 @@ public final class Mc264PillarKPwTest {
         }
     }
 
+    private static void testPlayerSetGameMode() {
+        check(PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE == 33, "SYNC_OP_PLAYER_SET_GAME_MODE == 33");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE), "in player sync op range");
+        // GameType.<clinit> touches Component.translatable -> ExtraCodecs -> StringEscapeUtils (runtime CP).
+        if (Mc264PillarKPwTest.class.getClassLoader().getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null) {
+            check(Mc264PlayerOps.gameTypeForCode(0) == net.minecraft.world.level.GameType.SURVIVAL, "mode 0 -> SURVIVAL");
+            check(Mc264PlayerOps.gameTypeForCode(1) == net.minecraft.world.level.GameType.CREATIVE, "mode 1 -> CREATIVE");
+            check(Mc264PlayerOps.gameTypeForCode(2) == net.minecraft.world.level.GameType.ADVENTURE, "mode 2 -> ADVENTURE");
+            check(Mc264PlayerOps.gameTypeForCode(3) == net.minecraft.world.level.GameType.SPECTATOR, "mode 3 -> SPECTATOR");
+            check(net.minecraft.world.level.GameType.SURVIVAL.getId() == 0, "SURVIVAL id 0");
+            check(net.minecraft.world.level.GameType.CREATIVE.getId() == 1, "CREATIVE id 1");
+            check(net.minecraft.world.level.GameType.ADVENTURE.getId() == 2, "ADVENTURE id 2");
+            check(net.minecraft.world.level.GameType.SPECTATOR.getId() == 3, "SPECTATOR id 3");
+            check(!Mc264PlayerOps.applyPlayerSetGameMode(null, net.minecraft.world.level.GameType.ADVENTURE),
+                "applyPlayerSetGameMode rejects null player");
+        }
+        for (int bad : new int[] { Integer.MIN_VALUE, -1, 4, 5, 127, 255, Integer.MAX_VALUE }) {
+            check(Mc264PlayerOps.gameTypeForCode(bad) == null, "invalid mode rejected: " + bad);
+        }
+
+        byte[] req = new byte[PlayerOpsCodec.PLAYER_SET_GAME_MODE_REQ_BYTES];
+        PlayerOpsCodec.putLe32(req, 0, 42);
+        req[4] = 2;
+        byte[] out = new byte[4];
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, null, 5, out, 1) == -1, "null in rejected");
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, req, 4, out, 1) == -1, "short inLen rejected");
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, new byte[6], 6, out, 1) == -1, "long inLen rejected");
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, new byte[4], 5, out, 1) == -1, "short backing in rejected");
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, req, 5, null, 1) == -1, "null out rejected");
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, req, 5, out, 0) == -1, "zero outCap rejected");
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, req, 5, new byte[0], 1) == -1, "empty out rejected");
+
+        out[0] = 9;
+        check(Mc264PlayerOps.syncPlayerSetGameMode(null, null, req, 5, out, 1) == 1, "null server returns 1B");
+        check(out[0] == 0, "null server returns false");
+
+        Mc264PlayerOps ops = new Mc264PlayerOps(null);
+        check(ops.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE, req, 5, out, 1) == -1,
+            "handleSyncCall rejects null server");
+
+        check(!Mc264PlayerOps.applyPlayerSetGameMode(null, null),
+            "applyPlayerSetGameMode rejects null player and mode");
+
+        // Bytecode contract against Mc264PlayerOps and real Minecraft 26.4.1 ServerPlayer.
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "handleSyncCall",
+            "isSameThread", "syncPlayerSetGameMode"),
+            "handleSyncCall routes SYNC_OP_PLAYER_SET_GAME_MODE on server thread");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "syncPlayerSetGameMode",
+            "isSameThread", "isServerStoppingOrStopped", "isInChunkGen",
+            "gameTypeForCode", "applyPlayerSetGameMode", "publishServerPlayerVitals"),
+            "syncPlayerSetGameMode enforces thread, stop, chunkgen guards and republishes vitals");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "gameTypeForCode",
+            "SURVIVAL", "CREATIVE", "ADVENTURE", "SPECTATOR"),
+            "gameTypeForCode maps all four GameType constants");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "applyPlayerSetGameMode",
+            "isRemoved", "connection", "isSyntheticPlayer", "getGameModeForPlayer", "setGameMode"),
+            "applyPlayerSetGameMode checks removed/synthetic/current mode and calls ServerPlayer.setGameMode");
+        check(hasMethod("net/minecraft/server/level/ServerPlayer.class", "setGameMode",
+            "(Lnet/minecraft/world/level/GameType;)Z"),
+            "26.4.1 ServerPlayer.setGameMode(GameType)Z present");
+        check(hasMethod("net/minecraft/server/level/ServerPlayerGameMode.class", "getGameModeForPlayer",
+            "()Lnet/minecraft/world/level/GameType;"),
+            "26.4.1 ServerPlayerGameMode.getGameModeForPlayer()GameType present");
+        check(methodReferences("com/marrow/mc264/Mc264Adapter.class", "publishServerPlayerVitals",
+            "isSyntheticPlayer", "isEntityMirrorActive", "publishPlayerVitals"),
+            "publishServerPlayerVitals guards synthetic/mirror-active and delegates to publishPlayerVitals");
+    }
+
+    private static boolean hasMethod(String resource, String methodName, String descriptor) {
+        try (java.io.InputStream in = Mc264PillarKPwTest.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                return false;
+            }
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (mm.methodName().equalsString(methodName) && mm.methodType().equalsString(descriptor)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (java.io.IOException e) {
+            throw new AssertionError("Failed reading " + resource, e);
+        }
+    }
+
     public static void main(String[] args) {
         testPlayerTeamCodecAndFormatting();
         testCameraMatricesAndEffects();
         testMouseKeybindAndVisualFlags();
         testPlayerOpenMenuTracker();
+        testPlayerSetGameMode();
         System.out.println("[Mc264PillarKPwTest] PASS (" + checks + " checks)");
     }
 }

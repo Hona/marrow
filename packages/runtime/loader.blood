@@ -8956,7 +8956,9 @@ priv fn svc_dispatch_world_write(
         let ok: bool = rtw_entity_set_velocity(mut b_sl[0u64], entity, vx, vy, vz)
         rt_box_put<HostBridge>(bh, move b_bx)
         svc_reply_bool(out_ptr, out_cap, ok)
-    } else if op >= marrow.OP_WW_PLAYER_ADD_EXHAUSTION && op <= marrow.OP_WW_GRANT_ADVANCEMENT {
+    } else if (op >= marrow.OP_WW_PLAYER_ADD_EXHAUSTION && op <= marrow.OP_WW_GRANT_ADVANCEMENT)
+        || op == marrow.OP_WW_PLAYER_SET_GAME_MODE
+    {
         svc_ww_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_COMPONENT_MERGE || op == marrow.OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT {
         svc_ww_item_comp(bh, op, in_bytes, out_ptr, out_cap)

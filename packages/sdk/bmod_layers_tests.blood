@@ -583,6 +583,11 @@ priv fn mock_dispatch(
             let _ = encode_bool_resp(mut out, chunk_ticket_args_valid(v.1, v.2, v.3, v.4))
             mock_finish(lm, 1u64)
         },
+        0x08A9u32 => {
+            if in_bytes.len() != 5u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let _ = encode_bool_resp(mut out, in_bytes[4u64] <= GAME_MODE_SPECTATOR && wire.get_u32_le(in_bytes, 0u64) != 999u32)
+            mock_finish(lm, 1u64)
+        },
 
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -5369,6 +5374,46 @@ test "issue_1006_bmod_chunk_ticket_wire_gates_and_zero_alloc" {
         }
         provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
             assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 10u32)
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1025_bmod_player_set_game_mode_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            for mode in [GAME_MODE_SURVIVAL, GAME_MODE_CREATIVE, GAME_MODE_ADVENTURE, GAME_MODE_SPECTATOR] {
+                assert WorldWrite.player_set_game_mode(42u32, mode)
+                let req: Vec<u8> = mock_last_req(s)
+                assert req.len() == 5u64
+                assert wire.get_u32_le(req.view_of(), 0u64) == 42u32
+                assert req[4u64] == mode
+            }
+            assert !WorldWrite.player_set_game_mode(999u32, GAME_MODE_ADVENTURE)
+
+            // Invalid modes fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert !WorldWrite.player_set_game_mode(42u32, 4u8)
+            assert !WorldWrite.player_set_game_mode(42u32, 127u8)
+            assert !WorldWrite.player_set_game_mode(42u32, GAME_MODE_UNKNOWN)
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.player_set_game_mode(42u32, GAME_MODE_ADVENTURE)
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.player_set_game_mode(42u32, GAME_MODE_ADVENTURE)
         }
         assert mock_call_count(s) == before_no
     }

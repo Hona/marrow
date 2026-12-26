@@ -362,10 +362,24 @@ public final class PlayerOpsTest {
             makeSyncSpawnReq(16, 1L, 1.0, 2.0, Double.NEGATIVE_INFINITY), 56), "reject -Inf z");
     }
 
+    private static void testPlayerSetGameModeSyncCodec() {
+        checkEq(33, PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE, "SYNC_OP_PLAYER_SET_GAME_MODE == 33");
+        checkEq(5, PlayerOpsCodec.PLAYER_SET_GAME_MODE_REQ_BYTES, "set game mode req == 5");
+        checkEq(1, PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES, "set game mode resp == 1");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE), "in player sync op range");
+        for (int m = PlayerInvSync.GAME_MODE_SURVIVAL; m <= PlayerInvSync.GAME_MODE_SPECTATOR; m++) {
+            check(PlayerOpsCodec.isValidGameMode(m), "valid game mode " + m);
+        }
+        for (int bad : new int[] { Integer.MIN_VALUE, -1, 4, 5, 127, 255, Integer.MAX_VALUE }) {
+            check(!PlayerOpsCodec.isValidGameMode(bad), "invalid game mode " + bad);
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
         testSpawnEntityNbtSyncCodec();
+        testPlayerSetGameModeSyncCodec();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");
