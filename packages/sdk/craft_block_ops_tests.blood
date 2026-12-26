@@ -246,3 +246,51 @@ test "BlockMiningOverride.min_tool_tier matches BlockDef TOOL_TIER_* (0..=5) and
     let .Some(kept) = sim_get_block_mining(s, 0x9390u64) else { assert false; return }
     assert kept.min_tool_tier == TOOL_TIER_NETHERITE && kept.value == 4.0f32
 }
+
+test "CRAFT_KIND_BREWING SimHost captures reagent remainder, explicit clear, and empty default" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let bottle: StackHandle = cb_stack(0x101u64, 1i64, 0u32)
+    let xp_bottle: StackHandle = cb_stack(0x102u64, 1i64, 0u32)
+    let book_20: StackHandle = cb_stack(0x200u64, 1i64, 20u32)
+    let book_10: StackHandle = cb_stack(0x200u64, 1i64, 10u32)
+
+    let ctx: EventContext = event_context_empty()
+    ctx.flags = CRAFT_KIND_BREWING
+    ctx.block_hash = 0xBBE0u64
+    sim_set_event_context(s, ctx)
+
+    // 1. Updated reagent remainder preserves meta_id in remainders[1]; length 1 is rejected.
+    let s1: Vec<StackHandle> = Vec.new<StackHandle>()
+    s1.push(bottle); s1.push(book_20)
+    sim_set_craft_input(s, .Some(CraftInput { recipe_hash: 0xBBE0u64, width: 2u8, height: 1u8, slots: move s1 }))
+    provide { SimHost(s) } {
+        assert Core.event_context().flags == CRAFT_KIND_BREWING
+        assert !WorldWrite.set_craft_output(xp_bottle, [book_10])
+        assert WorldWrite.set_craft_output(xp_bottle, [stack_handle_empty(), book_10])
+    }
+    let .Some(o1) = sim_take_craft_output(s) else { assert false; return }
+    assert o1.result == xp_bottle && o1.remainders.len() == 2u64
+    assert o1.remainders[0u64].key.bits == 0u64 && o1.remainders[1u64] == book_10
+
+    // 2. Explicit empty reagent remainder stays distinct from empty slice (len == 2 vs 0).
+    let s2: Vec<StackHandle> = Vec.new<StackHandle>()
+    s2.push(bottle); s2.push(book_10)
+    sim_set_craft_input(s, .Some(CraftInput { recipe_hash: 0xBBE0u64, width: 2u8, height: 1u8, slots: move s2 }))
+    provide { SimHost(s) } {
+        assert WorldWrite.set_craft_output(xp_bottle, [stack_handle_empty(), stack_handle_empty()])
+    }
+    let .Some(o2) = sim_take_craft_output(s) else { assert false; return }
+    assert o2.result == xp_bottle && o2.remainders.len() == 2u64
+    assert o2.remainders[1u64].key.bits == 0u64 && o2.remainders[1u64].amount == 0i64
+
+    // 3. Empty slice keeps vanilla default reagent consumption.
+    let s3: Vec<StackHandle> = Vec.new<StackHandle>()
+    s3.push(bottle); s3.push(book_20)
+    sim_set_craft_input(s, .Some(CraftInput { recipe_hash: 0xBBE0u64, width: 2u8, height: 1u8, slots: move s3 }))
+    provide { SimHost(s) } {
+        assert WorldWrite.set_craft_output(xp_bottle, [])
+    }
+    let .Some(o3) = sim_take_craft_output(s) else { assert false; return }
+    assert o3.result == xp_bottle && o3.remainders.len() == 0u64
+}

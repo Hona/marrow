@@ -12,6 +12,10 @@ pub const EFFECT_FREEZING: u16 = 41u16
 /// `Core.event_context().flags` during `.CraftEval`: standard `marrow:custom_crafting` grid.
 pub const CRAFT_KIND_CRAFTING: u32 = 0u32
 /// `Core.event_context().flags` during `.CraftEval`: `marrow:custom_brewing` (`width=2, height=1`, `[input, reagent]`).
+/// `slots[1]` is the single active reagent item (`amount == 1`) for the brew cycle. Pass `[]` to
+/// `WorldWrite.set_craft_output` for vanilla reagent consumption, or `[stack_handle_empty(), next_reagent]`
+/// to replace that active reagent (preserving full `meta_id` components) before the next bottle slot is matched.
+/// An explicit empty `next_reagent` consumes the active reagent and stops matching later bottles in the cycle.
 pub const CRAFT_KIND_BREWING: u32 = 1u32
 /// `Core.event_context().flags` during `.CraftEval`: `BrewingStandMenu$PotionSlot.onTake` (`width=1, height=1`, `ctx.player_id` set).
 pub const CRAFT_KIND_BREW_TAKE: u32 = 2u32

@@ -249,6 +249,7 @@ public final class DedicatedServerTest {
             Mc264Hooks.CLS_BLOCK_ENTITY,
             Mc264Hooks.CLS_BASE_CONTAINER_BLOCK_ENTITY,
             Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY,
+            Mc264Hooks.CLS_BREWING_STAND_BLOCK_ENTITY,
             Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY,
             Mc264Hooks.CLS_DISPENSER_BLOCK_ENTITY,
             Mc264Hooks.CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY,

@@ -5400,6 +5400,35 @@ public final class HostCoreRuntimeTest {
                 HostCallCodec.CraftEvalResult cr = HostCallCodec.readCraftEvalResult(crf, 2);
                 check(cr.matched() && cr.hasRemainders() && cr.result().itemHash() == 33L && cr.result().count() == 3
                     && cr.remainders()[0].isEmpty() && cr.remainders()[1].itemHash() == 22L, "CRF1 round-trip");
+
+                // CRAFT_KIND_BREWING distinguishes explicit [empty, empty] from empty remainders list
+                // and rejects META_ID_INVALID on the reagent remainder.
+                HostCallCodec.writeCraftEvalRequest(crf, 0xBBE01234L, 2, 1, new HostCallCodec.CraftStack[] {
+                    new HostCallCodec.CraftStack(11L, 1, 0),
+                    new HostCallCodec.CraftStack(22L, 1, 5),
+                }, HostCallCodec.CRAFT_KIND_BREWING, 0);
+                check(crf.getIntLE(12L) == HostCallCodec.CRAFT_KIND_BREWING, "CRF1 brewing kind");
+                crf.putByte(10L, (byte) HostCallCodec.CRAFT_STATUS_MATCHED);
+                crf.putByte(11L, (byte) 0);
+                HostCallCodec.CraftEvalResult crNoRem = HostCallCodec.readCraftEvalResult(crf, 2);
+                check(crNoRem.matched() && !crNoRem.hasRemainders() && crNoRem.remainders().length == 0,
+                    "CRF1 brewing no remainders");
+                crf.putByte(11L, (byte) 1);
+                crf.putLongLE(HostCallCodec.CRAFT_OUT_REM_OFF, 0L);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 8L, 0);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 12L, 0);
+                crf.putLongLE(HostCallCodec.CRAFT_OUT_REM_OFF + 16L, 0L);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 24L, 0);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 28L, 0);
+                HostCallCodec.CraftEvalResult crClear = HostCallCodec.readCraftEvalResult(crf, 2);
+                check(crClear.matched() && crClear.hasRemainders() && crClear.remainders().length == 2
+                    && crClear.remainders()[0].isEmpty() && crClear.remainders()[1].isEmpty(),
+                    "CRF1 brewing explicit empty reagent remainder");
+                crf.putLongLE(HostCallCodec.CRAFT_OUT_REM_OFF + 16L, 22L);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 24L, 1);
+                crf.putIntLE(HostCallCodec.CRAFT_OUT_REM_OFF + 28L, ComponentInternBridge.META_ID_INVALID);
+                check(!HostCallCodec.readCraftEvalResult(crf, 2).matched(),
+                    "CRF1 brewing rejects invalid remainder meta_id");
             }
             {
                 OffHeapRegion bev = new HeapRegion(0x2000L, HostCallCodec.BLOCK_EVENT_MAILBOX_BYTES);
