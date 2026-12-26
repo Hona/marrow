@@ -5,10 +5,12 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -49,6 +51,13 @@ public final class Mc264BlockOpsClient {
             public boolean isClientThread() {
                 Minecraft mc = Minecraft.getInstance();
                 return mc != null && mc.isSameThread();
+            }
+
+            @Override
+            public GameType localPlayerGameMode() {
+                Minecraft mc = Minecraft.getInstance();
+                MultiPlayerGameMode gm = mc != null ? mc.gameMode : null;
+                return gm != null ? gm.getPlayerMode() : null;
             }
         });
     }

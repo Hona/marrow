@@ -7148,6 +7148,15 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         wire.put_u32_le(mut req, 8u64, state_id)
         bmod_call_u32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_TOOL_CHECK, req)
     }
+    fn block_destroy_info(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> Option<BlockDestroyInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_block_destroy_info_req(mut req, player_id, dim, x, y, z) { return .None }
+        let resp: [u8; 10] = [0u8; 10]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_DESTROY_INFO, req, mut resp) else { return .None }
+        if n != BLOCK_DESTROY_INFO_RESP_WIRE_BYTES { return .None }
+        decode_block_destroy_info_resp(resp)
+    }
     fn break_progress() -> Option<(i32, i32, i32, f32)> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let out: [u8; 17] = [0u8; 17]

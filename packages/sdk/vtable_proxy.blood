@@ -7258,6 +7258,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_block_tool_check_locked(st, player_id, slot, state_id)
         })
     }
+    fn block_destroy_info(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> Option<BlockDestroyInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockDestroyInfo>>(s, |mut st: SimState| -> Option<BlockDestroyInfo> {
+            sim_block_destroy_info_locked(st, player_id, dim, x, y, z)
+        })
+    }
     fn break_progress() -> Option<(i32, i32, i32, f32)> {
         std.sync.Shared.with_mutex<SimState, Option<(i32, i32, i32, f32)>>(s, |mut st: SimState| -> Option<(i32, i32, i32, f32)> {
             st.block_ops.break_progress

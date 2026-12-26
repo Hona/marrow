@@ -38,6 +38,8 @@ pub const HC_BLOCK_PLACEMENT_STATE: u32 = 101u32
 pub const HC_PLACE_BLOCK_AS: u32 = 102u32
 /// Synchronous host-call opcode: evaluate live `ItemStack.isCorrectToolForDrops` for patched (`meta_id != 0`) stacks.
 pub const HC_BLOCK_TOOL_CHECK: u32 = 103u32
+/// Synchronous host-call opcode: evaluate vanilla `Player.blockActionRestricted` and `BlockState.getDestroyProgress` (read-only, Common).
+pub const HC_BLOCK_DESTROY_INFO: u32 = 179u32
 
 // ---------------------------------------------------------------------------
 // Config ingestion
@@ -279,6 +281,52 @@ priv fn rtw_block_tool_check(mut b: HostBridge, player_id: u32, slot: u32, state
         i += 1u64
     }
     0u32
+}
+
+priv fn rtw_block_destroy_info(
+    mut b: HostBridge,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<marrow.BlockDestroyInfo> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 {
+            return .None
+        }
+        let mc_id: u32 = if b.is_server_hook {
+            let .Some((_eid, id)) = rtp_resolve_live_player(mut b, player_id) else {
+                return .None
+            }
+            id
+        } else {
+            if svc_recipes_is_dedicated_server(b) {
+                return .None
+            }
+            if player_id == marrow.LOCAL_PLAYER_ID {
+                0u32
+            } else {
+                let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+                let local_mc_id: u32 = (b.local_player_entity_id & 0xFFFF_FFFFu64).to_u32()
+                if local_mc_id == 0u32 || player_id != local_mc_id {
+                    return .None
+                }
+                local_mc_id
+            }
+        }
+        let req: [u8; 20] = [0u8; 20]
+        if !marrow.encode_block_destroy_info_req(mut req, mc_id, dim, x, y, z) {
+            return .None
+        }
+        let resp: [u8; 10] = [0u8; 10]
+        let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_DESTROY_INFO, req, mut resp)
+        if rc != 10i32 {
+            return .None
+        }
+        return marrow.decode_block_destroy_info_resp(resp)
+    }
+    marrow.sim_block_destroy_info_locked(b.sim, player_id, dim, x, y, z)
 }
 
 priv fn rtw_break_progress(mut b: HostBridge) -> Option<(i32, i32, i32, f32)> needs { sys.SysC } {
@@ -791,6 +839,28 @@ priv fn svc_wr_block_ops(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap
         let mask: u32 = rtw_block_tool_check(mut b_sl[0u64], pid, slot, sid)
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_u32(out_ptr, out_cap, mask)
+    }
+    if op == marrow.OP_WR_BLOCK_DESTROY_INFO {
+        if in_bytes.len() != marrow.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<marrow.BlockDestroyInfo> = rtw_block_destroy_info(mut b_sl[0u64], pid, dim, x, y, z)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(info) => {
+                let buf: [u8; 10] = [0u8; 10]
+                if !marrow.encode_block_destroy_info_resp(mut buf, info) {
+                    return svc_reply_u8(out_ptr, out_cap, 0u8)
+                }
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
     }
     if op == marrow.OP_WR_BREAK_PROGRESS {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }

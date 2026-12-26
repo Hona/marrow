@@ -20,6 +20,14 @@ pub const BLOCK_META_WIRE_BYTES: u64 = 48u64
 pub const BLOCK_PLACEMENT_REQ_WIRE_BYTES: u64 = 48u64
 /// Fixed wire size in bytes of an `OP_WR_PLAYER_MAY_INTERACT` request (`20` bytes).
 pub const PLAYER_MAY_INTERACT_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed wire size in bytes of an `OP_WR_BLOCK_DESTROY_INFO` request (`20` bytes: `player_id: u32, dim/x/y/z: i32`).
+pub const BLOCK_DESTROY_INFO_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed wire size in bytes of a present `OP_WR_BLOCK_DESTROY_INFO` response (`10` bytes: `present: u8, flags: u8, state_id: u32, destroy_progress: f32`).
+pub const BLOCK_DESTROY_INFO_RESP_WIRE_BYTES: u64 = 10u64
+/// `OP_WR_BLOCK_DESTROY_INFO` wire flag bit 0: `Player.blockActionRestricted(level, pos, gameType)` is `true`.
+pub const BLOCK_DESTROY_FLAG_RESTRICTED: u8 = 1u8 << 0u8
+/// `OP_WR_BLOCK_DESTROY_INFO` wire flag bit 1: `BlockState.getDestroyProgress(player, level, pos)` is `<= 0.0` or `NaN`.
+pub const BLOCK_DESTROY_FLAG_NONPOSITIVE: u8 = 1u8 << 1u8
 /// Fixed wire size in bytes of an `OP_WW_DROP_BLOCK_LOOT` request (`48` bytes, matches `wire.CMD_DROP_BLOCK_LOOT_BYTES`).
 pub const DROP_BLOCK_LOOT_WIRE_BYTES: u64 = 48u64
 /// Fixed wire size in bytes of an `OP_WW_PLACE_BLOCK_AS` request (`32` bytes).
@@ -272,6 +280,107 @@ pub fn decode_block_plant_info(src: [u8]) -> Option<BlockPlantInfo> {
         block_item_hash: wire.get_u64_le(src, 8u64),
         clone_item_hash: wire.get_u64_le(src, 16u64),
     })
+}
+
+/// Vanilla pre-mining block restriction and position-specific destroy progress
+/// returned by `WorldRead.block_destroy_info`.
+@derive(Copy, Eq)
+pub struct BlockDestroyInfo {
+    /// Numeric `Block.getId(BlockState)` of the loaded block at `(dim, x, y, z)` (`0` for `minecraft:air`).
+    pub state_id: u32
+    /// Sanitized vanilla `BlockState.getDestroyProgress(player, level, pos)` per-tick fraction.
+    /// Positive finite values (including `> 1.0`) and `+Inf` (zero-hardness blocks when mining
+    /// speed is positive) are preserved; `NaN` (including `0.0 / 0.0` on a zero-hardness block
+    /// with zero mining speed), `-0.0`, and negative values are folded to `+0.0`.
+    pub destroy_progress: f32
+    /// `true` when vanilla `Player.blockActionRestricted(level, pos, gameType)` denies breaking
+    /// (Spectator, or Adventure without `mayBuild` and without a matching main-hand
+    /// `minecraft:can_break` predicate).
+    pub restricted: bool
+    /// `true` when `destroy_progress` is not strictly positive (unbreakable blocks, zero
+    /// `minecraft:block_break_speed`, zero-speed custom `minecraft:tool`, or `NaN`).
+    pub nonpositive: bool
+}
+
+/// Returns `true` when `bits` is a strictly positive IEEE 754 binary32 value (finite or `+Inf`, never `NaN` or `0`).
+@budget(max_heap_allocs: 0)
+priv fn bdi_bits_is_positive(bits: u32) -> bool {
+    bits > 0u32 && bits <= 0x7F80_0000u32
+}
+
+/// Constructs a normalized `BlockDestroyInfo`, preserving positive finite values and `+Inf`
+/// and folding `NaN`, `-0.0`, and negative values to `+0.0` with `nonpositive = true`.
+@budget(max_heap_allocs: 0)
+pub fn block_destroy_info_new(state_id: u32, destroy_progress: f32, restricted: bool) -> BlockDestroyInfo {
+    let pos: bool = bdi_bits_is_positive(destroy_progress.to_bits())
+    BlockDestroyInfo {
+        state_id,
+        destroy_progress: if pos { destroy_progress } else { 0.0f32 },
+        restricted,
+        nonpositive: !pos,
+    }
+}
+
+/// Normalizes `info` so `nonpositive == !(destroy_progress > 0.0)` and non-positive values
+/// (including `NaN`, `-0.0`, and negative values) are folded to `+0.0`.
+@budget(max_heap_allocs: 0)
+pub fn normalize_block_destroy_info(info: BlockDestroyInfo) -> BlockDestroyInfo {
+    let nonpos: bool = info.nonpositive || !bdi_bits_is_positive(info.destroy_progress.to_bits())
+    BlockDestroyInfo {
+        state_id: info.state_id,
+        destroy_progress: if nonpos { 0.0f32 } else { info.destroy_progress },
+        restricted: info.restricted,
+        nonpositive: nonpos,
+    }
+}
+
+/// Encodes a 20-byte little-endian `OP_WR_BLOCK_DESTROY_INFO` request into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_destroy_info_req(
+    mut dst: [u8],
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if dst.len() < BLOCK_DESTROY_INFO_REQ_WIRE_BYTES { return false }
+    wire.put_u32_le(mut dst, 0u64, player_id)
+    wire.put_i32_le(mut dst, 4u64, dim)
+    wire.put_i32_le(mut dst, 8u64, x)
+    wire.put_i32_le(mut dst, 12u64, y)
+    wire.put_i32_le(mut dst, 16u64, z)
+    true
+}
+
+/// Encodes a present 10-byte little-endian `OP_WR_BLOCK_DESTROY_INFO` response into `dst`.
+/// Reserved flag bits `2..7` are written as `0`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_destroy_info_resp(mut dst: [u8], info: BlockDestroyInfo) -> bool {
+    if dst.len() < BLOCK_DESTROY_INFO_RESP_WIRE_BYTES { return false }
+    let norm: BlockDestroyInfo = normalize_block_destroy_info(info)
+    let flags: u8 = (if norm.restricted { BLOCK_DESTROY_FLAG_RESTRICTED } else { 0u8 })
+        | (if norm.nonpositive { BLOCK_DESTROY_FLAG_NONPOSITIVE } else { 0u8 })
+    dst[0u64] = 1u8
+    dst[1u64] = flags
+    wire.put_u32_le(mut dst, 2u64, norm.state_id)
+    wire.put_u32_le(mut dst, 6u64, norm.destroy_progress.to_bits())
+    true
+}
+
+/// Decodes a present 10-byte little-endian `OP_WR_BLOCK_DESTROY_INFO` response.
+/// Returns `.None` for absent (`[0]`), wrong-length, or invalid-tag buffers. Unknown
+/// future flag bits (`2..7`) are ignored rather than rejected for forward compatibility.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_destroy_info_resp(src: [u8]) -> Option<BlockDestroyInfo> {
+    if src.len() != BLOCK_DESTROY_INFO_RESP_WIRE_BYTES || src[0u64] != 1u8 { return .None }
+    let flags: u8 = src[1u64]
+    let state_id: u32 = wire.get_u32_le(src, 2u64)
+    let raw_bits: u32 = wire.get_u32_le(src, 6u64)
+    let restricted: bool = (flags & BLOCK_DESTROY_FLAG_RESTRICTED) != 0u8
+    let nonpositive: bool = (flags & BLOCK_DESTROY_FLAG_NONPOSITIVE) != 0u8 || !bdi_bits_is_positive(raw_bits)
+    let destroy_progress: f32 = if nonpositive { 0.0f32 } else { f32.from_bits(raw_bits) }
+    .Some(BlockDestroyInfo { state_id, destroy_progress, restricted, nonpositive })
 }
 
 /// Extended static metadata for one block state (`WorldRead.block_meta`).
@@ -660,6 +769,23 @@ pub struct SimToolCheckEntry {
     pub mask: u32
 }
 
+/// One simulated `WorldRead.block_destroy_info` entry in `SimBlockOpsState`.
+@derive(Copy, Eq)
+pub struct SimBlockDestroyInfoEntry {
+    /// Player ID (`LOCAL_PLAYER_ID` or entity ID).
+    pub player_id: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Normalized `BlockDestroyInfo` returned for this key.
+    pub info: BlockDestroyInfo
+}
+
 /// One simulated `player_may_interact` denial/override in `SimBlockOpsState`.
 @derive(Copy, Eq)
 pub struct SimMayInteractEntry {
@@ -710,6 +836,8 @@ pub struct SimBlockOpsState {
     pub item_to_block: Map<u64, u32>
     /// Explicit `block_tool_check` overrides.
     pub tool_checks: Vec<SimToolCheckEntry>
+    /// Explicit `block_destroy_info` entries.
+    pub destroy_info: Vec<SimBlockDestroyInfoEntry>
     /// Active client mining progress `(x, y, z, progress)`.
     pub break_progress: Option<(i32, i32, i32, f32)>
     /// Explicit `block_placement_state` overrides.
@@ -747,6 +875,7 @@ pub fn SimBlockOpsState.new() -> SimBlockOpsState {
         block_class_names: Map.new<u32, str>(),
         item_to_block: Map.new<u64, u32>(),
         tool_checks: Vec.new<SimToolCheckEntry>(),
+        destroy_info: Vec.new<SimBlockDestroyInfoEntry>(),
         break_progress: .None,
         placements: Vec.new<SimPlacementEntry>(),
         default_may_interact: true,
@@ -924,6 +1053,68 @@ pub fn sim_set_block_tool_check(s: std.sync.Shared<std.sync.Mutex<SimState>>, pl
             i += 1u64
         }
         st.block_ops.tool_checks.push(SimToolCheckEntry { player_id, slot, state_id, mask })
+    })
+}
+
+/// Sets or replaces a simulated `WorldRead.block_destroy_info` entry for `(player_id, dim, x, y, z)`.
+/// Normalizes `info` so `NaN`, `-0.0`, and negative progress fold to `+0.0` with `nonpositive = true`.
+pub fn sim_set_block_destroy_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    info: BlockDestroyInfo,
+) {
+    let norm: BlockDestroyInfo = normalize_block_destroy_info(info)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.block_ops.destroy_info.len() {
+            let e: SimBlockDestroyInfoEntry = st.block_ops.destroy_info[i]
+            if e.player_id == player_id && e.dim == dim && e.x == x && e.y == y && e.z == z {
+                st.block_ops.destroy_info[i] = SimBlockDestroyInfoEntry { player_id, dim, x, y, z, info: norm }
+                return
+            }
+            i += 1u64
+        }
+        st.block_ops.destroy_info.push(SimBlockDestroyInfoEntry { player_id, dim, x, y, z, info: norm })
+    })
+}
+
+/// Clears any simulated `WorldRead.block_destroy_info` entry for `(player_id, dim, x, y, z)`.
+pub fn sim_clear_block_destroy_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < st.block_ops.destroy_info.len() {
+            let e: SimBlockDestroyInfoEntry = st.block_ops.destroy_info[i]
+            if e.player_id == player_id && e.dim == dim && e.x == x && e.y == y && e.z == z {
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            return
+        }
+        let kept: Vec<SimBlockDestroyInfoEntry> = Vec.with_capacity<SimBlockDestroyInfoEntry>(st.block_ops.destroy_info.len() - 1u64)
+        let j: u64 = 0u64
+        while j < st.block_ops.destroy_info.len() {
+            let e: SimBlockDestroyInfoEntry = st.block_ops.destroy_info[j]
+            if !(e.player_id == player_id && e.dim == dim && e.x == x && e.y == y && e.z == z) {
+                kept.push(e)
+            }
+            j += 1u64
+        }
+        st.block_ops.destroy_info = move kept
     })
 }
 
@@ -1166,6 +1357,27 @@ priv fn sim_block_tool_check_locked(st: SimState, player_id: u32, slot: u32, sta
             | (if needs { TOOL_CHECK_NEEDS_TOOL } else { 0u32 })
     }
     0u32
+}
+
+/// Evaluates `WorldRead.block_destroy_info` against a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_destroy_info_locked(
+    st: SimState,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<BlockDestroyInfo> {
+    let i: u64 = 0u64
+    while i < st.block_ops.destroy_info.len() {
+        let e: SimBlockDestroyInfoEntry = st.block_ops.destroy_info[i]
+        if e.player_id == player_id && e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(normalize_block_destroy_info(e.info))
+        }
+        i += 1u64
+    }
+    .None
 }
 
 priv fn sim_block_placement_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8, item_hash: u64) -> Option<u32> {

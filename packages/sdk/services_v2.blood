@@ -4027,6 +4027,19 @@ pub shareable service WorldRead {
     /// Evaluates harvestability (`TOOL_CHECK_*` bitmask) of `state_id` with `player_id`'s
     /// inventory `slot` (`0..=40`, or `0xFFFE` for the active main-hand slot). Returns `0` if unknown.
     fn block_tool_check(player_id: u32, slot: u32, state_id: u32) -> u32
+    /// Evaluates vanilla `Player.blockActionRestricted(level, pos, gameType)` and
+    /// `BlockState.getDestroyProgress(player, level, pos)` for a loaded block at `(dim, x, y, z)`
+    /// without loading chunks, exposing NBT, or mutating world state. Includes `state_id`
+    /// (`Block.getId(state)`, `0` for `minecraft:air`) for validation against a target hit,
+    /// reflects airborne/submerged state, `minecraft:block_break_speed`, and custom
+    /// `minecraft:tool` and `minecraft:can_break` components, preserves `+Inf` for
+    /// zero-hardness blocks with positive mining speed, and folds `NaN`/`<= 0.0` to `+0.0` with
+    /// `nonpositive = true`. Works on server hooks for any online player; on client hooks
+    /// (including remote vanilla servers), accepts `LOCAL_PLAYER_ID` (`0`) or the local player's
+    /// entity ID and reads `MultiPlayerGameMode.getPlayerMode()`. Returns `.None` for
+    /// missing/removed/other players, null/unknown game type, mismatched `dim` or player level,
+    /// out-of-bounds positions, unloaded/empty chunks, off-thread calls, or stopping/stopped servers.
+    fn block_destroy_info(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> Option<BlockDestroyInfo>
     /// Returns the local client's active block-mining progress `(x, y, z, progress_0_to_1)`,
     /// or `.None` when not mining or on `.Server` hooks.
     fn break_progress() -> Option<(i32, i32, i32, f32)>
