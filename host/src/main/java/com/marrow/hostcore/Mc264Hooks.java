@@ -181,6 +181,9 @@ public final class Mc264Hooks {
     public static final String CLS_WITHER_BOSS = "net/minecraft/world/entity/boss/wither/WitherBoss";
     public static final String CLS_ENDER_DRAGON = "net/minecraft/world/entity/boss/enderdragon/EnderDragon";
     public static final String CLS_NOTE_BLOCK = "net/minecraft/world/level/block/NoteBlock";
+    public static final String CLS_DOOR_BLOCK = "net/minecraft/world/level/block/DoorBlock";
+    public static final String CLS_TRAP_DOOR_BLOCK = "net/minecraft/world/level/block/TrapDoorBlock";
+    public static final String CLS_FENCE_GATE_BLOCK = "net/minecraft/world/level/block/FenceGateBlock";
     public static final String CLS_BLOCK_STATE_BASE = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
     public static final String CLS_VEGETATION_BLOCK = "net/minecraft/world/level/block/VegetationBlock";
     public static final String CLS_CREAKING = "net/minecraft/world/entity/monster/creaking/Creaking";
@@ -2565,6 +2568,81 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;II)V"),
                 BLOCK_LIFECYCLE, "onNoteBlockPlay",
                 "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
+        )),
+        // BEV_OPEN_CHANGED (#1089): non-click OPEN transitions on doors, trapdoors, and fence gates
+        // (including WeatheringCopper* and MarrowBlockBases subclasses).
+        Map.entry(CLS_DOOR_BLOCK, List.of(
+            Hook.afterInvoke(
+                "setOpen",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/Level",
+                    "gameEvent",
+                    "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/core/Holder;Lnet/minecraft/core/BlockPos;)V"),
+                BLOCK_LIFECYCLE, "onDoorSetOpen",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4)),
+            Hook.redirectInvoke(
+                "onExplosionHit",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V",
+                InvokeMatch.first(
+                    CLS_DOOR_BLOCK,
+                    "setOpen",
+                    "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Z)V"),
+                BLOCK_LIFECYCLE, "onDoorExplosionSetOpen",
+                "(Lnet/minecraft/world/level/block/DoorBlock;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/level/Explosion;)V",
+                Arg.aload(4)),
+            Hook.redirectInvoke(
+                "neighborChanged",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/Level",
+                    "setBlock",
+                    "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"),
+                BLOCK_LIFECYCLE, "onRedstoneOpenSetBlock",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z")
+        )),
+        Map.entry(CLS_TRAP_DOOR_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "neighborChanged",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/Level",
+                    "setBlock",
+                    "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"),
+                BLOCK_LIFECYCLE, "onRedstoneOpenSetBlock",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"),
+            Hook.afterInvoke(
+                "onExplosionHit",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V",
+                InvokeMatch.first(
+                    CLS_TRAP_DOOR_BLOCK,
+                    "toggle",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)V"),
+                BLOCK_LIFECYCLE, "onExplosionOpenChanged",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;)V",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
+        )),
+        Map.entry(CLS_FENCE_GATE_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "neighborChanged",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/Level",
+                    "setBlock",
+                    "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"),
+                BLOCK_LIFECYCLE, "onRedstoneOpenSetBlock",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"),
+            Hook.afterInvoke(
+                "onExplosionHit",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V",
+                InvokeMatch.first(
+                    "net/minecraft/server/level/ServerLevel",
+                    "gameEvent",
+                    "(Lnet/minecraft/core/Holder;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/gameevent/GameEvent$Context;)V"),
+                BLOCK_LIFECYCLE, "onExplosionOpenChanged",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;)V",
                 Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
         )),
         Map.entry(CLS_CREAKING, List.of(

@@ -3312,6 +3312,15 @@ public final class Mc264HooksTest {
                         .contains("com/marrow/hostcore/HostCoreRuntime.isInBlockPlaceRollback"),
                     "Mc264BlockOps.onBeforeRemoveBlockEntity skips rollback removals (#954)");
             }
+            Path lifecycleClass = adapterClass.resolveSibling("Mc264BlockLifecycle.class");
+            if (Files.isRegularFile(lifecycleClass)) {
+                byte[] lcBytes = Files.readAllBytes(lifecycleClass);
+                check(invokesBefore(lcBytes, "emitOpenChangedIfFlipped",
+                        "(Lcom/marrow/hostcore/HostCoreRuntime;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;ILnet/minecraft/world/entity/Entity;)V",
+                        "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
+                        "com/marrow/mc264/Mc264BlockLifecycle.dispatchOpenChanged"),
+                    "Mc264BlockLifecycle.emitOpenChangedIfFlipped marks server section dirty before dispatchOpenChanged (#1089)");
+            }
             // #954: Mc264Adapter, MarrowBlock, and MarrowBlockBases wire block-place cancel rollback.
             ClassModel adm = ClassFile.of().parse(adapterBytes);
             boolean hasIsCancelled = adm.methods().stream().anyMatch(mm ->
@@ -9554,17 +9563,23 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 151, "expected 151 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 154, "expected 154 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, true), "server targets FenceGateBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, false, false, false), "base client targets DoorBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, false, false, false), "base client targets TrapDoorBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, false, false, false), "base client targets FenceGateBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 244,
-            "expected 244 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 247,
+            "expected 247 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 245,
-            "expected 245 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 248,
+            "expected 248 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 246, "expected 246 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 249, "expected 249 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -11069,6 +11084,37 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/level/block/AbstractBedBlock;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/attribute/BedRule;Lnet/minecraft/core/BlockPos;)Lcom/mojang/datafixers/util/Either;")
                                 .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onStartSleepInBed"),
                             "patched 26.4.1 ServerPlayer.startSleepInBed calls onStartSleepInBed");
+                    } else if (Mc264Hooks.CLS_DOOR_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "setOpen",
+                                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Z)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onDoorSetOpen"),
+                            "patched 26.4.1 DoorBlock.setOpen calls onDoorSetOpen");
+                        check(methodInvokes(patched, "onExplosionHit",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onDoorExplosionSetOpen"),
+                            "patched 26.4.1 DoorBlock.onExplosionHit calls onDoorExplosionSetOpen");
+                        check(methodInvokes(patched, "neighborChanged",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onRedstoneOpenSetBlock"),
+                            "patched 26.4.1 DoorBlock.neighborChanged calls onRedstoneOpenSetBlock");
+                    } else if (Mc264Hooks.CLS_TRAP_DOOR_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "neighborChanged",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onRedstoneOpenSetBlock"),
+                            "patched 26.4.1 TrapDoorBlock.neighborChanged calls onRedstoneOpenSetBlock");
+                        check(methodInvokes(patched, "onExplosionHit",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onExplosionOpenChanged"),
+                            "patched 26.4.1 TrapDoorBlock.onExplosionHit calls onExplosionOpenChanged");
+                    } else if (Mc264Hooks.CLS_FENCE_GATE_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "neighborChanged",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onRedstoneOpenSetBlock"),
+                            "patched 26.4.1 FenceGateBlock.neighborChanged calls onRedstoneOpenSetBlock");
+                        check(methodInvokes(patched, "onExplosionHit",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onExplosionOpenChanged"),
+                            "patched 26.4.1 FenceGateBlock.onExplosionHit calls onExplosionOpenChanged");
                     } else if (Mc264Hooks.CLS_CREATE_WORLD_MORE_TAB.equals(internal)) {
                         check(methodInvokes(patched, "<init>",
                                 "(Lnet/minecraft/client/gui/screens/worldselection/CreateWorldScreen;)V")

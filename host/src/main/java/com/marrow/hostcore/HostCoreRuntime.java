@@ -596,6 +596,9 @@ public final class HostCoreRuntime {
     /** Additive {@code HostFrame} offset ({@code 0x1FC..0x1FF}) publishing active {@code HostAbi.CAP_*} bits. */
     static final long HF_ACTIVE_CAPS_MASK = 0x1FCL;
 
+    /** Reserved {@code HF_ACTIVE_HOOKS_MASK} bit ({@code 1L << 60}) set when any {@code .BlockEvent} mod is active. */
+    public static final long BLOCK_EVENT_ACTIVE_BIT = 1L << 60;
+
     /** Reserved {@code HF_ACTIVE_HOOKS_MASK} bit ({@code 1L << 61}) set on the client when any {@code .AudioTick} mod is active. */
     public static final long AUDIO_TICK_ACTIVE_BIT = 1L << 61;
 
@@ -2358,27 +2361,8 @@ public final class HostCoreRuntime {
                     || eventKind == HostAbi.EV_BLOCK_INTERACT
                     || eventKind == HostAbi.EV_BLOCK_ATTACK
                     || eventKind == HostAbi.EV_BLOCK_BREAK;
-                if (carryStackMeta
-                    && (activeHooksMask & hookBit) != 0L
-                    && isWorldReadActive()
-                    && !shutdownDone
-                    && !isInHostCall()
-                    && !Thread.holdsLock(eventContextLock)
-                    && !chunkIngestConsumerLock.isWriteLockedByCurrentThread()) {
-                    BlockEventMirrorFlusher flusher = blockEventMirrorFlusher;
-                    if (flusher != null) {
-                        try {
-                            flusher.flushBeforeBlockEvent(eventKind, dimId, blockPos64);
-                        } catch (Throwable t) {
-                            if (t instanceof VirtualMachineError vme) {
-                                throw vme;
-                            }
-                            diagRing.warn(
-                                "BLOCK_EVENT_MIRROR_FLUSH_FAIL",
-                                "Failed to flush chunk mirror before block event kind=" + eventKind + ": " + t
-                            );
-                        }
-                    }
+                if (carryStackMeta && (activeHooksMask & hookBit) != 0L) {
+                    flushMirrorBeforeBlockEventSafe(eventKind, dimId, blockPos64);
                 }
                 int stackMetaId = carryStackMeta ? resolveHeldStackMeta(heldStack) : 0;
                 long heldItemHash = carryStackMeta ? resolveHeldItemHash(heldStack) : 0L;
@@ -8019,6 +8003,36 @@ public final class HostCoreRuntime {
         return (activeHooksMask & EXT_HOOK_ACTIVE_BIT) != 0L;
     }
 
+    /** Returns {@code true} when at least one active mod slot subscribes to {@code .BlockEvent}. */
+    public boolean hasActiveBlockEvent() {
+        return (activeHooksMask & BLOCK_EVENT_ACTIVE_BIT) != 0L;
+    }
+
+    private void flushMirrorBeforeBlockEventSafe(int eventKind, int dimId, long blockPos64) {
+        if (!isWorldReadActive()
+            || shutdownDone
+            || isInHostCall()
+            || isInNativeDispatch()
+            || Thread.holdsLock(eventContextLock)
+            || chunkIngestConsumerLock.isWriteLockedByCurrentThread()) {
+            return;
+        }
+        BlockEventMirrorFlusher flusher = blockEventMirrorFlusher;
+        if (flusher != null) {
+            try {
+                flusher.flushBeforeBlockEvent(eventKind, dimId, blockPos64);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                diagRing.warn(
+                    "BLOCK_EVENT_MIRROR_FLUSH_FAIL",
+                    "Failed to flush chunk mirror before block event kind=" + eventKind + ": " + t
+                );
+            }
+        }
+    }
+
     /** Returns {@code true} when at least one active client mod slot subscribes to {@code .AudioTick}. */
     public boolean hasActiveAudioTick() {
         return !dedicatedServer && (activeHooksMask & AUDIO_TICK_ACTIVE_BIT) != 0L;
@@ -8144,11 +8158,14 @@ public final class HostCoreRuntime {
 
     boolean hookMayDrainChunkIngest(long hookBit) {
         boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
+        boolean isSyncWorldRead = isExt
+            ? hookBit == (EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_EVENT))
+            : (hookBit & SYNC_WORLD_READ_INGEST_HOOKS) != 0L;
         return (!isExt
                 && (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
                 && (chunkIngestRing != null || isTerrainIngestActive()))
             || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
-                && (!isTerrainDrawActive() || (!isExt && (hookBit & SYNC_WORLD_READ_INGEST_HOOKS) != 0L))
+                && (!isTerrainDrawActive() || isSyncWorldRead)
                 && chunkIngestRing != null
                 && (isExt || ((hookBit & RENDER_GL_HOOKS_MASK) == 0L
                     && hookBit != HostAbi.HOOK_FRAME_END
@@ -18707,6 +18724,12 @@ public final class HostCoreRuntime {
         if (shutdownDone || !initialized || !hasActiveExtHooks() || isInHostCall() || isInNativeDispatch()) {
             return HostCallCodec.BlockEventReply.PASS;
         }
+        if (kind == HostCallCodec.BEV_OPEN_CHANGED) {
+            if (!hasActiveBlockEvent()) {
+                return HostCallCodec.BlockEventReply.PASS;
+            }
+            flushMirrorBeforeBlockEventSafe(kind, dim, WorldEventGate.packBlockPos(x, y, z));
+        }
         HostCallCodec.BlockEventReply rep;
         synchronized (eventContextLock) {
             OffHeapRegion reg = ensureBlockEventRegionLocked();
@@ -18729,6 +18752,7 @@ public final class HostCoreRuntime {
             }
         }
         drainServerCommands();
+        drainDeferredPostDispatch();
         return rep;
     }
 

@@ -294,3 +294,112 @@ test "CRAFT_KIND_BREWING SimHost captures reagent remainder, explicit clear, and
     let .Some(o3) = sim_take_craft_output(s) else { assert false; return }
     assert o3.result == xp_bottle && o3.remainders.len() == 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn cb_check_bev_open_changed_zero_alloc() -> bool {
+    if BEV_OPEN_CHANGED != 14u8 { return false }
+    if OPEN_CAUSE_REDSTONE != 0u8 || OPEN_CAUSE_ENTITY != 1u8 || OPEN_CAUSE_EXPLOSION != 2u8 {
+        return false
+    }
+    if BEV_FLAG_OPEN != (1u32 << 7u32) { return false }
+    if BLOCK_EVENT_WIRE_BYTES != 96u64 { return false }
+
+    let door_hash: u64 = std.hash.xxh64("minecraft:oak_door", 0u64)
+    let ev: BlockHookEvent = block_hook_event_empty()
+    ev.kind = BEV_OPEN_CHANGED
+    ev.face = 3u8
+    ev.slot = 11u8
+    ev.aux = OPEN_CAUSE_REDSTONE
+    ev.flags = BEV_FLAG_OPEN
+    ev.dim = -1i32
+    ev.x = 12i32
+    ev.y = 63i32
+    ev.z = -7i32
+    ev.src_x = 12i32
+    ev.src_y = 63i32
+    ev.src_z = -7i32
+    ev.def_id = 0u32
+    ev.state = 18_432u32
+    ev.block_hash = door_hash
+    ev.entity_id = 0u64
+
+    let buf: [u8; 96] = [0u8; 96]
+    if !encode_block_hook_event(mut buf, ev) { return false }
+    let .Some(dec) = decode_block_hook_event(buf) else { return false }
+    if dec != ev { return false }
+    if block_event_open_cause(dec) != OPEN_CAUSE_REDSTONE { return false }
+    if block_event_open_signal(dec) != 11u8 { return false }
+    if !block_event_is_open(dec) { return false }
+
+    // Entity close (villager/mob) with BEV_FLAG_LIVING and no BEV_FLAG_OPEN.
+    let ent: BlockHookEvent = ev
+    ent.aux = OPEN_CAUSE_ENTITY
+    ent.slot = 0u8
+    ent.flags = BEV_FLAG_LIVING
+    ent.entity_id = (1u64 << 32u64) | 42u64
+    ent.def_id = 9u32
+    ent.state = 18_433u32
+    if !encode_block_hook_event(mut buf, ent) { return false }
+    let .Some(dent) = decode_block_hook_event(buf) else { return false }
+    if dent != ent { return false }
+    if block_event_open_cause(dent) != OPEN_CAUSE_ENTITY { return false }
+    if block_event_open_signal(dent) != 0u8 { return false }
+    if block_event_is_open(dent) { return false }
+
+    // Explosion toggle (wind charge) and signal clamping above 15.
+    let exp: BlockHookEvent = ent
+    exp.aux = OPEN_CAUSE_EXPLOSION
+    exp.slot = 250u8
+    exp.flags = BEV_FLAG_LIVING | BEV_FLAG_PLAYER | BEV_FLAG_OPEN
+    if block_event_open_cause(exp) != OPEN_CAUSE_EXPLOSION { return false }
+    if block_event_open_signal(exp) != 15u8 { return false }
+    if !block_event_is_open(exp) { return false }
+
+    // Helpers return zero/false for other BEV_* kinds.
+    let other: BlockHookEvent = exp
+    other.kind = BEV_NEIGHBOR_CHANGED
+    if block_event_open_cause(other) != 0u8 { return false }
+    if block_event_open_signal(other) != 0u8 { return false }
+    if block_event_is_open(other) { return false }
+
+    // Truncated payload and unknown kind fail closed.
+    if decode_block_hook_event(buf[0u64..95u64]).is_some() { return false }
+    buf[0u64] = BEV_OPEN_CHANGED + 1u8
+    decode_block_hook_event(buf).is_none()
+}
+
+test "BEV_OPEN_CHANGED wire codec, helpers, and SimHost parity" {
+    assert cb_check_bev_open_changed_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let ev: BlockHookEvent = block_hook_event_empty()
+    ev.kind = BEV_OPEN_CHANGED
+    ev.face = 2u8
+    ev.slot = 15u8
+    ev.aux = OPEN_CAUSE_REDSTONE
+    ev.flags = BEV_FLAG_OPEN
+    ev.dim = 0i32
+    ev.x = 5i32
+    ev.y = 64i32
+    ev.z = 6i32
+    ev.src_x = 5i32
+    ev.src_y = 64i32
+    ev.src_z = 6i32
+    ev.state = 4242u32
+    ev.block_hash = std.hash.xxh64("minecraft:oak_trapdoor", 0u64)
+    sim_set_block_event(s, .Some(ev))
+
+    provide { SimHost(s) } {
+        let .Some(got) = WorldWrite.block_event() else { assert false; return }
+        assert got == ev
+        assert block_event_open_cause(got) == OPEN_CAUSE_REDSTONE
+        assert block_event_open_signal(got) == 15u8
+        assert block_event_is_open(got)
+    }
+
+    sim_set_block_event(s, .None)
+    provide { SimHost(s) } {
+        assert WorldWrite.block_event().is_none()
+    }
+}

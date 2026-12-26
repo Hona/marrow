@@ -11759,15 +11759,17 @@ priv fn rt_dispatch_pre_core(
         || hook_bit == wire.HOOK_ENTITY_CULL
         || hook_bit == wire.HOOK_STATE_DEDUP
         || hook_bit == wire.HOOK_FRAME_END
-    // Keep in lockstep with HostCoreRuntime.SYNC_WORLD_READ_INGEST_HOOKS so block hooks and
-    // HOOK_CHUNK_GEN drain synchronously flushed sections (including past a > 512 backlog and
-    // while HOOK_VESSEL_TERRAIN_DRAW is active) under chunkIngestConsumerLock.readLock().
+    // Keep in lockstep with HostCoreRuntime.hookMayDrainChunkIngest so block hooks (including
+    // .BlockEvent) and HOOK_CHUNK_GEN drain synchronously flushed sections (including past a
+    // > 512 backlog and while HOOK_VESSEL_TERRAIN_DRAW is active) under
+    // chunkIngestConsumerLock.readLock().
     let is_sync_world_read_ingest: bool = world_read_on
         && (hook_bit == wire.HOOK_CHUNK_GEN
             || hook_bit == wire.HOOK_BLOCK_PLACE
             || hook_bit == wire.HOOK_BLOCK_BREAK
             || hook_bit == wire.HOOK_BLOCK_INTERACT
-            || hook_bit == wire.HOOK_BLOCK_ATTACK)
+            || hook_bit == wire.HOOK_BLOCK_ATTACK
+            || hook_bit == (wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_EVENT.to_u64()))
     let allow_non_tick_ingest: bool = !terrain_hook_on
         && world_read_on
         && !is_ingest_tick_hook

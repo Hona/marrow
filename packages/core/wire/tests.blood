@@ -1900,6 +1900,11 @@ test "BMOD_OP_AUDIO_TICK and BMF1 audio-tick constants consume zero HOOK_* bits"
     assert BMOD_SLOT_FEAT_AUDIO_TICK == 32u64
     let prior_feats: u64 = BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW | BMOD_SLOT_FEAT_EXT_HOOKS
     assert (BMOD_SLOT_FEAT_AUDIO_TICK & prior_feats) == 0u64
+    assert BLOCK_EVENT_ACTIVE_BIT == (1u64 << 60u64)
+    assert (BLOCK_EVENT_ACTIVE_BIT & AUDIO_TICK_ACTIVE_BIT) == 0u64
+    assert (BLOCK_EVENT_ACTIVE_BIT & EXT_HOOK_ACTIVE_BIT) == 0u64
+    assert (BLOCK_EVENT_ACTIVE_BIT & ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)) == 0u64
+    assert !is_ext_hook_dispatch(BLOCK_EVENT_ACTIVE_BIT)
     assert AUDIO_TICK_ACTIVE_BIT == (1u64 << 61u64)
     assert (AUDIO_TICK_ACTIVE_BIT & EXT_HOOK_ACTIVE_BIT) == 0u64
     assert (AUDIO_TICK_ACTIVE_BIT & ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)) == 0u64

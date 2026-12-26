@@ -481,6 +481,10 @@ public final class HostCallCodec {
     public static final int BEV_FALL_ON = 11;
     public static final int BEV_CREAKING_HURT = 12;
     public static final int BEV_START_SLEEP = 13;
+    public static final int BEV_OPEN_CHANGED = 14;
+    public static final int OPEN_CAUSE_REDSTONE = 0;
+    public static final int OPEN_CAUSE_ENTITY = 1;
+    public static final int OPEN_CAUSE_EXPLOSION = 2;
     public static final int BEV_FLAG_SNEAKING = 1 << 0;
     public static final int BEV_FLAG_FIRE_IMMUNE = 1 << 1;
     public static final int BEV_FLAG_LIVING = 1 << 2;
@@ -488,6 +492,7 @@ public final class HostCallCodec {
     public static final int BEV_FLAG_STEPPING_CAREFULLY = 1 << 4;
     public static final int BEV_FLAG_FROST_WALKER = 1 << 5;
     public static final int BEV_FLAG_ON_FIRE = 1 << 6;
+    public static final int BEV_FLAG_OPEN = 1 << 7;
     public static final int BEV_REPLY_PASS = 0;
     public static final int BEV_REPLY_CANCEL = 1 << 0;
     public static final int BEV_REPLY_SILENT = 1 << 1;

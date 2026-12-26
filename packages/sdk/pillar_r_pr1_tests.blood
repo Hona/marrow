@@ -35,11 +35,14 @@ priv fn pr1_bev_roundtrip_zero_alloc() -> bool {
     bad.src_z = -1i32
     if block_event_fall_distance(bad) != 0.0f32 { return false }
 
-    // BEV_START_SLEEP (13) decodes; unknown kind above BEV_START_SLEEP fails closed.
+    // BEV_START_SLEEP (13) and BEV_OPEN_CHANGED (14) decode; unknown kind above BEV_OPEN_CHANGED fails closed.
     buf[0u64] = BEV_START_SLEEP
     let .Some(dsl) = decode_block_hook_event(buf) else { return false }
     if dsl.kind != BEV_START_SLEEP { return false }
-    buf[0u64] = BEV_START_SLEEP + 1u8
+    buf[0u64] = BEV_OPEN_CHANGED
+    let .Some(doc) = decode_block_hook_event(buf) else { return false }
+    if doc.kind != BEV_OPEN_CHANGED { return false }
+    buf[0u64] = BEV_OPEN_CHANGED + 1u8
     if decode_block_hook_event(buf).is_some() { return false }
 
     // merge_block_event_reply takes min for BEV_REPLY_SET_FALL_DIST and max for dispenser damage.

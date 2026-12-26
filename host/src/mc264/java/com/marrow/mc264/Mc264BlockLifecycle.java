@@ -4,6 +4,7 @@ import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.McntExtDir;
+import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.datafixers.util.Either;
 import java.util.ArrayList;
@@ -33,13 +34,16 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.AbstractBedBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.HorizontalDirectionalBlock;
 import net.minecraft.world.level.block.NoteBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.NoteBlockInstrument;
 import net.minecraft.world.phys.Vec3;
 
@@ -47,6 +51,8 @@ import net.minecraft.world.phys.Vec3;
  * Common, dedicated-server-safe Minecraft {@code 26.4.1} block lifecycle hooks and helpers:
  * <ul>
  *   <li>{@code BEV_NOTE_BLOCK_PLAY} ({@code NoteBlock.playNote})</li>
+ *   <li>{@code BEV_OPEN_CHANGED} ({@code DoorBlock}, {@code TrapDoorBlock}, and
+ *       {@code FenceGateBlock} non-click {@code OPEN} transitions)</li>
  *   <li>{@code BEV_FALL_ON} fall-distance preservation across {@code Entity.checkFallDamage}</li>
  *   <li>{@code MBLX_SUSTAIN_PLANT_WHEN_FULL} ({@code VegetationBlock.mayPlaceOn})</li>
  *   <li>{@code MBLX_CLIMBABLE_PLAYER_DRY} ({@code LivingEntity.onClimbable}) + per-slot runtime
@@ -80,6 +86,26 @@ public final class Mc264BlockLifecycle {
     private static volatile int pendingFallEntityId = Integer.MIN_VALUE;
     private static volatile double pendingFallDist;
     private static volatile long pendingFallTick;
+
+    // BEV_OPEN_CHANGED (#1089): carries the triggering Explosion across DoorBlock.onExplosionHit -> setOpen.
+    private static final ThreadLocal<Explosion> ACTIVE_DOOR_EXPLOSION = new ThreadLocal<>();
+    // [0] = active BEV_OPEN_CHANGED dispatch depth, [1] = nested events dispatched/deferred under the root.
+    private static final ThreadLocal<int[]> OPEN_CHANGED_GUARD = ThreadLocal.withInitial(() -> new int[2]);
+    static final int MAX_OPEN_CHANGED_DEPTH = 4;
+    static final int MAX_OPEN_CHANGED_CHAIN = 16;
+
+    // Zero-allocation same-tick ring preventing a DoorBlock from emitting BEV_OPEN_CHANGED twice when
+    // redstone neighborChanged updates both the lower and upper halves in the same tick.
+    private static final int DOOR_DEDUP_CAP = 64;
+    private static final byte DOOR_DEDUP_OPEN = 1;
+    private static final byte DOOR_DEDUP_UPPER = 2;
+    private static final Object DOOR_DEDUP_LOCK = new Object();
+    private static final long[] DOOR_DEDUP_TICK = new long[DOOR_DEDUP_CAP];
+    private static final long[] DOOR_DEDUP_POS = new long[DOOR_DEDUP_CAP];
+    private static final int[] DOOR_DEDUP_DIM = new int[DOOR_DEDUP_CAP];
+    private static final byte[] DOOR_DEDUP_META = new byte[DOOR_DEDUP_CAP];
+    private static int doorDedupCursor;
+    private static int doorDedupCount;
 
     // Cached 64-bit particle hash -> ParticleType index for MBAP animateTick (rebuilt on registry/pack change).
     private static volatile Map<Long, ParticleType<?>> particleByHash64;
@@ -132,6 +158,11 @@ public final class Mc264BlockLifecycle {
         pendingFallEntityId = Integer.MIN_VALUE;
         pendingFallDist = 0.0;
         pendingFallTick = 0L;
+        ACTIVE_DOOR_EXPLOSION.remove();
+        synchronized (DOOR_DEDUP_LOCK) {
+            doorDedupCursor = 0;
+            doorDedupCount = 0;
+        }
         resetRemoteClient();
     }
 
@@ -353,6 +384,270 @@ public final class Mc264BlockLifecycle {
             dim, x, y, z, x, y, z,
             0, stateId, NOTE_BLOCK_HASH, entityId, instHash, 1, 0
         );
+    }
+
+    private static HostCoreRuntime activeOpenChangedRuntime() {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null) return null;
+        HostCoreRuntime rt = ad.runtime();
+        if (rt == null || !rt.isInitialized() || rt.isShutdown()
+            || !rt.hasActiveBlockEvent() || !rt.hasActiveExtHooks()) {
+            return null;
+        }
+        return rt;
+    }
+
+    /**
+     * {@code redirectInvoke} on {@code Level.setBlock(BlockPos, BlockState, int)} inside
+     * {@code DoorBlock.neighborChanged}, {@code TrapDoorBlock.neighborChanged}, and
+     * {@code FenceGateBlock.neighborChanged}. Captures the live pre-write state before calling
+     * {@code setBlock} (required because {@code TrapDoorBlock.neighborChanged} overwrites its
+     * {@code state} parameter before calling {@code setBlock}) and emits
+     * {@link HostCallCodec#BEV_OPEN_CHANGED} with {@link HostCallCodec#OPEN_CAUSE_REDSTONE} only
+     * on the server when {@code .BlockEvent} is subscribed and {@code OPEN} actually flipped.
+     */
+    public static boolean onRedstoneOpenSetBlock(Level level, BlockPos pos, BlockState newState, int flags) {
+        if (level == null) return false;
+        if (!(level instanceof ServerLevel sl) || pos == null || newState == null) {
+            return level.setBlock(pos, newState, flags);
+        }
+        HostCoreRuntime rt = activeOpenChangedRuntime();
+        if (rt == null) {
+            return sl.setBlock(pos, newState, flags);
+        }
+        BlockState oldState = sl.getBlockState(pos);
+        boolean changed = sl.setBlock(pos, newState, flags);
+        if (changed) {
+            emitOpenChangedIfFlipped(
+                rt, sl, pos, oldState, sl.getBlockState(pos), HostCallCodec.OPEN_CAUSE_REDSTONE, null
+            );
+        }
+        return changed;
+    }
+
+    /**
+     * {@code redirectInvoke} on {@code DoorBlock.setOpen} inside {@code DoorBlock.onExplosionHit}.
+     * Scopes the triggering {@link Explosion} so {@link #onDoorSetOpen} reports
+     * {@link HostCallCodec#OPEN_CAUSE_EXPLOSION} and the explosion's source entity without firing
+     * twice.
+     */
+    public static void onDoorExplosionSetOpen(
+        DoorBlock self,
+        Entity entity,
+        Level level,
+        BlockState state,
+        BlockPos pos,
+        boolean open,
+        Explosion explosion
+    ) {
+        if (self == null) return;
+        if (!(level instanceof ServerLevel) || explosion == null || activeOpenChangedRuntime() == null) {
+            self.setOpen(entity, level, state, pos, open);
+            return;
+        }
+        Explosion prev = ACTIVE_DOOR_EXPLOSION.get();
+        ACTIVE_DOOR_EXPLOSION.set(explosion);
+        try {
+            self.setOpen(entity, level, state, pos, open);
+        } finally {
+            if (prev == null) {
+                ACTIVE_DOOR_EXPLOSION.remove();
+            } else {
+                ACTIVE_DOOR_EXPLOSION.set(prev);
+            }
+        }
+    }
+
+    /**
+     * {@code afterInvoke} on {@code Level.gameEvent} inside {@code DoorBlock.setOpen}.
+     * Emits {@link HostCallCodec#BEV_OPEN_CHANGED} with {@link HostCallCodec#OPEN_CAUSE_ENTITY}
+     * (or {@link HostCallCodec#OPEN_CAUSE_EXPLOSION} when entered from
+     * {@link #onDoorExplosionSetOpen}).
+     */
+    public static void onDoorSetOpen(Entity entity, Level level, BlockState oldState, BlockPos pos) {
+        if (!(level instanceof ServerLevel sl) || oldState == null || pos == null) return;
+        HostCoreRuntime rt = activeOpenChangedRuntime();
+        if (rt == null) return;
+        Explosion exp = entity == null ? ACTIVE_DOOR_EXPLOSION.get() : null;
+        if (exp != null) {
+            ACTIVE_DOOR_EXPLOSION.remove();
+        }
+        int cause = exp != null ? HostCallCodec.OPEN_CAUSE_EXPLOSION : HostCallCodec.OPEN_CAUSE_ENTITY;
+        Entity actor = exp != null ? explosionSourceEntity(exp) : entity;
+        emitOpenChangedIfFlipped(rt, sl, pos, oldState, sl.getBlockState(pos), cause, actor);
+    }
+
+    /**
+     * {@code afterInvoke} on {@code TrapDoorBlock.toggle} in {@code TrapDoorBlock.onExplosionHit}
+     * and on {@code ServerLevel.gameEvent} in {@code FenceGateBlock.onExplosionHit}.
+     */
+    public static void onExplosionOpenChanged(
+        BlockState oldState,
+        ServerLevel level,
+        BlockPos pos,
+        Explosion explosion
+    ) {
+        if (level == null || oldState == null || pos == null) return;
+        HostCoreRuntime rt = activeOpenChangedRuntime();
+        if (rt == null) return;
+        emitOpenChangedIfFlipped(
+            rt, level, pos, oldState, level.getBlockState(pos),
+            HostCallCodec.OPEN_CAUSE_EXPLOSION, explosionSourceEntity(explosion)
+        );
+    }
+
+    private static Entity explosionSourceEntity(Explosion explosion) {
+        if (explosion == null) return null;
+        LivingEntity indirect = explosion.getIndirectSourceEntity();
+        return indirect != null ? indirect : explosion.getDirectSourceEntity();
+    }
+
+    private static boolean isDuplicateDoorRedstoneHalf(
+        long tick, int dim, long lowerPos64, boolean newOpen, boolean isUpper
+    ) {
+        byte meta = (byte) ((newOpen ? DOOR_DEDUP_OPEN : 0) | (isUpper ? DOOR_DEDUP_UPPER : 0));
+        synchronized (DOOR_DEDUP_LOCK) {
+            for (int i = 0; i < doorDedupCount; i++) {
+                int idx = (doorDedupCursor - 1 - i + DOOR_DEDUP_CAP) & (DOOR_DEDUP_CAP - 1);
+                if (DOOR_DEDUP_TICK[idx] == tick
+                    && DOOR_DEDUP_DIM[idx] == dim
+                    && DOOR_DEDUP_POS[idx] == lowerPos64) {
+                    byte prev = DOOR_DEDUP_META[idx];
+                    boolean prevOpen = (prev & DOOR_DEDUP_OPEN) != 0;
+                    boolean prevUpper = (prev & DOOR_DEDUP_UPPER) != 0;
+                    if (prevOpen == newOpen && prevUpper != isUpper) {
+                        return true;
+                    }
+                    DOOR_DEDUP_META[idx] = meta;
+                    return false;
+                }
+            }
+            int slot = doorDedupCursor;
+            DOOR_DEDUP_TICK[slot] = tick;
+            DOOR_DEDUP_DIM[slot] = dim;
+            DOOR_DEDUP_POS[slot] = lowerPos64;
+            DOOR_DEDUP_META[slot] = meta;
+            doorDedupCursor = (slot + 1) & (DOOR_DEDUP_CAP - 1);
+            if (doorDedupCount < DOOR_DEDUP_CAP) {
+                doorDedupCount++;
+            }
+            return false;
+        }
+    }
+
+    private static void emitOpenChangedIfFlipped(
+        HostCoreRuntime rt,
+        ServerLevel sl,
+        BlockPos pos,
+        BlockState oldState,
+        BlockState newState,
+        int cause,
+        Entity actor
+    ) {
+        if (sl.isClientSide() || oldState == null || newState == null) return;
+        if (!oldState.hasProperty(BlockStateProperties.OPEN) || !newState.hasProperty(BlockStateProperties.OPEN)) {
+            return;
+        }
+        boolean oldOpen = oldState.getValue(BlockStateProperties.OPEN).booleanValue();
+        boolean newOpen = newState.getValue(BlockStateProperties.OPEN).booleanValue();
+        if (oldOpen == newOpen) return;
+
+        int dim = Mc264Adapter.dimensionId(sl);
+        Block blk = newState.getBlock();
+        boolean isDoor = blk instanceof DoorBlock && newState.hasProperty(DoorBlock.HALF);
+        BlockPos otherDoorPos = null;
+        if (isDoor) {
+            boolean isUpper = newState.getValue(DoorBlock.HALF) == DoubleBlockHalf.UPPER;
+            otherDoorPos = isUpper ? pos.below() : pos.above();
+            if (cause == HostCallCodec.OPEN_CAUSE_REDSTONE) {
+                BlockPos lower = isUpper ? otherDoorPos : pos;
+                long lowerPos64 = WorldEventGate.packBlockPos(lower.getX(), lower.getY(), lower.getZ());
+                if (isDuplicateDoorRedstoneHalf(sl.getGameTime(), dim, lowerPos64, newOpen, isUpper)) {
+                    return;
+                }
+            }
+        }
+
+        int[] guard = OPEN_CHANGED_GUARD.get();
+        if (guard[0] > 0 && (guard[0] >= MAX_OPEN_CHANGED_DEPTH || guard[1] >= MAX_OPEN_CHANGED_CHAIN)) {
+            return;
+        }
+
+        int signal = 0;
+        if (cause == HostCallCodec.OPEN_CAUSE_REDSTONE) {
+            signal = sl.getBestNeighborSignal(pos);
+            if (otherDoorPos != null) {
+                signal = Math.max(signal, sl.getBestNeighborSignal(otherDoorPos));
+            }
+            signal = Math.clamp(signal, 0, 15);
+        }
+        int face = newState.hasProperty(HorizontalDirectionalBlock.FACING)
+            ? newState.getValue(HorizontalDirectionalBlock.FACING).get3DDataValue()
+            : 255;
+        int flags = (actor != null ? Mc264CraftBlockOps.entityFlags(actor) : 0)
+            | (newOpen ? HostCallCodec.BEV_FLAG_OPEN : 0);
+        long entityId = actor != null ? Mc264Adapter.liveEntityId(actor.getId()) : 0L;
+        int defId = blk instanceof MarrowBlockBases.MarrowBlockRef ref ? ref.defId() : 0;
+        int stateId = Block.getId(newState);
+        Identifier key = BuiltInRegistries.BLOCK.getKey(blk);
+        long blockHash = key != null ? Xxh64.hash(key.toString()) : 0L;
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+
+        // Mark the updated section (and a door's companion half if it crosses a 16-block Y section
+        // boundary) dirty before invokeBlockEvent flushes the mirror (#948 / #957).
+        Mc264Adapter.markServerSectionDirty(sl, pos);
+        if (otherDoorPos != null && (otherDoorPos.getY() >> 4) != (y >> 4)) {
+            Mc264Adapter.markServerSectionDirty(sl, otherDoorPos);
+        }
+
+        if (rt.isInHostCall() || rt.isInNativeDispatch()) {
+            boolean counted = guard[0] > 0;
+            if (counted) {
+                guard[1]++;
+            }
+            final int sig = signal;
+            rt.deferPostDispatch(() -> dispatchOpenChanged(
+                rt, face, sig, cause, flags, dim, x, y, z, defId, stateId, blockHash, entityId, counted
+            ));
+            return;
+        }
+        dispatchOpenChanged(
+            rt, face, signal, cause, flags, dim, x, y, z, defId, stateId, blockHash, entityId, false
+        );
+    }
+
+    private static void dispatchOpenChanged(
+        HostCoreRuntime rt,
+        int face, int signal, int cause, int flags,
+        int dim, int x, int y, int z,
+        int defId, int stateId, long blockHash, long entityId,
+        boolean alreadyCounted
+    ) {
+        int[] guard = OPEN_CHANGED_GUARD.get();
+        if (guard[0] >= MAX_OPEN_CHANGED_DEPTH) {
+            return;
+        }
+        if (guard[0] > 0 && !alreadyCounted) {
+            if (guard[1] >= MAX_OPEN_CHANGED_CHAIN) {
+                return;
+            }
+            guard[1]++;
+        }
+        guard[0]++;
+        try {
+            rt.invokeBlockEvent(
+                HostCallCodec.BEV_OPEN_CHANGED, face, signal, cause, flags,
+                dim, x, y, z, x, y, z,
+                defId, stateId, blockHash, entityId, 0L, 0, 0
+            );
+        } finally {
+            guard[0]--;
+            if (guard[0] == 0) {
+                guard[1] = 0;
+            }
+        }
     }
 
     /**

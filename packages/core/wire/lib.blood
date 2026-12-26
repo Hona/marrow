@@ -1781,6 +1781,11 @@ pub const BMOD_OP_AUDIO_TICK: u64 = 11u64
 /// `.AudioTick` (`on_audio_tick(dt_ms: u32)`, dispatched via `BMOD_OP_AUDIO_TICK`).
 pub const BMOD_SLOT_FEAT_AUDIO_TICK: u64 = 32u64
 
+/// Reserved `HF_ACTIVE_HOOKS_MASK` bit (`1 << 60`) set by the runtime whenever at least one active,
+/// enabled, non-quarantined mod slot subscribes to `.BlockEvent` (`EXT_HOOK_BLOCK_EVENT`).
+/// Never passed to `BMOD_OP_DISPATCH`.
+pub const BLOCK_EVENT_ACTIVE_BIT: u64 = 1u64 << 60u64
+
 /// Reserved `HF_ACTIVE_HOOKS_MASK` bit (`1 << 61`) set on the client whenever at least one active,
 /// enabled, non-quarantined mod slot subscribes to `.AudioTick`. Never passed to `BMOD_OP_DISPATCH`.
 pub const AUDIO_TICK_ACTIVE_BIT: u64 = 1u64 << 61u64

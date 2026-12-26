@@ -5452,6 +5452,21 @@ public final class HostCoreRuntimeTest {
                 bev.putIntLE(116L, 1);
                 HostCallCodec.BlockEventReply br = HostCallCodec.readBlockEventReply(bev);
                 check(br.cancelled() && br.silent() && br.damage() == 2 && br.shrink() == 1, "BEV1 round-trip");
+                checkEq(14, HostCallCodec.BEV_OPEN_CHANGED, "BEV_OPEN_CHANGED == 14");
+                checkEq(0, HostCallCodec.OPEN_CAUSE_REDSTONE, "OPEN_CAUSE_REDSTONE == 0");
+                checkEq(1, HostCallCodec.OPEN_CAUSE_ENTITY, "OPEN_CAUSE_ENTITY == 1");
+                checkEq(2, HostCallCodec.OPEN_CAUSE_EXPLOSION, "OPEN_CAUSE_EXPLOSION == 2");
+                checkEq(1 << 7, HostCallCodec.BEV_FLAG_OPEN, "BEV_FLAG_OPEN == 1<<7");
+                HostCallCodec.writeBlockEventRequest(bev, HostCallCodec.BEV_OPEN_CHANGED, 3, 12,
+                    HostCallCodec.OPEN_CAUSE_REDSTONE, HostCallCodec.BEV_FLAG_OPEN,
+                    -1, 10, 63, -4, 10, 63, -4, 7, 18432, 0xABCDL, 0x10000002AL, 0L, 0, 0);
+                checkEq(HostCallCodec.BEV_OPEN_CHANGED, bev.getByte(8L) & 0xFF, "BEV_OPEN_CHANGED kind byte");
+                checkEq(3, bev.getByte(9L) & 0xFF, "BEV_OPEN_CHANGED face byte");
+                checkEq(12, bev.getByte(10L) & 0xFF, "BEV_OPEN_CHANGED signal slot byte");
+                checkEq(HostCallCodec.OPEN_CAUSE_REDSTONE, bev.getByte(11L) & 0xFF, "BEV_OPEN_CHANGED cause aux byte");
+                checkEq(HostCallCodec.BEV_FLAG_OPEN, bev.getIntLE(12L), "BEV_OPEN_CHANGED flags");
+                checkEq(18432, bev.getIntLE(48L), "BEV_OPEN_CHANGED stateId");
+                checkEq(0x10000002AL, bev.getLongLE(64L), "BEV_OPEN_CHANGED entityId");
             }
             McntDefs.BlockDef signBd = new McntDefs.BlockDef(
                 0, "mymod:canvas_sign", Xxh64.hash("mymod:canvas_sign"), 1.0f, 1.0f, 0, 0, 0,
@@ -16400,6 +16415,63 @@ public final class HostCoreRuntimeTest {
             check(!rt.hookMayDrainChunkIngest(HostAbi.HOOK_COMMAND_EXEC), "i948: COMMAND_EXEC stays gated with terrain draw");
             check(!rt.hookMayDrainChunkIngest(HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostAbi.HOOK_BLOCK_PLACE),
                 "i948: ext hook tag never aliases SYNC_WORLD_READ_INGEST_HOOKS");
+            check(rt.hookMayDrainChunkIngest(
+                    HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_BLOCK_EVENT),
+                "i1089: EXT_HOOK_ID_BLOCK_EVENT drains with terrain draw");
+            check(!rt.hookMayDrainChunkIngest(
+                    HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_PLAYER_DEATH),
+                "i1089: unrelated ext hook stays gated with terrain draw");
+
+            // 7. #1089: BLOCK_EVENT_ACTIVE_BIT gating and mirror flush before BEV_OPEN_CHANGED dispatch.
+            checkEq(1L << 60, HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT, "i1089: BLOCK_EVENT_ACTIVE_BIT");
+            checkEq(0L, HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT & HostCoreRuntime.AUDIO_TICK_ACTIVE_BIT,
+                "i1089: disjoint from AUDIO_TICK_ACTIVE_BIT");
+            checkEq(0L, HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT & HostCoreRuntime.EXT_HOOK_ACTIVE_BIT,
+                "i1089: disjoint from EXT_HOOK_ACTIVE_BIT");
+            checkEq(0L, HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT & HostAbi.HOOK_VALID_MASK,
+                "i1089: disjoint from HOOK_VALID_MASK");
+            List<String> openOrder = new ArrayList<>();
+            long[] seenFlushPos = new long[1];
+            rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                check(!rt.holdsEventContextLockForTest(), "i1089: flusher runs outside eventContextLock");
+                seenFlushPos[0] = pos64;
+                openOrder.add("flush:" + kind + ":" + dim);
+            });
+            be.onDispatchHook = (fa, hb) -> {
+                if (hb == (HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_BLOCK_EVENT)) {
+                    openOrder.add("dispatch");
+                }
+                return 0L;
+            };
+            // EXT_HOOK_ACTIVE_BIT alone (without BLOCK_EVENT_ACTIVE_BIT) skips BEV_OPEN_CHANGED completely.
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT);
+            rt.syncHooksMask();
+            check(!rt.hasActiveBlockEvent(), "i1089: hasActiveBlockEvent false with only EXT_HOOK_ACTIVE_BIT");
+            rt.invokeBlockEvent(HostCallCodec.BEV_OPEN_CHANGED, 2, 15, HostCallCodec.OPEN_CAUSE_REDSTONE,
+                HostCallCodec.BEV_FLAG_OPEN, 0, 3, 64, 5, 3, 64, 5, 0, 123, 0x11L, 0L, 0L, 0, 0);
+            checkEq(0, openOrder.size(), "i1089: BEV_OPEN_CHANGED skipped when .BlockEvent unsubscribed");
+
+            // Subscribed + CAP_WORLD_READ: flushes strictly before dispatch.
+            long bevMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT | HostCoreRuntime.BLOCK_EVENT_ACTIVE_BIT;
+            be.hooksMask = bevMask;
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, bevMask);
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            check(rt.hasActiveBlockEvent(), "i1089: hasActiveBlockEvent true when bit 60 set");
+            rt.invokeBlockEvent(HostCallCodec.BEV_OPEN_CHANGED, 2, 15, HostCallCodec.OPEN_CAUSE_REDSTONE,
+                HostCallCodec.BEV_FLAG_OPEN, -1, 3, 64, 5, 3, 64, 5, 0, 123, 0x11L, 0L, 0L, 0, 0);
+            check(List.of("flush:14:-1", "dispatch").equals(openOrder),
+                "i1089: BEV_OPEN_CHANGED flushes mirror before dispatch, got " + openOrder);
+            checkEq(WorldEventGate.packBlockPos(3, 64, 5), seenFlushPos[0], "i1089: flush receives packed pos");
+
+            // Subscribed without CAP_WORLD_READ: dispatches without calling flusher.
+            openOrder.clear();
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
+            rt.syncHooksMask();
+            rt.invokeBlockEvent(HostCallCodec.BEV_OPEN_CHANGED, 2, 0, HostCallCodec.OPEN_CAUSE_ENTITY,
+                0, 0, 3, 64, 5, 3, 64, 5, 0, 124, 0x11L, 99L, 0L, 0, 0);
+            check(List.of("dispatch").equals(openOrder),
+                "i1089: no flush when CAP_WORLD_READ is inactive, got " + openOrder);
         } finally {
             rt.shutdown();
         }

@@ -11335,6 +11335,9 @@ pub fn compute_active_hooks(
     if eff_ext != 0u64 {
         mask = mask | wire.EXT_HOOK_ACTIVE_BIT
     }
+    if (eff_ext & wire.EXT_HOOK_BLOCK_EVENT) != 0u64 {
+        mask = mask | wire.BLOCK_EVENT_ACTIVE_BIT
+    }
     if is_client && core.loader.active_audio_tick_count > 0u32 {
         mask = mask | wire.AUDIO_TICK_ACTIVE_BIT
     }
