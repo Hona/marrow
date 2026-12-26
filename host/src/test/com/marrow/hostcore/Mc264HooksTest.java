@@ -10156,6 +10156,10 @@ public final class Mc264HooksTest {
                             "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V");
                         check(outInv.contains(Mc264Hooks.ADAPTER + ".shouldSuppressBlockOutline"),
                             "patched 26.4.1 LevelRenderer.submitBlockOutline vetoes via shouldSuppressBlockOutline: " + outInv);
+                        Set<String> featInv = methodInvokes(patched, "submitFeatures",
+                            "(Lnet/minecraft/client/renderer/state/level/LevelRenderState;Lnet/minecraft/client/renderer/SubmitNodeCollector;Z)V");
+                        check(featInv.contains(Mc264Hooks.ADAPTER + ".onSubmitEntities"),
+                            "patched 26.4.1 LevelRenderer.submitFeatures invokes onSubmitEntities: " + featInv);
                     }
                     if (Mc264Hooks.CLS_FIRST_PERSON_HANDS.equals(internal)) {
                         Set<String> fpInv = methodInvokes(patched, "submitArmWithItem",

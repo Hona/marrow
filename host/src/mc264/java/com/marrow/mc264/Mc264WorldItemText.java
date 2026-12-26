@@ -218,6 +218,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private int indexedEntityTypeCount = -1;
     private boolean warnedWorldFail;
     private boolean warnedEntityFail;
+    private boolean warnedEntityPhaseLate;
 
     public Mc264WorldItemText(StackResolver stackResolver, LongFunction<Entity> liveEntityResolver) {
         this.stackResolver = stackResolver;
@@ -451,6 +452,138 @@ public final class Mc264WorldItemText implements AutoCloseable {
         return resolved;
     }
 
+    private void ensureNodes() {
+        if (levelNodes == null) {
+            levelNodes = new SubmitNodeStorage();
+            flatNodes = new SubmitNodeStorage();
+            gui3dNodes = new SubmitNodeStorage();
+            poseStack = new PoseStack();
+            posScratch = new BlockPos.MutableBlockPos();
+        }
+    }
+
+    /**
+     * Submits the {@link WorldRenderCodec#ITEM_FLAG_ENTITY_PHASE} items queued before this frame's world
+     * ({@code on_frame_begin}) next to the entities of the level, and leaves the others for {@link #flushWorldPost}.
+     * The model-view stack already holds the camera rotation here, as it does for entities.
+     */
+    void submitEntityPhaseItems(
+        Minecraft mc, HostCoreRuntime runtime, CameraRenderState camera, SubmitNodeCollector collector
+    ) {
+        if (worldItems.isEmpty() || mc == null || mc.level == null || camera == null || camera.pos == null) {
+            return;
+        }
+        ItemModelResolver imr = mc.getItemModelResolver();
+        if (imr == null) return;
+        ensureNodes();
+        int kept = 0;
+        try {
+            for (int i = 0, n = worldItems.size(); i < n; i++) {
+                WorldItem wi = worldItems.get(i);
+                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_ENTITY_PHASE) == 0) {
+                    worldItems.set(kept++, wi);
+                } else {
+                    submitWorldItem(wi, mc, imr, mc.level, camera, collector);
+                }
+            }
+        } catch (RuntimeException ex) {
+            warnWorldFail(runtime, ex);
+        }
+        worldItems.subList(kept, worldItems.size()).clear();
+    }
+
+    /** Which lighting an item was submitted for, or {@code NONE} when it has nothing to draw. */
+    private enum Lit { NONE, LEVEL, FLAT, GUI_3D }
+
+    /** Submits one item to {@code levelTarget}, or to {@link #flatNodes} / {@link #gui3dNodes} when it is flat lit. */
+    private Lit submitWorldItem(
+        WorldItem wi, Minecraft mc, ItemModelResolver imr, ClientLevel level,
+        CameraRenderState camera, SubmitNodeCollector levelTarget
+    ) {
+        Vec3 camPos = camera.pos;
+        boolean isBlock = (wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_STATE) != 0;
+        ItemStackRenderState state = null;
+        BlockModelRenderState blockState = null;
+        if (isBlock) {
+            BlockModelResolver bmr = resolveBlockModelResolver(mc);
+            BlockState bs = bmr != null ? resolveBlockState(wi.itemHash(), wi.metaId()) : null;
+            if (bs == null) return Lit.NONE;
+            blockState = nextBlockState();
+            bmr.update(blockState, bs, DisplayRenderer.BLOCK_DISPLAY_CONTEXT);
+            if (blockState.isEmpty()) return Lit.NONE;
+        } else {
+            ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
+            if (stack.isEmpty()) return Lit.NONE;
+            state = nextItemState();
+            int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
+            imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), level, null, seed);
+            if (state.isEmpty()) return Lit.NONE;
+        }
+
+        double dx = wi.x() - camPos.x;
+        double dy = wi.y() - camPos.y;
+        double dz = wi.z() - camPos.z;
+        if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_DEPTH_BIAS) != 0) {
+            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist > 0.05) {
+                double pull = 1.0 - Math.min(0.05, DEPTH_BIAS_BLOCKS / dist);
+                dx *= pull;
+                dy *= pull;
+                dz *= pull;
+            }
+        }
+        int light = resolvePackedLight(
+            level, posScratch, wi.x(), wi.y(), wi.z(),
+            wi.blockLight(), wi.skyLight(),
+            (wi.flags() & WorldRenderCodec.ITEM_FLAG_FULLBRIGHT) != 0,
+            (wi.flags() & WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT) != 0,
+            (wi.flags() & WorldRenderCodec.ITEM_FLAG_MIN_LIGHT) != 0);
+
+        Lit lit = Lit.LEVEL;
+        if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT) != 0) {
+            lit = isBlock || state.usesBlockLight() ? Lit.GUI_3D : Lit.FLAT;
+        }
+        SubmitNodeCollector target = switch (lit) {
+            case FLAT -> flatNodes;
+            case GUI_3D -> gui3dNodes;
+            default -> levelTarget;
+        };
+
+        quatScratch.set(wi.qx(), wi.qy(), wi.qz(), wi.qw()).normalize();
+        boolean viewSpaceLight = lit != Lit.LEVEL;
+        poseStack.pushPose();
+        try {
+            // Bake viewRotationMatrix into poseStack for flat-lit items (with identity ModelView)
+            // so ITEMS_FLAT/LEVEL light normals uniformly on all 4 cardinal block facings.
+            if (viewSpaceLight && camera.viewRotationMatrix != null) {
+                poseStack.mulPose(camera.viewRotationMatrix);
+            }
+            poseStack.translate(dx, dy, dz);
+            poseStack.rotate(quatScratch);
+            poseStack.scale(wi.sx(), wi.sy(), wi.sz());
+            if (isBlock) {
+                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_CORNER_ORIGIN) == 0) {
+                    poseStack.translate(-0.5f, -0.5f, -0.5f);
+                }
+                blockState.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
+            } else {
+                state.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
+            }
+        } finally {
+            poseStack.popPose();
+        }
+        return lit;
+    }
+
+    private void warnWorldFail(HostCoreRuntime runtime, RuntimeException ex) {
+        if (!warnedWorldFail && runtime != null) {
+            warnedWorldFail = true;
+            runtime.diagnostics().warn(
+                "WORLD_ITEM_TEXT_FAIL",
+                "Failed rendering world items/text: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+        }
+    }
+
     /**
      * Renders queued world-space 3D {@link ItemStack}s and 3D Minecraft-font text into
      * {@code mainRenderTarget} right after {@code LevelRenderer.render} (before {@code render3dHud}
@@ -484,13 +617,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
 
             ClientLevel level = mc.level;
             Vec3 camPos = camera.pos;
-            if (levelNodes == null) {
-                levelNodes = new SubmitNodeStorage();
-                flatNodes = new SubmitNodeStorage();
-                gui3dNodes = new SubmitNodeStorage();
-                poseStack = new PoseStack();
-                posScratch = new BlockPos.MutableBlockPos();
-            }
+            ensureNodes();
             levelNodes.setUseImprovedTransparency(false);
             flatNodes.setUseImprovedTransparency(false);
             gui3dNodes.setUseImprovedTransparency(false);
@@ -503,80 +630,18 @@ public final class Mc264WorldItemText implements AutoCloseable {
 
             for (int i = 0, n = worldItems.size(); i < n; i++) {
                 WorldItem wi = worldItems.get(i);
-                boolean isBlock = (wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_STATE) != 0;
-                ItemStackRenderState state = null;
-                BlockModelRenderState blockState = null;
-                if (isBlock) {
-                    BlockModelResolver bmr = resolveBlockModelResolver(mc);
-                    BlockState bs = bmr != null ? resolveBlockState(wi.itemHash(), wi.metaId()) : null;
-                    if (bs == null) continue;
-                    blockState = nextBlockState();
-                    bmr.update(blockState, bs, DisplayRenderer.BLOCK_DISPLAY_CONTEXT);
-                    if (blockState.isEmpty()) continue;
-                } else {
-                    ItemStack stack = lookupStack(wi.itemHash(), wi.metaId());
-                    if (stack.isEmpty()) continue;
-                    state = nextItemState();
-                    int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
-                    imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), level, null, seed);
-                    if (state.isEmpty()) continue;
+                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_ENTITY_PHASE) != 0 && !warnedEntityPhaseLate && runtime != null) {
+                    warnedEntityPhaseLate = true;
+                    runtime.diagnostics().warn(
+                        "WORLD_ITEM_ENTITY_PHASE_LATE",
+                        "WORLD_ITEM_FLAG_ENTITY_PHASE items came after the world was drawn, so water and stained glass hide them: "
+                            + "queue them from on_frame_begin");
                 }
-
-                double dx = wi.x() - camPos.x;
-                double dy = wi.y() - camPos.y;
-                double dz = wi.z() - camPos.z;
-                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_DEPTH_BIAS) != 0) {
-                    double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    if (dist > 0.05) {
-                        double pull = 1.0 - Math.min(0.05, DEPTH_BIAS_BLOCKS / dist);
-                        dx *= pull;
-                        dy *= pull;
-                        dz *= pull;
-                    }
-                }
-                int light = resolvePackedLight(
-                    level, posScratch, wi.x(), wi.y(), wi.z(),
-                    wi.blockLight(), wi.skyLight(),
-                    (wi.flags() & WorldRenderCodec.ITEM_FLAG_FULLBRIGHT) != 0,
-                    (wi.flags() & WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT) != 0,
-                    (wi.flags() & WorldRenderCodec.ITEM_FLAG_MIN_LIGHT) != 0);
-
-                SubmitNodeStorage target;
-                if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT) != 0) {
-                    if (isBlock || state.usesBlockLight()) {
-                        target = gui3dNodes;
-                        gui3dCount++;
-                    } else {
-                        target = flatNodes;
-                        flatCount++;
-                    }
-                } else {
-                    target = levelNodes;
-                    levelCount++;
-                }
-
-                quatScratch.set(wi.qx(), wi.qy(), wi.qz(), wi.qw()).normalize();
-                boolean viewSpaceLight = (target == flatNodes || target == gui3dNodes);
-                poseStack.pushPose();
-                try {
-                    // Bake viewRotationMatrix into poseStack for flat-lit items (with identity ModelView)
-                    // so ITEMS_FLAT/LEVEL light normals uniformly on all 4 cardinal block facings.
-                    if (viewSpaceLight && camera.viewRotationMatrix != null) {
-                        poseStack.mulPose(camera.viewRotationMatrix);
-                    }
-                    poseStack.translate(dx, dy, dz);
-                    poseStack.rotate(quatScratch);
-                    poseStack.scale(wi.sx(), wi.sy(), wi.sz());
-                    if (isBlock) {
-                        if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_CORNER_ORIGIN) == 0) {
-                            poseStack.translate(-0.5f, -0.5f, -0.5f);
-                        }
-                        blockState.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
-                    } else {
-                        state.submit(poseStack, target, light, OverlayTexture.NO_OVERLAY, 0);
-                    }
-                } finally {
-                    poseStack.popPose();
+                switch (submitWorldItem(wi, mc, imr, level, camera, levelNodes)) {
+                    case LEVEL -> levelCount++;
+                    case FLAT -> flatCount++;
+                    case GUI_3D -> gui3dCount++;
+                    case NONE -> { }
                 }
             }
 
@@ -729,12 +794,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
                 RenderSystem.restoreProjectionMatrix();
             }
         } catch (RuntimeException ex) {
-            if (!warnedWorldFail && runtime != null) {
-                warnedWorldFail = true;
-                runtime.diagnostics().warn(
-                    "WORLD_ITEM_TEXT_FAIL",
-                    "Failed rendering world items/text: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
-            }
+            warnWorldFail(runtime, ex);
         } finally {
             worldItems.clear();
             worldTexts.clear();
@@ -999,6 +1059,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         blockStatePool.clear();
         warnedWorldFail = false;
         warnedEntityFail = false;
+        warnedEntityPhaseLate = false;
         Mc264BlockScene.reset();
     }
 

@@ -61,6 +61,15 @@ pub const WORLD_ITEM_FLAG_BLOCK_STATE: u16 = 1u16 << 5u16
 /// `WorldItemInstance.flags` bit 6: with `WORLD_ITEM_FLAG_BLOCK_STATE`, keep the `[0, 1]^3` corner
 /// origin matching `Display.BlockDisplay` instead of centering at `(-0.5, -0.5, -0.5)`.
 pub const WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN: u16 = 1u16 << 6u16
+/// `WorldItemInstance.flags` bit 7: draw with the world's entities instead of after the world, so
+/// water, stained glass, and other translucent blocks in front of the item show on top of it. Without
+/// it, translucent blocks hide the item completely.
+///
+/// Queue these from `on_frame_begin`, which runs before the world of the same frame is drawn. By
+/// `on_world_render_instanced` the world is finished: the item is then drawn as if the bit were not set,
+/// with one `WORLD_ITEM_ENTITY_PHASE_LATE` warning. Cannot be combined with `WORLD_ITEM_FLAG_FLAT_LIGHT`
+/// (entities share the world's lighting); has no effect on `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`.
+pub const WORLD_ITEM_FLAG_ENTITY_PHASE: u16 = 1u16 << 7u16
 /// Bitmask of all recognized `WorldItemInstance.flags` bits.
 pub const WORLD_ITEM_FLAG_VALID_MASK: u16 =
     WORLD_ITEM_FLAG_FULLBRIGHT
@@ -70,6 +79,7 @@ pub const WORLD_ITEM_FLAG_VALID_MASK: u16 =
     | WORLD_ITEM_FLAG_MIN_LIGHT
     | WORLD_ITEM_FLAG_BLOCK_STATE
     | WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN
+    | WORLD_ITEM_FLAG_ENTITY_PHASE
 
 /// Maximum `WorldTextCmd` records accepted across all mods per frame.
 pub const WORLD_TEXT_MAX_PER_FRAME: u32 = 4096u32
@@ -380,6 +390,10 @@ pub fn world_item_valid(inst: WorldItemInstance) -> bool {
         return false
     }
     if (inst.flags & (~WORLD_ITEM_FLAG_VALID_MASK)) != 0u16 {
+        return false
+    }
+    let lit_apart: u16 = WORLD_ITEM_FLAG_ENTITY_PHASE | WORLD_ITEM_FLAG_FLAT_LIGHT
+    if (inst.flags & lit_apart) == lit_apart {
         return false
     }
     if !wr_pos_valid(inst.pos) || !wr_quat_valid(inst.quat) {

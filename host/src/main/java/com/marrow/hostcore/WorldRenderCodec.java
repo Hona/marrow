@@ -52,10 +52,12 @@ public final class WorldRenderCodec {
     public static final int ITEM_FLAG_MIN_LIGHT = 1 << 4;
     public static final int ITEM_FLAG_BLOCK_STATE = 1 << 5;
     public static final int ITEM_FLAG_BLOCK_CORNER_ORIGIN = 1 << 6;
+    public static final int ITEM_FLAG_ENTITY_PHASE = 1 << 7;
     public static final int ITEM_FLAG_VALID_MASK =
         ITEM_FLAG_FULLBRIGHT | ITEM_FLAG_FLAT_LIGHT | ITEM_FLAG_AUTO_LIGHT
             | ITEM_FLAG_DEPTH_BIAS | ITEM_FLAG_MIN_LIGHT
-            | ITEM_FLAG_BLOCK_STATE | ITEM_FLAG_BLOCK_CORNER_ORIGIN;
+            | ITEM_FLAG_BLOCK_STATE | ITEM_FLAG_BLOCK_CORNER_ORIGIN | ITEM_FLAG_ENTITY_PHASE;
+    private static final int ITEM_FLAGS_EXCLUSIVE = ITEM_FLAG_ENTITY_PHASE | ITEM_FLAG_FLAT_LIGHT;
 
     public static final int TEXT_ALIGN_MASK = 3;
     public static final int TEXT_ALIGN_LEFT = 0;
@@ -165,6 +167,7 @@ public final class WorldRenderCodec {
             if ((itemHash == 0L && !isBlockById) || metaId == -1 || dctx > ITEM_DISPLAY_MAX
                 || space > SPACE_FIRST_PERSON_OFF_HAND
                 || (flags & ~ITEM_FLAG_VALID_MASK) != 0
+                || (flags & ITEM_FLAGS_EXCLUSIVE) == ITEM_FLAGS_EXCLUSIVE
                 || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
                 || !quatValid(qx, qy, qz, qw)
                 || !scaleValid(sx) || !scaleValid(sy) || !scaleValid(sz)) {
