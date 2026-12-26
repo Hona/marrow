@@ -4982,6 +4982,8 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
                 marrow.sim_remove_ride_links_for_locked(mut b_sl35[0u64].sim, resolved)
                 marrow.sim_remove_entity_extras_locked(mut b_sl35[0u64].sim, resolved)
                 let _ = b_sl35[0u64].sim.ei.eye_heights.remove(resolved.bits)
+                let _ = b_sl35[0u64].sim.ei.villager_info.remove(resolved.bits)
+                let _ = b_sl35[0u64].sim.ei.villager_restock.remove(resolved.bits)
             }
             rm
         }
@@ -6929,6 +6931,16 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_entity_eye_height(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
+    fn villager_info(entity: ai.EntityId) -> Option<marrow.VillagerInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_villager_info(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
+    fn villager_restock(entity: ai.EntityId) -> Option<marrow.VillagerRestock> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_villager_restock(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
     }
     fn entity_effects(entity: ai.EntityId, mut out: [marrow.EntityEffect]) -> u32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

@@ -36,6 +36,10 @@ pub const SYNC_OP_ENTITY_LOOK_AT: u32 = 18u32
 pub const SYNC_OP_ENTITY_SET_ANGER: u32 = 19u32
 /// Synchronous host upcall opcode: read `Entity.getEyeHeight()` (server and client).
 pub const SYNC_OP_ENTITY_EYE_HEIGHT: u32 = 34u32
+/// Synchronous host upcall opcode: read synced `VillagerData` (server and client).
+pub const SYNC_OP_VILLAGER_INFO: u32 = 37u32
+/// Synchronous host upcall opcode: read server-only `Villager` restock state without initializing offers.
+pub const SYNC_OP_VILLAGER_RESTOCK: u32 = 38u32
 
 /// Runtime implementation of `Ui.display_item_activation` (client-only).
 pub fn rtu_display_item_activation(mut b: HostBridge, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
@@ -101,6 +105,37 @@ pub fn rtw_entity_eye_height(b: HostBridge, entity: ai.EntityId) -> Option<f32> 
         return marrow.decode_entity_eye_height(resp)
     }
     marrow.sim_entity_eye_height_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.villager_info` (server and client hooks).
+pub fn rtw_villager_info(b: HostBridge, entity: ai.EntityId) -> Option<marrow.VillagerInfo> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 541] = [0u8; 541]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_VILLAGER_INFO, req, mut resp)
+        if rc < 1i32 || rc.to_u64() > resp.len() { return .None }
+        return marrow.decode_villager_info(resp[0u64..rc.to_u64()])
+    }
+    marrow.sim_villager_info_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.villager_restock` (server-only on live hosts).
+@budget(max_heap_allocs: 0)
+pub fn rtw_villager_restock(b: HostBridge, entity: ai.EntityId) -> Option<marrow.VillagerRestock> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.mod_cfg.remote_session || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 22] = [0u8; 22]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_VILLAGER_RESTOCK, req, mut resp)
+        if rc != 22i32 { return .None }
+        return marrow.decode_villager_restock(resp)
+    }
+    marrow.sim_villager_restock_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.entity_effects`.
@@ -618,6 +653,44 @@ priv fn svc_wr_entity_inspect(
         let v: Option<f32> = rtw_entity_eye_height(b_sl[0u64], eid)
         rt_box_put<HostBridge>(bh, move b_bx)
         rtp_reply_opt_f32(out_ptr, out_cap, v)
+    } else if op == marrow.OP_WR_VILLAGER_INFO {
+        if in_bytes.len() != marrow.VILLAGER_INFO_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<marrow.VillagerInfo> = rtw_villager_info(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        match v {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(info) => {
+                let buf: [u8; 541] = [0u8; 541]
+                let n: i64 = marrow.encode_villager_info(mut buf, info)
+                if n <= 0i64 { return abi_vtable.SVC_ERR_TOO_SMALL }
+                svc_reply_bytes(out_ptr, out_cap, buf[0u64..n.to_u64()])
+            },
+        }
+    } else if op == marrow.OP_WR_VILLAGER_RESTOCK {
+        if in_bytes.len() != marrow.VILLAGER_RESTOCK_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 22u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64])
+            && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session)
+        {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let r: Option<marrow.VillagerRestock> = rtw_villager_restock(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 22] = [0u8; 22]
+        if r is .Some(v) {
+            if marrow.encode_villager_restock(mut buf, v) {
+                return svc_reply_bytes(out_ptr, out_cap, buf)
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
     } else if op == marrow.OP_WR_ENTITY_EFFECTS {
         if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }

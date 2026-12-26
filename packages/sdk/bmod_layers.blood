@@ -8630,6 +8630,24 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < ENTITY_EYE_HEIGHT_RESP_WIRE_BYTES { return .None }
         decode_entity_eye_height(resp)
     }
+    fn villager_info(entity: ai.EntityId) -> Option<VillagerInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 541] = [0u8; 541]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_VILLAGER_INFO, req, mut resp) else { return .None }
+        if n > VILLAGER_INFO_MAX_RESP_WIRE_BYTES { return .None }
+        decode_villager_info(resp[0u64..n])
+    }
+    fn villager_restock(entity: ai.EntityId) -> Option<VillagerRestock> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 22] = [0u8; 22]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_VILLAGER_RESTOCK, req, mut resp) else { return .None }
+        if n != VILLAGER_RESTOCK_RESP_WIRE_BYTES { return .None }
+        decode_villager_restock(resp)
+    }
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
         let max_e: u64 = ENTITY_MAX_EFFECTS.to_u64()

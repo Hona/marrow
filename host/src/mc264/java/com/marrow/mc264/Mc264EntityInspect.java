@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.bridge.MarrowTadpoleAccess;
+import com.marrow.bridge.MarrowVillagerAccess;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
@@ -20,12 +21,14 @@ import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
 import net.minecraft.core.particles.ItemParticleOption;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleType;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -64,12 +67,18 @@ import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.npc.villager.VillagerData;
+import net.minecraft.world.entity.npc.villager.VillagerDataHolder;
+import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.trading.MerchantOffer;
+import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.block.BeehiveBlock;
 import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -1021,6 +1030,214 @@ public final class Mc264EntityInspect {
         out[0] = 1;
         PlayerOpsCodec.putLe32(out, 1, Float.floatToRawIntBits(clean));
         return PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES;
+    }
+
+    /**
+     * Handles {@link PlayerOpsCodec#SYNC_OP_VILLAGER_INFO} ({@code WorldRead.villager_info}) on
+     * either the server thread or the client thread (never loading client classes on a dedicated
+     * server). Returns {@code -1} on malformed buffers or insufficient {@code outCap}, {@code 1}
+     * with {@code out[0] == 0} when absent/invalid/removed/non-{@link VillagerDataHolder}/off-thread,
+     * or {@code 29 + name_len + key_len} when present.
+     */
+    static int syncVillagerInfo(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.VILLAGER_INFO_REQ_BYTES
+            || in.length < PlayerOpsCodec.VILLAGER_INFO_REQ_BYTES
+            || out == null || outCap < 1 || out.length < outCap) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e;
+        if (srv != null && srv.isSameThread()) {
+            if (adapter == null || adapter.isServerStoppingOrStopped()
+                || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                out[0] = 0;
+                return 1;
+            }
+            e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        } else {
+            if (gen != 1L || adapter == null) {
+                out[0] = 0;
+                return 1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            e = Mc264BiomeClimate.clientEntityOnClientThread(lowId);
+        }
+        return encodeVillagerInfo(e, out, outCap);
+    }
+
+    /**
+     * Encodes synced {@link VillagerData} for a live {@link VillagerDataHolder} ({@link Villager}
+     * or {@code ZombieVillager}) into {@code out[0..outCap)}. Returns {@code 1} with
+     * {@code out[0] == 0} for null, removed, or non-{@link VillagerDataHolder} entities, or
+     * {@code -1} when {@code out}/{@code outCap} cannot hold the response.
+     */
+    static int encodeVillagerInfo(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < 1 || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof VillagerDataHolder holder)) {
+            out[0] = 0;
+            return 1;
+        }
+        return encodeVillagerData(holder.getVillagerData(), out, outCap);
+    }
+
+    /**
+     * Encodes a {@link VillagerData} record into {@code out[0..outCap)} using
+     * {@link PlayerOpsCodec#encodeVillagerInfo}. Returns {@code 1} with {@code out[0] == 0} when
+     * {@code data} or its profession holder is null or unbound.
+     */
+    static int encodeVillagerData(VillagerData data, byte[] out, int outCap) {
+        if (out == null || outCap < 1 || out.length < outCap) {
+            return -1;
+        }
+        if (data == null) {
+            out[0] = 0;
+            return 1;
+        }
+        Holder<VillagerProfession> profHolder = data.profession();
+        if (profHolder == null || !profHolder.isBound()) {
+            out[0] = 0;
+            return 1;
+        }
+        VillagerProfession prof = profHolder.value();
+        if (prof == null) {
+            out[0] = 0;
+            return 1;
+        }
+        long profHash = holderIdHash(profHolder, BuiltInRegistries.VILLAGER_PROFESSION);
+        long typeHash = holderIdHash(data.type(), BuiltInRegistries.VILLAGER_TYPE);
+        int flags = prof.workSound() != null ? PlayerOpsCodec.VILLAGER_FLAG_HAS_WORK_SOUND : 0;
+        Component nameComp = prof.name();
+        String profName = Mc264ItemDetails.componentPlain(nameComp, PlayerOpsCodec.VILLAGER_INFO_MAX_NAME_BYTES);
+        String profKey = "";
+        if (nameComp != null && nameComp.getContents() instanceof TranslatableContents tc && tc.getKey() != null) {
+            profKey = tc.getKey();
+        }
+        return PlayerOpsCodec.encodeVillagerInfo(
+            out, 0, outCap, profHash, typeHash, data.level(), flags, profName, profKey);
+    }
+
+    private static <T> long holderIdHash(Holder<T> holder, Registry<T> registry) {
+        if (holder == null) {
+            return 0L;
+        }
+        Optional<ResourceKey<T>> key = holder.unwrapKey();
+        if (key.isPresent()) {
+            return Xxh64.hash(key.get().identifier().toString());
+        }
+        if (registry != null && holder.isBound()) {
+            T val = holder.value();
+            if (val != null) {
+                // Use getResourceKey instead of getKey so DefaultedRegistry never maps an
+                // unregistered direct holder to its default entry (such as minecraft:none).
+                Optional<ResourceKey<T>> regKey = registry.getResourceKey(val);
+                if (regKey.isPresent()) {
+                    return Xxh64.hash(regKey.get().identifier().toString());
+                }
+            }
+        }
+        return 0L;
+    }
+
+    /**
+     * Strictly read-only, server-thread handler for {@link PlayerOpsCodec#SYNC_OP_VILLAGER_RESTOCK}
+     * ({@code WorldRead.villager_restock}). Never calls {@code getOffers()},
+     * {@code needsToRestock()}, or {@code shouldRestock()}, never initializes offers, and never
+     * loads chunks. Returns {@code -1} on malformed buffers, {@code 1} with {@code out[0] == 0}
+     * when absent/refused, or {@code 22} when present.
+     */
+    static int syncVillagerRestock(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.VILLAGER_RESTOCK_REQ_BYTES
+            || in.length < PlayerOpsCodec.VILLAGER_RESTOCK_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.VILLAGER_RESTOCK_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null || adapter.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0
+            || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        return encodeVillagerRestock(e, out, outCap);
+    }
+
+    /**
+     * Encodes restock state for a live server-side {@link Villager} into {@code out[0..outCap)}
+     * using zero-reflection {@link MarrowVillagerAccess} and {@link AbstractVillagerOffersAccess}.
+     * Leaves {@code AbstractVillager.offers} untouched when {@code null}. Returns {@code 1} with
+     * {@code out[0] == 0} for null, removed, non-{@link Villager} (including
+     * {@code ZombieVillager} and {@code WanderingTrader}), non-{@link ServerLevel}, or unpatched
+     * entities.
+     */
+    static int encodeVillagerRestock(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.VILLAGER_RESTOCK_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof Villager villager)) {
+            out[0] = 0;
+            return 1;
+        }
+        if (!(villager.level() instanceof ServerLevel sl)) {
+            out[0] = 0;
+            return 1;
+        }
+        if (!(villager instanceof MarrowVillagerAccess vAcc)
+            || !(villager instanceof AbstractVillagerOffersAccess oAcc)) {
+            out[0] = 0;
+            return 1;
+        }
+        MerchantOffers offers = oAcc.marrow$getRawOffers();
+        boolean hasUsedOffer = false;
+        if (offers != null) {
+            for (int i = 0, n = offers.size(); i < n; i++) {
+                MerchantOffer offer = offers.get(i);
+                if (offer != null && offer.getUses() > 0) {
+                    hasUsedOffer = true;
+                    break;
+                }
+            }
+        }
+        return PlayerOpsCodec.encodeVillagerRestock(
+            out,
+            0,
+            outCap,
+            hasUsedOffer,
+            vAcc.marrow$getNumberOfRestocksToday(),
+            vAcc.marrow$getLastRestockGameTime(),
+            sl.getGameTime());
     }
 
     private int syncEntityDetails(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {

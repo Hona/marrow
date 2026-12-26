@@ -769,6 +769,62 @@ priv fn mock_dispatch(
                 mock_finish(lm, n)
             }
         },
+        0x07B5u32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let lo: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if lo == 0xDEADu32 {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            if lo == 0xBAD1u32 {
+                out[0u64] = 1u8
+                return mock_finish(lm, 10u64)
+            }
+            if lo == 0xBAD2u32 {
+                let info: VillagerInfo = VillagerInfo {
+                    profession_hash: 1u64, type_hash: 2u64, level: 1u32, has_work_sound: false,
+                    profession_name: "A", profession_key: "k",
+                }
+                let n: i64 = encode_villager_info(mut out, info)
+                wire.put_u32_le(mut out, 21u64, 4u32)
+                return mock_finish(lm, n.to_u64())
+            }
+            if lo == 0xBAD3u32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let info: VillagerInfo = VillagerInfo {
+                profession_hash: 0xAAAABBBBu64, type_hash: 0xCCCCDDDDu64, level: 4u32, has_work_sound: true,
+                profession_name: "Farmer", profession_key: "entity.minecraft.villager.farmer",
+            }
+            let n: i64 = encode_villager_info(mut out, info)
+            mock_finish(lm, n.to_u64())
+        },
+        0x07B6u32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let lo: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if lo == 0xDEADu32 {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            if lo == 0xBAD1u32 {
+                out[0u64] = 1u8
+                return mock_finish(lm, 21u64)
+            }
+            if lo == 0xBAD2u32 {
+                let _ = encode_villager_restock(mut out, VillagerRestock {
+                    has_used_offer: true, restocks_today: 1u32, last_restock_game_time: 10i64, game_time: 20i64,
+                })
+                out[1u64] = 2u8
+                return mock_finish(lm, 22u64)
+            }
+            if lo == 0xBAD3u32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let _ = encode_villager_restock(mut out, VillagerRestock {
+                has_used_offer: true, restocks_today: 2u32, last_restock_game_time: 1200i64, game_time: 4800i64,
+            })
+            mock_finish(lm, 22u64)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -6776,6 +6832,67 @@ test "issue_1152_bmod_campfire_info_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.campfire_info(0i32, 1i32, 64i32, 0i32) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1154_bmod_villager_info_and_restock_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let vil: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let dead: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xDEADu64 }
+    let bad1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD1u64 }
+    let bad2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD2u64 }
+    let bad3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD3u64 }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            let .Some(vi) = WorldRead.villager_info(vil) else { assert false; return }
+            assert vi.profession_hash == 0xAAAABBBBu64 && vi.type_hash == 0xCCCCDDDDu64
+            assert vi.level == 4u32 && vi.has_work_sound
+            assert vi.profession_name == "Farmer" && vi.profession_key == "entity.minecraft.villager.farmer"
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_VILLAGER_INFO)
+            let req_i: Vec<u8> = mock_last_req(s)
+            assert req_i.len() == 8u64 && wire.get_u64_le(req_i.view_of(), 0u64) == vil.bits
+
+            let .Some(vr) = WorldRead.villager_restock(vil) else { assert false; return }
+            assert vr == VillagerRestock {
+                has_used_offer: true, restocks_today: 2u32, last_restock_game_time: 1200i64, game_time: 4800i64,
+            }
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_VILLAGER_RESTOCK)
+            let req_r: Vec<u8> = mock_last_req(s)
+            assert req_r.len() == 8u64 && wire.get_u64_le(req_r.view_of(), 0u64) == vil.bits
+
+            assert WorldRead.villager_info(dead) is .None
+            assert WorldRead.villager_info(bad1) is .None
+            assert WorldRead.villager_info(bad2) is .None
+            assert WorldRead.villager_info(bad3) is .None
+            assert WorldRead.villager_restock(dead) is .None
+            assert WorldRead.villager_restock(bad1) is .None
+            assert WorldRead.villager_restock(bad2) is .None
+            assert WorldRead.villager_restock(bad3) is .None
+
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.villager_info(ai.ENTITY_NULL) is .None
+            assert WorldRead.villager_restock(ai.ENTITY_NULL) is .None
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.villager_info(vil) is .None
+            assert WorldRead.villager_restock(vil) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.villager_info(vil) is .None
+            assert WorldRead.villager_restock(vil) is .None
         }
         assert mock_call_count(s) == before_no
     }

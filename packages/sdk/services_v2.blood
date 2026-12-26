@@ -4050,6 +4050,19 @@ pub shareable service WorldRead {
     /// Returns `.None` for null, invalid, unknown, or removed entities, off-thread calls, or
     /// non-finite/negative values.
     fn entity_eye_height(entity: ai.EntityId) -> Option<f32>
+    /// Returns synced `VillagerData` (profession and type `xxh64` IDs, merchant level, work-sound
+    /// presence, plain-text profession name, and translation key when translatable) for a tracked
+    /// `Villager` or `ZombieVillager` on both server and client hooks without loading chunks or
+    /// reading NBT. Returns `.None` for non-`VillagerDataHolder`, null, invalid, unknown, or removed
+    /// entities, or off-thread calls.
+    fn villager_info(entity: ai.EntityId) -> Option<VillagerInfo>
+    /// Returns server-only restock state (whether any already-initialized offer has `uses > 0`,
+    /// `numberOfRestocksToday`, `lastRestockGameTime`, and current `Level.getGameTime()`) for an
+    /// already loaded `Villager`. Never calls `getOffers()`, initializes offers, opens a menu,
+    /// exposes trade contents, reads NBT, or loads chunks. Returns `.None` for non-`Villager`
+    /// entities (including `ZombieVillager` and `WanderingTrader`), null/invalid/unknown/removed
+    /// entities, client hooks, remote sessions, off-thread calls, or stopping/stopped servers.
+    fn villager_restock(entity: ai.EntityId) -> Option<VillagerRestock>
     /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects (with beneficial flag)
     /// for `entity` and returns the count written. Server-only on live hosts.
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32
