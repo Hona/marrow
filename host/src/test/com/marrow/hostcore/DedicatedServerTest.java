@@ -289,6 +289,9 @@ public final class DedicatedServerTest {
         if (!serverTargets.contains(Mc264Hooks.CLS_TRAP_DOOR_BLOCK)) {
             throw new AssertionError("Mc264Hooks must target TrapDoorBlock on dedicated server");
         }
+        if (!serverTargets.contains(Mc264Hooks.CLS_TADPOLE)) {
+            throw new AssertionError("Mc264Hooks must target Tadpole on dedicated server");
+        }
         if (!serverTargets.contains(Mc264Hooks.CLS_SERVER_MAIN)
             || serverTargets.contains(Mc264Hooks.CLS_CLIENT_MAIN)) {
             throw new AssertionError("Mc264Hooks must target server.Main and skip client.main.Main on dedicated server");

@@ -41,6 +41,8 @@ pub const SYNC_OP_DISPENSE_SET_RESULT: u32 = 313u32
 pub const SYNC_OP_ENTITY_TRAIT_SCALAR_SET: u32 = 314u32
 /// Host sync opcode: set or clear a mod slot's client-side multiplicative held-item tint.
 pub const SYNC_OP_HELD_ITEM_TINT_SET: u32 = 315u32
+/// Host sync opcode: read a live `AttributeMap.getBaseValue()` without modifiers.
+pub const SYNC_OP_ATTR_BASE_VALUE: u32 = 316u32
 
 priv const WEARABLES_SLOT_WORDS: u64 = 16u64
 priv const WEARABLES_MAX_TRACKED_SLOTS: u32 = 1024u32
@@ -184,7 +186,9 @@ pub fn rt_is_gpu_wearables_op(op: u32) -> bool {
 /// Returns `true` when `op` is one of the PR 2 `WorldRead` attribute/equipment opcodes.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_wr_wearables_op(op: u32) -> bool {
-    op == marrow.OP_WR_ENTITY_ATTR_VALUE || op == marrow.OP_WR_ENTITY_EQUIP_MASK
+    op == marrow.OP_WR_ENTITY_ATTR_VALUE
+        || op == marrow.OP_WR_ENTITY_ATTR_BASE_VALUE
+        || op == marrow.OP_WR_ENTITY_EQUIP_MASK
 }
 
 /// Returns `true` when `op` is one of the PR 2 `WorldWrite` attribute/trait/equip/trigger/dispense opcodes.
@@ -341,6 +345,19 @@ priv fn rt_dispatch_wr_wearables(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64,
         }
         return svc_reply_bytes(out_ptr, out_cap, resp)
     }
+    if op == marrow.OP_WR_ENTITY_ATTR_BASE_VALUE {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let resp: [u8; 9] = [0u8; 9]
+        let eid_bits: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let attr_hash: u64 = wire.get_u64_le(in_bytes, 8u64)
+        if ctx.fn_addr != 0u64 && eid_bits != 0u64 && attr_hash != 0u64 {
+            let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_ATTR_BASE_VALUE, in_bytes, mut resp)
+            if rc != 9i32 || resp[0u64] != 1u8 || !f64.from_bits(wire.get_u64_le(resp, 1u64)).is_finite() {
+                resp = [0u8; 9]
+            }
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
     if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
     let resp: [u8; 2] = [0u8; 2]
     if ctx.fn_addr != 0u64 {
@@ -435,6 +452,8 @@ test "wearables_bridge_slot_clear_and_sync_ops" {
     assert b.wearables.pending_clear_server[1u64] == (1u64 << 3u64)
     rt_wearables_clear_slot(mut b, 9999u32)
     assert SYNC_OP_HELD_ITEM_TINT_SET == 315u32
+    assert SYNC_OP_ATTR_BASE_VALUE == 316u32
+    assert rt_is_wr_wearables_op(marrow.OP_WR_ENTITY_ATTR_BASE_VALUE)
     assert rt_is_gpu_wearables_op(marrow.OP_GPU_HELD_ITEM_TINT_SET)
     assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_HELD_ITEM_TINT_SET)
     assert !rt_job_worker_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_HELD_ITEM_TINT_SET)

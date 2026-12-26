@@ -205,7 +205,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 197] = [
+    let ops: [u32; 198] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -273,8 +273,9 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_DEBUG_TARGET,
         SYNC_OP_CLIENT_OPTION_INT_GET,
         SYNC_OP_CLIENT_OPTION_INT_SET,
-        // 300..399: WearablesCodec (held-item tint)
+        // 300..399: WearablesCodec (held-item tint, attr base value)
         SYNC_OP_HELD_ITEM_TINT_SET,
+        SYNC_OP_ATTR_BASE_VALUE,
         // 400..499: client VFX, particles, climate, heightmap, and client event rings
         SYNC_OP_SPAWN_CLIENT_PARTICLE,
         SYNC_OP_SET_PARTICLE_FILTER,
@@ -435,6 +436,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
     assert SYNC_OP_PLAYER_SET_GAME_MODE == 33u32
     assert SYNC_OP_ENTITY_EYE_HEIGHT == 34u32
     assert SYNC_OP_PLAYER_USE_BLOCK == 35u32
+    assert SYNC_OP_ATTR_BASE_VALUE == 316u32
     assert SYNC_OP_STRUCTURES_AT == 709u32
     assert SYNC_OP_EXEC_CMD_RESERVE == 800u32
     assert SYNC_OP_EXEC_CMD_CLEAR_ALL == 804u32

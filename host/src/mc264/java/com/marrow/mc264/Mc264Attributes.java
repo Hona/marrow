@@ -33,6 +33,7 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeMap;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemInstance;
@@ -242,6 +243,9 @@ public final class Mc264Attributes {
         if (op == WearablesCodec.SYNC_OP_ATTR_VALUE) {
             return opAttrValue(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == WearablesCodec.SYNC_OP_ATTR_BASE_VALUE) {
+            return opAttrBaseValue(srv, adapter, in, inLen, out, outCap);
+        }
         if (op == WearablesCodec.SYNC_OP_ENTITY_EQUIP_MASK) {
             return opEntityEquipMask(srv, adapter, in, inLen, out, outCap);
         }
@@ -296,6 +300,37 @@ public final class Mc264Attributes {
         AttributeInstance inst = le.getAttribute(attr);
         if (inst == null) return 9;
         double val = inst.getValue();
+        if (!Double.isFinite(val)) return 9;
+        out[0] = 1;
+        WearablesCodec.putLe64(out, 1, Double.doubleToRawLongBits(val));
+        return 9;
+    }
+
+    private int opAttrBaseValue(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 16 || outCap < 9) return -1;
+        out[0] = 0;
+        WearablesCodec.putLe64(out, 1, 0L);
+        long entityBits = WearablesCodec.le64(in, 0);
+        long attrHash = WearablesCodec.le64(in, 8);
+        if (entityBits == 0L || attrHash == 0L) return 9;
+        LivingEntity le = resolveLiving(srv, adapter, entityBits);
+        return encodeAttrBaseValue(le, resolveAttribute(attrHash), out, outCap);
+    }
+
+    /**
+     * Encodes a 9-byte {@code Option<f64>} reply containing the unmodified base value of
+     * {@code attr} on {@code e} without instantiating a missing {@link AttributeInstance} or
+     * throwing {@link IllegalArgumentException}. Returns {@code out[0] = 0} for null, removed,
+     * or non-living entities, absent/unregistered attributes, or non-finite values.
+     */
+    static int encodeAttrBaseValue(Entity e, Holder<Attribute> attr, byte[] out, int outCap) {
+        if (outCap < 9) return -1;
+        out[0] = 0;
+        WearablesCodec.putLe64(out, 1, 0L);
+        if (!(e instanceof LivingEntity le) || le.isRemoved() || attr == null) return 9;
+        AttributeMap map = le.getAttributes();
+        if (map == null || !map.hasAttribute(attr)) return 9;
+        double val = map.getBaseValue(attr);
         if (!Double.isFinite(val)) return 9;
         out[0] = 1;
         WearablesCodec.putLe64(out, 1, Double.doubleToRawLongBits(val));

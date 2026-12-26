@@ -602,6 +602,24 @@ pub fn sim_set_menu_mount_entity(s: std.sync.Shared<std.sync.Mutex<SimState>>, m
     })
 }
 
+/// Returns the simulated unmodified base attribute value for `(entity, attr_hash)` on `SimHost`,
+/// ignoring active `attr_mods`. Returns `.None` for null or unresolved entities, `attr_hash == 0`,
+/// absent attributes, or non-finite stored values.
+pub fn sim_entity_attr_base_value_locked(st: SimState, entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
+    if entity.bits == 0u64 || attr_hash == 0u64 { return .None }
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < st.wearables.attr_bases.len() {
+        if st.wearables.attr_bases[i].0 == bits && st.wearables.attr_bases[i].1 == attr_hash {
+            let base: f64 = st.wearables.attr_bases[i].2
+            return if base.is_finite() { .Some(base) } else { .None }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Computes the simulated effective attribute value matching vanilla `AttributeInstance.calculateValue`.
 pub fn sim_entity_attr_value_locked(st: SimState, entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
     if entity.bits == 0u64 { return .None }

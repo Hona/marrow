@@ -1983,6 +1983,13 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 9i32
         }
+        if op_u == SYNC_OP_ATTR_BASE_VALUE && out_cap >= 9i32 {
+            let r: [u8; 9] = [0u8; 9]
+            r[0u64] = 1u8
+            wire.put_u64_le(mut r, 1u64, 12.5f64.to_bits())
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 9i32
+        }
         if op_u == SYNC_OP_ENTITY_EQUIP_MASK && out_cap >= 2i32 {
             let r: [u8; 2] = [1u8, 0x3Fu8]
             sys.SysC.msys_mem_write(out_addr, r)
@@ -2201,7 +2208,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 86] = [
+        let read_ops: [u32; 87] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2250,6 +2257,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CLIENT_OPTION_INT_GET,
             SYNC_OP_MENU_MOUNT_ENTITY,
             SYNC_OP_ATTR_VALUE,
+            SYNC_OP_ATTR_BASE_VALUE,
             SYNC_OP_ENTITY_EQUIP_MASK,
             SYNC_OP_BLOCK_TINT_AT,
             SYNC_OP_CLIENT_DAMAGE_EVENTS,
@@ -2834,9 +2842,10 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
             }
             provide { RuntimeWorldRead(bh) } {
                 assert marrow.WorldRead.entity_attr_value(eid, 1u64) == .Some(20.0f64)
+                assert marrow.WorldRead.entity_attr_base_value(eid, 1u64) == .Some(12.5f64)
                 assert marrow.WorldRead.entity_equip_mask(eid) == .Some(0x3Fu8)
             }
-            assert tlt_spy_read(spy_mem).0 == 19u64
+            assert tlt_spy_read(spy_mem).0 == 20u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

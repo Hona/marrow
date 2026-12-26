@@ -104,14 +104,29 @@ test "wearables_simhost_roundtrip" {
         assert Gpu.entity_attachments_clear(eid)
 
         assert WorldRead.entity_attr_value(eid, reach) == .Some(3.0f64)
+        assert WorldRead.entity_attr_base_value(eid, reach) == .Some(3.0f64)
         assert WorldWrite.entity_attr_modifier_set(eid, reach, "acc:ring", 1.0f64, ATTR_OP_ADD_VALUE, false)
         assert WorldWrite.entity_attr_modifier_set(eid, reach, "acc:belt", 0.5f64, ATTR_OP_ADD_MULTIPLIED_BASE, false)
         assert WorldWrite.entity_attr_modifier_set(eid, reach, "acc:cape", 0.5f64, ATTR_OP_ADD_MULTIPLIED_TOTAL, false)
-        // (3 + 1) * (1 + 0.5) * (1 + 0.5) = 9.0
+        // (3 + 1) * (1 + 0.5) * (1 + 0.5) = 9.0; base value stays 3.0.
         assert WorldRead.entity_attr_value(eid, reach) == .Some(9.0f64)
+        assert WorldRead.entity_attr_base_value(eid, reach) == .Some(3.0f64)
         assert WorldWrite.entity_attr_modifier_remove(eid, reach, "acc:cape")
         assert !WorldWrite.entity_attr_modifier_remove(eid, reach, "acc:cape")
         assert WorldRead.entity_attr_value(eid, reach) == .Some(6.0f64)
+        assert WorldRead.entity_attr_base_value(eid, reach) == .Some(3.0f64)
+        assert WorldRead.entity_attr_base_value(eid, 0x9999u64) is .None
+        assert WorldRead.entity_attr_base_value(eid, 0u64) is .None
+        assert WorldRead.entity_attr_base_value(ai.ENTITY_NULL, reach) is .None
+        assert WorldRead.entity_attr_base_value(horse, reach) is .None
+        sim_set_entity_attr_base(s, horse, reach, f64.from_bits(0x7FF8_0000_0000_0000u64))
+        assert WorldRead.entity_attr_base_value(horse, reach) is .None
+        sim_set_entity_attr_base(s, horse, reach, f64.from_bits(0x7FF0_0000_0000_0000u64))
+        assert WorldRead.entity_attr_base_value(horse, reach) is .None
+        sim_set_entity_attr_base(s, horse, reach, f64.from_bits(0xFFF0_0000_0000_0000u64))
+        assert WorldRead.entity_attr_base_value(horse, reach) is .None
+        sim_set_entity_attr_base(s, horse, reach, 0.25f64)
+        assert WorldRead.entity_attr_base_value(horse, reach) == .Some(0.25f64)
 
         assert WorldWrite.entity_set_traits(eid, TRAIT_PIGLIN_SAFE | TRAIT_CAN_GLIDE, 0u32, 2i16, -1i16)
         assert !WorldWrite.entity_set_traits(eid, 1u32 << 21u32, 0u32, 0i16, 0i16)

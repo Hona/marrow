@@ -60,7 +60,15 @@ priv fn rtw_animal_set_in_love(mut b: HostBridge, entity: ai.EntityId, player_id
     if b.host_sync_call_fn == 0u64 {
         if rt_bridge_uses_live_world(b) { return false }
         let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b.sim, entity)
-        return marrow.sim_animal_set_in_love_locked(mut b.sim.expl_animal, resolved, ticks)
+        let ok: bool = marrow.sim_animal_set_in_love_locked(mut b.sim.expl_animal, resolved, ticks)
+        if ok {
+            if b.sim.ei.details.lookup(resolved.bits) is .Some(d0) {
+                let d: marrow.EntityDetails = d0
+                d.flags = d.flags | marrow.ED_FLAG_IN_LOVE
+                b.sim.ei.details.insert(resolved.bits, d)
+            }
+        }
+        return ok
     }
     if !rt_host_sync_mut_allowed(b) { return false }
     let req: [u8; 16] = [0u8; 16]

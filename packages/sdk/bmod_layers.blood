@@ -7471,6 +7471,17 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let v: f64 = f64.from_bits(wire.get_u64_le(resp, 1u64))
         if v.is_finite() { .Some(v) } else { .None }
     }
+    fn entity_attr_base_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || attr_hash == 0u64 { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, attr_hash)
+        let resp: [u8; 9] = [0u8; 9]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ATTR_BASE_VALUE, req, mut resp) else { return .None }
+        if n != 9u64 || resp[0u64] != 1u8 { return .None }
+        let v: f64 = f64.from_bits(wire.get_u64_le(resp, 1u64))
+        if v.is_finite() { .Some(v) } else { .None }
+    }
     fn entity_equip_mask(entity: ai.EntityId) -> Option<u8> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
         let req: [u8; 8] = [0u8; 8]

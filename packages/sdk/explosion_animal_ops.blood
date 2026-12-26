@@ -357,6 +357,9 @@ pub fn sim_entity_set_age_locked(mut st: SimState, entity: ai.EntityId, age: i32
         } else {
             cur_details.flags & (~ED_FLAG_BABY)
         }
+        if age != 0i32 {
+            cur_details.flags = cur_details.flags & (~ED_FLAG_IN_LOVE)
+        }
         st.ei.details.insert(resolved.bits, cur_details)
     }
     if world_idx is .Some(wi) {

@@ -202,11 +202,13 @@ public final class EntityInspectTest {
         PlayerOpsCodec.putLe64(dex, 64, 0L);
         check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "payload zero key rejected");
 
-        // 9. EntityDetails record sizes and ED_FLAG_* bits 0..24 (#1063).
+        // 9. EntityDetails record sizes and ED_FLAG_* bits 0..26 (#1063, #1145).
         check(ServerEventCodec.ENTITY_DETAILS_BYTES == 72, "EntityDetails v1 72 B");
         check(ServerEventCodec.ENTITY_DETAILS_V2_BYTES == 104, "EntityDetails v2 104 B");
         check(ServerEventCodec.ED_FLAG_LEASHED == (1 << 23), "ED_FLAG_LEASHED bit 23");
         check(ServerEventCodec.ED_FLAG_SITTING == (1 << 24), "ED_FLAG_SITTING bit 24");
+        check(ServerEventCodec.ED_FLAG_AGE_LOCKED == (1 << 25), "ED_FLAG_AGE_LOCKED bit 25");
+        check(ServerEventCodec.ED_FLAG_IN_LOVE == (1 << 26), "ED_FLAG_IN_LOVE bit 26");
         int[] edFlags = {
             ServerEventCodec.ED_FLAG_LIVING,
             ServerEventCodec.ED_FLAG_MOB,
@@ -233,6 +235,8 @@ public final class EntityInspectTest {
             ServerEventCodec.ED_FLAG_SILENT,
             ServerEventCodec.ED_FLAG_LEASHED,
             ServerEventCodec.ED_FLAG_SITTING,
+            ServerEventCodec.ED_FLAG_AGE_LOCKED,
+            ServerEventCodec.ED_FLAG_IN_LOVE,
         };
         int seen = 0;
         for (int i = 0; i < edFlags.length; i++) {
@@ -240,7 +244,7 @@ public final class EntityInspectTest {
             check((seen & edFlags[i]) == 0, "ED_FLAG disjoint bit " + i);
             seen |= edFlags[i];
         }
-        check(seen == ((1 << 25) - 1), "ED_FLAG contiguous 0..24");
+        check(seen == ((1 << 27) - 1), "ED_FLAG contiguous 0..26");
 
         System.out.println("EntityInspectTest: OK");
     }

@@ -17071,7 +17071,13 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-754.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x64D297B3E55FF7FCL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1070: prior 754-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 142, "i1070: at least 142 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-756.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x74D64DDBA19B83FCL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1145: prior 756-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.checkClotCompat("prev-757.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xBDA0AFE0361888DFL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1145: prior 757-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 144, "i1145: at least 144 compatible ABI v4 hashes");
         checkEq(6000, ServerEventCodec.ITEM_ENTITY_LIFETIME_TICKS, "i1070: ITEM_ENTITY_LIFETIME_TICKS == 6000");
         checkEq(-32768, ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME, "i1070: ITEM_ENTITY_INFINITE_LIFETIME == -32768");
         checkEq(426, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, "i1070: SYNC_OP_ENTITY_AGE_TICKS == 426");
@@ -17086,7 +17092,9 @@ public final class HostCoreRuntimeTest {
         check(ClientMediaCodec.isClientSyncOp(611) && !ClientMediaCodec.isCommonSyncOp(611), "i1061: client-only 611");
         checkEq(315, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, "i1077: SYNC_OP_HELD_ITEM_TINT_SET == 315");
         check(WearablesCodec.isClientSyncOp(315) && !WearablesCodec.isAttrSyncOp(315), "i1077: 315 is client-only wearables sync op");
-        check(!WearablesCodec.isClientSyncOp(316), "i1077: 316 is unassigned");
+        checkEq(316, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE, "i1145: SYNC_OP_ATTR_BASE_VALUE == 316");
+        check(WearablesCodec.isAttrSyncOp(316) && !WearablesCodec.isClientSyncOp(316), "i1145: 316 is attr (non-client-only) wearables sync op");
+        check(!WearablesCodec.isClientSyncOp(317) && !WearablesCodec.isAttrSyncOp(317), "i1145: 317 is unassigned");
         check(WearablesCodec.isHeldItemTintClear(0) && WearablesCodec.isHeldItemTintClear(0xFFFF_FFFF), "i1077: 0 and 0xFFFFFFFF clear");
         check(!WearablesCodec.isHeldItemTintClear(0x00FF_00FF) && !WearablesCodec.isHeldItemTintClear(0xFF00_0000), "i1077: active tints do not clear");
         check(VersionPolicy.checkClotCompat("prev-746.clot",

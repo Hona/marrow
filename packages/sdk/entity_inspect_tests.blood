@@ -756,3 +756,114 @@ test "sim_host_block_state_with_parity_and_edges" {
     })
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "issue_1145_ed_flag_age_locked_in_love_and_tadpole_age" {
+    assert ENTITY_DETAILS_WIRE_BYTES == 72u64
+    assert ENTITY_DETAILS_V2_WIRE_BYTES == 104u64
+    assert ED_FLAG_AGE_LOCKED == (1u32 << 25u32)
+    assert ED_FLAG_IN_LOVE == (1u32 << 26u32)
+
+    let prior: u32 =
+        ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_TAMABLE | ED_FLAG_TAMED
+        | ED_FLAG_AGEABLE | ED_FLAG_BABY | ED_FLAG_HAS_OWNER | ED_FLAG_HAS_HORSE_STATS
+        | ED_FLAG_IS_ITEM_FRAME | ED_FLAG_HAS_COLLAR | ED_FLAG_IS_PLAYER | ED_FLAG_SPECTATOR
+        | ED_FLAG_PICKUP_DELAY | ED_FLAG_IS_PASSENGER | ED_FLAG_PISTON_IGNORE | ED_FLAG_USING_ITEM
+        | ED_FLAG_IN_WATER_OR_RAIN | ED_FLAG_SHEARABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_IS_MINECART
+        | ED_FLAG_NO_AI | ED_FLAG_NO_GRAVITY | ED_FLAG_SILENT | ED_FLAG_LEASHED | ED_FLAG_SITTING
+    assert prior == ((1u32 << 25u32) - 1u32)
+    assert (ED_FLAG_AGE_LOCKED & prior) == 0u32
+    assert (ED_FLAG_IN_LOVE & prior) == 0u32
+    assert (ED_FLAG_AGE_LOCKED & ED_FLAG_IN_LOVE) == 0u32
+
+    let cases: [(u32, i32); 4] = [
+        (ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_BABY | ED_FLAG_IS_ANIMAL, -12000i32),
+        (ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_BABY | ED_FLAG_IS_ANIMAL | ED_FLAG_AGE_LOCKED, -12000i32),
+        (ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_IN_LOVE, 0i32),
+        (ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGE_LOCKED, -24000i32),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let d: EntityDetails = entity_details_empty()
+        d.flags = cases[i].0
+        d.age = cases[i].1
+        d.health = 6.0f32
+        d.max_health = 10.0f32
+        d.type_hash = 0xCAFE_BABE_0000_1145u64
+        d.pos = Vec3d { x: 4.0f64, y: 63.0f64, z: -8.0f64 }
+
+        let b72: [u8; 72] = [0u8; 72]
+        assert encode_entity_details(d, mut b72)
+        assert (b72[3u64] & 0x02u8) == (if (d.flags & ED_FLAG_AGE_LOCKED) != 0u32 { 0x02u8 } else { 0u8 })
+        assert (b72[3u64] & 0x04u8) == (if (d.flags & ED_FLAG_IN_LOVE) != 0u32 { 0x04u8 } else { 0u8 })
+        let .Some(g1) = decode_entity_details(b72) else { assert false; return }
+        assert g1.flags == d.flags && g1.age == d.age && g1.type_hash == 0u64
+
+        let b104: [u8; 104] = [0u8; 104]
+        assert encode_entity_details(d, mut b104)
+        let .Some(g2) = decode_entity_details(b104) else { assert false; return }
+        assert g2.flags == d.flags && g2.age == d.age && g2.type_hash == d.type_hash
+        i += 1u64
+    }
+
+    let s = sim_new()
+    let calf_grow: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 301u64 }
+    let calf_lock: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 302u64 }
+    let cow_fed: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 303u64 }
+    let tadpole: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 304u64 }
+
+    let cg: EntityDetails = entity_details_empty()
+    cg.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_BABY | ED_FLAG_IS_ANIMAL
+    cg.age = -12000i32
+    cg.health = 6.0f32
+    cg.max_health = 10.0f32
+    sim_set_entity_details(s, calf_grow, .Some(cg))
+
+    let cl: EntityDetails = cg
+    cl.flags = cg.flags | ED_FLAG_AGE_LOCKED
+    sim_set_entity_details(s, calf_lock, .Some(cl))
+
+    let cf: EntityDetails = entity_details_empty()
+    cf.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_IN_LOVE
+    cf.health = 10.0f32
+    cf.max_health = 10.0f32
+    sim_set_entity_details(s, cow_fed, .Some(cf))
+
+    let tp: EntityDetails = entity_details_empty()
+    tp.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGE_LOCKED
+    tp.age = -18000i32
+    tp.health = 6.0f32
+    tp.max_health = 6.0f32
+    sim_set_entity_details(s, tadpole, .Some(tp))
+
+    let mask: u32 = ED_FLAG_AGE_LOCKED | ED_FLAG_IN_LOVE
+    provide { SimHost(s) } {
+        let .Some(gcg) = WorldRead.entity_details(calf_grow) else { assert false; return }
+        assert gcg.age == -12000i32 && (gcg.flags & mask) == 0u32
+
+        let .Some(gcl) = WorldRead.entity_details(calf_lock) else { assert false; return }
+        assert gcl.age == -12000i32 && (gcl.flags & mask) == ED_FLAG_AGE_LOCKED
+        assert WorldWrite.entity_heal(calf_lock, 2.0f32)
+        assert WorldWrite.entity_set_age(calf_lock, -9000i32)
+        let .Some(gcl2) = WorldRead.entity_details(calf_lock) else { assert false; return }
+        assert gcl2.age == -9000i32 && gcl2.health == 8.0f32 && (gcl2.flags & mask) == ED_FLAG_AGE_LOCKED
+
+        let .Some(gcf) = WorldRead.entity_details(cow_fed) else { assert false; return }
+        assert gcf.age == 0i32 && (gcf.flags & mask) == ED_FLAG_IN_LOVE
+        // Setting a non-zero breeding cooldown clears ED_FLAG_IN_LOVE (matching Animal.resetLove()).
+        assert WorldWrite.entity_set_age(cow_fed, 6000i32)
+        let .Some(gcf_cd) = WorldRead.entity_details(cow_fed) else { assert false; return }
+        assert gcf_cd.age == 6000i32 && (gcf_cd.flags & mask) == 0u32
+        // Re-enabling breeding and calling animal_set_in_love sets ED_FLAG_IN_LOVE again.
+        sim_set_animal_breedable(s, cow_fed, 0xBEEFu64, true)
+        assert WorldWrite.animal_set_in_love(cow_fed, 0u32, 600i32)
+        let .Some(gcf_re) = WorldRead.entity_details(cow_fed) else { assert false; return }
+        assert (gcf_re.flags & mask) == ED_FLAG_IN_LOVE
+
+        let .Some(gtp) = WorldRead.entity_details(tadpole) else { assert false; return }
+        assert gtp.age == -18000i32 && (gtp.flags & mask) == ED_FLAG_AGE_LOCKED
+        assert (gtp.flags & ED_FLAG_AGEABLE) == 0u32
+        // Tadpole is not an AgeableMob, so entity_set_age rejects it.
+        assert !WorldWrite.entity_set_age(tadpole, 0i32)
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

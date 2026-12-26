@@ -92,6 +92,7 @@ public final class Mc264Hooks {
     public static final String CREATIVE_RESET = "com/marrow/bridge/MarrowCreativeReset";
     public static final String PLAYER_OPS = "com/marrow/mc264/Mc264PlayerOps";
     public static final String IFACE_FOOD_DATA_ACCESS = "com/marrow/bridge/MarrowFoodDataAccess";
+    public static final String IFACE_TADPOLE_ACCESS = "com/marrow/bridge/MarrowTadpoleAccess";
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
@@ -378,6 +379,7 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
     public static final String CLS_ABSTRACT_HORSE = "net/minecraft/world/entity/animal/equine/AbstractHorse";
+    public static final String CLS_TADPOLE = "net/minecraft/world/entity/animal/frog/Tadpole";
     public static final String CLS_PALETTED_CONTAINER = "net/minecraft/world/level/chunk/PalettedContainer";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
@@ -4545,6 +4547,7 @@ public final class Mc264Hooks {
         srv.add(CLS_CREATIVE_MODE_TABS);
         srv.add(CLS_FOOD_DATA);
         srv.add(CLS_ABSTRACT_HORSE);
+        srv.add(CLS_TADPOLE);
         srv.add(CLS_PALETTED_CONTAINER);
         srv.add(CLS_ANVIL_MENU);
         srv.add(CLS_VILLAGE_SIEGE);
@@ -4810,6 +4813,16 @@ public final class Mc264Hooks {
                 HORSE_INVENTORY_ACCESS,
                 List.of(new ClassFileHooker.FieldAccessor(
                     "inventory", "Lnet/minecraft/world/SimpleContainer;", "marrow$getInventory", null)),
+                resolver
+            );
+        }
+        if (CLS_TADPOLE.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                IFACE_TADPOLE_ACCESS,
+                List.of(),
+                List.of(new ClassFileHooker.MethodInvoker(
+                    "getTicksLeftUntilAdult", "()I", "marrow$getTicksLeftUntilAdult")),
                 resolver
             );
         }
