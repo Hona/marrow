@@ -6308,6 +6308,38 @@ pub shareable service WorldWrite {
     /// not a `Mob`, or when called from a client hook, a remote session, off the server thread,
     /// while the server is stopping or stopped, or during chunk generation. Server-only.
     fn entity_play_ambient_sound(entity: ai.EntityId) -> bool
+    /// Starts or refreshes vanilla panic AI on a live `PathfinderMob` for `ticks` server ticks
+    /// (`1..=ENTITY_PANIC_MAX_TICKS`, max `1200`) with no damage, hurt sound, red flash, knockback,
+    /// or hurt hooks. On Minecraft 26.4.1, `PanicGoal` and `HurtBySensor` read
+    /// `LivingEntity.getLastDamageSource()` (40-tick window) rather than `getLastHurtByMob()`, so
+    /// the host records a synthetic panic-causing `DamageSource` (refreshed until expiry and cleared
+    /// on expiry unless a real hit replaced it) and never calls `setLastHurtByMob`. Neutral mobs
+    /// (wolves, llamas, trader llamas, pandas, polar bears) therefore do not trigger
+    /// `HurtByTargetGoal`, and villagers do not emit `VILLAGER_HURT` reputation penalties.
+    ///
+    /// Supports goal-based `PanicGoal` mobs (for example cows, sheep, pigs, chickens, horses,
+    /// llamas, cats, parrots, fish, foxes, rabbits, turtles, striders, wandering traders, wolves,
+    /// pandas, and polar bears), brain-based `AnimalPanic` mobs (allays, armadillos, camels,
+    /// frogs, tadpoles, goats, copper golems, happy ghasts, nautiluses, and sniffers; sets
+    /// registered `IS_PANICKING`, `HURT_BY`, and optional `HURT_BY_ENTITY` memories with expiry and
+    /// stops running `AnimalPanic` on expiry), and villagers (sets `HURT_BY` and optional
+    /// `HURT_BY_ENTITY` so `VillagerPanicTrigger` enters `Activity.PANIC`).
+    ///
+    /// When `attacker` resolves to a live, non-removed `LivingEntity` in the same level other than
+    /// `entity`, it is passed as the source (`player_attack` or `mob_attack`, plus
+    /// `HURT_BY_ENTITY` when registered). When `attacker` is `ai.ENTITY_NULL` or absent (unknown,
+    /// dead, removed, non-living, self, or another dimension), or when the mob only panics from
+    /// `#minecraft:panic_environmental_causes` (wolves, pandas, adult polar bears, and armadillos),
+    /// the host uses a fresh unattributed `minecraft:lightning_bolt` `DamageSource` (no lightning
+    /// strike or fire is applied).
+    ///
+    /// Returns `false` when `ticks` is outside `1..=1200`, when `entity` is null, unknown, dead,
+    /// removed, `NoAI`, not a `PathfinderMob`, or lacks vanilla panic AI (for example axolotls,
+    /// zombie nautiluses, hoglins, piglins, breezes, squids, and hostile mobs such as zombies),
+    /// when the active-panic tracking cap (`ENTITY_PANIC_MAX_TRACKED = 4096`) is full for a new
+    /// entity, or when called from a client hook, a remote session, off the server thread, during
+    /// server stop, or during chunk generation. Server-only.
+    fn entity_panic(entity: ai.EntityId, attacker: ai.EntityId, ticks: i32) -> bool
     /// Reads a page of snapshotted targets during `.ExplosionDetonate` (`EXPLOSION_TARGET_BLOCKS = 0`:
     /// `i32[3]` 12 B each, max `4096`; `EXPLOSION_TARGET_ENTITIES = 1`: `u64` `EntityId` 8 B each, max `512`).
     /// Writes up to `min(out.len() / stride, 256)` entries starting at `start` and returns total count. Server-only.

@@ -17246,7 +17246,25 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-748.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x4D901B3A5CC7919DL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1098: prior 748-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 137, "i1098: at least 137 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-751.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xAE9F998E93634360L, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1062: prior 751-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 139, "i1062: at least 139 compatible ABI v4 hashes");
+
+        // #1062: HostCallCodec.HC_ENTITY_PANIC and tick bounds.
+        checkEq(176, HostCallCodec.HC_ENTITY_PANIC, "i1062: HC_ENTITY_PANIC == 176");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_PANIC), "i1062: HC_ENTITY_PANIC in range");
+        checkEq(20, HostCallCodec.ENTITY_PANIC_REQ_WIRE_BYTES, "i1062: req wire bytes == 20");
+        checkEq(1_200, HostCallCodec.ENTITY_PANIC_MAX_TICKS, "i1062: max ticks == 1200");
+        checkEq(4_096, HostCallCodec.ENTITY_PANIC_MAX_TRACKED, "i1062: max tracked == 4096");
+        check(!HostCallCodec.isValidEntityPanicTicks(Integer.MIN_VALUE), "i1062: reject MIN_VALUE");
+        check(!HostCallCodec.isValidEntityPanicTicks(-1), "i1062: reject -1");
+        check(!HostCallCodec.isValidEntityPanicTicks(0), "i1062: reject 0");
+        check(HostCallCodec.isValidEntityPanicTicks(1), "i1062: accept 1");
+        check(HostCallCodec.isValidEntityPanicTicks(100), "i1062: accept 100");
+        check(HostCallCodec.isValidEntityPanicTicks(1_200), "i1062: accept 1200");
+        check(!HostCallCodec.isValidEntityPanicTicks(1_201), "i1062: reject 1201");
+        check(!HostCallCodec.isValidEntityPanicTicks(Integer.MAX_VALUE), "i1062: reject MAX_VALUE");
         checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "i1031: SYNC_OP_ENTITY_EYE_HEIGHT == 34");
         checkEq(8, PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES, "i1031: ENTITY_EYE_HEIGHT_REQ_BYTES == 8");
         checkEq(5, PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES, "i1031: ENTITY_EYE_HEIGHT_RESP_BYTES == 5");

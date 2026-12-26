@@ -8684,6 +8684,13 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_play_ambient_sound(mut b_sl[0u64], entity)
     }
+    fn entity_panic(entity: ai.EntityId, attacker: ai.EntityId, ticks: i32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_panic(mut b_sl[0u64], entity, attacker, ticks)
+    }
     fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
         if h == 0u64 { return 0u32 }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

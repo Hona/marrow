@@ -3,30 +3,55 @@ package com.marrow.mc264;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageSources;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.behavior.AnimalPanic;
+import net.minecraft.world.entity.ai.behavior.BehaviorControl;
+import net.minecraft.world.entity.ai.goal.GoalSelector;
+import net.minecraft.world.entity.ai.goal.PanicGoal;
+import net.minecraft.world.entity.ai.goal.WrappedGoal;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.MemoryStatus;
 import net.minecraft.world.entity.animal.Animal;
+import net.minecraft.world.entity.animal.armadillo.Armadillo;
+import net.minecraft.world.entity.animal.axolotl.Axolotl;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.animal.nautilus.ZombieNautilus;
+import net.minecraft.world.entity.animal.panda.Panda;
+import net.minecraft.world.entity.animal.polarbear.PolarBear;
+import net.minecraft.world.entity.animal.wolf.Wolf;
+import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerExplosion;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * Dedicated-server-safe hooks and {@link HostCallCodec} handlers ({@code 165..168}, {@code 172}, {@code 174}) for:
+ * Dedicated-server-safe hooks and {@link HostCallCodec} handlers ({@code 165..168}, {@code 172}, {@code 174}, {@code 176}) for:
  * <ul>
  *   <li>{@code .ExplosionDetonate} ({@link HostCoreRuntime#EXT_HOOK_ID_EXPLOSION_DETONATE})</li>
  *   <li>{@code WorldRead.animal_can_breed_with} ({@code 151})</li>
@@ -35,11 +60,48 @@ import net.minecraft.world.phys.Vec3;
  *   <li>{@code WorldWrite.explosion_remove} ({@code 154})</li>
  *   <li>{@code WorldWrite.entity_set_age} ({@code 172})</li>
  *   <li>{@code WorldWrite.entity_play_ambient_sound} ({@code 174})</li>
+ *   <li>{@code WorldWrite.entity_panic} ({@code 176})</li>
  * </ul>
  */
 public final class Mc264ExplosionAnimalOps {
     private static final float MIN_HURT_RADIUS = 1.0E-5f;
     private static final int MAX_LOVE_TICKS = 72_000;
+    // Half of LivingEntity.getLastDamageSource()'s 40-tick window so synthetic panic never drops early.
+    private static final long PANIC_REFRESH_INTERVAL_TICKS = 20L;
+
+    private static final class ActivePanic {
+        final WeakReference<PathfinderMob> mobRef;
+        final WeakReference<Level> levelRef;
+        final WeakReference<LivingEntity> attackerRef;
+        final DamageSource source;
+        final long expireGameTime;
+        final boolean hasBrainPanic;
+        final boolean isVillagerPanic;
+        long lastRefreshGameTime;
+
+        ActivePanic(
+            PathfinderMob mob,
+            Level level,
+            LivingEntity attacker,
+            DamageSource source,
+            long expireGameTime,
+            long lastRefreshGameTime,
+            boolean hasBrainPanic,
+            boolean isVillagerPanic
+        ) {
+            this.mobRef = new WeakReference<>(mob);
+            this.levelRef = new WeakReference<>(level);
+            this.attackerRef = attacker != null ? new WeakReference<>(attacker) : null;
+            this.source = source;
+            this.expireGameTime = expireGameTime;
+            this.lastRefreshGameTime = lastRefreshGameTime;
+            this.hasBrainPanic = hasBrainPanic;
+            this.isVillagerPanic = isVillagerPanic;
+        }
+    }
+
+    private static final ConcurrentHashMap<Integer, ActivePanic> ACTIVE_PANICS = new ConcurrentHashMap<>();
+    private static volatile int activePanicCount;
 
     private static final class ActiveExplosion {
         final ServerExplosion owner;
@@ -75,6 +137,7 @@ public final class Mc264ExplosionAnimalOps {
             case HostCallCodec.HC_EXPLOSION_REMOVE -> hcExplosionRemove(in, inLen, out, outCap);
             case HostCallCodec.HC_ENTITY_SET_AGE -> hcEntitySetAge(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND -> hcEntityPlayAmbientSound(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_ENTITY_PANIC -> hcEntityPanic(ad, in, inLen, out, outCap);
             default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
         };
     }
@@ -378,5 +441,265 @@ public final class Mc264ExplosionAnimalOps {
         if (mob.level() == null || mob.level().isClientSide()) return false;
         mob.playAmbientSound();
         return true;
+    }
+
+    // in: entity_bits:u64@0, attacker_bits:u64@8, ticks:i32@16 (20 B) -> out: ok:u8 (1 B)
+    private static int hcEntityPanic(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != HostCallCodec.ENTITY_PANIC_REQ_WIRE_BYTES || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (out == null || outCap < 1 || out.length < 1) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        out[0] = 0;
+        long entityBits = HostCallCodec.getLe64(in, 0);
+        long attackerBits = HostCallCodec.getLe64(in, 8);
+        int ticks = HostCallCodec.getLe32(in, 16);
+        if (entityBits == 0L || !HostCallCodec.isValidEntityPanicTicks(ticks)) {
+            return 1;
+        }
+        if (ad == null || ad.isServerStoppingOrStopped()) {
+            return 1;
+        }
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread() || Mc264StagedChunkGen.isInChunkGen(ad)) {
+            return 1;
+        }
+        Entity ent = ad.resolveTargetEntity(srv, entityBits, (int) entityBits);
+        Entity att = attackerBits != 0L ? ad.resolveTargetEntity(srv, attackerBits, (int) attackerBits) : null;
+        out[0] = (byte) (applyEntityPanic(ent, att, ticks) ? 1 : 0);
+        return 1;
+    }
+
+    private static boolean hasPanicGoal(PathfinderMob mob) {
+        GoalSelector gs = mob.getGoalSelector();
+        if (gs == null) return false;
+        for (WrappedGoal wg : gs.getAvailableGoals()) {
+            if (wg != null && wg.getGoal() instanceof PanicGoal) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasBrainAnimalPanic(PathfinderMob mob, Brain<?> brain) {
+        if (brain == null || brain.isBrainDead()) return false;
+        // In 26.4.1, Axolotl and ZombieNautilus register IS_PANICKING (via AnimalMakeLove /
+        // FollowTemptation) and HURT_BY (via HurtBySensor) without installing AnimalPanic.
+        // Hoglin registers IS_PANICKING via AnimalMakeLove without HURT_BY or AnimalPanic.
+        if (mob instanceof Axolotl || mob instanceof ZombieNautilus) return false;
+        return brain.checkMemory(MemoryModuleType.IS_PANICKING, MemoryStatus.REGISTERED)
+            && brain.checkMemory(MemoryModuleType.HURT_BY, MemoryStatus.REGISTERED);
+    }
+
+    private static boolean usesEnvironmentalPanicOnly(PathfinderMob mob) {
+        return mob instanceof Wolf
+            || mob instanceof Panda
+            || mob instanceof Armadillo
+            || (mob instanceof PolarBear && !mob.isBaby());
+    }
+
+    private static DamageSource createPanicDamageSource(
+        DamageSources sources,
+        PathfinderMob mob,
+        LivingEntity attacker
+    ) {
+        if (attacker == null || usesEnvironmentalPanicOnly(mob)) {
+            // Fresh instance so identity checks never alias a real lightning strike.
+            // minecraft:lightning_bolt is in #minecraft:panic_environmental_causes (and thus
+            // #minecraft:panic_causes) and is not in #minecraft:is_fire.
+            return new DamageSource(sources.lightningBolt().typeHolder());
+        }
+        if (attacker instanceof Player player) {
+            return sources.playerAttack(player);
+        }
+        return sources.mobAttack(attacker);
+    }
+
+    private static <U> void eraseMemoryIfSame(Brain<?> brain, MemoryModuleType<U> type, U expected) {
+        if (expected == null || !brain.checkMemory(type, MemoryStatus.VALUE_PRESENT)) return;
+        if (brain.getMemory(type).orElse(null) == expected) {
+            brain.eraseMemory(type);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "deprecation"})
+    private static <E extends PathfinderMob> void stopRunningAnimalPanic(
+        ServerLevel sl,
+        E mob,
+        Brain<?> brain,
+        long gameTime
+    ) {
+        for (BehaviorControl<?> bc : brain.getRunningBehaviors()) {
+            if (bc instanceof AnimalPanic<?> ap) {
+                ((AnimalPanic<E>) ap).doStop(sl, mob, gameTime);
+            }
+        }
+    }
+
+    /**
+     * Starts or refreshes vanilla panic AI on a live server-side {@link PathfinderMob} for
+     * {@code ticks} ({@code 1..=1200}) without dealing damage, playing hurt sounds, flashing red,
+     * applying knockback, firing hurt hooks, or calling {@link LivingEntity#setLastHurtByMob}.
+     */
+    static boolean applyEntityPanic(Entity ent, Entity rawAttacker, int ticks) {
+        if (!HostCallCodec.isValidEntityPanicTicks(ticks)) return false;
+        if (!(ent instanceof PathfinderMob mob) || mob.isRemoved() || !mob.isAlive() || mob.isNoAi()) {
+            return false;
+        }
+        Level lvl = mob.level();
+        if (lvl == null || lvl.isClientSide()) return false;
+        DamageSources sources = lvl.damageSources();
+        if (sources == null) return false;
+
+        Brain<?> brain = mob.getBrain();
+        boolean goalPanic = hasPanicGoal(mob);
+        boolean brainPanic = hasBrainAnimalPanic(mob, brain);
+        boolean villagerPanic = mob instanceof Villager
+            && brain != null
+            && !brain.isBrainDead()
+            && brain.checkMemory(MemoryModuleType.HURT_BY, MemoryStatus.REGISTERED);
+        if (!goalPanic && !brainPanic && !villagerPanic) {
+            return false;
+        }
+
+        Integer key = Integer.valueOf(mob.getId());
+        ActivePanic prev = ACTIVE_PANICS.get(key);
+        if (prev == null && ACTIVE_PANICS.size() >= HostCallCodec.ENTITY_PANIC_MAX_TRACKED) {
+            return false;
+        }
+
+        LivingEntity attacker = null;
+        if (rawAttacker instanceof LivingEntity le
+            && le != mob
+            && !le.isRemoved()
+            && le.isAlive()
+            && le.level() == lvl) {
+            attacker = le;
+        }
+
+        DamageSource source = createPanicDamageSource(sources, mob, attacker);
+        long now = lvl.getGameTime();
+        long expire = (Long.MAX_VALUE - now < ticks) ? Long.MAX_VALUE : now + ticks;
+
+        // PanicGoal.shouldPanic() and HurtBySensor.doTick() both read getLastDamageSource()
+        // (40-tick window). Never call setLastHurtByMob: that triggers HurtByTargetGoal on neutral
+        // mobs and ReputationEventType.VILLAGER_HURT on villagers.
+        mob.setLastDamageSource(source);
+
+        if (brainPanic || villagerPanic) {
+            if (brainPanic) {
+                brain.setMemoryWithExpiry(MemoryModuleType.IS_PANICKING, Boolean.TRUE, ticks);
+            }
+            if (brain.checkMemory(MemoryModuleType.HURT_BY, MemoryStatus.REGISTERED)) {
+                brain.setMemoryWithExpiry(MemoryModuleType.HURT_BY, source, ticks);
+            }
+            if (brain.checkMemory(MemoryModuleType.HURT_BY_ENTITY, MemoryStatus.REGISTERED)) {
+                if (attacker != null) {
+                    brain.setMemoryWithExpiry(MemoryModuleType.HURT_BY_ENTITY, attacker, ticks);
+                } else if (prev != null && prev.attackerRef != null) {
+                    eraseMemoryIfSame(brain, MemoryModuleType.HURT_BY_ENTITY, prev.attackerRef.get());
+                }
+            }
+        }
+
+        ACTIVE_PANICS.put(key, new ActivePanic(
+            mob, lvl, attacker, source, expire, now, brainPanic, villagerPanic));
+        activePanicCount = ACTIVE_PANICS.size();
+        return true;
+    }
+
+    /**
+     * Refreshes or expires active synthetic {@link #applyEntityPanic} entries once per server tick.
+     * Single volatile read when idle; never overwrites or clears a real damage source that replaced
+     * the synthetic one.
+     */
+    static void tickActivePanics() {
+        if (activePanicCount == 0) return;
+        Iterator<Map.Entry<Integer, ActivePanic>> it = ACTIVE_PANICS.entrySet().iterator();
+        while (it.hasNext()) {
+            ActivePanic ap = it.next().getValue();
+            PathfinderMob mob = ap.mobRef.get();
+            Level lvl = ap.levelRef.get();
+            if (mob == null || lvl == null || mob.isRemoved() || !mob.isAlive()
+                || mob.isNoAi() || mob.level() != lvl || lvl.isClientSide()) {
+                it.remove();
+                continue;
+            }
+            long now = lvl.getGameTime();
+            DamageSource cur = mob.getLastDamageSource();
+            if (cur != null && cur != ap.source) {
+                // A real hit replaced our synthetic source; yield to vanilla combat state.
+                it.remove();
+                continue;
+            }
+            if (now >= ap.expireGameTime) {
+                if (cur == ap.source) {
+                    mob.setLastDamageSource(null);
+                }
+                if (ap.hasBrainPanic || ap.isVillagerPanic) {
+                    Brain<?> brain = mob.getBrain();
+                    if (brain != null && !brain.isBrainDead()) {
+                        eraseMemoryIfSame(brain, MemoryModuleType.HURT_BY, ap.source);
+                        if (ap.attackerRef != null) {
+                            eraseMemoryIfSame(brain, MemoryModuleType.HURT_BY_ENTITY, ap.attackerRef.get());
+                        }
+                        if (ap.hasBrainPanic) {
+                            if (lvl instanceof ServerLevel sl) {
+                                stopRunningAnimalPanic(sl, mob, brain, now);
+                            }
+                            brain.eraseMemory(MemoryModuleType.IS_PANICKING);
+                        }
+                    }
+                }
+                it.remove();
+                continue;
+            }
+            if (cur == null || now - ap.lastRefreshGameTime >= PANIC_REFRESH_INTERVAL_TICKS) {
+                mob.setLastDamageSource(ap.source);
+                ap.lastRefreshGameTime = now;
+            }
+            if (ap.hasBrainPanic || ap.isVillagerPanic) {
+                Brain<?> brain = mob.getBrain();
+                if (brain != null && !brain.isBrainDead()) {
+                    long rem = ap.expireGameTime - now;
+                    if (ap.hasBrainPanic
+                        && brain.checkMemory(MemoryModuleType.IS_PANICKING, MemoryStatus.VALUE_ABSENT)) {
+                        brain.setMemoryWithExpiry(MemoryModuleType.IS_PANICKING, Boolean.TRUE, rem);
+                    }
+                    if (brain.checkMemory(MemoryModuleType.HURT_BY, MemoryStatus.VALUE_ABSENT)) {
+                        brain.setMemoryWithExpiry(MemoryModuleType.HURT_BY, ap.source, rem);
+                    }
+                    if (ap.attackerRef != null
+                        && brain.checkMemory(MemoryModuleType.HURT_BY_ENTITY, MemoryStatus.VALUE_ABSENT)) {
+                        LivingEntity att = ap.attackerRef.get();
+                        if (att != null && !att.isRemoved() && att.isAlive() && att.level() == lvl) {
+                            brain.setMemoryWithExpiry(MemoryModuleType.HURT_BY_ENTITY, att, rem);
+                        }
+                    }
+                }
+            }
+        }
+        activePanicCount = ACTIVE_PANICS.size();
+    }
+
+    /** Evicts any tracked synthetic panic entry when an entity stops being tracked on the server. */
+    static void removeEntity(int entityId) {
+        if (activePanicCount == 0) return;
+        if (ACTIVE_PANICS.remove(Integer.valueOf(entityId)) != null) {
+            activePanicCount = ACTIVE_PANICS.size();
+        }
+    }
+
+    /** Clears all tracked synthetic panic entries (server start, stop, or adapter reset). */
+    static void resetPanics() {
+        if (activePanicCount == 0 && ACTIVE_PANICS.isEmpty()) return;
+        ACTIVE_PANICS.clear();
+        activePanicCount = 0;
+    }
+
+    /** Returns the number of currently tracked synthetic panic entries (for tests). */
+    static int activePanicCount() {
+        return ACTIVE_PANICS.size();
     }
 }

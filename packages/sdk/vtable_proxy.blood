@@ -10871,6 +10871,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_play_ambient_sound_locked(mut st, entity)
         })
     }
+    fn entity_panic(entity: ai.EntityId, attacker: ai.EntityId, ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_panic_locked(mut st, entity, attacker, ticks)
+        })
+    }
     fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
         if kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES { return 0u32 }
         let stride: u64 = if kind == EXPLOSION_TARGET_BLOCKS { 12u64 } else { 8u64 }

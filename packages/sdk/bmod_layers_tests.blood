@@ -710,6 +710,14 @@ priv fn mock_dispatch(
             mock_finish(lm, 1u64)
         },
 
+        0x08AEu32 => {
+            if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let eb: u64 = wire.get_u64_le(in_bytes, 0u64)
+            let tk: i32 = wire.get_i32_le(in_bytes, 16u64)
+            let _ = encode_bool_resp(mut out, eb != 0u64 && tk >= 1i32 && tk <= ENTITY_PANIC_MAX_TICKS)
+            mock_finish(lm, 1u64)
+        },
+
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0902u32 => {
@@ -6340,6 +6348,63 @@ test "issue_1061_bmod_input_write_drop_held_wire_and_gates" {
         }
         provide { marrow.InputWrite = BmodInputWriteLayer(unbound) } {
             assert !InputWrite.drop_held(true)
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1062_bmod_entity_panic_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let cow: ai.EntityId = ai.ENTITY_NULL
+    cow.bits = (1u64 << 32u64) | 42u64
+    let attacker: ai.EntityId = ai.ENTITY_NULL
+    attacker.bits = (1u64 << 32u64) | 7u64
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.entity_panic(cow, attacker, 100i32)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_PANIC)
+            let r1: Vec<u8> = mock_last_req(s)
+            assert r1.len() == 20u64
+            assert wire.get_u64_le(r1.view_of(), 0u64) == cow.bits
+            assert wire.get_u64_le(r1.view_of(), 8u64) == attacker.bits
+            assert wire.get_i32_le(r1.view_of(), 16u64) == 100i32
+
+            // Absent attacker and boundary ticks 1 and ENTITY_PANIC_MAX_TICKS (1200).
+            assert WorldWrite.entity_panic(cow, ai.ENTITY_NULL, 1i32)
+            let r2: Vec<u8> = mock_last_req(s)
+            assert r2.len() == 20u64
+            assert wire.get_u64_le(r2.view_of(), 8u64) == 0u64
+            assert wire.get_i32_le(r2.view_of(), 16u64) == 1i32
+
+            assert WorldWrite.entity_panic(cow, attacker, ENTITY_PANIC_MAX_TICKS)
+            let r3: Vec<u8> = mock_last_req(s)
+            assert wire.get_i32_le(r3.view_of(), 16u64) == 1200i32
+
+            // Null entity and out-of-range ticks fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert !WorldWrite.entity_panic(ai.ENTITY_NULL, attacker, 100i32)
+            assert !WorldWrite.entity_panic(cow, attacker, 0i32)
+            assert !WorldWrite.entity_panic(cow, attacker, -1i32)
+            assert !WorldWrite.entity_panic(cow, attacker, -2147483648i32)
+            assert !WorldWrite.entity_panic(cow, attacker, 1201i32)
+            assert !WorldWrite.entity_panic(cow, attacker, 2147483647i32)
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.entity_panic(cow, attacker, 100i32)
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.entity_panic(cow, attacker, 100i32)
         }
         assert mock_call_count(s) == before_no
     }

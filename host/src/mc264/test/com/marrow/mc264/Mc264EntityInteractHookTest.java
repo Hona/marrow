@@ -60,12 +60,33 @@ import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageSources;
+import net.minecraft.world.damagesource.DamageTypes;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.animal.allay.Allay;
+import net.minecraft.world.entity.animal.armadillo.Armadillo;
+import net.minecraft.world.entity.animal.axolotl.Axolotl;
+import net.minecraft.world.entity.animal.camel.Camel;
+import net.minecraft.world.entity.animal.cow.Cow;
+import net.minecraft.world.entity.animal.equine.Llama;
+import net.minecraft.world.entity.animal.frog.Frog;
 import net.minecraft.world.entity.animal.goat.Goat;
+import net.minecraft.world.entity.animal.nautilus.ZombieNautilus;
+import net.minecraft.world.entity.animal.panda.Panda;
 import net.minecraft.world.entity.animal.parrot.Parrot;
+import net.minecraft.world.entity.animal.polarbear.PolarBear;
 import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import net.minecraft.world.entity.animal.sniffer.Sniffer;
+import net.minecraft.world.entity.animal.squid.Squid;
+import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
+import net.minecraft.world.entity.monster.breeze.Breeze;
+import net.minecraft.world.entity.monster.hoglin.Hoglin;
+import net.minecraft.world.entity.monster.piglin.Piglin;
+import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.decoration.LeashFenceKnotEntity;
@@ -146,6 +167,7 @@ public final class Mc264EntityInteractHookTest {
             List<SoundEvent> playedSounds;
             List<Entity> playedExcepts;
             List<SoundSource> playedSources;
+            private int nextId;
 
             TestServerLevel() {
                 super(null, null, null, null, null, null, null, false);
@@ -171,6 +193,11 @@ public final class Mc264EntityInteractHookTest {
                     playedExcepts.add(except);
                     playedSources.add(source);
                 }
+            }
+
+            @Override
+            public int getNextEntityId() {
+                return 10_000 + (++nextId);
             }
         }
 
@@ -199,6 +226,45 @@ public final class Mc264EntityInteractHookTest {
 
         private static <T> T alloc(Class<T> c) throws Exception {
             return c.cast(Class.forName("sun.misc.Unsafe").getMethod("allocateInstance", Class.class).invoke(unsafe, c));
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <E> net.minecraft.core.Registry<E> copyLookupRegistry(
+            HolderLookup.RegistryLookup<E> src
+        ) {
+            ResourceKey<net.minecraft.core.Registry<E>> rk =
+                (ResourceKey<net.minecraft.core.Registry<E>>) (ResourceKey<?>) src.key();
+            MappedRegistry<E> reg = new MappedRegistry<>(rk, com.mojang.serialization.Lifecycle.stable());
+            src.listElements().forEach(h -> reg.register(h.key(), h.value(), net.minecraft.core.RegistrationInfo.BUILT_IN));
+            return reg;
+        }
+
+        private static net.minecraft.core.RegistryAccess toRegistryAccess(HolderLookup.Provider lookup) {
+            net.minecraft.core.RegistryAccess base =
+                net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+            java.util.Map<ResourceKey<?>, net.minecraft.core.Registry<?>> cache = new java.util.HashMap<>();
+            return new net.minecraft.core.RegistryAccess() {
+                @Override
+                @SuppressWarnings("unchecked")
+                public <E> java.util.Optional<net.minecraft.core.Registry<E>> lookup(
+                    ResourceKey<? extends net.minecraft.core.Registry<? extends E>> key
+                ) {
+                    java.util.Optional<net.minecraft.core.Registry<E>> b = base.lookup(key);
+                    if (b.isPresent()) return b;
+                    net.minecraft.core.Registry<?> hit = cache.get(key);
+                    if (hit != null) return java.util.Optional.of((net.minecraft.core.Registry<E>) hit);
+                    return lookup.lookup(key).map(rl -> {
+                        net.minecraft.core.Registry<E> built = copyLookupRegistry(rl);
+                        cache.put(key, built);
+                        return built;
+                    });
+                }
+
+                @Override
+                public java.util.stream.Stream<net.minecraft.core.RegistryAccess.RegistryEntry<?>> registries() {
+                    return base.registries();
+                }
+            };
         }
 
         private static void setField(Object o, Class<?> c, String name, Object val) throws Exception {
@@ -878,6 +944,257 @@ public final class Mc264EntityInteractHookTest {
                     Mc264BlockOps.handleHostCall(adapter, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 8, ambOut, 1),
                     "chain routes 174 null server -> 1 B");
                 checkEq((byte) 0, ambOut[0], "chain routes 174 null server -> false");
+
+                // #1062: WorldWrite.entity_panic triggers vanilla panic state without damage or aggro.
+                {
+                setField(serverLevel, Level.class, "random", RandomSource.create(2L));
+                net.minecraft.server.dedicated.DedicatedServer panicSrv =
+                    alloc(net.minecraft.server.dedicated.DedicatedServer.class);
+                setField(panicSrv, net.minecraft.server.MinecraftServer.class, "debugSubscribers",
+                    new net.minecraft.util.debug.ServerDebugSubscribers(panicSrv));
+                setField(serverLevel, ServerLevel.class, "server", panicSrv);
+                DamageSources ds = new DamageSources(worldLookup);
+                setField(serverLevel, Level.class, "damageSources", ds);
+                setField(serverLevel, Level.class, "registryAccess", toRegistryAccess(worldLookup));
+                setField(serverLevel, ServerLevel.class, "environmentAttributes",
+                    net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build());
+                serverLevel.playedSounds = new java.util.ArrayList<>();
+                serverLevel.playedExcepts = new java.util.ArrayList<>();
+                serverLevel.playedSources = new java.util.ArrayList<>();
+                byte[] pReq = new byte[HostCallCodec.ENTITY_PANIC_REQ_WIRE_BYTES];
+                HostCallCodec.putLe64(pReq, 0, (1L << 32) | 201L);
+                HostCallCodec.putLe32(pReq, 16, 100);
+                byte[] pOut = new byte[] { 9 };
+                checkEq(1,
+                    Mc264BlockOps.handleHostCall(adapter, HostCallCodec.HC_ENTITY_PANIC, pReq, 20, pOut, 1),
+                    "chain routes 176 null server -> 1 B");
+                checkEq((byte) 0, pOut[0], "chain routes 176 null server -> false");
+                Mc264ExplosionAnimalOps.resetPanics();
+                try {
+                    tick = 1_000L;
+                    Zombie srvZombie = new Zombie(EntityTypes.ZOMBIE, serverLevel);
+                    srvZombie.setId(200);
+
+                    // Goal-based PanicGoal: Cow with player attacker, mob attacker, and absent attacker.
+                    Cow cow = new Cow(EntityTypes.COW, serverLevel);
+                    cow.setId(201);
+                    float cowHp = cow.getHealth();
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, player, 100), "cow panic player");
+                    DamageSource cowSrc = cow.getLastDamageSource();
+                    check(cowSrc != null && cowSrc.is(DamageTypes.PLAYER_ATTACK), "cow player_attack source");
+                    check(cowSrc.getEntity() == player, "cow source entity is player");
+                    check(cow.getHealth() == cowHp && cow.hurtTime == 0, "cow undamaged and no red flash");
+                    check(cow.getLastHurtByMob() == null && cow.getTarget() == null, "cow no lastHurtByMob/target");
+                    checkEq(1, Mc264ExplosionAnimalOps.activePanicCount(), "1 active panic");
+
+                    // Sustained across vanilla's 40-tick getLastDamageSource() window, cleared on expiry.
+                    tick = 1_020L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    tick = 1_040L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    tick = 1_060L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    tick = 1_080L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    tick = 1_099L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    check(cow.getLastDamageSource() == cowSrc, "cow source still active at t+99");
+                    tick = 1_100L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    check(cow.getLastDamageSource() == null, "cow source cleared at expiry t+100");
+                    checkEq(0, Mc264ExplosionAnimalOps.activePanicCount(), "0 active panics after expiry");
+
+                    // Short panic (< 40 ticks) clears early; unattributed source is a fresh lightning_bolt instance.
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, null, 10), "cow panic unattributed");
+                    DamageSource envSrc = cow.getLastDamageSource();
+                    check(envSrc != null && envSrc.is(DamageTypes.LIGHTNING_BOLT), "cow lightning_bolt source");
+                    check(envSrc != ds.lightningBolt(), "cow synthetic source does not alias shared singleton");
+                    check(envSrc.getEntity() == null, "cow unattributed source has null entity");
+                    tick = 1_110L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    check(cow.getLastDamageSource() == null, "cow short panic cleared at t+10");
+
+                    // Real hit during synthetic panic is preserved (never overwritten or cleared).
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, srvZombie, 100), "cow panic mob");
+                    check(cow.getLastDamageSource() != null && cow.getLastDamageSource().is(DamageTypes.MOB_ATTACK),
+                        "cow mob_attack source");
+                    DamageSource realHit = ds.lightningBolt();
+                    tick = 1_115L;
+                    cow.setLastDamageSource(realHit);
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    check(cow.getLastDamageSource() == realHit, "real hit preserved");
+                    checkEq(0, Mc264ExplosionAnimalOps.activePanicCount(), "synthetic entry yielded to real hit");
+
+                    // Invalid/self/dead/non-living/cross-level attackers become unattributed.
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, cow, 20), "cow self attacker");
+                    check(cow.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "self attacker unattributed");
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, itemEnt, 20), "cow non-living attacker");
+                    check(cow.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "non-living attacker unattributed");
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, serverMob, 20), "cow cross-level attacker");
+                    check(cow.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "cross-level attacker unattributed");
+                    Zombie deadAtt = new Zombie(EntityTypes.ZOMBIE, serverLevel);
+                    deadAtt.setId(202);
+                    deadAtt.setHealth(0.0f);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(cow, deadAtt, 20), "cow dead attacker");
+                    check(cow.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "dead attacker unattributed");
+
+                    // Neutral / environmental-only PanicGoal mobs: no setLastHurtByMob, right damage type.
+                    Sheep panicSheep = new Sheep(EntityTypes.SHEEP, serverLevel);
+                    panicSheep.setId(203);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(panicSheep, player, 40), "sheep panic");
+                    check(panicSheep.getLastDamageSource().is(DamageTypes.PLAYER_ATTACK), "sheep player_attack");
+
+                    Llama llama = new Llama(EntityTypes.LLAMA, serverLevel);
+                    llama.setId(204);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(llama, player, 40), "llama panic");
+                    check(llama.getLastDamageSource().is(DamageTypes.PLAYER_ATTACK), "llama player_attack");
+                    check(llama.getLastHurtByMob() == null && llama.getTarget() == null, "llama not angered");
+
+                    Wolf wolf = new Wolf(EntityTypes.WOLF, serverLevel);
+                    wolf.setId(205);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(wolf, player, 40), "wolf panic");
+                    check(wolf.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "wolf uses environmental source");
+                    check(wolf.getLastHurtByMob() == null && wolf.getTarget() == null && !wolf.isAngry(),
+                        "wolf not angered");
+
+                    Panda panda = new Panda(EntityTypes.PANDA, serverLevel);
+                    panda.setId(206);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(panda, player, 40), "panda panic");
+                    check(panda.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "panda uses environmental source");
+                    check(panda.getLastHurtByMob() == null && panda.getTarget() == null, "panda not angered");
+
+                    PolarBear bear = new PolarBear(EntityTypes.POLAR_BEAR, serverLevel);
+                    bear.setId(207);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(bear, player, 40), "adult polar bear panic");
+                    check(bear.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT), "adult polar bear env source");
+                    check(bear.getLastHurtByMob() == null && !bear.isAngry(), "adult polar bear not angered");
+                    bear.setAge(-24_000);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(bear, player, 40), "baby polar bear panic");
+                    check(bear.getLastDamageSource().is(DamageTypes.PLAYER_ATTACK), "baby polar bear player_attack");
+
+                    // Brain-based AnimalPanic mobs.
+                    Goat panicGoat = new Goat(EntityTypes.GOAT, serverLevel);
+                    panicGoat.setId(208);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(panicGoat, player, 60), "goat panic");
+                    check(panicGoat.isPanicking(), "goat isPanicking via IS_PANICKING");
+                    check(panicGoat.getBrain().hasMemoryValue(MemoryModuleType.HURT_BY), "goat HURT_BY set");
+                    check(panicGoat.getBrain().getMemory(MemoryModuleType.HURT_BY_ENTITY).orElse(null) == player,
+                        "goat HURT_BY_ENTITY set");
+                    // Simulate AnimalPanic ending early while ticks remain: tickActivePanics re-arms IS_PANICKING.
+                    panicGoat.getBrain().eraseMemory(MemoryModuleType.IS_PANICKING);
+                    tick = 1_130L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    check(panicGoat.isPanicking(), "goat IS_PANICKING re-armed before expiry");
+                    // Expiry clears goat memories and lastDamageSource.
+                    tick = 1_175L;
+                    Mc264ExplosionAnimalOps.tickActivePanics();
+                    check(!panicGoat.isPanicking(), "goat IS_PANICKING cleared on expiry");
+                    check(!panicGoat.getBrain().hasMemoryValue(MemoryModuleType.HURT_BY), "goat HURT_BY cleared on expiry");
+                    check(!panicGoat.getBrain().hasMemoryValue(MemoryModuleType.HURT_BY_ENTITY),
+                        "goat HURT_BY_ENTITY cleared on expiry");
+                    check(panicGoat.getLastDamageSource() == null, "goat lastDamageSource cleared on expiry");
+
+                    Frog frog = new Frog(EntityTypes.FROG, serverLevel);
+                    frog.setId(209);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(frog, null, 40) && frog.isPanicking(), "frog panic");
+
+                    Camel camel = new Camel(EntityTypes.CAMEL, serverLevel);
+                    camel.setId(210);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(camel, player, 40) && camel.isPanicking(), "camel panic");
+
+                    Sniffer sniffer = new Sniffer(EntityTypes.SNIFFER, serverLevel);
+                    sniffer.setId(211);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(sniffer, null, 40) && sniffer.isPanicking(), "sniffer panic");
+
+                    Armadillo armadillo = new Armadillo(EntityTypes.ARMADILLO, serverLevel);
+                    armadillo.setId(212);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(armadillo, player, 40) && armadillo.isPanicking(),
+                        "armadillo panic");
+                    check(armadillo.getLastDamageSource().is(DamageTypes.LIGHTNING_BOLT),
+                        "armadillo uses environmental source");
+
+                    Allay allay = new Allay(EntityTypes.ALLAY, serverLevel);
+                    allay.setId(213);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(allay, null, 40) && allay.isPanicking(), "allay panic");
+
+                    // Villager: HURT_BY and HURT_BY_ENTITY set, no setLastHurtByMob (no reputation penalty).
+                    Villager villager = new Villager(EntityTypes.VILLAGER, serverLevel);
+                    villager.setId(214);
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(villager, player, 50), "villager panic");
+                    check(villager.getBrain().hasMemoryValue(MemoryModuleType.HURT_BY), "villager HURT_BY set");
+                    check(villager.getBrain().getMemory(MemoryModuleType.HURT_BY_ENTITY).orElse(null) == player,
+                        "villager HURT_BY_ENTITY set");
+                    check(villager.getLastHurtByMob() == null, "villager lastHurtByMob untouched");
+                    // Replacing with unattributed panic clears the previous synthetic HURT_BY_ENTITY.
+                    check(Mc264ExplosionAnimalOps.applyEntityPanic(villager, null, 30), "villager panic replace");
+                    check(!villager.getBrain().hasMemoryValue(MemoryModuleType.HURT_BY_ENTITY),
+                        "villager prior synthetic HURT_BY_ENTITY cleared");
+
+                    // Rejected mobs without vanilla panic AI (must not mutate lastDamageSource or memories).
+                    Axolotl axolotl = new Axolotl(EntityTypes.AXOLOTL, serverLevel);
+                    axolotl.setId(215);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(axolotl, player, 40), "axolotl rejected");
+                    check(!axolotl.isPanicking() && axolotl.getLastDamageSource() == null, "axolotl untouched");
+
+                    ZombieNautilus zNaut = new ZombieNautilus(EntityTypes.ZOMBIE_NAUTILUS, serverLevel);
+                    zNaut.setId(216);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(zNaut, player, 40), "zombie nautilus rejected");
+                    check(!zNaut.isPanicking() && zNaut.getLastDamageSource() == null, "zombie nautilus untouched");
+
+                    Hoglin hoglin = new Hoglin(EntityTypes.HOGLIN, serverLevel);
+                    hoglin.setId(217);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(hoglin, player, 40), "hoglin rejected");
+                    check(!hoglin.isPanicking() && hoglin.getLastDamageSource() == null, "hoglin untouched");
+
+                    Piglin piglin = new Piglin(EntityTypes.PIGLIN, serverLevel);
+                    piglin.setId(218);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(piglin, player, 40), "piglin rejected");
+                    check(piglin.getLastDamageSource() == null, "piglin untouched");
+
+                    Breeze breeze = new Breeze(EntityTypes.BREEZE, serverLevel);
+                    breeze.setId(219);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(breeze, player, 40), "breeze rejected");
+                    check(breeze.getLastDamageSource() == null, "breeze untouched");
+
+                    Squid squid = new Squid(EntityTypes.SQUID, serverLevel);
+                    squid.setId(220);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(squid, player, 40), "squid rejected");
+                    check(squid.getLastHurtByMob() == null, "squid untouched");
+
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(srvZombie, player, 40), "zombie panic rejected");
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(stand, player, 40), "armor stand panic rejected");
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(itemEnt, player, 40), "item panic rejected");
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(player, srvZombie, 40), "player panic rejected");
+
+                    // Rejected states and tick bounds.
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(cow, player, 0), "ticks 0 rejected");
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(cow, player, -5), "ticks -5 rejected");
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(cow, player, 1_201), "ticks 1201 rejected");
+                    cow.setNoAi(true);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(cow, player, 40), "NoAI cow rejected");
+                    cow.setNoAi(false);
+                    cow.setHealth(0.0f);
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(cow, player, 40), "dead cow rejected");
+                    Cow removedCow = new Cow(EntityTypes.COW, serverLevel);
+                    removedCow.setId(221);
+                    setField(serverLevel, ServerLevel.class, "waypointManager",
+                        new net.minecraft.server.waypoints.ServerWaypointManager());
+                    removedCow.discard();
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(removedCow, player, 40), "removed cow rejected");
+                    check(!Mc264ExplosionAnimalOps.applyEntityPanic(clientSheep, player, 40), "client sheep panic rejected");
+
+                    // removeEntity and resetPanics cleanup.
+                    int beforeEvict = Mc264ExplosionAnimalOps.activePanicCount();
+                    check(beforeEvict > 0, "active panics tracked before eviction");
+                    Mc264ExplosionAnimalOps.removeEntity(villager.getId());
+                    checkEq(beforeEvict - 1, Mc264ExplosionAnimalOps.activePanicCount(), "removeEntity evicts one");
+                    Mc264ExplosionAnimalOps.resetPanics();
+                    checkEq(0, Mc264ExplosionAnimalOps.activePanicCount(), "resetPanics clears all");
+                    check(serverLevel.playedSounds.isEmpty(), "entity_panic plays zero hurt or other sounds");
+                } finally {
+                    Mc264ExplosionAnimalOps.resetPanics();
+                }
+                }
             } finally {
                 rt.shutdown();
             }

@@ -327,3 +327,183 @@ test "issue_1049_entity_play_ambient_sound_sim_host_parity" {
         assert sim_entity_ambient_sound_count(sim, cow) == 3u64
     }
 }
+
+test "issue_1062_entity_panic_sim_host_parity" {
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let p_back: ai.EntityId = sim_add_player(sim, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let p_live: ai.EntityId = player_entity(7u32)
+    let wheat: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+
+    let cow: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 1u32, 0i32, 2.0f64, 64.0f64, 0.0f64, 0.45f32, 1.4f32, 10.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_AGEABLE
+        }
+        eid
+    })
+    let cow_d: EntityDetails = entity_details_empty()
+    cow_d.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    cow_d.health = 10.0f32
+    cow_d.max_health = 10.0f32
+    sim_set_entity_details(sim, cow, .Some(cow_d))
+
+    // Breedable-only animal and flags-only villager.
+    let pig: ai.EntityId = ai.ENTITY_NULL; pig.bits = (3u64 << 32u64) | 101u64
+    sim_set_animal_breedable(sim, pig, wheat, true)
+    let villager: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 2u32, 0i32, 4.0f64, 64.0f64, 0.0f64, 0.3f32, 1.95f32, 20.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_AGEABLE
+        }
+        eid
+    })
+
+    // Non-ageable panic mob (allay) opted in, and ageable non-panic mob (axolotl) opted out.
+    let allay: ai.EntityId = ai.ENTITY_NULL; allay.bits = (3u64 << 32u64) | 102u64
+    let ad: EntityDetails = entity_details_empty()
+    ad.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    ad.health = 20.0f32
+    ad.max_health = 20.0f32
+    sim_set_entity_details(sim, allay, .Some(ad))
+    sim_set_entity_can_panic(sim, allay, true)
+
+    let axolotl: ai.EntityId = ai.ENTITY_NULL; axolotl.bits = (3u64 << 32u64) | 103u64
+    let axd: EntityDetails = entity_details_empty()
+    axd.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    axd.health = 14.0f32
+    axd.max_health = 14.0f32
+    sim_set_entity_details(sim, axolotl, .Some(axd))
+    sim_set_entity_can_panic(sim, axolotl, false)
+
+    // Hostile ageable mob (hoglin), zombie, NoAI sheep, dead cow, non-living arrow, armor stand, unknown.
+    let hoglin: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 3u32, 0i32, 6.0f64, 64.0f64, 0.0f64, 0.7f32, 1.4f32, 40.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_AGEABLE | ENTITY_FLAG_HOSTILE
+        }
+        eid
+    })
+    let zombie: ai.EntityId = ai.ENTITY_NULL; zombie.bits = (3u64 << 32u64) | 104u64
+    let zd: EntityDetails = entity_details_empty()
+    zd.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    zd.health = 20.0f32
+    zd.max_health = 20.0f32
+    sim_set_entity_details(sim, zombie, .Some(zd))
+
+    let noai_sheep: ai.EntityId = ai.ENTITY_NULL; noai_sheep.bits = (3u64 << 32u64) | 105u64
+    let nd: EntityDetails = entity_details_empty()
+    nd.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_NO_AI
+    nd.health = 8.0f32
+    nd.max_health = 8.0f32
+    sim_set_entity_details(sim, noai_sheep, .Some(nd))
+
+    let dead_cow: ai.EntityId = ai.ENTITY_NULL; dead_cow.bits = (3u64 << 32u64) | 106u64
+    let dd: EntityDetails = entity_details_empty()
+    dd.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    dd.health = 0.0f32
+    dd.max_health = 10.0f32
+    sim_set_entity_details(sim, dead_cow, .Some(dd))
+
+    let arrow: ai.EntityId = ai.ENTITY_NULL; arrow.bits = (3u64 << 32u64) | 107u64
+    let ard: EntityDetails = entity_details_empty()
+    ard.flags = 0u32
+    sim_set_entity_details(sim, arrow, .Some(ard))
+
+    let stand: ai.EntityId = ai.ENTITY_NULL; stand.bits = (3u64 << 32u64) | 108u64
+    let sd: EntityDetails = entity_details_empty()
+    sd.flags = ED_FLAG_LIVING
+    sd.health = 20.0f32
+    sd.max_health = 20.0f32
+    sim_set_entity_details(sim, stand, .Some(sd))
+
+    // Neutral wolf seeded with anger entry: panic must not anger or set attack target.
+    let wolf: ai.EntityId = ai.ENTITY_NULL; wolf.bits = (3u64 << 32u64) | 109u64
+    let wd: EntityDetails = entity_details_empty()
+    wd.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_TAMABLE
+    wd.health = 8.0f32
+    wd.max_health = 8.0f32
+    sim_set_entity_details(sim, wolf, .Some(wd))
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.ei.anger.insert(wolf.bits, anger_info_empty())
+    })
+
+    let unknown: ai.EntityId = ai.ENTITY_NULL; unknown.bits = (3u64 << 32u64) | 999u64
+    sim_set_entity_can_panic(sim, unknown, true)
+    sim_set_entity_can_panic(sim, p_back, true)
+
+    provide { SimHost(sim) } {
+        // Attributed panic on cow: no damage, no ENTITY_FLAG_HURT, resolves player live handle.
+        assert WorldWrite.entity_panic(cow, p_live, 100i32)
+        assert sim_is_entity_panicking(sim, cow)
+        let .Some(e1) = sim_entity_panic_entry(sim, cow) else { assert false; return }
+        assert e1.entity_bits == cow.bits
+        assert e1.attacker_bits == p_back.bits
+        assert e1.ticks == 100i32
+        let .Some(cd_after) = WorldRead.entity_details(cow) else { assert false; return }
+        assert cd_after.health == 10.0f32
+        let .Some(ci_after) = WorldRead.entity_get(cow) else { assert false; return }
+        assert (ci_after.flags & ENTITY_FLAG_HURT) == 0u32
+
+        // Absent, self, dead, non-living, and unknown attackers become unattributed (0).
+        assert WorldWrite.entity_panic(cow, ai.ENTITY_NULL, 5i32)
+        let .Some(e2) = sim_entity_panic_entry(sim, cow) else { assert false; return }
+        assert e2.attacker_bits == 0u64 && e2.ticks == 5i32
+        assert WorldWrite.entity_panic(cow, cow, 5i32)
+        let .Some(e3) = sim_entity_panic_entry(sim, cow) else { assert false; return }
+        assert e3.attacker_bits == 0u64
+        assert WorldWrite.entity_panic(cow, dead_cow, 5i32)
+        let .Some(e4) = sim_entity_panic_entry(sim, cow) else { assert false; return }
+        assert e4.attacker_bits == 0u64
+        assert WorldWrite.entity_panic(cow, arrow, 5i32)
+        let .Some(e5) = sim_entity_panic_entry(sim, cow) else { assert false; return }
+        assert e5.attacker_bits == 0u64
+        assert WorldWrite.entity_panic(cow, unknown, 2i32)
+        let .Some(e6) = sim_entity_panic_entry(sim, cow) else { assert false; return }
+        assert e6.attacker_bits == 0u64
+
+        // Expiry tracks SimState.frame.
+        sim_advance_frame(sim)
+        assert sim_is_entity_panicking(sim, cow)
+        sim_advance_frame(sim)
+        assert !sim_is_entity_panicking(sim, cow)
+        assert sim_entity_panic_entry(sim, cow) is .None
+
+        // Breedable-only, villager, allay override, and boundary ticks (1, 1200).
+        assert WorldWrite.entity_panic(pig, zombie, 1i32)
+        let .Some(ep) = sim_entity_panic_entry(sim, pig) else { assert false; return }
+        assert ep.attacker_bits == zombie.bits
+        assert WorldWrite.entity_panic(villager, p_back, ENTITY_PANIC_MAX_TICKS)
+        assert WorldWrite.entity_panic(allay, ai.ENTITY_NULL, 60i32)
+
+        // Neutral wolf panics without becoming angry or acquiring a target.
+        assert WorldWrite.entity_panic(wolf, p_back, 80i32)
+        let .Some(wa) = WorldRead.entity_anger(wolf) else { assert false; return }
+        assert !wa.is_angry && ai.EntityId.is_null(wa.target)
+        assert ai.EntityId.is_null(WorldRead.entity_target(wolf))
+
+        // Fail-closed cases: ticks out of range, null, unknown, axolotl, hoglin, zombie, NoAI, dead, non-mob, players.
+        assert !WorldWrite.entity_panic(cow, p_back, 0i32)
+        assert !WorldWrite.entity_panic(cow, p_back, -10i32)
+        assert !WorldWrite.entity_panic(cow, p_back, 1201i32)
+        assert !WorldWrite.entity_panic(ai.ENTITY_NULL, p_back, 100i32)
+        assert !WorldWrite.entity_panic(unknown, p_back, 100i32)
+        assert !WorldWrite.entity_panic(axolotl, p_back, 100i32)
+        assert !WorldWrite.entity_panic(hoglin, p_back, 100i32)
+        assert !WorldWrite.entity_panic(zombie, p_back, 100i32)
+        assert !WorldWrite.entity_panic(noai_sheep, p_back, 100i32)
+        assert !WorldWrite.entity_panic(dead_cow, p_back, 100i32)
+        assert !WorldWrite.entity_panic(arrow, p_back, 100i32)
+        assert !WorldWrite.entity_panic(stand, p_back, 100i32)
+        assert !WorldWrite.entity_panic(p_back, zombie, 100i32)
+        assert !WorldWrite.entity_panic(p_live, zombie, 100i32)
+
+        // Missing .WorldWrite capability returns false without recording panic.
+        std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+        })
+        assert !WorldWrite.entity_panic(cow, p_back, 100i32)
+        assert !sim_is_entity_panicking(sim, cow)
+    }
+}
