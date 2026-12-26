@@ -109,6 +109,9 @@ pub const MRHI_HANDLE_DYN_INST_VBO: u64 = 0x4000_000Eu64
 /// (`GPU_BIND_OPAQUE_DEPTH`); reuses Bloodstream's opaque depth target when a native Look is active
 /// and falls back to `MRHI_HANDLE_MAIN_DEPTH` when unavailable.
 pub const MRHI_HANDLE_OPAQUE_DEPTH_COPY: u64 = 0x4000_000Fu64
+/// Built-in `MRHI` uniform-buffer handle for the 3-frame ring-buffered 32 B `std140` active world fog
+/// UBO (`vec4 fogColor; vec4 fogRanges;`) bound at `u4` on `Vertex32` pipelines for `MESH_FLAG_FOG`.
+pub const MRHI_HANDLE_FOG_UBO: u64 = 0x4000_0010u64
 /// Per-slot byte capacity of `MRHI_HANDLE_DYN_INST_VBO` (1 MiB).
 pub const MRHI_DYN_INST_VBO_BYTES: u64 = 1_048_576u64
 /// Per-instance vertex-buffer byte stride for the built-in `Vertex32` pipelines (`mat4 model + vec4 tint + vec4 uvRect + uvec4 flagsPad`).
@@ -137,6 +140,8 @@ pub const MRHI_NS_TEXTURE: u32 = 0x3000_0000u32
 pub const MRHI_NS_UBO: u32 = 0x5000_0000u32
 /// Byte size of `MRHI_HANDLE_LIGHTS_UBO` (16 B header + 16 * 32 B lights).
 pub const MRHI_LIGHTS_UBO_BYTES: u64 = 528u64
+/// Byte size of `MRHI_HANDLE_FOG_UBO` (`vec4 fogColor` + `vec4 fogRanges`, `std140`).
+pub const MRHI_FOG_UBO_BYTES: u64 = 32u64
 /// Byte size of `MRHI_HANDLE_BONES_UBO` (256 * 48 B row-major `mat3x4`).
 pub const MRHI_BONES_UBO_BYTES: u64 = 12288u64
 /// Lowest handle ID valid for mod- or runtime-owned `MRHI` resources (`0..15` are reserved).

@@ -19,7 +19,25 @@ layout(set = 0, binding = 3, std140) uniform LightsUbo {
     vec4 data[32];
 } u3;
 
+// Active frame world fog (32 B std140, matching the first 32 B of vanilla 26.4.1 Fog UBO).
+// Populated from post-override CameraRenderState.fogData; defaults to no fog (alpha 0, MAX_VALUE ranges).
+layout(set = 0, binding = 4, std140) uniform FogUbo {
+    vec4 fogColor;  // rgba (a = 0 disables fog)
+    vec4 fogRanges; // (envStart, envEnd, renderDistStart, renderDistEnd)
+} u4;
+
 layout(location = 0) out vec4 outColor;
+
+// Matches vanilla 26.4.1 fog.glsl linear_fog_value and treats NaN distance as unfogged.
+float linearFogValue(float dist, float fogStart, float fogEnd) {
+    if (!(dist > fogStart)) {
+        return 0.0;
+    }
+    if (!(dist < fogEnd)) {
+        return 1.0;
+    }
+    return (dist - fogStart) / (fogEnd - fogStart);
+}
 
 void main() {
     vec4 albedo = texture(u1, vUv) * vTint;
@@ -57,5 +75,19 @@ void main() {
     if ((vFlags & 128u) != 0u && vWorldLight.a > 0.0) {
         lit += vec3(vWorldLight.a);
     }
-    outColor = vec4(albedo.rgb * lit, albedo.a);
+    vec3 rgb = albedo.rgb * lit;
+    // MESH_FLAG_FOG = 1 << 8 (256): blend with active vanilla 26.4.1 environmental (spherical)
+    // and render-distance (cylindrical) fog after cutout discard and lighting, preserving alpha.
+    if ((vFlags & 256u) != 0u) {
+        float fogAlpha = clamp(u4.fogColor.a, 0.0, 1.0);
+        if (fogAlpha > 0.0) {
+            float spherical = length(vWorldRel);
+            float cylindrical = max(length(vWorldRel.xz), abs(vWorldRel.y));
+            float envFog = linearFogValue(spherical, u4.fogRanges.x, u4.fogRanges.y);
+            float rdFog = linearFogValue(cylindrical, u4.fogRanges.z, u4.fogRanges.w);
+            float fogFactor = clamp(max(envFog, rdFog) * fogAlpha, 0.0, 1.0);
+            rgb = mix(rgb, u4.fogColor.rgb, fogFactor);
+        }
+    }
+    outColor = vec4(rgb, albedo.a);
 }

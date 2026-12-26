@@ -479,6 +479,17 @@ test "3D GPU structs match exact ABI sizes and little-endian byte layouts" {
     assert ir.light_mat[0] == 240u8 && ir.light_mat[3] == 200u8
     assert ir.meta[0] == 12u16 && ir.meta[1] == 42u16
     assert ir.meta[2] == (MESH_FLAG_SKINNED | MESH_FLAG_CUTOUT) && ir.meta[3] == 7u16
+    assert MESH_FLAG_FOG == 256u16
+    let fog_i: MeshInstance = inst
+    fog_i.meta[2] = MESH_FLAG_WORLD_LIT | MESH_FLAG_FOG
+    write_mesh_instance_le(mut ibuf, 4u64, fog_i, world_pos, cam_pos)
+    let .Some(fir) = read_mesh_instance_le(ibuf, 4u64) else { assert false; return }
+    assert fir.meta[2] == (MESH_FLAG_WORLD_LIT | MESH_FLAG_FOG)
+    assert mesh_instance_blend_mode(fir) == MESH_BLEND_OPAQUE
+    fog_i.meta[2] = MESH_FLAG_TRANSLUCENT | MESH_FLAG_FOG
+    assert mesh_instance_blend_mode(fog_i) == MESH_BLEND_ALPHA
+    fog_i.meta[2] = MESH_FLAG_TRANSLUCENT | MESH_FLAG_PREMULTIPLIED | MESH_FLAG_FOG
+    assert mesh_instance_blend_mode(fog_i) == MESH_BLEND_PREMULTIPLIED
     assert read_mesh_instance_le(ibuf, 16u64) is .None
 
     // BeamSegment (48 B).

@@ -56,7 +56,7 @@ priv const MRHI_DYN_VBO_BYTES: u64 = 1_048_576u64 // Matches RenderpearlWorldBri
 priv const MRHI_DYN_IBO_BYTES: u64 = 1_048_576u64 // Matches RenderpearlWorldBridge.DYN_IBO_BYTES
 // Exact 8-byte-aligned MRHI v1 record sizes (matches packages/engine/rhi/cmd_buf.blood):
 priv const MRHI_PASS_ENVELOPE_BYTES: u64 = 88u64 // CMD_BEGIN_PASS (1 color: 80 B) + CMD_END_PASS (8 B)
-priv const MRHI_V32_PASS_CMD_BYTES: u64 = 136u64 // set_pipeline (16) + 3 * set_uniform_buffer (40)
+priv const MRHI_V32_PASS_CMD_BYTES: u64 = 176u64 // set_pipeline (16) + 4 * set_uniform_buffer (40)
 priv const MRHI_V32_BATCH_CMD_BYTES: u64 = 168u64 // set_tex (32) + set_vbo0 (40) + set_ibo (24) + set_vbo1 (40) + draw_indexed (32)
 priv const MRHI_SET_IBO_CMD_BYTES: u64 = 24u64 // set_index_buffer (24)
 priv const MRHI_VFX_DRAW_CMD_BYTES: u64 = 160u64 // set_pipeline (16) + set_ubo (40) + set_tex (32) + set_vbo0 (40) + draw_indexed (32)
@@ -1901,6 +1901,7 @@ priv fn mrhi_emit_v32_batches(
     frame_sl: rhi.BufferSlice,
     bones_sl: rhi.BufferSlice,
     lights_sl: rhi.BufferSlice,
+    fog_sl: rhi.BufferSlice,
 ) -> bool {
     let stride: u64 = rhi.MRHI_V32_INSTANCE_BYTES
     let bound_pass: u32 = std.u32.MAX
@@ -1912,6 +1913,7 @@ priv fn mrhi_emit_v32_batches(
             if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return false }
             if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 2u32, bones_sl) { return false }
             if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 3u32, lights_sl) { return false }
+            if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 4u32, fog_sl) { return false }
             bound_pass = b.pass
         }
         let vh: u64 = (rhi.MRHI_NS_MESH_VBO | (b.mesh_id & 0x0FFF_FFFFu32)).to_u64()
@@ -2280,12 +2282,13 @@ priv fn build_mrhi_world_stream_owned(
     let frame_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_FRAME_UBO, offset: 0u64, length: rhi.MRHI_FRAME_UBO_BYTES }
     let bones_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_BONES_UBO, offset: 0u64, length: rhi.MRHI_BONES_UBO_BYTES }
     let lights_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_LIGHTS_UBO, offset: 0u64, length: rhi.MRHI_LIGHTS_UBO_BYTES }
+    let fog_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_FOG_UBO, offset: 0u64, length: rhi.MRHI_FOG_UBO_BYTES }
 
     // 1. Instanced Vertex32 meshes (skinned + dynamically lit), ordered opaque -> cutout -> translucent.
     // Empty passes emit zero pipeline, UBO, texture, or buffer binds.
     let pass_ok: bool = true
     if scratch.batches.len() > 0u64 {
-        pass_ok = mrhi_emit_v32_batches(mut w, mut out, scratch.batches.view_of(), frame_sl, bones_sl, lights_sl)
+        pass_ok = mrhi_emit_v32_batches(mut w, mut out, scratch.batches.view_of(), frame_sl, bones_sl, lights_sl, fog_sl)
     }
 
     // 2. Dynamic decals, ribbons, beams, particles, and custom VFX.

@@ -3892,6 +3892,11 @@ public final class RenderpearlWorldBridgeTest {
                     "v32 instance attrib loc=" + i + " aligned and inside 112 B stride");
             }
         }
+        check(ciOpaque.uniforms().size() == 5, "v32 declares 5 uniforms (u0..u4)");
+        var u4 = ciOpaque.uniforms().get(4);
+        check("u4".equals(u4.name()) && u4.binding() == 4
+            && u4.type() == com.mojang.renderpearl.api.pipeline.UniformType.UNIFORM_BUFFER,
+            "v32 u4 is FogUbo UNIFORM_BUFFER at binding 4");
         for (var u : ciOpaque.uniforms()) {
             check(u.binding() >= 0 && u.binding() < com.marrow.mc264.metal.MetalNative.VBO_SLOT_BASE,
                 "v32 uniform binding below Metal VBO_SLOT_BASE: " + u.binding());
@@ -4094,11 +4099,15 @@ public final class RenderpearlWorldBridgeTest {
             check(rb.closed && rb.closeCount == 1, "close() closes " + rb.label + " once");
         }
 
-        // 3. Embedded v32.vert SPIR-V + shader source validation (Vulkan 1.0 + MSL 3.0 + reflection).
+        // 3. Embedded v32.vert / v32.frag SPIR-V + shader source validation (Vulkan 1.0 + MSL 3.0 + reflection).
         byte[] embeddedV32 = RenderpearlBuiltinPipelines.v32VertSpv();
         check(embeddedV32.length >= 20 && (embeddedV32.length & 3) == 0, "embedded v32.vert SPIR-V aligned");
         int magic = ByteBuffer.wrap(embeddedV32, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
         check(magic == RenderpearlWorldBridge.SPIRV_MAGIC, "embedded v32.vert SPIR-V magic");
+        byte[] embeddedV32Frag = RenderpearlBuiltinPipelines.v32FragSpv();
+        byte[] embeddedV32CutoutFrag = RenderpearlBuiltinPipelines.v32CutoutFragSpv();
+        checkSpirvHeader(embeddedV32Frag, "embedded v32.frag");
+        checkSpirvHeader(embeddedV32CutoutFrag, "embedded v32.cutout.frag");
 
         Path glslc = findShaderTool("glslc");
         Path spirvVal = findShaderTool("spirv-val");
@@ -4124,15 +4133,58 @@ public final class RenderpearlWorldBridgeTest {
                     shDir.resolve("v32.vert").toString(), "-o", srcSpv.toString()), "glslc v32.vert");
                 vertSpvs.add(srcSpv);
             }
+            List<Path> fragSpvs = new ArrayList<>();
+            Path embFrag = tmp.resolve("v32.embedded.frag.spv");
+            Path embCutFrag = tmp.resolve("v32.embedded.cutout.frag.spv");
+            Files.write(embFrag, embeddedV32Frag);
+            Files.write(embCutFrag, embeddedV32CutoutFrag);
+            fragSpvs.add(embFrag);
+            fragSpvs.add(embCutFrag);
             if (Files.isRegularFile(shDir.resolve("v32.frag"))) {
-                Path fSpv = tmp.resolve("v32.frag.spv");
+                Path fSpv = tmp.resolve("v32.src.frag.spv");
                 runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror",
                     shDir.resolve("v32.frag").toString(), "-o", fSpv.toString()), "glslc v32.frag");
-                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", fSpv.toString()), "spirv-val v32.frag");
-                Path fcSpv = tmp.resolve("v32.cutout.frag.spv");
+                fragSpvs.add(fSpv);
+                Path fcSpv = tmp.resolve("v32.src.cutout.frag.spv");
                 runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror", "-DV32_CUTOUT",
                     shDir.resolve("v32.frag").toString(), "-o", fcSpv.toString()), "glslc v32.frag -DV32_CUTOUT");
-                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", fcSpv.toString()), "spirv-val v32.frag cutout");
+                fragSpvs.add(fcSpv);
+            }
+            for (Path spv : fragSpvs) {
+                String tag = spv.getFileName().toString();
+                boolean isCutout = tag.contains("cutout");
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()), "spirv-val " + tag);
+                Path refl = tmp.resolve(tag + ".json");
+                runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", refl.toString()),
+                    "spirv-cross reflect " + tag);
+                String json = Files.readString(refl, StandardCharsets.UTF_8);
+                check(!json.contains("\"push_constants\""), tag + " has zero push constants");
+                check(json.contains("\"block_size\" : 528") || json.contains("\"block_size\": 528"),
+                    tag + " reflects LightsUbo (528 B)");
+                check(json.contains("\"block_size\" : 32") || json.contains("\"block_size\": 32"),
+                    tag + " reflects FogUbo (32 B)");
+                check(json.contains("\"binding\" : 4") || json.contains("\"binding\": 4"),
+                    tag + " reflects FogUbo at binding 4");
+                Path msl = tmp.resolve(tag + ".metal");
+                runTool(List.of(spirvCross.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native",
+                    spv.toString(), "--output", msl.toString()), "spirv-cross MSL 3.0 " + tag);
+                String mslSrc = Files.readString(msl, StandardCharsets.UTF_8);
+                check(mslSrc.contains("[[buffer(3)]]") && mslSrc.contains("[[buffer(4)]]"),
+                    tag + " MSL binds u3 and u4");
+                check(!mslSrc.contains("[[buffer(16)]]") && !mslSrc.contains("[[buffer(17)]]")
+                    && !mslSrc.contains("[[buffer(30)]]"),
+                    tag + " MSL does not collide with VBO slots 16/17 or push-constant slot 30");
+                int fogFlagIdx = mslSrc.indexOf("256u");
+                check(fogFlagIdx >= 0 && mslSrc.indexOf("mix(", fogFlagIdx) > fogFlagIdx,
+                    tag + " MSL gates fog mix on MESH_FLAG_FOG (256u)");
+                int discardIdx = mslSrc.indexOf("discard_fragment()");
+                if (isCutout) {
+                    check(discardIdx >= 0 && discardIdx < fogFlagIdx,
+                        tag + " MSL discards cutout alpha before fog blend");
+                } else {
+                    check(discardIdx < 0, tag + " MSL has zero discard for opaque TBDR HSR");
+                }
             }
             for (Path spv : vertSpvs) {
                 String tag = spv.getFileName().toString();
@@ -4166,6 +4218,234 @@ public final class RenderpearlWorldBridgeTest {
                 for (Path p : stream.toList()) Files.deleteIfExists(p);
             }
             Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static void checkNoFogBytes(RecordingBuffer fogBuf, String label) {
+        check(fogBuf != null && fogBuf.size() == RenderpearlWorldBridge.FOG_UBO_BYTES, label + " size == 32 B");
+        check((fogBuf.usage() & GpuBuffer.USAGE_UNIFORM) != 0, label + " has USAGE_UNIFORM");
+        ByteBuffer bb = ByteBuffer.wrap(fogBuf.bytes).order(ByteOrder.LITTLE_ENDIAN);
+        check(bb.getFloat(0) == 0.0f && bb.getFloat(4) == 0.0f
+            && bb.getFloat(8) == 0.0f && bb.getFloat(12) == 0.0f, label + " color is (0,0,0,0)");
+        check(bb.getFloat(16) == Float.MAX_VALUE && bb.getFloat(20) == Float.MAX_VALUE
+            && bb.getFloat(24) == Float.MAX_VALUE && bb.getFloat(28) == Float.MAX_VALUE,
+            label + " ranges are Float.MAX_VALUE");
+    }
+
+    private static void testV32FogUboLifecycleAndSanitization() {
+        check(RenderpearlWorldBridge.HANDLE_FOG_UBO == 0x4000_0010L, "HANDLE_FOG_UBO == 0x4000_0010");
+        check(RenderpearlWorldBridge.FOG_UBO_BYTES == 32, "FOG_UBO_BYTES == 32");
+
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        List<RecordingBuffer> allBufs = new ArrayList<>();
+        List<RecordingBuffer> fogBufs = new ArrayList<>();
+        List<GpuBufferSlice> boundU4 = new ArrayList<>();
+        var passProxy = (com.mojang.renderpearl.api.commands.RenderPass) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.commands.RenderPass.class}, (p, m, a) -> {
+                if ("setUniform".equals(m.getName()) && a.length == 2
+                    && "u4".equals(a[0]) && a[1] instanceof GpuBufferSlice sl) {
+                    boundU4.add(sl);
+                }
+                return null;
+            });
+        CommandEncoder enc = (CommandEncoder) Proxy.newProxyInstance(
+            cl, new Class<?>[] {CommandEncoder.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("writeToBuffer".equals(mn)) {
+                    GpuBufferSlice sl = (GpuBufferSlice) a[0];
+                    ByteBuffer src = (ByteBuffer) a[1];
+                    int rem = src.remaining();
+                    if (sl.buffer() instanceof RecordingBuffer rb) {
+                        check(!rb.closed, "fog writeToBuffer targets live " + rb.label);
+                        check(sl.offset() >= 0 && sl.offset() + rem <= rb.bytes.length, "fog writeToBuffer in bounds");
+                        src.duplicate().get(rb.bytes, (int) sl.offset(), rem);
+                        rb.writeCount++;
+                    }
+                } else if ("createRenderPass".equals(mn)) {
+                    return passProxy;
+                }
+                return null;
+            });
+        GpuDevice dev = (GpuDevice) Proxy.newProxyInstance(
+            cl, new Class<?>[] {GpuDevice.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("createCommandEncoder".equals(mn)) return enc;
+                if ("createBuffer".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup
+                        ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    RecordingBuffer rb = new RecordingBuffer(label, (Integer) a[1], ((Long) a[2]).intValue());
+                    allBufs.add(rb);
+                    if (label.startsWith("marrow_fog_ubo_")) fogBufs.add(rb);
+                    return rb;
+                }
+                if ("createTexture".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup
+                        ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    return new FakeTexture(label, (Integer) a[3], (Integer) a[4]);
+                }
+                if ("createTextureView".equals(mn)) return new FakeTextureView((GpuTexture) a[0]);
+                if ("createSampler".equals(mn)) return new FakeSampler();
+                return null;
+            });
+
+        FakeTextureView color = new FakeTextureView(new FakeTexture("main_color", 64, 64));
+        byte[] emptyStream = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(RenderpearlMrhiReplayer.MRHI_MAGIC).putShort((short) 1).putShort((short) 0)
+            .putInt(0).putInt(16).array();
+
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            // 1. Built-in buffer handle reservation guards.
+            boolean regRejected = false;
+            try {
+                bridge.registerBuffer(RenderpearlWorldBridge.HANDLE_FOG_UBO, new FakeBuffer(32L));
+            } catch (IllegalArgumentException expected) {
+                regRejected = true;
+            }
+            check(regRejected, "registerBuffer rejects HANDLE_FOG_UBO");
+            check(!bridge.destroyBuffer(RenderpearlWorldBridge.HANDLE_FOG_UBO),
+                "destroyBuffer ignores HANDLE_FOG_UBO");
+            bridge.enqueueResourceCommand(resCreateBuf(
+                (int) RenderpearlWorldBridge.HANDLE_FOG_UBO, GpuBuffer.USAGE_UNIFORM, 32));
+            bridge.enqueueResourceCommand(resWriteBuf(
+                (int) RenderpearlWorldBridge.HANDLE_FOG_UBO, 0, new byte[16]));
+            bridge.enqueueResourceCommand(resDestroyBuf((int) RenderpearlWorldBridge.HANDLE_FOG_UBO));
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            check(allBufs.isEmpty(), "RES_*_BUFFER ignores HANDLE_FOG_UBO without allocating");
+
+            // 2. Default state writes safe no-fog (alpha 0, MAX_VALUE ranges).
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            RecordingBuffer slotA = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO);
+            checkNoFogBytes(slotA, "default FOG_UBO");
+
+            // 3. Post-override FogData (including negative underwater envStart) populates FOG_UBO
+            //    while FrameUbo@128..256 retains the unmodified vanilla atmosphere snapshot.
+            bridge.setAtmosphereSnapshot(
+                0.7f, 0.8f, 0.9f, 1.0f,
+                0.3f, 0.5f, 0.95f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                16f, 128f, 80f, 96f,
+                96f, 192f, 192f, 0.0f,
+                384f, 384f, 0.25f, 0.0f, 0.0f,
+                0, 6, 12, 0, 0
+            );
+            var fd = new net.minecraft.client.renderer.fog.FogData();
+            fd.color.set(0.7f, 0.8f, 0.9f, 1.0f);
+            fd.environmentalStart = -8.0f;
+            fd.environmentalEnd = 96.0f;
+            fd.renderDistanceStart = 80.0f;
+            fd.renderDistanceEnd = 96.0f;
+            var ov = new com.marrow.hostcore.LodBridgeCodec.FogOverrideSpec(
+                com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_RD_RANGE
+                    | com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_COLOR,
+                0, 120.0f, 240.0f, 0f, 0f, 0f, 0f, 0.2f, 0.4f, 0.6f, 0.75f, 1.0f);
+            check(Mc264Atmosphere.applyFogOverride(
+                fd, ov, net.minecraft.world.level.material.FogType.NONE, false, false),
+                "applyFogOverride mutates FogData");
+            bridge.setWorldFog(fd);
+            long pipeH = 200L;
+            bridge.registerPipeline(pipeH, new FakePipeline());
+            MemorySegment bindU4 = new MrhiBuilder()
+                .beginColorPass(64, 64, 0, 0f)
+                .setPipeline(pipeH)
+                .setUbo(4, RenderpearlWorldBridge.HANDLE_FOG_UBO, 0L, RenderpearlWorldBridge.FOG_UBO_BYTES)
+                .draw(3, 1)
+                .endPass()
+                .build();
+            bridge.enqueueStream(bindU4);
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            RecordingBuffer slotB = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO);
+            ByteBuffer bb = ByteBuffer.wrap(slotB.bytes).order(ByteOrder.LITTLE_ENDIAN);
+            check(Math.abs(bb.getFloat(0) - 0.2f) < 1e-6f && Math.abs(bb.getFloat(4) - 0.4f) < 1e-6f
+                && Math.abs(bb.getFloat(8) - 0.6f) < 1e-6f && Math.abs(bb.getFloat(12) - 0.75f) < 1e-6f,
+                "FOG_UBO holds post-override fogColor");
+            check(bb.getFloat(16) == -8.0f && bb.getFloat(20) == 96.0f
+                && bb.getFloat(24) == 120.0f && bb.getFloat(28) == 240.0f,
+                "FOG_UBO preserves negative envStart and post-override rd range");
+            check(boundU4.size() == 1 && boundU4.get(0).buffer() == slotB
+                && boundU4.get(0).offset() == 0L && boundU4.get(0).length() == 32L,
+                "replayer binds HANDLE_FOG_UBO (0, 32) to u4");
+            RecordingBuffer fubo = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FRAME_UBO);
+            ByteBuffer fbb = ByteBuffer.wrap(fubo.bytes).order(ByteOrder.LITTLE_ENDIAN);
+            check(fbb.getFloat(128) == 0.7f && fbb.getFloat(184) == 80.0f && fbb.getFloat(188) == 96.0f,
+                "FrameUbo@128..256 stays unmodified vanilla atmosphere");
+
+            // 4. Non-finite range endpoint disables only that range pair; alpha clamps to [0, 1].
+            bridge.setWorldFog(0.1f, 0.2f, 0.3f, 2.5f, Float.NaN, 64.0f, 40.0f, 96.0f);
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            RecordingBuffer slotC = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO);
+            check(slotA != slotB && slotB != slotC && slotA != slotC && fogBufs.size() == 3,
+                "FOG_UBO uses 3 distinct ring slots");
+            ByteBuffer bc = ByteBuffer.wrap(slotC.bytes).order(ByteOrder.LITTLE_ENDIAN);
+            check(bc.getFloat(12) == 1.0f, "FOG_UBO clamps alpha > 1 to 1");
+            check(bc.getFloat(16) == Float.MAX_VALUE && bc.getFloat(20) == Float.MAX_VALUE,
+                "non-finite envStart disables env range pair");
+            check(bc.getFloat(24) == 40.0f && bc.getFloat(28) == 96.0f,
+                "valid rd range preserved when env range is non-finite");
+
+            bridge.setWorldFog(0.1f, 0.2f, 0.3f, -0.5f, 4.0f, 32.0f, 40.0f, Float.POSITIVE_INFINITY);
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            RecordingBuffer slotD = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO);
+            check(slotD == slotA && fogBufs.size() == 3, "FOG_UBO ring wraps cleanly on frame 4");
+            ByteBuffer bd = ByteBuffer.wrap(slotD.bytes).order(ByteOrder.LITTLE_ENDIAN);
+            check(bd.getFloat(12) == 0.0f, "FOG_UBO clamps alpha < 0 to 0");
+            check(bd.getFloat(16) == 4.0f && bd.getFloat(20) == 32.0f,
+                "valid env range preserved when rd range is non-finite");
+            check(bd.getFloat(24) == Float.MAX_VALUE && bd.getFloat(28) == Float.MAX_VALUE,
+                "non-finite rdEnd disables rd range pair");
+
+            // 5. Non-finite color channel, null FogData, null FogData.color, and clearWorldFog -> no fog.
+            float[][] badColors = {
+                {Float.NaN, 0.5f, 0.5f, 1.0f},
+                {0.5f, Float.POSITIVE_INFINITY, 0.5f, 1.0f},
+                {0.5f, 0.5f, Float.NEGATIVE_INFINITY, 1.0f},
+                {0.5f, 0.5f, 0.5f, Float.NaN},
+            };
+            for (int i = 0; i < badColors.length; i++) {
+                bridge.setWorldFog(0.5f, 0.5f, 0.5f, 1.0f, 10f, 20f, 30f, 40f);
+                bridge.setWorldFog(badColors[i][0], badColors[i][1], badColors[i][2], badColors[i][3],
+                    10f, 20f, 30f, 40f);
+                bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+                bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+                checkNoFogBytes((RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO),
+                    "non-finite color[" + i + "]");
+            }
+            bridge.setWorldFog(0.5f, 0.5f, 0.5f, 1.0f, 10f, 20f, 30f, 40f);
+            bridge.setWorldFog((net.minecraft.client.renderer.fog.FogData) null);
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            checkNoFogBytes((RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO), "null FogData");
+
+            var nullColorFd = new net.minecraft.client.renderer.fog.FogData();
+            nullColorFd.color = null;
+            bridge.setWorldFog(0.5f, 0.5f, 0.5f, 1.0f, 10f, 20f, 30f, 40f);
+            bridge.setWorldFog(nullColorFd);
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            checkNoFogBytes((RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FOG_UBO), "null FogData.color");
+
+            // 6. OOB u4 bind is quarantined cleanly.
+            long failedBefore = bridge.failedStreams();
+            MemorySegment oobU4 = new MrhiBuilder()
+                .beginColorPass(64, 64, 0, 0f)
+                .setPipeline(pipeH)
+                .setUbo(4, RenderpearlWorldBridge.HANDLE_FOG_UBO, 0L, 48L)
+                .endPass()
+                .build();
+            bridge.enqueueStream(oobU4);
+            bridge.flushQueued(dev, color, null, 64, 64, null, null, false);
+            check(bridge.failedStreams() == failedBefore + 1L, "OOB HANDLE_FOG_UBO bind is quarantined");
+
+            // 7. resetUserResources preserves host-owned fogUboRing.
+            bridge.resetUserResources();
+            for (RecordingBuffer rb : fogBufs) {
+                check(!rb.closed, "resetUserResources preserves " + rb.label);
+            }
+        }
+        for (RecordingBuffer rb : fogBufs) {
+            check(rb.closed && rb.closeCount == 1, "close() closes " + rb.label + " once");
         }
     }
 
@@ -4835,6 +5115,7 @@ public final class RenderpearlWorldBridgeTest {
     public static void main(String[] args) throws Exception {
         testPostGuiOverlayOrderingAndVboRing();
         testV32InstancedPipelineAndRingedBuffer();
+        testV32FogUboLifecycleAndSanitization();
         testBufferWritesStayInsideTheBuffer();
         testRingedUboLifecycleAndPreRenderDrain();
         testPostPassReflectionValidation();

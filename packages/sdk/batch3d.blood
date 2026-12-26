@@ -60,6 +60,12 @@ pub const MESH_FLAG_PREMULTIPLIED: u16 = 1u16 << 6u16
 /// via `pack_mesh_light`). May be combined with `MESH_FLAG_UNSHADED` for flat world-lit labels.
 pub const MESH_FLAG_WORLD_LIT: u16 = 1u16 << 7u16
 
+/// `MeshInstance.meta[2]` bit 8: blend the shaded mesh color into the frame's active world fog
+/// (environmental spherical fog and render-distance cylindrical fog, including fluid fog and
+/// `Gpu.set_fog_override`), matching vanilla 26.4.1 `fog.glsl`. Applied after `MESH_FLAG_CUTOUT`
+/// discard and lighting while preserving alpha. Off by default.
+pub const MESH_FLAG_FOG: u16 = 1u16 << 8u16
+
 /// `BeamSegment.uv_flags[0]` mode interpreting `width` in world blocks.
 pub const BEAM_WORLD_WIDTH: u16 = 0u16
 
@@ -447,14 +453,14 @@ priv fn sdk_batch3d_roundtrip_zero_alloc() -> bool {
     inst.rel_pos_sx[3] = 2.5f32
     inst.rgba_le = pack_rgba_le(0x11223344u32)
     inst.light_mat[2] = encode_hdr_q3_5(3.0f32)
-    inst.meta[2] = MESH_FLAG_UNSHADED
+    inst.meta[2] = MESH_FLAG_UNSHADED | MESH_FLAG_FOG
     // Far-from-origin f64 subtraction keeps sub-block precision.
     write_mesh_instance_le(mut mb, 0u64, inst, [10_000_001.25f64, 64.5f64, -5_000_000.75f64], [10_000_000.0f64, 64.0f64, -5_000_000.0f64])
     let .Some(got) = read_mesh_instance_le(mb, 0u64) else { return false }
     if got.rel_pos_sx[0] != 1.25f32 || got.rel_pos_sx[1] != 0.5f32 || got.rel_pos_sx[2] != -0.75f32 || got.rel_pos_sx[3] != 2.5f32 {
         return false
     }
-    if got.rgba_le != 0x44332211u32 || got.light_mat[2] != 96u8 || got.meta[2] != MESH_FLAG_UNSHADED {
+    if got.rgba_le != 0x44332211u32 || got.light_mat[2] != 96u8 || got.meta[2] != (MESH_FLAG_UNSHADED | MESH_FLAG_FOG) {
         return false
     }
     let bb: [u8; 48] = [0u8; 48]
