@@ -348,7 +348,7 @@ pub struct EntityVisualMeta {
     pub variant_hash: u64
     /// `AbstractCubeMob.getSize()` for slimes and magma cubes (`1`, `2`, `4`, ...), else `0`.
     pub size: i32
-    /// Extra `ENTITY_FLAG_*` bits (`11..=21`, including `BABY`, `POWERED`, `IN_WATER`, `IN_LAVA`, `UNDER_WATER`, `PLAYER`).
+    /// Extra `ENTITY_FLAG_*` bits (`11..=22`, including `BABY`, `POWERED`, `IN_WATER`, `IN_LAVA`, `UNDER_WATER`, `PLAYER`, `JUMPING`).
     pub flags: u32
 }
 

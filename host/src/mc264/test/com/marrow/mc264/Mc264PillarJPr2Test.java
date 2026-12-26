@@ -77,7 +77,10 @@ public final class Mc264PillarJPr2Test {
         checkEq(1 << 20, Mc264EntityInspect.ENTITY_FLAG_UNDER_WATER, "ENTITY_FLAG_UNDER_WATER bit 20");
         checkEq(1 << 21, Mc264EntityInspect.ENTITY_FLAG_PLAYER, "ENTITY_FLAG_PLAYER bit 21");
         check((Mc264EntityInspect.ENTITY_FLAG_PLAYER & ((1 << 21) - 1)) == 0, "ENTITY_FLAG_PLAYER disjoint from bits 0..20");
+        checkEq(1 << 22, Mc264EntityInspect.ENTITY_FLAG_JUMPING, "ENTITY_FLAG_JUMPING bit 22");
+        check((Mc264EntityInspect.ENTITY_FLAG_JUMPING & ((1 << 22) - 1)) == 0, "ENTITY_FLAG_JUMPING disjoint from bits 0..21");
         check(!Mc264EntityInspect.isRealPlayer(null), "isRealPlayer(null) is false");
+        check(!Mc264EntityInspect.isLivingJumping(null), "isLivingJumping(null) is false");
         checkPlayerFlagBytecodeContract();
         checkEq(1 << 3, McntDefs.PART_FLAG_FLAT_HORIZONTAL, "PART_FLAG_FLAT_HORIZONTAL");
         checkEq(1 << 4, McntDefs.PART_FLAG_RANDOM_SPRITE, "PART_FLAG_RANDOM_SPRITE");
@@ -264,6 +267,10 @@ public final class Mc264PillarJPr2Test {
         boolean isRealChecksPlayer = false;
         boolean isRealChecksSynth = false;
         boolean extraCallsIsReal = false;
+        boolean extraCallsIsLivingJumping = false;
+        boolean jumpCallsLivingIsJumping = false;
+        boolean jumpCallsLastClientInput = false;
+        boolean jumpCallsInputJump = false;
         for (MethodModel mm : ei.methods()) {
             String name = mm.methodName().stringValue();
             if ("isRealPlayer".equals(name) && mm.code().isPresent()) {
@@ -278,12 +285,30 @@ public final class Mc264PillarJPr2Test {
                         isRealChecksSynth = true;
                     }
                 }
+            } else if ("isLivingJumping".equals(name) && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String mname = inv.name().stringValue();
+                        if ("net/minecraft/world/entity/LivingEntity".equals(owner) && "isJumping".equals(mname)) {
+                            jumpCallsLivingIsJumping = true;
+                        } else if ("net/minecraft/server/level/ServerPlayer".equals(owner)
+                            && "getLastClientInput".equals(mname)) {
+                            jumpCallsLastClientInput = true;
+                        } else if ("net/minecraft/world/entity/player/Input".equals(owner) && "jump".equals(mname)) {
+                            jumpCallsInputJump = true;
+                        }
+                    }
+                }
             } else if ("extraEntityFlags".equals(name) && mm.code().isPresent()) {
                 for (CodeElement ce : mm.code().get()) {
                     if (ce instanceof InvokeInstruction inv
-                        && "com/marrow/mc264/Mc264EntityInspect".equals(inv.owner().asInternalName())
-                        && "isRealPlayer".equals(inv.name().stringValue())) {
-                        extraCallsIsReal = true;
+                        && "com/marrow/mc264/Mc264EntityInspect".equals(inv.owner().asInternalName())) {
+                        if ("isRealPlayer".equals(inv.name().stringValue())) {
+                            extraCallsIsReal = true;
+                        } else if ("isLivingJumping".equals(inv.name().stringValue())) {
+                            extraCallsIsLivingJumping = true;
+                        }
                     }
                 }
             }
@@ -291,11 +316,17 @@ public final class Mc264PillarJPr2Test {
         check(isRealChecksPlayer, "Mc264EntityInspect.isRealPlayer checks instanceof Player");
         check(isRealChecksSynth, "Mc264EntityInspect.isRealPlayer excludes Mc264FakePlayer.isSyntheticPlayer");
         check(extraCallsIsReal, "Mc264EntityInspect.extraEntityFlags delegates to isRealPlayer");
+        check(extraCallsIsLivingJumping, "Mc264EntityInspect.extraEntityFlags delegates to isLivingJumping");
+        check(jumpCallsLivingIsJumping, "Mc264EntityInspect.isLivingJumping reads LivingEntity.isJumping");
+        check(jumpCallsLastClientInput, "Mc264EntityInspect.isLivingJumping reads ServerPlayer.getLastClientInput");
+        check(jumpCallsInputJump, "Mc264EntityInspect.isLivingJumping reads Input.jump");
 
         ClassModel ad = readClassModel("com/marrow/mc264/Mc264Adapter.class");
         boolean streamJoinedSkipsSynth = false;
+        boolean encodeCallsExtraFlags = false;
         for (MethodModel mm : ad.methods()) {
-            if ("streamJoinedPlayer".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+            String name = mm.methodName().stringValue();
+            if ("streamJoinedPlayer".equals(name) && mm.code().isPresent()) {
                 for (CodeElement ce : mm.code().get()) {
                     if (ce instanceof InvokeInstruction inv
                         && (("com/marrow/mc264/Mc264FakePlayer".equals(inv.owner().asInternalName())
@@ -305,9 +336,18 @@ public final class Mc264PillarJPr2Test {
                         streamJoinedSkipsSynth = true;
                     }
                 }
+            } else if ("encodeEntityMirrorRecord".equals(name) && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                        && "com/marrow/mc264/Mc264EntityInspect".equals(inv.owner().asInternalName())
+                        && "extraEntityFlags".equals(inv.name().stringValue())) {
+                        encodeCallsExtraFlags = true;
+                    }
+                }
             }
         }
         check(streamJoinedSkipsSynth, "Mc264Adapter.streamJoinedPlayer skips synthetic players");
+        check(encodeCallsExtraFlags, "Mc264Adapter.encodeEntityMirrorRecord includes extraEntityFlags");
     }
 
     /** {@code BlockItem.place} on the client records the placement after {@code Block.setPlacedBy}. */

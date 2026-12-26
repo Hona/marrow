@@ -163,3 +163,79 @@ test "issue_450_sim_add_entity_registers_and_reuses_canonical_types" {
     })
     assert after_n == before_n
 }
+
+test "issue_1058_entity_flag_jumping_bit_sim_and_wire" {
+    let prior_mask: u32 = ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_SNEAKING | ENTITY_FLAG_SPRINTING
+        | ENTITY_FLAG_SWIMMING | ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_GLOWING | ENTITY_FLAG_ON_FIRE
+        | ENTITY_FLAG_DEAD | ENTITY_FLAG_HOSTILE | ENTITY_FLAG_TAMED | ENTITY_FLAG_HURT
+        | ENTITY_FLAG_LIVING | ENTITY_FLAG_SPECTATOR | ENTITY_FLAG_MOB | ENTITY_FLAG_TAMABLE
+        | ENTITY_FLAG_AGEABLE | ENTITY_FLAG_BABY | ENTITY_FLAG_POWERED | ENTITY_FLAG_IN_WATER
+        | ENTITY_FLAG_IN_LAVA | ENTITY_FLAG_UNDER_WATER | ENTITY_FLAG_PLAYER
+    assert prior_mask == ((1u32 << 22u32) - 1u32)
+    assert ENTITY_FLAG_JUMPING == (1u32 << 22u32)
+    assert (ENTITY_FLAG_JUMPING & prior_mask) == 0u32
+    assert ENTITY_INFO_WIRE_BYTES == 124u64
+    assert ENTITY_VISUAL_META_WIRE_BYTES == 16u64
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let pos: Vec3d = Vec3d { x: 4.0f64, y: 64.0f64, z: 4.0f64 }
+    let slime: ai.EntityId = sim_add_entity(s, "minecraft:slime", 0i32, pos, 0.52f32, 1.04f32, 4.0f32)
+    let pushed: ai.EntityId = sim_add_entity(s, "minecraft:slime", 0i32, pos, 0.52f32, 1.04f32, 4.0f32)
+    let p_back: ai.EntityId = sim_add_player(s, 9u32, 0i32, pos)
+    assert !ai.EntityId.is_null(slime) && !ai.EntityId.is_null(pushed) && !ai.EntityId.is_null(p_back)
+
+    let base_mob: u32 = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_HOSTILE
+    let jump_mob: u32 = base_mob | ENTITY_FLAG_JUMPING
+    assert se450_flags_zero_alloc(s, slime, jump_mob)
+    assert se450_flags_zero_alloc(s, pushed, base_mob)
+
+    // Encode/decode EntityInfo and EntityVisualMeta preserve ENTITY_FLAG_JUMPING without resizing.
+    let wire_buf: [u8; 124] = [0u8; 124]
+    provide { SimHost(s) } {
+        let .Some(si) = WorldRead.entity_get(slime) else { assert false; return }
+        let .Some(pi) = WorldRead.entity_get(pushed) else { assert false; return }
+        assert (si.flags & ENTITY_FLAG_JUMPING) != 0u32
+        assert (pi.flags & ENTITY_FLAG_JUMPING) == 0u32
+        assert encode_entity_info(mut wire_buf, si)
+        let .Some(dec) = decode_entity_info(wire_buf) else { assert false; return }
+        assert dec.flags == jump_mob
+        assert decode_entity_info(wire_buf[0u64..123u64]) is .None
+    }
+    let vm_buf: [u8; 16] = [0u8; 16]
+    let vm: EntityVisualMeta = EntityVisualMeta { variant_hash: 0u64, size: 2i32, flags: ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_JUMPING }
+    assert encode_entity_visual_meta(vm, mut vm_buf)
+    let .Some(vm_dec) = decode_entity_visual_meta(vm_buf) else { assert false; return }
+    assert vm_dec == vm
+
+    // Clearing the jump bit on the next tick preserves the remaining mob flags.
+    assert se450_flags_zero_alloc(s, slime, base_mob)
+
+    // SimPlayer backing entities carry ENTITY_FLAG_JUMPING alongside ENTITY_FLAG_PLAYER.
+    sim_set_entity_flags(s, p_back, ENTITY_FLAG_LIVING | ENTITY_FLAG_JUMPING)
+    provide { SimHost(s) } {
+        let .Some(pb) = WorldRead.entity_get(p_back) else { assert false; return }
+        let .Some(pl) = WorldRead.entity_get(player_entity(9u32)) else { assert false; return }
+        assert pb.flags == (ENTITY_FLAG_LIVING | ENTITY_FLAG_JUMPING | ENTITY_FLAG_PLAYER)
+        assert pl.flags == pb.flags
+    }
+    sim_set_entity_flags(s, p_back, 0u32)
+    provide { SimHost(s) } {
+        let .Some(pl) = WorldRead.entity_get(player_entity(9u32)) else { assert false; return }
+        assert pl.flags == ENTITY_FLAG_PLAYER
+    }
+
+    // Despawn and slot reuse clears ENTITY_FLAG_JUMPING.
+    sim_set_entity_flags(s, slime, jump_mob)
+    let s_idx: u32 = ai.EntityId.index(slime)
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_despawn(slime)
+    }
+    let reused: ai.EntityId = sim_add_entity(s, "minecraft:slime", 0i32, pos, 0.52f32, 1.04f32, 4.0f32)
+    assert ai.EntityId.index(reused) == s_idx && reused != slime
+    provide { SimHost(s) } {
+        let .Some(ri) = WorldRead.entity_get(reused) else { assert false; return }
+        assert (ri.flags & ENTITY_FLAG_JUMPING) == 0u32
+    }
+}

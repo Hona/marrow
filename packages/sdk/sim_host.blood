@@ -6080,7 +6080,7 @@ pub fn sim_set_entity_custom_name(
 
 /// Sets the simulated `ENTITY_FLAG_*` bitmask returned in `EntityInfo.flags` by
 /// `WorldRead.entity_get` for `entity` (for example `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`,
-/// `ENTITY_FLAG_SNEAKING`, or `ENTITY_FLAG_DEAD`). Pass `0` to clear all flags (`SimPlayer`
+/// `ENTITY_FLAG_SNEAKING`, `ENTITY_FLAG_JUMPING`, or `ENTITY_FLAG_DEAD`). Pass `0` to clear all flags (`SimPlayer`
 /// backing entities still report `ENTITY_FLAG_PLAYER` in `WorldRead.entity_get`). Ignores null,
 /// unknown, and despawned entities; flags reset to `0` when a despawned slot is reused.
 @budget(max_heap_allocs: 0)

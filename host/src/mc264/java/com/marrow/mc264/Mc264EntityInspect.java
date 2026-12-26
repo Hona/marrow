@@ -57,6 +57,7 @@ import net.minecraft.world.entity.animal.feline.Cat;
 import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
@@ -101,6 +102,8 @@ public final class Mc264EntityInspect {
     public static final int ENTITY_FLAG_UNDER_WATER = 1 << 20;
     /** {@code MEM1} {@code EntityInfo.flags} bit 21: real (non-synthetic) {@link Player}. */
     public static final int ENTITY_FLAG_PLAYER = 1 << 21;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 22: {@link LivingEntity#isJumping()} (or held {@link ServerPlayer} jump input). */
+    public static final int ENTITY_FLAG_JUMPING = 1 << 22;
 
     private final HostCoreRuntime runtime;
     private final byte[] deathScratch = new byte[ServerEventCodec.LIVING_DEATH_EVENT_BYTES];
@@ -132,13 +135,36 @@ public final class Mc264EntityInspect {
         return e instanceof Player && !Mc264FakePlayer.isSyntheticPlayer(e);
     }
 
-    /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..21} for {@code e}. */
+    /**
+     * Returns {@code true} when {@code le} is jumping: {@link LivingEntity#isJumping()}, plus
+     * held {@link ServerPlayer#getLastClientInput()} jump input on the server so players match
+     * {@code PLAYER_FLAG_JUMPING} (vanilla does not copy input packets into
+     * {@code ServerPlayer.jumping}).
+     */
+    static boolean isLivingJumping(LivingEntity le) {
+        if (le == null) {
+            return false;
+        }
+        if (le.isJumping()) {
+            return true;
+        }
+        if (le instanceof ServerPlayer sp) {
+            Input in = sp.getLastClientInput();
+            return in != null && in.jump();
+        }
+        return false;
+    }
+
+    /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..22} for {@code e}. */
     static int extraEntityFlags(Entity e) {
         int f = 0;
         if (e instanceof LivingEntity le) {
             f |= ENTITY_FLAG_LIVING;
             if (le.isBaby()) {
                 f |= ENTITY_FLAG_BABY;
+            }
+            if (isLivingJumping(le)) {
+                f |= ENTITY_FLAG_JUMPING;
             }
         }
         if (e.isSpectator()) {

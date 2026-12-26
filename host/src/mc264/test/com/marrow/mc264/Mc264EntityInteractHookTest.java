@@ -39,8 +39,10 @@ import net.minecraft.world.entity.animal.parrot.Parrot;
 import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.cubemob.Slime;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
@@ -372,6 +374,47 @@ public final class Mc264EntityInteractHookTest {
                 check((syFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) == 0,
                     "MarrowSyntheticPlayer clears ENTITY_FLAG_PLAYER");
                 check(!Mc264EntityInspect.isRealPlayer(null), "null is not a real player");
+
+                // #1058: ENTITY_FLAG_JUMPING tracks LivingEntity.isJumping() (plus ServerPlayer jump input).
+                check(!Mc264EntityInspect.isLivingJumping(null), "null is not jumping");
+                check((zFlags & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0, "Zombie starts not jumping");
+                check((sFlags & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0, "ArmorStand starts not jumping");
+                check((iFlags & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0, "ItemEntity clears ENTITY_FLAG_JUMPING");
+                check((pFlags & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0, "ServerPlayer starts not jumping");
+                check((syFlags & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0,
+                    "MarrowSyntheticPlayer with null input clears ENTITY_FLAG_JUMPING");
+
+                serverMob.setJumping(true);
+                check((Mc264EntityInspect.extraEntityFlags(serverMob) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) != 0,
+                    "Zombie sets ENTITY_FLAG_JUMPING when isJumping()");
+                serverMob.setJumping(false);
+                check((Mc264EntityInspect.extraEntityFlags(serverMob) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0,
+                    "Zombie clears ENTITY_FLAG_JUMPING when setJumping(false)");
+
+                Slime slime = new Slime(EntityTypes.SLIME, serverMob.level());
+                slime.setId(47);
+                check((Mc264EntityInspect.extraEntityFlags(slime) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0,
+                    "Slime starts not jumping");
+                slime.getJumpControl().jump();
+                slime.getJumpControl().tick();
+                check(slime.isJumping(), "Slime JumpControl.tick sets isJumping() for the jump tick");
+                check((Mc264EntityInspect.extraEntityFlags(slime) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) != 0,
+                    "Slime sets ENTITY_FLAG_JUMPING after JumpControl.tick");
+                slime.getJumpControl().tick();
+                check(!slime.isJumping(), "Slime next JumpControl.tick clears isJumping()");
+                check((Mc264EntityInspect.extraEntityFlags(slime) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0,
+                    "Slime clears ENTITY_FLAG_JUMPING on the next JumpControl.tick");
+
+                player.setJumping(true);
+                check((Mc264EntityInspect.extraEntityFlags(player) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) != 0,
+                    "ServerPlayer sets ENTITY_FLAG_JUMPING when isJumping()");
+                player.setJumping(false);
+                player.setLastClientInput(new Input(false, false, false, false, true, false, false));
+                check((Mc264EntityInspect.extraEntityFlags(player) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) != 0,
+                    "ServerPlayer sets ENTITY_FLAG_JUMPING when jump input is held");
+                player.setLastClientInput(Input.EMPTY);
+                check((Mc264EntityInspect.extraEntityFlags(player) & Mc264EntityInspect.ENTITY_FLAG_JUMPING) == 0,
+                    "ServerPlayer clears ENTITY_FLAG_JUMPING when jump input is released");
 
                 // #996: WorldWrite.entity_set_age applies AgeableMob.setAge cleanly on server entities.
                 Sheep sheep = new Sheep(EntityTypes.SHEEP, serverMob.level());
