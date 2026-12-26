@@ -3275,6 +3275,30 @@ priv fn find_third_party_loader_in_mmc_pack(raw: str) -> Option<str> {
     .None
 }
 
+/// Version of the `net.minecraft` component in `mmc-pack.json`, or `.None` when it names none.
+priv fn minecraft_version_in_mmc_pack(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let found: Option<str> = .None
+    let _ = try {
+        let it: std.json.Cursor = std.json.Cursor.new(bytes).field("components")?
+        while true {
+            let .Some(el) = it.next_elem()? else { break }
+            let uid: str = match el.opt_field("uid")? {
+                .Some(uf) => if uf.kind()? == .Str { uf.as_str()? } else { "" },
+                .None => "",
+            }
+            if uid == "net.minecraft" {
+                if el.opt_field("version")? is .Some(vf) && vf.kind()? == .Str { found = .Some(vf.as_str()?) }
+                break
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    found
+}
+
 priv fn format_prism_install_json(rep: PrismInstallReport) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\"instance\":")
@@ -4134,7 +4158,19 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
     let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
 
+    // An unreadable file is not a missing one: starting from "" would replace the player's components and settings.
+    for path in [pack_path.clone(), cfg_path.clone()] {
+        if fs_exists(path) && fs_read_bytes(path) is .None {
+            err_line("error: cannot read ${path}, so nothing was installed")
+            return 1u8
+        }
+    }
     let existing_pack: str = fs_read_text(pack_path) ?? ""
+    if minecraft_version_in_mmc_pack(existing_pack) is .Some(have) && have != mc_ver {
+        err_line("error: refusing to install into ${inst_dir}: this instance is Minecraft ${have}, not ${mc_ver}")
+        err_line("Change its Minecraft version in PrismLauncher first, or pass another --name or --mc.")
+        return 1u8
+    }
     match find_third_party_loader_in_mmc_pack(existing_pack) {
         .Some(loader_desc) => {
             if !force {
@@ -5455,6 +5491,38 @@ test "cli_user_artifact_cands_match_installer_lib_dir" {
 
             assert fs_write_text(home_jar, "PK-home")
             assert (find_first_existing(cands) ?? "") == home_jar
+        }
+    }
+}
+
+test "cli_install_prism_keeps_unreadable_and_other_version_instances" {
+    assert minecraft_version_in_mmc_pack("") is .None
+    assert minecraft_version_in_mmc_pack("{\"components\":[{\"uid\":\"org.lwjgl3\",\"version\":\"3.4.1\"}]}") is .None
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-install-keeps-instance-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move out_cap)
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+        provide { InstallCaptureStdio(out_cap, err_cap) } {
+            let old: str = pjoin_os(pjoin_os(base, "instances"), "Old")
+            let old_pack: str = "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.1.2\"}],\"formatVersion\":1}"
+            assert fs_write_text(pjoin_os(old, "mmc-pack.json"), old_pack)
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", base.clone(), "--name", "Old"]) == 1u8
+            assert install_capture_take(err_cap).contains("this instance is Minecraft 26.1.2, not 26.4.1")
+            assert (fs_read_text(pjoin_os(old, "mmc-pack.json")) ?? "") == old_pack
+            assert !fs_exists(pjoin_os(old, "instance.cfg")) && !fs_exists(pjoin_os(old, "patches"))
+
+            // A directory in its place is the portable way to have a file that exists and cannot be read.
+            let locked: str = pjoin_os(pjoin_os(base, "instances"), "Locked")
+            assert fs_mkdir_all(pjoin_os(locked, "instance.cfg"))
+            assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", base.clone(), "--name", "Locked"]) == 1u8
+            assert install_capture_take(err_cap).contains("so nothing was installed")
+            assert !fs_exists(pjoin_os(locked, "mmc-pack.json"))
         }
     }
 }
