@@ -1,11 +1,13 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowMobEffectInstanceAccess;
 import com.marrow.bridge.MarrowTadpoleAccess;
 import com.marrow.bridge.MarrowVillagerAccess;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.Xxh64;
@@ -42,6 +44,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Avatar;
@@ -1478,6 +1481,106 @@ public final class Mc264EntityInspect {
         return owner != null ? owner.getUUID() : null;
     }
 
+    /**
+     * Hook called from {@code LivingEntity.onEffectAdded} and the replacement branch of
+     * {@code LivingEntity.forceAddEffect}. Stamps both monotonic application and update times on
+     * server-side {@link MobEffectInstance} objects without touching client-side entities or
+     * effects loaded via {@code LivingEntity.readAdditionalSaveData}.
+     */
+    public static void onLivingEffectApplied(LivingEntity entity, MobEffectInstance inst) {
+        if (entity == null || entity.level() == null || entity.level().isClientSide()) {
+            return;
+        }
+        stampEffectApplied(inst, System.nanoTime());
+    }
+
+    /**
+     * Hook called from {@code LivingEntity.onEffectUpdated}. Bumps only the monotonic update stamp
+     * when {@code doRefreshAttributes} is {@code true} (accepted {@code MobEffectInstance.update}
+     * or downgrade to a hidden effect), ignoring vanilla's periodic 600-tick sync
+     * ({@code doRefreshAttributes == false}) and leaving {@code appliedNanos} unchanged (including
+     * {@code 0L} for effects originally loaded from save data).
+     */
+    public static void onLivingEffectUpdated(
+        LivingEntity entity,
+        MobEffectInstance inst,
+        boolean doRefreshAttributes
+    ) {
+        if (!doRefreshAttributes || entity == null || entity.level() == null || entity.level().isClientSide()) {
+            return;
+        }
+        stampEffectUpdated(inst, System.nanoTime());
+    }
+
+    /** Maps a raw {@link System#nanoTime()} value so {@code 0L} stays reserved as the unknown sentinel. */
+    static long nonZeroNanoTime(long rawNanos) {
+        return rawNanos == 0L ? 1L : rawNanos;
+    }
+
+    /**
+     * Computes monotonic elapsed milliseconds from {@code stampNanos} to {@code nowNanos}, clamping
+     * negative deltas to {@code 0L} and returning {@link ServerEventCodec#ENTITY_EFFECT_ELAPSED_UNKNOWN}
+     * when {@code stampNanos == 0L}.
+     */
+    static long elapsedMillis(long nowNanos, long stampNanos) {
+        if (stampNanos == 0L) {
+            return ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN;
+        }
+        long delta = nowNanos - stampNanos;
+        return delta <= 0L ? 0L : delta / 1_000_000L;
+    }
+
+    static void stampEffectApplied(Object inst, long rawNowNanos) {
+        if (inst instanceof MarrowMobEffectInstanceAccess acc) {
+            long stamp = nonZeroNanoTime(rawNowNanos);
+            acc.marrow$setAppliedNanos(stamp);
+            acc.marrow$setUpdatedNanos(stamp);
+        }
+    }
+
+    static void stampEffectUpdated(Object inst, long rawNowNanos) {
+        if (inst instanceof MarrowMobEffectInstanceAccess acc) {
+            acc.marrow$setUpdatedNanos(nonZeroNanoTime(rawNowNanos));
+        }
+    }
+
+    /** Maps a {@link MobEffectCategory} to {@link HostQueryCodec} {@code EFFECT_CAT_*} ({@code 0..2}). */
+    static byte effectCategoryCode(MobEffectCategory category) {
+        if (category == null) {
+            return HostQueryCodec.EFFECT_CAT_NEUTRAL;
+        }
+        return switch (category) {
+            case BENEFICIAL -> HostQueryCodec.EFFECT_CAT_BENEFICIAL;
+            case HARMFUL -> HostQueryCodec.EFFECT_CAT_HARMFUL;
+            case NEUTRAL -> HostQueryCodec.EFFECT_CAT_NEUTRAL;
+        };
+    }
+
+    /** Computes the shared {@code ENTITY_EFFECT_FLAG_*} category and visibility bits (bits {@code 0..5}). */
+    static int effectBaseFlags(MobEffect effect, MobEffectInstance inst) {
+        byte cat = effectCategoryCode(effect != null ? effect.getCategory() : null);
+        return effectBaseFlags(cat, inst);
+    }
+
+    static int effectBaseFlags(byte category, MobEffectInstance inst) {
+        int flags = ServerEventCodec.entityEffectCategoryFlag(category & 0xFF);
+        if (flags == 0) {
+            flags = ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL;
+        }
+        if (inst != null) {
+            if (inst.isAmbient()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_AMBIENT;
+            }
+            if (inst.isVisible()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE;
+            }
+            if (inst.showIcon()) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON;
+            }
+        }
+        return flags;
+    }
+
     private int syncEntityEffects(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
         if (inLen != 12 || outCap < 4) {
             return -1;
@@ -1501,32 +1604,15 @@ public final class Mc264EntityInspect {
                 continue;
             }
             Holder<MobEffect> holder = inst.getEffect();
-            if (holder == null) {
+            if (holder == null || !holder.isBound()) {
                 continue;
             }
-            Optional<ResourceKey<MobEffect>> key = holder.unwrapKey();
-            long hash = key.isPresent()
-                ? Xxh64.hash(key.get().identifier().toString())
-                : 0L;
-            if (hash == 0L) {
-                Identifier id = BuiltInRegistries.MOB_EFFECT.getKey(holder.value());
-                if (id != null) {
-                    hash = Xxh64.hash(id.toString());
-                }
+            MobEffect effect = holder.value();
+            if (effect == null) {
+                continue;
             }
-            int flags = 0;
-            if (holder.value().isBeneficial()) {
-                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL;
-            }
-            if (inst.isAmbient()) {
-                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_AMBIENT;
-            }
-            if (inst.isVisible()) {
-                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE;
-            }
-            if (inst.showIcon()) {
-                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON;
-            }
+            long hash = holderIdHash(holder, BuiltInRegistries.MOB_EFFECT);
+            int flags = effectBaseFlags(effect, inst);
             int at = 4 + written * ServerEventCodec.ENTITY_EFFECT_BYTES;
             PlayerOpsCodec.putLe64(out, at, hash);
             PlayerOpsCodec.putLe32(out, at + 8, inst.getAmplifier());
@@ -1536,6 +1622,111 @@ public final class Mc264EntityInspect {
         }
         PlayerOpsCodec.putLe32(out, 0, written);
         return 4 + written * ServerEventCodec.ENTITY_EFFECT_BYTES;
+    }
+
+    /**
+     * Strictly read-only, server-thread handler for {@link PlayerOpsCodec#SYNC_OP_ENTITY_EFFECTS_EX}
+     * ({@code WorldRead.entity_effects_ex}). Never loads chunks, reads NBT, or uses wall-clock time.
+     * Returns {@code -1} on malformed buffers, or {@code 4 + count * 40} (with {@code count == 0}
+     * when absent, removed, non-{@link LivingEntity}, invalid handle, off-thread, or stopping/stopped).
+     */
+    static int syncEntityEffectsEx(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ENTITY_EFFECTS_EX_REQ_BYTES
+            || in.length < PlayerOpsCodec.ENTITY_EFFECTS_EX_REQ_BYTES
+            || out == null || outCap < 4 || out.length < outCap) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null || adapter.isServerStoppingOrStopped()) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        int reqMax = PlayerOpsCodec.le32(in, 8);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0
+            || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)
+            || reqMax <= 0) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        return encodeEntityEffectsEx(e, reqMax, System.nanoTime(), out, outCap);
+    }
+
+    /**
+     * Encodes up to {@code min(reqMax, ENTITY_MAX_EFFECTS, (outCap - 4) / 40)} active effects of a
+     * live server-side {@link LivingEntity} into {@code out[0..outCap)} relative to a single
+     * monotonic {@code nowNanos} instant. Unpatched or NBT-loaded {@link MobEffectInstance} entries
+     * report {@link ServerEventCodec#ENTITY_EFFECT_ELAPSED_UNKNOWN} with {@code HAS_*_TIME} clear.
+     */
+    static int encodeEntityEffectsEx(Entity e, int reqMax, long nowNanos, byte[] out, int outCap) {
+        if (out == null || outCap < 4 || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof LivingEntity le)
+            || !(le.level() instanceof ServerLevel) || reqMax <= 0) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        int cap = Math.min(Math.min(reqMax, ServerEventCodec.ENTITY_MAX_EFFECTS),
+            (outCap - 4) / ServerEventCodec.ENTITY_EFFECT_EX_BYTES);
+        if (cap <= 0) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        Collection<MobEffectInstance> active = le.getActiveEffects();
+        int written = 0;
+        for (MobEffectInstance inst : active) {
+            if (written >= cap) {
+                break;
+            }
+            if (inst == null) {
+                continue;
+            }
+            Holder<MobEffect> holder = inst.getEffect();
+            if (holder == null || !holder.isBound()) {
+                continue;
+            }
+            MobEffect effect = holder.value();
+            if (effect == null) {
+                continue;
+            }
+            long hash = holderIdHash(holder, BuiltInRegistries.MOB_EFFECT);
+            byte category = effectCategoryCode(effect.getCategory());
+            int flags = effectBaseFlags(category, inst);
+            long appliedNanos = 0L;
+            long updatedNanos = 0L;
+            if (inst instanceof MarrowMobEffectInstanceAccess acc) {
+                appliedNanos = acc.marrow$getAppliedNanos();
+                updatedNanos = acc.marrow$getUpdatedNanos();
+            }
+            long appliedMs = elapsedMillis(nowNanos, appliedNanos);
+            long updatedMs = elapsedMillis(nowNanos, updatedNanos);
+            if (appliedMs != ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME;
+            }
+            if (updatedMs != ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN) {
+                flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME;
+            }
+            int at = 4 + written * ServerEventCodec.ENTITY_EFFECT_EX_BYTES;
+            int n = ServerEventCodec.encodeEntityEffectEx(
+                out, at, outCap - at,
+                hash, inst.getAmplifier(), inst.getDuration(),
+                flags, category, appliedMs, updatedMs);
+            if (n == ServerEventCodec.ENTITY_EFFECT_EX_BYTES) {
+                written++;
+            }
+        }
+        PlayerOpsCodec.putLe32(out, 0, written);
+        return 4 + written * ServerEventCodec.ENTITY_EFFECT_EX_BYTES;
     }
 
     private static int writeUtf8I64Reply(String text, int maxTotal, byte[] out, int outCap) {

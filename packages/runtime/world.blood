@@ -4984,6 +4984,8 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
                 let _ = b_sl35[0u64].sim.ei.eye_heights.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.villager_info.remove(resolved.bits)
                 let _ = b_sl35[0u64].sim.ei.villager_restock.remove(resolved.bits)
+                let _ = b_sl35[0u64].sim.ei.effects.remove(resolved.bits)
+                let _ = b_sl35[0u64].sim.ei.effects_ex.remove(resolved.bits)
             }
             rm
         }
@@ -6946,6 +6948,11 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_entity_effects(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity, mut out)
+    }
+    fn entity_effects_ex(entity: ai.EntityId, mut out: [marrow.EntityEffectEx]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_effects_ex(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity, mut out)
     }
     fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

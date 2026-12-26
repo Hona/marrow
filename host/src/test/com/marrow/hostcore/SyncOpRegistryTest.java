@@ -315,6 +315,7 @@ public final class SyncOpRegistryTest {
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN), "player_respawn routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_INFO), "villager_info routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK), "villager_restock routed to playerOps");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX), "entity_effects_ex routed to playerOps");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details not shadowed");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS), "block_sounds not shadowed");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "container_name routed to hostCall");
@@ -426,6 +427,7 @@ public final class SyncOpRegistryTest {
         check(readOnlyOps.contains("SYNC_OP_PLAYER_RESPAWN"), "player_respawn must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_VILLAGER_INFO"), "villager_info must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_VILLAGER_RESTOCK"), "villager_restock must stay read-only");
+        check(readOnlyOps.contains("SYNC_OP_ENTITY_EFFECTS_EX"), "entity_effects_ex must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ENTITY_AGE_TICKS"), "entity_age_ticks must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ATTR_BASE_VALUE"), "attr_base_value must stay read-only");
         check(WearablesCodec.isAttrSyncOp(WearablesCodec.SYNC_OP_ATTR_BASE_VALUE), "attr_base_value routed to attr sync ops");

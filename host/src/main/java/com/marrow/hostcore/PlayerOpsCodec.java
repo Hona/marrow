@@ -300,6 +300,22 @@ public final class PlayerOpsCodec {
     /** Exact response byte size of {@link #SYNC_OP_VILLAGER_RESTOCK} when present. */
     public static final int VILLAGER_RESTOCK_RESP_BYTES = 22;
 
+    /**
+     * Server-only, read-only: read up to {@link ServerEventCodec#ENTITY_MAX_EFFECTS} ({@code 64})
+     * active {@code LivingEntity} status effects with exact {@code MobEffectCategory} and monotonic
+     * elapsed milliseconds since application and latest accepted update (no wall clock, no NBT, no
+     * chunk loads). Request is 12 B ({@code entity_id:u64 @ 0, max_count:u32 @ 8}); response is
+     * {@code 4 + count * 40} B (at most {@code 2564} B, fitting inside the 4096 B FFM sync scratch
+     * buffer).
+     */
+    public static final int SYNC_OP_ENTITY_EFFECTS_EX = 39;
+
+    /** Exact request byte size of {@link #SYNC_OP_ENTITY_EFFECTS_EX} ({@code entity_id:u64, max_count:u32}). */
+    public static final int ENTITY_EFFECTS_EX_REQ_BYTES = 12;
+    /** Maximum response byte size of {@link #SYNC_OP_ENTITY_EFFECTS_EX} ({@code 4 + 64 * 40 = 2564}). */
+    public static final int ENTITY_EFFECTS_EX_MAX_RESP_BYTES =
+        4 + ServerEventCodec.ENTITY_MAX_EFFECTS * ServerEventCodec.ENTITY_EFFECT_EX_BYTES;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */

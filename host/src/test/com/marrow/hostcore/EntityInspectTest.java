@@ -246,6 +246,77 @@ public final class EntityInspectTest {
         }
         check(seen == ((1 << 27) - 1), "ED_FLAG contiguous 0..26");
 
+        // 10. EntityEffect / EntityEffectEx constants and encodeEntityEffectEx (#1159).
+        check(ServerEventCodec.ENTITY_EFFECT_BYTES == 20, "EntityEffect 20 B unchanged");
+        check(ServerEventCodec.ENTITY_EFFECT_EX_BYTES == 40, "EntityEffectEx 40 B");
+        check(ServerEventCodec.ENTITY_MAX_EFFECTS == 64, "ENTITY_MAX_EFFECTS 64");
+        check(PlayerOpsCodec.ENTITY_EFFECTS_EX_REQ_BYTES == 12, "ENTITY_EFFECTS_EX_REQ_BYTES 12");
+        check(PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES == 2564, "ENTITY_EFFECTS_EX_MAX_RESP_BYTES 2564");
+        check(PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES <= 4096, "fits in 4096 B FFM sync scratch");
+        check(ServerEventCodec.ENTITY_EFFECT_INFINITE_DURATION == -1, "infinite duration -1");
+        check(ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN == -1L, "elapsed unknown u64.MAX");
+        check(ServerEventCodec.ENTITY_EFFECT_FLAG_HARMFUL == (1 << 4), "HARMFUL bit 4");
+        check(ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL == (1 << 5), "NEUTRAL bit 5");
+        check(ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME == (1 << 6), "HAS_APPLIED_TIME bit 6");
+        check(ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME == (1 << 7), "HAS_UPDATED_TIME bit 7");
+        check(ServerEventCodec.ENTITY_EFFECT_EX_FLAG_MASK == 0xFF, "EX_FLAG_MASK 0xFF");
+        check(ServerEventCodec.entityEffectCategoryFlag(HostQueryCodec.EFFECT_CAT_BENEFICIAL)
+            == ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL, "cat flag beneficial");
+        check(ServerEventCodec.entityEffectCategoryFlag(HostQueryCodec.EFFECT_CAT_HARMFUL)
+            == ServerEventCodec.ENTITY_EFFECT_FLAG_HARMFUL, "cat flag harmful");
+        check(ServerEventCodec.entityEffectCategoryFlag(HostQueryCodec.EFFECT_CAT_NEUTRAL)
+            == ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL, "cat flag neutral");
+        check(ServerEventCodec.entityEffectCategoryFlag(3) == 0, "cat flag 3 invalid");
+        check(ServerEventCodec.entityEffectCategoryFlag(-1) == 0, "cat flag -1 invalid");
+
+        byte[] eex = new byte[48];
+        java.util.Arrays.fill(eex, (byte) 0x5A);
+        int fHarm = ServerEventCodec.ENTITY_EFFECT_FLAG_HARMFUL
+            | ServerEventCodec.ENTITY_EFFECT_FLAG_AMBIENT
+            | ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE
+            | ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON
+            | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+            | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME;
+        check(ServerEventCodec.encodeEntityEffectEx(
+            eex, 4, 40, 0x1122_3344_5566_7788L, 2, -1, fHarm,
+            HostQueryCodec.EFFECT_CAT_HARMFUL, 1234L, 0L) == 40, "eex encode ok");
+        check((eex[3] & 0xFF) == 0x5A && (eex[44] & 0xFF) == 0x5A, "eex guards untouched");
+        check(PlayerOpsCodec.le64(eex, 4) == 0x1122_3344_5566_7788L, "eex hash");
+        check(PlayerOpsCodec.le32(eex, 12) == 2, "eex amplifier");
+        check(PlayerOpsCodec.le32(eex, 16) == -1, "eex infinite duration");
+        check(PlayerOpsCodec.le32(eex, 20) == fHarm, "eex flags");
+        check(eex[24] == HostQueryCodec.EFFECT_CAT_HARMFUL, "eex category");
+        check(eex[25] == 0 && eex[26] == 0 && eex[27] == 0, "eex pad zeroed");
+        check(PlayerOpsCodec.le64(eex, 28) == 1234L, "eex applied");
+        check(PlayerOpsCodec.le64(eex, 36) == 0L, "eex updated 0 ms");
+
+        // Unknown applied, known updated (NBT-loaded then refreshed).
+        int fNeutRef = ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL
+            | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME;
+        check(ServerEventCodec.encodeEntityEffectEx(
+            eex, 0, 40, 9L, 0, 200, fNeutRef, HostQueryCodec.EFFECT_CAT_NEUTRAL,
+            ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN, 42L) == 40, "eex nbt-refreshed ok");
+        check(PlayerOpsCodec.le64(eex, 24) == -1L && PlayerOpsCodec.le64(eex, 32) == 42L, "eex nbt-refreshed times");
+
+        // Rejections leave dst untouched.
+        java.util.Arrays.fill(eex, (byte) 0x77);
+        check(ServerEventCodec.encodeEntityEffectEx(null, 0, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex null dst");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, -1, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex neg off");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 39, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex short cap");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 9, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex off+cap > len");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, Integer.MAX_VALUE, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex overflow");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm, (byte) 3, 1L, 1L) == -1, "eex bad cat");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm | 0x100, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex unknown flag");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_BENEFICIAL, 1L, 1L) == -1, "eex cat mismatch");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm | ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex multi cat");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, -1L, 1L) == -1, "eex applied mismatch 1");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm ^ ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex applied mismatch 2");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, -1L) == -1, "eex updated mismatch 1");
+        check(ServerEventCodec.encodeEntityEffectEx(eex, 0, 40, 1L, 0, 1, fHarm ^ ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME, HostQueryCodec.EFFECT_CAT_HARMFUL, 1L, 1L) == -1, "eex updated mismatch 2");
+        for (byte b : eex) {
+            check(b == 0x77, "eex untouched on rejection");
+        }
+
         System.out.println("EntityInspectTest: OK");
     }
 }

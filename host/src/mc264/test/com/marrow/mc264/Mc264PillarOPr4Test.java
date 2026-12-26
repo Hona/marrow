@@ -293,6 +293,58 @@ public final class Mc264PillarOPr4Test {
         checkEq(0, vrOut[0], "encodeVillagerRestock null absent");
         verifyEntityInspectVillagerBytecode();
 
+        // #1159: SYNC_OP_ENTITY_EFFECTS_EX (39, server-only) + monotonic timing helpers.
+        checkEq(39, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, "SYNC_OP_ENTITY_EFFECTS_EX");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX), "isPlayerSyncOp 39");
+        checkEq(12, PlayerOpsCodec.ENTITY_EFFECTS_EX_REQ_BYTES, "ENTITY_EFFECTS_EX_REQ_BYTES");
+        checkEq(2564, PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES, "ENTITY_EFFECTS_EX_MAX_RESP_BYTES");
+        check(PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES <= 4096, "entity_effects_ex fits 4096 B scratch");
+        byte[] eReq = new byte[12];
+        PlayerOpsCodec.putLe64(eReq, 0, (1L << 32) | 42L);
+        PlayerOpsCodec.putLe32(eReq, 8, 64);
+        byte[] eOut = new byte[PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES];
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, null, 12, eOut, eOut.length), "eex null in");
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, eReq, 11, eOut, eOut.length), "eex short inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, eReq, 13, eOut, eOut.length), "eex long inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, new byte[11], 12, eOut, eOut.length), "eex short in");
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, eReq, 12, null, 4), "eex null out");
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, eReq, 12, eOut, 3), "eex short outCap");
+        checkEq(-1, Mc264EntityInspect.syncEntityEffectsEx(null, null, eReq, 12, new byte[3], 4), "eex short out");
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(eReq, 0, badId);
+            checkEq(-1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, eReq, 12, eOut, eOut.length),
+                "entity_effects_ex gated behind server-thread check for id=" + badId);
+            PlayerOpsCodec.putLe32(eOut, 0, 99);
+            checkEq(4, Mc264EntityInspect.syncEntityEffectsEx(null, null, eReq, 12, eOut, eOut.length),
+                "syncEntityEffectsEx direct null srv len id=" + badId);
+            checkEq(0, PlayerOpsCodec.le32(eOut, 0), "syncEntityEffectsEx direct null srv count 0 id=" + badId);
+        }
+        checkEq(-1, Mc264EntityInspect.encodeEntityEffectsEx(null, 4, 100L, null, 4), "encodeEntityEffectsEx null out");
+        checkEq(-1, Mc264EntityInspect.encodeEntityEffectsEx(null, 4, 100L, eOut, 3), "encodeEntityEffectsEx short outCap");
+        PlayerOpsCodec.putLe32(eOut, 0, 99);
+        checkEq(4, Mc264EntityInspect.encodeEntityEffectsEx(null, 4, 100L, eOut, eOut.length), "encodeEntityEffectsEx null entity len");
+        checkEq(0, PlayerOpsCodec.le32(eOut, 0), "encodeEntityEffectsEx null entity count 0");
+        checkEq(1L, Mc264EntityInspect.nonZeroNanoTime(0L), "nonZeroNanoTime maps 0L -> 1L");
+        checkEq(-5L, Mc264EntityInspect.nonZeroNanoTime(-5L), "nonZeroNanoTime preserves negative");
+        checkEq(42L, Mc264EntityInspect.nonZeroNanoTime(42L), "nonZeroNanoTime preserves positive");
+        checkEq(com.marrow.hostcore.ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN,
+            Mc264EntityInspect.elapsedMillis(10_000_000L, 0L), "elapsedMillis 0L stamp -> UNKNOWN");
+        checkEq(0L, Mc264EntityInspect.elapsedMillis(1_000_000L, 5_000_000L), "elapsedMillis negative delta clamps to 0");
+        checkEq(0L, Mc264EntityInspect.elapsedMillis(1_999_999L, 1_000_000L), "elapsedMillis sub-ms truncates to 0");
+        checkEq(250L, Mc264EntityInspect.elapsedMillis(251_000_000L, 1_000_000L), "elapsedMillis exact 250 ms");
+        // Signed subtraction handles System.nanoTime() wrap-around across Long.MAX_VALUE -> Long.MIN_VALUE.
+        checkEq(5L, Mc264EntityInspect.elapsedMillis(Long.MIN_VALUE + 3_000_000L, Long.MAX_VALUE - 2_000_000L + 1L),
+            "elapsedMillis handles nanoTime wrap-around");
+        // Non-null MobEffectCategory.<clinit> touches StringRepresentable/ExtraCodecs (commons-lang3,
+        // outside the 18-JAR compile-only CP); non-null enum values are tested in Mc264EntityInteractHookTest.
+        checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_NEUTRAL,
+            Mc264EntityInspect.effectCategoryCode(null), "cat null -> NEUTRAL");
+        // Null-safe hook entry points.
+        Mc264EntityInspect.onLivingEffectApplied(null, null);
+        Mc264EntityInspect.onLivingEffectUpdated(null, null, true);
+        Mc264EntityInspect.onLivingEffectUpdated(null, null, false);
+        verifyEntityInspectEffectsExBytecode();
+
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
             Mc264ExplosionAnimalOps.handleHostCall(null, 199, new byte[0], 0, out, 64), "unknown op 199");
 
@@ -447,6 +499,49 @@ public final class Mc264PillarOPr4Test {
             check(!usesClient, "Mc264EntityInspect has zero net.minecraft.client refs");
             check(callsGetEyeHeight, "Mc264EntityInspect invokes Entity.getEyeHeight()F directly");
             check(callsIsRemoved, "Mc264EntityInspect invokes Entity.isRemoved()Z directly");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+    }
+
+    private static void verifyEntityInspectEffectsExBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present for effects_ex check");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean callsWallClock = false;
+            boolean callsNanoTime = false;
+            boolean callsGetApplied = false;
+            boolean callsSetApplied = false;
+            boolean callsGetUpdated = false;
+            boolean callsSetUpdated = false;
+            boolean usesClient = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce && ce.asInternalName().startsWith("net/minecraft/client/")) {
+                    usesClient = true;
+                } else if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    if ("java/lang/System".equals(owner) && "currentTimeMillis".equals(name)) {
+                        callsWallClock = true;
+                    } else if ("java/lang/System".equals(owner) && "nanoTime".equals(name)) {
+                        callsNanoTime = true;
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.InterfaceMethodRefEntry imr) {
+                    String owner = imr.owner().asInternalName();
+                    String name = imr.name().stringValue();
+                    if ("com/marrow/bridge/MarrowMobEffectInstanceAccess".equals(owner)) {
+                        if ("marrow$getAppliedNanos".equals(name)) callsGetApplied = true;
+                        else if ("marrow$setAppliedNanos".equals(name)) callsSetApplied = true;
+                        else if ("marrow$getUpdatedNanos".equals(name)) callsGetUpdated = true;
+                        else if ("marrow$setUpdatedNanos".equals(name)) callsSetUpdated = true;
+                    }
+                }
+            }
+            check(!usesClient, "Mc264EntityInspect has zero net.minecraft.client refs");
+            check(!callsWallClock, "Mc264EntityInspect never uses System.currentTimeMillis");
+            check(callsNanoTime, "Mc264EntityInspect uses monotonic System.nanoTime");
+            check(callsGetApplied && callsSetApplied && callsGetUpdated && callsSetUpdated,
+                "Mc264EntityInspect uses MarrowMobEffectInstanceAccess getters and setters");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
         }

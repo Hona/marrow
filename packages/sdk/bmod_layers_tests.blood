@@ -825,6 +825,69 @@ priv fn mock_dispatch(
             })
             mock_finish(lm, 22u64)
         },
+        0x07B7u32 => {
+            if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let lo: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let req_max: u32 = wire.get_u32_le(in_bytes, 8u64)
+            if lo == 0xDEADu32 || req_max == 0u32 {
+                wire.put_u32_le(mut out, 0u64, 0u32)
+                return mock_finish(lm, 4u64)
+            }
+            if lo == 0xBAD1u32 {
+                // Truncated 1-entry reply (43 instead of 44 B).
+                wire.put_u32_le(mut out, 0u64, 1u32)
+                return mock_finish(lm, 43u64)
+            }
+            if lo == 0xBAD2u32 {
+                // Valid 1st entry, malformed 2nd entry (non-zero reserved pad byte).
+                wire.put_u32_le(mut out, 0u64, 2u32)
+                let _ = encode_entity_effect_ex(
+                    entity_effect_ex_new(1u64, 0i32, 100i32, EFFECT_CAT_BENEFICIAL, ENTITY_EFFECT_FLAG_VISIBLE, 50u64, 10u64),
+                    mut out[4u64..44u64],
+                )
+                let _ = encode_entity_effect_ex(
+                    entity_effect_ex_new(2u64, 0i32, 100i32, EFFECT_CAT_HARMFUL, 0u32, 50u64, 10u64),
+                    mut out[44u64..84u64],
+                )
+                out[44u64 + 22u64] = 1u8
+                return mock_finish(lm, 84u64)
+            }
+            if lo == 0xBAD3u32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            if lo == 0xBAD4u32 {
+                // Trailing byte (45 instead of 44 B).
+                wire.put_u32_le(mut out, 0u64, 1u32)
+                let _ = encode_entity_effect_ex(
+                    entity_effect_ex_new(1u64, 0i32, 100i32, EFFECT_CAT_NEUTRAL, 0u32, 0u64, 0u64),
+                    mut out[4u64..44u64],
+                )
+                out[44u64] = 0u8
+                return mock_finish(lm, 45u64)
+            }
+            let e0: EntityEffectEx = entity_effect_ex_new(
+                0x11u64, 1i32, 600i32, EFFECT_CAT_BENEFICIAL,
+                ENTITY_EFFECT_FLAG_VISIBLE | ENTITY_EFFECT_FLAG_SHOW_ICON, 800u64, 120u64,
+            )
+            let e1: EntityEffectEx = entity_effect_ex_new(
+                0x22u64, 0i32, ENTITY_EFFECT_INFINITE_DURATION, EFFECT_CAT_HARMFUL,
+                ENTITY_EFFECT_FLAG_AMBIENT | ENTITY_EFFECT_FLAG_VISIBLE, 0u64, 0u64,
+            )
+            let e2: EntityEffectEx = entity_effect_ex_new(
+                0x33u64, 2i32, 240i32, EFFECT_CAT_NEUTRAL,
+                ENTITY_EFFECT_FLAG_SHOW_ICON, ENTITY_EFFECT_ELAPSED_UNKNOWN, 15u64,
+            )
+            let items: [EntityEffectEx; 3] = [e0, e1, e2]
+            let n: u64 = if req_max.to_u64() < 3u64 { req_max.to_u64() } else { 3u64 }
+            wire.put_u32_le(mut out, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let at: u64 = 4u64 + i * ENTITY_EFFECT_EX_WIRE_BYTES
+                let _ = encode_entity_effect_ex(items[i], mut out[at..(at + ENTITY_EFFECT_EX_WIRE_BYTES)])
+                i += 1u64
+            }
+            mock_finish(lm, 4u64 + n * ENTITY_EFFECT_EX_WIRE_BYTES)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -6893,6 +6956,68 @@ test "issue_1154_bmod_villager_info_and_restock_wire_and_gates" {
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.villager_info(vil) is .None
             assert WorldRead.villager_restock(vil) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1159_bmod_entity_effects_ex_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let mob: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let dead: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xDEADu64 }
+    let bad1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD1u64 }
+    let bad2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD2u64 }
+    let bad3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD3u64 }
+    let bad4: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD4u64 }
+    let out: [EntityEffectEx; 4] = [entity_effect_ex_empty(); 4]
+    let out70: [EntityEffectEx; 70] = [entity_effect_ex_empty(); 70]
+    let out0: [EntityEffectEx; 0] = []
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.entity_effects_ex(mob, mut out) == 3u32
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_EFFECTS_EX)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == 12u64
+            assert wire.get_u64_le(req.view_of(), 0u64) == mob.bits
+            assert wire.get_u32_le(req.view_of(), 8u64) == 4u32
+            assert out[0u64].category == EFFECT_CAT_BENEFICIAL && out[0u64].applied_elapsed_ms == 800u64 && out[0u64].updated_elapsed_ms == 120u64
+            assert out[1u64].category == EFFECT_CAT_HARMFUL && entity_effect_ex_is_infinite(out[1u64]) && out[1u64].applied_elapsed_ms == 0u64
+            assert out[2u64].category == EFFECT_CAT_NEUTRAL && !entity_effect_ex_has_applied_time(out[2u64]) && out[2u64].updated_elapsed_ms == 15u64
+
+            // Caller slice > 64 clamps requested max_count to ENTITY_MAX_EFFECTS (64).
+            assert WorldRead.entity_effects_ex(mob, mut out70) == 3u32
+            let req70: Vec<u8> = mock_last_req(s)
+            assert wire.get_u32_le(req70.view_of(), 8u64) == 64u32
+
+            // Empty, truncated, malformed 2nd entry (out[0] preserved), denied, and trailing byte fail closed to 0.
+            assert WorldRead.entity_effects_ex(dead, mut out) == 0u32
+            assert WorldRead.entity_effects_ex(bad1, mut out) == 0u32
+            let saved0: EntityEffectEx = out[0u64]
+            assert WorldRead.entity_effects_ex(bad2, mut out) == 0u32
+            assert out[0u64] == saved0
+            assert WorldRead.entity_effects_ex(bad3, mut out) == 0u32
+            assert WorldRead.entity_effects_ex(bad4, mut out) == 0u32
+
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.entity_effects_ex(ai.ENTITY_NULL, mut out) == 0u32
+            assert WorldRead.entity_effects_ex(mob, mut out0) == 0u32
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.entity_effects_ex(mob, mut out) == 0u32
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.entity_effects_ex(mob, mut out) == 0u32
         }
         assert mock_call_count(s) == before_no
     }

@@ -1102,3 +1102,297 @@ test "issue_1154_villager_info_and_restock_codec_and_sim_host" {
         assert st.ei.villager_restock.lookup(vil.bits) is .None
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_effects_ex_zero_alloc(
+    st: SimState,
+    eid: ai.EntityId,
+    e: EntityEffectEx,
+    mut buf: [u8],
+    mut resp: [u8],
+    mut out: [EntityEffectEx],
+) -> (bool, Option<EntityEffectEx>, Option<u32>, u32, Option<u8>) {
+    let ok: bool = encode_entity_effect_ex(e, mut buf)
+    let dec: Option<EntityEffectEx> = decode_entity_effect_ex(buf)
+    wire.put_u32_le(mut resp, 0u64, 1u32)
+    let _ = encode_entity_effect_ex(e, mut resp[4u64..44u64])
+    let rcnt: Option<u32> = decode_entity_effects_ex_resp(resp[0u64..44u64], mut out)
+    let scnt: u32 = sim_entity_effects_ex_locked(st, eid, mut out)
+    let cat: Option<u8> = entity_effect_category_from_flags(e.flags)
+    (ok, dec, rcnt, scnt, cat)
+}
+
+test "issue_1159_entity_effects_ex_codec_and_sim_host" {
+    // Constants and 4096 B FFM sync scratch fit.
+    assert ENTITY_EFFECT_WIRE_BYTES == 20u64
+    assert ENTITY_EFFECT_EX_WIRE_BYTES == 40u64
+    assert ENTITY_EFFECT_EX_REQ_WIRE_BYTES == 12u64
+    assert ENTITY_EFFECT_EX_MAX_RESP_WIRE_BYTES == 4u64 + ENTITY_MAX_EFFECTS.to_u64() * ENTITY_EFFECT_EX_WIRE_BYTES
+    assert ENTITY_EFFECT_EX_MAX_RESP_WIRE_BYTES == 2564u64
+    assert ENTITY_EFFECT_EX_MAX_RESP_WIRE_BYTES <= 4096u64
+    assert ENTITY_EFFECT_INFINITE_DURATION == -1i32
+    assert ENTITY_EFFECT_ELAPSED_UNKNOWN == std.u64.MAX
+    assert ENTITY_EFFECT_FLAG_BENEFICIAL == 1u32
+    assert ENTITY_EFFECT_FLAG_HARMFUL == 16u32
+    assert ENTITY_EFFECT_FLAG_NEUTRAL == 32u32
+    assert ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME == 64u32
+    assert ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME == 128u32
+    assert ENTITY_EFFECT_FLAG_CATEGORY_MASK == (1u32 | 16u32 | 32u32)
+    assert ENTITY_EFFECT_EX_FLAG_MASK == 0xFFu32
+
+    // Category helpers (reusing EFFECT_CAT_* = 0, 1, 2).
+    assert entity_effect_category_flag(EFFECT_CAT_BENEFICIAL) == ENTITY_EFFECT_FLAG_BENEFICIAL
+    assert entity_effect_category_flag(EFFECT_CAT_HARMFUL) == ENTITY_EFFECT_FLAG_HARMFUL
+    assert entity_effect_category_flag(EFFECT_CAT_NEUTRAL) == ENTITY_EFFECT_FLAG_NEUTRAL
+    assert entity_effect_category_flag(3u8) == 0u32
+    assert entity_effect_category_flag(255u8) == 0u32
+    assert entity_effect_category_from_flags(ENTITY_EFFECT_FLAG_BENEFICIAL | ENTITY_EFFECT_FLAG_VISIBLE) == .Some(EFFECT_CAT_BENEFICIAL)
+    assert entity_effect_category_from_flags(ENTITY_EFFECT_FLAG_HARMFUL | ENTITY_EFFECT_FLAG_AMBIENT) == .Some(EFFECT_CAT_HARMFUL)
+    assert entity_effect_category_from_flags(ENTITY_EFFECT_FLAG_NEUTRAL | ENTITY_EFFECT_FLAG_SHOW_ICON) == .Some(EFFECT_CAT_NEUTRAL)
+    assert entity_effect_category_from_flags(0u32) is .None
+    assert entity_effect_category_from_flags(ENTITY_EFFECT_FLAG_VISIBLE) is .None
+    assert entity_effect_category_from_flags(ENTITY_EFFECT_FLAG_BENEFICIAL | ENTITY_EFFECT_FLAG_HARMFUL) is .None
+    assert entity_effect_category_from_flags(ENTITY_EFFECT_FLAG_HARMFUL | ENTITY_EFFECT_FLAG_NEUTRAL) is .None
+
+    // Legacy 20-byte EntityEffect preserves HARMFUL and NEUTRAL bits without rejecting them.
+    let leg_buf: [u8; 20] = [0u8; 20]
+    let leg_harm: EntityEffect = EntityEffect {
+        effect_hash: 0xAAu64, amplifier: 2i32, duration_ticks: -1i32,
+        flags: ENTITY_EFFECT_FLAG_HARMFUL | ENTITY_EFFECT_FLAG_VISIBLE | ENTITY_EFFECT_FLAG_SHOW_ICON,
+    }
+    assert encode_entity_effect(leg_harm, mut leg_buf)
+    assert decode_entity_effect(leg_buf) == .Some(leg_harm)
+    let leg_neut: EntityEffect = EntityEffect {
+        effect_hash: 0xBBu64, amplifier: 0i32, duration_ticks: 400i32,
+        flags: ENTITY_EFFECT_FLAG_NEUTRAL | ENTITY_EFFECT_FLAG_AMBIENT,
+    }
+    assert encode_entity_effect(leg_neut, mut leg_buf)
+    assert decode_entity_effect(leg_buf) == .Some(leg_neut)
+
+    // Canonical empty and entity_effect_ex_new round-trip across all 3 categories and timing states.
+    let empty: EntityEffectEx = entity_effect_ex_empty()
+    assert empty.category == EFFECT_CAT_NEUTRAL
+    assert !entity_effect_ex_has_applied_time(empty)
+    assert !entity_effect_ex_has_updated_time(empty)
+    assert !entity_effect_ex_is_infinite(empty)
+    let buf: [u8; 40] = [0x5Au8; 40]
+    assert encode_entity_effect_ex(empty, mut buf)
+    assert buf[21u64] == 0u8 && buf[22u64] == 0u8 && buf[23u64] == 0u8
+    assert decode_entity_effect_ex(buf) == .Some(empty)
+
+    let e_ben: EntityEffectEx = entity_effect_ex_new(
+        0x1122_3344_5566_7788u64, 1i32, 600i32, EFFECT_CAT_BENEFICIAL,
+        ENTITY_EFFECT_FLAG_VISIBLE | ENTITY_EFFECT_FLAG_SHOW_ICON | 0xF000u32,
+        1500u64, 40u64,
+    )
+    assert entity_effect_ex_has_applied_time(e_ben)
+    assert entity_effect_ex_has_updated_time(e_ben)
+    assert (e_ben.flags & ENTITY_EFFECT_FLAG_BENEFICIAL) != 0u32
+    assert (e_ben.flags & 0xF000u32) == 0u32
+    assert encode_entity_effect_ex(e_ben, mut buf)
+    assert decode_entity_effect_ex(buf) == .Some(e_ben)
+
+    // Zero ms elapsed is known (distinct from ENTITY_EFFECT_ELAPSED_UNKNOWN); infinite duration = -1.
+    let e_harm: EntityEffectEx = entity_effect_ex_new(
+        0x22u64, 0i32, ENTITY_EFFECT_INFINITE_DURATION, EFFECT_CAT_HARMFUL,
+        ENTITY_EFFECT_FLAG_AMBIENT | ENTITY_EFFECT_FLAG_VISIBLE,
+        0u64, 0u64,
+    )
+    assert entity_effect_ex_is_infinite(e_harm)
+    assert entity_effect_ex_has_applied_time(e_harm) && e_harm.applied_elapsed_ms == 0u64
+    assert entity_effect_ex_has_updated_time(e_harm) && e_harm.updated_elapsed_ms == 0u64
+    assert encode_entity_effect_ex(e_harm, mut buf)
+    assert decode_entity_effect_ex(buf) == .Some(e_harm)
+
+    // Initially loaded from NBT (applied unknown), then refreshed 25 ms ago; out-of-range category clamps to NEUTRAL.
+    let e_nbt_ref: EntityEffectEx = entity_effect_ex_new(
+        0x33u64, 3i32, 1200i32, 99u8,
+        ENTITY_EFFECT_FLAG_SHOW_ICON,
+        ENTITY_EFFECT_ELAPSED_UNKNOWN, 25u64,
+    )
+    assert e_nbt_ref.category == EFFECT_CAT_NEUTRAL
+    assert !entity_effect_ex_has_applied_time(e_nbt_ref)
+    assert entity_effect_ex_has_updated_time(e_nbt_ref) && e_nbt_ref.updated_elapsed_ms == 25u64
+    assert encode_entity_effect_ex(e_nbt_ref, mut buf)
+    assert decode_entity_effect_ex(buf) == .Some(e_nbt_ref)
+
+    // Max valid known elapsed (u64.MAX - 1).
+    let e_max: EntityEffectEx = entity_effect_ex_new(
+        0x44u64, 255i32, 1i32, EFFECT_CAT_NEUTRAL, 0u32,
+        ENTITY_EFFECT_ELAPSED_UNKNOWN - 1u64, ENTITY_EFFECT_ELAPSED_UNKNOWN - 1u64,
+    )
+    assert encode_entity_effect_ex(e_max, mut buf)
+    assert decode_entity_effect_ex(buf) == .Some(e_max)
+
+    // Encode rejections.
+    let short_buf: [u8; 39] = [0u8; 39]
+    assert !encode_entity_effect_ex(e_ben, mut short_buf)
+    let bad_cat: EntityEffectEx = e_ben
+    bad_cat.category = 3u8
+    assert !encode_entity_effect_ex(bad_cat, mut buf)
+    let bad_unk: EntityEffectEx = e_ben
+    bad_unk.flags = e_ben.flags | (1u32 << 8u32)
+    assert !encode_entity_effect_ex(bad_unk, mut buf)
+    let bad_cmis: EntityEffectEx = e_ben
+    bad_cmis.flags = (e_ben.flags ^ ENTITY_EFFECT_FLAG_BENEFICIAL) | ENTITY_EFFECT_FLAG_HARMFUL
+    assert !encode_entity_effect_ex(bad_cmis, mut buf)
+    let bad_cmul: EntityEffectEx = e_ben
+    bad_cmul.flags = e_ben.flags | ENTITY_EFFECT_FLAG_NEUTRAL
+    assert !encode_entity_effect_ex(bad_cmul, mut buf)
+    let bad_app1: EntityEffectEx = e_ben
+    bad_app1.applied_elapsed_ms = ENTITY_EFFECT_ELAPSED_UNKNOWN
+    assert !encode_entity_effect_ex(bad_app1, mut buf)
+    let bad_app2: EntityEffectEx = e_ben
+    bad_app2.flags = e_ben.flags ^ ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+    assert !encode_entity_effect_ex(bad_app2, mut buf)
+    let bad_upd1: EntityEffectEx = e_ben
+    bad_upd1.updated_elapsed_ms = ENTITY_EFFECT_ELAPSED_UNKNOWN
+    assert !encode_entity_effect_ex(bad_upd1, mut buf)
+    let bad_upd2: EntityEffectEx = e_ben
+    bad_upd2.flags = e_ben.flags ^ ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME
+    assert !encode_entity_effect_ex(bad_upd2, mut buf)
+
+    // Decode rejections (short, pad bytes 21..23, bad category, unknown/mismatched flags, timing mismatch).
+    assert encode_entity_effect_ex(e_ben, mut buf)
+    assert decode_entity_effect_ex(buf[0u64..39u64]) is .None
+    for p in 21u64..24u64 {
+        let mut_b: [u8; 40] = buf
+        mut_b[p] = 1u8
+        assert decode_entity_effect_ex(mut_b) is .None
+    }
+    let mb1: [u8; 40] = buf
+    mb1[20u64] = 3u8
+    assert decode_entity_effect_ex(mb1) is .None
+    let mb2: [u8; 40] = buf
+    wire.put_u32_le(mut mb2, 16u64, e_ben.flags | 0x100u32)
+    assert decode_entity_effect_ex(mb2) is .None
+    let mb3: [u8; 40] = buf
+    wire.put_u32_le(mut mb3, 16u64, e_ben.flags | ENTITY_EFFECT_FLAG_HARMFUL)
+    assert decode_entity_effect_ex(mb3) is .None
+    let mb4: [u8; 40] = buf
+    wire.put_u64_le(mut mb4, 24u64, ENTITY_EFFECT_ELAPSED_UNKNOWN)
+    assert decode_entity_effect_ex(mb4) is .None
+    let mb5: [u8; 40] = buf
+    wire.put_u32_le(mut mb5, 16u64, e_ben.flags ^ ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME)
+    assert decode_entity_effect_ex(mb5) is .None
+
+    // decode_entity_effects_ex_resp validates exact length and leaves out untouched on 2nd-entry failure.
+    let resp: [u8; 85] = [0u8; 85]
+    wire.put_u32_le(mut resp, 0u64, 2u32)
+    assert encode_entity_effect_ex(e_ben, mut resp[4u64..44u64])
+    assert encode_entity_effect_ex(e_harm, mut resp[44u64..84u64])
+    let out4: [EntityEffectEx; 4] = [empty; 4]
+    assert decode_entity_effects_ex_resp(resp[0u64..3u64], mut out4) is .None
+    assert decode_entity_effects_ex_resp(resp[0u64..83u64], mut out4) is .None
+    assert decode_entity_effects_ex_resp(resp[0u64..85u64], mut out4) is .None
+    let out1: [EntityEffectEx; 1] = [empty; 1]
+    assert decode_entity_effects_ex_resp(resp[0u64..84u64], mut out1) is .None
+    let sentinel: EntityEffectEx = entity_effect_ex_new(0x999u64, 7i32, 7i32, EFFECT_CAT_HARMFUL, 0u32, 7u64, 7u64)
+    out4[0u64] = sentinel
+    resp[44u64 + 21u64] = 1u8
+    assert decode_entity_effects_ex_resp(resp[0u64..84u64], mut out4) is .None
+    assert out4[0u64] == sentinel
+    resp[44u64 + 21u64] = 0u8
+    assert decode_entity_effects_ex_resp(resp[0u64..84u64], mut out4) == .Some(2u32)
+    assert out4[0u64] == e_ben && out4[1u64] == e_harm
+    let hdr65: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr65, 0u64, 65u32)
+    let out70: [EntityEffectEx; 70] = [empty; 70]
+    assert decode_entity_effects_ex_resp(hdr65, mut out70) is .None
+
+    // SimHost fixtures: fallback, explicit override, refresh vs replacement, unknown timing, cap 64, despawn.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let mob: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+        ai.EntityWorld.spawn(mut st.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f32, 1.8f32, 20.0f32)
+    })
+    let gen0: ai.EntityId = ai.EntityId { bits: 77u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9999u64 }
+    let out0: [EntityEffectEx; 0] = []
+
+    sim_set_entity_effects_ex(s, ai.ENTITY_NULL, [e_ben])
+    sim_set_entity_effects_ex(s, gen0, [e_ben])
+    provide { SimHost(s) } {
+        assert WorldRead.entity_effects_ex(ai.ENTITY_NULL, mut out4) == 0u32
+        assert WorldRead.entity_effects_ex(gen0, mut out4) == 0u32
+        assert WorldRead.entity_effects_ex(unknown, mut out4) == 0u32
+        assert WorldRead.entity_effects_ex(mob, mut out4) == 0u32
+    }
+
+    // Fallback from sim_set_entity_effects gives unknown timing and exact category (or NEUTRAL if legacy 0).
+    sim_set_entity_effects(s, mob, [
+        leg_harm,
+        EntityEffect { effect_hash: 0xCCu64, amplifier: 0i32, duration_ticks: 100i32, flags: ENTITY_EFFECT_FLAG_VISIBLE },
+    ])
+    provide { SimHost(s) } {
+        assert WorldRead.entity_effects_ex(mob, mut out0) == 0u32
+        assert WorldRead.entity_effects_ex(mob, mut out4) == 2u32
+        assert out4[0u64].category == EFFECT_CAT_HARMFUL
+        assert entity_effect_ex_is_infinite(out4[0u64])
+        assert !entity_effect_ex_has_applied_time(out4[0u64])
+        assert !entity_effect_ex_has_updated_time(out4[0u64])
+        assert out4[0u64].applied_elapsed_ms == ENTITY_EFFECT_ELAPSED_UNKNOWN
+        assert out4[0u64].updated_elapsed_ms == ENTITY_EFFECT_ELAPSED_UNKNOWN
+        assert out4[1u64].category == EFFECT_CAT_NEUTRAL
+        assert (out4[1u64].flags & ENTITY_EFFECT_FLAG_NEUTRAL) != 0u32
+        assert (out4[1u64].flags & ENTITY_EFFECT_FLAG_VISIBLE) != 0u32
+        assert !entity_effect_ex_has_applied_time(out4[1u64])
+    }
+
+    // Explicit empty override suppresses fallback; sim_clear_entity_effects_ex restores it.
+    sim_set_entity_effects_ex(s, mob, [])
+    provide { SimHost(s) } {
+        assert WorldRead.entity_effects_ex(mob, mut out4) == 0u32
+    }
+    sim_clear_entity_effects_ex(s, mob)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_effects_ex(mob, mut out4) == 2u32
+    }
+
+    // Refresh (applied > updated) vs replacement (applied == updated) vs NBT-loaded-then-refreshed, plus normalization.
+    let raw_unnorm: EntityEffectEx = EntityEffectEx {
+        effect_hash: 0x55u64, amplifier: 1i32, duration_ticks: 200i32,
+        flags: ENTITY_EFFECT_FLAG_VISIBLE, category: EFFECT_CAT_HARMFUL,
+        applied_elapsed_ms: 10u64, updated_elapsed_ms: 10u64,
+    }
+    sim_set_entity_effects_ex(s, mob, [e_ben, e_harm, e_nbt_ref, raw_unnorm])
+    provide { SimHost(s) } {
+        assert WorldRead.entity_effects_ex(mob, mut out1) == 1u32
+        assert out1[0u64] == e_ben
+        assert WorldRead.entity_effects_ex(mob, mut out4) == 4u32
+        assert out4[0u64] == e_ben
+        assert out4[0u64].applied_elapsed_ms > out4[0u64].updated_elapsed_ms
+        assert out4[1u64] == e_harm
+        assert out4[2u64] == e_nbt_ref
+        assert out4[3u64].flags == (ENTITY_EFFECT_FLAG_VISIBLE | ENTITY_EFFECT_FLAG_HARMFUL
+            | ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME | ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME)
+        assert out4[3u64].applied_elapsed_ms == out4[3u64].updated_elapsed_ms
+    }
+
+    // Zero-allocation check on encode/decode/resp/sim/category helpers.
+    let zresp: [u8; 44] = [0u8; 44]
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let (zok, zdec, zrcnt, zscnt, zcat) = ei_effects_ex_zero_alloc(st, mob, e_ben, mut buf, mut zresp, mut out4)
+        assert zok && zdec == .Some(e_ben) && zrcnt == .Some(1u32) && zscnt == 4u32 && zcat == .Some(EFFECT_CAT_BENEFICIAL)
+    })
+
+    // 64-entry cap when > 64 fixtures are stored.
+    let many: Vec<EntityEffectEx> = Vec.with_capacity<EntityEffectEx>(70u64)
+    for k in 0u64..70u64 {
+        many.push(entity_effect_ex_new(k + 1u64, 0i32, 100i32, (k % 3u64).to_u8(), 0u32, k * 10u64, k))
+    }
+    sim_set_entity_effects_ex(s, mob, many.view_of())
+    provide { SimHost(s) } {
+        assert WorldRead.entity_effects_ex(mob, mut out70) == 64u32
+        assert out70[63u64].effect_hash == 64u64
+        // entity_despawn clears both effects_ex and effects (no stale fallback).
+        assert WorldWrite.entity_despawn(mob)
+        assert WorldRead.entity_effects_ex(mob, mut out4) == 0u32
+        let leg_out: [EntityEffect; 4] = [entity_effect_empty(); 4]
+        assert WorldRead.entity_effects(mob, mut leg_out) == 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.effects_ex.get_view(mob.bits) is .None
+        assert st.ei.effects.get_view(mob.bits) is .None
+    })
+}

@@ -228,11 +228,7 @@ public final class Mc264IndustryOps {
                 if (id != null) hash = Xxh64.hash(id.toString());
             }
             if (hash == 0L) continue;
-            int flags = 0;
-            if (holder.value().isBeneficial()) flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL;
-            if (inst.isAmbient()) flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_AMBIENT;
-            if (inst.isVisible()) flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE;
-            if (inst.showIcon()) flags |= ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON;
+            int flags = Mc264EntityInspect.effectBaseFlags(holder.value(), inst);
             int at = 4 + written * ServerEventCodec.ENTITY_EFFECT_BYTES;
             PlayerOpsCodec.putLe64(out, at, hash);
             PlayerOpsCodec.putLe32(out, at + 8, inst.getAmplifier());

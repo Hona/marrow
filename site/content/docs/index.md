@@ -137,5 +137,5 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Bundling & kits](sharing-and-kits.md)
   Author mods, reusable libraries, UI kits, and modpacks with SemVer ranges, a non-transitive capability firewall, and the source-only .marrow verification format.
 - [Architecture](architecture.md)
-  How Marrow keeps startup and frame overhead tiny using a thin JDK 25 FFM host agent, the 761-opcode SDK v3, 16-slot .clot images, a 4,096-byte HostFrame with 5 SPSC rings, and flat zero-allocation arrays.
+  How Marrow keeps startup and frame overhead tiny using a thin JDK 25 FFM host agent, the 762-opcode SDK v3, 16-slot .clot images, a 4,096-byte HostFrame with 5 SPSC rings, and flat zero-allocation arrays.
 :::
