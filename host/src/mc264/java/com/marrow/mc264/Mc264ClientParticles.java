@@ -13,6 +13,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.color.block.BlockTintSource;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.core.BlockPos;
@@ -25,6 +26,7 @@ import net.minecraft.core.particles.ParticleType;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.particles.SimpleParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -167,6 +169,7 @@ public final class Mc264ClientParticles {
     /** Resets the per-tick {@code Gpu.spawn_client_particle} budget and steps wind-coupled particles. */
     static void onClientTick() {
         spawnedThisTick = 0;
+        Mc264BiomeClimate.tickClientEventRings();
         Mc264WeatherControl.onClientTick();
     }
 
@@ -206,6 +209,7 @@ public final class Mc264ClientParticles {
         cachedRegistrySize = -1;
         cachedPackEpoch = -1L;
         Mc264BiomeClimate.clearRings();
+        Mc264BiomeClimate.disarmClientEventRings();
         Mc264WeatherControl.reset();
     }
 
@@ -485,6 +489,36 @@ public final class Mc264ClientParticles {
         Mc264BiomeClimate.onLeafDecayBeforeRemove(state, level, pos);
     }
 
+    /**
+     * After-invoke hook on {@code ClientPacketListener.handleEntityEvent(ClientboundEntityEventPacket)}
+     * immediately after {@code PacketUtils.ensureRunningOnSameThread}.
+     */
+    public static void onClientEntityEvent(ClientPacketListener listener, ClientboundEntityEventPacket packet) {
+        if (!Mc264BiomeClimate.isEntityEventsArmed() || listener == null || packet == null) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null) {
+            return;
+        }
+        HostCoreRuntime rt = ad.runtime();
+        if (rt == null || rt.isDedicatedServer() || !rt.isWorldReadActive()) {
+            return;
+        }
+        ClientLevel level = listener.getLevel();
+        if (level == null) {
+            return;
+        }
+        Entity entity = packet.getEntity(level);
+        if (entity == null) {
+            return;
+        }
+        Mc264BiomeClimate.pushEntityEvent(
+            Mc264Adapter.liveEntityId(entity.getId()),
+            packet.getEventId() & 0xFF
+        );
+    }
+
     // ---- Client-only sync-op dispatcher (400..409, 414..420) ----
 
     /** Handles client-only {@link ClientVfxCodec} sync calls (no client types in signature). */
@@ -508,6 +542,7 @@ public final class Mc264ClientParticles {
             case ClientVfxCodec.SYNC_OP_BLOCK_TINT_AT -> syncBlockTintAt(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_CLIENT_DAMAGE_EVENTS -> syncReadDamageEvents(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_CLIENT_BLOCK_EVENTS -> syncReadBlockEvents(in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS -> syncReadEntityEvents(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_WEATHER_SUPPRESS -> Mc264WeatherControl.syncSetWeatherSuppress(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_PARTICLE_TINT_RULE -> Mc264WeatherControl.syncSetParticleTintRule(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND -> Mc264WeatherControl.syncSetClientParticleWind(mc, in, inLen, out, outCap);
@@ -740,6 +775,15 @@ public final class Mc264ClientParticles {
         long afterSeq = PlayerOpsCodec.le64(in, 0);
         int maxCount = PlayerOpsCodec.le32(in, 8);
         return Mc264BiomeClimate.readBlockEvents(afterSeq, maxCount, out, outCap);
+    }
+
+    private static int syncReadEntityEvents(byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != 12 || out == null || outCap < 4) {
+            return -1;
+        }
+        long afterSeq = PlayerOpsCodec.le64(in, 0);
+        int maxCount = PlayerOpsCodec.le32(in, 8);
+        return Mc264BiomeClimate.readEntityEvents(afterSeq, maxCount, out, outCap);
     }
 
     static long hashOfParticleType(ParticleType<?> type) {

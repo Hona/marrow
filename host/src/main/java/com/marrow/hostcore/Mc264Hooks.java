@@ -3989,6 +3989,17 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V",
                 WORLD_IDENTITY_CLIENT, "onClientRespawn",
                 "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V",
+                Arg.THIS, Arg.aload(1)),
+            // Record client entity status events (e.g. totem pop = 35) once on the client thread.
+            Hook.afterInvoke(
+                "handleEntityEvent",
+                "(Lnet/minecraft/network/protocol/game/ClientboundEntityEventPacket;)V",
+                InvokeMatch.first(
+                    "net/minecraft/network/protocol/PacketUtils",
+                    "ensureRunningOnSameThread",
+                    "(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V"),
+                CLIENT_PARTICLES, "onClientEntityEvent",
+                "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundEntityEventPacket;)V",
                 Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CLIENT_RECIPE_BOOK, List.of(

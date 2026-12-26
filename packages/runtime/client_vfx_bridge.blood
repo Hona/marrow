@@ -3,7 +3,7 @@ namespace runtime
 // Runtime bridge for Pillar J PR 2 (`ClientVfxCodec` sync ops `400..499`):
 //   - Client (`Gpu`, `.Render`): `spawn_client_particle`, `set_particle_filter`,
 //     `poll_intercepted_particles`, `particles_draw_textured` (no `.WorldWrite`!).
-//   - Client (`WorldRead`): `block_tint_at`, `client_damage_events`, `client_block_events`.
+//   - Client (`WorldRead`): `block_tint_at`, `client_damage_events`, `client_block_events`, `client_entity_events`.
 //   - Common (`WorldRead`): `heightmap_y`, `biome_climate_at`, `entity_visual_meta`,
 //     `item_attribute_modifier`.
 //   - Automatic per-slot particle filter cleanup on quarantine/disable/unload via 1024-bit mask.
@@ -40,6 +40,8 @@ pub const SYNC_OP_ITEM_ATTRIBUTE_MODIFIER: u32 = 413u32
 pub const SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD: u32 = 419u32
 /// Host sync opcode: set or clear one mod slot's vanilla rain/snow column lean.
 pub const SYNC_OP_SET_WEATHER_LEAN: u32 = 420u32
+/// Host sync opcode: read bounded client-side entity status events after `after_seq`.
+pub const SYNC_OP_CLIENT_ENTITY_EVENTS: u32 = 424u32
 
 priv const CVFX_SLOT_WORDS: u64 = 16u64
 priv const CVFX_MAX_SLOTS: u32 = 1024u32
@@ -146,7 +148,8 @@ priv fn cvfx_mark_weather_active(mut st: ClientVfxBridgeState, slot: u32) {
 /// Returns `true` when `op` is one of the Pillar J PR 2 `WorldRead` opcodes.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_wr_client_vfx_op(op: u32) -> bool {
-    op >= marrow.OP_WR_HEIGHTMAP_Y && op <= marrow.OP_WR_CLIENT_BLOCK_EVENTS
+    (op >= marrow.OP_WR_HEIGHTMAP_Y && op <= marrow.OP_WR_CLIENT_BLOCK_EVENTS)
+        || op == marrow.OP_WR_CLIENT_ENTITY_EVENTS
 }
 
 /// Runtime implementation of `WorldRead.heightmap_y`.
@@ -316,6 +319,42 @@ pub fn rtw_client_block_events(b: HostBridge, after_seq: u64, mut out: [marrow.C
         return lim.to_u32()
     }
     let items: Vec<marrow.ClientBlockEvent> = marrow.sim_client_block_events_locked(b.sim, after_seq, want)
+    let i: u64 = 0u64
+    while i < items.len() && i < out.len() {
+        out[i] = items[i]
+        i += 1u64
+    }
+    items.len().to_u32()
+}
+
+/// Runtime implementation of `WorldRead.client_entity_events` (client-only on live hosts).
+pub fn rtw_client_entity_events(b: HostBridge, after_seq: u64, mut out: [marrow.ClientEntityEvent]) -> u32 needs { sys.SysC } {
+    if out.is_empty() { return 0u32 }
+    let want: u64 = if out.len() < marrow.CLIENT_ENT_POLL_MAX { out.len() } else { marrow.CLIENT_ENT_POLL_MAX }
+    if rt_bridge_uses_live_world(b) {
+        if b.is_server_hook || b.host_sync_call_fn == 0u64 { return 0u32 }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_ENT_EVENT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_CLIENT_ENTITY_EVENTS, req, mut bm)
+        if rc < 4i32 || rc.to_u64() > buf.len() { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(buf.view_of(), 0u64).to_u64()
+        let avail: u64 = (rc.to_u64() - 4u64) / marrow.CLIENT_ENT_EVENT_WIRE_BYTES
+        let n: u64 = if cnt < avail { cnt } else { avail }
+        let lim: u64 = if n < want { n } else { want }
+        let i: u64 = 0u64
+        while i < lim {
+            let off: u64 = 4u64 + i * marrow.CLIENT_ENT_EVENT_WIRE_BYTES
+            if marrow.decode_client_entity_event(buf.view_of()[off..(off + marrow.CLIENT_ENT_EVENT_WIRE_BYTES)]) is .Some(ev) {
+                out[i] = ev
+            }
+            i += 1u64
+        }
+        return lim.to_u32()
+    }
+    let items: Vec<marrow.ClientEntityEvent> = marrow.sim_client_entity_events_locked(b.sim, after_seq, want)
     let i: u64 = 0u64
     while i < items.len() && i < out.len() {
         out[i] = items[i]
@@ -930,6 +969,52 @@ priv fn rt_dispatch_wr_client_vfx(
             i += 1u64
         }
         return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+    } else if op == marrow.OP_WR_CLIENT_ENTITY_EVENTS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let after_seq: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let req_n: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.CLIENT_ENT_EVENT_WIRE_BYTES
+        let want0: u64 = if req_n < marrow.CLIENT_ENT_POLL_MAX { req_n } else { marrow.CLIENT_ENT_POLL_MAX }
+        let want: u64 = if want0 < fit { want0 } else { fit }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if b_sl[0u64].is_server_hook {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            if ctx.fn_addr == 0u64 || want == 0u64 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            let req: [u8; 12] = [0u8; 12]
+            wire.put_u64_le(mut req, 0u64, after_seq)
+            wire.put_u32_le(mut req, 8u64, want.to_u32())
+            let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_ENT_EVENT_WIRE_BYTES, 0u8)
+            let bm: [u8] = buf.view_of_mut()
+            let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_CLIENT_ENTITY_EVENTS, req, mut bm)
+            if rc < 4i32 || rc.to_u64() > buf.len() {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            return svc_reply_bytes(out_ptr, out_cap, buf.view_of()[0u64..rc.to_u64()])
+        }
+        let items: Vec<marrow.ClientEntityEvent> = marrow.sim_client_entity_events_locked(b_sl[0u64].sim, after_seq, want)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: Vec<u8> = Vec.filled<u8>(4u64 + items.len() * marrow.CLIENT_ENT_EVENT_WIRE_BYTES, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, items.len().to_u32())
+        let tmp: [u8; 24] = [0u8; 24]
+        let i: u64 = 0u64
+        while i < items.len() {
+            let _ = marrow.encode_client_entity_event(items[i], mut tmp)
+            rtx_copy_bytes(tmp, mut bm, 4u64 + i * marrow.CLIENT_ENT_EVENT_WIRE_BYTES)
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, buf.view_of())
     }
     abi_vtable.SVC_ERR_UNKNOWN_OP
 }
@@ -946,5 +1031,6 @@ test "client_vfx_bridge slot cleanup bitmask and sync op predicates" {
     assert !rt_is_gpu_client_vfx_op(marrow.OP_GPU_RESOURCE_LOOKUP)
     assert rt_is_wr_client_vfx_op(marrow.OP_WR_HEIGHTMAP_Y)
     assert rt_is_wr_client_vfx_op(marrow.OP_WR_CLIENT_BLOCK_EVENTS)
+    assert rt_is_wr_client_vfx_op(marrow.OP_WR_CLIENT_ENTITY_EVENTS)
     assert !rt_is_wr_client_vfx_op(marrow.OP_WR_PLAYER_ITEM_COOLDOWN)
 }

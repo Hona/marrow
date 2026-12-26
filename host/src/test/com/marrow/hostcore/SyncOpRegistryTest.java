@@ -395,6 +395,7 @@ public final class SyncOpRegistryTest {
         check(readOnlyOps.contains("HC_CONTAINER_NAME"), "container_name must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_DAMAGE_EVENTS"), "client_damage_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_BLOCK_EVENTS"), "client_block_events is a read-only ring read");
+        check(readOnlyOps.contains("SYNC_OP_CLIENT_ENTITY_EVENTS"), "client_entity_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_PLAYER_OPEN_MENU"), "player_open_menu must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ENTITY_EYE_HEIGHT"), "entity_eye_height must stay read-only");
         check(!typedCalls.isEmpty(), "expected typed rt_host_sync_call_{read,mut} call sites");

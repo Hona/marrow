@@ -93,6 +93,32 @@ priv fn cv_check_zero_alloc_codecs() {
     assert encode_client_block_event(be, mut beb)
     assert beb[28u64] == 4u8
     assert decode_client_block_event(beb) == .Some(be)
+
+    assert ENTITY_EVENT_TOTEM_USED == 35u8
+    assert CLIENT_ENT_RING_CAP == 256u64
+    assert CLIENT_ENT_POLL_MAX == 128u64
+    assert CLIENT_ENT_EVENT_WIRE_BYTES == 24u64
+    let ee: ClientEntityEvent = ClientEntityEvent {
+        seq: 0x0102_0304_0506_0708u64,
+        entity: ai.EntityId { bits: 0x1_0000_002Au64 },
+        event_id: ENTITY_EVENT_TOTEM_USED,
+    }
+    let eeb: [u8; 24] = [0xFFu8; 24]
+    assert encode_client_entity_event(ee, mut eeb)
+    assert eeb[16u64] == 35u8
+    assert eeb[17u64] == 0u8 && eeb[18u64] == 0u8 && eeb[19u64] == 0u8
+    assert wire.get_u32_le(eeb, 20u64) == 0u32
+    assert decode_client_entity_event(eeb) == .Some(ee)
+    let ee_hi: ClientEntityEvent = ClientEntityEvent {
+        seq: 9u64,
+        entity: ai.EntityId { bits: 0x1_FFFF_FFFFu64 },
+        event_id: 255u8,
+    }
+    assert encode_client_entity_event(ee_hi, mut eeb)
+    assert decode_client_entity_event(eeb) == .Some(ee_hi)
+    let ee_short: [u8; 23] = [0u8; 23]
+    assert !encode_client_entity_event(ee, mut ee_short)
+    assert decode_client_entity_event(ee_short) is .None
 }
 
 test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
@@ -200,4 +226,46 @@ test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
             && st.particle_draws[5u64].blend == 2u8 && st.particle_draws[5u64].tex_id == 0u32
     })
     assert parts_ok
+
+    // ClientEntityEvent SimHost cursor, cap-gate, empty-slice, and 256-entry wrap checks.
+    let e1: u64 = sim_push_client_entity_event(sim, ClientEntityEvent {
+        seq: 0u64, entity: eid, event_id: ENTITY_EVENT_TOTEM_USED,
+    })
+    let e2: u64 = sim_push_client_entity_event(sim, ClientEntityEvent {
+        seq: 0u64, entity: ai.EntityId { bits: 0x1_0000_0009u64 }, event_id: 3u8,
+    })
+    assert e1 == 1u64 && e2 == 2u64
+    provide { SimHost(sim) } {
+        let eempty: [ClientEntityEvent; 0] = []
+        assert WorldRead.client_entity_events(0u64, mut eempty) == 0u32
+        let eout: [ClientEntityEvent; 4] = [client_entity_event_empty(); 4]
+        assert WorldRead.client_entity_events(0u64, mut eout) == 2u32
+        assert eout[0u64].seq == e1 && eout[0u64].entity == eid && eout[0u64].event_id == ENTITY_EVENT_TOTEM_USED
+        assert eout[1u64].seq == e2 && eout[1u64].event_id == 3u8
+        assert WorldRead.client_entity_events(e1, mut eout) == 1u32
+        assert eout[0u64].seq == e2
+        assert WorldRead.client_entity_events(e2, mut eout) == 0u32
+    }
+    let last_e: u64 = e2
+    let k: u64 = 0u64
+    while k < 270u64 {
+        last_e = sim_push_client_entity_event(sim, ClientEntityEvent {
+            seq: 0u64, entity: eid, event_id: ENTITY_EVENT_TOTEM_USED,
+        })
+        k += 1u64
+    }
+    provide { SimHost(sim) } {
+        let eout: [ClientEntityEvent; 2] = [client_entity_event_empty(); 2]
+        assert WorldRead.client_entity_events(0u64, mut eout) == 2u32
+        assert eout[0u64].seq == last_e - CLIENT_ENT_RING_CAP + 1u64
+        let ebig: [ClientEntityEvent; 140] = [client_entity_event_empty(); 140]
+        assert WorldRead.client_entity_events(0u64, mut ebig) == CLIENT_ENT_POLL_MAX.to_u32()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_READ)
+    })
+    provide { SimHost(sim) } {
+        let eout: [ClientEntityEvent; 2] = [client_entity_event_empty(); 2]
+        assert WorldRead.client_entity_events(0u64, mut eout) == 0u32
+    }
 }

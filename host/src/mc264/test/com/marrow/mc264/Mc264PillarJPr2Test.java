@@ -260,6 +260,55 @@ public final class Mc264PillarJPr2Test {
             "i1044: DUST_PARTICLE_MAX_SCALE matches ScalableParticleOptionsBase.MAX_SCALE");
         checkDustScaleBytecodeContract();
 
+        // 8. Issue #1072: bounded demand-activated ClientEntityEvent (256) ring, TTL, wrap, and vanilla parity.
+        checkEq(net.minecraft.world.entity.EntityEvent.PROTECTED_FROM_DEATH & 0xFF,
+            ClientVfxCodec.ENTITY_EVENT_TOTEM_USED,
+            "i1072: ENTITY_EVENT_TOTEM_USED matches EntityEvent.PROTECTED_FROM_DEATH");
+        Mc264ClientParticles.reset();
+        check(!Mc264BiomeClimate.isEntityEventsArmed(), "i1072: unarmed after reset");
+        Mc264ClientParticles.onClientEntityEvent(null, null);
+        checkEq(-1, Mc264BiomeClimate.readEntityEvents(0L, 4, null, 0), "i1072: null out rejected");
+        checkEq(-1, Mc264BiomeClimate.readEntityEvents(0L, 4, new byte[3], 3), "i1072: short out rejected");
+        check(!Mc264BiomeClimate.isEntityEventsArmed(), "i1072: invalid read does not arm");
+        byte[] entOut = new byte[4 + 4 * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES];
+        checkEq(4, Mc264BiomeClimate.readEntityEvents(0L, 4, entOut, entOut.length), "i1072: empty read returns 4 B");
+        checkEq(0, PlayerOpsCodec.le32(entOut, 0), "i1072: empty read count 0");
+        check(Mc264BiomeClimate.isEntityEventsArmed(), "i1072: read arms entity event ring");
+        for (int i = 0; i < ClientVfxCodec.CLIENT_EVENT_RING_ARM_TICKS - 1; i++) {
+            Mc264ClientParticles.onClientTick();
+        }
+        check(Mc264BiomeClimate.isEntityEventsArmed(), "i1072: still armed on tick TTL-1");
+        Mc264ClientParticles.onClientTick();
+        check(!Mc264BiomeClimate.isEntityEventsArmed(), "i1072: disarms after TTL ticks without read");
+        long e1 = Mc264BiomeClimate.pushEntityEvent(Mc264Adapter.liveEntityId(7), ClientVfxCodec.ENTITY_EVENT_TOTEM_USED);
+        long e2 = Mc264BiomeClimate.pushEntityEvent(Mc264Adapter.liveEntityId(-5), 0xFE);
+        checkEq(4 + ClientVfxCodec.CLIENT_ENT_EVENT_BYTES,
+            Mc264BiomeClimate.readEntityEvents(e1, 4, entOut, entOut.length), "i1072: cursor read bytes");
+        checkEq(1, PlayerOpsCodec.le32(entOut, 0), "i1072: cursor read count 1");
+        checkEq(e2, PlayerOpsCodec.le64(entOut, 4), "i1072: seq == e2");
+        checkEq(Mc264Adapter.liveEntityId(-5), PlayerOpsCodec.le64(entOut, 12), "i1072: entity id preserved");
+        checkEq(0xFE, entOut[20] & 0xFF, "i1072: unsigned event_id preserved");
+        long lastEnt = e2;
+        for (int i = 0; i < 270; i++) {
+            lastEnt = Mc264BiomeClimate.pushEntityEvent(Mc264Adapter.liveEntityId(100 + i), ClientVfxCodec.ENTITY_EVENT_TOTEM_USED);
+        }
+        Mc264BiomeClimate.readEntityEvents(0L, 2, entOut, entOut.length);
+        checkEq(2, PlayerOpsCodec.le32(entOut, 0), "i1072: wrap read 2");
+        checkEq(lastEnt - ClientVfxCodec.CLIENT_ENT_RING_CAP + 1L, PlayerOpsCodec.le64(entOut, 4), "i1072: ring capped at 256");
+        Mc264ClientParticles.onWorldSwap();
+        check(Mc264BiomeClimate.isEntityEventsArmed(), "i1072: world swap keeps ring armed");
+        Mc264BiomeClimate.readEntityEvents(0L, 4, entOut, entOut.length);
+        checkEq(0, PlayerOpsCodec.le32(entOut, 0), "i1072: world swap clears ring");
+        long eAfter = Mc264BiomeClimate.pushEntityEvent(Mc264Adapter.liveEntityId(1), ClientVfxCodec.ENTITY_EVENT_TOTEM_USED);
+        check(eAfter > lastEnt, "i1072: seq monotonic across world swap");
+        Mc264ClientParticles.reset();
+        check(!Mc264BiomeClimate.isEntityEventsArmed(), "i1072: reset disarms ring");
+        Mc264BiomeClimate.readEntityEvents(0L, 4, entOut, entOut.length);
+        checkEq(0, PlayerOpsCodec.le32(entOut, 0), "i1072: reset clears ring");
+        checkEq(-1, Mc264ClientParticles.handleSyncCall(null, ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS, new byte[12], 12, entOut, entOut.length),
+            "i1072: null adapter rejected");
+        Mc264ClientParticles.reset();
+
         boolean booted = false;
         if (hasBootstrapDeps()) {
             BootstrapChecks.run();

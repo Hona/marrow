@@ -8115,6 +8115,33 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         n.to_u32()
     }
+    fn client_entity_events(after_seq: u64, mut out: [ClientEntityEvent]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.is_empty() { return 0u32 }
+        let want: u64 = if out.len() < CLIENT_ENT_POLL_MAX { out.len() } else { CLIENT_ENT_POLL_MAX }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + want * CLIENT_ENT_EVENT_WIRE_BYTES, 0u8)
+        let rm: [u8] = resp.view_of_mut()
+        let .Some(nbytes) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CLIENT_ENTITY_EVENTS, req, mut rm) else {
+            return 0u32
+        }
+        if nbytes < 4u64 { return 0u32 }
+        let rv: [u8] = resp.view_of()
+        let cnt: u64 = wire.get_u32_le(rv, 0u64).to_u64()
+        let avail: u64 = (nbytes - 4u64) / CLIENT_ENT_EVENT_WIRE_BYTES
+        let n0: u64 = if cnt < avail { cnt } else { avail }
+        let n: u64 = if n0 < want { n0 } else { want }
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * CLIENT_ENT_EVENT_WIRE_BYTES
+            if decode_client_entity_event(rv[off..(off + CLIENT_ENT_EVENT_WIRE_BYTES)]) is .Some(ev) {
+                out[i] = ev
+            }
+            i += 1u64
+        }
+        n.to_u32()
+    }
     fn redstone_wire_event(mut prefetch_out: [u8]) -> Option<RedstoneWireEvent> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let want: u64 = if prefetch_out.len() < RWE_PREFETCH_MAX_BYTES { prefetch_out.len() } else { RWE_PREFETCH_MAX_BYTES }

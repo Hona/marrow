@@ -72,6 +72,8 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_WORLD_ENTITY_DRAW = 422;
     /** Replace or clear one mod slot's client-side glowing entity override set ({@code Gpu.set_entity_glow_overrides}). */
     public static final int SYNC_OP_SET_ENTITY_GLOW_OVERRIDES = 423;
+    /** Read bounded client-side {@code ClientboundEntityEventPacket} events with {@code seq > afterSeq}. */
+    public static final int SYNC_OP_CLIENT_ENTITY_EVENTS = 424;
     /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_GLOW_OVERRIDES}. */
     public static final int ENTITY_GLOW_MAX_PER_SLOT = 256;
 
@@ -101,7 +103,7 @@ public final class ClientVfxCodec {
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_ENTITY_GLOW_OVERRIDES);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_CLIENT_ENTITY_EVENTS);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -253,6 +255,17 @@ public final class ClientVfxCodec {
     public static final int CLIENT_BLK_RING_CAP = 256;
     public static final int CLIENT_BLK_POLL_MAX = 128;
     public static final int CLIENT_BLK_EVENT_BYTES = 32;
+
+    // ---- WorldRead.client_entity_events ----
+
+    /** Vanilla {@code EntityEvent.PROTECTED_FROM_DEATH} (totem of undying activation). */
+    public static final int ENTITY_EVENT_TOTEM_USED = 35;
+
+    public static final int CLIENT_ENT_RING_CAP = 256;
+    public static final int CLIENT_ENT_POLL_MAX = 128;
+    public static final int CLIENT_ENT_EVENT_BYTES = 24;
+    /** Client ticks a demand-activated client event ring stays armed after its most recent read. */
+    public static final int CLIENT_EVENT_RING_ARM_TICKS = 200;
 
     /** Returns {@code true} when {@code flags} contains only valid, non-conflicting client-particle bits. */
     public static boolean isValidClientParticleFlags(int flags) {
@@ -483,5 +496,16 @@ public final class ClientVfxCodec {
         dst[off + 29] = (byte) face;
         dst[off + 30] = (byte) (flags & 0xFF);
         dst[off + 31] = (byte) ((flags >>> 8) & 0xFF);
+    }
+
+    /** Encodes a 24-byte {@code ClientEntityEvent} record into {@code dst[off..off+24]}. */
+    public static void encodeClientEntityEvent(byte[] dst, int off, long seq, long entityId, int eventId) {
+        PlayerOpsCodec.putLe64(dst, off, seq);
+        PlayerOpsCodec.putLe64(dst, off + 8, entityId);
+        dst[off + 16] = (byte) (eventId & 0xFF);
+        dst[off + 17] = 0;
+        dst[off + 18] = 0;
+        dst[off + 19] = 0;
+        PlayerOpsCodec.putLe32(dst, off + 20, 0);
     }
 }

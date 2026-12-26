@@ -6825,6 +6825,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_client_block_events(b_sl[0u64], after_seq, mut out)
     }
+    fn client_entity_events(after_seq: u64, mut out: [marrow.ClientEntityEvent]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_client_entity_events(b_sl[0u64], after_seq, mut out)
+    }
     fn redstone_wire_event(mut prefetch_out: [u8]) -> Option<marrow.RedstoneWireEvent> {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
