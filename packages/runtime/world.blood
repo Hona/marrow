@@ -6935,6 +6935,11 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_block_state_prop(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], state_id, prop_name, mut out)
     }
+    fn block_state_with(state_id: u32, prop_name: str, value: str) -> Option<u32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_block_state_with(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], state_id, prop_name, value)
+    }
     fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.BeehiveInfo> {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)

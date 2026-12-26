@@ -385,6 +385,33 @@ pub fn rtw_block_state_prop(b: HostBridge, state_id: u32, prop_name: str, mut ou
     rtw_block_state_prop_bytes(b, state_id, prop_name, mut out)
 }
 
+/// Runtime implementation of `WorldRead.block_state_with` on raw UTF-8 bytes (common).
+pub fn rtw_block_state_with_bytes(b: HostBridge, state_id: u32, prop_name: [u8], value: [u8]) -> Option<u32> {
+    if prop_name.len() == 0u64
+        || prop_name.len() > marrow.BLOCK_STATE_PROP_NAME_MAX_BYTES
+        || value.len() == 0u64
+        || value.len() > marrow.BLOCK_STATE_PROP_VALUE_MAX_BYTES
+    {
+        return .None
+    }
+    if rt_bridge_uses_live_world(b) {
+        return world_mirror.get_block_state_with(
+            b.world_mirror.block_facts,
+            state_id,
+            prop_name,
+            value,
+            marrow.BLOCK_STATE_PROP_NAME_MAX_BYTES,
+            marrow.BLOCK_STATE_PROP_VALUE_MAX_BYTES,
+        )
+    }
+    marrow.sim_block_state_with_bytes_locked(b.sim, state_id, prop_name, value)
+}
+
+/// Runtime implementation of `WorldRead.block_state_with` (common: server and client hooks).
+pub fn rtw_block_state_with(b: HostBridge, state_id: u32, prop_name: str, value: str) -> Option<u32> {
+    rtw_block_state_with_bytes(b, state_id, prop_name, value)
+}
+
 /// Runtime implementation of `WorldRead.beehive_info` (server-only on live hosts, loaded-chunk-only).
 pub fn rtw_beehive_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.BeehiveInfo> needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
@@ -713,6 +740,35 @@ priv fn svc_wr_entity_inspect(
         wire.put_i64_le(mut resp, 0u64, total)
         wire.put_u32_le(mut resp, 8u64, copied.to_u32())
         svc_reply_bytes(out_ptr, out_cap, resp[0u64..(12u64 + copied)])
+    } else if op == marrow.OP_WR_BLOCK_STATE_WITH {
+        if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let state_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let nlen: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let vlen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if nlen > marrow.BLOCK_STATE_PROP_NAME_MAX_BYTES
+            || vlen > marrow.BLOCK_STATE_PROP_VALUE_MAX_BYTES
+            || in_bytes.len() != 12u64 + nlen + vlen
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<u32> = rtw_block_state_with_bytes(
+            b_sl[0u64],
+            state_id,
+            in_bytes[12u64..(12u64 + nlen)],
+            in_bytes[(12u64 + nlen)..(12u64 + nlen + vlen)],
+        )
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 5] = [0u8; 5]
+        if res is .Some(sid) {
+            buf[0u64] = 1u8
+            wire.put_u32_le(mut buf, 1u64, sid)
+            return svc_reply_bytes(out_ptr, out_cap, buf)
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
     } else if op == marrow.OP_WR_BEEHIVE_INFO {
         if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

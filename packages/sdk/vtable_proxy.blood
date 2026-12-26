@@ -6508,6 +6508,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         total
     }
+    fn block_state_with(state_id: u32, prop_name: str, value: str) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            sim_block_state_with_locked(st, state_id, prop_name, value)
+        })
+    }
     fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<BeehiveInfo> {
         std.sync.Shared.with_mutex<SimState, Option<BeehiveInfo>>(s, |mut st: SimState| -> Option<BeehiveInfo> {
             sim_beehive_info_locked(st, dim, x, y, z)

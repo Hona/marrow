@@ -759,6 +759,184 @@ pub fn get_block_state_prop(
 }
 
 @budget(max_heap_allocs: 0)
+priv fn mbf_is_valid_prop_token(tok: [u8], max_bytes: u64) -> bool {
+    if tok.len() == 0u64 || tok.len() > max_bytes || !std.bytes.is_valid_utf8(tok) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tok.len() {
+        let ch: u8 = tok[i]
+        if ch == ',' || ch == '=' || ch == '[' || ch == ']' || ch == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_lookup_state_3(tbl: BlockFactsTable, prefix: [u8], mid: [u8], suffix: [u8]) -> Option<u32> {
+    if tbl.index_cap == 0u32
+        || prefix.len() > MBF1_MAX_BYTES
+        || mid.len() > MBF1_MAX_BYTES
+        || suffix.len() > MBF1_MAX_BYTES
+    {
+        return .None
+    }
+    let total_len: u64 = prefix.len() + mid.len() + suffix.len()
+    if total_len == 0u64 || total_len > tbl.names_len {
+        return .None
+    }
+    let hasher: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    hasher.update(prefix)
+    hasher.update(mid)
+    hasher.update(suffix)
+    let h: u64 = hasher.finish()
+    let view: [u8] = tbl.raw.view_of()
+    let cap: u64 = tbl.index_cap.to_u64()
+    let mask: u64 = cap - 1u64
+    let idx: u64 = h & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot_v: u32 = wire.get_u32_le(view, tbl.index_off + idx * 4u64)
+        if slot_v == MBF1_INDEX_EMPTY {
+            return .None
+        }
+        if (slot_v & MBF1_INDEX_DEFAULT_BIT) == 0u32 && slot_v < tbl.state_count {
+            let si: u64 = slot_v.to_u64()
+            let fo: u64 = tbl.facts_off + si * MBF1_FACT_BYTES
+            if (wire.get_u32_le(view, fo) & BLOCK_KNOWN) != 0u32 {
+                let so: u64 = tbl.spans_off + si * MBF1_SPAN_BYTES
+                let noff: u64 = wire.get_u32_le(view, so).to_u64()
+                let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+                if nlen == total_len {
+                    let base: u64 = tbl.names_off + noff
+                    if base <= view.len() && nlen <= view.len() - base {
+                        let p_end: u64 = base + prefix.len()
+                        let m_end: u64 = p_end + mid.len()
+                        if mbf_bytes_eq(view[base..p_end], prefix)
+                            && mbf_bytes_eq(view[p_end..m_end], mid)
+                            && mbf_bytes_eq(view[m_end..(base + nlen)], suffix)
+                        {
+                            return .Some(slot_v)
+                        }
+                    }
+                }
+            }
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Returns the global `BlockState` ID of `state` with property `prop_name` replaced by
+/// canonical `value` in the mirrored `MBF1` state table, keeping every other property
+/// unchanged and resolving `MOD_BLOCK_STATE_BIT`.
+///
+/// Uses a streaming `xxh64` probe so canonical names of any length resolve with zero
+/// heap allocations. Returns `.None` when `state` is unknown, `prop_name` or `value` is
+/// empty, oversized, invalid UTF-8, or contains bracket/pair delimiters, the block has
+/// no such property, or `value` is not a valid canonical value for that property.
+@budget(max_heap_allocs: 0)
+pub fn get_block_state_with(
+    tbl: BlockFactsTable,
+    state: u32,
+    prop_name: [u8],
+    value: [u8],
+    max_name_bytes: u64,
+    max_val_bytes: u64,
+) -> Option<u32> {
+    if !mbf_is_valid_prop_token(prop_name, max_name_bytes)
+        || !mbf_is_valid_prop_token(value, max_val_bytes)
+    {
+        return .None
+    }
+    let .Some(sid) = resolve_block_state_id(tbl, state) else {
+        return .None
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let fo: u64 = tbl.facts_off + sid.to_u64() * MBF1_FACT_BYTES
+    if (wire.get_u32_le(view, fo) & BLOCK_KNOWN) == 0u32 {
+        return .None
+    }
+    let so: u64 = tbl.spans_off + sid.to_u64() * MBF1_SPAN_BYTES
+    let noff: u64 = wire.get_u32_le(view, so).to_u64()
+    let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+    let src_base: u64 = tbl.names_off + noff
+    if nlen < 4u64 || src_base > view.len() || nlen > view.len() - src_base {
+        return .None
+    }
+    let canon: [u8] = view[src_base..(src_base + nlen)]
+    if canon[nlen - 1u64] != ']' {
+        return .None
+    }
+    let open: u64 = 0u64
+    let found_open: bool = false
+    while open < nlen {
+        let ch: u8 = canon[open]
+        if ch == '[' {
+            found_open = true
+            break
+        }
+        if ch == ']' {
+            return .None
+        }
+        open += 1u64
+    }
+    if !found_open || open == 0u64 || open + 1u64 >= nlen - 1u64 {
+        return .None
+    }
+    let end: u64 = nlen - 1u64
+    let cur: u64 = open + 1u64
+    let matched: bool = false
+    let vstart: u64 = 0u64
+    let vend: u64 = 0u64
+    while cur < end {
+        let seg_end: u64 = cur
+        let eq_pos: u64 = end
+        while seg_end < end && canon[seg_end] != ',' {
+            let ch: u8 = canon[seg_end]
+            if ch == '[' || ch == ']' {
+                return .None
+            }
+            if ch == '=' {
+                if eq_pos != end {
+                    return .None
+                }
+                eq_pos = seg_end
+            }
+            seg_end += 1u64
+        }
+        if eq_pos == end || eq_pos == cur || eq_pos + 1u64 >= seg_end {
+            return .None
+        }
+        if eq_pos - cur == prop_name.len() && mbf_bytes_eq(canon[cur..eq_pos], prop_name) {
+            if matched {
+                return .None
+            }
+            matched = true
+            vstart = eq_pos + 1u64
+            vend = seg_end
+        }
+        if seg_end == end {
+            break
+        }
+        if seg_end + 1u64 >= end {
+            return .None
+        }
+        cur = seg_end + 1u64
+    }
+    if !matched {
+        return .None
+    }
+    if mbf_bytes_eq(canon[vstart..vend], value) {
+        return .Some(sid)
+    }
+    mbf_lookup_state_3(tbl, canon[0u64..vstart], value, canon[vend..nlen])
+}
+
+@budget(max_heap_allocs: 0)
 priv fn mbf_lookup_exact(tbl: BlockFactsTable, key: [u8]) -> Option<u32> {
     if key.len() == 0u64 || tbl.index_cap == 0u32 {
         return .None
