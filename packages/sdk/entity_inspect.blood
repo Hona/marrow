@@ -184,6 +184,30 @@ pub const PARTICLE_FLAG_FORCE: u32 = 1u32 << 1u32
 pub const PARTICLE_FLAG_BLOCK: u32 = 1u32 << 2u32
 /// Bitmask of all valid `PARTICLE_FLAG_*` bits.
 pub const PARTICLE_FLAG_MASK: u32 = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE | PARTICLE_FLAG_BLOCK
+/// Minimum `minecraft:dust` particle scale (`0.01`, matching vanilla `ScalableParticleOptionsBase.MIN_SCALE`).
+pub const DUST_PARTICLE_MIN_SCALE: f32 = 0.01f32
+/// Maximum `minecraft:dust` particle scale (`4.0`, matching vanilla `ScalableParticleOptionsBase.MAX_SCALE`).
+pub const DUST_PARTICLE_MAX_SCALE: f32 = 4.0f32
+
+/// Packs a `0xRRGGBBAA` color (alpha ignored by `DustParticleOptions`) and a `minecraft:dust` scale
+/// into the `extra` argument of `WorldWrite.spawn_particle` or `Gpu.spawn_client_particle` (without
+/// `PARTICLE_FLAG_WIND_COUPLED`). Positive finite `scale` values clamp to
+/// `DUST_PARTICLE_MIN_SCALE..=DUST_PARTICLE_MAX_SCALE` (`0.01..=4.0`) and sit in the high 32 bits as
+/// raw IEEE-754 `f32` bits. Non-finite or `<= 0.0` values (including `0.0` and `-0.0`) leave the
+/// high 32 bits `0`, which uses the default scale `1.0`.
+@budget(max_heap_allocs: 0)
+pub fn dust_particle_extra(rgba: u32, scale: f32) -> u64 {
+    let scale_bits: u32 = if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        0u32
+    } else if scale < DUST_PARTICLE_MIN_SCALE {
+        DUST_PARTICLE_MIN_SCALE.to_bits()
+    } else if scale > DUST_PARTICLE_MAX_SCALE {
+        DUST_PARTICLE_MAX_SCALE.to_bits()
+    } else {
+        scale.to_bits()
+    }
+    (scale_bits.to_u64() << 32u64) | rgba.to_u64()
+}
 
 /// Active `HOOK_LIVING_DEATH` event payload returned by `WorldRead.living_death_event`.
 @derive(Copy)
@@ -851,7 +875,7 @@ pub struct SimSpawnedParticle {
     pub speed: f32
     /// Particle count (`0..=PARTICLE_MAX_COUNT`).
     pub count: u32
-    /// RGBA color (low 32 bits) or `item_hash` (`PARTICLE_FLAG_ITEM`).
+    /// `0xRRGGBBAA` color in low 32 bits (plus optional raw `f32` `minecraft:dust` scale in high 32 bits), `state_id` (`PARTICLE_FLAG_BLOCK`), or `item_hash` (`PARTICLE_FLAG_ITEM`).
     pub extra: u64
     /// `PARTICLE_FLAG_*` mask.
     pub flags: u32

@@ -2819,8 +2819,13 @@ pub shareable service Gpu {
     /// Spawns one client-only particle via `ClientLevel.addParticle` (gated by `.Render`, no `.WorldWrite`
     /// required; denied on server hooks; capped at `CLIENT_PARTICLE_MAX_PER_TICK = 1024` per tick).
     /// Supports `SimpleParticleType`, `PARTICLE_FLAG_ITEM` (`extra = item_hash`), `PARTICLE_FLAG_BLOCK`
-    /// (`extra = state_id`), and `PARTICLE_FLAG_TINT` (`extra = 0xRRGGBBAA` for `ColorParticleOption` /
-    /// `DustParticleOptions`), plus `PARTICLE_FLAG_OVERRIDE_LIMITER` and `PARTICLE_FLAG_ALWAYS_SHOW`.
+    /// (`extra = state_id`), and `PARTICLE_FLAG_TINT` (low 32 bits of `extra` as `0xRRGGBBAA` for
+    /// `ColorParticleOption` / `DustParticleOptions`), plus `PARTICLE_FLAG_OVERRIDE_LIMITER`,
+    /// `PARTICLE_FLAG_ALWAYS_SHOW`, and `PARTICLE_FLAG_WIND_COUPLED`. For `minecraft:dust` (with or
+    /// without `PARTICLE_FLAG_TINT`), when `PARTICLE_FLAG_WIND_COUPLED` is not set, the high 32 bits
+    /// of `extra` hold an optional raw IEEE-754 `f32` scale (`0`, non-finite, or `<= 0.0` defaults to
+    /// `1.0`; positive finite values clamp to `0.01..=4.0`; see `dust_particle_extra`). When
+    /// `PARTICLE_FLAG_WIND_COUPLED` is set, `extra` carries the wind scale so dust stays at `1.0`.
     /// Bypasses active `set_particle_filter` rules to prevent re-entry.
     fn spawn_client_particle(particle_hash: u64, pos: Vec3d, vel: Vec3d, extra: u64, flags: u32) -> bool
     /// Replaces or clears this mod's zero-tax client particle filter (`PARTICLE_FILTER_{OFF,SUPPRESS,INTERCEPT}`).
@@ -5294,9 +5299,13 @@ pub shareable service WorldWrite {
     /// Validated against `slot.allowModification(player)`, `slot.mayPlace`, `getMaxStackSize`, and live `meta_id`.
     fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool
     /// Emits particles via `ServerLevel.sendParticles` (supports vanilla particles, `TBL_PARTICLE`,
-    /// colored particles via low 32 bits of `extra` as RGBA, and `ItemParticleOption` when
-    /// `PARTICLE_FLAG_ITEM` is set with `extra = item_hash`). When `count == 0`, vanilla sends
-    /// 1 particle with velocity `delta * speed`. Max `PARTICLE_MAX_COUNT` (`1024`).
+    /// colored particles via low 32 bits of `extra` as `0xRRGGBBAA`, `BlockParticleOption` when
+    /// `PARTICLE_FLAG_BLOCK` is set with `extra = state_id`, and `ItemParticleOption` when
+    /// `PARTICLE_FLAG_ITEM` is set with `extra = item_hash`). For `minecraft:dust`, alpha is ignored
+    /// and the high 32 bits of `extra` hold an optional raw IEEE-754 `f32` scale (`0`, non-finite, or
+    /// `<= 0.0` defaults to `1.0`; positive finite values clamp to `0.01..=4.0`; see
+    /// `dust_particle_extra`). When `count == 0`, vanilla sends 1 particle with velocity
+    /// `delta * speed`. Max `PARTICLE_MAX_COUNT` (`1024`).
     fn spawn_particle(dim: i32, particle_hash: u64, pos: Vec3d, delta: Vec3d, speed: f32, count: u32, extra: u64, flags: u32) -> bool
     /// Canonical lossless world-position drop for stateful stacks. Spawns one or more `ItemEntity`
     /// stacks (split at `maxStackSize`, up to 256 entities per call; fails closed without spawning

@@ -10,7 +10,9 @@ namespace marrow
 
 /// `Gpu.spawn_client_particle` flag bit 1 (alias of `PARTICLE_FLAG_FORCE`): pass `overrideLimiter = true` to `ClientLevel.addParticle`.
 pub const PARTICLE_FLAG_OVERRIDE_LIMITER: u32 = PARTICLE_FLAG_FORCE
-/// `Gpu.spawn_client_particle` flag bit 3: `extra` low 32 bits carry `0xRRGGBBAA` tint for `ColorParticleOption` (`tinted_leaves`, `entity_effect`, `flash`) or `DustParticleOptions` (`dust`).
+/// `Gpu.spawn_client_particle` flag bit 3: `extra` low 32 bits carry `0xRRGGBBAA` tint for `ColorParticleOption`
+/// (`tinted_leaves`, `entity_effect`, `flash`) or `DustParticleOptions` (`dust`). For `minecraft:dust` without
+/// `PARTICLE_FLAG_WIND_COUPLED`, the high 32 bits may carry raw `f32` scale bits (see `dust_particle_extra`).
 pub const PARTICLE_FLAG_TINT: u32 = 1u32 << 3u32
 /// `Gpu.spawn_client_particle` flag bit 4: pass `alwaysShow = true` to `ClientLevel.addParticle`.
 pub const PARTICLE_FLAG_ALWAYS_SHOW: u32 = 1u32 << 4u32
@@ -18,7 +20,7 @@ pub const PARTICLE_FLAG_ALWAYS_SHOW: u32 = 1u32 << 4u32
 /// per mod slot, `6000` ticks) for per-tick acceleration from `Gpu.set_client_particle_wind` and
 /// horizontal drift from `Gpu.set_client_particle_wind_field`. Optional `f32`
 /// wind scale (`0` bits = `1.0`) is read from `extra` low 32 bits (or high 32 bits when `BLOCK`/`TINT` is set;
-/// fixed `1.0` when `ITEM` is set).
+/// fixed `1.0` when `ITEM` is set). While set, `minecraft:dust` ignores the high 32 bits for size and stays at `1.0`.
 pub const PARTICLE_FLAG_WIND_COUPLED: u32 = 1u32 << 5u32
 /// Bitmask of all valid `Gpu.spawn_client_particle` flags.
 pub const CLIENT_PARTICLE_FLAG_MASK: u32 =
@@ -639,7 +641,7 @@ pub struct SimClientParticle {
     pub pos: Vec3d
     /// Spawn velocity.
     pub vel: Vec3d
-    /// Extra payload (`item_hash`, `state_id`, or `0xRRGGBBAA` tint).
+    /// Extra payload (`item_hash`, `state_id`, or `0xRRGGBBAA` tint, plus optional high-32-bit `f32` dust or wind scale).
     pub extra: u64
     /// `PARTICLE_FLAG_*` mask.
     pub flags: u32

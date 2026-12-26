@@ -10913,6 +10913,45 @@ public final class HostCoreRuntimeTest {
         check(ClientVfxCodec.isValidParticleWindField(0, 0, 0, new float[0]), "i766: empty clear ok");
         check(!ClientVfxCodec.isValidParticleWindField(4, 33, 1, new float[66]), "i766: dim > 32 rejected");
         check(!ClientVfxCodec.isValidParticleWindField(4, 1, 1, new float[] { 4.1f, 0f }), "i766: flow > 4 rejected");
+        // #1044 ServerEventCodec.decodeDustScaleBits (raw f32 in high 32 bits of extra).
+        checkEq(Float.floatToRawIntBits(0.01f), Float.floatToRawIntBits(ServerEventCodec.DUST_PARTICLE_MIN_SCALE),
+            "i1044: min scale 0.01");
+        checkEq(Float.floatToRawIntBits(4.0f), Float.floatToRawIntBits(ServerEventCodec.DUST_PARTICLE_MAX_SCALE),
+            "i1044: max scale 4.0");
+        int oneBits = Float.floatToRawIntBits(1.0f);
+        int minBits = Float.floatToRawIntBits(ServerEventCodec.DUST_PARTICLE_MIN_SCALE);
+        int maxBits = Float.floatToRawIntBits(ServerEventCodec.DUST_PARTICLE_MAX_SCALE);
+        int[] defaultDustBits = {
+            0,
+            Float.floatToRawIntBits(-0.0f),
+            0x8000_0001,
+            Float.floatToRawIntBits(-0.01f),
+            Float.floatToRawIntBits(-3.0f),
+            Float.floatToRawIntBits(-Float.MAX_VALUE),
+            Float.floatToRawIntBits(Float.NaN),
+            0x7F80_0001,
+            0xFFC0_0001,
+            Float.floatToRawIntBits(Float.POSITIVE_INFINITY),
+            Float.floatToRawIntBits(Float.NEGATIVE_INFINITY),
+        };
+        for (int bits : defaultDustBits) {
+            checkEq(oneBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(bits)),
+                "i1044: default 1.0 for bits=0x" + Integer.toHexString(bits));
+        }
+        checkEq(minBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(1)), "i1044: pos subnormal -> min");
+        checkEq(minBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(Float.floatToRawIntBits(0.001f))),
+            "i1044: 0.001 -> min");
+        checkEq(minBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(minBits)), "i1044: 0.01 exact");
+        checkEq(Float.floatToRawIntBits(0.5f),
+            Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(Float.floatToRawIntBits(0.5f))), "i1044: 0.5");
+        checkEq(oneBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(oneBits)), "i1044: 1.0");
+        checkEq(Float.floatToRawIntBits(3.0f),
+            Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(Float.floatToRawIntBits(3.0f))), "i1044: 3.0");
+        checkEq(maxBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(maxBits)), "i1044: 4.0 exact");
+        checkEq(maxBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(Float.floatToRawIntBits(4.01f))),
+            "i1044: 4.01 -> max");
+        checkEq(maxBits, Float.floatToRawIntBits(ServerEventCodec.decodeDustScaleBits(Float.floatToRawIntBits(Float.MAX_VALUE))),
+            "i1044: MAX_VALUE -> max");
         // #761 MRHI_RES_BLOCK_ENTITY_POSE (37, 16 B hdr + 56 B * count, max 32 = 1808 B) codec.
         checkEq(37, LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE, "i761: subop 37");
         checkEq(16, LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES, "i761: hdr 16 B");
