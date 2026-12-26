@@ -51,7 +51,7 @@ import net.minecraft.world.level.storage.TagValueOutput;
 /**
  * Dedicated-server-safe handlers and zero-tax hook callbacks for entity SNBT snapshots,
  * {@link BlockEntityTicker} acceleration, per-slot entity control flags ({@code NO_AI},
- * {@code NO_GRAVITY}, {@code SILENT}, {@code HIDE_BOSS_BAR}), general {@link Mob#setTarget}
+ * {@code NO_GRAVITY}, {@code SILENT}, {@code HIDE_BOSS_BAR}, {@code INVISIBLE}), general {@link Mob#setTarget}
  * control/veto, air supply, per-player per-position break-speed multipliers,
  * {@code MITX_FLAG_DYNAMIC_FUEL}, and {@code MITX_FLAG_ITEM_ENTITY_FLUID_EVENT}.
  *
@@ -465,11 +465,21 @@ public final class Mc264EntityControl {
             return replyBool(out, false);
         }
         Entity e = adapter.resolveTargetEntity(srv, entityBits, (int) entityBits);
+        return replyBool(out, applyEntityFlags(modSlot, e, setMask, clearMask));
+    }
+
+    /** Applies validated per-slot {@code ENT_CTRL_*} masks to a live non-player entity. */
+    static boolean applyEntityFlags(int modSlot, Entity e, int setMask, int clearMask) {
+        if ((setMask & ~CombatEntityCodec.ENT_CTRL_FLAGS_MASK) != 0
+            || (clearMask & ~CombatEntityCodec.ENT_CTRL_FLAGS_MASK) != 0
+            || (setMask & clearMask) != 0) {
+            return false;
+        }
         if (e == null || e.isRemoved() || e instanceof Player) {
-            return replyBool(out, false);
+            return false;
         }
         if (setMask == 0 && clearMask == 0) {
-            return replyBool(out, true);
+            return true;
         }
         int eid = e.getId();
         Integer eKey = Integer.valueOf(eid);
@@ -478,12 +488,12 @@ public final class Mc264EntityControl {
         int applyMask;
         int applyValues;
         if (setMask == 0 && !ENTITY_FLAGS.containsKey(eKey)) {
-            // Explicit clear on an untracked entity (e.g. unfreezing a mob spawned with NoAI:1b).
+            // Explicit clear on an untracked entity (e.g. NoAI:1b or a reloaded Invisible:1b frame).
             applyFlagBits(e, clearMask, 0);
-            return replyBool(out, true);
+            return true;
         }
         if (!ENTITY_FLAGS.containsKey(eKey) && ENTITY_FLAGS.size() >= MAX_TRACKED_FLAG_ENTITIES) {
-            return replyBool(out, false);
+            return false;
         }
         EntityFlagState st = ENTITY_FLAGS.computeIfAbsent(eKey, k -> new EntityFlagState());
         synchronized (st) {
@@ -515,7 +525,7 @@ public final class Mc264EntityControl {
         }
         activeFlagEntityCount = ENTITY_FLAGS.size();
         applyFlagBits(e, applyMask, applyValues);
-        return replyBool(out, true);
+        return true;
     }
 
     /** Pure per-slot merge helper for unit tests (without live MC entities). */
@@ -549,7 +559,12 @@ public final class Mc264EntityControl {
         return st != null ? st.merged : 0;
     }
 
-    private static int readFlagBits(Entity e) {
+    static int baselineBitsForTest(int entityId) {
+        EntityFlagState st = ENTITY_FLAGS.get(Integer.valueOf(entityId));
+        return st != null ? st.baselineBits : 0;
+    }
+
+    static int readFlagBits(Entity e) {
         int bits = 0;
         if (e instanceof Mob mob && mob.isNoAi()) bits |= CombatEntityCodec.ENT_CTRL_NO_AI;
         if (e.isNoGravity()) bits |= CombatEntityCodec.ENT_CTRL_NO_GRAVITY;
@@ -558,10 +573,11 @@ public final class Mc264EntityControl {
             ServerBossEvent ev = WITHER_BOSS_EVENTS.get(wb);
             if (ev != null && !ev.isVisible()) bits |= CombatEntityCodec.ENT_CTRL_HIDE_BOSS_BAR;
         }
+        if (e.isInvisible()) bits |= CombatEntityCodec.ENT_CTRL_INVISIBLE;
         return bits;
     }
 
-    private static void applyFlagBits(Entity e, int mask, int values) {
+    static void applyFlagBits(Entity e, int mask, int values) {
         if ((mask & CombatEntityCodec.ENT_CTRL_NO_AI) != 0 && e instanceof Mob mob) {
             mob.setNoAi((values & CombatEntityCodec.ENT_CTRL_NO_AI) != 0);
         }
@@ -576,6 +592,9 @@ public final class Mc264EntityControl {
             if (ev != null) {
                 ev.setVisible((values & CombatEntityCodec.ENT_CTRL_HIDE_BOSS_BAR) == 0);
             }
+        }
+        if ((mask & CombatEntityCodec.ENT_CTRL_INVISIBLE) != 0) {
+            e.setInvisible((values & CombatEntityCodec.ENT_CTRL_INVISIBLE) != 0);
         }
     }
 

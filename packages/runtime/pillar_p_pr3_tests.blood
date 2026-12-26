@@ -8,6 +8,9 @@ test "pillar_p_pr3_entity_control_dispatch_denial_and_slot_clear" {
         let b: HostBridge = HostBridge.new()
         let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
         let pid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 7u64 }
+        let raw_f: ai.EntityId = ai.EntityWorld.spawn(mut b.sim.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.25f32, 0.5f32, 1.0f32)
+        b.sim.entities.gen[ai.EntityId.index(raw_f).to_u64()] = 2u32
+        let frame: ai.EntityId = ai.EntityId.from_parts(ai.EntityId.index(raw_f), 2u32)
         let _ = b.sim.world_ops.entity_ctrl.entity_nbt.insert(eid.bits, "{id:\"minecraft:sheep\",Color:14b}")
         let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
         defer {
@@ -31,6 +34,15 @@ test "pillar_p_pr3_entity_control_dispatch_denial_and_slot_clear" {
         wire.put_u64_le(mut r_fl, 0u64, eid.bits)
         wire.put_u32_le(mut r_fl, 8u64, marrow.ENT_CTRL_NO_AI | marrow.ENT_CTRL_HIDE_BOSS_BAR)
         assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_fl, out_addr, 16u32) == 1i32
+
+        // ENT_CTRL_INVISIBLE (bit 4) dispatches cleanly and updates EntityInfo.flags in offline sim.
+        let r_inv: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut r_inv, 0u64, frame.bits)
+        wire.put_u32_le(mut r_inv, 8u64, marrow.ENT_CTRL_INVISIBLE)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_inv, out_addr, 16u32) == 1i32
+        let ob_inv: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut ob_inv)
+        assert ob_inv[0u64] == 1u8
 
         let r_tg: [u8; 28] = [0u8; 28]
         wire.put_u64_le(mut r_tg, 0u64, eid.bits)
@@ -58,6 +70,13 @@ test "pillar_p_pr3_entity_control_dispatch_denial_and_slot_clear" {
         // Bad arg checks
         wire.put_u32_le(mut r_fl, 12u64, marrow.ENT_CTRL_NO_AI)
         assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_fl, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let r_bad: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut r_bad, 0u64, frame.bits)
+        wire.put_u32_le(mut r_bad, 8u64, 1u32 << 5u32)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_bad, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut r_bad, 8u64, marrow.ENT_CTRL_INVISIBLE)
+        wire.put_u32_le(mut r_bad, 12u64, marrow.ENT_CTRL_INVISIBLE)
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_bad, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
         wire.put_u16_le(mut r_tb, 18u64, 1u16)
         assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_TICK_BLOCK_ENTITY, r_tb, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
 
@@ -65,12 +84,22 @@ test "pillar_p_pr3_entity_control_dispatch_denial_and_slot_clear" {
         {
             let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            if marrow.sim_entity_get_locked(sl[0u64].sim, frame) is .Some(fi_on) {
+                assert (fi_on.flags & marrow.ENTITY_FLAG_INVISIBLE) != 0u32
+            } else {
+                assert false
+            }
             assert (sl[0u64].wearables.active_server[0u64] & (1u64 << 3u64)) != 0u64
             rt_wearables_clear_slot(mut sl[0u64], 3u32)
             assert (sl[0u64].wearables.pending_clear_server[0u64] & (1u64 << 3u64)) != 0u64
             assert sl[0u64].sim.world_ops.entity_ctrl.flags.len() == 0u64
             assert sl[0u64].sim.world_ops.entity_ctrl.target_ignores.len() == 0u64
             assert sl[0u64].sim.world_ops.entity_ctrl.break_speeds.len() == 0u64
+            if marrow.sim_entity_get_locked(sl[0u64].sim, frame) is .Some(fi_off) {
+                assert (fi_off.flags & marrow.ENTITY_FLAG_INVISIBLE) == 0u32
+            } else {
+                assert false
+            }
             // Switch to live client hook to verify server-only denial
             sl[0u64].is_headless_sim = false
             sl[0u64].frame_addr = 0x1000u64
@@ -78,6 +107,7 @@ test "pillar_p_pr3_entity_control_dispatch_denial_and_slot_clear" {
             rt_box_put<HostBridge>(bh, move bx)
         }
         assert rt_dispatch_wr_entity_combat(bh, marrow.OP_WR_ENTITY_SAVE_NBT, r_save, out_addr, 128u32) == abi_vtable.SVC_ERR_DENIED
+        assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_FLAGS, r_inv, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
         assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_ENTITY_SET_AIR_SUPPLY, r_air, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
         assert rt_dispatch_ww_entity_combat(bh, 3u32, marrow.OP_WW_PLAYER_SET_BREAK_SPEED_MULT, r_bs, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
     }

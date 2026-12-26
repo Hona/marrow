@@ -9,10 +9,35 @@ import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.WearablesCodec;
 import com.marrow.hostcore.Xxh64;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import net.minecraft.SharedConstants;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.ProblemReporter;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.decoration.GlowItemFrame;
+import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.TagValueOutput;
+import net.minecraft.world.level.storage.ValueInput;
+import net.minecraft.world.level.storage.ValueOutput;
 
 /**
  * Unit tests for Pillar P PR 3 ({@code GAP-JDT-01..08}, {@code GAP-IF-01/02}, {@code GAP-TC-07}):
@@ -42,7 +67,25 @@ public final class Mc264PillarPPr3Test {
         return Math.abs(a - b) < 1e-4f;
     }
 
-    public static void main(String[] args) {
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
+    };
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264PillarPPr3Test.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static void main(String[] args) throws Exception {
         testConstants();
         try {
             testEntitySaveStrip();
@@ -56,6 +99,11 @@ public final class Mc264PillarPPr3Test {
         testPhaseFloorMath();
         testMitdV2DecodeAndFailClosed();
         testSyncCallGuards();
+        if (hasBootstrapRuntimeDeps()) {
+            InvisibleBootstrapChecks.run();
+        } else {
+            System.out.println("[Mc264PillarPPr3Test] NOTE: skipped InvisibleBootstrapChecks (compile-only MARROW_MC264_CP)");
+        }
         System.out.println("[Mc264PillarPPr3Test] PASS (" + checks + " checks)");
     }
 
@@ -72,7 +120,8 @@ public final class Mc264PillarPPr3Test {
         checkEq(0x1F, CombatEntityCodec.ENTITY_SAVE_FLAGS_MASK, "ENTITY_SAVE_FLAGS_MASK");
         checkEq(65_536, CombatEntityCodec.ENTITY_SAVE_SNBT_MAX_BYTES, "ENTITY_SAVE_SNBT_MAX_BYTES");
         checkEq(256, CombatEntityCodec.TICK_BE_MAX_PER_CALL, "TICK_BE_MAX_PER_CALL");
-        checkEq(0x0F, CombatEntityCodec.ENT_CTRL_FLAGS_MASK, "ENT_CTRL_FLAGS_MASK");
+        checkEq(1 << 4, CombatEntityCodec.ENT_CTRL_INVISIBLE, "ENT_CTRL_INVISIBLE");
+        checkEq(0x1F, CombatEntityCodec.ENT_CTRL_FLAGS_MASK, "ENT_CTRL_FLAGS_MASK");
         checkEq(3, HostCallCodec.CRAFT_KIND_SMITHING, "CRAFT_KIND_SMITHING");
         checkEq(4, HostCallCodec.CRAFT_KIND_FUEL_CONSUME, "CRAFT_KIND_FUEL_CONSUME");
         checkEq(1 << 2, HostCallCodec.BE_FLAG_HAS_TICKER, "BE_FLAG_HAS_TICKER");
@@ -133,12 +182,22 @@ public final class Mc264PillarPPr3Test {
         Mc264EntityControl.resetServer();
         try {
             checkEq(-1, Mc264EntityControl.setFlagsForTest(1, 7, 1, 1, 0), "reject overlapping set/clear");
-            checkEq(-1, Mc264EntityControl.setFlagsForTest(1, 7, 1 << 4, 0, 0), "reject unknown flag bit");
+            checkEq(-1, Mc264EntityControl.setFlagsForTest(1, 7,
+                CombatEntityCodec.ENT_CTRL_INVISIBLE, CombatEntityCodec.ENT_CTRL_INVISIBLE, 0),
+                "reject overlapping INVISIBLE");
+            checkEq(-1, Mc264EntityControl.setFlagsForTest(1, 7, 1 << 5, 0, 0), "reject unknown set flag bit");
+            checkEq(-1, Mc264EntityControl.setFlagsForTest(1, 7, 0, 1 << 5, 0), "reject unknown clear flag bit");
             checkEq(1, Mc264EntityControl.setFlagsForTest(1, 7, CombatEntityCodec.ENT_CTRL_NO_AI, 0, 0), "slot 1 NO_AI");
             checkEq(3, Mc264EntityControl.setFlagsForTest(2, 7,
                 CombatEntityCodec.ENT_CTRL_NO_AI | CombatEntityCodec.ENT_CTRL_NO_GRAVITY, 0, 0), "slot 2 NO_AI+NO_GRAV");
+            checkEq(3 | CombatEntityCodec.ENT_CTRL_INVISIBLE, Mc264EntityControl.setFlagsForTest(1, 7,
+                CombatEntityCodec.ENT_CTRL_INVISIBLE, 0, CombatEntityCodec.ENT_CTRL_INVISIBLE),
+                "slot 1 INVISIBLE with baseline");
+            checkEq(CombatEntityCodec.ENT_CTRL_INVISIBLE, Mc264EntityControl.baselineBitsForTest(7),
+                "INVISIBLE baseline captured");
             Mc264EntityControl.clearSlot(null, null, 1);
             checkEq(3, Mc264EntityControl.mergedFlagsForTest(7), "slot 2 keeps NO_AI+NO_GRAV");
+            checkEq(0, Mc264EntityControl.baselineBitsForTest(7), "INVISIBLE baseline released on slot 1 clear");
             Mc264EntityControl.clearSlot(null, null, 2);
             checkEq(0, Mc264EntityControl.mergedFlagsForTest(7), "evicted when all slots cleared");
         } finally {
@@ -350,11 +409,171 @@ public final class Mc264PillarPPr3Test {
         checkEq(0, WearablesCodec.le16u(out, 0), "tick_be returns 0");
         checkEq(1, Mc264EntityControl.syncEntitySetFlags(null, null, new byte[20], 20, out, 16), "set_flags null -> false");
         checkEq(0, out[0], "set_flags false");
+        byte[] badFlags = new byte[20];
+        ByteBuffer.wrap(badFlags).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0, 1).putLong(4, (1L << 32) | 7L).putInt(12, 1 << 5).putInt(16, 0);
+        out[0] = 1;
+        checkEq(1, Mc264EntityControl.syncEntitySetFlags(null, null, badFlags, 20, out, 16), "set_flags bit 5 -> false");
+        checkEq(0, out[0], "set_flags bit 5 false");
         checkEq(1, Mc264EntityControl.syncEntitySetTarget(null, null, new byte[32], 32, out, 16), "set_target null -> false");
         checkEq(0, out[0], "set_target false");
         checkEq(1, Mc264EntityControl.syncEntitySetAirSupply(null, null, new byte[12], 12, out, 16), "set_air null -> false");
         checkEq(0, out[0], "set_air false");
         checkEq(1, Mc264EntityControl.syncPlayerSetBreakSpeedMult(null, null, new byte[32], 32, out, 16), "break_pos null -> false");
         checkEq(0, out[0], "break_pos false");
+    }
+
+    /** Isolated so compile-only {@code MARROW_MC264_CP} never loads {@code Bootstrap} or entities. */
+    private static final class InvisibleBootstrapChecks {
+        private static Object unsafe;
+        private static int nextEntityId = 2000;
+
+        private static final class TestServerLevel extends ServerLevel {
+            TestServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override
+            public int getNextEntityId() {
+                return nextEntityId++;
+            }
+        }
+
+        private static <T> T alloc(Class<T> cls) throws Exception {
+            return cls.cast(Class.forName("sun.misc.Unsafe")
+                .getMethod("allocateInstance", Class.class).invoke(unsafe, cls));
+        }
+
+        private static void setField(Object o, Class<?> c, String name, Object val) throws Exception {
+            Field f = c.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(o, val);
+        }
+
+        private static CompoundTag saveAdditional(Entity e, Class<?> owner, HolderLookup.Provider lookup) throws Exception {
+            TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, lookup);
+            Method m = owner.getDeclaredMethod("addAdditionalSaveData", ValueOutput.class);
+            m.setAccessible(true);
+            m.invoke(e, out);
+            return out.buildResult();
+        }
+
+        private static void readAdditional(Entity e, Class<?> owner, HolderLookup.Provider lookup, CompoundTag tag) throws Exception {
+            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, lookup, tag);
+            Method m = owner.getDeclaredMethod("readAdditionalSaveData", ValueInput.class);
+            m.setAccessible(true);
+            m.invoke(e, in);
+        }
+
+        static void run() throws Exception {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            unsafe = uf.get(null);
+
+            ServerLevel lvl = alloc(TestServerLevel.class);
+            setField(lvl, Level.class, "isClientSide", false);
+            setField(lvl, Level.class, "random", RandomSource.create(1L));
+            setField(lvl, Level.class, "dimension", Level.OVERWORLD);
+            HolderLookup.Provider lookup = VanillaRegistries.createWorldLookup();
+
+            int inv = CombatEntityCodec.ENT_CTRL_INVISIBLE;
+            Mc264EntityControl.resetServer();
+            try {
+                // 1. ItemFrame (non-living, non-Mob): set, NBT save/reload, and post-restart untracked clear.
+                ItemFrame frame = new ItemFrame(lvl, new BlockPos(0, 64, 0), Direction.NORTH);
+                frame.setId(501);
+                check(!frame.isInvisible(), "ItemFrame starts visible");
+                check(Mc264EntityControl.applyEntityFlags(1, frame, inv, 0), "ItemFrame set INVISIBLE");
+                check(frame.isInvisible(), "ItemFrame isInvisible after set");
+                check((Mc264EntityControl.readFlagBits(frame) & inv) != 0, "ItemFrame readFlagBits INVISIBLE");
+                check(!Mc264EntityControl.applyEntityFlags(1, frame, 1 << 5, 0), "ItemFrame rejects bit 5");
+                check(!Mc264EntityControl.applyEntityFlags(1, frame, inv, inv), "ItemFrame rejects overlap");
+
+                CompoundTag frameTag = saveAdditional(frame, ItemFrame.class, lookup);
+                check(frameTag.getBooleanOr("Invisible", false), "ItemFrame saves Invisible:true");
+
+                // Simulate server stop (resetServer drops map without reverting entity) + reload.
+                Mc264EntityControl.resetServer();
+                check(frame.isInvisible(), "resetServer leaves ItemFrame invisible");
+                ItemFrame reloadedFrame = new ItemFrame(lvl, new BlockPos(0, 64, 0), Direction.NORTH);
+                reloadedFrame.setId(502);
+                readAdditional(reloadedFrame, ItemFrame.class, lookup, frameTag);
+                check(reloadedFrame.isInvisible(), "ItemFrame reloads Invisible:true");
+                check(Mc264EntityControl.applyEntityFlags(1, reloadedFrame, 0, inv),
+                    "untracked explicit clear on reloaded ItemFrame");
+                check(!reloadedFrame.isInvisible(), "reloaded ItemFrame visible after clear");
+
+                // 2. GlowItemFrame inherits ItemFrame save/load of Invisible.
+                GlowItemFrame glow = new GlowItemFrame(lvl, new BlockPos(1, 64, 0), Direction.SOUTH);
+                glow.setId(503);
+                check(Mc264EntityControl.applyEntityFlags(1, glow, inv, 0), "GlowItemFrame set INVISIBLE");
+                CompoundTag glowTag = saveAdditional(glow, ItemFrame.class, lookup);
+                check(glowTag.getBooleanOr("Invisible", false), "GlowItemFrame saves Invisible:true");
+                GlowItemFrame reloadedGlow = new GlowItemFrame(lvl, new BlockPos(1, 64, 0), Direction.SOUTH);
+                reloadedGlow.setId(504);
+                readAdditional(reloadedGlow, ItemFrame.class, lookup, glowTag);
+                check(reloadedGlow.isInvisible(), "GlowItemFrame reloads Invisible:true");
+
+                // 3. ArmorStand: set, survives updateInvisibilityStatus, persists in NBT, multi-slot merge, baseline.
+                ArmorStand stand = new ArmorStand(EntityTypes.ARMOR_STAND, lvl);
+                stand.setId(505);
+                check(Mc264EntityControl.applyEntityFlags(1, stand, inv, 0), "ArmorStand slot 1 set INVISIBLE");
+                check(Mc264EntityControl.applyEntityFlags(2, stand, inv, 0), "ArmorStand slot 2 set INVISIBLE");
+                Method standUpdate = ArmorStand.class.getDeclaredMethod("updateInvisibilityStatus");
+                standUpdate.setAccessible(true);
+                standUpdate.invoke(stand);
+                check(stand.isInvisible(), "ArmorStand stays invisible after updateInvisibilityStatus");
+
+                CompoundTag standTag = saveAdditional(stand, ArmorStand.class, lookup);
+                check(standTag.getBooleanOr("Invisible", false), "ArmorStand saves Invisible:true");
+                ArmorStand reloadedStand = new ArmorStand(EntityTypes.ARMOR_STAND, lvl);
+                reloadedStand.setId(506);
+                readAdditional(reloadedStand, ArmorStand.class, lookup, standTag);
+                check(reloadedStand.isInvisible(), "ArmorStand reloads Invisible:true");
+                check(Mc264EntityControl.applyEntityFlags(1, reloadedStand, inv, 0),
+                    "claim INVISIBLE on already-invisible ArmorStand");
+                checkEq(inv, Mc264EntityControl.baselineBitsForTest(506),
+                    "already-invisible ArmorStand captures INVISIBLE baseline");
+                check(Mc264EntityControl.applyEntityFlags(1, reloadedStand, 0, inv),
+                    "explicit clear on already-invisible ArmorStand");
+                check(!reloadedStand.isInvisible(), "explicit clear turns ArmorStand visible");
+                checkEq(0, Mc264EntityControl.baselineBitsForTest(506),
+                    "explicit clear drops ArmorStand baseline");
+
+                check(Mc264EntityControl.applyEntityFlags(1, stand, 0, inv), "ArmorStand slot 1 clear");
+                check(stand.isInvisible(), "ArmorStand stays invisible while slot 2 holds INVISIBLE");
+                check(Mc264EntityControl.applyEntityFlags(2, stand, 0, inv), "ArmorStand slot 2 clear");
+                check(!stand.isInvisible(), "ArmorStand visible once both slots clear");
+
+                // 4. Non-ArmorStand LivingEntity (Zombie): setInvisible works, no Invisible NBT,
+                //    updateInvisibilityStatus resets it when no invisibility effect is active.
+                ClientLevel mobLvl = alloc(ClientLevel.class);
+                setField(mobLvl, Level.class, "isClientSide", false);
+                setField(mobLvl, Level.class, "random", RandomSource.create(2L));
+                setField(mobLvl, Level.class, "dimension", Level.OVERWORLD);
+                Zombie zombie = new Zombie(EntityTypes.ZOMBIE, mobLvl);
+                zombie.setId(507);
+                check(Mc264EntityControl.applyEntityFlags(1, zombie, inv, 0), "Zombie set INVISIBLE");
+                check(zombie.isInvisible(), "Zombie isInvisible after set");
+                TagValueOutput zOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, lookup);
+                zombie.saveWithoutId(zOut);
+                check(!zOut.buildResult().contains("Invisible"), "base Entity/Zombie does not save Invisible tag");
+                Method livingUpdate = LivingEntity.class.getDeclaredMethod("updateInvisibilityStatus");
+                livingUpdate.setAccessible(true);
+                livingUpdate.invoke(zombie);
+                check(!zombie.isInvisible(), "Zombie updateInvisibilityStatus recomputes from active effects");
+
+                // 5. Rejects null, removed entities, and players.
+                check(!Mc264EntityControl.applyEntityFlags(1, null, inv, 0), "reject null entity");
+                frame.setRemoved(Entity.RemovalReason.DISCARDED);
+                check(!Mc264EntityControl.applyEntityFlags(1, frame, inv, 0), "reject removed entity");
+                ServerPlayer player = alloc(ServerPlayer.class);
+                check(!Mc264EntityControl.applyEntityFlags(1, player, inv, 0), "reject ServerPlayer");
+            } finally {
+                Mc264EntityControl.resetServer();
+            }
+        }
     }
 }
