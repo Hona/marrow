@@ -11308,6 +11308,12 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_i32_le(mut req, 8u64, age)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_AGE, req)
     }
+    fn entity_play_ambient_sound(entity: ai.EntityId) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.bits == 0u64 { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_PLAY_AMBIENT_SOUND, req)
+    }
     fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return 0u32 }
         if kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES { return 0u32 }

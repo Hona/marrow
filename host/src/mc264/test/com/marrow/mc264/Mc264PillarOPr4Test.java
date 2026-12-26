@@ -45,10 +45,12 @@ public final class Mc264PillarOPr4Test {
         checkEq(167, HostCallCodec.HC_EXPLOSION_TARGETS, "HC_EXPLOSION_TARGETS");
         checkEq(168, HostCallCodec.HC_EXPLOSION_REMOVE, "HC_EXPLOSION_REMOVE");
         checkEq(172, HostCallCodec.HC_ENTITY_SET_AGE, "HC_ENTITY_SET_AGE");
+        checkEq(174, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, "HC_ENTITY_PLAY_AMBIENT_SOUND");
         for (int op = 165; op <= 168; op++) {
             check(HostCallCodec.isHostCallOp(op), "isHostCallOp " + op);
         }
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_SET_AGE), "isHostCallOp 172");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND), "isHostCallOp 174");
         checkEq(423, ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES, "SYNC_OP_SET_ENTITY_GLOW_OVERRIDES");
         check(ClientVfxCodec.isClientSyncOp(423), "isClientSyncOp 423");
         check(!ClientVfxCodec.isClientSyncOp(424), "!isClientSyncOp 424");
@@ -130,6 +132,42 @@ public final class Mc264PillarOPr4Test {
             checkEq(0, out[0], "set_age null ad returns false for age " + age);
         }
         check(!Mc264ExplosionAnimalOps.applyEntitySetAge(null, 0), "applyEntitySetAge null entity false");
+
+        // HC_ENTITY_PLAY_AMBIENT_SOUND (174): 8 B (entity_bits:u64) -> 1 B bool.
+        byte[] ambReq = new byte[8];
+        HostCallCodec.putLe64(ambReq, 0, (1L << 32) | 42L);
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, null, 8, out, 1),
+            "ambient null in");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 7, out, 1),
+            "ambient short inLen");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, new byte[9], 9, out, 1),
+            "ambient long inLen");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, new byte[4], 8, out, 1),
+            "ambient short backing array");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 8, null, 1),
+            "ambient null out");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 8, out, 0),
+            "ambient zero outCap");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 8, new byte[0], 1),
+            "ambient empty out array");
+        out[0] = 9;
+        checkEq(1,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 8, out, 1),
+            "ambient null ad returns 1 B");
+        checkEq(0, out[0], "ambient null ad returns false");
+        out[0] = 9;
+        checkEq(1,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, new byte[8], 8, out, 1),
+            "ambient zero entity returns 1 B");
+        checkEq(0, out[0], "ambient zero entity returns false");
+        check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(null), "applyEntityPlayAmbientSound null entity false");
         verifyExplosionAnimalOpsBytecode();
 
         // #1031: SYNC_OP_ENTITY_EYE_HEIGHT (34): 8 B (entity_bits:u64) -> 1 B (0) or 5 B (1, f32 LE).
@@ -280,6 +318,9 @@ public final class Mc264PillarOPr4Test {
             boolean callsSetAge = false;
             boolean callsCanBeABaby = false;
             boolean callsResetLove = false;
+            boolean callsPlayAmbient = false;
+            boolean callsStopping = false;
+            boolean callsInChunkGen = false;
             for (var pe : cm.constantPool()) {
                 if (pe instanceof ClassEntry ce) {
                     String n = ce.asInternalName();
@@ -296,6 +337,12 @@ public final class Mc264PillarOPr4Test {
                         callsCanBeABaby = true;
                     } else if ("net/minecraft/world/entity/animal/Animal".equals(owner) && "resetLove".equals(name) && "()V".equals(desc)) {
                         callsResetLove = true;
+                    } else if ("net/minecraft/world/entity/Mob".equals(owner) && "playAmbientSound".equals(name) && "()V".equals(desc)) {
+                        callsPlayAmbient = true;
+                    } else if ("com/marrow/mc264/Mc264Adapter".equals(owner) && "isServerStoppingOrStopped".equals(name) && "()Z".equals(desc)) {
+                        callsStopping = true;
+                    } else if ("com/marrow/mc264/Mc264StagedChunkGen".equals(owner) && "isInChunkGen".equals(name) && "(Lcom/marrow/mc264/Mc264Adapter;)Z".equals(desc)) {
+                        callsInChunkGen = true;
                     }
                 }
             }
@@ -303,6 +350,9 @@ public final class Mc264PillarOPr4Test {
             check(callsSetAge, "Mc264ExplosionAnimalOps invokes AgeableMob.setAge(I)V directly");
             check(callsCanBeABaby, "Mc264ExplosionAnimalOps invokes AgeableMob.canBeABaby()Z directly");
             check(callsResetLove, "Mc264ExplosionAnimalOps invokes Animal.resetLove()V directly");
+            check(callsPlayAmbient, "Mc264ExplosionAnimalOps invokes Mob.playAmbientSound()V directly");
+            check(callsStopping, "Mc264ExplosionAnimalOps checks isServerStoppingOrStopped()");
+            check(callsInChunkGen, "Mc264ExplosionAnimalOps checks Mc264StagedChunkGen.isInChunkGen");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264ExplosionAnimalOps.class", ex);
         }
