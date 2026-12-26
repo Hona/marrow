@@ -623,26 +623,47 @@ pub fn mc_slider_sdk(
     step: f32,
     r: marrow.Rect,
 ) -> f32 needs { marrow.Ui } {
+    let (next, _): (f32, marrow.Interaction) = sdk_slider_ex(th, id, label, val, lo, hi, step, true, false, r)
+    next
+}
+
+priv fn sdk_slider_ex(
+    th: VanillaTheme,
+    id: str,
+    label: str,
+    val: f32,
+    lo: f32,
+    hi: f32,
+    step: f32,
+    enabled: bool,
+    force_focus: bool,
+    r: marrow.Rect,
+) -> (f32, marrow.Interaction) needs { marrow.Ui } {
     let slo: f32 = if std.f32.is_finite(lo) { lo } else { 0.0f32 }
     let shi: f32 = if std.f32.is_finite(hi) { hi } else { 0.0f32 }
     let min_v: f32 = if slo <= shi { slo } else { shi }
     let max_v: f32 = if slo <= shi { shi } else { slo }
     let sr: marrow.Rect = snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
-        return clamp_f32(val, min_v, max_v)
+        return (clamp_f32(val, min_v, max_v), marrow.interaction_none())
     }
     let safe_step: f32 = if std.f32.is_finite(step) && step > 0.0f32 { step } else { 0.0f32 }
     let cur_val: f32 = clamp_f32(val, min_v, max_v)
-    let (next_raw, inter): (f32, marrow.Interaction) = marrow.Ui.drag_axis(
-        id,
-        label,
-        cur_val,
-        min_v,
-        max_v,
-        safe_step,
-        false,
-        sr,
-    )
+    let (next_raw, inter): (f32, marrow.Interaction) = if enabled {
+        marrow.Ui.drag_axis(
+            id,
+            label,
+            cur_val,
+            min_v,
+            max_v,
+            safe_step,
+            false,
+            sr,
+        )
+    } else {
+        let si: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Slider, label, cur_val, false, false, sr)
+        (cur_val, si)
+    }
     let next: f32 = clamp_f32(next_raw, min_v, max_v)
     let span: f64 = max_v.to_f64() - min_v.to_f64()
     let norm: f32 = if span > 0.0f64 {
@@ -651,7 +672,8 @@ pub fn mc_slider_sdk(
         0.0f32
     }
 
-    let active_hl: bool = inter.hovered || inter.held
+    let active_hl: bool = enabled && (inter.hovered || inter.held)
+    let rim_hl: bool = active_hl || (enabled && force_focus)
     if active_hl {
         marrow.Ui.capture_mouse()
     }
@@ -668,8 +690,8 @@ pub fn mc_slider_sdk(
         }
     }
     let rim: u32 = if is_high_contrast(th) {
-        if active_hl { th.tokens.border_focus } else { th.tokens.border_outer }
-    } else if active_hl {
+        if rim_hl { th.tokens.border_focus } else { th.tokens.border_outer }
+    } else if rim_hl {
         th.tokens.border_focus
     } else {
         th.tokens.border_outer
@@ -680,14 +702,16 @@ pub fn mc_slider_sdk(
     let travel: f32 = max_f32(sr.w - thumb_w, 0.0f32)
     let thumb_x: f32 = snap_px(sr.x + travel * norm)
     let thumb_r: marrow.Rect = marrow.rect(thumb_x, sr.y, thumb_w, sr.h)
-    let (tspr, ttint): (u32, u32) = sdk_button_sprite(th, true, active_hl, inter.held)
+    let (tspr, ttint): (u32, u32) = sdk_button_sprite(th, enabled, active_hl, enabled && inter.held)
     marrow.Ui.nine_slice(tspr, thumb_r, 1.0f32, false, ttint)
 
     if label.len() > 0u64 {
         let tw: f32 = sdk_measure_rich(label)
         let tx: f32 = snap_px(max_f32(sr.x + 4.0f32, sr.x + (sr.w - tw) * 0.5f32))
         let ty: f32 = snap_px(sr.y + (sr.h - sdk_line_h()) * 0.5f32)
-        let col: u32 = if is_high_contrast(th) {
+        let col: u32 = if !enabled {
+            COLOR_BTN_TEXT_DISABLED
+        } else if is_high_contrast(th) {
             if active_hl { th.tokens.border_focus } else { th.tokens.text_primary }
         } else if active_hl {
             COLOR_BTN_TEXT_HOVER
@@ -696,7 +720,7 @@ pub fn mc_slider_sdk(
         }
         sdk_draw_rich(label, tx, ty, col, true)
     }
-    next
+    (next, inter)
 }
 
 /// Draws a crisp integer-snapped vanilla Minecraft `13 px` durability bar at the bottom
@@ -2261,10 +2285,23 @@ pub fn chunky_scrollbar(
     view_h: f32,
     step_px: f32,
 ) -> f32 needs { marrow.Ui } {
+    let (next, _): (f32, bool) = sdk_chunky_scrollbar_ex(th, id, track, scroll_area, content_h, view_h, step_px)
+    next
+}
+
+priv fn sdk_chunky_scrollbar_ex(
+    th: VanillaTheme,
+    id: str,
+    track: marrow.Rect,
+    scroll_area: marrow.Rect,
+    content_h: f32,
+    view_h: f32,
+    step_px: f32,
+) -> (f32, bool) needs { marrow.Ui } {
     let tr: marrow.Rect = snap_rect(track)
     if !(tr.w > 0.0f32) || !(tr.h > 0.0f32) {
         marrow.Ui.set_scroll_offset(id, 0.0f32)
-        return 0.0f32
+        return (0.0f32, false)
     }
     let area: marrow.Rect = snap_rect(scroll_area)
     let safe_ch: f32 = if std.f32.is_finite(content_h) && content_h > 0.0f32 { content_h } else { 0.0f32 }
@@ -2286,6 +2323,7 @@ pub fn chunky_scrollbar(
     }
     let cur_scroll: f32 = clamp_f32(wheel_y, 0.0f32, max_scroll)
     let thumb_id: str = format_pair(id, ".", "thumb")
+    let dragging: bool = false
     let next_scroll: f32 = if max_scroll > 0.0f32 {
         let (dragged, di): (f32, marrow.Interaction) = marrow.Ui.drag_axis(
             thumb_id,
@@ -2297,6 +2335,7 @@ pub fn chunky_scrollbar(
             true,
             tr,
         )
+        dragging = di.held
         if di.hovered || di.held || track_hov {
             marrow.Ui.capture_mouse()
         }
@@ -2350,5 +2389,5 @@ pub fn chunky_scrollbar(
             sdk_frame_1px(thumb_r, if thumb_hov { th.tokens.border_focus } else { th.tokens.border_inner })
         }
     }
-    next_scroll
+    (next_scroll, dragging)
 }

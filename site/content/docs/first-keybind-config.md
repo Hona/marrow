@@ -242,6 +242,41 @@ Mod {
 - **Bounds and side:** Up to `256` entries per mod (`4096` total across a fused pack). Non-empty `keybinds` is rejected on `side: .Server`; `keybinds: []` is allowed. Duplicate IDs and `key.<ns>.<path>` collisions (such as `ember:a/b` and `ember:a.b`) are rejected.
 - **Merging with `register_content` and `--merge-clot`:** When content export runs, disjoint `TBL_KEYBIND` entries merge cleanly, exact-match entries deduplicate to one row, and differing definitions (or duplicate declarations across two mods' manifests) fail the fuse with an error naming the keybind ID and source.
 
+## 2d. Draw a settings screen from CfgSchema {#config-screen}
+
+Call `kit_vanilla.config_screen` inside `on_hud_2d` (while your mod's local screen is open) to render a complete Minecraft-native settings screen directly from your `content.CfgSchema` and `content.CfgStore`. Add `Dep { name: "kit_vanilla", caps: [] }` to `package.blood` and include `.Hud`, `.Input`, and `.Assets` in `marrow.blood` `caps` (or call `kit_vanilla.config_screen_literal` when your mod omits `.Assets` and uses literal strings only).
+
+```blood title=ember/settings_ui.blood
+namespace ember
+
+/// Renders Ember's schema-driven settings screen and persists on Done.
+pub fn draw_config_screen(
+    mut ui_state: kit_vanilla.ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+) -> bool needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    match kit_vanilla.config_screen(mut ui_state, schema, mut store) {
+        .Saved => {
+            marrow.Save.cfg_set(EMBER_CFG_KEY, content.encode_bcfg(schema, store))
+            let _ = marrow.Ui.close_local_screen()
+            false
+        }
+        .Closed => {
+            let _ = marrow.Ui.close_local_screen()
+            false
+        }
+        .Extra(id) => id == "hud_pos",
+        .None => false,
+    }
+}
+```
+
+- **Controls per `CfgKind`:** `Bool` renders a beveled `ON`/`OFF` button, bounded `Int` (`span <= 1000`) and `Float` (`span <= 100.0`) render notched sliders, wider or unbounded numbers render validated `Ui.text_edit` boxes clamped to `[min, max]`, `Str` renders a `Ui.text_edit` box (default `256` UTF-8 bytes via `set_max_str_bytes`), and `Enum` renders a cycling beveled button (`Shift+click` or right-click steps backward).
+- **Draft, reset, and save:** Edits live in an internal draft inside `ConfigScreenState`. **Done** commits valid unlocked edits and returns `.Saved`. **Cancel** (or `Escape` outside an active text box) discards the draft and returns `.Closed`. Each row has a **Reset** button (disabled at default), plus **Reset All** in the footer.
+- **Translation keys and tooltips:** `title`, `label`, `comment`, enum choices, and standard button labels resolve via `marrow.Assets.localize` and fall back to the literal text when absent. `comment` renders as a sharp tooltip on hover or keyboard focus (hidden while dragging).
+- **Keyboard, scrolling, and extra rows:** Rows sit inside one recessed inset well with mouse-wheel and chunky scrollbar scrolling. `Tab`/`Shift+Tab` and `Up`/`Down` move focus and scroll rows into view without stealing keys while typing in a text box. Register optional sub-screen rows with `ConfigScreenState.add_extra_row` (or pass custom `theme`, `bounds`, and `extra_rows` to `kit_vanilla.config_screen_ex`); activating one returns `.Extra(id)` and keeps the draft intact.
+- **Remote server locking:** `CfgScope.Server` fields stay visible but locked whenever `marrow.Ui.server_address` reports a remote server (or `set_server_locked(true)` is set).
+
 ## 3. Test and fuse {#build}
 
 ```sh title=Terminal

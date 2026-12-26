@@ -16,7 +16,7 @@ Cloth Config splits settings across Java annotations (`@Config`), reflection (`A
 | Schema-backed file codec | `content.encode_bcfg` / `content.decode_bcfg` | Clamps numeric ranges and falls back cleanly to `def_str` on missing or invalid entries. |
 | ModConfig.Type (CLIENT / COMMON / SERVER) | `content.CfgScope` (`.Client`, `.Common`, `.Server`) + `marrow.blood` `client_config` | `CfgScope` governs `BCFS` sync packets. `client_config: [...]` keeps player-owned `Save.cfg_get`/`cfg_set` keys in `config/<mod_id>.bcfg` across remote servers for locally installed mods (and blocks `MCS1` server overrides). |
 | Custom server sync packet | `content.encode_sync_packet` / `content.decode_sync_packet` (`BCFS`) | Magic `0x42434653` (`BCFS`). Serializes only `.Server` fields; the decoder refuses to overwrite `.Client`, `.Common`, or unknown keys. |
-| ConfigBuilder / Mod Menu | `kit_studio` (`drawer`, `checkbox`, `bevel_button`, `search_field`) or `kit_vanilla` + `marrow.Ui` | Pixel-native settings panels in the same UI stack as the rest of your mod. No extra Mod Menu shim. |
+| ConfigBuilder / Mod Menu | `kit_vanilla.config_screen` / `config_screen_ex` (or custom `kit_studio` / `kit_vanilla` + `marrow.Ui`) | Auto-builds a pixel-native settings screen from `content.CfgSchema` with draft Save/Cancel, Reset, scrolling, tooltips, i18n, keyboard nav, and locked `.Server` rows on remote servers. |
 | Host runtime lookup | `marrow.Save.cfg_get`, `marrow.Save.cfg_set`, `marrow.Save.cfg_flush` (SDK v3) | Read, store, and immediately flush string config values without `.Fs` (rate-limited to once per second per mod; returns `false` on failure or while rate-limited). On remote servers, server-pack mods use `.marrow/servers/<key>/config/<mod_id>.bcfg`, except `client_config` keys of locally installed mods, which stay in `config/<mod_id>.bcfg`. |
 | Live edit / reload | `POST /config` + `marrow dev` | `POST /config` queues up to `256` validated `{"key":"...","value":"..."}` updates live (auth-protected). `marrow dev` watches `*.blood`, rebuilds, and hot-reloads via `/act`. |
 
@@ -118,7 +118,7 @@ server.kiln_speed = 2
 
 ## 4. Settings panel and live updates {#cfg-ui}
 
-Render settings inside a `kit_studio.drawer` (matching Bloodstream's dark inspector drawer) or a `kit_vanilla.container_panel` (classic Minecraft stone). During development or automated tests, push live key/value overrides with `POST /config` and keep `marrow dev` running for automatic hot reload on every `.blood` save.
+Call `kit_vanilla.config_screen(mut state, schema, mut store)` to turn your `content.CfgSchema` straight into a scrollable, Minecraft-native settings screen (with `ConfigScreenAction` returning `.None`, `.Saved`, `.Closed`, or `.Extra(id)` for optional sub-screen rows; use `config_screen_literal` if your mod omits `.Assets`). For bespoke layouts, render controls directly inside a `kit_studio.drawer` or `kit_vanilla.container_panel`. During development or automated tests, push live key/value overrides with `POST /config` and keep `marrow dev` running for automatic hot reload on every `.blood` save.
 
 :::tabs
 ```java label="In Cloth Config you wrote"
@@ -135,25 +135,13 @@ Screen screen = builder.build();
 ```blood label="In Marrow you write"
 namespace ember
 
-/// Draws a docked dark settings drawer using kit_studio.
-pub fn draw_settings_drawer(
-    mut ctx: ui.UiContext,
-    screen_w: f32,
-    screen_h: f32,
-    mut show_hud: bool,
-) -> bool {
-    let th: kit_studio.StudioTheme = kit_studio.StudioTheme.dark()
-    let body: layout.Rect = kit_studio.drawer(
-        mut ctx, th, "ember.cfg", "Ember Settings",
-        screen_w, screen_h, 200.0f32, true, 24.0f32,
-    )
-    show_hud = kit_studio.checkbox(
-        mut ctx, th, "cfg.show_hud", show_hud,
-        body.x + 8.0f32, body.y + 8.0f32,
-    )
-    let save_r: layout.Rect = layout.rect(body.x + 8.0f32, body.y + 38.0f32, 84.0f32, 20.0f32)
-    let saved: bool = kit_studio.bevel_button(mut ctx, th, "cfg.save", "Save", save_r)
-    saved
+/// Draws a full settings screen directly from a `content.CfgSchema`.
+pub fn draw_settings_screen(
+    mut state: kit_vanilla.ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+) -> kit_vanilla.ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    kit_vanilla.config_screen(mut state, schema, mut store)
 }
 ```
 

@@ -10,6 +10,8 @@ Package {
         Dep { name: "theme", caps: [] },
         Dep { name: "layout", caps: [] },
         Dep { name: "text", caps: [] },
+        Dep { name: "bcfg", caps: [] },
+        Dep { name: "content", caps: [] },
         Dep { name: "manifest", caps: [] }
     ]
 }

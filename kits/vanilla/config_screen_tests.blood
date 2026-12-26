@@ -1,0 +1,1034 @@
+namespace kit_vanilla
+
+// Pure `marrow.SimHost` tests for `config_screen.blood`.
+// Covers every `CfgKind`, draft/Cancel/Escape rollback, Done/Save commit,
+// per-row Reset, Reset All, min/max clamping and invalid numeric input,
+// enum wrap-around, translation key resolution and fallback, tooltips
+// (including suppression while dragging), scrolling, keyboard navigation,
+// optional extra rows, remote-server locking, and empty/edge-case schemas.
+
+priv fn ctest_field(
+    key: str,
+    label: str,
+    comment: str,
+    scope: content.CfgScope,
+    kind: content.CfgKind,
+    min_i: i64,
+    max_i: i64,
+    min_f: f64,
+    max_f: f64,
+    def_str: str,
+    move choices: Vec<str>,
+) -> content.CfgField {
+    content.CfgField {
+        key: key.clone()
+        label: label.clone()
+        comment: comment.clone()
+        scope
+        kind
+        min_i
+        max_i
+        min_f
+        max_f
+        def_str: def_str.clone()
+        choices: move choices
+    }
+}
+
+priv fn ctest_sample_schema() -> content.CfgSchema {
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("show_hud", "Show HUD", "Toggle the overlay", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    sc.add(ctest_field("speed", "Speed", "Multiplier 1..10", content.CfgScope.Common, content.CfgKind.Int, 1i64, 10i64, 0.0f64, 0.0f64, "2", Vec.new<str>()))
+    sc.add(ctest_field("max_rf", "Max RF", "Energy cap", content.CfgScope.Client, content.CfgKind.Int, 10i64, 100_000i64, 0.0f64, 0.0f64, "5000", Vec.new<str>()))
+    sc.add(ctest_field("opacity", "Opacity", "HUD alpha", content.CfgScope.Client, content.CfgKind.Float, 0i64, 0i64, 0.0f64, 1.0f64, "0.125", Vec.new<str>()))
+    sc.add(ctest_field("scale_wide", "Wide Scale", "Wide float", content.CfgScope.Client, content.CfgKind.Float, 0i64, 0i64, -500.0f64, 500.0f64, "12.5", Vec.new<str>()))
+    sc.add(ctest_field("tag", "Tag", "Prefix label", content.CfgScope.Client, content.CfgKind.Str, 0i64, 0i64, 0.0f64, 0.0f64, "Ember", Vec.new<str>()))
+    sc.add(ctest_field("mode", "Mode", "Display mode", content.CfgScope.Client, content.CfgKind.Enum, 0i64, 0i64, 0.0f64, 0.0f64, "Stone", ["Stone", "Slate", "Obsidian"]))
+    sc
+}
+
+priv fn ctest_has_glyph(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, needle: str) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.glyphs.len() {
+            if st.glyphs[i].content == needle {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn ctest_node_bounds(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            if st.tree[i].id == id {
+                return .Some(st.tree[i].bounds)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn ctest_count_sprite(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, sprite_id: u32) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        let c: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.nine_slice_draws.len() {
+            if st.nine_slice_draws[i].sprite_id == sprite_id {
+                c += 1u64
+            }
+            i += 1u64
+        }
+        c
+    })
+}
+
+priv fn ctest_has_border_color(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, rgba: u32) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, _, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            if sty.rgba1 == rgba && sty.border_half_px == 2u8 && sty.radius_px == 0u8 {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn ctest_tooltip_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.tooltips.len()
+    })
+}
+
+priv fn ctest_assert_frame_clean(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        vtest_assert_sharp_surfaces(st)
+        assert st.current_layer == marrow.UiLayer.Base
+        assert st.clip_stack.len() == 0u64
+        assert st.layer_stack.len() == 0u64
+        true
+    })
+    assert ok
+}
+
+priv fn ctest_set_pointer(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f32, y: f32, buttons: u32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = x
+        st.pointer_y = y
+        st.mouse_buttons = buttons
+    })
+}
+
+priv fn ctest_set_viewport(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, w: i32, h: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = w
+        st.viewport_h = h
+        st.current_clip = marrow.rect(0.0f32, 0.0f32, if w > 0i32 { w.to_f32() } else { 0.0f32 }, if h > 0i32 { h.to_f32() } else { 0.0f32 })
+    })
+}
+
+priv fn ctest_set_input(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, val: str) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.input_values.insert(id.clone(), val.clone())
+    })
+}
+
+priv fn ctest_put_locale(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, val: str) {
+    let h: u64 = prim.id_hash_full(key)
+    let bytes: Vec<u8> = std.bytes.of_str(val)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.locale.insert(h, bytes.clone())
+    })
+}
+
+priv fn ctest_step(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    mut ui_st: ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+) -> ConfigScreenAction {
+    let act: ConfigScreenAction = provide { marrow.SimHost(s) } {
+        config_screen(mut ui_st, schema, mut store)
+    }
+    ctest_assert_frame_clean(s)
+    act
+}
+
+test "config_screen renders all CfgKind variants sharply across all three themes" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = ctest_sample_schema()
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let modes: [theme.ThemeMode; 3] = [theme.ThemeMode.Dark, theme.ThemeMode.Light, theme.ThemeMode.HighContrast]
+
+    let mi: u64 = 0u64
+    while mi < modes.len() {
+        marrow.sim_advance_frame(s)
+        let ui_st: ConfigScreenState = ConfigScreenState.new("ember.cfg", "Ember Settings")
+        ui_st.set_theme(VanillaTheme.from_mode(modes[mi]))
+        let act: ConfigScreenAction = ctest_step(s, mut ui_st, sc, mut store)
+        assert act == ConfigScreenAction.None
+        assert ui_st.is_open()
+        // Idle 0.125 float slider default must NOT be snapped into a dirty edit.
+        assert !ui_st.is_dirty(sc, store)
+        assert ui_st.draft_value(3u64) == .Some("0.125")
+        assert !ui_st.has_invalid()
+
+        let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            assert vtest_has_node(st, "ember.cfg.panel", marrow.UiRole.Panel)
+            assert vtest_has_node(st, "ember.cfg.well", marrow.UiRole.Panel)
+            assert vtest_has_node(st, "ember.cfg.field.show_hud", marrow.UiRole.Toggle)
+            assert vtest_has_node(st, "ember.cfg.field.speed", marrow.UiRole.Slider)
+            assert vtest_has_node(st, "ember.cfg.field.max_rf", marrow.UiRole.Input)
+            assert vtest_has_node(st, "ember.cfg.field.opacity", marrow.UiRole.Slider)
+            assert vtest_has_node(st, "ember.cfg.field.scale_wide", marrow.UiRole.Input)
+            assert vtest_has_node(st, "ember.cfg.field.tag", marrow.UiRole.Input)
+            assert vtest_has_node(st, "ember.cfg.field.mode", marrow.UiRole.Button)
+            assert vtest_has_node(st, "ember.cfg.reset_all", marrow.UiRole.Button)
+            assert vtest_has_node(st, "ember.cfg.cancel", marrow.UiRole.Button)
+            assert vtest_has_node(st, "ember.cfg.done", marrow.UiRole.Button)
+            // 7 rows * 24 = 168px fits inside 300px panel well without a scrollbar.
+            assert !vtest_has_node(st, "ember.cfg.scroll.thumb", marrow.UiRole.Slider)
+            assert st.exclusions.len() == 1u64
+            true
+        })
+        assert ok
+        // All 7 per-row Reset buttons + Reset All are disabled at default.
+        assert ctest_count_sprite(s, theme.SPR_BTN_DISABLED) == 8u64
+        assert ctest_has_glyph(s, "Ember Settings")
+        assert ctest_has_glyph(s, "ON")
+        assert ctest_has_glyph(s, "Stone")
+        mi += 1u64
+    }
+    assert mi == 3u64
+}
+
+test "config_screen draft edits roll back on Cancel and Escape and commit on Done" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = ctest_sample_schema()
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("cfg", "Settings")
+    ui_st.set_max_str_bytes(8u32)
+
+    // Edit every field kind in the draft.
+    marrow.sim_click(s, "cfg.field.show_hud")
+    marrow.sim_set_slider(s, "cfg.field.speed", 7.0f32)
+    ctest_set_input(s, "cfg.field.max_rf", "25000")
+    marrow.sim_set_slider(s, "cfg.field.opacity", 0.75f32)
+    ctest_set_input(s, "cfg.field.scale_wide", "-42.25")
+    ctest_set_input(s, "cfg.field.tag", "LongPrefixName")
+    marrow.sim_click(s, "cfg.field.mode")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+
+    // Draft changed, store untouched!
+    assert ui_st.is_dirty(sc, store)
+    assert ui_st.draft_value(0u64) == .Some("false")
+    assert ui_st.draft_value(1u64) == .Some("7")
+    assert ui_st.draft_value(2u64) == .Some("25000")
+    assert ui_st.draft_value(3u64) == .Some("0.75")
+    assert ui_st.draft_value(4u64) == .Some("-42.25")
+    assert ui_st.draft_value(5u64) == .Some("LongPref")
+    assert ui_st.draft_value(6u64) == .Some("Slate")
+    assert store.get_bool(sc, "show_hud") == .Some(true)
+    assert store.get_int(sc, "speed") == .Some(2i64)
+    assert store.get_int(sc, "max_rf") == .Some(5000i64)
+    assert store.get_str(sc, "opacity") == .Some("0.125")
+    assert store.get_str(sc, "tag") == .Some("Ember")
+    assert store.get_str(sc, "mode") == .Some("Stone")
+
+    // Cancel discards draft and closes.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "cfg.cancel")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Closed
+    assert !ui_st.is_open()
+    assert store.get_bool(sc, "show_hud") == .Some(true)
+    assert store.get_int(sc, "speed") == .Some(2i64)
+
+    // Reopen snapshots fresh store, edit, then Escape discards.
+    marrow.sim_advance_frame(s)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert !ui_st.is_dirty(sc, store)
+    assert ui_st.draft_value(0u64) == .Some("true")
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "cfg.field.show_hud")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.is_dirty(sc, store)
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Closed
+    assert !ui_st.is_open()
+    assert store.get_bool(sc, "show_hud") == .Some(true)
+
+    // Reopen, edit every kind, and click Done -> commits to store.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "cfg.field.show_hud")
+    marrow.sim_set_slider(s, "cfg.field.speed", 9.0f32)
+    ctest_set_input(s, "cfg.field.max_rf", "42000")
+    marrow.sim_set_slider(s, "cfg.field.opacity", 0.5f32)
+    ctest_set_input(s, "cfg.field.scale_wide", "123.5")
+    ctest_set_input(s, "cfg.field.tag", "Forge")
+    marrow.sim_click(s, "cfg.field.mode")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "cfg.done")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Saved
+    assert !ui_st.is_open()
+    assert store.get_bool(sc, "show_hud") == .Some(false)
+    assert store.get_int(sc, "speed") == .Some(9i64)
+    assert store.get_int(sc, "max_rf") == .Some(42000i64)
+    assert store.get_str(sc, "opacity") == .Some("0.5")
+    assert store.get_str(sc, "scale_wide") == .Some("123.5")
+    assert store.get_str(sc, "tag") == .Some("Forge")
+    assert store.get_str(sc, "mode") == .Some("Slate")
+}
+
+test "config_screen per-row Reset and Reset All respect defaults and draft rollback" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = ctest_sample_schema()
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    assert store.set_str(sc, "show_hud", "false")
+    assert store.set_str(sc, "speed", "8")
+    assert store.set_str(sc, "tag", "Custom")
+
+    let ui_st: ConfigScreenState = ConfigScreenState.new("r", "Reset Test")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    // 4 of 7 rows are at default (disabled); 3 rows + Reset All are enabled.
+    assert ctest_count_sprite(s, theme.SPR_BTN_DISABLED) == 4u64
+
+    // Per-row Reset on `speed` only resets `speed` in the draft.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "r.reset.speed")
+    marrow.sim_click(s, "r.reset.mode") // already at default -> no-op
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(1u64) == .Some("2")
+    assert ui_st.draft_value(0u64) == .Some("false")
+    assert ui_st.draft_value(5u64) == .Some("Custom")
+    assert store.get_int(sc, "speed") == .Some(8i64)
+
+    // Reset All resets all remaining fields in draft, NOT in store yet.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "r.reset_all")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("true")
+    assert ui_st.draft_value(1u64) == .Some("2")
+    assert ui_st.draft_value(5u64) == .Some("Ember")
+    assert store.get_bool(sc, "show_hud") == .Some(false)
+    assert store.get_str(sc, "tag") == .Some("Custom")
+
+    // Next frame: all 7 Reset buttons + Reset All are disabled.
+    marrow.sim_advance_frame(s)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_count_sprite(s, theme.SPR_BTN_DISABLED) == 8u64
+
+    // Cancel rolls back Reset All!
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "r.cancel")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Closed
+    assert store.get_bool(sc, "show_hud") == .Some(false)
+    assert store.get_int(sc, "speed") == .Some(8i64)
+    assert store.get_str(sc, "tag") == .Some("Custom")
+
+    // Reset All + Done persists defaults.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "r.reset_all")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "r.done")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Saved
+    assert store.get_bool(sc, "show_hud") == .Some(true)
+    assert store.get_int(sc, "speed") == .Some(2i64)
+    assert store.get_str(sc, "tag") == .Some("Ember")
+}
+
+test "config_screen clamps numeric bounds and flags invalid numeric input safely" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let inf: f64 = 1.0f64 / 0.0f64
+    let nan: f64 = 0.0f64 / 0.0f64
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    // Reversed int slider bounds (20..10)
+    sc.add(ctest_field("rev_i", "Rev I", "", content.CfgScope.Client, content.CfgKind.Int, 20i64, 10i64, 0.0f64, 0.0f64, "15", Vec.new<str>()))
+    // Wide int edit box (10..50000)
+    sc.add(ctest_field("wide_i", "Wide I", "", content.CfgScope.Client, content.CfgKind.Int, 10i64, 50_000i64, 0.0f64, 0.0f64, "100", Vec.new<str>()))
+    // Full i64 range (must not overflow span math!)
+    sc.add(ctest_field("full_i", "Full I", "", content.CfgScope.Client, content.CfgKind.Int, std.i64.MIN, std.i64.MAX, 0.0f64, 0.0f64, "0", Vec.new<str>()))
+    // Unbounded float (-inf..+inf)
+    sc.add(ctest_field("unb_f", "Unb F", "", content.CfgScope.Client, content.CfgKind.Float, 0i64, 0i64, -inf, inf, "1.5", Vec.new<str>()))
+    // Wide bounded float
+    sc.add(ctest_field("wide_f", "Wide F", "", content.CfgScope.Client, content.CfgKind.Float, 0i64, 0i64, 0.0f64, 1000.0f64, "50.0", Vec.new<str>()))
+    // NaN-bounded float edge case
+    sc.add(ctest_field("nan_f", "NaN F", "", content.CfgScope.Client, content.CfgKind.Float, 0i64, 0i64, nan, 1.0f64, "0.0", Vec.new<str>()))
+
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("n", "Numbers")
+    let danger: u32 = ui_st.theme.tokens.danger
+
+    // Mid-edit focused typing "5" when min=10 is NOT clamped until submit/blur.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.focused_id = "n.field.wide_i"
+    })
+    ctest_set_input(s, "n.field.wide_i", "5")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(1u64) == .Some("5")
+
+    // Submitting clamps "5" up to min_i = 10.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let _ = st.submitted_inputs.insert("n.field.wide_i")
+    })
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(1u64) == .Some("10")
+
+    // Unfocused high/low values clamp immediately; slider clamps reversed bounds.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_slider(s, "n.field.rev_i", 99.0f32)
+    ctest_set_input(s, "n.field.wide_i", "999999")
+    ctest_set_input(s, "n.field.full_i", "99999999999999999999999999") // i64 overflow -> invalid
+    ctest_set_input(s, "n.field.unb_f", "NaN") // invalid
+    ctest_set_input(s, "n.field.wide_f", "2500.5") // clamped to 1000.0
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("20")
+    assert ui_st.draft_value(1u64) == .Some("50000")
+    assert ui_st.draft_value(4u64) == .Some("1000.0")
+    assert ui_st.has_invalid()
+    assert ctest_has_border_color(s, danger)
+
+    // Hovering invalid field shows range hint in tooltip.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "n.field.unb_f")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 1u64
+    assert ctest_has_glyph(s, "Invalid number")
+    marrow.sim_set_hovered(s, "")
+
+    // Done commits valid clamped fields and preserves prior store values for invalid fields.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "n.done")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Saved
+    assert store.get_int(sc, "rev_i") == .Some(20i64)
+    assert store.get_int(sc, "wide_i") == .Some(50_000i64)
+    assert store.get_int(sc, "full_i") == .Some(0i64)
+    assert store.get_str(sc, "unb_f") == .Some("1.5")
+    assert store.get_str(sc, "wide_f") == .Some("1000.0")
+
+    // Reopen, enter invalid text on wide_i, then Reset clears invalid flag.
+    marrow.sim_advance_frame(s)
+    ctest_set_input(s, "n.field.wide_i", "abc")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(1u64) == .Some("abc")
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "n.reset.wide_i")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(1u64) == .Some("100")
+}
+
+test "config_screen enum wraps forward, backward on Shift+click and right-click, and handles empty choices" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("tier", "Tier", "", content.CfgScope.Client, content.CfgKind.Enum, 0i64, 0i64, 0.0f64, 0.0f64, "A", ["A", "B", "C"]))
+    sc.add(ctest_field("empty_e", "Empty", "", content.CfgScope.Client, content.CfgKind.Enum, 0i64, 0i64, 0.0f64, 0.0f64, "", Vec.new<str>()))
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("e", "Enums")
+
+    // Forward: A -> B -> C -> A.
+    let expected: [str; 3] = ["B", "C", "A"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "e.field.tier")
+        marrow.sim_click(s, "e.field.empty_e") // must not trap
+        assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+        assert ui_st.draft_value(0u64) == .Some(expected[i].clone())
+        i += 1u64
+    }
+
+    // Shift+click wraps backward: A -> C.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = marrow.MOD_SHIFT
+    })
+    marrow.sim_click(s, "e.field.tier")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("C")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = 0u8
+    })
+
+    // Right-click steps backward: C -> B.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let _ = st.right_clicks.insert("e.field.tier")
+    })
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("B")
+    assert ctest_has_glyph(s, "-")
+}
+
+test "config_screen resolves translation keys with fallback and supports literal mode" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("hud", "cfg.demo.hud", "cfg.demo.hud.tip", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    sc.add(ctest_field("plain", "Literal Label", "cfg.demo.missing_tip", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "false", Vec.new<str>()))
+    sc.add(ctest_field("raw.key", "", "", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "false", Vec.new<str>()))
+    sc.add(ctest_field("style", "cfg.demo.bad_utf8", "cfg.demo.long_tip", content.CfgScope.Client, content.CfgKind.Enum, 0i64, 0i64, 0.0f64, 0.0f64, "opt.a", ["opt.a", "opt.b"]))
+
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    let k: u64 = 0u64
+    while k < 280u64 {
+        long_b.push_byte('L')
+        k += 1u64
+    }
+    let long_str: str = finish_utf8(long_b)
+
+    ctest_put_locale(s, "cfg.demo.title", "Demo Options")
+    ctest_put_locale(s, "cfg.demo.hud", "Mostrar HUD")
+    ctest_put_locale(s, "cfg.demo.hud.tip", "Mostra o painel")
+    ctest_put_locale(s, "cfg.demo.long_tip", long_str)
+    ctest_put_locale(s, "opt.a", "Pedra")
+    ctest_put_locale(s, "opt.b", "Ardosia")
+    ctest_put_locale(s, "options.on", "SIM")
+    ctest_put_locale(s, "gui.done", "Concluido")
+    // Invalid UTF-8 entry must fall back to the key literal.
+    let bad_h: u64 = prim.id_hash_full("cfg.demo.bad_utf8")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.locale.insert(bad_h, [0xFFu8, 0xFEu8])
+    })
+
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("i18n", "cfg.demo.title")
+    marrow.sim_set_hovered(s, "i18n.field.hud")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+
+    assert ctest_has_glyph(s, "Demo Options")
+    assert ctest_has_glyph(s, "Mostrar HUD")
+    assert ctest_has_glyph(s, "Mostra o painel")
+    assert ctest_has_glyph(s, "Literal Label")
+    assert ctest_has_glyph(s, "raw.key")
+    assert ctest_has_glyph(s, "cfg.demo.bad_utf8")
+    assert ctest_has_glyph(s, "Pedra")
+    assert ctest_has_glyph(s, "SIM")
+    assert ctest_has_glyph(s, "Concluido")
+
+    // Long (>256 B) localized tooltip hits the sized retry path cleanly.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "i18n.field.style")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_has_glyph(s, long_str)
+
+    // Cycling localized enum stores the canonical key ("opt.b"), not "Ardosia".
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "")
+    marrow.sim_click(s, "i18n.field.style")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_has_glyph(s, "Ardosia")
+    assert ui_st.draft_value(3u64) == .Some("opt.b")
+
+    // config_screen_literal skips Assets.localize completely.
+    marrow.sim_advance_frame(s)
+    let lit_act: ConfigScreenAction = provide { marrow.SimHost(s) } {
+        config_screen_literal(mut ui_st, sc, mut store)
+    }
+    assert lit_act == ConfigScreenAction.None
+    ctest_assert_frame_clean(s)
+    assert ctest_has_glyph(s, "cfg.demo.title")
+    assert ctest_has_glyph(s, "cfg.demo.hud")
+    assert !ctest_has_glyph(s, "Mostrar HUD")
+    assert ctest_has_glyph(s, "Done")
+}
+
+test "config_screen shows tooltip on hover and focus and hides it while dragging" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("a", "Alpha", "First tip", content.CfgScope.Client, content.CfgKind.Int, 0i64, 10i64, 0.0f64, 0.0f64, "5", Vec.new<str>()))
+    sc.add(ctest_field("b", "Beta", "", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    sc.add(ctest_field("c", "Gamma", "Third tip", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "false", Vec.new<str>()))
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("tip", "Tips")
+
+    // No hover, no focus -> no tooltip.
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 0u64
+
+    // Keyboard focus on row 0 shows its tooltip.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_DOWN)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 1u64
+    assert ctest_has_glyph(s, "First tip")
+
+    // Hovering row 2 beats keyboard focus on row 0.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "tip.field.c")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 1u64
+    assert ctest_has_glyph(s, "Third tip")
+    assert !ctest_has_glyph(s, "First tip")
+
+    // Hovering row 1 (empty comment) shows no tooltip.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "tip.field.b")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 0u64
+
+    // Holding primary button over slider (dragging) suppresses tooltip.
+    let .Some(slider_r) = ctest_node_bounds(s, "tip.field.a") else {
+        assert false
+        return
+    }
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "")
+    ctest_set_pointer(s, slider_r.x + 4.0f32, slider_r.y + 4.0f32, 1u32)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 0u64
+
+    // Releasing mouse while still hovering restores tooltip.
+    marrow.sim_advance_frame(s)
+    ctest_set_pointer(s, slider_r.x + 4.0f32, slider_r.y + 4.0f32, 0u32)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_tooltip_count(s) == 1u64
+    assert ctest_has_glyph(s, "First tip")
+}
+
+test "config_screen scrolls via wheel, scrollbar drag, and keyboard focus and resets on close" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 427i32, 240i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let key: str = format_indexed_id("opt_", i)
+        let lbl: str = format_indexed_id("Option ", i)
+        sc.add(ctest_field(key, lbl, "Tip", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "false", Vec.new<str>()))
+        i += 1u64
+    }
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("scr", "Scroll")
+
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.scroll_offset() == 0.0f32
+    let .Some(well_r) = ctest_node_bounds(s, "scr.well") else {
+        assert false
+        return
+    }
+    let .Some(thumb_r) = ctest_node_bounds(s, "scr.scroll.thumb") else {
+        assert false
+        return
+    }
+    // Row 15 is culled off-screen initially.
+    assert ctest_node_bounds(s, "scr.field.opt_15").is_none()
+
+    // Mouse wheel down over well scrolls by 2 * CONFIG_ROW_HEIGHT.
+    marrow.sim_advance_frame(s)
+    ctest_set_pointer(s, well_r.x + 10.0f32, well_r.y + 10.0f32, 0u32)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.scroll = -2.0f32
+    })
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.scroll_offset() == 48.0f32
+
+    // Pressing Up from unfocused jumps to row 15 and scrolls it into view.
+    marrow.sim_advance_frame(s)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+    marrow.sim_tap_key(s, marrow.KEY_UP)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 15i32
+    assert ui_st.scroll_offset() > 100.0f32
+    assert ctest_node_bounds(s, "scr.field.opt_15").is_some()
+    assert ctest_node_bounds(s, "scr.field.opt_0").is_none()
+
+    // Dragging the scrollbar suppresses the focused-row tooltip and moves scroll_y.
+    marrow.sim_advance_frame(s)
+    ctest_set_pointer(s, thumb_r.x + 2.0f32, thumb_r.y + 2.0f32, 1u32)
+    marrow.sim_set_slider(s, "scr.scroll.thumb", 24.0f32)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.scroll_offset() == 24.0f32
+    assert ctest_tooltip_count(s) == 0u64
+
+    // Cancel resets scroll offset to 0 on reopen.
+    marrow.sim_advance_frame(s)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+    marrow.sim_click(s, "scr.cancel")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Closed
+    marrow.sim_advance_frame(s)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.scroll_offset() == 0.0f32
+}
+
+test "config_screen keyboard navigation respects Tab, arrows, sliders, and active text fields" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("flag", "Flag", "", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "false", Vec.new<str>()))
+    sc.add(ctest_field("name", "Name", "", content.CfgScope.Client, content.CfgKind.Str, 0i64, 0i64, 0.0f64, 0.0f64, "hi", Vec.new<str>()))
+    sc.add(ctest_field("num", "Num", "", content.CfgScope.Client, content.CfgKind.Int, 0i64, 50i64, 0.0f64, 0.0f64, "10", Vec.new<str>()))
+    sc.add(ctest_field("big", "Big", "", content.CfgScope.Client, content.CfgKind.Int, 0i64, 10_000i64, 0.0f64, 0.0f64, "50", Vec.new<str>()))
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("kb", "Keys")
+
+    // Ctrl+Tab is ignored.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = marrow.MOD_CTRL
+    })
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == -1i32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = 0u8
+    })
+
+    // Down walks 0 -> 1 (Str, not trapped!) -> 2 (Int slider).
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_DOWN)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 0i32
+
+    // Space toggles focused Bool row.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_SPACE)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("true")
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_DOWN)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 1i32
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_DOWN)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 2i32
+
+    // Right (+1) and Shift+Right (+10) nudge Int slider.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_RIGHT)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(2u64) == .Some("11")
+
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = marrow.MOD_SHIFT
+    })
+    marrow.sim_tap_key(s, marrow.KEY_RIGHT)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(2u64) == .Some("21")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = 0u8
+    })
+
+    // Tab advances 2 -> 3 (big) -> 4 (Reset All, enabled because dirty).
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 3i32
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 4i32
+
+    // Enter on Reset All resets draft and moves focus to Done (6) WITHOUT saving/closing on the same frame!
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_ENTER)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("false")
+    assert ui_st.draft_value(2u64) == .Some("10")
+    assert ui_st.focused_slot() == 6i32
+
+    // Shift+Tab from Done (6) -> Cancel (5) -> skips disabled Reset All (4) -> 3 (big).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = marrow.MOD_SHIFT
+    })
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 5i32
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 3i32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.key_mods = 0u8
+    })
+
+    // Enter on text-edit row 3 focuses the edit box on the following frame.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_ENTER)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    marrow.sim_advance_frame(s)
+    ctest_set_input(s, "kb.field.big", "99999")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    // Still focused -> not clamped yet, and Up/Down do NOT steal focus!
+    assert ui_st.draft_value(3u64) == .Some("99999")
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_UP)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 3i32
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_DOWN)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 3i32
+
+    // First Escape blurs the text box (and clamps 99999 -> 10000) WITHOUT closing the screen.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.is_open()
+    assert ui_st.draft_value(3u64) == .Some("10000")
+
+    // Second Escape closes the screen and discards edits.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Closed
+    assert store.get_int(sc, "big") == .Some(50i64)
+
+    // Tab exits an actively focused text box cleanly and wraps from Done back to row 0.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "kb.field.name")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 1i32
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 2i32
+    // Verify Left nudges Int slider down now that text focus was released.
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_LEFT)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(2u64) == .Some("9")
+}
+
+test "config_screen extra rows return Extra(id) and preserve unsaved draft" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("hud", "HUD", "", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("ex", "Extras")
+    ui_st.add_extra_row_with_comment("hud_pos", "HUD Position", "Drag the counter")
+
+    let per_frame: [ConfigExtraRow; 1] = [
+        ConfigExtraRow {
+            id: "effects"
+            label: "Tracked Effects"
+            comment: "Pick potions"
+            button_label: "Edit..."
+        },
+    ]
+    let bounds: marrow.Rect = marrow.rect(20.0f32, 20.0f32, 300.0f32, 200.0f32)
+    let th: VanillaTheme = VanillaTheme.light()
+
+    marrow.sim_click(s, "ex.field.hud")
+    marrow.sim_set_hovered(s, "ex.extra.hud_pos")
+    let a0: ConfigScreenAction = provide { marrow.SimHost(s) } {
+        config_screen_ex(mut ui_st, sc, mut store, th, bounds, per_frame)
+    }
+    ctest_assert_frame_clean(s)
+    assert a0 == ConfigScreenAction.None
+    assert ctest_has_glyph(s, "HUD Position")
+    assert ctest_has_glyph(s, "Open...")
+    assert ctest_has_glyph(s, "Edit...")
+    assert ctest_has_glyph(s, "Drag the counter")
+    let .Some(panel_r) = ctest_node_bounds(s, "ex.panel") else {
+        assert false
+        return
+    }
+    assert panel_r.x == bounds.x && panel_r.y == bounds.y && panel_r.w == bounds.w && panel_r.h == bounds.h
+
+    // Click state-registered extra row -> Extra("hud_pos"), draft stays open and dirty.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "")
+    marrow.sim_click(s, "ex.extra.hud_pos")
+    let a1: ConfigScreenAction = provide { marrow.SimHost(s) } {
+        config_screen_ex(mut ui_st, sc, mut store, th, bounds, per_frame)
+    }
+    assert a1 == ConfigScreenAction.Extra("hud_pos")
+    assert ui_st.is_open()
+    assert ui_st.draft_value(0u64) == .Some("false")
+    assert store.get_bool(sc, "hud") == .Some(true)
+
+    // Click per-frame extra row -> Extra("effects").
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "ex.extra.effects")
+    let a2: ConfigScreenAction = provide { marrow.SimHost(s) } {
+        config_screen_ex(mut ui_st, sc, mut store, th, bounds, per_frame)
+    }
+    assert a2 == ConfigScreenAction.Extra("effects")
+    assert ui_st.is_open()
+
+    // Exercise add_extra_row, clear_extra_rows, set_title, and set_server_locked helpers.
+    ui_st.clear_extra_rows()
+    ui_st.add_extra_row("about", "About")
+    ui_st.set_title("Renamed")
+    ui_st.set_server_locked(true)
+    assert ui_st.lock_server_fields
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "ex.extra.about")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Extra("about")
+    assert ctest_has_glyph(s, "Renamed")
+    assert !ctest_has_glyph(s, "HUD Position")
+}
+
+test "config_screen locks CfgScope.Server fields on a remote server" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_viewport(s, 640i32, 360i32)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let sc: content.CfgSchema = content.CfgSchema.new()
+    sc.add(ctest_field("cli_b", "Client Bool", "", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    sc.add(ctest_field("srv_b", "Server Bool", "Server rule", content.CfgScope.Server, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    sc.add(ctest_field("srv_i", "Server Int", "", content.CfgScope.Server, content.CfgKind.Int, 1i64, 10i64, 0.0f64, 0.0f64, "2", Vec.new<str>()))
+    sc.add(ctest_field("srv_s", "Server Str", "", content.CfgScope.Server, content.CfgKind.Str, 0i64, 0i64, 0.0f64, 0.0f64, "def", Vec.new<str>()))
+    sc.add(ctest_field("srv_e", "Server Enum", "", content.CfgScope.Server, content.CfgKind.Enum, 0i64, 0i64, 0.0f64, 0.0f64, "A", ["A", "B"]))
+    sc.add(ctest_field("com_b", "Common Bool", "", content.CfgScope.Common, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "false", Vec.new<str>()))
+
+    let store: content.CfgStore = content.CfgStore.from_schema(sc)
+    assert store.set_str(sc, "srv_b", "false")
+    assert store.set_str(sc, "srv_i", "7")
+    assert store.set_str(sc, "srv_s", "synced")
+    assert store.set_str(sc, "srv_e", "B")
+
+    marrow.sim_set_server_address(s, "play.example.com")
+    let ui_st: ConfigScreenState = ConfigScreenState.new("srv", "Remote")
+
+    // Attempt to mutate all fields + reset locked server field.
+    marrow.sim_click(s, "srv.field.cli_b")
+    marrow.sim_click(s, "srv.field.srv_b")
+    marrow.sim_set_slider(s, "srv.field.srv_i", 3.0f32)
+    ctest_set_input(s, "srv.field.srv_s", "hacked")
+    marrow.sim_click(s, "srv.field.srv_e")
+    marrow.sim_click(s, "srv.reset.srv_i")
+    marrow.sim_click(s, "srv.field.com_b")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+
+    assert ui_st.draft_value(0u64) == .Some("false")
+    assert ui_st.draft_value(1u64) == .Some("false")
+    assert ui_st.draft_value(2u64) == .Some("7")
+    assert ui_st.draft_value(3u64) == .Some("synced")
+    assert ui_st.draft_value(4u64) == .Some("B")
+    assert ui_st.draft_value(5u64) == .Some("true")
+
+    // Hovering a locked row explains why it is locked.
+    let .Some(srv_r) = ctest_node_bounds(s, "srv.field.srv_i") else {
+        assert false
+        return
+    }
+    marrow.sim_advance_frame(s)
+    ctest_set_pointer(s, srv_r.x + 2.0f32, srv_r.y + 2.0f32, 0u32)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ctest_has_glyph(s, "Locked on remote server")
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    // Reset All resets cli_b and com_b, leaving all srv_* untouched.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "srv.reset_all")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.draft_value(0u64) == .Some("true")
+    assert ui_st.draft_value(5u64) == .Some("false")
+    assert ui_st.draft_value(2u64) == .Some("7")
+
+    // Tab skips locked server rows (0 -> 5).
+    ui_st.open(sc, store)
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 0i32
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 5i32
+
+    // Even if server syncs a new value while open, Done does not overwrite locked server fields.
+    assert store.set_str(sc, "srv_i", "9")
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "srv.field.cli_b")
+    marrow.sim_click(s, "srv.done")
+    assert ctest_step(s, mut ui_st, sc, mut store) == ConfigScreenAction.Saved
+    assert store.get_bool(sc, "cli_b") == .Some(false)
+    assert store.get_int(sc, "srv_i") == .Some(9i64)
+}
+
+test "config_screen handles empty schema, zero viewport, empty id, and schema change" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    ctest_set_pointer(s, -10.0f32, -10.0f32, 0u32)
+
+    let empty_sc: content.CfgSchema = content.CfgSchema.new()
+    let empty_store: content.CfgStore = content.CfgStore.from_schema(empty_sc)
+    let ui_st: ConfigScreenState = ConfigScreenState.new("", "Empty")
+
+    // Zero viewport is a safe no-op.
+    ctest_set_viewport(s, 0i32, 0i32)
+    assert ctest_step(s, mut ui_st, empty_sc, mut empty_store) == ConfigScreenAction.None
+
+    // Normal viewport with empty schema shows "No settings" and supports Tab -> Cancel -> Done.
+    ctest_set_viewport(s, 427i32, 240i32)
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_DOWN) // no rows -> stays -1
+    assert ctest_step(s, mut ui_st, empty_sc, mut empty_store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == -1i32
+    assert ctest_has_glyph(s, "No settings")
+    assert ctest_node_bounds(s, "cfg.panel").is_some()
+    assert ctest_count_sprite(s, theme.SPR_BTN_DISABLED) == 1u64 // Reset All
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_tap_key(s, marrow.KEY_TAB)
+    assert ctest_step(s, mut ui_st, empty_sc, mut empty_store) == ConfigScreenAction.None
+    assert ui_st.focused_slot() == 1i32 // Cancel (skips disabled Reset All = 0)
+
+    // Schema swap + under-sized store auto-re-snapshots cleanly and commits on Done.
+    let sc2: content.CfgSchema = content.CfgSchema.new()
+    sc2.add(ctest_field("x", "X", "", content.CfgScope.Client, content.CfgKind.Bool, 0i64, 0i64, 0.0f64, 0.0f64, "true", Vec.new<str>()))
+    let short_store: content.CfgStore = content.CfgStore { values: Vec.new<str>() }
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "cfg.done")
+    assert ctest_step(s, mut ui_st, sc2, mut short_store) == ConfigScreenAction.Saved
+    assert short_store.get_bool(sc2, "x") == .Some(true)
+}
