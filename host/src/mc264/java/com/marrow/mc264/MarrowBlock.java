@@ -1992,13 +1992,35 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (this.stuckSpeed != null && entity != null) {
             entity.makeStuckInBlock(state, this.stuckSpeed);
         }
-        if (runtime != null && entity != null && this.extras.hasFlag(McntDefs.MBLX_ENTITY_INSIDE_EVENT)
+        fireEntityInside(
+            this.runtime, this.defId, this.blockHash,
+            this.extras.hasFlag(McntDefs.MBLX_ENTITY_INSIDE_EVENT),
+            state, level, pos, entity
+        );
+    }
+
+    /**
+     * Dispatches {@link HostCallCodec#BEV_ENTITY_INSIDE} on the server when {@code enabled}
+     * ({@link McntDefs#MBLX_ENTITY_INSIDE_EVENT}) is set and an extended-hook mod is active.
+     * Shared by {@link MarrowBlock} and all {@link MarrowBlockBases} subclasses.
+     */
+    static void fireEntityInside(
+        HostCoreRuntime runtime,
+        int defId,
+        long blockHash,
+        boolean enabled,
+        BlockState state,
+        Level level,
+        BlockPos pos,
+        Entity entity
+    ) {
+        if (enabled && runtime != null && entity != null
             && level instanceof ServerLevel sl && runtime.hasActiveExtHooks()) {
             runtime.invokeBlockEvent(
                 HostCallCodec.BEV_ENTITY_INSIDE, 255, 0, 0, Mc264CraftBlockOps.entityFlags(entity),
                 Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
                 pos.getX(), pos.getY(), pos.getZ(),
-                this.defId, Block.getId(state), this.blockHash,
+                defId, Block.getId(state), blockHash,
                 Mc264Adapter.liveEntityId(entity.getId()), 0L, 0, 0
             );
         }

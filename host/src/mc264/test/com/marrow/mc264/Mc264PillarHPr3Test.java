@@ -9,20 +9,38 @@ import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.VirtualPackV2;
 import com.marrow.hostcore.Xxh64;
+import java.io.InputStream;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.attribute.NestMembersAttribute;
+import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.reflect.AccessFlag;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.LongToIntFunction;
+import java.util.function.Predicate;
 import java.util.zip.CRC32;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.resources.language.ClientLanguage;
@@ -84,6 +102,7 @@ public final class Mc264PillarHPr3Test {
     public static void main(String[] args) throws Exception {
         testConstants();
         testFluidAndMflxParse();
+        testBlockBasesEntityInsideBytecode();
 
         ClassLoader cl = Mc264PillarHPr3Test.class.getClassLoader();
         boolean hasRuntime = true;
@@ -97,6 +116,7 @@ public final class Mc264PillarHPr3Test {
             testBlockExtrasDescKeyAndClientLanguage();
             testBlockExtrasOffsetTypeDynamicShape();
             testBlockExtrasSkylightDampenWhenActive();
+            EntityInsideRuntime.run();
             check(!net.minecraft.world.entity.LivingEntity.class.isAssignableFrom(MarrowPlainEntity.class),
                 "MarrowPlainEntity must not extend LivingEntity");
             System.out.println("[Mc264PillarHPr3Test] PASS (" + checks + " checks, including bootstrap)");
@@ -796,6 +816,475 @@ public final class Mc264PillarHPr3Test {
                 true, 0, "int_opaque opaque=1");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    private static final String ENTITY_INSIDE_DESC =
+        "(Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/world/level/Level;"
+            + "Lnet/minecraft/core/BlockPos;"
+            + "Lnet/minecraft/world/entity/Entity;"
+            + "Lnet/minecraft/world/entity/InsideBlockEffectApplier;Z)V";
+
+    private static ClassModel parseClassResource(ClassLoader cl, String internalName) throws Exception {
+        try (InputStream in = cl.getResourceAsStream(internalName + ".class")) {
+            check(in != null, "class resource present: " + internalName);
+            return ClassFile.of().parse(in.readAllBytes());
+        }
+    }
+
+    private static MethodModel findMethod(ClassModel cm, String name, String desc) {
+        for (MethodModel mm : cm.methods()) {
+            if (mm.methodName().equalsString(name) && (desc == null || mm.methodType().equalsString(desc))) {
+                return mm;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Compile-classpath regression test for #1067: every concrete {@link MarrowBlockBases} block
+     * subclass must implement {@code EntityInsideTarget} and override 26.4.1's
+     * {@code BlockBehaviour.entityInside}, calling {@code super.entityInside} before the shared
+     * {@code MarrowBlock.fireEntityInside} helper.
+     */
+    private static void testBlockBasesEntityInsideBytecode() throws Exception {
+        ClassLoader cl = Mc264PillarHPr3Test.class.getClassLoader();
+        ClassModel bb = parseClassResource(cl, "net/minecraft/world/level/block/state/BlockBehaviour");
+        check(findMethod(bb, "entityInside", ENTITY_INSIDE_DESC) != null,
+            "26.4.1 BlockBehaviour.entityInside matches expected descriptor");
+
+        String targetIface = "com/marrow/mc264/MarrowBlockBases$EntityInsideTarget";
+        Set<String> refIfaces = Set.of(
+            "com/marrow/mc264/MarrowBlockBases$MarrowBlockRef",
+            "com/marrow/mc264/MarrowBlockBases$MarrowSignRef",
+            "com/marrow/mc264/MarrowBlockBases$MarrowHangingSignRef",
+            "com/marrow/mc264/MarrowBlockBases$MarrowSkullRef"
+        );
+
+        ClassModel bases = parseClassResource(cl, "com/marrow/mc264/MarrowBlockBases");
+        MethodModel createMm = findMethod(bases, "create", null);
+        check(createMm != null && createMm.code().isPresent(), "MarrowBlockBases.create present");
+        boolean createConfigures = false;
+        for (CodeElement el : createMm.code().orElseThrow()) {
+            if (el instanceof InvokeInstruction inv
+                && inv.opcode() == Opcode.INVOKEINTERFACE
+                && inv.owner().asInternalName().equals(targetIface)
+                && inv.name().equalsString("configureEntityInside")) {
+                createConfigures = true;
+            }
+        }
+        check(createConfigures, "MarrowBlockBases.create calls EntityInsideTarget.configureEntityInside");
+
+        NestMembersAttribute nest = bases.findAttribute(Attributes.nestMembers()).orElse(null);
+        check(nest != null, "MarrowBlockBases has NestMembers attribute");
+        List<String> subclasses = new ArrayList<>();
+        for (ClassEntry member : nest.nestMembers()) {
+            String name = member.asInternalName();
+            ClassModel cm = parseClassResource(cl, name);
+            if (cm.flags().has(AccessFlag.INTERFACE) || cm.flags().has(AccessFlag.ABSTRACT)) {
+                continue;
+            }
+            String superName = cm.superclass().map(ClassEntry::asInternalName).orElse("");
+            boolean isRef = false;
+            boolean isTarget = false;
+            for (ClassEntry iface : cm.interfaces()) {
+                String in = iface.asInternalName();
+                if (refIfaces.contains(in)) isRef = true;
+                if (targetIface.equals(in)) isTarget = true;
+            }
+            if (!isRef && !superName.startsWith("net/minecraft/world/level/block/")) {
+                continue;
+            }
+            subclasses.add(name);
+            check(isTarget, name + " implements EntityInsideTarget");
+            checkEntityInsideDelegates(cm, superName, name);
+        }
+        check(subclasses.size() == McntDefs.BLOCK_BASE_MAX,
+            "checked all " + McntDefs.BLOCK_BASE_MAX + " MarrowBlockBases subclasses (got " + subclasses.size() + ")");
+
+        ClassModel mb = parseClassResource(cl, "com/marrow/mc264/MarrowBlock");
+        String mbSuper = mb.superclass().map(ClassEntry::asInternalName).orElse("");
+        checkEntityInsideDelegates(mb, mbSuper, "com/marrow/mc264/MarrowBlock");
+    }
+
+    private static void checkEntityInsideDelegates(ClassModel cm, String superName, String label) {
+        MethodModel mm = findMethod(cm, "entityInside", ENTITY_INSIDE_DESC);
+        check(mm != null && mm.code().isPresent(), label + " overrides entityInside");
+        int idx = 0;
+        int superIdx = -1;
+        int helperIdx = -1;
+        boolean directInvoke = false;
+        for (CodeElement el : mm.code().orElseThrow()) {
+            if (el instanceof InvokeInstruction inv) {
+                String owner = inv.owner().asInternalName();
+                String name = inv.name().stringValue();
+                if (inv.opcode() == Opcode.INVOKESPECIAL
+                    && owner.equals(superName)
+                    && name.equals("entityInside")
+                    && inv.type().equalsString(ENTITY_INSIDE_DESC)) {
+                    superIdx = idx;
+                } else if (inv.opcode() == Opcode.INVOKESTATIC
+                    && owner.equals("com/marrow/mc264/MarrowBlock")
+                    && name.equals("fireEntityInside")) {
+                    helperIdx = idx;
+                } else if (name.equals("invokeBlockEvent")) {
+                    directInvoke = true;
+                }
+                idx++;
+            }
+        }
+        check(superIdx >= 0, label + ".entityInside calls super.entityInside");
+        check(helperIdx > superIdx, label + ".entityInside calls MarrowBlock.fireEntityInside after super.entityInside");
+        check(!directInvoke, label + ".entityInside does not duplicate invokeBlockEvent");
+    }
+
+    /**
+     * Full-runtime regression test for #1067, isolated in a nested class so the 18-jar
+     * compile-only classpath never links {@code ServerLevel} or {@code ClientLevel}.
+     */
+    private static final class EntityInsideRuntime {
+        private record CapturedEvent(
+            int magic, int version, int kind, int face, int slot, int aux, int flags,
+            int dim, int x, int y, int z, int srcX, int srcY, int srcZ,
+            int defId, int stateId, long blockHash, long entityId,
+            long itemHash, int itemCount, int itemMeta
+        ) {}
+
+        private static final class StubBlockEventBackend implements NativeBackend {
+            private final NativeBackend delegate;
+            private final Map<Long, OffHeapRegion> regions = new HashMap<>();
+            OffHeapRegion blockEventRegion;
+            LongToIntFunction onDispatch = hb -> 0;
+
+            StubBlockEventBackend(NativeBackend delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override public String backendName() { return delegate.backendName(); }
+            @Override public long hostCapBit() { return delegate.hostCapBit(); }
+            @Override public boolean bind(String absDllPath) { return true; }
+            @Override public boolean isBound() { return true; }
+            @Override public OffHeapRegion allocAligned(long bytes, long align) {
+                OffHeapRegion reg = delegate.allocAligned(bytes, align);
+                if (reg != null) regions.put(reg.address(), reg);
+                return reg;
+            }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+            @Override public void shutdown() {}
+            @Override public int dispatch(long frameAddr, long hookBit) { return onDispatch.applyAsInt(hookBit); }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) {
+                if (HostCoreRuntime.CFG_BLOCK_EVENT_REGION.equals(key) && val != null) {
+                    int colon = val.indexOf(':');
+                    if (colon > 0) {
+                        long addr = Long.parseUnsignedLong(val.substring(0, colon));
+                        blockEventRegion = regions.get(addr);
+                    }
+                }
+                return 0;
+            }
+            @Override public long query(long kind, long arg, long outAddr, long outCap) {
+                if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
+                    delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
+                    return 8L;
+                }
+                return -1L;
+            }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() { delegate.releaseFence(); }
+            @Override public void acquireFence() { delegate.acquireFence(); }
+            @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
+            @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
+        }
+
+        private static final class StubServerLevel extends net.minecraft.server.level.ServerLevel {
+            int entityQueryCount;
+            int nextEntityId;
+
+            StubServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override
+            public int getNextEntityId() {
+                return ++nextEntityId;
+            }
+
+            @Override
+            public <T extends net.minecraft.world.entity.Entity> List<T> getEntitiesOfClass(
+                Class<T> cls, net.minecraft.world.phys.AABB box, Predicate<? super T> filter
+            ) {
+                entityQueryCount++;
+                return List.of();
+            }
+
+            @Override
+            public <T extends net.minecraft.world.entity.Entity> List<T> getEntitiesOfClass(
+                Class<T> cls, net.minecraft.world.phys.AABB box
+            ) {
+                entityQueryCount++;
+                return List.of();
+            }
+        }
+
+        private static <T> T allocUnsafe(Object unsafe, Class<T> type) throws Exception {
+            return type.cast(Class.forName("sun.misc.Unsafe")
+                .getMethod("allocateInstance", Class.class).invoke(unsafe, type));
+        }
+
+        private static void setField(Object target, Class<?> owner, String name, Object value) throws Exception {
+            Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        }
+
+        private static McntDefs.BlockBase baseForKind(int kind, String prefix, String plantId) {
+            return switch (kind) {
+                case McntDefs.BLOCK_BASE_STAIRS -> new McntDefs.BlockBase(kind, 0, "minecraft:stone");
+                case McntDefs.BLOCK_BASE_STANDING_SIGN, McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN ->
+                    new McntDefs.BlockBase(kind, 0, "minecraft:oak");
+                case McntDefs.BLOCK_BASE_WALL_SIGN ->
+                    new McntDefs.BlockBase(kind, 0, prefix + McntDefs.BLOCK_BASE_STANDING_SIGN);
+                case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN ->
+                    new McntDefs.BlockBase(kind, 0, prefix + McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN);
+                case McntDefs.BLOCK_BASE_WALL_SKULL ->
+                    new McntDefs.BlockBase(kind, 0, prefix + McntDefs.BLOCK_BASE_SKULL);
+                case McntDefs.BLOCK_BASE_FLOWER_POT -> new McntDefs.BlockBase(kind, 0, plantId);
+                case McntDefs.BLOCK_BASE_FALLING -> new McntDefs.BlockBase(
+                    kind, 0, "", McntDefs.BLOCK_BASE_FALLING_DUST_COLOR_SET, 0xDBD3A0);
+                default -> new McntDefs.BlockBase(kind, 0, "");
+            };
+        }
+
+        private static McntDefs.BlockDef makeDef(
+            int defId, String id, long idHash, McntDefs.BlockBase base, boolean entityInside, int toolKindMask
+        ) {
+            int mblxFlags = entityInside ? McntDefs.MBLX_ENTITY_INSIDE_EVENT : 0;
+            McntDefs.BlockExtras ex = new McntDefs.BlockExtras(
+                mblxFlags, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "");
+            return new McntDefs.BlockDef(
+                defId, id, idHash,
+                1.5f, 6.0f, 0, 0, 0, toolKindMask, 0, McntDefs.BLK_TICKLESS, 0, 0, 0,
+                base, List.of(), 0, ex);
+        }
+
+        private static void assertCaptured(
+            CapturedEvent ev, McntDefs.BlockDef bd, BlockState state, BlockPos pos,
+            int wantDim, int wantFlags, long wantEntityId, String label
+        ) {
+            long wantHash = Xxh64.hash(bd.id());
+            check(ev.magic() == HostCallCodec.BLOCK_EVENT_MAILBOX_MAGIC
+                && ev.version() == HostCallCodec.BLOCK_EVENT_MAILBOX_VERSION, label + " mailbox header");
+            check(ev.kind() == HostCallCodec.BEV_ENTITY_INSIDE, label + " kind == BEV_ENTITY_INSIDE");
+            check(ev.face() == 255 && ev.slot() == 0 && ev.aux() == 0, label + " face/slot/aux");
+            check(ev.flags() == wantFlags, label + " entity flags expected " + wantFlags + " got " + ev.flags());
+            check(ev.dim() == wantDim, label + " dim expected " + wantDim + " got " + ev.dim());
+            check(ev.x() == pos.getX() && ev.y() == pos.getY() && ev.z() == pos.getZ(), label + " pos");
+            check(ev.srcX() == pos.getX() && ev.srcY() == pos.getY() && ev.srcZ() == pos.getZ(), label + " srcPos");
+            check(ev.defId() == bd.defId(), label + " zero-based defId expected " + bd.defId() + " got " + ev.defId());
+            check(ev.stateId() == Block.getId(state), label + " stateId");
+            check(ev.blockHash() == wantHash, label + " blockHash");
+            check(ev.entityId() == wantEntityId, label + " entityId");
+            check(ev.itemHash() == 0L && ev.itemCount() == 0 && ev.itemMeta() == 0, label + " empty item fields");
+        }
+
+        static void run() throws Exception {
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            StubBlockEventBackend be = new StubBlockEventBackend(NativeBackend.create());
+            List<CapturedEvent> events = new ArrayList<>();
+            long wantHookWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG
+                | Integer.toUnsignedLong(HostCoreRuntime.EXT_HOOK_ID_BLOCK_EVENT);
+            be.onDispatch = hb -> {
+                if (hb == wantHookWord) {
+                    OffHeapRegion r = be.blockEventRegion;
+                    check(r != null, "i1067: block event mailbox region published");
+                    long b = 8L;
+                    events.add(new CapturedEvent(
+                        r.getIntLE(0L), r.getIntLE(4L),
+                        r.getByte(b) & 0xFF, r.getByte(b + 1L) & 0xFF,
+                        r.getByte(b + 2L) & 0xFF, r.getByte(b + 3L) & 0xFF,
+                        r.getIntLE(b + 4L), r.getIntLE(b + 8L),
+                        r.getIntLE(b + 12L), r.getIntLE(b + 16L), r.getIntLE(b + 20L),
+                        r.getIntLE(b + 24L), r.getIntLE(b + 28L), r.getIntLE(b + 32L),
+                        r.getIntLE(b + 36L), r.getIntLE(b + 40L),
+                        r.getLongLE(b + 48L), r.getLongLE(b + 56L),
+                        r.getLongLE(b + 64L), r.getIntLE(b + 72L), r.getIntLE(b + 76L)
+                    ));
+                }
+                return 0;
+            };
+
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, Files.createTempDirectory("mc264-i1067"),
+                HostAbi.MC_26_4_1, true, false, true
+            );
+            try {
+                check(rt.init(0L), "i1067: runtime init");
+                rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT);
+                rt.syncHooksMask();
+                check(rt.hasActiveExtHooks(), "i1067: ext hooks active");
+
+                StubServerLevel sl = allocUnsafe(unsafe, StubServerLevel.class);
+                setField(sl, net.minecraft.world.level.Level.class, "isClientSide", false);
+                setField(sl, net.minecraft.world.level.Level.class, "random",
+                    net.minecraft.util.RandomSource.create(1067L));
+                setField(sl, net.minecraft.world.level.Level.class, "dimension",
+                    net.minecraft.world.level.Level.OVERWORLD);
+
+                net.minecraft.client.multiplayer.ClientLevel clientLevel =
+                    allocUnsafe(unsafe, net.minecraft.client.multiplayer.ClientLevel.class);
+                setField(clientLevel, net.minecraft.world.level.Level.class, "isClientSide", true);
+                setField(clientLevel, net.minecraft.world.level.Level.class, "random",
+                    net.minecraft.util.RandomSource.create(1068L));
+                setField(clientLevel, net.minecraft.world.level.Level.class, "dimension",
+                    net.minecraft.world.level.Level.OVERWORLD);
+
+                net.minecraft.world.entity.Marker entity = new net.minecraft.world.entity.Marker(
+                    net.minecraft.world.entity.EntityTypes.MARKER, sl);
+                entity.setId(777);
+                entity.setShiftKeyDown(true);
+                int wantFlags = Mc264CraftBlockOps.entityFlags(entity);
+                check((wantFlags & HostCallCodec.BEV_FLAG_SNEAKING) != 0, "i1067: sneaking flag set on test entity");
+                long wantEntityId = Mc264Adapter.liveEntityId(777);
+                BlockPos pos = new BlockPos(12, 64, -34);
+                var noop = net.minecraft.world.entity.InsideBlockEffectApplier.NOOP;
+
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                Map<String, Block> local = new LinkedHashMap<>();
+
+                // Plain MarrowBlock baseline (also reused as potted target for FLOWER_POT).
+                McntDefs.BlockDef plainOnDef = makeDef(
+                    200, "ei_test:plain_on", Xxh64.hash("ei_test:plain_on"),
+                    McntDefs.BlockBase.NONE, true, 0);
+                Block plainOn = adapter.registerBlockDef(plainOnDef, Identifier.parse(plainOnDef.id()), null, local);
+                local.put(plainOnDef.id(), plainOn);
+                events.clear();
+                plainOn.defaultBlockState().entityInside(sl, pos, entity, noop, true);
+                check(events.size() == 1, "i1067: plain MarrowBlock emits 1 BEV_ENTITY_INSIDE");
+                assertCaptured(events.get(0), plainOnDef, plainOn.defaultBlockState(), pos,
+                    0, wantFlags, wantEntityId, "i1067: plain_on");
+
+                McntDefs.BlockDef plainOffDef = makeDef(
+                    300, "ei_test:plain_off", Xxh64.hash("ei_test:plain_off"),
+                    McntDefs.BlockBase.NONE, false, 0);
+                Block plainOff = adapter.registerBlockDef(plainOffDef, Identifier.parse(plainOffDef.id()), null, local);
+                local.put(plainOffDef.id(), plainOff);
+                events.clear();
+                plainOff.defaultBlockState().entityInside(sl, pos, entity, noop, true);
+                check(events.isEmpty(), "i1067: unflagged plain MarrowBlock emits 0 events");
+
+                // All 19 MBLB block bases (1..=BLOCK_BASE_MAX), flagged and unflagged.
+                Set<Class<?>> seenClasses = new HashSet<>();
+                Block flaggedFence = null;
+                for (int kind = 1; kind <= McntDefs.BLOCK_BASE_MAX; kind++) {
+                    // Use TOOL_AXE on BUTTON so it gets a wood BlockSetType (arrow-activated)
+                    // and exercises ButtonBlock.entityInside -> checkPressed -> getEntitiesOfClass.
+                    int toolMask = kind == McntDefs.BLOCK_BASE_BUTTON ? McntDefs.TOOL_AXE : 0;
+                    boolean expectsVanillaQuery = kind == McntDefs.BLOCK_BASE_BUTTON
+                        || kind == McntDefs.BLOCK_BASE_PRESSURE_PLATE;
+
+                    String onId = "ei_test:on_" + kind;
+                    // Leave idHash == 0 on FENCE to also verify effectiveHash(0, id) fallback.
+                    long onHash = kind == McntDefs.BLOCK_BASE_FENCE ? 0L : Xxh64.hash(onId);
+                    McntDefs.BlockDef onDef = makeDef(
+                        200 + kind, onId, onHash,
+                        baseForKind(kind, "ei_test:on_", plainOnDef.id()), true, toolMask);
+                    Block onBlk = adapter.registerBlockDef(onDef, Identifier.parse(onId), null, local);
+                    local.put(onId, onBlk);
+                    seenClasses.add(onBlk.getClass());
+                    if (kind == McntDefs.BLOCK_BASE_FENCE) flaggedFence = onBlk;
+
+                    BlockState onState = onBlk.defaultBlockState();
+                    String onLabel = "i1067: " + onBlk.getClass().getSimpleName() + " (kind=" + kind + ", flagged)";
+
+                    events.clear();
+                    int queriesBefore = sl.entityQueryCount;
+                    onState.entityInside(sl, pos, entity, noop, true);
+                    check(events.size() == 1, onLabel + " emits 1 BEV_ENTITY_INSIDE (got " + events.size() + ")");
+                    assertCaptured(events.get(0), onDef, onState, pos, 0, wantFlags, wantEntityId, onLabel);
+                    if (expectsVanillaQuery) {
+                        check(sl.entityQueryCount == queriesBefore + 1,
+                            onLabel + " preserves vanilla super.entityInside");
+                    }
+
+                    // Client-side and null-entity guards.
+                    events.clear();
+                    onState.entityInside(clientLevel, pos, entity, noop, true);
+                    check(events.isEmpty(), onLabel + " ignores client level");
+
+                    events.clear();
+                    onState.entityInside(sl, pos, null, noop, true);
+                    check(events.isEmpty(), onLabel + " ignores null entity");
+
+                    // Unflagged counterpart must not emit, while still preserving vanilla super.entityInside.
+                    String offId = "ei_test:off_" + kind;
+                    McntDefs.BlockDef offDef = makeDef(
+                        300 + kind, offId, Xxh64.hash(offId),
+                        baseForKind(kind, "ei_test:off_", plainOffDef.id()), false, toolMask);
+                    Block offBlk = adapter.registerBlockDef(offDef, Identifier.parse(offId), null, local);
+                    local.put(offId, offBlk);
+                    String offLabel = "i1067: " + offBlk.getClass().getSimpleName() + " (kind=" + kind + ", unflagged)";
+
+                    events.clear();
+                    int offQueriesBefore = sl.entityQueryCount;
+                    offBlk.defaultBlockState().entityInside(sl, pos, entity, noop, true);
+                    check(events.isEmpty(), offLabel + " emits 0 events");
+                    if (expectsVanillaQuery) {
+                        check(sl.entityQueryCount == offQueriesBefore + 1,
+                            offLabel + " preserves vanilla super.entityInside");
+                    }
+                }
+
+                // Confirm every concrete Block subclass declared in MarrowBlockBases was exercised.
+                Set<Class<?>> expectedClasses = new HashSet<>();
+                for (Class<?> dc : MarrowBlockBases.class.getDeclaredClasses()) {
+                    if (Block.class.isAssignableFrom(dc)) {
+                        expectedClasses.add(dc);
+                    }
+                }
+                check(expectedClasses.size() == McntDefs.BLOCK_BASE_MAX && seenClasses.equals(expectedClasses),
+                    "i1067: exercised every MarrowBlockBases Block subclass (" + seenClasses.size() + ")");
+
+                // Non-overworld dimension ID propagates cleanly.
+                check(flaggedFence != null, "i1067: flaggedFence registered");
+                setField(sl, net.minecraft.world.level.Level.class, "dimension",
+                    net.minecraft.world.level.Level.NETHER);
+                events.clear();
+                flaggedFence.defaultBlockState().entityInside(sl, pos, entity, noop, false);
+                check(events.size() == 1 && events.get(0).dim() == -1,
+                    "i1067: nether dimension ID (-1) propagated");
+
+                // Inactive ext hooks suppress dispatch.
+                rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+                rt.syncHooksMask();
+                check(!rt.hasActiveExtHooks(), "i1067: ext hooks cleared");
+                events.clear();
+                flaggedFence.defaultBlockState().entityInside(sl, pos, entity, noop, true);
+                check(events.isEmpty(), "i1067: no dispatch when ext hooks inactive");
+
+                // Null runtime guard.
+                ResourceKey<Block> nullRtKey = ResourceKey.create(
+                    Registries.BLOCK, Identifier.parse("ei_test:null_rt_fence"));
+                McntDefs.BlockDef nullRtDef = makeDef(
+                    400, "ei_test:null_rt_fence", Xxh64.hash("ei_test:null_rt_fence"),
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FENCE, 0, ""), true, 0);
+                Block nullRtFence = MarrowBlockBases.create(
+                    nullRtDef, BlockBehaviour.Properties.of().setId(nullRtKey), null, null);
+                nullRtFence.defaultBlockState().entityInside(sl, pos, entity, noop, true);
+                check(events.isEmpty(), "i1067: null runtime is a safe no-op");
+            } finally {
+                rt.shutdown();
+            }
         }
     }
 }
