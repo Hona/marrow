@@ -1228,11 +1228,15 @@ pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
 priv fn rt_clear_ui_ctx_on_screen_transition(mut ctx: ui.UiContext) {
     ctx.mouse_clicked = false
     ctx.mouse_right_clicked = false
+    ctx.mouse_middle_clicked = false
     ctx.mouse_double_clicked = false
     ctx.double_clicked = false
     ctx.mouse_released = false
     ctx.right_released = false
+    ctx.middle_released = false
     ctx.mouse_down = false
+    ctx.mouse_right_down = false
+    ctx.mouse_middle_down = false
     ctx.scroll_x = 0.0f32
     ctx.scroll_y = 0.0f32
     ctx.active_id = ""
@@ -1257,6 +1261,8 @@ priv fn rt_clear_ui_ctx_on_screen_transition(mut ctx: ui.UiContext) {
     ctx.frame_slots.clear()
     ctx.frame_menu_flags = 0u32
     ctx.frame_menu_owner_hash = 0u64
+    ui.clear_slot_action_inputs(mut ctx)
+    ui.reset_slot_drag(mut ctx)
     ui.reset_double_click(mut ctx)
     ui.clear_drag_payload(mut ctx)
     ui.clear_focus(mut ctx)

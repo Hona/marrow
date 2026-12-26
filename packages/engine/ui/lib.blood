@@ -137,6 +137,97 @@ pub const MAX_CHAR_QUEUE: u64 = 256u64
 /// Maximum number of key press codes buffered per frame in `UiContext.key_queue`.
 pub const MAX_KEY_QUEUE: u64 = 16u64
 
+/// Maximum number of logical `ACTION_*` slot-shortcut events buffered per frame in `UiContext`.
+pub const MAX_SLOT_ACTION_QUEUE: u64 = 16u64
+
+/// Maximum number of deduplicated slots recorded in one `slot_ex` quick-craft drag (`u8` cap).
+pub const MAX_SLOT_DRAG_SLOTS: u64 = 255u64
+
+/// Bitmask of canonical `marrow.ACTION_*` bits handled as hovered-slot shortcuts by `slot_ex`
+/// (`ACTION_HOTBAR_1..=ACTION_HOTBAR_9`, `ACTION_DROP`, and `ACTION_SWAP_HANDS`).
+pub const SLOT_ACTION_INPUT_MASK: u32 = (0x1FFu32 << 9u32) | (1u32 << 18u32) | (1u32 << 19u32)
+
+/// Vanilla container `SWAP` button index for the player offhand slot (`ACTION_SWAP_HANDS`).
+pub const SLOT_SWAP_OFFHAND: u8 = 40u8
+
+/// `marrow.SlotAction.QuickCraft` `drag_mode` for left-button even split.
+pub const SLOT_DRAG_MODE_EVEN: u8 = 1u8
+
+/// `marrow.SlotAction.QuickCraft` `drag_mode` for right-button single item per slot.
+pub const SLOT_DRAG_MODE_SINGLE: u8 = 2u8
+
+/// `marrow.SlotAction.QuickCraft` `drag_mode` for middle-button creative clone.
+pub const SLOT_DRAG_MODE_CLONE: u8 = 3u8
+
+priv const SLOT_DRAG_IDLE: u8 = 0u8
+priv const SLOT_DRAG_ACTIVE: u8 = 1u8
+priv const SLOT_DRAG_FINISH: u8 = 2u8
+priv const SLOT_SEQ_OWNER_CAP: u64 = 8u64
+priv const SLOT_DRAG_ID_SEED: u64 = 0x534C_4F54_4452_4147u64
+
+@derive(Copy, Eq)
+priv struct SlotActionInput {
+    pub action_mask: u32
+    pub mods: u8
+    pub is_repeat: bool
+    pub is_mouse: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_action_input_empty() -> SlotActionInput {
+    SlotActionInput {
+        action_mask: 0u32
+        mods: 0u8
+        is_repeat: false
+        is_mouse: false
+    }
+}
+
+priv struct SlotDragState {
+    pub phase: u8
+    pub button: u8
+    pub mode: u8
+    pub layer: u8
+    pub owner_hash: u64
+    pub carried_count: i64
+    pub carried_key: u64
+    pub carried_eq_id: u64
+    pub finish_delivered: bool
+    pub slot_indices: Vec<u32>
+    pub slot_hashes: Vec<u64>
+}
+
+priv fn SlotDragState.new() -> SlotDragState {
+    SlotDragState {
+        phase: SLOT_DRAG_IDLE
+        button: 0u8
+        mode: 0u8
+        layer: LAYER_BASE
+        owner_hash: 0u64
+        carried_count: 0i64
+        carried_key: 0u64
+        carried_eq_id: 0u64
+        finish_delivered: false
+        slot_indices: Vec.new<u32>()
+        slot_hashes: Vec.new<u64>()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn SlotDragState.reset(mut st: SlotDragState) {
+    st.phase = SLOT_DRAG_IDLE
+    st.button = 0u8
+    st.mode = 0u8
+    st.layer = LAYER_BASE
+    st.owner_hash = 0u64
+    st.carried_count = 0i64
+    st.carried_key = 0u64
+    st.carried_eq_id = 0u64
+    st.finish_delivered = false
+    st.slot_indices.clear()
+    st.slot_hashes.clear()
+}
+
 /// Maximum UTF-8 byte length accepted by `input` and `input_placeholder`.
 pub const MAX_INPUT_BYTES: u64 = 1024u64
 
@@ -671,8 +762,16 @@ pub struct UiContext {
     pub focused_id: str
     /// Qualified ID of the widget currently capturing an active drag, or empty string.
     pub active_id: str
+    /// Whether the secondary (right) mouse button is held down this frame.
+    pub mouse_right_down: bool
     /// Whether the secondary (right) mouse button transitioned down this frame.
     pub mouse_right_clicked: bool
+    /// Whether the middle mouse button is held down this frame.
+    pub mouse_middle_down: bool
+    /// Whether the middle mouse button transitioned down this frame.
+    pub mouse_middle_clicked: bool
+    /// Whether the middle mouse button transitioned from down to up on this frame.
+    pub middle_released: bool
     /// Whether the primary mouse button double-clicked on this frame.
     pub mouse_double_clicked: bool
     /// `true` when a slot double-click pickup-all gather (or `set_double_click`) fired this frame.
@@ -969,6 +1068,24 @@ pub struct UiContext {
     priv drag_icon_drawn: bool
     priv slot_clicked_this_frame: bool
     priv double_click_consumed: bool
+    priv prev_mouse_right_down: bool
+    priv prev_mouse_middle_down: bool
+    priv slot_action_queue: [SlotActionInput; 16]
+    priv slot_action_count: u8
+    priv slot_action_map_active: bool
+    priv external_text_focused: bool
+    priv prev_text_focused_hash: u64
+    priv frame_menu_meta_set: bool
+    priv slot_carried_count: i64
+    priv slot_carried_key: u64
+    priv slot_carried_eq_id: u64
+    priv slot_seq_owners: [u64; 8]
+    priv slot_seq_counts: [u32; 8]
+    priv slot_seq_len: u8
+    priv slot_seq_overflow: u32
+    priv slot_drag: SlotDragState
+    priv slot_drag_settled_this_frame: bool
+    priv slot_drag_cancelled_this_frame: bool
 }
 
 /// Allocates an empty, CPU-ready `UiContext` with `gpu_ready = false`.
@@ -1000,7 +1117,11 @@ pub fn UiContext.new() -> UiContext {
         owner_mod: ""
         focused_id: ""
         active_id: ""
+        mouse_right_down: false
         mouse_right_clicked: false
+        mouse_middle_down: false
+        mouse_middle_clicked: false
+        middle_released: false
         mouse_double_clicked: false
         double_clicked: false
         frame_time_ms: 0u64
@@ -1211,6 +1332,24 @@ pub fn UiContext.new() -> UiContext {
         drag_icon_drawn: false
         slot_clicked_this_frame: false
         double_click_consumed: false
+        prev_mouse_right_down: false
+        prev_mouse_middle_down: false
+        slot_action_queue: [slot_action_input_empty(); 16]
+        slot_action_count: 0u8
+        slot_action_map_active: false
+        external_text_focused: false
+        prev_text_focused_hash: 0u64
+        frame_menu_meta_set: false
+        slot_carried_count: 0i64
+        slot_carried_key: 0u64
+        slot_carried_eq_id: 0u64
+        slot_seq_owners: [0u64; 8]
+        slot_seq_counts: [0u32; 8]
+        slot_seq_len: 0u8
+        slot_seq_overflow: 0u32
+        slot_drag: SlotDragState.new()
+        slot_drag_settled_this_frame: false
+        slot_drag_cancelled_this_frame: false
     }
 }
 
@@ -1635,6 +1774,21 @@ pub fn begin_frame(
     scroll_y: f32,
 ) {
     settle_focus_order(mut ctx)
+    ctx.prev_text_focused_hash = if has_focused_text_input(ctx) {
+        prim.id_hash_full(ctx.focused_id)
+    } else {
+        0u64
+    }
+    if ctx.slot_drag.phase == SLOT_DRAG_FINISH {
+        SlotDragState.reset(mut ctx.slot_drag)
+    } else if !ctx.slot_drag_settled_this_frame
+        && ctx.slot_drag.phase == SLOT_DRAG_ACTIVE
+        && !slot_drag_button_down(ctx, ctx.slot_drag.button)
+    {
+        SlotDragState.reset(mut ctx.slot_drag)
+    }
+    ctx.slot_drag_settled_this_frame = false
+    ctx.slot_drag_cancelled_this_frame = false
     let safe_w: i32 = if w > 0i32 { w } else { 0i32 }
     let safe_h: i32 = if h > 0i32 { h } else { 0i32 }
     let safe_scale: f32 = if gui_scale > 0.0f32 && std.f32.is_finite(gui_scale) {
@@ -1652,7 +1806,12 @@ pub fn begin_frame(
     ctx.prev_mouse_down = ctx.mouse_down
     ctx.mouse_down = mdown
     ctx.mouse_released = ctx.prev_mouse_down && !mdown
-    ctx.right_released = false
+    ctx.prev_mouse_right_down = ctx.mouse_right_down
+    ctx.mouse_right_down = false
+    ctx.right_released = ctx.prev_mouse_right_down
+    ctx.prev_mouse_middle_down = ctx.mouse_middle_down
+    ctx.mouse_middle_down = false
+    ctx.middle_released = ctx.prev_mouse_middle_down
     if (ctx.mouse_clicked && !ctx.slot_clicked_this_frame)
         || (mclicked && (!std.f32.is_finite(mx) || !std.f32.is_finite(my)))
     {
@@ -1662,6 +1821,7 @@ pub fn begin_frame(
     ctx.double_click_consumed = false
     ctx.mouse_clicked = mclicked
     ctx.mouse_right_clicked = false
+    ctx.mouse_middle_clicked = false
     ctx.mouse_double_clicked = false
     ctx.double_clicked = false
     ctx.has_frame_time = false
@@ -1683,6 +1843,15 @@ pub fn begin_frame(
     }
     ctx.key_count = 0u8
     ctx.key_repeat_mask = 0u16
+    clear_slot_action_inputs(mut ctx)
+    ctx.slot_action_map_active = false
+    ctx.external_text_focused = false
+    ctx.frame_menu_meta_set = false
+    ctx.slot_carried_count = 0i64
+    ctx.slot_carried_key = 0u64
+    ctx.slot_carried_eq_id = 0u64
+    ctx.slot_seq_len = 0u8
+    ctx.slot_seq_overflow = 0u32
     ctx.owner_mod = ""
     if !mdown {
         ctx.active_id = ""
@@ -1747,6 +1916,7 @@ pub fn begin_frame(
         let _pop = try { ctx.synth_slot_queue.pop()? } catch { NotFound { .. } => head }
         ctx.active_synth_slot = .Some(head)
         ctx.synth_slot_suppress_raw = true
+        SlotDragState.reset(mut ctx.slot_drag)
     } else {
         ctx.active_synth_slot = .None
         ctx.synth_slot_suppress_raw = false
@@ -1906,12 +2076,265 @@ pub fn set_owner_mod(mut ctx: UiContext, mod_id: str) {
     ctx.owner_mod = mod_id.clone()
 }
 
+/// Sets whether the secondary (right) mouse button is held down on the current frame,
+/// recomputing `ctx.right_released` from the previous frame's held state.
+@budget(max_heap_allocs: 0)
+pub fn set_right_down(mut ctx: UiContext, right_down: bool) {
+    ctx.mouse_right_down = right_down
+    ctx.right_released = ctx.prev_mouse_right_down && !right_down
+}
+
 /// Sets whether the secondary (right) mouse button clicked on the current frame.
 /// A right-click disarms any pending left-button double-click slot sequence.
 pub fn set_right_click(mut ctx: UiContext, right_clicked: bool) {
     ctx.mouse_right_clicked = right_clicked
     if right_clicked {
         DoubleClickState.reset(mut ctx.double_click)
+    }
+}
+
+/// Sets whether the middle mouse button is held down on the current frame,
+/// recomputing `ctx.middle_released` from the previous frame's held state.
+@budget(max_heap_allocs: 0)
+pub fn set_middle_down(mut ctx: UiContext, middle_down: bool) {
+    ctx.mouse_middle_down = middle_down
+    ctx.middle_released = ctx.prev_mouse_middle_down && !middle_down
+}
+
+/// Sets whether the middle mouse button clicked on the current frame.
+/// A middle-click disarms any pending left-button double-click slot sequence.
+@budget(max_heap_allocs: 0)
+pub fn set_middle_click(mut ctx: UiContext, middle_clicked: bool) {
+    ctx.mouse_middle_clicked = middle_clicked
+    if middle_clicked {
+        DoubleClickState.reset(mut ctx.double_click)
+    }
+}
+
+/// Sets whether the middle mouse button was released on the current frame.
+@budget(max_heap_allocs: 0)
+pub fn set_middle_released(mut ctx: UiContext, middle_released: bool) {
+    ctx.middle_released = middle_released
+}
+
+/// Marks whether an external (host/vanilla) text box holds keyboard focus on the current frame,
+/// suppressing keyboard-driven `slot_ex` shortcuts (`HotbarSwap` and `Drop`). Resets in `begin_frame`.
+@budget(max_heap_allocs: 0)
+pub fn set_external_text_focused(mut ctx: UiContext, focused: bool) {
+    ctx.external_text_focused = focused
+}
+
+/// Returns `true` when `ctx.focused_id` names an enabled, visible `marrow.UiRole.Input` node
+/// emitted in `ctx.nodes` on the current frame.
+@budget(max_heap_allocs: 0)
+pub fn has_focused_text_input(ctx: UiContext) -> bool {
+    if ctx.focused_id.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = ctx.nodes.len()
+    while i < n {
+        if ctx.nodes[i].role is .Input
+            && ctx.nodes[i].enabled
+            && ctx.nodes[i].visible
+            && ctx.nodes[i].id == ctx.focused_id
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Sets whether `slot_ex` reads hovered-slot shortcuts strictly from `push_slot_action_input`
+/// (`authoritative = true`, used by the live runtime so rebound or unbound keys never fall back
+/// to default `1..9`/`F`/`Q`). When `false` (default after `begin_frame`), standalone callers
+/// without an action map fall back to `KEY_1..=KEY_9`, `KEY_F`, and `KEY_Q` in `key_queue`.
+@budget(max_heap_allocs: 0)
+pub fn set_slot_action_map(mut ctx: UiContext, authoritative: bool) {
+    ctx.slot_action_map_active = authoritative
+}
+
+/// Appends one keyboard-originated `marrow.ACTION_*` bitmask press (masked to
+/// `SLOT_ACTION_INPUT_MASK`) with its `marrow.MOD_*` mask for `slot_ex` and enables
+/// authoritative action-map mode for the current frame. Drops entries once full.
+@budget(max_heap_allocs: 0)
+pub fn push_slot_action_input(mut ctx: UiContext, action_mask: u32, mods: u8, is_repeat: bool) {
+    push_slot_action_input_ex(mut ctx, action_mask, mods, is_repeat, false)
+}
+
+/// Appends one keyboard or mouse-button `marrow.ACTION_*` bitmask press (masked to
+/// `SLOT_ACTION_INPUT_MASK`) with its `marrow.MOD_*` mask for `slot_ex` and enables
+/// authoritative action-map mode for the current frame. Drops entries once full.
+@budget(max_heap_allocs: 0)
+pub fn push_slot_action_input_ex(
+    mut ctx: UiContext,
+    action_mask: u32,
+    mods: u8,
+    is_repeat: bool,
+    is_mouse: bool,
+) {
+    ctx.slot_action_map_active = true
+    let masked: u32 = action_mask & SLOT_ACTION_INPUT_MASK
+    if masked == 0u32 {
+        return
+    }
+    let n: u64 = ctx.slot_action_count.to_u64()
+    if n >= MAX_SLOT_ACTION_QUEUE {
+        return
+    }
+    ctx.slot_action_queue[n] = SlotActionInput {
+        action_mask: masked
+        mods: mods & input.MOD_MASK
+        is_repeat
+        is_mouse
+    }
+    ctx.slot_action_count = (n + 1u64).to_u8()
+}
+
+/// Clears all queued per-frame `ACTION_*` slot-shortcut events without allocating.
+@budget(max_heap_allocs: 0)
+pub fn clear_slot_action_inputs(mut ctx: UiContext) {
+    let raw_n: u64 = ctx.slot_action_count.to_u64()
+    let n: u64 = if raw_n > MAX_SLOT_ACTION_QUEUE { MAX_SLOT_ACTION_QUEUE } else { raw_n }
+    let i: u64 = 0u64
+    while i < n {
+        ctx.slot_action_queue[i] = slot_action_input_empty()
+        i += 1u64
+    }
+    ctx.slot_action_count = 0u8
+}
+
+/// Maps a default vanilla GLFW key code (`KEY_1..=KEY_9`, `KEY_F`, `KEY_Q`) to its canonical
+/// `marrow.ACTION_*` bit, or `0` for any other key.
+@budget(max_heap_allocs: 0)
+pub fn default_slot_action_mask_for_key(keycode: u32) -> u32 {
+    if keycode >= input.KEY_1 && keycode <= input.KEY_9 {
+        1u32 << (marrow.ACTION_HOTBAR_1 + (keycode - input.KEY_1))
+    } else if keycode == input.KEY_F {
+        1u32 << marrow.ACTION_SWAP_HANDS
+    } else if keycode == input.KEY_Q {
+        1u32 << marrow.ACTION_DROP
+    } else {
+        0u32
+    }
+}
+
+/// Supplies the fallback cursor-carried stack `(count, key, eq_id)` for the current frame so
+/// `slot_ex` can detect multi-slot `QuickCraft` drags before `set_screen_menu_meta` runs (or when
+/// a mod stores its carried stack in the player inventory mirror). A same-frame
+/// `set_screen_menu_meta` call overrides this value, including with an empty stack.
+@budget(max_heap_allocs: 0)
+pub fn set_slot_carried(mut ctx: UiContext, count: i64, key: u64, eq_id: u64) {
+    if count > 0i64 {
+        ctx.slot_carried_count = count
+        ctx.slot_carried_key = key
+        ctx.slot_carried_eq_id = eq_id
+    } else {
+        ctx.slot_carried_count = 0i64
+        ctx.slot_carried_key = 0u64
+        ctx.slot_carried_eq_id = 0u64
+    }
+}
+
+/// Cancels any active or finishing `slot_ex` quick-craft drag without emitting an action.
+/// Retains backing capacity for zero-allocation reuse.
+@budget(max_heap_allocs: 0)
+pub fn reset_slot_drag(mut ctx: UiContext) {
+    SlotDragState.reset(mut ctx.slot_drag)
+    ctx.slot_drag_settled_this_frame = false
+    ctx.slot_drag_cancelled_this_frame = false
+}
+
+/// Settles any in-flight `slot_ex` quick-craft drag against the current frame's mouse button
+/// state (called automatically before the first `slot_ex` or `OP_UI_DRAG_SLOTS` read of a frame).
+@budget(max_heap_allocs: 0)
+pub fn settle_slot_drag(mut ctx: UiContext) {
+    if ctx.slot_drag_settled_this_frame {
+        return
+    }
+    ctx.slot_drag_settled_this_frame = true
+    if ctx.slot_drag.phase != SLOT_DRAG_ACTIVE {
+        return
+    }
+    if ctx.synth_slot_suppress_raw {
+        SlotDragState.reset(mut ctx.slot_drag)
+        return
+    }
+    let btn: u8 = ctx.slot_drag.button
+    let btn_down: bool = slot_drag_button_down(ctx, btn)
+    if !btn_down {
+        if ctx.slot_drag.slot_indices.len() == 0u64 {
+            SlotDragState.reset(mut ctx.slot_drag)
+        } else {
+            ctx.slot_drag.phase = SLOT_DRAG_FINISH
+            ctx.slot_drag.finish_delivered = false
+        }
+        return
+    }
+    let btn_reclicked: bool = match btn {
+        0u8 => ctx.mouse_clicked,
+        1u8 => ctx.mouse_right_clicked,
+        2u8 => ctx.mouse_middle_clicked,
+        _ => false,
+    }
+    if btn_reclicked {
+        SlotDragState.reset(mut ctx.slot_drag)
+        return
+    }
+    let other_clicked: bool = (btn != 0u8 && ctx.mouse_clicked)
+        || (btn != 1u8 && ctx.mouse_right_clicked)
+        || (btn != 2u8 && ctx.mouse_middle_clicked)
+    if other_clicked {
+        SlotDragState.reset(mut ctx.slot_drag)
+        ctx.slot_drag_cancelled_this_frame = true
+        DoubleClickState.reset(mut ctx.double_click)
+    }
+}
+
+/// Returns the number of visited slots in the active or just-completed multi-slot `slot_ex`
+/// quick-craft drag (`0` when idle or when fewer than two slots have been visited).
+@budget(max_heap_allocs: 0)
+pub fn drag_slots_len(ctx: UiContext) -> u64 {
+    if ctx.slot_drag.phase == SLOT_DRAG_IDLE {
+        return 0u64
+    }
+    let n: u64 = ctx.slot_drag.slot_indices.len()
+    if n >= 2u64 { n } else { 0u64 }
+}
+
+/// Copies up to `out.len()` deduplicated 0-based per-owner base-layer `slot_ex` emission indices
+/// (in visit order) from the active or just-completed multi-slot quick-craft drag into `out`,
+/// returning the count written (`0` when fewer than two slots were visited).
+@budget(max_heap_allocs: 0)
+pub fn copy_drag_slots(ctx: UiContext, mut out: [u32]) -> u32 {
+    let avail: u64 = drag_slots_len(ctx)
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = ctx.slot_drag.slot_indices[i]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Returns `marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING` (plus `QUICK_CRAFT_RMB` or `QUICK_CRAFT_MMB`)
+/// while a `slot_ex` quick-craft drag owned by `owner_hash` (or any owner when `0`) is active.
+@budget(max_heap_allocs: 0)
+pub fn slot_drag_menu_flags(ctx: UiContext, owner_hash: u64) -> u32 {
+    if ctx.slot_drag.phase != SLOT_DRAG_ACTIVE {
+        return 0u32
+    }
+    if owner_hash != 0u64 && ctx.slot_drag.owner_hash != owner_hash {
+        return 0u32
+    }
+    let f: u32 = marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING
+    if ctx.slot_drag.button == 1u8 {
+        f | marrow.MENU_SCREEN_FLAG_QUICK_CRAFT_RMB
+    } else if ctx.slot_drag.button == 2u8 {
+        f | marrow.MENU_SCREEN_FLAG_QUICK_CRAFT_MMB
+    } else {
+        f
     }
 }
 
@@ -3197,6 +3620,7 @@ pub fn set_focus(mut ctx: UiContext, id: u64) {
         ctx.focus_owner_hash = 0u64
         ctx.focused_id = ""
         ctx.focus_tracked_hash = 0u64
+        ctx.prev_text_focused_hash = 0u64
         return
     }
     ctx.focus_id = id
@@ -3204,6 +3628,7 @@ pub fn set_focus(mut ctx: UiContext, id: u64) {
     if ctx.focused_id.len() > 0u64 && prim.id_hash_full(ctx.focused_id) != id {
         ctx.focused_id = ""
         ctx.focus_tracked_hash = 0u64
+        ctx.prev_text_focused_hash = 0u64
     }
 }
 
@@ -6693,8 +7118,11 @@ pub fn set_screen_menu_meta(mut ctx: UiContext, flags: u32, carried: marrow.Item
     }
     ctx.frame_menu_flags = flags & marrow.MENU_SCREEN_META_OPT_MASK
     ctx.frame_menu_carried = marrow.item_view_clone(carried)
-    if ctx.owner_mod.len() > 0u64 {
-        ctx.frame_menu_owner_hash = std.hash.xxh64(ctx.owner_mod, 0u64)
+    ctx.frame_menu_meta_set = true
+    ctx.frame_menu_owner_hash = if ctx.owner_mod.len() > 0u64 {
+        std.hash.xxh64(ctx.owner_mod, 0u64)
+    } else {
+        0u64
     }
 }
 
@@ -6748,6 +7176,294 @@ pub fn drop_synth_slot_actions_for_mod(mut ctx: UiContext, mod_slot: u32) -> u32
         ctx.synth_slot_suppress_raw = false
     }
     dropped
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_drag_button_down(ctx: UiContext, btn: u8) -> bool {
+    match btn {
+        0u8 => ctx.mouse_down,
+        1u8 => ctx.mouse_right_down,
+        2u8 => ctx.mouse_middle_down,
+        _ => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_drag_id_hash(id: str) -> u64 {
+    if id.len() == 0u64 {
+        return 0u64
+    }
+    let h: u64 = std.hash.xxh64(id, SLOT_DRAG_ID_SEED)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_drag_contains_hash(hashes: [u64], target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < hashes.len() {
+        if hashes[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_next_seq_idx(mut ctx: UiContext, owner_hash: u64) -> u32 {
+    let raw_n: u64 = ctx.slot_seq_len.to_u64()
+    let n: u64 = if raw_n > SLOT_SEQ_OWNER_CAP { SLOT_SEQ_OWNER_CAP } else { raw_n }
+    let i: u64 = 0u64
+    while i < n {
+        if ctx.slot_seq_owners[i] == owner_hash {
+            let cur: u32 = ctx.slot_seq_counts[i]
+            if cur < std.u32.MAX {
+                ctx.slot_seq_counts[i] = cur + 1u32
+            }
+            return cur
+        }
+        i += 1u64
+    }
+    if n < SLOT_SEQ_OWNER_CAP {
+        ctx.slot_seq_owners[n] = owner_hash
+        ctx.slot_seq_counts[n] = 1u32
+        ctx.slot_seq_len = (n + 1u64).to_u8()
+        return 0u32
+    }
+    let cur: u32 = ctx.slot_seq_overflow
+    if cur < std.u32.MAX {
+        ctx.slot_seq_overflow = cur + 1u32
+    }
+    cur
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_effective_carried(ctx: UiContext, owner_hash: u64) -> (i64, u64, u64, bool) {
+    if ctx.current_layer >= LAYER_POPOVER {
+        return (0i64, 0u64, 0u64, false)
+    }
+    if ctx.frame_menu_meta_set
+        && (ctx.frame_menu_owner_hash == 0u64 || ctx.frame_menu_owner_hash == owner_hash)
+    {
+        let (ck, camt, _caux, ceq): (u64, i64, u64, u64) = item_view_menu_identity(ctx.frame_menu_carried)
+        if camt > 0i64 {
+            return (camt, ck, ceq, false)
+        }
+        return (0i64, 0u64, 0u64, true)
+    }
+    if ctx.slot_carried_count > 0i64
+        && (ctx.publish_screen_owner_hash == 0u64 || ctx.publish_screen_owner_hash == owner_hash)
+    {
+        return (ctx.slot_carried_count, ctx.slot_carried_key, ctx.slot_carried_eq_id, false)
+    }
+    (0i64, 0u64, 0u64, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_drag_can_accept(
+    flags: u8,
+    occupied: bool,
+    slot_key: u64,
+    slot_eq_id: u64,
+    carried_key: u64,
+    carried_eq_id: u64,
+) -> bool {
+    let blocked: u8 = marrow.SLOT_FLAG_OUTPUT | marrow.SLOT_FLAG_READ_ONLY | marrow.SLOT_FLAG_GHOST
+    if (flags & blocked) != 0u8 {
+        return false
+    }
+    if !occupied {
+        return true
+    }
+    if carried_eq_id != 0u64 && slot_eq_id != 0u64 {
+        return carried_eq_id == slot_eq_id
+    }
+    if carried_key != 0u64 && slot_key != 0u64 {
+        return carried_key == slot_key
+    }
+    true
+}
+
+priv fn slot_drag_begin(
+    mut ctx: UiContext,
+    button: u8,
+    mode: u8,
+    owner_hash: u64,
+    carried_count: i64,
+    carried_key: u64,
+    carried_eq_id: u64,
+    slot_seq_idx: u32,
+    slot_id_hash: u64,
+) {
+    SlotDragState.reset(mut ctx.slot_drag)
+    ctx.slot_drag.phase = SLOT_DRAG_ACTIVE
+    ctx.slot_drag.button = button
+    ctx.slot_drag.mode = mode
+    ctx.slot_drag.layer = ctx.current_layer
+    ctx.slot_drag.owner_hash = owner_hash
+    ctx.slot_drag.carried_count = carried_count
+    ctx.slot_drag.carried_key = carried_key
+    ctx.slot_drag.carried_eq_id = carried_eq_id
+    ctx.slot_drag.slot_indices.push(slot_seq_idx)
+    ctx.slot_drag.slot_hashes.push(slot_id_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_text_input_focused(ctx: UiContext) -> bool {
+    if ctx.external_text_focused {
+        return true
+    }
+    if ctx.focused_id.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = ctx.nodes.len()
+    let saw_focused: bool = false
+    while i < n {
+        if ctx.nodes[i].id == ctx.focused_id {
+            saw_focused = true
+            if ctx.nodes[i].role is .Input && ctx.nodes[i].enabled && ctx.nodes[i].visible {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    if saw_focused {
+        return false
+    }
+    // Text field may be drawn after this slot; fall back to the previous frame's focused Input hash.
+    ctx.prev_text_focused_hash != 0u64 && prim.id_hash_full(ctx.focused_id) == ctx.prev_text_focused_hash
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_action_from_mask(
+    mask: u32,
+    mods: u8,
+    is_repeat: bool,
+    occupied: bool,
+    carrying: bool,
+) -> (bool, marrow.SlotAction) {
+    let m: u8 = mods & input.MOD_MASK
+    if (m & (input.MOD_ALT | input.MOD_SUPER)) != 0u8 {
+        return (false, marrow.SlotAction.None)
+    }
+    let ctrl: bool = (m & input.MOD_CTRL) != 0u8
+    if !ctrl {
+        if (mask & (1u32 << marrow.ACTION_SWAP_HANDS)) != 0u32 {
+            if is_repeat || carrying {
+                return (true, marrow.SlotAction.None)
+            }
+            return (true, marrow.SlotAction.HotbarSwap { bar_slot: SLOT_SWAP_OFFHAND })
+        }
+        let i: u32 = 0u32
+        while i < 9u32 {
+            if (mask & (1u32 << (marrow.ACTION_HOTBAR_1 + i))) != 0u32 {
+                if is_repeat || carrying {
+                    return (true, marrow.SlotAction.None)
+                }
+                return (true, marrow.SlotAction.HotbarSwap { bar_slot: i.to_u8() })
+            }
+            i += 1u32
+        }
+    }
+    if (mask & (1u32 << marrow.ACTION_DROP)) != 0u32 {
+        if carrying || !occupied || (is_repeat && ctrl) {
+            return (true, marrow.SlotAction.None)
+        }
+        return (true, marrow.SlotAction.Drop { full_stack: ctrl })
+    }
+    (false, marrow.SlotAction.None)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn consume_slot_action_input(
+    mut ctx: UiContext,
+    want_mouse: bool,
+    occupied: bool,
+    carrying: bool,
+) -> marrow.SlotAction {
+    let raw_n: u64 = ctx.slot_action_count.to_u64()
+    let n: u64 = if raw_n > MAX_SLOT_ACTION_QUEUE { MAX_SLOT_ACTION_QUEUE } else { raw_n }
+    let write_i: u64 = 0u64
+    let found: bool = false
+    let result: marrow.SlotAction = marrow.SlotAction.None
+    let i: u64 = 0u64
+    while i < n {
+        let ev: SlotActionInput = ctx.slot_action_queue[i]
+        ctx.slot_action_queue[i] = slot_action_input_empty()
+        let keep: bool = true
+        if !found && ev.is_mouse == want_mouse {
+            let (matched, act): (bool, marrow.SlotAction) =
+                slot_action_from_mask(ev.action_mask, ev.mods, ev.is_repeat, occupied, carrying)
+            if matched {
+                keep = false
+                if act != marrow.SlotAction.None {
+                    found = true
+                    result = act
+                }
+            }
+        }
+        if keep {
+            ctx.slot_action_queue[write_i] = ev
+            write_i += 1u64
+        }
+        i += 1u64
+    }
+    ctx.slot_action_count = write_i.to_u8()
+    result
+}
+
+@budget(max_heap_allocs: 0)
+priv fn consume_default_slot_key(
+    mut ctx: UiContext,
+    occupied: bool,
+    carrying: bool,
+) -> marrow.SlotAction {
+    let raw_kn: u64 = ctx.key_count.to_u64()
+    let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
+    if kn == 0u64 {
+        return marrow.SlotAction.None
+    }
+    let mods: u8 = (if ctx.shift_down { input.MOD_SHIFT } else { 0u8 })
+        | (if ctx.ctrl_down { input.MOD_CTRL } else { 0u8 })
+        | (if ctx.alt_down { input.MOD_ALT } else { 0u8 })
+    let old_rep: u16 = ctx.key_repeat_mask
+    let new_rep: u16 = 0u16
+    let write_k: u64 = 0u64
+    let found: bool = false
+    let result: marrow.SlotAction = marrow.SlotAction.None
+    let ki: u64 = 0u64
+    while ki < kn {
+        let kc: u32 = ctx.key_queue[ki]
+        let is_rep: bool = ki < 16u64 && ((old_rep >> ki.to_u16()) & 1u16) != 0u16
+        ctx.key_queue[ki] = 0u32
+        let keep: bool = true
+        if !found {
+            let mask: u32 = default_slot_action_mask_for_key(kc)
+            if mask != 0u32 {
+                let (matched, act): (bool, marrow.SlotAction) =
+                    slot_action_from_mask(mask, mods, is_rep, occupied, carrying)
+                if matched {
+                    keep = false
+                    if act != marrow.SlotAction.None {
+                        found = true
+                        result = act
+                    }
+                }
+            }
+        }
+        if keep {
+            ctx.key_queue[write_k] = kc
+            if is_rep && write_k < 16u64 {
+                new_rep = new_rep | (1u16 << write_k.to_u16())
+            }
+            write_k += 1u64
+        }
+        ki += 1u64
+    }
+    ctx.key_count = write_k.to_u8()
+    ctx.key_repeat_mask = new_rep
+    result
 }
 
 /// Runs container slot gestures with `marrow.SLOT_FLAG_*` display and hover-publish
@@ -6856,25 +7572,35 @@ pub fn slot_ex_focusable(
         ctx.hovered_ingredient = prev_key
     }
 
+    let owner_hash: u64 = if ctx.owner_mod.len() > 0u64 {
+        std.hash.xxh64(ctx.owner_mod, 0u64)
+    } else {
+        0u64
+    }
+    let is_base_layer: bool = ctx.current_layer < LAYER_POPOVER
+    let slot_seq_idx: u32 = if is_base_layer {
+        slot_next_seq_idx(mut ctx, owner_hash)
+    } else {
+        0u32
+    }
+    let (pk, pamt, paux, peq): (u64, i64, u64, u64) = if is_base_layer {
+        item_view_menu_identity(stack)
+    } else {
+        (0u64, 0i64, 0u64, 0u64)
+    }
     let pub_slot_idx: u32 = ctx.frame_slots.len().to_u32()
     let pub_id_hash: u64 = 0u64
     let pub_recorded: bool = false
     // Exclude elevated overlay layers (Popover, Drag, Tooltip) and non-owning mods so overlays
     // such as ingredient rails cannot pollute the open MarrowScreen's virtual container menu.
     if ctx.publish_screen_slots
-        && ctx.current_layer < LAYER_POPOVER
+        && is_base_layer
         && ctx.frame_slots.len() < marrow.MENU_MAX_SLOTS.to_u64()
     {
-        let owner_hash: u64 = if ctx.owner_mod.len() > 0u64 {
-            std.hash.xxh64(ctx.owner_mod, 0u64)
-        } else {
-            0u64
-        }
         if ctx.publish_screen_owner_hash == 0u64 || owner_hash == ctx.publish_screen_owner_hash {
             let qid: str = qualify_id(ctx.owner_mod, id)
             pub_id_hash = std.hash.xxh64(qid, 0u64)
             let sr_pub: marrow.Rect = snap_rect(r)
-            let (pk, pamt, paux, peq): (u64, i64, u64, u64) = item_view_menu_identity(stack)
             ctx.frame_slots.push(PublishedSlot {
                 id_hash: pub_id_hash
                 key: pk
@@ -6898,6 +7624,7 @@ pub fn slot_ex_focusable(
         clicked = false
         right_clicked = false
         shift_clicked = false
+        SlotDragState.reset(mut ctx.slot_drag)
         if pub_recorded && !ctx.synth_slot_consumed {
             if ctx.active_synth_slot is .Some(sa) {
                 if sa.slot_index == pub_slot_idx && (sa.id_hash == 0u64 || sa.id_hash == pub_id_hash) {
@@ -6936,53 +7663,206 @@ pub fn slot_ex_focusable(
     } else if ctx.synth_slot_suppress_raw {
         marrow.SlotAction.None
     } else {
-        double_clicked = if hovered && !ctx.shift_down && !right_clicked && !ctx.double_click_consumed {
-            if ctx.mouse_double_clicked {
-                DoubleClickState.reset(mut ctx.double_click)
-                ctx.double_clicked = true
-                ctx.double_click_consumed = true
-                ctx.slot_clicked_this_frame = true
-                true
-            } else if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
-                if ctx.has_frame_time {
-                    let hit: bool = record_slot_click(mut ctx, id, ctx.frame_time_ms)
-                    if hit {
-                        ctx.double_click_consumed = true
-                    }
-                    hit
-                } else {
+        settle_slot_drag(mut ctx)
+        let (c_count, c_key, c_eq_id, c_explicit_empty): (i64, u64, u64, bool) =
+            slot_effective_carried(ctx, owner_hash)
+        let slot_id_hash: u64 = slot_drag_id_hash(id)
+        let same_drag_scope: bool = ctx.slot_drag.phase != SLOT_DRAG_IDLE
+            && ctx.current_layer == ctx.slot_drag.layer
+            && owner_hash == ctx.slot_drag.owner_hash
+        if same_drag_scope && c_explicit_empty {
+            if ctx.slot_drag.phase == SLOT_DRAG_ACTIVE
+                || (ctx.slot_drag.phase == SLOT_DRAG_FINISH && ctx.slot_drag.slot_indices.len() >= 2u64)
+            {
+                SlotDragState.reset(mut ctx.slot_drag)
+                same_drag_scope = false
+            }
+        }
+        if ctx.slot_drag_cancelled_this_frame {
+            clicked = false
+            right_clicked = false
+            shift_clicked = false
+            marrow.SlotAction.None
+        } else if ctx.slot_drag.phase == SLOT_DRAG_FINISH && same_drag_scope {
+            clicked = false
+            right_clicked = false
+            shift_clicked = false
+            if !ctx.slot_drag.finish_delivered
+                && slot_id_hash != 0u64
+                && slot_drag_contains_hash(ctx.slot_drag.slot_hashes.view_of(), slot_id_hash)
+            {
+                ctx.slot_drag.finish_delivered = true
+                let vlen: u64 = ctx.slot_drag.slot_indices.len()
+                if vlen >= 2u64 {
                     DoubleClickState.reset(mut ctx.double_click)
+                    let cnt: u8 = if vlen > MAX_SLOT_DRAG_SLOTS { 255u8 } else { vlen.to_u8() }
+                    marrow.SlotAction.QuickCraft { drag_mode: ctx.slot_drag.mode, slot_count: cnt }
+                } else {
+                    match ctx.slot_drag.button {
+                        0u8 => {
+                            clicked = true
+                            marrow.SlotAction.PickupAll
+                        },
+                        1u8 => {
+                            right_clicked = true
+                            marrow.SlotAction.PickupHalf
+                        },
+                        2u8 => marrow.SlotAction.Clone,
+                        _ => marrow.SlotAction.None,
+                    }
+                }
+            } else {
+                marrow.SlotAction.None
+            }
+        } else if ctx.slot_drag.phase == SLOT_DRAG_ACTIVE {
+            clicked = false
+            right_clicked = false
+            shift_clicked = false
+            if same_drag_scope && slot_id_hash != 0u64 {
+                if hovered && slot_drag_can_accept(
+                    flags,
+                    occupied,
+                    pk,
+                    peq,
+                    ctx.slot_drag.carried_key,
+                    ctx.slot_drag.carried_eq_id,
+                ) {
+                    let cap: u64 = if ctx.slot_drag.mode == SLOT_DRAG_MODE_CLONE {
+                        MAX_SLOT_DRAG_SLOTS
+                    } else if ctx.slot_drag.carried_count <= 0i64 {
+                        0u64
+                    } else {
+                        let cc: u64 = ctx.slot_drag.carried_count.to_u64()
+                        if cc < MAX_SLOT_DRAG_SLOTS { cc } else { MAX_SLOT_DRAG_SLOTS }
+                    }
+                    if ctx.slot_drag.slot_hashes.len() < cap
+                        && !slot_drag_contains_hash(ctx.slot_drag.slot_hashes.view_of(), slot_id_hash)
+                    {
+                        ctx.slot_drag.slot_hashes.push(slot_id_hash)
+                        ctx.slot_drag.slot_indices.push(slot_seq_idx)
+                    }
+                }
+                if ctx.slot_drag.slot_hashes.len() >= 2u64
+                    && slot_drag_contains_hash(ctx.slot_drag.slot_hashes.view_of(), slot_id_hash)
+                    && is_valid_rect(r)
+                {
+                    let inner: marrow.Rect = slot_inner_rect(r)
+                    if inner.w > 0.0f32 && inner.h > 0.0f32 {
+                        rect_fill(mut ctx, inner, SLOT_OVERLAY_DRAG_SPLIT, 0u8)
+                    }
+                }
+            }
+            marrow.SlotAction.None
+        } else {
+            let middle_clicked: bool = hovered && ctx.mouse_middle_clicked && ctx.current_layer < LAYER_DRAG
+            double_clicked = if hovered && !ctx.shift_down && !right_clicked && !middle_clicked && !ctx.double_click_consumed {
+                if ctx.mouse_double_clicked {
+                    DoubleClickState.reset(mut ctx.double_click)
+                    ctx.double_clicked = true
+                    ctx.double_click_consumed = true
                     ctx.slot_clicked_this_frame = true
+                    true
+                } else if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
+                    if ctx.has_frame_time {
+                        let hit: bool = record_slot_click(mut ctx, id, ctx.frame_time_ms)
+                        if hit {
+                            ctx.double_click_consumed = true
+                        }
+                        hit
+                    } else {
+                        DoubleClickState.reset(mut ctx.double_click)
+                        ctx.slot_clicked_this_frame = true
+                        false
+                    }
+                } else {
                     false
                 }
             } else {
                 false
             }
-        } else {
-            false
-        }
-        if right_clicked || (clicked && ctx.shift_down) || (clicked && !ctx.mouse_clicked) {
-            DoubleClickState.reset(mut ctx.double_click)
-        }
-        // Emit PickupAllMatching only on an empty slot (matching vanilla after click 1 picks up
-        // the stack). On an occupied slot, keep the normal left-click PickupAll so a rapid
-        // place/merge/swap followed by pickup within 250 ms is never swallowed.
-        if double_clicked {
-            if !occupied {
-                marrow.SlotAction.PickupAllMatching
-            } else {
-                marrow.SlotAction.PickupAll
+            if right_clicked || middle_clicked || (clicked && ctx.shift_down) || (clicked && !ctx.mouse_clicked) {
+                DoubleClickState.reset(mut ctx.double_click)
             }
-        } else if clicked {
-            if shift_clicked {
-                marrow.SlotAction.QuickMove
+            let can_start_drag: bool = ctx.slot_drag.phase == SLOT_DRAG_IDLE
+                && is_base_layer
+                && hovered
+                && !ctx.shift_down
+                && slot_id_hash != 0u64
+                && c_count > 0i64
+                && slot_drag_can_accept(flags, occupied, pk, peq, c_key, c_eq_id)
+            let start_left_drag: bool = can_start_drag
+                && c_count > 1i64
+                && ctx.mouse_clicked
+                && ctx.mouse_down
+                && !(double_clicked && !occupied)
+            let start_right_drag: bool = can_start_drag
+                && !start_left_drag
+                && c_count > 1i64
+                && ctx.mouse_right_clicked
+                && ctx.mouse_right_down
+            let start_mid_drag: bool = can_start_drag
+                && !start_left_drag
+                && !start_right_drag
+                && ctx.mouse_middle_clicked
+                && ctx.mouse_middle_down
+            if start_left_drag {
+                slot_drag_begin(mut ctx, 0u8, SLOT_DRAG_MODE_EVEN, owner_hash, c_count, c_key, c_eq_id, slot_seq_idx, slot_id_hash)
+                clicked = false
+                shift_clicked = false
+                marrow.SlotAction.None
+            } else if start_right_drag {
+                slot_drag_begin(mut ctx, 1u8, SLOT_DRAG_MODE_SINGLE, owner_hash, c_count, c_key, c_eq_id, slot_seq_idx, slot_id_hash)
+                right_clicked = false
+                shift_clicked = false
+                marrow.SlotAction.None
+            } else if start_mid_drag {
+                slot_drag_begin(mut ctx, 2u8, SLOT_DRAG_MODE_CLONE, owner_hash, c_count, c_key, c_eq_id, slot_seq_idx, slot_id_hash)
+                marrow.SlotAction.None
+            } else if double_clicked {
+                // Emit PickupAllMatching only on an empty slot (matching vanilla after click 1 picks up
+                // the stack). On an occupied slot, keep the normal left-click PickupAll so a rapid
+                // place/merge/swap followed by pickup within 250 ms is never swallowed.
+                if !occupied {
+                    marrow.SlotAction.PickupAllMatching
+                } else {
+                    marrow.SlotAction.PickupAll
+                }
+            } else if clicked {
+                if shift_clicked {
+                    marrow.SlotAction.QuickMove
+                } else {
+                    marrow.SlotAction.PickupAll
+                }
+            } else if right_clicked {
+                marrow.SlotAction.PickupHalf
+            } else if hovered && ctx.current_layer < LAYER_DRAG {
+                let carrying: bool = c_count > 0i64
+                let mouse_act: marrow.SlotAction = if ctx.focus_nav_enabled && ctx.slot_action_count > 0u8 {
+                    consume_slot_action_input(mut ctx, true, occupied, carrying)
+                } else {
+                    marrow.SlotAction.None
+                }
+                if mouse_act != marrow.SlotAction.None {
+                    DoubleClickState.reset(mut ctx.double_click)
+                    mouse_act
+                } else if middle_clicked {
+                    marrow.SlotAction.Clone
+                } else if ctx.focus_nav_enabled && !slot_text_input_focused(ctx) {
+                    let key_act: marrow.SlotAction = if ctx.slot_action_map_active {
+                        consume_slot_action_input(mut ctx, false, occupied, carrying)
+                    } else {
+                        consume_default_slot_key(mut ctx, occupied, carrying)
+                    }
+                    if key_act != marrow.SlotAction.None {
+                        DoubleClickState.reset(mut ctx.double_click)
+                    }
+                    key_act
+                } else {
+                    marrow.SlotAction.None
+                }
             } else {
-                marrow.SlotAction.PickupAll
+                marrow.SlotAction.None
             }
-        } else if right_clicked {
-            marrow.SlotAction.PickupHalf
-        } else {
-            marrow.SlotAction.None
         }
     }
 

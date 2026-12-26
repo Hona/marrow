@@ -678,6 +678,17 @@ pub fn rt_inv_draw_bridge_carried(mut ctx: ui.UiContext, b: HostBridge) {
     rt_inv_draw_carried_cursor(mut ctx, b.inv.carried)
 }
 
+/// Returns the local player's carried cursor stack from `core` (preferring `core.world_mirror.players`
+/// when `local_player_entity_id` is tracked, otherwise `core.inv.carried`).
+pub fn rt_inv_core_carried(core: RuntimeCore) -> RtInvSlot {
+    if core.local_player_entity_id != 0u64 {
+        if world_mirror.get_player_carried(core.world_mirror.players, core.local_player_entity_id) is .Some(ms) {
+            return rt_inv_slot_from_mirror(ms)
+        }
+    }
+    core.inv.carried
+}
+
 /// Renders the local player's carried cursor stack from `core` for `HOOK_HUD_2D`.
 /// No-ops over a vanilla screen, which draws the stack itself (`HF_MC_SCREEN_OPEN` bit 0 without bit 2).
 pub fn rt_inv_draw_core_carried(mut ctx: ui.UiContext, core: RuntimeCore) {
@@ -685,12 +696,5 @@ pub fn rt_inv_draw_core_carried(mut ctx: ui.UiContext, core: RuntimeCore) {
     if (shown & 5u32) == 1u32 {
         return
     }
-
-    if core.local_player_entity_id != 0u64 {
-        if world_mirror.get_player_carried(core.world_mirror.players, core.local_player_entity_id) is .Some(ms) {
-            rt_inv_draw_carried_cursor(mut ctx, rt_inv_slot_from_mirror(ms))
-            return
-        }
-    }
-    rt_inv_draw_carried_cursor(mut ctx, core.inv.carried)
+    rt_inv_draw_carried_cursor(mut ctx, rt_inv_core_carried(core))
 }

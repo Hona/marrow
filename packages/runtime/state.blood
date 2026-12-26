@@ -22,6 +22,19 @@ pub const MAX_CONTENT_SECTION_BYTES: u64 = 134217728u64
 pub const MAX_ABI_STR_BYTES: u64 = 1048576u64
 priv const MAX_TYPED_KEYS: u64 = 64u64
 
+/// One queued logical `ACTION_*` slot-shortcut press collected for the next `HOOK_HUD_2D` frame.
+@derive(Copy, Eq)
+pub struct RtSlotActionInput {
+    /// Masked `marrow.ACTION_*` bits (`ui.SLOT_ACTION_INPUT_MASK`).
+    pub action_mask: u32
+    /// Effective `marrow.MOD_*` mask captured on the event (with self-modifier stripped).
+    pub mods: u8
+    /// `true` when produced by an OS key auto-repeat event.
+    pub is_repeat: bool
+    /// `true` when produced by a mouse button (`>= 2`) rather than a keyboard key.
+    pub is_mouse: bool
+}
+
 /// Return status from `rt_query` for a declared opcode whose provider is not yet registered.
 pub const QUERY_STATUS_UNAVAILABLE: i64 = -2i64
 
@@ -1799,6 +1812,8 @@ pub struct RuntimeCore {
     pub mouse_clicked: bool
     /// `true` when right mouse button transitioned from up to down this frame.
     pub mouse_right_clicked: bool
+    /// `true` when middle mouse button transitioned from up to down this frame.
+    pub mouse_middle_clicked: bool
     /// Active modifier key bitmask (`marrow.MOD_*`).
     pub key_mods: u8
     /// Unicode scalar values collected from `EV_CHAR` during the current frame.
@@ -1807,6 +1822,8 @@ pub struct RuntimeCore {
     pub typed_keys: Vec<u32>
     /// Bitmask parallel to `typed_keys`: bit `i` is `1` when `typed_keys[i]` was an auto-repeat event.
     pub typed_keys_repeat_mask: u64
+    /// Bound `ACTION_*` slot-shortcut presses queued for the next `HOOK_HUD_2D` `Ui.slot_ex` pass.
+    pub typed_slot_actions: Vec<RtSlotActionInput>
     /// Raw client input events drained during the current `HOOK_INPUT` dispatch (capped at `MAX_RAW_INPUT_EVENTS`).
     pub pending_raw_events: Vec<marrow.RawInputEvent>
     /// Accumulated vertical scroll delta for the current frame.
@@ -3400,10 +3417,12 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         prev_mouse_buttons: 0u32,
         mouse_clicked: false,
         mouse_right_clicked: false,
+        mouse_middle_clicked: false,
         key_mods: 0u8,
         typed_chars: Vec.new<u32>(),
         typed_keys: Vec.with_capacity<u32>(MAX_TYPED_KEYS),
         typed_keys_repeat_mask: 0u64,
+        typed_slot_actions: Vec.with_capacity<RtSlotActionInput>(ui.MAX_SLOT_ACTION_QUEUE),
         pending_raw_events: Vec.new<marrow.RawInputEvent>(),
         scroll_y: 0.0f32,
         init_pack: -1i32,
@@ -4562,6 +4581,51 @@ pub fn rt_event_pop_any_frame(frame_bytes: [u8]) -> Option<(bool, wire.EventReco
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_slot_action_event_mods(core: RuntimeCore, ev_mods: u16, key_code: i32) -> u8 {
+    let m: u8 = (ev_mods & 0x0Fu16).to_u8()
+    if bitmap_get(core.keys_down, marrow.KEY_LEFT_SHIFT) || bitmap_get(core.keys_down, marrow.KEY_RIGHT_SHIFT) {
+        m = m | marrow.MOD_SHIFT
+    }
+    if bitmap_get(core.keys_down, marrow.KEY_LEFT_CONTROL) || bitmap_get(core.keys_down, marrow.KEY_RIGHT_CONTROL) {
+        m = m | marrow.MOD_CTRL
+    }
+    if bitmap_get(core.keys_down, marrow.KEY_LEFT_ALT) || bitmap_get(core.keys_down, RT_KEY_RIGHT_ALT) {
+        m = m | marrow.MOD_ALT
+    }
+    if bitmap_get(core.keys_down, RT_KEY_LEFT_SUPER) || bitmap_get(core.keys_down, RT_KEY_RIGHT_SUPER) {
+        m = m | marrow.MOD_SUPER
+    }
+    // Strip the key's own modifier bit when a player binds a slot action directly to a modifier key.
+    if key_code == marrow.KEY_LEFT_CONTROL.to_i32() || key_code == marrow.KEY_RIGHT_CONTROL.to_i32() {
+        m = m & (~marrow.MOD_CTRL)
+    } else if key_code == marrow.KEY_LEFT_ALT.to_i32() || key_code == RT_KEY_RIGHT_ALT.to_i32() {
+        m = m & (~marrow.MOD_ALT)
+    } else if key_code == RT_KEY_LEFT_SUPER.to_i32() || key_code == RT_KEY_RIGHT_SUPER.to_i32() {
+        m = m & (~marrow.MOD_SUPER)
+    }
+    m
+}
+
+priv fn rt_push_slot_action_input(
+    mut core: RuntimeCore,
+    action_mask: u32,
+    mods: u8,
+    is_repeat: bool,
+    is_mouse: bool,
+) {
+    let masked: u32 = action_mask & ui.SLOT_ACTION_INPUT_MASK
+    if masked == 0u32 || core.typed_slot_actions.len() >= ui.MAX_SLOT_ACTION_QUEUE {
+        return
+    }
+    core.typed_slot_actions.push(RtSlotActionInput {
+        action_mask: masked,
+        mods: mods & 0x0Fu8,
+        is_repeat: is_repeat,
+        is_mouse: is_mouse,
+    })
+}
+
 priv fn apply_client_event(mut core: RuntimeCore, ev: wire.EventRecord, scroll_is_f32_bits: bool) {
     let _typing: bool = apply_client_event_ex(mut core, ev, scroll_is_f32_bits, false)
 }
@@ -4616,6 +4680,13 @@ priv fn apply_client_event_ex(
                         }
                     }
                 }
+                if !capture_typing {
+                    let act_mask: u32 = wire.unpack_input_event_action_mask(ev.b) & ui.SLOT_ACTION_INPUT_MASK
+                    if act_mask != 0u32 {
+                        let sa_mods: u8 = rt_slot_action_event_mods(core, ev.mods, ev.a)
+                        rt_push_slot_action_input(mut core, act_mask, sa_mods, is_repeat, false)
+                    }
+                }
                 if rt_is_focused_typing_key(code) {
                     saw_typing = true
                     if capture_typing {
@@ -4625,6 +4696,16 @@ priv fn apply_client_event_ex(
                         core.focused_capture_slot = core.hud_focus_slot
                     }
                 }
+            }
+        }
+    } else if ev.kind == wire.EV_KEY {
+        // Unmapped SDL3 scancodes (ev.a == -1) still carry bound ACTION_* bits in ev.b.
+        let act_code: u32 = wire.unpack_input_event_action(ev.b)
+        if !capture_typing && (act_code == 1u32 || act_code == 2u32) {
+            let act_mask: u32 = wire.unpack_input_event_action_mask(ev.b) & ui.SLOT_ACTION_INPUT_MASK
+            if act_mask != 0u32 {
+                let sa_mods: u8 = rt_slot_action_event_mods(core, ev.mods, -1i32)
+                rt_push_slot_action_input(mut core, act_mask, sa_mods, act_code == 2u32, false)
             }
         }
     } else if ev.kind == wire.EV_CHAR && ev.a >= 0i32 {
@@ -4642,6 +4723,15 @@ priv fn apply_client_event_ex(
             core.mouse_clicked = true
         } else if btn == 1u32 && act_code == 1u32 {
             core.mouse_right_clicked = true
+        } else if btn == 2u32 && act_code == 1u32 {
+            core.mouse_middle_clicked = true
+        }
+        if btn >= 2u32 && act_code == 1u32 {
+            let act_mask: u32 = wire.unpack_input_event_action_mask(ev.b) & ui.SLOT_ACTION_INPUT_MASK
+            if act_mask != 0u32 {
+                let sa_mods: u8 = rt_slot_action_event_mods(core, ev.mods, -1i32)
+                rt_push_slot_action_input(mut core, act_mask, sa_mods, false, true)
+            }
         }
     } else if ev.kind == wire.EV_SCROLL {
         let dy: f32 = if scroll_is_f32_bits {

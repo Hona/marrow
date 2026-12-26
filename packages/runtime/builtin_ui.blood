@@ -258,6 +258,7 @@ priv fn rt_builtin_ui_request_close(mut core: RuntimeCore) -> bool needs { sys.S
     core.typed_chars.clear()
     core.typed_keys.clear()
     core.typed_keys_repeat_mask = 0u64
+    core.typed_slot_actions.clear()
     core.keys_tapped_frame = [0u64; 8]
     core.keys_tapped_tick = [0u64; 8]
     let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
@@ -290,6 +291,7 @@ priv fn rt_builtin_ui_sync_from_bridge(mut core: RuntimeCore, frame_addr: u64) n
         core.typed_chars.clear()
         core.typed_keys.clear()
         core.typed_keys_repeat_mask = 0u64
+        core.typed_slot_actions.clear()
         core.keys_tapped_frame = [0u64; 8]
         core.keys_tapped_tick = [0u64; 8]
         let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_sl[0u64])
@@ -346,6 +348,7 @@ priv fn rt_builtin_ui_tick(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
             core.typed_chars.clear()
             core.typed_keys.clear()
             core.typed_keys_repeat_mask = 0u64
+            core.typed_slot_actions.clear()
             core.keys_tapped_frame = [0u64; 8]
             core.keys_tapped_tick = [0u64; 8]
             let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)

@@ -6555,6 +6555,14 @@ priv fn svc_dispatch_ui_bytes_aux(
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        ui.settle_slot_drag(mut ctx)
+        let live_n: u64 = ui.drag_slots_len(ctx)
+        if live_n > 0u64 {
+            let live_buf: [u32; 255] = [0u32; 255]
+            let copied: u64 = ui.copy_drag_slots(ctx, mut live_buf).to_u64()
+            let n: u64 = if copied < max_u32.to_u64() { copied } else { max_u32.to_u64() }
+            return svc_reply_u32_slice(out_ptr, out_cap, live_buf, n)
+        }
         if bh == 0u64 {
             let empty_u32: [u32; 0] = []
             return svc_reply_u32_slice(out_ptr, out_cap, empty_u32, 0u64)

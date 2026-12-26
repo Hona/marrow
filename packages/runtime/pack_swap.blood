@@ -2230,6 +2230,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
     core.typed_chars.clear()
     core.typed_keys.clear()
     core.typed_keys_repeat_mask = 0u64
+    core.typed_slot_actions.clear()
     core.prev_target_block_id = 0u32
     core.bot_dig_watch = BotDigWatch.empty()
     core.ui_icons_dirty = true
