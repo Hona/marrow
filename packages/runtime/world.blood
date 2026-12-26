@@ -6664,6 +6664,13 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_chunk_structure_refs(b_sl[0u64], dim, cx, cz, mut out_hashes)
     }
+    fn structures_at(dim: i32, x: i32, y: i32, z: i32, pieces: bool, mut out: [marrow.StructureAt]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_structures_at(b_sl[0u64], dim, x, y, z, pieces, mut out)
+    }
     fn fluid_to_block(fluid_hash: u64) -> Option<u32> {
         if h == 0u64 { return .None }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

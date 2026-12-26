@@ -78,6 +78,13 @@ public final class Mc264PillarTPr2Test {
         check(WorldGenCodec.SYNC_OP_STAGED_SET_LOOT_TABLE == 705, "705");
         check(WorldGenCodec.SYNC_OP_SET_SPAWNER_ENTITY == 706, "706");
         check(WorldGenCodec.SYNC_OP_SET_BIOME == 707, "707");
+        check(WorldGenCodec.SYNC_OP_STRUCTURES_AT == 709, "709");
+        check(WorldGenCodec.STRUCTURES_AT_MAX == 64, "STRUCTURES_AT_MAX == 64");
+        check(WorldGenCodec.STRUCTURES_AT_REQ_BYTES == 24, "STRUCTURES_AT_REQ_BYTES == 24");
+        check(WorldGenCodec.STRUCTURE_AT_BYTES == 32, "STRUCTURE_AT_BYTES == 32");
+        check(WorldGenCodec.STRUCTURES_AT_FLAG_PIECES == 1, "STRUCTURES_AT_FLAG_PIECES == 1");
+        check(WorldGenCodec.STRUCTURES_AT_FLAGS_MASK == 1, "STRUCTURES_AT_FLAGS_MASK == 1");
+        check(WorldGenCodec.isWorldGenSyncOp(709), "709 in range");
         check(WorldGenCodec.SET_BIOME_REQ_BYTES == 24, "SET_BIOME_REQ_BYTES == 24");
         check(WorldGenCodec.SET_BIOME_RESP_BYTES == 5, "SET_BIOME_RESP_BYTES == 5");
         check(WorldGenCodec.isWorldGenSyncOp(700) && WorldGenCodec.isWorldGenSyncOp(707), "in range");
@@ -130,6 +137,28 @@ public final class Mc264PillarTPr2Test {
         check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_BIOME, new byte[24], 24, out, 5) == 5
             && out[0] == 0 && PlayerOpsCodec.le32(out, 1) == 0,
             "set_biome with null server/adapter fails closed with 5-byte zero reply");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, null, 24, out, 16) == -1,
+            "structures_at rejects null req");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, new byte[23], 23, out, 16) == -1,
+            "structures_at rejects short req");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, new byte[25], 25, out, 16) == -1,
+            "structures_at rejects long req");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, new byte[12], 24, out, 16) == -1,
+            "structures_at rejects backing array shorter than inLen");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, new byte[24], 24, null, 4) == -1,
+            "structures_at rejects null out");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, new byte[24], 24, out, 3) == -1,
+            "structures_at rejects short outCap");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, new byte[24], 24, new byte[3], 4) == -1,
+            "structures_at rejects short out array");
+        byte[] badFlagsReq = structuresAtReq(0, 0, 64, 0, 2, 8);
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, badFlagsReq, 24, out, 16) == -1,
+            "structures_at rejects unknown flags bit");
+        PlayerOpsCodec.putLe32(out, 0, 99);
+        byte[] okStructReq = structuresAtReq(0, 0, 64, 0, WorldGenCodec.STRUCTURES_AT_FLAG_PIECES, 8);
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_STRUCTURES_AT, okStructReq, 24, out, 16) == 4
+            && PlayerOpsCodec.le32(out, 0) == 0,
+            "structures_at with null server/adapter fails closed with 4-byte zero count");
         check(Mc264StagedChunkGen.handleSyncCall(null, null, 799, new byte[0], 0, out, 16) == -1,
             "unknown 799 returns -1");
 
@@ -1340,15 +1369,612 @@ public final class Mc264PillarTPr2Test {
         }
     }
 
+    private static void testStructuresAtBytecodeInvariants() throws IOException {
+        ClassModel scg = readClassModel("com/marrow/mc264/Mc264StagedChunkGen.class");
+        boolean sawGetChunkNow = false;
+        boolean sawUpdatingHolder = false;
+        boolean sawGetChunkIfPresent = false;
+        boolean sawStoppingGuard = false;
+        boolean sawResolveStart = false;
+        for (MethodModel mm : scg.methods()) {
+            String mn = mm.methodName().stringValue();
+            if (!mn.equals("syncStructuresAt")
+                && !mn.equals("resolveStructureStartChunk")
+                && !mn.equals("structureHasPieceAt")
+                && !mn.equals("insertSortedStructureHit")) {
+                continue;
+            }
+            var codeOpt = mm.code();
+            if (codeOpt.isEmpty()) continue;
+            for (CodeElement ce : codeOpt.get()) {
+                if (ce instanceof InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String name = inv.name().stringValue();
+                    check(!owner.startsWith("java/lang/reflect/"),
+                        "i1097: no reflection in " + mn + " (" + owner + "." + name + ")");
+                    check(!name.equals("getChunkAt")
+                        && !name.equals("getChunkFuture")
+                        && !name.equals("scheduleChunkGenerationTask")
+                        && !name.equals("addTicket")
+                        && !name.equals("startsForStructure")
+                        && !name.equals("fillStartsForStructure")
+                        && !name.equals("getAllStructuresAt")
+                        && !name.equals("getStructureAt")
+                        && !name.equals("getStructureWithPieceAt"),
+                        "i1097: no blocking/loading chunk or StructureManager call in " + mn + " (" + owner + "." + name + ")");
+                    if (name.equals("getChunk")) {
+                        check(owner.equals("net/minecraft/server/level/WorldGenRegion"),
+                            "i1097: getChunk only permitted on WorldGenRegion in " + mn + " (got " + owner + ")");
+                    }
+                    if (mn.equals("resolveStructureStartChunk")) {
+                        if (name.equals("getChunkNow")) sawGetChunkNow = true;
+                        if (name.equals("getUpdatingChunkIfPresent")) sawUpdatingHolder = true;
+                        if (name.equals("getChunkIfPresent")) sawGetChunkIfPresent = true;
+                    } else if (mn.equals("syncStructuresAt")) {
+                        if (name.equals("isServerStoppingOrStopped")) sawStoppingGuard = true;
+                        if (name.equals("resolveStructureStartChunk")) sawResolveStart = true;
+                    }
+                }
+            }
+        }
+        check(sawGetChunkNow && sawUpdatingHolder && sawGetChunkIfPresent,
+            "i1097: resolveStructureStartChunk uses getChunkNow + getUpdatingChunkIfPresent + getChunkIfPresent");
+        check(sawStoppingGuard && sawResolveStart,
+            "i1097: syncStructuresAt checks isServerStoppingOrStopped and delegates to resolveStructureStartChunk");
+    }
+
+    private static byte[] structuresAtReq(int dim, int x, int y, int z, int flags, int maxOut) {
+        byte[] req = new byte[WorldGenCodec.STRUCTURES_AT_REQ_BYTES];
+        PlayerOpsCodec.putLe32(req, 0, dim);
+        PlayerOpsCodec.putLe32(req, 4, x);
+        PlayerOpsCodec.putLe32(req, 8, y);
+        PlayerOpsCodec.putLe32(req, 12, z);
+        PlayerOpsCodec.putLe32(req, 16, flags);
+        PlayerOpsCodec.putLe32(req, 20, maxOut);
+        return req;
+    }
+
+    /** Isolated nested class exercising {@code SYNC_OP_STRUCTURES_AT} against real 26.4.1 structure classes. */
+    private static final class StructuresAtRuntime {
+        private static final class StubStructure extends net.minecraft.world.level.levelgen.structure.Structure {
+            StubStructure() {
+                super(null);
+            }
+
+            @Override
+            public net.minecraft.world.level.levelgen.structure.BoundingBox adjustBoundingBox(
+                net.minecraft.world.level.levelgen.structure.BoundingBox box
+            ) {
+                return box;
+            }
+
+            @Override
+            protected java.util.Optional<GenerationStub> findGenerationPoint(GenerationContext ctx) {
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public net.minecraft.world.level.levelgen.structure.StructureType<?> type() {
+                return null;
+            }
+        }
+
+        private static final class StubPiece extends net.minecraft.world.level.levelgen.structure.StructurePiece {
+            StubPiece(net.minecraft.world.level.levelgen.structure.BoundingBox box) {
+                super(net.minecraft.world.level.levelgen.structure.pieces.StructurePieceType.MINE_SHAFT_ROOM, 0, box);
+            }
+
+            @Override
+            protected void addAdditionalSaveData(
+                net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext ctx,
+                net.minecraft.nbt.CompoundTag tag
+            ) {}
+
+            @Override
+            public void postProcess(
+                net.minecraft.world.level.WorldGenLevel level,
+                net.minecraft.world.level.StructureManager sm,
+                net.minecraft.world.level.chunk.ChunkGenerator gen,
+                net.minecraft.util.RandomSource rng,
+                net.minecraft.world.level.levelgen.structure.BoundingBox box,
+                net.minecraft.world.level.ChunkPos pos,
+                BlockPos center
+            ) {}
+        }
+
+        private static final class StubChunkHolder extends net.minecraft.server.level.ChunkHolder {
+            net.minecraft.world.level.chunk.ChunkAccess startsChunk;
+
+            StubChunkHolder() {
+                super(null, 0, null, null, null, null);
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunkIfPresent(
+                net.minecraft.world.level.chunk.status.ChunkStatus status
+            ) {
+                if (status == net.minecraft.world.level.chunk.status.ChunkStatus.STRUCTURE_STARTS) {
+                    return startsChunk;
+                }
+                return null;
+            }
+
+            @Override
+            public java.util.concurrent.CompletableFuture<net.minecraft.server.level.ChunkResult<net.minecraft.world.level.chunk.ChunkAccess>>
+            scheduleChunkGenerationTask(
+                net.minecraft.world.level.chunk.status.ChunkStatus status,
+                net.minecraft.server.level.ChunkMap map
+            ) {
+                throw new AssertionError("i1097: unexpected scheduleChunkGenerationTask(" + status + ")");
+            }
+        }
+
+        private static final class StubChunkMap extends net.minecraft.server.level.ChunkMap {
+            Map<Long, net.minecraft.server.level.ChunkHolder> holders;
+
+            StubChunkMap() {
+                super(null, null, null, null, null, null, null, null, null, null, 0, false);
+            }
+
+            @Override
+            public net.minecraft.server.level.ChunkHolder getUpdatingChunkIfPresent(long packed) {
+                return holders.get(packed);
+            }
+        }
+
+        private static final class StubChunkCache extends net.minecraft.server.level.ServerChunkCache {
+            Map<Long, LevelChunk> loaded;
+
+            StubChunkCache() {
+                super(null, null, null, null, null, null, 0, 0, false, null);
+            }
+
+            @Override
+            public LevelChunk getChunkNow(int cx, int cz) {
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunk(
+                int cx, int cz, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load
+            ) {
+                throw new AssertionError("i1097: unexpected synchronous getChunk(" + cx + ", " + cz + ", " + status + ", " + load + ")");
+            }
+
+            @Override
+            public java.util.concurrent.CompletableFuture<net.minecraft.server.level.ChunkResult<net.minecraft.world.level.chunk.ChunkAccess>>
+            getChunkFuture(int cx, int cz, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load) {
+                throw new AssertionError("i1097: unexpected getChunkFuture(" + cx + ", " + cz + ")");
+            }
+        }
+
+        private static final class StubServerLevel extends net.minecraft.server.level.ServerLevel {
+            net.minecraft.server.MinecraftServer srv;
+            StubChunkCache cache;
+            net.minecraft.world.level.chunk.PalettedContainerFactory pcf;
+            net.minecraft.core.RegistryAccess regAccess;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+
+            StubServerLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override public net.minecraft.server.MinecraftServer getServer() { return srv; }
+            @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return cache; }
+            @Override public net.minecraft.world.level.chunk.PalettedContainerFactory palettedContainerFactory() { return pcf; }
+            @Override public net.minecraft.core.RegistryAccess registryAccess() { return regAccess; }
+            @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dimKey; }
+            @Override public int getMinY() { return -64; }
+            @Override public int getHeight() { return 384; }
+            @Override public LevelChunk getChunkAt(BlockPos pos) {
+                throw new AssertionError("i1097: unexpected getChunkAt(" + pos + ")");
+            }
+        }
+
+        private static final class EmptyStubChunk extends LevelChunk {
+            EmptyStubChunk(net.minecraft.world.level.Level lvl, net.minecraft.world.level.ChunkPos pos) {
+                super(lvl, pos);
+            }
+
+            @Override public boolean isEmpty() { return true; }
+        }
+
+        private static net.minecraft.world.level.chunk.ProtoChunk newProto(
+            StubServerLevel lvl,
+            net.minecraft.world.level.chunk.PalettedContainerFactory pcf,
+            int cx,
+            int cz,
+            net.minecraft.world.level.chunk.status.ChunkStatus status
+        ) {
+            var proto = new net.minecraft.world.level.chunk.ProtoChunk(
+                new net.minecraft.world.level.ChunkPos(cx, cz),
+                net.minecraft.world.level.chunk.UpgradeData.EMPTY,
+                lvl,
+                pcf,
+                null);
+            proto.setPersistedStatus(status);
+            return proto;
+        }
+
+        private static LevelChunk newFullChunk(
+            StubServerLevel lvl,
+            net.minecraft.world.level.chunk.PalettedContainerFactory pcf,
+            int cx,
+            int cz
+        ) {
+            return new LevelChunk(lvl, newProto(lvl, pcf, cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.FULL), null);
+        }
+
+        private static net.minecraft.world.level.levelgen.structure.StructureStart makeStart(
+            net.minecraft.world.level.levelgen.structure.Structure st,
+            int cx,
+            int cz,
+            net.minecraft.world.level.levelgen.structure.BoundingBox... boxes
+        ) {
+            List<net.minecraft.world.level.levelgen.structure.StructurePiece> pieces = new ArrayList<>(boxes.length);
+            for (var b : boxes) {
+                pieces.add(new StubPiece(b));
+            }
+            return new net.minecraft.world.level.levelgen.structure.StructureStart(
+                st,
+                new net.minecraft.world.level.ChunkPos(cx, cz),
+                0,
+                new net.minecraft.world.level.levelgen.structure.pieces.PiecesContainer(pieces));
+        }
+
+        private static int call(
+            net.minecraft.server.MinecraftServer srv,
+            Mc264Adapter ad,
+            int dim, int x, int y, int z, boolean pieces, int maxOut,
+            byte[] out, int outCap
+        ) {
+            byte[] req = structuresAtReq(dim, x, y, z, pieces ? WorldGenCodec.STRUCTURES_AT_FLAG_PIECES : 0, maxOut);
+            return Mc264StagedChunkGen.handleSyncCall(
+                srv, ad, WorldGenCodec.SYNC_OP_STRUCTURES_AT, req, req.length, out, outCap);
+        }
+
+        private static void checkEntry(
+            byte[] out, int idx, long hash, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, String label
+        ) {
+            int at = 4 + idx * WorldGenCodec.STRUCTURE_AT_BYTES;
+            check(PlayerOpsCodec.le64(out, at) == hash, label + ": id_hash");
+            check(PlayerOpsCodec.le32(out, at + 8) == minX, label + ": minX");
+            check(PlayerOpsCodec.le32(out, at + 12) == minY, label + ": minY");
+            check(PlayerOpsCodec.le32(out, at + 16) == minZ, label + ": minZ");
+            check(PlayerOpsCodec.le32(out, at + 20) == maxX, label + ": maxX");
+            check(PlayerOpsCodec.le32(out, at + 24) == maxY, label + ": maxY");
+            check(PlayerOpsCodec.le32(out, at + 28) == maxZ, label + ": maxZ");
+        }
+
+        static void run() throws Exception {
+            var worldLookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+            var biomeLookup = worldLookup.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+            var biomeReg = new net.minecraft.core.MappedRegistry<net.minecraft.world.level.biome.Biome>(
+                net.minecraft.core.registries.Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+            biomeReg.register(
+                net.minecraft.world.level.biome.Biomes.PLAINS,
+                biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS).value(),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+            biomeReg.freeze();
+            var pcf = net.minecraft.world.level.chunk.PalettedContainerFactory.create(biomeReg);
+
+            // Pick two IDs spanning the signed 64-bit boundary so unsigned Xxh64 ordering is exercised.
+            String loId = null;
+            String hiId = null;
+            for (int i = 0; i < 64 && (loId == null || hiId == null); i++) {
+                String cand = "mymod:struct_" + i;
+                long h = Xxh64.hash(cand);
+                if (h >= 0L && loId == null) loId = cand;
+                if (h < 0L && hiId == null) hiId = cand;
+            }
+            check(loId != null && hiId != null, "i1097: found positive and negative signed Xxh64 IDs");
+            long loH = Xxh64.hash(loId);
+            long hiH = Xxh64.hash(hiId);
+            check(Long.compareUnsigned(loH, hiH) < 0 && loH > hiH, "i1097: unsigned order differs from signed");
+
+            var structReg = new net.minecraft.core.MappedRegistry<net.minecraft.world.level.levelgen.structure.Structure>(
+                net.minecraft.core.registries.Registries.STRUCTURE, com.mojang.serialization.Lifecycle.stable());
+            var village = new StubStructure();
+            var fortress = new StubStructure();
+            var mineshaft = new StubStructure();
+            var loStruct = new StubStructure();
+            var hiStruct = new StubStructure();
+            structReg.register(
+                net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.STRUCTURE,
+                    net.minecraft.resources.Identifier.fromNamespaceAndPath("minecraft", "village_plains")),
+                village, net.minecraft.core.RegistrationInfo.BUILT_IN);
+            structReg.register(
+                net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.STRUCTURE,
+                    net.minecraft.resources.Identifier.fromNamespaceAndPath("minecraft", "fortress")),
+                fortress, net.minecraft.core.RegistrationInfo.BUILT_IN);
+            structReg.register(
+                net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.STRUCTURE,
+                    net.minecraft.resources.Identifier.fromNamespaceAndPath("minecraft", "mineshaft")),
+                mineshaft, net.minecraft.core.RegistrationInfo.BUILT_IN);
+            structReg.register(
+                net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.STRUCTURE,
+                    net.minecraft.resources.Identifier.parse(loId)),
+                loStruct, net.minecraft.core.RegistrationInfo.BUILT_IN);
+            structReg.register(
+                net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.STRUCTURE,
+                    net.minecraft.resources.Identifier.parse(hiId)),
+                hiStruct, net.minecraft.core.RegistrationInfo.BUILT_IN);
+            structReg.freeze();
+
+            long villageH = Xxh64.hash("minecraft:village_plains");
+            long fortressH = Xxh64.hash("minecraft:fortress");
+            long mineshaftH = Xxh64.hash("minecraft:mineshaft");
+
+            var regAccess = new net.minecraft.core.RegistryAccess.ImmutableRegistryAccess(List.of(biomeReg, structReg));
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-i1097-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            Field serverField = Mc264Adapter.class.getDeclaredField("server");
+            serverField.setAccessible(true);
+            Field stoppingField = Mc264Adapter.class.getDeclaredField("serverStopping");
+            stoppingField.setAccessible(true);
+            Field stoppedField = Mc264Adapter.class.getDeclaredField("serverStopped");
+            stoppedField.setAccessible(true);
+            Field targetField = Mc264Adapter.class.getDeclaredField("activeChunkGenTarget");
+            targetField.setAccessible(true);
+            Field chunkMapField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("chunkMap");
+            chunkMapField.setAccessible(true);
+            Field threadField = net.minecraft.server.MinecraftServer.class.getDeclaredField("serverThread");
+            threadField.setAccessible(true);
+            Field levelsField = net.minecraft.server.MinecraftServer.class.getDeclaredField("levels");
+            levelsField.setAccessible(true);
+            Field activeStageField = Mc264StagedChunkGen.class.getDeclaredField("ACTIVE_STAGE");
+            activeStageField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            ThreadLocal<Mc264StagedChunkGen.ActiveStage> activeStageTl =
+                (ThreadLocal<Mc264StagedChunkGen.ActiveStage>) activeStageField.get(null);
+
+            try {
+                Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                Field uf = unsafeCls.getDeclaredField("theUnsafe");
+                uf.setAccessible(true);
+                Object unsafe = uf.get(null);
+                Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+
+                var server = (net.minecraft.server.MinecraftServer)
+                    alloc.invoke(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+                threadField.set(server, Thread.currentThread());
+
+                StubChunkMap owMap = (StubChunkMap) alloc.invoke(unsafe, StubChunkMap.class);
+                owMap.holders = new HashMap<>();
+                StubChunkCache owCache = (StubChunkCache) alloc.invoke(unsafe, StubChunkCache.class);
+                owCache.loaded = new HashMap<>();
+                chunkMapField.set(owCache, owMap);
+                StubServerLevel overworld = (StubServerLevel) alloc.invoke(unsafe, StubServerLevel.class);
+                overworld.srv = server;
+                overworld.cache = owCache;
+                overworld.pcf = pcf;
+                overworld.regAccess = regAccess;
+                overworld.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+
+                Map<Object, Object> levels = new LinkedHashMap<>();
+                levels.put(net.minecraft.world.level.Level.OVERWORLD, overworld);
+                levelsField.set(server, levels);
+                serverField.set(adapter, server);
+
+                // Chunk (0, 0) holds a 2-piece village: [0..3, 60..65, 0..3] and [8..10, 60..65, 0..3].
+                // Outer box is [0..10, 60..65, 0..3]; (5, 62, 1) is in the gap; (15, 62, 1) is outside in the same chunk.
+                LevelChunk c00 = newFullChunk(overworld, pcf, 0, 0);
+                var vStart = makeStart(village, 0, 0,
+                    new net.minecraft.world.level.levelgen.structure.BoundingBox(0, 60, 0, 3, 65, 3),
+                    new net.minecraft.world.level.levelgen.structure.BoundingBox(8, 60, 0, 10, 65, 3));
+                c00.setStartForStructure(village, vStart);
+                c00.addReferenceForStructure(village, net.minecraft.world.level.ChunkPos.pack(0, 0));
+                // Also reference an unloaded neighbor (9, 9) and an EMPTY-only holder (8, 8) and a corrupt MIN_VALUE pos.
+                c00.addReferenceForStructure(village, net.minecraft.world.level.ChunkPos.pack(9, 9));
+                c00.addReferenceForStructure(village, net.minecraft.world.level.ChunkPos.pack(8, 8));
+                c00.addReferenceForStructure(village, net.minecraft.world.level.ChunkPos.pack(Integer.MIN_VALUE, 0));
+                StubChunkHolder emptyHolder = (StubChunkHolder) alloc.invoke(unsafe, StubChunkHolder.class);
+                emptyHolder.startsChunk = null;
+                owMap.holders.put(net.minecraft.world.level.ChunkPos.pack(8, 8), emptyHolder);
+
+                // Neighbor (1, 0) is NOT FULL; it is only present at STRUCTURE_STARTS via ChunkHolder.
+                var p10 = newProto(overworld, pcf, 1, 0,
+                    net.minecraft.world.level.chunk.status.ChunkStatus.STRUCTURE_STARTS);
+                var fStart = makeStart(fortress, 1, 0,
+                    new net.minecraft.world.level.levelgen.structure.BoundingBox(2, 50, 0, 20, 70, 10));
+                p10.setStartForStructure(fortress, fStart);
+                StubChunkHolder startsHolder = (StubChunkHolder) alloc.invoke(unsafe, StubChunkHolder.class);
+                startsHolder.startsChunk = p10;
+                owMap.holders.put(net.minecraft.world.level.ChunkPos.pack(1, 0), startsHolder);
+                c00.addReferenceForStructure(fortress, net.minecraft.world.level.ChunkPos.pack(1, 0));
+
+                // Neighbor (-1, -1) is FULL and holds a negative-coord mineshaft + unsigned-sort/dedup test.
+                LevelChunk cNeg = newFullChunk(overworld, pcf, -1, -1);
+                var mStart = makeStart(mineshaft, -1, -1,
+                    new net.minecraft.world.level.levelgen.structure.BoundingBox(-12, 10, -12, -4, 20, -4));
+                cNeg.setStartForStructure(mineshaft, mStart);
+                cNeg.addReferenceForStructure(mineshaft, net.minecraft.world.level.ChunkPos.pack(-1, -1));
+
+                // Chunk (2, 0) and (2, 1) and (2, 2) test unsigned hash ordering, tie-break by min coords, and dedup.
+                LevelChunk c20 = newFullChunk(overworld, pcf, 2, 0);
+                LevelChunk c21 = newFullChunk(overworld, pcf, 2, 1);
+                LevelChunk c22 = newFullChunk(overworld, pcf, 2, 2);
+                var loBoxB = new net.minecraft.world.level.levelgen.structure.BoundingBox(32, 60, 0, 40, 70, 8);
+                var loBoxA = new net.minecraft.world.level.levelgen.structure.BoundingBox(30, 60, 0, 40, 70, 8);
+                var hiBox = new net.minecraft.world.level.levelgen.structure.BoundingBox(33, 60, 0, 40, 70, 8);
+                c20.setStartForStructure(loStruct, makeStart(loStruct, 2, 0, loBoxB));
+                c21.setStartForStructure(loStruct, makeStart(loStruct, 2, 1, loBoxA));
+                // Duplicate box in c22 for loStruct should be deduplicated.
+                c22.setStartForStructure(loStruct, makeStart(loStruct, 2, 2, loBoxA));
+                c20.setStartForStructure(hiStruct, makeStart(hiStruct, 2, 0, hiBox));
+                c20.addReferenceForStructure(hiStruct, net.minecraft.world.level.ChunkPos.pack(2, 0));
+                c20.addReferenceForStructure(loStruct, net.minecraft.world.level.ChunkPos.pack(2, 0));
+                c20.addReferenceForStructure(loStruct, net.minecraft.world.level.ChunkPos.pack(2, 1));
+                c20.addReferenceForStructure(loStruct, net.minecraft.world.level.ChunkPos.pack(2, 2));
+
+                owCache.loaded.put(c00.getPos().pack(), c00);
+                owCache.loaded.put(cNeg.getPos().pack(), cNeg);
+                owCache.loaded.put(c20.getPos().pack(), c20);
+                owCache.loaded.put(c21.getPos().pack(), c21);
+                owCache.loaded.put(c22.getPos().pack(), c22);
+                owCache.loaded.put(net.minecraft.world.level.ChunkPos.pack(5, 5),
+                    new EmptyStubChunk(overworld, new net.minecraft.world.level.ChunkPos(5, 5)));
+
+                // Verify parity with vanilla StructureManager.structureHasPieceAt.
+                var vanillaSm = new net.minecraft.world.level.StructureManager(null, null, null);
+                check(vanillaSm.structureHasPieceAt(1, 62, 1, vStart)
+                    == Mc264StagedChunkGen.structureHasPieceAt(vStart.getPieces(), 1, 62, 1),
+                    "i1097: matches StructureManager.structureHasPieceAt (inside)");
+                check(!vanillaSm.structureHasPieceAt(5, 62, 1, vStart)
+                    && !Mc264StagedChunkGen.structureHasPieceAt(vStart.getPieces(), 5, 62, 1),
+                    "i1097: matches StructureManager.structureHasPieceAt (gap)");
+
+                byte[] out = new byte[4 + WorldGenCodec.STRUCTURES_AT_MAX * WorldGenCodec.STRUCTURE_AT_BYTES];
+
+                // 1. Same chunk (0, 0), 15 blocks outside village & fortress -> 0.
+                check(call(server, adapter, 0, 15, 62, 15, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0,
+                    "i1097: outside box in same chunk returns 0");
+
+                // 2. Inclusive corner (0, 60, 0): inside village piece 1, outside fortress (minX=2).
+                check(call(server, adapter, 0, 0, 60, 0, true, 16, out, out.length) == 36
+                    && PlayerOpsCodec.le32(out, 0) == 1,
+                    "i1097: inclusive corner hits village with pieces=true");
+                checkEntry(out, 0, villageH, 0, 60, 0, 10, 65, 3, "i1097: village corner");
+
+                // 3. Gap (5, 62, 1): inside village outer box AND fortress (STRUCTURE_STARTS neighbor).
+                //    pieces=false -> both (sorted unsigned); pieces=true -> fortress only!
+                check(call(server, adapter, 0, 5, 62, 1, false, 16, out, out.length) == 68
+                    && PlayerOpsCodec.le32(out, 0) == 2,
+                    "i1097: gap with pieces=false returns village + STRUCTURE_STARTS fortress");
+                long firstH = Long.compareUnsigned(villageH, fortressH) < 0 ? villageH : fortressH;
+                long secondH = firstH == villageH ? fortressH : villageH;
+                check(PlayerOpsCodec.le64(out, 4) == firstH && PlayerOpsCodec.le64(out, 36) == secondH,
+                    "i1097: village and fortress sorted unsigned");
+                check(call(server, adapter, 0, 5, 62, 1, true, 16, out, out.length) == 36
+                    && PlayerOpsCodec.le32(out, 0) == 1,
+                    "i1097: gap with pieces=true excludes village and keeps fortress");
+                checkEntry(out, 0, fortressH, 2, 50, 0, 20, 70, 10, "i1097: fortress from STRUCTURE_STARTS holder");
+
+                // 4. Negative coordinates: inside (-12, 10, -12) and 1 block outside (-13, 10, -12).
+                check(call(server, adapter, 0, -12, 10, -12, true, 16, out, out.length) == 36
+                    && PlayerOpsCodec.le32(out, 0) == 1,
+                    "i1097: negative coords inclusive hit");
+                checkEntry(out, 0, mineshaftH, -12, 10, -12, -4, 20, -4, "i1097: mineshaft");
+                check(call(server, adapter, 0, -13, 10, -12, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0,
+                    "i1097: negative coords 1 block outside misses");
+
+                // 5. Unsigned hash sort, min-coord tie-break, dedup, and truncation (reqMax, outCap, 0xFFFFFFFF).
+                check(call(server, adapter, 0, 35, 65, 4, false, -1, out, out.length) == 4 + 3 * 32
+                    && PlayerOpsCodec.le32(out, 0) == 3,
+                    "i1097: unsigned reqMax=0xFFFFFFFF clamps to max and deduplicates 4 -> 3");
+                checkEntry(out, 0, loH, 30, 60, 0, 40, 70, 8, "i1097: sort[0] loBoxA");
+                checkEntry(out, 1, loH, 32, 60, 0, 40, 70, 8, "i1097: sort[1] loBoxB");
+                checkEntry(out, 2, hiH, 33, 60, 0, 40, 70, 8, "i1097: sort[2] hiBox");
+
+                check(call(server, adapter, 0, 35, 65, 4, false, 2, out, out.length) == 4 + 2 * 32
+                    && PlayerOpsCodec.le32(out, 0) == 2,
+                    "i1097: reqMax=2 keeps lexicographically smallest 2");
+                checkEntry(out, 0, loH, 30, 60, 0, 40, 70, 8, "i1097: trunc[0]");
+                checkEntry(out, 1, loH, 32, 60, 0, 40, 70, 8, "i1097: trunc[1]");
+
+                check(call(server, adapter, 0, 35, 65, 4, false, 16, out, 40) == 36
+                    && PlayerOpsCodec.le32(out, 0) == 1,
+                    "i1097: outCap=40 fits 1 entry");
+                check(call(server, adapter, 0, 35, 65, 4, false, 0, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0,
+                    "i1097: reqMax=0 returns 0");
+
+                // 6. Unloaded query chunk, empty chunk, unknown dim, out-of-range x/z.
+                check(call(server, adapter, 0, 1000, 64, 1000, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: unloaded chunk returns 0");
+                check(call(server, adapter, 0, 80, 64, 80, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: empty chunk returns 0");
+                check(call(server, adapter, 99, 0, 60, 0, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: unknown dim returns 0");
+                check(call(server, adapter, 0, Integer.MAX_VALUE, 60, 0, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: invalid chunk coord returns 0");
+
+                // 7. Guards: null server, off-thread, stopping, stopped.
+                check(call(null, adapter, 0, 0, 60, 0, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: null server returns 0");
+                threadField.set(server, new Thread("i1097-other"));
+                check(call(server, adapter, 0, 0, 60, 0, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: off-thread returns 0");
+
+                // 8. ACTIVE_STAGE (HOOK_CHUNK_DECORATE) on a worker thread reads center chunk without touching ServerChunkCache.
+                var stageProto = newProto(overworld, pcf, 4, 4,
+                    net.minecraft.world.level.chunk.status.ChunkStatus.STRUCTURE_REFERENCES);
+                stageProto.setStartForStructure(village, makeStart(village, 4, 4,
+                    new net.minecraft.world.level.levelgen.structure.BoundingBox(64, 60, 64, 70, 70, 70)));
+                stageProto.addReferenceForStructure(village, net.minecraft.world.level.ChunkPos.pack(4, 4));
+                stageProto.addReferenceForStructure(fortress, net.minecraft.world.level.ChunkPos.pack(9, 9));
+                activeStageTl.set(new Mc264StagedChunkGen.ActiveStage(
+                    overworld, 0, null, stageProto, WorldGenCodec.CHUNK_STAGE_RAW_GEN));
+                try {
+                    check(call(server, adapter, 0, 66, 65, 66, true, 16, out, out.length) == 36
+                        && PlayerOpsCodec.le32(out, 0) == 1,
+                        "i1097: ACTIVE_STAGE worker reads center chunk without touching ServerChunkCache");
+                    checkEntry(out, 0, villageH, 64, 60, 64, 70, 70, 70, "i1097: staged village");
+                    check(call(server, adapter, -1, 66, 65, 66, false, 16, out, out.length) == 4
+                        && PlayerOpsCodec.le32(out, 0) == 0,
+                        "i1097: ACTIVE_STAGE rejects other dimension");
+                    // Chunk below STRUCTURE_REFERENCES fails closed.
+                    stageProto.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.STRUCTURE_STARTS);
+                    check(call(server, adapter, 0, 66, 65, 66, false, 16, out, out.length) == 4
+                        && PlayerOpsCodec.le32(out, 0) == 0,
+                        "i1097: query chunk below STRUCTURE_REFERENCES returns 0");
+                } finally {
+                    activeStageTl.remove();
+                }
+
+                threadField.set(server, Thread.currentThread());
+                // 9. HOOK_CHUNK_GEN activeChunkGenTarget (not yet in getChunkNow).
+                LevelChunk genChunk = newFullChunk(overworld, pcf, 6, 6);
+                genChunk.setStartForStructure(village, makeStart(village, 6, 6,
+                    new net.minecraft.world.level.levelgen.structure.BoundingBox(96, 60, 96, 100, 65, 100)));
+                genChunk.addReferenceForStructure(village, net.minecraft.world.level.ChunkPos.pack(6, 6));
+                targetField.set(adapter, genChunk);
+                check(call(server, adapter, 0, 98, 62, 98, false, 16, out, out.length) == 36
+                    && PlayerOpsCodec.le32(out, 0) == 1,
+                    "i1097: activeChunkGenTarget readable during HOOK_CHUNK_GEN");
+                targetField.set(adapter, null);
+
+                stoppingField.setBoolean(adapter, true);
+                check(call(server, adapter, 0, 0, 60, 0, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: serverStopping returns 0");
+                stoppingField.setBoolean(adapter, false);
+                stoppedField.setBoolean(adapter, true);
+                check(call(server, adapter, 0, 0, 60, 0, false, 16, out, out.length) == 4
+                    && PlayerOpsCodec.le32(out, 0) == 0, "i1097: serverStopped returns 0");
+                stoppedField.setBoolean(adapter, false);
+            } finally {
+                activeStageTl.remove();
+                targetField.set(adapter, null);
+                stoppingField.setBoolean(adapter, false);
+                stoppedField.setBoolean(adapter, false);
+                serverField.set(adapter, null);
+                rt.shutdown();
+                SetBiomeRuntime.deleteRecursive(tmp);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testConstantsAndHooks();
         testSetBiomeBytecodeInvariants();
         testSetSignTextBytecodeInvariants();
+        testStructuresAtBytecodeInvariants();
         boolean rt = hasRuntimeCp();
         if (rt) {
             testRuntimeBehavior();
             SetBiomeRuntime.run();
             SetSignTextRuntime.run();
+            StructuresAtRuntime.run();
         }
         System.out.println("[Mc264PillarTPr2Test] PASS (" + checks + " checks, runtimeCp=" + rt + ")");
     }

@@ -4280,6 +4280,16 @@ pub shareable service WorldRead {
     /// `LevelChunk` without forcing chunk generation. Match returned hashes against structure tags
     /// with `Data.tag_entries(TAG_KIND_STRUCTURE, ...)` or `Data.tag_has`. Returns the count written. Server-only.
     fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32
+    /// Writes sorted, deduplicated `StructureAt` entries (ordered by unsigned `id_hash`, then
+    /// `min_x..max_z`) for every loaded `StructureStart` in `dim` whose bounding box contains
+    /// `(x, y, z)` (inclusive), up to `min(out.len(), STRUCTURES_AT_MAX)` (`64`). When `pieces` is
+    /// `true`, at least one `StructurePiece` bounding box must contain `(x, y, z)`, matching
+    /// `StructureManager.getStructureWithPieceAt`. Reads only already-present chunks (active
+    /// `HOOK_CHUNK_DECORATE` `WorldGenRegion`, active `HOOK_CHUNK_GEN` chunk, loaded `LevelChunk`,
+    /// or neighbor `ChunkHolder` already at `STRUCTURE_STARTS`) and never blocks or force-loads
+    /// unloaded chunks. Returns the count written (`0` on unloaded chunk, unknown dimension, client
+    /// hook, remote session, off-thread, or stopping/stopped server). Server-only.
+    fn structures_at(dim: i32, x: i32, y: i32, z: i32, pieces: bool, mut out: [StructureAt]) -> u32
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>

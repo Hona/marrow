@@ -7591,6 +7591,25 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < cnt && i < sv.len() && i < out_hashes.len() { out_hashes[i] = sv[i]; i += 1u64 }
         res.0
     }
+    fn structures_at(dim: i32, x: i32, y: i32, z: i32, pieces: bool, mut out: [StructureAt]) -> u32 {
+        let want: u64 = if out.len() < STRUCTURES_AT_MAX { out.len() } else { STRUCTURES_AT_MAX }
+        if want == 0u64 { return 0u32 }
+        let res: (u32, Vec<StructureAt>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<StructureAt>)>(
+            s, |mut st: SimState| -> (u32, Vec<StructureAt>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return (0u32, Vec.new<StructureAt>())
+                }
+                let tmp: Vec<StructureAt> = Vec.filled<StructureAt>(want, structure_at_empty())
+                let tm: [StructureAt] = tmp.view_of_mut()
+                let n: u32 = sim_structures_at_locked(st.worldgen, dim, x, y, z, pieces, mut tm)
+                (n, move tmp)
+            })
+        let sv: [StructureAt] = res.1.view_of()
+        let cnt: u64 = res.0.to_u64()
+        let i: u64 = 0u64
+        while i < cnt && i < sv.len() && i < out.len() { out[i] = sv[i]; i += 1u64 }
+        res.0
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if potion_hash == 0u64 { return .None }
         std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {

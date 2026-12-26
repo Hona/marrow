@@ -7,6 +7,7 @@ namespace marrow
 //   - `WorldWrite.set_spawner_entity` (`OP_WW_SET_SPAWNER_ENTITY`)
 //   - `WorldWrite.set_world_spawn` (`OP_WW_SET_WORLD_SPAWN`) + `.WorldSpawn` (`MWS1`, `EXT_HOOK_ID_WORLD_SPAWN = 17`)
 //   - `WorldRead.chunk_structure_refs` (`OP_WR_CHUNK_STRUCTURE_REFS`)
+//   - `WorldRead.structures_at` (`OP_WR_STRUCTURES_AT`)
 
 /// Chunk-generation stage for `HOOK_CHUNK_GEN` (`ChunkStatusTasks.full`, post-decoration).
 pub const CHUNK_STAGE_FULL: u8 = 0u8
@@ -61,6 +62,17 @@ pub const CHUNK_STRUCTURE_REFS_MAX: u64 = 256u64
 /// Fixed byte length of an `OP_WR_CHUNK_STRUCTURE_REFS` request (`dim:i32, cx:i32, cz:i32, max_out:u32`).
 pub const CHUNK_STRUCTURE_REFS_REQ_BYTES: u64 = 16u64
 
+/// Maximum `StructureAt` entries returned by one `WorldRead.structures_at` call (`4 + 64 * 32 = 2052` B).
+pub const STRUCTURES_AT_MAX: u64 = 64u64
+/// Fixed byte length of an `OP_WR_STRUCTURES_AT` request (`dim:i32, x:i32, y:i32, z:i32, flags:u32, max_out:u32`).
+pub const STRUCTURES_AT_REQ_BYTES: u64 = 24u64
+/// Byte stride of one encoded `StructureAt` (`id_hash:u64, min_x..max_z:i32[6]`).
+pub const STRUCTURE_AT_BYTES: u64 = 32u64
+/// `OP_WR_STRUCTURES_AT` request flag bit 0: require at least one `StructurePiece` box to contain `(x, y, z)`.
+pub const STRUCTURES_AT_FLAG_PIECES: u32 = 1u32 << 0u32
+/// Bitmask of all valid `OP_WR_STRUCTURES_AT` request flags.
+pub const STRUCTURES_AT_FLAGS_MASK: u32 = STRUCTURES_AT_FLAG_PIECES
+
 /// Maximum UTF-8 byte length of `entity_type_id` in `WorldWrite.set_spawner_entity`.
 pub const SPAWNER_ENTITY_ID_MAX_BYTES: u64 = 256u64
 /// Fixed header byte length of an `OP_WW_SET_SPAWNER_ENTITY` request (`dim, x, y, z, seed:u64, slen:u32`).
@@ -109,6 +121,39 @@ pub struct GenColumnSample {
 @budget(max_heap_allocs: 0)
 pub fn gen_column_sample_empty() -> GenColumnSample {
     GenColumnSample { height: 0i32, sea_level: 0i32, biome_hash: 0u64 }
+}
+
+/// One structure start whose bounding box (or piece) contains a queried block position (32 B LE).
+@derive(Copy, Eq)
+pub struct StructureAt {
+    /// Canonical `xxh64("ns:path", 0)` of the `Registries.STRUCTURE` ID (matches `WorldRead.chunk_structure_refs`).
+    pub id_hash: u64
+    /// Inclusive minimum block X of `StructureStart.getBoundingBox()`.
+    pub min_x: i32
+    /// Inclusive minimum block Y of `StructureStart.getBoundingBox()`.
+    pub min_y: i32
+    /// Inclusive minimum block Z of `StructureStart.getBoundingBox()`.
+    pub min_z: i32
+    /// Inclusive maximum block X of `StructureStart.getBoundingBox()`.
+    pub max_x: i32
+    /// Inclusive maximum block Y of `StructureStart.getBoundingBox()`.
+    pub max_y: i32
+    /// Inclusive maximum block Z of `StructureStart.getBoundingBox()`.
+    pub max_z: i32
+}
+
+/// Returns a zeroed `StructureAt`.
+@budget(max_heap_allocs: 0)
+pub fn structure_at_empty() -> StructureAt {
+    StructureAt {
+        id_hash: 0u64,
+        min_x: 0i32,
+        min_y: 0i32,
+        min_z: 0i32,
+        max_x: 0i32,
+        max_y: 0i32,
+        max_z: 0i32,
+    }
 }
 
 /// Typed server-side event passed to `pub fn on_world_spawn(ev: marrow.WorldSpawnEvent)`.
@@ -301,6 +346,65 @@ pub fn decode_chunk_structure_refs_resp(src: [u8], mut out_hashes: [u64]) -> u32
     n.to_u32()
 }
 
+/// Encodes a 24-byte little-endian `OP_WR_STRUCTURES_AT` request into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_structures_at_req(
+    mut dst: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pieces: bool,
+    max_out: u32,
+) -> bool {
+    if dst.len() < STRUCTURES_AT_REQ_BYTES { return false }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, x)
+    wire.put_i32_le(mut dst, 8u64, y)
+    wire.put_i32_le(mut dst, 12u64, z)
+    wire.put_u32_le(mut dst, 16u64, if pieces { STRUCTURES_AT_FLAG_PIECES } else { 0u32 })
+    wire.put_u32_le(mut dst, 20u64, max_out)
+    true
+}
+
+/// Encodes one 32-byte little-endian `StructureAt` into `dst` starting at byte offset `at`.
+@budget(max_heap_allocs: 0)
+pub fn encode_structure_at(mut dst: [u8], at: u64, s: StructureAt) -> bool {
+    if at > dst.len() || dst.len() - at < STRUCTURE_AT_BYTES { return false }
+    wire.put_u64_le(mut dst, at, s.id_hash)
+    wire.put_i32_le(mut dst, at + 8u64, s.min_x)
+    wire.put_i32_le(mut dst, at + 12u64, s.min_y)
+    wire.put_i32_le(mut dst, at + 16u64, s.min_z)
+    wire.put_i32_le(mut dst, at + 20u64, s.max_x)
+    wire.put_i32_le(mut dst, at + 24u64, s.max_y)
+    wire.put_i32_le(mut dst, at + 28u64, s.max_z)
+    true
+}
+
+/// Decodes an `OP_WR_STRUCTURES_AT` response (`count:u32` + `count * 32` B LE entries) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn decode_structures_at_resp(src: [u8], mut out: [StructureAt]) -> u32 {
+    if src.len() < 4u64 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > STRUCTURES_AT_MAX || 4u64 + cnt * STRUCTURE_AT_BYTES > src.len() { return 0u32 }
+    let n: u64 = if cnt < out.len() { cnt } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 4u64 + i * STRUCTURE_AT_BYTES
+        out[i] = StructureAt {
+            id_hash: wire.get_u64_le(src, at),
+            min_x: wire.get_i32_le(src, at + 8u64),
+            min_y: wire.get_i32_le(src, at + 12u64),
+            min_z: wire.get_i32_le(src, at + 16u64),
+            max_x: wire.get_i32_le(src, at + 20u64),
+            max_y: wire.get_i32_le(src, at + 24u64),
+            max_z: wire.get_i32_le(src, at + 28u64),
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
 /// Encodes an `OP_WW_WRITE_CHUNK_SECTIONS` request into `dst` (validating flags, palette, and every index).
 @budget(max_heap_allocs: 0)
 pub fn encode_write_chunk_section_req(
@@ -488,6 +592,33 @@ pub struct SimChunkStructRefs {
     pub hashes: Vec<u64>
 }
 
+/// Inclusive integer block bounding box for one `SimHost` structure piece.
+@derive(Copy, Eq)
+pub struct SimStructureBox {
+    /// Inclusive minimum block X.
+    pub min_x: i32
+    /// Inclusive minimum block Y.
+    pub min_y: i32
+    /// Inclusive minimum block Z.
+    pub min_z: i32
+    /// Inclusive maximum block X.
+    pub max_x: i32
+    /// Inclusive maximum block Y.
+    pub max_y: i32
+    /// Inclusive maximum block Z.
+    pub max_z: i32
+}
+
+/// Configured `SimHost` structure start entry for `WorldRead.structures_at`.
+pub struct SimStructureStart {
+    /// Dimension ID.
+    pub dim: i32
+    /// Structure ID hash and outer `StructureStart` bounding box.
+    pub start: StructureAt
+    /// Piece bounding boxes tested when `pieces` is `true` (when empty, `pieces: true` does not match).
+    pub pieces: Vec<SimStructureBox>
+}
+
 /// Deterministic in-memory `SimHost` state for Pillar T PR 2 worldgen, spawner, and spawn ops.
 pub struct SimWorldGenState {
     /// Default sample returned by `sample_gen_columns` when no explicit entry matches.
@@ -496,6 +627,8 @@ pub struct SimWorldGenState {
     pub columns: Vec<SimGenColumnEntry>
     /// Explicit per-chunk structure reference lists.
     pub struct_refs: Vec<SimChunkStructRefs>
+    /// Explicit structure start entries for `WorldRead.structures_at`.
+    pub structure_starts: Vec<SimStructureStart>
     /// Recorded `set_spawner_entity` writes (latest wins per `(dim, x, y, z)`).
     pub spawners: Vec<SimSpawnerEntry>
     /// Most recent `set_world_spawn` call (outside or inside `.WorldSpawn`).
@@ -516,6 +649,7 @@ pub fn sim_worldgen_state_new() -> SimWorldGenState {
         default_sample: GenColumnSample { height: 64i32, sea_level: 63i32, biome_hash: 0u64 },
         columns: Vec.new<SimGenColumnEntry>(),
         struct_refs: Vec.new<SimChunkStructRefs>(),
+        structure_starts: Vec.new<SimStructureStart>(),
         spawners: Vec.new<SimSpawnerEntry>(),
         world_spawn: .None,
         find_spawn_override: .None,
@@ -657,6 +791,144 @@ pub fn sim_chunk_structure_refs_locked(
         i += 1u64
     }
     0u32
+}
+
+/// Appends a `SimHost` structure start entry to an already-locked `SimWorldGenState`.
+pub fn sim_add_structure_start_locked(
+    mut wg: SimWorldGenState,
+    dim: i32,
+    start: StructureAt,
+    pieces: [SimStructureBox],
+) {
+    let v: Vec<SimStructureBox> = Vec.with_capacity<SimStructureBox>(pieces.len())
+    let i: u64 = 0u64
+    while i < pieces.len() {
+        v.push(pieces[i])
+        i += 1u64
+    }
+    wg.structure_starts.push(SimStructureStart { dim, start, pieces: move v })
+}
+
+/// Appends a `SimHost` structure start entry for `WorldRead.structures_at`.
+pub fn sim_add_structure_start(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    start: StructureAt,
+    pieces: [SimStructureBox],
+) {
+    let copy: Vec<SimStructureBox> = Vec.with_capacity<SimStructureBox>(pieces.len())
+    let i: u64 = 0u64
+    while i < pieces.len() {
+        copy.push(pieces[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        sim_add_structure_start_locked(mut st.worldgen, dim, start, copy.view_of())
+    })
+}
+
+/// Removes all configured `SimHost` structure start entries for `WorldRead.structures_at`.
+pub fn sim_clear_structure_starts(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.worldgen.structure_starts.clear()
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn structure_at_cmp(a: StructureAt, b: StructureAt) -> i32 {
+    if a.id_hash < b.id_hash { return -1i32 }
+    if a.id_hash > b.id_hash { return 1i32 }
+    if a.min_x < b.min_x { return -1i32 }
+    if a.min_x > b.min_x { return 1i32 }
+    if a.min_y < b.min_y { return -1i32 }
+    if a.min_y > b.min_y { return 1i32 }
+    if a.min_z < b.min_z { return -1i32 }
+    if a.min_z > b.min_z { return 1i32 }
+    if a.max_x < b.max_x { return -1i32 }
+    if a.max_x > b.max_x { return 1i32 }
+    if a.max_y < b.max_y { return -1i32 }
+    if a.max_y > b.max_y { return 1i32 }
+    if a.max_z < b.max_z { return -1i32 }
+    if a.max_z > b.max_z { return 1i32 }
+    0i32
+}
+
+/// Locked `SimWorldGenState` implementation of `WorldRead.structures_at`.
+/// Returns sorted (unsigned `id_hash`, then `min_x..max_z`), deduplicated matches up to
+/// `min(out.len(), STRUCTURES_AT_MAX)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sim_structures_at_locked(
+    wg: SimWorldGenState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pieces: bool,
+    mut out: [StructureAt],
+) -> u32 {
+    let max_out: u64 = if out.len() < STRUCTURES_AT_MAX { out.len() } else { STRUCTURES_AT_MAX }
+    if max_out == 0u64 { return 0u32 }
+    let hits: [StructureAt; 64] = [structure_at_empty(); 64]
+    let hit_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < wg.structure_starts.len() {
+        if wg.structure_starts[i].dim == dim {
+            let cand: StructureAt = wg.structure_starts[i].start
+            let matched: bool = false
+            if pieces {
+                let pv: [SimStructureBox] = wg.structure_starts[i].pieces.view_of()
+                let p: u64 = 0u64
+                while p < pv.len() {
+                    let pb: SimStructureBox = pv[p]
+                    if x >= pb.min_x && x <= pb.max_x
+                        && y >= pb.min_y && y <= pb.max_y
+                        && z >= pb.min_z && z <= pb.max_z {
+                        matched = true
+                        break
+                    }
+                    p += 1u64
+                }
+            } else {
+                matched = x >= cand.min_x && x <= cand.max_x
+                    && y >= cand.min_y && y <= cand.max_y
+                    && z >= cand.min_z && z <= cand.max_z
+            }
+            if matched {
+                let lo: u64 = 0u64
+                let hi: u64 = hit_len
+                let dup: bool = false
+                while lo < hi {
+                    let mid: u64 = lo + (hi - lo) / 2u64
+                    let cmp: i32 = structure_at_cmp(hits[mid], cand)
+                    if cmp == 0i32 {
+                        dup = true
+                        break
+                    } else if cmp < 0i32 {
+                        lo = mid + 1u64
+                    } else {
+                        hi = mid
+                    }
+                }
+                if !dup && lo < max_out {
+                    let new_len: u64 = if hit_len + 1u64 < max_out { hit_len + 1u64 } else { max_out }
+                    let k: u64 = new_len - 1u64
+                    while k > lo {
+                        hits[k] = hits[k - 1u64]
+                        k -= 1u64
+                    }
+                    hits[lo] = cand
+                    hit_len = new_len
+                }
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < hit_len {
+        out[j] = hits[j]
+        j += 1u64
+    }
+    hit_len.to_u32()
 }
 
 /// Locked `SimState` implementation of `WorldWrite.write_chunk_sections`.

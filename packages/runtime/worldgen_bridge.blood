@@ -28,6 +28,8 @@ pub const SYNC_OP_SET_SPAWNER_ENTITY: u32 = 706u32
 pub const SYNC_OP_SET_BIOME: u32 = 707u32
 /// Host sync opcode: set one plain-text line on a placed `SignBlockEntity` (or validate for FIFO queueing after `set_block`).
 pub const SYNC_OP_SET_SIGN_TEXT: u32 = 708u32
+/// Host sync opcode: non-blocking query for loaded structure starts containing `(dim, x, y, z)`.
+pub const SYNC_OP_STRUCTURES_AT: u32 = 709u32
 
 /// `CMD_PLAYER_OP` sub-opcode for queued `WorldWrite.set_spawner_entity` (`PlayerOpsCodec.SUB_SET_SPAWNER_ENTITY`).
 pub const RT_PLAYER_OP_SET_SPAWNER_ENTITY: u16 = 31u16
@@ -48,7 +50,9 @@ priv const RT_STAGED_READ_MAX_CELLS: u64 = 65536u64
 /// Returns `true` when `op` is a Pillar T PR 2 `WorldRead` worldgen opcode.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_wr_worldgen_op(op: u32) -> bool {
-    op == marrow.OP_WR_SAMPLE_GEN_COLUMNS || op == marrow.OP_WR_CHUNK_STRUCTURE_REFS
+    op == marrow.OP_WR_SAMPLE_GEN_COLUMNS
+        || op == marrow.OP_WR_CHUNK_STRUCTURE_REFS
+        || op == marrow.OP_WR_STRUCTURES_AT
 }
 
 /// Returns `true` when `op` is a Pillar T PR 2 `WorldWrite` worldgen opcode.
@@ -191,6 +195,33 @@ pub fn rtw_chunk_structure_refs(
     let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_CHUNK_STRUCTURE_REFS, req, mut resp[0u64..resp_cap])
     if rc < 4i32 { return 0u32 }
     marrow.decode_chunk_structure_refs_resp(resp[0u64..rc.to_u64()], mut out_hashes)
+}
+
+/// Runtime implementation of `WorldRead.structures_at` (server-only, read-only, non-blocking).
+@budget(max_heap_allocs: 0)
+pub fn rtw_structures_at(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pieces: bool,
+    mut out: [marrow.StructureAt],
+) -> u32 needs { sys.SysC } {
+    let mo: u64 = if out.len() < marrow.STRUCTURES_AT_MAX { out.len() } else { marrow.STRUCTURES_AT_MAX }
+    if mo == 0u64 || b.mod_cfg.remote_session { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_structures_at_locked(b.sim.worldgen, dim, x, y, z, pieces, mut out)
+    }
+    if !b.is_server_hook { return 0u32 }
+    let req: [u8; 24] = [0u8; 24]
+    if !marrow.encode_structures_at_req(mut req, dim, x, y, z, pieces, mo.to_u32()) { return 0u32 }
+    let resp_cap: u64 = 4u64 + mo * marrow.STRUCTURE_AT_BYTES
+    let resp: [u8; 2052] = [0u8; 2052]
+    let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_STRUCTURES_AT, req, mut resp[0u64..resp_cap])
+    if rc < 4i32 || rc.to_u64() > resp_cap { return 0u32 }
+    marrow.decode_structures_at_resp(resp[0u64..rc.to_u64()], mut out)
 }
 
 /// Runtime implementation of `WorldWrite.write_chunk_sections`.
@@ -391,7 +422,7 @@ pub fn rtw_set_sign_text(
     marrow.sim_set_sign_text_locked(mut b.sim, dim, x, y, z, front, line, text)
 }
 
-/// Raw-pointer dispatcher for `OP_WR_SAMPLE_GEN_COLUMNS` and `OP_WR_CHUNK_STRUCTURE_REFS`.
+/// Raw-pointer dispatcher for `OP_WR_SAMPLE_GEN_COLUMNS`, `OP_WR_CHUNK_STRUCTURE_REFS`, and `OP_WR_STRUCTURES_AT`.
 pub fn rt_dispatch_wr_worldgen_raw(
     bh: u64,
     op: u32,
@@ -457,6 +488,52 @@ pub fn rt_dispatch_wr_worldgen_raw(
             j += 1u64
         }
         return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(gn * marrow.GEN_COLUMN_SAMPLE_BYTES)])
+    }
+    if op == marrow.OP_WR_STRUCTURES_AT {
+        if b_sl[0u64].mod_cfg.remote_session {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if in_len.to_u64() != marrow.STRUCTURES_AT_REQ_BYTES || in_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let dim: i32 = wire.get_i32_le(req, 0u64)
+        let x: i32 = wire.get_i32_le(req, 4u64)
+        let y: i32 = wire.get_i32_le(req, 8u64)
+        let z: i32 = wire.get_i32_le(req, 12u64)
+        let flags: u32 = wire.get_u32_le(req, 16u64)
+        if (flags & (~marrow.STRUCTURES_AT_FLAGS_MASK)) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req_max: u64 = wire.get_u32_le(req, 20u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.STRUCTURE_AT_BYTES
+        let m0: u64 = if req_max < marrow.STRUCTURES_AT_MAX { req_max } else { marrow.STRUCTURES_AT_MAX }
+        let mo: u64 = if m0 < fit { m0 } else { fit }
+        if mo == 0u64 { return svc_reply_u32(out_ptr, out_cap, 0u32) }
+        wire.put_u32_le(mut req, 20u64, mo.to_u32())
+        let resp: [u8; 2052] = [0u8; 2052]
+        let rcap: u64 = 4u64 + mo * marrow.STRUCTURE_AT_BYTES
+        if b_sl[0u64].host_sync_call_fn != 0u64 {
+            if !b_sl[0u64].is_server_hook { return abi_vtable.SVC_ERR_DENIED }
+            let rc: i32 = rt_host_sync_call_read(b_sl[0u64], SYNC_OP_STRUCTURES_AT, req, mut resp[0u64..rcap])
+            if rc < 4i32 || rc.to_u64() > rcap { return svc_reply_u32(out_ptr, out_cap, 0u32) }
+            return svc_reply_bytes(out_ptr, out_cap, resp[0u64..rc.to_u64()])
+        }
+        if rt_bridge_uses_live_world(b_sl[0u64]) { return svc_reply_u32(out_ptr, out_cap, 0u32) }
+        let pieces: bool = (flags & marrow.STRUCTURES_AT_FLAG_PIECES) != 0u32
+        let tmp: [marrow.StructureAt; 64] = [marrow.structure_at_empty(); 64]
+        let got: u32 = marrow.sim_structures_at_locked(b_sl[0u64].sim.worldgen, dim, x, y, z, pieces, mut tmp[0u64..mo])
+        let gn: u64 = got.to_u64()
+        wire.put_u32_le(mut resp, 0u64, got)
+        let i: u64 = 0u64
+        while i < gn {
+            let _ok: bool = marrow.encode_structure_at(mut resp, 4u64 + i * marrow.STRUCTURE_AT_BYTES, tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + gn * marrow.STRUCTURE_AT_BYTES)])
     }
     // OP_WR_CHUNK_STRUCTURE_REFS
     if in_len.to_u64() != marrow.CHUNK_STRUCTURE_REFS_REQ_BYTES || in_ptr == 0u64 {

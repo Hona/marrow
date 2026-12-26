@@ -17249,7 +17249,16 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-751.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xAE9F998E93634360L, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1062: prior 751-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 139, "i1062: at least 139 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-752.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x99D5B667DD24CF4AL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1097: prior 752-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 140, "i1097: at least 140 compatible ABI v4 hashes");
+        checkEq(709, WorldGenCodec.SYNC_OP_STRUCTURES_AT, "i1097: SYNC_OP_STRUCTURES_AT == 709");
+        checkEq(64, WorldGenCodec.STRUCTURES_AT_MAX, "i1097: STRUCTURES_AT_MAX == 64");
+        checkEq(24, WorldGenCodec.STRUCTURES_AT_REQ_BYTES, "i1097: STRUCTURES_AT_REQ_BYTES == 24");
+        checkEq(32, WorldGenCodec.STRUCTURE_AT_BYTES, "i1097: STRUCTURE_AT_BYTES == 32");
+        checkEq(1, WorldGenCodec.STRUCTURES_AT_FLAG_PIECES, "i1097: STRUCTURES_AT_FLAG_PIECES == 1");
+        checkEq(1, WorldGenCodec.STRUCTURES_AT_FLAGS_MASK, "i1097: STRUCTURES_AT_FLAGS_MASK == 1");
 
         // #1062: HostCallCodec.HC_ENTITY_PANIC and tick bounds.
         checkEq(176, HostCallCodec.HC_ENTITY_PANIC, "i1062: HC_ENTITY_PANIC == 176");
