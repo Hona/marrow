@@ -1,0 +1,2130 @@
+namespace kit_vanilla
+
+// Minecraft-native settings screen generated directly from a `content.CfgSchema`
+// and `content.CfgStore`. Uses strictly existing `marrow.Ui`, `marrow.Input`, and
+// (for translation-key lookup) `marrow.Assets` services with zero ABI changes.
+//
+// All surfaces snap to whole logical pixels (`radius_px = 0`): one raised 9-slice
+// container panel, one recessed inset well holding flat borderless rows, a chunky
+// pixel scrollbar when rows overflow, beveled stone buttons, notched sliders,
+// classic black Minecraft edit boxes, and a sharp viewport-clamped tooltip.
+
+/// Height in logical pixels of each row inside `config_screen`'s recessed list well.
+pub const CONFIG_ROW_HEIGHT: f32 = 24.0f32
+
+/// Default maximum UTF-8 byte length for `CfgKind.Str` edit boxes in `config_screen`.
+pub const CONFIG_DEFAULT_MAX_STR_BYTES: u32 = 256u32
+
+/// Maximum inclusive integer span (`max_i - min_i`) rendered as a notched slider.
+/// Wider, degenerate, or out-of-`f32`-exact-range `CfgKind.Int` fields render as a
+/// validated numeric `Ui.text_edit` box.
+pub const CONFIG_INT_SLIDER_MAX_SPAN: i64 = 1000i64
+
+/// Maximum finite float span (`max_f - min_f`) rendered as a notched slider.
+/// Wider, degenerate, or unbounded `CfgKind.Float` fields render as a validated
+/// numeric `Ui.text_edit` box.
+pub const CONFIG_FLOAT_SLIDER_MAX_SPAN: f64 = 100.0f64
+
+priv const CFG_MAX_SLIDER_ABS_I64: i64 = 1_000_000i64
+priv const CFG_MAX_SLIDER_ABS_F64: f64 = 1_000_000.0f64
+priv const CFG_MAX_LOCALE_BYTES: u64 = 4096u64
+priv const CFG_INT_EDIT_MAX_BYTES: u32 = 32u32
+priv const CFG_FLOAT_EDIT_MAX_BYTES: u32 = 48u32
+priv const CFG_PANEL_MAX_W: f32 = 340.0f32
+priv const CFG_PANEL_MAX_H: f32 = 300.0f32
+priv const CFG_PANEL_MIN_W: f32 = 180.0f32
+priv const CFG_PANEL_MIN_H: f32 = 100.0f32
+priv const CFG_PANEL_MARGIN_X: f32 = 12.0f32
+priv const CFG_PANEL_MARGIN_Y: f32 = 10.0f32
+priv const CFG_PAD: f32 = 8.0f32
+priv const CFG_HEADER_H: f32 = 20.0f32
+priv const CFG_FOOTER_BTN_H: f32 = 20.0f32
+priv const CFG_FOOTER_GAP: f32 = 6.0f32
+priv const CFG_BTN_GAP: f32 = 4.0f32
+priv const CFG_SCROLL_W: f32 = 8.0f32
+priv const CFG_SCROLL_GAP: f32 = 2.0f32
+priv const CFG_ROW_PAD_X: f32 = 4.0f32
+priv const CFG_CTRL_H: f32 = 18.0f32
+priv const CFG_CTRL_GAP: f32 = 4.0f32
+priv const CFG_EDIT_BG: u32 = 0x000000FFu32
+priv const CFG_EDIT_BG_LOCKED: u32 = 0x1C1C1CFFu32
+priv const CFG_EDIT_BORDER_IDLE: u32 = 0x787878FFu32
+priv const CFG_EDIT_BORDER_HOVER: u32 = 0xC0C0C0FFu32
+priv const CFG_EDIT_BORDER_LOCKED: u32 = 0x505050FFu32
+priv const CFG_ROW_FOCUS_HC: u32 = 0xFFFFFF30u32
+priv const CFG_KEY_KP_ENTER: u32 = 335u32
+
+/// Outcome returned by `config_screen`, `config_screen_ex`, and `config_screen_literal` each frame.
+@derive(Eq)
+pub enum ConfigScreenAction {
+    /// The screen stays open with no action to handle this frame.
+    None
+    /// The player activated Done and valid unlocked draft edits were committed to `store`.
+    Saved
+    /// The player activated Cancel or pressed Escape outside an active text box; unsaved edits were discarded.
+    Closed
+    /// The player activated an optional extra row; carries that row's `id` while keeping the current draft.
+    Extra(str)
+}
+
+/// Optional action row rendered below a `CfgSchema`'s fields (for example to open a position editor or sub-screen).
+@derive(Eq)
+pub struct ConfigExtraRow {
+    /// Caller-defined identifier returned inside `ConfigScreenAction.Extra`.
+    pub id: str
+    /// Row label or translation key.
+    pub label: str
+    /// Optional tooltip comment or translation key (`""` for no tooltip).
+    pub comment: str
+    /// Optional button label or translation key (`""` defaults to `"Open..."`).
+    pub button_label: str
+}
+
+/// Creates a `ConfigExtraRow` with `id`, `label`, no tooltip, and the default `"Open..."` button label.
+pub fn ConfigExtraRow.new(id: str, label: str) -> ConfigExtraRow {
+    ConfigExtraRow {
+        id: id.clone()
+        label: label.clone()
+        comment: ""
+        button_label: ""
+    }
+}
+
+/// Creates a `ConfigExtraRow` with `id`, `label`, and a tooltip `comment` (literal or translation key).
+pub fn ConfigExtraRow.with_comment(id: str, label: str, comment: str) -> ConfigExtraRow {
+    ConfigExtraRow {
+        id: id.clone()
+        label: label.clone()
+        comment: comment.clone()
+        button_label: ""
+    }
+}
+
+/// Retained draft, focus, scroll, and appearance state for `config_screen`.
+///
+/// Edits stay inside an internal draft snapshot until the player clicks Done
+/// (`ConfigScreenAction.Saved`). Cancel and Escape discard the draft without
+/// touching the caller's `content.CfgStore` (`ConfigScreenAction.Closed`).
+pub struct ConfigScreenState {
+    /// Stable widget-ID prefix used for every emitted `Ui` node (defaults to `"cfg"` when empty).
+    pub id: str
+    /// Panel title or translation key.
+    pub title: str
+    /// Theme used by `config_screen` and `config_screen_literal` (defaults to `VanillaTheme.dark()`).
+    pub theme: VanillaTheme
+    /// Maximum UTF-8 byte length for `CfgKind.Str` edit boxes (`0` uses `CONFIG_DEFAULT_MAX_STR_BYTES`).
+    pub max_str_bytes: u32
+    /// When `true`, locks `CfgScope.Server` fields even outside a detected remote server session.
+    pub lock_server_fields: bool
+    /// Optional action rows appended after all schema fields.
+    pub extra_rows: Vec<ConfigExtraRow>
+    priv initialized: bool
+    priv keys: Vec<str>
+    priv draft: Vec<str>
+    priv defaults: Vec<str>
+    priv invalid: Vec<bool>
+    priv focus_slot: i32
+    priv kb_focus_active: bool
+    priv text_focused: bool
+    priv text_focused_row: i32
+    priv pending_focus_sync: bool
+    priv pending_text_focus_row: i32
+    priv reset_scroll_pending: bool
+    priv scroll_y: f32
+    priv dragging: bool
+}
+
+/// Creates a fresh `ConfigScreenState` with widget-ID prefix `id` and panel `title` (literal or translation key).
+///
+/// The first call to `config_screen` automatically snapshots the caller's `CfgStore`;
+/// call `ConfigScreenState.open` to force a fresh snapshot at any time.
+pub fn ConfigScreenState.new(id: str, title: str) -> ConfigScreenState {
+    ConfigScreenState {
+        id: if id.is_empty() { "cfg" } else { id.clone() }
+        title: title.clone()
+        theme: VanillaTheme.dark()
+        max_str_bytes: CONFIG_DEFAULT_MAX_STR_BYTES
+        lock_server_fields: false
+        extra_rows: Vec.new<ConfigExtraRow>()
+        initialized: false
+        keys: Vec.new<str>()
+        draft: Vec.new<str>()
+        defaults: Vec.new<str>()
+        invalid: Vec.new<bool>()
+        focus_slot: -1i32
+        kb_focus_active: false
+        text_focused: false
+        text_focused_row: -1i32
+        pending_focus_sync: false
+        pending_text_focus_row: -1i32
+        reset_scroll_pending: true
+        scroll_y: 0.0f32
+        dragging: false
+    }
+}
+
+/// Sets the `VanillaTheme` used by `config_screen` and `config_screen_literal`.
+pub fn ConfigScreenState.set_theme(mut state: ConfigScreenState, th: VanillaTheme) {
+    state.theme = cfg_clone_theme(th)
+}
+
+/// Sets the panel title (literal text or translation key).
+pub fn ConfigScreenState.set_title(mut state: ConfigScreenState, title: str) {
+    state.title = title.clone()
+}
+
+/// Sets the maximum UTF-8 byte length for `CfgKind.Str` edit boxes (`0` resets to `CONFIG_DEFAULT_MAX_STR_BYTES`).
+pub fn ConfigScreenState.set_max_str_bytes(mut state: ConfigScreenState, max_bytes: u32) {
+    state.max_str_bytes = if max_bytes == 0u32 { CONFIG_DEFAULT_MAX_STR_BYTES } else { max_bytes }
+}
+
+/// Forces `CfgScope.Server` fields to render read-only when `locked` is `true`.
+///
+/// Remote multiplayer sessions are also detected automatically via `marrow.Ui.server_address`.
+pub fn ConfigScreenState.set_server_locked(mut state: ConfigScreenState, locked: bool) {
+    state.lock_server_fields = locked
+}
+
+/// Appends an optional extra action row `(id, label)` below the schema fields.
+pub fn ConfigScreenState.add_extra_row(mut state: ConfigScreenState, id: str, label: str) {
+    state.extra_rows.push(ConfigExtraRow.new(id, label))
+}
+
+/// Appends an optional extra action row `(id, label, comment)` with a tooltip below the schema fields.
+pub fn ConfigScreenState.add_extra_row_with_comment(
+    mut state: ConfigScreenState,
+    id: str,
+    label: str,
+    comment: str,
+) {
+    state.extra_rows.push(ConfigExtraRow.with_comment(id, label, comment))
+}
+
+/// Removes all extra action rows registered on `state`.
+pub fn ConfigScreenState.clear_extra_rows(mut state: ConfigScreenState) {
+    state.extra_rows.clear()
+}
+
+/// Snapshots `store` into `state`'s editable draft and resets focus and scroll position.
+pub fn ConfigScreenState.open(
+    mut state: ConfigScreenState,
+    schema: content.CfgSchema,
+    store: content.CfgStore,
+) {
+    let n: u64 = schema.fields.len()
+    state.keys.clear()
+    state.draft.clear()
+    state.defaults.clear()
+    state.invalid.clear()
+    let i: u64 = 0u64
+    while i < n {
+        let def_norm: str = match cfg_normalize_value(schema.fields[i], schema.fields[i].def_str) {
+            .Some(v) => v,
+            .None => schema.fields[i].def_str.clone(),
+        }
+        let raw_cur: str = if i < store.values.len() {
+            store.values[i].clone()
+        } else {
+            def_norm.clone()
+        }
+        let (cur_val, is_bad): (str, bool) = match cfg_normalize_value(schema.fields[i], raw_cur) {
+            .Some(v) => (v, false),
+            .None => (raw_cur, cfg_is_numeric_kind(schema.fields[i].kind)),
+        }
+        state.keys.push(schema.fields[i].key.clone())
+        state.defaults.push(move def_norm)
+        state.draft.push(move cur_val)
+        state.invalid.push(is_bad)
+        i += 1u64
+    }
+    state.initialized = true
+    state.focus_slot = -1i32
+    state.kb_focus_active = false
+    state.text_focused = false
+    state.text_focused_row = -1i32
+    state.pending_focus_sync = false
+    state.pending_text_focus_row = -1i32
+    state.reset_scroll_pending = true
+    state.scroll_y = 0.0f32
+    state.dragging = false
+}
+
+/// Discards the active draft so the next `config_screen` call takes a fresh snapshot from `store`.
+pub fn ConfigScreenState.discard(mut state: ConfigScreenState) {
+    state.initialized = false
+    state.keys.clear()
+    state.draft.clear()
+    state.defaults.clear()
+    state.invalid.clear()
+    state.focus_slot = -1i32
+    state.kb_focus_active = false
+    state.text_focused = false
+    state.text_focused_row = -1i32
+    state.pending_focus_sync = false
+    state.pending_text_focus_row = -1i32
+    state.reset_scroll_pending = true
+    state.scroll_y = 0.0f32
+    state.dragging = false
+}
+
+/// Returns `true` while `state` holds an active draft snapshot.
+pub fn ConfigScreenState.is_open(state: ConfigScreenState) -> bool {
+    state.initialized
+}
+
+/// Returns `true` when any draft field differs from its current value in `store`.
+pub fn ConfigScreenState.is_dirty(
+    state: ConfigScreenState,
+    schema: content.CfgSchema,
+    store: content.CfgStore,
+) -> bool {
+    if !state.initialized || !cfg_schema_matches(state, schema) {
+        return false
+    }
+    let n: u64 = schema.fields.len()
+    let i: u64 = 0u64
+    while i < n {
+        let stored: str = if i < store.values.len() {
+            store.values[i].clone()
+        } else {
+            state.defaults[i].clone()
+        }
+        if !cfg_values_equal(schema.fields[i], state.draft[i], stored) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when any numeric text field currently holds unparseable input.
+pub fn ConfigScreenState.has_invalid(state: ConfigScreenState) -> bool {
+    let i: u64 = 0u64
+    while i < state.invalid.len() {
+        if state.invalid[i] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the active keyboard focus slot index (`-1` when unfocused).
+///
+/// Indices `0..schema.len()` are schema rows, followed by extra rows, then
+/// `Reset All`, `Cancel`, and `Done`.
+pub fn ConfigScreenState.focused_slot(state: ConfigScreenState) -> i32 {
+    state.focus_slot
+}
+
+/// Returns the last snapped vertical scroll offset in logical pixels.
+pub fn ConfigScreenState.scroll_offset(state: ConfigScreenState) -> f32 {
+    state.scroll_y
+}
+
+/// Returns a copy of the current draft string for 0-based schema field `index`, or `.None` if absent.
+pub fn ConfigScreenState.draft_value(state: ConfigScreenState, index: u64) -> Option<str> {
+    if !state.initialized || index >= state.draft.len() {
+        return .None
+    }
+    .Some(state.draft[index].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Public screen entrypoints
+// ---------------------------------------------------------------------------
+
+/// Renders a centered Minecraft-native settings screen for `schema` and `store`,
+/// resolving `title`, `label`, `comment`, enum choices, and standard button
+/// labels as translation keys via `marrow.Assets.localize` (falling back to the
+/// literal text when absent).
+///
+/// Fields with `CfgScope.Server` are shown but locked while connected to a
+/// remote server (`marrow.Ui.server_address`) or when `state.lock_server_fields`
+/// is `true`. Returns `ConfigScreenAction.Saved` after committing valid unlocked
+/// draft edits on Done, `ConfigScreenAction.Closed` after discarding the draft
+/// on Cancel or Escape (when not editing a text box), `ConfigScreenAction.Extra`
+/// when an extra row is activated, or `ConfigScreenAction.None`.
+pub fn config_screen(
+    mut state: ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let th: VanillaTheme = cfg_clone_theme(state.theme)
+    let auto_bounds: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let no_extra: [ConfigExtraRow; 0] = []
+    config_screen_ex(mut state, schema, mut store, th, auto_bounds, no_extra)
+}
+
+/// Renders `config_screen` with an explicit `th`, panel `bounds` (pass zero
+/// width or height to auto-size and center inside `marrow.Ui.viewport()`), and
+/// additional per-frame `extra_rows` appended after `state.extra_rows`.
+pub fn config_screen_ex(
+    mut state: ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+    th: VanillaTheme,
+    bounds: marrow.Rect,
+    extra_rows: [ConfigExtraRow],
+) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let texts: CfgTextTable = cfg_resolve_texts_localized(state, schema, extra_rows)
+    let nav: CfgNavInput = cfg_read_nav_input()
+    cfg_render_core(mut state, schema, mut store, th, bounds, extra_rows, texts, nav)
+}
+
+/// Renders `config_screen` using literal strings without requiring `marrow.Assets`
+/// (for mods that declare `caps: [.Hud, .Input]` and do not look up `MLOC` keys).
+pub fn config_screen_literal(
+    mut state: ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+) -> ConfigScreenAction needs { marrow.Ui, marrow.Input } {
+    let th: VanillaTheme = cfg_clone_theme(state.theme)
+    let auto_bounds: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let no_extra: [ConfigExtraRow; 0] = []
+    let texts: CfgTextTable = cfg_resolve_texts_literal(state, schema, no_extra)
+    let nav: CfgNavInput = cfg_read_nav_input()
+    cfg_render_core(mut state, schema, mut store, th, auto_bounds, no_extra, texts, nav)
+}
+
+// ---------------------------------------------------------------------------
+// Internal input, localization, and formatting helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CfgNavInput {
+    priv tab: bool
+    priv up: bool
+    priv down: bool
+    priv left: bool
+    priv right: bool
+    priv enter: bool
+    priv space: bool
+    priv escape: bool
+    priv shift: bool
+    priv no_cmd_mods: bool
+}
+
+priv struct CfgTextTable {
+    priv title: str
+    priv field_labels: Vec<str>
+    priv field_comments: Vec<str>
+    priv choice_offsets: Vec<u64>
+    priv choice_labels: Vec<str>
+    priv extra_labels: Vec<str>
+    priv extra_comments: Vec<str>
+    priv extra_buttons: Vec<str>
+    priv lbl_on: str
+    priv lbl_off: str
+    priv lbl_reset: str
+    priv lbl_reset_all: str
+    priv lbl_cancel: str
+    priv lbl_done: str
+    priv lbl_empty: str
+    priv lbl_locked: str
+}
+
+priv fn cfg_clone_theme(th: VanillaTheme) -> VanillaTheme {
+    VanillaTheme {
+        mode: th.mode
+        tokens: th.tokens
+    }
+}
+
+priv fn cfg_read_nav_input() -> CfgNavInput needs { marrow.Input } {
+    let mods: u8 = marrow.Input.mods_mask()
+    let shift: bool = (mods & marrow.MOD_SHIFT) != 0u8
+    let no_cmd_mods: bool = (mods & (marrow.MOD_CTRL | marrow.MOD_ALT | marrow.MOD_SUPER)) == 0u8
+    CfgNavInput {
+        tab: marrow.Input.key_just_pressed(marrow.KEY_TAB)
+        up: marrow.Input.key_just_pressed(marrow.KEY_UP)
+        down: marrow.Input.key_just_pressed(marrow.KEY_DOWN)
+        left: marrow.Input.key_just_pressed(marrow.KEY_LEFT)
+        right: marrow.Input.key_just_pressed(marrow.KEY_RIGHT)
+        enter: marrow.Input.key_just_pressed(marrow.KEY_ENTER) || marrow.Input.key_just_pressed(CFG_KEY_KP_ENTER)
+        space: marrow.Input.key_just_pressed(marrow.KEY_SPACE)
+        escape: marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        shift
+        no_cmd_mods
+    }
+}
+
+priv fn cfg_localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    if key.is_empty() {
+        return fallback.clone()
+    }
+    let h: u64 = prim.id_hash_full(key)
+    let small: [u8; 256] = [0u8; 256]
+    let total: u32 = marrow.Assets.localize(h, mut small)
+    if total == 0u32 {
+        return fallback.clone()
+    }
+    let n: u64 = total.to_u64()
+    if n <= 256u64 {
+        return try {
+            std.text.from_utf8_slice(small[0u64..n])?
+        } catch {
+            std.Malformed { .. } => fallback.clone(),
+        }
+    }
+    if n > CFG_MAX_LOCALE_BYTES {
+        return fallback.clone()
+    }
+    let big: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let got: u32 = marrow.Assets.localize(h, mut big.view_of_mut())
+    let gn: u64 = got.to_u64()
+    if gn == 0u64 || gn > big.len() {
+        return fallback.clone()
+    }
+    try {
+        std.text.from_utf8_slice(big.view_of()[0u64..gn])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+priv fn cfg_localize_self(key: str) -> str needs { marrow.Assets } {
+    if key.is_empty() {
+        return ""
+    }
+    cfg_localize_or(key, key)
+}
+
+priv fn cfg_extra_at(state: ConfigScreenState, extra_rows: [ConfigExtraRow], idx: u64) -> (str, str, str, str) {
+    let ns: u64 = state.extra_rows.len()
+    if idx < ns {
+        (
+            state.extra_rows[idx].id.clone(),
+            state.extra_rows[idx].label.clone(),
+            state.extra_rows[idx].comment.clone(),
+            state.extra_rows[idx].button_label.clone(),
+        )
+    } else {
+        let j: u64 = idx - ns
+        (
+            extra_rows[j].id.clone(),
+            extra_rows[j].label.clone(),
+            extra_rows[j].comment.clone(),
+            extra_rows[j].button_label.clone(),
+        )
+    }
+}
+
+priv fn cfg_resolve_texts_localized(
+    state: ConfigScreenState,
+    schema: content.CfgSchema,
+    extra_rows: [ConfigExtraRow],
+) -> CfgTextTable needs { marrow.Assets } {
+    let n: u64 = schema.fields.len()
+    let field_labels: Vec<str> = Vec.with_capacity<str>(n)
+    let field_comments: Vec<str> = Vec.with_capacity<str>(n)
+    let choice_offsets: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let choice_labels: Vec<str> = Vec.new<str>()
+    choice_offsets.push(0u64)
+    let i: u64 = 0u64
+    while i < n {
+        let raw_lbl: str = if schema.fields[i].label.is_empty() {
+            schema.fields[i].key
+        } else {
+            schema.fields[i].label
+        }
+        field_labels.push(cfg_localize_self(raw_lbl))
+        field_comments.push(cfg_localize_self(schema.fields[i].comment))
+        if schema.fields[i].kind == content.CfgKind.Enum {
+            let ci: u64 = 0u64
+            while ci < schema.fields[i].choices.len() {
+                choice_labels.push(cfg_localize_self(schema.fields[i].choices[ci]))
+                ci += 1u64
+            }
+        }
+        choice_offsets.push(choice_labels.len())
+        i += 1u64
+    }
+    let ne: u64 = state.extra_rows.len() + extra_rows.len()
+    let extra_labels: Vec<str> = Vec.with_capacity<str>(ne)
+    let extra_comments: Vec<str> = Vec.with_capacity<str>(ne)
+    let extra_buttons: Vec<str> = Vec.with_capacity<str>(ne)
+    let ei: u64 = 0u64
+    while ei < ne {
+        let (eid, elbl, ecmt, ebtn): (str, str, str, str) = cfg_extra_at(state, extra_rows, ei)
+        let raw_el: str = if elbl.is_empty() { eid } else { elbl }
+        extra_labels.push(cfg_localize_self(raw_el))
+        extra_comments.push(cfg_localize_self(ecmt))
+        let btn_txt: str = if ebtn.is_empty() {
+            cfg_localize_or("marrow.config.open", "Open...")
+        } else {
+            cfg_localize_self(ebtn)
+        }
+        extra_buttons.push(move btn_txt)
+        ei += 1u64
+    }
+    CfgTextTable {
+        title: cfg_localize_self(state.title)
+        field_labels: move field_labels
+        field_comments: move field_comments
+        choice_offsets: move choice_offsets
+        choice_labels: move choice_labels
+        extra_labels: move extra_labels
+        extra_comments: move extra_comments
+        extra_buttons: move extra_buttons
+        lbl_on: cfg_localize_or("options.on", "ON")
+        lbl_off: cfg_localize_or("options.off", "OFF")
+        lbl_reset: cfg_localize_or("controls.reset", "Reset")
+        lbl_reset_all: cfg_localize_or("marrow.config.reset_all", "Reset All")
+        lbl_cancel: cfg_localize_or("gui.cancel", "Cancel")
+        lbl_done: cfg_localize_or("gui.done", "Done")
+        lbl_empty: cfg_localize_or("marrow.config.empty", "No settings")
+        lbl_locked: cfg_localize_or("marrow.config.locked_server", "Locked on remote server")
+    }
+}
+
+priv fn cfg_resolve_texts_literal(
+    state: ConfigScreenState,
+    schema: content.CfgSchema,
+    extra_rows: [ConfigExtraRow],
+) -> CfgTextTable {
+    let n: u64 = schema.fields.len()
+    let field_labels: Vec<str> = Vec.with_capacity<str>(n)
+    let field_comments: Vec<str> = Vec.with_capacity<str>(n)
+    let choice_offsets: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let choice_labels: Vec<str> = Vec.new<str>()
+    choice_offsets.push(0u64)
+    let i: u64 = 0u64
+    while i < n {
+        let raw_lbl: str = if schema.fields[i].label.is_empty() {
+            schema.fields[i].key.clone()
+        } else {
+            schema.fields[i].label.clone()
+        }
+        field_labels.push(move raw_lbl)
+        field_comments.push(schema.fields[i].comment.clone())
+        if schema.fields[i].kind == content.CfgKind.Enum {
+            let ci: u64 = 0u64
+            while ci < schema.fields[i].choices.len() {
+                choice_labels.push(schema.fields[i].choices[ci].clone())
+                ci += 1u64
+            }
+        }
+        choice_offsets.push(choice_labels.len())
+        i += 1u64
+    }
+    let ne: u64 = state.extra_rows.len() + extra_rows.len()
+    let extra_labels: Vec<str> = Vec.with_capacity<str>(ne)
+    let extra_comments: Vec<str> = Vec.with_capacity<str>(ne)
+    let extra_buttons: Vec<str> = Vec.with_capacity<str>(ne)
+    let ei: u64 = 0u64
+    while ei < ne {
+        let (eid, elbl, ecmt, ebtn): (str, str, str, str) = cfg_extra_at(state, extra_rows, ei)
+        extra_labels.push(if elbl.is_empty() { eid } else { elbl })
+        extra_comments.push(move ecmt)
+        extra_buttons.push(if ebtn.is_empty() { "Open..." } else { ebtn })
+        ei += 1u64
+    }
+    CfgTextTable {
+        title: state.title.clone()
+        field_labels: move field_labels
+        field_comments: move field_comments
+        choice_offsets: move choice_offsets
+        choice_labels: move choice_labels
+        extra_labels: move extra_labels
+        extra_comments: move extra_comments
+        extra_buttons: move extra_buttons
+        lbl_on: "ON"
+        lbl_off: "OFF"
+        lbl_reset: "Reset"
+        lbl_reset_all: "Reset All"
+        lbl_cancel: "Cancel"
+        lbl_done: "Done"
+        lbl_empty: "No settings"
+        lbl_locked: "Locked on remote server"
+    }
+}
+
+priv fn cfg_fmt_i64(v: i64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_i64(v)
+    finish_utf8(b)
+}
+
+priv fn cfg_fmt_f64(v: f64) -> str {
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    let s: str = ""
+    s.push_f64(clean, 6u8)
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let has_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '.' {
+            has_dot = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_dot {
+        return s
+    }
+    let end: u64 = n
+    while end > 1u64 && raw[end - 1u64] == '0' && raw[end - 2u64] != '.' {
+        end -= 1u64
+    }
+    if end == n { s } else { s[0u64..end].clone() }
+}
+
+priv fn cfg_round_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return v
+    }
+    if v >= 0.0f64 {
+        std.f64.floor(v + 0.5f64)
+    } else {
+        -std.f64.floor(-v + 0.5f64)
+    }
+}
+
+priv fn cfg_int_bounds(field: content.CfgField) -> (i64, i64) {
+    if field.min_i <= field.max_i {
+        (field.min_i, field.max_i)
+    } else {
+        (field.max_i, field.min_i)
+    }
+}
+
+priv fn cfg_float_bounds(field: content.CfgField) -> (f64, f64) {
+    if field.min_f <= field.max_f {
+        (field.min_f, field.max_f)
+    } else {
+        (field.max_f, field.min_f)
+    }
+}
+
+priv fn cfg_int_uses_slider(field: content.CfgField) -> bool {
+    let (lo, hi): (i64, i64) = cfg_int_bounds(field)
+    lo < hi
+        && lo >= -CFG_MAX_SLIDER_ABS_I64
+        && hi <= CFG_MAX_SLIDER_ABS_I64
+        && (hi - lo) <= CONFIG_INT_SLIDER_MAX_SPAN
+}
+
+priv fn cfg_float_uses_slider(field: content.CfgField) -> bool {
+    if !std.f64.is_finite(field.min_f) || !std.f64.is_finite(field.max_f) {
+        return false
+    }
+    let (lo, hi): (f64, f64) = cfg_float_bounds(field)
+    lo < hi
+        && lo >= -CFG_MAX_SLIDER_ABS_F64
+        && hi <= CFG_MAX_SLIDER_ABS_F64
+        && (hi - lo) <= CONFIG_FLOAT_SLIDER_MAX_SPAN
+}
+
+priv fn cfg_float_quant(span: f64) -> f64 {
+    if span <= 0.01f64 {
+        0.0f64
+    } else if span <= 0.1f64 {
+        0.001f64
+    } else if span <= 10.0f64 {
+        0.01f64
+    } else {
+        0.1f64
+    }
+}
+
+priv fn cfg_is_numeric_kind(kind: content.CfgKind) -> bool {
+    match kind {
+        content.CfgKind.Int => true,
+        content.CfgKind.Float => true,
+        content.CfgKind.Bool => false,
+        content.CfgKind.Str => false,
+        content.CfgKind.Enum => false,
+    }
+}
+
+priv fn cfg_field_uses_text_edit(field: content.CfgField) -> bool {
+    match field.kind {
+        content.CfgKind.Bool => false,
+        content.CfgKind.Int => !cfg_int_uses_slider(field),
+        content.CfgKind.Float => !cfg_float_uses_slider(field),
+        content.CfgKind.Str => true,
+        content.CfgKind.Enum => false,
+    }
+}
+
+priv fn cfg_enum_index(field: content.CfgField, raw: str) -> u64 {
+    let n: u64 = field.choices.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let t: str = raw.trim()
+    let i: u64 = 0u64
+    while i < n {
+        if field.choices[i] == t {
+            return i
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        if prim.ascii_eq_ignore_case(field.choices[i], t) {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn cfg_normalize_value(field: content.CfgField, raw: str) -> Option<str> {
+    match field.kind {
+        content.CfgKind.Bool => {
+            if bcfg.parse_bool_scalar(raw) is .Some(bv) {
+                .Some(if bv { "true" } else { "false" })
+            } else {
+                .None
+            }
+        }
+        content.CfgKind.Int => {
+            if bcfg.parse_i64_scalar(raw) is .Some(iv) {
+                let (lo, hi): (i64, i64) = cfg_int_bounds(field)
+                let clamped: i64 = if iv < lo { lo } else if iv > hi { hi } else { iv }
+                .Some(cfg_fmt_i64(clamped))
+            } else {
+                .None
+            }
+        }
+        content.CfgKind.Float => {
+            if std.f64.is_nan(field.min_f) || std.f64.is_nan(field.max_f) {
+                return .None
+            }
+            if bcfg.parse_f64_scalar(raw) is .Some(fv) {
+                let (lo, hi): (f64, f64) = cfg_float_bounds(field)
+                let clamped: f64 = std.num.clamp<f64>(fv, lo, hi)
+                if std.f64.is_finite(clamped) {
+                    return .Some(cfg_fmt_f64(clamped))
+                }
+            }
+            .None
+        }
+        content.CfgKind.Str => .Some(raw.clone()),
+        content.CfgKind.Enum => {
+            let t: str = raw.trim()
+            let i: u64 = 0u64
+            while i < field.choices.len() {
+                if field.choices[i] == t {
+                    return .Some(field.choices[i].clone())
+                }
+                i += 1u64
+            }
+            i = 0u64
+            while i < field.choices.len() {
+                if prim.ascii_eq_ignore_case(field.choices[i], t) {
+                    return .Some(field.choices[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+    }
+}
+
+priv fn cfg_values_equal(field: content.CfgField, a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    match field.kind {
+        content.CfgKind.Str => false,
+        content.CfgKind.Bool => {
+            if cfg_normalize_value(field, a) is .Some(na) {
+                if cfg_normalize_value(field, b) is .Some(nb) {
+                    return na == nb
+                }
+            }
+            false
+        }
+        content.CfgKind.Int => {
+            // Compare unclamped parsed values so out-of-range in-progress text like "-5"
+            // still differs from a default of "0" and keeps per-row Reset enabled.
+            if bcfg.parse_i64_scalar(a) is .Some(ia) {
+                if bcfg.parse_i64_scalar(b) is .Some(ib) {
+                    return ia == ib
+                }
+            }
+            false
+        }
+        content.CfgKind.Float => {
+            if bcfg.parse_f64_scalar(a) is .Some(fa) {
+                if bcfg.parse_f64_scalar(b) is .Some(fb) {
+                    return cfg_fmt_f64(fa) == cfg_fmt_f64(fb)
+                }
+            }
+            false
+        }
+        content.CfgKind.Enum => {
+            if cfg_normalize_value(field, a) is .Some(na) {
+                if cfg_normalize_value(field, b) is .Some(nb) {
+                    return na == nb
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn cfg_invalid_hint(field: content.CfgField) -> str {
+    match field.kind {
+        content.CfgKind.Int => {
+            let (lo, hi): (i64, i64) = cfg_int_bounds(field)
+            "Invalid integer (${cfg_fmt_i64(lo)}..${cfg_fmt_i64(hi)})"
+        }
+        content.CfgKind.Float => {
+            if std.f64.is_finite(field.min_f) && std.f64.is_finite(field.max_f) {
+                let (lo, hi): (f64, f64) = cfg_float_bounds(field)
+                "Invalid number (${cfg_fmt_f64(lo)}..${cfg_fmt_f64(hi)})"
+            } else {
+                "Invalid number"
+            }
+        }
+        content.CfgKind.Bool => "",
+        content.CfgKind.Str => "",
+        content.CfgKind.Enum => "",
+    }
+}
+
+priv fn cfg_schema_matches(state: ConfigScreenState, schema: content.CfgSchema) -> bool {
+    let n: u64 = schema.fields.len()
+    if state.keys.len() != n
+        || state.draft.len() != n
+        || state.defaults.len() != n
+        || state.invalid.len() != n
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if state.keys[i] != schema.fields[i].key {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cfg_is_field_locked(field: content.CfgField, on_remote: bool) -> bool {
+    on_remote && field.scope == content.CfgScope.Server
+}
+
+priv fn cfg_any_unlocked_non_default(
+    state: ConfigScreenState,
+    schema: content.CfgSchema,
+    on_remote: bool,
+) -> bool {
+    let n: u64 = schema.fields.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !cfg_is_field_locked(schema.fields[i], on_remote) {
+            if state.invalid[i] || !cfg_values_equal(schema.fields[i], state.draft[i], state.defaults[i]) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cfg_field_ctrl_id(prefix: str, key: str) -> str {
+    format_pair(prefix, ".field.", key)
+}
+
+priv fn cfg_field_reset_id(prefix: str, key: str) -> str {
+    format_pair(prefix, ".reset.", key)
+}
+
+priv fn cfg_extra_btn_id(prefix: str, id: str) -> str {
+    format_pair(prefix, ".extra.", id)
+}
+
+priv fn cfg_slot_tab_focusable(
+    slot: i32,
+    schema: content.CfgSchema,
+    n_extras: u64,
+    on_remote: bool,
+    can_reset_all: bool,
+) -> bool {
+    if slot < 0i32 {
+        return false
+    }
+    let s: u64 = slot.to_u64()
+    let nf: u64 = schema.fields.len()
+    let total_rows: u64 = nf + n_extras
+    if s < nf {
+        if cfg_is_field_locked(schema.fields[s], on_remote) {
+            return false
+        }
+        if schema.fields[s].kind == content.CfgKind.Enum && schema.fields[s].choices.is_empty() {
+            return false
+        }
+        return true
+    }
+    if s < total_rows {
+        return true
+    }
+    let f: u64 = s - total_rows
+    if f == 0u64 {
+        can_reset_all
+    } else {
+        f == 1u64 || f == 2u64
+    }
+}
+
+priv fn cfg_step_tab_slot(
+    cur: i32,
+    backward: bool,
+    schema: content.CfgSchema,
+    n_extras: u64,
+    on_remote: bool,
+    can_reset_all: bool,
+) -> i32 {
+    let total_slots: i32 = (schema.fields.len() + n_extras + 3u64).to_i32()
+    if total_slots <= 0i32 {
+        return -1i32
+    }
+    let start: i32 = if cur < 0i32 || cur >= total_slots {
+        if backward { 0i32 } else { total_slots - 1i32 }
+    } else {
+        cur
+    }
+    let step: i32 = if backward { -1i32 } else { 1i32 }
+    let tries: i32 = 0i32
+    let idx: i32 = start
+    while tries < total_slots {
+        idx = (idx + step + total_slots) % total_slots
+        if cfg_slot_tab_focusable(idx, schema, n_extras, on_remote, can_reset_all) {
+            return idx
+        }
+        tries += 1i32
+    }
+    -1i32
+}
+
+priv fn cfg_sync_ui_focus_for_slot(
+    prefix: str,
+    slot: i32,
+    state: ConfigScreenState,
+    schema: content.CfgSchema,
+    extra_rows: [ConfigExtraRow],
+    on_remote: bool,
+) needs { marrow.Ui } {
+    if slot < 0i32 {
+        marrow.Ui.set_focus(0u64)
+        return
+    }
+    let s: u64 = slot.to_u64()
+    let nf: u64 = schema.fields.len()
+    let ne: u64 = state.extra_rows.len() + extra_rows.len()
+    let total_rows: u64 = nf + ne
+    if s < nf {
+        // Keep text boxes unfocused during row navigation so Up/Down never traps the user;
+        // pressing Enter or clicking the edit box focuses it for typing.
+        if cfg_is_field_locked(schema.fields[s], on_remote) || cfg_field_uses_text_edit(schema.fields[s]) {
+            marrow.Ui.set_focus(0u64)
+        } else {
+            let cid: str = cfg_field_ctrl_id(prefix, schema.fields[s].key)
+            marrow.Ui.set_focus(prim.id_hash_full(cid))
+        }
+        return
+    }
+    if s < total_rows {
+        let (eid, _, _, _): (str, str, str, str) = cfg_extra_at(state, extra_rows, s - nf)
+        let bid: str = cfg_extra_btn_id(prefix, eid)
+        marrow.Ui.set_focus(prim.id_hash_full(bid))
+        return
+    }
+    let f: u64 = s - total_rows
+    if f == 0u64 {
+        marrow.Ui.set_focus(prim.id_hash_full(format_pair(prefix, ".", "reset_all")))
+    } else if f == 1u64 {
+        marrow.Ui.set_focus(prim.id_hash_full(format_pair(prefix, ".", "cancel")))
+    } else if f == 2u64 {
+        marrow.Ui.set_focus(prim.id_hash_full(format_pair(prefix, ".", "done")))
+    } else {
+        marrow.Ui.set_focus(0u64)
+    }
+}
+
+priv fn cfg_scroll_to_row(scroll_y: f32, row_idx: i32, view_h: f32, max_scroll: f32) -> f32 {
+    if row_idx < 0i32 || !(view_h > 0.0f32) || !(max_scroll > 0.0f32) {
+        return clamp_f32(scroll_y, 0.0f32, max_scroll)
+    }
+    let top: f32 = row_idx.to_f32() * CONFIG_ROW_HEIGHT
+    let bot: f32 = top + CONFIG_ROW_HEIGHT
+    let next: f32 = if top < scroll_y {
+        top
+    } else if bot > scroll_y + view_h {
+        bot - view_h
+    } else {
+        scroll_y
+    }
+    snap_px(clamp_f32(next, 0.0f32, max_scroll))
+}
+
+priv fn cfg_close_state(mut state: ConfigScreenState, scroll_id: str) needs { marrow.Ui } {
+    ConfigScreenState.discard(mut state)
+    marrow.Ui.set_scroll_offset(scroll_id, 0.0f32)
+    marrow.Ui.set_focus(0u64)
+}
+
+priv fn cfg_commit_draft(
+    state: ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+    on_remote: bool,
+) {
+    let n: u64 = schema.fields.len()
+    while store.values.len() < n {
+        let k: u64 = store.values.len()
+        store.values.push(state.defaults[k].clone())
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !cfg_is_field_locked(schema.fields[i], on_remote) {
+            let _: bool = content.CfgStore.set_str(mut store, schema, schema.fields[i].key, state.draft[i])
+        }
+        i += 1u64
+    }
+}
+
+priv fn cfg_compute_panel_rect(bounds: marrow.Rect, vw: f32, vh: f32) -> marrow.Rect {
+    if std.f32.is_finite(bounds.w) && std.f32.is_finite(bounds.h) && bounds.w > 0.0f32 && bounds.h > 0.0f32 {
+        return snap_rect(bounds)
+    }
+    let mx: f32 = if vw > CFG_PANEL_MARGIN_X * 2.0f32 + 64.0f32 { CFG_PANEL_MARGIN_X } else { 0.0f32 }
+    let my: f32 = if vh > CFG_PANEL_MARGIN_Y * 2.0f32 + 48.0f32 { CFG_PANEL_MARGIN_Y } else { 0.0f32 }
+    let min_w: f32 = min_f32(vw, CFG_PANEL_MIN_W)
+    let min_h: f32 = min_f32(vh, CFG_PANEL_MIN_H)
+    let pw: f32 = snap_px(clamp_f32(vw - mx * 2.0f32, min_w, min_f32(vw, CFG_PANEL_MAX_W)))
+    let ph: f32 = snap_px(clamp_f32(vh - my * 2.0f32, min_h, min_f32(vh, CFG_PANEL_MAX_H)))
+    let px: f32 = snap_px((vw - pw) * 0.5f32)
+    let py: f32 = snap_px((vh - ph) * 0.5f32)
+    marrow.rect(px, py, pw, ph)
+}
+
+priv fn cfg_draw_clipped_button(
+    th: VanillaTheme,
+    label: str,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    sr: marrow.Rect,
+) needs { marrow.Ui } {
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return
+    }
+    let (spr, tint): (u32, u32) = sdk_button_sprite(th, enabled, hovered, pressed)
+    marrow.Ui.nine_slice(spr, sr, 1.0f32, false, tint)
+    if focused {
+        sdk_frame_1px(sr, th.tokens.border_focus)
+    } else if is_high_contrast(th) {
+        let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        sdk_frame_1px(sr, rim)
+    }
+    if label.len() > 0u64 && sr.w > 6.0f32 && sr.h > 2.0f32 {
+        let clip_r: marrow.Rect = marrow.rect(sr.x + 3.0f32, sr.y + 1.0f32, sr.w - 6.0f32, sr.h - 2.0f32)
+        marrow.Ui.push_clip(clip_r)
+        let lh: f32 = sdk_line_h()
+        let tw: f32 = sdk_measure_rich(label)
+        let tx: f32 = snap_px(max_f32(sr.x + 4.0f32, sr.x + (sr.w - tw) * 0.5f32))
+        let press_off: f32 = if pressed { 1.0f32 } else { 0.0f32 }
+        let ty: f32 = snap_px(sr.y + (sr.h - lh) * 0.5f32) + press_off
+        let (col, shadow): (u32, bool) = button_text_style(th, enabled, hovered)
+        sdk_draw_rich(label, tx, ty, col, shadow)
+        marrow.Ui.pop_clip()
+    }
+}
+
+priv fn cfg_run_edit_box(
+    id: str,
+    val: str,
+    placeholder: str,
+    max_bytes: u32,
+    locked: bool,
+    sr: marrow.Rect,
+) -> marrow.InputResult needs { marrow.Ui } {
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return marrow.input_result_empty(val)
+    }
+    sdk_fill_rect(sr, if locked { CFG_EDIT_BG_LOCKED } else { CFG_EDIT_BG })
+    let pad_x: f32 = if sr.w > 8.0f32 { 3.0f32 } else { 1.0f32 }
+    let pad_y: f32 = if sr.h > 4.0f32 { 1.0f32 } else { 0.0f32 }
+    let inner_r: marrow.Rect = marrow.rect(
+        sr.x + pad_x,
+        sr.y + pad_y,
+        max_f32(sr.w - pad_x * 2.0f32, 0.0f32),
+        max_f32(sr.h - pad_y * 2.0f32, 0.0f32),
+    )
+    let opts: u8 = marrow.EDIT_FLAG_BORDERLESS | marrow.EDIT_FLAG_NO_HISTORY
+    if locked {
+        opts = opts | marrow.EDIT_FLAG_READ_ONLY
+    }
+    let res: marrow.InputResult = marrow.Ui.text_edit(id, val, placeholder, max_bytes, inner_r, opts)
+    if res.hovered || marrow.Ui.hit_test(sr) {
+        marrow.Ui.capture_mouse()
+    }
+    res
+}
+
+priv fn cfg_draw_edit_box_border(
+    th: VanillaTheme,
+    sr: marrow.Rect,
+    locked: bool,
+    invalid: bool,
+    focused: bool,
+    hovered: bool,
+) needs { marrow.Ui } {
+    if !(sr.w >= 1.0f32) || !(sr.h >= 1.0f32) {
+        return
+    }
+    let rim: u32 = if invalid && !locked {
+        th.tokens.danger
+    } else if locked {
+        if is_high_contrast(th) { th.tokens.border_inner } else { CFG_EDIT_BORDER_LOCKED }
+    } else if focused {
+        th.tokens.border_focus
+    } else if hovered {
+        if is_high_contrast(th) { th.tokens.border_focus } else { CFG_EDIT_BORDER_HOVER }
+    } else if is_high_contrast(th) {
+        th.tokens.border_outer
+    } else {
+        CFG_EDIT_BORDER_IDLE
+    }
+    sdk_frame_1px(sr, rim)
+}
+
+priv fn cfg_int_nudge(cur: i64, delta: i64, lo: i64, hi: i64) -> i64 {
+    if delta > 0i64 {
+        if cur >= hi - delta { hi } else { cur + delta }
+    } else if delta < 0i64 {
+        let mag: i64 = -delta
+        if cur <= lo + mag { lo } else { cur - mag }
+    } else {
+        cur
+    }
+}
+
+priv fn cfg_row_highlight(th: VanillaTheme, row_r: marrow.Rect, focused: bool, hovered: bool) needs { marrow.Ui } {
+    if focused {
+        let bg: u32 = if is_high_contrast(th) {
+            CFG_ROW_FOCUS_HC
+        } else if is_dark_like(th) {
+            COLOR_ROW_HOVER_DARK
+        } else {
+            COLOR_ROW_HOVER_LIGHT
+        }
+        sdk_fill_rect(row_r, bg)
+        if row_r.w >= 2.0f32 {
+            sdk_fill_rect(marrow.rect(row_r.x, row_r.y, 2.0f32, row_r.h), th.tokens.border_focus)
+        }
+    } else if hovered {
+        let bg: u32 = if is_dark_like(th) { COLOR_ROW_HOVER_DARK } else { COLOR_ROW_HOVER_LIGHT }
+        sdk_fill_rect(row_r, bg)
+    }
+}
+
+priv fn cfg_draw_row_label(
+    th: VanillaTheme,
+    id: str,
+    label: str,
+    locked: bool,
+    label_r: marrow.Rect,
+) needs { marrow.Ui } {
+    if label.is_empty() || !(label_r.w > 0.0f32) || !(label_r.h > 0.0f32) {
+        return
+    }
+    let col: u32 = if locked { th.tokens.text_disabled } else { th.tokens.text_primary }
+    let shadow: bool = !locked && use_text_shadow(th)
+    let ty: f32 = snap_px(label_r.y + (label_r.h - sdk_line_h()) * 0.5f32)
+    marrow.Ui.push_clip(label_r)
+    mc_label_styled_sdk(id, label, label_r.x, ty, 1.0f32, col, shadow)
+    marrow.Ui.pop_clip()
+}
+
+priv fn cfg_build_tooltip_lines(
+    comment: str,
+    invalid_hint: str,
+    locked: bool,
+    lbl_locked: str,
+) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    if !comment.is_empty() {
+        lines.push(comment.clone())
+    }
+    if !invalid_hint.is_empty() && !locked {
+        lines.push(invalid_hint.clone())
+    }
+    if locked && !lbl_locked.is_empty() {
+        lines.push(lbl_locked.clone())
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Core immediate-mode renderer (strictly `marrow.Ui`)
+// ---------------------------------------------------------------------------
+
+priv fn cfg_render_core(
+    mut state: ConfigScreenState,
+    schema: content.CfgSchema,
+    mut store: content.CfgStore,
+    th: VanillaTheme,
+    bounds: marrow.Rect,
+    extra_rows: [ConfigExtraRow],
+    texts: CfgTextTable,
+    nav: CfgNavInput,
+) -> ConfigScreenAction needs { marrow.Ui } {
+    if !state.initialized || !cfg_schema_matches(state, schema) {
+        ConfigScreenState.open(mut state, schema, store)
+    }
+
+    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { std.f32.floor(raw_vw) } else { 0.0f32 }
+    let vh: f32 = if std.f32.is_finite(raw_vh) && raw_vh > 0.0f32 { std.f32.floor(raw_vh) } else { 0.0f32 }
+    if !(vw > 0.0f32) || !(vh > 0.0f32) {
+        return ConfigScreenAction.None
+    }
+
+    let prefix: str = if state.id.is_empty() { "cfg" } else { state.id.clone() }
+    let scroll_id: str = format_pair(prefix, ".", "scroll")
+    if state.reset_scroll_pending {
+        marrow.Ui.set_scroll_offset(scroll_id, 0.0f32)
+        state.scroll_y = 0.0f32
+        state.reset_scroll_pending = false
+    }
+
+    let srv_probe: [u8; 1] = [0u8; 1]
+    let on_remote: bool = state.lock_server_fields || marrow.Ui.server_address(mut srv_probe) > 0u32
+
+    let nf: u64 = schema.fields.len()
+    let ne: u64 = state.extra_rows.len() + extra_rows.len()
+    let total_rows: u64 = nf + ne
+    let total_rows_i: i32 = total_rows.to_i32()
+    let slot_reset_all: i32 = total_rows_i
+    let slot_cancel: i32 = total_rows_i + 1i32
+    let slot_done: i32 = total_rows_i + 2i32
+    let total_slots: i32 = total_rows_i + 3i32
+    if state.focus_slot >= total_slots {
+        state.focus_slot = -1i32
+    }
+
+    let can_reset_all_pre: bool = cfg_any_unlocked_non_default(state, schema, on_remote)
+    let was_text_focused: bool = state.text_focused
+    let prev_text_row: i32 = state.text_focused_row
+    let focus_moved_row: i32 = -1i32
+    let tab_pressed: bool = nav.no_cmd_mods && nav.tab
+    let kb_activate: bool = false
+    let kb_enter_only: bool = false
+    let kb_left: bool = false
+    let kb_right: bool = false
+    let suppress_ui_focus: bool = false
+
+    // Apply deferred text-box focus from a previous frame's Enter press so the
+    // Enter key event is no longer sitting in the host text-field key queue.
+    if state.pending_text_focus_row >= 0i32 && !tab_pressed && !nav.enter {
+        let pr: u64 = state.pending_text_focus_row.to_u64()
+        state.pending_text_focus_row = -1i32
+        if pr < nf && !cfg_is_field_locked(schema.fields[pr], on_remote) && cfg_field_uses_text_edit(schema.fields[pr]) {
+            let cid: str = cfg_field_ctrl_id(prefix, schema.fields[pr].key)
+            marrow.Ui.set_focus(prim.id_hash_full(cid))
+        }
+    } else if state.pending_focus_sync && !tab_pressed {
+        state.pending_focus_sync = false
+        cfg_sync_ui_focus_for_slot(prefix, state.focus_slot, state, schema, extra_rows, on_remote)
+    }
+
+    // Keyboard navigation. Never steal Up/Down/Left/Right/Enter/Space while a
+    // text field is actively focused for typing; Tab/Shift+Tab still exits a
+    // single-line edit box to match standard UI focus traversal.
+    if tab_pressed {
+        state.pending_text_focus_row = -1i32
+        let next_slot: i32 = cfg_step_tab_slot(state.focus_slot, nav.shift, schema, ne, on_remote, can_reset_all_pre)
+        state.focus_slot = next_slot
+        state.kb_focus_active = next_slot >= 0i32
+        state.text_focused = false
+        state.text_focused_row = -1i32
+        state.pending_focus_sync = true
+        suppress_ui_focus = true
+        if was_text_focused {
+            marrow.Ui.set_focus(0u64)
+        }
+        if next_slot >= 0i32 && next_slot < total_rows_i {
+            focus_moved_row = next_slot
+        }
+    } else if !was_text_focused && nav.no_cmd_mods {
+        if !nav.shift && (nav.down || nav.up) && total_rows_i > 0i32 {
+            state.pending_text_focus_row = -1i32
+            let next_row: i32 = if state.focus_slot < 0i32 || state.focus_slot >= total_rows_i {
+                if nav.down { 0i32 } else { total_rows_i - 1i32 }
+            } else if nav.down {
+                (state.focus_slot + 1i32) % total_rows_i
+            } else {
+                (state.focus_slot + total_rows_i - 1i32) % total_rows_i
+            }
+            state.focus_slot = next_row
+            state.kb_focus_active = true
+            state.pending_focus_sync = false
+            focus_moved_row = next_row
+            cfg_sync_ui_focus_for_slot(prefix, next_row, state, schema, extra_rows, on_remote)
+        } else {
+            kb_left = nav.left
+            kb_right = nav.right
+            kb_enter_only = nav.enter
+            kb_activate = nav.enter || nav.space
+        }
+    }
+
+    // Panel geometry.
+    let panel: marrow.Rect = cfg_compute_panel_rect(bounds, vw, vh)
+    if !(panel.w > 0.0f32) || !(panel.h > 0.0f32) {
+        return ConfigScreenAction.None
+    }
+    container_panel_sdk(th, format_pair(prefix, ".", "panel"), texts.title, panel)
+
+    let footer_y: f32 = snap_px(panel.y + panel.h - CFG_PAD - CFG_FOOTER_BTN_H)
+    let well_x: f32 = snap_px(panel.x + CFG_PAD)
+    let well_y: f32 = snap_px(panel.y + CFG_HEADER_H)
+    let well_w_total: f32 = max_f32(panel.w - CFG_PAD * 2.0f32, 0.0f32)
+    let well_h: f32 = max_f32(footer_y - CFG_FOOTER_GAP - well_y, 0.0f32)
+    let est_inner_h: f32 = if well_h > 2.0f32 { well_h - 2.0f32 } else { well_h }
+    let content_h: f32 = total_rows.to_f32() * CONFIG_ROW_HEIGHT
+    let show_scroll: bool = content_h > est_inner_h && well_w_total > CFG_SCROLL_W + CFG_SCROLL_GAP + 24.0f32
+    let well_w: f32 = if show_scroll {
+        max_f32(well_w_total - CFG_SCROLL_W - CFG_SCROLL_GAP, 0.0f32)
+    } else {
+        well_w_total
+    }
+    let well_r: marrow.Rect = marrow.rect(well_x, well_y, well_w, well_h)
+    let inner: marrow.Rect = mc_list_well_sdk(th, format_pair(prefix, ".", "well"), well_r)
+
+    let max_scroll: f32 = max_f32(content_h - inner.h, 0.0f32)
+    if focus_moved_row >= 0i32 && max_scroll > 0.0f32 {
+        let target_y: f32 = cfg_scroll_to_row(state.scroll_y, focus_moved_row, inner.h, max_scroll)
+        marrow.Ui.set_scroll_offset(scroll_id, target_y)
+        state.scroll_y = target_y
+    }
+
+    let any_dragging: bool = false
+    let scroll_y: f32 = if show_scroll && well_h > 0.0f32 {
+        let track_r: marrow.Rect = marrow.rect(well_x + well_w + CFG_SCROLL_GAP, well_y, CFG_SCROLL_W, well_h)
+        let (sy, sb_drag): (f32, bool) = sdk_chunky_scrollbar_ex(
+            th,
+            scroll_id,
+            track_r,
+            well_r,
+            content_h,
+            inner.h,
+            CONFIG_ROW_HEIGHT,
+        )
+        if sb_drag {
+            any_dragging = true
+        }
+        snap_px(sy)
+    } else if max_scroll > 0.0f32 && inner.w > 0.0f32 && inner.h > 0.0f32 {
+        snap_px(marrow.Ui.scroll_offset(scroll_id, well_r, content_h, inner.h, CONFIG_ROW_HEIGHT))
+    } else {
+        marrow.Ui.set_scroll_offset(scroll_id, 0.0f32)
+        0.0f32
+    }
+    state.scroll_y = scroll_y
+
+    let reset_w: f32 = snap_px(clamp_f32(sdk_measure_rich(texts.lbl_reset) + 10.0f32, 36.0f32, 56.0f32))
+    let max_str: u32 = if state.max_str_bytes == 0u32 { CONFIG_DEFAULT_MAX_STR_BYTES } else { state.max_str_bytes }
+
+    let action: ConfigScreenAction = ConfigScreenAction.None
+    let any_text_focused: bool = false
+    let next_text_row: i32 = -1i32
+    let hovered_tip_row: i32 = -1i32
+    let focused_tip_row: i32 = -1i32
+
+    if inner.w > 0.0f32 && inner.h > 0.0f32 {
+        marrow.Ui.push_clip(inner)
+
+        if total_rows == 0u64 {
+            let ew: f32 = sdk_measure_rich(texts.lbl_empty)
+            let ex: f32 = snap_px(max_f32(inner.x + 4.0f32, inner.x + (inner.w - ew) * 0.5f32))
+            let ey: f32 = snap_px(inner.y + (inner.h - sdk_line_h()) * 0.5f32)
+            mc_label_styled_sdk(
+                format_pair(prefix, ".", "empty"),
+                texts.lbl_empty,
+                ex,
+                ey,
+                1.0f32,
+                th.tokens.text_muted,
+                use_text_shadow(th),
+            )
+        } else {
+            let row_avail_w: f32 = max_f32(inner.w - CFG_ROW_PAD_X * 2.0f32, 0.0f32)
+            let eff_reset_w: f32 = snap_px(min_f32(reset_w, max_f32(row_avail_w * 0.3f32, 0.0f32)))
+            let after_reset: f32 = max_f32(row_avail_w - eff_reset_w - CFG_CTRL_GAP, 0.0f32)
+            let ctrl_w: f32 = snap_px(min_f32(
+                after_reset,
+                clamp_f32((after_reset - CFG_CTRL_GAP) * 0.48f32, min_f32(after_reset, 48.0f32), 128.0f32),
+            ))
+            let right_x: f32 = snap_px(inner.x + inner.w - CFG_ROW_PAD_X)
+            let reset_x: f32 = snap_px(right_x - eff_reset_w)
+            let ctrl_x: f32 = snap_px(reset_x - CFG_CTRL_GAP - ctrl_w)
+            let label_x: f32 = snap_px(inner.x + CFG_ROW_PAD_X)
+            let label_w: f32 = max_f32(ctrl_x - CFG_CTRL_GAP - label_x, 0.0f32)
+            let extra_btn_w: f32 = max_f32(right_x - ctrl_x, 0.0f32)
+            let ctrl_off_y: f32 = snap_px((CONFIG_ROW_HEIGHT - CFG_CTRL_H) * 0.5f32)
+
+            let i: u64 = 0u64
+            while i < nf {
+                let ri: i32 = i.to_i32()
+                let ry: f32 = snap_px(inner.y + i.to_f32() * CONFIG_ROW_HEIGHT - scroll_y)
+                if ry + CONFIG_ROW_HEIGHT > inner.y && ry < inner.y + inner.h {
+                    let row_r: marrow.Rect = marrow.rect(inner.x, ry, inner.w, CONFIG_ROW_HEIGHT)
+                    let label_r: marrow.Rect = marrow.rect(label_x, ry, label_w, CONFIG_ROW_HEIGHT)
+                    let ctrl_r: marrow.Rect = marrow.rect(ctrl_x, ry + ctrl_off_y, ctrl_w, CFG_CTRL_H)
+                    let reset_r: marrow.Rect = marrow.rect(reset_x, ry + ctrl_off_y, eff_reset_w, CFG_CTRL_H)
+
+                    let locked: bool = cfg_is_field_locked(schema.fields[i], on_remote)
+                    let row_kb_foc: bool = state.kb_focus_active && state.focus_slot == ri
+                    let row_hov: bool = marrow.Ui.hit_test(row_r)
+                    cfg_row_highlight(th, row_r, row_kb_foc, row_hov)
+
+                    let lbl_id: str = format_pair(prefix, ".label.", schema.fields[i].key)
+                    cfg_draw_row_label(th, lbl_id, texts.field_labels[i], locked, label_r)
+
+                    let ctrl_id: str = cfg_field_ctrl_id(prefix, schema.fields[i].key)
+                    let ctrl_hov: bool = false
+                    let row_is_slot: bool = state.focus_slot == ri
+
+                    match schema.fields[i].kind {
+                        content.CfgKind.Bool => {
+                            let cur_b: bool = bcfg.parse_bool_scalar(state.draft[i]) ?? false
+                            let pre_lbl: str = if cur_b { texts.lbl_on } else { texts.lbl_off }
+                            let pre_v: f32 = if cur_b { 1.0f32 } else { 0.0f32 }
+                            let inter: marrow.Interaction = marrow.Ui.sense_ex(
+                                ctrl_id,
+                                marrow.UiRole.Toggle,
+                                pre_lbl,
+                                pre_v,
+                                cur_b,
+                                !locked,
+                                ctrl_r,
+                            )
+                            if inter.hovered || inter.held {
+                                marrow.Ui.capture_mouse()
+                            }
+                            if inter.clicked && !locked && !kb_activate {
+                                state.focus_slot = ri
+                                state.kb_focus_active = false
+                            }
+                            let do_toggle: bool = !locked && (inter.clicked || (row_is_slot && kb_activate))
+                            let next_b: bool = if do_toggle { !cur_b } else { cur_b }
+                            if do_toggle {
+                                state.draft[i] = if next_b { "true" } else { "false" }
+                                state.invalid[i] = false
+                            }
+                            let show_lbl: str = if next_b { texts.lbl_on } else { texts.lbl_off }
+                            let show_foc: bool = !locked && (row_kb_foc || (!suppress_ui_focus && inter.focused))
+                            cfg_draw_clipped_button(
+                                th,
+                                show_lbl,
+                                !locked,
+                                !locked && inter.hovered,
+                                !locked && inter.held,
+                                show_foc,
+                                ctrl_r,
+                            )
+                            ctrl_hov = inter.hovered
+                        }
+                        content.CfgKind.Int => {
+                            let (lo, hi): (i64, i64) = cfg_int_bounds(schema.fields[i])
+                            if cfg_int_uses_slider(schema.fields[i]) {
+                                let parsed_i: i64 = bcfg.parse_i64_scalar(state.draft[i]) ?? lo
+                                let cur_i: i64 = if parsed_i < lo { lo } else if parsed_i > hi { hi } else { parsed_i }
+                                if !locked && row_is_slot && (kb_left || kb_right) {
+                                    let mag: i64 = if nav.shift { 10i64 } else { 1i64 }
+                                    let delta: i64 = if kb_right { mag } else { -mag }
+                                    let nudged: i64 = cfg_int_nudge(cur_i, delta, lo, hi)
+                                    if nudged != cur_i {
+                                        cur_i = nudged
+                                        state.draft[i] = cfg_fmt_i64(cur_i)
+                                        state.invalid[i] = false
+                                    }
+                                }
+                                let lbl: str = cfg_fmt_i64(cur_i)
+                                let (next_f, inter): (f32, marrow.Interaction) = sdk_slider_ex(
+                                    th,
+                                    ctrl_id,
+                                    lbl,
+                                    cur_i.to_f32(),
+                                    lo.to_f32(),
+                                    hi.to_f32(),
+                                    1.0f32,
+                                    !locked,
+                                    row_kb_foc,
+                                    ctrl_r,
+                                )
+                                if !locked {
+                                    if inter.held {
+                                        any_dragging = true
+                                    }
+                                    if inter.clicked || inter.held {
+                                        state.focus_slot = ri
+                                        state.kb_focus_active = false
+                                    }
+                                    let next_i_raw: i64 = cfg_round_f64(next_f.to_f64()).to_i64()
+                                    let next_i: i64 = if next_i_raw < lo { lo } else if next_i_raw > hi { hi } else { next_i_raw }
+                                    if next_i != cur_i {
+                                        state.draft[i] = cfg_fmt_i64(next_i)
+                                        state.invalid[i] = false
+                                    }
+                                }
+                                ctrl_hov = inter.hovered
+                            } else {
+                                if !locked && row_is_slot && kb_enter_only {
+                                    state.pending_text_focus_row = ri
+                                }
+                                let was_this_foc: bool = was_text_focused && prev_text_row == ri
+                                let res: marrow.InputResult = cfg_run_edit_box(
+                                    ctrl_id,
+                                    state.draft[i],
+                                    state.defaults[i],
+                                    CFG_INT_EDIT_MAX_BYTES,
+                                    locked,
+                                    ctrl_r,
+                                )
+                                let eff_foc: bool = !locked && !suppress_ui_focus && res.focused
+                                if !locked {
+                                    if res.changed {
+                                        state.draft[i] = res.value.clone()
+                                        state.invalid[i] = bcfg.parse_i64_scalar(state.draft[i]).is_none()
+                                    }
+                                    let commit_norm: bool = res.submitted
+                                        || (was_this_foc && !eff_foc)
+                                        || (res.changed && !eff_foc)
+                                    if commit_norm {
+                                        if bcfg.parse_i64_scalar(state.draft[i]) is .Some(iv) {
+                                            let clamped: i64 = if iv < lo { lo } else if iv > hi { hi } else { iv }
+                                            state.draft[i] = cfg_fmt_i64(clamped)
+                                            state.invalid[i] = false
+                                        } else {
+                                            state.invalid[i] = true
+                                        }
+                                    }
+                                    if eff_foc {
+                                        any_text_focused = true
+                                        next_text_row = ri
+                                        state.focus_slot = ri
+                                    }
+                                }
+                                cfg_draw_edit_box_border(
+                                    th,
+                                    ctrl_r,
+                                    locked,
+                                    state.invalid[i],
+                                    eff_foc || row_kb_foc,
+                                    res.hovered,
+                                )
+                                ctrl_hov = res.hovered
+                            }
+                        }
+                        content.CfgKind.Float => {
+                            if cfg_float_uses_slider(schema.fields[i]) {
+                                let (lo, hi): (f64, f64) = cfg_float_bounds(schema.fields[i])
+                                let span: f64 = hi - lo
+                                let quant: f64 = cfg_float_quant(span)
+                                let parsed_f: f64 = bcfg.parse_f64_scalar(state.draft[i]) ?? lo
+                                let cur_d: f64 = std.num.clamp<f64>(parsed_f, lo, hi)
+                                if !locked && row_is_slot && (kb_left || kb_right) {
+                                    let base_step: f64 = if quant > 0.0f64 { quant } else { span * 0.01f64 }
+                                    let mag: f64 = if nav.shift { base_step * 10.0f64 } else { base_step }
+                                    let delta: f64 = if kb_right { mag } else { -mag }
+                                    let raw_n: f64 = std.num.clamp<f64>(cur_d + delta, lo, hi)
+                                    let nudged: f64 = if quant > 0.0f64 {
+                                        std.num.clamp<f64>(cfg_round_f64(raw_n / quant) * quant, lo, hi)
+                                    } else {
+                                        raw_n
+                                    }
+                                    if nudged != cur_d {
+                                        cur_d = nudged
+                                        state.draft[i] = cfg_fmt_f64(cur_d)
+                                        state.invalid[i] = false
+                                    }
+                                }
+                                let cur_f: f32 = clamp_f32(cur_d.to_f32(), lo.to_f32(), hi.to_f32())
+                                let lbl: str = cfg_fmt_f64(cur_d)
+                                // Pass step 0.0 so idle defaults like 0.125 are never snapped into dirty edits.
+                                let (next_f, inter): (f32, marrow.Interaction) = sdk_slider_ex(
+                                    th,
+                                    ctrl_id,
+                                    lbl,
+                                    cur_f,
+                                    lo.to_f32(),
+                                    hi.to_f32(),
+                                    0.0f32,
+                                    !locked,
+                                    row_kb_foc,
+                                    ctrl_r,
+                                )
+                                if !locked {
+                                    if inter.held {
+                                        any_dragging = true
+                                    }
+                                    if inter.clicked || inter.held {
+                                        state.focus_slot = ri
+                                        state.kb_focus_active = false
+                                    }
+                                    if next_f != cur_f {
+                                        let raw_d: f64 = std.num.clamp<f64>(next_f.to_f64(), lo, hi)
+                                        let rounded: f64 = if quant > 0.0f64 {
+                                            std.num.clamp<f64>(cfg_round_f64(raw_d / quant) * quant, lo, hi)
+                                        } else {
+                                            raw_d
+                                        }
+                                        state.draft[i] = cfg_fmt_f64(rounded)
+                                        state.invalid[i] = false
+                                    }
+                                }
+                                ctrl_hov = inter.hovered
+                            } else {
+                                if !locked && row_is_slot && kb_enter_only {
+                                    state.pending_text_focus_row = ri
+                                }
+                                let was_this_foc: bool = was_text_focused && prev_text_row == ri
+                                let res: marrow.InputResult = cfg_run_edit_box(
+                                    ctrl_id,
+                                    state.draft[i],
+                                    state.defaults[i],
+                                    CFG_FLOAT_EDIT_MAX_BYTES,
+                                    locked,
+                                    ctrl_r,
+                                )
+                                let eff_foc: bool = !locked && !suppress_ui_focus && res.focused
+                                let nan_bounds: bool = std.f64.is_nan(schema.fields[i].min_f)
+                                    || std.f64.is_nan(schema.fields[i].max_f)
+                                if !locked {
+                                    if res.changed {
+                                        state.draft[i] = res.value.clone()
+                                        state.invalid[i] = nan_bounds || bcfg.parse_f64_scalar(state.draft[i]).is_none()
+                                    }
+                                    let commit_norm: bool = res.submitted
+                                        || (was_this_foc && !eff_foc)
+                                        || (res.changed && !eff_foc)
+                                    if commit_norm {
+                                        if cfg_normalize_value(schema.fields[i], state.draft[i]) is .Some(norm) {
+                                            state.draft[i] = move norm
+                                            state.invalid[i] = false
+                                        } else {
+                                            state.invalid[i] = true
+                                        }
+                                    }
+                                    if eff_foc {
+                                        any_text_focused = true
+                                        next_text_row = ri
+                                        state.focus_slot = ri
+                                    }
+                                }
+                                cfg_draw_edit_box_border(
+                                    th,
+                                    ctrl_r,
+                                    locked,
+                                    state.invalid[i],
+                                    eff_foc || row_kb_foc,
+                                    res.hovered,
+                                )
+                                ctrl_hov = res.hovered
+                            }
+                        }
+                        content.CfgKind.Str => {
+                            if !locked && row_is_slot && kb_enter_only {
+                                state.pending_text_focus_row = ri
+                            }
+                            let res: marrow.InputResult = cfg_run_edit_box(
+                                ctrl_id,
+                                state.draft[i],
+                                "",
+                                max_str,
+                                locked,
+                                ctrl_r,
+                            )
+                            let eff_foc: bool = !locked && !suppress_ui_focus && res.focused
+                            if !locked {
+                                if res.changed {
+                                    state.draft[i] = res.value.clone()
+                                }
+                                if eff_foc {
+                                    any_text_focused = true
+                                    next_text_row = ri
+                                    state.focus_slot = ri
+                                }
+                            }
+                            cfg_draw_edit_box_border(
+                                th,
+                                ctrl_r,
+                                locked,
+                                false,
+                                eff_foc || row_kb_foc,
+                                res.hovered,
+                            )
+                            ctrl_hov = res.hovered
+                        }
+                        content.CfgKind.Enum => {
+                            let nc: u64 = schema.fields[i].choices.len()
+                            let c_base: u64 = texts.choice_offsets[i]
+                            let enabled: bool = !locked && nc > 0u64
+                            if nc == 0u64 {
+                                let fallback_lbl: str = if state.draft[i].is_empty() { "-" } else { state.draft[i] }
+                                let inter: marrow.Interaction = marrow.Ui.sense_ex(
+                                    ctrl_id,
+                                    marrow.UiRole.Button,
+                                    fallback_lbl,
+                                    0.0f32,
+                                    false,
+                                    false,
+                                    ctrl_r,
+                                )
+                                cfg_draw_clipped_button(th, fallback_lbl, false, false, false, false, ctrl_r)
+                                ctrl_hov = inter.hovered
+                            } else {
+                                let cur_idx: u64 = cfg_enum_index(schema.fields[i], state.draft[i])
+                                let pre_lbl: str = texts.choice_labels[c_base + cur_idx]
+                                let inter: marrow.Interaction = marrow.Ui.sense_ex(
+                                    ctrl_id,
+                                    marrow.UiRole.Button,
+                                    pre_lbl,
+                                    cur_idx.to_f32(),
+                                    false,
+                                    enabled,
+                                    ctrl_r,
+                                )
+                                if inter.hovered || inter.held {
+                                    marrow.Ui.capture_mouse()
+                                }
+                                if enabled && ((inter.clicked && !kb_activate) || inter.right_clicked) {
+                                    state.focus_slot = ri
+                                    state.kb_focus_active = false
+                                }
+                                let primary_act: bool = enabled && (inter.clicked || (row_is_slot && kb_activate))
+                                let step_back: bool = enabled
+                                    && (inter.right_clicked || (primary_act && nav.shift) || (row_is_slot && kb_left))
+                                let step_fwd: bool = enabled
+                                    && !step_back
+                                    && ((primary_act && !nav.shift) || (row_is_slot && kb_right))
+                                let next_idx: u64 = if step_back {
+                                    (cur_idx + nc - 1u64) % nc
+                                } else if step_fwd {
+                                    (cur_idx + 1u64) % nc
+                                } else {
+                                    cur_idx
+                                }
+                                if next_idx != cur_idx {
+                                    state.draft[i] = schema.fields[i].choices[next_idx].clone()
+                                    state.invalid[i] = false
+                                }
+                                let show_lbl: str = texts.choice_labels[c_base + next_idx]
+                                let show_foc: bool = enabled && (row_kb_foc || (!suppress_ui_focus && inter.focused))
+                                cfg_draw_clipped_button(
+                                    th,
+                                    show_lbl,
+                                    enabled,
+                                    enabled && inter.hovered,
+                                    enabled && inter.held,
+                                    show_foc,
+                                    ctrl_r,
+                                )
+                                ctrl_hov = inter.hovered
+                            }
+                        }
+                    }
+
+                    // Per-row Reset button (disabled/muted when locked or already at default).
+                    let at_default: bool = !state.invalid[i]
+                        && cfg_values_equal(schema.fields[i], state.draft[i], state.defaults[i])
+                    let can_reset: bool = !locked && !at_default
+                    let reset_id: str = cfg_field_reset_id(prefix, schema.fields[i].key)
+                    let r_inter: marrow.Interaction = marrow.Ui.sense_ex(
+                        reset_id,
+                        marrow.UiRole.Button,
+                        texts.lbl_reset,
+                        0.0f32,
+                        false,
+                        can_reset,
+                        reset_r,
+                    )
+                    if r_inter.hovered || r_inter.held {
+                        marrow.Ui.capture_mouse()
+                    }
+                    if can_reset && r_inter.clicked {
+                        state.draft[i] = state.defaults[i].clone()
+                        state.invalid[i] = false
+                        state.focus_slot = ri
+                        state.kb_focus_active = false
+                    }
+                    let r_foc: bool = can_reset && !suppress_ui_focus && r_inter.focused
+                    cfg_draw_clipped_button(
+                        th,
+                        texts.lbl_reset,
+                        can_reset,
+                        can_reset && r_inter.hovered,
+                        can_reset && r_inter.held,
+                        r_foc,
+                        reset_r,
+                    )
+
+                    if row_hov || ctrl_hov {
+                        hovered_tip_row = ri
+                    }
+                    if state.kb_focus_active && state.focus_slot == ri {
+                        focused_tip_row = ri
+                    }
+                }
+                i += 1u64
+            }
+
+            // Optional extra action rows.
+            let ei: u64 = 0u64
+            while ei < ne {
+                let row_u: u64 = nf + ei
+                let ri: i32 = row_u.to_i32()
+                let ry: f32 = snap_px(inner.y + row_u.to_f32() * CONFIG_ROW_HEIGHT - scroll_y)
+                if ry + CONFIG_ROW_HEIGHT > inner.y && ry < inner.y + inner.h {
+                    let (eid, _, _, _): (str, str, str, str) = cfg_extra_at(state, extra_rows, ei)
+                    let row_r: marrow.Rect = marrow.rect(inner.x, ry, inner.w, CONFIG_ROW_HEIGHT)
+                    let label_r: marrow.Rect = marrow.rect(label_x, ry, label_w, CONFIG_ROW_HEIGHT)
+                    let btn_r: marrow.Rect = marrow.rect(ctrl_x, ry + ctrl_off_y, extra_btn_w, CFG_CTRL_H)
+
+                    let row_kb_foc: bool = state.kb_focus_active && state.focus_slot == ri
+                    let row_hov: bool = marrow.Ui.hit_test(row_r)
+                    cfg_row_highlight(th, row_r, row_kb_foc, row_hov)
+
+                    let lbl_id: str = format_pair(prefix, ".extra_label.", eid)
+                    cfg_draw_row_label(th, lbl_id, texts.extra_labels[ei], false, label_r)
+
+                    let btn_id: str = cfg_extra_btn_id(prefix, eid)
+                    let b_inter: marrow.Interaction = marrow.Ui.sense_ex(
+                        btn_id,
+                        marrow.UiRole.Button,
+                        texts.extra_buttons[ei],
+                        0.0f32,
+                        false,
+                        true,
+                        btn_r,
+                    )
+                    if b_inter.hovered || b_inter.held {
+                        marrow.Ui.capture_mouse()
+                    }
+                    if b_inter.clicked && !kb_activate {
+                        state.focus_slot = ri
+                        state.kb_focus_active = false
+                    }
+                    let triggered: bool = b_inter.clicked || (state.focus_slot == ri && kb_activate)
+                    if triggered && action is .None {
+                        action = ConfigScreenAction.Extra(eid.clone())
+                    }
+                    let b_foc: bool = row_kb_foc || (!suppress_ui_focus && b_inter.focused)
+                    cfg_draw_clipped_button(
+                        th,
+                        texts.extra_buttons[ei],
+                        true,
+                        b_inter.hovered,
+                        b_inter.held,
+                        b_foc,
+                        btn_r,
+                    )
+
+                    if row_hov || b_inter.hovered {
+                        hovered_tip_row = ri
+                    }
+                    if state.kb_focus_active && state.focus_slot == ri {
+                        focused_tip_row = ri
+                    }
+                }
+                ei += 1u64
+            }
+        }
+
+        marrow.Ui.pop_clip()
+    }
+
+    // If a previously focused text box scrolled off-screen, clear host focus so
+    // keystrokes do not silently mutate an invisible field.
+    if was_text_focused && !any_text_focused && !tab_pressed && prev_text_row >= 0i32 && prev_text_row < nf.to_i32() {
+        let pry: f32 = snap_px(inner.y + prev_text_row.to_f32() * CONFIG_ROW_HEIGHT - scroll_y)
+        if pry + CONFIG_ROW_HEIGHT <= inner.y || pry >= inner.y + inner.h {
+            marrow.Ui.set_focus(0u64)
+        }
+    }
+
+    // Footer: Reset All | Cancel | Done.
+    let can_reset_all: bool = cfg_any_unlocked_non_default(state, schema, on_remote)
+    let avail_fw: f32 = max_f32(panel.w - CFG_PAD * 2.0f32, 0.0f32)
+    let btn_w: f32 = snap_px(max_f32((avail_fw - CFG_BTN_GAP * 2.0f32) / 3.0f32, 0.0f32))
+    let done_w: f32 = max_f32(avail_fw - btn_w * 2.0f32 - CFG_BTN_GAP * 2.0f32, 0.0f32)
+    let ra_r: marrow.Rect = marrow.rect(well_x, footer_y, btn_w, CFG_FOOTER_BTN_H)
+    let cancel_r: marrow.Rect = marrow.rect(well_x + btn_w + CFG_BTN_GAP, footer_y, btn_w, CFG_FOOTER_BTN_H)
+    let done_r: marrow.Rect = marrow.rect(well_x + (btn_w + CFG_BTN_GAP) * 2.0f32, footer_y, done_w, CFG_FOOTER_BTN_H)
+
+    let ra_id: str = format_pair(prefix, ".", "reset_all")
+    let ra_inter: marrow.Interaction = marrow.Ui.sense_ex(
+        ra_id,
+        marrow.UiRole.Button,
+        texts.lbl_reset_all,
+        0.0f32,
+        false,
+        can_reset_all,
+        ra_r,
+    )
+    if ra_inter.hovered || ra_inter.held {
+        marrow.Ui.capture_mouse()
+    }
+    let ra_foc: bool = can_reset_all
+        && ((state.kb_focus_active && state.focus_slot == slot_reset_all) || (!suppress_ui_focus && ra_inter.focused))
+    cfg_draw_clipped_button(
+        th,
+        texts.lbl_reset_all,
+        can_reset_all,
+        can_reset_all && ra_inter.hovered,
+        can_reset_all && ra_inter.held,
+        ra_foc,
+        ra_r,
+    )
+    let focus_before_footer: i32 = state.focus_slot
+    if can_reset_all && (ra_inter.clicked || (focus_before_footer == slot_reset_all && kb_activate)) {
+        let ri: u64 = 0u64
+        while ri < nf {
+            if !cfg_is_field_locked(schema.fields[ri], on_remote) {
+                state.draft[ri] = state.defaults[ri].clone()
+                state.invalid[ri] = false
+            }
+            ri += 1u64
+        }
+        if state.focus_slot == slot_reset_all {
+            state.focus_slot = slot_done
+            state.pending_focus_sync = true
+        }
+    }
+
+    let cancel_id: str = format_pair(prefix, ".", "cancel")
+    let cancel_inter: marrow.Interaction = marrow.Ui.sense_ex(
+        cancel_id,
+        marrow.UiRole.Button,
+        texts.lbl_cancel,
+        0.0f32,
+        false,
+        true,
+        cancel_r,
+    )
+    if cancel_inter.hovered || cancel_inter.held {
+        marrow.Ui.capture_mouse()
+    }
+    let cancel_foc: bool = (state.kb_focus_active && state.focus_slot == slot_cancel)
+        || (!suppress_ui_focus && cancel_inter.focused)
+    cfg_draw_clipped_button(
+        th,
+        texts.lbl_cancel,
+        true,
+        cancel_inter.hovered,
+        cancel_inter.held,
+        cancel_foc,
+        cancel_r,
+    )
+
+    let done_id: str = format_pair(prefix, ".", "done")
+    let done_inter: marrow.Interaction = marrow.Ui.sense_ex(
+        done_id,
+        marrow.UiRole.Button,
+        texts.lbl_done,
+        0.0f32,
+        false,
+        true,
+        done_r,
+    )
+    if done_inter.hovered || done_inter.held {
+        marrow.Ui.capture_mouse()
+    }
+    let done_foc: bool = (state.kb_focus_active && state.focus_slot == slot_done)
+        || (!suppress_ui_focus && done_inter.focused)
+    cfg_draw_clipped_button(
+        th,
+        texts.lbl_done,
+        true,
+        done_inter.hovered,
+        done_inter.held,
+        done_foc,
+        done_r,
+    )
+
+    // Escape blurs an active text box first; otherwise it cancels and discards the draft.
+    let esc_pressed: bool = nav.no_cmd_mods && !nav.shift && nav.escape
+    let esc_cancel: bool = false
+    if esc_pressed {
+        if was_text_focused || any_text_focused {
+            let blur_row: i32 = if next_text_row >= 0i32 { next_text_row } else { prev_text_row }
+            if blur_row >= 0i32 && blur_row.to_u64() < nf {
+                let bi: u64 = blur_row.to_u64()
+                if !cfg_is_field_locked(schema.fields[bi], on_remote) && cfg_is_numeric_kind(schema.fields[bi].kind) {
+                    if cfg_normalize_value(schema.fields[bi], state.draft[bi]) is .Some(norm) {
+                        state.draft[bi] = move norm
+                        state.invalid[bi] = false
+                    } else {
+                        state.invalid[bi] = true
+                    }
+                }
+            }
+            marrow.Ui.set_focus(0u64)
+            any_text_focused = false
+            next_text_row = -1i32
+            state.pending_text_focus_row = -1i32
+        } else {
+            esc_cancel = true
+        }
+    }
+
+    state.text_focused = any_text_focused
+    state.text_focused_row = next_text_row
+    state.dragging = any_dragging
+
+    if tab_pressed {
+        // Clear any pending host Tab advance so our deferred sync on the next
+        // frame lands on the exact target slot without double-stepping.
+        marrow.Ui.set_focus(0u64)
+    }
+
+    let do_done: bool = done_inter.clicked || (focus_before_footer == slot_done && kb_activate)
+    let do_cancel: bool = esc_cancel || cancel_inter.clicked || (focus_before_footer == slot_cancel && kb_activate)
+
+    if do_done {
+        cfg_commit_draft(state, schema, mut store, on_remote)
+        cfg_close_state(mut state, scroll_id)
+        return ConfigScreenAction.Saved
+    }
+    if do_cancel {
+        cfg_close_state(mut state, scroll_id)
+        return ConfigScreenAction.Closed
+    }
+
+    // Sharp Minecraft tooltip on hover (preferred) or keyboard focus, suppressed while dragging.
+    if action is .None && !any_dragging {
+        let tip_row: i32 = if hovered_tip_row >= 0i32 { hovered_tip_row } else { focused_tip_row }
+        if tip_row >= 0i32 {
+            let tu: u64 = tip_row.to_u64()
+            let tip_id: str = format_pair(prefix, ".", "tooltip")
+            if tu < nf {
+                let locked: bool = cfg_is_field_locked(schema.fields[tu], on_remote)
+                let hint: str = if state.invalid[tu] { cfg_invalid_hint(schema.fields[tu]) } else { "" }
+                let lines: Vec<str> = cfg_build_tooltip_lines(texts.field_comments[tu], hint, locked, texts.lbl_locked)
+                if lines.len() > 0u64 {
+                    mc_tooltip_themed_sdk(th, tip_id, texts.field_labels[tu], lines.view_of())
+                }
+            } else if tu < total_rows {
+                let eu: u64 = tu - nf
+                let lines: Vec<str> = cfg_build_tooltip_lines(texts.extra_comments[eu], "", false, "")
+                if lines.len() > 0u64 {
+                    mc_tooltip_themed_sdk(th, tip_id, texts.extra_labels[eu], lines.view_of())
+                }
+            }
+        }
+    }
+
+    action
+}
