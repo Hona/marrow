@@ -3664,8 +3664,11 @@ pub shareable service WorldRead {
     /// Returns the live `WorldBorderInfo` (center, size, min/max bounds, damage, warning) for `dim`,
     /// or `.None` when `dim` is unknown. Server-only on live hosts.
     fn world_border(dim: i32) -> Option<WorldBorderInfo>
-    /// Returns the remaining vanilla `ItemCooldowns` fraction in `0.0..=1.0` (`0.0` when ready) for
-    /// `(player_id, item_hash)`. Server-only on live hosts.
+    /// Returns the remaining vanilla `ItemCooldowns` fraction in `0.0..=1.0` (`0.0` when ready) at
+    /// the current tick (`partialTick = 0.0`) for `(player_id, item_hash)`, using the item's default
+    /// cooldown group. Works on server hooks for any online player. On client hooks (including
+    /// remote vanilla servers), reads `LocalPlayer.getCooldowns()` when `player_id` is
+    /// `LOCAL_PLAYER_ID` (`0`) or the local player's entity ID, and returns `0.0` for other players.
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32
     /// Returns the loaded chunk's `Heightmap.Types` Y coordinate at `(dim, x, z)` for `kind`
     /// (`HEIGHTMAP_{WORLD_SURFACE,OCEAN_FLOOR,MOTION_BLOCKING,MOTION_BLOCKING_NO_LEAVES}`), or `.None`

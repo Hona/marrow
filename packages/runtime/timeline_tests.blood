@@ -1915,8 +1915,32 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             return 8i32
         }
         if op_u == SYNC_OP_PLAYER_ITEM_COOLDOWN && out_cap >= 4i32 {
+            let bits: u32 = 0.5f32.to_bits()
+            if in_addr != 0u64 && in_len == 16i32 {
+                let req: [u8; 16] = [0u8; 16]
+                sys.SysC.msys_mem_copy(in_addr, mut req)
+                let mc_id: u32 = wire.get_u32_le(req, 0u64)
+                let pad: u32 = wire.get_u32_le(req, 4u64)
+                let ih: u64 = wire.get_u64_le(req, 8u64)
+                if pad != 0u32 || ih == 0xDEAD_0004u64 {
+                    return -1i32
+                }
+                if ih == 0xDEAD_0001u64 {
+                    bits = 0x7FC0_0000u32
+                } else if ih == 0xDEAD_0002u64 {
+                    bits = 2.5f32.to_bits()
+                } else if ih == 0xDEAD_0003u64 {
+                    bits = (-0.5f32).to_bits()
+                } else if ih == 0xDEAD_0005u64 {
+                    bits = 0x8000_0000u32
+                } else if mc_id == 0u32 {
+                    bits = 0.75f32.to_bits()
+                } else if mc_id == 17u32 {
+                    bits = 0.25f32.to_bits()
+                }
+            }
             let r: [u8; 4] = [0u8; 4]
-            wire.put_u32_le(mut r, 0u64, 0.5f32.to_bits())
+            wire.put_u32_le(mut r, 0u64, bits)
             sys.SysC.msys_mem_write(out_addr, r)
             return 4i32
         }

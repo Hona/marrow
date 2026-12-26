@@ -1559,6 +1559,29 @@ public final class Mc264BlockOps {
         return p != null ? p.registryAccess() : null;
     }
 
+    /** Returns {@code true} when a client lookup is installed and the caller is on the client thread. */
+    static boolean isClientThread() {
+        ClientLookup cl = clientLookup;
+        return cl != null && cl.isClientThread();
+    }
+
+    /**
+     * Returns the active client's local {@link Player} when called on the client thread and
+     * {@code playerId} is {@code 0} ({@code LOCAL_PLAYER_ID}) or matches {@code lp.getId()},
+     * or {@code null} otherwise.
+     */
+    static Player resolveClientLocalPlayer(int playerId) {
+        ClientLookup cl = clientLookup;
+        if (cl == null || !cl.isClientThread()) {
+            return null;
+        }
+        Player lp = cl.localPlayer();
+        if (lp != null && (playerId == 0 || lp.getId() == playerId)) {
+            return lp;
+        }
+        return null;
+    }
+
     static Level resolveLevelForCurrentThread(Mc264Adapter ad, int dim) {
         MinecraftServer srv = ad.server();
         if (srv != null && srv.isSameThread()) {

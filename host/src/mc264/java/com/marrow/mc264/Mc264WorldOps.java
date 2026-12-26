@@ -516,7 +516,7 @@ public final class Mc264WorldOps {
         MODIFIED_SHAPE_BLOCKS.clear();
     }
 
-    // ---- Sync-op dispatcher (PlayerOpsCodec 20..29, 32, server thread) ----
+    // ---- Sync-op dispatcher (PlayerOpsCodec 20..29, 32; server thread, plus client-thread cooldown read) ----
 
     static int handleSyncCall(
         MinecraftServer srv,
@@ -679,27 +679,52 @@ public final class Mc264WorldOps {
         return Double.isFinite(v) ? v : 0.0;
     }
 
-    private static int syncPlayerItemCooldown(
+    static int syncPlayerItemCooldown(
         MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap
     ) {
-        if (inLen != 16 || outCap < 4) {
+        if (in == null || out == null || inLen != 16 || in.length < 16 || outCap < 4 || out.length < 4) {
             return -1;
         }
         int mcId = PlayerOpsCodec.le32(in, 0);
         int pad = PlayerOpsCodec.le32(in, 4);
         long itemHash = PlayerOpsCodec.le64(in, 8);
-        if (pad != 0 || itemHash == 0L) {
+        boolean onServerThread = srv != null && srv.isSameThread();
+        if (!onServerThread) {
+            if (adapter == null) {
+                return -1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer() || !Mc264BlockOps.isClientThread()) {
+                return -1;
+            }
+        }
+        if (pad != 0 || itemHash == 0L || adapter == null) {
             PlayerOpsCodec.putLe32(out, 0, 0);
             return 4;
         }
-        ServerPlayer sp = findPlayer(srv, mcId);
+        Player player;
+        if (onServerThread) {
+            player = (mcId != 0 && srv.getPlayerList() != null) ? findPlayer(srv, mcId) : null;
+        } else {
+            player = Mc264BlockOps.resolveClientLocalPlayer(mcId);
+        }
+        if (player == null) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
         Item item = adapter.resolveItemByHash(itemHash);
-        if (sp == null || item == null || item == Items.AIR) {
+        if (item == null || item == Items.AIR) {
             PlayerOpsCodec.putLe32(out, 0, 0);
             return 4;
         }
-        float pct = sp.getCooldowns().getCooldownPercent(new ItemStack(item), 0.0f);
-        if (!Float.isFinite(pct) || pct < 0.0f) {
+        Holder.Reference<Item> ref = itemHolder(item);
+        if (ref == null || !ref.isBound() || !ref.areComponentsBound()) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        ItemCooldowns cds = player.getCooldowns();
+        float pct = cds != null ? cds.getCooldownPercent(new ItemStack(item), 0.0f) : 0.0f;
+        if (!Float.isFinite(pct) || pct <= 0.0f) {
             pct = 0.0f;
         } else if (pct > 1.0f) {
             pct = 1.0f;

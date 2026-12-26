@@ -1383,7 +1383,7 @@ public final class Mc264PlayerOps {
         return customStatsByHash.get(hash);
     }
 
-    /** Dispatches a synchronous server-thread host upcall from native code. */
+    /** Dispatches a synchronous host upcall from native code (server thread, plus client-safe reads). */
     int handleSyncCall(
         MinecraftServer srv,
         Mc264Adapter adapter,
@@ -1398,6 +1398,9 @@ public final class Mc264PlayerOps {
         }
         if (op == PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT) {
             return Mc264EntityInspect.syncEntityEyeHeight(srv, adapter, in, inLen, out, outCap);
+        }
+        if (op == PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN) {
+            return Mc264WorldOps.syncPlayerItemCooldown(srv, adapter, in, inLen, out, outCap);
         }
         if (srv == null || !srv.isSameThread()) {
             return -1;
@@ -1432,7 +1435,6 @@ public final class Mc264PlayerOps {
                 adapter.entityInspect().handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_DEATH_EVENT_TEXT,
                  PlayerOpsCodec.SYNC_OP_WORLD_BORDER,
-                 PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN,
                  PlayerOpsCodec.SYNC_OP_COMPONENT_INTERN_SNBT,
                  PlayerOpsCodec.SYNC_OP_ITEM_SET_RUNTIME_PROPS,
                  PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META,

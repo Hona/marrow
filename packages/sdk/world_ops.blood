@@ -586,6 +586,31 @@ pub fn sim_set_world_border(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i
     })
 }
 
+/// Sets or clears a simulated `ItemCooldowns` entry `(remaining_ticks, total_ticks)` for
+/// `(player_id, item_hash)` in `SimHost`. Pass `LOCAL_PLAYER_ID` (`0`) for the local player;
+/// clears the entry when `remaining_ticks <= 0` or `total_ticks <= 0`.
+pub fn sim_set_player_item_cooldown(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    item_hash: u64,
+    remaining_ticks: i32,
+    total_ticks: i32,
+) {
+    if item_hash == 0u64 {
+        return
+    }
+    let k: u64 = wo_cooldown_key(player_id, item_hash)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if remaining_ticks <= 0i32 || total_ticks <= 0i32 {
+            let _r: Option<(i32, i32)> = st.world_ops.cooldowns.remove(k)
+        } else {
+            let tot: i32 = if total_ticks > ITEM_COOLDOWN_MAX_TICKS { ITEM_COOLDOWN_MAX_TICKS } else { total_ticks }
+            let rem: i32 = if remaining_ticks > tot { tot } else { remaining_ticks }
+            st.world_ops.cooldowns.insert(k, (rem, tot))
+        }
+    })
+}
+
 /// Toggles whether a simulated `EV_FLAG_ITEM_CRAFTED` hook is active and clears any prior staged `meta_id`.
 pub fn sim_set_crafting_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
