@@ -115,7 +115,8 @@ public final class CombatEntityCodec {
     public static final int ENT_CTRL_NO_GRAVITY = 1 << 1;
     public static final int ENT_CTRL_SILENT = 1 << 2;
     public static final int ENT_CTRL_HIDE_BOSS_BAR = 1 << 3;
-    public static final int ENT_CTRL_FLAGS_MASK = (1 << 4) - 1;
+    public static final int ENT_CTRL_INVISIBLE = 1 << 4;
+    public static final int ENT_CTRL_FLAGS_MASK = (1 << 5) - 1;
 
     // --- WorldWrite.entity_set_target & player_set_break_speed_mult bounds ---
     public static final int ENTITY_TARGET_IGNORE_MAX_TICKS = 72_000;

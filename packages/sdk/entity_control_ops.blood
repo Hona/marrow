@@ -35,8 +35,16 @@ pub const ENT_CTRL_NO_GRAVITY: u32 = 1u32 << 1u32
 pub const ENT_CTRL_SILENT: u32 = 1u32 << 2u32
 /// `WorldWrite.entity_set_flags` bit 3: hide `WitherBoss.bossEvent` (`setVisible(false)`).
 pub const ENT_CTRL_HIDE_BOSS_BAR: u32 = 1u32 << 3u32
+/// `WorldWrite.entity_set_flags` bit 4: `Entity.setInvisible` (works on any live non-player
+/// entity, including `ItemFrame`, `GlowItemFrame`, and `ArmorStand`; mirrored in
+/// `EntityInfo.flags` as `ENTITY_FLAG_INVISIBLE`). Vanilla saves and reloads `Invisible` in NBT
+/// for `ItemFrame`, `GlowItemFrame`, and `ArmorStand`, not on the base `Entity` class.
+/// `ArmorStand` keeps this flag across effect updates; other `LivingEntity` types recompute
+/// invisibility from `minecraft:invisibility` in `updateInvisibilityStatus` on their first tick
+/// and whenever potion effects change.
+pub const ENT_CTRL_INVISIBLE: u32 = 1u32 << 4u32
 /// Bitmask of all valid `ENT_CTRL_*` flags.
-pub const ENT_CTRL_FLAGS_MASK: u32 = (1u32 << 4u32) - 1u32
+pub const ENT_CTRL_FLAGS_MASK: u32 = (1u32 << 5u32) - 1u32
 
 /// Maximum `ignore_ticks` retained by `WorldWrite.entity_set_target` (`72000`, 1 hour; larger values clamp).
 pub const ENTITY_TARGET_IGNORE_MAX_TICKS: u32 = 72_000u32
@@ -133,6 +141,8 @@ pub struct SimEntityControlState {
     pub be_extra_ticks: Vec<SimBeExtraTick>
     /// Active per-slot `ENT_CTRL_*` contributions.
     pub flags: Vec<SimEntityCtrlFlags>
+    /// Entity IDs whose `ENTITY_FLAG_INVISIBLE` was already set when `ENT_CTRL_INVISIBLE` was first claimed.
+    pub invisible_baseline: Set<u64>
     /// Most recent explicit `Mob` target per `mob.bits` (`0` = cleared).
     pub targets: Map<u64, u64>
     /// Active timed `setTarget` ignore rules.
@@ -149,6 +159,7 @@ pub fn SimEntityControlState.new() -> SimEntityControlState {
         entity_nbt: Map.new<u64, str>(),
         be_extra_ticks: Vec.new<SimBeExtraTick>(),
         flags: Vec.new<SimEntityCtrlFlags>(),
+        invisible_baseline: Set.new<u64>(),
         targets: Map.new<u64, u64>(),
         target_ignores: Vec.new<SimEntityTargetIgnore>(),
         air_supply: Map.new<u64, i32>(),
@@ -225,6 +236,24 @@ priv fn sim_ec_merged_flags(ec: SimEntityControlState, eid: u64) -> u32 {
     m
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sim_ec_is_invisible(st: SimState, eid: u64) -> bool {
+    if ai.EntityWorld.index_of(st.entities, ai.EntityId { bits: eid }) is .Some(idx) {
+        (st.entities.flags[idx.to_u64()] & ENTITY_FLAG_INVISIBLE) != 0u32
+    } else {
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_ec_set_invisible(mut st: SimState, eid: u64, invisible: bool) {
+    if ai.EntityWorld.index_of(st.entities, ai.EntityId { bits: eid }) is .Some(idx) {
+        let i: u64 = idx.to_u64()
+        let f: u32 = st.entities.flags[i]
+        st.entities.flags[i] = if invisible { f | ENTITY_FLAG_INVISIBLE } else { f & (~ENTITY_FLAG_INVISIBLE) }
+    }
+}
+
 /// Returns the merged simulated `ENT_CTRL_*` mask across all mod slots for `entity`.
 pub fn sim_entity_ctrl_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> u32 {
     if entity.bits == 0u64 { return 0u32 }
@@ -248,6 +277,14 @@ pub fn sim_entity_set_flags_locked(
     }
     let bits: u64 = sim_resolve_entity_locked(st, entity).bits
     if bits == 0u64 { return false }
+    let prev_merged: u32 = sim_ec_merged_flags(st.world_ops.entity_ctrl, bits)
+    if (set_mask & ENT_CTRL_INVISIBLE) != 0u32 && (prev_merged & ENT_CTRL_INVISIBLE) == 0u32 {
+        if sim_ec_is_invisible(st, bits) {
+            let _ = st.world_ops.entity_ctrl.invisible_baseline.insert(bits)
+        } else {
+            let _ = st.world_ops.entity_ctrl.invisible_baseline.remove(bits)
+        }
+    }
     let found: Option<u64> = .None
     let i: u64 = 0u64
     while i < st.world_ops.entity_ctrl.flags.len() {
@@ -274,6 +311,12 @@ pub fn sim_entity_set_flags_locked(
         let _ = st.ei.no_ai.insert(bits)
     } else if (clear_mask & ENT_CTRL_NO_AI) != 0u32 {
         let _ = st.ei.no_ai.remove(bits)
+    }
+    if (set_mask & ENT_CTRL_INVISIBLE) != 0u32 {
+        sim_ec_set_invisible(mut st, bits, true)
+    } else if (clear_mask & ENT_CTRL_INVISIBLE) != 0u32 && (merged & ENT_CTRL_INVISIBLE) == 0u32 {
+        let _ = st.world_ops.entity_ctrl.invisible_baseline.remove(bits)
+        sim_ec_set_invisible(mut st, bits, false)
     }
     true
 }
@@ -395,9 +438,15 @@ pub fn sim_entity_control_clear_slot_locked(mut st: SimState, slot: u32) -> u32 
     while i < st.world_ops.entity_ctrl.flags.len() {
         if st.world_ops.entity_ctrl.flags[i].owner_slot == slot {
             let eid: u64 = st.world_ops.entity_ctrl.flags[i].entity_id
+            let old_mask: u32 = st.world_ops.entity_ctrl.flags[i].mask
             let _ = st.world_ops.entity_ctrl.flags.swap_remove(i) ?? SimEntityCtrlFlags { owner_slot: 0u32, entity_id: 0u64, mask: 0u32 }
-            if (sim_ec_merged_flags(st.world_ops.entity_ctrl, eid) & ENT_CTRL_NO_AI) == 0u32 {
+            let merged: u32 = sim_ec_merged_flags(st.world_ops.entity_ctrl, eid)
+            if (merged & ENT_CTRL_NO_AI) == 0u32 {
                 let _ = st.ei.no_ai.remove(eid)
+            }
+            if (old_mask & ENT_CTRL_INVISIBLE) != 0u32 && (merged & ENT_CTRL_INVISIBLE) == 0u32 {
+                let restore: bool = st.world_ops.entity_ctrl.invisible_baseline.remove(eid)
+                sim_ec_set_invisible(mut st, eid, restore)
             }
             removed += 1u32
         } else {

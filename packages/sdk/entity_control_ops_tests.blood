@@ -6,9 +6,12 @@ priv fn ec_zero_alloc_probe() -> bool {
     if !entity_save_nbt_args_ok(eid, ENTITY_SAVE_FLAGS_MASK) { return false }
     if entity_save_nbt_args_ok(ai.ENTITY_NULL, 0u32) { return false }
     if entity_save_nbt_args_ok(eid, 1u32 << 5u32) { return false }
-    if !entity_set_flags_args_ok(eid, ENT_CTRL_NO_AI | ENT_CTRL_HIDE_BOSS_BAR, ENT_CTRL_SILENT) { return false }
+    if !entity_set_flags_args_ok(eid, ENT_CTRL_NO_AI | ENT_CTRL_HIDE_BOSS_BAR | ENT_CTRL_INVISIBLE, ENT_CTRL_SILENT) { return false }
+    if !entity_set_flags_args_ok(eid, 0u32, ENT_CTRL_INVISIBLE) { return false }
     if entity_set_flags_args_ok(eid, ENT_CTRL_NO_AI, ENT_CTRL_NO_AI) { return false }
-    if entity_set_flags_args_ok(eid, 1u32 << 4u32, 0u32) { return false }
+    if entity_set_flags_args_ok(eid, ENT_CTRL_INVISIBLE, ENT_CTRL_INVISIBLE) { return false }
+    if entity_set_flags_args_ok(eid, 1u32 << 5u32, 0u32) { return false }
+    if entity_set_flags_args_ok(eid, 0u32, 1u32 << 5u32) { return false }
     if !break_speed_mult_args_ok(eid, 0.0f32) || !break_speed_mult_args_ok(eid, 10000.0f32) { return false }
     if break_speed_mult_args_ok(eid, -1.0f32) || break_speed_mult_args_ok(ai.ENTITY_NULL, 1.0f32) { return false }
     if trait_stat_default(TRAIT_STAT_MOB_DETECT_RANGE_MULT) != 1.0f32 { return false }
@@ -26,6 +29,9 @@ test "pillar_p_pr3_constants_and_zero_alloc" {
     assert ED_FLAG_NO_AI == (1u32 << 20u32)
     assert ED_FLAG_NO_GRAVITY == (1u32 << 21u32)
     assert ED_FLAG_SILENT == (1u32 << 22u32)
+    assert ENT_CTRL_INVISIBLE == (1u32 << 4u32)
+    assert ENT_CTRL_FLAGS_MASK == ((1u32 << 5u32) - 1u32)
+    assert (ENT_CTRL_INVISIBLE & (ENT_CTRL_NO_AI | ENT_CTRL_NO_GRAVITY | ENT_CTRL_SILENT | ENT_CTRL_HIDE_BOSS_BAR)) == 0u32
     assert TRAIT_PHASE_WALLS == (1u32 << 19u32)
     assert TRAIT_NO_AIR_MINE_PENALTY == (1u32 << 20u32)
     assert TRAIT_MASK == ((1u32 << 21u32) - 1u32)
@@ -242,4 +248,114 @@ test "issue_1081_simhost_entity_set_target_readback" {
     let reused: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
     assert ai.EntityId.index(reused) == z_idx && reused != zombie
     assert ec1081_target_zero_alloc(s, reused, ai.ENTITY_NULL)
+}
+
+test "issue_1096_simhost_ent_ctrl_invisible_parity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let origin: Vec3d = Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 }
+    let frame: ai.EntityId = sim_add_entity(s, "minecraft:item_frame", 0i32, origin, 0.25f32, 0.5f32, 1.0f32)
+    let stand: ai.EntityId = sim_add_entity(s, "minecraft:armor_stand", 0i32, origin, 0.25f32, 1.975f32, 20.0f32)
+    assert !ai.EntityId.is_null(frame)
+    assert !ai.EntityId.is_null(stand)
+    sim_set_entity_flags(s, frame, ENTITY_FLAG_GLOWING)
+
+    // 1. Set/clear on an item frame updates ENTITY_FLAG_INVISIBLE and keeps unrelated bits.
+    provide { SimHost(s) } {
+        assert !WorldWrite.entity_set_flags(ai.ENTITY_NULL, ENT_CTRL_INVISIBLE, 0u32)
+        assert !WorldWrite.entity_set_flags(frame, 1u32 << 5u32, 0u32)
+        assert !WorldWrite.entity_set_flags(frame, 0u32, 1u32 << 5u32)
+        assert !WorldWrite.entity_set_flags(frame, ENT_CTRL_INVISIBLE, ENT_CTRL_INVISIBLE)
+
+        assert WorldWrite.entity_set_flags(frame, ENT_CTRL_INVISIBLE, 0u32)
+        if WorldRead.entity_get(frame) is .Some(fi1) {
+            assert fi1.flags == (ENTITY_FLAG_GLOWING | ENTITY_FLAG_INVISIBLE)
+        } else {
+            assert false
+        }
+
+        assert WorldWrite.entity_set_flags(frame, 0u32, ENT_CTRL_INVISIBLE)
+        if WorldRead.entity_get(frame) is .Some(fi2) {
+            assert fi2.flags == ENTITY_FLAG_GLOWING
+        } else {
+            assert false
+        }
+    }
+    assert sim_entity_ctrl_flags(s, frame) == 0u32
+
+    // 2. Multi-slot merge on explicit clear and on slot cleanup (initially visible).
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert sim_entity_set_flags_locked(mut st, 1u32, frame, ENT_CTRL_INVISIBLE, 0u32)
+        assert sim_entity_set_flags_locked(mut st, 2u32, frame, ENT_CTRL_INVISIBLE, 0u32)
+        assert sim_entity_set_flags_locked(mut st, 1u32, frame, 0u32, ENT_CTRL_INVISIBLE)
+        if sim_entity_get_locked(st, frame) is .Some(a) {
+            assert a.flags == (ENTITY_FLAG_GLOWING | ENTITY_FLAG_INVISIBLE)
+        } else {
+            assert false
+        }
+        assert sim_entity_set_flags_locked(mut st, 2u32, frame, 0u32, ENT_CTRL_INVISIBLE)
+        if sim_entity_get_locked(st, frame) is .Some(b) {
+            assert b.flags == ENTITY_FLAG_GLOWING
+        } else {
+            assert false
+        }
+
+        assert sim_entity_set_flags_locked(mut st, 1u32, frame, ENT_CTRL_INVISIBLE, 0u32)
+        assert sim_entity_set_flags_locked(mut st, 2u32, frame, ENT_CTRL_INVISIBLE, 0u32)
+        assert sim_entity_control_clear_slot_locked(mut st, 1u32) == 1u32
+        if sim_entity_get_locked(st, frame) is .Some(c) {
+            assert c.flags == (ENTITY_FLAG_GLOWING | ENTITY_FLAG_INVISIBLE)
+        } else {
+            assert false
+        }
+        assert sim_entity_control_clear_slot_locked(mut st, 2u32) == 1u32
+        if sim_entity_get_locked(st, frame) is .Some(d) {
+            assert d.flags == ENTITY_FLAG_GLOWING
+        } else {
+            assert false
+        }
+    })
+
+    // 3. Initially invisible entity (e.g. reloaded from NBT): unrelated slot clear and
+    //    ENT_CTRL_INVISIBLE slot clear restore baseline, while explicit clear turns it off.
+    sim_set_entity_flags(s, stand, ENTITY_FLAG_LIVING | ENTITY_FLAG_INVISIBLE)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert sim_entity_set_flags_locked(mut st, 1u32, stand, ENT_CTRL_NO_GRAVITY, 0u32)
+        assert sim_entity_control_clear_slot_locked(mut st, 1u32) == 1u32
+        if sim_entity_get_locked(st, stand) is .Some(s1) {
+            assert s1.flags == (ENTITY_FLAG_LIVING | ENTITY_FLAG_INVISIBLE)
+        } else {
+            assert false
+        }
+
+        assert sim_entity_set_flags_locked(mut st, 1u32, stand, ENT_CTRL_INVISIBLE, 0u32)
+        assert sim_entity_control_clear_slot_locked(mut st, 1u32) == 1u32
+        if sim_entity_get_locked(st, stand) is .Some(s2) {
+            assert s2.flags == (ENTITY_FLAG_LIVING | ENTITY_FLAG_INVISIBLE)
+        } else {
+            assert false
+        }
+        assert !st.world_ops.entity_ctrl.invisible_baseline.contains(stand.bits)
+
+        // Claim then explicit clear turns invisibility off and drops baseline.
+        assert sim_entity_set_flags_locked(mut st, 1u32, stand, ENT_CTRL_INVISIBLE, 0u32)
+        assert sim_entity_set_flags_locked(mut st, 1u32, stand, 0u32, ENT_CTRL_INVISIBLE)
+        if sim_entity_get_locked(st, stand) is .Some(s3) {
+            assert s3.flags == ENTITY_FLAG_LIVING
+        } else {
+            assert false
+        }
+        assert !st.world_ops.entity_ctrl.invisible_baseline.contains(stand.bits)
+    })
+
+    // 4. Untracked explicit clear on a reloaded invisible entity turns it visible.
+    sim_set_entity_flags(s, stand, ENTITY_FLAG_LIVING | ENTITY_FLAG_INVISIBLE)
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_flags(stand, 0u32, ENT_CTRL_INVISIBLE)
+        if WorldRead.entity_get(stand) is .Some(s4) {
+            assert s4.flags == ENTITY_FLAG_LIVING
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
 }

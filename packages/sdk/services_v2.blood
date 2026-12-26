@@ -5780,9 +5780,12 @@ pub shareable service WorldWrite {
     /// at `(dim, x, y, z)`. Re-entrancy guarded; stops immediately if the block entity is removed or
     /// replaced, or before a furnace would consume a `MITX_FLAG_DYNAMIC_FUEL` stack. Returns executed ticks. Server-only.
     fn tick_block_entity(dim: i32, x: i32, y: i32, z: i32, extra_ticks: u16) -> u16
-    /// Sets or clears per-mod-slot `ENT_CTRL_*` flags (`NO_AI`, `NO_GRAVITY`, `SILENT`, `HIDE_BOSS_BAR`)
-    /// on a live non-player entity. Rejects overlapping `set_mask` and `clear_mask`. Merged across mods and
-    /// restored to baseline on disable, quarantine, trap, unload, and shutdown. Server-only.
+    /// Sets or clears per-mod-slot `ENT_CTRL_*` flags (`NO_AI`, `NO_GRAVITY`, `SILENT`, `HIDE_BOSS_BAR`,
+    /// `INVISIBLE`) on a live non-player entity (including non-living entities such as item frames).
+    /// Rejects overlapping `set_mask` and `clear_mask`. Merged across mods and restored to baseline on
+    /// loaded entities on disable, quarantine, trap, and unload; server shutdown clears tracking after
+    /// saving so flags vanilla persists in NBT (such as `Invisible` on item frames and armor stands)
+    /// survive restarts. Server-only.
     fn entity_set_flags(entity: ai.EntityId, set_mask: u32, clear_mask: u32) -> bool
     /// Sets or clears (`target == ai.ENTITY_NULL`) any live `Mob`'s attack target in the same `ServerLevel`.
     /// When `ignore_ticks > 0` (clamped to `ENTITY_TARGET_IGNORE_MAX_TICKS`), vetoes `Mob.setTarget` for
