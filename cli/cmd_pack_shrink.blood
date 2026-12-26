@@ -1,0 +1,569 @@
+namespace cli
+
+// Deterministic, lossless asset-layer shrinking and BLAKE3-keyed PNG cache for
+// `marrow pack`. Never modifies source files on disk and never touches the
+// source-only `code` (`.marrow`) layer.
+
+/// Maximum byte size of one cached PNG shrink record (48-byte header + payload).
+pub const PACK_SHRINK_CACHE_MAX_ENTRY_BYTES: u64 = 2_097_152u64
+
+/// Maximum total byte size of managed records inside one 2-hex-char cache shard
+/// (`256` shards total, bounding the full cache to at most 512 MiB).
+pub const PACK_SHRINK_CACHE_MAX_SHARD_BYTES: u64 = 2_097_152u64
+
+/// Maximum number of managed records inside one 2-hex-char cache shard
+/// (`256` shards total, bounding the full cache to at most 32,768 entries).
+pub const PACK_SHRINK_CACHE_MAX_SHARD_FILES: u64 = 128u64
+
+priv const PACK_SHRINK_CACHE_HDR_LEN: u64 = 48u64
+priv const PACK_SHRINK_CACHE_KIND_KEEP: u8 = 0u8
+priv const PACK_SHRINK_CACHE_KIND_SHRUNK: u8 = 1u8
+priv const PACK_SHRINK_PNG_MIN_CACHE_BYTES: u64 = 60u64
+
+/// Options controlling lossless asset shrinking and caching during `marrow pack`.
+pub struct PackOptions {
+    /// When `true`, losslessly minify valid `.json`/`.mcmeta` and re-encode `.png`
+    /// entries inside the `assets` layer without changing source files on disk.
+    pub shrink: bool
+    /// Optional `MARROW_HOME` root for the BLAKE3-keyed PNG shrink cache.
+    /// Pass `""` to disable disk caching.
+    pub cache_home: str
+}
+
+/// Returns default `marrow pack` options (lossless shrinking enabled, no disk cache).
+pub fn PackOptions.default() -> PackOptions {
+    PackOptions {
+        shrink: true
+        cache_home: ""
+    }
+}
+
+/// Counters recorded while shrinking the `assets` layer of a `marrow pack` run.
+@derive(Copy, Eq)
+pub struct PackShrinkStats {
+    /// Number of `.png`, `.json`, and `.mcmeta` asset entries inspected.
+    pub files_checked: u64
+    /// Number of inspected entries replaced with strictly smaller bytes.
+    pub files_shrunk: u64
+    /// Total original uncompressed bytes across inspected entries.
+    pub bytes_before: u64
+    /// Total resulting uncompressed bytes across inspected entries.
+    pub bytes_after: u64
+    /// Number of PNG entries served from a verified BLAKE3 cache record.
+    pub cache_hits: u64
+    /// Number of PNG entries that missed the cache and ran the optimizer.
+    pub cache_misses: u64
+    /// Number of PNG cache records written atomically.
+    pub cache_writes: u64
+    /// Number of PNG cache writes skipped (unwritable, unsafe, or oversized).
+    pub cache_skipped: u64
+}
+
+/// Returns zero-initialized `PackShrinkStats`.
+pub fn PackShrinkStats.empty() -> PackShrinkStats {
+    PackShrinkStats {
+        files_checked: 0u64
+        files_shrunk: 0u64
+        bytes_before: 0u64
+        bytes_after: 0u64
+        cache_hits: 0u64
+        cache_misses: 0u64
+        cache_writes: 0u64
+        cache_skipped: 0u64
+    }
+}
+
+priv struct PackShrinkCtx {
+    pub enabled: bool
+    pub cache_home: str
+    pub cache_root: str
+    pub cache_usable: bool
+    pub cache_root_ready: bool
+    pub png_scratch: image.PngOptimizeScratch
+    pub stats: PackShrinkStats
+}
+
+priv struct ShardEntryMeta {
+    pub name: str
+    pub len: u64
+    pub mtime_ns: i64
+}
+
+priv fn pack_shrink_ctx_new(opts: PackOptions) -> PackShrinkCtx {
+    let has_home: bool = opts.shrink && opts.cache_home.len() > 0u64
+    let root: str = if has_home { pack_shrink_cache_dir(opts.cache_home) } else { "" }
+    PackShrinkCtx {
+        enabled: opts.shrink
+        cache_home: opts.cache_home.clone()
+        cache_root: move root
+        cache_usable: has_home
+        cache_root_ready: false
+        png_scratch: image.PngOptimizeScratch.new()
+        stats: PackShrinkStats.empty()
+    }
+}
+
+/// Returns the versioned PNG shrink cache root directory under `home` (`MARROW_HOME`).
+pub fn pack_shrink_cache_dir(home: str) -> str {
+    let ver: str = "v${image.PNG_OPTIMIZE_VERSION}"
+    pjoin_os(pjoin_os(pjoin_os(home, "cache"), "pack-shrink"), ver)
+}
+
+/// Returns the sharded cache entry path for a canonical 64-hex BLAKE3 input digest.
+pub fn pack_shrink_cache_entry_path(home: str, blake3_hex: str) -> Result<str, str> {
+    if !manifest.is_valid_blake3_hex(blake3_hex) {
+        return .Err("invalid blake3 digest '${blake3_hex}'")
+    }
+    let prefix: str = blake3_hex[0u64..2u64].clone()
+    let shard: str = pjoin_os(pack_shrink_cache_dir(home), prefix)
+    .Ok(pjoin_os(shard, blake3_hex))
+}
+
+/// Strips insignificant RFC 8259 whitespace from a single valid UTF-8 JSON value.
+///
+/// Preserves exact string contents, escape sequences, number spellings, key order,
+/// duplicate keys, and UTF-8 bytes. Returns `.None` when `raw` is empty, invalid
+/// UTF-8, invalid JSON (including trailing tokens or UTF-8 BOM), exceeds
+/// `std.json.MAX_DEPTH`, or is already compact (not strictly smaller).
+pub fn minify_json_lossless(raw: [u8]) -> Option<Vec<u8>> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let utf8_ok: bool = try {
+        std.bytes.validate_utf8(raw)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !utf8_ok {
+        return .None
+    }
+
+    let at: u64 = std.json.skip_ws(raw, 0u64)
+    if at >= n {
+        return .None
+    }
+    let valid: bool = try {
+        std.json.skip_value(raw, mut at)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid {
+        return .None
+    }
+    if std.json.skip_ws(raw, at) != n {
+        return .None
+    }
+
+    // Find the first whitespace byte outside a string to avoid allocating when
+    // the input is already minified.
+    let first_ws: u64 = n
+    let i: u64 = 0u64
+    let in_str: bool = false
+    while i < n {
+        let c: u8 = raw[i]
+        if in_str {
+            if c == '\\' {
+                i += 2u64
+                continue
+            }
+            if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if std.json.is_ws(c) {
+            first_ws = i
+            break
+        }
+        i += 1u64
+    }
+    if first_ws >= n {
+        return .None
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 1u64)
+    if first_ws > 0u64 {
+        out.push_bytes(raw[0u64..first_ws])
+    }
+    let run_start: u64 = first_ws + 1u64
+    i = run_start
+    in_str = false
+    while i < n {
+        let c: u8 = raw[i]
+        if in_str {
+            if c == '\\' {
+                if i + 1u64 >= n {
+                    return .None
+                }
+                i += 2u64
+                continue
+            }
+            if c == '"' {
+                in_str = false
+            }
+            i += 1u64
+        } else if c == '"' {
+            in_str = true
+            i += 1u64
+        } else if std.json.is_ws(c) {
+            if i > run_start {
+                out.push_bytes(raw[run_start..i])
+            }
+            i += 1u64
+            run_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if in_str {
+        return .None
+    }
+    if n > run_start {
+        out.push_bytes(raw[run_start..n])
+    }
+    if out.len() >= n {
+        return .None
+    }
+    .Some(out.into_vec())
+}
+
+
+priv fn pack_shrink_ensure_cache_root(mut ctx: PackShrinkCtx, create: bool) -> bool needs { std.sys.Fs } {
+    if !ctx.cache_usable || ctx.cache_home.len() == 0u64 {
+        return false
+    }
+    if ctx.cache_root_ready {
+        return true
+    }
+    // Verify each managed directory component under MARROW_HOME is a real
+    // directory (never a symlink or junction).
+    let d_cache: str = pjoin_os(ctx.cache_home, "cache")
+    let d_pkg: str = pjoin_os(d_cache, "pack-shrink")
+    let d_ver: str = ctx.cache_root.clone()
+    if !create {
+        if reg_check_or_create_real_dir(d_cache, false) is .Err { .. } { return false }
+        if reg_check_or_create_real_dir(d_pkg, false) is .Err { .. } { return false }
+        if reg_check_or_create_real_dir(d_ver, false) is .Err { .. } { return false }
+        ctx.cache_root_ready = true
+        return true
+    }
+    if reg_check_or_create_real_dir(d_cache, true) is .Err { .. }
+        || reg_check_or_create_real_dir(d_pkg, true) is .Err { .. }
+        || reg_check_or_create_real_dir(d_ver, true) is .Err { .. }
+    {
+        ctx.cache_usable = false
+        return false
+    }
+    ctx.cache_root_ready = true
+    true
+}
+
+priv fn pack_shrink_encode_record(input_digest: [u8; 32], shrunk: Option<[u8]>) -> Vec<u8> {
+    let payload_len: u64 = match shrunk {
+        .Some(p) => p.len(),
+        .None => 0u64,
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PACK_SHRINK_CACHE_HDR_LEN + payload_len)
+    b.push_bytes(b"MPSHRK01")
+    match shrunk {
+        .Some(p) => {
+            b.push_byte(PACK_SHRINK_CACHE_KIND_SHRUNK)
+            b.push_byte(0u8)
+            b.push_byte(0u8)
+            b.push_byte(0u8)
+            b.push_u32_be(image.PNG_OPTIMIZE_VERSION)
+            let pd: [u8; 32] = std.hash.blake3(p)
+            b.push_bytes(pd)
+            b.push_bytes(p)
+        },
+        .None => {
+            b.push_byte(PACK_SHRINK_CACHE_KIND_KEEP)
+            b.push_byte(0u8)
+            b.push_byte(0u8)
+            b.push_byte(0u8)
+            b.push_u32_be(image.PNG_OPTIMIZE_VERSION)
+            b.push_bytes(input_digest)
+        },
+    }
+    b.into_vec()
+}
+
+priv fn pack_shrink_png_pixels_match(orig: [u8], cand: [u8]) -> bool {
+    try {
+        let a: image.RgbaImage = image.decode_png_rgba8(orig)?
+        let b: image.RgbaImage = image.decode_png_rgba8(cand)?
+        a.width == b.width
+            && a.height == b.height
+            && std.bytes.eq(a.pixels.view_of(), b.pixels.view_of())
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Reads and verifies a cached PNG shrink record.
+/// Returns `.None` on miss/corruption, `.Some(.None)` on a verified keep-original
+/// hit, and `.Some(.Some(bytes))` on a verified shrunk-PNG hit.
+priv fn pack_shrink_cache_read(
+    mut ctx: PackShrinkCtx,
+    raw: [u8],
+    input_digest: [u8; 32],
+    hex: str,
+) -> Option<Option<Vec<u8>>> needs { std.sys.Fs } {
+    if !pack_shrink_ensure_cache_root(mut ctx, false) {
+        return .None
+    }
+    let prefix: str = hex[0u64..2u64].clone()
+    let shard_dir: str = pjoin_os(ctx.cache_root, prefix)
+    if reg_check_or_create_real_dir(shard_dir, false) is .Err { .. } {
+        return .None
+    }
+    let entry_path: str = pjoin_os(shard_dir, hex)
+    let raw_cap: u64 = if raw.len() > PACK_SHRINK_CACHE_MAX_ENTRY_BYTES - PACK_SHRINK_CACHE_HDR_LEN {
+        PACK_SHRINK_CACHE_MAX_ENTRY_BYTES
+    } else {
+        PACK_SHRINK_CACHE_HDR_LEN + raw.len()
+    }
+    let rec_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(entry_path, raw_cap)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let rec: [u8] = rec_bytes.view_of()
+    if rec.len() < PACK_SHRINK_CACHE_HDR_LEN {
+        return .None
+    }
+    if !std.bytes.eq(rec[0u64..8u64], b"MPSHRK01") {
+        return .None
+    }
+    let kind: u8 = rec[8u64]
+    if rec[9u64] != 0u8 || rec[10u64] != 0u8 || rec[11u64] != 0u8 {
+        return .None
+    }
+    let .Some(ver) = prim.read_u32_be(rec, 12u64) else {
+        return .None
+    }
+    if ver != image.PNG_OPTIMIZE_VERSION {
+        return .None
+    }
+    let stored_digest: [u8] = rec[16u64..48u64]
+    if kind == PACK_SHRINK_CACHE_KIND_KEEP {
+        if rec.len() != PACK_SHRINK_CACHE_HDR_LEN || !std.bytes.eq(stored_digest, input_digest) {
+            return .None
+        }
+        return .Some(.None)
+    }
+    if kind != PACK_SHRINK_CACHE_KIND_SHRUNK {
+        return .None
+    }
+    let payload: [u8] = rec[PACK_SHRINK_CACHE_HDR_LEN..rec.len()]
+    if payload.is_empty() || payload.len() >= raw.len() || !has_png_signature(payload) {
+        return .None
+    }
+    let actual_digest: [u8; 32] = std.hash.blake3(payload)
+    if !std.bytes.eq(stored_digest, actual_digest) {
+        return .None
+    }
+    // Re-verify decoded RGBA8 pixels so a tampered cache file can never alter art.
+    if !pack_shrink_png_pixels_match(raw, payload) {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len())
+    out.push_bytes(payload)
+    .Some(.Some(out.into_vec()))
+}
+
+priv fn pack_shrink_evict_shard_with_limits(
+    shard_dir: str,
+    target_name: str,
+    incoming_len: u64,
+    max_files: u64,
+    max_bytes: u64,
+) -> bool needs { std.sys.Fs } {
+    if max_files == 0u64 || incoming_len > max_bytes {
+        return false
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(shard_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let metas: Vec<ShardEntryMeta> = Vec.new<ShardEntryMeta>()
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        if name != target_name && manifest.is_valid_blake3_hex(name) {
+            let p: str = pjoin_os(shard_dir, name)
+            if parity_lstat_res(p) is .Ok(st) {
+                if st.kind == std.sys.FileKind.File {
+                    total_bytes = prim.sat_add_u64(total_bytes, st.len)
+                    metas.push(ShardEntryMeta {
+                        name: move name
+                        len: st.len
+                        mtime_ns: st.modified.ns
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    let count: u64 = metas.len()
+    if count + 1u64 <= max_files && total_bytes <= max_bytes - incoming_len {
+        return true
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    let k: u64 = 0u64
+    while k < count {
+        order.push(k)
+        k += 1u64
+    }
+    let mv: [ShardEntryMeta] = metas.view_of()
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        if mv[a].mtime_ns < mv[b].mtime_ns {
+            .Less
+        } else if mv[a].mtime_ns > mv[b].mtime_ns {
+            .Greater
+        } else {
+            std.text.cmp(mv[a].name, mv[b].name)
+        }
+    })
+    let rem_count: u64 = count
+    let oi: u64 = 0u64
+    while oi < order.len() && (rem_count + 1u64 > max_files || total_bytes > max_bytes - incoming_len) {
+        let idx: u64 = order[oi]
+        let victim: str = pjoin_os(shard_dir, mv[idx].name)
+        let removed: bool = try {
+            std.sys.Fs.remove(victim)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if removed {
+            rem_count -= 1u64
+            total_bytes = prim.sat_sub_u64(total_bytes, mv[idx].len)
+        }
+        oi += 1u64
+    }
+    rem_count + 1u64 <= max_files && total_bytes <= max_bytes - incoming_len
+}
+
+priv fn pack_shrink_cache_write(
+    mut ctx: PackShrinkCtx,
+    input_digest: [u8; 32],
+    hex: str,
+    shrunk: Option<[u8]>,
+) needs { std.sys.Fs } {
+    if !ctx.cache_usable {
+        ctx.stats.cache_skipped += 1u64
+        return
+    }
+    let payload_len: u64 = match shrunk {
+        .Some(p) => p.len(),
+        .None => 0u64,
+    }
+    if payload_len > PACK_SHRINK_CACHE_MAX_ENTRY_BYTES - PACK_SHRINK_CACHE_HDR_LEN {
+        ctx.stats.cache_skipped += 1u64
+        return
+    }
+    if !pack_shrink_ensure_cache_root(mut ctx, true) {
+        ctx.stats.cache_skipped += 1u64
+        return
+    }
+    let prefix: str = hex[0u64..2u64].clone()
+    let shard_dir: str = pjoin_os(ctx.cache_root, prefix)
+    if reg_check_or_create_real_dir(shard_dir, true) is .Err { .. } {
+        ctx.stats.cache_skipped += 1u64
+        return
+    }
+    let rec: Vec<u8> = pack_shrink_encode_record(input_digest, shrunk)
+    if !pack_shrink_evict_shard_with_limits(
+        shard_dir,
+        hex,
+        rec.len(),
+        PACK_SHRINK_CACHE_MAX_SHARD_FILES,
+        PACK_SHRINK_CACHE_MAX_SHARD_BYTES,
+    ) {
+        ctx.stats.cache_skipped += 1u64
+        return
+    }
+    let entry_path: str = pjoin_os(shard_dir, hex)
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(entry_path, rec.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        ctx.stats.cache_writes += 1u64
+    } else {
+        ctx.stats.cache_skipped += 1u64
+    }
+}
+
+priv fn pack_shrink_png_cached(mut ctx: PackShrinkCtx, raw: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if raw.len() < PACK_SHRINK_PNG_MIN_CACHE_BYTES || !has_png_signature(raw) {
+        return .None
+    }
+    let use_cache: bool = ctx.cache_home.len() > 0u64 && ctx.cache_usable
+    if !use_cache {
+        ctx.stats.cache_misses += 1u64
+        return image.optimize_png_lossless_with_scratch(raw, mut ctx.png_scratch)
+    }
+    let digest: [u8; 32] = std.hash.blake3(raw)
+    let hex: str = fmt_hex_bytes(digest)
+    if pack_shrink_cache_read(mut ctx, raw, digest, hex) is .Some(hit) {
+        ctx.stats.cache_hits += 1u64
+        return move hit
+    }
+    ctx.stats.cache_misses += 1u64
+    let res: Option<Vec<u8>> = image.optimize_png_lossless_with_scratch(raw, mut ctx.png_scratch)
+    match res {
+        .Some(shrunk) => {
+            pack_shrink_cache_write(mut ctx, digest, hex, .Some(shrunk.view_of()))
+            .Some(move shrunk)
+        },
+        .None => {
+            pack_shrink_cache_write(mut ctx, digest, hex, .None)
+            .None
+        },
+    }
+}
+
+/// Attempts lossless shrinking of one `assets`-layer entry in memory.
+/// Returns `.Some(smaller)` only when strictly smaller than `raw`.
+priv fn pack_shrink_asset_bytes(mut ctx: PackShrinkCtx, rel: str, raw: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !ctx.enabled || !is_pack_asset_file(rel) {
+        return .None
+    }
+    let is_json: bool = prim.has_ext_ci(rel, ".json") || prim.has_ext_ci(rel, ".mcmeta")
+    let is_png: bool = !is_json && prim.has_ext_ci(rel, ".png")
+    if !is_json && !is_png {
+        return .None
+    }
+    ctx.stats.files_checked += 1u64
+    ctx.stats.bytes_before += raw.len()
+    let out: Option<Vec<u8>> = if is_json {
+        minify_json_lossless(raw)
+    } else {
+        pack_shrink_png_cached(mut ctx, raw)
+    }
+    match out {
+        .Some(smaller) => {
+            if smaller.len() < raw.len() {
+                ctx.stats.files_shrunk += 1u64
+                ctx.stats.bytes_after += smaller.len()
+                .Some(move smaller)
+            } else {
+                ctx.stats.bytes_after += raw.len()
+                .None
+            }
+        },
+        .None => {
+            ctx.stats.bytes_after += raw.len()
+            .None
+        },
+    }
+}

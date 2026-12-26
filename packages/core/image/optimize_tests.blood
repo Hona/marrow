@@ -1,0 +1,593 @@
+namespace image
+
+priv fn ot_ihdr_bd_ct(png: [u8]) -> (u8, u8) {
+    (png[24u64], png[25u64])
+}
+
+priv fn ot_has_chunk(png: [u8], tag: [u8]) -> bool {
+    let pos: u64 = 8u64
+    let n: u64 = png.len()
+    while pos + 12u64 <= n {
+        let .Some(clen_u32) = prim.read_u32_be(png, pos) else { return false }
+        let clen: u64 = clen_u32.to_u64()
+        let kind: [u8] = png[pos + 4u64..pos + 8u64]
+        if is_kind(kind, tag) {
+            return true
+        }
+        if is_kind(kind, b"IEND") {
+            break
+        }
+        pos += 12u64 + clen
+    }
+    false
+}
+
+priv fn ot_count_chunk(png: [u8], tag: [u8]) -> u64 {
+    let pos: u64 = 8u64
+    let n: u64 = png.len()
+    let cnt: u64 = 0u64
+    while pos + 12u64 <= n {
+        let .Some(clen_u32) = prim.read_u32_be(png, pos) else { return cnt }
+        let clen: u64 = clen_u32.to_u64()
+        let kind: [u8] = png[pos + 4u64..pos + 8u64]
+        if is_kind(kind, tag) {
+            cnt += 1u64
+        }
+        if is_kind(kind, b"IEND") {
+            break
+        }
+        pos += 12u64 + clen
+    }
+    cnt
+}
+
+priv fn ot_chunk_data(png: [u8], tag: [u8]) -> Option<Vec<u8>> {
+    let pos: u64 = 8u64
+    let n: u64 = png.len()
+    while pos + 12u64 <= n {
+        let .Some(clen_u32) = prim.read_u32_be(png, pos) else { return .None }
+        let clen: u64 = clen_u32.to_u64()
+        let kind: [u8] = png[pos + 4u64..pos + 8u64]
+        if is_kind(kind, tag) {
+            return .Some(copy_slice_vec(png[pos + 8u64..pos + 8u64 + clen]))
+        }
+        if is_kind(kind, b"IEND") {
+            break
+        }
+        pos += 12u64 + clen
+    }
+    .None
+}
+
+priv fn ot_insert_after_ihdr(png: [u8], kind: [u8], data: [u8]) -> Vec<u8> {
+    // 8-byte signature + 25-byte IHDR = 33 bytes.
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(png.len() + data.len() + 12u64)
+    o.push_bytes(png[0u64..33u64])
+    push_png_chunk(mut o, kind, data)
+    o.push_bytes(png[33u64..png.len()])
+    o.into_vec()
+}
+
+priv fn ot_insert_before_iend(png: [u8], kind: [u8], data: [u8]) -> Vec<u8> {
+    let split: u64 = png.len() - 12u64
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(png.len() + data.len() + 12u64)
+    o.push_bytes(png[0u64..split])
+    push_png_chunk(mut o, kind, data)
+    o.push_bytes(png[split..png.len()])
+    o.into_vec()
+}
+
+priv fn ot_assert_shrinks_exact(orig: [u8], w: u32, h: u32, expected_rgba: [u8]) -> Vec<u8> {
+    let .Some(opt) = optimize_png_lossless(orig) else {
+        assert false
+        return Vec.new<u8>()
+    }
+    assert opt.len() < orig.len()
+    let dec: RgbaImage = try {
+        decode_png_rgba8(opt.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            return Vec.new<u8>()
+        },
+    }
+    assert dec.width == w && dec.height == h
+    assert std.bytes.eq(dec.pixels.view_of(), expected_rgba)
+    // Idempotent: re-optimizing the result must not shrink further.
+    assert optimize_png_lossless(opt.view_of()) is .None
+    // Deterministic: second run matches byte-for-byte.
+    let .Some(opt2) = optimize_png_lossless(orig) else {
+        assert false
+        return opt
+    }
+    assert std.bytes.eq(opt.view_of(), opt2.view_of())
+    opt
+}
+
+test "optimize_png_lossless reduces grayscale 1, 2, 4, and 8 bit with odd widths" {
+    let rng: prim.SplitMix64 = prim.SplitMix64.canonical()
+
+    // 1-bit gray (0, 255), odd width 17x17
+    let w1: u32 = 17u32
+    let h1: u32 = 17u32
+    let px1: Vec<u8> = Vec.with_capacity<u8>(17u64 * 17u64 * 4u64)
+    for _i in 0..(17u64 * 17u64) {
+        let g: u8 = if rng.next_bool() { 255u8 } else { 0u8 }
+        px1.push(g); px1.push(g); px1.push(g); px1.push(255u8)
+    }
+    let src1: Vec<u8> = encode_png_rgba8(w1, h1, px1.view_of(), false)
+    let out1: Vec<u8> = ot_assert_shrinks_exact(src1.view_of(), w1, h1, px1.view_of())
+    let (bd1, ct1) = ot_ihdr_bd_ct(out1.view_of())
+    assert ct1 == 0u8 && bd1 == 1u8
+
+    // 2-bit gray (0, 85, 170, 255), odd width 19x16
+    let w2: u32 = 19u32
+    let h2: u32 = 16u32
+    let px2: Vec<u8> = Vec.with_capacity<u8>(19u64 * 16u64 * 4u64)
+    for _i in 0..(19u64 * 16u64) {
+        let g: u8 = (rng.next_range(4u64) * 85u64).to_u8()
+        px2.push(g); px2.push(g); px2.push(g); px2.push(255u8)
+    }
+    let src2: Vec<u8> = encode_png_rgba8(w2, h2, px2.view_of(), false)
+    let out2: Vec<u8> = ot_assert_shrinks_exact(src2.view_of(), w2, h2, px2.view_of())
+    let (bd2, ct2) = ot_ihdr_bd_ct(out2.view_of())
+    assert ct2 == 0u8 && bd2 == 2u8
+
+    // 4-bit gray (multiples of 17), odd width 21x16
+    let w4: u32 = 21u32
+    let h4: u32 = 16u32
+    let px4: Vec<u8> = Vec.with_capacity<u8>(21u64 * 16u64 * 4u64)
+    for _i in 0..(21u64 * 16u64) {
+        let g: u8 = (rng.next_range(16u64) * 17u64).to_u8()
+        px4.push(g); px4.push(g); px4.push(g); px4.push(255u8)
+    }
+    let src4: Vec<u8> = encode_png_rgba8(w4, h4, px4.view_of(), false)
+    let out4: Vec<u8> = ot_assert_shrinks_exact(src4.view_of(), w4, h4, px4.view_of())
+    let (bd4, ct4) = ot_ihdr_bd_ct(out4.view_of())
+    assert ct4 == 0u8 && bd4 == 4u8
+
+    // 8-bit gray (full 0..=255 gradient), 32x16
+    let w8: u32 = 32u32
+    let h8: u32 = 16u32
+    let px8: Vec<u8> = Vec.with_capacity<u8>(32u64 * 16u64 * 4u64)
+    for i in 0..(32u64 * 16u64) {
+        let g: u8 = (i & 255u64).to_u8()
+        px8.push(g); px8.push(g); px8.push(g); px8.push(255u8)
+    }
+    let src8: Vec<u8> = encode_png_rgba8(w8, h8, px8.view_of(), false)
+    let out8: Vec<u8> = ot_assert_shrinks_exact(src8.view_of(), w8, h8, px8.view_of())
+    let (bd8, ct8) = ot_ihdr_bd_ct(out8.view_of())
+    assert ct8 == 0u8 && bd8 == 8u8
+}
+
+test "optimize_png_lossless handles gray tRNS, gray+alpha, indexed, RGB, RGB tRNS, and RGBA" {
+    let rng: prim.SplitMix64 = prim.SplitMix64.canonical()
+
+    // Gray 2-bit with single-sample tRNS (85 is always transparent, others opaque)
+    let pxg: Vec<u8> = Vec.new<u8>()
+    for i in 0..(20u64 * 20u64) {
+        let s: u64 = if i < 4u64 { i } else { rng.next_range(4u64) }
+        let g: u8 = (s * 85u64).to_u8()
+        let a: u8 = if g == 85u8 { 0u8 } else { 255u8 }
+        pxg.push(g); pxg.push(g); pxg.push(g); pxg.push(a)
+    }
+    let srcg: Vec<u8> = encode_png_rgba8(20u32, 20u32, pxg.view_of(), false)
+    let outg: Vec<u8> = ot_assert_shrinks_exact(srcg.view_of(), 20u32, 20u32, pxg.view_of())
+    let (bdg, ctg) = ot_ihdr_bd_ct(outg.view_of())
+    assert ctg == 0u8 && bdg == 2u8 && ot_has_chunk(outg.view_of(), b"tRNS")
+
+    // Gray+Alpha 8-bit (>256 distinct (g, a) pairs so palette cannot fit)
+    let pxga: Vec<u8> = Vec.new<u8>()
+    for y in 0..24u64 {
+        for x in 0..24u64 {
+            let g: u8 = ((x * 11u64 + y * 3u64) & 255u64).to_u8()
+            let a: u8 = ((y * 10u64 + x) & 255u64).to_u8()
+            pxga.push(g); pxga.push(g); pxga.push(g); pxga.push(a)
+        }
+    }
+    let srcga: Vec<u8> = encode_png_rgba8(24u32, 24u32, pxga.view_of(), false)
+    let outga: Vec<u8> = ot_assert_shrinks_exact(srcga.view_of(), 24u32, 24u32, pxga.view_of())
+    let (bdga, ctga) = ot_ihdr_bd_ct(outga.view_of())
+    assert ctga == 4u8 && bdga == 8u8
+
+    // Indexed 1, 2, 4, and 8-bit with partial alpha tRNS (trailing opaque omitted)
+    let counts: [u64; 4] = [2u64, 4u64, 16u64, 64u64]
+    let want_bd: [u8; 4] = [1u8, 2u8, 4u8, 8u8]
+    for ci in 0..4u64 {
+        let nc: u64 = counts[ci]
+        let w: u32 = 25u32
+        let h: u32 = 24u32
+        let pxi: Vec<u8> = Vec.new<u8>()
+        for p in 0..(25u64 * 24u64) {
+            let idx: u64 = if p < nc { p } else { rng.next_range(nc) }
+            let r: u8 = ((idx * 37u64 + 13u64) & 255u64).to_u8()
+            let g: u8 = ((idx * 91u64 + 7u64) & 255u64).to_u8()
+            let b: u8 = ((idx * 151u64 + 53u64) & 255u64).to_u8()
+            let a: u8 = if idx == 0u64 { 0u8 } else if idx == 1u64 && nc > 2u64 { 128u8 } else { 255u8 }
+            pxi.push(r); pxi.push(g); pxi.push(b); pxi.push(a)
+        }
+        let srci: Vec<u8> = encode_png_rgba8(w, h, pxi.view_of(), false)
+        let outi: Vec<u8> = ot_assert_shrinks_exact(srci.view_of(), w, h, pxi.view_of())
+        let (bdi, cti) = ot_ihdr_bd_ct(outi.view_of())
+        assert cti == 3u8 && (bdi == want_bd[ci] || (want_bd[ci] == 4u8 && bdi == 8u8))
+        if want_bd[ci] == 4u8 {
+            // Also verify 4-bit odd-width indexed row packing directly when 8-bit Huffman wins.
+            let st4: PixelAnalysis = analyze_rgba(pxi.view_of(), 25u64 * 24u64)
+            assert st4.pal_ok && st4.pal_argb.len() == 16u64
+            let rb4: u64 = packed_row_bytes(25u64, 1u64, 4u8)
+            let rows4: Vec<u8> = pack_indexed_rows(pxi.view_of(), 25u64, 24u64, 4u8, st4.ht_key.view_of(), st4.ht_idx.view_of())
+            let filt4: Vec<u8> = Vec.filled<u8>(24u64 * (rb4 + 1u64), 0u8)
+            let tmp4: Vec<u8> = Vec.filled<u8>(rb4, 0u8)
+            apply_filter_strategy(0u8, rows4.view_of(), 24u64, rb4, 1u64, mut filt4, mut tmp4)
+            let .Some(plte4) = ot_chunk_data(outi.view_of(), b"PLTE") else { assert false; return }
+            let .Some(trns4) = ot_chunk_data(outi.view_of(), b"tRNS") else { assert false; return }
+            let z4: Vec<u8> = zlib_stored(filt4.view_of())
+            let p4: Vec<u8> = assemble_png(w, h, 4u8, 3u8, 0u8, [], plte4.view_of(), trns4.view_of(), z4.view_of())
+            let rt4: RgbaImage = decode_png_rgba8(p4.view_of())?
+            assert std.bytes.eq(rt4.pixels.view_of(), pxi.view_of())
+        }
+        let .Some(td) = ot_chunk_data(outi.view_of(), b"tRNS") else {
+            assert false
+            return
+        }
+        let expect_trns: u64 = if nc > 2u64 { 2u64 } else { 1u64 }
+        assert td.len() == expect_trns
+    }
+
+    // Even-width 16x16 16-color sprite selects 4-bit indexed (ct=3, bd=4).
+    let px16: Vec<u8> = Vec.new<u8>()
+    for p in 0..(16u64 * 16u64) {
+        let idx: u64 = if p < 16u64 { p } else { rng.next_range(16u64) }
+        px16.push(((idx * 37u64 + 13u64) & 255u64).to_u8())
+        px16.push(((idx * 91u64 + 7u64) & 255u64).to_u8())
+        px16.push(((idx * 151u64 + 53u64) & 255u64).to_u8())
+        px16.push(255u8)
+    }
+    let src16: Vec<u8> = encode_png_rgba8(16u32, 16u32, px16.view_of(), false)
+    let out16: Vec<u8> = ot_assert_shrinks_exact(src16.view_of(), 16u32, 16u32, px16.view_of())
+    let (bd16, ct16) = ot_ihdr_bd_ct(out16.view_of())
+    assert ct16 == 3u8 && bd16 == 4u8
+
+    // Exact 256-color opaque palette boundary on 32x32
+    let px256: Vec<u8> = Vec.new<u8>()
+    for p in 0..(32u64 * 32u64) {
+        let idx: u64 = if p < 256u64 { p } else { rng.next_range(256u64) }
+        px256.push(((idx * 73u64 + 5u64) & 255u64).to_u8())
+        px256.push(((idx * 139u64 + 19u64) & 255u64).to_u8())
+        px256.push(((idx * 211u64 + 3u64) & 255u64).to_u8())
+        px256.push(255u8)
+    }
+    let src256: Vec<u8> = encode_png_rgba8(32u32, 32u32, px256.view_of(), false)
+    let out256: Vec<u8> = ot_assert_shrinks_exact(src256.view_of(), 32u32, 32u32, px256.view_of())
+    assert !ot_has_chunk(out256.view_of(), b"tRNS")
+    let (bd256, ct256) = ot_ihdr_bd_ct(out256.view_of())
+    assert ct256 == 3u8 && bd256 == 8u8
+
+    // RGB 8-bit (>256 distinct colors, opaque)
+    let pxrgb: Vec<u8> = Vec.new<u8>()
+    for y in 0..24u64 {
+        for x in 0..24u64 {
+            pxrgb.push((x * 10u64).to_u8())
+            pxrgb.push((y * 10u64).to_u8())
+            pxrgb.push(((x * 7u64 + y * 5u64) & 255u64).to_u8())
+            pxrgb.push(255u8)
+        }
+    }
+    let srcrgb: Vec<u8> = encode_png_rgba8(24u32, 24u32, pxrgb.view_of(), false)
+    let outrgb: Vec<u8> = ot_assert_shrinks_exact(srcrgb.view_of(), 24u32, 24u32, pxrgb.view_of())
+    let (bdrgb, ctrgb) = ot_ihdr_bd_ct(outrgb.view_of())
+    assert ctrgb == 2u8 && bdrgb == 8u8 && !ot_has_chunk(outrgb.view_of(), b"tRNS")
+
+    // RGB 8-bit with single-color tRNS (>256 colors, key (250, 1, 250) never opaque)
+    let pxrt: Vec<u8> = Vec.new<u8>()
+    for y in 0..24u64 {
+        for x in 0..24u64 {
+            if (x + y) % 5u64 == 0u64 {
+                pxrt.push(250u8); pxrt.push(1u8); pxrt.push(250u8); pxrt.push(0u8)
+            } else {
+                pxrt.push((x * 9u64).to_u8())
+                pxrt.push((y * 9u64 + 10u64).to_u8())
+                pxrt.push(((x * 5u64 + y * 3u64) & 255u64).to_u8())
+                pxrt.push(255u8)
+            }
+        }
+    }
+    let srcrt: Vec<u8> = encode_png_rgba8(24u32, 24u32, pxrt.view_of(), false)
+    let outrt: Vec<u8> = ot_assert_shrinks_exact(srcrt.view_of(), 24u32, 24u32, pxrt.view_of())
+    let (bdrt, ctrt) = ot_ihdr_bd_ct(outrt.view_of())
+    assert ctrt == 2u8 && bdrt == 8u8 && ot_has_chunk(outrt.view_of(), b"tRNS")
+
+    // RGBA 8-bit when opaque pixel at index 0 collides with later transparent key (250, 1, 250)
+    let pxcol: Vec<u8> = copy_slice_vec(pxrt.view_of())
+    pxcol[0u64] = 250u8; pxcol[1u64] = 1u8; pxcol[2u64] = 250u8; pxcol[3u64] = 255u8
+    let srccol: Vec<u8> = encode_png_rgba8(24u32, 24u32, pxcol.view_of(), false)
+    let outcol: Vec<u8> = ot_assert_shrinks_exact(srccol.view_of(), 24u32, 24u32, pxcol.view_of())
+    let (bdcol, ctcol) = ot_ihdr_bd_ct(outcol.view_of())
+    assert ctcol == 6u8 && bdcol == 8u8
+}
+
+test "optimize_png_lossless preserves exact RGB of alpha == 0 pixels" {
+    // 1. Multiple distinct hidden RGBs behind alpha == 0, plus gray-only opaque pixels.
+    let px: Vec<u8> = Vec.new<u8>()
+    for i in 0..(16u64 * 16u64) {
+        if i % 4u64 == 0u64 {
+            px.push(10u8); px.push(20u8); px.push(30u8); px.push(0u8)
+        } else if i % 4u64 == 1u64 {
+            px.push(200u8); px.push(100u8); px.push(50u8); px.push(0u8)
+        } else if i % 4u64 == 2u64 {
+            px.push(0u8); px.push(0u8); px.push(0u8); px.push(0u8)
+        } else {
+            px.push(128u8); px.push(128u8); px.push(128u8); px.push(255u8)
+        }
+    }
+    let src: Vec<u8> = encode_png_rgba8(16u32, 16u32, px.view_of(), false)
+    let out: Vec<u8> = ot_assert_shrinks_exact(src.view_of(), 16u32, 16u32, px.view_of())
+    let (_bd, ct) = ot_ihdr_bd_ct(out.view_of())
+    // Must not collapse to grayscale because transparent pixels carry color.
+    assert ct != 0u8 && ct != 4u8
+
+    // 2. Same RGB with alpha == 0 and alpha == 255 in a grayscale image (opaque first).
+    let pxg: Vec<u8> = Vec.new<u8>()
+    for i in 0..(16u64 * 16u64) {
+        let g: u8 = if i % 3u64 == 0u64 { 0u8 } else { 255u8 }
+        let a: u8 = if i >= 64u64 && i % 3u64 == 0u64 { 0u8 } else { 255u8 }
+        pxg.push(g); pxg.push(g); pxg.push(g); pxg.push(a)
+    }
+    let srcg: Vec<u8> = encode_png_rgba8(16u32, 16u32, pxg.view_of(), false)
+    let outg: Vec<u8> = ot_assert_shrinks_exact(srcg.view_of(), 16u32, 16u32, pxg.view_of())
+    let (_bdg, ctg) = ot_ihdr_bd_ct(outg.view_of())
+    assert ctg != 0u8
+}
+
+test "optimize_png_lossless filter strategies 0..=5 round-trip and handle 1x1, 1xN, Nx1" {
+    let rng: prim.SplitMix64 = prim.SplitMix64.canonical()
+    for bpp in 1..=4u64 {
+        let rb: u64 = bpp * 7u64
+        let hu: u64 = 9u64
+        let raw: Vec<u8> = Vec.with_capacity<u8>(hu * rb)
+        for _i in 0..(hu * rb) {
+            raw.push(rng.next_range(256u64).to_u8())
+        }
+        let filtered: Vec<u8> = Vec.filled<u8>(hu * (rb + 1u64), 0u8)
+        let row_tmp: Vec<u8> = Vec.filled<u8>(rb, 0u8)
+        let s: u8 = 0u8
+        while s <= 5u8 {
+            apply_filter_strategy(s, raw.view_of(), hu, rb, bpp, mut filtered, mut row_tmp)
+            let prev: Vec<u8> = Vec.filled<u8>(rb, 0u8)
+            let cur: Vec<u8> = Vec.filled<u8>(rb, 0u8)
+            for y in 0..hu {
+                let off: u64 = y * (rb + 1u64)
+                let f: u8 = filtered[off]
+                if s <= 4u8 {
+                    assert f == s
+                } else {
+                    assert f <= 4u8
+                }
+                let ok: bool = try {
+                    unfilter_row(f, filtered.view_of()[off + 1u64..off + 1u64 + rb], prev.view_of(), bpp, 0u64, mut cur)?
+                    true
+                } catch {
+                    PngErr { .. } => false,
+                }
+                assert ok
+                assert std.bytes.eq(cur.view_of(), raw.view_of()[y * rb..(y + 1u64) * rb])
+                let t: Vec<u8> = prev
+                prev = cur
+                cur = t
+            }
+            s += 1u8
+        }
+    }
+
+    // 1x1, 1x32, 32x1
+    let p1: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    let s1: Vec<u8> = ot_insert_after_ihdr(encode_png_rgba8(1u32, 1u32, p1, false).view_of(), b"tEXt", b"Comment\x00hello world")
+    let _o1: Vec<u8> = ot_assert_shrinks_exact(s1.view_of(), 1u32, 1u32, p1)
+
+    let line: Vec<u8> = Vec.new<u8>()
+    for i in 0..32u64 {
+        line.push((i * 7u64).to_u8()); line.push((i * 3u64).to_u8()); line.push(200u8); line.push(255u8)
+    }
+    let sh: Vec<u8> = encode_png_rgba8(32u32, 1u32, line.view_of(), false)
+    let _oh: Vec<u8> = ot_assert_shrinks_exact(sh.view_of(), 32u32, 1u32, line.view_of())
+    let sv: Vec<u8> = encode_png_rgba8(1u32, 32u32, line.view_of(), false)
+    let _ov: Vec<u8> = ot_assert_shrinks_exact(sv.view_of(), 1u32, 32u32, line.view_of())
+}
+
+test "optimize_png_lossless strips safe metadata, keeps color chunks, and skips APNG/16-bit/corrupt" {
+    let px: Vec<u8> = Vec.new<u8>()
+    for i in 0..(16u64 * 16u64) {
+        let g: u8 = if (i & 1u64) == 0u64 { 0u8 } else { 255u8 }
+        px.push(g); px.push(g); px.push(g); px.push(255u8)
+    }
+    let base: Vec<u8> = encode_png_rgba8(16u32, 16u32, px.view_of(), false)
+
+    // Safe metadata stripped; sRGB and gAMA and cHRM preserved verbatim.
+    let meta: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"pHYs", [0u8, 0u8, 0x0eu8, 0xc4u8, 0u8, 0u8, 0x0eu8, 0xc4u8, 1u8])
+    meta = ot_insert_after_ihdr(meta.view_of(), b"tIME", [0x07u8, 0xeau8, 12u8, 26u8, 1u8, 2u8, 3u8])
+    meta = ot_insert_after_ihdr(meta.view_of(), b"tEXt", b"Software\x00PaintTool")
+    meta = ot_insert_after_ihdr(meta.view_of(), b"iTXt", b"Title\x00\x00\x00\x00\x00Sprite")
+    meta = ot_insert_after_ihdr(meta.view_of(), b"zTXt", b"Note\x00\x00abc")
+    meta = ot_insert_after_ihdr(meta.view_of(), b"eXIf", b"MM\x00*")
+    meta = ot_insert_after_ihdr(meta.view_of(), b"gAMA", [0u8, 0u8, 0xb1u8, 0x8fu8])
+    meta = ot_insert_after_ihdr(meta.view_of(), b"sRGB", [0u8])
+    let opt: Vec<u8> = ot_assert_shrinks_exact(meta.view_of(), 16u32, 16u32, px.view_of())
+    assert !ot_has_chunk(opt.view_of(), b"pHYs")
+    assert !ot_has_chunk(opt.view_of(), b"tIME")
+    assert !ot_has_chunk(opt.view_of(), b"tEXt")
+    assert !ot_has_chunk(opt.view_of(), b"iTXt")
+    assert !ot_has_chunk(opt.view_of(), b"zTXt")
+    assert !ot_has_chunk(opt.view_of(), b"eXIf")
+    assert ot_has_chunk(opt.view_of(), b"sRGB")
+    assert ot_has_chunk(opt.view_of(), b"gAMA")
+    let .Some(gama) = ot_chunk_data(opt.view_of(), b"gAMA") else { assert false; return }
+    assert std.bytes.eq(gama.view_of(), [0u8, 0u8, 0xb1u8, 0x8fu8])
+
+    // Strip-only path: attach pHYs and split IDAT on an already-optimal PNG.
+    let .Some(opt_idat) = ot_chunk_data(opt.view_of(), b"IDAT") else { assert false; return }
+    assert opt_idat.len() >= 4u64
+    let mid: u64 = opt_idat.len() / 2u64
+    let split_png: std.bytes.Bytes = std.bytes.Bytes.new()
+    split_png.push_bytes(opt.view_of()[0u64..33u64])
+    push_png_chunk(mut split_png, b"sRGB", [0u8])
+    push_png_chunk(mut split_png, b"gAMA", [0u8, 0u8, 0xb1u8, 0x8fu8])
+    push_png_chunk(mut split_png, b"pHYs", [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8])
+    push_png_chunk(mut split_png, b"IDAT", opt_idat.view_of()[0u64..mid])
+    push_png_chunk(mut split_png, b"IDAT", opt_idat.view_of()[mid..opt_idat.len()])
+    push_png_chunk(mut split_png, b"IEND", [])
+    let split_vec: Vec<u8> = split_png.into_vec()
+    let coalesced: Vec<u8> = ot_assert_shrinks_exact(split_vec.view_of(), 16u32, 16u32, px.view_of())
+    assert ot_count_chunk(coalesced.view_of(), b"IDAT") == 1u64
+    assert !ot_has_chunk(coalesced.view_of(), b"pHYs")
+
+    // iCCP on an RGBA PNG with gray-valued pixels stays in the RGB color domain (2, 3, or 6).
+    let iccp_rgb: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"iCCP", b"sRGB\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01")
+    let iccp_out: Vec<u8> = ot_assert_shrinks_exact(iccp_rgb.view_of(), 16u32, 16u32, px.view_of())
+    let (_ibd, ict) = ot_ihdr_bd_ct(iccp_out.view_of())
+    assert (ict == 2u8 || ict == 3u8 || ict == 6u8) && ot_has_chunk(iccp_out.view_of(), b"iCCP")
+
+    // Both sRGB and iCCP together -> keep original.
+    let both_cc: Vec<u8> = ot_insert_after_ihdr(iccp_rgb.view_of(), b"sRGB", [0u8])
+    assert optimize_png_lossless(both_cc.view_of()) is .None
+
+    // Duplicate gAMA, bad gAMA length, gAMA after IDAT -> keep original.
+    let dup_g: Vec<u8> = ot_insert_after_ihdr(meta.view_of(), b"gAMA", [0u8, 0u8, 0xb1u8, 0x8fu8])
+    assert optimize_png_lossless(dup_g.view_of()) is .None
+    let bad_g: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"gAMA", [0u8, 1u8])
+    assert optimize_png_lossless(bad_g.view_of()) is .None
+    let late_g: Vec<u8> = ot_insert_before_iend(base.view_of(), b"gAMA", [0u8, 0u8, 0xb1u8, 0x8fu8])
+    assert optimize_png_lossless(late_g.view_of()) is .None
+
+    // APNG chunks (acTL, fcTL, fdAT), sBIT, dSIG, unknown ancillary -> keep original.
+    let apng: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"acTL", [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8])
+    assert optimize_png_lossless(apng.view_of()) is .None
+    let fctl: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"fcTL", Vec.filled<u8>(26u64, 0u8).view_of())
+    assert optimize_png_lossless(fctl.view_of()) is .None
+    let fdat: Vec<u8> = ot_insert_before_iend(base.view_of(), b"fdAT", [0u8, 0u8, 0u8, 1u8, 0u8])
+    assert optimize_png_lossless(fdat.view_of()) is .None
+    let sbit: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"sBIT", [8u8, 8u8, 8u8, 8u8])
+    assert optimize_png_lossless(sbit.view_of()) is .None
+    let dsig: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"dSIG", [1u8, 2u8, 3u8])
+    assert optimize_png_lossless(dsig.view_of()) is .None
+    let unk: Vec<u8> = ot_insert_after_ihdr(base.view_of(), b"mRwX", b"custom")
+    assert optimize_png_lossless(unk.view_of()) is .None
+
+    // 16-bit grayscale and 16-bit RGBA -> keep original (never truncate low byte).
+    let raw16: Vec<u8> = Vec.filled<u8>(8u64 * (1u64 + 8u64 * 8u64), 0u8)
+    raw16[2u64] = 0x55u8
+    let z16: Vec<u8> = zlib_stored(raw16.view_of())
+    let p16: Vec<u8> = assemble_png(8u32, 8u32, 16u8, 6u8, 0u8, [], [], [], z16.view_of())
+    assert decode_png_reason(p16.view_of()) == "ok"
+    assert optimize_png_lossless(p16.view_of()) is .None
+
+    // Corrupt / truncated / bad CRC / trailing byte / empty -> keep original.
+    assert optimize_png_lossless([]) is .None
+    assert optimize_png_lossless(b"PNG0") is .None
+    assert optimize_png_lossless(base.view_of()[0u64..base.len() - 1u64]) is .None
+    let bad_crc: Vec<u8> = copy_slice_vec(base.view_of())
+    bad_crc[32u64] = bad_crc[32u64] ^ 0x01u8
+    assert optimize_png_lossless(bad_crc.view_of()) is .None
+    let trailing: Vec<u8> = copy_slice_vec(base.view_of())
+    trailing.push(0u8)
+    assert optimize_png_lossless(trailing.view_of()) is .None
+
+    // Oversized dimensions (> MAX_OPTIMIZE_PIXELS) -> .None without allocating pixel buffers.
+    let big_hdr: Vec<u8> = assemble_png(4096u32, 2048u32, 8u8, 6u8, 0u8, [], [], [], [0x78u8, 0x01u8, 0x01u8, 0u8, 0u8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 1u8])
+    assert optimize_png_lossless(big_hdr.view_of()) is .None
+}
+
+test "optimize_png_lossless de-interlaces Adam7 and matches scratch-reused output" {
+    // Build a valid 9x9 Adam7-interlaced RGB8 PNG with stored IDAT.
+    let w: u32 = 9u32
+    let h: u32 = 9u32
+    let expected: Vec<u8> = Vec.filled<u8>(9u64 * 9u64 * 4u64, 255u8)
+    for y in 0..9u64 {
+        for x in 0..9u64 {
+            let i: u64 = (y * 9u64 + x) * 4u64
+            expected[i] = if (x + y) % 2u64 == 0u64 { 200u8 } else { 40u8 }
+            expected[i + 1u64] = (y * 25u64).to_u8()
+            expected[i + 2u64] = 90u8
+        }
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in 0..7u64 {
+        let g: PassGeom = adam7_pass(9u64, 9u64, p, 3u64, 8u8)
+        if g.pw > 0u64 && g.ph > 0u64 {
+            for py in 0..g.ph {
+                raw.push_byte(0u8)
+                let sy: u64 = g.y0 + py * g.dy
+                for px_i in 0..g.pw {
+                    let sx: u64 = g.x0 + px_i * g.dx
+                    let si: u64 = (sy * 9u64 + sx) * 4u64
+                    raw.push_byte(expected[si])
+                    raw.push_byte(expected[si + 1u64])
+                    raw.push_byte(expected[si + 2u64])
+                }
+            }
+        }
+    }
+    let z: Vec<u8> = zlib_stored(raw.view_of())
+    let ilaced: Vec<u8> = assemble_png(w, h, 8u8, 2u8, 1u8, [], [], [], z.view_of())
+    let out: Vec<u8> = ot_assert_shrinks_exact(ilaced.view_of(), w, h, expected.view_of())
+    assert out[28u64] == 0u8
+
+    // Warm scratch on a larger image, then verify byte-identical output on random images.
+    let scratch: PngOptimizeScratch = PngOptimizeScratch.new()
+    let rng: prim.SplitMix64 = prim.SplitMix64.canonical()
+    let big_px: Vec<u8> = Vec.with_capacity<u8>(48u64 * 48u64 * 4u64)
+    for y in 0..48u64 {
+        for x in 0..48u64 {
+            big_px.push(((x * 5u64 + y) & 255u64).to_u8())
+            big_px.push(((y * 5u64) & 255u64).to_u8())
+            big_px.push(((x ^ y) & 255u64).to_u8())
+            big_px.push(if x == 0u64 { 0u8 } else { 255u8 })
+        }
+    }
+    let big_src: Vec<u8> = encode_png_rgba8(48u32, 48u32, big_px.view_of(), false)
+    let _warm: Option<Vec<u8>> = optimize_png_lossless_with_scratch(big_src.view_of(), mut scratch)
+
+    for case_i in 0..12u64 {
+        let cw: u32 = (1u64 + rng.next_range(23u64)).to_u32()
+        let ch: u32 = (1u64 + rng.next_range(23u64)).to_u32()
+        let n: u64 = cw.to_u64() * ch.to_u64()
+        let mode: u64 = case_i % 4u64
+        let px: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+        for _p in 0..n {
+            if mode == 0u64 {
+                let g: u8 = (rng.next_range(4u64) * 85u64).to_u8()
+                let a: u8 = if rng.next_range(5u64) == 0u64 { 0u8 } else { 255u8 }
+                px.push(g); px.push(g); px.push(g); px.push(a)
+            } else if mode == 1u64 {
+                let k: u64 = rng.next_range(6u64)
+                px.push((k * 40u64).to_u8())
+                px.push((k * 20u64 + 10u64).to_u8())
+                px.push((250u64 - k * 30u64).to_u8())
+                px.push(if k == 0u64 { 0u8 } else if k == 1u64 { 100u8 } else { 255u8 })
+            } else if mode == 2u64 {
+                px.push(rng.next_range(256u64).to_u8())
+                px.push(rng.next_range(256u64).to_u8())
+                px.push(rng.next_range(256u64).to_u8())
+                px.push(if rng.next_range(4u64) == 0u64 { 0u8 } else { 255u8 })
+            } else {
+                px.push(rng.next_range(256u64).to_u8())
+                px.push(rng.next_range(256u64).to_u8())
+                px.push(rng.next_range(256u64).to_u8())
+                px.push(rng.next_range(256u64).to_u8())
+            }
+        }
+        let src: Vec<u8> = encode_png_rgba8(cw, ch, px.view_of(), false)
+        let a: Option<Vec<u8>> = optimize_png_lossless(src.view_of())
+        let b: Option<Vec<u8>> = optimize_png_lossless_with_scratch(src.view_of(), mut scratch)
+        match (a, b) {
+            (.Some(va), .Some(vb)) => {
+                assert std.bytes.eq(va.view_of(), vb.view_of())
+                assert va.len() < src.len()
+                let rt: RgbaImage = decode_png_rgba8(va.view_of())?
+                assert rt.width == cw && rt.height == ch
+                assert std.bytes.eq(rt.pixels.view_of(), px.view_of())
+            },
+            (.None, .None) => (),
+            _ => assert false,
+        }
+    }
+}
