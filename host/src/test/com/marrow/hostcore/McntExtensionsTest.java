@@ -59,6 +59,7 @@ public final class McntExtensionsTest {
         testMblxV1AndV2DescKey();
         testMblxFlagsHi();
         testMvprV1AndV2HeroGift();
+        testMbapV1AndV2CfgKey();
         testMitxKeepCraftRemainderComponentsFlag();
         testMblbFallingBlock();
         testMvblVanillaBlockLight();
@@ -1114,6 +1115,151 @@ public final class McntExtensionsTest {
         for (String bad : new String[] { "no_colon", ":path", "ns:", "ns:a:b", "NS:gift", "ns:Gift", "ns:bad space", "ns:bad\ngift" }) {
             byte[] raw = buildMvprMcnt(2, 2, 56, 56, bad, -1, Integer.MIN_VALUE, false, false);
             checkThrows(() -> McntExtDir.parse(raw), "MVPR v2 invalid Identifier: " + bad);
+        }
+    }
+
+    private static byte[] buildMbapMcnt(
+        int dirVer, int hdrVer, int hdrStride, int recStride,
+        String key0, int key0OffOverride, int key0LenOverride,
+        boolean includeSecond, boolean swapOrder
+    ) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] sKey0 = (key0 != null && !key0.isEmpty()) ? addStr(pool, key0) : new int[] { 0, 0 };
+        byte[] poolBytes = pool.toByteArray();
+
+        int cnt = includeSecond ? 2 : 1;
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mbapOff = align8(poolOff + poolBytes.length);
+        int mbapLen = 16 + cnt * recStride;
+        int mextOff = align8(mbapOff + mbapLen);
+        int total = mextOff + McntExtDir.MEXT_HEADER_BYTES + McntExtDir.MEXT_ENTRY_BYTES;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, 1 | McntExtDir.MCNT_FLAG_EXT_DIR);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        bb.putInt(McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mextOff);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+
+        bb.putInt(mbapOff, McntExtDir.MBAP_MAGIC);
+        bb.putInt(mbapOff + 4, cnt);
+        bb.putInt(mbapOff + 8, hdrStride);
+        bb.putInt(mbapOff + 12, hdrVer);
+
+        long h0 = Xxh64.hash("quartzelv:elevator");
+        long h1 = Xxh64.hash("quartzelv:always_on");
+        boolean firstIs0 = !includeSecond || ((Long.compareUnsigned(h0, h1) < 0) ^ swapOrder);
+        int r0 = mbapOff + 16 + (firstIs0 ? 0 : recStride);
+        bb.putLong(r0, h0);
+        bb.putLong(r0 + 8, Xxh64.hash("minecraft:reverse_portal"));
+        bb.putFloat(r0 + 16, 1.0f);
+        bb.putInt(r0 + 20, 0);
+        if (recStride >= McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2) {
+            bb.putInt(r0 + 24, key0OffOverride >= 0 ? key0OffOverride : sKey0[0]);
+            bb.putInt(r0 + 28, key0LenOverride != Integer.MIN_VALUE ? key0LenOverride : sKey0[1]);
+        }
+        if (includeSecond) {
+            int r1 = mbapOff + 16 + (firstIs0 ? recStride : 0);
+            bb.putLong(r1, h1);
+            bb.putLong(r1 + 8, Xxh64.hash("minecraft:smoke"));
+            bb.putFloat(r1 + 16, 0.25f);
+            bb.putInt(r1 + 20, McntExtDir.BLOCK_ANIM_PARTICLE_BELOW);
+            if (recStride >= McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2) {
+                bb.putInt(r1 + 24, 0);
+                bb.putInt(r1 + 28, 0);
+            }
+        }
+
+        bb.putInt(mextOff, McntExtDir.MEXT_MAGIC);
+        bb.putShort(mextOff + 4, (short) McntExtDir.MEXT_VERSION);
+        bb.putShort(mextOff + 6, (short) 1);
+        bb.putInt(mextOff + 8, 0);
+        bb.putInt(mextOff + 12, 0);
+        bb.putInt(mextOff + 16, McntExtDir.MBAP_MAGIC);
+        bb.putInt(mextOff + 20, mbapOff);
+        bb.putInt(mextOff + 24, mbapLen);
+        bb.putShort(mextOff + 28, (short) dirVer);
+        bb.putShort(mextOff + 30, (short) 0);
+        return raw;
+    }
+
+    private static void testMbapV1AndV2CfgKey() {
+        String key = "quartzelv.displayParticles";
+        // MBAP v1 (24 B) decodes with empty cfgKey.
+        McntExtDir.Parsed p1 = McntExtDir.parse(buildMbapMcnt(1, 1, 24, 24, "", -1, Integer.MIN_VALUE, false, false));
+        check(p1.blockAnimParticles().length == 1, "MBAP v1 count == 1");
+        check(p1.blockAnimParticles()[0].cfgKey().isEmpty(), "MBAP v1 empty cfgKey");
+        check(new McntExtDir.BlockAnimParticleDef(1L, 2L, 0.5f, 0).cfgKey().isEmpty(), "MBAP 4-arg ctor empty cfgKey");
+        check(new McntExtDir.BlockAnimParticleDef(1L, 2L, 0.5f, 0, null).cfgKey().isEmpty(), "MBAP null cfgKey -> empty");
+
+        // MBAP v2 (32 B) decodes both gated and ungated records.
+        McntExtDir.Parsed p2 = McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, key, -1, Integer.MIN_VALUE, true, false));
+        check(p2.blockAnimParticles().length == 2, "MBAP v2 count == 2");
+        boolean foundElv = false;
+        boolean foundOn = false;
+        for (McntExtDir.BlockAnimParticleDef d : p2.blockAnimParticles()) {
+            if (d.blockHash() == Xxh64.hash("quartzelv:elevator")) {
+                check(key.equals(d.cfgKey()), "MBAP v2 elevator cfgKey");
+                foundElv = true;
+            } else if (d.blockHash() == Xxh64.hash("quartzelv:always_on")) {
+                check(d.cfgKey().isEmpty(), "MBAP v2 always_on empty cfgKey");
+                foundOn = true;
+            }
+        }
+        check(foundElv && foundOn, "MBAP v2 both records decoded");
+
+        // Exact 256-byte UTF-8 boundary (ASCII and multibyte) and depth 64 boundary.
+        String ok256 = "q." + "a".repeat(254);
+        String bad257 = "q." + "a".repeat(255);
+        check(McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, ok256, -1, Integer.MIN_VALUE, false, false))
+            .blockAnimParticles()[0].cfgKey().equals(ok256), "MBAP v2 256 B ASCII ok");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, bad257, -1, Integer.MIN_VALUE, false, false)),
+            "MBAP v2 257 B ASCII rejected");
+        String okUtf8 = "q." + "\u00E9".repeat(127); // 2 + 254 = 256 UTF-8 bytes
+        String badUtf8Len = "q." + "\u00E9".repeat(127) + "a"; // 257 UTF-8 bytes, 130 chars
+        check(McntExtDir.isValidBlockAnimParticleCfgKey(okUtf8), "MBAP v2 256 B UTF-8 ok");
+        check(!McntExtDir.isValidBlockAnimParticleCfgKey(badUtf8Len), "MBAP v2 257 B UTF-8 rejected");
+        check(!McntExtDir.isValidBlockAnimParticleCfgKey("q.\uD800"), "MBAP v2 lone surrogate rejected");
+        String d64 = "q." + "k.".repeat(63) + "k";
+        String d65 = d64 + ".k";
+        check(McntExtDir.isValidBlockAnimParticleCfgKey(d64), "MBAP v2 depth 64 ok");
+        check(!McntExtDir.isValidBlockAnimParticleCfgKey(d65), "MBAP v2 depth 65 rejected");
+        check(McntExtDir.isValidBlockAnimParticleCfgKey("a".repeat(64) + ".k"), "MBAP v2 64 B mod_id ok");
+        check(!McntExtDir.isValidBlockAnimParticleCfgKey("a".repeat(65) + ".k"), "MBAP v2 65 B mod_id rejected");
+
+        // Header/version/stride/span rejections.
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(0, 0, 24, 24, "", -1, Integer.MIN_VALUE, false, false)), "MBAP ver 0");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(3, 3, 32, 32, key, -1, Integer.MIN_VALUE, false, false)), "MBAP ver 3");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 1, 32, 32, key, -1, Integer.MIN_VALUE, false, false)), "MBAP dir 2 hdr 1");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(1, 2, 24, 24, "", -1, Integer.MIN_VALUE, false, false)), "MBAP dir 1 hdr 2");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(1, 1, 32, 32, "", -1, Integer.MIN_VALUE, false, false)), "MBAP v1 stride 32");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 24, 24, "", -1, Integer.MIN_VALUE, false, false)), "MBAP v2 stride 24");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 32, 24, "", -1, Integer.MIN_VALUE, false, false)), "MBAP v2 truncated len");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, "", 4, 0, false, false)), "MBAP v2 non-zero off for empty key");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, key, -1, -1, false, false)), "MBAP v2 negative key len");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, key, 99999, Integer.MIN_VALUE, false, false)), "MBAP v2 OOB key off");
+        checkThrows(() -> McntExtDir.parse(buildMbapMcnt(2, 2, 32, 32, key, -1, Integer.MIN_VALUE, true, true)), "MBAP v2 unsorted block_hash");
+
+        byte[] badUtf8 = buildMbapMcnt(2, 2, 32, 32, "q.flag", -1, Integer.MIN_VALUE, false, false);
+        int mextOff = Xxh64.le32(badUtf8, McntExtDir.MCNT_MEXT_DIR_EXT_OFF);
+        int mbapOff = Xxh64.le32(badUtf8, mextOff + 20);
+        int kOff = Xxh64.le32(badUtf8, mbapOff + 16 + 24);
+        badUtf8[ItemDef88.MCNT_HEADER_AND_DIR_BYTES + kOff + 2] = (byte) 0xFF;
+        checkThrows(() -> McntExtDir.parse(badUtf8), "MBAP v2 invalid UTF-8 key");
+
+        for (String bad : new String[] {
+            "nodot", ".k", "q.", "q..k", "q.k.", "q.__secret", "marrow.dev", "Q.flag",
+            "con.flag", "prn.flag", "aux.flag", "nul.flag", "com9.flag", "lpt1.flag",
+            "q.has space", "q.has\n", "q.has\t", "q.has\u0000", "q.has\u007F", "q.has\u0085",
+            "q.\uFEFFk", "q.a=b", "q.a:b", "q.a\"b", "q.a[b]", "q.a\\b", "q.a#b", "q.a;b", "q.a//b"
+        }) {
+            byte[] raw = buildMbapMcnt(2, 2, 32, 32, bad, -1, Integer.MIN_VALUE, false, false);
+            checkThrows(() -> McntExtDir.parse(raw), "MBAP v2 invalid cfg_key: " + bad);
         }
     }
 

@@ -104,6 +104,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private volatile boolean cropFlag;
     private volatile boolean explosionImmune;
     private volatile boolean lightDampenFull;
+    private volatile boolean animParticleEnabled = true;
+    private volatile long animParticleEpoch = -1L;
     /** Optional runtime shape override indexed by {@code Direction.get2DDataValue()} (0=S, 1=W, 2=N, 3=E). */
     private volatile VoxelShape[] shapeOverride;
     private final VoxelShape outlineShape;
@@ -565,6 +567,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     /** Configures {@code MCNT} flags and optional {@code MBLX} extras immediately after construction. */
     void configureExtras(long hash, int blockFlags, McntDefs.BlockExtras ex) {
         this.blockHash = hash;
+        this.animParticleEnabled = true;
+        this.animParticleEpoch = -1L;
         this.faceClickedOutward = (blockFlags & McntDefs.BLK_FACE_CLICKED_OUTWARD) != 0;
         this.axisFromLook = (blockFlags & McntDefs.BLK_AXIS_FROM_LOOK) != 0;
         this.alwaysWaterlogged = (blockFlags & McntDefs.BLK_ALWAYS_WATERLOGGED) != 0
@@ -1907,7 +1911,24 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     @Override
     public void animateTick(BlockState state, Level level, BlockPos pos, RandomSource random) {
         super.animateTick(state, level, pos, random);
-        Mc264BlockLifecycle.onAnimateTick(this.runtime, this.blockHash, level, pos, random);
+        HostCoreRuntime rt = this.runtime;
+        if (rt == null || !isAnimParticleEnabled(rt)) {
+            return;
+        }
+        Mc264BlockLifecycle.onAnimateTick(rt, this.blockHash, level, pos, random);
+    }
+
+    /** Returns the cached per-block {@code MBAP} enabled flag, refreshing only when the host epoch changes. */
+    boolean isAnimParticleEnabled(HostCoreRuntime rt) {
+        if (rt == null) {
+            return true;
+        }
+        long epoch = rt.blockAnimParticleEpoch();
+        if (epoch != this.animParticleEpoch) {
+            this.animParticleEnabled = rt.isBlockAnimParticleEnabled(this.blockHash);
+            this.animParticleEpoch = epoch;
+        }
+        return this.animParticleEnabled;
     }
 
     @Override

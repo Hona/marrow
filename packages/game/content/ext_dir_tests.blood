@@ -316,6 +316,191 @@ test "mext_mbap_block_anim_particle_roundtrip_merge_and_validation" {
     assert bad_fl.finish_checked() is .Err(.MalformedPacket)
 }
 
+test "mext_mbap_v2_cfg_key_scoping_merge_and_validation" {
+    assert BLOCK_ANIM_PARTICLE_VERSION == 1u32
+    assert BLOCK_ANIM_PARTICLE_VERSION_V2 == 2u32
+    assert STRIDE_BLOCK_ANIM_PARTICLE_V2 == 32u32
+    assert BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES == 256u64
+
+    // Ungated pack stays MBAP v1 (24 B) with zero cfg_key span.
+    let b_v1: ContentPackBuilder = ContentPackBuilder.new()
+    b_v1.set_block_anim_particle("dt", "cherry_leaves", "minecraft:cherry_leaves", 0.1f32, BLOCK_ANIM_PARTICLE_BELOW)
+    let .Ok(r_v1) = b_v1.finish_checked() else { assert false; return }
+    let sl_v1: [u8] = r_v1.view_of()
+    let .Some(d_v1) = find_mext_dir_entry(sl_v1, BLOCK_ANIM_PARTICLE_MAGIC) else { assert false; return }
+    assert wire.get_u16_le(sl_v1, d_v1 + 12u64).to_u32() == BLOCK_ANIM_PARTICLE_VERSION
+    let o_v1: u64 = wire.get_u32_le(sl_v1, d_v1 + 4u64).to_u64()
+    assert wire.get_u32_le(sl_v1, o_v1 + 8u64) == STRIDE_BLOCK_ANIM_PARTICLE
+    assert wire.get_u32_le(sl_v1, o_v1 + 12u64) == BLOCK_ANIM_PARTICLE_VERSION
+    let .Ok(vv1) = ContentPackView.open(sl_v1) else { assert false; return }
+    let .Some(p_v1) = vv1.block_anim_particle_at(sl_v1, 0u32) else { assert false; return }
+    assert p_v1.cfg_key_off == 0u32 && p_v1.cfg_key_len == 0u32
+
+    // Superseding a gated binding with set_block_anim_particle clears the gate and stays MBAP v1.
+    let b_clr: ContentPackBuilder = ContentPackBuilder.new()
+    b_clr.set_block_anim_particle_if("quartzelv", "elevator", "minecraft:reverse_portal", 1.0f32, 0u32, "displayParticles")
+    b_clr.set_block_anim_particle("quartzelv", "elevator", "minecraft:reverse_portal", 0.5f32, 0u32)
+    let .Ok(r_clr) = b_clr.finish_checked() else { assert false; return }
+    let .Some(d_clr) = find_mext_dir_entry(r_clr.view_of(), BLOCK_ANIM_PARTICLE_MAGIC) else { assert false; return }
+    assert wire.get_u16_le(r_clr.view_of(), d_clr + 12u64).to_u32() == BLOCK_ANIM_PARTICLE_VERSION
+
+    // Gated pack emits MBAP v2 (32 B) and scopes cfg_key identically to Save.cfg_get/cfg_set.
+    let b_v2: ContentPackBuilder = ContentPackBuilder.new()
+    b_v2.set_block_anim_particle_if("quartzelv", "elevator", "minecraft:reverse_portal", 1.0f32, 0u32, "displayParticles")
+    b_v2.set_block_anim_particle_if("quartzelv", "smooth_elevator", "minecraft:reverse_portal", 0.75f32, 0u32, "quartzelv.displayParticles")
+    b_v2.set_block_anim_particle_if("quartzelv", "sectioned", "minecraft:reverse_portal", 0.25f32, 0u32, "client.displayParticles")
+    b_v2.set_block_anim_particle("quartzelv", "always_on", "minecraft:smoke", 0.5f32, 0u32)
+    let .Ok(r_v2) = b_v2.finish_checked() else { assert false; return }
+    let sl_v2: [u8] = r_v2.view_of()
+    let .Some(d_v2) = find_mext_dir_entry(sl_v2, BLOCK_ANIM_PARTICLE_MAGIC) else { assert false; return }
+    assert wire.get_u16_le(sl_v2, d_v2 + 12u64).to_u32() == BLOCK_ANIM_PARTICLE_VERSION_V2
+    let o_v2: u64 = wire.get_u32_le(sl_v2, d_v2 + 4u64).to_u64()
+    assert wire.get_u32_le(sl_v2, o_v2 + 4u64) == 4u32
+    assert wire.get_u32_le(sl_v2, o_v2 + 8u64) == STRIDE_BLOCK_ANIM_PARTICLE_V2
+    assert wire.get_u32_le(sl_v2, o_v2 + 12u64) == BLOCK_ANIM_PARTICLE_VERSION_V2
+
+    // Merge v1 + v1 stays v1; merge v1 + v2 (strict and keep_first) promotes to v2 without double-prefixing.
+    let .Ok(rm11) = merge_content_packs_keep_first([r_v1.clone(), r_clr.clone()]) else { assert false; return }
+    let .Some(dm11) = find_mext_dir_entry(rm11.view_of(), BLOCK_ANIM_PARTICLE_MAGIC) else { assert false; return }
+    assert wire.get_u16_le(rm11.view_of(), dm11 + 12u64).to_u32() == BLOCK_ANIM_PARTICLE_VERSION
+
+    let .Ok(rm) = merge_content_packs_strict([r_v1.clone(), r_v2.clone()]) else { assert false; return }
+    let .Ok(rm_kf) = merge_content_packs_keep_first([r_v1.clone(), r_v2.clone()]) else { assert false; return }
+    assert std.bytes.eq(rm.view_of(), rm_kf.view_of())
+    let sl_m: [u8] = rm.view_of()
+    let .Some(d_m) = find_mext_dir_entry(sl_m, BLOCK_ANIM_PARTICLE_MAGIC) else { assert false; return }
+    assert wire.get_u16_le(sl_m, d_m + 12u64).to_u32() == BLOCK_ANIM_PARTICLE_VERSION_V2
+    let .Ok(vm) = ContentPackView.open(sl_m) else { assert false; return }
+    assert vm.block_anim_particle_count() == 5u32
+    let seen: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 5u32 {
+        let .Some(p) = vm.block_anim_particle_at(sl_m, i) else { assert false; return }
+        if p.block_hash == id_hash("quartzelv", "elevator") {
+            assert std.bytes.eq(vm.read_str(sl_m, p.cfg_key_off, p.cfg_key_len), "quartzelv.displayParticles")
+            seen = seen | 1u32
+        } else if p.block_hash == id_hash("quartzelv", "smooth_elevator") {
+            assert std.bytes.eq(vm.read_str(sl_m, p.cfg_key_off, p.cfg_key_len), "quartzelv.displayParticles")
+            seen = seen | 2u32
+        } else if p.block_hash == id_hash("quartzelv", "sectioned") {
+            assert std.bytes.eq(vm.read_str(sl_m, p.cfg_key_off, p.cfg_key_len), "quartzelv.client.displayParticles")
+            seen = seen | 4u32
+        } else if p.block_hash == id_hash("quartzelv", "always_on") {
+            assert p.cfg_key_off == 0u32 && p.cfg_key_len == 0u32
+            seen = seen | 8u32
+        } else if p.block_hash == id_hash("dt", "cherry_leaves") {
+            assert p.cfg_key_off == 0u32 && p.cfg_key_len == 0u32
+            seen = seen | 16u32
+        }
+        i += 1u32
+    }
+    assert seen == 31u32
+
+    // Exact 256-byte scoped key and depth 64 pass; 257-byte and depth 65 fail.
+    let sub254: str = std.text.from_utf8_lossy(Vec.filled<u8>(254u64, 'a').view_of())
+    let b_max: ContentPackBuilder = ContentPackBuilder.new()
+    b_max.set_block_anim_particle_if("q", "ok", "minecraft:smoke", 0.5f32, 0u32, sub254)
+    assert b_max.finish_checked() is .Ok { .. }
+    let sub255: str = std.text.from_utf8_lossy(Vec.filled<u8>(255u64, 'a').view_of())
+    let b_over: ContentPackBuilder = ContentPackBuilder.new()
+    b_over.set_block_anim_particle_if("q", "bad", "minecraft:smoke", 0.5f32, 0u32, sub255)
+    assert b_over.finish_checked() is .Err(.MalformedPacket)
+
+    let d64_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    let di: u64 = 0u64
+    while di < 64u64 {
+        if di > 0u64 { d64_buf.push_byte('.') }
+        d64_buf.push_byte('k')
+        di += 1u64
+    }
+    let d64: str = std.text.from_utf8_lossy(d64_buf.view_of())
+    let b_d64: ContentPackBuilder = ContentPackBuilder.new()
+    b_d64.set_block_anim_particle_if("q", "d64", "minecraft:smoke", 0.5f32, 0u32, d64)
+    assert b_d64.finish_checked() is .Ok { .. }
+    let d65: str = "${d64}.k"
+    let b_d65: ContentPackBuilder = ContentPackBuilder.new()
+    b_d65.set_block_anim_particle_if("q", "d65", "minecraft:smoke", 0.5f32, 0u32, d65)
+    assert b_d65.finish_checked() is .Err(.MalformedPacket)
+
+    // Encoder rejects invalid cfg_key values and invalid namespaces.
+    let bad_keys: [str; 17] = [
+        "", "quartzelv.", ".lead", "trail.", "a..b", "__secret", "quartzelv.__secret",
+        "has space", "has\ttab", "has\nnewline", "a=b", "a:b", "a\"b", "a[b]", "a\\b", "a#b", "a//b",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_keys.len() {
+        let bb: ContentPackBuilder = ContentPackBuilder.new()
+        bb.set_block_anim_particle_if("quartzelv", "e", "minecraft:smoke", 0.5f32, 0u32, bad_keys[bi])
+        assert bb.finish_checked() is .Err(.MalformedPacket)
+        bi += 1u64
+    }
+    let bad_ns: [str; 6] = ["", "marrow", "my.mod", "Upper", "con", "lpt1"]
+    let ni: u64 = 0u64
+    while ni < bad_ns.len() {
+        let bb: ContentPackBuilder = ContentPackBuilder.new()
+        bb.set_block_anim_particle_if(bad_ns[ni], "e", "minecraft:smoke", 0.5f32, 0u32, "displayParticles")
+        assert bb.finish_checked() is .Err(.MalformedPacket)
+        ni += 1u64
+    }
+    assert !is_valid_block_anim_particle_cfg_key(['q', '.', 'a', 0x00u8])
+    assert !is_valid_block_anim_particle_cfg_key(['q', '.', 'a', 0x7Fu8])
+    assert !is_valid_block_anim_particle_cfg_key(['q', '.', 0xC2u8, 0x85u8])
+    assert !is_valid_block_anim_particle_cfg_key(['q', '.', 0xEFu8, 0xBBu8, 0xBFu8, 'a'])
+    assert !is_valid_block_anim_particle_cfg_key(['q', '.', 0xFFu8])
+    assert !is_valid_block_anim_particle_cfg_key("q.a;b")
+    assert !is_valid_block_anim_particle_cfg_key("nodot")
+    assert is_valid_block_anim_particle_cfg_key("q.caf\u{00E9}")
+
+    // Decoder fails closed on malformed MBAP v1/v2 headers, strides, and cfg_key spans.
+    let bad_ver: Vec<u8> = r_v2.clone()
+    wire.put_u16_le(mut bad_ver, d_v2 + 12u64, 3u16)
+    assert ContentPackView.open_fast(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_inner: Vec<u8> = r_v2.clone()
+    wire.put_u32_le(mut bad_inner, o_v2 + 12u64, BLOCK_ANIM_PARTICLE_VERSION)
+    assert ContentPackView.open_fast(bad_inner.view_of()) is .Err(.BadVersion)
+
+    let bad_s2: Vec<u8> = r_v2.clone()
+    wire.put_u32_le(mut bad_s2, o_v2 + 8u64, STRIDE_BLOCK_ANIM_PARTICLE)
+    assert ContentPackView.open_fast(bad_s2.view_of()) is .Err(.BadStride)
+
+    let bad_s1: Vec<u8> = r_v1.clone()
+    wire.put_u32_le(mut bad_s1, o_v1 + 8u64, STRIDE_BLOCK_ANIM_PARTICLE_V2)
+    assert ContentPackView.open_fast(bad_s1.view_of()) is .Err(.BadStride)
+
+    let gated_rec: u64 = 0u64
+    let ungated_rec: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        let rec: u64 = o_v2 + 16u64 + ri * STRIDE_BLOCK_ANIM_PARTICLE_V2.to_u64()
+        let rh: u64 = wire.get_u64_le(sl_v2, rec)
+        if rh == id_hash("quartzelv", "elevator") { gated_rec = rec }
+        if rh == id_hash("quartzelv", "always_on") { ungated_rec = rec }
+        ri += 1u64
+    }
+    assert gated_rec != 0u64 && ungated_rec != 0u64
+
+    let bad_nz: Vec<u8> = r_v2.clone()
+    wire.put_u32_le(mut bad_nz, ungated_rec + 24u64, 4u32)
+    assert ContentPackView.open_fast(bad_nz.view_of()) is .Err(.MalformedPacket)
+
+    let bad_oob: Vec<u8> = r_v2.clone()
+    wire.put_u32_le(mut bad_oob, gated_rec + 24u64, 0x7FFF_0000u32)
+    assert ContentPackView.open_fast(bad_oob.view_of()) is .Err { .. }
+
+    let pool_off: u64 = wire.get_u32_le(sl_v2, 24u64).to_u64()
+    let key_off: u64 = wire.get_u32_le(sl_v2, gated_rec + 24u64).to_u64()
+    let bad_ctrl: Vec<u8> = r_v2.clone()
+    bad_ctrl[pool_off + key_off + 10u64] = '\n'
+    be_recompute_digest(mut bad_ctrl)
+    assert ContentPackView.open(bad_ctrl.view_of()) is .Err(.MalformedPacket)
+
+    let bad_utf8: Vec<u8> = r_v2.clone()
+    bad_utf8[pool_off + key_off + 10u64] = 0xFFu8
+    be_recompute_digest(mut bad_utf8)
+    assert ContentPackView.open(bad_utf8.view_of()) is .Err { .. }
+}
+
 test "mext_mbtp_procedural_hsb_tint_roundtrip_merge_and_validation" {
     assert BLOCK_TINT_PROC_MAGIC == 0x5054_424Du32
     assert STRIDE_BLOCK_TINT_PROC == 48u32

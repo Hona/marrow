@@ -200,8 +200,13 @@ public final class McntExtDir {
     /** Little-endian {@code "MBAP"} magic word ({@code 0x5041424D}) for declarative {@code animateTick} particles. */
     public static final int MBAP_MAGIC = 0x5041_424D;
     public static final int MBAP_VERSION = 1;
+    public static final int MBAP_VERSION_V2 = 2;
     public static final int STRIDE_BLOCK_ANIM_PARTICLE = 24;
+    public static final int STRIDE_BLOCK_ANIM_PARTICLE_V2 = 32;
     public static final int BLOCK_ANIM_PARTICLE_MAX_COUNT = 8192;
+    public static final int BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES = 256;
+    private static final int BLOCK_ANIM_PARTICLE_MAX_MOD_ID_BYTES = 64;
+    private static final int BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_DEPTH = 64;
     public static final int BLOCK_ANIM_PARTICLE_TINT_LEAF = 1 << 0;
     public static final int BLOCK_ANIM_PARTICLE_BELOW = 1 << 1;
     public static final int BLOCK_ANIM_PARTICLE_RAIN_DRIP = 1 << 2;
@@ -377,8 +382,16 @@ public final class McntExtDir {
     /** Decoded 16-byte {@code MBTN} declarative static {@code BlockTintSource} binding. */
     public record BlockTintDef(long blockHash, int tintIndex, int tintKind, int tintArgb) {}
 
-    /** Decoded 24-byte {@code MBAP} declarative {@code MarrowBlock.animateTick} particle binding. */
-    public record BlockAnimParticleDef(long blockHash, long particleHash, float chance, int flags) {}
+    /** Decoded {@code MBAP} v1 (24-byte) or v2 (32-byte) declarative {@code MarrowBlock.animateTick} particle binding. */
+    public record BlockAnimParticleDef(long blockHash, long particleHash, float chance, int flags, String cfgKey) {
+        public BlockAnimParticleDef {
+            cfgKey = cfgKey == null ? "" : cfgKey;
+        }
+
+        public BlockAnimParticleDef(long blockHash, long particleHash, float chance, int flags) {
+            this(blockHash, particleHash, chance, flags, "");
+        }
+    }
 
     /**
      * Decoded 48-byte {@code MBTP} declarative procedural position-based HSB {@code BlockTintSource}
@@ -654,7 +667,9 @@ public final class McntExtDir {
         DirEntry mbtn = entries.get(Integer.valueOf(MBTN_MAGIC));
         BlockTintDef[] blockTints = mbtn != null ? parseBlockTints(mcnt, mbtn) : new BlockTintDef[0];
         DirEntry mbap = entries.get(Integer.valueOf(MBAP_MAGIC));
-        BlockAnimParticleDef[] blockAnimParticles = mbap != null ? parseBlockAnimParticles(mcnt, mbap) : new BlockAnimParticleDef[0];
+        BlockAnimParticleDef[] blockAnimParticles = mbap != null
+            ? parseBlockAnimParticles(mcnt, mbap, (int) poolOff, (int) poolLen)
+            : new BlockAnimParticleDef[0];
         DirEntry mbtp = entries.get(Integer.valueOf(MBTP_MAGIC));
         BlockTintProcDef[] blockTintProcs = mbtp != null ? parseBlockTintProcs(mcnt, mbtp) : new BlockTintProcDef[0];
         DirEntry mspn = entries.get(Integer.valueOf(MSPN_MAGIC));
@@ -883,16 +898,110 @@ public final class McntExtDir {
         return out;
     }
 
-    private static BlockAnimParticleDef[] parseBlockAnimParticles(byte[] mcnt, DirEntry e) {
-        if (e.version() != MBAP_VERSION) {
-            throw new IllegalArgumentException("unsupported MBAP version: " + e.version());
+    /**
+     * Returns {@code true} when {@code key} is a valid canonical {@code MBAP} v2 scoped config key
+     * ({@code "<mod_id>.<subkey>"}), matching {@code content.is_valid_block_anim_particle_cfg_key}.
+     */
+    public static boolean isValidBlockAnimParticleCfgKey(String key) {
+        if (key == null || key.length() < 3 || key.length() > BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES) {
+            return false;
         }
-        int cnt = validateFixedHeader(mcnt, e, MBAP_MAGIC, STRIDE_BLOCK_ANIM_PARTICLE, MBAP_VERSION, BLOCK_ANIM_PARTICLE_MAX_COUNT, "MBAP");
+        int utf8Len = 0;
+        int len = key.length();
+        for (int i = 0; i < len; i++) {
+            char c = key.charAt(i);
+            if (c < 0x80) {
+                utf8Len += 1;
+            } else if (c < 0x800) {
+                utf8Len += 2;
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= len || !Character.isLowSurrogate(key.charAt(i + 1))) {
+                    return false;
+                }
+                utf8Len += 4;
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                return false;
+            } else {
+                utf8Len += 3;
+            }
+            if (utf8Len > BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES) {
+                return false;
+            }
+        }
+        int dot = key.indexOf('.');
+        if (dot <= 0 || dot > BLOCK_ANIM_PARTICLE_MAX_MOD_ID_BYTES || dot + 1 >= len) {
+            return false;
+        }
+        String modId = key.substring(0, dot);
+        if ("marrow".equals(modId) || isWindowsReservedModId(modId)) {
+            return false;
+        }
+        for (int i = 0; i < dot; i++) {
+            char c = key.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        int subStart = dot + 1;
+        if (key.charAt(subStart) == '.' || key.charAt(len - 1) == '.') {
+            return false;
+        }
+        if (len - subStart >= 2 && key.charAt(subStart) == '_' && key.charAt(subStart + 1) == '_') {
+            return false;
+        }
+        boolean prevDot = false;
+        int depth = 1;
+        for (int i = subStart; i < len; i++) {
+            char c = key.charAt(i);
+            if (c <= 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0xFEFF) {
+                return false;
+            }
+            if (c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';') {
+                return false;
+            }
+            if (c == '/' && i + 1 < len && key.charAt(i + 1) == '/') {
+                return false;
+            }
+            if (c == '.') {
+                if (prevDot) {
+                    return false;
+                }
+                depth++;
+                if (depth > BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_DEPTH) {
+                    return false;
+                }
+                prevDot = true;
+            } else {
+                prevDot = false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isWindowsReservedModId(String id) {
+        return switch (id) {
+            case "con", "prn", "aux", "nul",
+                "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+                "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9" -> true;
+            default -> false;
+        };
+    }
+
+    private static BlockAnimParticleDef[] parseBlockAnimParticles(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        int ver = e.version();
+        if (ver != MBAP_VERSION && ver != MBAP_VERSION_V2) {
+            throw new IllegalArgumentException("unsupported MBAP version: " + ver);
+        }
+        boolean hasV2 = ver == MBAP_VERSION_V2;
+        int stride = hasV2 ? STRIDE_BLOCK_ANIM_PARTICLE_V2 : STRIDE_BLOCK_ANIM_PARTICLE;
+        int cnt = validateFixedHeader(mcnt, e, MBAP_MAGIC, stride, ver, BLOCK_ANIM_PARTICLE_MAX_COUNT, "MBAP");
         BlockAnimParticleDef[] out = new BlockAnimParticleDef[cnt];
         long prevHash = 0L;
         int base = e.offset() + 16;
         for (int i = 0; i < cnt; i++) {
-            int at = base + i * STRIDE_BLOCK_ANIM_PARTICLE;
+            int at = base + i * stride;
             long bh = le64(mcnt, at);
             long ph = le64(mcnt, at + 8);
             float chance = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 16));
@@ -904,7 +1013,21 @@ public final class McntExtDir {
             if (i > 0 && Long.compareUnsigned(bh, prevHash) <= 0) {
                 throw new IllegalArgumentException("MBAP block_hash unsorted or duplicate at " + i);
             }
-            out[i] = new BlockAnimParticleDef(bh, ph, chance, flags);
+            String cfgKey = "";
+            if (hasV2) {
+                int kOff = Xxh64.le32(mcnt, at + 24);
+                int kLen = Xxh64.le32(mcnt, at + 28);
+                if (kLen < 0 || kLen > BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES || (kLen == 0 && kOff != 0)) {
+                    throw new IllegalArgumentException("MBAP invalid cfg_key span at " + i);
+                }
+                if (kLen > 0) {
+                    cfgKey = readUtf8(mcnt, poolOff, poolLen, kOff, kLen);
+                    if (!isValidBlockAnimParticleCfgKey(cfgKey)) {
+                        throw new IllegalArgumentException("MBAP invalid cfg_key at " + i);
+                    }
+                }
+            }
+            out[i] = new BlockAnimParticleDef(bh, ph, chance, flags, cfgKey);
             prevHash = bh;
         }
         return out;

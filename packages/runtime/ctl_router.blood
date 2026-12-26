@@ -478,6 +478,9 @@ priv fn rt_dispatch_ctl(
     if key == "marrow.ctl.cfg.reload_local" {
         return rt_cfg_reload_local(mut core, payload)
     }
+    if key == "marrow.ctl.cfg.get_bool" {
+        return rt_cfg_get_bool_ctl(payload)
+    }
     if key == "marrow.ctl.mod.quarantine" {
         return rt_mod_quarantine_ctl(mut core, payload)
     }

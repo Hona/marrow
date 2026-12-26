@@ -10152,6 +10152,9 @@ pub struct ModCfgStore {
     pub remote_session: bool
     /// Per-server config directory (`<game_dir>/.marrow/servers/<key>/config`) for redirected remote writes.
     pub remote_cfg_dir: str
+    /// `true` when `Save.cfg_set` changed a non-ephemeral mod config key and `HF_CFG_GENERATION`
+    /// should be bumped once at the end of the active `rt_dispatch`.
+    pub host_gen_dirty: bool
 }
 
 /// Creates an empty `ModCfgStore`.
@@ -10168,6 +10171,7 @@ pub fn ModCfgStore.new() -> ModCfgStore {
         client_cfg_mods: Set.new<str>(),
         remote_session: false,
         remote_cfg_dir: "",
+        host_gen_dirty: false,
     }
 }
 
@@ -11042,6 +11046,7 @@ pub fn mod_cfg_reset_session(mut b: HostBridge) {
     b.mod_cfg.remote_cfg_dir = ""
     b.mod_cfg.any_dirty = false
     b.mod_cfg.dirty_since_ns = 0u64
+    b.mod_cfg.host_gen_dirty = false
 }
 
 /// Loads all valid `<game_dir>/config/<mod_id>.bcfg` files into the live `HostBridge` slot.

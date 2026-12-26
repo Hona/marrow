@@ -122,10 +122,62 @@ public final class Mc264PillarRPr1Test {
             h0, p0, 0.1f, McntExtDir.BLOCK_ANIM_PARTICLE_BELOW | McntExtDir.BLOCK_ANIM_PARTICLE_RAIN_DRIP,
             h1, p1, 0.01f, McntExtDir.BLOCK_ANIM_PARTICLE_TINT_LEAF | McntExtDir.BLOCK_ANIM_PARTICLE_BELOW);
         McntExtDir.Parsed parsed = McntExtDir.parse(ok);
+        checkEq(2, McntExtDir.MBAP_VERSION_V2, "MBAP_VERSION_V2");
+        checkEq(32, McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2, "STRIDE_BLOCK_ANIM_PARTICLE_V2");
+        checkEq(256, McntExtDir.BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES, "BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES");
         checkEq(2, parsed.blockAnimParticles().length, "MBAP count");
         checkEq(h0, parsed.blockAnimParticles()[0].blockHash(), "MBAP[0] hash");
         check(parsed.blockAnimParticles()[0].chance() == 0.1f, "MBAP[0] chance");
+        check(parsed.blockAnimParticles()[0].cfgKey().isEmpty(), "MBAP[0] v1 empty cfgKey");
         checkEq(h1, parsed.blockAnimParticles()[1].blockHash(), "MBAP[1] hash");
+        check(parsed.blockAnimParticles()[1].cfgKey().isEmpty(), "MBAP[1] v1 empty cfgKey");
+
+        // MBAP v2 (32 B) with one config-gated record and one ungated record.
+        byte[] keyBytes = "quartzelv.displayParticles".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mbapOff = (poolOff + keyBytes.length + 7) & ~7;
+        int mbapLen = 16 + 2 * McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2;
+        int mextOff = (mbapOff + mbapLen + 7) & ~7;
+        int total = mextOff + 32;
+        byte[] v2Raw = new byte[total];
+        ByteBuffer v2 = ByteBuffer.wrap(v2Raw).order(ByteOrder.LITTLE_ENDIAN);
+        v2.putInt(0, ItemDef88.MCNT_MAGIC);
+        v2.putInt(4, 1);
+        v2.putInt(8, McntExtDir.MCNT_FLAG_EXT_DIR);
+        v2.putLong(16, total);
+        v2.putInt(24, poolOff);
+        v2.putInt(28, keyBytes.length);
+        v2.putInt(McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mextOff);
+        System.arraycopy(keyBytes, 0, v2Raw, poolOff, keyBytes.length);
+        v2.putInt(mbapOff, McntExtDir.MBAP_MAGIC);
+        v2.putInt(mbapOff + 4, 2);
+        v2.putInt(mbapOff + 8, McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2);
+        v2.putInt(mbapOff + 12, McntExtDir.MBAP_VERSION_V2);
+        int r0 = mbapOff + 16;
+        v2.putLong(r0, h0);
+        v2.putLong(r0 + 8, p0);
+        v2.putFloat(r0 + 16, 1.0f);
+        v2.putInt(r0 + 20, 0);
+        v2.putInt(r0 + 24, 0);
+        v2.putInt(r0 + 28, keyBytes.length);
+        int r1 = r0 + McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2;
+        v2.putLong(r1, h1);
+        v2.putLong(r1 + 8, p1);
+        v2.putFloat(r1 + 16, 0.5f);
+        v2.putInt(r1 + 20, 0);
+        v2.putInt(r1 + 24, 0);
+        v2.putInt(r1 + 28, 0);
+        v2.putInt(mextOff, McntExtDir.MEXT_MAGIC);
+        v2.putShort(mextOff + 4, (short) McntExtDir.MEXT_VERSION);
+        v2.putShort(mextOff + 6, (short) 1);
+        v2.putInt(mextOff + 16, McntExtDir.MBAP_MAGIC);
+        v2.putInt(mextOff + 20, mbapOff);
+        v2.putInt(mextOff + 24, mbapLen);
+        v2.putShort(mextOff + 28, (short) McntExtDir.MBAP_VERSION_V2);
+        McntExtDir.Parsed parsedV2 = McntExtDir.parse(v2Raw);
+        checkEq(2, parsedV2.blockAnimParticles().length, "MBAP v2 count");
+        check("quartzelv.displayParticles".equals(parsedV2.blockAnimParticles()[0].cfgKey()), "MBAP v2[0] cfgKey");
+        check(parsedV2.blockAnimParticles()[1].cfgKey().isEmpty(), "MBAP v2[1] empty cfgKey");
 
         // Reject unsorted, zero chance, >1 chance, and bad flags.
         boolean threwUnsorted = false;
@@ -277,6 +329,134 @@ public final class Mc264PillarRPr1Test {
             }
         }
         check(foundSound, "MRG1 includes minecraft:sound_event with note_block.harp");
+
+        // MarrowBlock caches per-block MBAP enabled state across epochs without client-only refs.
+        try {
+            java.lang.reflect.Field fr = net.minecraft.core.MappedRegistry.class.getDeclaredField("frozen");
+            fr.setAccessible(true);
+            fr.setBoolean(net.minecraft.core.registries.BuiltInRegistries.BLOCK, false);
+            java.lang.reflect.Field ih =
+                net.minecraft.core.MappedRegistry.class.getDeclaredField("unregisteredIntrusiveHolders");
+            ih.setAccessible(true);
+            ih.set(net.minecraft.core.registries.BuiltInRegistries.BLOCK, new java.util.IdentityHashMap<>());
+        } catch (ReflectiveOperationException ex) {
+            throw new AssertionError("unfreeze BLOCK registry failed", ex);
+        }
+        net.minecraft.resources.ResourceKey<net.minecraft.world.level.block.Block> elvKey =
+            net.minecraft.resources.ResourceKey.create(
+                net.minecraft.core.registries.Registries.BLOCK,
+                net.minecraft.resources.Identifier.fromNamespaceAndPath("quartzelv", "elevator"));
+        long elvHash = Xxh64.hash("quartzelv:elevator");
+        MarrowBlock elv = new MarrowBlock(
+            0,
+            net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().setId(elvKey),
+            false, null, null, null);
+        elv.configureExtras(elvHash, 0, null);
+        check(elv.isAnimParticleEnabled(null), "MarrowBlock null runtime defaults enabled");
+        Mc264BlockLifecycle.onAnimateTick(null, elv.blockHash(), null, null, null);
+
+        // Verify MarrowBlock.isAnimParticleEnabled flips true -> false -> true with HostCoreRuntime epoch.
+        java.util.concurrent.atomic.AtomicInteger cfgState =
+            new java.util.concurrent.atomic.AtomicInteger(com.marrow.hostcore.HostCoreRuntime.CTL_CFG_BOOL_UNSET);
+        com.marrow.hostcore.NativeBackend realAlloc = com.marrow.hostcore.NativeBackend.create();
+        java.util.HashMap<Long, com.marrow.hostcore.OffHeapRegion> stubRegions = new java.util.HashMap<>();
+        com.marrow.hostcore.NativeBackend stubBe = (com.marrow.hostcore.NativeBackend) java.lang.reflect.Proxy.newProxyInstance(
+            com.marrow.hostcore.NativeBackend.class.getClassLoader(),
+            new Class<?>[] { com.marrow.hostcore.NativeBackend.class },
+            (proxy, method, margs) -> switch (method.getName()) {
+                case "backendName" -> "stub";
+                case "hostCapBit" -> Long.valueOf(0L);
+                case "isBound", "bind" -> Boolean.TRUE;
+                case "abiVersion" -> Integer.valueOf(HostAbi.ABI_VERSION);
+                case "allocAligned" -> {
+                    com.marrow.hostcore.OffHeapRegion r =
+                        realAlloc.allocAligned(((Long) margs[0]).longValue(), ((Long) margs[1]).longValue());
+                    stubRegions.put(Long.valueOf(r.address()), r);
+                    yield r;
+                }
+                case "query" -> {
+                    long kind = ((Long) margs[0]).longValue();
+                    if (kind == com.marrow.hostcore.HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
+                        long outAddr = ((Long) margs[2]).longValue();
+                        long outLen = ((Long) margs[3]).longValue();
+                        if (outAddr != 0L && outLen >= 8L) {
+                            com.marrow.hostcore.OffHeapRegion r = stubRegions.get(Long.valueOf(outAddr));
+                            if (r != null) {
+                                r.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
+                            }
+                        }
+                        yield Long.valueOf(8L);
+                    }
+                    yield Long.valueOf(0L);
+                }
+                case "setConfig" -> com.marrow.hostcore.HostCoreRuntime.CTL_CFG_GET_BOOL.equals(margs[1])
+                    ? Integer.valueOf(cfgState.get())
+                    : Integer.valueOf(0);
+                default -> {
+                    Class<?> rt = method.getReturnType();
+                    if (rt == boolean.class) yield Boolean.FALSE;
+                    if (rt == int.class) yield Integer.valueOf(0);
+                    if (rt == long.class) yield Long.valueOf(0L);
+                    yield null;
+                }
+            });
+        java.nio.file.Path tmpDir;
+        try {
+            tmpDir = java.nio.file.Files.createTempDirectory("marrow-pr1-mbap-");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError(ex);
+        }
+        com.marrow.hostcore.HostCoreRuntime rt = new com.marrow.hostcore.HostCoreRuntime(
+            stubBe, tmpDir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            byte[] kb = "quartzelv.displayParticles".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            int pOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+            int mOff = (pOff + kb.length + 7) & ~7;
+            int mLen = 16 + McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2;
+            int eOff = (mOff + mLen + 7) & ~7;
+            int tot = eOff + 32;
+            byte[] raw = new byte[tot];
+            ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(0, ItemDef88.MCNT_MAGIC);
+            bb.putInt(4, 1);
+            bb.putInt(8, McntExtDir.MCNT_FLAG_EXT_DIR);
+            bb.putLong(16, tot);
+            bb.putInt(24, pOff);
+            bb.putInt(28, kb.length);
+            bb.putInt(McntExtDir.MCNT_MEXT_DIR_EXT_OFF, eOff);
+            System.arraycopy(kb, 0, raw, pOff, kb.length);
+            bb.putInt(mOff, McntExtDir.MBAP_MAGIC);
+            bb.putInt(mOff + 4, 1);
+            bb.putInt(mOff + 8, McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2);
+            bb.putInt(mOff + 12, McntExtDir.MBAP_VERSION_V2);
+            bb.putLong(mOff + 16, elvHash);
+            bb.putLong(mOff + 24, Xxh64.hash("minecraft:reverse_portal"));
+            bb.putFloat(mOff + 32, 1.0f);
+            bb.putInt(mOff + 36, 0);
+            bb.putInt(mOff + 40, 0);
+            bb.putInt(mOff + 44, kb.length);
+            bb.putInt(eOff, McntExtDir.MEXT_MAGIC);
+            bb.putShort(eOff + 4, (short) McntExtDir.MEXT_VERSION);
+            bb.putShort(eOff + 6, (short) 1);
+            bb.putInt(eOff + 16, McntExtDir.MBAP_MAGIC);
+            bb.putInt(eOff + 20, mOff);
+            bb.putInt(eOff + 24, mLen);
+            bb.putShort(eOff + 28, (short) McntExtDir.MBAP_VERSION_V2);
+            check(rt.init(0L), "stub rt init");
+            rt.mergeExtBlockDefs(McntExtDir.parse(raw));
+            check(elv.isAnimParticleEnabled(rt), "MarrowBlock unset -> enabled");
+            cfgState.set(com.marrow.hostcore.HostCoreRuntime.CTL_CFG_BOOL_FALSE);
+            rt.setControl(com.marrow.hostcore.HostCoreRuntime.CTL_CFG_RELOAD_LOCAL, "");
+            check(!elv.isAnimParticleEnabled(rt), "MarrowBlock reload false -> disabled");
+            check(rt.activeBlockAnimParticle(elvHash) == null, "activeBlockAnimParticle null when disabled");
+            cfgState.set(com.marrow.hostcore.HostCoreRuntime.CTL_CFG_BOOL_TRUE);
+            rt.setControl(com.marrow.hostcore.HostCoreRuntime.CTL_CFG_RELOAD_LOCAL, "");
+            check(elv.isAnimParticleEnabled(rt), "MarrowBlock reload true -> enabled");
+            check(rt.activeBlockAnimParticle(elvHash) != null, "activeBlockAnimParticle restored");
+        } finally {
+            rt.shutdown();
+            try { java.nio.file.Files.deleteIfExists(tmpDir); } catch (java.io.IOException ignored) {}
+        }
     }
 
     public static void main(String[] args) {

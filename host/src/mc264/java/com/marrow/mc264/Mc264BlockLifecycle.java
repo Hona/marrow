@@ -485,11 +485,11 @@ public final class Mc264BlockLifecycle {
      * with zero FFM calls and zero client-only class references.
      */
     static void onAnimateTick(HostCoreRuntime rt, long blockHash, Level level, BlockPos pos, RandomSource random) {
-        if (rt == null || !rt.hasBlockAnimParticles() || level == null || !level.isClientSide()
+        if (rt == null || !rt.hasActiveBlockAnimParticles() || level == null || !level.isClientSide()
             || pos == null || random == null) {
             return;
         }
-        McntExtDir.BlockAnimParticleDef def = rt.blockAnimParticle(blockHash);
+        McntExtDir.BlockAnimParticleDef def = rt.activeBlockAnimParticle(blockHash);
         if (def == null) return;
         int flags = def.flags();
         BlockPos belowPos = null;
