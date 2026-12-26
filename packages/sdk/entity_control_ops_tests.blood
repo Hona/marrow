@@ -67,7 +67,9 @@ test "pillar_p_pr3_simhost_entity_control_roundtrip" {
         assert WorldWrite.entity_set_flags(mob, ENT_CTRL_NO_AI | ENT_CTRL_NO_GRAVITY, 0u32)
         assert !WorldWrite.entity_set_flags(mob, ENT_CTRL_NO_AI, ENT_CTRL_NO_AI)
         assert WorldWrite.entity_set_target(mob, decoy, player, 100u32)
+        assert WorldRead.entity_target(mob) == decoy
         assert !WorldWrite.entity_set_target(mob, mob, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(mob) == decoy
         assert WorldWrite.entity_set_air_supply(player, 500i32)
         assert WorldWrite.player_set_break_speed_mult(player, 0i32, 1i32, -60i32, 2i32, 10000.0f32)
         assert !WorldWrite.player_set_break_speed_mult(player, 0i32, 1i32, -60i32, 2i32, -2.0f32)
@@ -83,4 +85,161 @@ test "pillar_p_pr3_simhost_entity_control_roundtrip" {
     })
     assert cleared == 3u32
     std.sync.Shared.release_mutex<SimState>(move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ec1081_target_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    eid: ai.EntityId,
+    want: ai.EntityId,
+) -> bool {
+    provide { SimHost(s) } {
+        WorldRead.entity_target(eid) == want
+    }
+}
+
+test "issue_1081_simhost_entity_set_target_readback" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let zombie: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    let pig: ai.EntityId = sim_add_entity(s, "minecraft:pig", 0i32, pos, 0.45f32, 0.9f32, 10.0f32)
+    let cow: ai.EntityId = sim_add_entity(s, "minecraft:cow", 0i32, pos, 0.45f32, 1.4f32, 10.0f32)
+    let nether_pig: ai.EntityId = sim_add_entity(s, "minecraft:pig", -1i32, pos, 0.45f32, 0.9f32, 10.0f32)
+    let p1_back: ai.EntityId = sim_add_player(s, 1u32, 0i32, pos)
+    let p1_live: ai.EntityId = player_entity(1u32)
+    let unknown: ai.EntityId = ai.EntityId { bits: (99u64 << 32u64) | 777u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players.push(SimPlayer.new(50u32, 0i32, pos, ai.ENTITY_NULL))
+    })
+    let p_null: ai.EntityId = player_entity(50u32)
+
+    assert ec1081_target_zero_alloc(s, zombie, ai.ENTITY_NULL)
+
+    // Set -> read and overwrite -> read (including explicit set bypassing ignore rules).
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_target(zombie, pig, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(zombie).bits == pig.bits
+        assert WorldWrite.entity_set_target(zombie, cow, pig, 100u32)
+        assert WorldRead.entity_target(zombie) == cow
+        assert WorldWrite.entity_set_target(zombie, pig, ai.ENTITY_NULL, 60u32)
+        assert WorldRead.entity_target(zombie) == pig
+
+        // Rejected writes leave the existing target intact.
+        assert !WorldWrite.entity_set_target(zombie, zombie, ai.ENTITY_NULL, 0u32)
+        assert !WorldWrite.entity_set_target(ai.ENTITY_NULL, cow, ai.ENTITY_NULL, 0u32)
+        assert !WorldWrite.entity_set_target(zombie, nether_pig, ai.ENTITY_NULL, 0u32)
+        assert !WorldWrite.entity_set_target(zombie, p_null, ai.ENTITY_NULL, 0u32)
+        assert !WorldWrite.entity_set_target(p_null, pig, ai.ENTITY_NULL, 0u32)
+    }
+    assert ec1081_target_zero_alloc(s, zombie, pig)
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.world_ops.entity_ctrl.targets.lookup(zombie.bits) == .Some(pig.bits)
+            && !st.entity_extras.contains(0u64)
+    })
+
+    // Clear with ENTITY_NULL drops empty extras and records 0 in entity_ctrl.targets.
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_target(zombie, ai.ENTITY_NULL, ai.ENTITY_NULL, 0u32)
+    }
+    assert ec1081_target_zero_alloc(s, zombie, ai.ENTITY_NULL)
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.entity_extras.contains(zombie.bits)
+            && st.world_ops.entity_ctrl.targets.lookup(zombie.bits) == .Some(0u64)
+    })
+
+    // Setting and clearing a target preserves sibling entity extras.
+    sim_set_entity_uuid(s, zombie, .Some((11u64, 22u64)))
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_target(zombie, pig, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(zombie) == pig
+        assert WorldRead.entity_uuid(zombie) == .Some((11u64, 22u64))
+        assert WorldWrite.entity_set_target(zombie, ai.ENTITY_NULL, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(zombie) == ai.ENTITY_NULL
+        assert WorldRead.entity_uuid(zombie) == .Some((11u64, 22u64))
+    }
+    sim_set_entity_uuid(s, zombie, .None)
+
+    // sim_set_entity_target and entity_set_target share the same readback state in both orders.
+    sim_set_entity_target(s, zombie, pig)
+    assert ec1081_target_zero_alloc(s, zombie, pig)
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_target(zombie, cow, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(zombie) == cow
+    }
+    sim_set_entity_target(s, zombie, pig)
+    assert ec1081_target_zero_alloc(s, zombie, pig)
+    sim_set_entity_target(s, p_null, pig)
+    sim_set_entity_target(s, zombie, p_null)
+    assert ec1081_target_zero_alloc(s, zombie, ai.ENTITY_NULL)
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.entity_extras.contains(0u64)
+    })
+
+    // Player live handle round-trips on entity_target while entity_ctrl.targets keeps canonical bits.
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_target(zombie, p1_live, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(zombie) == p1_live
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.world_ops.entity_ctrl.targets.lookup(zombie.bits) == .Some(p1_back.bits)
+    })
+
+    // Client-only host mask hides entity_target and denies entity_set_target.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.entity_target(zombie) == ai.ENTITY_NULL
+        assert !WorldWrite.entity_set_target(zombie, cow, ai.ENTITY_NULL, 0u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    assert ec1081_target_zero_alloc(s, zombie, p1_live)
+
+    // Clearing a mod slot drops its ignore rules without clearing the mob's active target.
+    let cleared: u32 = std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_entity_control_clear_slot_locked(mut st, 0u32)
+    })
+    assert cleared == 2u32
+    assert ec1081_target_zero_alloc(s, zombie, p1_live)
+
+    // Unknown entity reads back as ENTITY_NULL without polluting entity_extras.
+    provide { SimHost(s) } {
+        let _ = WorldWrite.entity_set_target(unknown, pig, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(unknown) == ai.ENTITY_NULL
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.entity_extras.contains(unknown.bits)
+    })
+
+    // Despawning clears entity_extras, entity_ctrl.targets, and target_ignores; slot reuse starts clean.
+    let z_idx: u32 = ai.EntityId.index(zombie)
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_target(zombie, pig, cow, 50u32)
+        assert WorldWrite.entity_set_target(cow, pig, p1_live, 40u32)
+        assert WorldRead.entity_target(zombie) == pig
+        assert WorldWrite.entity_despawn(zombie)
+        assert WorldRead.entity_target(zombie) == ai.ENTITY_NULL
+        assert WorldRead.entity_target(cow) == pig
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.entity_extras.contains(zombie.bits)
+            && !st.world_ops.entity_ctrl.targets.contains(zombie.bits)
+            && st.world_ops.entity_ctrl.targets.lookup(cow.bits) == .Some(pig.bits)
+            && st.world_ops.entity_ctrl.target_ignores.len() == 1u64
+            && st.world_ops.entity_ctrl.target_ignores[0u64].mob_id == cow.bits
+    })
+    provide { SimHost(s) } {
+        let _ = WorldWrite.entity_set_target(zombie, cow, ai.ENTITY_NULL, 0u32)
+        assert WorldRead.entity_target(zombie) == ai.ENTITY_NULL
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.entity_extras.contains(zombie.bits)
+    })
+    let reused: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    assert ai.EntityId.index(reused) == z_idx && reused != zombie
+    assert ec1081_target_zero_alloc(s, reused, ai.ENTITY_NULL)
 }

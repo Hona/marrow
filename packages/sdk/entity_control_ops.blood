@@ -290,11 +290,25 @@ pub fn sim_entity_set_target_locked(
     if entity.bits == 0u64 {
         return false
     }
-    let ebits: u64 = sim_resolve_entity_locked(st, entity).bits
-    let tbits: u64 = sim_resolve_entity_locked(st, target).bits
+    let resolved_entity: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    let resolved_target: ai.EntityId = sim_resolve_entity_locked(st, target)
+    let ebits: u64 = resolved_entity.bits
+    let tbits: u64 = resolved_target.bits
     let ibits: u64 = sim_resolve_entity_locked(st, ignore_entity).bits
-    if ebits == 0u64 || (tbits != 0u64 && tbits == ebits) {
+    if ebits == 0u64 || (target.bits != 0u64 && tbits == 0u64) || (tbits != 0u64 && tbits == ebits) {
         return false
+    }
+    if ai.EntityWorld.index_of(st.entities, resolved_entity) is .Some(ei) {
+        if tbits != 0u64 {
+            if ai.EntityWorld.index_of(st.entities, resolved_target) is .Some(ti) {
+                if st.entities.dim[ei.to_u64()] != st.entities.dim[ti.to_u64()] {
+                    return false
+                }
+            }
+        }
+        // Keep entity_extras (read by WorldRead.entity_target) in sync; explicit calls bypass
+        // ignore rules, matching Mc264EntityControl.syncEntitySetTarget.
+        sim_store_entity_target_locked(mut st, ebits, target)
     }
     let _ = st.world_ops.entity_ctrl.targets.insert(ebits, tbits)
     let clamped: u32 = if ignore_ticks > ENTITY_TARGET_IGNORE_MAX_TICKS { ENTITY_TARGET_IGNORE_MAX_TICKS } else { ignore_ticks }
@@ -318,6 +332,18 @@ pub fn sim_entity_set_target_locked(
         }
     }
     true
+}
+
+priv fn sim_entity_control_remove_target_locked(mut st: SimState, mob_bits: u64) {
+    let _ = st.world_ops.entity_ctrl.targets.remove(mob_bits)
+    let i: u64 = 0u64
+    while i < st.world_ops.entity_ctrl.target_ignores.len() {
+        if st.world_ops.entity_ctrl.target_ignores[i].mob_id == mob_bits {
+            let _ = st.world_ops.entity_ctrl.target_ignores.swap_remove(i) ?? SimEntityTargetIgnore { owner_slot: 0u32, mob_id: 0u64, ignored_id: 0u64, ignore_ticks: 0u32 }
+        } else {
+            i += 1u64
+        }
+    }
 }
 
 /// Locked `SimHost` implementation of `WorldWrite.entity_set_air_supply` (clamped to `[0, 300]`).
