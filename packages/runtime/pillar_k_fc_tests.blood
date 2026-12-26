@@ -31,23 +31,62 @@ test "pillar_k_fc_detached_camera_lightmap_input_cap_and_auto_reset" {
 
         // 1. Capability denial on all 4 new opcodes.
         let sp: marrow.DetachedCameraSpec = marrow.detached_camera_spec_from_pose(true, 1.0f64, 66.0f64, 5.0f64, 180.0f32, 10.0f32)
-        let sreq: [u8; 76] = [0u8; 76]
+        sp.roll = 20.0f32
+        let sreq: [u8; 80] = [0u8; 80]
         assert marrow.encode_detached_camera_spec(mut sreq, sp)
         sys.SysC.msys_mem_write(in_addr, sreq)
-        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 80u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 1u32, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, 0u64, fl, 0u64, 1u32, marrow.OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, 0u64, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
 
-        // 2. Slot 1 sets detached camera -> emits MRHI_RES_DETACHED_CAMERA (34, 80 B).
-        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == 1i32
+        // 2. Slot 1 sets detached camera with roll -> emits MRHI_RES_DETACHED_CAMERA (34, 84 B).
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 80u32, out_addr, 1u32, 0u64, bh) == 1i32
         let pkt: [u8; 128] = [0u8; 128]
         let .Some((_, _, l1)) = dual_ring_cmd_pop(cc, mut pkt) else {
             assert false
             return
         }
-        assert l1 == 80u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_DETACHED_CAMERA
+        assert l1 == 84u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_DETACHED_CAMERA
         assert (wire.get_u32_le(pkt, 4u64) & marrow.CAM_DETACH_ACTIVE) != 0u32
+        assert wire.get_f32_le(pkt, 80u64) == 20.0f32
+
+        // 2b. Changing only roll (without SNAP_ROTATION) flushes a new packet; identical roll deduplicates.
+        let sp_r: marrow.DetachedCameraSpec = sp
+        sp_r.flags = sp_r.flags & (~marrow.CAM_DETACH_SNAP_ROTATION)
+        assert marrow.encode_detached_camera_spec(mut sreq, sp_r)
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 80u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert dual_ring_cmd_pop(cc, mut pkt) is .None
+        sp_r.roll = -12.5f32
+        assert marrow.encode_detached_camera_spec(mut sreq, sp_r)
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 80u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let .Some((_, _, lr)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert lr == 84u32 && wire.get_f32_le(pkt, 80u64) == -12.5f32
+
+        // 2c. Prior 76-byte ABI v4 payload is accepted and defaults roll to 0.0.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let .Some((_, _, lv1)) = dual_ring_cmd_pop(cc, mut pkt) else {
+            assert false
+            return
+        }
+        assert lv1 == 84u32 && wire.get_f32_le(pkt, 80u64) == 0.0f32
+
+        // 2d. Wrong lengths and non-finite roll return SVC_ERR_BAD_ARG without emitting.
+        for bad_len in [75u32, 77u32, 79u32, 81u32] {
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, bad_len, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+            assert dual_ring_cmd_pop(cc, mut pkt) is .None
+        }
+        for bad_bits in [0x7FC0_0000u32, 0x7F80_0000u32, 0xFF80_0000u32] {
+            wire.put_u32_le(mut sreq, 76u64, bad_bits)
+            sys.SysC.msys_mem_write(in_addr, sreq)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 80u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+            assert dual_ring_cmd_pop(cc, mut pkt) is .None
+        }
 
         // 3. Slot 1 sets lightmap 16.0 and input capture -> emits MRHI_RES_CAMERA_EXT (35, 16 B).
         let f4: [u8; 4] = [0u8; 4]
@@ -143,14 +182,14 @@ test "pillar_k_fc_detached_camera_lightmap_input_cap_and_auto_reset" {
             assert false
             return
         }
-        assert lc1 == 80u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_DETACHED_CAMERA && wire.get_u32_le(pkt, 4u64) == 0u32
+        assert lc1 == 84u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_DETACHED_CAMERA && wire.get_u32_le(pkt, 4u64) == 0u32 && wire.get_f32_le(pkt, 80u64) == 0.0f32
         let .Some((_, _, lc2)) = dual_ring_cmd_pop(cc, mut pkt) else {
             assert false
             return
         }
         assert lc2 == 16u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CAMERA_EXT && wire.get_u32_le(pkt, 4u64) == 0u32 && wire.get_f32_le(pkt, 8u64) == -1.0f32
 
-        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 76u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_DETACHED_CAMERA, in_addr, 80u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 1u32, marrow.OP_GPU_SET_LIGHTMAP_BRIGHTNESS, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT, abi_vtable.SVC_BIT_INPUT, fl, 0u64, 1u32, marrow.OP_INPUT_TAKE_CAPTURED_LOOK, in_addr, 0u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
     }

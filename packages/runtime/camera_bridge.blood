@@ -25,10 +25,10 @@ pub const MGM1_CAPTURED_LOOK_BYTES: u64 = 16u64
 pub const MRHI_RES_CAMERA_CTRL: u32 = 25u32
 /// Exact byte size of an `MRHI_RES_CAMERA_CTRL` payload.
 pub const MRHI_RES_CAMERA_CTRL_BYTES: u64 = 16u64
-/// `CMD_MRHI_RESOURCE` sub-op: latched composed detached camera spec (`80` bytes = `4 B` subop + `76 B` `DetachedCameraSpec`).
+/// `CMD_MRHI_RESOURCE` sub-op: latched composed detached camera spec (`84` bytes = `4 B` subop + `80 B` `DetachedCameraSpec`).
 pub const MRHI_RES_DETACHED_CAMERA: u32 = 34u32
 /// Exact byte size of an `MRHI_RES_DETACHED_CAMERA` payload.
-pub const MRHI_RES_DETACHED_CAMERA_BYTES: u64 = 80u64
+pub const MRHI_RES_DETACHED_CAMERA_BYTES: u64 = 84u64
 /// `CMD_MRHI_RESOURCE` sub-op: composed `INPUT_CAP_*` mask and lightmap brightness override (`16` bytes).
 pub const MRHI_RES_CAMERA_EXT: u32 = 35u32
 /// Exact byte size of an `MRHI_RES_CAMERA_EXT` payload.
@@ -409,9 +409,9 @@ pub fn rt_flush_pending_cam(mut b: HostBridge) -> u64 needs { sys.SysC } {
         }
     }
     if b.lod.cam.pending_detached {
-        let drec: [u8; 80] = [0u8; 80]
+        let drec: [u8; 84] = [0u8; 84]
         wire.put_u32_le(mut drec, 0u64, MRHI_RES_DETACHED_CAMERA)
-        if marrow.encode_detached_camera_spec(mut drec[4u64..80u64], b.lod.cam.active_detached) {
+        if marrow.encode_detached_camera_spec(mut drec[4u64..84u64], b.lod.cam.active_detached) {
             if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, drec) {
                 b.lod.cam.pending_detached = false
                 b.lod.cam.active_detached.flags = b.lod.cam.active_detached.flags & (~marrow.CAM_DETACH_SNAP_ROTATION)

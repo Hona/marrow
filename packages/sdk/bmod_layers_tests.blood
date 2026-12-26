@@ -437,6 +437,11 @@ priv fn mock_dispatch(
         0x060Eu32 => { let _ = encode_u32_resp(mut out, 101u32); mock_finish(lm, 4u64) },
         0x060Fu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0619u32 => abi_vtable.SVC_ERR_OK,
+        0x0640u32 => {
+            if decode_detached_camera_spec(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            let _ = encode_bool_resp(mut out, true)
+            mock_finish(lm, 1u64)
+        },
         0x0657u32 => { let _ = encode_u32_resp(mut out, 37u32); mock_finish(lm, 4u64) },
 
         // 7: WorldRead
@@ -5702,6 +5707,50 @@ test "issue_1031_bmod_entity_eye_height_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.entity_eye_height(e1) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1037_bmod_set_detached_camera_roll_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let dcam: DetachedCameraSpec = detached_camera_spec_from_pose(true, 1.0f64, 2.0f64, 3.0f64, 45.0f32, -10.0f32)
+    dcam.roll = 20.0f32
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.Gpu = BmodGpuLayer(ctx) } {
+            assert Gpu.set_detached_camera(dcam)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == DETACHED_CAMERA_SPEC_WIRE_BYTES
+            let .Some(dec) = decode_detached_camera_spec(req.view_of()) else {
+                assert false
+                return
+            }
+            assert dec.roll == 20.0f32
+
+            // Non-finite roll fails closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            for bad_bits in [0x7FC0_0000u32, 0x7F80_0000u32, 0xFF80_0000u32] {
+                let bad: DetachedCameraSpec = dcam
+                bad.roll = std.f32.from_bits(bad_bits)
+                assert !Gpu.set_detached_camera(bad)
+            }
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.Gpu = BmodGpuLayer(ctx_no) } {
+            assert !Gpu.set_detached_camera(dcam)
+        }
+        provide { marrow.Gpu = BmodGpuLayer(unbound) } {
+            assert !Gpu.set_detached_camera(dcam)
         }
         assert mock_call_count(s) == before_no
     }

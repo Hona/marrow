@@ -291,7 +291,8 @@ public final class Mc264CameraOps {
 
     /**
      * Publishes a deduplicated {@link LodBridgeCodec#MGM1_OP_CAMERA_MATRICES} snapshot (168 B)
-     * including {@code CameraOffset} (already applied to {@code state} by {@code onCameraExtract}),
+     * including detached camera roll (from {@code Camera.extractRenderState}), {@code CameraOffset}
+     * (already applied to {@code state} by {@code onCameraExtract}),
      * {@code bobHurt}, {@code bobView}, portal/nausea warp, and active {@code Gpu.set_fov} zoom.
      */
     public void syncMatrices(Minecraft mc, HostCoreRuntime runtime, CameraRenderState explicitState) {

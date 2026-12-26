@@ -2871,13 +2871,14 @@ pub shareable service Gpu {
     /// `instances_32b` is empty or not a multiple of 32 bytes.
     fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool
     /// Returns the exact per-frame camera world position and column-major 4x4 view/projection
-    /// matrices (including `CameraOffset` roll, `bobHurt`, `bobView`, portal/nausea warp, and active
-    /// `Gpu.set_fov` zoom), synced on `Camera.extractRenderState` and immediately before
-    /// `HOOK_HUD_PHASE`. Returns `.None` when not in a world or before the first camera extract.
+    /// matrices (including `DetachedCameraSpec.roll`, `CameraOffset` roll, `bobHurt`, `bobView`,
+    /// portal/nausea warp, and active `Gpu.set_fov` zoom), synced on `Camera.extractRenderState` and
+    /// immediately before `HOOK_HUD_PHASE`. Returns `.None` when not in a world or before the first camera extract.
     fn camera_matrices() -> Option<CameraMatrices>
     /// Sets or clears (`spec.flags == 0`) the calling mod's detached camera override with
-    /// sub-tick `(prev, cur)` interpolation, `CameraType` lock/restore, `smartCull` override,
-    /// local player visibility/outline, hand follow, submersion-fog and in-block-overlay hiding,
+    /// sub-tick `(prev, cur)` interpolation, yaw/pitch/roll (`roll` positive to the right),
+    /// `CameraType` lock/restore, `smartCull` override, local player visibility/outline,
+    /// hand follow (including roll), submersion-fog and in-block-overlay hiding,
     /// and crosshair pick-source override. Tracked per mod slot (last writer wins) and auto-reset
     /// on disable, reload, unload, quarantine, disconnect, level change, and shutdown. Rejects
     /// unknown flag bits, non-zero flags without `CAM_DETACH_ACTIVE`, or non-finite floats.

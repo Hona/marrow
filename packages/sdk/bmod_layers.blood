@@ -5216,7 +5216,7 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !detached_camera_spec_valid(spec) {
             return false
         }
-        let req: [u8; 76] = [0u8; 76]
+        let req: [u8; 80] = [0u8; 80]
         if !encode_detached_camera_spec(mut req, spec) {
             return false
         }

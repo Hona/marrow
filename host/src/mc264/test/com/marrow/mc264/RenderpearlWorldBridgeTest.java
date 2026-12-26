@@ -1435,6 +1435,14 @@ public final class RenderpearlWorldBridgeTest {
             bridge.beginWorldPostFrame(bobbed, view);
             check(frameUboViewProj(bridge, dev, color, rfs).equals(new Matrix4f(bobbed).mul(view), 1e-6f),
                 "inside world post: the projection of the world, once");
+            // Detached camera roll + CameraOffset already baked into viewRotationMatrix stay applied once.
+            org.joml.Quaternionf rolledQ = new org.joml.Quaternionf().rotationYXZ(0.4f, -0.2f, 0f);
+            check(Mc264DetachedCamera.applyRollToBasis(rolledQ, null, null, null, 20f), "detached roll applied");
+            rolledQ.rotateYXZ((float) Math.toRadians(-5.0), (float) Math.toRadians(2.0), (float) Math.toRadians(8.0));
+            Matrix4f rolledView = new Matrix4f().rotation(new org.joml.Quaternionf(rolledQ).conjugate());
+            bridge.beginWorldPostFrame(bobbed, rolledView);
+            check(frameUboViewProj(bridge, dev, color, rfs).equals(new Matrix4f(bobbed).mul(rolledView), 1e-6f),
+                "inside world post: rolled view + CameraOffset applied once");
             bridge.endWorldPostFrame();
             check(frameUboViewProj(bridge, dev, color, rfs).equals(unbobbed, 1e-6f), "endWorldPostFrame drops the matrix");
             bridge.beginWorldPostFrame(null, view);
