@@ -1981,3 +1981,140 @@ test "issue_1172_entity_pose_info_codec_and_sim_host" {
         assert st.ei.pose_info.lookup(other.bits) == .Some(fox_sleep)
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_cg_zero_alloc(
+    st: SimState,
+    eid: ai.EntityId,
+    mut wbuf: [u8],
+    mut xbuf: [u8],
+) -> (bool, Option<u8>, bool, Option<bool>, Option<u8>, Option<bool>) {
+    let wok: bool = encode_copper_golem_weather_state(mut wbuf, COPPER_WEATHER_WEATHERED)
+    let wdec: Option<u8> = decode_copper_golem_weather_state(wbuf)
+    let xok: bool = encode_copper_golem_is_waxed(mut xbuf, true)
+    let xdec: Option<bool> = decode_copper_golem_is_waxed(xbuf)
+    let sw: Option<u8> = sim_copper_golem_weather_state_locked(st, eid)
+    let sx: Option<bool> = sim_copper_golem_is_waxed_locked(st, eid)
+    (wok, wdec, xok, xdec, sw, sx)
+}
+
+test "issue_1171_copper_golem_codec_and_sim_host" {
+    assert OP_WR_COPPER_GOLEM_WEATHER_STATE == 0x07BFu32
+    assert OP_WR_COPPER_GOLEM_IS_WAXED == 0x07C0u32
+    assert COPPER_WEATHER_UNAFFECTED == 0u8
+    assert COPPER_WEATHER_EXPOSED == 1u8
+    assert COPPER_WEATHER_WEATHERED == 2u8
+    assert COPPER_WEATHER_OXIDIZED == 3u8
+    assert COPPER_GOLEM_WEATHER_STATE_REQ_WIRE_BYTES == 8u64
+    assert COPPER_GOLEM_WEATHER_STATE_RESP_WIRE_BYTES == 2u64
+    assert COPPER_GOLEM_IS_WAXED_REQ_WIRE_BYTES == 8u64
+    assert COPPER_GOLEM_IS_WAXED_RESP_WIRE_BYTES == 2u64
+
+    let wbuf: [u8; 2] = [0u8; 2]
+    let xbuf: [u8; 2] = [0u8; 2]
+    let short1: [u8; 1] = [0u8; 1]
+    assert !encode_copper_golem_weather_state(mut short1, COPPER_WEATHER_UNAFFECTED)
+    assert !encode_copper_golem_weather_state(mut wbuf, 4u8)
+    assert !encode_copper_golem_weather_state(mut wbuf, 255u8)
+    for stage in 0u8..=3u8 {
+        assert encode_copper_golem_weather_state(mut wbuf, stage)
+        assert wbuf[0u64] == 1u8 && wbuf[1u64] == stage
+        assert decode_copper_golem_weather_state(wbuf) == .Some(stage)
+    }
+    assert decode_copper_golem_weather_state([]) is .None
+    assert decode_copper_golem_weather_state([0u8]) is .None
+    assert decode_copper_golem_weather_state([1u8]) is .None
+    assert decode_copper_golem_weather_state([0u8, 0u8]) is .None
+    assert decode_copper_golem_weather_state([2u8, 0u8]) is .None
+    assert decode_copper_golem_weather_state([1u8, 4u8]) is .None
+    assert decode_copper_golem_weather_state([1u8, 255u8]) is .None
+    assert decode_copper_golem_weather_state([1u8, 0u8, 0u8]) is .None
+
+    assert !encode_copper_golem_is_waxed(mut short1, true)
+    assert encode_copper_golem_is_waxed(mut xbuf, false)
+    assert decode_copper_golem_is_waxed(xbuf) == .Some(false)
+    assert encode_copper_golem_is_waxed(mut xbuf, true)
+    assert decode_copper_golem_is_waxed(xbuf) == .Some(true)
+    assert decode_copper_golem_is_waxed([]) is .None
+    assert decode_copper_golem_is_waxed([0u8]) is .None
+    assert decode_copper_golem_is_waxed([1u8]) is .None
+    assert decode_copper_golem_is_waxed([0u8, 1u8]) is .None
+    assert decode_copper_golem_is_waxed([2u8, 1u8]) is .None
+    assert decode_copper_golem_is_waxed([1u8, 2u8]) is .None
+    assert decode_copper_golem_is_waxed([1u8, 255u8]) is .None
+    assert decode_copper_golem_is_waxed([1u8, 1u8, 0u8]) is .None
+
+    // SimHost fixtures: unset, invalid writes ignored, all 4 stages, waxed/unwaxed, clear, and entity_despawn.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 88u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 998u64 }
+    let cg: ai.EntityId = ai.ENTITY_NULL
+    let other: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        cg = WorldWrite.spawn_entity(1u32, 0i32, pos, 0.25f32, 0.98f32, 12.0f32)
+        other = WorldWrite.spawn_entity(2u32, 0i32, pos, 0.7f32, 2.7f32, 100.0f32)
+        assert WorldRead.copper_golem_weather_state(cg) is .None
+        assert WorldRead.copper_golem_is_waxed(cg) is .None
+        assert WorldRead.copper_golem_weather_state(ai.ENTITY_NULL) is .None
+        assert WorldRead.copper_golem_is_waxed(ai.ENTITY_NULL) is .None
+        assert WorldRead.copper_golem_weather_state(gen0) is .None
+        assert WorldRead.copper_golem_is_waxed(gen0) is .None
+        assert WorldRead.copper_golem_weather_state(unknown) is .None
+        assert WorldRead.copper_golem_is_waxed(unknown) is .None
+    }
+
+    sim_set_copper_golem_state(s, ai.ENTITY_NULL, COPPER_WEATHER_EXPOSED, true)
+    sim_set_copper_golem_state(s, gen0, COPPER_WEATHER_EXPOSED, true)
+    sim_set_copper_golem_state(s, cg, 4u8, true)
+    provide { SimHost(s) } {
+        assert WorldRead.copper_golem_weather_state(cg) is .None
+        assert WorldRead.copper_golem_is_waxed(cg) is .None
+    }
+
+    for stage in 0u8..=3u8 {
+        sim_set_copper_golem_state(s, cg, stage, false)
+        provide { SimHost(s) } {
+            assert WorldRead.copper_golem_weather_state(cg) == .Some(stage)
+            assert WorldRead.copper_golem_is_waxed(cg) == .Some(false)
+            assert WorldRead.copper_golem_weather_state(other) is .None
+            assert WorldRead.copper_golem_is_waxed(other) is .None
+        }
+    }
+
+    sim_set_copper_golem_state(s, cg, COPPER_WEATHER_WEATHERED, true)
+    // Out-of-range overwrite is ignored and preserves existing fixture.
+    sim_set_copper_golem_state(s, cg, 9u8, false)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let (wok, wdec, xok, xdec, sw, sx) = ei_cg_zero_alloc(st, cg, mut wbuf, mut xbuf)
+        assert wok && wdec == .Some(COPPER_WEATHER_WEATHERED)
+        assert xok && xdec == .Some(true)
+        assert sw == .Some(COPPER_WEATHER_WEATHERED) && sx == .Some(true)
+    })
+
+    // Direct out-of-range struct mutation still fails closed in locked reader.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.ei.copper_golem_state.insert(cg.bits, SimCopperGolemState { weather_state: 5u8, waxed: false })
+        assert sim_copper_golem_weather_state_locked(st, cg) is .None
+        assert sim_copper_golem_is_waxed_locked(st, cg) == .Some(false)
+    })
+
+    sim_clear_copper_golem_state(s, cg)
+    provide { SimHost(s) } {
+        assert WorldRead.copper_golem_weather_state(cg) is .None
+        assert WorldRead.copper_golem_is_waxed(cg) is .None
+    }
+
+    sim_set_copper_golem_state(s, cg, COPPER_WEATHER_OXIDIZED, true)
+    provide { SimHost(s) } {
+        assert WorldRead.copper_golem_weather_state(cg) == .Some(COPPER_WEATHER_OXIDIZED)
+        assert WorldRead.copper_golem_is_waxed(cg) == .Some(true)
+        assert WorldWrite.entity_despawn(cg)
+        assert WorldRead.copper_golem_weather_state(cg) is .None
+        assert WorldRead.copper_golem_is_waxed(cg) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.copper_golem_state.lookup(cg.bits) is .None
+    })
+}

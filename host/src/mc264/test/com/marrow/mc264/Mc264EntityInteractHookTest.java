@@ -3164,6 +3164,200 @@ public final class Mc264EntityInteractHookTest {
                     }
                 }
 
+                // #1171: WorldRead.copper_golem_weather_state (45, common) and copper_golem_is_waxed (46, server-only).
+                {
+                    byte[] cgwBuf = new byte[PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_RESP_BYTES];
+                    byte[] cgxBuf = new byte[PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_RESP_BYTES];
+                    byte[] cgIn = new byte[8];
+
+                    var cgCls = net.minecraft.world.entity.animal.golem.CopperGolem.class;
+                    Field nextTickField = cgCls.getDeclaredField("nextWeatheringTick");
+                    nextTickField.setAccessible(true);
+                    Field ignoreField = cgCls.getDeclaredField("IGNORE_WEATHERING_TICK");
+                    ignoreField.setAccessible(true);
+                    long ignoreTick = ignoreField.getLong(null);
+                    checkEq(-2L, ignoreTick, "CopperGolem.IGNORE_WEATHERING_TICK == -2L");
+
+                    var cg = new net.minecraft.world.entity.animal.golem.CopperGolem(
+                        EntityTypes.COPPER_GOLEM, serverMob.level());
+                    cg.setId(521);
+                    setField(cg, Entity.class, "level", serverLevel);
+
+                    // Fresh CopperGolem: UNAFFECTED (0) and unwaxed (false).
+                    checkEq(2, Mc264EntityInspect.encodeCopperGolemWeatherState(cg, cgwBuf, 2), "cg fresh ws len");
+                    checkEq(1, cgwBuf[0] & 0xFF, "cg fresh ws present");
+                    checkEq(PlayerOpsCodec.COPPER_WEATHER_UNAFFECTED, cgwBuf[1] & 0xFF, "cg fresh UNAFFECTED");
+                    checkEq(2, Mc264EntityInspect.encodeCopperGolemIsWaxed(cg, cgxBuf, 2), "cg fresh wax len");
+                    checkEq(1, cgxBuf[0] & 0xFF, "cg fresh wax present");
+                    checkEq(0, cgxBuf[1] & 0xFF, "cg fresh unwaxed");
+
+                    // All four synced WeatherState values map to 0..3.
+                    var wsVals = net.minecraft.world.level.block.WeatheringCopper.WeatherState.values();
+                    checkEq(4, wsVals.length, "WeatherState has 4 stages");
+                    for (int i = 0; i < wsVals.length; i++) {
+                        cg.setWeatherState(wsVals[i]);
+                        checkEq(2, Mc264EntityInspect.encodeCopperGolemWeatherState(cg, cgwBuf, 2), "cg ws len " + wsVals[i]);
+                        checkEq(1, cgwBuf[0] & 0xFF, "cg ws present " + wsVals[i]);
+                        checkEq(i, cgwBuf[1] & 0xFF, "cg ws code " + wsVals[i]);
+                    }
+
+                    // Non-IGNORE_WEATHERING_TICK schedules stay unwaxed and untouched; -2L is waxed.
+                    for (long sched : new long[] { -1L, 0L, 1L, 504_000L, Long.MAX_VALUE, -3L, Long.MIN_VALUE }) {
+                        nextTickField.setLong(cg, sched);
+                        checkEq(2, Mc264EntityInspect.encodeCopperGolemIsWaxed(cg, cgxBuf, 2), "cg unwaxed len " + sched);
+                        checkEq(1, cgxBuf[0] & 0xFF, "cg unwaxed present " + sched);
+                        checkEq(0, cgxBuf[1] & 0xFF, "cg unwaxed false " + sched);
+                        checkEq(sched, nextTickField.getLong(cg), "cg nextWeatheringTick untouched " + sched);
+                    }
+                    cg.setWaxed(true);
+                    checkEq(ignoreTick, nextTickField.getLong(cg), "cg setWaxed(true) sets IGNORE_WEATHERING_TICK");
+                    checkEq(2, Mc264EntityInspect.encodeCopperGolemIsWaxed(cg, cgxBuf, 2), "cg waxed len");
+                    checkEq(1, cgxBuf[0] & 0xFF, "cg waxed present");
+                    checkEq(1, cgxBuf[1] & 0xFF, "cg waxed true");
+
+                    // Wrong entity types: IronGolem, SnowGolem, Villager, Cow, ItemEntity -> absent for both.
+                    var ironGolem = new net.minecraft.world.entity.animal.golem.IronGolem(
+                        EntityTypes.IRON_GOLEM, serverMob.level());
+                    setField(ironGolem, Entity.class, "level", serverLevel);
+                    var snowGolem = new net.minecraft.world.entity.animal.golem.SnowGolem(
+                        EntityTypes.SNOW_GOLEM, serverMob.level());
+                    setField(snowGolem, Entity.class, "level", serverLevel);
+                    Villager cgWrongVil = new Villager(EntityTypes.VILLAGER, serverMob.level());
+                    setField(cgWrongVil, Entity.class, "level", serverLevel);
+                    for (Entity wrong : new Entity[] { ironGolem, snowGolem, cgWrongVil, calf, itemEnt }) {
+                        checkEq(1, Mc264EntityInspect.encodeCopperGolemWeatherState(wrong, cgwBuf, 2),
+                            "wrong type cg_ws absent: " + wrong.getClass().getSimpleName());
+                        checkEq(0, cgwBuf[0] & 0xFF, "wrong type cg_ws tag 0");
+                        checkEq(1, Mc264EntityInspect.encodeCopperGolemIsWaxed(wrong, cgxBuf, 2),
+                            "wrong type cg_wax absent: " + wrong.getClass().getSimpleName());
+                        checkEq(0, cgxBuf[0] & 0xFF, "wrong type cg_wax tag 0");
+                    }
+
+                    // Server-thread live, transient alias, invalid IDs, stopping/stopped, and client-thread routing.
+                    cg.setWeatherState(net.minecraft.world.level.block.WeatheringCopper.WeatherState.WEATHERED);
+                    serverLevel.entitiesById.put(521, cg);
+                    Mc264PlayerOps cgSrvOps = new Mc264PlayerOps(rt);
+                    try {
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        PlayerOpsCodec.putLe64(cgIn, 0, Mc264Adapter.liveEntityId(521));
+                        checkEq(2, cgSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, cgIn, 8, cgwBuf, 2),
+                            "srv cg_ws live hit");
+                        checkEq(PlayerOpsCodec.COPPER_WEATHER_WEATHERED, cgwBuf[1] & 0xFF, "srv cg_ws WEATHERED");
+                        checkEq(2, cgSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, cgIn, 8, cgxBuf, 2),
+                            "srv cg_wax live hit");
+                        checkEq(1, cgxBuf[1] & 0xFF, "srv cg_wax true");
+
+                        long cgAlias = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 521L;
+                        adapter.bindTransientEntity(fakeSrv, cgAlias, 521);
+                        PlayerOpsCodec.putLe64(cgIn, 0, cgAlias);
+                        checkEq(2, cgSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, cgIn, 8, cgwBuf, 2),
+                            "srv cg_ws transient hit");
+                        checkEq(2, cgSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, cgIn, 8, cgxBuf, 2),
+                            "srv cg_wax transient hit");
+
+                        for (long missId : new long[] { 0L, 521L, 1L << 32, (2L << 32) | 521L, Mc264Adapter.liveEntityId(9996) }) {
+                            PlayerOpsCodec.putLe64(cgIn, 0, missId);
+                            checkEq(1, Mc264EntityInspect.syncCopperGolemWeatherState(fakeSrv, adapter, cgIn, 8, cgwBuf, 2),
+                                "srv cg_ws miss id=" + missId);
+                            checkEq(0, cgwBuf[0] & 0xFF, "srv cg_ws miss tag 0");
+                            checkEq(1, Mc264EntityInspect.syncCopperGolemIsWaxed(fakeSrv, adapter, cgIn, 8, cgxBuf, 2),
+                                "srv cg_wax miss id=" + missId);
+                            checkEq(0, cgxBuf[0] & 0xFF, "srv cg_wax miss tag 0");
+                        }
+
+                        PlayerOpsCodec.putLe64(cgIn, 0, Mc264Adapter.liveEntityId(521));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(1, Mc264EntityInspect.syncCopperGolemWeatherState(fakeSrv, adapter, cgIn, 8, cgwBuf, 2), "stopping cg_ws absent");
+                        checkEq(0, cgwBuf[0] & 0xFF, "stopping cg_ws tag 0");
+                        checkEq(1, Mc264EntityInspect.syncCopperGolemIsWaxed(fakeSrv, adapter, cgIn, 8, cgxBuf, 2), "stopping cg_wax absent");
+                        checkEq(0, cgxBuf[0] & 0xFF, "stopping cg_wax tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(1, Mc264EntityInspect.syncCopperGolemWeatherState(fakeSrv, adapter, cgIn, 8, cgwBuf, 2), "stopped cg_ws absent");
+                        checkEq(1, Mc264EntityInspect.syncCopperGolemIsWaxed(fakeSrv, adapter, cgIn, 8, cgxBuf, 2), "stopped cg_wax absent");
+                        checkEq(0, cgxBuf[0] & 0xFF, "stopped cg_wax tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        // Client-thread lookup via Mc264BiomeClimate.ClientLookup.
+                        Field clF = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+                        clF.setAccessible(true);
+                        Object savedCl = clF.get(null);
+                        boolean[] onCli = { true };
+                        int[] cliHits = { 0 };
+                        var cliCg = new net.minecraft.world.entity.animal.golem.CopperGolem(
+                            EntityTypes.COPPER_GOLEM, serverMob.level());
+                        cliCg.setId(621);
+                        cliCg.setWeatherState(net.minecraft.world.level.block.WeatheringCopper.WeatherState.EXPOSED);
+                        cliCg.setWaxed(true);
+                        Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                            @Override public boolean isClientThread() { return onCli[0]; }
+                            @Override public Level clientLevelForDim(int dim) { return null; }
+                            @Override public Entity clientEntityById(int mcId) {
+                                cliHits[0]++;
+                                return mcId == 621 ? cliCg : null;
+                            }
+                            @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                            @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                        });
+                        Path cgCliTmp = Files.createDirectories(tmp.resolve("client-cg-1171"));
+                        HostCoreRuntime cgCliRt = new HostCoreRuntime(mod, cgCliTmp, HostAbi.MC_26_4_1, true, false, false);
+                        try {
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1171"));
+                            PlayerOpsCodec.putLe64(cgIn, 0, Mc264Adapter.liveEntityId(621));
+                            checkEq(1, Mc264EntityInspect.syncCopperGolemWeatherState(fakeSrv, adapter, cgIn, 8, cgwBuf, 2),
+                                "ded off-thread cg_ws absent");
+                            checkEq(0, cgwBuf[0] & 0xFF, "ded off-thread cg_ws tag 0");
+                            checkEq(0, cliHits[0], "ded never calls clientLookup for cg_ws");
+                            checkEq(1, Mc264EntityInspect.syncCopperGolemIsWaxed(fakeSrv, adapter, cgIn, 8, cgxBuf, 2),
+                                "off-thread cg_wax absent");
+                            checkEq(0, cgxBuf[0] & 0xFF, "off-thread cg_wax tag 0");
+
+                            Mc264Adapter cgCliAd = alloc(Mc264Adapter.class);
+                            setField(cgCliAd, Mc264Adapter.class, "runtime", cgCliRt);
+                            Mc264PlayerOps cgCliOps = new Mc264PlayerOps(cgCliRt);
+                            checkEq(2, cgCliOps.handleSyncCall(null, cgCliAd, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, cgIn, 8, cgwBuf, 2),
+                                "client-thread cg_ws hit");
+                            checkEq(PlayerOpsCodec.COPPER_WEATHER_EXPOSED, cgwBuf[1] & 0xFF, "client-thread cg_ws EXPOSED");
+                            checkEq(-1, cgCliOps.handleSyncCall(null, cgCliAd, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, cgIn, 8, cgxBuf, 2),
+                                "client-thread cg_wax refused");
+                            checkEq(1, Mc264EntityInspect.encodeCopperGolemIsWaxed(cliCg, cgxBuf, 2),
+                                "non-ServerLevel cg_wax absent");
+                            checkEq(0, cgxBuf[0] & 0xFF, "non-ServerLevel cg_wax tag 0");
+
+                            cliCg.setWeatherState(net.minecraft.world.level.block.WeatheringCopper.WeatherState.OXIDIZED);
+                            checkEq(2, cgCliOps.handleSyncCall(fakeSrv, cgCliAd, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, cgIn, 8, cgwBuf, 2),
+                                "client-thread cg_ws OXIDIZED hit");
+                            checkEq(PlayerOpsCodec.COPPER_WEATHER_OXIDIZED, cgwBuf[1] & 0xFF, "client-thread cg_ws OXIDIZED");
+
+                            PlayerOpsCodec.putLe64(cgIn, 0, (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 621L);
+                            checkEq(1, Mc264EntityInspect.syncCopperGolemWeatherState(null, cgCliAd, cgIn, 8, cgwBuf, 2),
+                                "client transient gen cg_ws absent");
+                            onCli[0] = false;
+                            PlayerOpsCodec.putLe64(cgIn, 0, Mc264Adapter.liveEntityId(621));
+                            checkEq(1, Mc264EntityInspect.syncCopperGolemWeatherState(null, cgCliAd, cgIn, 8, cgwBuf, 2),
+                                "off-client-thread cg_ws absent");
+                            checkEq(0, cgwBuf[0] & 0xFF, "off-client-thread cg_ws tag 0");
+                        } finally {
+                            cgCliRt.shutdown();
+                            clF.set(null, savedCl);
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        }
+
+                        // Removed CopperGolem returns absent for both ops.
+                        setField(cg, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        check(cg.isRemoved(), "cg marked removed");
+                        checkEq(1, Mc264EntityInspect.encodeCopperGolemWeatherState(cg, cgwBuf, 2), "removed cg_ws absent");
+                        checkEq(0, cgwBuf[0] & 0xFF, "removed cg_ws tag 0");
+                        checkEq(1, Mc264EntityInspect.encodeCopperGolemIsWaxed(cg, cgxBuf, 2), "removed cg_wax absent");
+                        checkEq(0, cgxBuf[0] & 0xFF, "removed cg_wax tag 0");
+                    } finally {
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(521);
+                    }
+                }
+
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.
                 TestServerLevel soundLevel = alloc(TestServerLevel.class);
                 setField(soundLevel, Level.class, "isClientSide", false);

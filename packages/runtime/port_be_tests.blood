@@ -308,6 +308,37 @@ priv fn mrt_pbe_be_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, 
             sys.SysC.msys_mem_write(out_addr, absent)
             return 1i32
         }
+        if op == HC_SIGN_IS_WAXED.to_i32() {
+            if in_addr == 0u64 || in_len != 16i32 || out_addr == 0u64 || out_cap < 2i32 {
+                return -2i32
+            }
+            let sreq: [u8; 16] = [0u8; 16]
+            sys.SysC.msys_mem_copy(in_addr, mut sreq)
+            let x: i32 = wire.get_i32_le(sreq, 4u64)
+            if x == 1i32 || x == 2i32 {
+                let r: [u8; 2] = [0u8; 2]
+                let _n: u64 = marrow.encode_sign_is_waxed_resp(.Some(x == 1i32), mut r)
+                sys.SysC.msys_mem_write(out_addr, r)
+                return 2i32
+            }
+            if x == 3i32 {
+                // Truncated present reply.
+                let r: [u8; 1] = [1u8]
+                sys.SysC.msys_mem_write(out_addr, r)
+                return 1i32
+            }
+            if x == 4i32 {
+                // Invalid waxed byte.
+                let r: [u8; 2] = [1u8, 2u8]
+                sys.SysC.msys_mem_write(out_addr, r)
+                return 2i32
+            }
+            if x == 5i32 { return -1i32 }
+            if x == 6i32 { return 9i32 }
+            let absent: [u8; 1] = [0u8]
+            sys.SysC.msys_mem_write(out_addr, absent)
+            return 1i32
+        }
         if op != HC_BLOCK_ENTITIES.to_i32() || in_addr == 0u64 || in_len != 20i32 || out_addr == 0u64 || out_cap < 4i32 {
             return -2i32
         }
@@ -951,5 +982,124 @@ test "issue_1152_vtable_and_live_sync_campfire_info" {
             b_sl[0u64].host_sync_call_fn = 0u64
             assert rtw_campfire_info(b_sl[0u64], 0i32, 1i32, 64i32, 0i32) is .None
         }
+    }
+}
+
+test "issue_1171_vtable_and_live_sync_sign_is_waxed" {
+    assert HC_SIGN_IS_WAXED == 180u32
+    assert rt_host_sync_op_is_read_only(HC_SIGN_IS_WAXED)
+    assert !rt_host_sync_op_is_mutating(HC_SIGN_IS_WAXED)
+    provide { sys.SysC, RtC, PbeBeSyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.sim.port_be.sign_waxed.push(marrow.SimSignWaxedEntry {
+            dim: 0i32, x: 10i32, y: 64i32, z: 0i32, waxed: true,
+        })
+        b0.sim.port_be.sign_waxed.push(marrow.SimSignWaxedEntry {
+            dim: 0i32, x: 11i32, y: 64i32, z: 0i32, waxed: false,
+        })
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 29u32
+        let slot_nocap: u32 = 30u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        let req10: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req10, 4u64, 10i32)
+        wire.put_i32_le(mut req10, 8u64, 64i32)
+        let req_miss: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req_miss, 4u64, 99i32)
+        wire.put_i32_le(mut req_miss, 8u64, 64i32)
+        let out1: [u8; 1] = [9u8]
+        let out2: [u8; 2] = [9u8, 9u8]
+
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_SIGN_IS_WAXED, req10, mut out2) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_SIGN_IS_WAXED, [0u8; 15], mut out2) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_SIGN_IS_WAXED, [0u8; 17], mut out2) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_SIGN_IS_WAXED, req10, mut out1) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_SIGN_IS_WAXED, req_miss, mut out2) == 1i32
+        assert out2[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_SIGN_IS_WAXED, req10, mut out2) == 2i32
+        assert marrow.decode_sign_is_waxed_resp(out2) == .Some(true)
+
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.sign_is_waxed(0i32, 10i32, 64i32, 0i32) == .Some(true)
+            assert marrow.WorldRead.sign_is_waxed(0i32, 11i32, 64i32, 0i32) == .Some(false)
+            assert marrow.WorldRead.sign_is_waxed(0i32, 99i32, 64i32, 0i32) is .None
+        }
+
+        // Live world with mock sync call: server hook, client hook, remote session, and sim_sink forecast all allowed.
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        let mock_fn: u64 = std.ffi.CFn.raw(PbeBeSyncMockSym.entry())
+        assert mock_fn != 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 0i32) == .Some(true)
+                assert marrow.WorldRead.sign_is_waxed(0i32, 2i32, 64i32, 0i32) == .Some(false)
+                assert marrow.WorldRead.sign_is_waxed(0i32, 3i32, 64i32, 0i32) is .None
+                assert marrow.WorldRead.sign_is_waxed(0i32, 4i32, 64i32, 0i32) is .None
+                assert marrow.WorldRead.sign_is_waxed(0i32, 5i32, 64i32, 0i32) is .None
+                assert marrow.WorldRead.sign_is_waxed(0i32, 6i32, 64i32, 0i32) is .None
+                assert marrow.WorldRead.sign_is_waxed(0i32, 10i32, 64i32, 0i32) is .None
+            }
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_FORECAST)
+            assert rtw_sign_is_waxed(b_sl[0u64], 0i32, 1i32, 64i32, 0i32) == .Some(true)
+            assert rt_sim_sink_stats().suppressed == 0u64
+            rt_sim_sink_leave(mut b_sl[0u64])
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 0i32) == .Some(true)
+                assert marrow.WorldRead.sign_is_waxed(0i32, 2i32, 64i32, 0i32) == .Some(false)
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 0i32) == .Some(true)
+            assert marrow.WorldRead.sign_is_waxed(0i32, 2i32, 64i32, 0i32) == .Some(false)
+        }
+
+        // Unbound host_sync_call_fn returns absent (1 B, tag 0).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_sync_call_fn = 0u64
+            assert rtw_sign_is_waxed(b_sl[0u64], 0i32, 1i32, 64i32, 0i32) is .None
+        }
+        let req1: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req1, 4u64, 1i32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_SIGN_IS_WAXED, req1, mut out2) == 1i32
+        assert out2[0u64] == 0u8
     }
 }

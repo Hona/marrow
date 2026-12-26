@@ -173,6 +173,15 @@ public final class Mc264BiomeClimate {
         return cl.clientEntityById(mcId);
     }
 
+    /** Returns the active client level matching {@code dim} only when called on the client thread. */
+    static Level clientLevelOnClientThread(int dim) {
+        ClientLookup cl = clientLookup;
+        if (cl == null || !cl.isClientThread()) {
+            return null;
+        }
+        return cl.clientLevelForDim(dim);
+    }
+
     /** Clears all bounded client event rings while keeping sequence numbers strictly monotonic. */
     static void clearRings() {
         synchronized (DMG_LOCK) {

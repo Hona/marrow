@@ -1006,6 +1006,38 @@ priv fn mock_dispatch(
             let _ = encode_block_destroy_info_resp(mut out, block_destroy_info_new(42u32, 0.25f32, false))
             mock_finish(lm, 10u64)
         },
+        0x07BEu32 => {
+            if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+            if x == 1i32 { let _ = encode_sign_is_waxed_resp(.Some(true), mut out); return mock_finish(lm, 2u64) }
+            if x == 2i32 { let _ = encode_sign_is_waxed_resp(.Some(false), mut out); return mock_finish(lm, 2u64) }
+            if x == 3i32 { out[0u64] = 1u8; return mock_finish(lm, 1u64) }
+            if x == 4i32 { out[0u64] = 1u8; out[1u64] = 2u8; return mock_finish(lm, 2u64) }
+            if x == 5i32 { return abi_vtable.SVC_ERR_DENIED }
+            out[0u64] = 0u8
+            mock_finish(lm, 1u64)
+        },
+        0x07BFu32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let lo: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if lo == 0xDEADu32 { out[0u64] = 0u8; return mock_finish(lm, 1u64) }
+            if lo == 0xBAD1u32 { out[0u64] = 1u8; return mock_finish(lm, 1u64) }
+            if lo == 0xBAD2u32 { out[0u64] = 1u8; out[1u64] = 4u8; return mock_finish(lm, 2u64) }
+            if lo == 0xBAD3u32 { return abi_vtable.SVC_ERR_DENIED }
+            let stage: u8 = if lo == 1u32 { 0u8 } else if lo == 2u32 { 1u8 } else if lo == 3u32 { 2u8 } else { 3u8 }
+            let _ = encode_copper_golem_weather_state(mut out, stage)
+            mock_finish(lm, 2u64)
+        },
+        0x07C0u32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let lo: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if lo == 0xDEADu32 { out[0u64] = 0u8; return mock_finish(lm, 1u64) }
+            if lo == 0xBAD1u32 { out[0u64] = 1u8; return mock_finish(lm, 1u64) }
+            if lo == 0xBAD2u32 { out[0u64] = 1u8; out[1u64] = 2u8; return mock_finish(lm, 2u64) }
+            if lo == 0xBAD3u32 { return abi_vtable.SVC_ERR_DENIED }
+            let _ = encode_copper_golem_is_waxed(mut out, lo == 1u32)
+            mock_finish(lm, 2u64)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -7388,6 +7420,85 @@ test "issue_1173_bmod_block_destroy_info_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 4i32, 64i32, -8i32) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1171_bmod_sign_wax_and_copper_golem_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let cg1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+    let cg2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+    let cg3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 3u64 }
+    let cg4: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 4u64 }
+    let dead: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xDEADu64 }
+    let bad1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD1u64 }
+    let bad2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD2u64 }
+    let bad3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD3u64 }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.sign_is_waxed(-1i32, 1i32, -64i32, -17i32) == .Some(true)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_SIGN_IS_WAXED)
+            let req_s: Vec<u8> = mock_last_req(s)
+            assert req_s.len() == 16u64
+            assert wire.get_i32_le(req_s.view_of(), 0u64) == -1i32
+            assert wire.get_i32_le(req_s.view_of(), 4u64) == 1i32
+            assert wire.get_i32_le(req_s.view_of(), 8u64) == -64i32
+            assert wire.get_i32_le(req_s.view_of(), 12u64) == -17i32
+            assert WorldRead.sign_is_waxed(0i32, 2i32, 64i32, 0i32) == .Some(false)
+            assert WorldRead.sign_is_waxed(0i32, 3i32, 64i32, 0i32) is .None
+            assert WorldRead.sign_is_waxed(0i32, 4i32, 64i32, 0i32) is .None
+            assert WorldRead.sign_is_waxed(0i32, 5i32, 64i32, 0i32) is .None
+            assert WorldRead.sign_is_waxed(0i32, 9i32, 64i32, 0i32) is .None
+
+            assert WorldRead.copper_golem_weather_state(cg1) == .Some(COPPER_WEATHER_UNAFFECTED)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_COPPER_GOLEM_WEATHER_STATE)
+            let req_w: Vec<u8> = mock_last_req(s)
+            assert req_w.len() == 8u64 && wire.get_u64_le(req_w.view_of(), 0u64) == cg1.bits
+            assert WorldRead.copper_golem_weather_state(cg2) == .Some(COPPER_WEATHER_EXPOSED)
+            assert WorldRead.copper_golem_weather_state(cg3) == .Some(COPPER_WEATHER_WEATHERED)
+            assert WorldRead.copper_golem_weather_state(cg4) == .Some(COPPER_WEATHER_OXIDIZED)
+            assert WorldRead.copper_golem_weather_state(dead) is .None
+            assert WorldRead.copper_golem_weather_state(bad1) is .None
+            assert WorldRead.copper_golem_weather_state(bad2) is .None
+            assert WorldRead.copper_golem_weather_state(bad3) is .None
+
+            assert WorldRead.copper_golem_is_waxed(cg1) == .Some(true)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_COPPER_GOLEM_IS_WAXED)
+            let req_x: Vec<u8> = mock_last_req(s)
+            assert req_x.len() == 8u64 && wire.get_u64_le(req_x.view_of(), 0u64) == cg1.bits
+            assert WorldRead.copper_golem_is_waxed(cg2) == .Some(false)
+            assert WorldRead.copper_golem_is_waxed(dead) is .None
+            assert WorldRead.copper_golem_is_waxed(bad1) is .None
+            assert WorldRead.copper_golem_is_waxed(bad2) is .None
+            assert WorldRead.copper_golem_is_waxed(bad3) is .None
+
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.copper_golem_weather_state(ai.ENTITY_NULL) is .None
+            assert WorldRead.copper_golem_weather_state(ai.EntityId { bits: 1u64 }) is .None
+            assert WorldRead.copper_golem_is_waxed(ai.ENTITY_NULL) is .None
+            assert WorldRead.copper_golem_is_waxed(ai.EntityId { bits: 1u64 }) is .None
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 0i32) is .None
+            assert WorldRead.copper_golem_weather_state(cg1) is .None
+            assert WorldRead.copper_golem_is_waxed(cg1) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 0i32) is .None
+            assert WorldRead.copper_golem_weather_state(cg1) is .None
+            assert WorldRead.copper_golem_is_waxed(cg1) is .None
         }
         assert mock_call_count(s) == before_no
     }

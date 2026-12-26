@@ -1214,6 +1214,8 @@ pub struct SimEntityInspectState {
     pub zombie_villager_conversion: Map<u64, SimZombieVillagerConversion>
     /// Simulated `EntityPoseInfo` snapshots keyed by `EntityId.bits` (independent of `ED_FLAG_SITTING`).
     pub pose_info: Map<u64, EntityPoseInfo>
+    /// Simulated `CopperGolem` weathering stage and wax state keyed by `EntityId.bits`.
+    pub copper_golem_state: Map<u64, SimCopperGolemState>
     /// Simulated `EntityDropTimer` snapshots keyed by `EntityId.bits`.
     pub drop_timers: Map<u64, EntityDropTimer>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
@@ -1274,6 +1276,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         villager_restock: Map.new<u64, VillagerRestock>(),
         zombie_villager_conversion: Map.new<u64, SimZombieVillagerConversion>(),
         pose_info: Map.new<u64, EntityPoseInfo>(),
+        copper_golem_state: Map.new<u64, SimCopperGolemState>(),
         drop_timers: Map.new<u64, EntityDropTimer>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
         effects_ex: Map.new<u64, Vec<EntityEffectEx>>(),
@@ -2319,6 +2322,141 @@ pub fn sim_clear_entity_pose_info(
         let _ = st.ei.pose_info.remove(resolved.bits)
     })
 }
+/// `WeatheringCopper.WeatherState.UNAFFECTED` stage returned by `WorldRead.copper_golem_weather_state`.
+pub const COPPER_WEATHER_UNAFFECTED: u8 = 0u8
+/// `WeatheringCopper.WeatherState.EXPOSED` stage returned by `WorldRead.copper_golem_weather_state`.
+pub const COPPER_WEATHER_EXPOSED: u8 = 1u8
+/// `WeatheringCopper.WeatherState.WEATHERED` stage returned by `WorldRead.copper_golem_weather_state`.
+pub const COPPER_WEATHER_WEATHERED: u8 = 2u8
+/// `WeatheringCopper.WeatherState.OXIDIZED` stage returned by `WorldRead.copper_golem_weather_state`.
+pub const COPPER_WEATHER_OXIDIZED: u8 = 3u8
+
+/// Wire byte length of an `OP_WR_COPPER_GOLEM_WEATHER_STATE` request (`entity: u64` LE).
+pub const COPPER_GOLEM_WEATHER_STATE_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_COPPER_GOLEM_WEATHER_STATE` response
+/// (`present: u8`, `weather_state: u8` in `0..=3`).
+pub const COPPER_GOLEM_WEATHER_STATE_RESP_WIRE_BYTES: u64 = 2u64
+/// Wire byte length of an `OP_WR_COPPER_GOLEM_IS_WAXED` request (`entity: u64` LE).
+pub const COPPER_GOLEM_IS_WAXED_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_COPPER_GOLEM_IS_WAXED` response
+/// (`present: u8`, `waxed: u8` = `0 | 1`).
+pub const COPPER_GOLEM_IS_WAXED_RESP_WIRE_BYTES: u64 = 2u64
+
+/// Simulated `CopperGolem` weathering and wax fixture stored in `SimEntityInspectState`.
+@derive(Copy, Eq)
+pub struct SimCopperGolemState {
+    /// Synced oxidation stage (`COPPER_WEATHER_UNAFFECTED`..`COPPER_WEATHER_OXIDIZED`).
+    pub weather_state: u8
+    /// Server-only wax state returned by `WorldRead.copper_golem_is_waxed`.
+    pub waxed: bool
+}
+
+/// Encodes a present 2-byte `OP_WR_COPPER_GOLEM_WEATHER_STATE` response (`1`, `0..=3`) into `out`.
+/// Returns `false` when `out.len() < COPPER_GOLEM_WEATHER_STATE_RESP_WIRE_BYTES` or
+/// `state > COPPER_WEATHER_OXIDIZED`.
+@budget(max_heap_allocs: 0)
+pub fn encode_copper_golem_weather_state(mut out: [u8], state: u8) -> bool {
+    if out.len() < COPPER_GOLEM_WEATHER_STATE_RESP_WIRE_BYTES || state > COPPER_WEATHER_OXIDIZED {
+        return false
+    }
+    out[0u64] = 1u8
+    out[1u64] = state
+    true
+}
+
+/// Decodes a 2-byte `OP_WR_COPPER_GOLEM_WEATHER_STATE` response. Returns `.None` when absent,
+/// wrong length, `present != 1`, or `state > COPPER_WEATHER_OXIDIZED`.
+@budget(max_heap_allocs: 0)
+pub fn decode_copper_golem_weather_state(src: [u8]) -> Option<u8> {
+    if src.len() != COPPER_GOLEM_WEATHER_STATE_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let s: u8 = src[1u64]
+    if s > COPPER_WEATHER_OXIDIZED { return .None }
+    .Some(s)
+}
+
+/// Encodes a present 2-byte `OP_WR_COPPER_GOLEM_IS_WAXED` response (`1`, `0 | 1`) into `out`.
+/// Returns `false` when `out.len() < COPPER_GOLEM_IS_WAXED_RESP_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_copper_golem_is_waxed(mut out: [u8], waxed: bool) -> bool {
+    if out.len() < COPPER_GOLEM_IS_WAXED_RESP_WIRE_BYTES {
+        return false
+    }
+    out[0u64] = 1u8
+    out[1u64] = if waxed { 1u8 } else { 0u8 }
+    true
+}
+
+/// Decodes a 2-byte `OP_WR_COPPER_GOLEM_IS_WAXED` response. Returns `.None` when absent,
+/// wrong length, `present != 1`, or `waxed` is not `0` or `1`.
+@budget(max_heap_allocs: 0)
+pub fn decode_copper_golem_is_waxed(src: [u8]) -> Option<bool> {
+    if src.len() != COPPER_GOLEM_IS_WAXED_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let b: u8 = src[1u64]
+    if b == 0u8 { return .Some(false) }
+    if b == 1u8 { return .Some(true) }
+    .None
+}
+
+/// Reads simulated `CopperGolem.getWeatherState()` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_copper_golem_weather_state_locked(st: SimState, entity: ai.EntityId) -> Option<u8> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    match st.ei.copper_golem_state.lookup(resolved.bits) {
+        .Some(v) => if v.weather_state <= COPPER_WEATHER_OXIDIZED { .Some(v.weather_state) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Reads simulated `CopperGolem.isWaxed()` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_copper_golem_is_waxed_locked(st: SimState, entity: ai.EntityId) -> Option<bool> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    match st.ei.copper_golem_state.lookup(resolved.bits) {
+        .Some(v) => .Some(v.waxed),
+        .None => .None,
+    }
+}
+
+/// Sets the simulated `CopperGolem` weathering stage and wax state returned by
+/// `WorldRead.copper_golem_weather_state` and `WorldRead.copper_golem_is_waxed` for `entity`.
+/// Ignores null/unresolvable handles and `weather_state > COPPER_WEATHER_OXIDIZED`. Cleared
+/// automatically on `WorldWrite.entity_despawn`.
+pub fn sim_set_copper_golem_state(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    weather_state: u8,
+    waxed: bool,
+) {
+    if ai.EntityId.is_null(entity) || weather_state > COPPER_WEATHER_OXIDIZED { return }
+    let entry: SimCopperGolemState = SimCopperGolemState { weather_state, waxed }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.copper_golem_state.insert(resolved.bits, entry)
+    })
+}
+
+/// Removes the simulated `CopperGolem` weathering stage and wax state for `entity`.
+pub fn sim_clear_copper_golem_state(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.ei.copper_golem_state.remove(resolved.bits)
+    })
+}
+
 
 /// Sets simulated `EntityEffect`s for `entity` on `s`.
 pub fn sim_set_entity_effects(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, effects: [EntityEffect]) {

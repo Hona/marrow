@@ -635,6 +635,55 @@ public final class PlayerOpsTest {
         checkEq(-1, PlayerOpsCodec.encodeEntityPoseInfo(buf, Integer.MAX_VALUE, 6, 0, 0), "pose info overflow");
     }
 
+    private static void testCopperGolemSyncCodecs() {
+        checkEq(45, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, "SYNC_OP_COPPER_GOLEM_WEATHER_STATE == 45");
+        checkEq(8, PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_REQ_BYTES, "cg weather req == 8");
+        checkEq(2, PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_RESP_BYTES, "cg weather resp == 2");
+        checkEq(0, PlayerOpsCodec.COPPER_WEATHER_UNAFFECTED, "COPPER_WEATHER_UNAFFECTED == 0");
+        checkEq(1, PlayerOpsCodec.COPPER_WEATHER_EXPOSED, "COPPER_WEATHER_EXPOSED == 1");
+        checkEq(2, PlayerOpsCodec.COPPER_WEATHER_WEATHERED, "COPPER_WEATHER_WEATHERED == 2");
+        checkEq(3, PlayerOpsCodec.COPPER_WEATHER_OXIDIZED, "COPPER_WEATHER_OXIDIZED == 3");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE), "45 in player sync op range");
+
+        checkEq(46, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, "SYNC_OP_COPPER_GOLEM_IS_WAXED == 46");
+        checkEq(8, PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_REQ_BYTES, "cg waxed req == 8");
+        checkEq(2, PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_RESP_BYTES, "cg waxed resp == 2");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED), "46 in player sync op range");
+
+        byte[] buf = new byte[12];
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        for (int s = 0; s <= 3; s++) {
+            checkEq(2, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 3, 2, s), "cg weather len " + s);
+            checkEq(0x5A, buf[2] & 0xFF, "cg weather prefix untouched");
+            checkEq(1, buf[3] & 0xFF, "cg weather present");
+            checkEq(s, buf[4] & 0xFF, "cg weather state " + s);
+            checkEq(0x5A, buf[5] & 0xFF, "cg weather suffix untouched");
+        }
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 0, 2, -1), "cg weather -1 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 0, 2, 4), "cg weather 4 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 0, 2, 256), "cg weather 256 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 0, 2, Integer.MIN_VALUE), "cg weather MIN rejected");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(null, 0, 2, 0), "cg weather null dst");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, -1, 2, 0), "cg weather neg off");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 0, 1, 0), "cg weather short cap");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, 11, 2, 0), "cg weather off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemWeatherState(buf, Integer.MAX_VALUE, 2, 0), "cg weather overflow");
+
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        checkEq(2, PlayerOpsCodec.encodeCopperGolemIsWaxed(buf, 2, 2, true), "cg waxed true len");
+        checkEq(0x5A, buf[1] & 0xFF, "cg waxed prefix untouched");
+        checkEq(1, buf[2] & 0xFF, "cg waxed present");
+        checkEq(1, buf[3] & 0xFF, "cg waxed true");
+        checkEq(2, PlayerOpsCodec.encodeCopperGolemIsWaxed(buf, 0, 2, false), "cg waxed false len");
+        checkEq(1, buf[0] & 0xFF, "cg waxed false present");
+        checkEq(0, buf[1] & 0xFF, "cg waxed false");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemIsWaxed(null, 0, 2, true), "cg waxed null dst");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemIsWaxed(buf, -1, 2, true), "cg waxed neg off");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemIsWaxed(buf, 0, 1, true), "cg waxed short cap");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemIsWaxed(buf, 11, 2, true), "cg waxed off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeCopperGolemIsWaxed(buf, Integer.MAX_VALUE, 2, true), "cg waxed overflow");
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
@@ -646,6 +695,7 @@ public final class PlayerOpsTest {
         testEntityDropTimerSyncCodec();
         testZombieVillagerConversionSyncCodecs();
         testEntityPoseInfoSyncCodec();
+        testCopperGolemSyncCodecs();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

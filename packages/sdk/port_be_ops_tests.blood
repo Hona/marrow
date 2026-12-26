@@ -755,3 +755,83 @@ test "issue_1152_campfire_info_codec_and_sim_host" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_sign_waxed_zero_alloc(
+    st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut buf: [u8],
+) -> (u64, Option<bool>, Option<bool>) {
+    let n: u64 = encode_sign_is_waxed_resp(.Some(true), mut buf)
+    let dec: Option<bool> = decode_sign_is_waxed_resp(buf[0u64..n])
+    let sim_v: Option<bool> = sim_sign_is_waxed_locked(st, dim, x, y, z)
+    (n, dec, sim_v)
+}
+
+test "issue_1171_sign_is_waxed_codec_and_sim_host" {
+    assert OP_WR_SIGN_IS_WAXED == 0x07BEu32
+    assert SIGN_IS_WAXED_REQ_WIRE_BYTES == 16u64
+    assert SIGN_IS_WAXED_RESP_WIRE_BYTES == 2u64
+
+    let empty: [u8; 0] = []
+    let one: [u8; 1] = [9u8]
+    let two: [u8; 2] = [9u8, 9u8]
+    assert encode_sign_is_waxed_resp(.None, mut empty) == 0u64
+    assert encode_sign_is_waxed_resp(.Some(false), mut one) == 0u64
+    assert encode_sign_is_waxed_resp(.None, mut one) == 1u64
+    assert one[0u64] == 0u8
+    assert encode_sign_is_waxed_resp(.Some(false), mut two) == 2u64
+    assert two[0u64] == 1u8 && two[1u64] == 0u8
+    assert decode_sign_is_waxed_resp(two) == .Some(false)
+    assert encode_sign_is_waxed_resp(.Some(true), mut two) == 2u64
+    assert two[0u64] == 1u8 && two[1u64] == 1u8
+    assert decode_sign_is_waxed_resp(two) == .Some(true)
+
+    // Malformed and absent responses fail closed.
+    assert decode_sign_is_waxed_resp([]) is .None
+    assert decode_sign_is_waxed_resp([0u8]) is .None
+    assert decode_sign_is_waxed_resp([1u8]) is .None
+    assert decode_sign_is_waxed_resp([0u8, 0u8]) is .None
+    assert decode_sign_is_waxed_resp([0u8, 1u8]) is .None
+    assert decode_sign_is_waxed_resp([2u8, 0u8]) is .None
+    assert decode_sign_is_waxed_resp([1u8, 2u8]) is .None
+    assert decode_sign_is_waxed_resp([1u8, 255u8]) is .None
+    assert decode_sign_is_waxed_resp([1u8, 1u8, 0u8]) is .None
+
+    // SimHost fixtures: missing, unwaxed, waxed, overwrite, negative coords, dim isolation, and clear.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    sim_clear_sign_waxed(s, 0i32, -5i32, 64i32, -17i32)
+    provide { SimHost(s) } {
+        assert WorldRead.sign_is_waxed(0i32, -5i32, 64i32, -17i32) is .None
+    }
+
+    sim_set_sign_waxed(s, 0i32, -5i32, 64i32, -17i32, false)
+    sim_set_sign_waxed(s, -1i32, -5i32, 64i32, -17i32, true)
+    provide { SimHost(s) } {
+        assert WorldRead.sign_is_waxed(0i32, -5i32, 64i32, -17i32) == .Some(false)
+        assert WorldRead.sign_is_waxed(-1i32, -5i32, 64i32, -17i32) == .Some(true)
+        assert WorldRead.sign_is_waxed(1i32, -5i32, 64i32, -17i32) is .None
+        assert WorldRead.sign_is_waxed(0i32, -4i32, 64i32, -17i32) is .None
+    }
+
+    // Overwrite unwaxed -> waxed in place, and verify zero-alloc probe.
+    sim_set_sign_waxed(s, 0i32, -5i32, 64i32, -17i32, true)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.port_be.sign_waxed.len() == 2u64
+        let (n, dec, sv) = pbe_sign_waxed_zero_alloc(st, 0i32, -5i32, 64i32, -17i32, mut two)
+        assert n == 2u64 && dec == .Some(true) && sv == .Some(true)
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.sign_is_waxed(0i32, -5i32, 64i32, -17i32) == .Some(true)
+    }
+
+    sim_clear_sign_waxed(s, 0i32, -5i32, 64i32, -17i32)
+    provide { SimHost(s) } {
+        assert WorldRead.sign_is_waxed(0i32, -5i32, 64i32, -17i32) is .None
+        assert WorldRead.sign_is_waxed(-1i32, -5i32, 64i32, -17i32) == .Some(true)
+    }
+}
