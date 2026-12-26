@@ -5913,12 +5913,13 @@ pub fn sim_remove_ride_links_for_locked(mut st: SimState, entity: ai.EntityId) {
     }
 }
 
-/// Removes any simulated entity extras stored for `entity` in `st`.
+/// Removes any simulated entity extras and target-control state stored for `entity` in `st`.
 pub fn sim_remove_entity_extras_locked(mut st: SimState, entity: ai.EntityId) {
     if entity.bits != 0u64 {
         let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
         if resolved.bits != 0u64 {
             let _prev: Option<SimEntityExtras> = st.entity_extras.remove(resolved.bits)
+            sim_entity_control_remove_target_locked(mut st, resolved.bits)
         }
     }
 }
@@ -6149,6 +6150,14 @@ pub fn sim_set_entity_item_details(
     })
 }
 
+priv fn sim_store_entity_target_locked(mut st: SimState, bits: u64, target: ai.EntityId) {
+    let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
+    ex.target = target
+    if !sim_entity_extras_is_empty(ex) {
+        st.entity_extras.insert(bits, move ex)
+    }
+}
+
 /// Sets or clears the simulated attack target returned by `WorldRead.entity_target` for `entity`.
 /// Pass `ai.ENTITY_NULL` to clear the target. Reads answer only while `entity` is alive in
 /// `SimState.entities` (matching `WorldRead.entity_get`) and the host advertises server support.
@@ -6162,13 +6171,16 @@ pub fn sim_set_entity_target(
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let bits: u64 = sim_resolve_entity_locked(st, entity).bits
-        let target_bits: u64 = sim_resolve_entity_locked(st, target).bits
-        let clean_target: ai.EntityId = if target_bits == bits { ai.ENTITY_NULL } else { target }
-        let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
-        ex.target = clean_target
-        if !sim_entity_extras_is_empty(ex) {
-            st.entity_extras.insert(bits, move ex)
+        if bits == 0u64 {
+            return
         }
+        let target_bits: u64 = sim_resolve_entity_locked(st, target).bits
+        let clean_target: ai.EntityId = if target_bits == bits || (target.bits != 0u64 && target_bits == 0u64) {
+            ai.ENTITY_NULL
+        } else {
+            target
+        }
+        sim_store_entity_target_locked(mut st, bits, clean_target)
     })
 }
 
