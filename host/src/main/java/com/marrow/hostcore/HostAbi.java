@@ -225,6 +225,10 @@ public final class HostAbi {
     public static final int ACTION_COUNT = 21;
     /** Bitmask covering all valid logical player action bits (0x1FFFFF). */
     public static final int ACTION_VALID_MASK = 2097151;
+    /** Bitmask selecting the action code in EventRecord.b bits 0..1 for EV_KEY and EV_MOUSE_BTN. */
+    public static final int EV_INPUT_ACTION_CODE_MASK = 3;
+    /** Bit shift of the packed ACTION_* binding bitmask in EventRecord.b bits 2..31 for EV_KEY and EV_MOUSE_BTN. */
+    public static final int EV_INPUT_ACTION_MASK_SHIFT = 2;
     /** Exact byte size of one CMD_INPUT_WRITE (opcode 40) payload. */
     public static final int CMD_INPUT_WRITE_BYTES = 16;
     /** Byte offset of hold_mask: u32 inside a CMD_INPUT_WRITE payload. */
@@ -745,7 +749,7 @@ public final class HostAbi {
     public static final long HOOK_HUD_2D = 1L << 6;
     /** Render hook fired at the end of each client frame. */
     public static final long HOOK_FRAME_END = 1L << 7;
-    /** Input hook fired when draining host events from client EventRing. */
+    /** Input hook fired when draining host events from client EventRing. Cancelling keeps the press from vanilla Minecraft, while Input.action_raw_down still sees the physical hold in-world with no screen open. */
     public static final long HOOK_INPUT = 1L << 8;
     /** Window and framebuffer resize hook. */
     public static final long HOOK_RESIZE = 1L << 9;
@@ -848,11 +852,11 @@ public final class HostAbi {
     public static final long HOOK_SCREEN_LIFECYCLE = 1L << 55;
 
     // EventRecord.kind discriminants
-    /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
+    /** a = key_code:i32, b = action in bits 0..1 (0 up, 1 down, 2 repeat) | bound ACTION_* mask in bits 2..31, c = scancode:u32, mods = key_mods_mask. */
     public static final int EV_KEY = 1;
     /** a = codepoint:u32 (UTF-32 Unicode scalar), b = 0, c = 0, mods = key_mods_mask. */
     public static final int EV_CHAR = 2;
-    /** a = button:i32, b = action:i32 (0 up, 1 down), c = 0, mods = key_mods_mask. */
+    /** a = button:i32, b = action in bits 0..1 (0 up, 1 down) | bound ACTION_* mask in bits 2..31, c = native_button:u32, mods = key_mods_mask. */
     public static final int EV_MOUSE_BTN = 3;
     /** a = dx_f32 bits:u32, b = dy_f32 bits:u32, c = 0, mods = key_mods_mask. */
     public static final int EV_SCROLL = 4;

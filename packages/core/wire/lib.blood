@@ -432,6 +432,10 @@ pub const CMD_CHUNK_FORCE_OFF_PAD: u64 = 13u64
 pub const ACTION_COUNT: u32 = 21u32
 /// Bitmask covering all valid logical player action bits (`0x1FFFFF`).
 pub const ACTION_VALID_MASK: u32 = 0x1FFFFFu32
+/// Bitmask selecting the press/release/repeat action code in `EventRecord.b` bits `0..1` for `EV_KEY` and `EV_MOUSE_BTN`.
+pub const EV_INPUT_ACTION_CODE_MASK: u32 = 0x3u32
+/// Bit shift of the packed `ACTION_*` binding bitmask in `EventRecord.b` bits `2..31` for `EV_KEY` and `EV_MOUSE_BTN` (holds up to 30 actions).
+pub const EV_INPUT_ACTION_MASK_SHIFT: u32 = 2u32
 /// Exact byte size of one `CMD_INPUT_WRITE` (`opcode = 40`) payload.
 pub const CMD_INPUT_WRITE_BYTES: u64 = 16u64
 /// Byte offset of `hold_mask: u32` inside a `CMD_INPUT_WRITE` payload.
@@ -1340,6 +1344,9 @@ pub const HOOK_HUD_2D: u64 = 1u64 << 6u64
 pub const HOOK_FRAME_END: u64 = 1u64 << 7u64
 
 /// Input hook fired when draining host events from `EventRing`.
+/// Cancelling with `Core.cancel_event()` keeps the press from vanilla Minecraft, while
+/// `Input.action_raw_down` still sees the physical hold in-world with no screen open
+/// (updated before `HOOK_INPUT` when no render hook is active, or on the next frame or `.ClientTick`).
 pub const HOOK_INPUT: u64 = 1u64 << 8u64
 
 /// Window/framebuffer resize hook.
@@ -1486,13 +1493,13 @@ pub const HOOK_SCREEN_LIFECYCLE: u64 = 1u64 << 55u64
 // EventRecord.kind discriminants (EventRing, 1..23)
 // ---------------------------------------------------------------------------
 
-/// Keyboard key press, release, or repeat event.
+/// Keyboard key press, release, or repeat event (`b` packs action in bits `0..1` and bound `ACTION_*` mask in bits `2..31`).
 pub const EV_KEY: u16 = 1u16
 
 /// Unicode character typed event.
 pub const EV_CHAR: u16 = 2u16
 
-/// Mouse button press or release event.
+/// Mouse button press or release event (`b` packs action in bits `0..1` and bound `ACTION_*` mask in bits `2..31`).
 pub const EV_MOUSE_BTN: u16 = 3u16
 
 /// Mouse scroll wheel event.
@@ -3220,6 +3227,36 @@ pub fn decode_cmd_input_write(raw: [u8]) -> Option<InputWriteCmd> {
         delta_yaw: delta_yaw,
         delta_pitch: delta_pitch,
     })
+}
+
+/// Packs an `EV_KEY` or `EV_MOUSE_BTN` action code (`0` release, `1` press, `2` repeat) in bits
+/// `0..1` and a canonical `ACTION_*` binding bitmask (masked to `ACTION_VALID_MASK`) in bits `2..31`
+/// of `EventRecord.b`.
+@budget(max_heap_allocs: 0)
+pub fn pack_input_event_b(action: u32, action_mask: u32) -> i32 {
+    let packed: u32 = (action & EV_INPUT_ACTION_CODE_MASK)
+        | ((action_mask & ACTION_VALID_MASK) << EV_INPUT_ACTION_MASK_SHIFT)
+    let tmp: [u8; 4] = [0u8; 4]
+    put_u32_le(mut tmp, 0u64, packed)
+    get_i32_le(tmp, 0u64)
+}
+
+/// Extracts the `EV_KEY` or `EV_MOUSE_BTN` action code (`0` release, `1` press, `2` repeat) from
+/// `EventRecord.b` bits `0..1`.
+@budget(max_heap_allocs: 0)
+pub fn unpack_input_event_action(b: i32) -> u32 {
+    let tmp: [u8; 4] = [0u8; 4]
+    put_i32_le(mut tmp, 0u64, b)
+    get_u32_le(tmp, 0u64) & EV_INPUT_ACTION_CODE_MASK
+}
+
+/// Extracts the canonical `ACTION_*` binding bitmask (masked to `ACTION_VALID_MASK`) from
+/// `EventRecord.b` bits `2..31` of an `EV_KEY` or `EV_MOUSE_BTN` record.
+@budget(max_heap_allocs: 0)
+pub fn unpack_input_event_action_mask(b: i32) -> u32 {
+    let tmp: [u8; 4] = [0u8; 4]
+    put_i32_le(mut tmp, 0u64, b)
+    (get_u32_le(tmp, 0u64) >> EV_INPUT_ACTION_MASK_SHIFT) & ACTION_VALID_MASK
 }
 
 /// Encodes `cmd` as a `16 B` little-endian `CMD_SYNTH_KEY` payload into `dst`.

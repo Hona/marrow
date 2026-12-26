@@ -229,3 +229,138 @@ test "sim_host_keybinds_known_keys_raw_events_and_text_edit" {
         assert Input.raw_event().is_none()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn kb_raw_input_action_mask_codec_zero_alloc() -> bool {
+    if RAW_INPUT_EVENT_WIRE_BYTES != 16u64 { return false }
+    if ACTION_COUNT > 32u32 { return false }
+
+    // Default field value keeps 6-field struct literals at action_mask == 0.
+    let legacy: RawInputEvent = RawInputEvent {
+        kind: RAW_INPUT_KEY
+        action: RAW_INPUT_ACTION_PRESS
+        mods: 0u8
+        flags: 0u8
+        code: KEY_R.to_i32()
+        native_code: 21i32
+    }
+    if legacy.action_mask != 0u32 { return false }
+    if raw_input_event_empty().action_mask != 0u32 { return false }
+
+    let buf: [u8; 16] = [0u8; 16]
+    if encode_raw_input_event(legacy, mut buf) != 16u64 { return false }
+    if wire.get_u32_le(buf, 12u64) != 0u32 { return false }
+    if decode_raw_input_event(buf) != .Some(legacy) { return false }
+
+    // Single and multi-action masks (including bit 0 and bit 20) round-trip in bytes 12..16 LE.
+    let multi: u32 = (1u32 << ACTION_FORWARD) | (1u32 << ACTION_ATTACK) | (1u32 << ACTION_INVENTORY)
+    let ev_key: RawInputEvent = RawInputEvent {
+        kind: RAW_INPUT_KEY
+        action: RAW_INPUT_ACTION_PRESS
+        mods: 2u8
+        flags: 0u8
+        code: -1i32
+        native_code: 257i32
+        action_mask: multi
+    }
+    if encode_raw_input_event(ev_key, mut buf) != 16u64 { return false }
+    if wire.get_u32_le(buf, 12u64) != multi { return false }
+    if decode_raw_input_event(buf) != .Some(ev_key) { return false }
+
+    // Out-of-range bits above ACTION_VALID_MASK are stripped on both encode and decode.
+    let ev_mouse_dirty: RawInputEvent = RawInputEvent {
+        kind: RAW_INPUT_MOUSE_BTN
+        action: RAW_INPUT_ACTION_RELEASE
+        mods: 0u8
+        flags: 0u8
+        code: 0i32
+        native_code: 1i32
+        action_mask: 0xFFFF_FFFFu32
+    }
+    if encode_raw_input_event(ev_mouse_dirty, mut buf) != 16u64 { return false }
+    if wire.get_u32_le(buf, 12u64) != ACTION_VALID_MASK { return false }
+    wire.put_u32_le(mut buf, 12u64, 0xFFFF_FFFFu32)
+    let .Some(dec_mouse) = decode_raw_input_event(buf) else { return false }
+    if dec_mouse.action_mask != ACTION_VALID_MASK { return false }
+
+    // Char and scroll events always encode and decode action_mask == 0.
+    let ev_char: RawInputEvent = RawInputEvent {
+        kind: RAW_INPUT_CHAR
+        action: 0u8
+        mods: 0u8
+        flags: 0u8
+        code: 114i32
+        native_code: 0i32
+        action_mask: 1u32 << ACTION_ATTACK
+    }
+    if encode_raw_input_event(ev_char, mut buf) != 16u64 { return false }
+    if wire.get_u32_le(buf, 12u64) != 0u32 { return false }
+    wire.put_u32_le(mut buf, 12u64, 1u32 << ACTION_ATTACK)
+    let .Some(dec_char) = decode_raw_input_event(buf) else { return false }
+    if dec_char.action_mask != 0u32 { return false }
+
+    let ev_scroll: RawInputEvent = RawInputEvent {
+        kind: RAW_INPUT_SCROLL
+        action: 0u8
+        mods: 0u8
+        flags: 0u8
+        code: 0i32
+        native_code: 0x3F80_0000i32
+        action_mask: ACTION_VALID_MASK
+    }
+    if encode_raw_input_event(ev_scroll, mut buf) != 16u64 { return false }
+    if wire.get_u32_le(buf, 12u64) != 0u32 { return false }
+    wire.put_u32_le(mut buf, 12u64, ACTION_VALID_MASK)
+    let .Some(dec_scroll) = decode_raw_input_event(buf) else { return false }
+    if dec_scroll.action_mask != 0u32 { return false }
+    true
+}
+
+test "issue_1040_raw_input_event_action_mask_codec_and_sim_host" {
+    assert kb_raw_input_action_mask_codec_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    let atk_use: u32 = (1u32 << ACTION_ATTACK) | (1u32 << ACTION_USE)
+    sim_set_raw_action(s, ACTION_ATTACK, true)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_set_raw_input_event(mut st, .Some(RawInputEvent {
+            kind: RAW_INPUT_KEY, action: RAW_INPUT_ACTION_PRESS, mods: 0u8, flags: 0u8,
+            code: KEY_R.to_i32(), native_code: 21i32, action_mask: atk_use | 0x8000_0000u32,
+        }))
+    })
+    provide { SimHost(s) } {
+        let .Some(ev) = Input.raw_event() else { assert false; return }
+        assert ev.action_mask == atk_use
+        assert (ev.action_mask & (1u32 << ACTION_ATTACK)) != 0u32
+        // Cancelling .Input leaves physical action_raw_down visible.
+        Core.cancel_event()
+        assert Input.action_raw_down(ACTION_ATTACK)
+    }
+    assert sim_event_cancelled(s)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let batch: [RawInputEvent; 4] = [
+            RawInputEvent { kind: RAW_INPUT_KEY, action: RAW_INPUT_ACTION_PRESS, mods: 0u8, flags: 0u8, code: -1i32, native_code: 257i32, action_mask: 1u32 << ACTION_DROP },
+            RawInputEvent { kind: RAW_INPUT_MOUSE_BTN, action: RAW_INPUT_ACTION_PRESS, mods: 0u8, flags: 0u8, code: 0i32, native_code: 1i32, action_mask: 0xFFFF_FFFFu32 },
+            RawInputEvent { kind: RAW_INPUT_CHAR, action: 0u8, mods: 0u8, flags: 0u8, code: 65i32, native_code: 0i32, action_mask: 1u32 << ACTION_ATTACK },
+            RawInputEvent { kind: RAW_INPUT_SCROLL, action: 0u8, mods: 0u8, flags: 0u8, code: 0i32, native_code: 0x3F80_0000i32, action_mask: 1u32 << ACTION_USE },
+        ]
+        sim_set_raw_input_events(mut st, batch)
+        // Direct push also gets normalized when read through SimHost.
+        st.keybinds.raw_events.push(RawInputEvent {
+            kind: RAW_INPUT_CHAR, action: 0u8, mods: 0u8, flags: 0u8, code: 66i32, native_code: 0i32, action_mask: ACTION_VALID_MASK,
+        })
+    })
+    provide { SimHost(s) } {
+        let out: [RawInputEvent; 5] = [raw_input_event_empty(); 5]
+        assert Input.raw_events(mut out) == 5u32
+        assert out[0u64].action_mask == (1u32 << ACTION_DROP)
+        assert out[1u64].action_mask == ACTION_VALID_MASK
+        assert out[2u64].action_mask == 0u32
+        assert out[3u64].action_mask == 0u32
+        assert out[4u64].action_mask == 0u32
+        let .Some(last) = Input.raw_event() else { assert false; return }
+        assert last.kind == RAW_INPUT_CHAR && last.action_mask == 0u32
+    }
+}

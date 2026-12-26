@@ -97,7 +97,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 | SDK v3 service | marrow.blood capability | What it unlocks |
 |---|---|---|
 | `marrow.Core` | Always granted | Tick/dt, version, logging, config reads, event context, background jobs (`has_jobs: true`), server-only `terrain_preview_config` (`terrain_preview: true`, `.Gen`) |
-| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), logical actions (`action_down`, `action_raw_down`, `action_just_pressed`), `view_angles`, `window_focused`, `screen_mouse_event`, pointer, scroll, typed chars |
+| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), logical actions (`action_down`, `action_raw_down`, `action_just_pressed`), raw `.Input` events (`raw_event`, `raw_events`, including `RawInputEvent.action_mask`), `view_angles`, `window_focused`, `screen_mouse_event`, pointer, scroll, typed chars |
 | `marrow.Assets` | `.Assets` | Read-only packaged asset slices, localization lookups, existence probes |
 | `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) paced, cancellable `marrow:bulk` transfers (`bulk_*`, `peer_has_channel`, `link_stats`, `bulk_policy`, `share_allowed`), and optional encrypted lossy `marrow:udp` datagrams with TCP fallback (`send_lossy_server`, `send_lossy_player`, `recv_lossy`, `lossy_transport`) |
 | `marrow.Admin` | `.Host` | Server commands (`exec_cmd`) and their results (`exec_cmd_req`, `exec_cmd_take`), weather, time, broadcast chat |

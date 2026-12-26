@@ -705,9 +705,11 @@ priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -
     wire.put_u32_le(mut tmp_c, 0u64, ev.c)
     let c_i32: i32 = wire.get_i32_le(tmp_c, 0u64)
     if ev.kind == wire.EV_KEY {
-        let act: u8 = if ev.b == 2i32 {
+        let act_code: u32 = wire.unpack_input_event_action(ev.b)
+        let act_mask: u32 = wire.unpack_input_event_action_mask(ev.b)
+        let act: u8 = if act_code == 2u32 {
             marrow.RAW_INPUT_ACTION_REPEAT
-        } else if ev.b == 1i32 {
+        } else if act_code == 1u32 {
             marrow.RAW_INPUT_ACTION_PRESS
         } else {
             marrow.RAW_INPUT_ACTION_RELEASE
@@ -719,9 +721,12 @@ priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -
             flags: 0u8
             code: ev.a
             native_code: c_i32
+            action_mask: act_mask
         })
     } else if ev.kind == wire.EV_MOUSE_BTN && ev.a >= 0i32 && ev.a < 32i32 {
-        let act: u8 = if ev.b != 0i32 { marrow.RAW_INPUT_ACTION_PRESS } else { marrow.RAW_INPUT_ACTION_RELEASE }
+        let act_code: u32 = wire.unpack_input_event_action(ev.b)
+        let act_mask: u32 = wire.unpack_input_event_action_mask(ev.b)
+        let act: u8 = if act_code != 0u32 { marrow.RAW_INPUT_ACTION_PRESS } else { marrow.RAW_INPUT_ACTION_RELEASE }
         let native_btn: i32 = if c_i32 > 0i32 {
             c_i32
         } else if ev.a == 0i32 {
@@ -740,6 +745,7 @@ priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -
             flags: 0u8
             code: ev.a
             native_code: native_btn
+            action_mask: act_mask
         })
     } else if ev.kind == wire.EV_CHAR && ev.a > 0i32 && ev.a <= 0x10FFFFi32 {
         .Some(marrow.RawInputEvent {
@@ -749,6 +755,7 @@ priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -
             flags: 0u8
             code: ev.a
             native_code: 0i32
+            action_mask: 0u32
         })
     } else if ev.kind == wire.EV_SCROLL {
         let dx_bits: i32 = if scroll_is_f32_bits {
@@ -772,6 +779,7 @@ priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -
             flags: 0u8
             code: dx_bits
             native_code: dy_bits
+            action_mask: 0u32
         })
     } else {
         .None

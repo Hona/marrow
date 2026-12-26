@@ -4582,9 +4582,10 @@ priv fn apply_client_event_ex(
     }
     if ev.kind == wire.EV_KEY && ev.a >= 0i32 && ev.a < 512i32 {
         let code: u32 = ev.a.to_u32()
-        let is_press: bool = ev.b == 1i32
-        let is_repeat: bool = ev.b == 2i32
-        let is_down: bool = ev.b != 0i32
+        let act_code: u32 = wire.unpack_input_event_action(ev.b)
+        let is_press: bool = act_code == 1u32
+        let is_repeat: bool = act_code == 2u32
+        let is_down: bool = act_code != 0u32
         if !is_down {
             core.keys_down = bitmap_set(mut core.keys_down, code, false)
             core.focused_captured_keys = bitmap_set(mut core.focused_captured_keys, code, false)
@@ -4636,9 +4637,10 @@ priv fn apply_client_event_ex(
         }
     } else if ev.kind == wire.EV_MOUSE_BTN && ev.a >= 0i32 && ev.a < 32i32 {
         let btn: u32 = ev.a.to_u32()
-        if btn == 0u32 && ev.b == 1i32 {
+        let act_code: u32 = wire.unpack_input_event_action(ev.b)
+        if btn == 0u32 && act_code == 1u32 {
             core.mouse_clicked = true
-        } else if btn == 1u32 && ev.b == 1i32 {
+        } else if btn == 1u32 && act_code == 1u32 {
             core.mouse_right_clicked = true
         }
     } else if ev.kind == wire.EV_SCROLL {

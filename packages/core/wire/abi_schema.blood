@@ -2017,7 +2017,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 5u8, "HOOK_WORLD_POST", "", "on_world_post", .Client, ABI_CAP_RENDER, .Wired, "Render hook fired after world rendering (before hand/HUD).")
     as_push_h(mut h, 6u8, "HOOK_HUD_2D", "", "on_hud_2d", .Client, ABI_CAP_HUD, .Wired, "Render hook fired after Minecraft 2D HUD pass.")
     as_push_h(mut h, 7u8, "HOOK_FRAME_END", "", "on_frame_end", .Client, ABI_CAP_RENDER, .Wired, "Render hook fired at the end of each client frame.")
-    as_push_h(mut h, 8u8, "HOOK_INPUT", "", "on_input", .Client, ABI_CAP_INPUT, .Wired, "Input hook fired when draining host events from client EventRing.")
+    as_push_h(mut h, 8u8, "HOOK_INPUT", "", "on_input", .Client, ABI_CAP_INPUT, .Wired, "Input hook fired when draining host events from client EventRing. Cancelling keeps the press from vanilla Minecraft, while Input.action_raw_down still sees the physical hold in-world with no screen open.")
     as_push_h(mut h, 9u8, "HOOK_RESIZE", "", "on_resize", .Client, ABI_CAP_RENDER, .Wired, "Window and framebuffer resize hook.")
     as_push_h(mut h, 10u8, "HOOK_CHUNK_GEN", "", "on_chunk_gen", .Server, ABI_CAP_GEN, .Wired, "World generation hook fired per chunk.")
     as_push_h(mut h, 11u8, "HOOK_PLAYER_JOIN", "", "on_player_join", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired when a player joins.")
@@ -2111,9 +2111,9 @@ priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
 
 priv fn as_build_events() -> Vec<AbiEventSpec> {
     let e: Vec<AbiEventSpec> = Vec.with_capacity<AbiEventSpec>(24u64)
-    as_push_e(mut e, 1u16, "EV_KEY", 12u16, .Client, "a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask.")
+    as_push_e(mut e, 1u16, "EV_KEY", 12u16, .Client, "a = key_code:i32, b = action in bits 0..1 (0 up, 1 down, 2 repeat) | bound ACTION_* mask in bits 2..31, c = scancode:u32, mods = key_mods_mask.")
     as_push_e(mut e, 2u16, "EV_CHAR", 12u16, .Client, "a = codepoint:u32 (UTF-32 Unicode scalar), b = 0, c = 0, mods = key_mods_mask.")
-    as_push_e(mut e, 3u16, "EV_MOUSE_BTN", 12u16, .Client, "a = button:i32, b = action:i32 (0 up, 1 down), c = 0, mods = key_mods_mask.")
+    as_push_e(mut e, 3u16, "EV_MOUSE_BTN", 12u16, .Client, "a = button:i32, b = action in bits 0..1 (0 up, 1 down) | bound ACTION_* mask in bits 2..31, c = native_button:u32, mods = key_mods_mask.")
     as_push_e(mut e, 4u16, "EV_SCROLL", 12u16, .Client, "a = dx_f32 bits:u32, b = dy_f32 bits:u32, c = 0, mods = key_mods_mask.")
     as_push_e(mut e, 5u16, "EV_BLOCK_BREAK", 12u16, .Server, "Block break event (a..b = pos64, c = block_state_id).")
     as_push_e(mut e, 6u16, "EV_BLOCK_PLACE", 12u16, .Server, "Block placement event (a..b = pos64, c = block_state_id).")

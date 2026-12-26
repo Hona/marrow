@@ -1,18 +1,28 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HudPhaseCodec;
+import com.marrow.hostcore.InputDpiNormalizer;
 import com.marrow.hostcore.LodBridgeCodec;
 import com.marrow.hostcore.LodBridgeCodec.CameraExtSpec;
 import com.marrow.hostcore.LodBridgeCodec.CameraStateSnapshot;
 import com.marrow.hostcore.LodBridgeCodec.DetachedCameraSpec;
+import com.mojang.blaze3d.platform.InputConstants;
 import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Options;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.renderer.state.LightmapRenderState;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.level.material.FogType;
@@ -229,10 +239,263 @@ public final class Mc264PillarKFcTest {
             "i981: Mc264Adapter exposes expected window-focus methods");
     }
 
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
+
+    private static void testIssue1040LiveKeyMappings() throws Exception {
+        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Object unsafe = theUnsafe.get(null);
+        Options opts = (Options) unsafeCls.getMethod("allocateInstance", Class.class).invoke(unsafe, Options.class);
+
+        // Populate all 21 canonical ACTION_* mappings (0..20) with distinct defaults.
+        KeyMapping keyUp = new KeyMapping("key.marrow.t1040.up", InputConstants.KEY_W, null);
+        KeyMapping keyDown = new KeyMapping("key.marrow.t1040.down", 22, null);
+        KeyMapping keyLeft = new KeyMapping("key.marrow.t1040.left", 4, null); // SDL scancode 4 == KEY_A
+        KeyMapping keyRight = new KeyMapping("key.marrow.t1040.right", 7, null);
+        KeyMapping keyJump = new KeyMapping("key.marrow.t1040.jump", InputConstants.KEY_SPACE, null);
+        KeyMapping keyShift = new KeyMapping("key.marrow.t1040.shift", 225, null);
+        KeyMapping keySprint = new KeyMapping("key.marrow.t1040.sprint", 224, null);
+        KeyMapping keyAttack = new KeyMapping("key.marrow.t1040.attack",
+            InputConstants.Type.MOUSE, InputConstants.MOUSE_BUTTON_LEFT, null);
+        KeyMapping keyUse = new KeyMapping("key.marrow.t1040.use",
+            InputConstants.Type.MOUSE, InputConstants.MOUSE_BUTTON_RIGHT, null);
+        KeyMapping[] hotbar = new KeyMapping[9];
+        for (int i = 0; i < 9; i++) {
+            hotbar[i] = new KeyMapping("key.marrow.t1040.hotbar." + (i + 1), 30 + i, null);
+        }
+        KeyMapping keyDrop = new KeyMapping("key.marrow.t1040.drop", 20, null);
+        KeyMapping keySwap = new KeyMapping("key.marrow.t1040.swap", 9, null);
+        KeyMapping keyInv = new KeyMapping("key.marrow.t1040.inv", 8, null);
+
+        setField(opts, "keyUp", keyUp);
+        setField(opts, "keyDown", keyDown);
+        setField(opts, "keyLeft", keyLeft);
+        setField(opts, "keyRight", keyRight);
+        setField(opts, "keyJump", keyJump);
+        setField(opts, "keyShift", keyShift);
+        setField(opts, "keySprint", keySprint);
+        setField(opts, "keyAttack", keyAttack);
+        setField(opts, "keyUse", keyUse);
+        setField(opts, "keyHotbarSlots", hotbar);
+        setField(opts, "keyDrop", keyDrop);
+        setField(opts, "keySwapOffhand", keySwap);
+        setField(opts, "keyInventory", keyInv);
+
+        // Default mouse buttons (SDL3: 1 left, 2 middle, 3 right).
+        check(Mc264Adapter.actionMaskForMouse(opts, new MouseButtonInfo(InputConstants.MOUSE_BUTTON_LEFT, 0)) == (1 << 7),
+            "i1040: left click matches ACTION_ATTACK");
+        check(Mc264Adapter.actionMaskForMouse(opts, new MouseButtonInfo(InputConstants.MOUSE_BUTTON_RIGHT, 0)) == (1 << 8),
+            "i1040: right click (SDL 3) matches ACTION_USE");
+        check(Mc264Adapter.actionMaskForMouse(opts, new MouseButtonInfo(InputConstants.MOUSE_BUTTON_MIDDLE, 0)) == 0,
+            "i1040: middle click (SDL 2) unbound");
+        // Null event guards with non-null Options.
+        check(Mc264Adapter.actionMaskForKey(opts, null) == 0, "i1040: null KeyEvent -> 0");
+        check(Mc264Adapter.actionMaskForMouse(opts, null) == 0, "i1040: null MouseButtonInfo -> 0");
+
+        // All 9 hotbar slots map to bits 9..17; forward=0, inventory=20.
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(InputConstants.KEY_W, 0, 0, false)) == (1 << 0),
+            "i1040: KEY_W matches ACTION_FORWARD");
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(8, 0, 0, false)) == (1 << 20),
+            "i1040: E matches ACTION_INVENTORY");
+        for (int i = 0; i < 9; i++) {
+            check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(30 + i, 0, 0, false)) == (1 << (9 + i)),
+                "i1040: hotbar slot " + (i + 1));
+        }
+
+        // Rebind ACTION_ATTACK to R (SDL scancode 21).
+        keyAttack.setKey(InputConstants.Type.KEYBOARD.getOrCreate(InputConstants.KEY_R));
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(InputConstants.KEY_R, 114, 0, false)) == (1 << 7),
+            "i1040: rebound R matches ACTION_ATTACK");
+        check(Mc264Adapter.actionMaskForMouse(opts, new MouseButtonInfo(InputConstants.MOUSE_BUTTON_LEFT, 0)) == 0,
+            "i1040: left click no longer matches ACTION_ATTACK after rebind");
+
+        // Multiple actions bound to the same key OR together.
+        keyUse.setKey(InputConstants.Type.KEYBOARD.getOrCreate(InputConstants.KEY_R));
+        keyInv.setKey(InputConstants.Type.KEYBOARD.getOrCreate(InputConstants.KEY_R));
+        int wantMulti = (1 << 7) | (1 << 8) | (1 << 20);
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(InputConstants.KEY_R, 114, 0, true)) == wantMulti,
+            "i1040: multiple actions on R OR together");
+
+        // Unmapped SDL3 scancode (sdlKey(257) == -1) still matches via KeyEvent.key().
+        check(InputDpiNormalizer.sdlKey(257) == -1, "i1040: scancode 257 is unmapped in GLFW");
+        keyDrop.setKey(InputConstants.Type.KEYBOARD.getOrCreate(257));
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(257, 0, 0, false)) == (1 << 18),
+            "i1040: unmapped SDL3 scancode 257 matches ACTION_DROP");
+
+        // Unbound mapping (InputConstants.UNKNOWN = KEYBOARD 0) never matches scancode 0.
+        keySwap.setKey(InputConstants.UNKNOWN);
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(0, 0, 0, false)) == 0,
+            "i1040: unbound mapping does not match scancode 0");
+
+        // Extra mouse buttons (4 and 32), multi-bind on mouse, and no cross-match with KEYBOARD 4 (KEY_A).
+        keyAttack.setKey(InputConstants.Type.MOUSE.getOrCreate(4));
+        keySwap.setKey(InputConstants.Type.MOUSE.getOrCreate(4));
+        keyDrop.setKey(InputConstants.Type.MOUSE.getOrCreate(32));
+        check(Mc264Adapter.actionMaskForMouse(opts, new MouseButtonInfo(4, 0)) == ((1 << 7) | (1 << 19)),
+            "i1040: mouse 4 ORs ACTION_ATTACK and ACTION_SWAP_HANDS without matching KEY_A");
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(4, 0, 0, false)) == (1 << 2),
+            "i1040: KEY_A (scancode 4) matches only ACTION_LEFT, not mouse 4");
+        check(Mc264Adapter.actionMaskForMouse(opts, new MouseButtonInfo(32, 0)) == (1 << 18),
+            "i1040: mouse 32 matches ACTION_DROP");
+
+        // All 21 actions bound to the same key yield ACTION_VALID_MASK.
+        InputConstants.Key shared = InputConstants.Type.KEYBOARD.getOrCreate(InputConstants.KEY_SPACE);
+        for (KeyMapping km : new KeyMapping[] {
+            keyUp, keyDown, keyLeft, keyRight, keyJump, keyShift, keySprint,
+            keyAttack, keyUse, keyDrop, keySwap, keyInv
+        }) {
+            km.setKey(shared);
+        }
+        for (KeyMapping km : hotbar) {
+            km.setKey(shared);
+        }
+        check(Mc264Adapter.actionMaskForKey(opts, new KeyEvent(InputConstants.KEY_SPACE, 0, 0, false))
+                == HostAbi.ACTION_VALID_MASK,
+            "i1040: all 21 actions bound to one key equal ACTION_VALID_MASK");
+    }
+
+    private static void testIssue1040RawInputActionMask() throws Exception {
+        // Pure null-safety checks (no InputConstants.<clinit> / LogUtils needed).
+        check(Mc264Adapter.actionMaskForKey(null, null) == 0, "i1040: null opts/key -> 0");
+        check(Mc264Adapter.actionMaskForKey(null, new KeyEvent(21, 114, 0, false)) == 0, "i1040: null opts key -> 0");
+        check(Mc264Adapter.actionMaskForMouse(null, null) == 0, "i1040: null opts/mouse -> 0");
+        check(Mc264Adapter.actionMaskForMouse(null, new MouseButtonInfo(1, 0)) == 0, "i1040: null opts mouse -> 0");
+
+        // Bytecode contract on Mc264Adapter (always runs on compile-only CI classpath).
+        byte[] bytes;
+        try (InputStream in = Mc264Adapter.class.getResourceAsStream("Mc264Adapter.class")) {
+            check(in != null, "i1040: Mc264Adapter.class readable");
+            bytes = in.readAllBytes();
+        }
+        ClassModel cm = ClassFile.of().parse(bytes);
+        boolean sawKeyHelper = false;
+        boolean sawMouseHelper = false;
+        boolean sawOnKey = false;
+        boolean sawOnMouse = false;
+        boolean sawOnChar = false;
+        boolean sawOnScroll = false;
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            String mn = mm.methodName().stringValue();
+            if ("actionMaskForKey".equals(mn)) {
+                sawKeyHelper = true;
+                boolean callsMatches = false;
+                boolean usesReflect = false;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        if (owner.startsWith("java/lang/reflect/")) usesReflect = true;
+                        if ("net/minecraft/client/KeyMapping".equals(owner)
+                            && "matches".equals(inv.name().stringValue())
+                            && "(Lnet/minecraft/client/input/KeyEvent;)Z".equals(inv.typeSymbol().descriptorString())) {
+                            callsMatches = true;
+                        }
+                    }
+                }
+                check(callsMatches && !usesReflect, "i1040: actionMaskForKey uses KeyMapping.matches(KeyEvent) without reflection");
+            } else if ("actionMaskForMouse".equals(mn)) {
+                sawMouseHelper = true;
+                boolean callsMatchesMouse = false;
+                boolean usesReflect = false;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        if (owner.startsWith("java/lang/reflect/")) usesReflect = true;
+                        if ("net/minecraft/client/KeyMapping".equals(owner)
+                            && "matchesMouse".equals(inv.name().stringValue())
+                            && "(Lnet/minecraft/client/input/MouseButtonEvent;)Z".equals(inv.typeSymbol().descriptorString())) {
+                            callsMatchesMouse = true;
+                        }
+                    }
+                }
+                check(callsMatchesMouse && !usesReflect, "i1040: actionMaskForMouse uses KeyMapping.matchesMouse without reflection");
+            } else if ("onKeyPress".equals(mn)) {
+                sawOnKey = true;
+                int idxMask = -1;
+                int idxPack = -1;
+                int idxDispatch = -1;
+                int pos = 0;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String n = inv.name().stringValue();
+                        if ("actionMaskForKey".equals(n) && idxMask < 0) idxMask = pos;
+                        if ("packInputEventAction".equals(n) && idxPack < 0) idxPack = pos;
+                        if ("dispatchInput".equals(n) && idxDispatch < 0) idxDispatch = pos;
+                        pos++;
+                    }
+                }
+                check(idxMask >= 0 && idxPack > idxMask && idxDispatch > idxPack,
+                    "i1040: onKeyPress computes and packs actionMask before dispatchInput");
+            } else if ("onMouseButton".equals(mn)) {
+                sawOnMouse = true;
+                int idxMask = -1;
+                int idxPack = -1;
+                int idxDispatch = -1;
+                int lastPhysPut = -1;
+                int pos = 0;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof FieldInstruction fi
+                        && fi.opcode() == Opcode.PUTFIELD
+                        && "physicalMouseButtons".equals(fi.name().stringValue())) {
+                        lastPhysPut = pos;
+                        pos++;
+                    } else if (el instanceof InvokeInstruction inv) {
+                        String n = inv.name().stringValue();
+                        if ("actionMaskForMouse".equals(n) && idxMask < 0) idxMask = pos;
+                        if ("packInputEventAction".equals(n) && idxPack < 0) idxPack = pos;
+                        if ("dispatchInput".equals(n) && idxDispatch < 0) idxDispatch = pos;
+                        pos++;
+                    }
+                }
+                check(idxMask >= 0 && idxPack > idxMask && idxDispatch > idxPack,
+                    "i1040: onMouseButton computes and packs actionMask before dispatchInput");
+                check(lastPhysPut >= 0 && lastPhysPut < idxDispatch,
+                    "i1040: onMouseButton updates physicalMouseButtons before dispatchInput and keeps it on cancel");
+            } else if ("onCharTyped".equals(mn) || "onMouseScroll".equals(mn)) {
+                if ("onCharTyped".equals(mn)) sawOnChar = true;
+                else sawOnScroll = true;
+                boolean callsMask = false;
+                for (CodeElement el : mm.code().get()) {
+                    if (el instanceof InvokeInstruction inv) {
+                        String n = inv.name().stringValue();
+                        if ("actionMaskForKey".equals(n) || "actionMaskForMouse".equals(n)
+                            || "packInputEventAction".equals(n)) {
+                            callsMask = true;
+                        }
+                    }
+                }
+                check(!callsMask, "i1040: " + mn + " does not attach an actionMask");
+            }
+        }
+        check(sawKeyHelper && sawMouseHelper && sawOnKey && sawOnMouse && sawOnChar && sawOnScroll,
+            "i1040: Mc264Adapter exposes expected action-mask and input methods");
+
+        ClassLoader cl = Mc264PillarKFcTest.class.getClassLoader();
+        boolean hasRuntimeDeps = cl.getResource("org/slf4j/LoggerFactory.class") != null
+            && cl.getResource("com/mojang/logging/LogUtils.class") != null
+            && cl.getResource("org/apache/logging/log4j/LogManager.class") != null
+            && cl.getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null
+            && cl.getResource("com/mojang/authlib/GameProfile.class") != null
+            && cl.getResource("io/netty/handler/codec/DecoderException.class") != null;
+        if (hasRuntimeDeps) {
+            testIssue1040LiveKeyMappings();
+        } else {
+            System.out.println("[Mc264PillarKFcTest] SKIP i1040 live KeyMapping checks (runtime logging/commons-lang3/authlib/netty-codec not on compile-only CP)");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testCodecs();
         testControllerStateAndReset();
         testIssue981WindowFocusResolution();
+        testIssue1040RawInputActionMask();
         System.out.println("[Mc264PillarKFcTest] PASS (" + checks + " checks)");
     }
 }
