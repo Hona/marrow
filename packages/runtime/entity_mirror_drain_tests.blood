@@ -728,3 +728,111 @@ test "issue_1058_live_mirror_entity_flag_jumping_round_trip" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_1051_warm_flags(bh: u64, eid: u64, expected: u32) -> bool needs { sys.SysC } {
+    provide { RuntimeWorldRead(bh) } {
+        let .Some(info) = marrow.WorldRead.entity_get(ai.EntityId { bits: eid }) else {
+            return false
+        }
+        info.flags == expected
+    }
+}
+
+test "issue_1051_entity_visibility_flags_client_only" {
+    provide { sys.SysC, RtC } {
+        let em_cap: u64 = 4096u64
+        let em_len: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc_addr: u64 = lt_alloc_ring(2048u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        assert em_addr != 0u64 && sc_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(em_addr, em_cap)
+
+        let p_eid: u64 = (1u64 << 32u64) | 19u64
+        let base_flags: u32 = marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_INVISIBLE | marrow.ENTITY_FLAG_JUMPING
+        let client_flags: u32 = base_flags | marrow.ENTITY_FLAG_INVISIBLE_TO_LOCAL | marrow.ENTITY_FLAG_NAME_TAG_HIDDEN
+
+        let batch: [u8; 152] = [0u8; 152]
+        let fl: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, fl, 0u16, 1u32, 1u32)
+        let ent: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(p_eid, 0x1111u64, 0i32, 3.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32)
+        ent.flags = client_flags
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 16u64, ent)
+        assert dual_ring_push(em_addr, batch)
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = false
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc_addr
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _drop: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // Cold drain + warm zero-alloc read on a client hook exposes both bits.
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(info) = marrow.WorldRead.entity_get(ai.EntityId { bits: p_eid }) else { assert false; return }
+            assert info.flags == client_flags
+        }
+        assert emdr_1051_warm_flags(bh, p_eid, client_flags)
+
+        // OP_WR_ENTITY_GET vtable dispatch preserves both bits for a WorldRead-only client mod.
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, p_eid)
+        sys.SysC.msys_mem_write(in_addr, req)
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_ENTITY_GET, in_addr, 8u32, out_addr, 125u32, 0u64, bh) == 125i32
+        let resp: [u8; 125] = [0u8; 125]
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 1u8
+        let .Some(dec_cli) = marrow.decode_entity_info(resp[1u64..125u64]) else { assert false; return }
+        assert dec_cli.flags == client_flags
+
+        // Server hook on an integrated host masks both client-only bits to 0 (keeping JUMPING).
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move bs)
+        assert emdr_1051_warm_flags(bh, p_eid, base_flags)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_ENTITY_GET, in_addr, 8u32, out_addr, 125u32, 0u64, bh) == 125i32
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        let .Some(dec_srv) = marrow.decode_entity_info(resp[1u64..125u64]) else { assert false; return }
+        assert dec_srv.flags == base_flags
+
+        // Dedicated server (HOST_FLAG_SERVER) masks both bits even when is_server_hook is false.
+        let bd: HostBridge = rt_slot_take<HostBridge>(bh)
+        bd.is_server_hook = false
+        bd.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_put<HostBridge>(bh, move bd)
+        assert emdr_1051_warm_flags(bh, p_eid, base_flags)
+
+        // Missing host SVC_BIT_UI also masks both bits.
+        let bu: HostBridge = rt_slot_take<HostBridge>(bh)
+        bu.host_flags = 0u32
+        bu.sim.host_caps_mask = bu.sim.host_caps_mask & (~abi_vtable.SVC_BIT_UI)
+        rt_slot_put<HostBridge>(bh, move bu)
+        assert emdr_1051_warm_flags(bh, p_eid, base_flags)
+
+        // Offline HostBridge masks both bits in server hooks while keeping them in client hooks.
+        let bo: HostBridge = HostBridge.new()
+        let raw_e: ai.EntityId = ai.EntityWorld.spawn(mut bo.sim.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f32, 1.8f32, 20.0f32)
+        bo.sim.entities.flags[ai.EntityId.index(raw_e).to_u64()] = marrow.ENTITY_FLAG_INVISIBLE | marrow.ENTITY_FLAG_INVISIBLE_TO_LOCAL | marrow.ENTITY_FLAG_NAME_TAG_HIDDEN
+        let boh: u64 = rt_slot_new<HostBridge>(move bo)
+        defer {
+            let _drop_o: bool = rt_slot_try_drop<HostBridge>(boh)
+        }
+        assert emdr_1051_warm_flags(boh, raw_e.bits, marrow.ENTITY_FLAG_INVISIBLE | marrow.ENTITY_FLAG_INVISIBLE_TO_LOCAL | marrow.ENTITY_FLAG_NAME_TAG_HIDDEN)
+        let bos: HostBridge = rt_slot_take<HostBridge>(boh)
+        bos.is_server_hook = true
+        rt_slot_put<HostBridge>(boh, move bos)
+        assert emdr_1051_warm_flags(boh, raw_e.bits, marrow.ENTITY_FLAG_INVISIBLE)
+    }
+}

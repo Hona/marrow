@@ -1517,8 +1517,9 @@ pub shareable service Ui {
     /// outside it. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn hud_phase_context() -> Option<HudPhaseContext>
     /// Returns the latest vanilla `Hud` bar anchors, `Hud.getGuiTicks()`, `displayHealth`,
-    /// `vehicle_max_hearts`, main arm, attack indicator, and visibility flags, or `.None`
-    /// before a client HUD frame is published or after disconnect. Denied on `.Server` hooks.
+    /// `vehicle_max_hearts`, main arm, attack indicator, and `HUD_BAR_FLAG_*` visibility flags
+    /// (including `HUD_BAR_FLAG_BELOW_NAME`), or `.None` before a client HUD frame is published or
+    /// after disconnect. Denied on `.Server` hooks.
     fn hud_bars() -> Option<HudBarsInfo>
     /// Sets this mod slot's vanilla HUD suppression bitmask (`HUD_SUPPRESS_*`), OR-combined
     /// across all active non-quarantined mods and cleared automatically on quarantine, disable,
@@ -3201,7 +3202,9 @@ pub shareable service WorldRead {
     /// or `WorldWrite.drop_item`. On the server or integrated host that spawned it, a transient
     /// `spawn_entity` or `drop_item` handle returns `.None` during the brief same-tick window before
     /// the host drains the spawn command, then resolves to the mirrored entity until it is removed
-    /// or the world resets.
+    /// or the world resets. In client hooks, `EntityInfo.flags` also carries
+    /// `ENTITY_FLAG_INVISIBLE_TO_LOCAL` and `ENTITY_FLAG_NAME_TAG_HIDDEN` (both `0` in server hooks
+    /// and on dedicated servers).
     fn entity_get(entity: ai.EntityId) -> Option<EntityInfo>
     /// Returns how the `WorldWrite.act` deeds of `player_id` went and what the sky above is like (see
     /// `Senses`), or `.None` when absent or not yet known. Pass `LOCAL_PLAYER_ID` (`0`) for the
@@ -4721,6 +4724,29 @@ pub const ENTITY_FLAG_PLAYER: u32 = 1u32 << 21u32
 /// do not set `LivingEntity.jumping`. Vanilla does not sync `jumping` to clients for remote
 /// entities, so on a client only the local player sets it.
 pub const ENTITY_FLAG_JUMPING: u32 = 1u32 << 22u32
+/// `EntityInfo.flags` bit 23: client-only; `Entity.isInvisibleTo(localPlayer)` is true.
+///
+/// Unlike `ENTITY_FLAG_INVISIBLE`, this stays `0` when the local player is in spectator mode or
+/// shares a team with `seeFriendlyInvisibles` enabled. Always `0` in server hooks, on dedicated
+/// servers, and for entities outside the local player's dimension.
+pub const ENTITY_FLAG_INVISIBLE_TO_LOCAL: u32 = 1u32 << 23u32
+/// `EntityInfo.flags` bit 24: client-only; vanilla Minecraft `26.4.1` does not display a name tag
+/// for this entity (`EntityRenderer.shouldShowName` and `extractNameTags`).
+///
+/// For `LivingEntity` (except `ArmorStand` and `EnderDragon`), checks `isDiscrete()` at squared
+/// camera distance `>= 1024` (`32` blocks; sneaking closer still draws the tag without
+/// see-through, so read `ENTITY_FLAG_SNEAKING` separately), `!isInvisibleTo(localPlayer)`, and for
+/// other entities on a team, `Team.Visibility` (`ALWAYS`, `NEVER`, `HIDE_FOR_OTHER_TEAMS`,
+/// `HIDE_FOR_OWN_TEAM`, matching vanilla's early return before F1, camera-entity, and vehicle
+/// checks). Otherwise checks `!Hud.isHidden()`, not the camera entity, visible to the local player,
+/// and `!isVehicle()`. `Avatar` and `Mob` also require `shouldShowName()` (always true for
+/// `Player`) or a custom name under the crosshair. `ArmorStand` checks `isCustomNameVisible()`.
+/// `ItemFrame` checks `!Hud.isHidden()`, crosshair, and a custom-named item. Other entities
+/// (including `EnderDragon`) check `shouldShowName()` or a custom name under the crosshair. All
+/// entities also require camera distance strictly less than `Attributes.NAME_TAG_DISTANCE` (default
+/// `64`, or `64` for non-living entities and `EnderDragon`). Always `0` in server hooks, on
+/// dedicated servers, and for entities outside the local player's dimension.
+pub const ENTITY_FLAG_NAME_TAG_HIDDEN: u32 = 1u32 << 24u32
 
 /// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand
 /// or item entity dropped stack (`0`).

@@ -40,6 +40,7 @@ import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
+import net.minecraft.world.entity.Avatar;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
 import net.minecraft.world.entity.LivingEntity;
@@ -56,6 +57,8 @@ import net.minecraft.world.entity.animal.bee.Bee;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.entity.animal.feline.Cat;
 import net.minecraft.world.entity.animal.wolf.Wolf;
+import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Input;
@@ -72,6 +75,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.Team;
 
 /**
  * Common (dedicated-server-safe) Minecraft {@code 26.4.1} bridge for {@code HOOK_LIVING_DEATH},
@@ -105,6 +109,37 @@ public final class Mc264EntityInspect {
     public static final int ENTITY_FLAG_PLAYER = 1 << 21;
     /** {@code MEM1} {@code EntityInfo.flags} bit 22: {@link LivingEntity#isJumping()} (or held {@link ServerPlayer} jump input). */
     public static final int ENTITY_FLAG_JUMPING = 1 << 22;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 23: client-only {@link Entity#isInvisibleTo(Player)} for the local player. */
+    public static final int ENTITY_FLAG_INVISIBLE_TO_LOCAL = 1 << 23;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 24: client-only; vanilla does not display a name tag for this entity. */
+    public static final int ENTITY_FLAG_NAME_TAG_HIDDEN = 1 << 24;
+
+    private static final double DEFAULT_NAME_TAG_DISTANCE = 64.0;
+    private static final double DISCRETE_NAME_TAG_DIST_SQ = 32.0 * 32.0;
+
+    /**
+     * Immutable, primitive-only snapshot of the local client viewer state used to evaluate
+     * {@link #ENTITY_FLAG_INVISIBLE_TO_LOCAL} and {@link #ENTITY_FLAG_NAME_TAG_HIDDEN} without
+     * referencing client-only classes or sharing entity instances across threads.
+     */
+    record LocalViewSnapshot(
+        boolean active,
+        int playerId,
+        boolean hasCameraEntity,
+        int cameraEntityId,
+        boolean hasCrosshairEntity,
+        int crosshairEntityId,
+        int dim,
+        boolean hudHidden,
+        boolean hasCameraPos,
+        double camX,
+        double camY,
+        double camZ
+    ) {
+        static final LocalViewSnapshot NONE = new LocalViewSnapshot(
+            false, 0, false, 0, false, 0, 0, false, false, 0.0, 0.0, 0.0
+        );
+    }
 
     private final HostCoreRuntime runtime;
     private final byte[] deathScratch = new byte[ServerEventCodec.LIVING_DEATH_EVENT_BYTES];
@@ -196,6 +231,128 @@ public final class Mc264EntityInspect {
             f |= ENTITY_FLAG_PLAYER;
         }
         return f;
+    }
+
+    /**
+     * Computes client-only {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 23..24} for {@code e}
+     * relative to {@code viewer} and {@code view}. Returns {@code 0} when {@code viewer} or
+     * {@code view} is absent/inactive or when {@code e} is in a different {@code Level}.
+     *
+     * <p>Uses only common {@code net.minecraft.world.*} types so dedicated servers never load
+     * client-only classes, and so an integrated server can evaluate against its own
+     * {@link ServerPlayer} using a primitive {@link LocalViewSnapshot} (the runtime masks these
+     * bits back to {@code 0} in server hooks and on dedicated servers).
+     */
+    static int clientVisibilityFlags(Entity e, Player viewer, LocalViewSnapshot view) {
+        if (e == null || viewer == null || view == null || !view.active()
+            || e.level() == null || e.level() != viewer.level()) {
+            return 0;
+        }
+        boolean invisibleToLocal = e.isInvisibleTo(viewer);
+        int f = invisibleToLocal ? ENTITY_FLAG_INVISIBLE_TO_LOCAL : 0;
+        double dx;
+        double dy;
+        double dz;
+        if (view.hasCameraPos()) {
+            dx = view.camX() - e.getX();
+            dy = view.camY() - e.getY();
+            dz = view.camZ() - e.getZ();
+        } else {
+            dx = viewer.getX() - e.getX();
+            dy = viewer.getEyeY() - e.getY();
+            dz = viewer.getZ() - e.getZ();
+        }
+        double distSq = dx * dx + dy * dy + dz * dz;
+        int eid = e.getId();
+        boolean isCameraEntity = view.hasCameraEntity() && eid == view.cameraEntityId();
+        boolean isCrosshairEntity = view.hasCrosshairEntity() && eid == view.crosshairEntityId();
+        if (!shouldShowNameTag(
+            e, viewer, !invisibleToLocal, distSq, view.hudHidden(), isCameraEntity, isCrosshairEntity
+        )) {
+            f |= ENTITY_FLAG_NAME_TAG_HIDDEN;
+        }
+        return f;
+    }
+
+    /**
+     * Mirrors vanilla Minecraft {@code 26.4.1} {@code EntityRenderer.shouldShowName} overrides and
+     * the {@code nameTag} distance gate in {@code EntityRenderer.extractNameTags} /
+     * {@code LivingEntityRenderer.extractNameTags}.
+     */
+    static boolean shouldShowNameTag(
+        Entity e,
+        Player viewer,
+        boolean visibleToViewer,
+        double distSq,
+        boolean hudHidden,
+        boolean isCameraEntity,
+        boolean isCrosshairEntity
+    ) {
+        boolean show;
+        boolean usesLivingRenderer = e instanceof LivingEntity && !(e instanceof EnderDragon);
+        if (e instanceof ArmorStand stand) {
+            // ArmorStandRenderer.shouldShowName
+            show = stand.isCustomNameVisible();
+        } else if (usesLivingRenderer) {
+            LivingEntity le = (LivingEntity) e;
+            // LivingEntityRenderer.shouldShowName
+            show = livingShouldShowName(le, viewer, visibleToViewer, distSq, hudHidden, isCameraEntity);
+            if (show && (le instanceof Avatar || le instanceof Mob)) {
+                // AvatarRenderer.shouldShowName / MobRenderer.shouldShowName
+                // (Player.shouldShowName() returns true; Mannequin and Mob check isCustomNameVisible().)
+                show = le.shouldShowName() || (le.hasCustomName() && isCrosshairEntity);
+            }
+        } else if (e instanceof ItemFrame frame) {
+            // ItemFrameRenderer.shouldShowName
+            show = !hudHidden && isCrosshairEntity && frame.getItem().getCustomName() != null;
+        } else {
+            // EntityRenderer.shouldShowName (also used by EnderDragonRenderer)
+            show = e.shouldShowName() || (e.hasCustomName() && isCrosshairEntity);
+        }
+        if (!show) {
+            return false;
+        }
+        double maxDist = DEFAULT_NAME_TAG_DISTANCE;
+        if (usesLivingRenderer) {
+            LivingEntity le = (LivingEntity) e;
+            if (le.getAttributes() != null) {
+                AttributeInstance inst = le.getAttribute(Attributes.NAME_TAG_DISTANCE);
+                if (inst != null) {
+                    maxDist = inst.getValue();
+                }
+            }
+        }
+        return maxDist > 0.0 && distSq < maxDist * maxDist;
+    }
+
+    private static boolean livingShouldShowName(
+        LivingEntity le,
+        Player viewer,
+        boolean visibleToViewer,
+        double distSq,
+        boolean hudHidden,
+        boolean isCameraEntity
+    ) {
+        if (le.isDiscrete() && !(distSq < DISCRETE_NAME_TAG_DIST_SQ)) {
+            return false;
+        }
+        if (le != viewer) {
+            Team team = le.getTeam();
+            Team viewerTeam = viewer.getTeam();
+            if (team != null) {
+                return switch (team.getNameTagVisibility()) {
+                    case ALWAYS -> visibleToViewer;
+                    case NEVER -> false;
+                    case HIDE_FOR_OTHER_TEAMS -> viewerTeam == null
+                        ? visibleToViewer
+                        : team.isAlliedTo(viewerTeam) && (team.canSeeFriendlyInvisibles() || visibleToViewer);
+                    case HIDE_FOR_OWN_TEAM -> viewerTeam == null
+                        ? visibleToViewer
+                        : !team.isAlliedTo(viewerTeam) && visibleToViewer;
+                };
+            }
+        }
+        return !hudHidden && !isCameraEntity && visibleToViewer && !le.isVehicle();
     }
 
     /** Computes additive {@code COMBAT_FLAG_*} bits {@code 3..7} from {@code source}'s damage-type tags. */

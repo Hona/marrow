@@ -111,7 +111,8 @@ public final class HudPhaseCodec {
     public static final int BAR_FLAG_SPECTATOR = 1 << 11;
     public static final int BAR_FLAG_REDUCED_DEBUG = 1 << 12;
     public static final int BAR_FLAG_PAUSED = 1 << 13;
-    public static final int BAR_FLAG_MASK = (1 << 14) - 1;
+    public static final int BAR_FLAG_BELOW_NAME = 1 << 14;
+    public static final int BAR_FLAG_MASK = (1 << 15) - 1;
 
     public static final int MAIN_ARM_LEFT = 0;
     public static final int MAIN_ARM_RIGHT = 1;

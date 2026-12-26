@@ -14160,6 +14160,23 @@ pub fn sim_set_paused(s: std.sync.Shared<std.sync.Mutex<SimState>>, paused: bool
     })
 }
 
+/// Sets or clears the simulated `DisplaySlot.BELOW_NAME` scoreboard objective flag
+/// (`HUD_BAR_FLAG_BELOW_NAME`) on `Ui.hud_bars()` in `SimHost` when a `HudBarsInfo` snapshot is
+/// present.
+pub fn sim_set_below_name(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.hud_bars is .Some(b) {
+            let nb: HudBarsInfo = b
+            if active {
+                nb.flags = nb.flags | HUD_BAR_FLAG_BELOW_NAME
+            } else {
+                nb.flags = nb.flags & (~HUD_BAR_FLAG_BELOW_NAME)
+            }
+            st.hud_bars = .Some(nb)
+        }
+    })
+}
+
 /// Sets the simulated `Options.particles()` value (`PARTICLE_STATUS_ALL..=PARTICLE_STATUS_MINIMAL`) on `SimHost`.
 pub fn sim_set_client_opt_particles(s: std.sync.Shared<std.sync.Mutex<SimState>>, status: i32) {
     let clamped: i32 = if status < PARTICLE_STATUS_ALL {

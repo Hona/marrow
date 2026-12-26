@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.UUID;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.AttackIndicatorStatus;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.Font;
@@ -33,6 +34,7 @@ import net.minecraft.client.gui.contextualbar.ExperienceBar;
 import net.minecraft.client.gui.components.PlayerFaceExtractor;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.state.gui.BlitRenderState;
 import net.minecraft.client.renderer.state.gui.GuiItemRenderState;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
@@ -63,6 +65,9 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.DisplaySlot;
+import net.minecraft.world.scores.Scoreboard;
 import org.joml.Matrix3x2f;
 import org.joml.Matrix3x2fStack;
 
@@ -1015,6 +1020,61 @@ public final class Mc264HudPhases {
         return Math.min(30, Math.max(0, hearts));
     }
 
+    /** Returns {@code true} when {@code scoreboard} has an active {@link DisplaySlot#BELOW_NAME} objective. */
+    static boolean hasBelowNameObjective(Scoreboard scoreboard) {
+        return scoreboard != null && scoreboard.getDisplayObjective(DisplaySlot.BELOW_NAME) != null;
+    }
+
+    /**
+     * Captures the local client's primitive-only viewer snapshot for {@code MEM1} client-only
+     * entity visibility flags ({@link Mc264EntityInspect#clientVisibilityFlags}).
+     */
+    static Mc264EntityInspect.LocalViewSnapshot captureLocalView(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return Mc264EntityInspect.LocalViewSnapshot.NONE;
+        }
+        Entity camEntity = mc.getCameraEntity();
+        EntityRenderDispatcher erd = mc.getEntityRenderDispatcher();
+        Camera cam = erd != null ? erd.camera : null;
+        Entity crosshair = (erd != null && cam != null) ? erd.crosshairPickEntity : mc.crosshairPickEntity;
+        if ((cam == null || !cam.isInitialized()) && mc.gameRenderer != null) {
+            cam = mc.gameRenderer.mainCamera();
+        }
+        boolean hasCamPos = false;
+        double cx = 0.0;
+        double cy = 0.0;
+        double cz = 0.0;
+        if (cam != null && cam.isInitialized()) {
+            Vec3 pos = cam.position();
+            if (pos != null) {
+                hasCamPos = true;
+                cx = pos.x;
+                cy = pos.y;
+                cz = pos.z;
+            }
+        } else if (camEntity != null) {
+            hasCamPos = true;
+            cx = camEntity.getX();
+            cy = camEntity.getEyeY();
+            cz = camEntity.getZ();
+        }
+        boolean hudHidden = mc.gui != null && mc.gui.hud != null && mc.gui.hud.isHidden();
+        return new Mc264EntityInspect.LocalViewSnapshot(
+            true,
+            mc.player.getId(),
+            camEntity != null,
+            camEntity != null ? camEntity.getId() : 0,
+            crosshair != null,
+            crosshair != null ? crosshair.getId() : 0,
+            Mc264Adapter.dimensionId(mc.level),
+            hudHidden,
+            hasCamPos,
+            cx,
+            cy,
+            cz
+        );
+    }
+
     private static void publishBars(HostCoreRuntime rt, Minecraft mc, Hud hud, int gw, int gh) {
         if (gw <= 0 || gh <= 0) {
             return;
@@ -1128,6 +1188,9 @@ public final class Mc264HudPhases {
         if (spectator) flags |= HudPhaseCodec.BAR_FLAG_SPECTATOR;
         if (mc.showOnlyReducedInfo()) flags |= HudPhaseCodec.BAR_FLAG_REDUCED_DEBUG;
         if (mc.isPaused()) flags |= HudPhaseCodec.BAR_FLAG_PAUSED;
+        if (mc.level != null && hasBelowNameObjective(mc.level.getScoreboard())) {
+            flags |= HudPhaseCodec.BAR_FLAG_BELOW_NAME;
+        }
 
         if (HudPhaseCodec.encodeHudBars(
             BARS_SCRATCH, 0,

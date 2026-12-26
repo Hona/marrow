@@ -239,3 +239,67 @@ test "issue_1058_entity_flag_jumping_bit_sim_and_wire" {
         assert (ri.flags & ENTITY_FLAG_JUMPING) == 0u32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn se1051_codec_zero_alloc(info: EntityInfo) -> bool {
+    let buf: [u8; 124] = [0u8; 124]
+    if !encode_entity_info(mut buf, info) {
+        return false
+    }
+    let .Some(dec) = decode_entity_info(buf) else {
+        return false
+    }
+    dec.flags == info.flags
+}
+
+test "issue_1051_entity_visibility_flags_and_sim_host" {
+    let prior_mask: u32 = (1u32 << 23u32) - 1u32
+    assert (ENTITY_FLAG_JUMPING & prior_mask) == ENTITY_FLAG_JUMPING
+    assert ENTITY_FLAG_INVISIBLE_TO_LOCAL == (1u32 << 23u32)
+    assert ENTITY_FLAG_NAME_TAG_HIDDEN == (1u32 << 24u32)
+    assert (ENTITY_FLAG_INVISIBLE_TO_LOCAL & prior_mask) == 0u32
+    assert (ENTITY_FLAG_NAME_TAG_HIDDEN & prior_mask) == 0u32
+    assert (ENTITY_FLAG_INVISIBLE_TO_LOCAL & ENTITY_FLAG_NAME_TAG_HIDDEN) == 0u32
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 4.0f64 }
+    let mob: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    let p_back: ai.EntityId = sim_add_player(s, 9u32, 0i32, pos)
+
+    let vis_mask: u32 = ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_JUMPING | ENTITY_FLAG_INVISIBLE_TO_LOCAL | ENTITY_FLAG_NAME_TAG_HIDDEN
+    assert se450_flags_zero_alloc(s, mob, vis_mask)
+
+    // Invisible teammate with seeFriendlyInvisibles: INVISIBLE set, INVISIBLE_TO_LOCAL clear.
+    sim_set_entity_flags(s, player_entity(9u32), ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_NAME_TAG_HIDDEN)
+    provide { SimHost(s) } {
+        let .Some(pi) = WorldRead.entity_get(player_entity(9u32)) else { assert false; return }
+        assert pi.flags == (ENTITY_FLAG_PLAYER | ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_NAME_TAG_HIDDEN)
+        assert (pi.flags & ENTITY_FLAG_INVISIBLE_TO_LOCAL) == 0u32
+        assert se1051_codec_zero_alloc(pi)
+        let .Some(mi) = WorldRead.entity_get(mob) else { assert false; return }
+        assert se1051_codec_zero_alloc(mi)
+    }
+
+    // Dedicated-server SimHost (SVC_BIT_UI cleared) masks client-only visibility bits to 0.
+    sim_set_entity_flags(s, p_back, vis_mask)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        let .Some(mi) = WorldRead.entity_get(mob) else { assert false; return }
+        assert mi.flags == (ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_JUMPING)
+        let .Some(pi) = WorldRead.entity_get(player_entity(9u32)) else { assert false; return }
+        assert pi.flags == (ENTITY_FLAG_PLAYER | ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_JUMPING)
+    }
+
+    // Restoring SVC_BIT_UI exposes the stored bits again.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_UI
+    })
+    provide { SimHost(s) } {
+        let .Some(pi) = WorldRead.entity_get(player_entity(9u32)) else { assert false; return }
+        assert pi.flags == (ENTITY_FLAG_PLAYER | vis_mask)
+    }
+}

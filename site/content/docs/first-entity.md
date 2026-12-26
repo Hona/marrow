@@ -144,6 +144,8 @@ test "finds hostile zombie in SimHost" {
 
 On a live server, `ENTITY_FLAG_JUMPING` is set from `LivingEntity.isJumping()` (including mobs driven by `JumpControl`, such as slimes, magma cubes, and rabbits) plus held `ServerPlayer` jump input to match `PLAYER_FLAG_JUMPING`. The host samples it at the end of the server tick after movement, so `ENTITY_FLAG_ON_GROUND` may already be clear on the jump tick; vanilla does not sync it to clients for remote entities, and velocity-only leaps such as frog or goat long jumps do not set it. Player sleeping state is tracked separately on `PlayerVitals.flags` (`PLAYER_FLAG_SLEEPING`) via `marrow.sim_set_player_vitals`.
 
+In client hooks, `EntityInfo.flags` also reports `ENTITY_FLAG_INVISIBLE_TO_LOCAL` (vanilla `Entity.isInvisibleTo` for the local player, so spectators and teammates with `seeFriendlyInvisibles` still see the entity) and `ENTITY_FLAG_NAME_TAG_HIDDEN` (vanilla `26.4.1` name tag visibility and `NAME_TAG_DISTANCE` rules). Both bits are always `0` in server hooks and on dedicated servers (and in `SimHost` when `SVC_BIT_UI` is cleared from `SimState.host_caps_mask`). To check whether a scoreboard objective occupies the `BELOW_NAME` slot, read `HUD_BAR_FLAG_BELOW_NAME` from `Ui.hud_bars()` (toggle it in `SimHost` with `marrow.sim_set_below_name` once `sim_set_hud_bars` has set a snapshot).
+
 ## 5. Read what an entity holds and wears {#worn}
 
 `WorldRead.entity_item(entity, slot)` returns one item of a mob, player, or armor stand. `WorldRead.entity_item_details(entity, slot)` returns its damage, enchantment count, and flags. Both work in client and server hooks.

@@ -5,6 +5,7 @@ import com.marrow.hostcore.ClientVfxCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
+import com.marrow.hostcore.HudPhaseCodec;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
@@ -21,6 +22,7 @@ import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.reflect.Field;
@@ -79,9 +81,25 @@ public final class Mc264PillarJPr2Test {
         check((Mc264EntityInspect.ENTITY_FLAG_PLAYER & ((1 << 21) - 1)) == 0, "ENTITY_FLAG_PLAYER disjoint from bits 0..20");
         checkEq(1 << 22, Mc264EntityInspect.ENTITY_FLAG_JUMPING, "ENTITY_FLAG_JUMPING bit 22");
         check((Mc264EntityInspect.ENTITY_FLAG_JUMPING & ((1 << 22) - 1)) == 0, "ENTITY_FLAG_JUMPING disjoint from bits 0..21");
+        checkEq(1 << 23, Mc264EntityInspect.ENTITY_FLAG_INVISIBLE_TO_LOCAL, "ENTITY_FLAG_INVISIBLE_TO_LOCAL bit 23");
+        checkEq(1 << 24, Mc264EntityInspect.ENTITY_FLAG_NAME_TAG_HIDDEN, "ENTITY_FLAG_NAME_TAG_HIDDEN bit 24");
+        check((Mc264EntityInspect.ENTITY_FLAG_INVISIBLE_TO_LOCAL & ((1 << 23) - 1)) == 0,
+            "ENTITY_FLAG_INVISIBLE_TO_LOCAL disjoint from bits 0..22");
+        check((Mc264EntityInspect.ENTITY_FLAG_NAME_TAG_HIDDEN & ((1 << 24) - 1)) == 0,
+            "ENTITY_FLAG_NAME_TAG_HIDDEN disjoint from bits 0..23");
+        checkEq(1 << 14, HudPhaseCodec.BAR_FLAG_BELOW_NAME, "BAR_FLAG_BELOW_NAME bit 14");
+        checkEq((1 << 15) - 1, HudPhaseCodec.BAR_FLAG_MASK, "BAR_FLAG_MASK 15 bits");
+        checkEq(0, Mc264EntityInspect.clientVisibilityFlags(null, null, Mc264EntityInspect.LocalViewSnapshot.NONE),
+            "clientVisibilityFlags(null, null, NONE) is 0");
+        check(!Mc264HudPhases.hasBelowNameObjective(null), "hasBelowNameObjective(null) is false");
+        check(Mc264HudPhases.captureLocalView(null) == Mc264EntityInspect.LocalViewSnapshot.NONE,
+            "captureLocalView(null) is NONE");
+        check(Mc264Adapter.resolveServerViewPlayer(null, Mc264EntityInspect.LocalViewSnapshot.NONE) == null,
+            "resolveServerViewPlayer(null, NONE) is null");
         check(!Mc264EntityInspect.isRealPlayer(null), "isRealPlayer(null) is false");
         check(!Mc264EntityInspect.isLivingJumping(null), "isLivingJumping(null) is false");
         checkPlayerFlagBytecodeContract();
+        checkVisibilityAndBelowNameBytecodeContract();
         checkEq(1 << 3, McntDefs.PART_FLAG_FLAT_HORIZONTAL, "PART_FLAG_FLAT_HORIZONTAL");
         checkEq(1 << 4, McntDefs.PART_FLAG_RANDOM_SPRITE, "PART_FLAG_RANDOM_SPRITE");
         checkEq(1 << 5, McntDefs.PART_FLAG_FADE_HALF, "PART_FLAG_FADE_HALF");
@@ -348,6 +366,111 @@ public final class Mc264PillarJPr2Test {
         }
         check(streamJoinedSkipsSynth, "Mc264Adapter.streamJoinedPlayer skips synthetic players");
         check(encodeCallsExtraFlags, "Mc264Adapter.encodeEntityMirrorRecord includes extraEntityFlags");
+    }
+
+    private static void checkVisibilityAndBelowNameBytecodeContract() {
+        ClassModel ei = readClassModel("com/marrow/mc264/Mc264EntityInspect.class");
+        boolean extraCallsClientVis = false;
+        boolean clientVisCallsIsInvisibleTo = false;
+        boolean livingCallsTeamVis = false;
+        for (MethodModel mm : ei.methods()) {
+            String name = mm.methodName().stringValue();
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (ce instanceof InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String mname = inv.name().stringValue();
+                    if ("extraEntityFlags".equals(name)
+                        && "com/marrow/mc264/Mc264EntityInspect".equals(owner)
+                        && "clientVisibilityFlags".equals(mname)) {
+                        extraCallsClientVis = true;
+                    } else if ("clientVisibilityFlags".equals(name)
+                        && "net/minecraft/world/entity/Entity".equals(owner)
+                        && "isInvisibleTo".equals(mname)) {
+                        clientVisCallsIsInvisibleTo = true;
+                    } else if ("livingShouldShowName".equals(name)
+                        && "net/minecraft/world/scores/Team".equals(owner)
+                        && "getNameTagVisibility".equals(mname)) {
+                        livingCallsTeamVis = true;
+                    }
+                }
+            }
+        }
+        check(!extraCallsClientVis, "extraEntityFlags never invokes clientVisibilityFlags");
+        check(clientVisCallsIsInvisibleTo, "clientVisibilityFlags delegates to Entity.isInvisibleTo");
+        check(livingCallsTeamVis, "livingShouldShowName reads Team.getNameTagVisibility");
+
+        ClassModel ad = readClassModel("com/marrow/mc264/Mc264Adapter.class");
+        boolean encodeCallsClientVis = false;
+        boolean streamServerChecksDedicated = false;
+        boolean streamSingleChecksDedicated = false;
+        boolean clientTickCapturesView = false;
+        for (MethodModel mm : ad.methods()) {
+            String name = mm.methodName().stringValue();
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (ce instanceof InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String mname = inv.name().stringValue();
+                    if ("encodeEntityMirrorRecord".equals(name)
+                        && "com/marrow/mc264/Mc264EntityInspect".equals(owner)
+                        && "clientVisibilityFlags".equals(mname)) {
+                        encodeCallsClientVis = true;
+                    } else if ("streamEntityMirror".equals(name)
+                        && "com/marrow/hostcore/HostCoreRuntime".equals(owner)
+                        && "isDedicatedServer".equals(mname)) {
+                        streamServerChecksDedicated = true;
+                    } else if ("streamSingleEntity".equals(name)
+                        && "com/marrow/hostcore/HostCoreRuntime".equals(owner)
+                        && "isDedicatedServer".equals(mname)) {
+                        streamSingleChecksDedicated = true;
+                    } else if ("onClientTick".equals(name)
+                        && "com/marrow/mc264/Mc264HudPhases".equals(owner)
+                        && "captureLocalView".equals(mname)) {
+                        clientTickCapturesView = true;
+                    }
+                }
+            }
+        }
+        check(encodeCallsClientVis, "Mc264Adapter.encodeEntityMirrorRecord calls clientVisibilityFlags");
+        check(streamServerChecksDedicated, "Mc264Adapter.streamEntityMirror guards localView with isDedicatedServer");
+        check(streamSingleChecksDedicated, "Mc264Adapter.streamSingleEntity guards localView with isDedicatedServer");
+        check(clientTickCapturesView, "Mc264Adapter.onClientTick calls Mc264HudPhases.captureLocalView");
+
+        ClassModel hp = readClassModel("com/marrow/mc264/Mc264HudPhases.class");
+        boolean publishCallsBelowName = false;
+        boolean belowNameReadsSlot = false;
+        boolean belowNameCallsGetObj = false;
+        for (MethodModel mm : hp.methods()) {
+            String name = mm.methodName().stringValue();
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if ("publishBars".equals(name) && ce instanceof InvokeInstruction inv
+                    && "com/marrow/mc264/Mc264HudPhases".equals(inv.owner().asInternalName())
+                    && "hasBelowNameObjective".equals(inv.name().stringValue())) {
+                    publishCallsBelowName = true;
+                } else if ("hasBelowNameObjective".equals(name)) {
+                    if (ce instanceof FieldInstruction fi
+                        && "net/minecraft/world/scores/DisplaySlot".equals(fi.owner().asInternalName())
+                        && "BELOW_NAME".equals(fi.name().stringValue())) {
+                        belowNameReadsSlot = true;
+                    } else if (ce instanceof InvokeInstruction inv
+                        && "net/minecraft/world/scores/Scoreboard".equals(inv.owner().asInternalName())
+                        && "getDisplayObjective".equals(inv.name().stringValue())) {
+                        belowNameCallsGetObj = true;
+                    }
+                }
+            }
+        }
+        check(publishCallsBelowName, "Mc264HudPhases.publishBars calls hasBelowNameObjective");
+        check(belowNameReadsSlot, "hasBelowNameObjective reads DisplaySlot.BELOW_NAME");
+        check(belowNameCallsGetObj, "hasBelowNameObjective calls Scoreboard.getDisplayObjective");
     }
 
     /** {@code BlockItem.place} on the client records the placement after {@code Block.setPlacedBy}. */
