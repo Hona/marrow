@@ -125,6 +125,7 @@ public final class HostCoreRuntimeTest {
             testIssue960RedstoneMirrorDedupCoalesceAndDefer(tmp);
             testIssue954BlockPlaceCancelRollbackAndDedup(tmp);
             testIssue981CursorStateWordAndWindowFocus(tmp);
+            testIssue1059BlockAnimParticleCfgGating(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -573,6 +574,7 @@ public final class HostCoreRuntimeTest {
         volatile Runnable onPollControl;
         volatile Runnable onShutdown;
         volatile Runnable onSetConfig;
+        volatile java.util.function.ToIntFunction<String> cfgGetBoolHandler;
         volatile boolean verifiesDigest;
         volatile java.util.function.IntFunction<ClotSlotView> clotViewSupplier;
         final AtomicInteger sessionStateInFlight = new AtomicInteger();
@@ -669,6 +671,10 @@ public final class HostCoreRuntimeTest {
             try {
                 setConfigCalls.incrementAndGet();
                 configOrder.add(key);
+                java.util.function.ToIntFunction<String> cbh = cfgGetBoolHandler;
+                if (cbh != null && HostCoreRuntime.CTL_CFG_GET_BOOL.equals(key)) {
+                    return cbh.applyAsInt(val);
+                }
                 String rk = rejectConfigKey;
                 if (rk != null && rk.equals(key)) {
                     return rejectConfigRc;
@@ -17110,6 +17116,228 @@ public final class HostCoreRuntimeTest {
         check(t.take(b1, r3).status() == CommandResults.STATUS_PENDING, "i1020: r3 kept");
         checkEq(0, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_CLEAR_ALL, null, 0, null, 0), "i1020: clear_all");
         checkEq(0, t.size(), "i1020: all cleared via sync call");
+    }
+
+    private static byte[] buildIssue1059MbapMcnt(boolean v2, long[] blockHashes, String[] cfgKeys) {
+        int n = blockHashes.length;
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            order[i] = Integer.valueOf(i);
+        }
+        Arrays.sort(order, (a, b) -> Long.compareUnsigned(blockHashes[a.intValue()], blockHashes[b.intValue()]));
+
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[n];
+        int[] lens = new int[n];
+        if (v2) {
+            for (int i = 0; i < n; i++) {
+                String k = cfgKeys[i];
+                if (k != null && !k.isEmpty()) {
+                    byte[] kb = k.getBytes(StandardCharsets.UTF_8);
+                    offs[i] = pool.size();
+                    lens[i] = kb.length;
+                    pool.write(kb, 0, kb.length);
+                }
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int stride = v2 ? McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2 : McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE;
+        int ver = v2 ? McntExtDir.MBAP_VERSION_V2 : McntExtDir.MBAP_VERSION;
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mbapOff = (poolOff + poolBytes.length + 7) & ~7;
+        int mbapLen = 16 + n * stride;
+        int mextOff = (mbapOff + mbapLen + 7) & ~7;
+        int total = mextOff + McntExtDir.MEXT_HEADER_BYTES + McntExtDir.MEXT_ENTRY_BYTES;
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, 1 | McntExtDir.MCNT_FLAG_EXT_DIR);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        bb.putInt(McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mextOff);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+
+        bb.putInt(mbapOff, McntExtDir.MBAP_MAGIC);
+        bb.putInt(mbapOff + 4, n);
+        bb.putInt(mbapOff + 8, stride);
+        bb.putInt(mbapOff + 12, ver);
+        long pHash = Xxh64.hash("minecraft:reverse_portal");
+        for (int pos = 0; pos < n; pos++) {
+            int idx = order[pos].intValue();
+            int at = mbapOff + 16 + pos * stride;
+            bb.putLong(at, blockHashes[idx]);
+            bb.putLong(at + 8, pHash);
+            bb.putFloat(at + 16, 1.0f);
+            bb.putInt(at + 20, 0);
+            if (v2) {
+                bb.putInt(at + 24, offs[idx]);
+                bb.putInt(at + 28, lens[idx]);
+            }
+        }
+        bb.putInt(mextOff, McntExtDir.MEXT_MAGIC);
+        bb.putShort(mextOff + 4, (short) McntExtDir.MEXT_VERSION);
+        bb.putShort(mextOff + 6, (short) 1);
+        bb.putInt(mextOff + 8, 0);
+        bb.putInt(mextOff + 12, 0);
+        bb.putInt(mextOff + 16, McntExtDir.MBAP_MAGIC);
+        bb.putInt(mextOff + 20, mbapOff);
+        bb.putInt(mextOff + 24, mbapLen);
+        bb.putShort(mextOff + 28, (short) ver);
+        bb.putShort(mextOff + 30, (short) 0);
+        return raw;
+    }
+
+    private static int mockCfgBoolStatus(String raw) {
+        if (raw == null) {
+            return HostCoreRuntime.CTL_CFG_BOOL_UNSET;
+        }
+        boolean asTrue = HostCoreRuntime.parseConfigBool(raw, true);
+        boolean asFalse = HostCoreRuntime.parseConfigBool(raw, false);
+        if (asTrue != asFalse) {
+            return HostCoreRuntime.CTL_CFG_BOOL_UNSET;
+        }
+        return asTrue ? HostCoreRuntime.CTL_CFG_BOOL_TRUE : HostCoreRuntime.CTL_CFG_BOOL_FALSE;
+    }
+
+    private static void testIssue1059BlockAnimParticleCfgGating(Path tmp) throws Exception {
+        // parseConfigBool matches bcfg.parse_bool_scalar.
+        for (String t : new String[] { "true", "TRUE", "1", "yes", "on", "  On \t" }) {
+            check(HostCoreRuntime.parseConfigBool(t, false), "i1059: parseConfigBool true " + t);
+        }
+        for (String f : new String[] { "false", "False", "0", "no", "off", "  oFf " }) {
+            check(!HostCoreRuntime.parseConfigBool(f, true), "i1059: parseConfigBool false " + f);
+        }
+        for (String bad : new String[] { null, "", "maybe", "2" }) {
+            check(HostCoreRuntime.parseConfigBool(bad, true), "i1059: parseConfigBool default true " + bad);
+            check(!HostCoreRuntime.parseConfigBool(bad, false), "i1059: parseConfigBool default false " + bad);
+        }
+
+        long hElv = Xxh64.hash("quartzelv:elevator");
+        long hSmooth = Xxh64.hash("quartzelv:smooth_elevator");
+        long hOther = Xxh64.hash("quartzelv:other");
+        long hAlways = Xxh64.hash("quartzelv:always_on");
+        byte[] mcntV2 = buildIssue1059MbapMcnt(
+            true,
+            new long[] { hElv, hSmooth, hOther, hAlways },
+            new String[] { "quartzelv.displayParticles", "quartzelv.displayParticles", "quartzelv.other", "" }
+        );
+        byte[] mcntV1 = buildIssue1059MbapMcnt(false, new long[] { hAlways }, new String[] { "" });
+
+        // 1. Client runtime: pre-init load, deduped refresh on init, zero steady-state polling,
+        //    immediate refresh on setConfig/setControl/setControlBytes, HF_CFG_GENERATION bump,
+        //    RT_ERR_REENTRANT (-8) retry, and replacement with ungated v1.
+        Path cDir = Files.createDirectories(tmp.resolve("i1059-client"));
+        MockBackend be = new MockBackend();
+        AtomicInteger getBoolCalls = new AtomicInteger();
+        AtomicInteger reentrantLeft = new AtomicInteger();
+        be.cfgGetBoolHandler = k -> {
+            getBoolCalls.incrementAndGet();
+            if (reentrantLeft.get() > 0 && reentrantLeft.decrementAndGet() >= 0) {
+                return -8; // RT_ERR_REENTRANT
+            }
+            return mockCfgBoolStatus(be.configs.get(k));
+        };
+        be.configs.put("quartzelv.displayParticles", "false");
+        // quartzelv.other left unset -> defaults to true.
+
+        HostCoreRuntime rt = new HostCoreRuntime(be, cDir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            rt.loadContentDefs(mcntV2);
+            checkEq(0, getBoolCalls.get(), "i1059: no get_bool before init");
+            check(rt.hasBlockAnimParticles(), "i1059: hasBlockAnimParticles");
+            check(rt.isBlockAnimParticleEnabled(hElv), "i1059: default true before init");
+
+            long ep0 = rt.blockAnimParticleEpoch();
+            check(rt.init(0L), "i1059: client init");
+            // 2 unique keys queried once each (hElv and hSmooth share quartzelv.displayParticles).
+            checkEq(2, getBoolCalls.get(), "i1059: deduped get_bool calls on init");
+            check(rt.blockAnimParticleEpoch() > ep0, "i1059: epoch bumped on init refresh");
+            check(!rt.isBlockAnimParticleEnabled(hElv), "i1059: elevator disabled");
+            check(!rt.isBlockAnimParticleEnabled(hSmooth), "i1059: smooth_elevator disabled");
+            check(rt.activeBlockAnimParticle(hElv) == null, "i1059: activeBlockAnimParticle null when disabled");
+            check(rt.blockAnimParticle(hElv) != null, "i1059: raw blockAnimParticle kept");
+            check(rt.isBlockAnimParticleEnabled(hOther), "i1059: unset key defaults true");
+            check(rt.isBlockAnimParticleEnabled(hAlways), "i1059: ungated always true");
+            check(rt.isBlockAnimParticleEnabled(0xDEADL), "i1059: unknown block defaults true");
+            check(rt.hasActiveBlockAnimParticles(), "i1059: hasActiveBlockAnimParticles while others enabled");
+
+            // Steady-state client ticks issue zero get_bool calls.
+            for (int i = 0; i < 5; i++) {
+                rt.onClientTick();
+            }
+            checkEq(2, getBoolCalls.get(), "i1059: zero get_bool calls on steady-state ticks");
+
+            // Unrelated setConfig does not trigger refresh; matching setConfig refreshes immediately.
+            checkEq(0, rt.setConfig("unrelated.flag", "false"), "i1059: unrelated setConfig");
+            checkEq(2, getBoolCalls.get(), "i1059: unrelated setConfig skips refresh");
+            long ep1 = rt.blockAnimParticleEpoch();
+            checkEq(0, rt.setConfig("quartzelv.displayParticles", "1"), "i1059: enable via setConfig");
+            checkEq(4, getBoolCalls.get(), "i1059: matching setConfig refreshes");
+            check(rt.isBlockAnimParticleEnabled(hElv) && rt.activeBlockAnimParticle(hElv) != null,
+                "i1059: elevator re-enabled");
+            check(rt.blockAnimParticleEpoch() > ep1, "i1059: epoch bumped on re-enable");
+
+            // Config reload via setControl and server_apply via setControlBytes refresh immediately.
+            be.configs.put("quartzelv.displayParticles", "0");
+            checkEq(0, rt.setControl(HostCoreRuntime.CTL_CFG_RELOAD_LOCAL, ""), "i1059: reload_local");
+            check(!rt.isBlockAnimParticleEnabled(hElv), "i1059: disabled after reload_local");
+            be.configs.put("quartzelv.displayParticles", "maybe"); // invalid -> default true
+            checkEq(0, rt.setControlBytes("marrow.ctl.cfg.server_apply", new byte[] { 1 }), "i1059: server_apply");
+            check(rt.isBlockAnimParticleEnabled(hElv), "i1059: invalid scalar defaults true after server_apply");
+
+            // HF_CFG_GENERATION bump (simulating Save.cfg_set or POST /config) refreshes on next client tick.
+            // RT_ERR_REENTRANT keeps prior cached value and retries on the following tick.
+            be.configs.put("quartzelv.displayParticles", "off");
+            rt.hostFrame().putInt(HostAbi.HF_CFG_GENERATION, 7);
+            reentrantLeft.set(1);
+            int beforeRetry = getBoolCalls.get();
+            rt.onClientTick();
+            check(getBoolCalls.get() > beforeRetry, "i1059: tick attempted refresh on gen bump");
+            int afterRetry = getBoolCalls.get();
+            rt.onClientTick();
+            checkEq(afterRetry + 2, getBoolCalls.get(), "i1059: retried after RT_ERR_REENTRANT");
+            check(!rt.isBlockAnimParticleEnabled(hElv), "i1059: disabled after retry");
+            rt.onClientTick();
+            checkEq(afterRetry + 2, getBoolCalls.get(), "i1059: settled after retry");
+
+            // Single gated block disabled -> hasActiveBlockAnimParticles() becomes false.
+            byte[] onlyGated = buildIssue1059MbapMcnt(
+                true, new long[] { hElv }, new String[] { "quartzelv.displayParticles" });
+            rt.loadContentDefs(onlyGated);
+            check(rt.hasBlockAnimParticles(), "i1059: still hasBlockAnimParticles");
+            check(!rt.hasActiveBlockAnimParticles(), "i1059: no active particles when all gated off");
+
+            // Replacing with ungated MBAP v1 clears gating and never queries get_bool again.
+            int beforeV1 = getBoolCalls.get();
+            rt.loadContentDefs(mcntV1);
+            rt.hostFrame().putInt(HostAbi.HF_CFG_GENERATION, 99);
+            rt.onClientTick();
+            checkEq(beforeV1, getBoolCalls.get(), "i1059: ungated v1 never polls get_bool");
+            check(rt.hasActiveBlockAnimParticles(), "i1059: v1 active");
+            check(rt.isBlockAnimParticleEnabled(hElv), "i1059: cleared gated block defaults true");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 2. Dedicated server never calls CTL_CFG_GET_BOOL.
+        Path sDir = Files.createDirectories(tmp.resolve("i1059-server"));
+        MockBackend sBe = new MockBackend();
+        AtomicInteger sCalls = new AtomicInteger();
+        sBe.cfgGetBoolHandler = k -> { sCalls.incrementAndGet(); return HostCoreRuntime.CTL_CFG_BOOL_FALSE; };
+        HostCoreRuntime sRt = new HostCoreRuntime(sBe, sDir, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(sRt.init(0L), "i1059: server init");
+            sRt.loadContentDefs(mcntV2);
+            sRt.setConfig("quartzelv.displayParticles", "false");
+            sRt.setControl(HostCoreRuntime.CTL_CFG_RELOAD_LOCAL, "");
+            sRt.refreshBlockAnimParticleConfig();
+            checkEq(0, sCalls.get(), "i1059: dedicated server never calls get_bool");
+        } finally {
+            sRt.shutdown();
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

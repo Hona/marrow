@@ -492,7 +492,7 @@ priv fn read_block_tint_proc_at(raw: [u8], at: u64) -> BlockTintProcDef {
     }
 }
 
-priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), ContentError> {
+priv fn validate_mext_block_body(raw: [u8], po: u64, pl: u64, spans: MextSpans) -> Result<(), ContentError> {
     if spans.has_mbtn {
         let prev_h: u64 = 0u64
         let prev_idx: u8 = 0u8
@@ -521,18 +521,31 @@ priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), Cont
         }
     }
     if spans.has_mbap {
+        let has_v2: bool = spans.mbap.stride == STRIDE_BLOCK_ANIM_PARTICLE_V2.to_u64()
         let prev_h: u64 = 0u64
         let i: u64 = 0u64
         while i < spans.mbap.count {
             let at: u64 = spans.mbap.off + i * spans.mbap.stride
-            let d: BlockAnimParticleDef = BlockAnimParticleDef {
-                block_hash: wire.get_u64_le(raw, at)
-                particle_hash: wire.get_u64_le(raw, at + 8u64)
-                chance: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
-                flags: wire.get_u32_le(raw, at + 20u64)
-            }
+            let d: BlockAnimParticleDef = read_mbap_at(raw, at, has_v2)
             if !mbap_valid(d) || (i > 0u64 && d.block_hash <= prev_h) {
                 return .Err(.MalformedPacket)
+            }
+            if has_v2 {
+                if d.cfg_key_len > 0u32 {
+                    let ko: u64 = d.cfg_key_off.to_u64()
+                    let kl: u64 = d.cfg_key_len.to_u64()
+                    if kl > BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES {
+                        return .Err(.MalformedPacket)
+                    }
+                    if check_pool_span(raw, po, pl, ko, kl) is .Err(e) {
+                        return .Err(e)
+                    }
+                    if !is_valid_block_anim_particle_cfg_key(raw[po + ko..po + ko + kl]) {
+                        return .Err(.MalformedPacket)
+                    }
+                } else if d.cfg_key_off != 0u32 {
+                    return .Err(.MalformedPacket)
+                }
             }
             prev_h = d.block_hash
             i += 1u64
@@ -574,7 +587,10 @@ priv fn merge_mext_block_tables(raw: [u8], view: ContentPackView, mut b: Content
     i = 0u32
     while i < np {
         if ContentPackView.block_anim_particle_at(view, raw, i) is .Some(d) {
-            add_block_anim_particle_by_hash(mut b, d.block_hash, d.particle_hash, d.chance, d.flags)
+            let cfg_key: str = mext_read_opt_str(view, raw, d.cfg_key_off, d.cfg_key_len)
+            add_block_anim_particle_by_hash(
+                mut b, d.block_hash, d.particle_hash, d.chance, d.flags, cfg_key, d.cfg_key_len > 0u32,
+            )
         }
         i += 1u32
     }
@@ -628,14 +644,20 @@ pub fn ContentPackView.block_tint_proc_at(v: ContentPackView, raw: [u8], idx: u3
 }
 
 // ---------------------------------------------------------------------------
-// `MEXT` v1 sub-table `MBAP`: declarative `MarrowBlock.animateTick` particles.
+// `MEXT` sub-table `MBAP`: declarative `MarrowBlock.animateTick` particles.
 //
 // `MBAP` v1 record (24 B, LE, sorted strictly ascending by `block_hash`):
 //   0..8   block_hash     u64  `xxh64("ns:path", 0)` (non-zero)
 //   8..16  particle_hash  u64  `xxh64("ns:path", 0)` of `ParticleType` (non-zero)
 //   16..20 chance         f32  finite spawn probability per `animateTick` (`0.0 < chance <= 1.0`)
 //   20..24 flags          u32  `BLOCK_ANIM_PARTICLE_*` bitmask
+// `MBAP` v2 record (32 B, LE; emitted only when at least one surviving record has `cfg_key`):
+//   24..28 cfg_key_off    u32  string-pool offset of scoped `"<ns>.<subkey>"` (`0` when `cfg_key_len == 0`)
+//   28..32 cfg_key_len    u32  UTF-8 byte length (`0` or `3..=BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES`)
 // ---------------------------------------------------------------------------
+
+priv const MBAP_MAX_MOD_ID_BYTES: u64 = 64u64
+priv const MBAP_MAX_CFG_KEY_DEPTH: u64 = 64u64
 
 /// `BlockAnimParticleDef.flags` bit 0: tint the particle with `Level.getClientLeafTintColor(pos)`
 /// (used with `minecraft:tinted_leaves` and other `ColorParticleOption` types).
@@ -650,7 +672,7 @@ pub const BLOCK_ANIM_PARTICLE_RAIN_DRIP: u32 = 1u32 << 2u32
 /// Bitmask of all valid `BLOCK_ANIM_PARTICLE_*` flags.
 pub const BLOCK_ANIM_PARTICLE_FLAGS_MASK: u32 = BLOCK_ANIM_PARTICLE_TINT_LEAF | BLOCK_ANIM_PARTICLE_BELOW | BLOCK_ANIM_PARTICLE_RAIN_DRIP
 
-/// One declarative `MarrowBlock.animateTick` ambient particle binding in `MEXT`/`MBAP` v1 (`24` bytes).
+/// One declarative `MarrowBlock.animateTick` ambient particle binding in `MEXT`/`MBAP` v1 (`24` bytes) or v2 (`32` bytes).
 @derive(Copy, Eq)
 pub struct BlockAnimParticleDef {
     /// Target block `xxh64("ns:path", 0)`.
@@ -661,15 +683,137 @@ pub struct BlockAnimParticleDef {
     pub chance: f32
     /// `BLOCK_ANIM_PARTICLE_*` flags.
     pub flags: u32
+    /// String-pool offset of the optional scoped boolean config key (`"<ns>.<subkey>"`, `0` when ungated or `MBAP` v1).
+    pub cfg_key_off: u32
+    /// String-pool byte length of the optional scoped boolean config key (`0` when ungated or `MBAP` v1).
+    pub cfg_key_len: u32
 }
 
 @derive(Copy)
 priv struct BlockAnimParticleEntry {
     pub seq: u64
+    pub gated: bool
     pub def: BlockAnimParticleDef
 }
 
+@budget(max_heap_allocs: 0)
+priv fn mbap_is_windows_reserved(id: [u8]) -> bool {
+    std.bytes.eq(id, "con") || std.bytes.eq(id, "prn") || std.bytes.eq(id, "aux") || std.bytes.eq(id, "nul")
+        || std.bytes.eq(id, "com1") || std.bytes.eq(id, "com2") || std.bytes.eq(id, "com3")
+        || std.bytes.eq(id, "com4") || std.bytes.eq(id, "com5") || std.bytes.eq(id, "com6")
+        || std.bytes.eq(id, "com7") || std.bytes.eq(id, "com8") || std.bytes.eq(id, "com9")
+        || std.bytes.eq(id, "lpt1") || std.bytes.eq(id, "lpt2") || std.bytes.eq(id, "lpt3")
+        || std.bytes.eq(id, "lpt4") || std.bytes.eq(id, "lpt5") || std.bytes.eq(id, "lpt6")
+        || std.bytes.eq(id, "lpt7") || std.bytes.eq(id, "lpt8") || std.bytes.eq(id, "lpt9")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbap_is_valid_mod_id(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MBAP_MAX_MOD_ID_BYTES || std.bytes.eq(raw, "marrow") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !mbap_is_windows_reserved(raw)
+}
+
+/// Returns `true` when `raw` is a valid canonical `MBAP` v2 scoped config key (`"<mod_id>.<subkey>"`).
+///
+/// Requires valid UTF-8 of `3..=BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES` bytes, a lowercase `.bcfg`
+/// `mod_id` (`[a-z0-9_-]{1,64}`, excluding `"marrow"` and Windows reserved device names), and a
+/// non-empty `.bcfg` `subkey` (depth `<= 64`, not starting with `"__"`, no leading/trailing/double
+/// dots, no ASCII or C1 control bytes, no spaces, no UTF-8 BOM, and no `.bcfg` syntax delimiters).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_block_anim_particle_cfg_key(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n < 3u64 || n > BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES || !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let dot: u64 = 0u64
+    while dot < n && raw[dot] != '.' {
+        dot += 1u64
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return false
+    }
+    if !mbap_is_valid_mod_id(raw[0u64..dot]) {
+        return false
+    }
+    let sub: [u8] = raw[dot + 1u64..n]
+    let sn: u64 = sub.len()
+    if sub[0u64] == '.' || sub[sn - 1u64] == '.' {
+        return false
+    }
+    if sn >= 2u64 && sub[0u64] == '_' && sub[1u64] == '_' {
+        return false
+    }
+    let prev_dot: bool = false
+    let depth: u64 = 1u64
+    let i: u64 = 0u64
+    while i < sn {
+        let c: u8 = sub[i]
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c == 0xC2u8 && i + 1u64 < sn && sub[i + 1u64] >= 0x80u8 && sub[i + 1u64] <= 0x9Fu8 {
+            return false
+        }
+        if c == 0xEFu8 && i + 2u64 < sn && sub[i + 1u64] == 0xBBu8 && sub[i + 2u64] == 0xBFu8 {
+            return false
+        }
+        if c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';' {
+            return false
+        }
+        if c == '/' && i + 1u64 < sn && sub[i + 1u64] == '/' {
+            return false
+        }
+        if c == '.' {
+            if prev_dot {
+                return false
+            }
+            depth += 1u64
+            if depth > MBAP_MAX_CFG_KEY_DEPTH {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mbap_scope_cfg_key(ns: str, cfg_key: str) -> str {
+    let ns_raw: [u8] = ns
+    let key_raw: [u8] = cfg_key
+    if key_raw.len() == 0u64 || !mbap_is_valid_mod_id(ns_raw) {
+        return ""
+    }
+    if key_raw.len() > ns_raw.len()
+        && key_raw[ns_raw.len()] == '.'
+        && std.bytes.eq(key_raw[0u64..ns_raw.len()], ns_raw)
+    {
+        return cfg_key.clone()
+    }
+    "${ns}.${cfg_key}"
+}
+
 /// Registers a declarative client-side `animateTick` particle for block `ns:path` (zero FFM per tick).
+///
+/// Replaces any earlier binding for `ns:path`, including clearing a `cfg_key` gate from
+/// `set_block_anim_particle_if`.
 pub fn ContentPackBuilder.set_block_anim_particle(
     mut b: ContentPackBuilder,
     ns: str,
@@ -678,7 +822,40 @@ pub fn ContentPackBuilder.set_block_anim_particle(
     chance: f32,
     flags: u32,
 ) {
-    add_block_anim_particle_by_hash(mut b, id_hash(ns, path), std.hash.xxh64(particle_id, 0u64), chance, flags)
+    add_block_anim_particle_by_hash(mut b, id_hash(ns, path), std.hash.xxh64(particle_id, 0u64), chance, flags, "", false)
+}
+
+/// Registers a declarative client-side `animateTick` particle for block `ns:path` gated on a
+/// boolean mod config key (zero FFM per tick; emits `MEXT`/`MBAP` v2, `32` bytes/record).
+///
+/// `cfg_key` is scoped to `ns` using the same rule as `Save.cfg_get` and `Save.cfg_set`: it is
+/// prefixed with `"<ns>."` unless it already starts with `"<ns>."` (for example, with
+/// `ns = "quartzelv"`, `"displayParticles"` and `"quartzelv.displayParticles"` both resolve to
+/// `"quartzelv.displayParticles"`, and `"client.displayParticles"` resolves to
+/// `"quartzelv.client.displayParticles"` for a `[client]` section in `config/quartzelv.bcfg`).
+///
+/// The client host reads the effective config value (with `marrow:cfg_sync` overlay and
+/// `client_config` precedence) on load and whenever config changes or reloads (`Save.cfg_set`,
+/// `/marrow config reload`, `marrow:cfg_sync`, `setConfig`, or `POST /config`), caches the boolean
+/// per block, and skips emitting (including `BLOCK_ANIM_PARTICLE_RAIN_DRIP`) while `false`. Values
+/// use `bcfg.parse_bool_scalar` (`true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`, ASCII
+/// case-insensitive, trimmed); unset, missing, or invalid values default to `true`. For
+/// `side: .Both` mods, list the unprefixed key in `marrow.blood` `client_config` to keep it
+/// player-owned across remote servers.
+///
+/// Empty or invalid `cfg_key` values (or invalid `ns`, including `"marrow"`) fail `finish_checked`
+/// with `.MalformedPacket`; call `set_block_anim_particle` for an ungated binding.
+pub fn ContentPackBuilder.set_block_anim_particle_if(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    particle_id: str,
+    chance: f32,
+    flags: u32,
+    cfg_key: str,
+) {
+    let scoped: str = mbap_scope_cfg_key(ns, cfg_key)
+    add_block_anim_particle_by_hash(mut b, id_hash(ns, path), std.hash.xxh64(particle_id, 0u64), chance, flags, scoped, true)
 }
 
 /// Registers a declarative client-side `animateTick` particle using precomputed `xxh64("ns:path", 0)` hashes.
@@ -689,7 +866,7 @@ pub fn ContentPackBuilder.set_block_anim_particle_hash(
     chance: f32,
     flags: u32,
 ) {
-    add_block_anim_particle_by_hash(mut b, block_hash, particle_hash, chance, flags)
+    add_block_anim_particle_by_hash(mut b, block_hash, particle_hash, chance, flags, "", false)
 }
 
 priv fn add_block_anim_particle_by_hash(
@@ -698,14 +875,19 @@ priv fn add_block_anim_particle_by_hash(
     particle_hash: u64,
     chance: f32,
     flags: u32,
+    scoped_cfg_key: str,
+    gated: bool,
 ) {
+    let kid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, scoped_cfg_key)
     let d: BlockAnimParticleDef = BlockAnimParticleDef {
         block_hash: block_hash
         particle_hash: particle_hash
         chance: chance
         flags: flags
+        cfg_key_off: kid
+        cfg_key_len: 0u32
     }
-    b.block_anim_particles.push(BlockAnimParticleEntry { seq: b.block_anim_particles.len(), def: d })
+    b.block_anim_particles.push(BlockAnimParticleEntry { seq: b.block_anim_particles.len(), gated: gated, def: d })
 }
 
 priv fn mbap_valid(d: BlockAnimParticleDef) -> bool {
@@ -717,8 +899,22 @@ priv fn mbap_valid(d: BlockAnimParticleDef) -> bool {
         && (d.flags & (~BLOCK_ANIM_PARTICLE_FLAGS_MASK)) == 0u32
 }
 
+@budget(max_heap_allocs: 0)
+priv fn read_mbap_at(raw: [u8], at: u64, has_v2: bool) -> BlockAnimParticleDef {
+    BlockAnimParticleDef {
+        block_hash: wire.get_u64_le(raw, at)
+        particle_hash: wire.get_u64_le(raw, at + 8u64)
+        chance: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
+        flags: wire.get_u32_le(raw, at + 20u64)
+        cfg_key_off: if has_v2 { wire.get_u32_le(raw, at + 24u64) } else { 0u32 }
+        cfg_key_len: if has_v2 { wire.get_u32_le(raw, at + 28u64) } else { 0u32 }
+    }
+}
+
 priv fn append_mbap_subtable(
     mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    pool_view: [u8],
     mut out: std.bytes.Bytes,
 ) -> Result<Option<MextDirRec>, ContentError> {
     let n: u64 = b.block_anim_particles.len()
@@ -730,9 +926,23 @@ priv fn append_mbap_subtable(
     }
     let i: u64 = 0u64
     while i < n {
-        if !mbap_valid(b.block_anim_particles[i].def) {
+        let entry: BlockAnimParticleEntry = b.block_anim_particles[i]
+        if !mbap_valid(entry.def) {
             return .Err(.MalformedPacket)
         }
+        let ks: StrSpan = resolve_span(spans, entry.def.cfg_key_off)
+        if entry.gated {
+            if ks.len == 0u32 {
+                return .Err(.MalformedPacket)
+            }
+            let ko: u64 = ks.off.to_u64()
+            let kl: u64 = ks.len.to_u64()
+            if !is_valid_block_anim_particle_cfg_key(pool_view[ko..ko + kl]) {
+                return .Err(.MalformedPacket)
+            }
+        }
+        b.block_anim_particles[i].def.cfg_key_off = ks.off
+        b.block_anim_particles[i].def.cfg_key_len = ks.len
         i += 1u64
     }
     if n > 1u64 {
@@ -756,6 +966,17 @@ priv fn append_mbap_subtable(
         }
         i += 1u64
     }
+    let any_cfg_key: bool = false
+    i = 0u64
+    while i < uniq.len() {
+        if uniq[i].cfg_key_len > 0u32 {
+            any_cfg_key = true
+            break
+        }
+        i += 1u64
+    }
+    let out_stride: u32 = if any_cfg_key { STRIDE_BLOCK_ANIM_PARTICLE_V2 } else { STRIDE_BLOCK_ANIM_PARTICLE }
+    let out_ver: u32 = if any_cfg_key { BLOCK_ANIM_PARTICLE_VERSION_V2 } else { BLOCK_ANIM_PARTICLE_VERSION }
     pad_8(mut out)
     let start: u64 = out.len()
     if start > MCNT_U32_MAX_U64 {
@@ -763,8 +984,8 @@ priv fn append_mbap_subtable(
     }
     out.push_u32_le(BLOCK_ANIM_PARTICLE_MAGIC)
     out.push_u32_le(uniq.len().to_u32())
-    out.push_u32_le(STRIDE_BLOCK_ANIM_PARTICLE)
-    out.push_u32_le(BLOCK_ANIM_PARTICLE_VERSION)
+    out.push_u32_le(out_stride)
+    out.push_u32_le(out_ver)
     i = 0u64
     while i < uniq.len() {
         let d: BlockAnimParticleDef = uniq[i]
@@ -772,6 +993,10 @@ priv fn append_mbap_subtable(
         out.push_u64_le(d.particle_hash)
         out.push_u32_le(d.chance.to_bits())
         out.push_u32_le(d.flags)
+        if any_cfg_key {
+            out.push_u32_le(d.cfg_key_off)
+            out.push_u32_le(d.cfg_key_len)
+        }
         i += 1u64
     }
     let len: u64 = out.len() - start
@@ -782,7 +1007,7 @@ priv fn append_mbap_subtable(
         tag_magic: BLOCK_ANIM_PARTICLE_MAGIC
         off: start.to_u32()
         len: len.to_u32()
-        version: BLOCK_ANIM_PARTICLE_VERSION.to_u16()
+        version: out_ver.to_u16()
         flags: 0u16
     }))
 }
@@ -801,10 +1026,6 @@ pub fn ContentPackView.block_anim_particle_at(v: ContentPackView, raw: [u8], idx
         return .None
     }
     let at: u64 = v.block_anim_particles.off + i * v.block_anim_particles.stride
-    .Some(BlockAnimParticleDef {
-        block_hash: wire.get_u64_le(raw, at)
-        particle_hash: wire.get_u64_le(raw, at + 8u64)
-        chance: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
-        flags: wire.get_u32_le(raw, at + 20u64)
-    })
+    let has_v2: bool = v.block_anim_particles.stride == STRIDE_BLOCK_ANIM_PARTICLE_V2.to_u64()
+    .Some(read_mbap_at(raw, at, has_v2))
 }

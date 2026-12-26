@@ -1101,3 +1101,114 @@ test "mod_cfg_flush_runtime_save_and_vtable_e2e" {
         assert std.sys.Fs.read_text(beta_path)?.contains("fewer_flashes = false")
     }
 }
+
+test "marrow.ctl.cfg.get_bool parses bcfg booleans, respects overlay/client_config, and bumps HF_CFG_GENERATION" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        // Unset key returns CTL_CFG_BOOL_UNSET (0).
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_UNSET
+
+        // All bcfg true/false/invalid scalars.
+        let trues: [str; 6] = ["true", "TRUE", "1", "yes", "on", "  On \t"]
+        let ti: u64 = 0u64
+        while ti < trues.len() {
+            assert test_set_cfg(0u64, "quartzelv.displayParticles", trues[ti]) == 0i32
+            assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_TRUE
+            ti += 1u64
+        }
+        let falses: [str; 6] = ["false", "False", "0", "no", "off", "  oFf "]
+        let fi: u64 = 0u64
+        while fi < falses.len() {
+            assert test_set_cfg(0u64, "quartzelv.displayParticles", falses[fi]) == 0i32
+            assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_FALSE
+            fi += 1u64
+        }
+        let invalids: [str; 3] = ["", "maybe", "2"]
+        let ii: u64 = 0u64
+        while ii < invalids.len() {
+            assert test_set_cfg(0u64, "quartzelv.displayParticles", invalids[ii]) == 0i32
+            assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_UNSET
+            ii += 1u64
+        }
+
+        // Validation and host-only/ephemeral denials; never leaks into b.config.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "nodot") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.bad key") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "con.flag") == CTL_ERR_INVALID
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.cfg.get_bool", ['q', '.', 0xFFu8]) == CTL_ERR_INVALID
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.cfg.get_bool", ['q', '.', 'a', 0u8]) == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "marrow.dev") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "marrow.foo") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "game_dir") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.__secret") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "jei.search") == CTL_ERR_DENIED
+
+        // server_overlay shadows normal keys, but never shadows declared client_config keys.
+        let bh: u64 = bridge_handle()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].config.contains("marrow.ctl.cfg.get_bool")
+            b_sl[0u64].config.insert("quartzelv.displayParticles", "true")
+            b_sl[0u64].mod_cfg.server_overlay.insert("quartzelv.displayParticles", "false")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_FALSE
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mod_cfg.client_cfg_keys.insert("quartzelv.displayParticles", true)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_TRUE
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mod_cfg.server_overlay.clear()
+            b_sl[0u64].mod_cfg.client_cfg_keys.clear()
+            b_sl[0u64].mod_cfg.host_gen_dirty = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // HF_CFG_GENERATION bumps on rt_set_config mod-key change (not duplicate, not marrow.*),
+        // and on Save.cfg_set once rt_dispatch completes (not duplicate, not ephemeral __key).
+        let g0: u32 = raw_read_u32(f_addr + wire.HF_CFG_GENERATION)
+        assert test_set_cfg(0u64, "quartzelv.displayParticles", "true") == 0i32
+        assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0
+        assert test_set_cfg(0u64, "quartzelv.displayParticles", "false") == 0i32
+        assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 1u32
+        assert test_set_cfg(0u64, "marrow.other_flag", "1") == 0i32
+        assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 1u32
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rtw_save_cfg_set(mut b_sl[0u64], "quartzelv", "displayParticles", "false")
+            rtw_save_cfg_set(mut b_sl[0u64], "quartzelv", "__ephem", "1")
+            assert !b_sl[0u64].mod_cfg.host_gen_dirty
+            rtw_save_cfg_set(mut b_sl[0u64], "quartzelv", "displayParticles", "true")
+            rtw_save_cfg_set(mut b_sl[0u64], "quartzelv", "other", "0")
+            assert b_sl[0u64].mod_cfg.host_gen_dirty
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        // Coalesces multiple Save.cfg_set writes into a single bump at rt_dispatch exit.
+        let _d: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 2u32
+        let _d2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 2u32
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.displayParticles") == CTL_CFG_BOOL_TRUE
+        assert sp_call_c_set_config(0u64, "marrow.ctl.cfg.get_bool", "quartzelv.other") == CTL_CFG_BOOL_FALSE
+    }
+}

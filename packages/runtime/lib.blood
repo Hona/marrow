@@ -6044,6 +6044,7 @@ priv fn drain_agent_actions(
     let configs: Vec<agent.ConfigUpdate> = agent.take_pending_configs(mut core.agent)
     let cfg_i: u64 = 0u64
     let any_cfg_reload: bool = false
+    let any_mod_cfg_bump: bool = false
     while cfg_i < configs.len() {
         let ck: str = configs[cfg_i].key.clone()
         let cv: str = configs[cfg_i].value.clone()
@@ -6090,11 +6091,15 @@ priv fn drain_agent_actions(
             && ck != CFG_BLOODSTREAM_ZIP_ERROR
             && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
+        let is_mod_cfg: bool = want_reload && rt_cfg_is_mod_scoped_key(ck)
         let rc: i32 = apply_config_inner(mut core, 0u64, move ck, move cv)
         if rc == 0i32 {
             mask_dirty = true
             if want_reload {
                 any_cfg_reload = true
+            }
+            if is_mod_cfg {
+                any_mod_cfg_bump = true
             }
         }
         cfg_i += 1u64
@@ -6110,6 +6115,9 @@ priv fn drain_agent_actions(
         core.active_caps_mask = compute_active_caps(core, b_sl36[0u64].mods)
         write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
         rt_audio_tick_sync_desired(core)
+    }
+    if any_mod_cfg_bump {
+        rt_cfg_bump_generation(mut core)
     }
     if any_cfg_reload {
         if can_run_exclusive {
@@ -12953,6 +12961,22 @@ priv fn rt_dispatch_post_core(
         let _autosaved: u32 = rt_maybe_autosave_world_blobs(mut core, std.sys.Clock.now())
     }
 
+    if bh != 0u64 {
+        let bump_cfg_gen: bool = {
+            let b_cg_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_cg_bx)
+            let b_cg_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_cg_bx)
+            let dirty: bool = b_cg_sl[0u64].mod_cfg.host_gen_dirty
+            if dirty {
+                b_cg_sl[0u64].mod_cfg.host_gen_dirty = false
+            }
+            dirty
+        }
+        if bump_cfg_gen {
+            rt_cfg_bump_generation(mut core)
+        }
+    }
+
     if core.game_dir.len() > 0u64 {
         if hook_bit == wire.HOOK_WORLD_SAVE || hook_bit == wire.HOOK_SHUTDOWN {
             let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
@@ -15854,7 +15878,11 @@ priv fn rt_set_config_apply_locked(
         && key != CFG_GL_HOST_SHADOW_ADDR
         && key != CFG_UI_CLIPBOARD
         && rt_cfg_would_change(key, val)
+    let is_mod_cfg_bump: bool = want_reload && rt_cfg_is_mod_scoped_key(key)
     let rc: i32 = apply_config_inner(mut core_sl89[0u64], flags, move key, move val)
+    if rc == 0i32 && is_mod_cfg_bump {
+        rt_cfg_bump_generation(mut core_sl89[0u64])
+    }
     let need_reload: bool = rc == 0i32
         && want_reload
         && has_subscribed_dyn_mods_with(core_sl89[0u64], wire.HOOK_CONFIG_RELOAD)

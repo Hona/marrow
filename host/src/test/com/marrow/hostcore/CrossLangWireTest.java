@@ -1535,6 +1535,46 @@ public final class CrossLangWireTest {
         check(eng != null && eng.heroGiftLootTable().isEmpty(),
             "C4 MVPR v2 engineer empty heroGiftLootTable");
 
+        // Cross-language MEXT/MBAP v1 (ungated, 24 B) and v2 (config-gated, 32 B) decode.
+        byte[] mbapV1 = Files.readAllBytes(ioDir.resolve("c4_mbap_v1.bin"));
+        McntExtDir.Parsed ap1 = McntExtDir.parse(mbapV1);
+        McntExtDir.DirEntry ae1 = ap1.entries().get(Integer.valueOf(McntExtDir.MBAP_MAGIC));
+        check(ae1 != null && ae1.version() == McntExtDir.MBAP_VERSION, "C4 MBAP v1 dir version == 1");
+        if (ae1 != null) {
+            checkEq(McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE, le32(mbapV1, ae1.offset() + 8), "C4 MBAP v1 stride == 24");
+            checkEq(McntExtDir.MBAP_VERSION, le32(mbapV1, ae1.offset() + 12), "C4 MBAP v1 header version == 1");
+        }
+        checkEq(1L, ap1.blockAnimParticles().length, "C4 MBAP v1 count == 1");
+        check(ap1.blockAnimParticles()[0].blockHash() == Xxh64.hash("dt:cherry_leaves")
+            && ap1.blockAnimParticles()[0].cfgKey().isEmpty(),
+            "C4 MBAP v1 decodes empty cfgKey");
+
+        byte[] mbapV2 = Files.readAllBytes(ioDir.resolve("c4_mbap_v2.bin"));
+        McntExtDir.Parsed ap2 = McntExtDir.parse(mbapV2);
+        McntExtDir.DirEntry ae2 = ap2.entries().get(Integer.valueOf(McntExtDir.MBAP_MAGIC));
+        check(ae2 != null && ae2.version() == McntExtDir.MBAP_VERSION_V2, "C4 MBAP v2 dir version == 2");
+        if (ae2 != null) {
+            checkEq(McntExtDir.STRIDE_BLOCK_ANIM_PARTICLE_V2, le32(mbapV2, ae2.offset() + 8), "C4 MBAP v2 stride == 32");
+            checkEq(McntExtDir.MBAP_VERSION_V2, le32(mbapV2, ae2.offset() + 12), "C4 MBAP v2 header version == 2");
+        }
+        checkEq(4L, ap2.blockAnimParticles().length, "C4 MBAP v2 count == 4");
+        Map<Long, McntExtDir.BlockAnimParticleDef> apByHash = new HashMap<Long, McntExtDir.BlockAnimParticleDef>();
+        for (McntExtDir.BlockAnimParticleDef d : ap2.blockAnimParticles()) {
+            apByHash.put(Long.valueOf(d.blockHash()), d);
+        }
+        McntExtDir.BlockAnimParticleDef apElv = apByHash.get(Long.valueOf(Xxh64.hash("quartzelv:elevator")));
+        McntExtDir.BlockAnimParticleDef apPre = apByHash.get(Long.valueOf(Xxh64.hash("quartzelv:prefixed")));
+        McntExtDir.BlockAnimParticleDef apSec = apByHash.get(Long.valueOf(Xxh64.hash("quartzelv:sectioned")));
+        McntExtDir.BlockAnimParticleDef apOn = apByHash.get(Long.valueOf(Xxh64.hash("quartzelv:always_on")));
+        check(apElv != null && "quartzelv.displayParticles".equals(apElv.cfgKey()) && apElv.chance() == 1.0f,
+            "C4 MBAP v2 unprefixed cfgKey scoped to ns");
+        check(apPre != null && "quartzelv.already".equals(apPre.cfgKey()),
+            "C4 MBAP v2 already-prefixed cfgKey preserved");
+        check(apSec != null && "quartzelv.client.sparkles".equals(apSec.cfgKey()),
+            "C4 MBAP v2 section cfgKey scoped to ns");
+        check(apOn != null && apOn.cfgKey().isEmpty(),
+            "C4 MBAP v2 ungated sibling empty cfgKey");
+
         // Cross-language MBLB BLOCK_BASE_FALLING (19) and optional 24-bit RGB dust color parity.
         checkEq(McntDefs.BLOCK_BASE_FALLING, meta[35] & 0xFF, "C4 BLOCK_BASE_FALLING Blood == Java");
         checkEq(McntDefs.BLOCK_BASE_MAX, meta[36] & 0xFF, "C4 BLOCK_BASE_MAX Blood == Java");
@@ -3042,6 +3082,17 @@ public final class CrossLangWireTest {
         s.append("    let _: bool = content.ContentPackBuilder.set_villager_hero_gift(mut cb_v2, \"modern_industrialization\", \"industrialist\", \"modern_industrialization:gameplay/hero_of_the_village/industrialist_gift\")\n");
         s.append("    let mcnt_v2: Vec<u8> = content.ContentPackBuilder.finish(move cb_v2)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c4_mvpr_v2.bin\", mcnt_v2.view_of())?\n");
+        s.append("    let cb_ap1: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.set_block_anim_particle(mut cb_ap1, \"dt\", \"cherry_leaves\", \"minecraft:cherry_leaves\", 0.1f32, content.BLOCK_ANIM_PARTICLE_BELOW)\n");
+        s.append("    let mcnt_ap1: Vec<u8> = content.ContentPackBuilder.finish(move cb_ap1)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mbap_v1.bin\", mcnt_ap1.view_of())?\n");
+        s.append("    let cb_ap2: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.set_block_anim_particle_if(mut cb_ap2, \"quartzelv\", \"elevator\", \"minecraft:reverse_portal\", 1.0f32, 0u32, \"displayParticles\")\n");
+        s.append("    content.ContentPackBuilder.set_block_anim_particle_if(mut cb_ap2, \"quartzelv\", \"prefixed\", \"minecraft:reverse_portal\", 0.5f32, 0u32, \"quartzelv.already\")\n");
+        s.append("    content.ContentPackBuilder.set_block_anim_particle_if(mut cb_ap2, \"quartzelv\", \"sectioned\", \"minecraft:reverse_portal\", 0.25f32, 0u32, \"client.sparkles\")\n");
+        s.append("    content.ContentPackBuilder.set_block_anim_particle(mut cb_ap2, \"quartzelv\", \"always_on\", \"minecraft:smoke\", 0.5f32, 0u32)\n");
+        s.append("    let mcnt_ap2: Vec<u8> = content.ContentPackBuilder.finish(move cb_ap2)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mbap_v2.bin\", mcnt_ap2.view_of())?\n");
         s.append("    let cb_fb: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
         s.append("    content.ContentPackBuilder.add_block_with_base(mut cb_fb, \"marrow_test\", \"dust\", bx_def, content.BlockBase.falling())\n");
         s.append("    content.ContentPackBuilder.add_block_with_base(mut cb_fb, \"marrow_test\", \"silt\", bx_def, content.BlockBase.falling_colored(0x00DBD3A0u32))\n");

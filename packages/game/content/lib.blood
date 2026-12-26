@@ -486,12 +486,18 @@ pub const BLOCK_TINT_MAX_COUNT: u64 = 8192u64
 
 /// Little-endian 4-byte magic word (`"MBAP"`, `0x5041424D`) for the `MEXT` declarative `animateTick` particle sub-table.
 pub const BLOCK_ANIM_PARTICLE_MAGIC: u32 = 0x5041_424Du32
-/// Binary format version of the `MBAP` sub-table (`1`).
+/// Binary format version of the `MBAP` v1 sub-table (`1`).
 pub const BLOCK_ANIM_PARTICLE_VERSION: u32 = 1u32
-/// Fixed byte stride of one `MBAP` record (`24` bytes).
+/// Binary format version of the `MBAP` v2 sub-table (`2`, adds optional scoped boolean `cfg_key`).
+pub const BLOCK_ANIM_PARTICLE_VERSION_V2: u32 = 2u32
+/// Fixed byte stride of one `MBAP` v1 record (`24` bytes).
 pub const STRIDE_BLOCK_ANIM_PARTICLE: u32 = 24u32
+/// Fixed byte stride of one `MBAP` v2 record (`32` bytes).
+pub const STRIDE_BLOCK_ANIM_PARTICLE_V2: u32 = 32u32
 /// Maximum `MBAP` records in one sub-table (`8192`).
 pub const BLOCK_ANIM_PARTICLE_MAX_COUNT: u64 = 8192u64
+/// Maximum UTF-8 byte length of a scoped `MBAP` v2 `cfg_key` (`"<ns>.<subkey>"`, `256` bytes).
+pub const BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES: u64 = 256u64
 
 /// Little-endian 4-byte magic word (`"MBTP"`, `0x5054424D`) for the `MEXT` procedural HSB block-tint sub-table.
 pub const BLOCK_TINT_PROC_MAGIC: u32 = 0x5054_424Du32

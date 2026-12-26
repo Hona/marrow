@@ -559,6 +559,7 @@ pub fn rt_mod_cfg_reset_for_pack_swap(mut b: HostBridge) {
     b.mod_cfg.remote_cfg_dir = ""
     b.mod_cfg.any_dirty = false
     b.mod_cfg.dirty_since_ns = 0u64
+    b.mod_cfg.host_gen_dirty = false
 }
 
 /// Increments `wire.HF_CFG_GENERATION` (wrapping `u32`) in the live `HostFrame` and cached copy.
@@ -1265,5 +1266,85 @@ priv fn rt_cfg_reload_local(
 ) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
     provide { LiveLoaderDyn } {
         rt_cfg_reload_local_with(mut core, payload)
+    }
+}
+
+/// `marrow.ctl.cfg.get_bool` return code when a key is unset or not a valid `bcfg` boolean scalar.
+pub const CTL_CFG_BOOL_UNSET: i32 = 0i32
+/// `marrow.ctl.cfg.get_bool` return code when the effective config value parses as `true`.
+pub const CTL_CFG_BOOL_TRUE: i32 = 1i32
+/// `marrow.ctl.cfg.get_bool` return code when the effective config value parses as `false`.
+pub const CTL_CFG_BOOL_FALSE: i32 = 2i32
+
+/// Maximum UTF-8 byte length accepted by `marrow.ctl.cfg.get_bool` (`64` mod ID + `.` + `MOD_CFG_MAX_KEY_BYTES`).
+priv const CTL_CFG_GET_BOOL_MAX_BYTES: u64 = 65u64 + MOD_CFG_MAX_KEY_BYTES
+
+/// Returns `true` when `key` is a valid, non-ephemeral, mod-scoped `<mod_id>.<subkey>` config key.
+priv fn rt_cfg_is_mod_scoped_key(key: str) -> bool {
+    let raw: [u8] = key
+    let n: u64 = raw.len()
+    if n < 3u64 || n > CTL_CFG_GET_BOOL_MAX_BYTES {
+        return false
+    }
+    if rt_is_host_only_cfg_key(key) || rt_is_shared_ephemeral_ui_cfg_key(key) {
+        return false
+    }
+    let dot: u64 = 0u64
+    while dot < n && raw[dot] != '.' {
+        dot += 1u64
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return false
+    }
+    let mod_id: str = key[0u64..dot]
+    let subkey: str = key[dot + 1u64..n]
+    is_valid_mod_cfg_id(mod_id)
+        && !rt_is_ephemeral_mod_cfg_subkey(subkey)
+        && is_valid_mod_cfg_key(subkey)
+}
+
+/// Handles `marrow.ctl.cfg.get_bool`: reads a mod-scoped `<mod_id>.<subkey>` boolean using
+/// `rt_cfg_lookup_with_overlay` (`client_config` and `server_overlay` precedence) and
+/// `bcfg.parse_bool_scalar`. Returns `CTL_CFG_BOOL_UNSET` (`0`), `CTL_CFG_BOOL_TRUE` (`1`),
+/// `CTL_CFG_BOOL_FALSE` (`2`), `CTL_ERR_INVALID` (`-2`), or `CTL_ERR_DENIED` (`-3`).
+priv fn rt_cfg_get_bool_ctl(payload: [u8]) -> i32 needs { RtC } {
+    if payload.len() == 0u64 || payload.len() > CTL_CFG_GET_BOOL_MAX_BYTES {
+        return CTL_ERR_INVALID
+    }
+    let .Some(scoped) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    if rt_is_host_only_cfg_key(scoped) || rt_is_shared_ephemeral_ui_cfg_key(scoped) {
+        return CTL_ERR_DENIED
+    }
+    let raw: [u8] = scoped
+    let n: u64 = raw.len()
+    let dot: u64 = 0u64
+    while dot < n && raw[dot] != '.' {
+        dot += 1u64
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return CTL_ERR_INVALID
+    }
+    let mod_id: str = scoped[0u64..dot]
+    let subkey: str = scoped[dot + 1u64..n]
+    if mod_id == "marrow" || rt_is_ephemeral_mod_cfg_subkey(subkey) {
+        return CTL_ERR_DENIED
+    }
+    if !is_valid_mod_cfg_id(mod_id) || !is_valid_mod_cfg_key(subkey) {
+        return CTL_ERR_INVALID
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return CTL_CFG_BOOL_UNSET
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let val: str = rt_cfg_lookup_with_overlay(b_sl[0u64], scoped, "")
+    match bcfg.parse_bool_scalar(val) {
+        .Some(true) => CTL_CFG_BOOL_TRUE,
+        .Some(false) => CTL_CFG_BOOL_FALSE,
+        .None => CTL_CFG_BOOL_UNSET,
     }
 }

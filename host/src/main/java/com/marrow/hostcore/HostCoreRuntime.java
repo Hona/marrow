@@ -1574,6 +1574,15 @@ public final class HostCoreRuntime {
     public static final String CTL_PACK_AGENT_RESULT = "marrow.ctl.pack.agent_result";
     /** Server-side local {@code config/<mod>.bcfg} reload control key. */
     public static final String CTL_CFG_RELOAD_LOCAL = "marrow.ctl.cfg.reload_local";
+    /** Read-only control key returning a mod-scoped {@code <mod_id>.<subkey>} boolean scalar status. */
+    public static final String CTL_CFG_GET_BOOL = "marrow.ctl.cfg.get_bool";
+    /** {@link #CTL_CFG_GET_BOOL} return code when the key is unset or not a valid {@code bcfg} boolean. */
+    public static final int CTL_CFG_BOOL_UNSET = 0;
+    /** {@link #CTL_CFG_GET_BOOL} return code when the effective value parses as {@code true}. */
+    public static final int CTL_CFG_BOOL_TRUE = 1;
+    /** {@link #CTL_CFG_GET_BOOL} return code when the effective value parses as {@code false}. */
+    public static final int CTL_CFG_BOOL_FALSE = 2;
+    private static final String CTL_CFG_PREFIX = "marrow.ctl.cfg.";
     /** Timeline snapshot capture control key. */
     public static final String CTL_SIM_SNAPSHOT = "marrow.ctl.sim.snapshot";
     /** Timeline snapshot restore control key. */
@@ -2059,7 +2068,16 @@ public final class HostCoreRuntime {
     private volatile Map<Long, McntExtDir.SkullDef> skullsByBlockHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.SmithingTemplateDef> smithingTemplatesByItemHash = Collections.emptyMap();
     private volatile McntExtDir.BlockTintDef[] blockTintDefs = new McntExtDir.BlockTintDef[0];
+    private final Object blockAnimParticleLock = new Object();
     private volatile Map<Long, McntExtDir.BlockAnimParticleDef> blockAnimParticlesByHash = Collections.emptyMap();
+    private volatile Map<Long, McntExtDir.BlockAnimParticleDef> activeBlockAnimParticlesByHash = Collections.emptyMap();
+    private volatile Set<String> gatedBlockAnimParticleKeys = Collections.emptySet();
+    private volatile Map<String, Boolean> blockAnimParticleKeyStates = Collections.emptyMap();
+    private volatile boolean hasGatedBlockAnimParticles;
+    private volatile boolean blockAnimParticleCfgDirty;
+    private volatile int lastBlockAnimParticleCfgGen;
+    private volatile long blockAnimParticleEpoch;
+    private volatile boolean warnedCfgGetBoolUnsupported;
     private volatile McntExtDir.BlockTintProcDef[] blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
     private volatile McntExtDir.SpawnPlacementDef[] spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
     private volatile Map<Long, McntExtDir.ZombieDef> zombiesByEntityHash = Collections.emptyMap();
@@ -3475,6 +3493,9 @@ public final class HostCoreRuntime {
             contentLoaded = false;
         }
         syncHooksMask();
+        if (!dedicatedServer && hasGatedBlockAnimParticles) {
+            refreshBlockAnimParticleConfig();
+        }
         drainNativeDiag();
         diagRing.info(
             "RUNTIME_INIT",
@@ -3871,6 +3892,9 @@ public final class HostCoreRuntime {
             diagRing.warn("CONFIG_REJECTED", "setConfig rejected key='" + key + "' rc=" + rc);
         } else if (initialized && !shutdownDone && hostFrame != null) {
             syncHooksMask();
+            if (!dedicatedServer && hasGatedBlockAnimParticles && gatedBlockAnimParticleKeys.contains(key)) {
+                refreshBlockAnimParticleConfig();
+            }
         }
         return rc;
     }
@@ -3908,6 +3932,9 @@ public final class HostCoreRuntime {
         int rc = backend.setConfig(0L, key, safeVal);
         if (rc >= 0 && initialized && !shutdownDone && hostFrame != null) {
             syncHooksMask();
+            if (!dedicatedServer && hasGatedBlockAnimParticles && isCfgMutatingControlKey(key)) {
+                refreshBlockAnimParticleConfig();
+            }
         }
         return rc;
     }
@@ -3929,8 +3956,15 @@ public final class HostCoreRuntime {
         int rc = backend.setConfigBytes(0L, key, value);
         if (rc >= 0 && initialized && !shutdownDone && hostFrame != null) {
             syncHooksMask();
+            if (!dedicatedServer && hasGatedBlockAnimParticles && isCfgMutatingControlKey(key)) {
+                refreshBlockAnimParticleConfig();
+            }
         }
         return rc;
+    }
+
+    private static boolean isCfgMutatingControlKey(String key) {
+        return key.startsWith(CTL_CFG_PREFIX) && !CTL_CFG_GET_BOOL.equals(key);
     }
 
     /**
@@ -4430,6 +4464,15 @@ public final class HostCoreRuntime {
         }
         String trimmed = value.trim();
         return "true".equalsIgnoreCase(trimmed) || "1".equals(trimmed);
+    }
+
+    /**
+     * Parses a {@code bcfg} boolean scalar ({@code true}/{@code 1}/{@code yes}/{@code on} or
+     * {@code false}/{@code 0}/{@code no}/{@code off}, ASCII case-insensitive, trimmed), returning
+     * {@code defaultValue} when missing or unrecognized.
+     */
+    public static boolean parseConfigBool(String value, boolean defaultValue) {
+        return parseSwitch(value, defaultValue);
     }
 
     /** Parses an on/off setting; a missing or unknown value keeps {@code current}. */
@@ -6124,7 +6167,7 @@ public final class HostCoreRuntime {
         this.skullsByBlockHash = Collections.emptyMap();
         this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
-        this.blockAnimParticlesByHash = Collections.emptyMap();
+        clearBlockAnimParticles();
         this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
         this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
         this.zombiesByEntityHash = Collections.emptyMap();
@@ -6425,7 +6468,7 @@ public final class HostCoreRuntime {
         this.skullsByBlockHash = Collections.emptyMap();
         this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
-        this.blockAnimParticlesByHash = Collections.emptyMap();
+        clearBlockAnimParticles();
         this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
         this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
         this.zombiesByEntityHash = Collections.emptyMap();
@@ -6783,6 +6826,7 @@ public final class HostCoreRuntime {
         if (pollPendingNetS2cNotify()) {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
+        refreshBlockAnimParticleConfigIfNeeded();
         drainClientCommands();
         if (!shutdownDone
             && !dedicatedServer
@@ -15738,8 +15782,142 @@ public final class HostCoreRuntime {
     public McntExtDir.VanillaBlockLightDef[] vanillaBlockLightDefs() { return vanillaBlockLightDefs.clone(); }
     /** Returns {@code true} when at least one {@code MEXT}/{@code MBAP} {@code animateTick} particle binding is loaded. */
     public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
+    /** Returns {@code true} when at least one loaded {@code MEXT}/{@code MBAP} binding is currently enabled. */
+    public boolean hasActiveBlockAnimParticles() { return !activeBlockAnimParticlesByHash.isEmpty(); }
     /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
     public McntExtDir.BlockAnimParticleDef blockAnimParticle(long blockHash) { return blockAnimParticlesByHash.get(Long.valueOf(blockHash)); }
+    /** Returns the enabled {@code MEXT}/{@code MBAP} binding for {@code blockHash}, or {@code null} when absent or disabled by config. */
+    public McntExtDir.BlockAnimParticleDef activeBlockAnimParticle(long blockHash) {
+        return activeBlockAnimParticlesByHash.get(Long.valueOf(blockHash));
+    }
+    /**
+     * Returns the cached enabled flag for {@code blockHash}'s {@code MEXT}/{@code MBAP} binding.
+     * Defaults to {@code true} when the block has no binding, is ungated, or its config key is unset.
+     */
+    public boolean isBlockAnimParticleEnabled(long blockHash) {
+        if (!hasGatedBlockAnimParticles) {
+            return true;
+        }
+        McntExtDir.BlockAnimParticleDef def = blockAnimParticlesByHash.get(Long.valueOf(blockHash));
+        if (def == null || def.cfgKey().isEmpty()) {
+            return true;
+        }
+        return !Boolean.FALSE.equals(blockAnimParticleKeyStates.get(def.cfgKey()));
+    }
+    /** Monotonic epoch bumped whenever {@code MBAP} bindings or their cached config-gated flags change. */
+    public long blockAnimParticleEpoch() { return blockAnimParticleEpoch; }
+
+    private void clearBlockAnimParticles() {
+        synchronized (blockAnimParticleLock) {
+            boolean hadAny = !this.blockAnimParticlesByHash.isEmpty() || this.hasGatedBlockAnimParticles;
+            this.blockAnimParticlesByHash = Collections.emptyMap();
+            this.activeBlockAnimParticlesByHash = Collections.emptyMap();
+            this.gatedBlockAnimParticleKeys = Collections.emptySet();
+            this.blockAnimParticleKeyStates = Collections.emptyMap();
+            this.hasGatedBlockAnimParticles = false;
+            this.blockAnimParticleCfgDirty = false;
+            if (hadAny) {
+                this.blockAnimParticleEpoch++;
+            }
+        }
+    }
+
+    private static Map<Long, McntExtDir.BlockAnimParticleDef> buildActiveBlockAnimParticles(
+        Map<Long, McntExtDir.BlockAnimParticleDef> all,
+        Map<String, Boolean> keyStates
+    ) {
+        if (all.isEmpty() || keyStates.isEmpty()) {
+            return all;
+        }
+        boolean anyDisabled = false;
+        for (Boolean enabled : keyStates.values()) {
+            if (Boolean.FALSE.equals(enabled)) {
+                anyDisabled = true;
+                break;
+            }
+        }
+        if (!anyDisabled) {
+            return all;
+        }
+        HashMap<Long, McntExtDir.BlockAnimParticleDef> active = new HashMap<>(Math.max(4, all.size() * 2));
+        for (Map.Entry<Long, McntExtDir.BlockAnimParticleDef> entry : all.entrySet()) {
+            McntExtDir.BlockAnimParticleDef def = entry.getValue();
+            if (def.cfgKey().isEmpty() || !Boolean.FALSE.equals(keyStates.get(def.cfgKey()))) {
+                active.put(entry.getKey(), def);
+            }
+        }
+        return active.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(active);
+    }
+
+    /**
+     * Refreshes cached {@code MBAP} v2 {@code cfg_key} booleans on the client host by querying each
+     * unique key once via {@link #CTL_CFG_GET_BOOL}. No-op on dedicated servers or when no gated
+     * bindings are loaded. Retains prior cached values and stays dirty if native returns
+     * {@code RT_ERR_REENTRANT}.
+     */
+    public void refreshBlockAnimParticleConfig() {
+        if (dedicatedServer || !hasGatedBlockAnimParticles || !initialized || shutdownDone || !backend.isBound()) {
+            return;
+        }
+        synchronized (blockAnimParticleLock) {
+            Set<String> keys = this.gatedBlockAnimParticleKeys;
+            if (dedicatedServer || keys.isEmpty() || !initialized || shutdownDone || !backend.isBound()) {
+                return;
+            }
+            OffHeapRegion frame = this.hostFrame;
+            int genBefore = frame != null ? frame.getInt(HostAbi.HF_CFG_GENERATION) : 0;
+            Map<String, Boolean> prevStates = this.blockAnimParticleKeyStates;
+            HashMap<String, Boolean> nextStates = new HashMap<>(Math.max(4, keys.size() * 2));
+            boolean retry = false;
+            for (String key : keys) {
+                int rc = backend.setConfig(0L, CTL_CFG_GET_BOOL, key);
+                if (rc == CTL_CFG_BOOL_FALSE) {
+                    nextStates.put(key, Boolean.FALSE);
+                } else if (rc == CTL_CFG_BOOL_TRUE || rc == CTL_CFG_BOOL_UNSET) {
+                    nextStates.put(key, Boolean.TRUE);
+                } else if (rc == RT_ERR_REENTRANT) {
+                    retry = true;
+                    Boolean prev = prevStates.get(key);
+                    nextStates.put(key, prev != null ? prev : Boolean.TRUE);
+                } else {
+                    if (!warnedCfgGetBoolUnsupported) {
+                        warnedCfgGetBoolUnsupported = true;
+                        diagRing.warn("CFG_GET_BOOL_FAIL",
+                            CTL_CFG_GET_BOOL + " returned rc=" + rc + " for '" + key + "'; defaulting to true");
+                    }
+                    nextStates.put(key, Boolean.TRUE);
+                }
+            }
+            boolean statesChanged = !nextStates.equals(prevStates);
+            this.blockAnimParticleKeyStates = Collections.unmodifiableMap(nextStates);
+            if (statesChanged) {
+                this.activeBlockAnimParticlesByHash = buildActiveBlockAnimParticles(
+                    this.blockAnimParticlesByHash, nextStates);
+                this.blockAnimParticleEpoch++;
+            }
+            int genAfter = frame != null ? frame.getInt(HostAbi.HF_CFG_GENERATION) : 0;
+            if (!retry && genAfter == genBefore) {
+                this.lastBlockAnimParticleCfgGen = genBefore;
+                this.blockAnimParticleCfgDirty = false;
+            } else {
+                this.blockAnimParticleCfgDirty = true;
+            }
+        }
+    }
+
+    private void refreshBlockAnimParticleConfigIfNeeded() {
+        if (!hasGatedBlockAnimParticles || dedicatedServer || !initialized || shutdownDone) {
+            return;
+        }
+        OffHeapRegion frame = this.hostFrame;
+        if (frame == null || !backend.isBound()) {
+            return;
+        }
+        int gen = frame.getInt(HostAbi.HF_CFG_GENERATION);
+        if (this.blockAnimParticleCfgDirty || gen != this.lastBlockAnimParticleCfgGen) {
+            refreshBlockAnimParticleConfig();
+        }
+    }
     /** Returns a defensive copy of loaded {@code MEXT}/{@code MPOT} custom potion definitions. */
     public McntExtDir.PotionDef[] potionDefs() { return potionDefs.clone(); }
     /** Returns the {@code MEXT}/{@code MENX} entity-base extras for {@code entityHash}, or {@code null}. */
@@ -15782,11 +15960,46 @@ public final class HostCoreRuntime {
             }
         }
         if (ext.blockAnimParticles().length > 0) {
-            HashMap<Long, McntExtDir.BlockAnimParticleDef> m = new HashMap<>(this.blockAnimParticlesByHash);
-            for (McntExtDir.BlockAnimParticleDef p : ext.blockAnimParticles()) {
-                if (p != null && p.blockHash() != 0L) m.put(Long.valueOf(p.blockHash()), p);
+            boolean needRefresh;
+            synchronized (blockAnimParticleLock) {
+                HashMap<Long, McntExtDir.BlockAnimParticleDef> m = new HashMap<>(this.blockAnimParticlesByHash);
+                for (McntExtDir.BlockAnimParticleDef p : ext.blockAnimParticles()) {
+                    if (p != null && p.blockHash() != 0L) m.put(Long.valueOf(p.blockHash()), p);
+                }
+                Map<Long, McntExtDir.BlockAnimParticleDef> all = Collections.unmodifiableMap(m);
+                HashSet<String> keys = new HashSet<>();
+                for (McntExtDir.BlockAnimParticleDef p : all.values()) {
+                    if (!p.cfgKey().isEmpty()) {
+                        keys.add(p.cfgKey());
+                    }
+                }
+                boolean gated = !keys.isEmpty();
+                this.blockAnimParticlesByHash = all;
+                this.gatedBlockAnimParticleKeys = gated ? Collections.unmodifiableSet(keys) : Collections.emptySet();
+                this.hasGatedBlockAnimParticles = gated;
+                if (gated) {
+                    HashMap<String, Boolean> kept = new HashMap<>(Math.max(4, keys.size() * 2));
+                    Map<String, Boolean> prev = this.blockAnimParticleKeyStates;
+                    for (String k : keys) {
+                        Boolean pv = prev.get(k);
+                        if (pv != null) {
+                            kept.put(k, pv);
+                        }
+                    }
+                    this.blockAnimParticleKeyStates = kept.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(kept);
+                    this.activeBlockAnimParticlesByHash = dedicatedServer ? all : buildActiveBlockAnimParticles(all, kept);
+                    this.blockAnimParticleCfgDirty = !dedicatedServer;
+                } else {
+                    this.blockAnimParticleKeyStates = Collections.emptyMap();
+                    this.activeBlockAnimParticlesByHash = all;
+                    this.blockAnimParticleCfgDirty = false;
+                }
+                this.blockAnimParticleEpoch++;
+                needRefresh = gated && !dedicatedServer && initialized && !shutdownDone && backend.isBound();
             }
-            this.blockAnimParticlesByHash = Collections.unmodifiableMap(m);
+            if (needRefresh) {
+                refreshBlockAnimParticleConfig();
+            }
         }
         McntExtDir.BlockTintProcDef[] addProc = ext.blockTintProcs();
         if (addProc.length > 0) {

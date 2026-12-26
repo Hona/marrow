@@ -419,7 +419,7 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
-    match append_mbap_subtable(mut b, mut out) {
+    match append_mbap_subtable(mut b, spans, pool_view, mut out) {
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
@@ -680,8 +680,10 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Ok { value } => { spans.has_mbtn = true; spans.mbtn = value },
                 }
             } else if tag == BLOCK_ANIM_PARTICLE_MAGIC {
-                if e_ver.to_u32() != BLOCK_ANIM_PARTICLE_VERSION { return .Err(.BadVersion) }
-                match validate_fixed_subtable_header(raw, e_off, e_len, BLOCK_ANIM_PARTICLE_MAGIC, STRIDE_BLOCK_ANIM_PARTICLE, BLOCK_ANIM_PARTICLE_VERSION, BLOCK_ANIM_PARTICLE_MAX_COUNT) {
+                let pv: u32 = e_ver.to_u32()
+                if pv != BLOCK_ANIM_PARTICLE_VERSION && pv != BLOCK_ANIM_PARTICLE_VERSION_V2 { return .Err(.BadVersion) }
+                let ps: u32 = if pv == BLOCK_ANIM_PARTICLE_VERSION_V2 { STRIDE_BLOCK_ANIM_PARTICLE_V2 } else { STRIDE_BLOCK_ANIM_PARTICLE }
+                match validate_fixed_subtable_header(raw, e_off, e_len, BLOCK_ANIM_PARTICLE_MAGIC, ps, pv, BLOCK_ANIM_PARTICLE_MAX_COUNT) {
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_mbap = true; spans.mbap = value },
                 }
@@ -817,7 +819,7 @@ priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Re
     if validate_mext_skull_body(raw, po, pl, spans) is .Err(e) {
         return .Err(e)
     }
-    if validate_mext_block_body(raw, spans) is .Err(e) {
+    if validate_mext_block_body(raw, po, pl, spans) is .Err(e) {
         return .Err(e)
     }
     if validate_mext_world_body(raw, po, pl, spans) is .Err(e) { return .Err(e) }
