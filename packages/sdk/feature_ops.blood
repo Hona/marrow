@@ -16,7 +16,7 @@ pub const FEATURE_PLACE_FLAG_MASK: u32 = wire.FEATURE_PLACE_FLAG_MASK
 /// Typed server-side event passed to `pub fn on_feature_place(ev: marrow.FeaturePlaceEvent)`.
 ///
 /// While `on_feature_place` runs, `WorldRead.get_block`, `WorldWrite.set_block`,
-/// `WorldWrite.fill_box`, and `WorldWrite.set_block_flags` are bound to the active
+/// `WorldWrite.set_blocks`, `WorldWrite.fill_box`, and `WorldWrite.set_block_flags` are bound to the active
 /// `WorldGenLevel` (bounded to `32,768` writes and checked against `WorldGenRegion`'s write zone).
 /// The feature reports `placed = true` to Minecraft whenever at least one block is written.
 @derive(Copy)

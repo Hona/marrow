@@ -3698,3 +3698,500 @@ test "blocks past the room of one hook stay out of the mirror and in the log, an
         assert dual_ring_dropped(sc) == 3u64
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn rt_set_blocks_zero_alloc_probe(bh: u64, dim: i32, coords: [i32], states: [u32]) -> u32 needs { sys.SysC } {
+    provide { RuntimeWorldWrite(bh) } {
+        marrow.WorldWrite.set_blocks(dim, coords, states)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_set_blocks_raw_zero_alloc_probe(
+    bh: u64,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_WRITE,
+        abi_vtable.SVC_BIT_WORLD_WRITE,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        0u32,
+        marrow.OP_WW_SET_BLOCKS,
+        in_ptr,
+        in_len,
+        out_ptr,
+        out_cap,
+        0u64,
+        bh,
+    )
+}
+
+test "issue_1027_set_blocks_prefix_backpressure_gates_and_zero_alloc" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev)
+            rt_sim_sink_reset()
+        }
+
+        // 1. Exact partial-prefix backpressure and multi-tick resume on a 64 B dual ring (2 CMD_SET_BLOCKs).
+        let sc2: u64 = rt_alloc_dual_ring(64u64)
+        defer RtC.mrt_free(sc2)
+        let diag: u64 = rt_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(diag)
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc2
+        b.diag_ring_addr = diag
+        b.is_server_hook = true
+        b.active_mod_id = "builder"
+        b.world_mirror = world_mirror.WorldMirror.with_section_capacity(8u64)
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32, 15u8)
+        world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 4u64)
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let ec: [i32; 0] = []
+        let es: [u32; 0] = []
+        let c5: [i32; 15] = [
+            1i32, 2i32, 3i32,
+            4i32, 5i32, 6i32,
+            7i32, 8i32, 9i32,
+            1i32, 2i32, 3i32,
+            10i32, 11i32, 12i32,
+        ]
+        let s5: [u32; 5] = [11u32, 22u32, 33u32, 44u32, 55u32]
+        let pop_buf: [u8; 64] = [0u8; 64]
+
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // Empty and mismatched lengths return 0 without queueing or mutating the mirror.
+            assert marrow.WorldWrite.set_blocks(0i32, ec, es) == 0u32
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..2u64], s5[0u64..1u64]) == 0u32
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..4u64], s5[0u64..1u64]) == 0u32
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..3u64], s5[0u64..2u64]) == 0u32
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..6u64], s5[0u64..1u64]) == 0u32
+            assert dual_ring_peek_len(sc2) == DUAL_RING_EMPTY
+            assert marrow.WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 0u32
+
+            // Zero-alloc partial prefix: 2 of 5 fit; trailing 3 stay out of mirror, no drop/diag.
+            assert rt_set_blocks_zero_alloc_probe(bh, 0i32, c5, s5) == 2u32
+            assert marrow.WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 11u32
+            assert marrow.WorldRead.get_block(0i32, 4i32, 5i32, 6i32) == 22u32
+            assert marrow.WorldRead.get_block(0i32, 7i32, 8i32, 9i32) == 0u32
+            assert marrow.WorldRead.get_block(0i32, 10i32, 11i32, 12i32) == 0u32
+            assert rt_set_blocks_zero_alloc_probe(bh, 0i32, c5[6u64..15u64], s5[2u64..5u64]) == 0u32
+            assert dual_ring_dropped(sc2) == 0u64
+            assert dual_ring_peek_len(diag) == DUAL_RING_EMPTY
+
+            let .Some((op0, _f0, l0)) = dual_ring_cmd_pop(sc2, mut pop_buf) else { assert false; return }
+            assert op0 == wire.CMD_SET_BLOCK && l0 == 20u32
+            assert wire.get_i32_le(pop_buf, 4u64) == 1i32 && wire.get_u32_le(pop_buf, 16u64) == 11u32
+            let .Some((op1, _f1, l1)) = dual_ring_cmd_pop(sc2, mut pop_buf) else { assert false; return }
+            assert op1 == wire.CMD_SET_BLOCK && l1 == 20u32
+            assert wire.get_i32_le(pop_buf, 4u64) == 4i32 && wire.get_u32_le(pop_buf, 16u64) == 22u32
+            assert dual_ring_peek_len(sc2) == DUAL_RING_EMPTY
+
+            // Resume next tick: entries 2 and 3 (duplicate overwrites (1,2,3) to 44).
+            assert marrow.WorldWrite.set_blocks(0i32, c5[6u64..15u64], s5[2u64..5u64]) == 2u32
+            assert marrow.WorldRead.get_block(0i32, 7i32, 8i32, 9i32) == 33u32
+            assert marrow.WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 44u32
+            assert marrow.WorldRead.get_block(0i32, 10i32, 11i32, 12i32) == 0u32
+            let _ = dual_ring_cmd_pop(sc2, mut pop_buf)
+            let _ = dual_ring_cmd_pop(sc2, mut pop_buf)
+
+            // Final tick: entry 4.
+            assert marrow.WorldWrite.set_blocks(0i32, c5[12u64..15u64], s5[4u64..5u64]) == 1u32
+            assert marrow.WorldRead.get_block(0i32, 10i32, 11i32, 12i32) == 55u32
+            let .Some((op4, _f4, l4)) = dual_ring_cmd_pop(sc2, mut pop_buf) else { assert false; return }
+            assert op4 == wire.CMD_SET_BLOCK && l4 == 20u32
+            assert wire.get_i32_le(pop_buf, 4u64) == 10i32 && wire.get_u32_le(pop_buf, 16u64) == 55u32
+
+            // Full i32 coordinates and tagged mod_block_state survive without pack_block_pos wrapping.
+            let wide_c: [i32; 3] = [40_000_000i32, -5000i32, -40_000_000i32]
+            let wide_s: [u32; 1] = [marrow.mod_block_state(5u32)]
+            assert marrow.WorldWrite.set_blocks(-1i32, wide_c, wide_s) == 1u32
+            let .Some((opw, _fw, lw)) = dual_ring_cmd_pop(sc2, mut pop_buf) else { assert false; return }
+            assert opw == wire.CMD_SET_BLOCK && lw == 20u32
+            assert wire.get_i32_le(pop_buf, 0u64) == -1i32
+            assert wire.get_i32_le(pop_buf, 4u64) == 40_000_000i32
+            assert wire.get_i32_le(pop_buf, 8u64) == -5000i32
+            assert wire.get_i32_le(pop_buf, 12u64) == -40_000_000i32
+            assert wire.get_u32_le(pop_buf, 16u64) == marrow.mod_block_state(5u32)
+        }
+        {
+            let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b_chk.lost_blocks.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move b_chk)
+        }
+
+        // 2. Raw-pointer OP_WW_SET_BLOCKS dispatch: validation, gates, >64/>256 streaming, and zero-alloc.
+        let sc128: u64 = rt_alloc_dual_ring(4096u64) // 128 * 32 B = 4096 B
+        defer RtC.mrt_free(sc128)
+        let p_in: u64 = RtC.mrt_alloc_zero(8192u64)
+        defer RtC.mrt_free(p_in)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(p_out)
+        {
+            let b_raw: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_raw.ring_routes.server_cmd = sc128
+            world_mirror.ensure_spare_pages(mut b_raw.world_mirror.chunks, 8u64)
+            rt_slot_put<HostBridge>(bh, move b_raw)
+        }
+        let c400: Vec<i32> = Vec.with_capacity<i32>(1200u64)
+        let s400: Vec<u32> = Vec.with_capacity<u32>(400u64)
+        for i in 0u64..400u64 {
+            c400.push((i % 16u64).to_i32())
+            c400.push(((i / 16u64) % 16u64).to_i32())
+            c400.push((i / 256u64).to_i32())
+            s400.push((i + 100u64).to_u32())
+        }
+        let wire400: Vec<u8> = Vec.filled<u8>(8u64 + 400u64 * 16u64, 0u8)
+        let wm400: [u8] = wire400.view_of_mut()
+        assert marrow.encode_set_blocks_chunk(mut wm400, 0i32, c400.view_of(), s400.view_of(), 0u64, 400u64) == .Some(6408u64)
+        sys.SysC.msys_mem_write(p_in, wire400.view_of())
+
+        // Zero-alloc across 6,408 B (> 256 B generic spill, > 1 KiB scratch, > 256-entry chunk), stops at 128.
+        assert rt_set_blocks_raw_zero_alloc_probe(bh, p_in, 6408u32, p_out, 4u32) == 4i32
+        let out4: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(p_out, mut out4)
+        assert wire.get_u32_le(out4, 0u64) == 128u32
+        assert dual_ring_dropped(sc128) == 0u64
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.get_block(0i32, 15i32, 7i32, 0i32) == 227u32 // index 127
+            assert marrow.WorldRead.get_block(0i32, 0i32, 8i32, 0i32) == 0u32    // index 128
+        }
+        let popped: u64 = 0u64
+        while dual_ring_cmd_pop(sc128, mut pop_buf) is .Some((op, _fl, len)) {
+            assert op == wire.CMD_SET_BLOCK && len == 20u32
+            assert wire.get_u32_le(pop_buf, 16u64) == (popped + 100u64).to_u32()
+            popped += 1u64
+        }
+        assert popped == 128u64
+
+        // Malformed inputs, out_cap, null handles, and valid empty count == 0.
+        assert rt_dispatch_ww_set_blocks_raw(0u64, p_in, 8u32, p_out, 4u32) == abi_vtable.SVC_ERR_UNSUPPORTED
+        provide { RuntimeWorldWrite(0u64) } {
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..3u64], s5[0u64..1u64]) == 0u32
+        }
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 8u32, p_out, 3u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_dispatch_ww_set_blocks_raw(bh, 0u64, 8u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 8u32, 0u64, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 7u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, std.u64.MAX - 4u64, 8u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 6407u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 6409u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, SVC_MAX_IN_BYTES + 1u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let hdr_bad: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hdr_bad, 4u64, std.u32.MAX)
+        sys.SysC.msys_mem_write(p_in, hdr_bad)
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 8u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut hdr_bad, 4u64, 0u32)
+        sys.SysC.msys_mem_write(p_in, hdr_bad)
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 24u32, p_out, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_set_blocks_raw(bh, p_in, 8u32, p_out, 4u32) == 4i32
+        sys.SysC.msys_mem_copy(p_out, mut out4)
+        assert wire.get_u32_le(out4, 0u64) == 0u32
+
+        // Capability, client-hook, and remote-session gates.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE,
+            abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_SAVE,
+            BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 0u32, marrow.OP_WW_SET_BLOCKS, p_in, 8u32, p_out, 4u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_DENIED
+        {
+            let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_cli.is_server_hook = false
+            rt_slot_put<HostBridge>(bh, move b_cli)
+        }
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 0u32, marrow.OP_WW_SET_BLOCKS, p_in, 8u32, p_out, 4u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..3u64], s5[0u64..1u64]) == 0u32
+        }
+        {
+            let b_rem: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_rem.is_server_hook = true
+            b_rem.mod_cfg.remote_session = true
+            rt_slot_put<HostBridge>(bh, move b_rem)
+        }
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 0u32, marrow.OP_WW_SET_BLOCKS, p_in, 8u32, p_out, 4u32, 0u64, bh,
+        ) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, c5[0u64..3u64], s5[0u64..1u64]) == 0u32
+        }
+
+        // 3. Unbound dual, corrupt dual CAP, unbound legacy (live), and nearly-full legacy ring.
+        let diag2: u64 = rt_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(diag2)
+        let one_c: [i32; 3] = [14i32, 14i32, 14i32]
+        let one_s: [u32; 1] = [777u32]
+        {
+            let b_u: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_u.mod_cfg.remote_session = false
+            b_u.ring_routes.server_cmd = 0u64
+            b_u.diag_ring_addr = diag2
+            rt_slot_put<HostBridge>(bh, move b_u)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, one_c, one_s) == 0u32
+            assert marrow.WorldRead.get_block(0i32, 14i32, 14i32, 14i32) == 0u32
+        }
+        assert dual_ring_peek_len(diag2) == DUAL_RING_EMPTY
+
+        sys.SysC.msys_atomic_store_u64_rel(sc2 + wire.RING_OFF_CAP, 100u64)
+        {
+            let b_bad: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_bad.ring_routes.server_cmd = sc2
+            rt_slot_put<HostBridge>(bh, move b_bad)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, one_c, one_s) == 0u32
+            assert marrow.WorldRead.get_block(0i32, 14i32, 14i32, 14i32) == 0u32
+        }
+
+        // Live legacy mode with NO ring bound: rt_bridge_cmd_has_space returns true, set_blocks must fail closed (0).
+        {
+            let b_leg0: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_leg0.ring_routes.is_dual = false
+            b_leg0.ring_routes.server_cmd = 0u64
+            b_leg0.ring_routes.legacy_cmd = 0u64
+            b_leg0.cmd_ring_addr = 0u64
+            b_leg0.frame_addr = 0x1000u64
+            assert rt_bridge_cmd_has_space(b_leg0, wire.CMD_SET_BLOCK, 16u64)
+            rt_slot_put<HostBridge>(bh, move b_leg0)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, one_c, one_s) == 0u32
+            assert marrow.WorldRead.get_block(0i32, 14i32, 14i32, 14i32) == 0u32
+        }
+
+        // Live legacy ring with room for exactly 1 CMD_SET_BLOCK (8 B header + 16 B payload = 24 B).
+        let leg: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(leg)
+        sys.SysC.msys_atomic_store_u64_rel(leg + wire.RING_WRITE_OFF, wire.CMD_RING_DATA_BYTES - 24u64)
+        {
+            let b_leg1: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_leg1.ring_routes.legacy_cmd = leg
+            rt_slot_put<HostBridge>(bh, move b_leg1)
+        }
+        let leg_c: [i32; 6] = [14i32, 14i32, 14i32, 15i32, 15i32, 15i32]
+        let leg_s: [u32; 2] = [777u32, 888u32]
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, leg_c, leg_s) == 1u32
+            assert marrow.WorldRead.get_block(0i32, 14i32, 14i32, 14i32) == 777u32
+            assert marrow.WorldRead.get_block(0i32, 15i32, 15i32, 15i32) == 0u32
+        }
+
+        // Offline headless sim with no ring writes straight into b.sim.
+        {
+            let _old_live: HostBridge = rt_slot_take<HostBridge>(bh)
+            let b_off: HostBridge = HostBridge.new()
+            b_off.is_headless_sim = true
+            rt_slot_put<HostBridge>(bh, move b_off)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, leg_c, leg_s) == 2u32
+            assert marrow.WorldRead.get_block(0i32, 14i32, 14i32, 14i32) == 777u32
+            assert marrow.WorldRead.get_block(0i32, 15i32, 15i32, 15i32) == 888u32
+        }
+
+        // 4. Shared 4,160 KiB block-write budget on an 8 MiB ring (1,152 CMD_SET_BLOCKs remain after 262,144 fill_box).
+        let sc8: u64 = rt_alloc_dual_ring(8u64 * 1024u64 * 1024u64)
+        defer RtC.mrt_free(sc8)
+        let b8: HostBridge = HostBridge.new()
+        b8.is_headless_sim = false
+        b8.ring_routes.is_dual = true
+        b8.ring_routes.server_cmd = sc8
+        b8.is_server_hook = true
+        b8.active_mod_id = "builder"
+        b8.world_mirror = world_mirror.WorldMirror.with_section_capacity(65u64)
+        for i in 0i32..64i32 {
+            assert world_mirror.load_section_empty(mut b8.world_mirror.chunks, 0i32, i & 3i32, i >> 4i32, (i >> 2i32) & 3i32, 15u8)
+        }
+        assert world_mirror.load_section_empty(mut b8.world_mirror.chunks, 0i32, 10i32, 0i32, 0i32, 15u8)
+        let routes8: RingRoutes = b8.ring_routes
+        {
+            let _old_off: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move b8)
+        }
+
+        let c1200: Vec<i32> = Vec.with_capacity<i32>(3600u64)
+        let s1200: Vec<u32> = Vec.with_capacity<u32>(1200u64)
+        for i in 0u64..1200u64 {
+            c1200.push(160i32 + (i % 16u64).to_i32())
+            c1200.push(((i / 16u64) % 16u64).to_i32())
+            c1200.push((i / 256u64).to_i32())
+            s1200.push(50u32)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.fill_box(0i32, 0i32, 0i32, 0i32, 63i32, 63i32, 63i32, 7u32)
+            assert marrow.WorldWrite.set_blocks(0i32, c1200.view_of(), s1200.view_of()) == 1152u32
+            assert marrow.WorldRead.get_block(0i32, c1200[1151u64 * 3u64], c1200[1151u64 * 3u64 + 1u64], c1200[1151u64 * 3u64 + 2u64]) == 50u32
+            assert marrow.WorldRead.get_block(0i32, c1200[1152u64 * 3u64], c1200[1152u64 * 3u64 + 1u64], c1200[1152u64 * 3u64 + 2u64]) == 0u32
+            // Non-block commands still fit in the remaining ~4 MiB of the 8 MiB ring.
+            assert rt_cmd_push_routed(routes8, true, wire.CMD_EXEC, 0u16, "/ok")
+        }
+        assert dual_ring_dropped(sc8) == 0u64
+        {
+            let b8_chk: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b8_chk.lost_blocks.len() == 0u64
+            // Switch to empty sc128 for hook and SimCmdSink checks.
+            b8_chk.ring_routes.server_cmd = sc128
+            rt_slot_put<HostBridge>(bh, move b8_chk)
+        }
+
+        // 5. .ChunkGen and .ChunkDecorate queue CMD_SET_BLOCK identically to set_block.
+        let hook_ids: [u16; 2] = [RT_HOOK_ID_CHUNK_GEN, RT_HOOK_ID_CHUNK_DECORATE]
+        for hi in 0u64..2u64 {
+            {
+                let b_hk: HostBridge = rt_slot_take<HostBridge>(bh)
+                b_hk.current_event.hook_id = hook_ids[hi]
+                rt_slot_put<HostBridge>(bh, move b_hk)
+            }
+            let hc: [i32; 3] = [160i32, 1i32, 10i32]
+            let hs: [u32; 1] = [60u32 + hi.to_u32()]
+            provide { RuntimeWorldWrite(bh) } {
+                assert marrow.WorldWrite.set_blocks(0i32, hc, hs) == 1u32
+            }
+            let .Some((oph, _fh, lh)) = dual_ring_cmd_pop(sc128, mut pop_buf) else { assert false; return }
+            assert oph == wire.CMD_SET_BLOCK && lh == 20u32 && wire.get_u32_le(pop_buf, 16u64) == 60u32 + hi.to_u32()
+        }
+
+        // 6. .FeaturePlace routes through HC_FEATURE_SET_BLOCK without touching server_cmd.
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(spy_mem)
+        let saved_spy: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_spy)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        tlt_spy_reset(spy_mem)
+        {
+            let b_fp: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_fp.current_event.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_FEATURE_PLACE.to_u16()
+            b_fp.host_sync_call_fn = spy_fn
+            rt_slot_put<HostBridge>(bh, move b_fp)
+        }
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, leg_c, leg_s) == 2u32
+        }
+        assert tlt_spy_read(spy_mem) == (2u64, HC_FEATURE_SET_BLOCK)
+        assert dual_ring_peek_len(sc128) == DUAL_RING_EMPTY
+        // Forecast mode blocks mutating HC_FEATURE_SET_BLOCK cleanly and returns 0.
+        tlt_spy_reset(spy_mem)
+        {
+            let b_fpf: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_enter(mut b_fpf, SIM_CMD_FORECAST)
+            rt_slot_put<HostBridge>(bh, move b_fpf)
+        }
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, leg_c, leg_s) == 0u32
+        }
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // 7. SimCmdSink: unbound handle fails closed, FORECAST rolls back, COALESCE folds A -> B -> A and caps cleanly.
+        assert !rt_sim_sink_can_put_block(0u64, SIM_CMD_FORECAST, 0i32, 0i32, 0i32, 0i32)
+        rt_sim_sink_reset()
+        {
+            let b_fc0: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_leave(mut b_fc0)
+            b_fc0.current_event.hook_id = 0u16
+            b_fc0.host_sync_call_fn = 0u64
+            b_fc0.sim_cmd_mode = SIM_CMD_FORECAST
+            b_fc0.sim_sink_handle = 0u64
+            rt_slot_put<HostBridge>(bh, move b_fc0)
+        }
+        let fc_c: [i32; 6] = [160i32, 2i32, 12i32, 161i32, 2i32, 12i32]
+        let fc_s: [u32; 2] = [91u32, 92u32]
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, fc_c, fc_s) == 0u32
+            assert marrow.WorldRead.get_block(0i32, 160i32, 2i32, 12i32) == 0u32
+        }
+
+        {
+            let b_fc: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_enter(mut b_fc, SIM_CMD_FORECAST)
+            assert !rt_sim_sink_can_put_block(b_fc.sim_sink_handle, 99u8, 0i32, 0i32, 0i32, 0i32)
+            rt_slot_put<HostBridge>(bh, move b_fc)
+        }
+        rt_sim_sink_begin()
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, fc_c, fc_s) == 2u32
+            assert marrow.WorldRead.get_block(0i32, 160i32, 2i32, 12i32) == 91u32
+            assert marrow.WorldRead.get_block(0i32, 161i32, 2i32, 12i32) == 92u32
+        }
+        assert dual_ring_peek_len(sc128) == DUAL_RING_EMPTY
+        {
+            let b_fcr: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_replay_undo(mut b_fcr.world_mirror, false)
+            rt_sim_sink_leave(mut b_fcr)
+            assert world_mirror.get_block(b_fcr.world_mirror.chunks, 0i32, 160i32, 2i32, 12i32) == 0u32
+            assert world_mirror.get_block(b_fcr.world_mirror.chunks, 0i32, 161i32, 2i32, 12i32) == 0u32
+            rt_slot_put<HostBridge>(bh, move b_fcr)
+        }
+        rt_sim_sink_reset()
+        {
+            // COALESCE with unbound server_cmd fails closed.
+            let b_co0: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_co0.ring_routes.server_cmd = 0u64
+            rt_sim_sink_enter(mut b_co0, SIM_CMD_COALESCE)
+            rt_slot_put<HostBridge>(bh, move b_co0)
+        }
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, fc_c, fc_s) == 0u32
+            assert marrow.WorldRead.get_block(0i32, 160i32, 2i32, 12i32) == 0u32
+        }
+
+        // COALESCE with bound server_cmd folds A -> B -> A (0 -> 91 -> 0) and emits only C -> D (0 -> 92).
+        {
+            let b_co: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_co.ring_routes.server_cmd = sc128
+            rt_slot_put<HostBridge>(bh, move b_co)
+        }
+        rt_sim_sink_begin()
+        let co_c: [i32; 9] = [160i32, 2i32, 12i32, 161i32, 2i32, 12i32, 160i32, 2i32, 12i32]
+        let co_s: [u32; 3] = [91u32, 92u32, 0u32]
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.set_blocks(0i32, co_c, co_s) == 3u32
+        }
+        assert dual_ring_peek_len(sc128) == DUAL_RING_EMPTY
+        {
+            let b_cof: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_leave(mut b_cof)
+            assert rt_sim_sink_flush_step(mut b_cof) == 1i32
+            rt_slot_put<HostBridge>(bh, move b_cof)
+        }
+        let .Some((opc, _fc, lc)) = dual_ring_cmd_pop(sc128, mut pop_buf) else { assert false; return }
+        assert opc == wire.CMD_SET_BLOCK && lc == 20u32
+        assert wire.get_i32_le(pop_buf, 4u64) == 161i32 && wire.get_u32_le(pop_buf, 16u64) == 92u32
+        assert dual_ring_peek_len(sc128) == DUAL_RING_EMPTY
+
+        // COALESCE at SIM_SET_BLOCK_MAX_ENTRIES (262,144): existing key succeeds, new key stops without touching mirror.
+        rt_sim_sink_reset()
+        {
+            let b_cap: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_enter(mut b_cap, SIM_CMD_COALESCE)
+            rt_slot_put<HostBridge>(bh, move b_cap)
+        }
+        rt_sim_sink_begin()
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.fill_box(0i32, 0i32, 0i32, 0i32, 63i32, 63i32, 63i32, 13u32)
+            let cap_c: [i32; 6] = [0i32, 0i32, 0i32, 162i32, 2i32, 12i32]
+            let cap_s: [u32; 2] = [19u32, 29u32]
+            assert marrow.WorldWrite.set_blocks(0i32, cap_c, cap_s) == 1u32
+            assert marrow.WorldRead.get_block(0i32, 0i32, 0i32, 0i32) == 19u32
+            assert marrow.WorldRead.get_block(0i32, 162i32, 2i32, 12i32) == 0u32
+        }
+    }
+}

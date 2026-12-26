@@ -237,7 +237,7 @@ For worldgen blocks whose color shifts smoothly by block position (such as rainb
 
 ## Custom Blood features and placement filters {#custom-features}
 
-Register a data-driven feature with `"type": "marrow:feature"` (`id`, optional integer `variant`, optional string or JSON `params`) and subscribe to the `.FeaturePlace` extended hook (`pub fn on_feature_place(ev: marrow.FeaturePlaceEvent)`, requires `.WorldWrite`, zero primary `HOOK_*` bits). While `on_feature_place` runs, `WorldRead.get_block`, `WorldWrite.set_block`, `WorldWrite.fill_box`, and `WorldWrite.set_block_flags` bind directly to the active `WorldGenLevel` (bounded to `32,768` writes and checked against `WorldGenRegion`'s write zone).
+Register a data-driven feature with `"type": "marrow:feature"` (`id`, optional integer `variant`, optional string or JSON `params`) and subscribe to the `.FeaturePlace` extended hook (`pub fn on_feature_place(ev: marrow.FeaturePlaceEvent)`, requires `.WorldWrite`, zero primary `HOOK_*` bits). While `on_feature_place` runs, `WorldRead.get_block`, `WorldWrite.set_block`, `WorldWrite.set_blocks`, `WorldWrite.fill_box`, and `WorldWrite.set_block_flags` bind directly to the active `WorldGenLevel` (bounded to `32,768` writes and checked against `WorldGenRegion`'s write zone).
 
 Two zero-upcall placement filters are also built in:
 - **`marrow:noise_slope`:** `{ "type": "marrow:noise_slope", "heightmap": "MOTION_BLOCKING_NO_LEAVES", "min_slope": 0, "max_slope": 3, "offset": 1 }` (checks `max - min` height across center and the 4 cardinal offsets, `offset` in `1..16`).

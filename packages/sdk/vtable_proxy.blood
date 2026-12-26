@@ -134,6 +134,14 @@ pub const THEME_TOKENS_WIRE_BYTES: u64 = 133u64
 pub const BLOCK_POS_REQ_WIRE_BYTES: u64 = 16u64
 /// Encoded byte length of a `set_block` request (`20` bytes).
 pub const SET_BLOCK_REQ_WIRE_BYTES: u64 = 20u64
+/// Encoded header byte length of a `WorldWrite.set_blocks` request (`8` bytes: `dim: i32`, `count: u32`).
+pub const SET_BLOCKS_REQ_HDR_WIRE_BYTES: u64 = 8u64
+/// Encoded byte length of one `WorldWrite.set_blocks` entry (`16` bytes: `x: i32`, `y: i32`, `z: i32`, `state_id: u32`).
+pub const SET_BLOCKS_ENTRY_WIRE_BYTES: u64 = 16u64
+/// Maximum block entries encoded per stack-buffered `OP_WW_SET_BLOCKS` vtable chunk (`256`).
+pub const SET_BLOCKS_CHUNK_MAX: u64 = 256u64
+/// Maximum encoded byte length of one stack-buffered `OP_WW_SET_BLOCKS` vtable chunk (`8 + 256 * 16 = 4,104` bytes).
+pub const SET_BLOCKS_CHUNK_WIRE_BYTES: u64 = 4104u64
 /// Encoded byte length of a `fill_box` request (`32` bytes).
 pub const FILL_BOX_REQ_WIRE_BYTES: u64 = 32u64
 /// Encoded byte length of a `(dim, cx, cz)` chunk position request (`12` bytes).
@@ -1118,6 +1126,83 @@ pub fn decode_set_block_req(src: [u8]) -> Option<(i32, i32, i32, i32, u32)> {
         wire.get_i32_le(src, 8u64),
         wire.get_i32_le(src, 12u64),
         wire.get_u32_le(src, 16u64),
+    ))
+}
+
+/// Validates `WorldWrite.set_blocks` slice lengths without overflow.
+///
+/// Returns `.Some(states_len)` when `coords_len` is a multiple of `3` and
+/// `coords_len / 3 == states_len`, or `.None` on mismatch.
+@budget(max_heap_allocs: 0)
+pub fn set_blocks_count(coords_len: u64, states_len: u64) -> Option<u64> {
+    if (coords_len % 3u64) != 0u64 || (coords_len / 3u64) != states_len {
+        return .None
+    }
+    .Some(states_len)
+}
+
+/// Encodes one `WorldWrite.set_blocks` chunk (`states[start..start + count]`) into `out`.
+///
+/// Wire layout: `dim: i32`, `count: u32`, followed by `count` packed 16-byte little-endian
+/// `(x: i32, y: i32, z: i32, state_id: u32)` entries. Returns `.Some(8 + count * 16)`, or `.None`
+/// when slice lengths mismatch, `start`/`count` are out of bounds, `count > 0xFFFF_FFFF`, or
+/// `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_set_blocks_chunk(
+    mut out: [u8],
+    dim: i32,
+    coords: [i32],
+    states: [u32],
+    start: u64,
+    count: u64,
+) -> Option<u64> {
+    let .Some(total) = set_blocks_count(coords.len(), states.len()) else {
+        return .None
+    }
+    if start > total || count > total - start || count > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    if out.len() < SET_BLOCKS_REQ_HDR_WIRE_BYTES
+        || count > (out.len() - SET_BLOCKS_REQ_HDR_WIRE_BYTES) / SET_BLOCKS_ENTRY_WIRE_BYTES
+    {
+        return .None
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_u32_le(mut out, 4u64, count.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        let idx: u64 = start + i
+        let cbase: u64 = idx * 3u64
+        let off: u64 = SET_BLOCKS_REQ_HDR_WIRE_BYTES + i * SET_BLOCKS_ENTRY_WIRE_BYTES
+        wire.put_i32_le(mut out, off, coords[cbase])
+        wire.put_i32_le(mut out, off + 4u64, coords[cbase + 1u64])
+        wire.put_i32_le(mut out, off + 8u64, coords[cbase + 2u64])
+        wire.put_u32_le(mut out, off + 12u64, states[idx])
+        i += 1u64
+    }
+    .Some(SET_BLOCKS_REQ_HDR_WIRE_BYTES + count * SET_BLOCKS_ENTRY_WIRE_BYTES)
+}
+
+/// Decodes a `WorldWrite.set_blocks` request header `(dim, count)` from `src` (`8` bytes).
+@budget(max_heap_allocs: 0)
+pub fn decode_set_blocks_hdr(src: [u8]) -> Option<(i32, u32)> {
+    if !prim.has_range(src.len(), 0u64, SET_BLOCKS_REQ_HDR_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_i32_le(src, 0u64), wire.get_u32_le(src, 4u64)))
+}
+
+/// Decodes one `WorldWrite.set_blocks` entry `(x, y, z, state_id)` at byte offset `off` in `src` (`16` bytes).
+@budget(max_heap_allocs: 0)
+pub fn decode_set_blocks_entry(src: [u8], off: u64) -> Option<(i32, i32, i32, u32)> {
+    if !prim.has_range(src.len(), off, SET_BLOCKS_ENTRY_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, off),
+        wire.get_i32_le(src, off + 4u64),
+        wire.get_i32_le(src, off + 8u64),
+        wire.get_u32_le(src, off + 12u64),
     ))
 }
 
@@ -7312,6 +7397,27 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             set_block_locked(mut st, dim, x, y, z, state_id)
+        })
+    }
+    fn set_blocks(dim: i32, coords: [i32], states: [u32]) -> u32 {
+        let .Some(total) = set_blocks_count(coords.len(), states.len()) else {
+            return 0u32
+        }
+        if total == 0u64 {
+            return 0u32
+        }
+        let limit: u64 = std.num.min<u64>(total, 0xFFFF_FFFFu64)
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return 0u32
+            }
+            let i: u64 = 0u64
+            while i < limit {
+                let base: u64 = i * 3u64
+                set_block_locked(mut st, dim, coords[base], coords[base + 1u64], coords[base + 2u64], states[i])
+                i += 1u64
+            }
+            limit.to_u32()
         })
     }
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {

@@ -16804,7 +16804,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-731.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x6C7BB546975F9E1AL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1028: prior 731-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 120, "i1028: at least 120 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-732.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xAFA0AF54B0A3FEB9L, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1027: prior 732-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 121, "i1027: at least 121 compatible ABI v4 hashes");
 
         // #1006: HostCallCodec.HC_CHUNK_TICKET and overflow-safe argument bounds.
         checkEq(173, HostCallCodec.HC_CHUNK_TICKET, "i1006: HC_CHUNK_TICKET == 173");
