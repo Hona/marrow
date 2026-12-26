@@ -3141,6 +3141,33 @@ test "world_read_block_facts_and_get_blocks_sim_host" {
         assert WorldRead.block_facts([1u32], mut fo) == 1u32
         assert fo[0u64].flags == 0u32
     }
+    // BLOCK_OPENS_BY_HAND (bit 28) codec and SimHost parity (#1104).
+    assert BLOCK_OPENS_BY_HAND == (1u32 << 28u32)
+    assert (BLOCK_OPENS_BY_HAND & 0x0FFF_FFFFu32) == 0u32
+    let f_door: BlockFacts = BlockFacts { flags: BLOCK_KNOWN | BLOCK_OPENS_BY_HAND, hardness: 3.0f32, first_box: 0u32, box_count: 1u32 }
+    let enc_door: [u8; 16] = [0u8; 16]
+    assert encode_block_facts(mut enc_door, f_door)
+    assert decode_block_facts(enc_door) == .Some(f_door)
+    sim_register_block_state(s, 10u32, "minecraft:oak_door[open=false]", true, BLOCK_OPENS_BY_HAND, 3.0f32, cube)
+    sim_register_block_state(s, 11u32, "minecraft:iron_door[open=false]", true, BLOCK_NEEDS_TOOL, 5.0f32, cube)
+    sim_set_block_facts(s, 12u32, f_door)
+    sim_set_mod_block_state(s, 8u32, 10u32)
+    sim_set_mod_block_state(s, 9u32, 11u32)
+    provide { SimHost(s) } {
+        let df: [BlockFacts; 5] = [block_facts_empty(); 5]
+        assert WorldRead.block_facts([10u32, 11u32, 12u32, mod_block_state(8u32), mod_block_state(9u32)], mut df) == 5u32
+        assert (df[0u64].flags & BLOCK_OPENS_BY_HAND) != 0u32
+        assert (df[1u64].flags & BLOCK_OPENS_BY_HAND) == 0u32
+        assert df[2u64] == f_door
+        assert (df[3u64].flags & BLOCK_OPENS_BY_HAND) != 0u32
+        assert (df[4u64].flags & BLOCK_OPENS_BY_HAND) == 0u32
+    }
+    sim_set_block_facts(s, 12u32, BlockFacts { flags: BLOCK_OPENS_BY_HAND, hardness: 3.0f32, first_box: 0u32, box_count: 0u32 })
+    provide { SimHost(s) } {
+        let df: [BlockFacts; 1] = [f_door]
+        assert WorldRead.block_facts([12u32], mut df) == 1u32
+        assert df[0u64].flags == 0u32
+    }
     sim_clear_block_registry(s)
     provide { SimHost(s) } {
         assert WorldRead.block_state_id("minecraft:oak_stairs") is .None

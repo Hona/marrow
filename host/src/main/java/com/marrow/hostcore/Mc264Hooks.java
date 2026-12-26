@@ -117,6 +117,7 @@ public final class Mc264Hooks {
     public static final String LECTERN_ACCESS = "com/marrow/mc264/LecternAccess";
     public static final String LIVING_ENTITY_SOUND_ACCESS = "com/marrow/mc264/LivingEntitySoundAccess";
     public static final String HORSE_INVENTORY_ACCESS = "com/marrow/mc264/HorseInventoryAccess";
+    public static final String TRAPDOOR_ACCESS = "com/marrow/mc264/TrapDoorAccess";
     public static final String SERVER_GAME_NET_ACCESS = "com/marrow/mc264/ServerGameNetAccess";
     public static final String HELD_CANVAS = "com/marrow/mc264/Mc264HeldCanvas";
     public static final String ANVIL_SCREEN_ACCESS = "com/marrow/mc264/AnvilScreenAccess";
@@ -4674,6 +4675,20 @@ public final class Mc264Hooks {
                 LECTERN_ACCESS,
                 List.of(new ClassFileHooker.FieldAccessor("pageCount", "I", "marrow$getPageCount", null)),
                 List.of(new ClassFileHooker.MethodInvoker("setPage", "(I)V", "marrow$setPage")),
+                resolver
+            );
+            return next != null ? next : patched;
+        }
+        if (CLS_TRAP_DOOR_BLOCK.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                TRAPDOOR_ACCESS,
+                List.of(),
+                List.of(new ClassFileHooker.MethodInvoker(
+                    "getType",
+                    "()Lnet/minecraft/world/level/block/state/properties/BlockSetType;",
+                    "marrow$getType")),
                 resolver
             );
             return next != null ? next : patched;

@@ -5071,6 +5071,25 @@ public final class HostCoreRuntimeTest {
             slot = (slot + 1) & mask;
         }
         check(found, "i338: name_index locates short_grass after outlines section");
+
+        // #1104: BLOCK_OPENS_BY_HAND is bit 28, disjoint from bits 0..27, and preserved only with BLOCK_KNOWN.
+        checkEq(1 << 28, BlockFactsCodec.BLOCK_OPENS_BY_HAND, "i1104: BLOCK_OPENS_BY_HAND bit 28");
+        checkEq(0, BlockFactsCodec.BLOCK_OPENS_BY_HAND & 0x0FFF_FFFF, "i1104: disjoint from bits 0..27");
+        byte[] doorMbf = BlockFactsCodec.encodeMbf1(3, Arrays.asList(
+            new BlockFactsCodec.StateEntry(
+                BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_OPENS_BY_HAND, 3.0f, 0, cubeA, "minecraft:oak_door", true),
+            new BlockFactsCodec.StateEntry(
+                BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_NEEDS_TOOL, 5.0f, 1, cubeA, "minecraft:iron_door", true),
+            new BlockFactsCodec.StateEntry(
+                BlockFactsCodec.BLOCK_OPENS_BY_HAND, 3.0f, 2, cubeA, "minecraft:unknown_door", true)
+        ), Map.of());
+        check(doorMbf != null, "i1104: door MBF1 encoded");
+        checkEq(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_OPENS_BY_HAND,
+            Xxh64.le32(doorMbf, BlockFactsCodec.MBF1_HEADER_BYTES), "i1104: oak_door keeps BLOCK_OPENS_BY_HAND");
+        checkEq(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_NEEDS_TOOL,
+            Xxh64.le32(doorMbf, BlockFactsCodec.MBF1_HEADER_BYTES + 16), "i1104: iron_door omits BLOCK_OPENS_BY_HAND");
+        checkEq(0, Xxh64.le32(doorMbf, BlockFactsCodec.MBF1_HEADER_BYTES + 32),
+            "i1104: unknown state without BLOCK_KNOWN clears flags");
     }
 
     private static void testIssue228BlockFactsAndToolTableRegions(Path tmp) throws Exception {

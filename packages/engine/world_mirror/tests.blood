@@ -3534,6 +3534,21 @@ test "mbf1_parse_lookup_mod_map_fluid_raycast_and_validation" {
     wire.put_u32_le(mut bad_nan.view_of_mut(), MBF1_HEADER_BYTES + 4u64, 0x7FC0_0000u32)
     assert parse_block_facts_mbf1(move bad_nan) is .None
 
+    // BLOCK_OPENS_BY_HAND (bit 28) preserved when BLOCK_KNOWN is set, rejected without BLOCK_KNOWN (#1104).
+    assert BLOCK_OPENS_BY_HAND == (1u32 << 28u32)
+    assert (BLOCK_OPENS_BY_HAND & 0x0FFF_FFFFu32) == 0u32
+    let open_raw: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut open_raw.view_of_mut(), MBF1_HEADER_BYTES + 16u64, BLOCK_KNOWN | BLOCK_OPENS_BY_HAND)
+    let .Some(open_tbl) = parse_block_facts_mbf1(move open_raw) else {
+        assert false
+        return
+    }
+    assert get_block_facts(open_tbl, 1u32).flags == (BLOCK_KNOWN | BLOCK_OPENS_BY_HAND)
+    assert (get_block_facts(open_tbl, 0u32).flags & BLOCK_OPENS_BY_HAND) == 0u32
+    let bad_open: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut bad_open.view_of_mut(), MBF1_HEADER_BYTES + 16u64, BLOCK_OPENS_BY_HAND)
+    assert parse_block_facts_mbf1(move bad_open) is .None
+
     let bad_box: Vec<u8> = raw.clone()
     wire.put_u32_le(mut bad_box.view_of_mut(), MBF1_HEADER_BYTES + 16u64 + 12u64, 99u32)
     assert parse_block_facts_mbf1(move bad_box) is .None
