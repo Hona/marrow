@@ -198,3 +198,132 @@ test "issue_996_entity_set_age_sim_host_parity" {
         assert du.age == -6000i32
     }
 }
+
+test "issue_1049_entity_play_ambient_sound_sim_host_parity" {
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let p_back: ai.EntityId = sim_add_player(sim, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let p_live: ai.EntityId = player_entity(7u32)
+    let wheat: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+
+    // Live mob with SimState.entities slot and EntityDetails.
+    let cow: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 1u32, 0i32, 2.0f64, 64.0f64, 0.0f64, 0.45f32, 1.4f32, 10.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_AGEABLE
+        }
+        eid
+    })
+    let cow_d: EntityDetails = entity_details_empty()
+    cow_d.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    cow_d.health = 10.0f32
+    cow_d.max_health = 10.0f32
+    sim_set_entity_details(sim, cow, .Some(cow_d))
+
+    // Non-ageable mob (zombie), silent mob (ED_FLAG_SILENT), and dead mob.
+    let zombie: ai.EntityId = ai.ENTITY_NULL; zombie.bits = (3u64 << 32u64) | 91u64
+    let zd: EntityDetails = entity_details_empty()
+    zd.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    zd.health = 20.0f32
+    zd.max_health = 20.0f32
+    sim_set_entity_details(sim, zombie, .Some(zd))
+
+    let quiet_cow: ai.EntityId = ai.ENTITY_NULL; quiet_cow.bits = (3u64 << 32u64) | 92u64
+    let qd: EntityDetails = entity_details_empty()
+    qd.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_SILENT
+    qd.health = 10.0f32
+    qd.max_health = 10.0f32
+    sim_set_entity_details(sim, quiet_cow, .Some(qd))
+
+    let dead_cow: ai.EntityId = ai.ENTITY_NULL; dead_cow.bits = (3u64 << 32u64) | 93u64
+    let dd: EntityDetails = entity_details_empty()
+    dd.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    dd.health = 0.0f32
+    dd.max_health = 10.0f32
+    sim_set_entity_details(sim, dead_cow, .Some(dd))
+
+    // Non-mob living entity (armor stand), breedable-only entry, and flags-only world mob.
+    let stand: ai.EntityId = ai.ENTITY_NULL; stand.bits = (3u64 << 32u64) | 94u64
+    let sd: EntityDetails = entity_details_empty()
+    sd.flags = ED_FLAG_LIVING
+    sd.health = 20.0f32
+    sd.max_health = 20.0f32
+    sim_set_entity_details(sim, stand, .Some(sd))
+
+    let pig: ai.EntityId = ai.ENTITY_NULL; pig.bits = (3u64 << 32u64) | 95u64
+    sim_set_animal_breedable(sim, pig, wheat, true)
+    let wolf: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 2u32, 0i32, 4.0f64, 64.0f64, 0.0f64, 0.3f32, 0.85f32, 8.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB
+        }
+        eid
+    })
+    let item_ent: ai.EntityId = std.sync.Shared.with_mutex<SimState, ai.EntityId>(sim, |mut st: SimState| -> ai.EntityId {
+        sim_spawn_entity_locked(mut st, 3u32, 0i32, 5.0f64, 64.0f64, 0.0f64, 0.125f32, 0.25f32, 5.0f32)
+    })
+    let unknown: ai.EntityId = ai.ENTITY_NULL; unknown.bits = (3u64 << 32u64) | 999u64
+    sim_set_animal_breedable(sim, p_back, wheat, true)
+
+    provide { SimHost(sim) } {
+        assert WorldWrite.entity_play_ambient_sound(cow)
+        assert sim_entity_ambient_sound_count(sim, cow) == 1u64
+        assert WorldWrite.entity_play_ambient_sound(zombie)
+        assert sim_entity_ambient_sound_count(sim, zombie) == 1u64
+        assert WorldWrite.entity_play_ambient_sound(pig)
+        assert sim_entity_ambient_sound_count(sim, pig) == 1u64
+        assert WorldWrite.entity_play_ambient_sound(wolf)
+        assert sim_entity_ambient_sound_count(sim, wolf) == 1u64
+
+        // NoAI mobs still play ambient sounds, matching Mob.baseTick / Mob.playAmbientSound.
+        assert WorldWrite.entity_set_flags(cow, ENT_CTRL_NO_AI, 0u32)
+        assert WorldWrite.entity_play_ambient_sound(cow)
+        assert sim_entity_ambient_sound_count(sim, cow) == 2u64
+
+        // Silent mobs (ED_FLAG_SILENT or ENT_CTRL_SILENT) return true without recording an audible play.
+        assert WorldWrite.entity_play_ambient_sound(quiet_cow)
+        assert sim_entity_ambient_sound_count(sim, quiet_cow) == 0u64
+        assert WorldWrite.entity_set_flags(cow, ENT_CTRL_SILENT, 0u32)
+        assert WorldWrite.entity_play_ambient_sound(cow)
+        assert sim_entity_ambient_sound_count(sim, cow) == 2u64
+        assert WorldWrite.entity_set_flags(cow, 0u32, ENT_CTRL_SILENT)
+
+        // SPAWN_KIND_FINALIZE handle resolves through sim_resolve_entity_locked.
+        let cow_slot: u32 = ai.EntityId.index(cow)
+        assert cow_slot != 0u32
+        let sev: EntitySpawnEvent = EntitySpawnEvent {
+            kind: SPAWN_KIND_FINALIZE, reason: 0u8, category: 0u8, flags: 0u8,
+            dim: 0i32, player_id: cow_slot, pad: 0u32, entity_type_hash: 0u64,
+            x: 2.0f64, y: 64.0f64, z: 0.0f64,
+        }
+        sim_set_entity_spawn_event(sim, .Some(sev))
+        let fin_id: ai.EntityId = ai.EntityId.from_parts(cow_slot, 1u32)
+        assert WorldWrite.entity_play_ambient_sound(fin_id)
+        sim_set_entity_spawn_event(sim, .None)
+        assert sim_entity_ambient_sound_count(sim, cow) == 3u64
+
+        // Removed world mob is rejected.
+        std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+            let _ = ai.EntityWorld.despawn(mut st.entities, wolf)
+        })
+        assert !WorldWrite.entity_play_ambient_sound(wolf)
+        assert sim_entity_ambient_sound_count(sim, wolf) == 1u64
+
+        // Fail-closed cases: null, unknown, dead, non-mob, and player (backing and live handle).
+        assert !WorldWrite.entity_play_ambient_sound(ai.ENTITY_NULL)
+        assert !WorldWrite.entity_play_ambient_sound(unknown)
+        assert !WorldWrite.entity_play_ambient_sound(dead_cow)
+        assert !WorldWrite.entity_play_ambient_sound(stand)
+        assert !WorldWrite.entity_play_ambient_sound(item_ent)
+        assert !WorldWrite.entity_play_ambient_sound(p_back)
+        assert !WorldWrite.entity_play_ambient_sound(p_live)
+
+        // Missing .WorldWrite capability returns false without recording.
+        std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+        })
+        assert !WorldWrite.entity_play_ambient_sound(cow)
+        assert sim_entity_ambient_sound_count(sim, cow) == 3u64
+    }
+}

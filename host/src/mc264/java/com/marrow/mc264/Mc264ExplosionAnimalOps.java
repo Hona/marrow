@@ -15,6 +15,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.item.Item;
@@ -25,7 +26,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * Dedicated-server-safe hooks and {@link HostCallCodec} handlers ({@code 165..168}, {@code 172}) for:
+ * Dedicated-server-safe hooks and {@link HostCallCodec} handlers ({@code 165..168}, {@code 172}, {@code 174}) for:
  * <ul>
  *   <li>{@code .ExplosionDetonate} ({@link HostCoreRuntime#EXT_HOOK_ID_EXPLOSION_DETONATE})</li>
  *   <li>{@code WorldRead.animal_can_breed_with} ({@code 151})</li>
@@ -33,6 +34,7 @@ import net.minecraft.world.phys.Vec3;
  *   <li>{@code WorldWrite.explosion_targets} ({@code 153})</li>
  *   <li>{@code WorldWrite.explosion_remove} ({@code 154})</li>
  *   <li>{@code WorldWrite.entity_set_age} ({@code 172})</li>
+ *   <li>{@code WorldWrite.entity_play_ambient_sound} ({@code 174})</li>
  * </ul>
  */
 public final class Mc264ExplosionAnimalOps {
@@ -72,6 +74,7 @@ public final class Mc264ExplosionAnimalOps {
             case HostCallCodec.HC_EXPLOSION_TARGETS -> hcExplosionTargets(in, inLen, out, outCap);
             case HostCallCodec.HC_EXPLOSION_REMOVE -> hcExplosionRemove(in, inLen, out, outCap);
             case HostCallCodec.HC_ENTITY_SET_AGE -> hcEntitySetAge(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND -> hcEntityPlayAmbientSound(ad, in, inLen, out, outCap);
             default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
         };
     }
@@ -350,6 +353,30 @@ public final class Mc264ExplosionAnimalOps {
         if (age != 0 && am instanceof Animal a) {
             a.resetLove();
         }
+        return true;
+    }
+
+    // in: entity_bits:u64@0 (8 B) -> out: ok:u8 (1 B)
+    private static int hcEntityPlayAmbientSound(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != 8 || in.length < 8) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (out == null || outCap < 1 || out.length < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
+        long entityBits = HostCallCodec.getLe64(in, 0);
+        if (entityBits == 0L || ad == null || ad.isServerStoppingOrStopped()) return 1;
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread() || srv.getPlayerList() == null
+            || Mc264StagedChunkGen.isInChunkGen(ad)) {
+            return 1;
+        }
+        Entity ent = ad.resolveTargetEntity(srv, entityBits, (int) entityBits);
+        out[0] = (byte) (applyEntityPlayAmbientSound(ent) ? 1 : 0);
+        return 1;
+    }
+
+    static boolean applyEntityPlayAmbientSound(Entity ent) {
+        if (!(ent instanceof Mob mob) || mob.isRemoved() || !mob.isAlive()) return false;
+        if (mob.level() == null || mob.level().isClientSide()) return false;
+        mob.playAmbientSound();
         return true;
     }
 }

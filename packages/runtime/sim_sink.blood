@@ -1480,6 +1480,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_SET_BLOCK_TYPE_COLLISION_POLICY
         || op == HC_ENTITY_SET_AGE
         || op == HC_CHUNK_TICKET
+        || op == HC_ENTITY_PLAY_AMBIENT_SOUND
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY

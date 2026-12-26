@@ -5911,6 +5911,18 @@ pub shareable service WorldWrite {
     /// `age < 0` (for example frogs, parrots, camel husks, and zombie nautiluses), or is called
     /// off the server thread or from a client hook. Server-only.
     fn entity_set_age(entity: ai.EntityId, age: i32) -> bool
+    /// Plays a live `Mob`'s own ambient sound by calling `Mob.playAmbientSound()` on the server
+    /// thread, broadcasting to nearby players with the mob's own sound event, category, volume,
+    /// voice pitch, and variant or subclass overrides (such as screaming goats and foxes). Does
+    /// not reset `Mob.ambientSoundTime`, and still allows `NoAI` mobs. Returns `true` when a live
+    /// server-side `Mob` was invoked, even if vanilla sends no sound packet because the mob is
+    /// silent (`ED_FLAG_SILENT`), its `getAmbientSound()` returns `null` (for example a creeper),
+    /// a subclass override skips playback (for example a playing-dead axolotl, closed shulker, or
+    /// non-idle piglin), or it only calls `Level.playLocalSound` (for example a breeze, which is a
+    /// no-op on `ServerLevel`). Returns `false` if the entity is null, unknown, removed, dead, or
+    /// not a `Mob`, or when called from a client hook, a remote session, off the server thread,
+    /// while the server is stopping or stopped, or during chunk generation. Server-only.
+    fn entity_play_ambient_sound(entity: ai.EntityId) -> bool
     /// Reads a page of snapshotted targets during `.ExplosionDetonate` (`EXPLOSION_TARGET_BLOCKS = 0`:
     /// `i32[3]` 12 B each, max `4096`; `EXPLOSION_TARGET_ENTITIES = 1`: `u64` `EntityId` 8 B each, max `512`).
     /// Writes up to `min(out.len() / stride, 256)` entries starting at `start` and returns total count. Server-only.

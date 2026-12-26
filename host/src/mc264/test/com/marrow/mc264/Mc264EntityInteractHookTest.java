@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.NativeBackend;
@@ -15,6 +16,7 @@ import java.nio.file.Path;
 import com.google.common.collect.ImmutableList;
 import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -27,6 +29,7 @@ import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
@@ -43,6 +46,9 @@ import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -54,6 +60,7 @@ import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.animal.goat.Goat;
 import net.minecraft.world.entity.animal.parrot.Parrot;
 import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -64,6 +71,7 @@ import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.decoration.LeashFenceKnotEntity;
 import net.minecraft.world.entity.vehicle.boat.Boat;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.monster.cubemob.Slime;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.entity.player.Abilities;
@@ -135,6 +143,9 @@ public final class Mc264EntityInteractHookTest {
 
         private static final class TestServerLevel extends ServerLevel {
             Map<Integer, Entity> entitiesById;
+            List<SoundEvent> playedSounds;
+            List<Entity> playedExcepts;
+            List<SoundSource> playedSources;
 
             TestServerLevel() {
                 super(null, null, null, null, null, null, null, false);
@@ -148,6 +159,18 @@ public final class Mc264EntityInteractHookTest {
             @Override
             public Entity getEntity(int id) {
                 return entitiesById != null ? entitiesById.get(id) : null;
+            }
+
+            @Override
+            public void playSeededSound(
+                Entity except, double x, double y, double z,
+                Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed
+            ) {
+                if (playedSounds != null) {
+                    playedSounds.add(sound.value());
+                    playedExcepts.add(except);
+                    playedSources.add(source);
+                }
             }
         }
 
@@ -773,6 +796,88 @@ public final class Mc264EntityInteractHookTest {
                 checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "item entity clears both bits");
                 checkEq(-1, Mc264EntityInspect.encodeEntityDetails(leashSheep, edV1, ServerEventCodec.ENTITY_DETAILS_BYTES),
                     "short outCap rejected");
+
+                // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.
+                TestServerLevel soundLevel = alloc(TestServerLevel.class);
+                setField(soundLevel, Level.class, "isClientSide", false);
+                setField(soundLevel, Level.class, "random", RandomSource.create(2L));
+                setField(soundLevel, Level.class, "soundSeedGenerator", RandomSource.create(3L));
+                setField(soundLevel, Level.class, "dimension", Level.OVERWORLD);
+                soundLevel.playedSounds = new ArrayList<>();
+                soundLevel.playedExcepts = new ArrayList<>();
+                soundLevel.playedSources = new ArrayList<>();
+
+                // Construct on serverMob.level() (avoids ServerLevel.getServer().debugSubscribers() in PathNavigation),
+                // then attach to TestServerLevel so playAmbientSound() dispatches through ServerLevel.playSeededSound.
+                Sheep vocalSheep = new Sheep(EntityTypes.SHEEP, serverMob.level());
+                setField(vocalSheep, Entity.class, "level", soundLevel);
+                vocalSheep.ambientSoundTime = 17;
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(vocalSheep), "sheep ambient ok");
+                checkEq(1, soundLevel.playedSounds.size(), "sheep emitted 1 sound");
+                checkEq(SoundEvents.SHEEP_AMBIENT, soundLevel.playedSounds.get(0), "sheep ambient event");
+                checkEq(null, soundLevel.playedExcepts.get(0), "sheep broadcasts to all nearby players (except=null)");
+                checkEq(SoundSource.NEUTRAL, soundLevel.playedSources.get(0), "sheep sound source NEUTRAL");
+                checkEq(17, vocalSheep.ambientSoundTime, "ambientSoundTime untouched");
+
+                // NoAI mob still plays its ambient sound.
+                vocalSheep.setNoAi(true);
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(vocalSheep), "NoAI sheep ambient ok");
+                checkEq(2, soundLevel.playedSounds.size(), "NoAI sheep emitted sound");
+
+                // Silent mob returns true and emits no sound packet (Entity.playSound checks isSilent()).
+                vocalSheep.setSilent(true);
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(vocalSheep), "silent sheep returns true");
+                checkEq(2, soundLevel.playedSounds.size(), "silent sheep emits no sound");
+
+                // Goat variant parity: normal vs screaming goat.
+                Goat goat = new Goat(EntityTypes.GOAT, serverMob.level());
+                setField(goat, Entity.class, "level", soundLevel);
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(goat), "normal goat ambient ok");
+                checkEq(SoundEvents.GOAT_AMBIENT, soundLevel.playedSounds.get(2), "normal goat sound");
+                goat.setScreamingGoat(true);
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(goat), "screaming goat ambient ok");
+                checkEq(SoundEvents.GOAT_SCREAMING_AMBIENT, soundLevel.playedSounds.get(3), "screaming goat sound");
+
+                // Non-ageable hostile mob uses its own sound and HOSTILE category.
+                Zombie vocalZombie = new Zombie(EntityTypes.ZOMBIE, serverMob.level());
+                setField(vocalZombie, Entity.class, "level", soundLevel);
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(vocalZombie), "zombie ambient ok");
+                checkEq(SoundEvents.ZOMBIE_AMBIENT, soundLevel.playedSounds.get(4), "zombie ambient sound");
+                checkEq(SoundSource.HOSTILE, soundLevel.playedSources.get(4), "zombie sound source HOSTILE");
+
+                // Mob whose getAmbientSound() returns null returns true and emits nothing.
+                Creeper creeper = new Creeper(EntityTypes.CREEPER, serverMob.level());
+                setField(creeper, Entity.class, "level", soundLevel);
+                int beforeCreeper = soundLevel.playedSounds.size();
+                check(Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(creeper), "creeper returns true");
+                checkEq(beforeCreeper, soundLevel.playedSounds.size(), "creeper emits no sound");
+
+                // Dead, removed, client-side, null, and non-Mob entities are rejected.
+                vocalSheep.setSilent(false);
+                vocalSheep.setHealth(0.0f);
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(vocalSheep), "dead sheep rejected");
+                Sheep goneSheep = new Sheep(EntityTypes.SHEEP, serverMob.level());
+                goneSheep.discard();
+                setField(goneSheep, Entity.class, "level", soundLevel);
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(goneSheep), "removed sheep rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(clientSheep), "client sheep rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(stand), "armor stand rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(itemEnt), "item entity rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(player), "player rejected");
+                check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(null), "null entity rejected");
+                checkEq(beforeCreeper, soundLevel.playedSounds.size(), "rejected calls emit no sound");
+
+                // Full Mc264BlockOps -> Mc264ExplosionAnimalOps host-call dispatch chain reaches 174.
+                byte[] ambReq = new byte[8];
+                HostCallCodec.putLe64(ambReq, 0, (1L << 32) | 42L);
+                byte[] ambOut = new byte[] { 9 };
+                checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+                    Mc264BlockOps.handleHostCall(adapter, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 7, ambOut, 1),
+                    "chain routes 174 bad len");
+                checkEq(1,
+                    Mc264BlockOps.handleHostCall(adapter, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, ambReq, 8, ambOut, 1),
+                    "chain routes 174 null server -> 1 B");
+                checkEq((byte) 0, ambOut[0], "chain routes 174 null server -> false");
             } finally {
                 rt.shutdown();
             }

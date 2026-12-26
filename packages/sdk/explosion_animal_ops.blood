@@ -8,6 +8,7 @@ namespace marrow
 //   - `WorldWrite.explosion_targets` (`OP_WW_EXPLOSION_TARGETS = 0x0893`)
 //   - `WorldWrite.explosion_remove` (`OP_WW_EXPLOSION_REMOVE = 0x0894`)
 //   - `WorldWrite.entity_set_age` (`OP_WW_ENTITY_SET_AGE = 0x08A6`)
+//   - `WorldWrite.entity_play_ambient_sound` (`OP_WW_ENTITY_PLAY_AMBIENT_SOUND = 0x08AB`)
 
 /// `WorldWrite.explosion_targets` / `explosion_remove` kind: affected `BlockPos` (`i32[3]`, `12` B each).
 pub const EXPLOSION_TARGET_BLOCKS: u8 = 0u8
@@ -150,6 +151,8 @@ pub struct SimExplosionAnimalState {
     pub animals: Vec<SimAnimalBreedEntry>
     /// Per-slot client glowing entity overrides.
     pub glow_slots: Vec<SimGlowSlot>
+    /// Resolved entity IDs for non-silent `WorldWrite.entity_play_ambient_sound` calls in order.
+    pub ambient_sounds: Vec<ai.EntityId>
 }
 
 /// Returns an empty `SimExplosionAnimalState`.
@@ -162,6 +165,7 @@ pub fn sim_explosion_animal_state_new() -> SimExplosionAnimalState {
         expl_entities_removed: Vec.new<bool>(),
         animals: Vec.new<SimAnimalBreedEntry>(),
         glow_slots: Vec.new<SimGlowSlot>(),
+        ambient_sounds: Vec.new<ai.EntityId>(),
     }
 }
 
@@ -337,6 +341,72 @@ pub fn sim_entity_set_age_locked(mut st: SimState, entity: ai.EntityId, age: i32
             st.expl_animal.animals[i].ready = false
             st.expl_animal.animals[i].love_ticks = 0i32
         }
+    }
+    true
+}
+
+/// Returns how many non-silent `WorldWrite.entity_play_ambient_sound` calls `SimHost` recorded for `entity`.
+pub fn sim_entity_ambient_sound_count(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> u64 {
+    if ai.EntityId.is_null(entity) { return 0u64 }
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return 0u64 }
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.expl_animal.ambient_sounds.len() {
+            if st.expl_animal.ambient_sounds[i].bits == resolved.bits {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_play_ambient_sound`.
+/// Resolves `entity` via `sim_resolve_entity_locked`, rejects null, player, dead, unknown, and
+/// non-`Mob` entities (while allowing `NoAI` mobs), and records `resolved` in
+/// `SimExplosionAnimalState.ambient_sounds` unless the mob is silent (`ED_FLAG_SILENT` or
+/// `ENT_CTRL_SILENT`). Returns `true` for any live `Mob`, including silent ones, matching
+/// `Mob.playAmbientSound()`.
+pub fn sim_entity_play_ambient_sound_locked(mut st: SimState, entity: ai.EntityId) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) || sim_ei_is_player(st, resolved) || sim_ei_is_dead(st, resolved) {
+        return false
+    }
+    let has_details: bool = false
+    let details_mob: bool = false
+    let silent: bool = false
+    if st.ei.details.lookup(resolved.bits) is .Some(d0) {
+        has_details = true
+        details_mob = (d0.flags & ED_FLAG_MOB) != 0u32 && (d0.flags & ED_FLAG_IS_PLAYER) == 0u32
+        silent = (d0.flags & ED_FLAG_SILENT) != 0u32
+    }
+    let is_animal: bool = false
+    let ai_i: u64 = 0u64
+    while ai_i < st.expl_animal.animals.len() {
+        if st.expl_animal.animals[ai_i].entity_bits == resolved.bits {
+            is_animal = true
+            break
+        }
+        ai_i += 1u64
+    }
+    let is_mob: bool = if has_details {
+        details_mob
+    } else if is_animal || st.ei.bees.contains(resolved.bits) || st.ei.anger.contains(resolved.bits) {
+        true
+    } else if ai.EntityWorld.index_of(st.entities, resolved) is .Some(wi) {
+        (st.entities.flags[wi.to_u64()] & ENTITY_FLAG_MOB) != 0u32
+    } else {
+        false
+    }
+    if !is_mob { return false }
+    if (sim_ec_merged_flags(st.world_ops.entity_ctrl, resolved.bits) & ENT_CTRL_SILENT) != 0u32 {
+        silent = true
+    }
+    if !silent {
+        st.expl_animal.ambient_sounds.push(resolved)
     }
     true
 }
