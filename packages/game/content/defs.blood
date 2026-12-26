@@ -663,6 +663,11 @@ pub fn item_tooltip_key_valid(key: [u8]) -> bool {
 ///
 /// Stored in the additive trailing `MBLB` subtable of `MCNT` v1 so existing `BlockDef`
 /// records (`48` bytes) and older `.clot` packs remain unchanged.
+///
+/// Wood-like (`TOOL_AXE` without `TOOL_PICKAXE`, and without `MBLX_BLOCK_SET_IRON`) `Door`,
+/// `Trapdoor`, `Button`, and `PressurePlate` blocks, plus `FenceGate`, pick cherry, bamboo,
+/// or nether-wood open, close, and click sounds from `BlockSound` (`.CherryWood`,
+/// `.BambooWood`/`.Bamboo`, `.NetherWood`), and all wood-like buttons stay pressed for 30 ticks.
 @derive(Eq)
 pub enum BlockBase {
     /// Default standalone `MarrowBlock` with custom `state_bits` and box shapes.

@@ -1194,10 +1194,289 @@ public final class Mc264RegistrySwapTest {
                 "rebased wood block uses BlockSoundSets.WOOD");
             check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:cherry_door"))
                     .defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.CHERRY_WOOD)),
-                "door with explicit sound overrides BlockSetType sound to CHERRY_WOOD");
+                "door with explicit sound uses CHERRY_WOOD");
             check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:plain_wood_door"))
                     .defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.WOOD)),
                 "wood-like door with default sound keeps BlockSetType.DEFAULT_WOOD sound");
+
+            // 9d2b. Wood BlockSound -> BlockSetType / WoodType (#1048).
+            {
+                var bstCherry = net.minecraft.world.level.block.state.properties.BlockSetType.CHERRY;
+                var bstBamboo = net.minecraft.world.level.block.state.properties.BlockSetType.BAMBOO;
+                var bstCrimson = net.minecraft.world.level.block.state.properties.BlockSetType.CRIMSON;
+                var bstWarped = net.minecraft.world.level.block.state.properties.BlockSetType.WARPED;
+                var bstWood = net.minecraft.world.level.block.state.properties.BlockSetType.DEFAULT_WOOD;
+                var bstStone = net.minecraft.world.level.block.state.properties.BlockSetType.STONE;
+                var bstIron = net.minecraft.world.level.block.state.properties.BlockSetType.IRON;
+                var wtOak = net.minecraft.world.level.block.state.properties.WoodType.OAK;
+                var wtCherry = net.minecraft.world.level.block.state.properties.WoodType.CHERRY;
+                var wtBamboo = net.minecraft.world.level.block.state.properties.WoodType.BAMBOO;
+                var wtCrimson = net.minecraft.world.level.block.state.properties.WoodType.CRIMSON;
+                var wtWarped = net.minecraft.world.level.block.state.properties.WoodType.WARPED;
+
+                check(bstCrimson.equals(bstWarped),
+                    "i1048 26.4.1 BlockSetType.CRIMSON and WARPED share identical flags and SoundEvents");
+                check(wtCrimson.fenceGateOpen() == wtWarped.fenceGateOpen()
+                        && wtCrimson.fenceGateClose() == wtWarped.fenceGateClose(),
+                    "i1048 26.4.1 WoodType.CRIMSON and WARPED share identical fence gate SoundEvents");
+
+                McntDefs.BlockExtras ironExtras = new McntDefs.BlockExtras(
+                    McntDefs.MBLX_BLOCK_SET_IRON, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "", 0);
+
+                // Direct mapping checks, including non-wood, pickaxe tier, and MBLX_BLOCK_SET_IRON precedence.
+                int[][] woodCases = {
+                    { McntDefs.BLOCK_SOUND_CHERRY_WOOD, 0 },
+                    { McntDefs.BLOCK_SOUND_BAMBOO_WOOD, 1 },
+                    { McntDefs.BLOCK_SOUND_BAMBOO, 1 },
+                    { McntDefs.BLOCK_SOUND_NETHER_WOOD, 2 },
+                    { McntDefs.BLOCK_SOUND_WOOD, 3 },
+                    { McntDefs.BLOCK_SOUND_STONE, 3 },
+                    { McntDefs.BLOCK_SOUND_GLASS, 3 },
+                    { McntDefs.BLOCK_SOUND_STEM, 3 },
+                    { McntDefs.BLOCK_SOUND_COPPER, 3 },
+                    { McntDefs.BLOCK_SOUND_IRON, 3 },
+                };
+                net.minecraft.world.level.block.state.properties.BlockSetType[] wantBst =
+                    { bstCherry, bstBamboo, bstCrimson, bstWood };
+                net.minecraft.world.level.block.state.properties.WoodType[] wantWt =
+                    { wtCherry, wtBamboo, wtCrimson, wtOak };
+                for (int[] wc : woodCases) {
+                    McntDefs.BlockDef d = new McntDefs.BlockDef(
+                        0, "ext:i1048_probe", Xxh64.hash("ext:i1048_probe"), 2.0f, 3.0f, 0, 0,
+                        McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(), wc[0]);
+                    check(MarrowBlockBases.blockSetTypeFor(d) == wantBst[wc[1]],
+                        "i1048 blockSetTypeFor wood sound " + wc[0]);
+                    check(MarrowBlockBases.woodTypeFor(d) == wantWt[wc[1]],
+                        "i1048 woodTypeFor sound " + wc[0]);
+                }
+
+                McntDefs.BlockDef ironFlagCherry = new McntDefs.BlockDef(
+                    0, "ext:i1048_iron_flag", Xxh64.hash("ext:i1048_iron_flag"), 3.0f, 3.0f, 0, 0,
+                    McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_CHERRY_WOOD, ironExtras);
+                check(MarrowBlockBases.blockSetTypeFor(ironFlagCherry) == bstIron,
+                    "i1048 MBLX_BLOCK_SET_IRON overrides wood BlockSound");
+
+                McntDefs.BlockDef pickTier1Cherry = new McntDefs.BlockDef(
+                    0, "ext:i1048_pick1", Xxh64.hash("ext:i1048_pick1"), 3.0f, 3.0f, 0, 1,
+                    McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_CHERRY_WOOD);
+                McntDefs.BlockDef pickTier2CherryDoor = new McntDefs.BlockDef(
+                    0, "ext:i1048_pick2_door", Xxh64.hash("ext:i1048_pick2_door"), 5.0f, 5.0f, 0, 2,
+                    McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_CHERRY_WOOD);
+                McntDefs.BlockDef pickTier2CherryPlate = new McntDefs.BlockDef(
+                    0, "ext:i1048_pick2_plate", Xxh64.hash("ext:i1048_pick2_plate"), 0.5f, 0.5f, 0, 2,
+                    McntDefs.RENDER_SOLID, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_PRESSURE_PLATE, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_CHERRY_WOOD);
+                McntDefs.BlockDef axeAndPickCherry = new McntDefs.BlockDef(
+                    0, "ext:i1048_axepick", Xxh64.hash("ext:i1048_axepick"), 3.0f, 3.0f, 0, 0,
+                    McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE | McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_CHERRY_WOOD);
+                McntDefs.BlockDef noToolCherry = new McntDefs.BlockDef(
+                    0, "ext:i1048_notool", Xxh64.hash("ext:i1048_notool"), 0.5f, 0.5f, 0, 0,
+                    McntDefs.RENDER_SOLID, 0, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_CHERRY_WOOD);
+                McntDefs.BlockDef pickTier1Copper = new McntDefs.BlockDef(
+                    0, "ext:i1048_copper", Xxh64.hash("ext:i1048_copper"), 3.0f, 6.0f, 0, 1,
+                    McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_COPPER);
+                McntDefs.BlockDef pickTier1Iron = new McntDefs.BlockDef(
+                    0, "ext:i1048_iron1", Xxh64.hash("ext:i1048_iron1"), 3.0f, 6.0f, 0, 1,
+                    McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                    new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                    McntDefs.BLOCK_SOUND_IRON);
+                check(MarrowBlockBases.blockSetTypeFor(pickTier1Cherry) == bstStone,
+                    "i1048 TOOL_PICKAXE tier 1 keeps STONE even with CHERRY_WOOD sound");
+                check(MarrowBlockBases.blockSetTypeFor(pickTier2CherryDoor) == bstIron,
+                    "i1048 TOOL_PICKAXE tier 2 door keeps IRON (canOpenByHand=false)");
+                check(MarrowBlockBases.blockSetTypeFor(pickTier2CherryPlate) == bstStone,
+                    "i1048 TOOL_PICKAXE tier 2 plate keeps STONE");
+                check(MarrowBlockBases.blockSetTypeFor(axeAndPickCherry) == bstStone,
+                    "i1048 TOOL_AXE|TOOL_PICKAXE is not wood-like and keeps STONE");
+                check(MarrowBlockBases.blockSetTypeFor(noToolCherry) == bstStone,
+                    "i1048 toolKindMask=0 keeps STONE");
+                check(MarrowBlockBases.blockSetTypeFor(pickTier1Copper) == bstStone,
+                    "i1048 TOOL_PICKAXE tier 1 COPPER door stays STONE");
+                check(MarrowBlockBases.blockSetTypeFor(pickTier1Iron) == bstStone
+                        && bstStone.canOpenByHand(),
+                    "i1048 TOOL_PICKAXE tier 1 IRON sound door keeps STONE and canOpenByHand");
+
+                // End-to-end appendContent checks across door, trapdoor, button, pressure plate, and fence gate.
+                var cherryDoorBlk = (net.minecraft.world.level.block.DoorBlock)
+                    BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:cherry_door"));
+                var plainDoorBlk = (net.minecraft.world.level.block.DoorBlock)
+                    BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:plain_wood_door"));
+                check(cherryDoorBlk.type() == bstCherry
+                        && cherryDoorBlk.type().doorOpen() == net.minecraft.sounds.SoundEvents.CHERRY_WOOD_DOOR_OPEN
+                        && cherryDoorBlk.type().doorClose() == net.minecraft.sounds.SoundEvents.CHERRY_WOOD_DOOR_CLOSE,
+                    "i1048 ext:cherry_door uses BlockSetType.CHERRY open/close sounds");
+                check(plainDoorBlk.type() == bstWood,
+                    "i1048 ext:plain_wood_door keeps BlockSetType.DEFAULT_WOOD");
+
+                McntDefs.BlockDef[] setDefs = {
+                    new McntDefs.BlockDef(0, "ext:i1048_bamboo_wood_door", Xxh64.hash("ext:i1048_bamboo_wood_door"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_BAMBOO_WOOD),
+                    new McntDefs.BlockDef(1, "ext:i1048_glass_wood_door", Xxh64.hash("ext:i1048_glass_wood_door"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_GLASS),
+                    new McntDefs.BlockDef(2, "ext:i1048_cherry_trapdoor", Xxh64.hash("ext:i1048_cherry_trapdoor"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_CHERRY_WOOD),
+                    new McntDefs.BlockDef(3, "ext:i1048_bamboo_trapdoor", Xxh64.hash("ext:i1048_bamboo_trapdoor"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_BAMBOO),
+                    new McntDefs.BlockDef(4, "ext:i1048_nether_trapdoor", Xxh64.hash("ext:i1048_nether_trapdoor"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_NETHER_WOOD),
+                    new McntDefs.BlockDef(5, "ext:i1048_cherry_button", Xxh64.hash("ext:i1048_cherry_button"),
+                        0.5f, 0.5f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_CHERRY_WOOD),
+                    new McntDefs.BlockDef(6, "ext:i1048_bamboo_button", Xxh64.hash("ext:i1048_bamboo_button"),
+                        0.5f, 0.5f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_BAMBOO_WOOD),
+                    new McntDefs.BlockDef(7, "ext:i1048_nether_button", Xxh64.hash("ext:i1048_nether_button"),
+                        0.5f, 0.5f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_NETHER_WOOD),
+                    new McntDefs.BlockDef(8, "ext:i1048_iron_cherry_button", Xxh64.hash("ext:i1048_iron_cherry_button"),
+                        0.5f, 0.5f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_CHERRY_WOOD, ironExtras),
+                    new McntDefs.BlockDef(9, "ext:i1048_stone_button", Xxh64.hash("ext:i1048_stone_button"),
+                        0.5f, 0.5f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_STONE),
+                    new McntDefs.BlockDef(10, "ext:i1048_nether_plate", Xxh64.hash("ext:i1048_nether_plate"),
+                        0.5f, 0.5f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_PRESSURE_PLATE, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_NETHER_WOOD),
+                    new McntDefs.BlockDef(11, "ext:i1048_cherry_gate", Xxh64.hash("ext:i1048_cherry_gate"),
+                        2.0f, 3.0f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FENCE_GATE, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_CHERRY_WOOD),
+                    new McntDefs.BlockDef(12, "ext:i1048_bamboo_gate", Xxh64.hash("ext:i1048_bamboo_gate"),
+                        2.0f, 3.0f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FENCE_GATE, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_BAMBOO),
+                    new McntDefs.BlockDef(13, "ext:i1048_nether_gate", Xxh64.hash("ext:i1048_nether_gate"),
+                        2.0f, 3.0f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FENCE_GATE, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_NETHER_WOOD),
+                    new McntDefs.BlockDef(14, "ext:i1048_plain_gate", Xxh64.hash("ext:i1048_plain_gate"),
+                        2.0f, 3.0f, 0, 0, McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_FENCE_GATE, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_STONE),
+                };
+                Mc264RegistrySwap.AppendResult appI1048 = Mc264ClientRegistrySwap.appendContent(
+                    adapter,
+                    new Mc264RegistrySwap.SlotContent(setDefs, null, null, null, null, null, false),
+                    List.of(), null, reloadableLookup);
+                check(appI1048.ok() && appI1048.addedBlocks() == setDefs.length,
+                    "i1048 wood-set blocks append succeeded: " + appI1048.reason());
+
+                java.lang.reflect.Field tdType =
+                    net.minecraft.world.level.block.TrapDoorBlock.class.getDeclaredField("type");
+                tdType.setAccessible(true);
+                java.lang.reflect.Field btnType =
+                    net.minecraft.world.level.block.ButtonBlock.class.getDeclaredField("type");
+                btnType.setAccessible(true);
+                java.lang.reflect.Field btnTicks =
+                    net.minecraft.world.level.block.ButtonBlock.class.getDeclaredField("ticksToStayPressed");
+                btnTicks.setAccessible(true);
+                java.lang.reflect.Field plateType =
+                    net.minecraft.world.level.block.BasePressurePlateBlock.class.getDeclaredField("type");
+                plateType.setAccessible(true);
+                java.lang.reflect.Field gateType =
+                    net.minecraft.world.level.block.FenceGateBlock.class.getDeclaredField("type");
+                gateType.setAccessible(true);
+
+                var bambooDoor = (net.minecraft.world.level.block.DoorBlock)
+                    BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_bamboo_wood_door"));
+                var glassDoor = (net.minecraft.world.level.block.DoorBlock)
+                    BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_glass_wood_door"));
+                check(bambooDoor.type() == bstBamboo
+                        && bambooDoor.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.BAMBOO_WOOD)),
+                    "i1048 bamboo_wood door uses BlockSetType.BAMBOO and BAMBOO_WOOD");
+                check(glassDoor.type() == bstWood
+                        && glassDoor.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.GLASS)),
+                    "i1048 explicit non-wood sound still overrides BlockSetType.DEFAULT_WOOD break/place sound");
+
+                Block cherryTd = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_cherry_trapdoor"));
+                Block bambooTd = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_bamboo_trapdoor"));
+                Block netherTd = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_nether_trapdoor"));
+                check(tdType.get(cherryTd) == bstCherry
+                        && bstCherry.trapdoorOpen() == net.minecraft.sounds.SoundEvents.CHERRY_WOOD_TRAPDOOR_OPEN
+                        && cherryTd.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.CHERRY_WOOD)),
+                    "i1048 cherry trapdoor uses BlockSetType.CHERRY");
+                check(tdType.get(bambooTd) == bstBamboo
+                        && bstBamboo.trapdoorOpen() == net.minecraft.sounds.SoundEvents.BAMBOO_WOOD_TRAPDOOR_OPEN
+                        && bambooTd.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.BAMBOO)),
+                    "i1048 BAMBOO trapdoor uses BlockSetType.BAMBOO while keeping BAMBOO break/place sound");
+                check(tdType.get(netherTd) == bstCrimson
+                        && bstCrimson.trapdoorOpen() == net.minecraft.sounds.SoundEvents.NETHER_WOOD_TRAPDOOR_OPEN
+                        && netherTd.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.NETHER_WOOD)),
+                    "i1048 nether trapdoor uses BlockSetType.CRIMSON");
+
+                Block cherryBtn = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_cherry_button"));
+                Block bambooBtn = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_bamboo_button"));
+                Block netherBtn = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_nether_button"));
+                Block ironCherryBtn = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_iron_cherry_button"));
+                Block stoneBtn = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_stone_button"));
+                check(btnType.get(cherryBtn) == bstCherry, "i1048 cherry button uses BlockSetType.CHERRY");
+                checkEq(30, btnTicks.getInt(cherryBtn), "i1048 cherry button stays pressed 30 ticks");
+                check(btnType.get(bambooBtn) == bstBamboo, "i1048 bamboo button uses BlockSetType.BAMBOO");
+                checkEq(30, btnTicks.getInt(bambooBtn), "i1048 bamboo button stays pressed 30 ticks");
+                check(btnType.get(netherBtn) == bstCrimson, "i1048 nether button uses BlockSetType.CRIMSON");
+                checkEq(30, btnTicks.getInt(netherBtn), "i1048 nether button stays pressed 30 ticks");
+                check(btnType.get(ironCherryBtn) == bstIron, "i1048 MBLX_BLOCK_SET_IRON button uses IRON");
+                checkEq(20, btnTicks.getInt(ironCherryBtn), "i1048 MBLX_BLOCK_SET_IRON button stays pressed 20 ticks");
+                check(btnType.get(stoneBtn) == bstStone, "i1048 stone button uses STONE");
+                checkEq(20, btnTicks.getInt(stoneBtn), "i1048 stone button stays pressed 20 ticks");
+
+                Block netherPlate = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_nether_plate"));
+                check(plateType.get(netherPlate) == bstCrimson
+                        && bstCrimson.pressurePlateClickOn()
+                            == net.minecraft.sounds.SoundEvents.NETHER_WOOD_PRESSURE_PLATE_CLICK_ON
+                        && netherPlate.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.NETHER_WOOD)),
+                    "i1048 nether pressure plate uses BlockSetType.CRIMSON");
+
+                Block cherryGate = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_cherry_gate"));
+                Block bambooGate = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_bamboo_gate"));
+                Block netherGate = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_nether_gate"));
+                Block plainGate = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1048_plain_gate"));
+                check(gateType.get(cherryGate) == wtCherry
+                        && wtCherry.fenceGateOpen() == net.minecraft.sounds.SoundEvents.CHERRY_WOOD_FENCE_GATE_OPEN
+                        && cherryGate.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.CHERRY_WOOD)),
+                    "i1048 cherry fence gate uses WoodType.CHERRY");
+                check(gateType.get(bambooGate) == wtBamboo
+                        && wtBamboo.fenceGateOpen() == net.minecraft.sounds.SoundEvents.BAMBOO_WOOD_FENCE_GATE_OPEN
+                        && bambooGate.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.BAMBOO)),
+                    "i1048 BAMBOO fence gate uses WoodType.BAMBOO while keeping BAMBOO break/place sound");
+                check(gateType.get(netherGate) == wtCrimson
+                        && wtCrimson.fenceGateOpen() == net.minecraft.sounds.SoundEvents.NETHER_WOOD_FENCE_GATE_OPEN
+                        && netherGate.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.NETHER_WOOD)),
+                    "i1048 nether fence gate uses WoodType.CRIMSON");
+                check(gateType.get(plainGate) == wtOak
+                        && plainGate.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.WOOD)),
+                    "i1048 default-sound fence gate keeps WoodType.OAK and WOOD sound");
+            }
 
             // 9d2. MBLB BLOCK_BASE_FALLING (#994): state count, dust color, sound, push reaction, BLOCK_FALLS, compat guard.
             int sandMapCol = net.minecraft.world.level.material.MapColor.SAND.col;
