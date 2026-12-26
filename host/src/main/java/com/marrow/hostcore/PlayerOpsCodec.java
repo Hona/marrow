@@ -247,6 +247,19 @@ public final class PlayerOpsCodec {
     /** Exact response byte size of {@link #SYNC_OP_ENTITY_EYE_HEIGHT} when present ({@code present: u8, eye_height: f32}). */
     public static final int ENTITY_EYE_HEIGHT_RESP_BYTES = 5;
 
+    /**
+     * Server-only, read-only: read a {@code ServerPlayer}'s stored respawn block configuration
+     * ({@code ServerPlayer.getRespawnConfig()}) without loading chunks. Request is 4 B
+     * ({@code mc_id:u32 @ 0}); response is 0 B when absent/refused, or 25 B when present
+     * ({@code dim:i32, x:i32, y:i32, z:i32, yaw:f32, pitch:f32, forced:u8}).
+     */
+    public static final int SYNC_OP_PLAYER_RESPAWN = 36;
+
+    /** Exact request byte size of {@link #SYNC_OP_PLAYER_RESPAWN} ({@code mc_id:u32}). */
+    public static final int PLAYER_RESPAWN_REQ_BYTES = 4;
+    /** Exact response byte size of {@link #SYNC_OP_PLAYER_RESPAWN} when present. */
+    public static final int PLAYER_RESPAWN_RESP_BYTES = 25;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */
@@ -660,6 +673,38 @@ public final class PlayerOpsCodec {
         putLe32(dst, off + 20, hasPos ? y : 0);
         putLe32(dst, off + 24, hasPos ? z : 0);
         return PLAYER_OPEN_MENU_RESP_BYTES;
+    }
+
+    /**
+     * Encodes one 25-byte {@link #SYNC_OP_PLAYER_RESPAWN} response into {@code dst[off..off+cap)}.
+     * Layout (little-endian): {@code dim:i32 @ 0, x:i32 @ 4, y:i32 @ 8, z:i32 @ 12, yaw:f32 @ 16,
+     * pitch:f32 @ 20, forced:u8 @ 24}. Returns {@link #PLAYER_RESPAWN_RESP_BYTES}, or {@code -1}
+     * if {@code dst}/{@code cap} is invalid or {@code yaw}/{@code pitch} is non-finite.
+     */
+    public static int encodePlayerRespawn(
+        byte[] dst,
+        int off,
+        int cap,
+        int dim,
+        int x,
+        int y,
+        int z,
+        float yaw,
+        float pitch,
+        boolean forced
+    ) {
+        if (dst == null || off < 0 || cap < PLAYER_RESPAWN_RESP_BYTES || off > dst.length - cap
+            || !Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+            return -1;
+        }
+        putLe32(dst, off, dim);
+        putLe32(dst, off + 4, x);
+        putLe32(dst, off + 8, y);
+        putLe32(dst, off + 12, z);
+        putLe32(dst, off + 16, Float.floatToRawIntBits(yaw));
+        putLe32(dst, off + 20, Float.floatToRawIntBits(pitch));
+        dst[off + 24] = (byte) (forced ? 1 : 0);
+        return PLAYER_RESPAWN_RESP_BYTES;
     }
 
     private static byte[] utf8Bytes(String s) {

@@ -1074,3 +1074,139 @@ test "issue_1064_player_use_block_bridge_and_guards" {
         assert svc_dispatch_with_handles(ww, ww_bit, fl, 0u64, 0u32, marrow.OP_WW_PLAYER_USE_BLOCK, in_addr, 21u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
     }
 }
+
+test "issue_1080_player_respawn_bridge_and_guards" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        assert rt_host_sync_op_is_read_only(SYNC_OP_PLAYER_RESPAWN)
+        assert !rt_host_sync_op_is_mutating(SYNC_OP_PLAYER_RESPAWN)
+
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        assert frame_addr != 0u64 && spy_mem != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(frame_addr)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = frame_addr
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.host_sync_call_fn = spy_fn
+
+        let eid7: u64 = (1u64 << 32u64) | 7u64
+        let eid8: u64 = (1u64 << 32u64) | 8u64
+        let eid_bad: u64 = (1u64 << 32u64) | 0xBADu64
+        let eid_short: u64 = (1u64 << 32u64) | 0xBAEu64
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid7, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL)
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid8, 3u64, 4u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL)
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid_bad, 5u64, 6u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL)
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid_short, 7u64, 8u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL)
+        b0.local_player_entity_id = eid7
+
+        let want: marrow.PlayerRespawn = marrow.PlayerRespawn {
+            dim: -1i32,
+            x: 10i32,
+            y: 64i32,
+            z: -32i32,
+            yaw: -135.5f32,
+            pitch: 12.25f32,
+            forced: true,
+        }
+
+        // 1. Live sync read for explicit player_id and LOCAL_PLAYER_ID.
+        tlt_spy_reset(spy_mem)
+        assert rtw_player_respawn(mut b0, 7u32) == .Some(want)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_PLAYER_RESPAWN)
+        assert rtw_player_respawn(mut b0, marrow.LOCAL_PLAYER_ID) == .Some(want)
+        assert tlt_spy_read(spy_mem) == (2u64, SYNC_OP_PLAYER_RESPAWN)
+
+        // 2. Absent (0 B), malformed forced byte, and truncated response return None.
+        assert rtw_player_respawn(mut b0, 8u32) is .None
+        assert rtw_player_respawn(mut b0, 0xBADu32) is .None
+        assert rtw_player_respawn(mut b0, 0xBAEu32) is .None
+
+        // 3. Unknown player, client hook, remote_session, and unbound sync fn fail closed without calling host.
+        tlt_spy_reset(spy_mem)
+        assert rtw_player_respawn(mut b0, 999u32) is .None
+        b0.is_server_hook = false
+        assert rtw_player_respawn(mut b0, 7u32) is .None
+        b0.is_server_hook = true
+        b0.mod_cfg.remote_session = true
+        assert rtw_player_respawn(mut b0, 7u32) is .None
+        b0.mod_cfg.remote_session = false
+        b0.host_sync_call_fn = 0u64
+        assert rtw_player_respawn(mut b0, 7u32) is .None
+        b0.host_sync_call_fn = spy_fn
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // 4. Read-only sync op stays permitted in Forecast and Coalesce modes.
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b0, modes[mi])
+            tlt_spy_reset(spy_mem)
+            assert rtw_player_respawn(mut b0, 7u32) == .Some(want)
+            assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_PLAYER_RESPAWN)
+            assert rt_sim_sink_stats().suppressed == 0u64
+            rt_sim_sink_leave(mut b0)
+        }
+
+        // 5. Vtable dispatch (OP_WR_PLAYER_RESPAWN) validates lengths, caps, side, and remote_session.
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        let wr: u32 = abi_vtable.SVC_WORLD_READ
+        let wr_bit: u64 = abi_vtable.SVC_BIT_WORLD_READ
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut req, 0u64, 7u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        let rbuf: [u8; 26] = [0u8; 26]
+
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 3u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 5u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 25u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_CORE, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 26u32, 0u64, bh) == 26i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert marrow.decode_player_respawn_resp(rbuf) == .Some(.Some(want))
+
+        wire.put_u32_le(mut req, 0u64, 8u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 26u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..1u64])
+        assert marrow.decode_player_respawn_resp(rbuf[0u64..1u64]) == .Some(.None)
+
+        wire.put_u32_le(mut req, 0u64, 7u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mod_cfg.remote_session = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mod_cfg.remote_session = false
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert svc_dispatch_with_handles(wr, wr_bit, fl, 0u64, 0u32, marrow.OP_WR_PLAYER_RESPAWN, in_addr, 4u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

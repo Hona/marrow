@@ -89,6 +89,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.item.component.TooltipDisplay;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Portal;
@@ -2008,6 +2009,8 @@ public final class Mc264PlayerOps {
                 syncPlayerSetGameMode(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK ->
                 syncPlayerUseBlock(srv, adapter, this, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN ->
+                syncPlayerRespawn(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
                  PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,
@@ -2280,6 +2283,83 @@ public final class Mc264PlayerOps {
         boolean ok = applyPlayerUseBlock(adapter.runtime(), ops, sp, sl, new BlockPos(x, y, z), dir);
         out[0] = (byte) (ok ? 1 : 0);
         return PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES;
+    }
+
+    /**
+     * Strictly read-only, server-thread handler for {@link PlayerOpsCodec#SYNC_OP_PLAYER_RESPAWN}.
+     * Reads {@link ServerPlayer#getRespawnConfig()} without loading chunks (checking dimension
+     * registration via {@link MinecraftServer#getLevel}, a pure map lookup). Returns
+     * {@link PlayerOpsCodec#PLAYER_RESPAWN_RESP_BYTES} when present, {@code 0} when absent or
+     * refused (unknown/removed/synthetic player, unknown/unmapped dimension, off-thread, or
+     * stopping/stopped server), or {@code -1} for invalid request/response buffers.
+     */
+    static int syncPlayerRespawn(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.PLAYER_RESPAWN_REQ_BYTES || in.length < inLen
+            || out == null || outCap < PlayerOpsCodec.PLAYER_RESPAWN_RESP_BYTES
+            || out.length < PlayerOpsCodec.PLAYER_RESPAWN_RESP_BYTES) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null
+            || adapter.isServerStoppingOrStopped() || srv.getPlayerList() == null) {
+            return 0;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        if (sp == null || sp.isRemoved() || Mc264FakePlayer.isSyntheticPlayer(sp)) {
+            return 0;
+        }
+        ServerPlayer.RespawnConfig cfg = sp.getRespawnConfig();
+        if (cfg == null) {
+            return 0;
+        }
+        LevelData.RespawnData rd = cfg.respawnData();
+        if (rd == null || rd.globalPos() == null) {
+            return 0;
+        }
+        ResourceKey<Level> dimKey = rd.dimension();
+        if (dimKey == null || dimKey.identifier() == null || srv.getLevel(dimKey) == null) {
+            return 0;
+        }
+        return encodePlayerRespawnConfig(cfg, out, outCap);
+    }
+
+    /**
+     * Encodes an already dimension-verified {@link ServerPlayer.RespawnConfig} into {@code out}.
+     * Returns {@link PlayerOpsCodec#PLAYER_RESPAWN_RESP_BYTES} on success, or {@code 0} when any
+     * required field is null, {@code out} is too small, or {@code yaw}/{@code pitch} is non-finite.
+     */
+    static int encodePlayerRespawnConfig(ServerPlayer.RespawnConfig cfg, byte[] out, int outCap) {
+        if (cfg == null || out == null || outCap < PlayerOpsCodec.PLAYER_RESPAWN_RESP_BYTES
+            || out.length < PlayerOpsCodec.PLAYER_RESPAWN_RESP_BYTES) {
+            return 0;
+        }
+        LevelData.RespawnData rd = cfg.respawnData();
+        if (rd == null || rd.globalPos() == null) {
+            return 0;
+        }
+        ResourceKey<Level> dimKey = rd.dimension();
+        BlockPos pos = rd.pos();
+        if (dimKey == null || dimKey.identifier() == null || pos == null) {
+            return 0;
+        }
+        float yaw = rd.yaw();
+        float pitch = rd.pitch();
+        if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+            return 0;
+        }
+        int dim = Mc264WorldIdentity.dimensionId(dimKey);
+        int n = PlayerOpsCodec.encodePlayerRespawn(
+            out, 0, Math.min(outCap, out.length),
+            dim, pos.getX(), pos.getY(), pos.getZ(), yaw, pitch, cfg.forced()
+        );
+        return n > 0 ? n : 0;
     }
 
     private int syncDamagePlayerItem(

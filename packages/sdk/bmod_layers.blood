@@ -8457,6 +8457,17 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let pct: f32 = f32.from_bits(bits)
         if !std.f32.is_finite(pct) || pct < 0.0f32 { 0.0f32 } else if pct > 1.0f32 { 1.0f32 } else { pct }
     }
+    fn player_respawn(player_id: u32) -> Option<PlayerRespawn> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let resp: [u8; 26] = [0u8; 26]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_RESPAWN, req, mut resp) else { return .None }
+        match decode_player_respawn_resp(resp[0u64..n]) {
+            .Some(r) => r,
+            .None => .None,
+        }
+    }
     fn player_open_menu(player_id: u32) -> Option<PlayerOpenMenu> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let req: [u8; 4] = [0u8; 4]

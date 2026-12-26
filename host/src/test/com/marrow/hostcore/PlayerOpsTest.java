@@ -389,12 +389,52 @@ public final class PlayerOpsTest {
         }
     }
 
+    private static void testPlayerRespawnSyncCodec() {
+        checkEq(36, PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN, "SYNC_OP_PLAYER_RESPAWN == 36");
+        checkEq(4, PlayerOpsCodec.PLAYER_RESPAWN_REQ_BYTES, "player respawn req == 4");
+        checkEq(25, PlayerOpsCodec.PLAYER_RESPAWN_RESP_BYTES, "player respawn resp == 25");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN), "in player sync op range");
+
+        byte[] buf = new byte[32];
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        int n = PlayerOpsCodec.encodePlayerRespawn(buf, 3, 25, -1, 10, -64, -32, -135.5f, 12.25f, true);
+        checkEq(25, n, "encodePlayerRespawn returns 25");
+        checkEq(0x5A, buf[2] & 0xFF, "prefix untouched");
+        checkEq(0x5A, buf[28] & 0xFF, "suffix untouched");
+        checkEq(-1, PlayerOpsCodec.le32(buf, 3), "dim");
+        checkEq(10, PlayerOpsCodec.le32(buf, 7), "x");
+        checkEq(-64, PlayerOpsCodec.le32(buf, 11), "y");
+        checkEq(-32, PlayerOpsCodec.le32(buf, 15), "z");
+        checkEq(Float.floatToRawIntBits(-135.5f), PlayerOpsCodec.le32(buf, 19), "yaw bits");
+        checkEq(Float.floatToRawIntBits(12.25f), PlayerOpsCodec.le32(buf, 23), "pitch bits");
+        checkEq(1, buf[27] & 0xFF, "forced true");
+
+        checkEq(25, PlayerOpsCodec.encodePlayerRespawn(buf, 0, 25, 0x4000_002A, Integer.MIN_VALUE, 319, Integer.MAX_VALUE, 0.0f, -90.0f, false),
+            "encodePlayerRespawn unforced custom dim");
+        checkEq(0x4000_002A, PlayerOpsCodec.le32(buf, 0), "custom dim");
+        checkEq(Integer.MIN_VALUE, PlayerOpsCodec.le32(buf, 4), "min x");
+        checkEq(319, PlayerOpsCodec.le32(buf, 8), "y 319");
+        checkEq(Integer.MAX_VALUE, PlayerOpsCodec.le32(buf, 12), "max z");
+        checkEq(0, buf[24] & 0xFF, "forced false");
+
+        checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(null, 0, 25, 0, 0, 0, 0, 0f, 0f, false), "null dst");
+        checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(buf, -1, 25, 0, 0, 0, 0, 0f, 0f, false), "neg off");
+        checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(buf, 0, 24, 0, 0, 0, 0, 0f, 0f, false), "short cap");
+        checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(buf, 8, 25, 0, 0, 0, 0, 0f, 0f, false), "off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(buf, Integer.MAX_VALUE, 25, 0, 0, 0, 0, 0f, 0f, false), "off overflow");
+        for (float bad : new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY }) {
+            checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(buf, 0, 25, 0, 0, 0, 0, bad, 0f, false), "bad yaw");
+            checkEq(-1, PlayerOpsCodec.encodePlayerRespawn(buf, 0, 25, 0, 0, 0, 0, 0f, bad, false), "bad pitch");
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
         testSpawnEntityNbtSyncCodec();
         testPlayerSetGameModeSyncCodec();
         testPlayerUseBlockSyncCodec();
+        testPlayerRespawnSyncCodec();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

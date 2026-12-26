@@ -233,6 +233,122 @@ pub fn decode_item_damage_result(src: [u8]) -> Option<ItemDamageResult> {
     })
 }
 
+/// Fixed little-endian wire size in bytes of one serialized `PlayerRespawn` (`25` bytes:
+/// `dim: i32 @ 0, x: i32 @ 4, y: i32 @ 8, z: i32 @ 12, yaw: f32 @ 16, pitch: f32 @ 20, forced: u8 @ 24`).
+pub const PLAYER_RESPAWN_WIRE_BYTES: u64 = 25u64
+/// Maximum vtable response byte size of `OP_WR_PLAYER_RESPAWN` (`1` tag byte + `25` record bytes).
+pub const PLAYER_RESPAWN_RESP_BYTES: u64 = 26u64
+
+/// Stored respawn block configuration for a `ServerPlayer` (`ServerPlayer.getRespawnConfig()`).
+///
+/// Reports the saved bed, respawn anchor, or `/spawnpoint` block position and facing angles without
+/// loading chunks or checking whether the block is still present or unobstructed. It is not the
+/// chunk-loading stand-up position computed by vanilla's `findRespawnPositionAndUseSpawnBlock`.
+@derive(Copy, Eq)
+pub struct PlayerRespawn {
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or a mapped custom dimension ID).
+    pub dim: i32
+    /// Stored respawn block X coordinate.
+    pub x: i32
+    /// Stored respawn block Y coordinate.
+    pub y: i32
+    /// Stored respawn block Z coordinate.
+    pub z: i32
+    /// Stored facing yaw in degrees (`LevelData.RespawnData.yaw()`).
+    pub yaw: f32
+    /// Stored facing pitch in degrees (`LevelData.RespawnData.pitch()`).
+    pub pitch: f32
+    /// Whether the respawn point is forced (for example set by `/spawnpoint`), skipping bed/anchor checks.
+    pub forced: bool
+}
+
+/// Encodes `r` into `dst[0..25]` in little-endian order.
+/// Returns `false` when `dst.len() < 25` or `yaw`/`pitch` is not finite.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_respawn(r: PlayerRespawn, mut dst: [u8]) -> bool {
+    if dst.len() < PLAYER_RESPAWN_WIRE_BYTES || !std.f32.is_finite(r.yaw) || !std.f32.is_finite(r.pitch) {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, r.dim)
+    wire.put_i32_le(mut dst, 4u64, r.x)
+    wire.put_i32_le(mut dst, 8u64, r.y)
+    wire.put_i32_le(mut dst, 12u64, r.z)
+    wire.put_u32_le(mut dst, 16u64, r.yaw.to_bits())
+    wire.put_u32_le(mut dst, 20u64, r.pitch.to_bits())
+    dst[24u64] = if r.forced { 1u8 } else { 0u8 }
+    true
+}
+
+/// Decodes one exact 25-byte little-endian `PlayerRespawn` from `src`.
+/// Returns `.None` when the length is not `25`, `forced > 1`, or `yaw`/`pitch` is not finite.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_respawn(src: [u8]) -> Option<PlayerRespawn> {
+    if src.len() != PLAYER_RESPAWN_WIRE_BYTES {
+        return .None
+    }
+    let forced_raw: u8 = src[24u64]
+    if forced_raw > 1u8 {
+        return .None
+    }
+    let yaw: f32 = f32.from_bits(wire.get_u32_le(src, 16u64))
+    let pitch: f32 = f32.from_bits(wire.get_u32_le(src, 20u64))
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return .None
+    }
+    .Some(PlayerRespawn {
+        dim: wire.get_i32_le(src, 0u64),
+        x: wire.get_i32_le(src, 4u64),
+        y: wire.get_i32_le(src, 8u64),
+        z: wire.get_i32_le(src, 12u64),
+        yaw,
+        pitch,
+        forced: forced_raw == 1u8,
+    })
+}
+
+/// Encodes an `OP_WR_PLAYER_RESPAWN` response (`1` byte when absent, `26` bytes when present).
+/// Returns the byte count written, or `0` when `dst` is too small or `yaw`/`pitch` is not finite.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_respawn_resp(resp: Option<PlayerRespawn>, mut dst: [u8]) -> u64 {
+    let .Some(r) = resp else {
+        if dst.len() < 1u64 {
+            return 0u64
+        }
+        dst[0u64] = 0u8
+        return 1u64
+    }
+    if dst.len() < PLAYER_RESPAWN_RESP_BYTES {
+        return 0u64
+    }
+    if !encode_player_respawn(r, mut dst[1u64..PLAYER_RESPAWN_RESP_BYTES]) {
+        return 0u64
+    }
+    dst[0u64] = 1u8
+    PLAYER_RESPAWN_RESP_BYTES
+}
+
+/// Decodes an `OP_WR_PLAYER_RESPAWN` response without allocating.
+/// Returns `.None` on malformed input, `.Some(.None)` when absent, or `.Some(.Some(respawn))`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_respawn_resp(src: [u8]) -> Option<Option<PlayerRespawn>> {
+    if src.len() == 0u64 {
+        return .None
+    }
+    if src[0u64] == 0u8 {
+        if src.len() == 1u64 {
+            return .Some(.None)
+        }
+        return .None
+    }
+    if src[0u64] != 1u8 || src.len() != PLAYER_RESPAWN_RESP_BYTES {
+        return .None
+    }
+    match decode_player_respawn(src[1u64..PLAYER_RESPAWN_RESP_BYTES]) {
+        .Some(r) => .Some(.Some(r)),
+        .None => .None,
+    }
+}
+
 /// Returns `true` when `kind` is a valid `WorldWrite.send_player_message` discriminant
 /// (`MSG_KIND_SYSTEM` or `MSG_KIND_ACTIONBAR`, optionally OR-ed with at most one of
 /// `MSG_FLAG_JSON` or `MSG_FLAG_TRANSLATABLE`).
@@ -292,6 +408,8 @@ pub struct SimPlayerExt {
     pub can_always_eat: bool
     /// Simulated remaining fire ticks (`0` when not burning).
     pub fire_ticks: i32
+    /// Simulated stored respawn block configuration (`WorldRead.player_respawn`).
+    pub respawn: Option<PlayerRespawn>
 }
 
 /// Simulated per-dimension `GameRule` entry (`kind`: `1` = bool, `2` = int).
@@ -496,6 +614,7 @@ priv fn spo_ensure_ext(mut st: SimState, player_id: u32) -> u64 {
         perm_level: 0u8,
         can_always_eat: false,
         fire_ticks: 0i32,
+        respawn: .None,
     })
     idx
 }
@@ -538,6 +657,15 @@ priv fn spo_store_vitals(mut st: SimState, player_id: u32, v: PlayerVitals) {
         st.players[i].vitals = .Some(v)
         st.players[i].hp = v.health
     }
+}
+
+/// Reads simulated stored respawn block configuration for `player_id` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_respawn_locked(st: SimState, player_id: u32) -> Option<PlayerRespawn> {
+    if spo_find_ext(st, player_id) is .Some(i) {
+        return st.player_ops.player_ext[i].respawn
+    }
+    .None
 }
 
 /// Reads simulated `FoodData.exhaustionLevel` for `player_id` from a locked `SimState`.
@@ -1205,6 +1333,34 @@ pub fn sim_set_player_fire_ticks(
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let ei: u64 = spo_ensure_ext(mut st, player_id)
         st.player_ops.player_ext[ei].fire_ticks = clean
+    })
+}
+
+/// Sets simulated stored respawn block configuration for `player_id` on `s`.
+/// Ignores `respawn` when `yaw` or `pitch` is not finite.
+pub fn sim_set_player_respawn(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    respawn: PlayerRespawn,
+) {
+    if !std.f32.is_finite(respawn.yaw) || !std.f32.is_finite(respawn.pitch) {
+        return
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        st.player_ops.player_ext[ei].respawn = .Some(respawn)
+    })
+}
+
+/// Clears simulated stored respawn block configuration for `player_id` on `s`.
+pub fn sim_clear_player_respawn(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spo_find_ext(st, player_id) is .Some(i) {
+            st.player_ops.player_ext[i].respawn = .None
+        }
     })
 }
 

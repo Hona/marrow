@@ -29,6 +29,13 @@ pub const SYNC_OP_PLAYER_SET_GAME_MODE: u32 = 33u32
 /// Response (`1 B`): `ok: u8 @ 0` (`1` when `InteractionResult.consumesAction()`, `0` otherwise).
 pub const SYNC_OP_PLAYER_USE_BLOCK: u32 = 35u32
 
+/// Synchronous read-only host upcall opcode: read a `ServerPlayer`'s stored respawn block
+/// configuration (`ServerPlayer.getRespawnConfig()`) on the server thread without loading chunks.
+/// Request (`4 B`): `mc_id: u32 @ 0`.
+/// Response (`0 B` when absent/refused, or `25 B`): `dim: i32 @ 0, x: i32 @ 4, y: i32 @ 8,
+/// z: i32 @ 12, yaw: f32 @ 16, pitch: f32 @ 20, forced: u8 @ 24`.
+pub const SYNC_OP_PLAYER_RESPAWN: u32 = 36u32
+
 priv const SYNC_DAMAGE_REQ_BYTES: u64 = 12u64
 priv const SYNC_DAMAGE_RESP_BYTES: u64 = 36u64
 priv const SYNC_ENDER_REQ_BYTES: u64 = 8u64
@@ -37,6 +44,8 @@ priv const SYNC_SET_GAME_MODE_REQ_BYTES: u64 = 5u64
 priv const SYNC_SET_GAME_MODE_RESP_BYTES: u64 = 1u64
 priv const SYNC_USE_BLOCK_REQ_BYTES: u64 = 21u64
 priv const SYNC_USE_BLOCK_RESP_BYTES: u64 = 1u64
+priv const SYNC_PLAYER_RESPAWN_REQ_BYTES: u64 = 4u64
+priv const SYNC_PLAYER_RESPAWN_RESP_BYTES: u64 = 25u64
 
 priv fn rtp_resolve_live_player(mut b: HostBridge, player_id: u32) -> Option<(u64, u32)> needs { sys.SysC } {
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
@@ -274,6 +283,32 @@ pub fn rtw_player_ender_chest_slots(
         return if total > marrow.ENDER_CHEST_SLOTS { marrow.ENDER_CHEST_SLOTS } else { total }
     }
     marrow.sim_player_ender_chest_slots_locked(b.sim, player_id, mut out)
+}
+
+/// Runtime implementation of `WorldRead.player_respawn` (server-only on live hosts, read-only).
+pub fn rtw_player_respawn(mut b: HostBridge, player_id: u32) -> Option<marrow.PlayerRespawn> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.mod_cfg.remote_session || b.host_sync_call_fn == 0u64 {
+            return .None
+        }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, mc_id)
+        let resp: [u8; 25] = [0u8; 25]
+        let rc: i32 = rt_host_sync_call_read(
+            b,
+            SYNC_OP_PLAYER_RESPAWN,
+            req[0u64..SYNC_PLAYER_RESPAWN_REQ_BYTES],
+            mut resp,
+        )
+        if rc != SYNC_PLAYER_RESPAWN_RESP_BYTES.to_i32() {
+            return .None
+        }
+        return marrow.decode_player_respawn(resp[0u64..SYNC_PLAYER_RESPAWN_RESP_BYTES])
+    }
+    marrow.sim_player_respawn_locked(b.sim, player_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +949,27 @@ priv fn svc_wr_player_ops(
             i += 1u64
         }
         svc_reply_bytes(out_ptr, out_cap, resp[0u64..(8u64 + written * marrow.CONTAINER_SLOT_WIRE_BYTES)])
+    } else if op == marrow.OP_WR_PLAYER_RESPAWN {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap.to_u64() < marrow.PLAYER_RESPAWN_RESP_BYTES { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64])
+            && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session)
+        {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let got: Option<marrow.PlayerRespawn> = rtw_player_respawn(mut b_sl[0u64], pid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 26] = [0u8; 26]
+        let n: u64 = marrow.encode_player_respawn_resp(got, mut resp)
+        if n == 0u64 {
+            resp[0u64] = 0u8
+            return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
+        }
+        svc_reply_bytes(out_ptr, out_cap, resp[0u64..n])
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

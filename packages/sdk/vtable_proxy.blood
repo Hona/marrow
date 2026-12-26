@@ -6455,6 +6455,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         total
     }
+    fn player_respawn(player_id: u32) -> Option<PlayerRespawn> {
+        std.sync.Shared.with_mutex<SimState, Option<PlayerRespawn>>(
+            s,
+            |mut st: SimState| -> Option<PlayerRespawn> {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+                    return .None
+                }
+                sim_player_respawn_locked(st, player_id)
+            },
+        )
+    }
     fn player_open_menu(player_id: u32) -> Option<PlayerOpenMenu> {
         std.sync.Shared.with_mutex<SimState, Option<PlayerOpenMenu>>(
             s,
