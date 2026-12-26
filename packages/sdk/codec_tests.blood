@@ -496,6 +496,7 @@ test "every operation keeps its number" {
     ])
     check_opcodes(abi_vtable.SVC_ADMIN, [
         OP_ADMIN_EXEC_CMD, OP_ADMIN_SET_WEATHER, OP_ADMIN_SET_TIME, OP_ADMIN_BROADCAST,
+        OP_ADMIN_EXEC_CMD_REQ, OP_ADMIN_EXEC_CMD_TAKE,
     ])
     check_opcodes(abi_vtable.SVC_UI, [
         OP_UI_VIEWPORT, OP_UI_TOKENS, OP_UI_MEASURE_TEXT, OP_UI_LINE_HEIGHT, OP_UI_SURFACE, OP_UI_GLYPH_RUN, OP_UI_ITEM,

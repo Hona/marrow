@@ -1139,6 +1139,8 @@ pub shareable service Admin {
     /// `@a`, a player name, `execute positioned x y z ...`, or `execute as <player> at @s run ...`).
     /// On a remote client with no local `MinecraftServer`, `/...` is sent over the client
     /// connection as the local player.
+    ///
+    /// Use `exec_cmd_req` and `exec_cmd_take` to read the result of a server-side slash command.
     fn exec_cmd(text: str)
     /// Sets rain and thunder intensities (each clamped to `[0.0, 1.0]`) for dimension `dim`.
     fn set_weather(dim: i32, rain: f32, thunder: f32)
@@ -1146,6 +1148,28 @@ pub shareable service Admin {
     fn set_time(dim: i32, ticks: i64)
     /// Broadcasts a plain message string to all connected players.
     fn broadcast(msg: str)
+    /// Submits a server-side slash command like `exec_cmd` and returns a non-zero request ID for `exec_cmd_take`.
+    ///
+    /// Tracked commands share the server command ring with `exec_cmd` in FIFO order, use the same
+    /// console sender and `4096`-byte no-control-character validation, and must start with `/`
+    /// followed by at least one byte. They run asynchronously on the server thread; failures are
+    /// not logged as `CMD_EXEC_FAIL`, and no-op `/time set` or `/difficulty` calls report
+    /// `CMD_RESULT_FAILED` as in vanilla. If the owning mod slot is unloaded, reloaded, disabled,
+    /// or quarantined (or the world closes) before the command runs, the queued command is dropped.
+    ///
+    /// Returns `0` without running the command for invalid text, outside a live server hook, on a
+    /// remote client, while the server is stopping, during forecast/coalesce simulation, when the
+    /// command ring is unbound or full, or when `CMD_RESULT_MAX_PER_MOD` (`256`) or
+    /// `CMD_RESULT_MAX_TOTAL` (`4096`) is reached.
+    fn exec_cmd_req(text: str) -> u64
+    /// Returns the result of `exec_cmd_req` request `id` without waiting.
+    ///
+    /// Returns `CMD_RESULT_PENDING` until the start of the server tick after the command ran (or
+    /// immediately on parse/veto rejection). Any other status consumes the entry so the next call
+    /// returns `CMD_RESULT_MISSING`. Only the exact mod-slot incarnation that submitted `id` can
+    /// poll or take it. Entries are cleared on mod unload, reload, disable, quarantine, and world
+    /// close, and untaken entries expire after `CMD_RESULT_TTL_TICKS` (`6000` ticks).
+    fn exec_cmd_take(id: u64) -> CmdResult
 }
 
 /// Service `5` (`abi_vtable.SVC_UI`): unified capability-safe 2D UI service containing

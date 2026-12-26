@@ -1681,6 +1681,8 @@ pub struct SimState {
     pub jobs: SimJobState
     /// Deterministic in-memory async world-query queue state for `WorldRead` saved-chunk and terrain-sample ops.
     pub world_queries: SimWorldQueryState
+    /// Deterministic in-memory `Admin.exec_cmd_req` / `exec_cmd_take` state.
+    pub cmd_results: SimCmdResultState
     /// Deterministic in-memory terrain-preview provider state for `Core.terrain_preview_config` and `WorldRead.terrain_preview_info`.
     pub terrain_preview: SimTerrainPreviewState
     /// Deterministic in-memory item data-component, container, food, and menu-meta state.
@@ -2671,6 +2673,7 @@ pub fn SimState.new() -> SimState {
         monotonic_step_ns: 0u64
         jobs: sim_job_state_new()
         world_queries: sim_world_query_state_new()
+        cmd_results: sim_cmd_result_state_new()
         terrain_preview: sim_terrain_preview_state_new()
         item_comp: sim_item_comp_state_new()
         tooltip: sim_tooltip_state_new()

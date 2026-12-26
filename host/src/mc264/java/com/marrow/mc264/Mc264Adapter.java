@@ -6,6 +6,7 @@ import com.marrow.hostcore.LossyNetTransport;
 import com.marrow.hostcore.ChunkIngestBridge;
 import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.ClientText;
+import com.marrow.hostcore.CommandResults;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.DualSpscRing;
@@ -34,6 +35,7 @@ import com.marrow.hostcore.WorldMetaCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -93,6 +95,9 @@ import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.SoundManager;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.ParseBox;
+import net.minecraft.commands.ParseContext;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -509,6 +514,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264XpOrbBridge xpOrbBridge;
     /** Server-thread {@link WorldlyContainer} bridge for mod-published hopper/dropper slots. */
     private final Mc264PublishedContainers publishedContainers;
+    /** Bounded per-slot result table for {@code Admin.exec_cmd_req} / {@code exec_cmd_take} (#1020). */
+    private final CommandResults commandResults = new CommandResults();
+    /** Exact {@link CommandSourceStack} of the in-flight tracked command awaiting its {@link #onCommand} head hook. */
+    private volatile CommandSourceStack trackedCommandSource;
+    /** Whether {@link #onCommand} vetoed or handled {@link #trackedCommandSource}. */
+    private volatile boolean trackedCommandVetoed;
     private final Mc264EntityInspect entityInspect;
     private final Mc264Attributes attributes;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
@@ -1142,6 +1153,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (com.marrow.hostcore.HostCallCodec.isHostCallOp(op)) {
                 return Mc264BlockOps.handleHostCall(this, op, in, inLen, out, outCap);
             }
+            if (CommandResults.isCommandSyncOp(op)) {
+                MinecraftServer srv = this.server;
+                boolean canAccess = srv != null && !isServerStoppingOrStopped() && srv.isSameThread();
+                return commandResults.handleSyncCall(canAccess, op, in, inLen, out, outCap);
+            }
             if (PublishedSlotTable.isContainerSyncOp(op)) {
                 return publishedContainers.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
             }
@@ -1336,6 +1352,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         bulkNet.shutdown();
         lossyNet.shutdown();
         worldQuery.shutdown();
+        commandResults.closeAndClear();
         packSync.onServerStop();
         if (packSyncClient != null) {
             packSyncClient.close();
@@ -3444,6 +3461,48 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return false;
     }
 
+    /**
+     * Executes one {@code Admin.exec_cmd_req} command on the server thread.
+     * Failures are delivered to the owning mod instead of logging {@code CMD_EXEC_FAIL}, and
+     * no-op {@code /time set} and {@code /difficulty} calls report failure as in vanilla.
+     */
+    private void runTrackedCommand(MinecraftServer srv, long requestId, String cmd) {
+        CommandSourceStack src = srv.createCommandSourceStack()
+            .withCallback((ok, result) -> commandResults.report(requestId, ok, result));
+        String bare = Commands.trimOptionalPrefix(cmd);
+        ParseBox.Result parsed;
+        try {
+            parsed = srv.getCommands().parseBox().parse(bare, ParseContext.of(src));
+        } catch (RuntimeException e) {
+            commandResults.reject(requestId, CommandResults.STATUS_INVALID);
+            return;
+        }
+        CommandSourceStack prevSrc = this.trackedCommandSource;
+        boolean prevVetoed = this.trackedCommandVetoed;
+        this.trackedCommandSource = src;
+        this.trackedCommandVetoed = false;
+        boolean vetoed;
+        try {
+            Commands.performCommand(src, parsed, bare);
+            vetoed = this.trackedCommandVetoed;
+        } finally {
+            this.trackedCommandSource = prevSrc;
+            this.trackedCommandVetoed = prevVetoed;
+        }
+        if (vetoed) {
+            commandResults.reject(requestId, CommandResults.STATUS_VETOED);
+        } else {
+            try {
+                parsed.unpack();
+            } catch (CommandSyntaxException e) {
+                commandResults.reject(requestId, CommandResults.STATUS_INVALID);
+            }
+        }
+        if (runtime.isAgentEnabled()) {
+            Mc264ServerState.refreshPrimaryReadiness(srv);
+        }
+    }
+
     @Override
     public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
         MinecraftServer srv = this.server;
@@ -3451,12 +3510,47 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (opcode == HostAbi.CMD_TELEPORT && (flags & 0xFFFF) != 0) {
                 Mc264ServerState.recordAgentTeleport(flags, false);
             }
+            if (opcode == HostAbi.CMD_EXEC && (flags & CommandResults.CMD_EXEC_FLAG_TRACKED) != 0
+                && payload != null && offset >= 0 && length >= CommandResults.TRACKED_ID_BYTES
+                && offset <= payload.length - length) {
+                commandResults.reject(le64(payload, offset), CommandResults.STATUS_FAILED);
+            }
             return false;
         }
         return switch (opcode) {
             case HostAbi.CMD_EXEC -> {
+                boolean hasTrackedFlag = (flags & CommandResults.CMD_EXEC_FLAG_TRACKED) != 0;
+                long requestId = 0L;
+                if (hasTrackedFlag) {
+                    if ((flags & ~CommandResults.CMD_EXEC_FLAG_TRACKED) != 0
+                        || length < CommandResults.TRACKED_ID_BYTES) {
+                        yield false;
+                    }
+                    requestId = le64(payload, offset);
+                    offset += CommandResults.TRACKED_ID_BYTES;
+                    length -= CommandResults.TRACKED_ID_BYTES;
+                    if (requestId == 0L) {
+                        yield false;
+                    }
+                    if (isServerStoppingOrStopped()) {
+                        commandResults.reject(requestId, CommandResults.STATUS_FAILED);
+                        yield true;
+                    }
+                    if (!CommandResults.isValidTrackedCommandBytes(payload, offset, length)) {
+                        commandResults.reject(requestId, CommandResults.STATUS_INVALID);
+                        yield true;
+                    }
+                    // Drop commands whose owning slot was unloaded, reloaded, disabled, or
+                    // quarantined (or whose world closed, entry expired, or ID already started).
+                    if (!commandResults.start(requestId)) {
+                        yield true;
+                    }
+                }
                 String cmd = new String(payload, offset, length, java.nio.charset.StandardCharsets.UTF_8);
                 if (cmd.isBlank()) {
+                    if (hasTrackedFlag) {
+                        commandResults.reject(requestId, CommandResults.STATUS_INVALID);
+                    }
                     yield true;
                 }
                 if (!srv.isDedicatedServer()) {
@@ -3469,11 +3563,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     }
                     if ("save-all".equals(bare) || "save-all flush".equals(bare)) {
                         boolean flush = "save-all flush".equals(bare);
-                        if (!srv.saveEverything(false, flush, true)) {
+                        boolean saved = srv.saveEverything(false, flush, true);
+                        if (hasTrackedFlag) {
+                            commandResults.report(requestId, saved, saved ? 1 : 0);
+                        } else if (!saved) {
                             runtime.diagnostics().warn("CMD_EXEC_FAIL", "Command failed (result=0): " + cmd);
                         }
                         yield true;
                     }
+                }
+                if (hasTrackedFlag) {
+                    runTrackedCommand(srv, requestId, cmd);
+                    yield true;
                 }
                 if (Mc264WorldOps.tryHandleIdempotentTimeSet(srv, cmd)
                     || Mc264WorldOps.tryHandleIdempotentDifficulty(srv, cmd)) {
@@ -11208,6 +11309,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.acts.stop(ad.server != null ? ad.server : srv);
         Mc264ChunkTickets.reset();
+        ad.commandResults.resetAndOpen();
         ad.server = srv;
         ad.serverWorldLoaded = false;
         ad.serverStopping = false;
@@ -11284,6 +11386,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.worldIdentity.onServerLoadLevel(srv, ad.runtime);
         ad.worldQuery.onServerLoadLevel(srv);
+        ad.commandResults.open();
         ad.playerOps.onWorldLoad();
         boolean worldLoaded = false;
         try {
@@ -14144,6 +14247,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.acts.stop(srv);
             }
             ad.drainServerChunkIngest(srv);
+            if (srv != null && !ad.isServerStoppingOrStopped()) {
+                ad.commandResults.open();
+            }
+            ad.commandResults.sealFinished();
             ad.publishedContainers.onServerTickBefore();
             ad.entityInspect.onServerTickBefore();
             ad.bulkNet.onServerTickBefore(srv);
@@ -14245,6 +14352,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264EntityCarrier.reset();
         ad.acts.stop(srv);
         ad.worldQuery.onServerStop();
+        ad.commandResults.closeAndClear();
     }
 
     /**
@@ -14356,6 +14464,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clearDynamicRegistryIds();
             ad.damageTypeByHash = null;
             ad.server = null;
+            ad.commandResults.closeAndClear();
             if (ad.runtime.isInitialized()) {
                 ad.runtime.publishSessionState(false, false);
             }
@@ -14424,6 +14533,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || command == null) {
             return false;
         }
+        boolean tracked = source != null && source == ad.trackedCommandSource;
+        if (tracked) {
+            ad.trackedCommandSource = null;
+        }
+        boolean veto = ad.vetoesCommand(source, command);
+        if (tracked) {
+            ad.trackedCommandVetoed = veto;
+        }
+        return veto;
+    }
+
+    private boolean vetoesCommand(CommandSourceStack source, String command) {
+        Mc264Adapter ad = this;
         if (Mc264ServerCommands.handleServerCommand(ad.runtime, source, command)) {
             return true;
         }
