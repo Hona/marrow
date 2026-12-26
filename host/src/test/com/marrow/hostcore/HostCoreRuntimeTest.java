@@ -16973,7 +16973,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op through 736-op ABI v4 snapshots stay compatible alongside the new 737-op hash.
+        // Prior 724-op through 743-op ABI v4 snapshots stay compatible alongside the new 744-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -17170,10 +17170,115 @@ public final class HostCoreRuntimeTest {
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "i1038: HC_CONTAINER_NAME in range");
         checkEq(16, HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES, "i1038: req wire bytes == 16");
         checkEq(512, HostCallCodec.CONTAINER_NAME_MAX_BYTES, "i1038: max bytes == 512");
+        check(VersionPolicy.checkClotCompat("prev-739.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x3B62A8BF774D92BAL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1064: prior 739-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.checkClotCompat("prev-740.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x8BB7922192F9E2EEL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1064: prior 740-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.checkClotCompat("prev-741.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x97E7035BE7E0B5EAL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1064: prior 741-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.checkClotCompat("prev-742.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5A5C144F78B1B70AL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1064: prior 742-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.checkClotCompat("prev-743.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC881BFB81E650B1EL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1064: prior 743-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 132, "i1064: at least 132 compatible ABI v4 hashes");
         checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "i1031: SYNC_OP_ENTITY_EYE_HEIGHT == 34");
         checkEq(8, PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES, "i1031: ENTITY_EYE_HEIGHT_REQ_BYTES == 8");
         checkEq(5, PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES, "i1031: ENTITY_EYE_HEIGHT_RESP_BYTES == 5");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT), "i1031: SYNC_OP_ENTITY_EYE_HEIGHT in range");
+
+        // #1064: player_use_block depth cap holds across both direct nesting and deferred onBlockEvent chains.
+        {
+            Path uDir = Files.createDirectories(tmp.resolve("i1064-use-block"));
+            MockBackend uBe = new MockBackend();
+            uBe.hooksMask = HostAbi.HOOK_BLOCK_INTERACT;
+            HostCoreRuntime uRt = new HostCoreRuntime(uBe, uDir, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                // Direct nesting up to PLAYER_USE_BLOCK_MAX_DEPTH, then reject, then restore.
+                for (int i = 0; i < PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH; i++) {
+                    check(uRt.tryEnterPlayerUseBlock(), "i1064: enter depth " + (i + 1));
+                }
+                checkEq(PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH, uRt.playerUseBlockDepth(), "i1064: at max depth");
+                check(!uRt.tryEnterPlayerUseBlock(), "i1064: reject depth overflow");
+                for (int i = 0; i < PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH; i++) {
+                    uRt.exitPlayerUseBlock();
+                }
+                uRt.exitPlayerUseBlock();
+                checkEq(0, uRt.playerUseBlockDepth(), "i1064: depth floored at 0");
+
+                // Deferred EV_BLOCK_INTERACT chain queued inside SYNC_OP_PLAYER_USE_BLOCK inherits depth and stops at 4.
+                uRt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                    @Override public int resolveDefId(Object obj) { return 0; }
+                    @Override public int resolveStateMeta(Object obj) { return 0; }
+                });
+                AtomicInteger dispatches = new AtomicInteger();
+                AtomicInteger accepted = new AtomicInteger();
+                AtomicInteger refused = new AtomicInteger();
+                java.util.ArrayList<Integer> seenDepths = new java.util.ArrayList<>();
+                uRt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                    if (op != PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK || inLen != 21 || outCap < 1) {
+                        return -1;
+                    }
+                    if (!uRt.tryEnterPlayerUseBlock()) {
+                        refused.incrementAndGet();
+                        out[0] = 0;
+                        return 1;
+                    }
+                    try {
+                        accepted.incrementAndGet();
+                        int nextX = PlayerOpsCodec.le32(in, 8);
+                        // Called while isInHostCall() is true: must defer and return 0 without re-entering native.
+                        int innerRc = uRt.onBlockEvent(
+                            false, false, HostAbi.EV_BLOCK_INTERACT, 7L, 0,
+                            nextX, 64, 0, 2, "blk", 0, false, null, 0, 0x1234L
+                        );
+                        checkEq(0, innerRc, "i1064: nested onBlockEvent deferred during host call");
+                        out[0] = 1;
+                        return 1;
+                    } finally {
+                        uRt.exitPlayerUseBlock();
+                    }
+                });
+                uBe.onDispatchHook = (fa, hb) -> {
+                    if (hb == HostAbi.HOOK_BLOCK_INTERACT) {
+                        int step = dispatches.getAndIncrement();
+                        seenDepths.add(Integer.valueOf(uRt.playerUseBlockDepth()));
+                        byte[] req = new byte[PlayerOpsCodec.PLAYER_USE_BLOCK_REQ_BYTES];
+                        PlayerOpsCodec.putLe32(req, 0, 7);
+                        PlayerOpsCodec.putLe32(req, 4, 0);
+                        PlayerOpsCodec.putLe32(req, 8, step + 1);
+                        PlayerOpsCodec.putLe32(req, 12, 64);
+                        PlayerOpsCodec.putLe32(req, 16, 0);
+                        req[20] = 2;
+                        byte[] out = new byte[1];
+                        int rc = uBe.boundSyncHandler.onHostSyncCall(
+                            PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK, req, req.length, out, out.length
+                        );
+                        checkEq(1, rc, "i1064: sync call returns 1B");
+                    }
+                    return 0L;
+                };
+                check(uRt.init(0L), "i1064: init");
+                uRt.onBlockEvent(
+                    false, false, HostAbi.EV_BLOCK_INTERACT, 7L, 0,
+                    0, 64, 0, 2, "blk", 0, false, null, 0, 0x1234L
+                );
+                checkEq(PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH + 1, dispatches.get(),
+                    "i1064: initial + 4 deferred dispatches");
+                checkEq(PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH, accepted.get(),
+                    "i1064: exactly MAX_DEPTH forwarded uses accepted");
+                checkEq(1, refused.get(), "i1064: 5th chained use refused");
+                check(seenDepths.equals(java.util.List.of(0, 1, 2, 3, 4)),
+                    "i1064: deferred depths propagate 0..4, got " + seenDepths);
+                checkEq(0, uRt.playerUseBlockDepth(), "i1064: depth restored to 0 after drain");
+            } finally {
+                uRt.shutdown();
+            }
+        }
 
         // #1006: HostCallCodec.HC_CHUNK_TICKET and overflow-safe argument bounds.
         checkEq(173, HostCallCodec.HC_CHUNK_TICKET, "i1006: HC_CHUNK_TICKET == 173");

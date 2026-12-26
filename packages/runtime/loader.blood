@@ -9022,6 +9022,7 @@ priv fn svc_dispatch_world_write(
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if (op >= marrow.OP_WW_PLAYER_ADD_EXHAUSTION && op <= marrow.OP_WW_GRANT_ADVANCEMENT)
         || op == marrow.OP_WW_PLAYER_SET_GAME_MODE
+        || op == marrow.OP_WW_PLAYER_USE_BLOCK
     {
         svc_ww_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_COMPONENT_MERGE || op == marrow.OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT {

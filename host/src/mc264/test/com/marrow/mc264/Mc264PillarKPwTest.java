@@ -378,6 +378,159 @@ public final class Mc264PillarKPwTest {
             "publishServerPlayerVitals guards synthetic/mirror-active and delegates to publishPlayerVitals");
     }
 
+    private static void testPlayerUseBlock() {
+        check(PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK == 35, "SYNC_OP_PLAYER_USE_BLOCK == 35");
+        check(PlayerOpsCodec.PLAYER_USE_BLOCK_REQ_BYTES == 21, "PLAYER_USE_BLOCK_REQ_BYTES == 21");
+        check(PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES == 1, "PLAYER_USE_BLOCK_RESP_BYTES == 1");
+        check(PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH == 4, "PLAYER_USE_BLOCK_MAX_DEPTH == 4");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK), "in player sync op range");
+
+        // Direction.<clinit> loads commons-lang3 (absent on the 18-jar compile-only CP).
+        if (Mc264PillarKPwTest.class.getClassLoader().getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null) {
+            net.minecraft.core.Direction[] expected = {
+                net.minecraft.core.Direction.DOWN,
+                net.minecraft.core.Direction.UP,
+                net.minecraft.core.Direction.NORTH,
+                net.minecraft.core.Direction.SOUTH,
+                net.minecraft.core.Direction.WEST,
+                net.minecraft.core.Direction.EAST,
+            };
+            net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(-12, 64, 105);
+            for (int f = 0; f < expected.length; f++) {
+                net.minecraft.core.Direction d = Mc264PlayerOps.directionForFace(f);
+                check(d == expected[f], "face " + f + " -> " + expected[f]);
+                check(d.get3DDataValue() == f, "3D data value " + f);
+                net.minecraft.world.phys.BlockHitResult hit = Mc264PlayerOps.faceCenterHit(pos, d);
+                check(hit.getType() == net.minecraft.world.phys.HitResult.Type.BLOCK, "hit type BLOCK " + f);
+                check(hit.getDirection() == d, "hit dir " + f);
+                check(hit.getBlockPos().equals(pos), "hit pos " + f);
+                check(!hit.isInside(), "hit not inside " + f);
+                net.minecraft.world.phys.Vec3 loc = hit.getLocation();
+                check(loc.x == pos.getX() + 0.5d + d.getStepX() * 0.5d, "hit x " + f);
+                check(loc.y == pos.getY() + 0.5d + d.getStepY() * 0.5d, "hit y " + f);
+                check(loc.z == pos.getZ() + 0.5d + d.getStepZ() * 0.5d, "hit z " + f);
+            }
+            check(!Mc264PlayerOps.applyPlayerUseBlock(null, null, null, null, pos, net.minecraft.core.Direction.UP),
+                "applyPlayerUseBlock rejects null player/level");
+        }
+        for (int bad : new int[] { Integer.MIN_VALUE, -1, 6, 7, 127, 255, Integer.MAX_VALUE }) {
+            check(Mc264PlayerOps.directionForFace(bad) == null, "invalid face rejected: " + bad);
+        }
+
+        byte[] req = new byte[PlayerOpsCodec.PLAYER_USE_BLOCK_REQ_BYTES];
+        PlayerOpsCodec.putLe32(req, 0, 42);
+        PlayerOpsCodec.putLe32(req, 4, -1);
+        PlayerOpsCodec.putLe32(req, 8, -12);
+        PlayerOpsCodec.putLe32(req, 12, 64);
+        PlayerOpsCodec.putLe32(req, 16, 105);
+        req[20] = 2;
+        byte[] out = new byte[4];
+        Mc264PlayerOps ops = new Mc264PlayerOps(null);
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, null, 21, out, 1) == -1, "null in rejected");
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, req, 20, out, 1) == -1, "short inLen rejected");
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, new byte[22], 22, out, 1) == -1, "long inLen rejected");
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, new byte[20], 21, out, 1) == -1, "short backing in rejected");
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, req, 21, null, 1) == -1, "null out rejected");
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, req, 21, out, 0) == -1, "zero outCap rejected");
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, req, 21, new byte[0], 1) == -1, "empty out rejected");
+
+        out[0] = 9;
+        check(Mc264PlayerOps.syncPlayerUseBlock(null, null, ops, req, 21, out, 1) == 1, "null server returns 1B");
+        check(out[0] == 0, "null server returns false");
+        check(ops.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK, req, 21, out, 1) == -1,
+            "handleSyncCall rejects null server");
+        check(!Mc264PlayerOps.applyPlayerUseBlock(null, ops, null, null, null, null),
+            "applyPlayerUseBlock rejects all-null args");
+        check(!Mc264PlayerOps.runGuardedPlayerUseBlock(null, ops, null),
+            "runGuardedPlayerUseBlock rejects null action");
+
+        // Bounded re-entrancy guard (depth 4) + pendingUseItemOn save/restore + exception safety.
+        int[] entered = new int[1];
+        int[] maxSeen = new int[1];
+        boolean[] overflowBlocked = new boolean[1];
+        java.util.function.BooleanSupplier[] rec = new java.util.function.BooleanSupplier[1];
+        rec[0] = () -> {
+            entered[0]++;
+            int d = Mc264PlayerOps.localUseBlockDepth();
+            if (d > maxSeen[0]) {
+                maxSeen[0] = d;
+            }
+            ops.beginUseItemOn(100 + d, d, d, 64, d);
+            boolean inner = Mc264PlayerOps.runGuardedPlayerUseBlock(null, ops, rec[0]);
+            if (d == PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH) {
+                overflowBlocked[0] = !inner;
+            }
+            ops.endUseItemOn();
+            return true;
+        };
+        ops.beginUseItemOn(7, 0, 1, 64, 2);
+        check(Mc264PlayerOps.runGuardedPlayerUseBlock(null, ops, rec[0]), "outer guarded call succeeds");
+        check(entered[0] == PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH, "entered exactly MAX_DEPTH times");
+        check(maxSeen[0] == PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH, "max depth == MAX_DEPTH");
+        check(overflowBlocked[0], "5th nested call returns false without entering");
+        check(Mc264PlayerOps.localUseBlockDepth() == 0, "depth restored to 0");
+        check(ops.hasPendingUseItemOn(7, 0, 1, 64, 2), "outer pendingUseItemOn restored after nested endUseItemOn");
+
+        // Sibling call succeeds after return, and thrown exception still restores depth and hint.
+        check(Mc264PlayerOps.runGuardedPlayerUseBlock(null, ops, () -> true), "sibling call succeeds");
+        boolean threw = false;
+        try {
+            Mc264PlayerOps.runGuardedPlayerUseBlock(null, ops, () -> {
+                ops.beginUseItemOn(99, 1, 9, 9, 9);
+                throw new IllegalStateException("boom");
+            });
+        } catch (IllegalStateException expectedEx) {
+            threw = true;
+        }
+        check(threw, "exception propagates");
+        check(Mc264PlayerOps.localUseBlockDepth() == 0, "depth restored after exception");
+        check(ops.hasPendingUseItemOn(7, 0, 1, 64, 2), "outer pendingUseItemOn restored after exception");
+        ops.endUseItemOn();
+        check(!ops.isPendingUseItemOnValid(), "pendingUseItemOn cleared");
+        check(Mc264PlayerOps.runGuardedPlayerUseBlock(null, ops, () -> {
+            ops.beginUseItemOn(8, 0, 3, 4, 5);
+            return true;
+        }), "guarded call with no outer hint succeeds");
+        check(!ops.isPendingUseItemOnValid(), "no outer hint stays cleared after return");
+
+        // Bytecode contract against Mc264PlayerOps and real Minecraft 26.4.1 classes.
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "handleSyncCall",
+            "isSameThread", "syncPlayerUseBlock"),
+            "handleSyncCall routes SYNC_OP_PLAYER_USE_BLOCK on server thread");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "syncPlayerUseBlock",
+            "isSameThread", "isServerStoppingOrStopped", "isInChunkGen",
+            "directionForFace", "levelForDim", "applyPlayerUseBlock"),
+            "syncPlayerUseBlock enforces thread, stop, chunkgen, face, and dim guards");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "directionForFace",
+            "DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"),
+            "directionForFace maps all six Direction constants");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "applyPlayerUseBlock",
+            "isRemoved", "isAlive", "connection", "hasDisconnected", "isSyntheticPlayer",
+            "level", "isInWorldBounds", "getWorldBorder", "isWithinBounds", "hasChunk",
+            "mayInteract", "isWithinBlockInteractionRange", "isSpectator",
+            "net/minecraft/world/level/block/Portal", "getMenuProvider", "runGuardedPlayerUseBlock"),
+            "applyPlayerUseBlock enforces all player, dim, bounds, border, chunk, reach, spectator, and guard checks");
+        check(hasMethod("net/minecraft/server/level/ServerPlayerGameMode.class", "useItemOn",
+            "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;"),
+            "26.4.1 ServerPlayerGameMode.useItemOn descriptor present");
+        check(hasMethod("net/minecraft/world/entity/player/Player.class", "isWithinBlockInteractionRange",
+            "(Lnet/minecraft/core/BlockPos;D)Z"),
+            "26.4.1 Player.isWithinBlockInteractionRange(BlockPos, double)Z present");
+        check(hasMethod("net/minecraft/server/level/ServerLevel.class", "mayInteract",
+            "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/core/BlockPos;)Z"),
+            "26.4.1 ServerLevel.mayInteract(Entity, BlockPos)Z present");
+        check(hasMethod("net/minecraft/server/level/ServerPlayer.class", "hasDisconnected", "()Z"),
+            "26.4.1 ServerPlayer.hasDisconnected()Z present");
+        check(hasMethod("net/minecraft/world/InteractionResult.class", "consumesAction", "()Z"),
+            "26.4.1 InteractionResult.consumesAction()Z present");
+        check(hasMethod("net/minecraft/world/level/Level.class", "isInWorldBounds",
+            "(Lnet/minecraft/core/BlockPos;)Z"),
+            "26.4.1 Level.isInWorldBounds(BlockPos)Z present");
+        check(hasMethod("net/minecraft/world/level/border/WorldBorder.class", "isWithinBounds",
+            "(Lnet/minecraft/core/BlockPos;)Z"),
+            "26.4.1 WorldBorder.isWithinBounds(BlockPos)Z present");
+    }
+
     private static boolean hasMethod(String resource, String methodName, String descriptor) {
         try (java.io.InputStream in = Mc264PillarKPwTest.class.getClassLoader().getResourceAsStream(resource)) {
             if (in == null) {
@@ -767,6 +920,7 @@ public final class Mc264PillarKPwTest {
         testMouseKeybindAndVisualFlags();
         testPlayerOpenMenuTracker();
         testPlayerSetGameMode();
+        testPlayerUseBlock();
         testClientJsonMessages();
         boolean ranBoot = false;
         if (hasClientJsonBootstrapDeps()) {

@@ -40,9 +40,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -70,6 +72,7 @@ import net.minecraft.stats.StatFormatter;
 import net.minecraft.stats.Stats;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -88,12 +91,16 @@ import net.minecraft.world.item.component.TooltipDisplay;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Portal;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.gamerules.GameRule;
 import net.minecraft.world.level.gamerules.GameRuleTypeVisitor;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Common (dedicated-server-safe) Minecraft {@code 26.4.1} bridge for extended player vitals,
@@ -110,6 +117,7 @@ public final class Mc264PlayerOps {
 
     private static volatile Set<Identifier> alwaysEatEffects = Collections.emptySet();
     private static volatile Set<Identifier> preventTeleportEffects = Collections.emptySet();
+    private static final ThreadLocal<int[]> LOCAL_USE_BLOCK_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
 
     private final HostCoreRuntime runtime;
     private final Int2LongOpenHashMap gameRuleHashes = new Int2LongOpenHashMap();
@@ -557,6 +565,21 @@ public final class Mc264PlayerOps {
     void endUseItemOn() {
         pendingUseValid = false;
         pendingUsePlayerId = 0;
+    }
+
+    /** Returns {@code true} when the scoped {@code useItemOn} hint matches the given tuple. */
+    boolean hasPendingUseItemOn(int playerId, int dim, int x, int y, int z) {
+        return pendingUseValid
+            && pendingUsePlayerId == playerId
+            && pendingUseDim == dim
+            && pendingUseX == x
+            && pendingUseY == y
+            && pendingUseZ == z;
+    }
+
+    /** Returns {@code true} when a scoped {@code useItemOn} hint is currently active. */
+    boolean isPendingUseItemOnValid() {
+        return pendingUseValid;
     }
 
     /** Records a newly initialized non-inventory vanilla {@code AbstractContainerMenu} for {@code player}. */
@@ -1983,6 +2006,8 @@ public final class Mc264PlayerOps {
                 syncPlayerOpenMenu(srv, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE ->
                 syncPlayerSetGameMode(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK ->
+                syncPlayerUseBlock(srv, adapter, this, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
                  PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,
@@ -2078,6 +2103,183 @@ public final class Mc264PlayerOps {
         }
         out[0] = (byte) (ok ? 1 : 0);
         return PlayerOpsCodec.PLAYER_SET_GAME_MODE_RESP_BYTES;
+    }
+
+    /** Maps a {@code FACE_*} wire code ({@code 0..5}) to {@link Direction}, or {@code null} if invalid. */
+    static Direction directionForFace(int face) {
+        return switch (face) {
+            case 0 -> Direction.DOWN;
+            case 1 -> Direction.UP;
+            case 2 -> Direction.NORTH;
+            case 3 -> Direction.SOUTH;
+            case 4 -> Direction.WEST;
+            case 5 -> Direction.EAST;
+            default -> null;
+        };
+    }
+
+    /** Builds a {@link BlockHitResult} at the exact center of {@code dir} on {@code pos}. */
+    static BlockHitResult faceCenterHit(BlockPos pos, Direction dir) {
+        Vec3 loc = new Vec3(
+            pos.getX() + 0.5d + dir.getStepX() * 0.5d,
+            pos.getY() + 0.5d + dir.getStepY() * 0.5d,
+            pos.getZ() + 0.5d + dir.getStepZ() * 0.5d
+        );
+        return new BlockHitResult(loc, dir, pos, false);
+    }
+
+    /** Returns the active fallback {@code player_use_block} depth when no {@link HostCoreRuntime} is attached. */
+    static int localUseBlockDepth() {
+        return LOCAL_USE_BLOCK_DEPTH.get()[0];
+    }
+
+    /**
+     * Runs {@code action} inside the bounded {@link PlayerOpsCodec#PLAYER_USE_BLOCK_MAX_DEPTH}
+     * re-entrancy guard while saving and restoring any outer scoped {@code useItemOn} menu-position
+     * hint on {@code ops}. Returns {@code false} without invoking {@code action} on depth overflow.
+     */
+    static boolean runGuardedPlayerUseBlock(HostCoreRuntime rt, Mc264PlayerOps ops, BooleanSupplier action) {
+        if (action == null) {
+            return false;
+        }
+        if (rt != null) {
+            if (!rt.tryEnterPlayerUseBlock()) {
+                return false;
+            }
+        } else {
+            int[] slot = LOCAL_USE_BLOCK_DEPTH.get();
+            if (slot[0] >= PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH) {
+                return false;
+            }
+            slot[0]++;
+        }
+        boolean prevValid = false;
+        int prevPid = 0;
+        int prevDim = 0;
+        int prevX = 0;
+        int prevY = 0;
+        int prevZ = 0;
+        if (ops != null) {
+            prevValid = ops.pendingUseValid;
+            prevPid = ops.pendingUsePlayerId;
+            prevDim = ops.pendingUseDim;
+            prevX = ops.pendingUseX;
+            prevY = ops.pendingUseY;
+            prevZ = ops.pendingUseZ;
+        }
+        try {
+            return action.getAsBoolean();
+        } finally {
+            if (ops != null) {
+                ops.pendingUseValid = prevValid;
+                ops.pendingUsePlayerId = prevPid;
+                ops.pendingUseDim = prevDim;
+                ops.pendingUseX = prevX;
+                ops.pendingUseY = prevY;
+                ops.pendingUseZ = prevZ;
+            }
+            if (rt != null) {
+                rt.exitPlayerUseBlock();
+            } else {
+                int[] slot = LOCAL_USE_BLOCK_DEPTH.get();
+                if (slot[0] > 0) {
+                    slot[0]--;
+                }
+            }
+        }
+    }
+
+    /**
+     * Uses the loaded block at {@code pos} on {@code dir} for {@code sp} via
+     * {@code ServerPlayerGameMode.useItemOn} with {@link ItemStack#EMPTY} and
+     * {@link InteractionHand#MAIN_HAND}.
+     *
+     * <p>Passing {@link ItemStack#EMPTY} prevents {@code ItemStack.useOn} (no held block placement
+     * or tool use), while vanilla {@code useItemOn} still reads the player's real hands for
+     * {@code isSecondaryUseActive()}, {@code BlockState.useItemOn}, and container locks
+     * ({@code LockCode.canUnlock}). Spectators may open {@code MenuProvider}s without modifying
+     * blocks, matching vanilla, while spectator {@link Portal} right-click teleportation is refused
+     * so a synchronous host call never triggers a cross-dimension chunk load.
+     */
+    static boolean applyPlayerUseBlock(
+        HostCoreRuntime rt,
+        Mc264PlayerOps ops,
+        ServerPlayer sp,
+        ServerLevel sl,
+        BlockPos pos,
+        Direction dir
+    ) {
+        if (sp == null || sl == null || pos == null || dir == null
+            || sp.isRemoved() || !sp.isAlive() || sp.gameMode == null
+            || sp.connection == null || sp.hasDisconnected()
+            || Mc264FakePlayer.isSyntheticPlayer(sp)) {
+            return false;
+        }
+        if (sp.level() != sl) {
+            return false;
+        }
+        if (!sl.isInWorldBounds(pos)
+            || !sl.getWorldBorder().isWithinBounds(pos)
+            || !sl.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+            return false;
+        }
+        if (!sl.mayInteract(sp, pos)) {
+            return false;
+        }
+        if (!sp.isWithinBlockInteractionRange(pos, ServerPlayer.BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER)) {
+            return false;
+        }
+        if (sp.isSpectator()) {
+            BlockState state = sl.getBlockState(pos);
+            if (state.getBlock() instanceof Portal && state.getMenuProvider(sl, pos) == null) {
+                return false;
+            }
+        }
+        return runGuardedPlayerUseBlock(rt, ops, () -> {
+            BlockHitResult hit = faceCenterHit(pos, dir);
+            InteractionResult res = sp.gameMode.useItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hit);
+            return res != null && res.consumesAction();
+        });
+    }
+
+    /** Synchronous server-thread handler for {@link PlayerOpsCodec#SYNC_OP_PLAYER_USE_BLOCK}. */
+    static int syncPlayerUseBlock(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        Mc264PlayerOps ops,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.PLAYER_USE_BLOCK_REQ_BYTES || in.length < inLen
+            || out == null || outCap < PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES
+            || out.length < PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES) {
+            return -1;
+        }
+        out[0] = 0;
+        if (srv == null || !srv.isSameThread() || adapter == null
+            || adapter.isServerStoppingOrStopped() || Mc264StagedChunkGen.isInChunkGen(adapter)) {
+            return PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        int dim = PlayerOpsCodec.le32(in, 4);
+        int x = PlayerOpsCodec.le32(in, 8);
+        int y = PlayerOpsCodec.le32(in, 12);
+        int z = PlayerOpsCodec.le32(in, 16);
+        int rawFace = in[20] & 0xFF;
+        Direction dir = directionForFace(rawFace);
+        if (dir == null || srv.getPlayerList() == null) {
+            return PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES;
+        }
+        ServerLevel sl = adapter.levelForDim(dim);
+        if (sl == null) {
+            return PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES;
+        }
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        boolean ok = applyPlayerUseBlock(adapter.runtime(), ops, sp, sl, new BlockPos(x, y, z), dir);
+        out[0] = (byte) (ok ? 1 : 0);
+        return PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES;
     }
 
     private int syncDamagePlayerItem(

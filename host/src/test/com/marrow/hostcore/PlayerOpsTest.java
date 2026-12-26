@@ -375,11 +375,26 @@ public final class PlayerOpsTest {
         }
     }
 
+    private static void testPlayerUseBlockSyncCodec() {
+        checkEq(35, PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK, "SYNC_OP_PLAYER_USE_BLOCK == 35");
+        checkEq(21, PlayerOpsCodec.PLAYER_USE_BLOCK_REQ_BYTES, "player use block req == 21");
+        checkEq(1, PlayerOpsCodec.PLAYER_USE_BLOCK_RESP_BYTES, "player use block resp == 1");
+        checkEq(4, PlayerOpsCodec.PLAYER_USE_BLOCK_MAX_DEPTH, "player use block max depth == 4");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK), "in player sync op range");
+        for (int f = 0; f <= 5; f++) {
+            check(PlayerOpsCodec.isValidBlockFace(f), "valid block face " + f);
+        }
+        for (int bad : new int[] { Integer.MIN_VALUE, -1, 6, 7, 127, 255, Integer.MAX_VALUE }) {
+            check(!PlayerOpsCodec.isValidBlockFace(bad), "invalid block face " + bad);
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
         testSpawnEntityNbtSyncCodec();
         testPlayerSetGameModeSyncCodec();
+        testPlayerUseBlockSyncCodec();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

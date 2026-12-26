@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 743 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 744 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(743u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(744u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -560,7 +560,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 172u32, name: "OP_WR_CONTAINER_NAME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 173u32, name: "OP_WR_BLOCK_STATE_WITH", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 174u32, name: "OP_WR_CLIENT_ENTITY_EVENTS", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 172u32 })
+    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 173u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY", wire_rev: 1u32 })
@@ -733,6 +733,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 170u32, name: "OP_WW_SET_BLOCKS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 171u32, name: "OP_WW_ENTITY_PLAY_AMBIENT_SOUND", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 172u32, name: "OP_WW_SET_SIGN_TEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 173u32, name: "OP_WW_PLAYER_USE_BLOCK", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 9u32, name: "Save", side: .Common, cap_bit: 1u64 << 9u64, op_count: 6u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB", wire_rev: 1u32 })
@@ -1012,6 +1013,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 743-opcode ABI v4 snapshot (17 services, #1135).
+    let p743_counts: [u32; 17] = [41u32, 27u32, 4u32, 22u32, 6u32, 134u32, 89u32, 174u32, 172u32, 6u32, 18u32, 15u32, 9u32, 7u32, 5u32, 6u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p743_counts) is .Some(h743) {
+        if !out.contains(h743) {
+            out.push(h743)
+        }
     }
     // 742-opcode ABI v4 snapshot (17 services, #1134 WorldRead.client_entity_events).
     let p742_counts: [u32; 17] = [41u32, 27u32, 4u32, 22u32, 6u32, 133u32, 89u32, 174u32, 172u32, 6u32, 18u32, 15u32, 9u32, 7u32, 5u32, 6u32, 8u32]
@@ -2028,7 +2036,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(743u32)
+    assert validate_sdk_schema(schema) == .Ok(744u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -2518,7 +2526,9 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WW_SET_SIGN_TEXT: u32 = 0x08ACu32")
     assert emitted.contains("pub const OP_WR_CLIENT_ENTITY_EVENTS: u32 = 0x07AEu32")
     assert emitted.contains("pub const OP_UI_TEXT_EDIT_SCROLL: u32 = 0x0586u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 743u32")
+    assert emitted.contains("pub const OP_WW_PLAYER_USE_BLOCK: u32 = 0x08ADu32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 744u32")
+    assert emitted.contains("0xC881BFB81E650B1Eu64 => true,")
     assert emitted.contains("0x5A5C144F78B1B70Au64 => true,")
     assert emitted.contains("0x97E7035BE7E0B5EAu64 => true,")
     assert emitted.contains("0x8BB7922192F9E2EEu64 => true,")

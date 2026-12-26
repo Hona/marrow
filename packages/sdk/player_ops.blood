@@ -27,6 +27,9 @@ pub const HAND_MAIN: u8 = 0u8
 /// Hand discriminant for the player's offhand (`InteractionHand.OFF_HAND`).
 pub const HAND_OFF: u8 = 1u8
 
+/// Maximum nested (and deferred `.BlockInteract`-chained) `WorldWrite.player_use_block` depth.
+pub const PLAYER_USE_BLOCK_MAX_DEPTH: u32 = 4u32
+
 /// `WorldWrite.player_award_stat` type: `Stats.BLOCK_MINED` (target is a block registry ID hash).
 pub const STAT_BLOCK_MINED: u8 = 0u8
 /// `WorldWrite.player_award_stat` type: `Stats.ITEM_USED` (target is an item registry ID hash).
@@ -390,6 +393,40 @@ pub struct SimAdvancementGrant {
     pub criterion: str
 }
 
+/// Recorded `WorldWrite.player_use_block` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimPlayerUseBlock {
+    /// Acting player ID.
+    pub player_id: u32
+    /// Target dimension ID.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Clicked block face (`0..=5`, `prim.FACE_DOWN..=prim.FACE_EAST`).
+    pub face: u8
+    /// Simulated `InteractionResult.consumesAction()` result returned to the caller.
+    pub consumed: bool
+}
+
+/// Optional per-position `WorldWrite.player_use_block` outcome override in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimUseBlockResult {
+    /// Target dimension ID.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Simulated `InteractionResult.consumesAction()` outcome.
+    pub consumed: bool
+}
+
 /// Grouped `SimHost` state for player vitals extensions, game rules, Ender Chests, and player write logs.
 pub struct SimPlayerOpsState {
     /// Per-player extended attributes (exhaustion, eye height, perm level, fire ticks, always-eat).
@@ -410,6 +447,12 @@ pub struct SimPlayerOpsState {
     pub item_damages: Vec<SimItemDamage>
     /// Recorded `WorldWrite.grant_advancement` calls.
     pub advancements: Vec<SimAdvancementGrant>
+    /// Recorded `WorldWrite.player_use_block` calls that passed all guards.
+    pub used_blocks: Vec<SimPlayerUseBlock>
+    /// Per-position outcome overrides for `WorldWrite.player_use_block`.
+    pub use_block_results: Vec<SimUseBlockResult>
+    /// Active simulated `WorldWrite.player_use_block` nesting depth (capped at `PLAYER_USE_BLOCK_MAX_DEPTH`).
+    pub use_block_depth: u32
 }
 
 /// Creates an empty `SimPlayerOpsState` with zero heap allocations.
@@ -424,6 +467,9 @@ pub fn SimPlayerOpsState.new() -> SimPlayerOpsState {
         stats: Vec.new<SimStatAward>(),
         item_damages: Vec.new<SimItemDamage>(),
         advancements: Vec.new<SimAdvancementGrant>(),
+        used_blocks: Vec.new<SimPlayerUseBlock>(),
+        use_block_results: Vec.new<SimUseBlockResult>(),
+        use_block_depth: 0u32,
     }
 }
 
@@ -795,6 +841,127 @@ pub fn sim_player_set_game_mode_locked(mut st: SimState, player_id: u32, mode: u
     }
     spo_store_vitals(mut st, player_id, v)
     true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spo_floor_div_16(v: i32) -> i32 {
+    if v < 0i32 {
+        (v + 1i32) / 16i32 - 1i32
+    } else {
+        v / 16i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spo_axis_dist_to_unit(p: f64, lo: f64) -> f64 {
+    let hi: f64 = lo + 1.0f64
+    if p < lo {
+        lo - p
+    } else if p > hi {
+        p - hi
+    } else {
+        0.0f64
+    }
+}
+
+/// Applies simulated `WorldWrite.player_use_block` on a locked `SimState`.
+/// Checks capability, `face` (`0..=5`), nesting depth (`PLAYER_USE_BLOCK_MAX_DEPTH`), known and
+/// alive player, matching dimension, build height, horizontal world bounds, protected boxes,
+/// configured world border, loaded chunk, and vanilla `isWithinBlockInteractionRange(pos, 1.0)`.
+/// Returns any override configured with `sim_set_player_use_block_result`, or `true` when the
+/// target block state is non-air (`!= 0`).
+pub fn sim_player_use_block_locked(
+    mut st: SimState,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+) -> bool {
+    if face > prim.FACE_EAST || (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+        return false
+    }
+    if st.player_ops.use_block_depth >= PLAYER_USE_BLOCK_MAX_DEPTH {
+        return false
+    }
+    let .Some(pi) = find_player_idx(st, player_id) else {
+        return false
+    }
+    let p_dim: i32 = st.players[pi].dim
+    let p_pos: Vec3d = st.players[pi].pos
+    let p_hp: f32 = st.players[pi].hp
+    if p_dim != dim || p_hp <= 0.0f32 {
+        return false
+    }
+    let game_mode: u8 = GAME_MODE_SURVIVAL
+    if sim_player_vitals_locked(st, player_id) is .Some(v) {
+        if v.health <= 0.0f32 || (v.flags & PLAYER_FLAG_DEAD) != 0u32 {
+            return false
+        }
+        game_mode = v.game_mode
+    }
+    if x < -30000000i32 || x >= 30000000i32 || z < -30000000i32 || z >= 30000000i32 {
+        return false
+    }
+    if !sim_player_may_interact_locked(st, player_id, dim, x, y, z) {
+        return false
+    }
+    if sim_world_border_locked(st, dim) is .Some(wb) {
+        let xf: f64 = x.to_f64()
+        let zf: f64 = z.to_f64()
+        if !(xf + 1.0f64 > wb.min_x && xf < wb.max_x && zf + 1.0f64 > wb.min_z && zf < wb.max_z) {
+            return false
+        }
+    }
+    let cx: i32 = spo_floor_div_16(x)
+    let cz: i32 = spo_floor_div_16(z)
+    let loaded: bool = if sim_is_chunk_ticketed_locked(st.block_policy, st.frame, dim, cx, cz) {
+        true
+    } else if find_dim_idx(st, dim) is .Some(didx) {
+        let ck: u64 = pack_chunk_pos(cx, cz)
+        st.dims[didx].loaded_chunks.contains(ck) || st.dims[didx].forced_chunks.contains(ck)
+    } else {
+        false
+    }
+    if !loaded {
+        return false
+    }
+    let eye_h: f32 = match sim_player_eye_height_locked(st, player_id) {
+        .Some(h) => h,
+        .None => DEFAULT_PLAYER_EYE_HEIGHT,
+    }
+    let eye_y: f64 = p_pos.y + eye_h.to_f64()
+    let dx: f64 = spo_axis_dist_to_unit(p_pos.x, x.to_f64())
+    let dy: f64 = spo_axis_dist_to_unit(eye_y, y.to_f64())
+    let dz: f64 = spo_axis_dist_to_unit(p_pos.z, z.to_f64())
+    let base_reach: f64 = if game_mode == GAME_MODE_CREATIVE { 5.0f64 } else { 4.5f64 }
+    let max_reach: f64 = base_reach + 1.0f64
+    if !(dx * dx + dy * dy + dz * dz < max_reach * max_reach) {
+        return false
+    }
+    st.player_ops.use_block_depth += 1u32
+    let consumed: bool = get_block_locked(st, dim, x, y, z) != 0u32
+    let i: u64 = 0u64
+    while i < st.player_ops.use_block_results.len() {
+        let ov: SimUseBlockResult = st.player_ops.use_block_results[i]
+        if ov.dim == dim && ov.x == x && ov.y == y && ov.z == z {
+            consumed = ov.consumed
+            break
+        }
+        i += 1u64
+    }
+    st.player_ops.used_blocks.push(SimPlayerUseBlock {
+        player_id: player_id,
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        face: face,
+        consumed: consumed,
+    })
+    st.player_ops.use_block_depth -= 1u32
+    consumed
 }
 
 /// Applies simulated `WorldWrite.player_clear_effects` on a locked `SimState`.
@@ -1216,6 +1383,43 @@ pub fn sim_player_messages(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<
             i += 1u64
         }
         out
+    })
+}
+
+/// Sets or clears a simulated `WorldWrite.player_use_block` outcome override at `(dim, x, y, z)`.
+pub fn sim_set_player_use_block_result(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    consumed: Option<bool>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.player_ops.use_block_results.len() {
+            let ov: SimUseBlockResult = st.player_ops.use_block_results[i]
+            if ov.dim == dim && ov.x == x && ov.y == y && ov.z == z {
+                match consumed {
+                    .Some(c) => { st.player_ops.use_block_results[i].consumed = c },
+                    .None => {
+                        let _ = try { st.player_ops.use_block_results.swap_remove(i)? } catch { std.NotFound { .. } => ov }
+                    },
+                }
+                return
+            }
+            i += 1u64
+        }
+        if consumed is .Some(c) {
+            st.player_ops.use_block_results.push(SimUseBlockResult { dim, x, y, z, consumed: c })
+        }
+    })
+}
+
+/// Returns a copy of all `WorldWrite.player_use_block` calls recorded on `s`.
+pub fn sim_player_used_blocks(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimPlayerUseBlock> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimPlayerUseBlock>>(s, |mut st: SimState| -> Vec<SimPlayerUseBlock> {
+        st.player_ops.used_blocks.clone()
     })
 }
 
