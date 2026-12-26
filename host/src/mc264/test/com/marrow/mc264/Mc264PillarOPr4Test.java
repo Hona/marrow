@@ -293,6 +293,49 @@ public final class Mc264PillarOPr4Test {
         checkEq(0, vrOut[0], "encodeVillagerRestock null absent");
         verifyEntityInspectVillagerBytecode();
 
+        // #1168: SYNC_OP_ZOMBIE_VILLAGER_CONVERTING (42, common) and SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS (43, server-only).
+        checkEq(42, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, "SYNC_OP_ZOMBIE_VILLAGER_CONVERTING");
+        checkEq(43, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, "SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING), "isPlayerSyncOp 42");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS), "isPlayerSyncOp 43");
+        byte[] zvcOut = new byte[PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES];
+        byte[] zvtOut = new byte[PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES];
+        PlayerOpsCodec.putLe64(vReq, 0, (1L << 32) | 42L);
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, null, 8, zvcOut, 2), "zv_conv null in");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, vReq, 7, zvcOut, 2), "zv_conv short inLen");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, vReq, 9, zvcOut, 2), "zv_conv long inLen");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, new byte[7], 8, zvcOut, 2), "zv_conv short in");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, vReq, 8, null, 2), "zv_conv null out");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, vReq, 8, zvcOut, 1), "zv_conv short outCap");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConverting(null, null, vReq, 8, new byte[1], 2), "zv_conv short out");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, null, 8, zvtOut, 5), "zv_ticks null in");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, vReq, 7, zvtOut, 5), "zv_ticks short inLen");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, vReq, 9, zvtOut, 5), "zv_ticks long inLen");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, new byte[7], 8, zvtOut, 5), "zv_ticks short in");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, vReq, 8, null, 5), "zv_ticks null out");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, vReq, 8, zvtOut, 4), "zv_ticks short outCap");
+        checkEq(-1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, vReq, 8, new byte[4], 5), "zv_ticks short out");
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(vReq, 0, badId);
+            zvcOut[0] = 9;
+            checkEq(1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, vReq, 8, zvcOut, 2),
+                "zv_conv routed before server-thread check for id=" + badId);
+            checkEq(0, zvcOut[0], "zv_conv absent for null srv/adapter id=" + badId);
+            checkEq(-1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, vReq, 8, zvtOut, 5),
+                "zv_ticks gated behind server-thread check for id=" + badId);
+            zvtOut[0] = 9;
+            checkEq(1, Mc264EntityInspect.syncZombieVillagerConversionTicks(null, null, vReq, 8, zvtOut, 5),
+                "syncZombieVillagerConversionTicks direct null srv absent len id=" + badId);
+            checkEq(0, zvtOut[0], "syncZombieVillagerConversionTicks direct null srv absent id=" + badId);
+        }
+        zvcOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConverting(null, zvcOut, 2), "encodeZombieVillagerConverting null len");
+        checkEq(0, zvcOut[0], "encodeZombieVillagerConverting null absent");
+        zvtOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(null, zvtOut, 5), "encodeZombieVillagerConversionTicks null len");
+        checkEq(0, zvtOut[0], "encodeZombieVillagerConversionTicks null absent");
+        verifyEntityInspectZombieVillagerBytecode();
+
         // #1159: SYNC_OP_ENTITY_EFFECTS_EX (39, server-only) + monotonic timing helpers.
         checkEq(39, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, "SYNC_OP_ENTITY_EFFECTS_EX");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX), "isPlayerSyncOp 39");
@@ -600,6 +643,46 @@ public final class Mc264PillarOPr4Test {
             check(callsNanoTime, "Mc264EntityInspect uses monotonic System.nanoTime");
             check(callsGetApplied && callsSetApplied && callsGetUpdated && callsSetUpdated,
                 "Mc264EntityInspect uses MarrowMobEffectInstanceAccess getters and setters");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+    }
+
+    private static void verifyEntityInspectZombieVillagerBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present for zombie villager check");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean callsIsConverting = false;
+            boolean callsGetConvTime = false;
+            boolean callsForbidden = false;
+            boolean refsStarter = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    if ("net/minecraft/world/entity/monster/zombie/ZombieVillager".equals(owner)
+                        && "isConverting".equals(name) && "()Z".equals(mr.type().stringValue())) {
+                        callsIsConverting = true;
+                    } else if ("startConverting".equals(name) || "finishConversion".equals(name)
+                        || "setVillagerConversionTime".equals(name)) {
+                        callsForbidden = true;
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.InterfaceMethodRefEntry imr) {
+                    if ("com/marrow/bridge/MarrowZombieVillagerAccess".equals(imr.owner().asInternalName())
+                        && "marrow$getVillagerConversionTime".equals(imr.name().stringValue())
+                        && "()I".equals(imr.type().stringValue())) {
+                        callsGetConvTime = true;
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.Utf8Entry ue) {
+                    if (ue.stringValue().contains("conversionStarter")) {
+                        refsStarter = true;
+                    }
+                }
+            }
+            check(callsIsConverting, "Mc264EntityInspect invokes ZombieVillager.isConverting()Z");
+            check(callsGetConvTime, "Mc264EntityInspect reads MarrowZombieVillagerAccess.marrow$getVillagerConversionTime()I");
+            check(!callsForbidden, "Mc264EntityInspect never mutates ZombieVillager conversion state");
+            check(!refsStarter, "Mc264EntityInspect never references conversionStarter");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
         }

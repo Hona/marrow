@@ -307,6 +307,9 @@ public final class DedicatedServerTest {
         if (!serverTargets.contains(Mc264Hooks.CLS_ARMADILLO)) {
             throw new AssertionError("Mc264Hooks must target Armadillo on dedicated server");
         }
+        if (!serverTargets.contains(Mc264Hooks.CLS_ZOMBIE_VILLAGER)) {
+            throw new AssertionError("Mc264Hooks must target ZombieVillager on dedicated server");
+        }
         if (!serverTargets.contains(Mc264Hooks.CLS_ITEM_DISPLAY)) {
             throw new AssertionError("Mc264Hooks must target Display$ItemDisplay on dedicated server");
         }

@@ -17092,7 +17092,18 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-763.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x11BB1CE3A692712FL, 0L, 5141, "0.3.13"),
             HostAbi.MC_26_4_1, true).ok(), "i1162: prior 763-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 149, "i1162: at least 149 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-764.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x7F4F8C1AB3A125D2L, 0L, 5141, "0.3.14"),
+            HostAbi.MC_26_4_1, true).ok(), "i1168: prior 764-op v0.3.14 SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 150, "i1168: at least 150 compatible ABI v4 hashes");
+        checkEq(42, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, "i1168: SYNC_OP_ZOMBIE_VILLAGER_CONVERTING == 42");
+        checkEq(43, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, "i1168: SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS == 43");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING), "i1168: 42 in playerOps range");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS), "i1168: 43 in playerOps range");
+        checkEq(8, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_REQ_BYTES, "i1168: zv converting req == 8");
+        checkEq(2, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES, "i1168: zv converting resp == 2");
+        checkEq(8, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_BYTES, "i1168: zv ticks req == 8");
+        checkEq(5, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES, "i1168: zv ticks resp == 5");
         checkEq(41, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, "i1162: SYNC_OP_ENTITY_BLOCK_STATE == 41");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE), "i1162: 41 in playerOps range");
         checkEq(8, PlayerOpsCodec.ENTITY_BLOCK_STATE_REQ_BYTES, "i1162: ENTITY_BLOCK_STATE_REQ_BYTES == 8");

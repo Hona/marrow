@@ -350,6 +350,33 @@ public final class PlayerOpsCodec {
     /** Exact response byte size of {@link #SYNC_OP_ENTITY_BLOCK_STATE} when present ({@code present:u8, state_id:u32}). */
     public static final int ENTITY_BLOCK_STATE_RESP_BYTES = 5;
 
+    /**
+     * Common (server and client thread), read-only: read synced {@code ZombieVillager.isConverting()}
+     * ({@code DATA_CONVERTING_ID}) without loading chunks, reading NBT, or mutating state. Request
+     * is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent, or 2 B
+     * ({@code present:u8=1, converting:u8=0|1}) when present.
+     */
+    public static final int SYNC_OP_ZOMBIE_VILLAGER_CONVERTING = 42;
+
+    /** Exact request byte size of {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERTING} ({@code entity_id:u64}). */
+    public static final int ZOMBIE_VILLAGER_CONVERTING_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERTING} when present. */
+    public static final int ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES = 2;
+
+    /**
+     * Server-only, read-only: read positive remaining {@code ZombieVillager.villagerConversionTime}
+     * ticks while {@code ZombieVillager.isConverting()} is {@code true}, without loading chunks,
+     * reading NBT, exposing {@code conversionStarter}, or mutating state. Request is 8 B
+     * ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent/not converting/{@code <= 0},
+     * or 5 B ({@code present:u8=1, ticks:i32} LE, strictly positive) when present.
+     */
+    public static final int SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS = 43;
+
+    /** Exact request byte size of {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS} ({@code entity_id:u64}). */
+    public static final int ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS} when present. */
+    public static final int ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES = 5;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */
@@ -894,6 +921,35 @@ public final class PlayerOpsCodec {
         dst[off + 1] = (byte) kind;
         putLe64(dst, off + 2, ticks);
         return ENTITY_DROP_TIMER_RESP_BYTES;
+    }
+
+    /**
+     * Encodes a present 2-byte {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERTING} response into
+     * {@code dst[off..off+cap)}. Returns {@link #ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES} ({@code 2}),
+     * or {@code -1} on invalid bounds.
+     */
+    public static int encodeZombieVillagerConverting(byte[] dst, int off, int cap, boolean converting) {
+        if (dst == null || off < 0 || cap < ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES || off > dst.length - cap) {
+            return -1;
+        }
+        dst[off] = 1;
+        dst[off + 1] = (byte) (converting ? 1 : 0);
+        return ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES;
+    }
+
+    /**
+     * Encodes a present 5-byte {@link #SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS} response into
+     * {@code dst[off..off+cap)}. Returns {@link #ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES}
+     * ({@code 5}), or {@code -1} on invalid bounds or when {@code ticks <= 0}.
+     */
+    public static int encodeZombieVillagerConversionTicks(byte[] dst, int off, int cap, int ticks) {
+        if (dst == null || off < 0 || cap < ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES
+            || off > dst.length - cap || ticks <= 0) {
+            return -1;
+        }
+        dst[off] = 1;
+        putLe32(dst, off + 1, ticks);
+        return ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES;
     }
 
     private static byte[] utf8Bytes(String s) {

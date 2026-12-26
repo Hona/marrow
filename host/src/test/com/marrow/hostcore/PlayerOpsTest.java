@@ -554,6 +554,51 @@ public final class PlayerOpsTest {
         checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, 257, 0L), "drop timer kind 257 rejected");
     }
 
+    private static void testZombieVillagerConversionSyncCodecs() {
+        checkEq(42, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, "SYNC_OP_ZOMBIE_VILLAGER_CONVERTING == 42");
+        checkEq(8, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_REQ_BYTES, "zv converting req == 8");
+        checkEq(2, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES, "zv converting resp == 2");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING), "42 in player sync op range");
+
+        checkEq(43, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, "SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS == 43");
+        checkEq(8, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_BYTES, "zv ticks req == 8");
+        checkEq(5, PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES, "zv ticks resp == 5");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS), "43 in player sync op range");
+
+        byte[] buf = new byte[12];
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        checkEq(2, PlayerOpsCodec.encodeZombieVillagerConverting(buf, 3, 2, true), "zv conv true len");
+        checkEq(0x5A, buf[2] & 0xFF, "zv conv prefix untouched");
+        checkEq(1, buf[3] & 0xFF, "zv conv present");
+        checkEq(1, buf[4] & 0xFF, "zv conv true");
+        checkEq(2, PlayerOpsCodec.encodeZombieVillagerConverting(buf, 0, 2, false), "zv conv false len");
+        checkEq(1, buf[0] & 0xFF, "zv conv false present");
+        checkEq(0, buf[1] & 0xFF, "zv conv false");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConverting(null, 0, 2, true), "zv conv null dst");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConverting(buf, -1, 2, true), "zv conv neg off");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConverting(buf, 0, 1, true), "zv conv short cap");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConverting(buf, 11, 2, true), "zv conv off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConverting(buf, Integer.MAX_VALUE, 2, true), "zv conv overflow");
+
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        checkEq(5, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 2, 5, 3600), "zv ticks len");
+        checkEq(0x5A, buf[1] & 0xFF, "zv ticks prefix untouched");
+        checkEq(1, buf[2] & 0xFF, "zv ticks present");
+        checkEq(3600, PlayerOpsCodec.le32(buf, 3), "zv ticks 3600");
+        checkEq(5, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 0, 5, 1), "zv ticks min 1");
+        checkEq(1, PlayerOpsCodec.le32(buf, 1), "zv ticks 1");
+        checkEq(5, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 0, 5, Integer.MAX_VALUE), "zv ticks max");
+        checkEq(Integer.MAX_VALUE, PlayerOpsCodec.le32(buf, 1), "zv ticks MAX_VALUE");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 0, 5, 0), "zv ticks 0 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 0, 5, -1), "zv ticks -1 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 0, 5, Integer.MIN_VALUE), "zv ticks MIN rejected");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(null, 0, 5, 10), "zv ticks null dst");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, -1, 5, 10), "zv ticks neg off");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 0, 4, 10), "zv ticks short cap");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, 8, 5, 10), "zv ticks off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeZombieVillagerConversionTicks(buf, Integer.MAX_VALUE, 5, 10), "zv ticks overflow");
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
@@ -563,6 +608,7 @@ public final class PlayerOpsTest {
         testPlayerRespawnSyncCodec();
         testVillagerSyncCodecs();
         testEntityDropTimerSyncCodec();
+        testZombieVillagerConversionSyncCodecs();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

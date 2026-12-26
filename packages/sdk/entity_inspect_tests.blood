@@ -1649,3 +1649,160 @@ test "issue_1162_entity_block_state_codec_and_sim_host" {
         assert st.ei.block_states.lookup(falling.bits) is .None
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_zv_zero_alloc(
+    st: SimState,
+    eid: ai.EntityId,
+    mut cbuf: [u8],
+    mut tbuf: [u8],
+) -> (bool, Option<bool>, bool, Option<i32>, Option<bool>, Option<i32>) {
+    let cok: bool = encode_zombie_villager_converting(mut cbuf, true)
+    let cdec: Option<bool> = decode_zombie_villager_converting(cbuf)
+    let tok: bool = encode_zombie_villager_conversion_ticks(mut tbuf, 3600i32)
+    let tdec: Option<i32> = decode_zombie_villager_conversion_ticks(tbuf)
+    let sc: Option<bool> = sim_zombie_villager_converting_locked(st, eid)
+    let st_ticks: Option<i32> = sim_zombie_villager_conversion_ticks_locked(st, eid)
+    (cok, cdec, tok, tdec, sc, st_ticks)
+}
+
+test "issue_1168_zombie_villager_conversion_codec_and_sim_host" {
+    assert OP_WR_ZOMBIE_VILLAGER_CONVERTING == 0x07BAu32
+    assert OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS == 0x07BBu32
+    assert ZOMBIE_VILLAGER_CONVERTING_REQ_WIRE_BYTES == 8u64
+    assert ZOMBIE_VILLAGER_CONVERTING_RESP_WIRE_BYTES == 2u64
+    assert ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_WIRE_BYTES == 8u64
+    assert ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES == 5u64
+    // v0.3.14 VillagerInfo wire flags stay strictly unchanged.
+    assert VILLAGER_FLAG_MASK == VILLAGER_FLAG_HAS_WORK_SOUND
+    assert VILLAGER_FLAG_MASK == 1u32
+
+    // Converting codec round-trip and malformed rejections.
+    let cbuf: [u8; 2] = [0u8; 2]
+    let cshort: [u8; 1] = [0u8; 1]
+    assert !encode_zombie_villager_converting(mut cshort, true)
+    assert encode_zombie_villager_converting(mut cbuf, false)
+    assert decode_zombie_villager_converting(cbuf) == .Some(false)
+    assert encode_zombie_villager_converting(mut cbuf, true)
+    assert decode_zombie_villager_converting(cbuf) == .Some(true)
+    assert decode_zombie_villager_converting([]) is .None
+    assert decode_zombie_villager_converting([0u8]) is .None
+    assert decode_zombie_villager_converting([1u8]) is .None
+    assert decode_zombie_villager_converting([0u8, 1u8]) is .None
+    assert decode_zombie_villager_converting([2u8, 1u8]) is .None
+    assert decode_zombie_villager_converting([1u8, 2u8]) is .None
+    assert decode_zombie_villager_converting([1u8, 255u8]) is .None
+    assert decode_zombie_villager_converting([1u8, 1u8, 0u8]) is .None
+
+    // Conversion ticks codec round-trip and non-positive/malformed rejections.
+    let tbuf: [u8; 5] = [0u8; 5]
+    let tshort: [u8; 4] = [0u8; 4]
+    assert !encode_zombie_villager_conversion_ticks(mut tshort, 100i32)
+    assert !encode_zombie_villager_conversion_ticks(mut tbuf, 0i32)
+    assert !encode_zombie_villager_conversion_ticks(mut tbuf, -1i32)
+    assert !encode_zombie_villager_conversion_ticks(mut tbuf, -2147483648i32)
+    assert encode_zombie_villager_conversion_ticks(mut tbuf, 1i32)
+    assert decode_zombie_villager_conversion_ticks(tbuf) == .Some(1i32)
+    assert encode_zombie_villager_conversion_ticks(mut tbuf, 6000i32)
+    assert decode_zombie_villager_conversion_ticks(tbuf) == .Some(6000i32)
+    assert encode_zombie_villager_conversion_ticks(mut tbuf, 2147483647i32)
+    assert decode_zombie_villager_conversion_ticks(tbuf) == .Some(2147483647i32)
+    assert decode_zombie_villager_conversion_ticks([]) is .None
+    assert decode_zombie_villager_conversion_ticks([0u8]) is .None
+    assert decode_zombie_villager_conversion_ticks(tbuf[0u64..4u64]) is .None
+    let tlong: [u8; 6] = [0u8; 6]
+    assert encode_zombie_villager_conversion_ticks(mut tlong, 10i32)
+    assert decode_zombie_villager_conversion_ticks(tlong) is .None
+    let tbad: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_zombie_villager_conversion_ticks(tbad) is .None
+    wire.put_i32_le(mut tbad, 1u64, -1i32)
+    assert decode_zombie_villager_conversion_ticks(tbad) is .None
+    wire.put_i32_le(mut tbad, 1u64, -2147483648i32)
+    assert decode_zombie_villager_conversion_ticks(tbad) is .None
+    wire.put_i32_le(mut tbad, 1u64, 100i32)
+    tbad[0u64] = 0u8
+    assert decode_zombie_villager_conversion_ticks(tbad) is .None
+    tbad[0u64] = 2u8
+    assert decode_zombie_villager_conversion_ticks(tbad) is .None
+
+    // SimHost fixtures: set, non-converting, stale ticks, non-positive ticks, clear, and entity_despawn.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 77u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 999u64 }
+    let zv: ai.EntityId = ai.ENTITY_NULL
+    let other: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        zv = WorldWrite.spawn_entity(1u32, 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+        other = WorldWrite.spawn_entity(2u32, 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+        assert WorldRead.zombie_villager_converting(zv) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+        assert WorldRead.zombie_villager_converting(ai.ENTITY_NULL) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(ai.ENTITY_NULL) is .None
+        assert WorldRead.zombie_villager_converting(gen0) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(gen0) is .None
+        assert WorldRead.zombie_villager_converting(unknown) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(unknown) is .None
+    }
+
+    // Null and gen-0 writes are ignored.
+    sim_set_zombie_villager_conversion(s, ai.ENTITY_NULL, true, 1000i32)
+    sim_set_zombie_villager_conversion(s, gen0, true, 1000i32)
+
+    // Non-converting zombie villager (including stale positive ticks) returns .Some(false) and .None.
+    sim_set_zombie_villager_conversion(s, zv, false, 0i32)
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_converting(zv) == .Some(false)
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+        assert WorldRead.zombie_villager_converting(other) is .None
+        assert WorldRead.zombie_villager_converting(gen0) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(gen0) is .None
+    }
+    sim_set_zombie_villager_conversion(s, zv, false, 500i32)
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_converting(zv) == .Some(false)
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+    }
+
+    // Converting with positive ticks, plus zero-alloc verification.
+    sim_set_zombie_villager_conversion(s, zv, true, 3600i32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let (cok, cdec, tok, tdec, sc, st_t) = ei_zv_zero_alloc(st, zv, mut cbuf, mut tbuf)
+        assert cok && cdec == .Some(true) && tok && tdec == .Some(3600i32)
+        assert sc == .Some(true) && st_t == .Some(3600i32)
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_converting(zv) == .Some(true)
+        assert WorldRead.zombie_villager_conversion_ticks(zv) == .Some(3600i32)
+    }
+
+    // Converting with 0 or negative ticks returns .Some(true) and .None.
+    sim_set_zombie_villager_conversion(s, zv, true, 0i32)
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_converting(zv) == .Some(true)
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+    }
+    sim_set_zombie_villager_conversion(s, zv, true, -5i32)
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_converting(zv) == .Some(true)
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+    }
+
+    // Explicit clear and automatic cleanup on entity_despawn.
+    sim_clear_zombie_villager_conversion(s, zv)
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_converting(zv) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+    }
+    sim_set_zombie_villager_conversion(s, zv, true, 2400i32)
+    provide { SimHost(s) } {
+        assert WorldRead.zombie_villager_conversion_ticks(zv) == .Some(2400i32)
+        assert WorldWrite.entity_despawn(zv)
+        assert WorldRead.zombie_villager_converting(zv) is .None
+        assert WorldRead.zombie_villager_conversion_ticks(zv) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.zombie_villager_conversion.lookup(zv.bits) is .None
+    })
+}
