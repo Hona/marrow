@@ -8630,6 +8630,15 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < ENTITY_EYE_HEIGHT_RESP_WIRE_BYTES { return .None }
         decode_entity_eye_height(resp)
     }
+    fn entity_block_state(entity: ai.EntityId) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_BLOCK_STATE, req, mut resp) else { return .None }
+        if n != ENTITY_BLOCK_STATE_RESP_WIRE_BYTES { return .None }
+        decode_entity_block_state(resp)
+    }
     fn villager_info(entity: ai.EntityId) -> Option<VillagerInfo> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
         let req: [u8; 8] = [0u8; 8]

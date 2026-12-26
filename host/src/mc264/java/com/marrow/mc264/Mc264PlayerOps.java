@@ -1992,6 +1992,9 @@ public final class Mc264PlayerOps {
         if (op == PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT) {
             return Mc264EntityInspect.syncEntityEyeHeight(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE) {
+            return Mc264EntityInspect.syncEntityBlockState(srv, adapter, in, inLen, out, outCap);
+        }
         if (op == PlayerOpsCodec.SYNC_OP_VILLAGER_INFO) {
             return Mc264EntityInspect.syncVillagerInfo(srv, adapter, in, inLen, out, outCap);
         }

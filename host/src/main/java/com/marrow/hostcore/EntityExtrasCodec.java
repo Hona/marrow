@@ -26,7 +26,7 @@ public final class EntityExtrasCodec {
     public static final int MAX_CUSTOM_NAME_BYTES = 512;
     /** Byte length of an encoded server-side attack target entity ID ({@code 8}). */
     public static final int TARGET_BYTES = 8;
-    /** Number of hand item slots ({@code 0} = main hand or dropped item, {@code 1} = off hand). */
+    /** Number of hand item slots ({@code 0} = main hand, dropped, framed, or displayed item; {@code 1} = off hand). */
     public static final int HAND_SLOTS = 2;
     /** Total item slots ({@code 0..1} hands, {@code 2..7} feet/legs/chest/head/body/saddle). */
     public static final int ITEM_SLOTS = 8;

@@ -44,6 +44,8 @@ pub const SYNC_OP_VILLAGER_RESTOCK: u32 = 38u32
 pub const SYNC_OP_ENTITY_EFFECTS_EX: u32 = 39u32
 /// Synchronous host upcall opcode: read server-only `Chicken`/`Armadillo`/`Sniffer` drop or sniff cooldown timer.
 pub const SYNC_OP_ENTITY_DROP_TIMER: u32 = 40u32
+/// Synchronous host upcall opcode: read `Block.getId(BlockState)` for `Display.BlockDisplay` or `FallingBlockEntity` (server and client).
+pub const SYNC_OP_ENTITY_BLOCK_STATE: u32 = 41u32
 
 /// Runtime implementation of `Ui.display_item_activation` (client-only).
 pub fn rtu_display_item_activation(mut b: HostBridge, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
@@ -93,6 +95,22 @@ pub fn rtw_entity_details(b: HostBridge, entity: ai.EntityId) -> Option<marrow.E
         return marrow.decode_entity_details(resp[1u64..rc.to_u64()])
     }
     marrow.sim_entity_details_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.entity_block_state` (server and client hooks).
+@budget(max_heap_allocs: 0)
+pub fn rtw_entity_block_state(b: HostBridge, entity: ai.EntityId) -> Option<u32> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_BLOCK_STATE, req, mut resp)
+        if rc != 5i32 { return .None }
+        return marrow.decode_entity_block_state(resp)
+    }
+    marrow.sim_entity_block_state_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.entity_eye_height` (server and client hooks).
@@ -693,6 +711,20 @@ priv fn svc_wr_entity_inspect(
         let v: Option<f32> = rtw_entity_eye_height(b_sl[0u64], eid)
         rt_box_put<HostBridge>(bh, move b_bx)
         rtp_reply_opt_f32(out_ptr, out_cap, v)
+    } else if op == marrow.OP_WR_ENTITY_BLOCK_STATE {
+        if in_bytes.len() != marrow.ENTITY_BLOCK_STATE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<u32> = rtw_entity_block_state(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 5] = [0u8; 5]
+        if v is .Some(sid) {
+            buf[0u64] = 1u8
+            wire.put_u32_le(mut buf, 1u64, sid)
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf)
     } else if op == marrow.OP_WR_VILLAGER_INFO {
         if in_bytes.len() != marrow.VILLAGER_INFO_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

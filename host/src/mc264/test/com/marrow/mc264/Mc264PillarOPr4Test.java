@@ -374,6 +374,35 @@ public final class Mc264PillarOPr4Test {
         checkEq(-1, Mc264EntityInspect.encodeEntityDropTimer(null, new byte[9], 10), "encodeEntityDropTimer short out");
         verifyEntityInspectDropTimerBytecode();
 
+        // #1162: SYNC_OP_ENTITY_BLOCK_STATE (41, common): 8 B (entity_bits:u64) -> 1 B (0) or 5 B (1, u32 LE).
+        checkEq(41, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, "SYNC_OP_ENTITY_BLOCK_STATE");
+        checkEq(8, PlayerOpsCodec.ENTITY_BLOCK_STATE_REQ_BYTES, "ENTITY_BLOCK_STATE_REQ_BYTES");
+        checkEq(5, PlayerOpsCodec.ENTITY_BLOCK_STATE_RESP_BYTES, "ENTITY_BLOCK_STATE_RESP_BYTES");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE), "isPlayerSyncOp 41");
+        byte[] bsReq = new byte[8];
+        PlayerOpsCodec.putLe64(bsReq, 0, (1L << 32) | 42L);
+        byte[] bsOut = new byte[5];
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, null, 8, bsOut, 5), "block_state null in");
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, bsReq, 7, bsOut, 5), "block_state short inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, new byte[9], 9, bsOut, 5), "block_state long inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, new byte[4], 8, bsOut, 5), "block_state short in array");
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, bsReq, 8, null, 5), "block_state null out");
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, bsReq, 8, bsOut, 4), "block_state short outCap");
+        checkEq(-1, Mc264EntityInspect.syncEntityBlockState(null, null, bsReq, 8, new byte[4], 5), "block_state short out array");
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(bsReq, 0, badId);
+            bsOut[0] = 9;
+            checkEq(1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsReq, 8, bsOut, 5),
+                "block_state routed before server-thread check for id=" + badId);
+            checkEq(0, bsOut[0], "block_state absent for null srv/adapter id=" + badId);
+        }
+        checkEq(-1, Mc264EntityInspect.encodeEntityBlockState(null, null), "encodeEntityBlockState null out");
+        checkEq(-1, Mc264EntityInspect.encodeEntityBlockState(null, new byte[4]), "encodeEntityBlockState short out");
+        bsOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeEntityBlockState(null, bsOut), "encodeEntityBlockState null len");
+        checkEq(0, bsOut[0], "encodeEntityBlockState null absent");
+        verifyDisplayAndFallingBlockBytecode();
+
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
             Mc264ExplosionAnimalOps.handleHostCall(null, 199, new byte[0], 0, out, 64), "unknown op 199");
 
@@ -706,6 +735,90 @@ public final class Mc264PillarOPr4Test {
             check(!narrowsOrWrites, "encodeEntityDropTimer never narrows long to int or writes fields");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+    }
+
+    private static void verifyDisplayAndFallingBlockBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean usesClient = false;
+            boolean callsBlockDisplayAcc = false;
+            boolean callsFallingGetState = false;
+            boolean callsBlockGetId = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce && ce.asInternalName().startsWith("net/minecraft/client/")) {
+                    usesClient = true;
+                } else if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    String desc = mr.type().stringValue();
+                    if ("net/minecraft/world/entity/item/FallingBlockEntity".equals(owner)
+                        && "getBlockState".equals(name)
+                        && "()Lnet/minecraft/world/level/block/state/BlockState;".equals(desc)) {
+                        callsFallingGetState = true;
+                    } else if ("net/minecraft/world/level/block/Block".equals(owner)
+                        && "getId".equals(name)
+                        && "(Lnet/minecraft/world/level/block/state/BlockState;)I".equals(desc)) {
+                        callsBlockGetId = true;
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.InterfaceMethodRefEntry imr) {
+                    if ("com/marrow/mc264/BlockDisplayAccess".equals(imr.owner().asInternalName())
+                        && "marrow$getBlockState".equals(imr.name().stringValue())
+                        && "()Lnet/minecraft/world/level/block/state/BlockState;".equals(imr.type().stringValue())) {
+                        callsBlockDisplayAcc = true;
+                    }
+                }
+            }
+            check(!usesClient, "Mc264EntityInspect has zero net.minecraft.client refs (#1162)");
+            check(callsBlockDisplayAcc, "Mc264EntityInspect invokes BlockDisplayAccess.marrow$getBlockState");
+            check(callsFallingGetState, "Mc264EntityInspect invokes FallingBlockEntity.getBlockState");
+            check(callsBlockGetId, "Mc264EntityInspect invokes Block.getId(BlockState)I");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityExtras$Tracker.class")) {
+            check(in != null, "Mc264EntityExtras$Tracker.class present");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean usesClient = false;
+            boolean usesReflect = false;
+            boolean callsItemDisplayAcc = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce) {
+                    String cn = ce.asInternalName();
+                    if (cn.startsWith("net/minecraft/client/")) usesClient = true;
+                    if (cn.startsWith("java/lang/reflect/")) usesReflect = true;
+                } else if (pe instanceof java.lang.classfile.constantpool.InterfaceMethodRefEntry imr) {
+                    if ("com/marrow/mc264/ItemDisplayAccess".equals(imr.owner().asInternalName())
+                        && "marrow$getItemStack".equals(imr.name().stringValue())
+                        && "()Lnet/minecraft/world/item/ItemStack;".equals(imr.type().stringValue())) {
+                        callsItemDisplayAcc = true;
+                    }
+                }
+            }
+            check(!usesClient, "Mc264EntityExtras$Tracker has zero net.minecraft.client refs");
+            check(!usesReflect, "Mc264EntityExtras$Tracker has zero java.lang.reflect refs");
+            check(callsItemDisplayAcc, "Mc264EntityExtras$Tracker invokes ItemDisplayAccess.marrow$getItemStack");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityExtras$Tracker.class", ex);
+        }
+        for (String res : new String[] {
+            "/com/marrow/mc264/ItemDisplayAccess.class",
+            "/com/marrow/mc264/BlockDisplayAccess.class",
+        }) {
+            try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream(res)) {
+                check(in != null, res + " present");
+                ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+                boolean usesClient = false;
+                for (var pe : cm.constantPool()) {
+                    if (pe instanceof ClassEntry ce && ce.asInternalName().startsWith("net/minecraft/client/")) {
+                        usesClient = true;
+                    }
+                }
+                check(!usesClient, res + " has zero net.minecraft.client refs");
+            } catch (java.io.IOException ex) {
+                throw new AssertionError("failed reading " + res, ex);
+            }
         }
     }
 

@@ -13,6 +13,7 @@ import java.util.Objects;
 import java.util.UUID;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
@@ -26,11 +27,11 @@ import net.minecraft.world.item.ItemStack;
 
 /**
  * Change-tracking {@code EEX1} v1 publisher for mirrored entity UUIDs, plain custom names,
- * held, dropped, or worn item stacks (plus {@code ItemDetails} summaries), and server-only mob
- * attack targets ({@link Mob#getTarget()}).
+ * held, dropped, framed, displayed, or worn item stacks (plus {@code ItemDetails} summaries), and
+ * server-only mob attack targets ({@link Mob#getTarget()}).
  *
- * <p>Uses only common (dedicated-server-safe), public Minecraft {@code 26.4.1} APIs with
- * zero reflection. Reuses {@link Mc264Adapter#putOwnedMirrorStack} so {@code StackHandle}
+ * <p>Uses only common (dedicated-server-safe) Minecraft {@code 26.4.1} APIs and the woven
+ * {@link ItemDisplayAccess} accessor with zero reflection. Reuses {@link Mc264Adapter#putOwnedMirrorStack} so {@code StackHandle}
  * encoding matches {@code WorldRead.player_slot_get} with balanced {@code clearEpoch}-guarded
  * {@link ComponentInternBridge} ownership, and {@link Mc264ItemDetails#encodeSummary} so
  * {@code ItemDetails} matches {@code WorldRead.player_item_details} without duplication.
@@ -352,6 +353,9 @@ final class Mc264EntityExtras {
             } else if (e instanceof ItemFrame frame) {
                 ItemStack framed = frame.getItem();
                 stacks[0] = framed != null ? framed : ItemStack.EMPTY;
+            } else if (e instanceof Display.ItemDisplay && e instanceof ItemDisplayAccess display) {
+                ItemStack displayed = display.marrow$getItemStack();
+                stacks[0] = displayed != null ? displayed : ItemStack.EMPTY;
             }
         }
 

@@ -227,6 +227,35 @@ public final class Mc264EntityInteractHookTest {
             }
         }
 
+        private static final class TestItemDisplay extends net.minecraft.world.entity.Display.ItemDisplay
+            implements ItemDisplayAccess {
+            ItemStack displayed = ItemStack.EMPTY;
+
+            TestItemDisplay(Level level) {
+                super(EntityTypes.ITEM_DISPLAY, level);
+            }
+
+            @Override
+            public ItemStack marrow$getItemStack() {
+                return this.displayed;
+            }
+        }
+
+        private static final class TestBlockDisplay extends net.minecraft.world.entity.Display.BlockDisplay
+            implements BlockDisplayAccess {
+            net.minecraft.world.level.block.state.BlockState displayed =
+                net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+
+            TestBlockDisplay(Level level) {
+                super(EntityTypes.BLOCK_DISPLAY, level);
+            }
+
+            @Override
+            public net.minecraft.world.level.block.state.BlockState marrow$getBlockState() {
+                return this.displayed;
+            }
+        }
+
         private static final class TestMobEffectInstance extends net.minecraft.world.effect.MobEffectInstance
             implements com.marrow.bridge.MarrowMobEffectInstanceAccess {
             long appliedNanos;
@@ -2156,6 +2185,433 @@ public final class Mc264EntityInteractHookTest {
                     checkEq(7_654, aAcc.marrow$getScuteTime(), "patched marrow$getScuteTime == 7654");
                     setField(pArm, pArmCls, "scuteTime", -3);
                     checkEq(-3, aAcc.marrow$getScuteTime(), "patched marrow$getScuteTime == -3");
+                }
+
+                // #1162: Display.ItemDisplay slot-0 mirroring + WorldRead.entity_block_state (41, common).
+                {
+                    // 1. ItemDisplay mirroring via Mc264EntityExtras.Tracker (set/unchanged/replace/clear/unload/removed).
+                    com.marrow.hostcore.ComponentInternBridge bridge = rt.componentBridge();
+                    int basePinned = bridge.pinnedCount();
+                    com.marrow.hostcore.OffHeapRegion existingRing = rt.entityMirrorRing();
+                    if (existingRing != null) {
+                        com.marrow.hostcore.DualSpscRing drain = com.marrow.hostcore.DualSpscRing.attach(existingRing);
+                        while (drain.tryPop() != null) {
+                            // drain prior test frames
+                        }
+                    }
+                    int itemOff = com.marrow.hostcore.EntityExtrasCodec.HEADER_BYTES
+                        + com.marrow.hostcore.EntityExtrasCodec.RECORD_HEADER_BYTES
+                        + com.marrow.hostcore.EntityExtrasCodec.UUID_BYTES;
+                    int opOff = com.marrow.hostcore.EntityExtrasCodec.HEADER_BYTES + 8;
+                    int maskOff = com.marrow.hostcore.EntityExtrasCodec.HEADER_BYTES + 9;
+
+                    TestItemDisplay itemDisp = new TestItemDisplay(serverMob.level());
+                    itemDisp.setId(511);
+                    ItemStack namedSword = new ItemStack(Items.DIAMOND_SWORD);
+                    namedSword.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                        net.minecraft.network.chat.Component.literal("Display Blade"));
+                    itemDisp.displayed = namedSword;
+
+                    Mc264EntityExtras.Tracker cliTracker = new Mc264EntityExtras.Tracker(false);
+                    List<Entity> dispWorld = new ArrayList<>(List.of(itemDisp));
+                    cliTracker.sync(dispWorld, adapter, rt, 1);
+                    com.marrow.hostcore.DualSpscRing ring =
+                        com.marrow.hostcore.DualSpscRing.attach(rt.entityMirrorRing());
+                    byte[] rawF = ring.tryPop();
+                    check(rawF != null, "i1162: ItemDisplay initial EEX1 frame published");
+                    java.nio.ByteBuffer fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    checkEq(itemOff + com.marrow.hostcore.EntityExtrasCodec.ITEM_BYTES, fb0.capacity(),
+                        "i1162: ItemDisplay initial frame size");
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.OP_SET, fb0.get(opOff), "i1162: initial OP_SET");
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.HAS_UUID
+                        | com.marrow.hostcore.EntityExtrasCodec.HAS_MAIN_ITEM,
+                        fb0.get(maskOff) & 0xFF, "i1162: ItemDisplay slot-0 HAS_MAIN_ITEM");
+                    checkEq(adapter.itemHash(Items.DIAMOND_SWORD), fb0.getLong(itemOff), "i1162: sword itemHash");
+                    checkEq(1, fb0.getInt(itemOff + 8), "i1162: sword count 1");
+                    int meta1 = fb0.getInt(itemOff + 16);
+                    check(com.marrow.hostcore.ComponentInternBridge.isJvmMetaId(meta1), "i1162: sword metaId interned");
+                    checkEq(1, bridge.refCount(meta1), "i1162: sword metaId refCount 1");
+                    checkEq(basePinned + 1, bridge.pinnedCount(), "i1162: one pinned component");
+
+                    // Unchanged tick emits zero ring traffic.
+                    cliTracker.sync(dispWorld, adapter, rt, 2);
+                    check(ring.tryPop() == null, "i1162: unchanged ItemDisplay emits no frame");
+                    checkEq(1, bridge.refCount(meta1), "i1162: unchanged metaId stays refCount 1");
+
+                    // Replace with a different named stack (count 3): old metaId released, new pinned.
+                    ItemStack namedGem = new ItemStack(Items.EMERALD, 3);
+                    namedGem.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                        net.minecraft.network.chat.Component.literal("Display Gem"));
+                    itemDisp.displayed = namedGem;
+                    cliTracker.sync(dispWorld, adapter, rt, 3);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: replaced ItemDisplay frame published");
+                    fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    checkEq(adapter.itemHash(Items.EMERALD), fb0.getLong(itemOff), "i1162: emerald itemHash");
+                    checkEq(3, fb0.getInt(itemOff + 8), "i1162: emerald count 3");
+                    int meta2 = fb0.getInt(itemOff + 16);
+                    check(com.marrow.hostcore.ComponentInternBridge.isJvmMetaId(meta2) && meta2 != meta1,
+                        "i1162: emerald distinct metaId");
+                    checkEq(0, bridge.refCount(meta1), "i1162: replaced sword metaId released");
+                    checkEq(1, bridge.refCount(meta2), "i1162: emerald metaId refCount 1");
+
+                    // Replace with same item & count, different custom name (component-only change).
+                    ItemStack renamedGem = new ItemStack(Items.EMERALD, 3);
+                    renamedGem.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                        net.minecraft.network.chat.Component.literal("Display Gem II"));
+                    itemDisp.displayed = renamedGem;
+                    cliTracker.sync(dispWorld, adapter, rt, 4);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: renamed ItemDisplay frame published");
+                    fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    int meta3 = fb0.getInt(itemOff + 16);
+                    check(com.marrow.hostcore.ComponentInternBridge.isJvmMetaId(meta3) && meta3 != meta2,
+                        "i1162: renamed gem distinct metaId");
+                    checkEq(0, bridge.refCount(meta2), "i1162: old gem metaId released");
+                    checkEq(1, bridge.refCount(meta3), "i1162: renamed gem metaId refCount 1");
+
+                    // Clear to EMPTY: emits UUID-only OP_SET and releases metaId.
+                    itemDisp.displayed = ItemStack.EMPTY;
+                    cliTracker.sync(dispWorld, adapter, rt, 5);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: cleared ItemDisplay frame published");
+                    fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    checkEq(itemOff, fb0.capacity(), "i1162: cleared ItemDisplay is UUID-only");
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.HAS_UUID, fb0.get(maskOff) & 0xFF,
+                        "i1162: cleared ItemDisplay mask HAS_UUID only");
+                    checkEq(0, bridge.refCount(meta3), "i1162: cleared gem metaId released");
+                    checkEq(basePinned, bridge.pinnedCount(), "i1162: pinnedCount back to baseline after clear");
+
+                    // Null return from accessor is treated as empty with no throw.
+                    itemDisp.displayed = null;
+                    cliTracker.sync(dispWorld, adapter, rt, 6);
+                    check(ring.tryPop() == null, "i1162: null displayed stack matches empty");
+
+                    // Re-populate and unload (empty entity list): emits OP_REMOVE and releases metaId.
+                    itemDisp.displayed = namedSword.copy();
+                    cliTracker.sync(dispWorld, adapter, rt, 7);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: re-set ItemDisplay frame published");
+                    int meta4 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(itemOff + 16);
+                    checkEq(1, bridge.refCount(meta4), "i1162: re-set metaId pinned");
+                    cliTracker.sync(List.of(), adapter, rt, 8);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: unloaded ItemDisplay OP_REMOVE published");
+                    fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.OP_REMOVE, fb0.get(opOff), "i1162: unload OP_REMOVE");
+                    checkEq(Mc264Adapter.liveEntityId(511),
+                        fb0.getLong(com.marrow.hostcore.EntityExtrasCodec.HEADER_BYTES), "i1162: unload entity id");
+                    checkEq(0, bridge.refCount(meta4), "i1162: unload releases metaId");
+                    checkEq(basePinned, bridge.pinnedCount(), "i1162: pinnedCount back to baseline after unload");
+
+                    // Server tracker + ItemFrame control + removed ItemDisplay cleanup + unpatched ItemDisplay.
+                    Mc264EntityExtras.Tracker srvTracker = new Mc264EntityExtras.Tracker(true);
+                    srvTracker.sync(dispWorld, adapter, rt, 9);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: server tracker mirrors ItemDisplay");
+                    fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.HAS_UUID
+                        | com.marrow.hostcore.EntityExtrasCodec.HAS_MAIN_ITEM,
+                        fb0.get(maskOff) & 0xFF, "i1162: server tracker ItemDisplay HAS_MAIN_ITEM");
+                    int meta5 = fb0.getInt(itemOff + 16);
+                    setField(itemDisp, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                    srvTracker.sync(dispWorld, adapter, rt, 10);
+                    rawF = ring.tryPop();
+                    check(rawF != null && rawF[opOff] == com.marrow.hostcore.EntityExtrasCodec.OP_REMOVE,
+                        "i1162: removed ItemDisplay pruned with OP_REMOVE");
+                    checkEq(0, bridge.refCount(meta5), "i1162: removed ItemDisplay releases metaId");
+                    setField(itemDisp, Entity.class, "removalReason", null);
+
+                    ItemFrame ctrlFrame = new ItemFrame(EntityTypes.ITEM_FRAME, serverMob.level());
+                    ctrlFrame.setId(512);
+                    ctrlFrame.setSilent(true);
+                    ctrlFrame.setItem(new ItemStack(Items.APPLE), false);
+                    srvTracker.sync(List.of(ctrlFrame), adapter, rt, 11);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: ItemFrame control published");
+                    fb0 = java.nio.ByteBuffer.wrap(rawF).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.HAS_UUID
+                        | com.marrow.hostcore.EntityExtrasCodec.HAS_MAIN_ITEM,
+                        fb0.get(maskOff) & 0xFF, "i1162: ItemFrame control HAS_MAIN_ITEM");
+                    checkEq(adapter.itemHash(Items.APPLE), fb0.getLong(itemOff), "i1162: ItemFrame control apple");
+
+                    var rawItemDisp = new net.minecraft.world.entity.Display.ItemDisplay(
+                        EntityTypes.ITEM_DISPLAY, serverMob.level());
+                    rawItemDisp.setId(513);
+                    Objects.requireNonNull(rawItemDisp.getSlot(0)).set(namedSword.copy());
+                    cliTracker.sync(List.of(rawItemDisp), adapter, rt, 12);
+                    rawF = ring.tryPop();
+                    check(rawF != null, "i1162: unpatched ItemDisplay publishes UUID-only");
+                    checkEq(com.marrow.hostcore.EntityExtrasCodec.HAS_UUID, rawF[maskOff] & 0xFF,
+                        "i1162: unpatched ItemDisplay fails closed to empty slot 0");
+                    cliTracker.resetLocal();
+                    srvTracker.resetLocal();
+                    while (ring.tryPop() != null) {
+                        // keep ring clean for later assertions
+                    }
+                    checkEq(basePinned, bridge.pinnedCount(), "i1162: zero leaked pinned components");
+
+                    // 2. BlockDisplay & FallingBlockEntity block state encoding (air vs stone vs change vs missing).
+                    byte[] bsIn = new byte[8];
+                    byte[] bsOut = new byte[5];
+                    var airState = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+                    var stoneState = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+                    var oakLogX = net.minecraft.world.level.block.Blocks.OAK_LOG.defaultBlockState()
+                        .setValue(net.minecraft.world.level.block.RotatedPillarBlock.AXIS,
+                            net.minecraft.core.Direction.Axis.X);
+                    var sandState = net.minecraft.world.level.block.Blocks.SAND.defaultBlockState();
+                    var redSandState = net.minecraft.world.level.block.Blocks.RED_SAND.defaultBlockState();
+                    int airId = net.minecraft.world.level.block.Block.getId(airState);
+                    int stoneId = net.minecraft.world.level.block.Block.getId(stoneState);
+                    int oakLogXId = net.minecraft.world.level.block.Block.getId(oakLogX);
+                    int sandId = net.minecraft.world.level.block.Block.getId(sandState);
+                    int redSandId = net.minecraft.world.level.block.Block.getId(redSandState);
+                    checkEq(0, airId, "i1162: minecraft:air Block.getId == 0");
+                    check(stoneId > 0 && oakLogXId > 0 && oakLogXId != stoneId && sandId > 0 && redSandId > 0,
+                        "i1162: non-air state IDs distinct and positive");
+
+                    TestBlockDisplay blockDisp = new TestBlockDisplay(serverMob.level());
+                    blockDisp.setId(521);
+                    setField(blockDisp, Entity.class, "level", serverLevel);
+                    // Air is .Some(0), NOT .None.
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(blockDisp, bsOut), "i1162: BlockDisplay air len 5");
+                    checkEq(1, bsOut[0] & 0xFF, "i1162: BlockDisplay air present tag 1");
+                    checkEq(0, PlayerOpsCodec.le32(bsOut, 1), "i1162: BlockDisplay air stateId 0");
+
+                    // Stone -> non-default OakLog[axis=x] -> back to air -> null.
+                    blockDisp.displayed = stoneState;
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(blockDisp, bsOut), "i1162: BlockDisplay stone len");
+                    checkEq(1, bsOut[0] & 0xFF, "i1162: BlockDisplay stone tag");
+                    checkEq(stoneId, PlayerOpsCodec.le32(bsOut, 1), "i1162: BlockDisplay stone id");
+
+                    blockDisp.displayed = oakLogX;
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(blockDisp, bsOut), "i1162: BlockDisplay oak_log len");
+                    checkEq(oakLogXId, PlayerOpsCodec.le32(bsOut, 1), "i1162: BlockDisplay oak_log[axis=x] id");
+
+                    blockDisp.displayed = airState;
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(blockDisp, bsOut), "i1162: BlockDisplay back-to-air len");
+                    checkEq(1, bsOut[0] & 0xFF, "i1162: BlockDisplay back-to-air tag");
+                    checkEq(0, PlayerOpsCodec.le32(bsOut, 1), "i1162: BlockDisplay back-to-air id 0");
+
+                    blockDisp.displayed = null;
+                    checkEq(1, Mc264EntityInspect.encodeEntityBlockState(blockDisp, bsOut), "i1162: BlockDisplay null state len");
+                    checkEq(0, bsOut[0] & 0xFF, "i1162: BlockDisplay null state absent");
+                    blockDisp.displayed = stoneState;
+
+                    // Unpatched BlockDisplay fails closed to absent.
+                    var rawBlockDisp = new net.minecraft.world.entity.Display.BlockDisplay(
+                        EntityTypes.BLOCK_DISPLAY, serverMob.level());
+                    rawBlockDisp.setId(522);
+                    checkEq(1, Mc264EntityInspect.encodeEntityBlockState(rawBlockDisp, bsOut), "i1162: unpatched BlockDisplay len");
+                    checkEq(0, bsOut[0] & 0xFF, "i1162: unpatched BlockDisplay absent");
+
+                    // FallingBlockEntity: default sand, changed red_sand, air, and null.
+                    var falling = new net.minecraft.world.entity.item.FallingBlockEntity(
+                        EntityTypes.FALLING_BLOCK, serverMob.level());
+                    falling.setId(523);
+                    setField(falling, Entity.class, "level", serverLevel);
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(falling, bsOut), "i1162: FallingBlock sand len");
+                    checkEq(1, bsOut[0] & 0xFF, "i1162: FallingBlock sand tag");
+                    checkEq(sandId, PlayerOpsCodec.le32(bsOut, 1), "i1162: FallingBlock sand id");
+
+                    setField(falling, net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", redSandState);
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(falling, bsOut), "i1162: FallingBlock red_sand len");
+                    checkEq(redSandId, PlayerOpsCodec.le32(bsOut, 1), "i1162: FallingBlock red_sand id");
+
+                    setField(falling, net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", airState);
+                    checkEq(5, Mc264EntityInspect.encodeEntityBlockState(falling, bsOut), "i1162: FallingBlock air len");
+                    checkEq(1, bsOut[0] & 0xFF, "i1162: FallingBlock air tag");
+                    checkEq(0, PlayerOpsCodec.le32(bsOut, 1), "i1162: FallingBlock air id 0");
+                    setField(falling, net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", sandState);
+
+                    // Unsupported entity types return absent.
+                    for (Entity unsup : new Entity[] { serverMob, itemDisp, ctrlFrame }) {
+                        bsOut[0] = 9;
+                        checkEq(1, Mc264EntityInspect.encodeEntityBlockState(unsup, bsOut),
+                            "i1162: unsupported len " + unsup.getClass().getSimpleName());
+                        checkEq(0, bsOut[0] & 0xFF,
+                            "i1162: unsupported absent " + unsup.getClass().getSimpleName());
+                    }
+
+                    // 3. Server-thread and client-thread routing, stopping/stopped, invalid/stale, off-thread, removed.
+                    serverLevel.entitiesById.put(521, blockDisp);
+                    serverLevel.entitiesById.put(523, falling);
+                    serverLevel.entitiesById.put(511, itemDisp);
+                    try {
+                        Mc264PlayerOps bsSrvOps = new Mc264PlayerOps(rt);
+                        PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(521));
+                        checkEq(5, bsSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsIn, 8, bsOut, 5),
+                            "i1162: server BlockDisplay hit");
+                        checkEq(stoneId, PlayerOpsCodec.le32(bsOut, 1), "i1162: server BlockDisplay stone");
+
+                        PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(523));
+                        checkEq(5, bsSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsIn, 8, bsOut, 5),
+                            "i1162: server FallingBlock hit");
+                        checkEq(sandId, PlayerOpsCodec.le32(bsOut, 1), "i1162: server FallingBlock sand");
+
+                        PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(511));
+                        checkEq(1, bsSrvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsIn, 8, bsOut, 5),
+                            "i1162: server ItemDisplay absent");
+                        checkEq(0, bsOut[0] & 0xFF, "i1162: server ItemDisplay tag 0");
+
+                        for (long missId : new long[] { 0L, 521L, 1L << 32, (2L << 32) | 521L, Mc264Adapter.liveEntityId(9998) }) {
+                            PlayerOpsCodec.putLe64(bsIn, 0, missId);
+                            checkEq(1, Mc264EntityInspect.syncEntityBlockState(fakeSrv, adapter, bsIn, 8, bsOut, 5),
+                                "i1162: server miss id=" + missId);
+                            checkEq(0, bsOut[0] & 0xFF, "i1162: server miss tag 0");
+                        }
+
+                        PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(521));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(1, Mc264EntityInspect.syncEntityBlockState(fakeSrv, adapter, bsIn, 8, bsOut, 5),
+                            "i1162: stopping server absent");
+                        checkEq(0, bsOut[0] & 0xFF, "i1162: stopping tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(1, Mc264EntityInspect.syncEntityBlockState(fakeSrv, adapter, bsIn, 8, bsOut, 5),
+                            "i1162: stopped server absent");
+                        checkEq(0, bsOut[0] & 0xFF, "i1162: stopped tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        Field clF = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+                        clF.setAccessible(true);
+                        Object savedCl = clF.get(null);
+                        boolean[] onCli = { true };
+                        int[] cliHits = { 0 };
+                        TestBlockDisplay cliAirDisp = new TestBlockDisplay(serverMob.level());
+                        cliAirDisp.setId(621);
+                        cliAirDisp.displayed = airState;
+                        Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                            @Override public boolean isClientThread() { return onCli[0]; }
+                            @Override public Level clientLevelForDim(int dim) { return null; }
+                            @Override public Entity clientEntityById(int mcId) {
+                                cliHits[0]++;
+                                if (mcId == 621) return cliAirDisp;
+                                if (mcId == 523) return falling;
+                                return null;
+                            }
+                            @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                            @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                        });
+                        Path bsCliTmp = Files.createDirectories(tmp.resolve("client-block-state"));
+                        HostCoreRuntime bsCliRt = new HostCoreRuntime(mod, bsCliTmp, HostAbi.MC_26_4_1, true, false, false);
+                        try {
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1162"));
+                            PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(621));
+                            checkEq(1, Mc264EntityInspect.syncEntityBlockState(fakeSrv, adapter, bsIn, 8, bsOut, 5),
+                                "i1162: ded off-thread absent");
+                            checkEq(0, bsOut[0] & 0xFF, "i1162: ded off-thread tag 0");
+                            checkEq(0, cliHits[0], "i1162: ded never calls clientLookup");
+
+                            Mc264Adapter bsCliAd = alloc(Mc264Adapter.class);
+                            setField(bsCliAd, Mc264Adapter.class, "runtime", bsCliRt);
+                            Mc264PlayerOps bsCliOps = new Mc264PlayerOps(bsCliRt);
+                            checkEq(5, bsCliOps.handleSyncCall(null, bsCliAd, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsIn, 8, bsOut, 5),
+                                "i1162: client-thread BlockDisplay air hit");
+                            checkEq(1, bsOut[0] & 0xFF, "i1162: client-thread air tag 1");
+                            checkEq(0, PlayerOpsCodec.le32(bsOut, 1), "i1162: client-thread air id 0");
+
+                            cliAirDisp.displayed = stoneState;
+                            checkEq(5, bsCliOps.handleSyncCall(fakeSrv, bsCliAd, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsIn, 8, bsOut, 5),
+                                "i1162: client-thread BlockDisplay stone hit (integrated server off-thread)");
+                            checkEq(stoneId, PlayerOpsCodec.le32(bsOut, 1), "i1162: client-thread stone id");
+
+                            PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(523));
+                            checkEq(5, bsCliOps.handleSyncCall(null, bsCliAd, PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE, bsIn, 8, bsOut, 5),
+                                "i1162: client-thread FallingBlock hit");
+                            checkEq(sandId, PlayerOpsCodec.le32(bsOut, 1), "i1162: client-thread FallingBlock sand");
+
+                            // Transient gen and off-client-thread rejected.
+                            PlayerOpsCodec.putLe64(bsIn, 0, (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 621L);
+                            checkEq(1, Mc264EntityInspect.syncEntityBlockState(null, bsCliAd, bsIn, 8, bsOut, 5),
+                                "i1162: client transient gen absent");
+                            checkEq(0, bsOut[0] & 0xFF, "i1162: client transient gen tag 0");
+                            onCli[0] = false;
+                            PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(621));
+                            checkEq(1, Mc264EntityInspect.syncEntityBlockState(null, bsCliAd, bsIn, 8, bsOut, 5),
+                                "i1162: off-client-thread absent");
+                            checkEq(0, bsOut[0] & 0xFF, "i1162: off-client-thread tag 0");
+                        } finally {
+                            bsCliRt.shutdown();
+                            clF.set(null, savedCl);
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        }
+
+                        // Removed BlockDisplay and FallingBlockEntity return absent.
+                        setField(blockDisp, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        setField(falling, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(521));
+                        checkEq(1, Mc264EntityInspect.syncEntityBlockState(fakeSrv, adapter, bsIn, 8, bsOut, 5),
+                            "i1162: removed BlockDisplay absent");
+                        checkEq(0, bsOut[0] & 0xFF, "i1162: removed BlockDisplay tag 0");
+                        PlayerOpsCodec.putLe64(bsIn, 0, Mc264Adapter.liveEntityId(523));
+                        checkEq(1, Mc264EntityInspect.syncEntityBlockState(fakeSrv, adapter, bsIn, 8, bsOut, 5),
+                            "i1162: removed FallingBlock absent");
+                        checkEq(0, bsOut[0] & 0xFF, "i1162: removed FallingBlock tag 0");
+                    } finally {
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(521);
+                        serverLevel.entitiesById.remove(523);
+                        serverLevel.entitiesById.remove(511);
+                    }
+
+                    // 4. Real 26.4.1 Display$ItemDisplay and Display$BlockDisplay patched by Mc264Hooks execute directly.
+                    ClassLoader baseCl = net.minecraft.world.entity.Display.class.getClassLoader();
+                    var resolver = ClassFileHooker.resolverFor(baseCl);
+                    byte[] rawIdBytes;
+                    byte[] rawBdBytes;
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_ITEM_DISPLAY + ".class")) {
+                        check(in != null, "i1162: Display$ItemDisplay.class present");
+                        rawIdBytes = in.readAllBytes();
+                    }
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_BLOCK_DISPLAY + ".class")) {
+                        check(in != null, "i1162: Display$BlockDisplay.class present");
+                        rawBdBytes = in.readAllBytes();
+                    }
+                    byte[] patchedIdBytes = Mc264Hooks.patchClass(Mc264Hooks.CLS_ITEM_DISPLAY, rawIdBytes, true, resolver);
+                    byte[] patchedBdBytes = Mc264Hooks.patchClass(Mc264Hooks.CLS_BLOCK_DISPLAY, rawBdBytes, true, resolver);
+                    check(patchedIdBytes != null && patchedBdBytes != null,
+                        "i1162: Mc264Hooks patches real Display$ItemDisplay and Display$BlockDisplay");
+                    var idVerify = ClassFileHooker.verify(patchedIdBytes, resolver);
+                    var bdVerify = ClassFileHooker.verify(patchedBdBytes, resolver);
+                    check(idVerify.isEmpty(), "i1162: patched ItemDisplay verifies cleanly: " + idVerify);
+                    check(bdVerify.isEmpty(), "i1162: patched BlockDisplay verifies cleanly: " + bdVerify);
+                    SingleClassLoader dLoader = new SingleClassLoader(baseCl);
+                    Class<?> pIdCls = dLoader.define("net.minecraft.world.entity.Display$ItemDisplay", patchedIdBytes);
+                    Class<?> pBdCls = dLoader.define("net.minecraft.world.entity.Display$BlockDisplay", patchedBdBytes);
+                    Object pId = pIdCls.getConstructor(net.minecraft.world.entity.EntityType.class, Level.class)
+                        .newInstance(EntityTypes.ITEM_DISPLAY, serverMob.level());
+                    check(pId instanceof ItemDisplayAccess, "i1162: patched ItemDisplay implements ItemDisplayAccess");
+                    ItemDisplayAccess idAcc = (ItemDisplayAccess) pId;
+                    check(idAcc.marrow$getItemStack().isEmpty(), "i1162: patched ItemDisplay defaults empty");
+                    java.lang.reflect.Method setItemM = pIdCls.getDeclaredMethod("setItemStack", ItemStack.class);
+                    setItemM.setAccessible(true);
+                    setItemM.invoke(pId, namedSword);
+                    check(ItemStack.matches(namedSword, idAcc.marrow$getItemStack()),
+                        "i1162: patched ItemDisplay.marrow$getItemStack returns set stack");
+                    setItemM.invoke(pId, ItemStack.EMPTY);
+                    check(idAcc.marrow$getItemStack().isEmpty(),
+                        "i1162: patched ItemDisplay.marrow$getItemStack returns empty after clear");
+
+                    Object pBd = pBdCls.getConstructor(net.minecraft.world.entity.EntityType.class, Level.class)
+                        .newInstance(EntityTypes.BLOCK_DISPLAY, serverMob.level());
+                    check(pBd instanceof BlockDisplayAccess, "i1162: patched BlockDisplay implements BlockDisplayAccess");
+                    BlockDisplayAccess bdAcc = (BlockDisplayAccess) pBd;
+                    checkEq(airState, bdAcc.marrow$getBlockState(), "i1162: patched BlockDisplay defaults air");
+                    java.lang.reflect.Method setBsM = pBdCls.getDeclaredMethod(
+                        "setBlockState", net.minecraft.world.level.block.state.BlockState.class);
+                    setBsM.setAccessible(true);
+                    setBsM.invoke(pBd, stoneState);
+                    checkEq(stoneState, bdAcc.marrow$getBlockState(),
+                        "i1162: patched BlockDisplay.marrow$getBlockState returns stone");
+                    setBsM.invoke(pBd, oakLogX);
+                    checkEq(oakLogX, bdAcc.marrow$getBlockState(),
+                        "i1162: patched BlockDisplay.marrow$getBlockState returns oak_log[axis=x]");
+                    setBsM.invoke(pBd, airState);
+                    checkEq(airState, bdAcc.marrow$getBlockState(),
+                        "i1162: patched BlockDisplay.marrow$getBlockState returns air");
                 }
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.

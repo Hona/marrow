@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 160, "expected 160 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 162, "expected 162 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9578,13 +9578,13 @@ public final class Mc264HooksTest {
             "server does not target MinecartSpawner");
         check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
             "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 261,
-            "expected 261 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 263,
+            "expected 263 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 262,
-            "expected 262 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 264,
+            "expected 264 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 263, "expected 263 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 265, "expected 265 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9823,6 +9823,10 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VILLAGER, false, false, false), "base client targets Villager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MOB_EFFECT_INSTANCE, true), "server targets MobEffectInstance");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MOB_EFFECT_INSTANCE, false, false, false), "base client targets MobEffectInstance");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_DISPLAY, true), "server targets Display$ItemDisplay");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_DISPLAY, false, false, false), "base client targets Display$ItemDisplay");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_DISPLAY, true), "server targets Display$BlockDisplay");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_DISPLAY, false, false, false), "base client targets Display$BlockDisplay");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, true), "server targets PalettedContainer");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, false, false, false),
             "base client targets PalettedContainer");
@@ -11540,6 +11544,46 @@ public final class Mc264HooksTest {
                             "dedicated-server 26.4.1 Armadillo implements MarrowArmadilloAccess");
                         check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
                             "dedicated-server patched 26.4.1 Armadillo passes ClassFile.verify");
+                    } else if (Mc264Hooks.CLS_ITEM_DISPLAY.equals(internal)) {
+                        ClassModel idModel = ClassFile.of().parse(patched);
+                        check(idModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.ITEM_DISPLAY_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 Display$ItemDisplay implements ItemDisplayAccess");
+                        check(idModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getItemStack".equals(mm.methodName().stringValue())
+                                    && "()Lnet/minecraft/world/item/ItemStack;".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 Display$ItemDisplay exposes marrow$getItemStack");
+                        check(methodInvokes(patched, "marrow$getItemStack", "()Lnet/minecraft/world/item/ItemStack;")
+                                .contains(Mc264Hooks.CLS_ITEM_DISPLAY + ".getItemStack"),
+                            "patched 26.4.1 Display$ItemDisplay.marrow$getItemStack calls getItemStack");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "ItemDisplayAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.ITEM_DISPLAY_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 Display$ItemDisplay implements ItemDisplayAccess");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 Display$ItemDisplay passes ClassFile.verify");
+                    } else if (Mc264Hooks.CLS_BLOCK_DISPLAY.equals(internal)) {
+                        ClassModel bdModel = ClassFile.of().parse(patched);
+                        check(bdModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.BLOCK_DISPLAY_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 Display$BlockDisplay implements BlockDisplayAccess");
+                        check(bdModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getBlockState".equals(mm.methodName().stringValue())
+                                    && "()Lnet/minecraft/world/level/block/state/BlockState;".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 Display$BlockDisplay exposes marrow$getBlockState");
+                        check(methodInvokes(patched, "marrow$getBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;")
+                                .contains(Mc264Hooks.CLS_BLOCK_DISPLAY + ".getBlockState"),
+                            "patched 26.4.1 Display$BlockDisplay.marrow$getBlockState calls getBlockState");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "BlockDisplayAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.BLOCK_DISPLAY_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 Display$BlockDisplay implements BlockDisplayAccess");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 Display$BlockDisplay passes ClassFile.verify");
                     } else if (Mc264Hooks.CLS_FENCE_GATE_BLOCK.equals(internal)) {
                         check(methodInvokes(patched, "neighborChanged",
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")

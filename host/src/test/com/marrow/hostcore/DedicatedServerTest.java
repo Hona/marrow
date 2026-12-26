@@ -307,6 +307,12 @@ public final class DedicatedServerTest {
         if (!serverTargets.contains(Mc264Hooks.CLS_ARMADILLO)) {
             throw new AssertionError("Mc264Hooks must target Armadillo on dedicated server");
         }
+        if (!serverTargets.contains(Mc264Hooks.CLS_ITEM_DISPLAY)) {
+            throw new AssertionError("Mc264Hooks must target Display$ItemDisplay on dedicated server");
+        }
+        if (!serverTargets.contains(Mc264Hooks.CLS_BLOCK_DISPLAY)) {
+            throw new AssertionError("Mc264Hooks must target Display$BlockDisplay on dedicated server");
+        }
         if (!serverTargets.contains(Mc264Hooks.CLS_SERVER_MAIN)
             || serverTargets.contains(Mc264Hooks.CLS_CLIENT_MAIN)) {
             throw new AssertionError("Mc264Hooks must target server.Main and skip client.main.Main on dedicated server");

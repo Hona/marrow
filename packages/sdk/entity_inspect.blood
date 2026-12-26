@@ -1204,6 +1204,8 @@ pub struct SimEntityInspectState {
     pub details: Map<u64, EntityDetails>
     /// Simulated `Entity.getEyeHeight()` overrides (in blocks) keyed by `EntityId.bits`.
     pub eye_heights: Map<u64, f32>
+    /// Simulated `Block.getId(BlockState)` values for `Display.BlockDisplay` and `FallingBlockEntity` keyed by `EntityId.bits`.
+    pub block_states: Map<u64, u32>
     /// Simulated `VillagerInfo` snapshots keyed by `EntityId.bits`.
     pub villager_info: Map<u64, VillagerInfo>
     /// Simulated `VillagerRestock` snapshots keyed by `EntityId.bits`.
@@ -1263,6 +1265,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         current_interact_event: .None,
         details: Map.new<u64, EntityDetails>(),
         eye_heights: Map.new<u64, f32>(),
+        block_states: Map.new<u64, u32>(),
         villager_info: Map.new<u64, VillagerInfo>(),
         villager_restock: Map.new<u64, VillagerRestock>(),
         drop_timers: Map.new<u64, EntityDropTimer>(),
@@ -1611,6 +1614,61 @@ pub fn sim_set_entity_eye_height(
             .Some(v) => { st.ei.eye_heights.insert(resolved.bits, v) },
             .None => { let _ = st.ei.eye_heights.remove(resolved.bits) },
         }
+    })
+}
+
+/// Wire byte length of an `OP_WR_ENTITY_BLOCK_STATE` request (`entity: u64` LE).
+pub const ENTITY_BLOCK_STATE_REQ_WIRE_BYTES: u64 = 8u64
+
+/// Wire byte length of a present `OP_WR_ENTITY_BLOCK_STATE` response (`present: u8`, `state_id: u32` LE).
+pub const ENTITY_BLOCK_STATE_RESP_WIRE_BYTES: u64 = 5u64
+
+/// Decodes a 5-byte `OP_WR_ENTITY_BLOCK_STATE` response (`present: u8`, `state_id: u32` LE).
+/// Preserves `.Some(0)` for `minecraft:air`. Returns `.None` when `raw.len() != 5` or `present != 1`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_block_state(raw: [u8]) -> Option<u32> {
+    if raw.len() != ENTITY_BLOCK_STATE_RESP_WIRE_BYTES || raw[0u64] != 1u8 {
+        return .None
+    }
+    .Some(wire.get_u32_le(raw, 1u64))
+}
+
+/// Reads the simulated `Block.getId(BlockState)` for `entity` from a locked `SimState`.
+/// Returns `.Some(0)` when explicitly set to air (`0`), and `.None` when null, unset, cleared, or despawned.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_block_state_locked(st: SimState, entity: ai.EntityId) -> Option<u32> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.ei.block_states.lookup(resolved.bits)
+}
+
+/// Sets the simulated block state ID returned by `WorldRead.entity_block_state` for `entity` on `s`.
+/// Passing `0` preserves `.Some(0)` (for `minecraft:air`); call `sim_clear_entity_block_state` to
+/// return `.None`. Cleared automatically on `WorldWrite.entity_despawn`.
+pub fn sim_set_entity_block_state(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    state_id: u32,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.block_states.insert(resolved.bits, state_id)
+    })
+}
+
+/// Clears any simulated block state ID for `entity` on `s` so `WorldRead.entity_block_state` returns `.None`.
+pub fn sim_clear_entity_block_state(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.ei.block_states.remove(resolved.bits)
     })
 }
 
