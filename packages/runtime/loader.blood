@@ -7981,6 +7981,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_ENTITY_SPAWN_EVENT {
         svc_wr_entity_spawn(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_ENTITY_SPAWN_SOURCE {
+        svc_wr_entity_spawn_source(bh, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PLAYER_MENU_INFO && op <= marrow.OP_WR_PLAYER_MENU_SLOTS {
         svc_wr_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_PLAYER_OPEN_MENU {

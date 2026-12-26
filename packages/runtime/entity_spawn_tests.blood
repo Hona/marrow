@@ -276,3 +276,233 @@ test "issue_961 OP_DATA_FLUID_TEXTURE and OP_DATA_FLUID_FLAGS across multi-clot,
         assert svc_dispatch_data(bh, marrow.OP_DATA_FLUID_FLAGS, freq, out_addr, 4u32) == abi_vtable.SVC_ERR_TOO_SMALL
     }
 }
+
+priv fn rt_es1054_src_is(got: Option<(i32, i32, i32)>, x: i32, y: i32, z: i32) -> bool {
+    if got is .Some(v) {
+        v.0 == x && v.1 == y && v.2 == z
+    } else {
+        false
+    }
+}
+
+test "issue_1054 entity_spawn_source MSE1 48B/60B decode, gates, domain isolation, and clear" {
+    provide { sys.SysC, RtC } {
+        let mb_addr: u64 = sys.SysC.msys_mem_alloc_zero(SERVER_EVENT_MAILBOX_BYTES)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(64u64)
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(16u64)
+        assert mb_addr != 0u64 && out_addr != 0u64 && in_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(mb_addr)
+            sys.SysC.msys_mem_free(out_addr)
+            sys.SysC.msys_mem_free(in_addr)
+        }
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.ring_routes.is_dual = true
+        b0.ctx_domain = 1u8
+        b0.is_server_hook = true
+        b0.server_event_mailbox_addr = mb_addr
+        b0.server_event_mailbox_len = SERVER_EVENT_MAILBOX_BYTES
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let prev_dom: u32 = RtC.mrt_mounted_domain_get()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        RtC.mrt_mounted_domain_set(1u32)
+        defer {
+            RtC.mrt_mounted_domain_set(prev_dom)
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let core_only: u64 = abi_vtable.SVC_BIT_CORE
+        let ro_caps: u64 = core_only | abi_vtable.SVC_BIT_WORLD_READ
+        let rw_caps: u64 = ro_caps | abi_vtable.SVC_BIT_WORLD_WRITE
+
+        let ev: marrow.EntitySpawnEvent = marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK,
+            reason: marrow.SPAWN_REASON_SPAWNER,
+            category: marrow.MOB_CAT_MONSTER,
+            flags: 0u8,
+            dim: 0i32,
+            player_id: 0u32,
+            pad: 0u32,
+            entity_type_hash: marrow.channel_hash("minecraft:zombie"),
+            x: 12.5f64,
+            y: 64.0f64,
+            z: -8.5f64,
+        }
+
+        // 1. 48-byte payload (non-spawner or spawner minecart) -> event .Some, source .None.
+        let mb: [u8; 76] = [0u8; 76]
+        wire.put_u32_le(mut mb, 0u64, MSE1_MAGIC)
+        wire.put_u32_le(mut mb, 4u64, MSE1_KIND_ENTITY_SPAWN)
+        wire.put_u32_le(mut mb, 8u64, 48u32)
+        assert marrow.encode_entity_spawn_event(ev, mut mb[16u64..64u64])
+        // Put non-zero trailing bytes past len=48 to verify they are ignored.
+        assert marrow.encode_entity_spawn_source((99i32, 88i32, 77i32), mut mb[64u64..76u64])
+        sys.SysC.msys_mem_write(mb_addr, mb)
+        let (d48_ev, d48_src) = rt_decode_entity_spawn_mailbox()
+        assert d48_ev == .Some(ev) && d48_src is .None
+        rt_set_bridge_entity_spawn_state(d48_ev, d48_src)
+        let rc_none: i32 = svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_WORLD_READ, ro_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32,
+            marrow.OP_WR_ENTITY_SPAWN_SOURCE, 0u64, 0u32, out_addr, 13u32, 0u64, bh, 0u64,
+        )
+        assert rc_none == 1i32
+        let rbuf: [u8; 13] = [0u8; 13]
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf[0u64..1u64])
+        assert rbuf[0u64] == 0u8
+
+        // 2. 60-byte payload (block spawner) -> event .Some, source .Some((-30000000, -64, 29999999)).
+        wire.put_u32_le(mut mb, 8u64, 60u32)
+        assert marrow.encode_entity_spawn_source((-30000000i32, -64i32, 29999999i32), mut mb[64u64..76u64])
+        sys.SysC.msys_mem_write(mb_addr, mb)
+        let (d60_ev, d60_src) = rt_decode_entity_spawn_mailbox()
+        assert d60_ev == .Some(ev)
+        assert rt_es1054_src_is(d60_src, -30000000i32, -64i32, 29999999i32)
+        rt_set_bridge_entity_spawn_state(d60_ev, d60_src)
+
+        // Missing .WorldRead capability is denied.
+        assert svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_WORLD_READ, core_only, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32,
+            marrow.OP_WR_ENTITY_SPAWN_SOURCE, 0u64, 0u32, out_addr, 13u32, 0u64, bh, 0u64,
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Bad arg and too-small output buffer.
+        assert svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_WORLD_READ, ro_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32,
+            marrow.OP_WR_ENTITY_SPAWN_SOURCE, in_addr, 1u32, out_addr, 13u32, 0u64, bh, 0u64,
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_WORLD_READ, ro_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32,
+            marrow.OP_WR_ENTITY_SPAWN_SOURCE, 0u64, 0u32, out_addr, 12u32, 0u64, bh, 0u64,
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Valid read via vtable and direct RuntimeWorldRead.
+        assert svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_WORLD_READ, ro_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32,
+            marrow.OP_WR_ENTITY_SPAWN_SOURCE, 0u64, 0u32, out_addr, 13u32, 0u64, bh, 0u64,
+        ) == 13i32
+        sys.SysC.msys_mem_copy(out_addr, mut rbuf)
+        assert rbuf[0u64] == 1u8
+        assert rt_es1054_src_is(marrow.decode_entity_spawn_source(rbuf[1u64..13u64]), -30000000i32, -64i32, 29999999i32)
+        let direct_ok: Option<(i32, i32, i32)> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_spawn_source()
+        }
+        assert rt_es1054_src_is(direct_ok, -30000000i32, -64i32, 29999999i32)
+
+        // Cancelling the spawn via WorldWrite preserves the spawner source for downstream mods.
+        assert svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_CORE, rw_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32,
+            marrow.OP_CORE_CANCEL_EVENT, 0u64, 0u32, 0u64, 0u32, 0u64, bh, 0u64,
+        ) == abi_vtable.SVC_ERR_OK
+        let after_cancel: Option<(i32, i32, i32)> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_spawn_source()
+        }
+        assert rt_es1054_src_is(after_cancel, -30000000i32, -64i32, 29999999i32)
+
+        // 3. Domain swap isolates server source from client domain and restores it on return.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_bridge_mount_domain(mut sl[0u64], 0u8)
+            assert sl[0u64].current_entity_spawn_source is .None
+            assert !sl[0u64].is_server_hook
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_wr_entity_spawn_source(bh, [], out_addr, 13u32) == abi_vtable.SVC_ERR_DENIED
+        let client_direct: Option<(i32, i32, i32)> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_spawn_source()
+        }
+        assert client_direct.is_none()
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_bridge_mount_domain(mut sl[0u64], 1u8)
+            assert sl[0u64].is_server_hook
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let restored: Option<(i32, i32, i32)> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_spawn_source()
+        }
+        assert rt_es1054_src_is(restored, -30000000i32, -64i32, 29999999i32)
+
+        // 4. Client hook flag with populated slot still denies and returns .None directly.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_wr_entity_spawn_source(bh, [], out_addr, 13u32) == abi_vtable.SVC_ERR_DENIED
+        let cli_pop: Option<(i32, i32, i32)> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_spawn_source()
+        }
+        assert cli_pop.is_none()
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // 5. Reject invalid MSE1 lengths, undersized mailbox cap, and malformed event prefix.
+        for bad_len in [47u32, 49u32, 59u32, 61u32, 64u32] {
+            wire.put_u32_le(mut mb, 8u64, bad_len)
+            sys.SysC.msys_mem_write(mb_addr, mb)
+            let (be, bs) = rt_decode_entity_spawn_mailbox()
+            assert be is .None && bs is .None
+        }
+        wire.put_u32_le(mut mb, 8u64, 60u32)
+        sys.SysC.msys_mem_write(mb_addr, mb)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].server_event_mailbox_len = 64u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let (se, ss) = rt_decode_entity_spawn_mailbox()
+        assert se.is_none() && ss.is_none()
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].server_event_mailbox_len = SERVER_EVENT_MAILBOX_BYTES
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        mb[16u64] = marrow.SPAWN_KIND_MAX + 1u8
+        sys.SysC.msys_mem_write(mb_addr, mb)
+        let (me, ms) = rt_decode_entity_spawn_mailbox()
+        assert me is .None && ms is .None
+
+        // 6. Setting .None event forces source to .None; clearing CFG_SERVER_EVENT_REGION clears parked too.
+        rt_set_bridge_entity_spawn_state(.None, .Some((1i32, 2i32, 3i32)))
+        let cleared: Option<(i32, i32, i32)> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_spawn_source()
+        }
+        assert cleared.is_none()
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].current_entity_spawn_source = .Some((4i32, 5i32, 6i32))
+            assert rtw_entity_spawn_source(sl[0u64]) is .None
+            sl[0u64].parked_ctx[0u64].current_entity_spawn_source = .Some((7i32, 8i32, 9i32))
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let core: RuntimeCore = RuntimeCore.new()
+        assert apply_config_inner(mut core, 0u64, CFG_SERVER_EVENT_REGION.clone(), "") == 0i32
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].current_entity_spawn_source is .None
+            assert sl[0u64].parked_ctx[0u64].current_entity_spawn_source is .None
+            // Headless sim fallback reads b.sim.spawn.current_source only when current_event is active.
+            sl[0u64].is_headless_sim = true
+            sl[0u64].sim.spawn.current_source = .Some((11i32, 22i32, 33i32))
+            assert rtw_entity_spawn_source(sl[0u64]) is .None
+            sl[0u64].sim.spawn.current_event = .Some(ev)
+            assert rt_es1054_src_is(rtw_entity_spawn_source(sl[0u64]), 11i32, 22i32, 33i32)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}

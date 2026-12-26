@@ -7891,6 +7891,14 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < 49u64 || resp[0u64] != 1u8 { return .None }
         decode_entity_spawn_event(resp[1u64..49u64])
     }
+    fn entity_spawn_source() -> Option<(i32, i32, i32)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 0] = []
+        let resp: [u8; 13] = [0u8; 13]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_SPAWN_SOURCE, req, mut resp) else { return .None }
+        if n < 13u64 || resp[0u64] != 1u8 { return .None }
+        decode_entity_spawn_source(resp[1u64..13u64])
+    }
     fn player_menu_info(player_id: u32, container_id: i32) -> Option<ServerMenuInfo> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let req: [u8; 8] = [0u8; 8]

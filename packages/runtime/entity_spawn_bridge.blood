@@ -1,13 +1,13 @@
 namespace runtime
 
 // Live + simulated runtime bridge and vtable dispatchers for:
-//   - `HOOK_ENTITY_SPAWN` (`MSE1` kind `4`, `WorldRead.entity_spawn_event`)
+//   - `HOOK_ENTITY_SPAWN` (`MSE1` kind `4`, `WorldRead.entity_spawn_event`, `WorldRead.entity_spawn_source`)
 //   - `WorldWrite.spawn_projectile` (`CMD_PLAYER_OP` sub-op `20`)
 //   - `WorldWrite.jigsaw_pool_add` (`CMD_PLAYER_OP` sub-op `21`)
 //   - `Data.entity_type_categories` (`HostQueryCodec.OP_ENTITY_TYPE_CATEGORIES = 27`)
 //   - `Data.fluid_tint` (mounted `MCNT` `TBL_FLUID` + vanilla water/lava)
 
-/// `MSE1` mailbox payload kind for `EntitySpawnEvent` (`48` bytes). Matches `ServerEventCodec.KIND_ENTITY_SPAWN`.
+/// `MSE1` mailbox payload kind for `EntitySpawnEvent` (`48` bytes, or `60` with spawner block source). Matches `ServerEventCodec.KIND_ENTITY_SPAWN`.
 pub const MSE1_KIND_ENTITY_SPAWN: u32 = 4u32
 
 /// Synchronous host-query opcode for `Data.entity_type_categories`. Matches `HostQueryCodec.OP_ENTITY_TYPE_CATEGORIES`.
@@ -22,6 +22,20 @@ pub fn rtw_entity_spawn_event(b: HostBridge) -> Option<marrow.EntitySpawnEvent> 
         return b.sim.spawn.current_event
     }
     .None
+}
+
+/// Returns the active spawner block `(x, y, z)` during `HOOK_ENTITY_SPAWN`, or `.None` otherwise.
+pub fn rtw_entity_spawn_source(b: HostBridge) -> Option<(i32, i32, i32)> {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.current_entity_spawn_event.is_none() {
+            return .None
+        }
+        return b.current_entity_spawn_source
+    }
+    if b.current_entity_spawn_event.is_some() {
+        return b.current_entity_spawn_source
+    }
+    marrow.sim_entity_spawn_source_locked(b.sim)
 }
 
 /// Returns `true` when `bh` currently has an active `HOOK_ENTITY_SPAWN` dispatch (used to gate
@@ -288,6 +302,32 @@ priv fn svc_wr_entity_spawn(
     let buf: [u8; 49] = [0u8; 49]
     if ev is .Some(e) {
         if marrow.encode_entity_spawn_event(e, mut buf[1u64..49u64]) {
+            buf[0u64] = 1u8
+            return svc_reply_bytes(out_ptr, out_cap, buf)
+        }
+    }
+    svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
+}
+
+priv fn svc_wr_entity_spawn_source(
+    bh: u64,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 13u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let src: Option<(i32, i32, i32)> = rtw_entity_spawn_source(b_sl[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let buf: [u8; 13] = [0u8; 13]
+    if src is .Some(pos) {
+        if marrow.encode_entity_spawn_source(pos, mut buf[1u64..13u64]) {
             buf[0u64] = 1u8
             return svc_reply_bytes(out_ptr, out_cap, buf)
         }

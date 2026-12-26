@@ -6,6 +6,10 @@ namespace marrow
 
 /// Exact wire byte size of one `EntitySpawnEvent` payload inside `MSE1` (`48` bytes).
 pub const ENTITY_SPAWN_EVENT_WIRE_BYTES: u64 = 48u64
+/// Exact wire byte size of the optional trailing spawner block position (`x, y, z: i32` LE, `12` bytes).
+pub const ENTITY_SPAWN_SOURCE_WIRE_BYTES: u64 = 12u64
+/// Exact `MSE1` payload byte size of `EntitySpawnEvent` plus trailing spawner block position (`60` bytes).
+pub const ENTITY_SPAWN_EVENT_WITH_SOURCE_WIRE_BYTES: u64 = 60u64
 
 /// `EntitySpawnEvent.kind`: standard mob/entity spawn check (`NaturalSpawner`, `BaseSpawner`, `SpawnUtil`, `Zombie`, `TrialSpawner`, `EntityType.spawn`).
 pub const SPAWN_KIND_CHECK: u8 = 0u8
@@ -243,6 +247,31 @@ pub fn decode_entity_spawn_event(src: [u8]) -> Option<EntitySpawnEvent> {
         y: y
         z: z
     })
+}
+
+/// Encodes a spawner block position `(x, y, z)` into the first `12` bytes of `dst` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_spawn_source(pos: (i32, i32, i32), mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_SPAWN_SOURCE_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, pos.0)
+    wire.put_i32_le(mut dst, 4u64, pos.1)
+    wire.put_i32_le(mut dst, 8u64, pos.2)
+    true
+}
+
+/// Decodes a 12-byte little-endian spawner block position `(x, y, z)`, returning `.None` when truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_spawn_source(src: [u8]) -> Option<(i32, i32, i32)> {
+    if src.len() < ENTITY_SPAWN_SOURCE_WIRE_BYTES {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+    ))
 }
 
 /// Returns the live `ai.EntityId` of the finalized mob for `SPAWN_KIND_FINALIZE`, or `ai.ENTITY_NULL` otherwise.
@@ -492,6 +521,8 @@ pub struct SimJigsawPoolAddition {
 pub struct SimSpawnState {
     /// Active simulated `HOOK_ENTITY_SPAWN` event.
     pub current_event: Option<EntitySpawnEvent>
+    /// Active simulated spawner block position `(x, y, z)` for `WorldRead.entity_spawn_source`.
+    pub current_source: Option<(i32, i32, i32)>
     /// Backing `SimState.entities` handle pinned when `sim_set_entity_spawn_event` installs a
     /// `SPAWN_KIND_FINALIZE` event, so slot reuse cannot redirect a stale finalizing handle.
     priv finalizing_entity: ai.EntityId
@@ -515,6 +546,7 @@ pub struct SimSpawnState {
 pub fn SimSpawnState.new() -> SimSpawnState {
     SimSpawnState {
         current_event: .None
+        current_source: .None
         finalizing_entity: ai.ENTITY_NULL
         entity_type_categories: .None
         fluid_tints: Map.new<u64, u32>()
@@ -526,7 +558,8 @@ pub fn SimSpawnState.new() -> SimSpawnState {
     }
 }
 
-/// Sets or clears the active simulated `HOOK_ENTITY_SPAWN` event on `s`.
+/// Sets or clears the active simulated `HOOK_ENTITY_SPAWN` event on `s`, and clears any
+/// previously set `sim_set_entity_spawn_source` position so it cannot leak to the next event.
 ///
 /// While a `SPAWN_KIND_FINALIZE` event with a non-zero `player_id` is active, `SimHost` resolves
 /// `spawn_event_entity_id(ev)` (generation `1`) to the live non-player entity in
@@ -543,8 +576,27 @@ pub fn sim_set_entity_spawn_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, 
             .None => ai.ENTITY_NULL,
         }
         st.spawn.current_event = ev
+        st.spawn.current_source = .None
         st.spawn.finalizing_entity = pinned
     })
+}
+
+/// Sets or clears the simulated spawner block position returned by `WorldRead.entity_spawn_source`
+/// while a `HOOK_ENTITY_SPAWN` event is active on `s`. Call after `sim_set_entity_spawn_event`.
+pub fn sim_set_entity_spawn_source(s: std.sync.Shared<std.sync.Mutex<SimState>>, src: Option<(i32, i32, i32)>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.spawn.current_source = src
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.entity_spawn_source`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_spawn_source_locked(st: SimState) -> Option<(i32, i32, i32)> {
+    if st.spawn.current_event.is_some() {
+        st.spawn.current_source
+    } else {
+        .None
+    }
 }
 
 /// Sets the simulated `Data.entity_type_categories` packed-byte table on `s`.
