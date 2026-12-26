@@ -531,6 +531,7 @@ public final class HostCallCodec {
     public static final int CONTAINER_FLAG_CAN_OPEN = 1 << 2;
     public static final int CONTAINER_FLAG_IS_DOUBLE = 1 << 3;
     public static final int CONTAINER_FLAG_IS_SIDED = 1 << 4;
+    public static final int CONTAINER_FLAG_IN_USE = 1 << 5;
     public static final int STORAGE_SLOT_ANY = 0xFFFF;
 
     // --- BlockEntityInfo kinds & flags ---

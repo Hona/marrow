@@ -152,14 +152,44 @@ priv shareable extern service PbeBeSyncMockSym {
     fn entry() -> std.ffi.CFn<u64>
 }
 
-/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `HC_BLOCK_ENTITIES`.
-/// - `dim == 0`: 2 entries in `(-1, -2)` (paginated by `offset`/`max_out`).
-/// - `dim == 1`: 70 entries in `(0, 0)` (exercises the `> 64` heap batch path).
-/// - `dim == 77`: truncated reply claiming `count = 5` in 4 bytes (must fail closed).
-/// - `dim == 78`: negative error `-1` (must fail closed).
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `HC_BLOCK_ENTITIES` and `HC_CONTAINER_INFO`.
+/// - `HC_CONTAINER_INFO`: `x == 1` returns 54-slot double chest with `CONTAINER_FLAG_IN_USE`;
+///   `x == 2` returns 27-slot idle chest; any other `x` returns absent (`0`).
+/// - `HC_BLOCK_ENTITIES`:
+///   - `dim == 0`: 2 entries in `(-1, -2)` (paginated by `offset`/`max_out`).
+///   - `dim == 1`: 70 entries in `(0, 0)` (exercises the `> 64` heap batch path).
+///   - `dim == 77`: truncated reply claiming `count = 5` in 4 bytes (must fail closed).
+///   - `dim == 78`: negative error `-1` (must fail closed).
 @c_fn("mrt_pbe_be_sync_mock")
 priv fn mrt_pbe_be_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
     provide { sys.SysC } {
+        if op == HC_CONTAINER_INFO.to_i32() {
+            if in_addr == 0u64 || in_len != 20i32 || out_addr == 0u64 || out_cap < 16i32 {
+                return -2i32
+            }
+            let creq: [u8; 20] = [0u8; 20]
+            sys.SysC.msys_mem_copy(in_addr, mut creq)
+            let x: i32 = wire.get_i32_le(creq, 4u64)
+            let cresp: [u8; 16] = [0u8; 16]
+            if x == 1i32 {
+                cresp[0u64] = 1u8
+                wire.put_u32_le(mut cresp, 4u64, 54u32)
+                wire.put_u32_le(mut cresp, 8u64, marrow.CONTAINER_FLAG_CAN_OPEN | marrow.CONTAINER_FLAG_IS_DOUBLE | marrow.CONTAINER_FLAG_IN_USE)
+                wire.put_u32_le(mut cresp, 12u64, 0u32)
+                sys.SysC.msys_mem_write(out_addr, cresp)
+                return 16i32
+            }
+            if x == 2i32 {
+                cresp[0u64] = 1u8
+                wire.put_u32_le(mut cresp, 4u64, 27u32)
+                wire.put_u32_le(mut cresp, 8u64, marrow.CONTAINER_FLAG_CAN_OPEN)
+                wire.put_u32_le(mut cresp, 12u64, 0u32)
+                sys.SysC.msys_mem_write(out_addr, cresp)
+                return 16i32
+            }
+            sys.SysC.msys_mem_write(out_addr, cresp[0u64..1u64])
+            return 1i32
+        }
         if op != HC_BLOCK_ENTITIES.to_i32() || in_addr == 0u64 || in_len != 20i32 || out_addr == 0u64 || out_cap < 4i32 {
             return -2i32
         }
@@ -367,6 +397,116 @@ test "issue_860_vtable_and_live_sync_block_entities" {
             assert rtw_block_entities(b_sl[0u64], 0i32, -1i32, -2i32, 0u32, mut got) == 2u32
             assert rt_sim_sink_stats().suppressed == 0u64
             rt_sim_sink_leave(mut b_sl[0u64])
+        }
+    }
+}
+
+test "issue_1030_vtable_and_live_sync_container_info_in_use" {
+    assert rt_host_sync_op_is_read_only(HC_CONTAINER_INFO)
+    assert !rt_host_sync_op_is_mutating(HC_CONTAINER_INFO)
+    provide { sys.SysC, RtC, PbeBeSyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.sim.port_be.containers.push(marrow.SimContainerEntry {
+            dim: 0i32, x: 5i32, y: 64i32, z: 0i32,
+            flags: marrow.CONTAINER_FLAG_CAN_OPEN | marrow.CONTAINER_FLAG_IS_DOUBLE,
+            loot_table: "",
+            canon_x: 5i32, canon_y: 64i32, canon_z: 0i32,
+            generation: 1u64,
+            slots: Vec.new<marrow.SimContainerSlot>(),
+        })
+        b0.sim.port_be.containers.push(marrow.SimContainerEntry {
+            dim: 0i32, x: 6i32, y: 64i32, z: 0i32,
+            flags: marrow.CONTAINER_FLAG_CAN_OPEN | marrow.CONTAINER_FLAG_IS_DOUBLE | marrow.CONTAINER_FLAG_IN_USE,
+            loot_table: "",
+            canon_x: 5i32, canon_y: 64i32, canon_z: 0i32,
+            generation: 1u64,
+            slots: Vec.new<marrow.SimContainerSlot>(),
+        })
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 25u32
+        let slot_nocap: u32 = 26u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        let req20: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req20, 4u64, 1i32)
+        wire.put_i32_le(mut req20, 8u64, 64i32)
+        let out15: [u8; 15] = [0u8; 15]
+        let out32: [u8; 32] = [0u8; 32]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_CONTAINER_INFO, req20, mut out32) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CONTAINER_INFO, [0u8; 16], mut out32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CONTAINER_INFO, req20, mut out15) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+
+        // Non-live bridge delegates to b.sim and propagates double-chest CONTAINER_FLAG_IN_USE.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let lt: [u8; 16] = [0u8; 16]
+                let ci: marrow.ContainerInfo = marrow.WorldRead.container_info(0i32, 5i32, 64i32, 0i32, 0u32, mut lt) ?? marrow.container_info_empty()
+                assert (ci.flags & marrow.CONTAINER_FLAG_IN_USE) != 0u32
+            }
+        }
+
+        // Live-world server hook preserves CONTAINER_FLAG_IN_USE on both <=240 stack and >240 heap paths.
+        let mock_fn: u64 = std.ffi.CFn.raw(PbeBeSyncMockSym.entry())
+        assert mock_fn != 0u64
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+        let exp_busy: u32 = marrow.CONTAINER_FLAG_CAN_OPEN | marrow.CONTAINER_FLAG_IS_DOUBLE | marrow.CONTAINER_FLAG_IN_USE
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let small: [u8; 32] = [0u8; 32]
+                let busy_s: marrow.ContainerInfo = marrow.WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut small) ?? marrow.container_info_empty()
+                assert busy_s.slot_count == 54u32 && busy_s.flags == exp_busy
+
+                let big: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+                let busy_b: marrow.ContainerInfo = marrow.WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut big.view_of_mut()) ?? marrow.container_info_empty()
+                assert busy_b.slot_count == 54u32 && busy_b.flags == exp_busy
+
+                let idle: marrow.ContainerInfo = marrow.WorldRead.container_info(0i32, 2i32, 64i32, 0i32, 0u32, mut small) ?? marrow.container_info_empty()
+                assert idle.slot_count == 27u32 && idle.flags == marrow.CONTAINER_FLAG_CAN_OPEN
+                assert marrow.WorldRead.container_info(0i32, 5i32, 64i32, 0i32, 0u32, mut small) is .None
+            }
+        }
+
+        // Live-world client hook fails closed (SVC_ERR_DENIED on raw vtable, .None via layer and helper).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            let small: [u8; 16] = [0u8; 16]
+            assert rtw_container_info(b_sl[0u64], 0i32, 1i32, 64i32, 0i32, 0u32, mut small) is .None
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CONTAINER_INFO, req20, mut out32) == abi_vtable.SVC_ERR_DENIED
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let small: [u8; 16] = [0u8; 16]
+                assert marrow.WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut small) is .None
+            }
         }
     }
 }

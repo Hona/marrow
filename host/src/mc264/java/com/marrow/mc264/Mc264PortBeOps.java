@@ -7,6 +7,7 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.Xxh64;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
@@ -19,10 +20,13 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.WorldlyContainerHolder;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -89,6 +93,9 @@ final class Mc264PortBeOps {
     }
 
     static ServerLevel serverLevelOnThread(Mc264Adapter ad, int dim) {
+        if (ad == null) {
+            return null;
+        }
         MinecraftServer srv = ad.server();
         if (srv == null || !srv.isSameThread()) {
             return null;
@@ -236,6 +243,9 @@ final class Mc264PortBeOps {
         int z = HostCallCodec.getLe32(in, 12);
         int playerId = HostCallCodec.getLe32(in, 16);
         ServerLevel sl = serverLevelOnThread(ad, dim);
+        if (sl == null) {
+            return 1;
+        }
         ResolvedContainer rc = resolveVanillaContainer(sl, new BlockPos(x, y, z));
         if (rc == null) {
             return 1;
@@ -262,6 +272,11 @@ final class Mc264PortBeOps {
         if (canOpen) flags |= HostCallCodec.CONTAINER_FLAG_CAN_OPEN;
         if (rc.isDouble) flags |= HostCallCodec.CONTAINER_FLAG_IS_DOUBLE;
         if (rc.isSided) flags |= HostCallCodec.CONTAINER_FLAG_IS_SIDED;
+        Container primaryContainer = rc.primaryBe instanceof Container c ? c : null;
+        Container partnerContainer = rc.partnerBe instanceof Container c ? c : null;
+        if (isContainerInUse(sl, rc.container, primaryContainer, partnerContainer)) {
+            flags |= HostCallCodec.CONTAINER_FLAG_IN_USE;
+        }
 
         int slotCount = Math.max(0, rc.container.getContainerSize());
         byte[] lootBytes = rc.hasLootTable()
@@ -279,6 +294,101 @@ final class Mc264PortBeOps {
             System.arraycopy(lootBytes, 0, out, 16, copyLen);
         }
         return 16 + copyLen;
+    }
+
+    /**
+     * Returns {@code true} when any live, connected, non-removed {@link ServerPlayer} in {@code sl}
+     * has a non-inventory menu open whose slots reference {@code target}, {@code primary}, or
+     * {@code partner} (including either half of a {@link CompoundContainer} double chest).
+     * Strictly read-only and allocation-free; never calls {@code getItem} or {@code unpackLootTable}.
+     */
+    static boolean isContainerInUse(
+        ServerLevel sl,
+        Container target,
+        Container primary,
+        Container partner
+    ) {
+        if (sl == null) {
+            return false;
+        }
+        return isContainerInUse(sl.players(), target, primary, partner);
+    }
+
+    static boolean isContainerInUse(
+        List<? extends ServerPlayer> players,
+        Container target,
+        Container primary,
+        Container partner
+    ) {
+        if (players == null || players.isEmpty()
+            || (target == null && primary == null && partner == null)) {
+            return false;
+        }
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer player = players.get(i);
+            if (player == null || player.isRemoved() || player.hasDisconnected() || !player.isAlive()) {
+                continue;
+            }
+            AbstractContainerMenu menu = player.containerMenu;
+            if (menu == null || menu == player.inventoryMenu) {
+                continue;
+            }
+            if (menuUsesContainer(menu, target, primary, partner)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean menuUsesContainer(
+        AbstractContainerMenu menu,
+        Container target,
+        Container primary,
+        Container partner
+    ) {
+        if (menu == null || menu.slots == null
+            || (target == null && primary == null && partner == null)) {
+            return false;
+        }
+        List<Slot> slots = menu.slots;
+        Container lastSeen = null;
+        for (int i = 0, n = slots.size(); i < n; i++) {
+            Slot slot = slots.get(i);
+            if (slot == null) {
+                continue;
+            }
+            Container sc = slot.container;
+            if (sc == null || sc == lastSeen) {
+                continue;
+            }
+            lastSeen = sc;
+            if (containerMatches(sc, target, primary, partner)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean containerMatches(
+        Container slotContainer,
+        Container target,
+        Container primary,
+        Container partner
+    ) {
+        if (slotContainer == null) {
+            return false;
+        }
+        if (slotContainer == target || slotContainer == primary || slotContainer == partner) {
+            return true;
+        }
+        if (slotContainer instanceof CompoundContainer slotCompound) {
+            if ((target != null && slotCompound.contains(target))
+                || (primary != null && slotCompound.contains(primary))
+                || (partner != null && slotCompound.contains(partner))) {
+                return true;
+            }
+        }
+        return target instanceof CompoundContainer targetCompound && targetCompound.contains(slotContainer);
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)

@@ -334,9 +334,11 @@ public final class Mc264WorldOpsTest {
         testSyncSpawnEntityNbtPure();
         testItemCraftedPure();
         testChunkBlockEntitiesPure();
+        testContainerInUsePure();
         testChunkTicketsPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
+            ContainerInUseBootstrapChecks.run();
             ChunkTicketBootstrapChecks.run();
         }
 
@@ -809,6 +811,301 @@ public final class Mc264WorldOpsTest {
         checkEq(4, Mc264PortBeOps.encodeBlockEntitiesFromMaps(
             -1, -2, allPos, bes, states::get, 3L, 16, out, out.length), "boot BE offset past live count");
         checkEq(0, com.marrow.hostcore.HostCallCodec.getLe32(out, 0), "boot BE offset past live count == 0");
+    }
+
+    private static net.minecraft.world.Container stubContainer(String label) {
+        return (net.minecraft.world.Container) java.lang.reflect.Proxy.newProxyInstance(
+            Mc264WorldOpsTest.class.getClassLoader(),
+            new Class<?>[] { net.minecraft.world.Container.class },
+            (proxy, method, args) -> switch (method.getName()) {
+                case "equals" -> proxy == args[0];
+                case "hashCode" -> System.identityHashCode(proxy);
+                case "toString" -> label;
+                default -> throw new AssertionError("Unexpected Container call during in-use check: " + method.getName());
+            }
+        );
+    }
+
+    private static void testContainerInUsePure() {
+        int prior = com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_HAS_LOOT_TABLE
+            | com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_LOCKED
+            | com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_CAN_OPEN
+            | com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_IS_DOUBLE
+            | com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_IS_SIDED;
+        checkEq(0x1F, prior, "prior CONTAINER_FLAG_* mask == 0x1F");
+        checkEq(1 << 5, com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_IN_USE, "CONTAINER_FLAG_IN_USE == 1 << 5");
+        checkEq(0, prior & com.marrow.hostcore.HostCallCodec.CONTAINER_FLAG_IN_USE, "CONTAINER_FLAG_IN_USE disjoint");
+
+        // HC_CONTAINER_INFO fails closed on bad arg, small out buffer, and null adapter (no server thread).
+        int op = com.marrow.hostcore.HostCallCodec.HC_CONTAINER_INFO;
+        byte[] req = new byte[20];
+        byte[] out = new byte[32];
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 19, out, out.length), "CI short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 20, out, 15), "CI outCap < 16");
+        out[0] = 1;
+        checkEq(1, Mc264PortBeOps.handleHostCall(null, op, req, 20, out, out.length), "CI null adapter len");
+        checkEq(0, out[0], "CI null adapter absent");
+
+        // Pure identity and CompoundContainer matching without invoking getItem/getContainerSize.
+        net.minecraft.world.Container a = stubContainer("A");
+        net.minecraft.world.Container b = stubContainer("B");
+        net.minecraft.world.Container c = stubContainer("C");
+        net.minecraft.world.CompoundContainer openAb = new net.minecraft.world.CompoundContainer(a, b);
+        net.minecraft.world.CompoundContainer queryAb = new net.minecraft.world.CompoundContainer(a, b);
+        net.minecraft.world.CompoundContainer openBc = new net.minecraft.world.CompoundContainer(b, c);
+
+        check(!Mc264PortBeOps.containerMatches(null, a, a, null), "null slotContainer");
+        check(!Mc264PortBeOps.containerMatches(a, null, null, null), "all-null targets");
+        check(Mc264PortBeOps.containerMatches(a, a, a, null), "single exact match");
+        check(!Mc264PortBeOps.containerMatches(c, a, a, null), "single mismatch");
+        // Distinct CompoundContainer instances for the same double chest (ChestBlock.getContainer allocates fresh).
+        check(Mc264PortBeOps.containerMatches(openAb, queryAb, a, b), "double open matches query on half A");
+        check(Mc264PortBeOps.containerMatches(openAb, queryAb, b, a), "double open matches query on half B");
+        check(Mc264PortBeOps.containerMatches(openAb, a, a, null), "double open matches unloaded-partner half A");
+        check(Mc264PortBeOps.containerMatches(openAb, b, b, null), "double open matches unloaded-partner half B");
+        check(!Mc264PortBeOps.containerMatches(openAb, c, c, null), "double open ignores unrelated chest C");
+        // Single-half menu still open after pairing into a double chest.
+        check(Mc264PortBeOps.containerMatches(a, queryAb, a, b), "single A open matches double query on A");
+        check(Mc264PortBeOps.containerMatches(a, queryAb, b, a), "single A open matches double query on B");
+        check(Mc264PortBeOps.containerMatches(b, queryAb, null, null), "target CompoundContainer contains slot B");
+        check(!Mc264PortBeOps.containerMatches(c, queryAb, null, null), "target CompoundContainer excludes C");
+        // Overlapping CompoundContainer sharing partner half B.
+        check(Mc264PortBeOps.containerMatches(openBc, queryAb, a, b), "overlapping CompoundContainer matches partner B");
+
+        // Null/empty level, player list, and menu guards.
+        check(!Mc264PortBeOps.isContainerInUse((net.minecraft.server.level.ServerLevel) null, a, a, null), "null ServerLevel");
+        check(!Mc264PortBeOps.isContainerInUse((List<net.minecraft.server.level.ServerPlayer>) null, a, a, null), "null players");
+        check(!Mc264PortBeOps.isContainerInUse(List.of(), a, a, null), "empty players");
+        check(!Mc264PortBeOps.menuUsesContainer(null, a, a, null), "null menu");
+    }
+
+    private static final class ContainerInUseBootstrapChecks {
+        private ContainerInUseBootstrapChecks() {}
+
+        private static Object getUnsafe() throws Exception {
+            java.lang.reflect.Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            return uf.get(null);
+        }
+
+        private static <T> T alloc(Object unsafe, Class<T> cls) throws Exception {
+            java.lang.reflect.Method m = unsafe.getClass().getMethod("allocateInstance", Class.class);
+            return cls.cast(m.invoke(unsafe, cls));
+        }
+
+        private static void setField(Object target, Class<?> owner, String name, Object val) throws Exception {
+            java.lang.reflect.Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, val);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static net.minecraft.network.syncher.EntityDataAccessor<Float> healthAccessor() throws Exception {
+            java.lang.reflect.Field f = net.minecraft.world.entity.LivingEntity.class.getDeclaredField("DATA_HEALTH_ID");
+            f.setAccessible(true);
+            return (net.minecraft.network.syncher.EntityDataAccessor<Float>) f.get(null);
+        }
+
+        private static net.minecraft.server.level.ServerPlayer newTestPlayer(
+            Object unsafe,
+            net.minecraft.server.level.ServerLevel level,
+            int id,
+            net.minecraft.network.syncher.EntityDataAccessor<Float> healthKey
+        ) throws Exception {
+            net.minecraft.server.level.ServerPlayer sp = alloc(unsafe, net.minecraft.server.level.ServerPlayer.class);
+            setField(sp, net.minecraft.world.entity.Entity.class, "id", id);
+            setField(sp, net.minecraft.world.entity.Entity.class, "type", net.minecraft.world.entity.EntityTypes.PLAYER);
+            setField(sp, net.minecraft.world.entity.Entity.class, "level", level);
+            setField(sp, net.minecraft.world.entity.Entity.class, "blockPosition", new net.minecraft.core.BlockPos(0, 64, 0));
+            net.minecraft.network.syncher.SynchedEntityData.Builder sb =
+                new net.minecraft.network.syncher.SynchedEntityData.Builder(sp);
+            sb.define(healthKey, 20.0f);
+            java.lang.reflect.Field itemsField =
+                net.minecraft.network.syncher.SynchedEntityData.Builder.class.getDeclaredField("itemsById");
+            itemsField.setAccessible(true);
+            Object itemsById = itemsField.get(sb);
+            java.lang.reflect.Constructor<net.minecraft.network.syncher.SynchedEntityData> ctor =
+                net.minecraft.network.syncher.SynchedEntityData.class.getDeclaredConstructor(
+                    net.minecraft.network.syncher.SyncedDataHolder.class, itemsById.getClass());
+            ctor.setAccessible(true);
+            net.minecraft.network.syncher.SynchedEntityData data = ctor.newInstance(sp, itemsById);
+            setField(sp, net.minecraft.world.entity.Entity.class, "entityData", data);
+            net.minecraft.world.entity.EntityEquipment eq = new net.minecraft.world.entity.player.PlayerEquipment(sp);
+            net.minecraft.world.entity.player.Inventory inv = new net.minecraft.world.entity.player.Inventory(sp, eq);
+            setField(sp, net.minecraft.world.entity.LivingEntity.class, "equipment", eq);
+            setField(sp, net.minecraft.world.entity.LivingEntity.class, "useItem", net.minecraft.world.item.ItemStack.EMPTY);
+            setField(sp, net.minecraft.world.entity.player.Player.class, "inventory", inv);
+            setField(sp, net.minecraft.world.entity.player.Player.class, "abilities", new net.minecraft.world.entity.player.Abilities());
+            net.minecraft.world.inventory.InventoryMenu invMenu =
+                new net.minecraft.world.inventory.InventoryMenu(inv, false, sp);
+            setField(sp, net.minecraft.world.entity.player.Player.class, "inventoryMenu", invMenu);
+            sp.containerMenu = invMenu;
+            net.minecraft.server.level.ServerPlayerGameMode gm = new net.minecraft.server.level.ServerPlayerGameMode(sp);
+            setField(sp, net.minecraft.server.level.ServerPlayer.class, "gameMode", gm);
+            return sp;
+        }
+
+        private static net.minecraft.world.inventory.AbstractContainerMenu slotMenu(
+            net.minecraft.world.entity.player.Inventory inv,
+            net.minecraft.world.Container container,
+            net.minecraft.world.inventory.Slot.Section section
+        ) {
+            return new net.minecraft.world.inventory.AbstractContainerMenu(null, 99) {
+                {
+                    addSlot(new net.minecraft.world.inventory.Slot(container, 0, 0, 0, section));
+                    addSlot(new net.minecraft.world.inventory.Slot(
+                        inv, 0, 0, 18, net.minecraft.world.inventory.Slot.Section.INVENTORY));
+                }
+
+                @Override
+                public net.minecraft.world.item.ItemStack quickMoveStack(
+                    net.minecraft.world.entity.player.Player player, int index) {
+                    return net.minecraft.world.item.ItemStack.EMPTY;
+                }
+
+                @Override
+                public boolean stillValid(net.minecraft.world.entity.player.Player player) {
+                    return true;
+                }
+            };
+        }
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] ContainerInUseBootstrapChecks failed", e);
+            }
+        }
+
+        private static void runChecked() throws Exception {
+            Object unsafe = getUnsafe();
+            net.minecraft.network.syncher.EntityDataAccessor<Float> healthKey = healthAccessor();
+
+            net.minecraft.server.level.ServerLevel overworld = alloc(unsafe, net.minecraft.server.level.ServerLevel.class);
+            List<net.minecraft.server.level.ServerPlayer> owPlayers = new ArrayList<>();
+            setField(overworld, net.minecraft.server.level.ServerLevel.class, "players", owPlayers);
+
+            net.minecraft.server.level.ServerLevel nether = alloc(unsafe, net.minecraft.server.level.ServerLevel.class);
+            List<net.minecraft.server.level.ServerPlayer> netherPlayers = new ArrayList<>();
+            setField(nether, net.minecraft.server.level.ServerLevel.class, "players", netherPlayers);
+
+            net.minecraft.server.level.ServerPlayer p1 = newTestPlayer(unsafe, overworld, 101, healthKey);
+            net.minecraft.server.level.ServerPlayer p2 = newTestPlayer(unsafe, overworld, 102, healthKey);
+            owPlayers.add(null);
+            owPlayers.add(p1);
+            owPlayers.add(p2);
+
+            net.minecraft.core.BlockPos posA = new net.minecraft.core.BlockPos(0, 64, 0);
+            net.minecraft.core.BlockPos posB = new net.minecraft.core.BlockPos(1, 64, 0);
+            net.minecraft.core.BlockPos posC = new net.minecraft.core.BlockPos(2, 64, 0);
+            net.minecraft.world.level.block.entity.ChestBlockEntity chestA =
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(posA, Blocks.CHEST.defaultBlockState());
+            net.minecraft.world.level.block.entity.ChestBlockEntity chestB =
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(posB, Blocks.CHEST.defaultBlockState());
+            net.minecraft.world.level.block.entity.ChestBlockEntity chestC =
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(posC, Blocks.CHEST.defaultBlockState());
+            net.minecraft.world.level.block.entity.BarrelBlockEntity barrel =
+                new net.minecraft.world.level.block.entity.BarrelBlockEntity(posC, Blocks.BARREL.defaultBlockState());
+            net.minecraft.world.level.block.entity.HopperBlockEntity hopper =
+                new net.minecraft.world.level.block.entity.HopperBlockEntity(posC, Blocks.HOPPER.defaultBlockState());
+            net.minecraft.world.level.block.entity.DispenserBlockEntity dispenser =
+                new net.minecraft.world.level.block.entity.DispenserBlockEntity(posC, Blocks.DISPENSER.defaultBlockState());
+            net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity shulker =
+                new net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity(null, posC, Blocks.SHULKER_BOX.defaultBlockState());
+            net.minecraft.world.level.block.entity.FurnaceBlockEntity furnace =
+                new net.minecraft.world.level.block.entity.FurnaceBlockEntity(posC, Blocks.FURNACE.defaultBlockState());
+            net.minecraft.world.level.block.entity.BrewingStandBlockEntity brewing =
+                new net.minecraft.world.level.block.entity.BrewingStandBlockEntity(posC, Blocks.BREWING_STAND.defaultBlockState());
+            net.minecraft.world.level.block.entity.CrafterBlockEntity crafter =
+                new net.minecraft.world.level.block.entity.CrafterBlockEntity(posC, Blocks.CRAFTER.defaultBlockState());
+
+            // Construct real vanilla menus while gameMode is SPECTATOR so startOpen skips level sound/tick calls
+            // on these detached BlockEntities, then switch back to SURVIVAL before checking isContainerInUse.
+            setField(p1.gameMode, net.minecraft.server.level.ServerPlayerGameMode.class,
+                "gameModeForPlayer", net.minecraft.world.level.GameType.SPECTATOR);
+            net.minecraft.world.inventory.AbstractContainerMenu singleChestMenu =
+                net.minecraft.world.inventory.ChestMenu.threeRows(1, p1.getInventory(), chestA);
+            net.minecraft.world.inventory.AbstractContainerMenu doubleChestMenu =
+                net.minecraft.world.inventory.ChestMenu.sixRows(
+                    2, p1.getInventory(), new net.minecraft.world.CompoundContainer(chestA, chestB));
+            net.minecraft.world.inventory.AbstractContainerMenu barrelMenu =
+                net.minecraft.world.inventory.ChestMenu.threeRows(3, p1.getInventory(), barrel);
+            net.minecraft.world.inventory.AbstractContainerMenu hopperMenu =
+                new net.minecraft.world.inventory.HopperMenu(4, p1.getInventory(), hopper);
+            net.minecraft.world.inventory.AbstractContainerMenu dispenserMenu =
+                new net.minecraft.world.inventory.DispenserMenu(5, p1.getInventory(), dispenser);
+            net.minecraft.world.inventory.AbstractContainerMenu shulkerMenu =
+                new net.minecraft.world.inventory.ShulkerBoxMenu(6, p1.getInventory(), shulker);
+            net.minecraft.world.inventory.AbstractContainerMenu furnaceMenu =
+                slotMenu(p1.getInventory(), furnace, net.minecraft.world.inventory.Slot.Section.INPUT);
+            net.minecraft.world.inventory.AbstractContainerMenu brewingMenu =
+                slotMenu(p1.getInventory(), brewing, net.minecraft.world.inventory.Slot.Section.CONTAINER);
+            net.minecraft.world.inventory.AbstractContainerMenu crafterMenu =
+                slotMenu(p1.getInventory(), crafter, net.minecraft.world.inventory.Slot.Section.INPUT);
+            setField(p1.gameMode, net.minecraft.server.level.ServerPlayerGameMode.class,
+                "gameModeForPlayer", net.minecraft.world.level.GameType.SURVIVAL);
+
+            // Only inventoryMenu or null containerMenu open -> not in use.
+            check(!Mc264PortBeOps.isContainerInUse(overworld, chestA, chestA, null), "inventoryMenu not in use");
+            p1.containerMenu = null;
+            check(!Mc264PortBeOps.isContainerInUse(overworld, chestA, chestA, null), "null containerMenu not in use");
+
+            // Single chest open -> matches chestA, not chestC, and not another dimension.
+            p1.containerMenu = singleChestMenu;
+            check(Mc264PortBeOps.isContainerInUse(overworld, chestA, chestA, null), "single chest in use");
+            check(!Mc264PortBeOps.isContainerInUse(overworld, chestC, chestC, null), "other chest not in use");
+            check(!Mc264PortBeOps.isContainerInUse(nether, chestA, chestA, null), "other dim not in use");
+
+            // Single-half menu open while querying newly paired double chest (either half).
+            net.minecraft.world.CompoundContainer freshAb = new net.minecraft.world.CompoundContainer(chestA, chestB);
+            check(Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "single A marks double A");
+            check(Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestB, chestA), "single A marks double B");
+
+            // Double chest menu open -> marks both halves with a freshly allocated CompoundContainer.
+            p1.containerMenu = doubleChestMenu;
+            check(Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "double marks half A");
+            check(Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestB, chestA), "double marks half B");
+            check(Mc264PortBeOps.isContainerInUse(overworld, chestB, chestB, null), "double marks single fallback B");
+            check(!Mc264PortBeOps.isContainerInUse(overworld, chestC, chestC, null), "double ignores chest C");
+
+            // Disconnected, removed, and dead players are skipped; a second live player still marks it in use.
+            setField(p1, net.minecraft.server.level.ServerPlayer.class, "disconnected", true);
+            check(!Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "disconnected skipped");
+            p2.containerMenu = doubleChestMenu;
+            check(Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "second live player matches");
+            p2.containerMenu = p2.inventoryMenu;
+            setField(p1, net.minecraft.server.level.ServerPlayer.class, "disconnected", false);
+
+            setField(p1, net.minecraft.world.entity.Entity.class, "removalReason",
+                net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
+            check(!Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "removed skipped");
+            setField(p1, net.minecraft.world.entity.Entity.class, "removalReason", null);
+
+            p1.getEntityData().set(healthKey, 0.0f);
+            check(!p1.isAlive(), "test player is dead at 0 HP");
+            check(!Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "dead skipped");
+            p1.getEntityData().set(healthKey, 20.0f);
+            check(Mc264PortBeOps.isContainerInUse(overworld, freshAb, chestA, chestB), "alive again matches");
+
+            // Other vanilla container types (including WorldlyContainer and containers without opener counts).
+            net.minecraft.world.Container[] containers = { barrel, hopper, dispenser, shulker, furnace, brewing, crafter };
+            net.minecraft.world.inventory.AbstractContainerMenu[] menus = {
+                barrelMenu, hopperMenu, dispenserMenu, shulkerMenu, furnaceMenu, brewingMenu, crafterMenu
+            };
+            String[] names = { "barrel", "hopper", "dispenser", "shulker", "furnace", "brewing", "crafter" };
+            for (int i = 0; i < containers.length; i++) {
+                p1.containerMenu = menus[i];
+                check(Mc264PortBeOps.isContainerInUse(overworld, containers[i], containers[i], null),
+                    names[i] + " in use");
+                check(!Mc264PortBeOps.isContainerInUse(overworld, chestA, chestA, null),
+                    names[i] + " does not mark chestA");
+            }
+            p1.containerMenu = p1.inventoryMenu;
+            check(!Mc264PortBeOps.isContainerInUse(overworld, crafter, crafter, null), "closed crafter not in use");
+        }
     }
 
     private static boolean hasBootstrapRuntimeDeps() {
