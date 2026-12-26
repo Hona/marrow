@@ -1313,7 +1313,11 @@ priv fn sync_verify_data_vfs(raw: [u8]) -> Result<u64, str> {
                 return .Err(move error)
             }
         } else if prim.has_ext_ci(p_bytes, ".mcmeta") {
-            if sync_verify_json_asset(d_bytes, p_str, true) is .Err { error } {
+            if is_marrow_datapack_root_mcmeta(p_str) {
+                if validate_builtin_datapack_mcmeta(p_str, d_bytes) is .Err { error } {
+                    return .Err(move error)
+                }
+            } else if sync_verify_json_asset(d_bytes, p_str, true) is .Err { error } {
                 return .Err(move error)
             }
         } else if prim.has_ext_ci(p_bytes, ".json") {

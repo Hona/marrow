@@ -96,7 +96,7 @@ A `.clot` file is an immutable, 16-slot, BLAKE3-256-verified binary image (`pack
 | `1` | `SECT_TOPO_ORDER` | Deterministic topological dispatch order |
 | `2` | `SECT_HOOK_TABLES` | Per-hook subscriber lists (`0..63`) |
 | `3` | `SECT_CAP_BITMAP` | Per-slot engine (`0..12`) and host (`16..18`) capability masks |
-| `4` | `SECT_ASSET_VFS` | Read-only `assets/<ns>/`, `data/<ns>/`, `marrow_layers/<k>/data/`, and `marrow_packs/<mod_id>/<pack_id>/` VFS |
+| `4` | `SECT_ASSET_VFS` | Read-only `assets/<ns>/`, `data/<ns>/`, `marrow_layers/<k>/data/`, `marrow_packs/<mod_id>/<pack_id>/`, and `marrow_datapacks/<mod_id>/<name>/` VFS |
 | `5` | `SECT_BIN_TABLES` | FourCC subtables: `MMET` v1 metadata, `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) |
 | `6` | `SECT_CLASS_PATCHES` | Reserved (empty on unobfuscated `26.4.1`) |
 | `7` | `SECT_TEX_ATLAS` | Packed texture atlas data |

@@ -3432,7 +3432,7 @@ priv fn fuse_stage_emit_vfs_raw(mut st: FuseAssetStage, mut cb: pack.ClotBuilder
         return false
     }
     st.seen_assets.insert(h, true)
-    if !ns_path.starts_with(FUSE_BUILTIN_PACK_PREFIX) {
+    if !ns_path.starts_with(FUSE_BUILTIN_PACK_PREFIX) && !ns_path.starts_with(FUSE_BUILTIN_DATAPACK_PREFIX) {
         fuse_stage_track_client_asset(mut st, ns_path)
         fuse_stage_track_block_png(mut st, ns_path, data)
     }
@@ -3512,6 +3512,7 @@ priv fn fuse_stage_buffer_atlas(mut st: FuseAssetStage, ns_path: str, data: [u8]
 
 priv const FUSE_DATA_LAYER_PREFIX: str = "marrow_layers/"
 priv const FUSE_BUILTIN_PACK_PREFIX: str = "marrow_packs/"
+priv const FUSE_BUILTIN_DATAPACK_PREFIX: str = "marrow_datapacks/"
 priv const FUSE_MAX_BUILTIN_PACK_TITLE_BYTES: u64 = 256u64
 priv const FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES: u64 = 262_144u64
 priv const FUSE_MAX_EXTRA_DATA_LAYERS: u32 = 255u32
@@ -3540,16 +3541,221 @@ priv fn builtin_pack_id_of_rel(rel_under_resourcepacks: str) -> Option<str> {
     .Some(rel_under_resourcepacks[0u64..sep].clone())
 }
 
-/// Validates a built-in resource pack `pack.mcmeta` and its optional `"marrow"` section
-/// (`title`, `activation`, `only_loaded_namespaces`), failing closed on malformed JSON,
-/// wrong types, invalid activation values, or unknown `"marrow"` keys.
-pub fn validate_builtin_pack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
+/// Returns `true` when `vfs_path` is `marrow_datapacks/<mod_id>/<name>/pack.mcmeta`.
+priv fn is_marrow_datapack_root_mcmeta(vfs_path: str) -> bool {
+    let raw: [u8] = vfs_path
+    let plen: u64 = FUSE_BUILTIN_DATAPACK_PREFIX.len()
+    let n: u64 = raw.len()
+    if n <= plen || !std.bytes.starts_with(raw, FUSE_BUILTIN_DATAPACK_PREFIX) {
+        return false
+    }
+    let mod_sep: u64 = plen
+    while mod_sep < n && raw[mod_sep] != '/' {
+        mod_sep += 1u64
+    }
+    if mod_sep == plen || mod_sep + 1u64 >= n {
+        return false
+    }
+    let pack_start: u64 = mod_sep + 1u64
+    let pack_sep: u64 = pack_start
+    while pack_sep < n && raw[pack_sep] != '/' {
+        pack_sep += 1u64
+    }
+    pack_sep > pack_start && pack_sep + 1u64 < n && std.bytes.eq(raw[(pack_sep + 1u64)..n], "pack.mcmeta")
+}
+
+priv fn str_slice_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a mod-relative `resourcepacks/...` entry against the mod's declared `data_packs`.
+/// Returns `.Ok(true)` for a declared optional data pack entry, `.Ok(false)` for a built-in
+/// client resource pack entry, or `.Err(reason)` when the entry violates its pack layout.
+priv fn validate_mod_resourcepack_entry(mod_rel: str, data_packs: [str]) -> Result<bool, str> {
+    if !mod_rel.starts_with("resourcepacks/") {
+        return .Err("invalid built-in resource pack entry '${mod_rel}'")
+    }
+    let inner: str = mod_rel[14u64..mod_rel.len()].clone()
+    let .Some(pid) = builtin_pack_id_of_rel(inner) else {
+        return .Err("disallowed built-in resource pack entry '${mod_rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})")
+    }
+    if str_slice_contains(data_packs, pid) {
+        if !manifest.is_allowed_builtin_datapack_path(mod_rel) {
+            return .Err("disallowed optional data pack entry '${mod_rel}' (expected resourcepacks/<name>/{pack.mcmeta, pack.png, data/<ns>/...})")
+        }
+        return .Ok(true)
+    }
+    if !manifest.is_allowed_builtin_resourcepack_path(mod_rel) {
+        return .Err("disallowed built-in resource pack entry '${mod_rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...}; declare optional data packs in marrow.blood data_packs)")
+    }
+    .Ok(false)
+}
+
+priv fn validate_data_pack_tree_no_symlinks(
+    mod_dir: str,
+    abs_root: str,
+    rel_dir: str,
+    depth: u32,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > PACK_ASSET_MAX_DEPTH {
+        return .Err("optional data pack '${rel_dir}' exceeds maximum directory depth of ${PACK_ASSET_MAX_DEPTH}")
+    }
+    let cur: str = pjoin(mod_dir, rel_dir)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cur)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot list optional data pack directory '${rel_dir}'"),
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        i += 1u64
+        if nm.len() == 0u64 || nm == "." || nm == ".." {
+            continue
+        }
+        let rel: str = "${rel_dir}/${nm}"
+        let full: str = pjoin(mod_dir, rel)
+        let expected: str = pjoin(abs_root, rel)
+        match parity_lstat_res(full) {
+            .Err(_) => return .Err("cannot inspect optional data pack entry '${rel}'"),
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("refusing optional data pack entry '${rel}': symlinks and reparse points are not allowed")
+                }
+                let resolved: str = parity_resolve_clean_path(full)
+                if !parity_paths_equal(resolved, expected) {
+                    return .Err("refusing optional data pack entry '${rel}': redirected or junction path is not allowed")
+                }
+                if st.kind == std.sys.FileKind.Dir {
+                    if nm.byte(0u64) != '.' {
+                        if validate_data_pack_tree_no_symlinks(mod_dir, abs_root, rel, depth + 1u32) is .Err { error } {
+                            return .Err(move error)
+                        }
+                    }
+                } else if st.kind != std.sys.FileKind.File {
+                    return .Err("refusing optional data pack entry '${rel}': non-regular special file is not allowed")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Validates every declared `data_packs` folder under `mod_dir/resourcepacks/<name>/`:
+/// rejects symlinks, junctions, and special files, requires a regular `pack.mcmeta`, and
+/// optionally validates `pack.mcmeta` JSON contents with `validate_builtin_datapack_mcmeta`.
+priv fn validate_declared_data_packs_in_dir(
+    mod_dir: str,
+    data_packs: [str],
+    check_mcmeta_bytes: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if data_packs.len() == 0u64 {
+        return .Ok(())
+    }
+    let abs_root: str = parity_resolve_clean_path(mod_dir)
+    let rdir: str = pjoin(mod_dir, "resourcepacks")
+    match parity_lstat_res(rdir) {
+        .Err(ek) => {
+            if ek == std.sys.IoKind.NotFound {
+                let first: str = data_packs[0u64]
+                return .Err("declared data pack 'resourcepacks/${first}/' is missing pack.mcmeta")
+            }
+            return .Err("cannot inspect 'resourcepacks/' directory metadata")
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("refusing 'resourcepacks': symlinks and reparse points are not allowed")
+            }
+            if !parity_paths_equal(parity_resolve_clean_path(rdir), pjoin(abs_root, "resourcepacks")) {
+                return .Err("refusing 'resourcepacks': redirected or junction path is not allowed")
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                return .Err("'resourcepacks' must be a directory when data_packs is declared")
+            }
+        },
+    }
+    let i: u64 = 0u64
+    while i < data_packs.len() {
+        let name: str = data_packs[i]
+        i += 1u64
+        if !manifest.is_valid_data_pack_name(name) {
+            return .Err("invalid data_packs entry '${name}'")
+        }
+        let dp_rel: str = "resourcepacks/${name}"
+        let dp_full: str = pjoin(mod_dir, dp_rel)
+        match parity_lstat_res(dp_full) {
+            .Err(ek) => {
+                if ek == std.sys.IoKind.NotFound {
+                    return .Err("declared data pack '${dp_rel}/' is missing pack.mcmeta")
+                }
+                return .Err("cannot inspect declared data pack '${dp_rel}'")
+            },
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("refusing declared data pack '${dp_rel}': symlinks and reparse points are not allowed")
+                }
+                if !parity_paths_equal(parity_resolve_clean_path(dp_full), pjoin(abs_root, dp_rel)) {
+                    return .Err("refusing declared data pack '${dp_rel}': redirected or junction path is not allowed")
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    return .Err("declared data pack '${dp_rel}' must be a directory")
+                }
+            },
+        }
+        let meta_rel: str = "${dp_rel}/pack.mcmeta"
+        let meta_full: str = pjoin(mod_dir, meta_rel)
+        match parity_lstat_res(meta_full) {
+            .Err(ek) => {
+                if ek == std.sys.IoKind.NotFound {
+                    return .Err("declared data pack '${dp_rel}/' is missing pack.mcmeta")
+                }
+                return .Err("cannot inspect '${meta_rel}'")
+            },
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("refusing '${meta_rel}': symlinks and reparse points are not allowed")
+                }
+                if !parity_paths_equal(parity_resolve_clean_path(meta_full), pjoin(abs_root, meta_rel)) {
+                    return .Err("refusing '${meta_rel}': redirected or junction path is not allowed")
+                }
+                if st.kind != std.sys.FileKind.File {
+                    return .Err("'${meta_rel}' must be a regular file")
+                }
+                if st.len > FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES {
+                    return .Err("${meta_rel}: pack.mcmeta exceeds ${FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES} bytes")
+                }
+            },
+        }
+        if validate_data_pack_tree_no_symlinks(mod_dir, abs_root, dp_rel, 2u32) is .Err { error } {
+            return .Err(move error)
+        }
+        if check_mcmeta_bytes {
+            let .Some(meta_bytes) = fs_read_bytes(meta_full) else {
+                return .Err("could not read '${meta_rel}'")
+            }
+            if validate_builtin_datapack_mcmeta(meta_rel, meta_bytes.view_of()) is .Err { error } {
+                return .Err(move error)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_builtin_pack_mcmeta_inner(path: str, data: [u8], is_data_pack: bool) -> Result<(), str> {
     if data.len() > FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES {
         return .Err("${path}: pack.mcmeta exceeds ${FUSE_MAX_BUILTIN_PACK_MCMETA_BYTES} bytes")
     }
     if sync_verify_json_asset(data, path, true) is .Err { error } {
         return .Err(move error)
     }
+    let saw_pack_obj: bool = false
     try {
         let root: std.json.Cursor = std.json.Cursor.new(data)
         let it: std.json.Cursor = root
@@ -3558,7 +3764,12 @@ pub fn validate_builtin_pack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
                 .None => break,
                 .Some(rf) => {
                     let rk: str = rf.key_str()?
-                    if rk == "marrow" {
+                    if rk == "pack" {
+                        if is_data_pack && rf.value.kind()? != .Object {
+                            return .Err("${path}: 'pack' must be a JSON object")
+                        }
+                        saw_pack_obj = true
+                    } else if rk == "marrow" {
                         if rf.value.kind()? != .Object {
                             return .Err("${path}: 'marrow' must be a JSON object")
                         }
@@ -3581,10 +3792,14 @@ pub fn validate_builtin_pack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
                                             return .Err("${path}: marrow.activation must be a string")
                                         }
                                         let av: str = mf.value.as_str()?
-                                        if av != "optional" && av != "default_enabled" && av != "always_enabled" {
+                                        if is_data_pack {
+                                            if av != "optional" {
+                                                return .Err("${path}: optional data pack marrow.activation must be 'optional' (got '${av}')")
+                                            }
+                                        } else if av != "optional" && av != "default_enabled" && av != "always_enabled" {
                                             return .Err("${path}: marrow.activation must be 'optional', 'default_enabled', or 'always_enabled' (got '${av}')")
                                         }
-                                    } else if mk == "only_loaded_namespaces" {
+                                    } else if mk == "only_loaded_namespaces" && !is_data_pack {
                                         if mf.value.kind()? != .Bool {
                                             return .Err("${path}: marrow.only_loaded_namespaces must be a boolean")
                                         }
@@ -3599,10 +3814,27 @@ pub fn validate_builtin_pack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
                 },
             }
         }
+        if is_data_pack && !saw_pack_obj {
+            return .Err("${path}: missing required 'pack' JSON object")
+        }
         .Ok(())
     } catch {
         std.json.Bad { .. } => .Err("${path}: malformed JSON"),
     }
+}
+
+/// Validates a built-in resource pack `pack.mcmeta` and its optional `"marrow"` section
+/// (`title`, `activation`, `only_loaded_namespaces`), failing closed on malformed JSON,
+/// wrong types, invalid activation values, or unknown `"marrow"` keys.
+pub fn validate_builtin_pack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
+    validate_builtin_pack_mcmeta_inner(path, data, false)
+}
+
+/// Validates an optional data pack `pack.mcmeta` (requiring a `"pack"` JSON object and
+/// allowing only `"title"` and `"activation": "optional"` inside an optional `"marrow"`
+/// section), failing closed on malformed JSON, wrong types, or unknown `"marrow"` keys.
+pub fn validate_builtin_datapack_mcmeta(path: str, data: [u8]) -> Result<(), str> {
+    validate_builtin_pack_mcmeta_inner(path, data, true)
 }
 
 priv fn fuse_parse_data_layer_index(ns_path: str) -> Option<u32> {
@@ -4101,6 +4333,20 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
                             return .Err("${label}: disallowed built-in resource pack VFS path '${p_str}'")
                         }
                         let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
+                    } else if p_bytes.len() >= FUSE_BUILTIN_DATAPACK_PREFIX.len()
+                        && prim.ascii_eq_ignore_case(p_bytes[0u64..FUSE_BUILTIN_DATAPACK_PREFIX.len()], FUSE_BUILTIN_DATAPACK_PREFIX)
+                    {
+                        if !manifest.is_allowed_marrow_datapack_vfs_path(p_bytes) {
+                            return .Err("${label}: disallowed optional data pack VFS path '${p_str}'")
+                        }
+                        if is_marrow_datapack_root_mcmeta(p_str) {
+                            if validate_builtin_datapack_mcmeta(p_str, d_bytes) is .Err { error } {
+                                return .Err("${label}: ${error}")
+                            }
+                        } else if prim.has_ext_ci(p_bytes, ".mcfunction") && !std.bytes.is_valid_utf8(d_bytes) {
+                            return .Err("${label}: optional data pack .mcfunction '${p_str}' is not valid UTF-8")
+                        }
+                        let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
                     } else if fuse_parse_data_layer_index(p_str) is .Some(lidx) {
                         deferred_layers.push((lidx, p_str.clone(), fuse_clone_slice(d_bytes)))
                     } else {
@@ -4334,6 +4580,7 @@ priv struct FuseModIngestPlan {
     pub other1: Vec<str>
     pub data_rels: Vec<str>
     pub other2: Vec<str>
+    pub data_packs: Vec<str>
     pub rpack_rels: Vec<str>
     pub rpack_err: str
     pub other3: Vec<str>
@@ -4530,6 +4777,7 @@ priv fn fuse_push_other_rel(
 priv fn fuse_plan_mod_dir(
     mod_id: str,
     mod_dir: str,
+    data_packs: Vec<str>,
     excluded_keys: Vec<str>,
     is_target: bool,
     compute_hashes: bool,
@@ -4557,7 +4805,14 @@ priv fn fuse_plan_mod_dir(
     let rpack_rels: Vec<str> = Vec.new<str>()
     let rpack_err: str = ""
     let has_rpack_dir: bool = fuse_probe_pack_root(mod_dir, "resourcepacks", mut scan_events)
-    if has_rpack_dir {
+    if !data_packs.is_empty() {
+        if !manifest.is_valid_data_pack_mod_id(mod_id) {
+            rpack_err = "mod '${mod_id}' cannot declare data_packs: mod id must match [a-z0-9_.-]+ and not be 'file', 'marrow', or 'minecraft'"
+        } else if validate_declared_data_packs_in_dir(mod_dir, data_packs.view_of(), false) is .Err { error } {
+            rpack_err = "mod '${mod_id}': ${error}"
+        }
+    }
+    if has_rpack_dir && rpack_err.len() == 0u64 {
         if !manifest.is_safe_builtin_pack_id(mod_id) {
             rpack_err = "mod '${mod_id}' cannot ship resourcepacks/: mod id must match [a-z0-9_.-]+"
         } else {
@@ -4565,22 +4820,25 @@ priv fn fuse_plan_mod_dir(
             let excl: Vec<str> = fuse_collect_excluded_rels(rdir, excluded_keys, ci)
             let raw_rrels: Vec<str> = Vec.new<str>()
             fuse_walk_pack_root_rec(rdir, "resourcepacks", "", 1u32, true, excl, ci, mut raw_rrels, mut file_ord, mut scan_events)
-            // Validate built-in resource pack paths before scheduling reads so disallowed
+            // Validate built-in resource/data pack paths before scheduling reads so disallowed
             // entries are never opened and preserve exact deterministic error order.
             let ri: u64 = 0u64
             while ri < raw_rrels.len() {
                 let rel: str = raw_rrels[ri]
                 let norm_rel: str = rel.replace("\\", "/")
                 let mod_rel: str = "resourcepacks/${norm_rel}"
-                if !manifest.is_allowed_builtin_resourcepack_path(mod_rel) {
-                    rpack_err = "mod '${mod_id}': disallowed built-in resource pack entry '${mod_rel}' (expected resourcepacks/<pack_id>/{pack.mcmeta, pack.png, assets/<ns>/...})"
-                    break
+                let is_dp: bool = match validate_mod_resourcepack_entry(mod_rel, data_packs.view_of()) {
+                    .Ok { value } => value,
+                    .Err { error } => {
+                        rpack_err = "mod '${mod_id}': ${error}"
+                        break
+                    },
                 }
                 let .Some(pid) = builtin_pack_id_of_rel(norm_rel) else {
                     rpack_err = "mod '${mod_id}': invalid built-in resource pack entry '${mod_rel}'"
                     break
                 }
-                if mod_id == "marrow" && pid == "virtual" {
+                if !is_dp && mod_id == "marrow" && pid == "virtual" {
                     rpack_err = "mod '${mod_id}': built-in resource pack id 'marrow:virtual' is reserved"
                     break
                 }
@@ -4662,6 +4920,7 @@ priv fn fuse_plan_mod_dir(
         other1: move other1
         data_rels: move data_rels
         other2: move other2
+        data_packs: data_packs.clone()
         rpack_rels: move rpack_rels
         rpack_err: move rpack_err
         other3: move other3
@@ -4704,6 +4963,14 @@ priv fn fuse_finalize_mod_ingest(
 ) -> Result<(), str> {
     if plan.rpack_err.len() > 0u64 {
         return .Err(plan.rpack_err.clone())
+    }
+    let dpi: u64 = 0u64
+    while dpi < plan.data_packs.len() {
+        let dp: str = plan.data_packs[dpi]
+        if !seen_pack_meta.contains(dp) {
+            return .Err("mod '${plan.mod_id}': declared data pack 'resourcepacks/${dp}/' is missing pack.mcmeta")
+        }
+        dpi += 1u64
     }
     let pi: u64 = 0u64
     while pi < seen_packs.len() {
@@ -4765,12 +5032,14 @@ priv fn fuse_stage_ingest_mod_dirs_with_workers(
     let ci: bool = cli_is_case_insensitive_fs()
     let slot_ids: Vec<str> = Vec.with_capacity<str>(resolved_n)
     let slot_dirs: Vec<str> = Vec.with_capacity<str>(resolved_n)
+    let slot_dps: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(resolved_n)
     let slot_targets: Vec<bool> = Vec.with_capacity<bool>(resolved_n)
     let si: u64 = 0u64
     while si < resolved_n {
         let orig_idx: u64 = order[si].to_u64()
         slot_ids.push(mods[orig_idx].id.clone())
         slot_dirs.push(mod_dirs[orig_idx].clone())
+        slot_dps.push(mods[orig_idx].data_packs.clone())
         slot_targets.push(orig_idx < initial_mod_count)
         si += 1u64
     }
@@ -4780,15 +5049,16 @@ priv fn fuse_stage_ingest_mod_dirs_with_workers(
     let plans: Vec<FuseModIngestPlan> = if walk_workers > 1u64 {
         let ids_v: [str] = slot_ids.view_of()
         let dirs_v: [str] = slot_dirs.view_of()
+        let dps_v: [Vec<str>] = slot_dps.view_of()
         let tgts_v: [bool] = slot_targets.view_of()
         std.tasks.for_n_bounded<FuseModIngestPlan>(resolved_n, walk_workers, |i: u64| -> FuseModIngestPlan {
-            fuse_plan_mod_dir(ids_v[i], dirs_v[i], excluded_keys, tgts_v[i], compute_hashes, ci)
+            fuse_plan_mod_dir(ids_v[i], dirs_v[i], dps_v[i], excluded_keys, tgts_v[i], compute_hashes, ci)
         })
     } else {
         let out: Vec<FuseModIngestPlan> = Vec.with_capacity<FuseModIngestPlan>(resolved_n)
         let i: u64 = 0u64
         while i < resolved_n {
-            out.push(fuse_plan_mod_dir(slot_ids[i], slot_dirs[i], excluded_keys, slot_targets[i], compute_hashes, ci))
+            out.push(fuse_plan_mod_dir(slot_ids[i], slot_dirs[i], slot_dps[i], excluded_keys, slot_targets[i], compute_hashes, ci))
             i += 1u64
         }
         out
@@ -4930,13 +5200,22 @@ priv fn fuse_stage_ingest_mod_dirs_with_workers(
                     seen_pack_set.insert(pid.clone(), true)
                     seen_packs.push(pid.clone())
                 }
+                let is_dp: bool = str_slice_contains(plans[mslot].data_packs.view_of(), pid)
                 if is_builtin_pack_root_mcmeta(norm_rel) {
-                    if validate_builtin_pack_mcmeta(mod_rel, raw) is .Err { error } {
+                    let meta_res: Result<(), str> = if is_dp {
+                        validate_builtin_datapack_mcmeta(mod_rel, raw)
+                    } else {
+                        validate_builtin_pack_mcmeta(mod_rel, raw)
+                    }
+                    if meta_res is .Err { error } {
                         return .Err("mod '${mod_id}': ${error}")
                     }
                     seen_pack_meta.insert(pid, true)
+                } else if is_dp && prim.has_ext_ci(norm_rel, ".mcfunction") && !std.bytes.is_valid_utf8(raw) {
+                    return .Err("mod '${mod_id}': optional data pack .mcfunction '${mod_rel}' is not valid UTF-8")
                 }
-                let pack_path: str = "${FUSE_BUILTIN_PACK_PREFIX}${mod_id}/${norm_rel}"
+                let vfs_pfx: str = if is_dp { FUSE_BUILTIN_DATAPACK_PREFIX } else { FUSE_BUILTIN_PACK_PREFIX }
+                let pack_path: str = "${vfs_pfx}${mod_id}/${norm_rel}"
                 let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, raw)
             }
             bi += 1u64
@@ -13997,6 +14276,189 @@ test "cli_builtin_resourcepacks_pack_sandbox_fuse_merge_and_strict_logs" {
         assert pack_mod_layers(mod_dir, pjoin(base, "packed-badmeta")) is .Err
         let badmeta_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
         assert badmeta_run.summary.err.contains("marrow.activation")
+    }
+}
+
+test "cli_optional_data_packs_pack_sandbox_fuse_merge_and_isolation" {
+    // Optional data pack pack.mcmeta validation (fail-closed).
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Hard\"}}") is .Ok
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Hard\"},\"marrow\":{\"title\":\"Hard Recipes\",\"activation\":\"optional\"}}") is .Ok
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":[]}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"default_enabled\"}}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"always_enabled\"}}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"only_loaded_namespaces\":true}}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"title\":\"  \"}}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{\"pack\":{},\"marrow\":{\"unknown\":1}}") is .Err
+    assert validate_builtin_datapack_mcmeta("pack.mcmeta", "{bad") is .Err
+
+    assert fuse_vfs_folder_bucket("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json") == .Some("marrow_datapacks/xpstorage/hard")
+    assert is_marrow_datapack_root_mcmeta("marrow_datapacks/xpstorage/hard/pack.mcmeta")
+    assert !is_marrow_datapack_root_mcmeta("marrow_datapacks/xpstorage/hard/data/xpstorage/pack.mcmeta")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-opt-dp-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mods_dir: str = pjoin(base, "mods")
+        let mod_a: str = pjoin(mods_dir, "xpstorage")
+        assert fs_mkdir_all(pjoin(mod_a, "data/xpstorage/recipe"))
+        assert fs_mkdir_all(pjoin(mod_a, "data/xpstorage/tags/item"))
+        assert fs_mkdir_all(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/recipe"))
+        assert fs_mkdir_all(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/tags/item"))
+        assert fs_mkdir_all(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/function"))
+        assert fs_mkdir_all(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/structure"))
+        assert fs_mkdir_all(pjoin(mod_a, "resourcepacks/dark/assets/xpstorage/textures/gui"))
+        assert fs_write_text(
+            pjoin(mod_a, "marrow.blood"),
+            "Mod {\n    id: \"xpstorage\"\n    name: \"XP Storage\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    data_packs: [\"hard\"]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_a, "package.blood"),
+            "Package {\n    name: \"xpstorage\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(mod_a, "lib.blood"), "namespace xpstorage\n")
+        let base_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:book\"],\"result\":{\"id\":\"minecraft:paper\"}}"
+        let hard_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:diamond\"],\"result\":{\"id\":\"minecraft:paper\"}}"
+        let hard_only_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:emerald\"],\"result\":{\"id\":\"minecraft:stick\"}}"
+        assert fs_write_text(pjoin(mod_a, "data/xpstorage/recipe/book.json"), base_rec)
+        assert fs_write_text(pjoin(mod_a, "data/xpstorage/tags/item/books.json"), "{\"values\":[\"minecraft:book\"]}")
+        assert fs_write_text(
+            pjoin(mod_a, "resourcepacks/hard/pack.mcmeta"),
+            "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Hard recipes\"},\"marrow\":{\"title\":\"XP Storage: Hard\"}}",
+        )
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/pack.png"), "DPICON")
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/recipe/book.json"), hard_rec)
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/recipe/hard_only.json"), hard_only_rec)
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/tags/item/books.json"), "{\"values\":[\"minecraft:diamond\"]}")
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/function/init.mcfunction"), "say hard\n")
+        assert fs_write_bytes(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/structure/altar.nbt"), [0x0Au8, 0x00u8, 0x00u8, 0x00u8])
+        assert fs_write_text(
+            pjoin(mod_a, "resourcepacks/dark/pack.mcmeta"),
+            "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"Dark UI\"}}",
+        )
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/dark/assets/xpstorage/textures/gui/bg.png"), "BG")
+
+        // 1. Sandbox accepts declared data_packs alongside a sibling client resource pack.
+        let sb_ok: Vec<SandboxViolation> = check_mod_dir_sandbox(mod_a, sandbox_options_default())
+        assert sb_ok.is_empty()
+
+        // 2. marrow pack bundles all 2 base data + 7 hard datapack + 2 dark resourcepack = 11 asset entries.
+        let pack_out: str = pjoin(base, "packed")
+        let .Ok { value: layers } = pack_mod_layers(mod_a, pack_out) else {
+            assert false
+            return
+        }
+        assert layers.len() == 2u64
+        assert layers[1u64].kind == "assets"
+        assert layers[1u64].entries == 11u64
+
+        // 3. marrow fuse keeps resourcepacks/hard/data/ strictly isolated under marrow_datapacks/xpstorage/hard/
+        //    and NEVER merges it into always-on data/, marrow_layers/, or marrow_packs/.
+        let run_a: FuseRunResult = fuse_mods_from_dir_with_opts(mod_a, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert run_a.summary.err.len() == 0u64
+        let raw_a: [u8] = run_a.summary.image.view_of()
+        assert pack.asset_count(raw_a) == 11u32
+        assert pack.lookup_asset(raw_a, "data/xpstorage/recipe/book.json") is .Some(br) && std.bytes.eq(br, base_rec)
+        assert pack.lookup_asset(raw_a, "data/xpstorage/recipe/hard_only.json").is_none()
+        assert pack.lookup_asset(raw_a, "marrow_layers/1/data/xpstorage/recipe/book.json").is_none()
+        let .Some(base_tag_bytes) = pack.lookup_asset(raw_a, "data/xpstorage/tags/item/books.json") else {
+            assert false
+            return
+        }
+        let base_tag_str: str = std.text.from_utf8_slice(base_tag_bytes)?
+        assert base_tag_str.contains("minecraft:book")
+        assert !base_tag_str.contains("minecraft:diamond")
+        assert pack.lookup_asset(raw_a, "marrow_datapacks/xpstorage/hard/pack.mcmeta").is_some()
+        assert pack.lookup_asset(raw_a, "marrow_datapacks/xpstorage/hard/pack.png").is_some()
+        assert pack.lookup_asset(raw_a, "marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json") is .Some(hr) && std.bytes.eq(hr, hard_rec)
+        assert pack.lookup_asset(raw_a, "marrow_datapacks/xpstorage/hard/data/xpstorage/function/init.mcfunction").is_some()
+        assert pack.lookup_asset(raw_a, "marrow_datapacks/xpstorage/hard/data/xpstorage/structure/altar.nbt").is_some()
+        assert pack.lookup_asset(raw_a, "marrow_packs/xpstorage/hard/pack.mcmeta").is_none()
+        assert pack.lookup_asset(raw_a, "marrow_packs/xpstorage/dark/pack.mcmeta").is_some()
+        assert pack.lookup_asset(raw_a, "marrow_datapacks/xpstorage/dark/pack.mcmeta").is_none()
+
+        // 4. Two mods can both declare data_packs: ["hard"] in one fused pack without colliding,
+        //    and --merge-clot preserves marrow_datapacks/ while rejecting invalid entries.
+        let mod_b: str = pjoin(mods_dir, "othermod")
+        assert fs_mkdir_all(pjoin(mod_b, "resourcepacks/hard/data/othermod/recipe"))
+        assert fs_write_text(
+            pjoin(mod_b, "marrow.blood"),
+            "Mod {\n    id: \"othermod\"\n    name: \"Other\"\n    version: \"0.1.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    data_packs: [\"hard\"]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_b, "resourcepacks/hard/pack.mcmeta"),
+            "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Other hard\"}}",
+        )
+        let other_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:gold_ingot\"],\"result\":{\"id\":\"minecraft:stick\"}}"
+        assert fs_write_text(pjoin(mod_b, "resourcepacks/hard/data/othermod/recipe/wand.json"), other_rec)
+        let run_both: FuseRunResult = fuse_mods_from_dir_with_opts(mods_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert run_both.summary.err.len() == 0u64
+        let raw_both: [u8] = run_both.summary.image.view_of()
+        assert pack.lookup_asset(raw_both, "marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json") is .Some(ha) && std.bytes.eq(ha, hard_rec)
+        assert pack.lookup_asset(raw_both, "marrow_datapacks/othermod/hard/data/othermod/recipe/wand.json") is .Some(hb) && std.bytes.eq(hb, other_rec)
+
+        let clot_a: str = pjoin(base, "xpstorage.clot")
+        assert fs_write_bytes(clot_a, raw_a)
+        let m_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        m_extra.merge_clots.push(clot_a)
+        let merged: FuseRunResult = fuse_mods_from_dir_with_opts(mod_b, "", "26.4.1", false, false, m_extra)
+        assert merged.summary.err.len() == 0u64
+        let mraw: [u8] = merged.summary.image.view_of()
+        assert pack.lookup_asset(mraw, "marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json").is_some()
+        assert pack.lookup_asset(mraw, "marrow_datapacks/othermod/hard/data/othermod/recipe/wand.json").is_some()
+        assert pack.lookup_asset(mraw, "data/xpstorage/recipe/hard_only.json").is_none()
+
+        let bad_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        bad_cb.add_asset("marrow_datapacks/xpstorage/hard/assets/xpstorage/items/x.json", "{}")
+        let bad_clot: str = pjoin(base, "bad_dp.clot")
+        let bad_img: Vec<u8> = pack.ClotBuilder.finish(move bad_cb)
+        assert fs_write_bytes(bad_clot, bad_img.view_of())
+        let bad_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        bad_extra.merge_clots.push(bad_clot)
+        let bad_merge: FuseRunResult = fuse_mods_from_dir_with_opts(mod_b, "", "26.4.1", false, false, bad_extra)
+        assert bad_merge.summary.err.contains("disallowed optional data pack VFS path")
+
+        let bad_meta_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        bad_meta_cb.add_asset("marrow_datapacks/xpstorage/hard/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"always_enabled\"}}")
+        let bad_meta_clot: str = pjoin(base, "bad_dp_meta.clot")
+        let bad_meta_img: Vec<u8> = pack.ClotBuilder.finish(move bad_meta_cb)
+        assert fs_write_bytes(bad_meta_clot, bad_meta_img.view_of())
+        let bad_meta_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        bad_meta_extra.merge_clots.push(bad_meta_clot)
+        let bad_meta_merge: FuseRunResult = fuse_mods_from_dir_with_opts(mod_b, "", "26.4.1", false, false, bad_meta_extra)
+        assert bad_meta_merge.summary.err.contains("marrow.activation")
+
+        // 5. assets/ inside a declared data_packs folder, invalid UTF-8 .mcfunction,
+        //    bad pack.mcmeta, and missing pack.mcmeta all fail closed in sandbox, pack, and fuse.
+        assert fs_mkdir_all(pjoin(mod_a, "resourcepacks/hard/assets/xpstorage"))
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/assets/xpstorage/x.json"), "{}")
+        assert !check_mod_dir_sandbox(mod_a, sandbox_options_default()).is_empty()
+        assert pack_mod_layers(mod_a, pjoin(base, "packed-bad-assets")) is .Err
+        let bad_assets_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_a, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert bad_assets_run.summary.err.contains("disallowed optional data pack entry")
+        fs_remove_tree_quiet(pjoin(mod_a, "resourcepacks/hard/assets"))
+
+        assert fs_write_bytes(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/function/init.mcfunction"), [0xFFu8, 0xFEu8])
+        assert !check_mod_dir_sandbox(mod_a, sandbox_options_default()).is_empty()
+        assert pack_mod_layers(mod_a, pjoin(base, "packed-bad-fn")) is .Err
+        let bad_fn_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_a, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert bad_fn_run.summary.err.contains("UTF-8")
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/data/xpstorage/function/init.mcfunction"), "say ok\n")
+
+        assert fs_write_text(pjoin(mod_a, "resourcepacks/hard/pack.mcmeta"), "{\"pack\":{},\"marrow\":{\"activation\":\"default_enabled\"}}")
+        assert !check_mod_dir_sandbox(mod_a, sandbox_options_default()).is_empty()
+        assert pack_mod_layers(mod_a, pjoin(base, "packed-bad-act")) is .Err
+        let bad_act_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_a, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert bad_act_run.summary.err.contains("marrow.activation")
+
+        fs_remove_tree_quiet(pjoin(mod_a, "resourcepacks/hard"))
+        assert !check_mod_dir_sandbox(mod_a, sandbox_options_default()).is_empty()
+        assert pack_mod_layers(mod_a, pjoin(base, "packed-missing")) is .Err
+        assert !fs_exists(pjoin(base, "packed-missing"))
+        let missing_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_a, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert missing_run.summary.err.contains("missing pack.mcmeta")
     }
 }
 

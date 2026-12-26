@@ -394,8 +394,142 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
                         consumer.accept(bpPack);
                     }
                 }
+            } else if (type == PackType.SERVER_DATA) {
+                for (VirtualPackV2.BuiltinDataPack dp : vpack.getBuiltinDataPacks()) {
+                    PackLocationInfo dpLoc = new PackLocationInfo(
+                        dp.id(),
+                        Component.literal(dp.title()),
+                        BuiltinSources.OPTIONAL,
+                        Optional.empty()
+                    );
+                    final String dpId = dp.id();
+                    Pack.ResourcesSupplier dpSupplier = new Pack.ResourcesSupplier() {
+                        @Override
+                        public PackMetadataResources openMetadata(PackLocationInfo info) {
+                            return new BuiltinDataPackResources(info, vpack, dpId);
+                        }
+
+                        @Override
+                        public Stream<PackResources> openResources(PackLocationInfo info, Pack.Metadata meta) {
+                            return Stream.of(new BuiltinDataPackResources(info, vpack, dpId));
+                        }
+                    };
+                    PackSelectionConfig dpCfg = new PackSelectionConfig(false, Pack.Position.TOP, false);
+                    Pack dpPack = Pack.readMetaAndCreate(dpLoc, dpSupplier, type, dpCfg);
+                    if (dpPack != null) {
+                        consumer.accept(dpPack);
+                    }
+                }
             }
         };
+    }
+
+    /**
+     * Dedicated, server-safe {@link PackResources} implementation for a single optional mod data
+     * pack ({@code marrow_datapacks/<mod_id>/<pack_id>/...}), offered as {@code <mod_id>/<pack_id>}
+     * and disabled by default until enabled via {@code /datapack enable} or world creation.
+     */
+    static final class BuiltinDataPackResources extends AbstractPackMetadataResources implements PackResources {
+        private final VirtualPackV2 vpack;
+        private final String dataPackId;
+
+        BuiltinDataPackResources(PackLocationInfo location, VirtualPackV2 vpack, String dataPackId) {
+            super(Objects.requireNonNull(location, "location"));
+            this.vpack = Objects.requireNonNull(vpack, "vpack");
+            this.dataPackId = Objects.requireNonNull(dataPackId, "dataPackId");
+        }
+
+        @Override
+        public IoSupplier<InputStream> getRootResource(String... names) {
+            byte[] data = vpack.getBuiltinDataPackRootResource(dataPackId, names);
+            if (data == null) {
+                return null;
+            }
+            return () -> new ByteArrayInputStream(data);
+        }
+
+        @Override
+        public IoSupplier<InputStream> getResource(PackType type, Identifier id) {
+            if (type != PackType.SERVER_DATA || id == null) {
+                return null;
+            }
+            String path = id.getPath();
+            byte[] data = vpack.getBuiltinDataPackResource(dataPackId, id.getNamespace(), path);
+            if (data == null && path.startsWith(WG_FEATURE_PFX)) {
+                byte[] legacy = vpack.getBuiltinDataPackResource(
+                    dataPackId, id.getNamespace(), WG_CONFIGURED_PFX + path.substring(WG_FEATURE_PFX.length())
+                );
+                if (legacy != null) {
+                    data = VirtualPackV2.translateConfiguredFeature264(legacy);
+                }
+            }
+            if (data == null) {
+                return null;
+            }
+            final byte[] bytes = data;
+            return () -> new ByteArrayInputStream(bytes);
+        }
+
+        @Override
+        public void listResources(PackType type, String namespace, String prefix, ResourceOutput out) {
+            if (type != PackType.SERVER_DATA || namespace == null || prefix == null || out == null) {
+                return;
+            }
+            boolean mapWg = WG_FEATURE_DIR.equals(prefix)
+                || prefix.startsWith(WG_FEATURE_PFX)
+                || "worldgen".equals(prefix)
+                || "worldgen/".equals(prefix);
+            HashSet<String> emittedFeatures = mapWg ? new HashSet<>() : null;
+            for (String path : vpack.listBuiltinDataPackPaths(dataPackId, namespace, prefix)) {
+                Identifier id = Identifier.tryBuild(namespace, path);
+                if (id == null) {
+                    continue;
+                }
+                byte[] data = vpack.getBuiltinDataPackResource(dataPackId, namespace, path);
+                if (data != null) {
+                    if (emittedFeatures != null && path.startsWith(WG_FEATURE_PFX)) {
+                        emittedFeatures.add(path);
+                    }
+                    out.accept(id, () -> new ByteArrayInputStream(data));
+                }
+            }
+            if (mapWg) {
+                String legacyPrefix = prefix.startsWith(WG_FEATURE_PFX)
+                    ? WG_CONFIGURED_PFX + prefix.substring(WG_FEATURE_PFX.length())
+                    : WG_CONFIGURED_DIR;
+                for (String legacyPath : vpack.listBuiltinDataPackPaths(dataPackId, namespace, legacyPrefix)) {
+                    if (!legacyPath.startsWith(WG_CONFIGURED_PFX)) {
+                        continue;
+                    }
+                    String mapped = WG_FEATURE_PFX + legacyPath.substring(WG_CONFIGURED_PFX.length());
+                    if (emittedFeatures.contains(mapped)) {
+                        continue;
+                    }
+                    Identifier id = Identifier.tryBuild(namespace, mapped);
+                    if (id == null) {
+                        continue;
+                    }
+                    byte[] legacy = vpack.getBuiltinDataPackResource(dataPackId, namespace, legacyPath);
+                    if (legacy != null) {
+                        byte[] translated = VirtualPackV2.translateConfiguredFeature264(legacy);
+                        out.accept(id, () -> new ByteArrayInputStream(translated));
+                    }
+                }
+            }
+        }
+
+        @Override
+        public Set<String> getNamespaces(PackType type) {
+            if (type != PackType.SERVER_DATA) {
+                return Set.of();
+            }
+            return vpack.getBuiltinDataPackNamespaces(dataPackId);
+        }
+
+        @Override
+        public void close() {
+            // Backed by HostCoreRuntime's retained VirtualPackV2.
+        }
     }
 
     /**

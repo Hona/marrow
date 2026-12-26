@@ -1407,6 +1407,7 @@ priv fn sb_walk_mod_dir(
     depth: u32,
     mut file_count: u64,
     mut blood_rels: Vec<str>,
+    mut rpack_rels: Vec<str>,
     mut out: Vec<SandboxViolation>,
 ) needs { std.sys.Fs } {
     if depth > SANDBOX_MAX_DIR_DEPTH {
@@ -1467,7 +1468,7 @@ priv fn sb_walk_mod_dir(
                         sb_push(mut out, "forbidden_file", rel, 0u64, "hidden directory is not allowed in sandboxed mods")
                         continue
                     }
-                    sb_walk_mod_dir(root_dir, abs_root, rel, depth + 1u32, mut file_count, mut blood_rels, mut out)
+                    sb_walk_mod_dir(root_dir, abs_root, rel, depth + 1u32, mut file_count, mut blood_rels, mut rpack_rels, mut out)
                 } else if st.kind == std.sys.FileKind.File {
                     file_count += 1u64
                     if file_count > manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64() {
@@ -1482,6 +1483,8 @@ priv fn sb_walk_mod_dir(
                     if is_asset {
                         if manifest.asset_entry_path_error(rel_raw) is .Some(reason) {
                             sb_push(mut out, "forbidden_file", rel, 0u64, "file is not allowed in sandboxed mod assets: ${reason}")
+                        } else if rel.starts_with("resourcepacks/") {
+                            rpack_rels.push(move rel)
                         }
                     } else {
                         if !manifest.is_allowed_marrow_entry_path(rel_raw) {
@@ -1543,7 +1546,8 @@ pub fn check_mod_dir_sandbox(
     let abs_root: str = parity_resolve_clean_path(mod_dir)
     let file_count: u64 = 0u64
     let blood_rels: Vec<str> = Vec.new<str>()
-    sb_walk_mod_dir(mod_dir, abs_root, "", 0u32, mut file_count, mut blood_rels, mut out)
+    let rpack_rels: Vec<str> = Vec.new<str>()
+    sb_walk_mod_dir(mod_dir, abs_root, "", 0u32, mut file_count, mut blood_rels, mut rpack_rels, mut out)
 
     let pkg_path: str = pjoin(mod_dir, "package.blood")
     match parity_lstat_res(pkg_path) {
@@ -1568,6 +1572,7 @@ pub fn check_mod_dir_sandbox(
         .Err(_) => sb_push(mut out, "missing_file", "package.blood", 0u64, "missing required package.blood"),
     }
 
+    let declared_data_packs: Vec<str> = Vec.new<str>()
     let man_path: str = pjoin(mod_dir, "marrow.blood")
     match parity_lstat_res(man_path) {
         .Ok(st) => {
@@ -1587,7 +1592,10 @@ pub fn check_mod_dir_sandbox(
                                 m
                             }
                             match parsed_res {
-                                .Ok { value } => check_sandbox_manifest_caps(value, "marrow.blood", opts, mut out),
+                                .Ok { value } => {
+                                    declared_data_packs = value.data_packs.clone()
+                                    check_sandbox_manifest_caps(value, "marrow.blood", opts, mut out)
+                                },
                                 .Err { error } => {
                                     let info: (u64, str) = sb_format_manifest_err(error)
                                     sb_push(mut out, "manifest_invalid", "marrow.blood", info.0, info.1)
@@ -1600,6 +1608,41 @@ pub fn check_mod_dir_sandbox(
             }
         },
         .Err(_) => sb_push(mut out, "missing_file", "marrow.blood", 0u64, "missing required marrow.blood"),
+    }
+
+    if !declared_data_packs.is_empty() {
+        if validate_declared_data_packs_in_dir(mod_dir, declared_data_packs.view_of(), true) is .Err { error } {
+            sb_push(mut out, "invalid_data_pack", "marrow.blood", 0u64, error)
+        }
+    }
+    let rpi: u64 = 0u64
+    while rpi < rpack_rels.len() {
+        let rrel: str = rpack_rels[rpi]
+        rpi += 1u64
+        match validate_mod_resourcepack_entry(rrel, declared_data_packs.view_of()) {
+            .Err { error } => sb_push(mut out, "forbidden_file", rrel, 0u64, "file is not allowed in sandboxed mod assets: ${error}"),
+            .Ok { value: is_dp } => {
+                if is_dp && prim.has_ext_ci(rrel, ".mcfunction") {
+                    let fn_full: str = pjoin(mod_dir, rrel)
+                    match parity_lstat_res(fn_full) {
+                        .Ok(st) => {
+                            if st.kind != std.sys.FileKind.File {
+                                sb_push(mut out, "forbidden_file", rrel, 0u64, ".mcfunction must be a regular file")
+                            } else if st.len > manifest.MAX_ASSETS_ENTRY_BYTES {
+                                sb_push(mut out, "file_too_large", rrel, 0u64, ".mcfunction exceeds 64 MiB asset limit")
+                            } else if fs_read_bytes(fn_full) is .Some(fn_raw) {
+                                if !std.bytes.is_valid_utf8(fn_raw.view_of()) {
+                                    sb_push(mut out, "unreadable_file", rrel, 0u64, ".mcfunction is not valid UTF-8")
+                                }
+                            } else {
+                                sb_push(mut out, "unreadable_file", rrel, 0u64, "cannot read .mcfunction file")
+                            }
+                        },
+                        .Err(_) => sb_push(mut out, "unreadable_file", rrel, 0u64, "cannot inspect .mcfunction file"),
+                    }
+                }
+            },
+        }
     }
 
     let bi: u64 = 0u64

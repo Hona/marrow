@@ -150,6 +150,41 @@ For optional cross-mod datapack recipes under `data/<ns>/recipe/`, add a root `m
 - **When all tags are non-empty:** Marrow strips `marrow:conditions` and loads the normal vanilla recipe with zero FFM overhead, including across integrated servers, dedicated servers, stacked `marrow_layers/<k>`, and `/reload`.
 - **When any tag is missing or empty:** Marrow silently replaces the recipe with an inactive special recipe (no `can't be placed due to empty ingredients` warning, no `unloaded_server_data` entry, and hidden from the recipe book and JEI). The recipe key stays bound in `minecraft:recipe`, so `minecraft:recipe_unlocked` advancements referencing it still load without errors when the tag file exists.
 
+### Ship an optional data pack {#optional-data-packs}
+
+To bundle alternate recipes, loot tables, tags, advancements, or functions that stay off until a player or server owner enables them, list each folder name in `marrow.blood` under `data_packs` and place its files in `resourcepacks/<name>/` with its own `pack.mcmeta`.
+
+```blood title=ember/marrow.blood
+Mod {
+    id: "ember"
+    name: "Ember"
+    version: "0.1.0"
+    side: .Both
+    mc: ["26.4.1"]
+    caps: []
+    hooks: []
+    data_packs: ["hard"]
+}
+```
+
+```json title=ember/resourcepacks/hard/pack.mcmeta
+{
+  "pack": {
+    "min_format": 129,
+    "max_format": 129,
+    "description": "Harder Ember recipes"
+  },
+  "marrow": {
+    "title": "Ember: Hard Recipes"
+  }
+}
+```
+
+- **Layout and isolation:** Each declared `resourcepacks/<name>/` folder holds `pack.mcmeta`, an optional `pack.png`, and `data/<ns>/...` (no `assets/`, symlinks, or junctions). `marrow fuse` stores it under `marrow_datapacks/<mod>/<name>/` in `SECT_ASSET_VFS` and never merges it into always-on `data/`, `marrow_layers/`, or client `marrow_packs/`. Two mods can both declare `"hard"` without colliding.
+- **Off by default on integrated and dedicated servers:** Marrow offers each pack to the server `PackRepository` as `<mod>/<name>` with `required = false`, default position `TOP`, and auto-enable disabled. It shows up in `/datapack list available` and the Create World Data Packs screen; enable it with `/datapack enable "ember/hard"` (or disable it with `/datapack disable "ember/hard"`).
+- **Validation and metadata:** Declare up to `32` unique names per mod (`1..=64` bytes, lowercase `[a-z0-9_.-]+`, no leading or trailing `.`, no `..`, and no Windows reserved device-name stems). Non-empty `data_packs` is rejected on `side: .Client` and on reserved mod IDs (`file`, `marrow`, `minecraft`). In `pack.mcmeta`, `"pack"` must be a JSON object; the optional `"marrow"` object accepts only `"title"` (defaults to `<mod>/<name>`) and `"activation": "optional"`.
+- **Same `SERVER_DATA` rules:** `VirtualPackV2` applies the same `SERVER_DATA` filtering to every optional data pack in isolation (blocking loader-only `forge`/`neoforge` and `c/data_maps` paths, custom non-vanilla registry/worldgen codecs, unresolved `placed_feature` references, unsupported recipes/loot/advancement triggers, cascaded child advancements, and `.mcfunction` files outside `data/<ns>/function/` or with invalid UTF-8) without affecting `marrow:virtual` or sibling packs.
+
 ## 3. Build a weighted loot table {#loot}
 
 `content.LootTable` stores flat pools and entries rolled via SplitMix64 with zero heap allocations. Chances use basis points (`10000` = 100%). `LOOT_FLAG_FORTUNE_ORE` applies the vanilla ore multiplier when `silk` is `false`, while `LOOT_FLAG_SILK_ONLY` drops the intact ore block.

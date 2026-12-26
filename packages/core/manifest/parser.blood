@@ -1310,6 +1310,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let client_config: Vec<str> = []
     let include_c_tags: bool = false
     let keybinds: Vec<KeybindSpec> = []
+    let data_packs: Vec<str> = []
 
     let has_id: bool = false
     let has_name: bool = false
@@ -1349,10 +1350,12 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_client_config: bool = false
     let has_include_c_tags: bool = false
     let has_keybinds: bool = false
+    let has_data_packs: bool = false
     let terrain_preview_line: u32 = start_line
     let config_screen_line: u32 = start_line
     let client_config_line: u32 = start_line
     let keybinds_line: u32 = start_line
+    let data_packs_line: u32 = start_line
 
     let id_line: u32 = start_line
     let version_line: u32 = start_line
@@ -1680,6 +1683,29 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             keybinds = parse_keybinds_list(src, mut pos, mut line, collect, mut detail)?
             has_keybinds = true
             keybinds_line = field_line
+        } else if key == "data_packs" {
+            if has_data_packs { fail_dup_field(collect, mut detail, head, "data_packs", field_line)? }
+            let raw_dp: Vec<str> = parse_str_list(src, mut pos, mut line)?
+            if raw_dp.len() > MAX_DATA_PACKS_PER_MOD {
+                if collect { detail = "data_packs exceeds maximum of ${MAX_DATA_PACKS_PER_MOD} entries at line ${field_line}" }
+                fail ManifestError.Syntax { line: field_line }
+            }
+            let seen_dp: Set<str> = Set.new<str>()
+            let dpi: u64 = 0u64
+            while dpi < raw_dp.len() {
+                if !is_valid_data_pack_name(raw_dp[dpi]) {
+                    if collect { detail = "invalid data_packs entry '${raw_dp[dpi]}' at line ${field_line} (expected lowercase [a-z0-9_.-]+, 1..=${MAX_DATA_PACK_NAME_BYTES} bytes, no leading/trailing '.', '..', or Windows reserved name)" }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                if !seen_dp.insert(raw_dp[dpi].clone()) {
+                    if collect { detail = "duplicate data_packs entry '${raw_dp[dpi]}' at line ${field_line}" }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                dpi += 1u64
+            }
+            data_packs = move raw_dp
+            has_data_packs = true
+            data_packs_line = field_line
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -1785,6 +1811,16 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         if collect { detail = "keybinds cannot be declared on side: .Server at line ${keybinds_line}" }
         fail ManifestError.Syntax { line: keybinds_line }
     }
+    if data_packs.len() > 0u64 {
+        if side is Side.Client {
+            if collect { detail = "data_packs cannot be declared on side: .Client at line ${data_packs_line}" }
+            fail ManifestError.Syntax { line: data_packs_line }
+        }
+        if !is_valid_data_pack_mod_id(id) {
+            if collect { detail = "data_packs requires a lowercase mod id ([a-z0-9_.-]+, 1..=${MAX_BUILTIN_PACK_ID_BYTES} bytes, no leading/trailing '.' or '..', not 'file', 'marrow', or 'minecraft') at line ${data_packs_line}" }
+            fail ManifestError.Syntax { line: data_packs_line }
+        }
+    }
     let commands: Vec<CommandSpec> = Vec.with_capacity<CommandSpec>(raw_commands.len())
     let rci: u64 = 0u64
     while rci < raw_commands.len() {
@@ -1852,6 +1888,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         client_config: move client_config
         include_c_tags: include_c_tags
         keybinds: move keybinds
+        data_packs: move data_packs
     }
 }
 
@@ -1937,6 +1974,10 @@ pub fn format_manifest(m: ModManifest) -> str {
         b.push_str("\n    keybinds: ")
         push_keybinds_list(mut b, m.keybinds)
     }
+    if m.data_packs.len() > 0u64 {
+        b.push_str("\n    data_packs: ")
+        push_str_list(mut b, m.data_packs)
+    }
     b.push_str("\n}\n")
     finish_utf8(b)
 }
@@ -1946,7 +1987,7 @@ priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
 priv const VALID_KEYBIND_FIELDS: str = "id, category, default_key, key_type, mods, context"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config, include_c_tags, keybinds"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config, include_c_tags, keybinds, data_packs"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

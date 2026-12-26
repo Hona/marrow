@@ -2635,7 +2635,13 @@ test "archive strict allowlists and ratio and overlap checks" {
         "src/lib.blood",
         "resourcepacks/compat/pack.mcmeta",
         "resourcepacks/support-eating_1.0/assets/farmersdelight/items/hamburger.json",
-        "resourcepacks/support-eating_1.0/data/farmersdelight/recipe/x.json",
+        "marrow_packs/eatanim/support-eating_1.0/data/farmersdelight/recipe/x.json",
+    ) == 15u64
+    assert zero_alloc_allowlist_probe(
+        "src/lib.blood",
+        "resourcepacks/hard/data/demo/recipe/x.json",
+        "resourcepacks/hard/data/demo/recipe/x.json",
+        "marrow_datapacks/demo/hard/assets/demo/items/x.json",
     ) == 15u64
     assert is_allowed_builtin_resourcepack_path("resourcepacks/compat/pack.mcmeta")
     assert is_allowed_builtin_resourcepack_path("resourcepacks/compat/pack.png")
@@ -2652,7 +2658,21 @@ test "archive strict allowlists and ratio and overlap checks" {
     assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/assets/ns/evil.sh")
     assert !is_allowed_builtin_resourcepack_path("resourcepacks/compat/assets/ns/evil.blood")
     assert !is_allowed_asset_entry_path("ResourcePacks/compat/pack.mcmeta")
-    assert !is_allowed_asset_entry_path("resourcepacks/compat/data/ns/recipe/x.json")
+    assert is_allowed_asset_entry_path("resourcepacks/compat/data/ns/recipe/x.json")
+    assert is_allowed_builtin_datapack_path("resourcepacks/hard/pack.mcmeta")
+    assert is_allowed_builtin_datapack_path("resourcepacks/hard/pack.png")
+    assert is_allowed_builtin_datapack_path("resourcepacks/hard_1.0-alt/data/xpstorage/recipe/book.json")
+    assert is_allowed_builtin_datapack_path("resourcepacks/hard/data/xpstorage/structure/shrine.nbt")
+    assert is_allowed_builtin_datapack_path("resourcepacks/hard/data/xpstorage/function/init.mcfunction")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/assets/xpstorage/items/book.json")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/data/loose.json")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/data/BadNs/recipe/x.json")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/data/xpstorage/other/shrine.nbt")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/data/xpstorage/functions/init.mcfunction")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/data/xpstorage/evil.sh")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/con/data/xpstorage/recipe/x.json")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/nul.1/pack.mcmeta")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/hard/extra.json")
     assert is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/pack.mcmeta")
     assert is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/pack.png")
     assert is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/assets/farmersdelight/models/item/hamburger_eating_0.json")
@@ -2660,6 +2680,20 @@ test "archive strict allowlists and ratio and overlap checks" {
     assert !is_allowed_marrow_pack_vfs_path("marrow_packs/eatinganimation/supporteatinganimation/data/ns/x.json")
     assert !is_allowed_marrow_pack_vfs_path("marrow_packs/BadMod/compat/pack.mcmeta")
     assert !is_allowed_asset_entry_path("Marrow_Packs/demo/compat/pack.mcmeta")
+    assert is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/pack.mcmeta")
+    assert is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/pack.png")
+    assert is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json")
+    assert is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/data/xpstorage/structure/shrine.nbt")
+    assert is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/data/xpstorage/function/init.mcfunction")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/assets/xpstorage/items/x.json")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/file/hard/pack.mcmeta")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/marrow/virtual/pack.mcmeta")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/minecraft/hard/pack.mcmeta")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/BadMod/hard/pack.mcmeta")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/BadPack/pack.mcmeta")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/con/pack.mcmeta")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/xpstorage/hard/data/xpstorage/marrow_worldgen/h.bin")
+    assert !is_allowed_asset_entry_path("Marrow_Datapacks/demo/hard/pack.mcmeta")
 
     let good_man: str = "Mod { id: \"ok\", version: \"1.0.0\" }\n"
 
@@ -3063,7 +3097,7 @@ test "archive asset data and mcfunction allowlist and detailed errors" {
         "data/BadNs/function/tick.mcfunction",
         "data/demo/Function/tick.mcfunction",
         "data/demo/function/.mcfunction",
-        "resourcepacks/compat/data/demo/function/tick.mcfunction",
+        "resourcepacks/compat/data/demo/functions/tick.mcfunction",
     ]
     let bfi: u64 = 0u64
     while bfi < bad_fn.len() {
@@ -3973,4 +4007,129 @@ test "manifest keybinds parse, clone, format round-trip, and enforce strict boun
     assert explain_of("Mod { id: \"x\", version: \"1.0.0\", side: .Server, keybinds: [Keybind { id: \"x:a\", category: \"misc\" }] }") == "keybinds cannot be declared on side: .Server at line 1"
     assert explain_of("Mod { id: \"x\", version: \"1.0.0\", keybinds: [Keybind { id: \"x:a/b\", category: \"misc\" }, Keybind { id: \"x:a.b\", category: \"misc\" }] }").contains("key.x.a.b")
     assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("keybinds")
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("data_packs")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_data_pack_name_probe(ok_name: [u8], bad_name: [u8], ok_mod: [u8], bad_mod: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    if is_valid_data_pack_name(ok_name) { acc += 1u64 }
+    if !is_valid_data_pack_name(bad_name) { acc += 2u64 }
+    if is_valid_data_pack_mod_id(ok_mod) { acc += 4u64 }
+    if !is_valid_data_pack_mod_id(bad_mod) { acc += 8u64 }
+    acc
+}
+
+test "manifest data_packs parse, clone, format round-trip, and enforce strict bounds" {
+    assert zero_alloc_data_pack_name_probe("hard_1.0-alt", "a..b", "xp_storage-1.0", "file") == 15u64
+    assert zero_alloc_data_pack_name_probe("console", "con.1", "my-mod", "marrow") == 15u64
+    assert zero_alloc_data_pack_name_probe("com0", "com9", "my-mod", "minecraft") == 15u64
+    assert zero_alloc_data_pack_name_probe("lpt10", "lpt1", "my-mod", "BadMod") == 15u64
+
+    let src: str = "Mod {\n  id: \"xpstorage\"\n  name: \"XP Storage\"\n  version: \"1.0.0\"\n  side: .Both\n  mc: [\"26.4.1\"]\n  caps: []\n  hooks: []\n  deps: []\n  data_packs: [\"hard\", \"alt_recipes-2.0\", \"no-books\"]\n}\n"
+    let m: ModManifest = parse_manifest(src)?
+    assert m.data_packs.len() == 3u64
+    assert m.data_packs[0u64] == "hard"
+    assert m.data_packs[1u64] == "alt_recipes-2.0"
+    assert m.data_packs[2u64] == "no-books"
+
+    let mc: ModManifest = clone_manifest(m)
+    assert mc.data_packs.len() == 3u64 && mc.data_packs[2u64] == "no-books"
+
+    let fmt: str = format_manifest(m)
+    assert fmt.contains("data_packs: [\"hard\", \"alt_recipes-2.0\", \"no-books\"]")
+    let m2: ModManifest = parse_manifest(fmt)?
+    assert m2.data_packs.len() == 3u64 && m2.data_packs[1u64] == "alt_recipes-2.0"
+
+    // Default empty, omitted in format_manifest, allowed on .Client and reserved mod IDs when empty.
+    let m_def: ModManifest = parse_manifest("Mod { id: \"plain\", version: \"1.0.0\" }")?
+    assert m_def.data_packs.is_empty()
+    assert !format_manifest(m_def).contains("data_packs:")
+    let m_cli_empty: ModManifest = parse_manifest("Mod { id: \"cli\", version: \"1.0.0\", side: .Client, data_packs: [] }")?
+    assert m_cli_empty.data_packs.is_empty()
+    let m_srv: ModManifest = parse_manifest("Mod { id: \"srv\", version: \"1.0.0\", side: .Server, data_packs: [\"hard\"] }")?
+    assert m_srv.data_packs.len() == 1u64
+
+    // Exact length bounds: 64 accepted, 65 rejected (also for resourcepacks/<name>/data/ VFS path).
+    let n64: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 64u64 {
+        n64.push_byte('a')
+        k += 1u64
+    }
+    let s64: str = n64.to_str()?
+    n64.push_byte('a')
+    let s65: str = n64.to_str()?
+    assert is_valid_data_pack_name(s64)
+    assert !is_valid_data_pack_name(s65)
+    assert is_allowed_builtin_datapack_path("resourcepacks/${s64}/data/x/recipe/a.json")
+    assert !is_allowed_builtin_datapack_path("resourcepacks/${s65}/data/x/recipe/a.json")
+    assert !is_allowed_asset_entry_path("resourcepacks/${s65}/data/x/recipe/a.json")
+    assert is_allowed_builtin_resourcepack_path("resourcepacks/${s65}/assets/x/items/a.json")
+    assert !is_allowed_marrow_datapack_vfs_path("marrow_datapacks/x/${s65}/pack.mcmeta")
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"${s64}\"] }").is_none()
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"${s65}\"] }").is_some()
+
+    // Exact count bounds: 32 accepted, 33 rejected.
+    let list32: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ci: u64 = 0u64
+    while ci < 32u64 {
+        if ci > 0u64 { list32.push_str(", ") }
+        list32.push_str("\"p${ci}\"")
+        ci += 1u64
+    }
+    let l32: str = list32.to_str()?
+    list32.push_str(", \"p32\"")
+    let l33: str = list32.to_str()?
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", data_packs: [${l32}] }").is_none()
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", data_packs: [${l33}] }").is_some()
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", data_packs: [${l33}] }").contains("maximum of 32")
+
+    // Exact mod_id length bound: 128 accepted, 129 rejected.
+    let id128b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mi: u64 = 0u64
+    while mi < 128u64 {
+        id128b.push_byte('m')
+        mi += 1u64
+    }
+    let id128: str = id128b.to_str()?
+    id128b.push_byte('m')
+    let id129: str = id128b.to_str()?
+    assert is_valid_data_pack_mod_id(id128)
+    assert !is_valid_data_pack_mod_id(id129)
+
+    let bad: [str; 25] = [
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: \"hard\" }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [1] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [], data_packs: [] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\".\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"..\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\".hidden\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"trail.\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"a..b\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"a/b\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"../hard\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"a\\\\b\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"Hard\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"hard mode\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"a:b\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"con\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"nul.pack\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"hard\", \"hard\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", side: .Client, data_packs: [\"hard\"] }",
+        "Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"hard\"], side: .Client }",
+        "Mod { id: \"BadId\", version: \"1.0.0\", data_packs: [\"hard\"] }",
+        "Mod { id: \"ns/mod\", version: \"1.0.0\", data_packs: [\"hard\"] }",
+        "Mod { id: \"file\", version: \"1.0.0\", data_packs: [\"hard\"] }",
+        "Mod { id: \"marrow\", version: \"1.0.0\", data_packs: [\"hard\"] }",
+        "Mod { id: \"minecraft\", version: \"1.0.0\", data_packs: [\"hard\"] }",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad.len() {
+        assert parse_err_of(bad[bi]).is_some()
+        bi += 1u64
+    }
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", side: .Client, data_packs: [\"hard\"] }") == "data_packs cannot be declared on side: .Client at line 1"
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", data_packs: [\"hard\", \"hard\"] }").contains("duplicate data_packs entry 'hard'")
 }

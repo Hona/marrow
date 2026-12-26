@@ -87,6 +87,12 @@ public final class VirtualPackV2 {
     /** Maximum character length of a built-in resource pack ID, owning mod ID, or namespace. */
     public static final int MAX_BUILTIN_PACK_ID_LEN = 128;
 
+    /** Maximum number of optional {@code data_packs} indexed per owning mod ID. */
+    public static final int MAX_DATA_PACKS_PER_MOD = 32;
+
+    /** Maximum byte/character length of an optional {@code data_packs} folder name. */
+    public static final int MAX_DATA_PACK_NAME_LEN = 64;
+
     /** Maximum character length of a built-in resource pack {@code marrow.title}. */
     public static final int MAX_BUILTIN_PACK_TITLE_LEN = 256;
 
@@ -235,6 +241,70 @@ public final class VirtualPackV2 {
         }
     }
 
+    /**
+     * Immutable descriptor for one optional, off-by-default server data pack indexed from
+     * {@code marrow_datapacks/<mod_id>/<pack_id>/...} in {@code SECT_ASSET_VFS}.
+     */
+    public static final class BuiltinDataPack {
+        private final String id;
+        private final String modId;
+        private final String packId;
+        private final String title;
+        private final boolean hasIcon;
+        private final String vfsPrefix;
+        private final Set<String> namespaces;
+        private final Map<String, String[]> pathsByNamespace;
+
+        BuiltinDataPack(
+            String modId,
+            String packId,
+            String title,
+            boolean hasIcon,
+            Set<String> namespaces,
+            Map<String, String[]> pathsByNamespace
+        ) {
+            this.id = modId + "/" + packId;
+            this.modId = modId;
+            this.packId = packId;
+            this.title = title;
+            this.hasIcon = hasIcon;
+            this.vfsPrefix = PFX_BUILTIN_DATAPACKS + modId + "/" + packId + "/";
+            this.namespaces = namespaces;
+            this.pathsByNamespace = pathsByNamespace;
+        }
+
+        /** Returns the deterministic server {@code PackRepository} ID ({@code "<mod_id>/<pack_id>"}). */
+        public String id() { return id; }
+
+        /** Returns the owning mod ID. */
+        public String modId() { return modId; }
+
+        /** Returns the mod-local data pack directory name under {@code resourcepacks/<name>/}. */
+        public String packId() { return packId; }
+
+        /** Returns the display title (from {@code marrow.title}, defaulting to {@code "<mod_id>/<pack_id>"}). */
+        public String title() { return title; }
+
+        /** Returns {@code true} when this pack includes a root {@code pack.png}. */
+        public boolean hasIcon() { return hasIcon; }
+
+        /** Returns the sorted, unmodifiable set of filtered {@code SERVER_DATA} namespaces in this pack. */
+        public Set<String> namespaces() { return namespaces; }
+
+        boolean hasPath(String namespace, String path) {
+            String[] paths = pathsByNamespace.get(namespace);
+            return paths != null && Arrays.binarySearch(paths, path) >= 0;
+        }
+
+        List<String> matchPaths(String namespace, String prefix) {
+            return matchSortedPaths(pathsByNamespace.get(namespace), prefix);
+        }
+
+        String vfsPrefix() {
+            return vfsPrefix;
+        }
+    }
+
     private static final class BuiltinPackBuilder {
         final String modId;
         final String packId;
@@ -304,6 +374,9 @@ public final class VirtualPackV2 {
     private static final String PFX_DATA = "data/";
     private static final String PFX_DATA_LAYERS = "marrow_layers/";
     private static final String PFX_BUILTIN_PACKS = "marrow_packs/";
+    private static final String PFX_BUILTIN_DATAPACKS = "marrow_datapacks/";
+    private static final String PFX_FUNCTION = "function/";
+    private static final String SFX_MCFUNCTION = ".mcfunction";
     private static final int MAX_EXTRA_DATA_LAYERS = 255;
     private static final String PFX_TEX_ITEMS = "textures/items/";
     private static final String PFX_TEX_BLOCKS = "textures/blocks/";
@@ -1159,6 +1232,48 @@ public final class VirtualPackV2 {
             }
         }
         return true;
+    }
+
+    private static boolean isWindowsReservedLowerStem(String id) {
+        int dot = id.indexOf('.');
+        String stem = dot >= 0 ? id.substring(0, dot) : id;
+        int len = stem.length();
+        if (len == 3) {
+            return "con".equals(stem) || "prn".equals(stem) || "aux".equals(stem) || "nul".equals(stem);
+        }
+        if (len == 4) {
+            char d = stem.charAt(3);
+            if (d < '1' || d > '9') {
+                return false;
+            }
+            return stem.startsWith("com") || stem.startsWith("lpt");
+        }
+        return false;
+    }
+
+    /**
+     * Validates an optional {@code data_packs} folder name: {@code [a-z0-9_.-]+}, length
+     * {@code 1..=64}, no leading/trailing {@code '.'}, no {@code ".."}, and no Windows reserved
+     * device-name stem ({@code con}, {@code prn}, {@code aux}, {@code nul}, {@code com1..9},
+     * {@code lpt1..9}).
+     */
+    public static boolean isValidDataPackName(String name) {
+        return name != null
+            && name.length() <= MAX_DATA_PACK_NAME_LEN
+            && isSafeBuiltinPackId(name)
+            && !isWindowsReservedLowerStem(name);
+    }
+
+    /**
+     * Validates an owning mod ID for optional {@code data_packs} offered as
+     * {@code "<mod_id>/<name>"}: {@link #isSafeBuiltinPackId(String)} and not reserved
+     * {@code "file"}, {@code "marrow"}, or {@code "minecraft"}.
+     */
+    public static boolean isValidDataPackModId(String modId) {
+        return isSafeBuiltinPackId(modId)
+            && !"file".equals(modId)
+            && !NS_MARROW.equals(modId)
+            && !NS_MINECRAFT.equals(modId);
     }
 
     /**
@@ -3080,7 +3195,7 @@ public final class VirtualPackV2 {
                 return null;
             }
         }
-        if ("marrow_packs".equals(names[0])) {
+        if ("marrow_packs".equals(names[0]) || "marrow_datapacks".equals(names[0])) {
             return null;
         }
         String joined = names.length == 1 ? names[0] : String.join("/", names);
@@ -3590,10 +3705,580 @@ public final class VirtualPackV2 {
         return false;
     }
 
+    /**
+     * Returns an unmodifiable list of valid optional server data packs indexed from
+     * {@code marrow_datapacks/<mod_id>/<pack_id>/...}, sorted deterministically by
+     * {@code (modId, packId)}.
+     */
+    public List<BuiltinDataPack> getBuiltinDataPacks() {
+        return ensureIndex().builtinDataPacks;
+    }
+
+    /** Returns the indexed optional data pack with ID {@code "<mod_id>/<pack_id>"}, or {@code null}. */
+    public BuiltinDataPack getBuiltinDataPack(String id) {
+        if (id == null || id.isEmpty()) {
+            return null;
+        }
+        return ensureIndex().builtinDataPacksById.get(id);
+    }
+
+    /** Returns the filtered {@code SERVER_DATA} namespaces for optional data pack {@code id}. */
+    public Set<String> getBuiltinDataPackNamespaces(String id) {
+        if (id == null || id.isEmpty()) {
+            return Collections.emptySet();
+        }
+        BuiltinDataPack dp = ensureIndex().builtinDataPacksById.get(id);
+        return dp == null ? Collections.<String>emptySet() : dp.namespaces();
+    }
+
+    /** Lists sorted, filtered relative {@code SERVER_DATA} paths for optional data pack {@code id}. */
+    public List<String> listBuiltinDataPackPaths(String id, String namespace, String prefix) {
+        if (id == null || !isSafeNamespace(namespace)) {
+            return Collections.emptyList();
+        }
+        BuiltinDataPack dp = ensureIndex().builtinDataPacksById.get(id);
+        if (dp == null) {
+            return Collections.emptyList();
+        }
+        return dp.matchPaths(namespace, prefix);
+    }
+
+    /**
+     * Reads a root resource ({@code pack.mcmeta} or {@code pack.png} only) from optional data pack
+     * {@code id}, or returns {@code null} when absent or disallowed.
+     */
+    public byte[] getBuiltinDataPackRootResource(String id, String... names) {
+        if (id == null || names == null || names.length != 1) {
+            return null;
+        }
+        String name = names[0];
+        boolean isMeta = PACK_MCMETA_PATH.equals(name);
+        boolean isIcon = PACK_PNG_PATH.equals(name);
+        if (!isMeta && !isIcon) {
+            return null;
+        }
+        IndexSnapshot idx = ensureIndex();
+        BuiltinDataPack dp = idx.builtinDataPacksById.get(id);
+        if (dp == null || (isIcon && !dp.hasIcon())) {
+            return null;
+        }
+        return lookupExactAcrossSlots(idx.slots, idx.mountedSlots, dp.vfsPrefix() + name);
+    }
+
+    /**
+     * Reads a filtered {@code SERVER_DATA} resource from optional data pack {@code id}, or returns
+     * {@code null} when absent, unsafe, or rejected by {@code SERVER_DATA} validation.
+     */
+    public byte[] getBuiltinDataPackResource(String id, String namespace, String path) {
+        if (id == null || !isSafeNamespace(namespace) || !isSafePath(path)) {
+            return null;
+        }
+        IndexSnapshot idx = ensureIndex();
+        BuiltinDataPack dp = idx.builtinDataPacksById.get(id);
+        if (dp == null || !dp.hasPath(namespace, path)) {
+            return null;
+        }
+        String fullKey = dp.vfsPrefix() + PFX_DATA + namespace + "/" + path;
+        if (idx.excludedServerKeys.contains(fullKey)) {
+            return null;
+        }
+        byte[] synth = idx.synthesizedServerData.get(fullKey);
+        if (synth != null) {
+            return synth.clone();
+        }
+        return lookupExactAcrossSlots(idx.slots, idx.mountedSlots, fullKey);
+    }
+
+    private static boolean endsWithIgnoreCaseAscii(String s, String lowerSuffix) {
+        int slen = s.length();
+        int xlen = lowerSuffix.length();
+        if (slen < xlen) {
+            return false;
+        }
+        return s.regionMatches(true, slen - xlen, lowerSuffix, 0, xlen);
+    }
+
+    private static List<BuiltinDataPack> freezeBuiltinDataPacks(
+        Map<String, BuiltinPackBuilder> builders,
+        Slot[] snap,
+        int[] mounted,
+        CharsetDecoder decoder,
+        int mcVersion,
+        boolean allowCustomEnchantments,
+        Set<String> regDirs264,
+        Set<String> featTypes264,
+        Set<String> pmTypes264,
+        Set<String> knownItemIds,
+        Set<String> knownItemNamespaces,
+        Set<String> knownBlockIds,
+        Set<String> knownEntityIds,
+        Set<String> knownParticleIds,
+        Set<String> baseAllowedCfg,
+        Set<String> baseExcludedCfg,
+        Set<String> baseAllowedNative,
+        Set<String> baseExcludedNative,
+        Set<String> baseVfsItemTags,
+        Set<String> baseKeptRecipes,
+        Map<String, Integer> baseKeptAdvCounts,
+        Set<String> baseExcludedAdv,
+        Set<String> excludedServerKeys,
+        Map<String, String> unloadedReasons,
+        Map<String, byte[]> outSynthesized,
+        int[] deferredCounts
+    ) {
+        if (builders == null || builders.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<BuiltinPackBuilder> sorted = new ArrayList<BuiltinPackBuilder>(builders.values());
+        sorted.sort(Comparator.comparing((BuiltinPackBuilder b) -> b.modId).thenComparing(b -> b.packId));
+        List<BuiltinDataPack> out = new ArrayList<BuiltinDataPack>(sorted.size());
+        Map<String, Integer> countByMod = new HashMap<String, Integer>();
+        boolean adapt264 = mcVersion >= HostAbi.MC_26_4_1;
+        for (BuiltinPackBuilder b : sorted) {
+            String fullId = b.modId + "/" + b.packId;
+            int prevCount = countByMod.getOrDefault(b.modId, Integer.valueOf(0)).intValue();
+            if (prevCount >= MAX_DATA_PACKS_PER_MOD) {
+                warnBuiltinDataPack(fullId, "exceeds maximum of " + MAX_DATA_PACKS_PER_MOD + " data packs for mod '" + b.modId + "'");
+                continue;
+            }
+            if (!b.hasMcmeta) {
+                warnBuiltinDataPack(fullId, "missing pack.mcmeta");
+                continue;
+            }
+            String vfsPrefix = PFX_BUILTIN_DATAPACKS + b.modId + "/" + b.packId + "/";
+            String metaKey = vfsPrefix + PACK_MCMETA_PATH;
+            byte[] metaRaw = lookupExactAcrossSlots(snap, mounted, metaKey);
+            if (metaRaw == null || metaRaw.length == 0) {
+                warnBuiltinDataPack(fullId, "empty or unreadable pack.mcmeta");
+                continue;
+            }
+            if (metaRaw.length > MAX_BUILTIN_PACK_MCMETA_BYTES) {
+                warnBuiltinDataPack(fullId, "pack.mcmeta exceeds " + MAX_BUILTIN_PACK_MCMETA_BYTES + " bytes");
+                continue;
+            }
+            String metaText;
+            try {
+                metaText = decoder.reset().decode(ByteBuffer.wrap(metaRaw)).toString();
+            } catch (CharacterCodingException e) {
+                warnBuiltinDataPack(fullId, "pack.mcmeta is not valid UTF-8");
+                continue;
+            }
+            StrictJsonParser parser = new StrictJsonParser(metaText, MAX_DEV_ASSET_JSON_DEPTH);
+            JsonVal parsed = parser.parse();
+            if (!(parsed instanceof JsonObj root)) {
+                warnBuiltinDataPack(fullId, "invalid pack.mcmeta JSON ("
+                    + (parsed == null ? parser.describeError() : "root must be a JSON object") + ")");
+                continue;
+            }
+            if (!(root.get("pack") instanceof JsonObj)) {
+                warnBuiltinDataPack(fullId, "pack.mcmeta missing required 'pack' JSON object");
+                continue;
+            }
+            String title = fullId;
+            JsonVal marrowVal = root.get("marrow");
+            if (marrowVal != null) {
+                if (!(marrowVal instanceof JsonObj marrowObj)) {
+                    warnBuiltinDataPack(fullId, "pack.mcmeta 'marrow' must be a JSON object");
+                    continue;
+                }
+                String err = null;
+                for (Map.Entry<String, JsonVal> fe : marrowObj.fields.entrySet()) {
+                    String fk = fe.getKey();
+                    JsonVal fv = fe.getValue();
+                    if ("title".equals(fk)) {
+                        if (!(fv instanceof JsonStr js)) {
+                            err = "marrow.title must be a string";
+                            break;
+                        }
+                        String tv = js.value;
+                        if (tv.trim().isEmpty()
+                            || tv.length() > MAX_BUILTIN_PACK_TITLE_LEN
+                            || tv.getBytes(StandardCharsets.UTF_8).length > MAX_BUILTIN_PACK_TITLE_LEN
+                            || hasControlChar(tv)) {
+                            err = "marrow.title must be non-empty, at most " + MAX_BUILTIN_PACK_TITLE_LEN
+                                + " bytes, and free of control characters";
+                            break;
+                        }
+                        title = tv;
+                    } else if ("activation".equals(fk)) {
+                        if (!(fv instanceof JsonStr js)) {
+                            err = "marrow.activation must be a string";
+                            break;
+                        }
+                        if (!BuiltinPackActivation.OPTIONAL.wireName().equals(js.value)) {
+                            err = "optional data pack marrow.activation must be 'optional'";
+                            break;
+                        }
+                    } else {
+                        err = "unknown field 'marrow." + fk + "'";
+                        break;
+                    }
+                }
+                if (err != null) {
+                    warnBuiltinDataPack(fullId, err);
+                    continue;
+                }
+            }
+            countByMod.put(b.modId, Integer.valueOf(prevCount + 1));
+
+            // Filter this optional data pack in isolation on top of the validated base pack so it
+            // enforces the exact same SERVER_DATA rules without mutating marrow:virtual or siblings.
+            String keyPrefix = vfsPrefix + PFX_DATA;
+            Set<String> packAllowedCfg = new HashSet<String>(baseAllowedCfg);
+            Set<String> packExcludedCfg = new HashSet<String>(baseExcludedCfg);
+            Set<String> packAllowedNative = baseAllowedNative != null ? new HashSet<String>(baseAllowedNative) : null;
+            Set<String> packExcludedNative = baseExcludedNative != null ? new HashSet<String>(baseExcludedNative) : null;
+            Map<String, Integer> packKeptAdvCounts = baseKeptAdvCounts != null
+                ? new HashMap<String, Integer>(baseKeptAdvCounts)
+                : new HashMap<String, Integer>();
+            Set<String> packExcludedAdv = new HashSet<String>(baseExcludedAdv);
+            List<PlacedFeatureRef> packPlaced = new ArrayList<PlacedFeatureRef>();
+
+            // Pass 1: unconditional loader exclusions, non-minecraft registry gating, .mcfunction
+            // location/UTF-8 check, and RegistryDataLoader JSON validation.
+            Iterator<Map.Entry<String, TreeSet<String>>> nsIt = b.paths.entrySet().iterator();
+            while (nsIt.hasNext()) {
+                Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
+                String ns = nsEntry.getKey();
+                TreeSet<String> rels = nsEntry.getValue();
+                Iterator<String> relIt = rels.iterator();
+                while (relIt.hasNext()) {
+                    String rel = relIt.next();
+                    String fullKey = keyPrefix + ns + "/" + rel;
+                    if (isUnconditionallyExcludedServerData(ns, rel)) {
+                        relIt.remove();
+                        if (excludedServerKeys.add(fullKey)) {
+                            unloadedReasons.put(fullKey, unconditionalExcludeReason(ns, rel));
+                            deferredCounts[0]++;
+                            if (classifyServerDataEntry(ns, rel) == SD_KIND_ADVANCEMENT) {
+                                recordExcludedAdvancement(packKeptAdvCounts, packExcludedAdv, extractAdvancementId(ns, rel), false);
+                            }
+                        }
+                        continue;
+                    }
+                    if (isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments, mcVersion, regDirs264)) {
+                        relIt.remove();
+                        if (excludedServerKeys.add(fullKey)) {
+                            unloadedReasons.put(fullKey, "unsupported non-minecraft registry data entry");
+                            deferredCounts[1]++;
+                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                            if (cfgId != null && !packAllowedCfg.contains(cfgId)) {
+                                packExcludedCfg.add(cfgId);
+                            }
+                            if (packExcludedNative != null) {
+                                String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                                if (featId != null
+                                    && (packAllowedNative == null || !packAllowedNative.contains(featId))
+                                    && !packAllowedCfg.contains(featId)) {
+                                    packExcludedNative.add(featId);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (endsWithIgnoreCaseAscii(rel, SFX_MCFUNCTION)) {
+                        boolean inFnDir = rel.startsWith(PFX_FUNCTION)
+                            && rel.length() > PFX_FUNCTION.length() + SFX_MCFUNCTION.length();
+                        byte[] fnBytes = inFnDir ? lookupExactAcrossSlots(snap, mounted, fullKey) : null;
+                        boolean validUtf8 = false;
+                        if (fnBytes != null) {
+                            try {
+                                decoder.reset().decode(ByteBuffer.wrap(fnBytes));
+                                validUtf8 = true;
+                            } catch (CharacterCodingException ignored) {
+                                validUtf8 = false;
+                            }
+                        }
+                        if (!inFnDir || !validUtf8) {
+                            relIt.remove();
+                            if (excludedServerKeys.add(fullKey)) {
+                                unloadedReasons.put(
+                                    fullKey,
+                                    inFnDir ? ".mcfunction is not valid UTF-8" : ".mcfunction outside function/ directory"
+                                );
+                                deferredCounts[1]++;
+                            }
+                        }
+                        continue;
+                    }
+                    if (!isRegistryDataLoaderPath(rel, mcVersion, regDirs264)) {
+                        continue;
+                    }
+                    boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
+                    int wgKind = worldgenFeatureKind(rel, mcVersion);
+                    String regDir264 = adapt264 ? matchRegistryDataDir264(rel, regDirs264) : null;
+                    if ((isEnchantment && !isValidEnchantmentJson(ns, rel))
+                        || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel, mcVersion))
+                        || (regDir264 != null && !isValidRegistryJsonPath(ns, rel, regDir264))) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        unloadedReasons.put(fullKey, "invalid registry data path or identifier");
+                        deferredCounts[1]++;
+                        if (wgKind == WG_KIND_CONFIGURED) {
+                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                            if (cfgId != null && !packAllowedCfg.contains(cfgId)) {
+                                packExcludedCfg.add(cfgId);
+                            }
+                        } else if (wgKind == WG_KIND_FEATURE_264 && packExcludedNative != null) {
+                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                            if (featId != null
+                                && (packAllowedNative == null || !packAllowedNative.contains(featId))
+                                && !packAllowedCfg.contains(featId)) {
+                                packExcludedNative.add(featId);
+                            }
+                        }
+                        continue;
+                    }
+                    byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                    RegistryJsonScan scan = scanRegistryJson(
+                        payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
+                        mcVersion, knownBlockIds, knownEntityIds, knownParticleIds, featTypes264, pmTypes264
+                    );
+                    if (scan.invalid || scan.hasCustomCodec) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        String reason;
+                        if (scan.invalid) {
+                            reason = "invalid JSON or unsupported registry schema";
+                        } else if (scan.customCodecDetail != null) {
+                            reason = "uses custom non-vanilla codec (" + scan.customCodecDetail + ")";
+                        } else {
+                            reason = "uses custom non-vanilla codec";
+                        }
+                        unloadedReasons.put(fullKey, reason);
+                        deferredCounts[2]++;
+                        if (wgKind == WG_KIND_CONFIGURED) {
+                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                            if (cfgId != null && !packAllowedCfg.contains(cfgId)) {
+                                packExcludedCfg.add(cfgId);
+                            }
+                        } else if (wgKind == WG_KIND_FEATURE_264 && packExcludedNative != null) {
+                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                            if (featId != null
+                                && (packAllowedNative == null || !packAllowedNative.contains(featId))
+                                && !packAllowedCfg.contains(featId)) {
+                                packExcludedNative.add(featId);
+                            }
+                        }
+                    } else if (wgKind == WG_KIND_CONFIGURED) {
+                        String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                        if (cfgId != null) {
+                            packAllowedCfg.add(cfgId);
+                            packExcludedCfg.remove(cfgId);
+                            if (packExcludedNative != null) {
+                                packExcludedNative.remove(cfgId);
+                            }
+                        }
+                    } else if (wgKind == WG_KIND_FEATURE_264 && packAllowedNative != null) {
+                        String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                        if (featId != null) {
+                            packAllowedNative.add(featId);
+                            if (packExcludedNative != null) {
+                                packExcludedNative.remove(featId);
+                            }
+                        }
+                    } else if (wgKind == WG_KIND_PLACED && !scan.hasInlineFeature) {
+                        String targetId = normalizeResourceId(scan.topLevelFeature);
+                        if (targetId == null) {
+                            relIt.remove();
+                            excludedServerKeys.add(fullKey);
+                            unloadedReasons.put(fullKey, "missing or invalid 'feature' reference");
+                            deferredCounts[2]++;
+                        } else {
+                            packPlaced.add(new PlacedFeatureRef(0, ns, rel, fullKey, targetId));
+                        }
+                    }
+                }
+                if (rels.isEmpty()) {
+                    nsIt.remove();
+                }
+            }
+
+            // Pass 2: transitive placed_feature resolution against base + this pack + vanilla.
+            for (int i = 0; i < packPlaced.size(); i++) {
+                PlacedFeatureRef ref = packPlaced.get(i);
+                boolean nativeAllowed = packAllowedNative != null && packAllowedNative.contains(ref.featureId);
+                boolean nativeExcluded = packExcludedNative != null && packExcludedNative.contains(ref.featureId);
+                boolean excluded = nativeExcluded
+                    || (!nativeAllowed && packExcludedCfg.contains(ref.featureId));
+                boolean resolved = !excluded
+                    && (nativeAllowed
+                        || packAllowedCfg.contains(ref.featureId)
+                        || isBuiltinVanillaConfiguredFeature(mcVersion, ref.featureId));
+                if (!resolved) {
+                    removeLayerPath(b.paths, null, 0, ref.namespace, ref.rel);
+                    if (excludedServerKeys.add(ref.fullKey)) {
+                        unloadedReasons.put(
+                            ref.fullKey,
+                            excluded
+                                ? "references unloaded configured_feature '" + ref.featureId + "'"
+                                : "references unresolved configured_feature '" + ref.featureId + "'"
+                        );
+                        deferredCounts[3]++;
+                    }
+                }
+            }
+
+            // Pass 3: recipe, advancement (including MCRT trigger checks), and loot_table validation.
+            Set<String> packItemTags = null;
+            if (baseVfsItemTags != null) {
+                packItemTags = new HashSet<String>(baseVfsItemTags);
+                collectVfsItemTagsInto(b.paths, packItemTags);
+            }
+            Set<String> packKeptRecipes = baseKeptRecipes != null ? new HashSet<String>(baseKeptRecipes) : null;
+            List<AdvancementRecipeRef> packAdvRecipes = adapt264 ? new ArrayList<AdvancementRecipeRef>() : null;
+            List<AdvancementRef> packKeptAdv = new ArrayList<AdvancementRef>();
+            nsIt = b.paths.entrySet().iterator();
+            while (nsIt.hasNext()) {
+                Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
+                String ns = nsEntry.getKey();
+                TreeSet<String> rels = nsEntry.getValue();
+                Iterator<String> relIt = rels.iterator();
+                while (relIt.hasNext()) {
+                    String rel = relIt.next();
+                    int kind = classifyServerDataEntry(ns, rel);
+                    if (kind == SD_KIND_NONE) {
+                        continue;
+                    }
+                    String fullKey = keyPrefix + ns + "/" + rel;
+                    byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                    String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
+                    byte[][] outRewritten =
+                        (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE)) ? new byte[1][] : null;
+                    List<String> outAdvRecipes = (adapt264 && kind == SD_KIND_ADVANCEMENT) ? new ArrayList<String>(1) : null;
+                    String skipReason = serverDataSkipReason(
+                        kind, payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, packItemTags,
+                        snap, outAdvParent, outRewritten, outAdvRecipes
+                    );
+                    if (skipReason != null) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        unloadedReasons.put(fullKey, skipReason);
+                        if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
+                            deferredCounts[4]++;
+                        } else if (kind == SD_KIND_ADVANCEMENT) {
+                            deferredCounts[5]++;
+                            recordExcludedAdvancement(packKeptAdvCounts, packExcludedAdv, extractAdvancementId(ns, rel), false);
+                        } else {
+                            deferredCounts[6]++;
+                        }
+                    } else {
+                        if (packKeptRecipes != null && kind == SD_KIND_RECIPE && rel.startsWith(PFX_RECIPE)) {
+                            String recId = extractRegistryId(ns, rel, PFX_RECIPE);
+                            if (recId != null) {
+                                packKeptRecipes.add(recId);
+                            }
+                        }
+                        byte[] rewritten = null;
+                        if (outRewritten != null) {
+                            rewritten = outRewritten[0];
+                        } else if (kind == SD_KIND_RECIPE && adapt264) {
+                            rewritten = addCookingTimeFor264(payload);
+                        }
+                        if (rewritten != null) {
+                            outSynthesized.put(fullKey, rewritten);
+                        }
+                        if (kind == SD_KIND_ADVANCEMENT) {
+                            String advId = extractAdvancementId(ns, rel);
+                            recordKeptAdvancement(packKeptAdvCounts, packExcludedAdv, advId);
+                            if (outAdvRecipes != null && !outAdvRecipes.isEmpty()) {
+                                packAdvRecipes.add(new AdvancementRecipeRef(0, ns, rel, fullKey, advId, outAdvRecipes));
+                            }
+                            if (outAdvParent != null && outAdvParent[0] != null && advId != null) {
+                                String parentId = normalizeResourceId(outAdvParent[0]);
+                                if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
+                                    packKeptAdv.add(new AdvancementRef(0, ns, rel, fullKey, advId, parentId));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (rels.isEmpty()) {
+                    nsIt.remove();
+                }
+            }
+
+            if (packAdvRecipes != null && !packAdvRecipes.isEmpty()) {
+                for (int i = 0; i < packAdvRecipes.size(); i++) {
+                    AdvancementRecipeRef ref = packAdvRecipes.get(i);
+                    String missing = null;
+                    for (int j = 0; j < ref.recipeIds.size(); j++) {
+                        String recId = ref.recipeIds.get(j);
+                        if (!packKeptRecipes.contains(recId)) {
+                            missing = recId;
+                            break;
+                        }
+                    }
+                    if (missing == null) {
+                        continue;
+                    }
+                    outSynthesized.remove(ref.fullKey);
+                    removeLayerPath(b.paths, null, 0, ref.namespace, ref.rel);
+                    if (excludedServerKeys.add(ref.fullKey)) {
+                        recordExcludedAdvancement(packKeptAdvCounts, packExcludedAdv, ref.id, true);
+                        unloadedReasons.put(ref.fullKey, "references unloaded recipe '" + missing + "'");
+                        deferredCounts[5]++;
+                    }
+                }
+            }
+
+            if (!packExcludedAdv.isEmpty() && !packKeptAdv.isEmpty()) {
+                boolean progressed = true;
+                while (progressed) {
+                    progressed = false;
+                    for (int i = 0; i < packKeptAdv.size(); i++) {
+                        AdvancementRef ref = packKeptAdv.get(i);
+                        if (ref == null) {
+                            continue;
+                        }
+                        if (excludedServerKeys.contains(ref.fullKey)) {
+                            packKeptAdv.set(i, null);
+                            continue;
+                        }
+                        if (!packExcludedAdv.contains(ref.parentId)) {
+                            continue;
+                        }
+                        packKeptAdv.set(i, null);
+                        outSynthesized.remove(ref.fullKey);
+                        removeLayerPath(b.paths, null, 0, ref.namespace, ref.rel);
+                        if (excludedServerKeys.add(ref.fullKey)) {
+                            if (recordExcludedAdvancement(packKeptAdvCounts, packExcludedAdv, ref.id, true)) {
+                                progressed = true;
+                            }
+                            unloadedReasons.put(ref.fullKey, "parent advancement '" + ref.parentId + "' was not loaded");
+                            deferredCounts[5]++;
+                        }
+                    }
+                }
+            }
+
+            TreeSet<String> nsSorted = new TreeSet<String>(b.paths.keySet());
+            Set<String> frozenNs = nsSorted.isEmpty()
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new LinkedHashSet<String>(nsSorted));
+            out.add(new BuiltinDataPack(
+                b.modId,
+                b.packId,
+                title,
+                b.hasIcon,
+                frozenNs,
+                freezePathMap(b.paths)
+            ));
+        }
+        return out.isEmpty() ? Collections.<BuiltinDataPack>emptyList() : Collections.unmodifiableList(out);
+    }
+
     private static void warnBuiltinPack(String packId, String reason) {
         PrintStream out = System.out;
         if (out != null) {
             out.println("[Marrow] [WARN] VirtualPackV2: skipping built-in resource pack '" + packId + "': " + reason);
+        }
+    }
+
+    private static void warnBuiltinDataPack(String packId, String reason) {
+        PrintStream out = System.out;
+        if (out != null) {
+            out.println("[Marrow] [WARN] VirtualPackV2: skipping optional data pack '" + packId + "': " + reason);
         }
     }
 
@@ -3798,6 +4483,7 @@ public final class VirtualPackV2 {
             Map<Integer, Map<String, TreeSet<String>>> extraDataLayerMaps = null;
             int maxExtraDataLayer = 0;
             Map<String, BuiltinPackBuilder> builtinPackBuilders = null;
+            Map<String, BuiltinPackBuilder> builtinDataPackBuilders = null;
             Set<String> knownItemIds = null;
             Set<String> knownItemNamespaces = null;
             Set<String> knownBlockIds = null;
@@ -3945,6 +4631,63 @@ public final class VirtualPackV2 {
                                 bpModId + ":" + bpPackId, k -> new BuiltinPackBuilder(bpModId, bpPackId)
                             );
                             addPath(bpb.paths, ns, rel);
+                        } else {
+                            skipped++;
+                            continue;
+                        }
+                    } else if (key.startsWith(PFX_BUILTIN_DATAPACKS)) {
+                        int modStart = PFX_BUILTIN_DATAPACKS.length();
+                        int modSep = key.indexOf('/', modStart);
+                        if (modSep <= modStart || modSep + 1 >= key.length()) {
+                            skipped++;
+                            continue;
+                        }
+                        int packStart = modSep + 1;
+                        int packSep = key.indexOf('/', packStart);
+                        if (packSep <= packStart || packSep + 1 >= key.length()) {
+                            skipped++;
+                            continue;
+                        }
+                        String dpModId = key.substring(modStart, modSep);
+                        String dpPackId = key.substring(packStart, packSep);
+                        if (!isValidDataPackModId(dpModId) || !isValidDataPackName(dpPackId)) {
+                            skipped++;
+                            continue;
+                        }
+                        String inner = key.substring(packSep + 1);
+                        if (PACK_MCMETA_PATH.equals(inner)) {
+                            if (builtinDataPackBuilders == null) {
+                                builtinDataPackBuilders = new HashMap<String, BuiltinPackBuilder>();
+                            }
+                            builtinDataPackBuilders.computeIfAbsent(
+                                dpModId + "/" + dpPackId, k -> new BuiltinPackBuilder(dpModId, dpPackId)
+                            ).hasMcmeta = true;
+                        } else if (PACK_PNG_PATH.equals(inner)) {
+                            if (builtinDataPackBuilders == null) {
+                                builtinDataPackBuilders = new HashMap<String, BuiltinPackBuilder>();
+                            }
+                            builtinDataPackBuilders.computeIfAbsent(
+                                dpModId + "/" + dpPackId, k -> new BuiltinPackBuilder(dpModId, dpPackId)
+                            ).hasIcon = true;
+                        } else if (inner.startsWith(PFX_DATA)) {
+                            int nsSep = inner.indexOf('/', PFX_DATA.length());
+                            if (nsSep <= PFX_DATA.length() || nsSep + 1 >= inner.length()) {
+                                skipped++;
+                                continue;
+                            }
+                            String ns = inner.substring(PFX_DATA.length(), nsSep);
+                            String rel = inner.substring(nsSep + 1);
+                            if (!isSafeBuiltinPackId(ns) || !isSafeNamespace(ns) || !isSafePath(rel)) {
+                                skipped++;
+                                continue;
+                            }
+                            if (builtinDataPackBuilders == null) {
+                                builtinDataPackBuilders = new HashMap<String, BuiltinPackBuilder>();
+                            }
+                            BuiltinPackBuilder dpb = builtinDataPackBuilders.computeIfAbsent(
+                                dpModId + "/" + dpPackId, k -> new BuiltinPackBuilder(dpModId, dpPackId)
+                            );
+                            addPath(dpb.paths, ns, rel);
                         } else {
                             skipped++;
                             continue;
@@ -4438,7 +5181,7 @@ public final class VirtualPackV2 {
             // Count kept copies per advancement ID when stacked marrow_layers/<k> exist so a
             // rejected or cascaded override on one layer cannot poison a valid copy on another.
             Map<String, Integer> keptAdvancementCounts =
-                sdMaxLayer > 0 ? new HashMap<String, Integer>() : null;
+                (sdMaxLayer > 0 || builtinDataPackBuilders != null) ? new HashMap<String, Integer>() : null;
 
             // Evaluate recipe/advancement/loot_table JSON payloads against the winning slot across
             // layer 0 and stacked marrow_layers/<k> (root load conditions only for minecraft recipes).
@@ -4669,6 +5412,46 @@ public final class VirtualPackV2 {
                 }
             }
 
+            List<BuiltinDataPack> frozenBuiltinDataPacks;
+            Map<String, BuiltinDataPack> frozenBuiltinDataById;
+            if (builtinDataPackBuilders == null || builtinDataPackBuilders.isEmpty()) {
+                frozenBuiltinDataPacks = Collections.emptyList();
+                frozenBuiltinDataById = Collections.emptyMap();
+            } else {
+                Map<String, byte[]> dpSynth = synthesizedServerData != null
+                    ? synthesizedServerData
+                    : new HashMap<String, byte[]>();
+                int[] dpDeferred = new int[7];
+                frozenBuiltinDataPacks = freezeBuiltinDataPacks(
+                    builtinDataPackBuilders, snap, mounted, decoder,
+                    mcVersion, allowCustomEnchantments, regDirs264, featTypes264, pmTypes264,
+                    knownItemIds, knownItemNamespaces, knownBlockIds, knownEntityIds, knownParticleIds,
+                    allowedConfiguredFeatures, excludedConfiguredFeatures,
+                    allowedNativeFeatures, excludedNativeFeatures,
+                    vfsItemTags, keptRecipeIds, keptAdvancementCounts, excludedAdvancements,
+                    excludedServerKeys, unloadedReasons, dpSynth, dpDeferred
+                );
+                if (synthesizedServerData == null && !dpSynth.isEmpty()) {
+                    synthesizedServerData = dpSynth;
+                }
+                deferredLoader += dpDeferred[0];
+                deferredRegistry += dpDeferred[1];
+                deferredCodec += dpDeferred[2];
+                deferredTransitive += dpDeferred[3];
+                deferredRecipe += dpDeferred[4];
+                deferredAdvancement += dpDeferred[5];
+                deferredLoot += dpDeferred[6];
+                if (frozenBuiltinDataPacks.isEmpty()) {
+                    frozenBuiltinDataById = Collections.emptyMap();
+                } else {
+                    Map<String, BuiltinDataPack> byId = new HashMap<String, BuiltinDataPack>(frozenBuiltinDataPacks.size() * 2);
+                    for (BuiltinDataPack dp : frozenBuiltinDataPacks) {
+                        byId.put(dp.id(), dp);
+                    }
+                    frozenBuiltinDataById = Collections.unmodifiableMap(byId);
+                }
+            }
+
             serverNs.addAll(serverMap.keySet());
             int deferredTotal = deferredLoader + deferredRegistry + deferredCodec + deferredTransitive
                 + deferredRecipe + deferredAdvancement + deferredLoot;
@@ -4828,7 +5611,9 @@ public final class VirtualPackV2 {
                 freezeExtraDataLayers(extraDataLayerMaps, maxExtraDataLayer),
                 frozenBuiltinPacks,
                 frozenBuiltinById,
-                frozenBuiltinLoadedNs
+                frozenBuiltinLoadedNs,
+                frozenBuiltinDataPacks,
+                frozenBuiltinDataById
             );
             indexSnapshot = built;
         }
@@ -17480,6 +18265,8 @@ public final class VirtualPackV2 {
         final List<BuiltinPack> builtinPacks;
         final Map<String, BuiltinPack> builtinPacksById;
         final Set<String> builtinLoadedNamespaces;
+        final List<BuiltinDataPack> builtinDataPacks;
+        final Map<String, BuiltinDataPack> builtinDataPacksById;
 
         IndexSnapshot(
             PublishedSlots published,
@@ -17497,7 +18284,9 @@ public final class VirtualPackV2 {
             List<Map<String, String[]>> extraDataLayers,
             List<BuiltinPack> builtinPacks,
             Map<String, BuiltinPack> builtinPacksById,
-            Set<String> builtinLoadedNamespaces
+            Set<String> builtinLoadedNamespaces,
+            List<BuiltinDataPack> builtinDataPacks,
+            Map<String, BuiltinDataPack> builtinDataPacksById
         ) {
             this.published = published;
             this.slots = published.slots;
@@ -17517,6 +18306,8 @@ public final class VirtualPackV2 {
             this.builtinPacks = builtinPacks;
             this.builtinPacksById = builtinPacksById;
             this.builtinLoadedNamespaces = builtinLoadedNamespaces;
+            this.builtinDataPacks = builtinDataPacks;
+            this.builtinDataPacksById = builtinDataPacksById;
         }
     }
 
