@@ -474,9 +474,67 @@ priv fn mpf_find_hook_sig(sigs: Vec<HookFnSig>, fn_name: str) -> Option<u64> {
     .None
 }
 
+priv fn mpf_hook_side_label(is_server: bool, is_client: bool) -> str {
+    if is_server && !is_client {
+        "server"
+    } else if is_client && !is_server {
+        "client"
+    } else {
+        "shared"
+    }
+}
+
+priv fn mpf_svc_side_hint(sbit: u64) -> str {
+    if (sbit & manifest.SVC_MASK_CLIENT_ONLY) != 0u64 {
+        " (client-only service; use a client hook instead)"
+    } else if (sbit & manifest.SVC_MASK_SERVER_ONLY) != 0u64 {
+        " (server-only service; use a server hook instead)"
+    } else {
+        ""
+    }
+}
+
+priv fn mpf_check_hook_needs(
+    file_ref: str,
+    line: u64,
+    fname: str,
+    hname: str,
+    side_label: str,
+    needs_svcs: Vec<str>,
+    allowed_side: u64,
+    dispatched: u64,
+    mod_id: str,
+    manifest_path: str,
+) -> Result<(), str> {
+    let ni: u64 = 0u64
+    while ni < needs_svcs.len() {
+        let svc: str = needs_svcs[ni]
+        if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
+            return .Err("${file_ref}:${line}: '${fname}' uses legacy service '${svc}'; ${hint}")
+        }
+        match manifest.svc_bit_from_name(svc) {
+            .Some(sbit) => {
+                if (allowed_side & sbit) == 0u64 {
+                    let hint: str = mpf_svc_side_hint(sbit)
+                    return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which is not available on ${side_label} hook '.${hname}'${hint}")
+                }
+                if (dispatched & sbit) == 0u64 {
+                    let cap_hint: str = manifest.svc_required_caps_hint(sbit)
+                    return .Err("${file_ref}:${line}: '${fname}' uses '${svc}', but mod '${mod_id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
+                }
+            },
+            .None => {
+                return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which Marrow does not provide to mod hooks")
+            },
+        }
+        ni += 1u64
+    }
+    .Ok(())
+}
+
 /// Verifies that every hook subscribed by `m` passes `manifest.check_hook_caps`, exists as a
-/// zero-argument top-level `pub fn` in `mod_dir`, and only requests SDK v3 services granted
-/// by `m.caps_mask`.
+/// top-level `pub fn` with the expected arity in `mod_dir`, and only requests SDK v3 services
+/// both allowed on that hook's dispatch side and granted by `m.caps_mask`.
 pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Result<(), str> needs { std.sys.Fs } {
     let manifest_path: str = mpf_display_path(mod_dir, "marrow.blood")
     match manifest.check_hook_caps(m) {
@@ -493,13 +551,20 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
         return .Ok(())
     }
     let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
-    let granted: u64 = manifest.caps_to_svc_mask(m.caps_mask)
+    let clean_caps: u64 = m.caps_mask & manifest.CAP_VALID_MASK
+    let granted: u64 = manifest.caps_to_svc_mask(clean_caps)
     let bit: u32 = 0u32
     while bit < manifest.HOOK_COUNT {
         let hmask: u64 = 1u64 << bit.to_u64()
         if (m.hooks_mask & hmask) != 0u64 {
             let hname: str = manifest.hook_name(bit)
             let fname: str = manifest.hook_fn_name(bit)
+            let allowed_side: u64 = manifest.hook_allowed_svc_mask(hmask)
+            let dispatched: u64 = manifest.caps_to_svc_mask_for_hook(clean_caps, hmask)
+            let side_label: str = mpf_hook_side_label(
+                (hmask & manifest.HOOK_SERVER_MASK) != 0u64 && (hmask & manifest.HOOK_SHARED_MASK) == 0u64,
+                (hmask & manifest.HOOK_CLIENT_MASK) != 0u64 && (hmask & manifest.HOOK_SHARED_MASK) == 0u64,
+            )
             match mpf_find_hook_sig(sigs, fname) {
                 .None => {
                     return .Err("${manifest_path}: mod '${m.id}' subscribes to '.${hname}' but defines no 'pub fn ${fname}()' in ${mod_dir}")
@@ -510,24 +575,9 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
                     if !sigs[sidx].arity_zero {
                         return .Err("${file_ref}:${line}: '${fname}' must take 0 arguments (read event data via marrow.Core.event_context())")
                     }
-                    let ni: u64 = 0u64
-                    while ni < sigs[sidx].needs_svcs.len() {
-                        let svc: str = sigs[sidx].needs_svcs[ni]
-                        if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
-                            return .Err("${file_ref}:${line}: '${fname}' uses legacy service '${svc}'; ${hint}")
-                        }
-                        match manifest.svc_bit_from_name(svc) {
-                            .Some(sbit) => {
-                                if (granted & sbit) == 0u64 {
-                                    let cap_hint: str = manifest.svc_required_caps_hint(sbit)
-                                    return .Err("${file_ref}:${line}: '${fname}' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
-                                }
-                            },
-                            .None => {
-                                return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which Marrow does not provide to mod hooks")
-                            },
-                        }
-                        ni += 1u64
+                    match mpf_check_hook_needs(file_ref, line, fname, hname, side_label, sigs[sidx].needs_svcs, allowed_side, dispatched, m.id, manifest_path) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err(move error),
                     }
                 },
             }
@@ -543,6 +593,11 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             let psig: str = manifest.ext_hook_param_sig(ebit)
             let want_params: u32 = if psig.len() == 0u64 { 0u32 } else { 1u32 }
             let allowed_side: u64 = manifest.ext_hook_allowed_svc_mask(emask)
+            let dispatched: u64 = manifest.caps_to_svc_mask_for_ext_hook(clean_caps, emask)
+            let side_label: str = mpf_hook_side_label(
+                (emask & manifest.EXT_HOOK_SERVER_MASK) != 0u64,
+                (emask & manifest.EXT_HOOK_CLIENT_MASK) != 0u64,
+            )
             match mpf_find_hook_sig(sigs, fname) {
                 .None => {
                     return .Err("${manifest_path}: mod '${m.id}' subscribes to '.${hname}' but defines no 'pub fn ${fname}(${psig})' in ${mod_dir}")
@@ -556,27 +611,9 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
                         }
                         return .Err("${file_ref}:${line}: '${fname}' must take 1 argument: (${psig})")
                     }
-                    let ni: u64 = 0u64
-                    while ni < sigs[sidx].needs_svcs.len() {
-                        let svc: str = sigs[sidx].needs_svcs[ni]
-                        if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
-                            return .Err("${file_ref}:${line}: '${fname}' uses legacy service '${svc}'; ${hint}")
-                        }
-                        match manifest.svc_bit_from_name(svc) {
-                            .Some(sbit) => {
-                                if (allowed_side & sbit) == 0u64 {
-                                    return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which is not available on server hook '.${hname}'")
-                                }
-                                if (granted & sbit) == 0u64 {
-                                    let cap_hint: str = manifest.svc_required_caps_hint(sbit)
-                                    return .Err("${file_ref}:${line}: '${fname}' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
-                                }
-                            },
-                            .None => {
-                                return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which Marrow does not provide to mod hooks")
-                            },
-                        }
-                        ni += 1u64
+                    match mpf_check_hook_needs(file_ref, line, fname, hname, side_label, sigs[sidx].needs_svcs, allowed_side, dispatched, m.id, manifest_path) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err(move error),
                     }
                 },
             }
@@ -781,9 +818,9 @@ test "cli_mod_preflight_hook_caps_and_examples" {
             },
         }
 
-        // 2. Missing .Host for marrow.Admin.
+        // 2. Missing .Host for marrow.Admin on a server hook (where Admin is allowed).
         let d_admin: str = pjoin(base, "missing-admin")
-        mpf_write_case(d_admin, "", ".ClientTick", "namespace demo\npub fn on_client_tick() needs { marrow.Admin } {}\n")
+        mpf_write_case(d_admin, "", ".ServerTick", "namespace demo\npub fn on_server_tick() needs { marrow.Admin } {}\n")
         match check_mod_dir_manifest_hooks(d_admin) {
             .Ok { .. } => assert false,
             .Err { error } => {
@@ -1158,6 +1195,297 @@ test "cli_mod_preflight_hook_caps_and_examples" {
                 assert check_mod_dir_manifest_hooks(edir) is .Ok
                 ei += 1u64
             }
+        }
+    }
+}
+
+test "cli_mod_preflight_hook_service_sides_and_check_json" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-preflight-sides-${sys.SysC.msys_pid()}-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        // 1. Issue #1075: .CommandExec (server hook) needing marrow.Ui is rejected at the mod line.
+        let d_cmd_ui: str = pjoin(base, "calcmod")
+        assert fs_mkdir_all(d_cmd_ui)
+        assert fs_write_text(
+            pjoin(d_cmd_ui, "package.blood"),
+            "Package {\n    name: \"calcmod\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [Dep { name: \"marrow\", caps: [] }]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(d_cmd_ui, "marrow.blood"),
+            "Mod {\n    id: \"calcmod\"\n    name: \"Calc\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.WorldRead, .Hud]\n    hooks: [.CommandExec]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(d_cmd_ui, "lib.blood"),
+            "namespace calcmod\n\npub fn on_command_exec() needs { marrow.Ui } {\n    if false {\n        let _ = marrow.Ui.gui_screen_open()\n    }\n}\n",
+        )
+        match check_mod_dir_manifest_hooks(d_cmd_ui) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("lib.blood:3:")
+                assert error.contains("'on_command_exec'")
+                assert error.contains("'marrow.Ui'")
+                assert error.contains("server hook '.CommandExec'")
+                assert error.contains("client-only service")
+            },
+        }
+
+        // Plain, --strict-wiring, --blood, and --json all fail before invoking blood or fuse.
+        assert cmd_check(["check", d_cmd_ui.clone()]) == 1u8
+        assert install_capture_take(out_cap).len() == 0u64
+        let plain_err: str = install_capture_take(err_cap)
+        assert plain_err.contains("lib.blood:3:")
+        assert plain_err.contains("'on_command_exec'")
+        assert plain_err.contains("'marrow.Ui'")
+        assert plain_err.contains("server hook '.CommandExec'")
+
+        assert cmd_check(["check", d_cmd_ui.clone(), "--strict-wiring"]) == 1u8
+        assert install_capture_take(out_cap).len() == 0u64
+        let sw_err: str = install_capture_take(err_cap)
+        assert sw_err.contains("server hook '.CommandExec'")
+        assert sw_err.contains("'marrow.Ui'")
+
+        assert cmd_check(["check", d_cmd_ui.clone(), "--blood"]) == 1u8
+        assert install_capture_take(out_cap).len() == 0u64
+        assert install_capture_take(err_cap).contains("server hook '.CommandExec'")
+
+        assert cmd_check(["check", d_cmd_ui.clone(), "--strict-wiring", "--json"]) == 1u8
+        let cmd_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(cmd_json.trim())
+        assert cmd_json.contains("\"ok\":false")
+        assert cmd_json.contains("\"packages\":1")
+        assert cmd_json.contains("lib.blood:3:")
+        assert cmd_json.contains("on_command_exec")
+        assert cmd_json.contains("marrow.Ui")
+        assert cmd_json.contains("server hook '.CommandExec'")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // Without .Hud, side mismatch is still reported instead of telling the user to add .Hud.
+        let d_cmd_no_hud: str = pjoin(base, "cmd-no-hud")
+        mpf_write_case(d_cmd_no_hud, ".WorldRead", ".CommandExec", "namespace demo\npub fn on_command_exec() needs { marrow.Ui } {}\n")
+        match check_mod_dir_manifest_hooks(d_cmd_no_hud) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("server hook '.CommandExec'")
+                assert !error.contains("add .Hud")
+            },
+        }
+
+        // 2. Server hook rejects every client-only service even when all matching caps are granted.
+        let all_cli_caps: str = ".Hud, .Render, .Input, .InputWrite, .MenuWrite, .Audio, .Mic"
+        let cli_svcs: [str; 7] = [
+            "marrow.Ui",
+            "marrow.Gpu",
+            "marrow.Input",
+            "marrow.InputWrite",
+            "marrow.MenuWrite",
+            "marrow.Audio",
+            "marrow.Mic",
+        ]
+        let ci: u64 = 0u64
+        while ci < cli_svcs.len() {
+            let svc: str = cli_svcs[ci]
+            let dir: str = pjoin(base, "srv-cli-${ci}")
+            mpf_write_case(dir, all_cli_caps, ".ServerTick", "namespace demo\npub fn on_server_tick() needs { marrow.Core, ${svc} } {}\n")
+            match check_mod_dir_manifest_hooks(dir) {
+                .Ok { .. } => assert false,
+                .Err { error } => {
+                    assert error.contains("lib.blood:2:")
+                    assert error.contains("'on_server_tick'")
+                    assert error.contains("'${svc}'")
+                    assert error.contains("server hook '.ServerTick'")
+                    assert error.contains("client-only service")
+                },
+            }
+            ci += 1u64
+        }
+
+        // 3. Client hooks reject every server-only service (with or without the granting cap).
+        let srv_svcs: [str; 2] = ["marrow.WorldWrite", "marrow.Admin"]
+        let si: u64 = 0u64
+        while si < srv_svcs.len() {
+            let svc: str = srv_svcs[si]
+            let dir: str = pjoin(base, "cli-srv-${si}")
+            mpf_write_case(dir, ".WorldWrite, .Host, .Hud", ".Hud2d", "namespace demo\npub fn on_hud_2d() needs { marrow.Core, ${svc} } {}\n")
+            match check_mod_dir_manifest_hooks(dir) {
+                .Ok { .. } => assert false,
+                .Err { error } => {
+                    assert error.contains("lib.blood:2:")
+                    assert error.contains("'on_hud_2d'")
+                    assert error.contains("'${svc}'")
+                    assert error.contains("client hook '.Hud2d'")
+                    assert error.contains("server-only service")
+                    assert !error.contains("on server hook")
+                },
+            }
+            si += 1u64
+        }
+        let d_cli_admin_nocap: str = pjoin(base, "cli-admin-nocap")
+        mpf_write_case(d_cli_admin_nocap, "", ".ClientTick", "namespace demo\npub fn on_client_tick() needs { marrow.Admin } {}\n")
+        match check_mod_dir_manifest_hooks(d_cli_admin_nocap) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("client hook '.ClientTick'")
+                assert error.contains("'marrow.Admin'")
+                assert !error.contains("add .Host")
+            },
+        }
+
+        // 4. Valid client, server, and shared hooks pass (including common services on both sides).
+        let d_hud_ok: str = pjoin(base, "hud-ok")
+        mpf_write_case(d_hud_ok, ".Hud", ".Hud2d", "namespace demo\npub fn on_hud_2d() needs { marrow.Core, marrow.Ui } {}\n")
+        assert check_mod_dir_manifest_hooks(d_hud_ok) is .Ok
+        assert cmd_check(["check", d_hud_ok.clone(), "--strict-wiring", "--json"]) == 0u8
+        let hud_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(hud_json.trim()) && hud_json.contains("\"ok\":true")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        let d_cc_ui_ok: str = pjoin(base, "client-cmd-ui-ok")
+        mpf_write_case(d_cc_ui_ok, ".Input, .Hud", ".ClientCommand", "namespace demo\npub fn on_client_command() needs { marrow.Core, marrow.Ui } {}\n")
+        assert check_mod_dir_manifest_hooks(d_cc_ui_ok) is .Ok
+
+        let d_cmd_srv_ok: str = pjoin(base, "cmd-srv-ok")
+        mpf_write_case(
+            d_cmd_srv_ok,
+            ".WorldRead, .WorldWrite, .Save, .Host, .Files, .Cache, .Net, .Assets",
+            ".CommandExec",
+            "namespace demo\npub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Admin, marrow.Files, marrow.Cache, marrow.Net, marrow.Assets, marrow.Data } {}\n",
+        )
+        assert check_mod_dir_manifest_hooks(d_cmd_srv_ok) is .Ok
+
+        let d_shared_ok: str = pjoin(base, "shared-ok")
+        mpf_write_case(
+            d_shared_ok,
+            ".Hud, .WorldWrite, .Host",
+            ".Init, .ConfigReload",
+            "namespace demo\npub fn on_init() needs { marrow.Core, marrow.Ui, marrow.WorldWrite, marrow.Admin } {}\npub fn on_config_reload() needs { marrow.Ui, marrow.WorldWrite } {}\n",
+        )
+        assert check_mod_dir_manifest_hooks(d_shared_ok) is .Ok
+
+        // 5. Multi-line signature with comments, trailing comma, return type, and decoy literals.
+        let d_multi_bad: str = pjoin(base, "multi-bad")
+        let multi_bad_src: str = "namespace demo\n// pub fn on_command_exec() needs { marrow.Core } {}\npriv const DECOY: str = \"pub fn on_command_exec() needs { marrow.Core } {}\"\npub fn on_command_exec(\n    // zero params\n) -> bool // returns handled\n    needs {\n        marrow.Core,\n        // disallowed on server hook\n        marrow.Ui,\n    }\n{\n    false\n}\n"
+        mpf_write_case(d_multi_bad, ".WorldRead, .Hud", ".CommandExec", multi_bad_src)
+        match check_mod_dir_manifest_hooks(d_multi_bad) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("lib.blood:4:")
+                assert error.contains("'on_command_exec'")
+                assert error.contains("'marrow.Ui'")
+                assert error.contains("server hook '.CommandExec'")
+            },
+        }
+
+        // 6. Unqualified service name fails closed (Blood has no imports).
+        let d_unqual: str = pjoin(base, "unqual-ui")
+        mpf_write_case(d_unqual, ".WorldRead, .Hud", ".CommandExec", "namespace demo\npub fn on_command_exec() needs { Ui } {}\n")
+        match check_mod_dir_manifest_hooks(d_unqual) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("'on_command_exec'")
+                assert error.contains("'Ui'")
+                assert error.contains("does not provide to mod hooks")
+            },
+        }
+
+        // 7. Extended hooks report the right side label for both server and client extended hooks.
+        let d_pd_gpu: str = pjoin(base, "pd-gpu")
+        mpf_write_case(d_pd_gpu, ".WorldRead, .Render", ".PlayerDeath", "namespace demo\npub fn on_player_death(_ev: marrow.PlayerDeathEvent) needs { marrow.Gpu } {}\n")
+        match check_mod_dir_manifest_hooks(d_pd_gpu) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("'on_player_death'")
+                assert error.contains("'marrow.Gpu'")
+                assert error.contains("server hook '.PlayerDeath'")
+            },
+        }
+        let d_cbb_ww: str = pjoin(base, "cbb-ww")
+        mpf_write_case(d_cbb_ww, ".WorldRead, .WorldWrite, .Host", ".ClientBlockBreak", "namespace demo\npub fn on_client_block_break(_ev: marrow.ClientBlockBreakEvent) needs { marrow.WorldWrite } {}\n")
+        match check_mod_dir_manifest_hooks(d_cbb_ww) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("'on_client_block_break'")
+                assert error.contains("'marrow.WorldWrite'")
+                assert error.contains("client hook '.ClientBlockBreak'")
+                assert !error.contains("on server hook")
+            },
+        }
+        let d_cbb_ok: str = pjoin(base, "cbb-ok")
+        mpf_write_case(d_cbb_ok, ".WorldRead, .Hud", ".ClientBlockBreak", "namespace demo\npub fn on_client_block_break(_ev: marrow.ClientBlockBreakEvent) needs { marrow.Core, marrow.Ui } {}\n")
+        assert check_mod_dir_manifest_hooks(d_cbb_ok) is .Ok
+
+        // 8. Exhaustive parity: preflight agrees with generated bmod dispatch provide blocks
+        //    for every canonical hook (0..HOOK_COUNT) and extended hook (0..EXT_HOOK_COUNT).
+        let all_svcs: Vec<str> = manifest.cap_service_names(manifest.CAP_ENGINE_MASK)
+        let all_caps_str: str = manifest.format_caps(manifest.CAP_ENGINE_MASK)
+        let hbit: u32 = 0u32
+        while hbit < manifest.HOOK_COUNT {
+            let hmask: u64 = 1u64 << hbit.to_u64()
+            let shim: str = manifest.emit_bmod_entry_shim("probe", hmask, manifest.CAP_ENGINE_MASK, [])
+            let allowed: u64 = manifest.hook_allowed_svc_mask(hmask)
+            let dispatched: u64 = manifest.caps_to_svc_mask_for_hook(manifest.CAP_ENGINE_MASK, hmask)
+            let side: str = mpf_hook_side_label(
+                (hmask & manifest.HOOK_SERVER_MASK) != 0u64 && (hmask & manifest.HOOK_SHARED_MASK) == 0u64,
+                (hmask & manifest.HOOK_CLIENT_MASK) != 0u64 && (hmask & manifest.HOOK_SHARED_MASK) == 0u64,
+            )
+            let vi: u64 = 0u64
+            while vi < all_svcs.len() {
+                let svc: str = all_svcs[vi]
+                let in_shim: bool = shim.contains("${svc} = ")
+                let chk: Result<(), str> = mpf_check_hook_needs(
+                    "lib.blood", 1u64, manifest.hook_fn_name(hbit), manifest.hook_name(hbit),
+                    side, [svc.clone()], allowed, dispatched, "probe", "marrow.blood",
+                )
+                assert (chk is .Ok) == in_shim
+                vi += 1u64
+            }
+            hbit += 1u32
+        }
+        let ebit: u32 = 0u32
+        while ebit < manifest.EXT_HOOK_COUNT {
+            let emask: u64 = 1u64 << ebit.to_u64()
+            let ehname: str = manifest.ext_hook_name(ebit)
+            let msrc: str = "Mod {\n    id: \"probe\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: ${all_caps_str}\n    hooks: [.${ehname}]\n    deps: []\n}\n"
+            let em: manifest.ModManifest = match (try manifest.parse_manifest(msrc)) {
+                .Ok { value } => move value,
+                .Err { .. } => {
+                    assert false
+                    return
+                },
+            }
+            let shim: str = manifest.emit_fused_bmod_shim("fused_pack", "fused_pack", [move em], [0u32], ["probe"])
+            let allowed: u64 = manifest.ext_hook_allowed_svc_mask(emask)
+            let dispatched: u64 = manifest.caps_to_svc_mask_for_ext_hook(manifest.CAP_ENGINE_MASK, emask)
+            let side: str = mpf_hook_side_label(
+                (emask & manifest.EXT_HOOK_SERVER_MASK) != 0u64,
+                (emask & manifest.EXT_HOOK_CLIENT_MASK) != 0u64,
+            )
+            let vi: u64 = 0u64
+            while vi < all_svcs.len() {
+                let svc: str = all_svcs[vi]
+                let in_shim: bool = shim.contains("${svc} = ")
+                let chk: Result<(), str> = mpf_check_hook_needs(
+                    "lib.blood", 1u64, manifest.ext_hook_fn_name(ebit), ehname,
+                    side, [svc.clone()], allowed, dispatched, "probe", "marrow.blood",
+                )
+                assert (chk is .Ok) == in_shim
+                vi += 1u64
+            }
+            ebit += 1u32
         }
     }
 }
