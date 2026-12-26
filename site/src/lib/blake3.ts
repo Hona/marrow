@@ -195,6 +195,9 @@ export function inspectModArchive(buf: Uint8Array, requireManifest: boolean): In
     if (FORBIDDEN_EXTS.some((ext) => trimmed.endsWith(ext)) || /\.so\.\d+(?:\.\d+)*$/.test(base)) {
       return { ok: false, error: `Blocked binary file "${name}". Marrow mods are source-only.`, blake3: "", size: buf.length, entries: count };
     }
+    if (!requireManifest && trimmed.endsWith(".mcnt")) {
+      return { ok: false, error: `Blocked "${name}". content.mcnt is only allowed in the .marrow code layer.`, blake3: "", size: buf.length, entries: count };
+    }
     if (name.startsWith("/") || name.includes("\\") || name.split("/").some((s) => s === "..")) {
       return { ok: false, error: `Unsafe path inside archive: "${name}".`, blake3: "", size: buf.length, entries: count };
     }

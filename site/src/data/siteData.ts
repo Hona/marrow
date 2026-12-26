@@ -84,7 +84,7 @@ export const ZIP_COMPARE_PACKS: readonly ZipComparePack[] = [
 // host/src/build-core.ps1 (host-core suites), CrossLangWireTest.java (wire checks),
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 49,
+  cliCommands: 50,
   workspacePackages: 67,
   workspaceEdges: 258,
   hooks: 56,

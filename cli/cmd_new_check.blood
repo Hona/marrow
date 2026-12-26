@@ -1894,6 +1894,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 .Ok { .. } => {
                     check_collect_unwired_hook_warnings(pkg_dirs[mi], mut warnings)
                     fuse_validate_mod_dir_data(pkg_dirs[mi], wire.MC_26_4_1, mut data_errors, mut warnings)
+                    check_mod_dir_content_mcnt(pkg_dirs[mi], mut data_errors)
                     check_collect_pack_asset_warnings(pkg_dirs[mi], mut warnings, mut asset_usage)
                     if is_mod[mi] {
                         let before_items: u64 = asset_report.items.len()

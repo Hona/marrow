@@ -157,6 +157,7 @@ test "marrow pack shrinks assets losslessly, respects --no-shrink, caches by BLA
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Clock.Live,
+        std.sys.SystemProcess,
         InstallCaptureStdio(out_cap, err_cap),
     } {
         let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-pack-shrink") {

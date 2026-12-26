@@ -2742,6 +2742,28 @@ test "archive strict allowlists and ratio and overlap checks" {
     assert is_allowed_marrow_entry_path("THIRD_PARTY_LICENSES.md")
     assert is_allowed_marrow_entry_path("ATTRIBUTION.txt")
     assert is_allowed_marrow_entry_path("COPYING")
+    assert is_content_mcnt_entry_path("content.mcnt")
+    assert is_content_mcnt_entry_path("mods/alpha/content.mcnt")
+    assert !is_content_mcnt_entry_path("CONTENT.MCNT")
+    assert !is_content_mcnt_entry_path("sub/content.mcnt")
+    assert !is_content_mcnt_entry_path("mods/.hidden/content.mcnt")
+    assert !is_content_mcnt_entry_path("mods/a/b/content.mcnt")
+    assert !is_content_mcnt_entry_path("other.mcnt")
+    assert is_allowed_marrow_entry_path("content.mcnt")
+    assert !is_allowed_marrow_entry_path("CONTENT.MCNT")
+    assert !is_allowed_marrow_entry_path("other.mcnt")
+    assert !is_allowed_asset_entry_path("content.mcnt")
+    assert !is_allowed_asset_entry_path("assets/demo/content.mcnt")
+    assert (try validate_marrow_archive(build_zip_with_extra(good_man, "content.mcnt", "MCNT", false)?.view_of())).is_ok()
+    assert archive_err_of(build_zip_with_extra(good_man, "mods/alpha/content.mcnt", "MCNT", false)?.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+    let pack_man: str = "Pack { id: \"suite\", version: \"1.0.0\" }\n"
+    assert archive_err_of(build_zip_with_extra(pack_man, "content.mcnt", "MCNT", false)?.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+    assert archive_err_of(build_zip_with_extra(pack_man, "mods/alpha/content.mcnt", "MCNT", false)?.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+    let wp: zip.ZipWriter = zip.ZipWriter.new()
+    wp.add_file("marrow.blood", pack_man, false)?
+    wp.add_file("mods/alpha/marrow.blood", good_man, false)?
+    wp.add_file("mods/alpha/content.mcnt", "MCNT", false)?
+    assert (try validate_marrow_archive(wp.finish().view_of())).is_ok()
 
     // .marrow accepts a small <= 4 KiB entry above 25:1 when total <= 4 KiB, rejects > 4 KiB at 30:1.
     let small_zeros: Vec<u8> = Vec.filled<u8>(2048u64, 'a')

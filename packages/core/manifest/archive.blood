@@ -26,6 +26,13 @@ pub const MAX_ASSETS_ENTRY_BYTES: u64 = 67_108_864u64
 /// Maximum uncompressed size (`1 MiB`) permitted for `marrow.blood` inside an archive.
 pub const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
 
+/// Canonical filename for a pre-exported data-only `MCNT` v1 content table file.
+pub const CONTENT_MCNT_FILENAME: str = "content.mcnt"
+
+/// Maximum uncompressed size (`16 MiB`) permitted for a single `content.mcnt` entry
+/// inside a `.marrow` archive (matches `content.DATA_MCNT_MAX_BYTES`).
+pub const MAX_CONTENT_MCNT_BYTES: u64 = 16_777_216u64
+
 /// Maximum DEFLATE expansion ratio permitted for archives and entries above the small-file floor.
 pub const MAX_ARCHIVE_RATIO: u32 = 25u32
 
@@ -282,11 +289,42 @@ pub fn has_forbidden_binary_ext(name: [u8]) -> bool {
         || ends_with_ci(trimmed, ".wasm")
 }
 
+/// Returns `true` when `name` is an allowed exact-lowercase data-only `content.mcnt`
+/// path inside a `.marrow` code archive: root `content.mcnt` (for single-mod archives)
+/// or `mods/<dir>/content.mcnt` (for multi-mod `Pack` archives).
+@budget(max_heap_allocs: 0)
+pub fn is_content_mcnt_entry_path(name: [u8]) -> bool {
+    if std.bytes.eq(name, "content.mcnt") {
+        return true
+    }
+    let n: u64 = name.len()
+    // "mods/" (5) + <dir> (>= 1) + "/content.mcnt" (13) = >= 19 bytes.
+    if n < 19u64 || !std.bytes.eq(name[0u64..5u64], "mods/") {
+        return false
+    }
+    if !std.bytes.eq(name[(n - 13u64)..n], "/content.mcnt") {
+        return false
+    }
+    let seg: [u8] = name[5u64..(n - 13u64)]
+    if seg.len() == 0u64 || seg[0u64] == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < seg.len() {
+        if seg[i] == '/' || seg[i] == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Returns `true` if `name` is permitted as a regular file inside a source-only
 /// `.marrow` code archive.
 ///
 /// Permits `.blood` sources (excluding `workspace.blood` and `build.blood` at any
-/// depth), root `import.bcfg`, `.md`/`.txt` documentation, and extensionless or
+/// depth), root `import.bcfg`, exact-lowercase `content.mcnt` (or `mods/<dir>/content.mcnt`
+/// in `Pack` archives), `.md`/`.txt` documentation, and extensionless or
 /// `.md`/`.txt` license/notice files (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`,
 /// `ATTRIBUTION*`, `COPYING*`). Rejects unsafe paths, dot-prefixed segments,
 /// `build/`/`dist/`/`target/` trees, C/native sources, scripts, binaries, and
@@ -309,6 +347,9 @@ pub fn is_allowed_marrow_entry_path(name: [u8]) -> bool {
         return false
     }
     if bstart == 0u64 && prim.ascii_eq_ignore_case(base, "import.bcfg") {
+        return true
+    }
+    if is_content_mcnt_entry_path(name) {
         return true
     }
     if has_nonempty_ext_ci(base, ".blood")
@@ -921,7 +962,10 @@ priv fn marrow_entry_path_error(name: [u8]) -> str {
     if prim.ascii_eq_ignore_case(base, "import.bcfg") {
         return "import.bcfg is only allowed at the archive root"
     }
-    let hint: str = "allowed in .marrow: .blood, root import.bcfg, .md, .txt, and license/notice files"
+    if ends_with_ci(base, ".mcnt") {
+        return "only exact lowercase root content.mcnt (or mods/<dir>/content.mcnt in Pack archives) is allowed"
+    }
+    let hint: str = "allowed in .marrow: .blood, root import.bcfg, content.mcnt, .md, .txt, and license/notice files"
     match extract_display_ext(base) {
         .Some(ext) => "disallowed file extension '${ext}' (${hint})",
         .None => "disallowed file type with no allowed extension (${hint})",
@@ -1487,6 +1531,63 @@ priv fn validate_marrow_archive_inner(raw: [u8]) -> Result<ModManifest, (Manifes
             error,
             ArchiveError { path: "marrow.blood", reason: format_manifest_error_brief(error) },
         ))
+    }
+    let is_pack: bool = parsed.kind is PkgKind.Pack
+    let ci: u64 = 0u64
+    while ci < checked.arch.entries.len() {
+        let ce: zip.ZipEntry = checked.arch.entries[ci]
+        ci += 1u64
+        if ce.is_dir {
+            continue
+        }
+        let cname: [u8] = zip.entry_name(raw, ce)
+        if !is_content_mcnt_entry_path(cname) {
+            continue
+        }
+        if ce.uncomp_size > MAX_CONTENT_MCNT_BYTES {
+            return .Err((
+                ManifestError.Syntax { line: 0u32 },
+                archive_entry_err(cname, format_entry_size_limit_reason(ce.uncomp_size, MAX_CONTENT_MCNT_BYTES)),
+            ))
+        }
+        let is_root_mcnt: bool = std.bytes.eq(cname, "content.mcnt")
+        if is_pack {
+            if is_root_mcnt {
+                return .Err((
+                    ManifestError.Syntax { line: 0u32 },
+                    archive_entry_err(cname, "Pack archives must place content.mcnt under mods/<dir>/content.mcnt, not at the archive root"),
+                ))
+            }
+            let prefix_len: u64 = cname.len() - 12u64
+            let prefix: [u8] = cname[0u64..prefix_len]
+            let has_sub_man: bool = false
+            let si: u64 = 0u64
+            while si < checked.arch.entries.len() {
+                let se: zip.ZipEntry = checked.arch.entries[si]
+                si += 1u64
+                if !se.is_dir {
+                    let sname: [u8] = zip.entry_name(raw, se)
+                    if sname.len() == prefix_len + 12u64
+                        && std.bytes.eq(sname[0u64..prefix_len], prefix)
+                        && std.bytes.eq(sname[prefix_len..sname.len()], "marrow.blood")
+                    {
+                        has_sub_man = true
+                        break
+                    }
+                }
+            }
+            if !has_sub_man {
+                return .Err((
+                    ManifestError.Syntax { line: 0u32 },
+                    archive_entry_err(cname, "sub-mod content.mcnt has no matching mods/<dir>/marrow.blood"),
+                ))
+            }
+        } else if !is_root_mcnt {
+            return .Err((
+                ManifestError.Syntax { line: 0u32 },
+                archive_entry_err(cname, "content.mcnt is only allowed at the archive root for non-Pack archives"),
+            ))
+        }
     }
     .Ok(move parsed)
 }

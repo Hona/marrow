@@ -2568,6 +2568,9 @@ priv fn is_pack_code_file(rel: str) -> bool {
     if rel == "marrow.blood" || rel == "package.blood" || rel == "import.bcfg" || rel == "README.md" {
         return true
     }
+    if manifest.is_content_mcnt_entry_path(rel) {
+        return true
+    }
     if rel.starts_with("LICENSE") || rel.starts_with("NOTICE") || rel.starts_with("COPYING")
         || rel.starts_with("THIRD_PARTY") || rel.starts_with("ATTRIBUTION")
     {
@@ -3109,9 +3112,21 @@ priv fn check_collect_pack_asset_warnings(
     append_pack_asset_warnings(mod_id, scan, max_bytes, max_entries, mut warnings)
 }
 
-priv fn write_zip_layer_with_shrink(
+priv fn find_pack_mcnt_override(overrides: [PackMcntOverride], rel: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < overrides.len() {
+        if overrides[i].rel == rel {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn write_zip_layer_impl(
     mod_dir: str,
     rels: [str],
+    overrides: [PackMcntOverride],
     mut shrink_ctx: PackShrinkCtx,
 ) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let w: zip.ZipWriter = zip.ZipWriter.new()
@@ -3120,6 +3135,21 @@ priv fn write_zip_layer_with_shrink(
         let rel: str = rels[i].clone()
         if manifest.has_forbidden_binary_ext(rel) {
             return .Err("refusing forbidden binary file '${rel}' (source-only policy)")
+        }
+        // Store content.mcnt uncompressed so sparse fixed-stride zero-padded MCNT tables
+        // never trip the 25:1 DEFLATE expansion-ratio check.
+        let is_mcnt: bool = manifest.is_content_mcnt_entry_path(rel)
+        let compress: bool = !is_mcnt
+        if find_pack_mcnt_override(overrides, rel) is .Some(oidx) {
+            if overrides[oidx].bytes is .Some(ov_data) {
+                try {
+                    w.add_file(rel, ov_data.view_of(), compress)?
+                } catch {
+                    _ => return .Err("failed to add '${rel}' to archive"),
+                }
+            }
+            i += 1u64
+            continue
         }
         let full: str = pjoin(mod_dir, rel)
         match parity_lstat_res(full) {
@@ -3141,7 +3171,7 @@ priv fn write_zip_layer_with_shrink(
             .None => move data,
         }
         try {
-            w.add_file(rel, payload.view_of(), true)?
+            w.add_file(rel, payload.view_of(), compress)?
         } catch {
             _ => return .Err("failed to add '${rel}' to archive"),
         }
@@ -3150,9 +3180,22 @@ priv fn write_zip_layer_with_shrink(
     .Ok(w.finish())
 }
 
-priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+priv fn write_zip_layer_with_shrink(
+    mod_dir: str,
+    rels: [str],
+    mut shrink_ctx: PackShrinkCtx,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let empty: Vec<PackMcntOverride> = Vec.new<PackMcntOverride>()
+    write_zip_layer_impl(mod_dir, rels, empty.view_of(), mut shrink_ctx)
+}
+
+priv fn write_zip_layer_with_overrides(
+    mod_dir: str,
+    rels: [str],
+    overrides: [PackMcntOverride],
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let no_shrink: PackShrinkCtx = pack_shrink_ctx_new(PackOptions { shrink: false, cache_home: "" })
-    write_zip_layer_with_shrink(mod_dir, rels, mut no_shrink)
+    write_zip_layer_impl(mod_dir, rels, overrides, mut no_shrink)
 }
 
 /// Packs a mod directory into deterministic `code` (`.marrow`) and optional
@@ -3183,6 +3226,17 @@ priv fn pack_mod_layers_inner(
     mod_dir: str,
     out_dir: str,
     opts: PackOptions,
+    mut shrink_stats: PackShrinkStats,
+) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
+    let empty: Vec<PackMcntOverride> = Vec.new<PackMcntOverride>()
+    pack_mod_layers_with_mcnt(mod_dir, out_dir, opts, empty.view_of(), mut shrink_stats)
+}
+
+priv fn pack_mod_layers_with_mcnt(
+    mod_dir: str,
+    out_dir: str,
+    opts: PackOptions,
+    mcnt_overrides: [PackMcntOverride],
     mut shrink_stats: PackShrinkStats,
 ) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
     let man_path: str = pjoin(mod_dir, "marrow.blood")
@@ -3265,12 +3319,57 @@ priv fn pack_mod_layers_inner(
                     return .Err("refusing '${pkg_path}': ${reason}")
                 }
             }
+            if manifest.is_content_mcnt_entry_path(rel) {
+                if find_pack_mcnt_override(mcnt_overrides, rel) is .Some(oidx) {
+                    // Still reject a symlink/non-regular/oversized on-disk content.mcnt.
+                    let parent_dir: str = if rel == manifest.CONTENT_MCNT_FILENAME { mod_dir.clone() } else { pjoin(mod_dir, pparent(rel)) }
+                    match read_regular_mcnt_file_opt(pjoin(mod_dir, rel), parent_dir, rel) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err("refusing ${error}"),
+                    }
+                    if mcnt_overrides[oidx].bytes.is_none() {
+                        i += 1u64
+                        continue
+                    }
+                } else if rel == manifest.CONTENT_MCNT_FILENAME {
+                    match read_and_validate_mod_content_mcnt(mod_dir, man, true) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err("refusing ${error}"),
+                    }
+                } else {
+                    if !(man.kind is manifest.PkgKind.Pack) {
+                        return .Err("refusing '${rel}': content.mcnt is only allowed at the archive root for non-Pack mods")
+                    }
+                    let sub_dir: str = pjoin(mod_dir, pparent(rel))
+                    let sub_man_path: str = pjoin(sub_dir, "marrow.blood")
+                    let .Some(sub_src) = fs_read_text(sub_man_path) else {
+                        return .Err("refusing '${rel}': missing matching '${sub_man_path}'")
+                    }
+                    let .Ok { value: sub_man } = (try manifest.parse_manifest(sub_src)) else {
+                        return .Err("refusing '${rel}': invalid '${sub_man_path}'")
+                    }
+                    match read_and_validate_mod_content_mcnt(sub_dir, sub_man, true) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err("refusing ${error}"),
+                    }
+                }
+            }
             code_files.push(move rel)
+        } else if prim.has_ext_ci(rel, ".mcnt") && !rel.starts_with("target/") {
+            return .Err("refusing '${rel}': only exact lowercase root content.mcnt (or mods/<dir>/content.mcnt in Pack archives) is allowed")
         }
         i += 1u64
     }
+    let oi: u64 = 0u64
+    while oi < mcnt_overrides.len() {
+        if mcnt_overrides[oi].bytes.is_some() && !str_vec_contains(code_files, mcnt_overrides[oi].rel) {
+            code_files.push(mcnt_overrides[oi].rel.clone())
+        }
+        oi += 1u64
+    }
+    code_files.sort()
 
-    let code_bytes: Vec<u8> = match write_zip_layer(mod_dir, code_files.view_of()) {
+    let code_bytes: Vec<u8> = match write_zip_layer_with_overrides(mod_dir, code_files.view_of(), mcnt_overrides) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
@@ -3353,10 +3452,66 @@ priv fn pack_mod_layers_inner(
     .Ok(move out)
 }
 
-priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+priv fn pack_collect_mcnt_for_mod(
+    sub_dir: str,
+    rel: str,
+    mod_id: str,
+    no_export_content: bool,
+    sdk_dir: str,
+    db_dir: str,
+    mut overrides: Vec<PackMcntOverride>,
+    mut exported_rels: Vec<str>,
+    mut warnings: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if no_export_content {
+        let mcnt_path: str = pjoin(sub_dir, manifest.CONTENT_MCNT_FILENAME)
+        if parity_lstat_res(mcnt_path) is .Err(std.sys.IoKind.NotFound) {
+            if detect_mod_content_exporter(sub_dir, mod_id) is .Some(hit) {
+                warnings.push("mod '${mod_id}' defines '${hit.fn_name}' but has no ${rel}; --no-export-content skipped exporting it (community registry builds will omit its content tables)")
+            }
+        }
+        return .Ok(())
+    }
+    let exported: ExportedModMcnt = match export_mod_content_mcnt(sub_dir, sdk_dir, db_dir, false, sandbox_options_default()) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    fuse_append_warnings(mut warnings, exported.warnings)
+    if !exported.has_exporter {
+        return .Ok(())
+    }
+    let disk_path: str = pjoin(sub_dir, manifest.CONTENT_MCNT_FILENAME)
+    let disk_opt: Option<Vec<u8>> = match read_regular_mcnt_file_opt(disk_path, sub_dir, rel) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("refusing ${error}"),
+    }
+    match exported.mcnt {
+        .Some(canon) => {
+            if disk_opt is .Some(disk_bytes) {
+                if !std.bytes.eq(disk_bytes.view_of(), canon.view_of()) {
+                    warnings.push("mod '${mod_id}': ${rel} on disk is out of date with '${exported.fn_name}'; packed freshly exported ${rel} (run 'marrow export-content ${doc_normalize_path(sub_dir)}' to update it on disk)")
+                }
+            }
+            exported_rels.push(rel.clone())
+            overrides.push(PackMcntOverride { rel: rel.clone(), bytes: .Some(move canon) })
+        },
+        .None => {
+            if disk_opt.is_some() {
+                warnings.push("mod '${mod_id}': '${exported.fn_name}' emitted 0 MCNT records; omitted stale on-disk ${rel} from archive")
+                overrides.push(PackMcntOverride { rel: rel.clone(), bytes: .None })
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let want_json_err: bool = args.contains("--json")
     let mod_dir: str = "."
     let out_dir: str = "dist"
+    let sdk_dir: str = ""
+    let db_dir: str = ""
+    let no_export_content: bool = false
     let as_json: bool = false
     let shrink: bool = true
     let saw_dir: bool = false
@@ -3364,15 +3519,23 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "--help" || a == "-h" {
-            out_line("usage: marrow pack [mod-dir] [-o <out-dir>] [--no-shrink] [--json]")
+            out_line("usage: marrow pack [mod-dir] [-o <out-dir>] [--no-shrink] [--no-export-content] [--sdk <dir>] [--db <dir>] [--json]")
             return 0u8
         } else if a == "--json" {
             as_json = true
         } else if a == "--no-shrink" {
             shrink = false
+        } else if a == "--no-export-content" {
+            no_export_content = true
         } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
             i += 1u64
             out_dir = args[i].clone()
+        } else if a == "--sdk" && i + 1u64 < args.len() {
+            i += 1u64
+            sdk_dir = args[i].clone()
+        } else if a == "--db" && i + 1u64 < args.len() {
+            i += 1u64
+            db_dir = args[i].clone()
         } else if !a.starts_with("-") && !saw_dir {
             mod_dir = move a
             saw_dir = true
@@ -3394,7 +3557,46 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         shrink: shrink
         cache_home: move cache_home
     }
-    match pack_mod_layers_with_opts(mod_dir, out_dir, opts) {
+
+    let overrides: Vec<PackMcntOverride> = Vec.new<PackMcntOverride>()
+    let exported_rels: Vec<str> = Vec.new<str>()
+    let warnings: Vec<str> = Vec.new<str>()
+    if fs_read_text(pjoin(mod_dir, "marrow.blood")) is .Some(man_src) {
+        if (try manifest.parse_manifest(man_src)) is .Ok { value: man } {
+            if is_safe_registry_id(man.id) {
+                if man.kind is manifest.PkgKind.Pack {
+                    let mods_root: str = pjoin(mod_dir, "mods")
+                    if fs_is_dir(mods_root) {
+                        let subs: Vec<str> = fs_list_subdirs_sorted(mods_root)
+                        let si: u64 = 0u64
+                        while si < subs.len() {
+                            let sdir: str = pjoin(mods_root, subs[si])
+                            if fs_read_text(pjoin(sdir, "marrow.blood")) is .Some(ssrc) {
+                                if (try manifest.parse_manifest(ssrc)) is .Ok { value: sman } {
+                                    if !(sman.kind is manifest.PkgKind.Pack) {
+                                        let srel: str = "mods/${subs[si]}/${manifest.CONTENT_MCNT_FILENAME}"
+                                        match pack_collect_mcnt_for_mod(sdir, srel, sman.id, no_export_content, sdk_dir, db_dir, mut overrides, mut exported_rels, mut warnings) {
+                                            .Ok { .. } => (),
+                                            .Err { error } => { cli_err_out(as_json, error); return 1u8 },
+                                        }
+                                    }
+                                }
+                            }
+                            si += 1u64
+                        }
+                    }
+                } else {
+                    match pack_collect_mcnt_for_mod(mod_dir, manifest.CONTENT_MCNT_FILENAME, man.id, no_export_content, sdk_dir, db_dir, mut overrides, mut exported_rels, mut warnings) {
+                        .Ok { .. } => (),
+                        .Err { error } => { cli_err_out(as_json, error); return 1u8 },
+                    }
+                }
+            }
+        }
+    }
+
+    let shrink_stats: PackShrinkStats = PackShrinkStats.empty()
+    match pack_mod_layers_with_mcnt(mod_dir, out_dir, opts, overrides.view_of(), mut shrink_stats) {
         .Err { error } => {
             cli_err_out(as_json, error)
             1u8
@@ -3419,13 +3621,30 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                     b.push_byte('}')
                     j += 1u64
                 }
-                b.push_str("]}")
+                b.push_byte(']')
+                if !exported_rels.is_empty() {
+                    b.push_str(",\"exported_content_mcnt\":")
+                    fuse_json_push_str_array(mut b, exported_rels)
+                }
+                if !warnings.is_empty() {
+                    b.push_str(",\"warnings\":")
+                    fuse_json_push_str_array(mut b, warnings)
+                }
+                b.push_byte('}')
                 out_line(bytes_to_str_lossy(b))
             } else {
                 let j: u64 = 0u64
                 while j < value.len() {
                     out_line("${value[j].kind}  ${value[j].file}  ${value[j].size} B  blake3=${value[j].blake3}")
                     j += 1u64
+                }
+                if !exported_rels.is_empty() {
+                    out_line("content.mcnt exported: ${fuse_join_csv(exported_rels)}")
+                }
+                let wi: u64 = 0u64
+                while wi < warnings.len() {
+                    err_line("warning: ${warnings[wi]}")
+                    wi += 1u64
                 }
             }
             0u8

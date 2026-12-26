@@ -1496,6 +1496,8 @@ priv fn sb_walk_mod_dir(
                             sb_push(mut out, "nested_package", rel, 0u64, "nested package.blood is not allowed in sandbox mode")
                         } else if base_lo == "marrow.blood" && rel != "marrow.blood" {
                             sb_push(mut out, "nested_manifest", rel, 0u64, "nested marrow.blood is not allowed in sandbox mode")
+                        } else if base_lo == "content.mcnt" && rel != "content.mcnt" {
+                            sb_push(mut out, "nested_content_mcnt", rel, 0u64, "nested content.mcnt is not allowed in sandbox mode")
                         } else if rel != "package.blood" && rel != "marrow.blood" && prim.has_ext_ci(rel_raw, ".blood") {
                             blood_rels.push(move rel)
                         }
@@ -1595,6 +1597,9 @@ pub fn check_mod_dir_sandbox(
                                 .Ok { value } => {
                                     declared_data_packs = value.data_packs.clone()
                                     check_sandbox_manifest_caps(value, "marrow.blood", opts, mut out)
+                                    if read_and_validate_mod_content_mcnt(mod_dir, value, true) is .Err { error } {
+                                        sb_push(mut out, "content_mcnt_invalid", "content.mcnt", 0u64, error)
+                                    }
                                 },
                                 .Err { error } => {
                                     let info: (u64, str) = sb_format_manifest_err(error)
@@ -1794,6 +1799,27 @@ pub fn check_marrow_archive_bytes_sandbox(
             continue
         }
         let nraw: [u8] = zip.entry_name(raw, e)
+        if manifest.is_content_mcnt_entry_path(nraw) {
+            let mrel: str = std.text.from_utf8_lossy(nraw)
+            if mrel != manifest.CONTENT_MCNT_FILENAME {
+                sb_push(mut out, "nested_content_mcnt", mrel, 0u64, "nested content.mcnt is not allowed in sandbox mode")
+            } else {
+                let mratio: u32 = if e.uncomp_size <= manifest.ARCHIVE_RATIO_FLOOR_BYTES {
+                    SANDBOX_SMALL_ENTRY_READ_RATIO
+                } else {
+                    manifest.MAX_ARCHIVE_RATIO
+                }
+                match (try zip.read_entry(raw, e, manifest.MAX_CONTENT_MCNT_BYTES, mratio)) {
+                    .Err { .. } => sb_push(mut out, "archive_invalid", mrel, 0u64, "failed to extract archived content.mcnt (CRC, size, or ratio check)"),
+                    .Ok { value: mdata } => {
+                        if validate_mod_content_mcnt_bytes(mdata.view_of(), man, true) is .Err { error } {
+                            sb_push(mut out, "content_mcnt_invalid", mrel, 0u64, error)
+                        }
+                    },
+                }
+            }
+            continue
+        }
         if !prim.has_ext_ci(nraw, ".blood") {
             continue
         }

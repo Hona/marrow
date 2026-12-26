@@ -35,7 +35,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  build-host [--out-dir <path>]                 build standalone Java host JARs\n")
     b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod (.bmod)\n")
     b.push_str("  fuse <dir> -o <out.clot> [--compile] [--no-vessel-patches] [opts]  pack or compile mod/pack + assets into .clot\n")
-    b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
+    b.push_str("  export-content [mod-dir] [-o <f>] [--check]   export or verify canonical data-only content.mcnt\n")
+    b.push_str("  inspect <file.clot|.mcnt|.marrow> [--content] [--json] verify BLAKE3-256 and inspect pack/content\n")
     b.push_str("  import-assets <mod-dir> <zip> -o <out.clot>   import what the mod's import.bcfg allows to .clot\n")
     b.push_str("  dev <mod-dir> [--game-dir <d>] [--poll]       watch and hot-reload code and assets\n")
     b.push_str("  install --prism <dir|ver> [--mc <ver>] [--build-pack <mods_dir>]  write PrismLauncher patch (optional fuse)\n")
@@ -66,7 +67,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  mc-driver [--mc <V>] [--scenario <f>] [opts]  launch and drive headless vanilla Minecraft\n")
     b.push_str("  test-tiers [--tier <0|1|2|3|all>] [opts]      run multi-tier verification test suite\n")
     b.push_str("  doctor [--game-dir <dir>] [--json]            check blood, java, artifacts & agent health\n")
-    b.push_str("  pack [mod-dir] [-o <dir>] [--no-shrink] [--json]  pack mod into source .marrow + assets .zip layers\n")
+    b.push_str("  pack [mod-dir] [-o <dir>] [--no-shrink] [--no-export-content] [--json] pack mod into .marrow + assets .zip\n")
     b.push_str("  add <id[@ver]>... [--instance <d>] [--plan]   plan or install mods into the shared store\n")
     b.push_str("  play <pack[@ver]> [--prism] [--plan] [opts]   install a pack, stage .clot files, or wire Prism\n")
     b.push_str("  sync [--instance <d>] [--plan] [--json]       fetch missing layers pinned in marrow.lock.json\n")
@@ -91,6 +92,7 @@ pub fn registered_cli_subcommands() -> Vec<str> {
         "build-host", "parity", "mod-parity", "snapshot", "sdk",
         "build",
         "fuse",
+        "export-content",
         "inspect",
         "import-assets",
         "dev",
@@ -173,6 +175,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_build(args)
     } else if cmd == "fuse" {
         return cmd_fuse_with_tasks(args)
+    } else if cmd == "export-content" {
+        return cmd_export_content(args)
     } else if cmd == "inspect" {
         return cmd_inspect(args)
     } else if cmd == "import-assets" {
@@ -2474,7 +2478,8 @@ priv fn main_test_has_cmd(list: [str], name: str) -> bool {
 
 test "cli_blk006_subcommands_registered_and_help" {
     let reg: Vec<str> = registered_cli_subcommands()
-    assert reg.len() == 49u64
+    assert reg.len() == 50u64
+    assert main_test_has_cmd(reg.view_of(), "export-content")
     assert main_test_has_cmd(reg.view_of(), "fuzz")
     assert main_test_has_cmd(reg.view_of(), "cache")
     assert main_test_has_cmd(reg.view_of(), "logo")

@@ -449,7 +449,7 @@ priv fn fuse_mcnt_total_records(raw: [u8]) -> u64 {
                 total += value.count(t).to_u64()
                 t += 1u64
             }
-            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64() + value.game_event_count().to_u64() + value.vanilla_block_light_count().to_u64()
+            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64() + value.game_event_count().to_u64() + value.potion_count().to_u64() + value.poi_type_count().to_u64() + value.villager_prof_count().to_u64() + value.vanilla_block_light_count().to_u64()
         },
         .Err { .. } => 0u64,
     }
@@ -754,6 +754,8 @@ priv struct FuseRunResult {
     pub upstream_unmatched_jars: Vec<str>
     /// Mod identifiers whose canonical content-clot builder was auto-exported and merged.
     pub auto_exported_mcnt_mods: Vec<str>
+    /// Mod identifiers whose pre-exported data-only `content.mcnt` was validated and merged.
+    pub data_mcnt_mods: Vec<str> = []
     /// Non-fatal warnings emitted while fusing (for example missing `MCNT` content definitions).
     pub warnings: Vec<str>
     /// Per-phase elapsed durations in nanoseconds.
@@ -851,6 +853,7 @@ priv fn fuse_detect_missing_mcnt_warnings(
     order: [u32],
     mcnt_count: u64,
     compile_mode: bool,
+    skip_mods: Vec<str>,
 ) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = Vec.new<str>()
     if mcnt_count > 0u64 {
@@ -860,8 +863,8 @@ priv fn fuse_detect_missing_mcnt_warnings(
     while i < order.len() {
         let idx: u64 = order[i].to_u64()
         if idx < mods.len() && idx < mod_dirs.len() {
-            if fuse_mod_expects_mcnt(mod_dirs[idx]) {
-                let mid: str = mods[idx].id
+            let mid: str = mods[idx].id
+            if !str_vec_contains(skip_mods, mid) && fuse_mod_expects_mcnt(mod_dirs[idx]) {
                 if compile_mode {
                     out.push("mod '${mid}' depends on 'content' or ships blockstates, but fused pack has mcnt=0 (define 'pub fn register_content(mut pack: content.ContentPackBuilder)' or pass '--merge-clot')")
                 } else {
@@ -1372,6 +1375,10 @@ priv fn fuse_mods_from_dir_with_outputs_tasks(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
+    let data_mcnt: FuseDataMcntOutcome = match fuse_stage_apply_data_only_mcnt(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of(), extra.no_export_content) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
+    }
     match fuse_stage_apply_manifest_keybinds(mut stage, mods.view_of(), solved.order.view_of()) {
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
@@ -1413,7 +1420,8 @@ priv fn fuse_mods_from_dir_with_outputs_tasks(
     let (union_ext_hooks, has_audio_tick): (u64, bool) = fuse_union_extra_hooks(mods.view_of(), solved.order.view_of())
     let union_caps: u64 = solved.union_caps_mask
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
-    let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
+    let warnings: Vec<str> = move data_mcnt.warnings
+    fuse_append_warnings(mut warnings, fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false, data_mcnt.warned_missing_mods))
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
     fuse_append_warnings(mut warnings, ingested.pack_warnings)
     fuse_append_warnings(mut warnings, fin.item_warnings)
@@ -1459,6 +1467,7 @@ priv fn fuse_mods_from_dir_with_outputs_tasks(
         upstream_skipped: move fin.upstream_skipped
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
         auto_exported_mcnt_mods: Vec.new<str>()
+        data_mcnt_mods: move data_mcnt.loaded_mods
         warnings: move warnings
         timings: timings
         largest_inputs: FuseLargestInputs {
@@ -7026,7 +7035,12 @@ priv fn gen_content_exporter_source(
         b.push_str("    }\n")
         b.push_str("    if content.ContentPackView.open_fast(mcnt.view_of()) is .Ok { value: mv } {\n")
         b.push_str("        total += mv.custom_stat_count()\n")
+        b.push_str("        total += mv.game_rule_count()\n")
+        b.push_str("        total += mv.criterion_trigger_count()\n")
         b.push_str("        total += mv.game_event_count()\n")
+        b.push_str("        total += mv.potion_count()\n")
+        b.push_str("        total += mv.poi_type_count()\n")
+        b.push_str("        total += mv.villager_prof_count()\n")
         b.push_str("        total += mv.vanilla_block_light_count()\n")
         b.push_str("    }\n")
         b.push_str("    let cb: pack.ClotBuilder = pack.ClotBuilder.new()\n")
@@ -8512,6 +8526,20 @@ priv fn assemble_compiled_clot_with_outputs_tasks(
         stage.bmod_alias_idx = bmod_idx
     }
 
+    if extra.no_export_content {
+        let pfi: u64 = 0u64
+        while pfi < solved.order.len() {
+            let pfo: u64 = solved.order[pfi].to_u64()
+            if pfo < mods.len() && pfo < mod_dirs.len() {
+                match read_and_validate_mod_content_mcnt(mod_dirs[pfo], mods[pfo], true) {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
+            }
+            pfi += 1u64
+        }
+    }
+
     let ingested: FuseModIngestResult = match fuse_stage_ingest_mod_dirs(
         mut stage,
         mut cb,
@@ -8528,6 +8556,18 @@ priv fn assemble_compiled_clot_with_outputs_tasks(
     match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver, excluded_keys) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
+    }
+    let data_mcnt: FuseDataMcntOutcome = if extra.no_export_content {
+        match fuse_stage_apply_data_only_mcnt(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of(), true) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else {
+        FuseDataMcntOutcome {
+            loaded_mods: Vec.new<str>()
+            warned_missing_mods: Vec.new<str>()
+            warnings: Vec.new<str>()
+        }
     }
     match fuse_stage_apply_manifest_keybinds(mut stage, mods.view_of(), solved.order.view_of()) {
         .Ok { .. } => (),
@@ -8571,7 +8611,8 @@ priv fn assemble_compiled_clot_with_outputs_tasks(
     }
     let lock_text_v2: str = manifest.encode_lockfile_v2(locked_entries)
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
-    let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
+    let warnings: Vec<str> = move data_mcnt.warnings
+    fuse_append_warnings(mut warnings, fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true, data_mcnt.warned_missing_mods))
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
     fuse_append_warnings(mut warnings, ingested.pack_warnings)
     fuse_append_warnings(mut warnings, fin.item_warnings)
@@ -8618,6 +8659,7 @@ priv fn assemble_compiled_clot_with_outputs_tasks(
         upstream_skipped: move fin.upstream_skipped
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
         auto_exported_mcnt_mods: Vec.new<str>()
+        data_mcnt_mods: move data_mcnt.loaded_mods
         warnings: move warnings
         timings: timings
         largest_inputs: FuseLargestInputs {
@@ -8876,6 +8918,12 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db_tasks(
             .Err { error } => return empty_fuse_run_err(error),
         }
     }
+    if extra.no_export_content {
+        match fuse_preflight_data_only_mcnt(mods_dir) {
+            .Ok { .. } => (),
+            .Err { error } => return empty_fuse_run_err(error),
+        }
+    }
     let preflight_ns: u64 = fuse_elapsed_ns(t_pre0, std.sys.Clock.now())
     let export_dir: str = if extra.no_export_content {
         ""
@@ -8949,6 +8997,9 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db_tasks(
             out_res.timings.compile_blood_ns = build_out.compile_blood_ns
             out_res.timings.export_content_ns = build_out.export_content_ns
             out_res.timings.total_ns = total_ns
+            if !extra.no_export_content {
+                fuse_warn_stale_content_mcnt(mods_dir, build_out.exported_mods.view_of(), build_out.exported_clot_paths.view_of(), mut out_res.warnings)
+            }
             out_res.auto_exported_mcnt_mods = move build_out.exported_mods
             out_res
         },
@@ -8969,6 +9020,8 @@ priv struct FuseUpstreamSummary {
     pub unmatched_jars: Vec<str>
     /// Mod identifiers whose canonical content-clot builder was auto-exported and merged.
     pub auto_exported_mcnt_mods: Vec<str>
+    /// Mod identifiers whose pre-exported data-only `content.mcnt` was validated and merged.
+    pub data_mcnt_mods: Vec<str> = []
 }
 
 priv fn fuse_build_profile_args(release: bool) -> Vec<str> {
@@ -9155,6 +9208,8 @@ priv fn format_fuse_json_full(
     fuse_json_push_str_array(mut jb, upstream.unmatched_jars)
     jb.push_str(",\"auto_exported_mcnt_mods\":")
     fuse_json_push_str_array(mut jb, upstream.auto_exported_mcnt_mods)
+    jb.push_str(",\"data_mcnt_mods\":")
+    fuse_json_push_str_array(mut jb, upstream.data_mcnt_mods)
     jb.push_str(",\"vessel_patches_embedded\":")
     jb.push_str(if fuse_image_has_vessel_patches(res.image.view_of()) { "true" } else { "false" })
     jb.push_str(",\"warnings\":")
@@ -9505,6 +9560,7 @@ priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         skipped: move run.upstream_skipped
         unmatched_jars: move run.upstream_unmatched_jars
         auto_exported_mcnt_mods: move run.auto_exported_mcnt_mods
+        data_mcnt_mods: move run.data_mcnt_mods
     }
     if res.err.len() > 0u64 {
         cli_err_out(as_json, res.err)
@@ -9582,6 +9638,9 @@ priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             }
             if upstream_summary.auto_exported_mcnt_mods.len() > 0u64 {
                 out_line("  auto-mcnt: ${fuse_join_csv(upstream_summary.auto_exported_mcnt_mods)}")
+            }
+            if upstream_summary.data_mcnt_mods.len() > 0u64 {
+                out_line("  data-mcnt: ${fuse_join_csv(upstream_summary.data_mcnt_mods)}")
             }
             if upstream_summary.imported.len() > 0u64 {
                 out_line("  upstream imported: ${fuse_join_csv(upstream_summary.imported)}")
@@ -9710,6 +9769,18 @@ priv fn format_inspect_json(
     mmap_us: f64,
     verify_us: f64,
     metrics: ClotSectionMetrics,
+) -> str {
+    format_inspect_json_with_content(path, raw, digest_ok, mmap_us, verify_us, metrics, false)
+}
+
+priv fn format_inspect_json_with_content(
+    path: str,
+    raw: [u8],
+    digest_ok: bool,
+    mmap_us: f64,
+    verify_us: f64,
+    metrics: ClotSectionMetrics,
+    include_content: bool,
 ) -> str {
     let total: u64 = pack.total_bytes(raw)
     let mcount: u32 = pack.mod_count(raw)
@@ -9852,7 +9923,28 @@ priv fn format_inspect_json(
         jb.push_byte('}')
         m += 1u32
     }
-    jb.push_str("]}")
+    jb.push_byte(']')
+    if include_content {
+        let mcnt_sl: [u8] = inspect_clot_mcnt_slice(raw)
+        jb.push_str(",\"content\":")
+        if mcnt_sl.len() > 0u64 {
+            match content.summarize_mcnt(mcnt_sl) {
+                .Ok { value: sum } => {
+                    jb.push_byte('{')
+                    push_mcnt_summary_json_fields(mut jb, sum)
+                    jb.push_byte('}')
+                },
+                .Err { error } => {
+                    jb.push_str("{\"error\":")
+                    json_push_str(mut jb, error)
+                    jb.push_byte('}')
+                },
+            }
+        } else {
+            jb.push_str("null")
+        }
+    }
+    jb.push_byte('}')
     bytes_to_str_lossy(jb)
 }
 
@@ -9877,32 +9969,42 @@ priv fn format_mmap_open_err(path: str, code: i64, exists: bool) -> str {
 priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sys.SysC } {
     let want_json: bool = has_flag(args, "--json")
     if args.len() < 2u64 {
-        cli_err_out(want_json, "usage: marrow inspect <file.clot> [--json]")
+        cli_err_out(want_json, "usage: marrow inspect <file.clot|file.mcnt|file.marrow> [--content] [--json]")
         return 2u8
     }
     let hi: u64 = 1u64
     while hi < args.len() {
         if args[hi] == "-h" || args[hi] == "--help" {
-            out_line("usage: marrow inspect <file.clot> [--json]")
+            out_line("usage: marrow inspect <file.clot|file.mcnt|file.marrow> [--content] [--json]")
             return 0u8
         }
         hi += 1u64
     }
     let path: str = ""
     let as_json: bool = want_json
+    let show_content: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "--json" {
             as_json = true
+        } else if a == "--content" {
+            show_content = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && path.len() == 0u64 {
             path = a
         }
         i += 1u64
     }
     if path.len() == 0u64 {
-        cli_err_out(want_json, "missing <file.clot>")
+        cli_err_out(want_json, "missing <file.clot|file.mcnt|file.marrow>")
         return 2u8
+    }
+    let path_raw: [u8] = path
+    if prim.has_ext_ci(path_raw, ".mcnt") {
+        return cmd_inspect_mcnt(path, as_json)
+    }
+    if prim.has_ext_ci(path_raw, ".marrow") {
+        return cmd_inspect_marrow(path, as_json)
     }
 
     let t0: u64 = std.sys.Clock.now()
@@ -9959,7 +10061,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let metrics: ClotSectionMetrics = inspect_clot_metrics(raw)
 
     if as_json {
-        out_line(format_inspect_json(path, raw, digest_ok, mmap_us, verify_us, metrics))
+        out_line(format_inspect_json_with_content(path, raw, digest_ok, mmap_us, verify_us, metrics, show_content))
     } else {
         out_line(inspect_status_line(path, digest_ok, digest_err))
         out_line("  mc:      ${inspect_mc_version(raw) ?? "not recorded (no symbol table)"}")
@@ -10008,6 +10110,18 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
                 out_line("  - ${mid} ${mver} (${side_u8_name(ev.side)}) caps=${caps_s} hooks=${hooks_s}")
             }
             m += 1u32
+        }
+        if show_content {
+            let mcnt_sl: [u8] = inspect_clot_mcnt_slice(raw)
+            if mcnt_sl.len() > 0u64 {
+                out_line("content:")
+                match content.summarize_mcnt(mcnt_sl) {
+                    .Ok { value: sum } => print_mcnt_summary_text(sum, "  "),
+                    .Err { error } => out_line("  error: ${error}"),
+                }
+            } else {
+                out_line("content: none")
+            }
         }
     }
     if digest_ok { 0u8 } else { 1u8 }

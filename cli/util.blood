@@ -631,13 +631,17 @@ pub fn sdk_stage_rel_dirs() -> Vec<str> {
     ]
 }
 
-/// Returns `true` when mod workspace staging omits `rel` from a mod's root `assets/`, `data/`, or `resourcepacks/` trees.
+/// Returns `true` when mod workspace staging omits `rel` from a mod's root `assets/`, `data/`,
+/// or `resourcepacks/` trees (or root `content.mcnt`).
 /// Blood sources under those folders are always kept because `package.blood` may list them.
 pub fn fuse_stage_skip_mod_rel(rel: str) -> bool {
+    let raw: [u8] = rel
+    if prim.ascii_eq_ignore_case(raw, manifest.CONTENT_MCNT_FILENAME) {
+        return true
+    }
     if !(rel.starts_with("assets/") || rel.starts_with("data/") || rel.starts_with("resourcepacks/")) {
         return false
     }
-    let raw: [u8] = rel
     !prim.has_ext_ci(raw, ".blood")
 }
 

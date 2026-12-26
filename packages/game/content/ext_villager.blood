@@ -451,18 +451,22 @@ priv fn merge_mext_villager_tables(raw: [u8], view: ContentPackView, mut b: Cont
     let pi: u32 = 0u32
     while pi < pc {
         if view.poi_type_at(raw, pi) is .Some(d) {
-            let exists: bool = false
-            let k: u64 = 0u64
-            while k < b.poi_types.len() {
-                if b.poi_types[k].def.id_hash == d.id_hash { exists = true; break }
-                k += 1u64
-            }
-            if !exists {
-                add_poi_type_raw(
-                    mut b, d.id_hash,
-                    mext_read_opt_str(view, raw, d.name_off, d.name_len),
-                    mext_read_opt_str(view, raw, d.blocks_off, d.blocks_len),
-                    d.max_tickets, d.valid_range)
+            let name_s: str = mext_read_opt_str(view, raw, d.name_off, d.name_len)
+            if split_content_id(name_s) is .Some((ns, path)) {
+                let key: u64 = id_hash(ns, path)
+                let exists: bool = false
+                let k: u64 = 0u64
+                while k < b.poi_types.len() {
+                    if b.poi_types[k].def.id_hash == key { exists = true; break }
+                    k += 1u64
+                }
+                if !exists {
+                    add_poi_type_raw(
+                        mut b, key,
+                        name_s,
+                        mext_read_opt_str(view, raw, d.blocks_off, d.blocks_len),
+                        d.max_tickets, d.valid_range)
+                }
             }
         }
         pi += 1u32
@@ -471,21 +475,25 @@ priv fn merge_mext_villager_tables(raw: [u8], view: ContentPackView, mut b: Cont
     let vi: u32 = 0u32
     while vi < vc {
         if view.villager_prof_at(raw, vi) is .Some(d) {
-            let exists: bool = false
-            let k: u64 = 0u64
-            while k < b.villager_profs.len() {
-                if b.villager_profs[k].def.id_hash == d.id_hash { exists = true; break }
-                k += 1u64
-            }
-            if !exists {
-                add_villager_prof_raw(
-                    mut b, d.id_hash,
-                    mext_read_opt_str(view, raw, d.name_off, d.name_len),
-                    mext_read_opt_str(view, raw, d.poi_off, d.poi_len),
-                    mext_read_opt_str(view, raw, d.sound_off, d.sound_len),
-                    mext_read_opt_str(view, raw, d.name_key_off, d.name_key_len),
-                    mext_read_opt_str(view, raw, d.trades_off, d.trades_len),
-                    mext_read_opt_str(view, raw, d.hero_gift_off, d.hero_gift_len))
+            let name_s: str = mext_read_opt_str(view, raw, d.name_off, d.name_len)
+            if split_content_id(name_s) is .Some((ns, path)) {
+                let key: u64 = id_hash(ns, path)
+                let exists: bool = false
+                let k: u64 = 0u64
+                while k < b.villager_profs.len() {
+                    if b.villager_profs[k].def.id_hash == key { exists = true; break }
+                    k += 1u64
+                }
+                if !exists {
+                    add_villager_prof_raw(
+                        mut b, key,
+                        name_s,
+                        mext_read_opt_str(view, raw, d.poi_off, d.poi_len),
+                        mext_read_opt_str(view, raw, d.sound_off, d.sound_len),
+                        mext_read_opt_str(view, raw, d.name_key_off, d.name_key_len),
+                        mext_read_opt_str(view, raw, d.trades_off, d.trades_len),
+                        mext_read_opt_str(view, raw, d.hero_gift_off, d.hero_gift_len))
+                }
             }
         }
         vi += 1u32
