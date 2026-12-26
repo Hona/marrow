@@ -11508,6 +11508,20 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u64_le(mut req, 0u64, entity.bits)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_PLAY_AMBIENT_SOUND, req)
     }
+    fn entity_panic(entity: ai.EntityId, attacker: ai.EntityId, ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || entity.bits == 0u64
+            || ticks <= 0i32
+            || ticks > ENTITY_PANIC_MAX_TICKS
+        {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, attacker.bits)
+        wire.put_i32_le(mut req, 16u64, ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_PANIC, req)
+    }
     fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return 0u32 }
         if kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES { return 0u32 }

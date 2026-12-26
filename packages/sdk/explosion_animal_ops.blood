@@ -9,6 +9,7 @@ namespace marrow
 //   - `WorldWrite.explosion_remove` (`OP_WW_EXPLOSION_REMOVE = 0x0894`)
 //   - `WorldWrite.entity_set_age` (`OP_WW_ENTITY_SET_AGE = 0x08A6`)
 //   - `WorldWrite.entity_play_ambient_sound` (`OP_WW_ENTITY_PLAY_AMBIENT_SOUND = 0x08AB`)
+//   - `WorldWrite.entity_panic` (`OP_WW_ENTITY_PANIC = 0x08AE`)
 
 /// `WorldWrite.explosion_targets` / `explosion_remove` kind: affected `BlockPos` (`i32[3]`, `12` B each).
 pub const EXPLOSION_TARGET_BLOCKS: u8 = 0u8
@@ -24,6 +25,10 @@ pub const EXPLOSION_TARGETS_PAGE_MAX: u64 = 256u64
 pub const EXPLOSION_REMOVE_BATCH_MAX: u64 = 512u64
 /// Maximum `ticks` accepted by `WorldWrite.animal_set_in_love` (`0` keeps vanilla's default `600`).
 pub const ANIMAL_LOVE_MAX_TICKS: i32 = 72000i32
+/// Maximum `ticks` accepted by `WorldWrite.entity_panic` (`1..=1200`, 60 seconds at 20 TPS).
+pub const ENTITY_PANIC_MAX_TICKS: i32 = 1200i32
+/// Maximum concurrently tracked panicking entities for `WorldWrite.entity_panic`.
+pub const ENTITY_PANIC_MAX_TRACKED: u64 = 4096u64
 /// Maximum entity IDs per mod slot in `Gpu.set_entity_glow_overrides`.
 pub const ENTITY_GLOW_MAX_PER_SLOT: u64 = 256u64
 
@@ -127,6 +132,19 @@ pub struct SimAnimalBreedEntry {
     pub love_ticks: i32
 }
 
+/// Simulated active panic entry recorded by `WorldWrite.entity_panic` in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimEntityPanicEntry {
+    /// Resolved panicking entity ID bits.
+    pub entity_bits: u64
+    /// Resolved live `LivingEntity` attacker ID bits, or `0` when unattributed.
+    pub attacker_bits: u64
+    /// Requested panic duration in ticks (`1..=ENTITY_PANIC_MAX_TICKS`).
+    pub ticks: i32
+    /// Exclusive `SimState.frame` tick when this simulated panic expires.
+    pub expires_at: u64
+}
+
 /// Per-slot simulated client entity glow override list.
 pub struct SimGlowSlot {
     /// Owning mod slot.
@@ -149,6 +167,10 @@ pub struct SimExplosionAnimalState {
     pub expl_entities_removed: Vec<bool>
     /// Simulated breedable animals.
     pub animals: Vec<SimAnimalBreedEntry>
+    /// Active simulated creature panic entries recorded by `WorldWrite.entity_panic`.
+    pub panics: Vec<SimEntityPanicEntry>
+    /// Explicit per-entity `(entity_bits, can_panic)` overrides for `SimHost` `entity_panic`.
+    pub panic_overrides: Vec<(u64, bool)>
     /// Per-slot client glowing entity overrides.
     pub glow_slots: Vec<SimGlowSlot>
     /// Resolved entity IDs for non-silent `WorldWrite.entity_play_ambient_sound` calls in order.
@@ -164,6 +186,8 @@ pub fn sim_explosion_animal_state_new() -> SimExplosionAnimalState {
         expl_entities: Vec.new<ai.EntityId>(),
         expl_entities_removed: Vec.new<bool>(),
         animals: Vec.new<SimAnimalBreedEntry>(),
+        panics: Vec.new<SimEntityPanicEntry>(),
+        panic_overrides: Vec.new<(u64, bool)>(),
         glow_slots: Vec.new<SimGlowSlot>(),
         ambient_sounds: Vec.new<ai.EntityId>(),
     }
@@ -408,6 +432,223 @@ pub fn sim_entity_play_ambient_sound_locked(mut st: SimState, entity: ai.EntityI
     if !silent {
         st.expl_animal.ambient_sounds.push(resolved)
     }
+    true
+}
+
+/// Sets an explicit panic-capability override for `entity` in `SimHost` (for example `true` for
+/// non-ageable panic mobs such as allays, tadpoles, copper golems, or fish, or `false` for
+/// axolotls, hoglins, zombie nautiluses, or squids).
+pub fn sim_set_entity_can_panic(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    can_panic: bool,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        if bits == 0u64 { return }
+        let i: u64 = 0u64
+        while i < st.expl_animal.panic_overrides.len() {
+            if st.expl_animal.panic_overrides[i].0 == bits {
+                st.expl_animal.panic_overrides[i] = (bits, can_panic)
+                return
+            }
+            i += 1u64
+        }
+        st.expl_animal.panic_overrides.push((bits, can_panic))
+    })
+}
+
+/// Returns the active (unexpired) simulated panic entry for `entity` in `SimHost`, if any.
+pub fn sim_entity_panic_entry(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) -> Option<SimEntityPanicEntry> {
+    if ai.EntityId.is_null(entity) { return .None }
+    std.sync.Shared.with_mutex<SimState, Option<SimEntityPanicEntry>>(
+        s, |mut st: SimState| -> Option<SimEntityPanicEntry> {
+            let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+            if bits == 0u64 { return .None }
+            let now: u64 = st.frame
+            let i: u64 = 0u64
+            while i < st.expl_animal.panics.len() {
+                let e: SimEntityPanicEntry = st.expl_animal.panics[i]
+                if e.entity_bits == bits && e.expires_at > now {
+                    return .Some(e)
+                }
+                i += 1u64
+            }
+            .None
+        })
+}
+
+/// Returns `true` when `entity` has an active (unexpired) simulated panic entry in `SimHost`.
+pub fn sim_is_entity_panicking(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) -> bool {
+    sim_entity_panic_entry(s, entity) is .Some(_)
+}
+
+priv fn sim_panic_is_live_living(st: SimState, resolved: ai.EntityId) -> bool {
+    if ai.EntityId.is_null(resolved) || sim_ei_is_dead(st, resolved) {
+        return false
+    }
+    if sim_ei_is_player(st, resolved) {
+        return true
+    }
+    if st.ei.details.lookup(resolved.bits) is .Some(d) {
+        return (d.flags & ED_FLAG_LIVING) != 0u32
+    }
+    if ai.EntityWorld.index_of(st.entities, resolved) is .Some(idx) {
+        let f: u32 = st.entities.flags[idx.to_u64()]
+        return (f & (ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_PLAYER)) != 0u32
+    }
+    let i: u64 = 0u64
+    while i < st.expl_animal.animals.len() {
+        if st.expl_animal.animals[i].entity_bits == resolved.bits {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_panic_purge_expired_locked(mut ea: SimExplosionAnimalState, now: u64) {
+    let i: u64 = 0u64
+    while i < ea.panics.len() {
+        if ea.panics[i].expires_at <= now {
+            let _rm = ea.panics.swap_remove(i) ?? SimEntityPanicEntry {
+                entity_bits: 0u64,
+                attacker_bits: 0u64,
+                ticks: 0i32,
+                expires_at: 0u64,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_panic`.
+/// Accepts `ticks` in `1..=ENTITY_PANIC_MAX_TICKS`, rejects null, unknown, player, dead, `NoAI`,
+/// and non-panic-capable entities, leaves health, hurt flags, anger, and attack targets untouched,
+/// and records an active `SimEntityPanicEntry` expiring at `st.frame + ticks`.
+pub fn sim_entity_panic_locked(
+    mut st: SimState,
+    entity: ai.EntityId,
+    attacker: ai.EntityId,
+    ticks: i32,
+) -> bool {
+    if ai.EntityId.is_null(entity) || ticks <= 0i32 || ticks > ENTITY_PANIC_MAX_TICKS {
+        return false
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved)
+        || sim_ei_is_player(st, resolved)
+        || sim_ei_is_dead(st, resolved)
+        || st.ei.no_ai.contains(resolved.bits)
+    {
+        return false
+    }
+    let has_details: bool = false
+    let details_panic: bool = false
+    if st.ei.details.lookup(resolved.bits) is .Some(d0) {
+        if (d0.flags & (ED_FLAG_IS_PLAYER | ED_FLAG_NO_AI)) != 0u32 {
+            return false
+        }
+        if (d0.flags & ED_FLAG_MOB) == 0u32 {
+            return false
+        }
+        has_details = true
+        details_panic = (d0.flags & (ED_FLAG_IS_ANIMAL | ED_FLAG_AGEABLE)) != 0u32
+    }
+    let world_idx: Option<u32> = ai.EntityWorld.index_of(st.entities, resolved)
+    if world_idx is .Some(wi) {
+        let wf: u32 = st.entities.flags[wi.to_u64()]
+        if (wf & ENTITY_FLAG_PLAYER) != 0u32 {
+            return false
+        }
+    }
+    let has_override: bool = false
+    let override_val: bool = false
+    let oi: u64 = 0u64
+    while oi < st.expl_animal.panic_overrides.len() {
+        if st.expl_animal.panic_overrides[oi].0 == resolved.bits {
+            has_override = true
+            override_val = st.expl_animal.panic_overrides[oi].1
+            break
+        }
+        oi += 1u64
+    }
+    let is_animal_entry: bool = false
+    let ai_i: u64 = 0u64
+    while ai_i < st.expl_animal.animals.len() {
+        if st.expl_animal.animals[ai_i].entity_bits == resolved.bits {
+            is_animal_entry = true
+            break
+        }
+        ai_i += 1u64
+    }
+    let can_panic: bool = if has_override {
+        override_val && (has_details || is_animal_entry || (world_idx is .Some(_)))
+    } else if has_details {
+        details_panic
+    } else if is_animal_entry {
+        true
+    } else if world_idx is .Some(wi) {
+        let wf: u32 = st.entities.flags[wi.to_u64()]
+        (wf & ENTITY_FLAG_MOB) != 0u32
+            && (wf & ENTITY_FLAG_AGEABLE) != 0u32
+            && (wf & ENTITY_FLAG_HOSTILE) == 0u32
+    } else {
+        false
+    }
+    if !can_panic { return false }
+    if !has_override {
+        if world_idx is .Some(wi) {
+            if (st.entities.flags[wi.to_u64()] & ENTITY_FLAG_HOSTILE) != 0u32 {
+                return false
+            }
+        }
+    }
+    let attacker_bits: u64 = if ai.EntityId.is_null(attacker) {
+        0u64
+    } else {
+        let ra: ai.EntityId = sim_resolve_entity_locked(st, attacker)
+        if ra.bits != 0u64 && ra.bits != resolved.bits && sim_panic_is_live_living(st, ra) {
+            ra.bits
+        } else {
+            0u64
+        }
+    }
+    let now: u64 = st.frame
+    sim_panic_purge_expired_locked(mut st.expl_animal, now)
+    let dt: u64 = ticks.to_u64()
+    let expires_at: u64 = if 0xFFFF_FFFF_FFFF_FFFFu64 - now < dt {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        now + dt
+    }
+    let entry: SimEntityPanicEntry = SimEntityPanicEntry {
+        entity_bits: resolved.bits,
+        attacker_bits: attacker_bits,
+        ticks: ticks,
+        expires_at: expires_at,
+    }
+    let pi: u64 = 0u64
+    while pi < st.expl_animal.panics.len() {
+        if st.expl_animal.panics[pi].entity_bits == resolved.bits {
+            st.expl_animal.panics[pi] = entry
+            return true
+        }
+        pi += 1u64
+    }
+    if st.expl_animal.panics.len() >= ENTITY_PANIC_MAX_TRACKED {
+        return false
+    }
+    st.expl_animal.panics.push(entry)
     true
 }
 

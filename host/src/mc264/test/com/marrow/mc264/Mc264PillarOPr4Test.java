@@ -46,11 +46,13 @@ public final class Mc264PillarOPr4Test {
         checkEq(168, HostCallCodec.HC_EXPLOSION_REMOVE, "HC_EXPLOSION_REMOVE");
         checkEq(172, HostCallCodec.HC_ENTITY_SET_AGE, "HC_ENTITY_SET_AGE");
         checkEq(174, HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND, "HC_ENTITY_PLAY_AMBIENT_SOUND");
+        checkEq(176, HostCallCodec.HC_ENTITY_PANIC, "HC_ENTITY_PANIC");
         for (int op = 165; op <= 168; op++) {
             check(HostCallCodec.isHostCallOp(op), "isHostCallOp " + op);
         }
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_SET_AGE), "isHostCallOp 172");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND), "isHostCallOp 174");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_PANIC), "isHostCallOp 176");
         checkEq(423, ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES, "SYNC_OP_SET_ENTITY_GLOW_OVERRIDES");
         check(ClientVfxCodec.isClientSyncOp(423), "isClientSyncOp 423");
         check(!ClientVfxCodec.isClientSyncOp(426), "!isClientSyncOp 426");
@@ -168,7 +170,45 @@ public final class Mc264PillarOPr4Test {
             "ambient zero entity returns 1 B");
         checkEq(0, out[0], "ambient zero entity returns false");
         check(!Mc264ExplosionAnimalOps.applyEntityPlayAmbientSound(null), "applyEntityPlayAmbientSound null entity false");
+
+        // HC_ENTITY_PANIC (176): 20 B (entity_bits:u64, attacker_bits:u64, ticks:i32) -> 1 B bool.
+        byte[] panicReq = new byte[20];
+        HostCallCodec.putLe64(panicReq, 0, (1L << 32) | 42L);
+        HostCallCodec.putLe64(panicReq, 8, (1L << 32) | 7L);
+        HostCallCodec.putLe32(panicReq, 16, 100);
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, null, 20, out, 1),
+            "panic null in");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, panicReq, 19, out, 1),
+            "panic short inLen");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, new byte[21], 21, out, 1),
+            "panic long inLen");
+        checkEq(HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, new byte[16], 20, out, 1),
+            "panic short backing array");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, panicReq, 20, null, 1),
+            "panic null out");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, panicReq, 20, out, 0),
+            "panic zero outCap");
+        checkEq(HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, panicReq, 20, new byte[0], 1),
+            "panic empty out array");
+        for (int ticks : new int[] { Integer.MIN_VALUE, -1, 0, 1, 100, 1_200, 1_201, Integer.MAX_VALUE }) {
+            HostCallCodec.putLe32(panicReq, 16, ticks);
+            out[0] = 9;
+            checkEq(1,
+                Mc264ExplosionAnimalOps.handleHostCall(null, HostCallCodec.HC_ENTITY_PANIC, panicReq, 20, out, 1),
+                "panic null ad returns 1 B for ticks " + ticks);
+            checkEq(0, out[0], "panic null ad returns false for ticks " + ticks);
+        }
+        check(!Mc264ExplosionAnimalOps.applyEntityPanic(null, null, 100), "applyEntityPanic null entity false");
+        checkEq(0, Mc264ExplosionAnimalOps.activePanicCount(), "no active panics after rejected calls");
         verifyExplosionAnimalOpsBytecode();
+        verifyPanicDamageTypeTags();
 
         // #1031: SYNC_OP_ENTITY_EYE_HEIGHT (34): 8 B (entity_bits:u64) -> 1 B (0) or 5 B (1, f32 LE).
         checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "SYNC_OP_ENTITY_EYE_HEIGHT");
@@ -321,6 +361,10 @@ public final class Mc264PillarOPr4Test {
             boolean callsPlayAmbient = false;
             boolean callsStopping = false;
             boolean callsInChunkGen = false;
+            boolean callsSetLastDamageSource = false;
+            boolean callsCheckMemory = false;
+            boolean callsSetMemoryWithExpiry = false;
+            boolean callsForbiddenHurtOrAggro = false;
             for (var pe : cm.constantPool()) {
                 if (pe instanceof ClassEntry ce) {
                     String n = ce.asInternalName();
@@ -343,6 +387,19 @@ public final class Mc264PillarOPr4Test {
                         callsStopping = true;
                     } else if ("com/marrow/mc264/Mc264StagedChunkGen".equals(owner) && "isInChunkGen".equals(name) && "(Lcom/marrow/mc264/Mc264Adapter;)Z".equals(desc)) {
                         callsInChunkGen = true;
+                    } else if (("net/minecraft/world/entity/PathfinderMob".equals(owner)
+                            || "net/minecraft/world/entity/LivingEntity".equals(owner))
+                        && "setLastDamageSource".equals(name)
+                        && "(Lnet/minecraft/world/damagesource/DamageSource;)V".equals(desc)) {
+                        callsSetLastDamageSource = true;
+                    } else if ("net/minecraft/world/entity/ai/Brain".equals(owner) && "checkMemory".equals(name)) {
+                        callsCheckMemory = true;
+                    } else if ("net/minecraft/world/entity/ai/Brain".equals(owner) && "setMemoryWithExpiry".equals(name)) {
+                        callsSetMemoryWithExpiry = true;
+                    } else if ("setLastHurtByMob".equals(name) || "hurtServer".equals(name)
+                        || "playHurtSound".equals(name) || "knockback".equals(name)
+                        || "thunderHit".equals(name)) {
+                        callsForbiddenHurtOrAggro = true;
                     }
                 }
             }
@@ -353,8 +410,36 @@ public final class Mc264PillarOPr4Test {
             check(callsPlayAmbient, "Mc264ExplosionAnimalOps invokes Mob.playAmbientSound()V directly");
             check(callsStopping, "Mc264ExplosionAnimalOps checks isServerStoppingOrStopped()");
             check(callsInChunkGen, "Mc264ExplosionAnimalOps checks Mc264StagedChunkGen.isInChunkGen");
+            check(callsSetLastDamageSource, "Mc264ExplosionAnimalOps invokes setLastDamageSource directly");
+            check(callsCheckMemory, "Mc264ExplosionAnimalOps invokes Brain.checkMemory directly");
+            check(callsSetMemoryWithExpiry, "Mc264ExplosionAnimalOps invokes Brain.setMemoryWithExpiry directly");
+            check(!callsForbiddenHurtOrAggro, "Mc264ExplosionAnimalOps never calls setLastHurtByMob/hurtServer/playHurtSound/knockback/thunderHit");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264ExplosionAnimalOps.class", ex);
+        }
+    }
+
+    private static String readTagJson(String path) throws java.io.IOException {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream(path)) {
+            check(in != null, "missing vanilla tag " + path);
+            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void verifyPanicDamageTypeTags() {
+        try {
+            String causes = readTagJson("/data/minecraft/tags/damage_type/panic_causes.json");
+            String env = readTagJson("/data/minecraft/tags/damage_type/panic_environmental_causes.json");
+            String playerAtk = readTagJson("/data/minecraft/tags/damage_type/is_player_attack.json");
+            String isFire = readTagJson("/data/minecraft/tags/damage_type/is_fire.json");
+            check(causes.contains("\"#minecraft:panic_environmental_causes\""), "panic_causes includes panic_environmental_causes");
+            check(causes.contains("\"minecraft:mob_attack\""), "panic_causes includes mob_attack");
+            check(causes.contains("\"#minecraft:is_player_attack\""), "panic_causes includes is_player_attack");
+            check(playerAtk.contains("\"minecraft:player_attack\""), "is_player_attack includes player_attack");
+            check(env.contains("\"minecraft:lightning_bolt\""), "panic_environmental_causes includes lightning_bolt");
+            check(!isFire.contains("\"minecraft:lightning_bolt\""), "lightning_bolt is not in is_fire");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading vanilla panic damage_type tags", ex);
         }
     }
 

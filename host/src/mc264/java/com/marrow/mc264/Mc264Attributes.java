@@ -167,6 +167,7 @@ public final class Mc264Attributes {
         activePhaseCount = 0;
         Mc264EntityTraits.resetServer();
         Mc264EntityControl.resetServer();
+        Mc264ExplosionAnimalOps.resetPanics();
     }
 
     static int traitMaskOfId(int entityId) {
@@ -583,6 +584,7 @@ public final class Mc264Attributes {
         }
         Mc264EntityTraits.removeEntity(eid);
         Mc264EntityControl.removeEntity(eid);
+        Mc264ExplosionAnimalOps.removeEntity(eid);
         Mc264Adapter ad = boundAdapter;
         if (ad != null && ad.attributes() != null && !ad.attributes().transientBySlot.isEmpty()) {
             for (Set<ModKey> set : ad.attributes().transientBySlot.values()) {
