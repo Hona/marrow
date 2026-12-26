@@ -10223,6 +10223,16 @@ public final class Mc264HooksTest {
             "server hooks ServerPlayer.doCloseContainer tail with onServerPlayerCloseContainer");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
             hook.methodName().equals("useItemOn")
+                && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                && hook.targetName().equals("onBlockStateUseItemOn")),
+            "server hooks ServerPlayerGameMode.useItemOn BlockState.useItemOn redirect");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("useItemOn")
+                && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                && hook.targetName().equals("onBlockStateUseWithoutItem")),
+            "server hooks ServerPlayerGameMode.useItemOn BlockState.useWithoutItem redirect");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("useItemOn")
                 && hook.point() == ClassFileHooker.Point.FINALLY
                 && hook.targetName().equals("onAfterUseItemOn")),
             "server hooks ServerPlayerGameMode.useItemOn exit (FINALLY) with onAfterUseItemOn");
@@ -11233,8 +11243,12 @@ public final class Mc264HooksTest {
                         Set<String> uioInv = methodInvokes(patched, "useItemOn",
                             "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;");
                         check(uioInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItemOn")
+                                && uioInv.contains(Mc264Hooks.ADAPTER + ".onBlockStateUseItemOn")
+                                && uioInv.contains(Mc264Hooks.ADAPTER + ".onBlockStateUseWithoutItem")
+                                && !uioInv.contains("net/minecraft/world/level/block/state/BlockState.useItemOn")
+                                && !uioInv.contains("net/minecraft/world/level/block/state/BlockState.useWithoutItem")
                                 && uioInv.contains(Mc264Hooks.ADAPTER + ".onAfterUseItemOn"),
-                            "patched 26.4.1 ServerPlayerGameMode.useItemOn brackets with onBefore/onAfterUseItemOn");
+                            "patched 26.4.1 ServerPlayerGameMode.useItemOn brackets and redirects BlockState use calls");
                         Set<String> uiInv = methodInvokes(patched, "useItem",
                             "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;");
                         check(uiInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItem"),

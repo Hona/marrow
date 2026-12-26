@@ -713,6 +713,16 @@ public final class HostCoreRuntime {
     public static final int EFFECT_APPLY_VERSION = 1;
     public static final int EFFECT_APPLY_OUT_CANCEL = 1;
     public static final int EFFECT_APPLY_OUT_MODIFY = 2;
+    /** 1-based extended hook ID for server-side post-accept {@code .BlockInteractCommitted} ({@code on_block_interact_committed}). */
+    public static final int EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED = 19;
+    /** Little-endian {@code "MBI1"} magic for {@code .BlockInteractCommitted} mailbox payloads (64 B). */
+    public static final int BLOCK_INTERACT_COMMITTED_MAGIC = 0x3149_424D;
+    /** Wire format version for {@code MBI1} {@code .BlockInteractCommitted} mailbox payloads. */
+    public static final int BLOCK_INTERACT_COMMITTED_VERSION = 1;
+    /** Fixed byte size of one {@code MBI1} {@code .BlockInteractCommitted} mailbox payload ({@code 64} bytes). */
+    public static final int BLOCK_INTERACT_COMMITTED_BYTES = 64;
+    private static final int BLOCK_INTERACT_COMMITTED_FLAG_ITEM_META = 1 << 4;
+    private static final int BLOCK_INTERACT_COMMITTED_STATE_META_SHIFT = 8;
     /** Result returned by {@link #dispatchEffectApply}. */
     public record EffectApplyOutcome(boolean cancel, boolean modified, int durationTicks, int amplifier) {
         public static final EffectApplyOutcome UNCHANGED = new EffectApplyOutcome(false, false, 0, 0);
@@ -7995,7 +8005,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_FEATURE_PLACE
             || id == EXT_HOOK_ID_EXPLOSION_DETONATE
             || id == EXT_HOOK_ID_WORLD_SPAWN
-            || id == EXT_HOOK_ID_EFFECT_APPLY;
+            || id == EXT_HOOK_ID_EFFECT_APPLY
+            || id == EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -8159,7 +8170,8 @@ public final class HostCoreRuntime {
     boolean hookMayDrainChunkIngest(long hookBit) {
         boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
         boolean isSyncWorldRead = isExt
-            ? hookBit == (EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_EVENT))
+            ? (hookBit == (EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_EVENT))
+                || hookBit == (EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED)))
             : (hookBit & SYNC_WORLD_READ_INGEST_HOOKS) != 0L;
         return (!isExt
                 && (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
@@ -9726,6 +9738,138 @@ public final class HostCoreRuntime {
                 frame.putLong(base + 64L, s8);
             }
         }
+    }
+
+    /**
+     * Dispatches the non-cancellable server-side {@code .BlockInteractCommitted} extended hook
+     * ({@link #EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED}, {@code MBI1}, 64 B) after every
+     * {@code .BlockInteract} pre-hook allowed a click and the block's {@code useItemOn} or
+     * {@code useWithoutItem} accepted it ({@code consumesAction() == true}).
+     *
+     * <p>Flushes the server chunk mirror before dispatching so {@code WorldRead.get_block} observes
+     * the post-click block state, stages any pending {@code EventHit} snapshot, and ignores any
+     * cancellation flags returned by handlers.
+     */
+    public void dispatchBlockInteractCommitted(
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        int handOrdinal,
+        boolean sneaking,
+        int extraFlags,
+        int wireDefId,
+        int stateMeta,
+        long blockHash,
+        Object heldStack
+    ) {
+        if (shutdownDone) {
+            return;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_BLOCK_INTERACT_COMMITTED", EXT_HOOK_ACTIVE_BIT)) {
+            return;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if (!initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return;
+        }
+        long blockPos64 = WorldEventGate.packBlockPos(x, y, z);
+        if (isWorldReadActive()
+            && !shutdownDone
+            && !isInHostCall()
+            && !Thread.holdsLock(eventContextLock)
+            && !chunkIngestConsumerLock.isWriteLockedByCurrentThread()) {
+            BlockEventMirrorFlusher flusher = blockEventMirrorFlusher;
+            if (flusher != null) {
+                try {
+                    flusher.flushBeforeBlockEvent(HostAbi.EV_BLOCK_INTERACT, dimId, blockPos64);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) {
+                        throw vme;
+                    }
+                    diagRing.warn(
+                        "BLOCK_EVENT_MIRROR_FLUSH_FAIL",
+                        "Failed to flush chunk mirror before .BlockInteractCommitted: " + t
+                    );
+                }
+            }
+        }
+        int stackMetaId = resolveHeldStackMeta(heldStack);
+        long heldItemHash = resolveHeldItemHash(heldStack);
+        int safeFace = (face >= 0 && face <= 5) ? face : 0;
+        int safeHand = handOrdinal & 1;
+        int flags = (sneaking ? WorldEventGate.EV_FLAG_SNEAKING : 0)
+            | (safeHand != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0)
+            | (extraFlags & WorldEventGate.EV_FLAG_CREATIVE)
+            | WorldEventGate.EV_FLAG_COMMITTED
+            | (stackMetaId != ComponentInternBridge.META_ID_EMPTY ? BLOCK_INTERACT_COMMITTED_FLAG_ITEM_META : 0)
+            | ((stateMeta & 0x0FFF) << BLOCK_INTERACT_COMMITTED_STATE_META_SHIFT);
+        int safeDefId = Math.max(0, wireDefId);
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return;
+            }
+            serverDimensionId = dimId;
+            boolean prevActive = serverDimensionDispatchActive;
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            long s0 = frame.getLong(base);
+            long s1 = frame.getLong(base + 8L);
+            long s2 = frame.getLong(base + 16L);
+            long s3 = frame.getLong(base + 24L);
+            long s4 = frame.getLong(base + 32L);
+            long s5 = frame.getLong(base + 40L);
+            long s6 = frame.getLong(base + 48L);
+            long s7 = frame.getLong(base + 56L);
+            serverDimensionDispatchActive = true;
+            try {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                frame.putInt(base, BLOCK_INTERACT_COMMITTED_MAGIC);
+                frame.putShort(base + 4L, (short) BLOCK_INTERACT_COMMITTED_VERSION);
+                frame.putByte(base + 6L, (byte) safeFace);
+                frame.putByte(base + 7L, (byte) safeHand);
+                frame.putInt(base + 8L, flags);
+                frame.putInt(base + 12L, dimId);
+                frame.putInt(base + 16L, x);
+                frame.putInt(base + 20L, y);
+                frame.putInt(base + 24L, z);
+                frame.putInt(base + 28L, (int) playerEntityId);
+                frame.putInt(base + 32L, safeDefId);
+                frame.putInt(base + 36L, stackMetaId);
+                frame.putLong(base + 40L, blockHash);
+                frame.putLong(base + 48L, heldItemHash);
+                frame.putLong(base + 56L, 0L);
+                byte[] prevHitBytes = writeEventHitMailboxLocked(pendingEventHit.get());
+                try {
+                    dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED));
+                } finally {
+                    if (prevHitBytes != null) {
+                        restoreEventHitMailboxLocked(prevHitBytes);
+                    }
+                }
+            } finally {
+                frame.putLong(base, s0);
+                frame.putLong(base + 8L, s1);
+                frame.putLong(base + 16L, s2);
+                frame.putLong(base + 24L, s3);
+                frame.putLong(base + 32L, s4);
+                frame.putLong(base + 40L, s5);
+                frame.putLong(base + 48L, s6);
+                frame.putLong(base + 56L, s7);
+                serverDimensionDispatchActive = prevActive;
+                if (prevActive || !dedicatedServer) {
+                    int restoreDim = (!prevActive && clientDimensionSet) ? clientDimensionId : prevDim;
+                    frame.putInt(HostAbi.HF_DIMENSION_ID, restoreDim);
+                }
+            }
+        }
+        drainDeferredPostDispatch();
+        drainServerCommandsForActor(playerEntityId);
     }
 
     /**

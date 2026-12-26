@@ -133,6 +133,7 @@ priv fn rt_load_bridge_event_hit(hook_bit: u64, ev_ctx: marrow.EventContext) nee
     let bh: u64 = bridge_handle()
     if bh == 0u64 { return }
     let wants_hit: bool = hook_bit == wire.HOOK_BLOCK_INTERACT
+        || hook_bit == (wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED.to_u64())
         || hook_bit == wire.HOOK_BLOCK_ATTACK
         || (hook_bit == wire.HOOK_ITEM_ACTION
             && ev_ctx.face != 255u8

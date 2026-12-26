@@ -1594,8 +1594,11 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
         }
         if ((rc & INTERACT_CANCEL_MASK) != 0) {
-            if (!level.isClientSide() && player != null) {
-                runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
+            if (!level.isClientSide()) {
+                Mc264Adapter.noteBlockInteractCancelled();
+                if (player != null) {
+                    runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
+                }
             }
             return level.isClientSide() ? InteractionResult.SUCCESS : InteractionResult.SUCCESS_SERVER;
         }
@@ -1643,11 +1646,14 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
         }
         if ((rc & INTERACT_CANCEL_MASK) != 0) {
-            if (!level.isClientSide() && player != null) {
-                long gt = level.getGameTime();
-                runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gt);
-                if (hand == InteractionHand.MAIN_HAND) {
-                    runtime.recordSuppressedOffhandUse(player.getId(), gt);
+            if (!level.isClientSide()) {
+                Mc264Adapter.noteBlockInteractCancelled();
+                if (player != null) {
+                    long gt = level.getGameTime();
+                    runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gt);
+                    if (hand == InteractionHand.MAIN_HAND) {
+                        runtime.recordSuppressedOffhandUse(player.getId(), gt);
+                    }
                 }
             }
             return level.isClientSide() ? InteractionResult.SUCCESS : InteractionResult.SUCCESS_SERVER;

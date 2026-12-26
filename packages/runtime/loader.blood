@@ -4870,6 +4870,10 @@ priv fn svc_dispatch_core(
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let b_bx26: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl26: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx26)
+        if b_sl26[0u64].current_event.hook_id == marrow.HOOK_ID_BLOCK_INTERACT_COMMITTED {
+            rt_box_put<HostBridge>(bh, move b_bx26)
+            return abi_vtable.SVC_ERR_OK
+        }
         b_sl26[0u64].out_flags = b_sl26[0u64].out_flags | wire.OUT_CANCEL_EVENT
         if b_sl26[0u64].current_entity_spawn_event is .Some(sev) {
             let upd: marrow.EntitySpawnEvent = sev
