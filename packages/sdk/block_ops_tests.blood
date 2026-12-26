@@ -521,3 +521,135 @@ test "bmod_data_tag_entries_chunked_retry_and_validation" {
     }
     std.sync.Shared.release_mutex<TagEntriesMockState>(move ms)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn bot_bdi_codec_zero_alloc(info: BlockDestroyInfo) -> Option<BlockDestroyInfo> {
+    let req: [u8; 20] = [0u8; 20]
+    if !encode_block_destroy_info_req(mut req, 42u32, -1i32, 10i32, 64i32, -5i32) {
+        return .None
+    }
+    let resp: [u8; 10] = [0u8; 10]
+    if !encode_block_destroy_info_resp(mut resp, info) {
+        return .None
+    }
+    decode_block_destroy_info_resp(resp)
+}
+
+test "issue_1173_block_destroy_info_codec_and_sim_host" {
+    assert BLOCK_DESTROY_INFO_REQ_WIRE_BYTES == 20u64
+    assert BLOCK_DESTROY_INFO_RESP_WIRE_BYTES == 10u64
+    assert BLOCK_DESTROY_FLAG_RESTRICTED == 1u8
+    assert BLOCK_DESTROY_FLAG_NONPOSITIVE == 2u8
+
+    // Request encoding and short-buffer rejection.
+    let short_req: [u8; 19] = [0u8; 19]
+    assert !encode_block_destroy_info_req(mut short_req, 0u32, 0i32, 0i32, 0i32, 0i32)
+    let req: [u8; 20] = [0u8; 20]
+    assert encode_block_destroy_info_req(mut req, 7u32, -1i32, -16i32, -64i32, 32i32)
+    assert wire.get_u32_le(req, 0u64) == 7u32
+    assert wire.get_i32_le(req, 4u64) == -1i32
+    assert wire.get_i32_le(req, 8u64) == -16i32
+    assert wire.get_i32_le(req, 12u64) == -64i32
+    assert wire.get_i32_le(req, 16u64) == 32i32
+
+    // Positive finite (including > 1.0 and subnormal) and +Inf (0-hardness instant break).
+    let pos_inf: f32 = f32.from_bits(0x7F80_0000u32)
+    let neg_inf: f32 = f32.from_bits(0xFF80_0000u32)
+    let qnan: f32 = f32.from_bits(0x7FC0_0000u32)
+    let snan: f32 = f32.from_bits(0x7F80_0001u32)
+    let neg_zero: f32 = f32.from_bits(0x8000_0000u32)
+    let subnorm: f32 = f32.from_bits(1u32)
+
+    let ok: BlockDestroyInfo = block_destroy_info_new(12u32, 0.25f32, false)
+    assert !ok.restricted && !ok.nonpositive && ok.destroy_progress == 0.25f32
+    assert bot_bdi_codec_zero_alloc(ok) == .Some(ok)
+
+    let fast: BlockDestroyInfo = block_destroy_info_new(13u32, 5.5f32, true)
+    assert fast.restricted && !fast.nonpositive && fast.destroy_progress == 5.5f32
+    assert bot_bdi_codec_zero_alloc(fast) == .Some(fast)
+
+    let tiny: BlockDestroyInfo = block_destroy_info_new(14u32, subnorm, false)
+    assert !tiny.nonpositive && tiny.destroy_progress.to_bits() == 1u32
+    assert bot_bdi_codec_zero_alloc(tiny) == .Some(tiny)
+
+    let inst: BlockDestroyInfo = block_destroy_info_new(15u32, pos_inf, false)
+    assert !inst.nonpositive && inst.destroy_progress.to_bits() == 0x7F80_0000u32
+    let .Some(inst_rt) = bot_bdi_codec_zero_alloc(inst) else { assert false; return }
+    assert inst_rt.state_id == 15u32 && !inst_rt.restricted && !inst_rt.nonpositive
+    assert inst_rt.destroy_progress.to_bits() == 0x7F80_0000u32
+
+    // Non-positive values (0, -0, negative, -Inf, qNaN, sNaN) fold to +0.0 with nonpositive = true.
+    let bads: [f32; 6] = [0.0f32, neg_zero, -0.5f32, neg_inf, qnan, snan]
+    for i in 0u64..bads.len() {
+        let info: BlockDestroyInfo = block_destroy_info_new(99u32, bads[i], i == 0u64)
+        assert info.nonpositive && info.destroy_progress.to_bits() == 0u32
+        let .Some(rt) = bot_bdi_codec_zero_alloc(info) else { assert false; return }
+        assert rt.nonpositive && rt.destroy_progress.to_bits() == 0u32 && rt.restricted == (i == 0u64)
+    }
+
+    // Inconsistent struct fields normalize fail-closed to nonpositive + 0.0.
+    let inc1: BlockDestroyInfo = normalize_block_destroy_info(BlockDestroyInfo {
+        state_id: 1u32, destroy_progress: 0.0f32, restricted: false, nonpositive: false,
+    })
+    assert inc1.nonpositive && inc1.destroy_progress.to_bits() == 0u32
+    let inc2: BlockDestroyInfo = normalize_block_destroy_info(BlockDestroyInfo {
+        state_id: 1u32, destroy_progress: 0.5f32, restricted: true, nonpositive: true,
+    })
+    assert inc2.nonpositive && inc2.restricted && inc2.destroy_progress.to_bits() == 0u32
+
+    // Decoder rejects absent, wrong length, and invalid present tag; ignores future flag bits 2..7.
+    let short_resp: [u8; 9] = [1u8; 9]
+    assert !encode_block_destroy_info_resp(mut short_resp, ok)
+    assert decode_block_destroy_info_resp([0u8]) is .None
+    assert decode_block_destroy_info_resp(short_resp) is .None
+    let long_resp: [u8; 11] = [1u8; 11]
+    assert decode_block_destroy_info_resp(long_resp) is .None
+    let raw: [u8; 10] = [0u8; 10]
+    assert encode_block_destroy_info_resp(mut raw, ok)
+    raw[0u64] = 0u8
+    assert decode_block_destroy_info_resp(raw) is .None
+    raw[0u64] = 2u8
+    assert decode_block_destroy_info_resp(raw) is .None
+    raw[0u64] = 1u8
+    raw[1u64] = 0xFCu8 | BLOCK_DESTROY_FLAG_RESTRICTED
+    let .Some(fut) = decode_block_destroy_info_resp(raw) else { assert false; return }
+    assert fut.state_id == 12u32 && fut.restricted && !fut.nonpositive && fut.destroy_progress == 0.25f32
+    // Wire NaN with flags == 0 still folds to nonpositive +0.0.
+    raw[1u64] = 0u8
+    wire.put_u32_le(mut raw, 6u64, 0x7FC0_0000u32)
+    let .Some(wnan) = decode_block_destroy_info_resp(raw) else { assert false; return }
+    assert wnan.nonpositive && wnan.destroy_progress.to_bits() == 0u32
+
+    // SimHost parity: allowed, Adventure-denied, zero-speed, instant-break, overwrite, and clear.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let allowed: BlockDestroyInfo = block_destroy_info_new(1u32, 0.05f32, false)
+    let denied: BlockDestroyInfo = block_destroy_info_new(1u32, 0.05f32, true)
+    let zero_spd: BlockDestroyInfo = block_destroy_info_new(1u32, 0.0f32, false)
+    sim_set_block_destroy_info(s, LOCAL_PLAYER_ID, 0i32, 1i32, 64i32, 2i32, allowed)
+    sim_set_block_destroy_info(s, LOCAL_PLAYER_ID, 0i32, 2i32, 64i32, 2i32, denied)
+    sim_set_block_destroy_info(s, 9u32, 0i32, 1i32, 64i32, 2i32, zero_spd)
+    sim_set_block_destroy_info(s, LOCAL_PLAYER_ID, -1i32, 1i32, 64i32, 2i32, BlockDestroyInfo {
+        state_id: 50u32, destroy_progress: qnan, restricted: false, nonpositive: false,
+    })
+
+    provide { SimHost(s) } {
+        assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 1i32, 64i32, 2i32) == .Some(allowed)
+        assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 2i32, 64i32, 2i32) == .Some(denied)
+        assert WorldRead.block_destroy_info(9u32, 0i32, 1i32, 64i32, 2i32) == .Some(zero_spd)
+        assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, -1i32, 1i32, 64i32, 2i32) == .Some(block_destroy_info_new(50u32, 0.0f32, false))
+        assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 99i32, 64i32, 2i32) is .None
+        assert WorldRead.block_destroy_info(77u32, 0i32, 1i32, 64i32, 2i32) is .None
+    }
+
+    // Overwrite and clear without disturbing sibling entries.
+    sim_set_block_destroy_info(s, LOCAL_PLAYER_ID, 0i32, 1i32, 64i32, 2i32, inst)
+    sim_clear_block_destroy_info(s, LOCAL_PLAYER_ID, 0i32, 2i32, 64i32, 2i32)
+    sim_clear_block_destroy_info(s, LOCAL_PLAYER_ID, 0i32, 999i32, 64i32, 2i32)
+    provide { SimHost(s) } {
+        let .Some(got_inst) = WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 1i32, 64i32, 2i32) else { assert false; return }
+        assert got_inst.state_id == 15u32 && !got_inst.nonpositive && got_inst.destroy_progress.to_bits() == 0x7F80_0000u32
+        assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 2i32, 64i32, 2i32) is .None
+        assert WorldRead.block_destroy_info(9u32, 0i32, 1i32, 64i32, 2i32) == .Some(zero_spd)
+    }
+}

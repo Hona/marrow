@@ -2017,6 +2017,49 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 6i32
         }
+        if op_u == HC_BLOCK_DESTROY_INFO && out_cap >= 10i32 {
+            let mc_id: u32 = 0u32
+            let rx: i32 = 0i32
+            if in_addr != 0u64 && in_len == 20i32 {
+                let ib: [u8; 20] = [0u8; 20]
+                sys.SysC.msys_mem_copy(in_addr, mut ib)
+                mc_id = wire.get_u32_le(ib, 0u64)
+                rx = wire.get_i32_le(ib, 8u64)
+            }
+            if rx == 900i32 {
+                let a: [u8; 1] = [0u8]
+                sys.SysC.msys_mem_write(out_addr, a)
+                return 1i32
+            }
+            if rx == 901i32 { return -2i32 }
+            if rx == 902i32 {
+                let s: [u8; 9] = [1u8; 9]
+                sys.SysC.msys_mem_write(out_addr, s)
+                return 9i32
+            }
+            if rx == 903i32 {
+                let r: [u8; 10] = [0u8; 10]
+                r[0u64] = 1u8
+                r[1u64] = 0u8
+                wire.put_u32_le(mut r, 2u64, 10u32 + mc_id)
+                wire.put_u32_le(mut r, 6u64, 0x7FC0_0000u32)
+                sys.SysC.msys_mem_write(out_addr, r)
+                return 10i32
+            }
+            if rx == 904i32 {
+                let r: [u8; 10] = [0u8; 10]
+                r[0u64] = 1u8
+                r[1u64] = marrow.BLOCK_DESTROY_FLAG_RESTRICTED | 0x80u8
+                wire.put_u32_le(mut r, 2u64, 10u32 + mc_id)
+                wire.put_u32_le(mut r, 6u64, 0x7F80_0000u32)
+                sys.SysC.msys_mem_write(out_addr, r)
+                return 10i32
+            }
+            let r: [u8; 10] = [0u8; 10]
+            let _ = marrow.encode_block_destroy_info_resp(mut r, marrow.block_destroy_info_new(10u32 + mc_id, 0.25f32, false))
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 10i32
+        }
         if op_u == SYNC_OP_ENTITY_EFFECTS_EX && out_cap >= 44i32 {
             let r: [u8; 44] = [0u8; 44]
             wire.put_u32_le(mut r, 0u64, 1u32)
@@ -2267,7 +2310,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 96] = [
+        let read_ops: [u32; 97] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2358,6 +2401,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_BLOCK_ENTITIES,
             HC_CONTAINER_NAME,
             HC_CAMPFIRE_INFO,
+            HC_BLOCK_DESTROY_INFO,
             SYNC_OP_CLIPBOARD_GET,
             SYNC_OP_CHAT_INPUT_GET,
             SYNC_OP_SAMPLE_GEN_COLUMNS,
@@ -2921,8 +2965,9 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert marrow.WorldRead.zombie_villager_converting(eid) == .Some(true)
                 assert marrow.WorldRead.zombie_villager_conversion_ticks(eid) == .Some(3600i32)
                 assert marrow.WorldRead.entity_pose_info(eid) == .Some(marrow.EntityPoseInfo { pose_id: marrow.ENTITY_POSE_SITTING, flags: marrow.ENTITY_POSTURE_SITTING })
+                assert marrow.WorldRead.block_destroy_info(77u32, 0i32, 1i32, 64i32, 2i32) == .Some(marrow.block_destroy_info_new(87u32, 0.25f32, false))
             }
-            assert tlt_spy_read(spy_mem).0 == 28u64
+            assert tlt_spy_read(spy_mem).0 == 29u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

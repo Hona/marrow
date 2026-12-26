@@ -115,6 +115,9 @@ public final class Mc264BlockOps {
         Level levelForDim(int dim);
         Player localPlayer();
         boolean isClientThread();
+        default GameType localPlayerGameMode() {
+            return null;
+        }
     }
 
     private record LootTableIndex(
@@ -1301,6 +1304,7 @@ public final class Mc264BlockOps {
             case HostCallCodec.HC_BLOCK_PLACEMENT_STATE -> hcBlockPlacementState(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_PLACE_BLOCK_AS -> hcPlaceBlockAs(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_TOOL_CHECK -> hcBlockToolCheck(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_BLOCK_DESTROY_INFO -> hcBlockDestroyInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_FEATURE_GET_BLOCK -> Mc264CustomFeatures.hcFeatureGetBlock(in, inLen, out, outCap);
             case HostCallCodec.HC_FEATURE_SET_BLOCK -> Mc264CustomFeatures.hcFeatureSetBlock(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_PLACE_FEATURE -> Mc264CustomFeatures.hcPlaceFeature(ad, in, inLen, out, outCap);
@@ -1510,6 +1514,116 @@ public final class Mc264BlockOps {
         }
         HostCallCodec.putLe32(out, 0, computeToolCheckMask(stack, state));
         return 4;
+    }
+
+    /**
+     * Read-only handler for {@link HostCallCodec#HC_BLOCK_DESTROY_INFO}
+     * ({@code WorldRead.block_destroy_info}). Evaluates vanilla
+     * {@code Player.blockActionRestricted(level, pos, gameType)} and
+     * {@code BlockState.getDestroyProgress(player, level, pos)} for a loaded block in the
+     * player's own level without loading chunks, exposing NBT, or mutating world state.
+     *
+     * <p>On the server thread, resolves an explicit non-zero {@link ServerPlayer} entity ID and
+     * refuses stopping/stopped servers. On the client thread (non-dedicated hosts only), accepts
+     * {@code 0} ({@code LOCAL_PLAYER_ID}) or the local player's entity ID and reads
+     * {@code MultiPlayerGameMode.getPlayerMode()} through {@link ClientLookup}.
+     */
+    static int hcBlockDestroyInfo(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || out == null
+            || inLen != HostCallCodec.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES
+            || in.length < HostCallCodec.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (outCap < HostCallCodec.BLOCK_DESTROY_INFO_RESP_WIRE_BYTES || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (ad == null) {
+            return HostCallCodec.HC_ERR_UNBOUND;
+        }
+        int playerId = HostCallCodec.getLe32(in, 0);
+        int dim = HostCallCodec.getLe32(in, 4);
+        int x = HostCallCodec.getLe32(in, 8);
+        int y = HostCallCodec.getLe32(in, 12);
+        int z = HostCallCodec.getLe32(in, 16);
+
+        MinecraftServer srv = ad.server();
+        Player player;
+        Level level;
+        GameType gameType;
+        if (srv != null && srv.isSameThread()) {
+            if (ad.isServerStoppingOrStopped() || playerId == 0 || srv.getPlayerList() == null) {
+                out[0] = 0;
+                return 1;
+            }
+            ServerPlayer sp = findServerPlayer(srv, playerId);
+            if (sp == null || sp.isRemoved()) {
+                out[0] = 0;
+                return 1;
+            }
+            level = ad.levelForDim(dim);
+            gameType = sp.gameMode != null ? sp.gameMode.getGameModeForPlayer() : null;
+            player = sp;
+        } else {
+            HostCoreRuntime rt = ad.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            ClientLookup cl = clientLookup;
+            if (cl == null || !cl.isClientThread()) {
+                out[0] = 0;
+                return 1;
+            }
+            Player lp = cl.localPlayer();
+            if (lp == null || lp.isRemoved() || (playerId != 0 && lp.getId() != playerId)) {
+                out[0] = 0;
+                return 1;
+            }
+            level = cl.levelForDim(dim);
+            gameType = cl.localPlayerGameMode();
+            player = lp;
+        }
+        return encodeBlockDestroyInfo(player, level, gameType, new BlockPos(x, y, z), out, outCap);
+    }
+
+    /**
+     * Evaluates and encodes {@link HostCallCodec#HC_BLOCK_DESTROY_INFO} for an already-resolved
+     * {@code player}, {@code level}, {@code gameType}, and {@code pos} without loading chunks.
+     * Returns {@code 1} with {@code out[0] == 0} when any precondition fails (missing/removed
+     * player, null level or game type, mismatched {@code player.level() != level}, out-of-bounds
+     * position, or unloaded/empty chunk).
+     */
+    static int encodeBlockDestroyInfo(
+        Player player, Level level, GameType gameType, BlockPos pos, byte[] out, int outCap
+    ) {
+        if (out == null || outCap < HostCallCodec.BLOCK_DESTROY_INFO_RESP_WIRE_BYTES || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (player == null || player.isRemoved() || level == null || gameType == null || pos == null
+            || player.level() != level || !level.isInWorldBounds(pos)) {
+            out[0] = 0;
+            return 1;
+        }
+        net.minecraft.world.level.chunk.ChunkSource cs = level.getChunkSource();
+        if (cs == null) {
+            out[0] = 0;
+            return 1;
+        }
+        LevelChunk chunk = cs.getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (state == null) {
+            out[0] = 0;
+            return 1;
+        }
+        // Player.blockActionRestricted constructs BlockInWorld(level, pos, false) and only checks
+        // the already-verified loaded chunk above; it never force-loads chunks.
+        boolean restricted = player.blockActionRestricted(level, pos, gameType);
+        float rawProgress = state.getDestroyProgress(player, level, pos);
+        return HostCallCodec.encodeBlockDestroyInfo(out, 0, outCap, Block.getId(state), rawProgress, restricted);
     }
 
     /** Computes the {@code TOOL_CHECK_*} bitmask for an arbitrary {@code stack} and {@code state}. */

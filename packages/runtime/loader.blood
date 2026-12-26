@@ -8018,7 +8018,9 @@ priv fn svc_dispatch_world_read(
         svc_reply_u64(out_ptr, out_cap, target.bits)
     } else if op >= marrow.OP_WR_XP_ORB_EVENT && op <= marrow.OP_WR_ENTITY_DATA_GET {
         svc_wr_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WR_BLOCK_PLANT_INFO && op <= marrow.OP_WR_BLOCK_PLACEMENT_STATE {
+    } else if (op >= marrow.OP_WR_BLOCK_PLANT_INFO && op <= marrow.OP_WR_BLOCK_PLACEMENT_STATE)
+        || op == marrow.OP_WR_BLOCK_DESTROY_INFO
+    {
         svc_wr_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if (op >= marrow.OP_WR_LIVING_DEATH_EVENT && op <= marrow.OP_WR_BLOCK_SOUNDS)
         || (op >= marrow.OP_WR_BLOCK_STATE_PROP && op <= marrow.OP_WR_BEE_INFO)

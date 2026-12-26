@@ -17098,7 +17098,36 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-766.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xA8B183E58C8B046DL, 0L, 5141, "0.3.14"),
             HostAbi.MC_26_4_1, true).ok(), "i1172: prior 766-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 151, "i1172: at least 151 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-767.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x2A818E0A460684B2L, 0L, 5141, "0.3.14"),
+            HostAbi.MC_26_4_1, true).ok(), "i1173: prior 767-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 152, "i1173: at least 152 compatible ABI v4 hashes");
+        checkEq(179, HostCallCodec.HC_BLOCK_DESTROY_INFO, "i1173: HC_BLOCK_DESTROY_INFO == 179");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_BLOCK_DESTROY_INFO), "i1173: HC_BLOCK_DESTROY_INFO in range");
+        checkEq(20, HostCallCodec.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES, "i1173: req == 20");
+        checkEq(10, HostCallCodec.BLOCK_DESTROY_INFO_RESP_WIRE_BYTES, "i1173: resp == 10");
+        checkEq(1, HostCallCodec.BLOCK_DESTROY_FLAG_RESTRICTED, "i1173: flag restricted == 1");
+        checkEq(2, HostCallCodec.BLOCK_DESTROY_FLAG_NONPOSITIVE, "i1173: flag nonpositive == 2");
+        {
+            byte[] bdi = new byte[12];
+            checkEq(HostCallCodec.HC_ERR_BAD_ARG, HostCallCodec.encodeBlockDestroyInfo(null, 0, 10, 1, 0.5f, false), "i1173: null dst");
+            checkEq(HostCallCodec.HC_ERR_BAD_ARG, HostCallCodec.encodeBlockDestroyInfo(bdi, -1, 10, 1, 0.5f, false), "i1173: neg off");
+            checkEq(HostCallCodec.HC_ERR_BAD_ARG, HostCallCodec.encodeBlockDestroyInfo(bdi, 3, 10, 1, 0.5f, false), "i1173: overflow off");
+            checkEq(HostCallCodec.HC_ERR_TOO_SMALL, HostCallCodec.encodeBlockDestroyInfo(bdi, 0, 9, 1, 0.5f, false), "i1173: short cap");
+            checkEq(10, HostCallCodec.encodeBlockDestroyInfo(bdi, 1, 10, 42, 0.25f, false), "i1173: pos enc");
+            checkEq(1, bdi[1] & 0xFF, "i1173: present");
+            checkEq(0, bdi[2] & 0xFF, "i1173: pos flags");
+            checkEq(42, HostCallCodec.getLe32(bdi, 3), "i1173: stateId");
+            checkEq(Float.floatToRawIntBits(0.25f), HostCallCodec.getLe32(bdi, 7), "i1173: 0.25 bits");
+            checkEq(10, HostCallCodec.encodeBlockDestroyInfo(bdi, 0, 10, 7, Float.POSITIVE_INFINITY, true), "i1173: +inf enc");
+            checkEq(HostCallCodec.BLOCK_DESTROY_FLAG_RESTRICTED, bdi[1] & 0xFF, "i1173: +inf positive + restricted");
+            checkEq(0x7F80_0000, HostCallCodec.getLe32(bdi, 6), "i1173: +inf bits");
+            for (float bad : new float[] { 0.0f, -0.0f, -1.0f, Float.NEGATIVE_INFINITY, Float.NaN }) {
+                checkEq(10, HostCallCodec.encodeBlockDestroyInfo(bdi, 0, 10, 9, bad, false), "i1173: nonpos enc");
+                checkEq(HostCallCodec.BLOCK_DESTROY_FLAG_NONPOSITIVE, bdi[1] & 0xFF, "i1173: nonpos flag");
+                checkEq(0, HostCallCodec.getLe32(bdi, 6), "i1173: folded +0.0 bits");
+            }
+        }
         checkEq(44, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, "i1172: SYNC_OP_ENTITY_POSE_INFO == 44");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO), "i1172: 44 in playerOps range");
         checkEq(8, PlayerOpsCodec.ENTITY_POSE_INFO_REQ_BYTES, "i1172: entity pose info req == 8");

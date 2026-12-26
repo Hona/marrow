@@ -989,6 +989,23 @@ priv fn mock_dispatch(
             let _ = encode_entity_pose_info(mut out, info)
             mock_finish(lm, 6u64)
         },
+        0x07BDu32 => {
+            if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if pid == 0xDEADu32 { out[0u64] = 0u8; return mock_finish(lm, 1u64) }
+            if pid == 0xBAD1u32 { out[0u64] = 1u8; return mock_finish(lm, 9u64) }
+            if pid == 0xBAD2u32 { out[0u64] = 2u8; return mock_finish(lm, 10u64) }
+            if pid == 0xBAD3u32 { return abi_vtable.SVC_ERR_DENIED }
+            if pid == 2u32 {
+                out[0u64] = 1u8
+                out[1u64] = BLOCK_DESTROY_FLAG_RESTRICTED | 0x80u8
+                wire.put_u32_le(mut out, 2u64, 7u32)
+                wire.put_u32_le(mut out, 6u64, 0x7F80_0000u32)
+                return mock_finish(lm, 10u64)
+            }
+            let _ = encode_block_destroy_info_resp(mut out, block_destroy_info_new(42u32, 0.25f32, false))
+            mock_finish(lm, 10u64)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -7326,6 +7343,51 @@ test "issue_1172_bmod_entity_pose_info_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.entity_pose_info(e_sit) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1173_bmod_block_destroy_info_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            let .Some(ok) = WorldRead.block_destroy_info(LOCAL_PLAYER_ID, -1i32, 4i32, 64i32, -8i32) else { assert false; return }
+            assert ok == block_destroy_info_new(42u32, 0.25f32, false)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_DESTROY_INFO)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == 20u64
+            assert wire.get_u32_le(req.view_of(), 0u64) == LOCAL_PLAYER_ID
+            assert wire.get_i32_le(req.view_of(), 4u64) == -1i32
+            assert wire.get_i32_le(req.view_of(), 8u64) == 4i32
+            assert wire.get_i32_le(req.view_of(), 12u64) == 64i32
+            assert wire.get_i32_le(req.view_of(), 16u64) == -8i32
+
+            // Restricted + future flag bits accepted; +Inf preserved.
+            let .Some(fut) = WorldRead.block_destroy_info(2u32, 0i32, 1i32, 2i32, 3i32) else { assert false; return }
+            assert fut.state_id == 7u32 && fut.restricted && !fut.nonpositive && fut.destroy_progress.to_bits() == 0x7F80_0000u32
+
+            // Absent, short, bad tag, and denied responses fail closed to .None.
+            assert WorldRead.block_destroy_info(0xDEADu32, 0i32, 0i32, 0i32, 0i32) is .None
+            assert WorldRead.block_destroy_info(0xBAD1u32, 0i32, 0i32, 0i32, 0i32) is .None
+            assert WorldRead.block_destroy_info(0xBAD2u32, 0i32, 0i32, 0i32, 0i32) is .None
+            assert WorldRead.block_destroy_info(0xBAD3u32, 0i32, 0i32, 0i32, 0i32) is .None
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 4i32, 64i32, -8i32) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.block_destroy_info(LOCAL_PLAYER_ID, 0i32, 4i32, 64i32, -8i32) is .None
         }
         assert mock_call_count(s) == before_no
     }

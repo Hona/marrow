@@ -44,12 +44,13 @@ public final class VersionPolicy {
      * Canonical SDK v3 service/opcode schema fingerprint (mirrors
      * {@code packages/sdk/opcodes_gen.blood} {@code SDK_SCHEMA_HASH}).
      */
-    public static final long SDK_SCHEMA_HASH = 0x2A818E0A460684B2L;
+    public static final long SDK_SCHEMA_HASH = 0x8A009F490CAE75BEL;
     /**
      * Verified additive ABI v4 {@code SDK_SCHEMA_HASH} prefix snapshots (mirrors
      * {@code packages/sdk/opcodes_gen.blood} {@code is_compatible_sdk_schema_hash}).
      */
     private static final long[] COMPATIBLE_SDK_SCHEMA_HASHES = {
+        0x8A009F490CAE75BEL,
         0x2A818E0A460684B2L,
         0xA8B183E58C8B046DL,
         0x7F4F8C1AB3A125D2L,

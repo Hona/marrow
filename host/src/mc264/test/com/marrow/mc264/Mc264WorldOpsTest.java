@@ -339,6 +339,7 @@ public final class Mc264WorldOpsTest {
         testCampfireInfoPure();
         testChunkTicketsPure();
         testPlayerItemCooldownPure();
+        testBlockDestroyInfoPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
             ContainerInUseBootstrapChecks.run();
@@ -346,11 +347,599 @@ public final class Mc264WorldOpsTest {
             ChunkTicketBootstrapChecks.run();
             PlayerItemCooldownBootstrapChecks.run();
             CampfireInfoBootstrapChecks.run();
+            BlockDestroyInfoBootstrapChecks.run();
         }
 
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
             + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP")
             + (ranDigBoot ? ", incl. DigBootstrap" : "; DigBootstrap skipped on compile-only CP") + ")");
+    }
+
+    private static byte[] blockDestroyReq(int playerId, int dim, int x, int y, int z) {
+        byte[] req = new byte[com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES];
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 0, playerId);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 4, dim);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 8, x);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 12, y);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 16, z);
+        return req;
+    }
+
+    private static void testBlockDestroyInfoPure() {
+        final int op = com.marrow.hostcore.HostCallCodec.HC_BLOCK_DESTROY_INFO;
+        final int reqLen = com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES;
+        final int respLen = com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_INFO_RESP_WIRE_BYTES;
+        checkEq(179, op, "bdi: HC_BLOCK_DESTROY_INFO == 179");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(op), "bdi: in HostCallCodec range");
+        checkEq(20, reqLen, "bdi: reqLen == 20");
+        checkEq(10, respLen, "bdi: respLen == 10");
+
+        byte[] req = blockDestroyReq(0, 0, 1, 64, 2);
+        byte[] out = new byte[respLen];
+
+        // Buffer-bound validation and unbound adapter.
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264BlockOps.hcBlockDestroyInfo(null, null, reqLen, out, respLen), "bdi: null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264BlockOps.hcBlockDestroyInfo(null, req, reqLen, null, respLen), "bdi: null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264BlockOps.hcBlockDestroyInfo(null, req, reqLen - 1, out, respLen), "bdi: short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264BlockOps.hcBlockDestroyInfo(null, new byte[reqLen + 1], reqLen + 1, out, respLen), "bdi: long inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264BlockOps.hcBlockDestroyInfo(null, new byte[reqLen - 1], reqLen, out, respLen), "bdi: short backing in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264BlockOps.hcBlockDestroyInfo(null, req, reqLen, out, respLen - 1), "bdi: short outCap");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264BlockOps.hcBlockDestroyInfo(null, req, reqLen, new byte[respLen - 1], respLen), "bdi: short backing out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_UNBOUND,
+            Mc264BlockOps.hcBlockDestroyInfo(null, req, reqLen, out, respLen), "bdi: null ad direct");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_UNBOUND,
+            Mc264BlockOps.handleHostCall(null, op, req, reqLen, out, respLen), "bdi: null ad dispatch");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264BlockOps.encodeBlockDestroyInfo(null, null, null, null, out, respLen - 1), "bdi: encode short cap");
+        out[0] = 1;
+        checkEq(1, Mc264BlockOps.encodeBlockDestroyInfo(null, null, null, null, out, respLen), "bdi: encode null args len");
+        checkEq(0, out[0], "bdi: encode null args absent");
+
+        // Default ClientLookup.localPlayerGameMode() returns null (fail closed).
+        Mc264BlockOps.ClientLookup stubLookup = new Mc264BlockOps.ClientLookup() {
+            @Override public net.minecraft.world.level.Level levelForDim(int dim) { return null; }
+            @Override public net.minecraft.world.entity.player.Player localPlayer() { return null; }
+            @Override public boolean isClientThread() { return false; }
+        };
+        check(stubLookup.localPlayerGameMode() == null, "bdi: default localPlayerGameMode is null");
+
+        // Bytecode contract: Mc264BlockOps & ClientLookup have zero net/minecraft/client/ refs,
+        // handleHostCall dispatches hcBlockDestroyInfo, encodeBlockDestroyInfo uses getChunkNow +
+        // blockActionRestricted + getDestroyProgress, and Mc264BlockOpsClient$1 calls getPlayerMode().
+        for (String cls : new String[] { "Mc264BlockOps.class", "Mc264BlockOps$ClientLookup.class" }) {
+            try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream(cls)) {
+                check(is != null, "bdi: readable " + cls);
+                java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+                boolean refsClient = false;
+                for (java.lang.classfile.constantpool.PoolEntry pe : cm.constantPool()) {
+                    if (pe instanceof java.lang.classfile.constantpool.ClassEntry ce
+                        && ce.asInternalName().startsWith("net/minecraft/client/")) {
+                        refsClient = true;
+                        break;
+                    }
+                }
+                check(!refsClient, "bdi: " + cls + " has zero net/minecraft/client/ refs");
+                if (cls.equals("Mc264BlockOps.class")) {
+                    boolean dispatches = false;
+                    boolean callsChunkNow = false;
+                    boolean callsRestricted = false;
+                    boolean callsProgress = false;
+                    for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        String mn = mm.methodName().stringValue();
+                        for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                            if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                String name = inv.name().stringValue();
+                                if (mn.equals("handleHostCall") && name.equals("hcBlockDestroyInfo")) {
+                                    dispatches = true;
+                                } else if (mn.equals("encodeBlockDestroyInfo")) {
+                                    if (name.equals("getChunkNow")) callsChunkNow = true;
+                                    if (name.equals("blockActionRestricted")) callsRestricted = true;
+                                    if (name.equals("getDestroyProgress")) callsProgress = true;
+                                }
+                            }
+                        }
+                    }
+                    check(dispatches, "bdi: handleHostCall dispatches hcBlockDestroyInfo");
+                    check(callsChunkNow, "bdi: encodeBlockDestroyInfo calls getChunkNow");
+                    check(callsRestricted, "bdi: encodeBlockDestroyInfo calls blockActionRestricted");
+                    check(callsProgress, "bdi: encodeBlockDestroyInfo calls getDestroyProgress");
+                }
+            } catch (java.io.IOException ioe) {
+                throw new AssertionError("[Mc264WorldOpsTest] failed reading " + cls, ioe);
+            }
+        }
+        try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream("Mc264BlockOpsClient$1.class")) {
+            check(is != null, "bdi: readable Mc264BlockOpsClient$1.class");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            boolean callsGetPlayerMode = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (!mm.methodName().stringValue().equals("localPlayerGameMode") || mm.code().isEmpty()) continue;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && inv.owner().asInternalName().equals("net/minecraft/client/multiplayer/MultiPlayerGameMode")
+                        && inv.name().stringValue().equals("getPlayerMode")
+                        && inv.type().stringValue().equals("()Lnet/minecraft/world/level/GameType;")) {
+                        callsGetPlayerMode = true;
+                    }
+                }
+            }
+            check(callsGetPlayerMode, "bdi: Mc264BlockOpsClient$1.localPlayerGameMode calls getPlayerMode");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] failed reading Mc264BlockOpsClient$1.class", ioe);
+        }
+    }
+
+    /** Isolated so compile-only MARROW_MC264_CP never loads LocalPlayer, Blocks, or Bootstrap. */
+    private static final class BlockDestroyInfoBootstrapChecks {
+        private BlockDestroyInfoBootstrapChecks() {}
+
+        private static final class StubFluidInteraction extends net.minecraft.world.entity.EntityFluidInteraction {
+            boolean eyeInWater;
+
+            @Override
+            public boolean isEyeInFluid(net.minecraft.tags.TagKey<net.minecraft.world.level.material.Fluid> tag) {
+                return eyeInWater && tag != null && Identifier.withDefaultNamespace("water").equals(tag.location());
+            }
+        }
+
+        private static final class StubChunk extends net.minecraft.world.level.chunk.LevelChunk {
+            Map<net.minecraft.core.BlockPos, BlockState> states;
+            boolean empty;
+
+            StubChunk() {
+                super(null, null);
+            }
+
+            @Override public boolean isEmpty() { return empty; }
+
+            @Override
+            public BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+                return states.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+        }
+
+        private static final class StubChunkCache extends net.minecraft.server.level.ServerChunkCache {
+            Map<Long, net.minecraft.world.level.chunk.LevelChunk> loaded;
+
+            StubChunkCache() {
+                super(null, null, null, null, null, null, 0, 0, false, null);
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkNow(int cx, int cz) {
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public boolean hasChunk(int cx, int cz) {
+                net.minecraft.world.level.chunk.LevelChunk c =
+                    loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+                return c != null && !c.isEmpty();
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunk(
+                int cx, int cz, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load
+            ) {
+                throw new AssertionError("BDI unexpected synchronous getChunk(" + cx + ", " + cz + ", load=" + load + ")");
+            }
+        }
+
+        private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
+            StubChunkCache cache;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+
+            StubLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return cache; }
+            @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dimKey; }
+            @Override public int getMinY() { return -64; }
+            @Override public int getHeight() { return 384; }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean hasChunk(int cx, int cz) {
+                return cache.hasChunk(cx, cz);
+            }
+
+            @Override
+            public BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+                net.minecraft.world.level.chunk.LevelChunk c =
+                    cache.getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                if (c == null || c.isEmpty()) {
+                    throw new AssertionError("BDI unexpected getBlockState on unloaded chunk at " + pos);
+                }
+                return c.getBlockState(pos);
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkAt(net.minecraft.core.BlockPos pos) {
+                throw new AssertionError("BDI unexpected getChunkAt(" + pos + ")");
+            }
+        }
+
+        private static StubFluidInteraction initPlayer(
+            net.minecraft.world.entity.player.Player p,
+            int id,
+            net.minecraft.world.level.Level level
+        ) throws Exception {
+            StubFluidInteraction fi = new StubFluidInteraction();
+            net.minecraft.world.entity.player.PlayerEquipment eq =
+                new net.minecraft.world.entity.player.PlayerEquipment(p);
+            net.minecraft.world.entity.player.Inventory inv =
+                new net.minecraft.world.entity.player.Inventory(p, eq);
+            net.minecraft.world.entity.player.Abilities ab =
+                new net.minecraft.world.entity.player.Abilities();
+            ab.mayBuild = true;
+            net.minecraft.world.entity.ai.attributes.AttributeMap attrs =
+                new net.minecraft.world.entity.ai.attributes.AttributeMap(
+                    net.minecraft.world.entity.player.Player.createAttributes().build());
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.Entity.class, "id", id);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.Entity.class, "level", level);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.Entity.class, "onGround", true);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.Entity.class, "removalReason", null);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.Entity.class, "fluidInteraction", fi);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.LivingEntity.class, "attributes", attrs);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.LivingEntity.class, "activeEffects", new HashMap<>());
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.LivingEntity.class, "equipment", eq);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.player.Player.class, "inventory", inv);
+            ContainerInUseBootstrapChecks.setField(p, net.minecraft.world.entity.player.Player.class, "abilities", ab);
+            return fi;
+        }
+
+        private static void checkAbsent(Mc264Adapter ad, int pid, int dim, int x, int y, int z, String label) {
+            byte[] out = new byte[com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_INFO_RESP_WIRE_BYTES];
+            out[0] = 1;
+            int rc = Mc264BlockOps.handleHostCall(
+                ad, com.marrow.hostcore.HostCallCodec.HC_BLOCK_DESTROY_INFO,
+                blockDestroyReq(pid, dim, x, y, z), 20, out, out.length);
+            checkEq(1, rc, label + " rc");
+            checkEq(0, out[0] & 0xFF, label + " absent tag");
+        }
+
+        private static int checkPresent(
+            Mc264Adapter ad, int pid, int dim, net.minecraft.core.BlockPos pos,
+            BlockState expState, boolean expRestricted, boolean expNonpos, String label
+        ) {
+            byte[] out = new byte[com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_INFO_RESP_WIRE_BYTES];
+            int rc = Mc264BlockOps.handleHostCall(
+                ad, com.marrow.hostcore.HostCallCodec.HC_BLOCK_DESTROY_INFO,
+                blockDestroyReq(pid, dim, pos.getX(), pos.getY(), pos.getZ()), 20, out, out.length);
+            checkEq(10, rc, label + " rc");
+            checkEq(1, out[0] & 0xFF, label + " present tag");
+            int expFlags = (expRestricted ? com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_FLAG_RESTRICTED : 0)
+                | (expNonpos ? com.marrow.hostcore.HostCallCodec.BLOCK_DESTROY_FLAG_NONPOSITIVE : 0);
+            checkEq(expFlags, out[1] & 0xFF, label + " flags");
+            checkEq(Block.getId(expState), com.marrow.hostcore.HostCallCodec.getLe32(out, 2), label + " stateId");
+            return com.marrow.hostcore.HostCallCodec.getLe32(out, 6);
+        }
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] BlockDestroyInfoBootstrapChecks failed", e);
+            }
+        }
+
+        private static void runChecked() throws Exception {
+            if (!Mc264BlockOps.areItemComponentsBound()) {
+                net.minecraft.core.HolderLookup.Provider worldLookup =
+                    net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+                net.minecraft.core.HolderLookup.Provider reloadable =
+                    net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+                for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
+                    : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                    p.apply();
+                }
+            }
+
+            Object unsafe = ContainerInUseBootstrapChecks.getUnsafe();
+            java.nio.file.Path tmpClient = java.nio.file.Files.createTempDirectory("marrow-wops-bdi-c-");
+            java.nio.file.Path tmpDed = java.nio.file.Files.createTempDirectory("marrow-wops-bdi-d-");
+            HostCoreRuntime clientRt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpClient, HostAbi.MC_26_4_1, true, false, false);
+            HostCoreRuntime dedRt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpDed, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter clientAd = new Mc264Adapter(clientRt);
+                Mc264Adapter dedAd = new Mc264Adapter(dedRt);
+
+                net.minecraft.core.BlockPos stonePos = new net.minecraft.core.BlockPos(1, 64, 2);
+                net.minecraft.core.BlockPos dirtPos = new net.minecraft.core.BlockPos(2, 64, 2);
+                net.minecraft.core.BlockPos bedrockPos = new net.minecraft.core.BlockPos(3, 64, 2);
+                net.minecraft.core.BlockPos torchPos = new net.minecraft.core.BlockPos(4, 64, 2);
+                net.minecraft.core.BlockPos airPos = new net.minecraft.core.BlockPos(5, 64, 2);
+                net.minecraft.core.BlockPos negPos = new net.minecraft.core.BlockPos(-1, 64, -1);
+
+                BlockState stone = Blocks.STONE.defaultBlockState();
+                BlockState dirt = Blocks.DIRT.defaultBlockState();
+                BlockState bedrock = Blocks.BEDROCK.defaultBlockState();
+                BlockState torch = Blocks.TORCH.defaultBlockState();
+                BlockState air = Blocks.AIR.defaultBlockState();
+
+                StubChunk chunk00 = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                chunk00.states = new HashMap<>();
+                chunk00.states.put(stonePos, stone);
+                chunk00.states.put(dirtPos, dirt);
+                chunk00.states.put(bedrockPos, bedrock);
+                chunk00.states.put(torchPos, torch);
+                chunk00.states.put(airPos, air);
+
+                StubChunk chunkNeg = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                chunkNeg.states = new HashMap<>();
+                chunkNeg.states.put(negPos, stone);
+
+                StubChunk emptyChunk = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                emptyChunk.states = new HashMap<>();
+                emptyChunk.empty = true;
+
+                StubChunkCache cache = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunkCache.class);
+                cache.loaded = new HashMap<>();
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(0, 0), chunk00);
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(-1, -1), chunkNeg);
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(2, 0), emptyChunk);
+
+                StubLevel clientLevel = ContainerInUseBootstrapChecks.alloc(unsafe, StubLevel.class);
+                clientLevel.cache = cache;
+                clientLevel.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+
+                StubLevel otherLevel = ContainerInUseBootstrapChecks.alloc(unsafe, StubLevel.class);
+                otherLevel.cache = cache;
+                otherLevel.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+
+                net.minecraft.client.player.LocalPlayer lp =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.client.player.LocalPlayer.class);
+                StubFluidInteraction lpFi = initPlayer(lp, 42, clientLevel);
+
+                // Missing ClientLookup -> absent.
+                Mc264BlockOps.setClientLookup(null);
+                checkAbsent(clientAd, 0, 0, 1, 64, 2, "bdi: no lookup");
+
+                final boolean[] onClient = { false };
+                final net.minecraft.world.entity.player.Player[] activeLp = { lp };
+                final net.minecraft.world.level.Level[] activeLvl = { clientLevel };
+                final net.minecraft.world.level.GameType[] activeMode = { null };
+                Mc264BlockOps.setClientLookup(new Mc264BlockOps.ClientLookup() {
+                    @Override public net.minecraft.world.level.Level levelForDim(int dim) {
+                        return dim == 0 ? activeLvl[0] : null;
+                    }
+                    @Override public net.minecraft.world.entity.player.Player localPlayer() { return activeLp[0]; }
+                    @Override public boolean isClientThread() { return onClient[0]; }
+                    @Override public net.minecraft.world.level.GameType localPlayerGameMode() { return activeMode[0]; }
+                });
+
+                // Off client thread, dedicated server off-thread, null GameType, null player, other player.
+                checkAbsent(clientAd, 0, 0, 1, 64, 2, "bdi: off client thread");
+                onClient[0] = true;
+                checkAbsent(clientAd, 0, 0, 1, 64, 2, "bdi: null GameType");
+                activeMode[0] = net.minecraft.world.level.GameType.SURVIVAL;
+                checkAbsent(dedAd, 0, 0, 1, 64, 2, "bdi: dedicated server off-thread");
+                activeLp[0] = null;
+                checkAbsent(clientAd, 0, 0, 1, 64, 2, "bdi: null localPlayer");
+                activeLp[0] = lp;
+                checkAbsent(clientAd, 99, 0, 1, 64, 2, "bdi: other player on client");
+
+                // Removed player, mismatched dim, mismatched player.level(), OOB, empty & unloaded chunk.
+                ContainerInUseBootstrapChecks.setField(lp, net.minecraft.world.entity.Entity.class,
+                    "removalReason", net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
+                checkAbsent(clientAd, 0, 0, 1, 64, 2, "bdi: removed player");
+                ContainerInUseBootstrapChecks.setField(lp, net.minecraft.world.entity.Entity.class,
+                    "removalReason", null);
+                checkAbsent(clientAd, 0, -1, 1, 64, 2, "bdi: mismatched dim -1");
+                checkAbsent(clientAd, 0, 999, 1, 64, 2, "bdi: unknown dim 999");
+                activeLvl[0] = otherLevel;
+                checkAbsent(clientAd, 0, 0, 1, 64, 2, "bdi: mismatched player.level()");
+                activeLvl[0] = clientLevel;
+                checkAbsent(clientAd, 0, 0, 1, -65, 2, "bdi: below minY");
+                checkAbsent(clientAd, 0, 0, 1, 320, 2, "bdi: above maxY");
+                checkAbsent(clientAd, 0, 0, 30_000_001, 64, 2, "bdi: OOB X");
+                checkAbsent(clientAd, 0, 0, 1, 64, -30_000_001, "bdi: OOB Z");
+                checkAbsent(clientAd, 0, 0, 32, 64, 0, "bdi: empty chunk");
+                checkAbsent(clientAd, 0, 0, 160, 64, 160, "bdi: unloaded chunk");
+
+                // Survival: normal stone (LOCAL_PLAYER_ID and explicit 42), negative coords, air, bedrock, 0-hardness torch.
+                float expStoneBare = 1.0f / 1.5f / 100.0f;
+                int bits0 = checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: surv stone local");
+                checkNear(expStoneBare, Float.intBitsToFloat(bits0), "bdi: surv stone local prog");
+                int bits42 = checkPresent(clientAd, 42, 0, stonePos, stone, false, false, "bdi: surv stone 42");
+                checkNear(expStoneBare, Float.intBitsToFloat(bits42), "bdi: surv stone 42 prog");
+                int bitsNeg = checkPresent(clientAd, 0, 0, negPos, stone, false, false, "bdi: surv neg coords");
+                checkNear(expStoneBare, Float.intBitsToFloat(bitsNeg), "bdi: surv neg prog");
+                int bitsBedrock = checkPresent(clientAd, 0, 0, bedrockPos, bedrock, false, true, "bdi: surv bedrock");
+                checkEq(0, bitsBedrock, "bdi: bedrock +0.0 bits");
+                int bitsTorch = checkPresent(clientAd, 0, 0, torchPos, torch, false, false, "bdi: surv torch");
+                checkEq(0x7F80_0000, bitsTorch, "bdi: torch +Inf bits");
+                int bitsAir = checkPresent(clientAd, 0, 0, airPos, air, false, false, "bdi: surv air");
+                checkEq(0x7F80_0000, bitsAir, "bdi: air +Inf bits");
+
+                // Survival: airborne (/ 5) and submerged (* SUBMERGED_MINING_SPEED = 0.2).
+                ContainerInUseBootstrapChecks.setField(lp, net.minecraft.world.entity.Entity.class, "onGround", false);
+                int bitsAirborne = checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: airborne");
+                checkNear(expStoneBare / 5.0f, Float.intBitsToFloat(bitsAirborne), "bdi: airborne prog");
+                ContainerInUseBootstrapChecks.setField(lp, net.minecraft.world.entity.Entity.class, "onGround", true);
+                lpFi.eyeInWater = true;
+                float subMult = (float) lp.getAttributeValue(
+                    net.minecraft.world.entity.ai.attributes.Attributes.SUBMERGED_MINING_SPEED);
+                int bitsWater = checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: underwater");
+                checkNear(expStoneBare * subMult, Float.intBitsToFloat(bitsWater), "bdi: underwater prog");
+                lpFi.eyeInWater = false;
+
+                // Survival: custom DataComponents.TOOL patch (fast + correct, and zero-speed).
+                net.minecraft.world.item.ItemStack fastStick =
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK);
+                fastStick.set(net.minecraft.core.component.DataComponents.TOOL,
+                    new net.minecraft.world.item.component.Tool(
+                        List.of(net.minecraft.world.item.component.Tool.Rule.minesAndDrops(
+                            net.minecraft.core.HolderSet.direct(BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.STONE)),
+                            9.0f)),
+                        1.0f, 1, true));
+                lp.getInventory().setSelectedItem(fastStick);
+                int bitsTool = checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: custom TOOL");
+                checkNear(9.0f / 1.5f / 30.0f, Float.intBitsToFloat(bitsTool), "bdi: custom TOOL prog");
+
+                net.minecraft.world.item.ItemStack zeroStick =
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK);
+                zeroStick.set(net.minecraft.core.component.DataComponents.TOOL,
+                    new net.minecraft.world.item.component.Tool(List.of(), 0.0f, 1, true));
+                lp.getInventory().setSelectedItem(zeroStick);
+                checkEq(0, checkPresent(clientAd, 0, 0, stonePos, stone, false, true, "bdi: zero TOOL"),
+                    "bdi: zero TOOL +0.0 bits");
+                lp.getInventory().setSelectedItem(net.minecraft.world.item.ItemStack.EMPTY);
+
+                // Survival: zero BLOCK_BREAK_SPEED on stone (0.0) and 0-hardness torch (0/0 = NaN -> +0.0).
+                net.minecraft.world.entity.ai.attributes.AttributeInstance breakSpeedAttr =
+                    lp.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.BLOCK_BREAK_SPEED);
+                check(breakSpeedAttr != null, "bdi: BLOCK_BREAK_SPEED attr present");
+                breakSpeedAttr.setBaseValue(0.0);
+                checkEq(0, checkPresent(clientAd, 0, 0, stonePos, stone, false, true, "bdi: zero speed stone"),
+                    "bdi: zero speed stone +0.0 bits");
+                check(Float.isNaN(torch.getDestroyProgress(lp, clientLevel, torchPos)),
+                    "bdi: vanilla 0-hardness at 0 speed yields NaN");
+                checkEq(0, checkPresent(clientAd, 0, 0, torchPos, torch, false, true, "bdi: zero speed torch"),
+                    "bdi: zero speed torch NaN folded to +0.0 bits");
+                breakSpeedAttr.setBaseValue(1.0);
+
+                // Adventure: empty hand denied; CAN_BREAK(stone) allows stone and denies dirt; mayBuild allows.
+                activeMode[0] = net.minecraft.world.level.GameType.ADVENTURE;
+                lp.getAbilities().mayBuild = false;
+                checkNear(expStoneBare, Float.intBitsToFloat(
+                    checkPresent(clientAd, 0, 0, stonePos, stone, true, false, "bdi: adv empty stone")),
+                    "bdi: adv empty stone prog");
+
+                net.minecraft.world.item.ItemStack canBreakStone =
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK);
+                canBreakStone.set(net.minecraft.core.component.DataComponents.CAN_BREAK,
+                    new net.minecraft.world.item.AdventureModePredicate(List.of(
+                        net.minecraft.advancements.predicates.BlockPredicate.Builder.block()
+                            .of(BuiltInRegistries.BLOCK, Blocks.STONE).build())));
+                lp.getInventory().setSelectedItem(canBreakStone);
+                checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: adv CAN_BREAK stone allowed");
+                checkPresent(clientAd, 0, 0, dirtPos, dirt, true, false, "bdi: adv CAN_BREAK dirt denied");
+                // Unloaded chunk with CAN_BREAK held still returns absent without loading chunks.
+                checkAbsent(clientAd, 0, 0, 160, 64, 160, "bdi: adv CAN_BREAK unloaded");
+
+                // Spectator: always restricted, even with matching CAN_BREAK.
+                activeMode[0] = net.minecraft.world.level.GameType.SPECTATOR;
+                checkPresent(clientAd, 0, 0, stonePos, stone, true, false, "bdi: spectator restricted");
+
+                // Adventure with mayBuild = true and Creative with empty hand: unrestricted.
+                lp.getInventory().setSelectedItem(net.minecraft.world.item.ItemStack.EMPTY);
+                lp.getAbilities().mayBuild = true;
+                activeMode[0] = net.minecraft.world.level.GameType.ADVENTURE;
+                checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: adv mayBuild allowed");
+                activeMode[0] = net.minecraft.world.level.GameType.CREATIVE;
+                checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: creative allowed");
+
+                // Integrated / dedicated server thread: resolves ServerPlayer 42 & 99, never wildcards 0,
+                // handles null gameMode, removed player, mismatched level, and stopping/stopped server.
+                StubLevel serverLevel = ContainerInUseBootstrapChecks.alloc(unsafe, StubLevel.class);
+                serverLevel.cache = cache;
+                serverLevel.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+
+                net.minecraft.server.level.ServerPlayer sp42 =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.level.ServerPlayer.class);
+                initPlayer(sp42, 42, serverLevel);
+                net.minecraft.server.level.ServerPlayerGameMode gm42 =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.level.ServerPlayerGameMode.class);
+                ContainerInUseBootstrapChecks.setField(gm42, net.minecraft.server.level.ServerPlayerGameMode.class,
+                    "gameModeForPlayer", net.minecraft.world.level.GameType.ADVENTURE);
+                sp42.getAbilities().mayBuild = false;
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.server.level.ServerPlayer.class,
+                    "gameMode", gm42);
+
+                net.minecraft.server.level.ServerPlayer sp99 =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.level.ServerPlayer.class);
+                initPlayer(sp99, 99, serverLevel);
+                net.minecraft.server.level.ServerPlayerGameMode gm99 =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.level.ServerPlayerGameMode.class);
+                ContainerInUseBootstrapChecks.setField(gm99, net.minecraft.server.level.ServerPlayerGameMode.class,
+                    "gameModeForPlayer", net.minecraft.world.level.GameType.SURVIVAL);
+                ContainerInUseBootstrapChecks.setField(sp99, net.minecraft.server.level.ServerPlayer.class,
+                    "gameMode", gm99);
+
+                net.minecraft.server.dedicated.DedicatedPlayerList plist =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.dedicated.DedicatedPlayerList.class);
+                ContainerInUseBootstrapChecks.setField(plist, net.minecraft.server.players.PlayerList.class,
+                    "players", List.of(sp42, sp99));
+
+                net.minecraft.server.dedicated.DedicatedServer srv =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "playerList", plist);
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, serverLevel));
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", new Thread("marrow-bdi-other-server"));
+                ContainerInUseBootstrapChecks.setField(clientAd, Mc264Adapter.class, "server", srv);
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "server", srv);
+
+                // Integrated server on client thread: reads LocalPlayer (Creative, unrestricted), hides sp99.
+                checkPresent(clientAd, 0, 0, stonePos, stone, false, false, "bdi: integ client reads lp");
+                checkAbsent(clientAd, 99, 0, 1, 64, 2, "bdi: integ client hides sp99");
+                checkAbsent(dedAd, 42, 0, 1, 64, 2, "bdi: ded off server thread");
+
+                // Switch to server thread.
+                onClient[0] = false;
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", Thread.currentThread());
+                checkPresent(dedAd, 42, 0, stonePos, stone, true, false, "bdi: srv sp42 adv restricted");
+                checkPresent(dedAd, 99, 0, stonePos, stone, false, false, "bdi: srv sp99 surv allowed");
+                checkAbsent(dedAd, 0, 0, 1, 64, 2, "bdi: srv 0 no wildcard");
+                checkAbsent(dedAd, 777, 0, 1, 64, 2, "bdi: srv missing 777");
+
+                // Null ServerPlayerGameMode / null gameModeForPlayer / mismatched level / removed.
+                ContainerInUseBootstrapChecks.setField(gm99, net.minecraft.server.level.ServerPlayerGameMode.class,
+                    "gameModeForPlayer", null);
+                checkAbsent(dedAd, 99, 0, 1, 64, 2, "bdi: srv null gameModeForPlayer");
+                ContainerInUseBootstrapChecks.setField(sp99, net.minecraft.server.level.ServerPlayer.class,
+                    "gameMode", null);
+                checkAbsent(dedAd, 99, 0, 1, 64, 2, "bdi: srv null gameMode");
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.world.entity.Entity.class,
+                    "level", otherLevel);
+                checkAbsent(dedAd, 42, 0, 1, 64, 2, "bdi: srv mismatched level");
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.world.entity.Entity.class,
+                    "level", serverLevel);
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.world.entity.Entity.class,
+                    "removalReason", net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
+                checkAbsent(dedAd, 42, 0, 1, 64, 2, "bdi: srv removed player");
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.world.entity.Entity.class,
+                    "removalReason", null);
+
+                // Stopping and stopped server -> absent.
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopping", true);
+                checkAbsent(dedAd, 42, 0, 1, 64, 2, "bdi: srv stopping");
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopping", false);
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopped", true);
+                checkAbsent(dedAd, 42, 0, 1, 64, 2, "bdi: srv stopped");
+            } finally {
+                Mc264BlockOps.setClientLookup(null);
+                clientRt.shutdown();
+                dedRt.shutdown();
+                try {
+                    java.nio.file.Files.deleteIfExists(tmpClient);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+                try {
+                    java.nio.file.Files.deleteIfExists(tmpDed);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+            }
+        }
     }
 
     private static byte[] cooldownReq(int mcId, int pad, long itemHash) {
