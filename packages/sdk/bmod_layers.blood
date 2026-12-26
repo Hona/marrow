@@ -5561,6 +5561,16 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_PLAYER_ARM_DRAW, req)
     }
+    fn held_item_tint_set(entity: ai.EntityId, hand: u8, rgba: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_held_item_tint_req(mut req, entity, hand, rgba) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_HELD_ITEM_TINT_SET, req)
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]

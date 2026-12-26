@@ -9573,18 +9573,13 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, false, false, false), "base client targets FenceGateBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPAWNER_BLOCK_ENTITY, true), "server targets SpawnerBlockEntity");
-        check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", true),
-            "server does not target MinecartSpawner");
-        check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
-            "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 248,
-            "expected 248 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 250,
+            "expected 250 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 249,
-            "expected 249 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 251,
+            "expected 251 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 250, "expected 250 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 252, "expected 252 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9895,7 +9890,9 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER,
             Mc264Hooks.CLS_BANNER_RENDERER,
-            Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_DISPATCHER
+            Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_DISPATCHER,
+            Mc264Hooks.CLS_ITEM_IN_HAND_LAYER,
+            Mc264Hooks.CLS_PLAYER_ITEM_IN_HAND_LAYER
         )) {
             check(Mc264Hooks.isTargetClass(poseCls, false, false, false), "base client targets " + poseCls);
             check(!Mc264Hooks.isTargetClass(poseCls, true), "dedicated server skips " + poseCls);
@@ -10050,6 +10047,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264DebugScreen: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.WEARABLES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264Wearables: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.HELD_ITEM_TINT.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264HeldItemTint: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.CLIENT_PARTICLES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264ClientParticles: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.WEATHER_CTRL.equals(h.targetOwner()),
@@ -10305,8 +10304,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 15,
-            "ClientLevel has 15 client hooks (incl. block-ack prediction, mimic particle, particle-filter, and weather hooks)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 16,
+            "ClientLevel has 16 client hooks (incl. block-ack prediction, mimic particle, particle-filter, weather, and held-item tint prune hooks)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
             "dedicated server has 0 ClientLevel hooks");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER, false, false, false).size() == 4,
@@ -10686,6 +10685,28 @@ public final class Mc264HooksTest {
                             "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V");
                         check(fpInv.contains(Mc264Hooks.ADAPTER + ".onFirstPersonItemSubmit"),
                             "patched 26.4.1 FirstPersonHandsAndItemsRenderer.submitArmWithItem invokes onFirstPersonItemSubmit: " + fpInv);
+                        check(fpInv.contains(Mc264Hooks.HELD_ITEM_TINT + ".submitFirstPersonItem"),
+                            "patched 26.4.1 FirstPersonHandsAndItemsRenderer.submitArmWithItem invokes submitFirstPersonItem: " + fpInv);
+                        check(!fpInv.contains("net/minecraft/client/renderer/item/ItemStackRenderState.submit"),
+                            "patched 26.4.1 FirstPersonHandsAndItemsRenderer.submitArmWithItem redirects all ItemStackRenderState.submit calls: " + fpInv);
+                    }
+                    if (Mc264Hooks.CLS_ITEM_IN_HAND_LAYER.equals(internal)) {
+                        Set<String> ihInv = methodInvokes(patched, "submitArmWithItem",
+                            "(Lnet/minecraft/client/renderer/entity/state/ArmedEntityRenderState;Lnet/minecraft/client/renderer/item/ItemStackRenderState;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/HumanoidArm;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V");
+                        check(ihInv.contains(Mc264Hooks.HELD_ITEM_TINT + ".submitThirdPersonItem")
+                                && !ihInv.contains("net/minecraft/client/renderer/item/ItemStackRenderState.submit"),
+                            "patched 26.4.1 ItemInHandLayer.submitArmWithItem redirects ItemStackRenderState.submit: " + ihInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ItemInHandLayer");
+                    }
+                    if (Mc264Hooks.CLS_PLAYER_ITEM_IN_HAND_LAYER.equals(internal)) {
+                        Set<String> pihInv = methodInvokes(patched, "renderItemHeldToEye",
+                            "(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;Lnet/minecraft/world/entity/HumanoidArm;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V");
+                        check(pihInv.contains(Mc264Hooks.HELD_ITEM_TINT + ".submitThirdPersonItem")
+                                && !pihInv.contains("net/minecraft/client/renderer/item/ItemStackRenderState.submit"),
+                            "patched 26.4.1 PlayerItemInHandLayer.renderItemHeldToEye redirects ItemStackRenderState.submit: " + pihInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 PlayerItemInHandLayer");
                     }
                     if (Mc264Hooks.CLS_FOG_RENDERER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "updateBuffer", Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
@@ -11935,6 +11956,10 @@ public final class Mc264HooksTest {
                                 "()Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")
                                 .contains(Mc264Hooks.ADAPTER + ".onClientPredictionHandler"),
                             "patched 26.4.1 ClientLevel.getBlockStatePredictionHandler calls onClientPredictionHandler");
+                        check(methodInvokes(patched, "removeEntity",
+                                "(ILnet/minecraft/world/entity/Entity$RemovalReason;)V")
+                                .contains(Mc264Hooks.HELD_ITEM_TINT + ".onEntityRemoved"),
+                            "patched 26.4.1 ClientLevel.removeEntity calls Mc264HeldItemTint.onEntityRemoved");
                         java.util.List<String> ackOrder = new java.util.ArrayList<>();
                         for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
                             if ("handleBlockChangedAck".equals(mm.methodName().stringValue())

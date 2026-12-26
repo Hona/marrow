@@ -4969,6 +4969,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn held_item_tint_set(entity: ai.EntityId, hand: u8, rgba: u32) -> bool {
+        if !held_item_tint_args_ok(entity, hand) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_held_item_tint_set_locked(mut st, slot, entity, hand, rgba)
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false
@@ -9947,6 +9955,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 sim_remove_ride_links_for_locked(mut st, resolved)
                 sim_remove_entity_extras_locked(mut st, resolved)
                 let _ = st.ei.eye_heights.remove(resolved.bits)
+                let _ht: u32 = sim_held_item_tint_remove_entity_locked(mut st.wearables, resolved.bits)
             }
             ok
         })

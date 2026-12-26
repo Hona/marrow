@@ -877,6 +877,8 @@ test "issue_972_sim_host_entity_details_and_siblings_resolve_player_entity" {
         assert Gpu.entity_attachments_set(p2_back, [att])
         assert Gpu.entity_equip_override(p1_back, 4u8, EQUIP_OVERRIDE_HIDE, 0u64, 0u32)
         assert Gpu.entity_equip_override(p1_live, 4u8, EQUIP_OVERRIDE_CLEAR, 0u64, 0u32)
+        assert Gpu.held_item_tint_set(p1_back, HAND_OFF, 0x00FF_00FFu32)
+        assert Gpu.held_item_tint_set(p1_live, HAND_OFF, HELD_ITEM_TINT_CLEAR)
         assert Gpu.entity_attachments_clear(p_null)
         assert Gpu.entity_attachments_clear(p1_live)
 
@@ -959,6 +961,7 @@ test "issue_972_sim_host_entity_details_and_siblings_resolve_player_entity" {
         assert st.wearables.equip_writes.len() == 1u64 && st.wearables.equip_writes[0u64].entity_bits == p1_back.bits
         assert st.wearables.attachments.len() == 1u64 && st.wearables.attachments.contains(p2_back.bits)
         assert st.wearables.equip_overrides.len() == 0u64
+        assert st.wearables.held_item_tints.len() == 0u64
         assert st.world_ops.entity_ctrl.target_ignores.len() == 0u64
         assert st.world_ops.entity_ctrl.air_supply.lookup(p1_back.bits) == .Some(200i32)
         assert st.world_ops.entity_ctrl.break_speeds.len() == 0u64

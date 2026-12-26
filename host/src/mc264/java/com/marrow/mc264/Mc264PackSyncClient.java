@@ -2291,6 +2291,7 @@ public final class Mc264PackSyncClient {
 
     private void resetGpuUserResources() {
         Mc264WeatherControl.clearWeatherLean();
+        Mc264HeldItemTint.reset();
         Mc264MimicModels.reset();
         RenderpearlWorldBridge wb = adapter.worldBridge();
         if (wb != null) {
