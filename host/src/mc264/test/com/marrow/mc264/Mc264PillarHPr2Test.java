@@ -37,6 +37,7 @@ public final class Mc264PillarHPr2Test {
         "com/mojang/logging/LogUtils.class",
         "org/apache/logging/log4j/LogManager.class",
         "org/apache/commons/lang3/StringUtils.class",
+        "org/apache/commons/lang3/StringEscapeUtils.class",
         "com/mojang/authlib/GameProfile.class"
     };
     private static int checks;
@@ -78,6 +79,7 @@ public final class Mc264PillarHPr2Test {
             }
             testRegistryIdsIncludesAttribute();
             testCriterionTriggerCodec(reloadable);
+            testHeldItemTintQuadsAndDispatch();
             testHeldItemTintTranslucentSheets();
             System.out.println("[Mc264PillarHPr2Test] PASS (" + checks + " checks, including bootstrap)");
         } else {
@@ -257,7 +259,6 @@ public final class Mc264PillarHPr2Test {
 
             byte[] out = new byte[1];
             long e42 = (1L << 32) | 42L;
-            long e43 = (1L << 32) | 43L;
 
             // Validation: length, outCap, pad bytes, hand, null entity, gen=1 id=0, unknown gen, modSlot bounds.
             check(Mc264Wearables.handleSyncCall(null, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, new byte[19], 19, out, 1) == -1, "reject short req");
@@ -353,6 +354,38 @@ public final class Mc264PillarHPr2Test {
             wrapped.submitModelPart(emptyPart, ps, null, 15, 0, null, 0xFFFF_8080, 0);
             check(rec.modelColors.size() == 3 && rec.modelColors.get(2) == 0xFF00_8000, "submitModelPart multiplied");
 
+            // Custom geometry vertex consumer chaining + color multiplication.
+            wrapped.submitCustomGeometry(ps, null, (pose, vc) -> {
+                vc.addVertex(0f, 0f, 0f).setColor(255, 128, 255, 255);
+                vc.addVertex(1f, 0f, 0f).setColor(0xFFFF_40FF);
+                vc.addVertex(2f, 0f, 0f, 0xFFFF_20FF, 0f, 0f, 0, 0, 0f, 1f, 0f);
+            });
+            check(rec.vcColors.size() == 3
+                && rec.vcColors.get(0) == 0xFF00_8000
+                && rec.vcColors.get(1) == 0xFF00_4000
+                && rec.vcColors.get(2) == 0xFF00_2000, "custom geometry vertex colors multiplied across chained calls");
+        } finally {
+            Mc264Wearables.reset();
+        }
+    }
+
+    /**
+     * Exercises {@code BakedQuad}/{@code ItemQuads} remapping and 1P/3P dispatch. Gated on the
+     * full runtime classpath because {@code Direction}, {@code ItemDisplayContext}, and
+     * {@code HumanoidArm} initialize {@code StringRepresentable} -> {@code ExtraCodecs} ->
+     * {@code org.apache.commons.lang3.StringEscapeUtils}, which is absent from the compile-only CP.
+     */
+    private static void testHeldItemTintQuadsAndDispatch() {
+        Mc264Wearables.reset();
+        try {
+            byte[] out = new byte[1];
+            long e42 = (1L << 32) | 42L;
+            long e43 = (1L << 32) | 43L;
+            RecordingCollector rec = new RecordingCollector();
+            int greenArgb = 0xFF00_FF00;
+            net.minecraft.client.renderer.SubmitNodeCollector wrapped = Mc264HeldItemTint.wrapCollector(rec, greenArgb);
+            com.mojang.blaze3d.vertex.PoseStack ps = new com.mojang.blaze3d.vertex.PoseStack();
+
             // Regular item quads: untinted (-1), tinted (0), out-of-range (5).
             net.minecraft.client.resources.model.geometry.BakedQuad qUntinted = dummyQuad(-1, null);
             net.minecraft.client.resources.model.geometry.BakedQuad qTinted = dummyQuad(0, null);
@@ -376,17 +409,6 @@ public final class Mc264PillarHPr2Test {
             check(Mc264HeldItemTint.quadCacheSize() == 1, "quad cache size 1");
             Mc264HeldItemTint.clearQuadCache();
             check(Mc264HeldItemTint.quadCacheSize() == 0, "clearQuadCache empties cache");
-
-            // Custom geometry vertex consumer chaining + color multiplication.
-            wrapped.submitCustomGeometry(ps, null, (pose, vc) -> {
-                vc.addVertex(0f, 0f, 0f).setColor(255, 128, 255, 255);
-                vc.addVertex(1f, 0f, 0f).setColor(0xFFFF_40FF);
-                vc.addVertex(2f, 0f, 0f, 0xFFFF_20FF, 0f, 0f, 0, 0, 0f, 1f, 0f);
-            });
-            check(rec.vcColors.size() == 3
-                && rec.vcColors.get(0) == 0xFF00_8000
-                && rec.vcColors.get(1) == 0xFF00_4000
-                && rec.vcColors.get(2) == 0xFF00_2000, "custom geometry vertex colors multiplied across chained calls");
 
             // First-person and third-person (right-handed and left-handed) dispatch + zero leak + alpha=0 skip.
             check(Mc264Wearables.handleSyncCall(null, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, heldTintReq(0, e42, 1, 0x00FF_00FF), 20, out, 1) == 1 && out[0] == 1, "tint 42 offhand green");
