@@ -578,6 +578,19 @@ pub const STRIDE_VILLAGER_PROF_V2: u32 = 56u32
 /// Maximum `MVPR` records in one sub-table (`2048`).
 pub const VILLAGER_PROF_MAX_COUNT: u64 = 2048u64
 
+/// Little-endian 4-byte magic word (`"MVBL"`, `0x4C42564D`) for the `MEXT` vanilla block light sub-table.
+pub const VANILLA_BLOCK_LIGHT_MAGIC: u32 = 0x4C42_564Du32
+/// Binary format version of the `MVBL` sub-table (`1`).
+pub const VANILLA_BLOCK_LIGHT_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MVBL` record (`24` bytes).
+pub const STRIDE_VANILLA_BLOCK_LIGHT: u32 = 24u32
+/// Maximum `MVBL` records in one sub-table (`1024`).
+pub const VANILLA_BLOCK_LIGHT_MAX_COUNT: u64 = 1024u64
+/// Maximum valid emitted light level in an `MVBL` record (`15`).
+pub const VANILLA_BLOCK_LIGHT_MAX: u8 = 15u8
+/// Maximum UTF-8 byte length of a `"minecraft:<path>"` identifier in an `MVBL` record (`256`).
+pub const VANILLA_BLOCK_LIGHT_MAX_ID_BYTES: u64 = 256u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

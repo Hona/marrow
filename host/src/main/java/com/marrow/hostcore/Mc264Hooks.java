@@ -95,6 +95,7 @@ public final class Mc264Hooks {
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
     public static final String IFACE_PALETTED_CONTAINER_ACCESS = "com/marrow/bridge/MarrowPalettedContainerAccess";
+    public static final String IFACE_BLOCK_STATE_LIGHT_ACCESS = "com/marrow/bridge/MarrowBlockStateLightAccess";
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
     public static final String CREATIVE_VARIANTS = "com/marrow/mc264/Mc264CreativeVariants";
     public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
@@ -4537,6 +4538,11 @@ public final class Mc264Hooks {
                 patched = next;
             }
         }
+        if (CLS_BLOCK_STATE_BASE.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchBlockStateLightAccess(base, resolver);
+            return next != null ? next : patched;
+        }
         if (CLS_PLAYER.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchPlayerCritDamage(base, resolver);
@@ -5694,6 +5700,78 @@ public final class Mc264Hooks {
         });
     }
 
+    /**
+     * Strips {@code ACC_FINAL} from {@code BlockBehaviour$BlockStateBase.lightEmission} and
+     * implements {@code MarrowBlockStateLightAccess.marrow$setLightEmission(int)} so vanilla block
+     * light overrides mutate the backing field directly with zero reflection and zero per-call
+     * overhead on the lighting hot path.
+     */
+    static byte[] patchBlockStateLightAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, IFACE_BLOCK_STATE_LIGHT_ACCESS)) {
+            return null;
+        }
+        boolean foundField = false;
+        for (java.lang.classfile.FieldModel fm : model.fields()) {
+            if ("lightEmission".equals(fm.fieldName().stringValue())
+                && "I".equals(fm.fieldType().stringValue())
+                && (fm.flags().flagsMask() & java.lang.classfile.ClassFile.ACC_STATIC) == 0) {
+                foundField = true;
+                break;
+            }
+        }
+        if (!foundField) {
+            throw new IllegalArgumentException(
+                "Required instance field BlockStateBase.lightEmission:I missing for MarrowBlockStateLightAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = model.thisClass().asSymbol();
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(IFACE_BLOCK_STATE_LIGHT_ACCESS);
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                if (ce instanceof java.lang.classfile.FieldModel fm
+                    && "lightEmission".equals(fm.fieldName().stringValue())
+                    && "I".equals(fm.fieldType().stringValue())
+                    && (fm.flags().flagsMask() & java.lang.classfile.ClassFile.ACC_STATIC) == 0) {
+                    int flags = fm.flags().flagsMask() & ~java.lang.classfile.ClassFile.ACC_FINAL;
+                    cb.withField(fm.fieldName(), fm.fieldType(), fb -> {
+                        for (java.lang.classfile.FieldElement fe : fm) {
+                            if (fe instanceof java.lang.classfile.AccessFlags) {
+                                continue;
+                            }
+                            fb.with(fe);
+                        }
+                        fb.withFlags(flags);
+                    });
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$setLightEmission",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V"),
+                    pubSynth,
+                    c -> c.aload(0).iload(1)
+                        .putfield(cdSelf, "lightEmission", java.lang.constant.ConstantDescs.CD_int)
+                        .return_());
+            }
+        });
+    }
     static byte[] patchOptionsAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
         ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
         java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(

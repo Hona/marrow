@@ -1,0 +1,369 @@
+namespace content
+
+// Optional `MEXT` v1 sub-table `MVBL` v1: declarative vanilla block light-emission overrides.
+//
+// Sub-table header (16 B, LE):
+//   0..4   magic    u32  "MVBL" (0x4C42564D)
+//   4..8   count    u32  0..=1024 (VANILLA_BLOCK_LIGHT_MAX_COUNT)
+//   8..12  stride   u32  24 (STRIDE_VANILLA_BLOCK_LIGHT)
+//   12..16 version  u32  1 (VANILLA_BLOCK_LIGHT_VERSION)
+//
+// Record layout (24 B, LE, sorted strictly ascending by unsigned `block_hash`):
+//   0..8   block_hash  u64  xxh64("minecraft:<path>", 0), non-zero, must match decoded string
+//   8..12  name_off    u32  byte offset of UTF-8 "minecraft:<path>" inside the MCNT string pool
+//   12..16 name_len    u32  byte length of UTF-8 "minecraft:<path>" (11..=256)
+//   16     light       u8   emitted block light level (0..=15)
+//   17     flags       u8   reserved (must be 0)
+//   18..20 reserved0   u16  reserved (must be 0)
+//   20..24 reserved1   u32  reserved (must be 0)
+
+/// Minimum byte length of a valid `"minecraft:<path>"` identifier (`"minecraft:"` is 10 bytes plus 1 path byte).
+priv const VANILLA_BLOCK_LIGHT_MIN_ID_BYTES: u64 = 11u64
+
+/// Declarative light-emission override for a vanilla `minecraft:<path>` block stored in `MEXT`/`MVBL` v1 (`24` bytes).
+@derive(Copy, Eq)
+pub struct VanillaBlockLightDef {
+    /// `xxh64("minecraft:<path>", 0)` lookup key.
+    pub block_hash: u64
+    /// Byte offset of UTF-8 `"minecraft:<path>"` inside the `MCNT` string pool.
+    pub name_off: u32
+    /// Byte length of UTF-8 `"minecraft:<path>"` inside the `MCNT` string pool.
+    pub name_len: u32
+    /// Target block light emission level (`0..=15`).
+    pub light: u8
+}
+
+@derive(Copy)
+priv struct VanillaBlockLightEntry {
+    pub seq: u64
+    pub def: VanillaBlockLightDef
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_minecraft_prefix(raw: [u8]) -> bool {
+    raw.len() >= VANILLA_BLOCK_LIGHT_MIN_ID_BYTES
+        && raw[0u64] == 'm'
+        && raw[1u64] == 'i'
+        && raw[2u64] == 'n'
+        && raw[3u64] == 'e'
+        && raw[4u64] == 'c'
+        && raw[5u64] == 'r'
+        && raw[6u64] == 'a'
+        && raw[7u64] == 'f'
+        && raw[8u64] == 't'
+        && raw[9u64] == ':'
+}
+
+/// Returns `true` when `raw` is a valid lowercase `"minecraft:<path>"` block identifier of at most `256` bytes.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_vanilla_block_id(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n < VANILLA_BLOCK_LIGHT_MIN_ID_BYTES || n > VANILLA_BLOCK_LIGHT_MAX_ID_BYTES {
+        return false
+    }
+    if !has_minecraft_prefix(raw) {
+        return false
+    }
+    let i: u64 = 10u64
+    while i < n {
+        let c: u8 = raw[i]
+        if !is_mc_ns_byte(c) && c != '/' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_vanilla_block_id_str(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < VANILLA_BLOCK_LIGHT_MIN_ID_BYTES || n > VANILLA_BLOCK_LIGHT_MAX_ID_BYTES {
+        return false
+    }
+    if !s.starts_with("minecraft:") {
+        return false
+    }
+    let i: u64 = 10u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if !is_mc_ns_byte(c) && c != '/' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn upsert_vanilla_block_light(
+    mut b: ContentPackBuilder,
+    block_id: str,
+    light: u8,
+    keep_higher: bool,
+) -> bool {
+    if light > VANILLA_BLOCK_LIGHT_MAX || !is_valid_vanilla_block_id_str(block_id) {
+        return false
+    }
+    let h: u64 = id_hash_full(block_id)
+    if h == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.vanilla_block_lights.len() {
+        if b.vanilla_block_lights[i].def.block_hash == h {
+            if !keep_higher || light > b.vanilla_block_lights[i].def.light {
+                b.vanilla_block_lights[i].def.light = light
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if b.vanilla_block_lights.len() >= VANILLA_BLOCK_LIGHT_MAX_COUNT {
+        return false
+    }
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, block_id)
+    b.vanilla_block_lights.push(VanillaBlockLightEntry {
+        seq: b.vanilla_block_lights.len()
+        def: VanillaBlockLightDef {
+            block_hash: h
+            name_off: sid
+            name_len: 0u32
+            light: light
+        }
+    })
+    true
+}
+
+/// Sets the emitted light level (`0..=15`) for all states of a vanilla `minecraft:<path>` block.
+///
+/// Stored in the optional `MEXT`/`MVBL` v1 sub-table (at most `VANILLA_BLOCK_LIGHT_MAX_COUNT` = `1024`
+/// distinct blocks per pack). Returns `false` and leaves the builder unchanged when `light > 15`,
+/// `block_id` is not a valid lowercase `"minecraft:<path>"` identifier (up to `256` bytes), or the
+/// `1024`-block cap is already full. Calling this again for the same block in one builder replaces
+/// the earlier value without consuming another slot; when merging multiple packs, the higher light
+/// value wins.
+pub fn ContentPackBuilder.set_vanilla_block_light(
+    mut b: ContentPackBuilder,
+    block_id: str,
+    light: u8,
+) -> bool {
+    upsert_vanilla_block_light(mut b, block_id, light, false)
+}
+
+priv fn append_mvbl_subtable(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    pool_view: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.vanilla_block_lights.len()
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    if n > VANILLA_BLOCK_LIGHT_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: VanillaBlockLightDef = b.vanilla_block_lights[i].def
+        if d.block_hash == 0u64 || d.light > VANILLA_BLOCK_LIGHT_MAX {
+            return .Err(.MalformedPacket)
+        }
+        let sp: StrSpan = resolve_span(spans, d.name_off)
+        let so: u64 = sp.off.to_u64()
+        let sl: u64 = sp.len.to_u64()
+        if so > pool_view.len() || sl > pool_view.len() - so {
+            return .Err(.PoolOutOfBounds)
+        }
+        let id_bytes: [u8] = pool_view[so..so + sl]
+        if !is_valid_vanilla_block_id(id_bytes) || std.hash.xxh64(id_bytes, 0u64) != d.block_hash {
+            return .Err(.MalformedPacket)
+        }
+        b.vanilla_block_lights[i].def.name_off = sp.off
+        b.vanilla_block_lights[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.vanilla_block_lights.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: VanillaBlockLightEntry, c: VanillaBlockLightEntry| -> Ordering {
+            if a.def.block_hash < c.def.block_hash { .Less }
+            else if a.def.block_hash > c.def.block_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<VanillaBlockLightDef> = Vec.with_capacity<VanillaBlockLightDef>(n)
+    i = 0u64
+    while i < n {
+        let d: VanillaBlockLightDef = b.vanilla_block_lights[i].def
+        if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].block_hash != d.block_hash {
+            uniq.push(d)
+        } else {
+            let last: u64 = uniq.len() - 1u64
+            if d.light > uniq[last].light {
+                uniq[last].light = d.light
+            }
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    out.push_u32_le(VANILLA_BLOCK_LIGHT_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_VANILLA_BLOCK_LIGHT)
+    out.push_u32_le(VANILLA_BLOCK_LIGHT_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: VanillaBlockLightDef = uniq[i]
+        push_rec_head(mut out, d.block_hash, d.name_off, d.name_len)
+        out.push_byte(d.light)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(.Some(MextDirRec {
+        tag_magic: VANILLA_BLOCK_LIGHT_MAGIC
+        off: start.to_u32()
+        len: len.to_u32()
+        version: VANILLA_BLOCK_LIGHT_VERSION.to_u16()
+        flags: 0u16
+    }))
+}
+
+priv fn validate_mext_vanilla_light_body(
+    raw: [u8],
+    po: u64,
+    pl: u64,
+    spans: MextSpans,
+) -> Result<(), ContentError> {
+    if !spans.has_mvbl {
+        return .Ok(())
+    }
+    let prev_h: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spans.mvbl.count {
+        let rec: u64 = spans.mvbl.off + i * spans.mvbl.stride
+        let h: u64 = wire.get_u64_le(raw, rec)
+        if h == 0u64 || (i > 0u64 && h <= prev_h) {
+            return .Err(.TableOutOfBounds)
+        }
+        let noff: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let nlen: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if nlen < VANILLA_BLOCK_LIGHT_MIN_ID_BYTES || nlen > VANILLA_BLOCK_LIGHT_MAX_ID_BYTES {
+            return .Err(.MalformedPacket)
+        }
+        if check_pool_span(raw, po, pl, noff, nlen) is .Err(e) {
+            return .Err(e)
+        }
+        let id_bytes: [u8] = raw[po + noff..po + noff + nlen]
+        if !is_valid_vanilla_block_id(id_bytes) || std.hash.xxh64(id_bytes, 0u64) != h {
+            return .Err(.MalformedPacket)
+        }
+        let light: u8 = raw[rec + 16u64]
+        let flags: u8 = raw[rec + 17u64]
+        let rsv0: u16 = wire.get_u16_le(raw, rec + 18u64)
+        let rsv1: u32 = wire.get_u32_le(raw, rec + 20u64)
+        if light > VANILLA_BLOCK_LIGHT_MAX || flags != 0u8 || rsv0 != 0u16 || rsv1 != 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        prev_h = h
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn merge_mext_vanilla_light_table(
+    slot_idx: u32,
+    raw: [u8],
+    view: ContentPackView,
+    mut counted_texts: u64,
+    mut text_bytes: u64,
+    mut b: ContentPackBuilder,
+) -> Result<(), ContentMergeError> {
+    let n: u32 = view.vanilla_block_light_count()
+    let i: u32 = 0u32
+    while i < n {
+        if view.vanilla_block_light_at(raw, i) is .Some(d) {
+            let id_bytes: [u8] = view.read_str(raw, d.name_off, d.name_len)
+            let id_s: str = try { std.text.from_utf8_slice(id_bytes)? } catch { std.Malformed { .. } => "" }
+            if !is_valid_vanilla_block_id_str(id_s) || d.light > VANILLA_BLOCK_LIGHT_MAX {
+                return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket })
+            }
+            if !upsert_vanilla_block_light(mut b, id_s, d.light, true) {
+                return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds })
+            }
+            while counted_texts < b.pool_strs.len() {
+                text_bytes += b.pool_strs[counted_texts].len()
+                counted_texts += 1u64
+            }
+            if text_bytes > view.str_pool_len.to_u64() {
+                return .Err(.InvalidInput { slot_idx: slot_idx, error: .PoolOutOfBounds })
+            }
+        }
+        i += 1u32
+    }
+    .Ok(())
+}
+
+/// Returns the number of vanilla block light overrides in this view's `MEXT`/`MVBL` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.vanilla_block_light_count(v: ContentPackView) -> u32 {
+    v.vanilla_block_lights.count.to_u32()
+}
+
+/// Returns the `VanillaBlockLightDef` at sorted index `idx` from this view's `MEXT`/`MVBL` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.vanilla_block_light_at(
+    v: ContentPackView,
+    raw: [u8],
+    idx: u32,
+) -> Option<VanillaBlockLightDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.vanilla_block_lights.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.vanilla_block_lights.off + i * v.vanilla_block_lights.stride
+    .Some(VanillaBlockLightDef {
+        block_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        light: raw[at + 16u64]
+    })
+}
+
+/// Looks up the overridden light level (`0..=15`) for `block_hash` in `MEXT`/`MVBL` via binary search.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.vanilla_block_light_for(
+    v: ContentPackView,
+    raw: [u8],
+    block_hash: u64,
+) -> Option<u8> {
+    if v.vanilla_block_lights.count == 0u64 || raw.len() < v.total_bytes || block_hash == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = v.vanilla_block_lights.count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let at: u64 = v.vanilla_block_lights.off + mid * v.vanilla_block_lights.stride
+        let h: u64 = wire.get_u64_le(raw, at)
+        if h == block_hash {
+            return .Some(raw[at + 16u64])
+        }
+        if h < block_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}

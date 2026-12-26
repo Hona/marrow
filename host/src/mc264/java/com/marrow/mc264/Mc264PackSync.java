@@ -13,6 +13,7 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.McntExtDir;
 import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.VersionPolicy;
 import java.io.IOException;
@@ -1714,7 +1715,8 @@ public final class Mc264PackSync {
             return McntDefs.parseEffects(raw, 0).length > 0
                 || McntDefs.parseParticles(raw, 0).length > 0
                 || McntDefs.parseCustomStats(raw).length > 0
-                || McntDefs.parseKeybinds(raw, 0).length > 0;
+                || McntDefs.parseKeybinds(raw, 0).length > 0
+                || McntExtDir.parse(raw).vanillaBlockLights().length > 0;
         } catch (RuntimeException e) {
             return true; // Fail closed if MCNT cannot be parsed cleanly.
         }

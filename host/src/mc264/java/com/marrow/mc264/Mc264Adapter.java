@@ -1346,6 +1346,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         entityInspect.reset();
         attributes.reset();
         Mc264BlockExtras.reset();
+        Mc264VanillaBlockLight.reset();
         pendingItemActivation.set(null);
         runtime.setServerCommandListener(null);
         Mc264BlockOps.setClientLookup(null);
@@ -7605,6 +7606,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             registered++;
         }
         Mc264Boats.applySpawnPlacements(runtime.spawnPlacementDefs(), runtime.diagnostics());
+        Mc264VanillaBlockLight.apply(runtime.vanillaBlockLightDefs(), runtime.diagnostics());
+        invalidateBlockExtraPublish();
         Mc264BlockPolish.loadRegistryAliases(runtime.getVirtualPack(), runtime.diagnostics());
         HashMap<Integer, Item> itemsByDefId = new HashMap<>(Math.max(16, items.length * 2));
         ArrayList<RegisteredModItem> registeredModItems = new ArrayList<>(items.length);
@@ -10288,6 +10291,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearWorldFramePose();
         if (ad.packSyncClient != null) {
             ad.packSyncClient.onClientDisconnect(mc);
+        } else if (Mc264VanillaBlockLight.isSuppressedForRemoteVanilla()) {
+            Mc264VanillaBlockLight.clearRemoteVanillaSuppression(
+                ad.runtime.vanillaBlockLightDefs(), ad.runtime.diagnostics());
+            ad.invalidateBlockExtraPublish();
         }
         if (ad.runtime.isInitialized()) {
             boolean keepRemote = ad.packSyncClient != null && ad.packSyncClient.isRemotePackActive();
@@ -10387,6 +10394,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ClientVoices.reset();
         ad.clientHadSession = false;
         Mc264CreativeVariants.reset();
+        Mc264VanillaBlockLight.reset();
         ad.resetVcatPublishState();
         ad.stopActiveSoundVoices();
         ad.closeWorldItemText();
@@ -12731,6 +12739,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.playerTab.markListDirty();
             }
             if (!mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null
+                && (ad.packSyncClient == null || !ad.packSyncClient.isRemotePackActive())) {
+                if (Mc264VanillaBlockLight.suppressForRemoteVanilla()) {
+                    ad.invalidateBlockExtraPublish();
+                }
+            }
+            if (!mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null
                 && ad.runtime.isInitialized()) {
                 ad.publishStaticRegistryIdsIfNeeded();
                 Level dynLvl = asLevel(newLevel);
@@ -13671,6 +13685,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile boolean publishedBlockFactsFluidTags;
     private volatile long publishedBlockFactsEpoch = -1L;
     private volatile long publishedBlockExtraEpoch = -1L;
+
+    /** Forces the next {@link #publishBlockFactsIfNeeded()} to rebuild per-state block-extra metadata. */
+    void invalidateBlockExtraPublish() {
+        publishedBlockExtraEpoch = -1L;
+    }
     private volatile int publishedBlockExtraStates = -1;
     private volatile boolean publishedBlockExtraComponentsBound;
     private final java.util.Set<Block> attackInteractBlocks = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
@@ -14599,6 +14618,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.resetRecipesPublishState();
             if (ad.runtime.isDedicatedServer()) {
                 ad.resetVcatPublishState();
+                Mc264VanillaBlockLight.reset();
             }
             ad.lastServerResourceManager = null;
             ad.runtime.clearVanillaTagsMtag();

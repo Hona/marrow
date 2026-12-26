@@ -61,6 +61,7 @@ public final class McntExtensionsTest {
         testMvprV1AndV2HeroGift();
         testMitxKeepCraftRemainderComponentsFlag();
         testMblbFallingBlock();
+        testMvblVanillaBlockLight();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -1306,5 +1307,216 @@ public final class McntExtensionsTest {
         check(!withItemModel.containsKey("items/dust.json"), "falling skips items/*.json when models/item exists");
         check(BlockBaseAssets.synthesizeDefaultTags(List.of(def[0]), Set.of("ex:dust")).isEmpty(),
             "falling synthesizes no default minecraft:* tags");
+    }
+
+    private static byte[] buildMvblMcnt(
+        String[] ids,
+        int[] lights,
+        int dirVer,
+        int hdrVer,
+        int hdrStride,
+        boolean swapFirstTwo,
+        boolean corruptFirstHash,
+        int flags0,
+        int rsv0,
+        int rsv1
+    ) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = ids.length;
+        int[][] spans = new int[n][];
+        Integer[] order = new Integer[n];
+        long[] hashes = new long[n];
+        for (int i = 0; i < n; i++) {
+            spans[i] = addStr(pool, ids[i]);
+            hashes[i] = Xxh64.hash(ids[i]);
+            order[i] = Integer.valueOf(i);
+        }
+        Arrays.sort(order, (a, b) -> Long.compareUnsigned(hashes[a.intValue()], hashes[b.intValue()]));
+        if (swapFirstTwo && n >= 2) {
+            Integer tmp = order[0];
+            order[0] = order[1];
+            order[1] = tmp;
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mvblOff = align8(poolOff + poolBytes.length);
+        int mvblLen = 16 + n * McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT;
+        int mextOff = align8(mvblOff + mvblLen);
+        int total = mextOff + McntExtDir.MEXT_HEADER_BYTES + McntExtDir.MEXT_ENTRY_BYTES;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, 1 | McntExtDir.MCNT_FLAG_EXT_DIR);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+        bb.putInt(McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mextOff);
+
+        bb.putInt(mvblOff, McntExtDir.MVBL_MAGIC);
+        bb.putInt(mvblOff + 4, n);
+        bb.putInt(mvblOff + 8, hdrStride);
+        bb.putInt(mvblOff + 12, hdrVer);
+        for (int i = 0; i < n; i++) {
+            int src = order[i].intValue();
+            int at = mvblOff + 16 + i * McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT;
+            bb.putLong(at, (i == 0 && corruptFirstHash) ? (hashes[src] ^ 1L) : hashes[src]);
+            bb.putInt(at + 8, spans[src][0]);
+            bb.putInt(at + 12, spans[src][1]);
+            raw[at + 16] = (byte) lights[src];
+            raw[at + 17] = (byte) (i == 0 ? flags0 : 0);
+            bb.putShort(at + 18, (short) (i == 0 ? rsv0 : 0));
+            bb.putInt(at + 20, i == 0 ? rsv1 : 0);
+        }
+
+        bb.putInt(mextOff, McntExtDir.MEXT_MAGIC);
+        bb.putShort(mextOff + 4, (short) McntExtDir.MEXT_VERSION);
+        bb.putShort(mextOff + 6, (short) 1);
+        bb.putInt(mextOff + 8, 0);
+        bb.putInt(mextOff + 12, 0);
+        bb.putInt(mextOff + 16, McntExtDir.MVBL_MAGIC);
+        bb.putInt(mextOff + 20, mvblOff);
+        bb.putInt(mextOff + 24, mvblLen);
+        bb.putShort(mextOff + 28, (short) dirVer);
+        bb.putShort(mextOff + 30, (short) 0);
+        return raw;
+    }
+
+    private static void testMvblVanillaBlockLight() {
+        check(McntExtDir.isValidVanillaBlockId("minecraft:torchflower"), "MVBL valid torchflower");
+        check(McntExtDir.isValidVanillaBlockId("minecraft:a"), "MVBL valid min length");
+        check(McntExtDir.isValidVanillaBlockId("minecraft:" + "a".repeat(246)), "MVBL valid max length 256");
+        check(!McntExtDir.isValidVanillaBlockId("minecraft:" + "a".repeat(247)), "MVBL rejects 257 bytes");
+        check(!McntExtDir.isValidVanillaBlockId("minecraft:"), "MVBL rejects empty path");
+        check(!McntExtDir.isValidVanillaBlockId("ember:torchflower"), "MVBL rejects non-minecraft ns");
+        check(!McntExtDir.isValidVanillaBlockId("minecraft:Torch"), "MVBL rejects uppercase");
+        check(!McntExtDir.isValidVanillaBlockId("minecraft:a:b"), "MVBL rejects second colon");
+        check(!McntExtDir.isValidVanillaBlockId(null), "MVBL rejects null");
+
+        int st = McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT;
+        byte[] ok = buildMvblMcnt(
+            new String[] { "minecraft:torchflower", "minecraft:potted_torchflower", "minecraft:jack_o_lantern" },
+            new int[] { 10, 0, 15 },
+            1, 1, st, false, false, 0, 0, 0);
+        McntExtDir.Parsed parsed = McntExtDir.parse(ok);
+        check(parsed.vanillaBlockLights().length == 3, "MVBL parsed 3 records");
+        Map<String, Integer> got = new java.util.HashMap<>();
+        long prev = 0L;
+        for (int i = 0; i < parsed.vanillaBlockLights().length; i++) {
+            McntExtDir.VanillaBlockLightDef d = parsed.vanillaBlockLights()[i];
+            if (i > 0) {
+                check(Long.compareUnsigned(d.blockHash(), prev) > 0, "MVBL strictly ascending hash");
+            }
+            prev = d.blockHash();
+            got.put(d.blockId(), Integer.valueOf(d.light()));
+        }
+        check(Integer.valueOf(10).equals(got.get("minecraft:torchflower")), "MVBL torchflower=10");
+        check(Integer.valueOf(0).equals(got.get("minecraft:potted_torchflower")), "MVBL potted_torchflower=0");
+        check(Integer.valueOf(15).equals(got.get("minecraft:jack_o_lantern")), "MVBL jack_o_lantern=15");
+
+        // Fail-closed wire validation.
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 16 }, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects light 16");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 255 }, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects light 255");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "ember:torchflower" }, new int[] { 10 }, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects mod namespace");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:Torchflower" }, new int[] { 10 }, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects uppercase id");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:" }, new int[] { 10 }, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects empty path");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:" + "a".repeat(247) }, new int[] { 10 }, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects >256-byte id");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 2, 2, st, false, false, 0, 0, 0)),
+            "MVBL rejects dir version 2");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 2, st, false, false, 0, 0, 0)),
+            "MVBL rejects header version 2");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 1, 16, false, false, 0, 0, 0)),
+            "MVBL rejects bad stride");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower", "minecraft:stone" }, new int[] { 10, 5 },
+            1, 1, st, true, false, 0, 0, 0)),
+            "MVBL rejects unsorted");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower", "minecraft:torchflower" }, new int[] { 10, 12 },
+            1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects duplicate");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 1, st, false, true, 0, 0, 0)),
+            "MVBL rejects hash mismatch");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 1, st, false, false, 1, 0, 0)),
+            "MVBL rejects non-zero flags");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 1, st, false, false, 0, 1, 0)),
+            "MVBL rejects non-zero rsv0");
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 1, st, false, false, 0, 0, 1)),
+            "MVBL rejects non-zero rsv1");
+
+        // Zero block_hash rejected.
+        byte[] zeroHash = buildMvblMcnt(
+            new String[] { "minecraft:torchflower" }, new int[] { 10 }, 1, 1, st, false, false, 0, 0, 0);
+        int mextOff = Xxh64.le32(zeroHash, McntExtDir.MCNT_MEXT_DIR_EXT_OFF);
+        int mvblOff = Xxh64.le32(zeroHash, mextOff + 20);
+        ByteBuffer.wrap(zeroHash).order(ByteOrder.LITTLE_ENDIAN).putLong(mvblOff + 16, 0L);
+        checkThrows(() -> McntExtDir.parse(zeroHash), "MVBL rejects zero hash");
+
+        // Count > 1024 rejected.
+        int over = McntExtDir.VANILLA_BLOCK_LIGHT_MAX_COUNT + 1;
+        String[] overIds = new String[over];
+        int[] overLights = new int[over];
+        for (int i = 0; i < over; i++) {
+            overIds[i] = "minecraft:b_" + i;
+            overLights[i] = i & 15;
+        }
+        checkThrows(() -> McntExtDir.parse(buildMvblMcnt(
+            overIds, overLights, 1, 1, st, false, false, 0, 0, 0)),
+            "MVBL rejects count > 1024");
+
+        // HostCoreRuntime merges MVBL with higher-value-wins across zero-item MCNT blobs and clears cleanly.
+        try {
+            java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("marrow-mvbl-hcr-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                new FfmNativeBackend(), tmp, HostAbi.MC_26_4_1, true, false, false);
+            try {
+                byte[] p1 = buildMvblMcnt(
+                    new String[] { "minecraft:torchflower", "minecraft:potted_torchflower" },
+                    new int[] { 6, 12 }, 1, 1, st, false, false, 0, 0, 0);
+                byte[] p2 = buildMvblMcnt(
+                    new String[] { "minecraft:torchflower", "minecraft:potted_torchflower", "minecraft:glow_lichen" },
+                    new int[] { 10, 4, 9 }, 1, 1, st, false, false, 0, 0, 0);
+                rt.loadContentDefs(p1, 0, true);
+                rt.loadContentDefs(p2, 0, false);
+                McntExtDir.VanillaBlockLightDef[] merged = rt.vanillaBlockLightDefs();
+                check(merged.length == 3, "HCR MVBL merged count 3");
+                Map<String, Integer> mm = new java.util.HashMap<>();
+                for (McntExtDir.VanillaBlockLightDef d : merged) {
+                    mm.put(d.blockId(), Integer.valueOf(d.light()));
+                }
+                check(Integer.valueOf(10).equals(mm.get("minecraft:torchflower")), "HCR MVBL higher wins (6 vs 10)");
+                check(Integer.valueOf(12).equals(mm.get("minecraft:potted_torchflower")), "HCR MVBL higher wins (12 vs 4)");
+                check(Integer.valueOf(9).equals(mm.get("minecraft:glow_lichen")), "HCR MVBL keeps unique");
+                rt.clearContentDefs();
+                check(rt.vanillaBlockLightDefs().length == 0, "HCR clearContentDefs clears MVBL");
+            } finally {
+                rt.shutdown();
+                java.nio.file.Files.deleteIfExists(tmp);
+            }
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError(ioe);
+        }
     }
 }

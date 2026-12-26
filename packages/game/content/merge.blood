@@ -452,6 +452,10 @@ priv fn merge_blob(
         }
         sei += 1u32
     }
+    match merge_mext_vanilla_light_table(slot_idx, raw, view, mut counted_texts, mut text_bytes, mut b) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(error),
+    }
     merge_mext_combat_tables(raw, view, mut b)
     merge_mext_skull_tables(raw, view, mut b)
     merge_mext_block_tables(raw, view, mut b)
@@ -486,7 +490,8 @@ priv fn finish_merge(move b: ContentPackBuilder) -> Result<Vec<u8>, ContentMerge
 ///
 /// Every table in the output is sorted by canonical `id_hash` with strictly contiguous
 /// `0..N-1` indices. Trailing `MSHP`, `MSH2`, and `MBSP` blockstate-property indices are
-/// remapped against the merged sorted `TBL_BLOCK` and `TBL_STATE_PROP` tables.
+/// remapped against the merged sorted `TBL_BLOCK` and `TBL_STATE_PROP` tables. Overlapping
+/// `MEXT`/`MVBL` vanilla block light overrides merge by keeping the higher light value.
 pub fn merge_content_packs_strict(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMergeError> {
     let b: ContentPackBuilder = ContentPackBuilder.new()
     let seen: Vec<Set<u64>> = new_seen_tables()
@@ -513,7 +518,8 @@ pub fn merge_content_packs_strict(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMe
 
 /// Merges `MCNT` v1 blobs the way mounted packs shadow each other: the first record seen for an
 /// identifier wins, and unreadable blobs and records with an invalid `"ns:path"` identifier are
-/// skipped. Tables are sorted and remapped as in `merge_content_packs_strict`.
+/// skipped. Overlapping `MEXT`/`MVBL` vanilla block light overrides keep the higher light value.
+/// Tables are sorted and remapped as in `merge_content_packs_strict`.
 ///
 /// When only one blob is readable its bytes are copied without being merged. Returns
 /// `.Err(.NoReadableInput)` when none are, and `.Err(.InvalidInput)` for a blob whose records

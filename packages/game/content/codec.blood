@@ -234,6 +234,7 @@ pub struct ContentPackBuilder {
     priv block_ext2: Vec<BlockExt2Entry>
     priv poi_types: Vec<PoiTypeEntry>
     priv villager_profs: Vec<VillagerProfEntry>
+    priv vanilla_block_lights: Vec<VanillaBlockLightEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -287,6 +288,7 @@ pub struct ContentPackView {
     priv block_ext2: TableSpan
     priv poi_types: TableSpan
     priv villager_profs: TableSpan
+    priv vanilla_block_lights: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +528,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         block_ext2: Vec.new<BlockExt2Entry>()
         poi_types: Vec.new<PoiTypeEntry>()
         villager_profs: Vec.new<VillagerProfEntry>()
+        vanilla_block_lights: Vec.new<VanillaBlockLightEntry>()
     }
 }
 
@@ -4943,6 +4946,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         potions: trailing.mext.mpot
         potion_effects: trailing.mext.mpot_eff
         entity_exts: trailing.mext.menx
+        vanilla_block_lights: trailing.mext.mvbl
     }
 }
 

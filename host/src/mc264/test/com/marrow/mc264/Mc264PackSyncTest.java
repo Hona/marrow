@@ -359,7 +359,54 @@ public final class Mc264PackSyncTest {
         check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientOrphan), Set.of()),
             "client-only mod with orphan-member MTAG excluded from retention");
         check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientBadMtag), Set.of()),
-            "client-only mod with corrupt MTAG excluded from retention");
+            "client-only mod with bad-version MTAG excluded from retention");
+
+        // MVBL-only MCNT counts as non-empty so client-only retention rejects it and servers advertise it.
+        byte[] tfBytes = "minecraft:torchflower".getBytes(StandardCharsets.UTF_8);
+        int mvblPoolOff = com.marrow.hostcore.ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mvblOff = (mvblPoolOff + tfBytes.length + 7) & ~7;
+        int mvblLen = 16 + com.marrow.hostcore.McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT;
+        int mvblMextOff = (mvblOff + mvblLen + 7) & ~7;
+        int mvblTotal = mvblMextOff + com.marrow.hostcore.McntExtDir.MEXT_HEADER_BYTES
+            + com.marrow.hostcore.McntExtDir.MEXT_ENTRY_BYTES;
+        byte[] mvblMcnt = new byte[mvblTotal];
+        ByteBuffer mvblBb = ByteBuffer.wrap(mvblMcnt).order(ByteOrder.LITTLE_ENDIAN);
+        mvblBb.putInt(0, com.marrow.hostcore.ItemDef88.MCNT_MAGIC);
+        mvblBb.putInt(4, com.marrow.hostcore.ItemDef88.MCNT_VERSION);
+        mvblBb.putInt(8, 1 | com.marrow.hostcore.McntExtDir.MCNT_FLAG_EXT_DIR);
+        mvblBb.putInt(12, com.marrow.hostcore.ItemDef88.MCNT_TABLE_COUNT);
+        mvblBb.putLong(16, mvblTotal);
+        mvblBb.putInt(24, mvblPoolOff);
+        mvblBb.putInt(28, tfBytes.length);
+        System.arraycopy(tfBytes, 0, mvblMcnt, mvblPoolOff, tfBytes.length);
+        mvblBb.putInt(com.marrow.hostcore.McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mvblMextOff);
+        mvblBb.putInt(mvblOff, com.marrow.hostcore.McntExtDir.MVBL_MAGIC);
+        mvblBb.putInt(mvblOff + 4, 1);
+        mvblBb.putInt(mvblOff + 8, com.marrow.hostcore.McntExtDir.STRIDE_VANILLA_BLOCK_LIGHT);
+        mvblBb.putInt(mvblOff + 12, com.marrow.hostcore.McntExtDir.MVBL_VERSION);
+        mvblBb.putLong(mvblOff + 16, com.marrow.hostcore.Xxh64.hash("minecraft:torchflower"));
+        mvblBb.putInt(mvblOff + 24, 0);
+        mvblBb.putInt(mvblOff + 28, tfBytes.length);
+        mvblMcnt[mvblOff + 32] = 10;
+        mvblBb.putInt(mvblMextOff, com.marrow.hostcore.McntExtDir.MEXT_MAGIC);
+        mvblBb.putShort(mvblMextOff + 4, (short) com.marrow.hostcore.McntExtDir.MEXT_VERSION);
+        mvblBb.putShort(mvblMextOff + 6, (short) 1);
+        mvblBb.putInt(mvblMextOff + 16, com.marrow.hostcore.McntExtDir.MVBL_MAGIC);
+        mvblBb.putInt(mvblMextOff + 20, mvblOff);
+        mvblBb.putInt(mvblMextOff + 24, mvblLen);
+        mvblBb.putShort(mvblMextOff + 28, (short) com.marrow.hostcore.McntExtDir.MVBL_VERSION);
+        Path clientMvbl = writeClot(dir.resolve("client-mvbl.clot"), 0L,
+            List.of(new ModSpec("cmvbl", "0.1.0", Mc264PackSync.SIDE_CLIENT, 0L, 0L)),
+            0, false, false, mvblMcnt);
+        var mvblSum = Mc264PackSync.inspectClot(clientMvbl);
+        check(mvblSum.hasContentDefs() && mvblSum.hasNonEmptyMcnt(),
+            "MVBL-only MCNT sets hasNonEmptyMcnt=true");
+        check(!Mc264PackSync.isRetainableClientOnly(mvblSum, Set.of()),
+            "client-only mod with MVBL-only MCNT excluded from retention");
+        var mvblOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, dir, "MVBL", List.of(clientMvbl), mvblMcnt, 0L, 0L, null, null);
+        check(mvblOffer.canonicalContentHash() != 0L && mvblOffer.manifest().entries().size() == 1,
+            "server advertises MVBL-only data_only .clot with non-zero canonicalContentHash");
         check(HostCoreRuntime.probeClotFile(clientBadMtag).hasMcnt(),
             "probeClotFile fails closed (hasMcnt=true) on corrupt MTAG");
         check(!Mc264PackSync.isRetainableClientOnly(Mc264PackSync.inspectClot(clientTruncMtag), Set.of()),

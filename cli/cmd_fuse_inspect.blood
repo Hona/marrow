@@ -449,7 +449,7 @@ priv fn fuse_mcnt_total_records(raw: [u8]) -> u64 {
                 total += value.count(t).to_u64()
                 t += 1u64
             }
-            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64() + value.game_event_count().to_u64()
+            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64() + value.game_event_count().to_u64() + value.vanilla_block_light_count().to_u64()
         },
         .Err { .. } => 0u64,
     }
@@ -5705,6 +5705,109 @@ priv fn fuse_content_merge_err(paths: Vec<str>, mcnts: Vec<Vec<u8>>, error: cont
     }
 }
 
+
+priv struct VanillaLightSource {
+    pub label: str
+    pub light: u8
+}
+
+priv struct VanillaLightGroup {
+    pub block_id: str
+    pub sources: Vec<VanillaLightSource>
+    pub max_light: u8
+    pub min_light: u8
+}
+
+/// Formats deterministic overlap warnings when two or more `MCNT` blobs set `MVBL` light
+/// overrides for the same vanilla block (`labels[i]` identifies `mcnts[i]`).
+priv fn collect_vanilla_block_light_overlaps(labels: [str], mcnts: [Vec<u8>]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if mcnts.len() < 2u64 {
+        return out
+    }
+    let groups: Vec<VanillaLightGroup> = Vec.new<VanillaLightGroup>()
+    let by_id: Map<str, u64> = Map.new<str, u64>()
+    let mi: u64 = 0u64
+    while mi < mcnts.len() {
+        let raw: [u8] = mcnts[mi].view_of()
+        let label: str = if mi < labels.len() && labels[mi].len() > 0u64 {
+            labels[mi].clone()
+        } else {
+            "pack#${mi}"
+        }
+        if content.ContentPackView.open(raw) is .Ok { value: view } {
+            let n: u32 = view.vanilla_block_light_count()
+            let i: u32 = 0u32
+            while i < n {
+                if view.vanilla_block_light_at(raw, i) is .Some(d) {
+                    let id_bytes: [u8] = view.read_str(raw, d.name_off, d.name_len)
+                    let id_s: str = try { std.text.from_utf8_slice(id_bytes)? } catch { std.Malformed { .. } => "" }
+                    if id_s.len() > 0u64 {
+                        match by_id.lookup(id_s) {
+                            .Some(gi) => {
+                                if d.light > groups[gi].max_light { groups[gi].max_light = d.light }
+                                if d.light < groups[gi].min_light { groups[gi].min_light = d.light }
+                                groups[gi].sources.push(VanillaLightSource { label: label.clone(), light: d.light })
+                            },
+                            .None => {
+                                let gi: u64 = groups.len()
+                                let srcs: Vec<VanillaLightSource> = Vec.new<VanillaLightSource>()
+                                srcs.push(VanillaLightSource { label: label.clone(), light: d.light })
+                                by_id.insert(id_s.clone(), gi)
+                                groups.push(VanillaLightGroup {
+                                    block_id: id_s
+                                    sources: move srcs
+                                    max_light: d.light
+                                    min_light: d.light
+                                })
+                            },
+                        }
+                    }
+                }
+                i += 1u32
+            }
+        }
+        mi += 1u64
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        if groups[gi].sources.len() > 1u64 {
+            keys.push(groups[gi].block_id.clone())
+        }
+        gi += 1u64
+    }
+    if keys.len() > 1u64 {
+        keys.sort()
+    }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if by_id.lookup(keys[ki]) is .Some(idx) {
+            let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+            msg.push_str("vanilla block light overlap on ")
+            msg.push_str(groups[idx].block_id)
+            msg.push_str(": ")
+            let si: u64 = 0u64
+            while si < groups[idx].sources.len() {
+                if si > 0u64 { msg.push_str(", ") }
+                msg.push_str(groups[idx].sources[si].label)
+                msg.push_byte('=')
+                msg.push_u64(groups[idx].sources[si].light.to_u64())
+                si += 1u64
+            }
+            msg.push_str(" (using ")
+            msg.push_u64(groups[idx].max_light.to_u64())
+            if groups[idx].max_light != groups[idx].min_light {
+                msg.push_str(", higher value wins)")
+            } else {
+                msg.push_str(", matching values)")
+            }
+            out.push(bytes_to_str_lossy(msg))
+        }
+        ki += 1u64
+    }
+    out
+}
 priv fn fuse_stage_finalize_sections(
     move st: FuseAssetStage,
     mut cb: pack.ClotBuilder,
@@ -5722,6 +5825,10 @@ priv fn fuse_stage_finalize_sections(
         Vec.new<u8>()
     }
     let item_warnings: Vec<str> = Vec.new<str>()
+    if st.mcnts.len() > 1u64 {
+        let light_warns: Vec<str> = collect_vanilla_block_light_overlaps(st.mcnt_paths.view_of(), st.mcnts.view_of())
+        fuse_append_warnings(mut item_warnings, light_warns)
+    }
     fuse_append_warnings(mut item_warnings, st.atlas_warnings)
     fuse_stage_flush_tags(mut st, mut cb, mut item_warnings)
     fuse_stage_flush_langs(mut st, mut cb, mut item_warnings)
@@ -6920,6 +7027,7 @@ priv fn gen_content_exporter_source(
         b.push_str("    if content.ContentPackView.open_fast(mcnt.view_of()) is .Ok { value: mv } {\n")
         b.push_str("        total += mv.custom_stat_count()\n")
         b.push_str("        total += mv.game_event_count()\n")
+        b.push_str("        total += mv.vanilla_block_light_count()\n")
         b.push_str("    }\n")
         b.push_str("    let cb: pack.ClotBuilder = pack.ClotBuilder.new()\n")
         b.push_str("    let _: u32 = cb.add_mod(mod_id, \"0.1.0\", 2u8, 0u64, 0u64)\n")
@@ -11896,6 +12004,7 @@ test "cli_fuse_registrar_discovery_and_missing_mcnt_warning" {
     let rsrc: str = gen_content_exporter_source(reg_specs, ["auto-mcnt-0-ember.clot"])
     assert rsrc.contains("priv fn wrap_registered_mcnt_clot(")
     assert rsrc.contains("total += mv.game_event_count()")
+    assert rsrc.contains("total += mv.vanilla_block_light_count()")
     assert rsrc.contains("ember.register_content(mut reg_b_0)")
     assert rsrc.contains("wrap_registered_mcnt_clot(\"ember\", move reg_b_0)")
     let r_call_pos: u64 = rsrc.find("ember.register_content(mut reg_b_0)") ?? 999999u64

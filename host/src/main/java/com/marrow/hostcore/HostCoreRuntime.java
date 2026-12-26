@@ -2068,6 +2068,7 @@ public final class HostCoreRuntime {
     private volatile Map<Long, McntExtDir.BlockExt2Def> blockExt2ByHash = Collections.emptyMap();
     private volatile McntExtDir.PoiTypeDef[] poiTypeDefs = new McntExtDir.PoiTypeDef[0];
     private volatile McntExtDir.VillagerProfDef[] villagerProfDefs = new McntExtDir.VillagerProfDef[0];
+    private volatile McntExtDir.VanillaBlockLightDef[] vanillaBlockLightDefs = new McntExtDir.VanillaBlockLightDef[0];
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -6132,6 +6133,7 @@ public final class HostCoreRuntime {
         this.blockExt2ByHash = Collections.emptyMap();
         this.poiTypeDefs = new McntExtDir.PoiTypeDef[0];
         this.villagerProfDefs = new McntExtDir.VillagerProfDef[0];
+        this.vanillaBlockLightDefs = new McntExtDir.VanillaBlockLightDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6432,6 +6434,7 @@ public final class HostCoreRuntime {
         this.blockExt2ByHash = Collections.emptyMap();
         this.poiTypeDefs = new McntExtDir.PoiTypeDef[0];
         this.villagerProfDefs = new McntExtDir.VillagerProfDef[0];
+        this.vanillaBlockLightDefs = new McntExtDir.VanillaBlockLightDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -15731,6 +15734,8 @@ public final class HostCoreRuntime {
     public McntExtDir.PoiTypeDef[] poiTypeDefs() { return poiTypeDefs.clone(); }
     /** Returns a defensive copy of loaded {@code MEXT}/{@code MVPR} {@code VillagerProfession} definitions. */
     public McntExtDir.VillagerProfDef[] villagerProfDefs() { return villagerProfDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MVBL} vanilla block light overrides (higher value wins). */
+    public McntExtDir.VanillaBlockLightDef[] vanillaBlockLightDefs() { return vanillaBlockLightDefs.clone(); }
     /** Returns {@code true} when at least one {@code MEXT}/{@code MBAP} {@code animateTick} particle binding is loaded. */
     public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
     /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
@@ -15832,6 +15837,39 @@ public final class HostCoreRuntime {
             McntExtDir.VillagerProfDef[] merged = java.util.Arrays.copyOf(prev, prev.length + addVp.length);
             System.arraycopy(addVp, 0, merged, prev.length, addVp.length);
             this.villagerProfDefs = merged;
+        }
+        McntExtDir.VanillaBlockLightDef[] addVbl = ext.vanillaBlockLights();
+        if (addVbl.length > 0) {
+            java.util.TreeMap<Long, McntExtDir.VanillaBlockLightDef> byHash =
+                new java.util.TreeMap<>(Long::compareUnsigned);
+            for (McntExtDir.VanillaBlockLightDef cur : this.vanillaBlockLightDefs) {
+                if (cur != null) {
+                    byHash.put(Long.valueOf(cur.blockHash()), cur);
+                }
+            }
+            for (McntExtDir.VanillaBlockLightDef d : addVbl) {
+                if (d == null || d.blockHash() == 0L) {
+                    continue;
+                }
+                Long key = Long.valueOf(d.blockHash());
+                McntExtDir.VanillaBlockLightDef prev = byHash.get(key);
+                if (prev != null) {
+                    int winner = Math.max(prev.light(), d.light());
+                    if (d.light() > prev.light()) {
+                        byHash.put(key, d);
+                    }
+                    diagRing.warn("MVBL_OVERLAP",
+                        "Vanilla block light overlap on " + d.blockId() + ": "
+                            + prev.light() + " vs " + d.light() + " (using " + winner + ", higher value wins)");
+                } else if (byHash.size() < McntExtDir.VANILLA_BLOCK_LIGHT_MAX_COUNT) {
+                    byHash.put(key, d);
+                } else {
+                    diagRing.warn("MVBL_LIMIT",
+                        "Ignoring vanilla block light override for " + d.blockId()
+                            + ": exceeds cap of " + McntExtDir.VANILLA_BLOCK_LIGHT_MAX_COUNT);
+                }
+            }
+            this.vanillaBlockLightDefs = byHash.values().toArray(new McntExtDir.VanillaBlockLightDef[0]);
         }
     }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */
