@@ -3876,6 +3876,18 @@ pub shareable service WorldRead {
     /// read refreshes that window (disarmed on disconnect). Client-only; returns `0` on server hooks
     /// and dedicated servers.
     fn client_entity_events(after_seq: u64, mut out: [ClientEntityEvent]) -> u32
+    /// Copies up to `min(out.len(), CLIENT_SND_POLL_MAX)` server-sent sound events
+    /// (`ClientboundSoundPacket` and `ClientboundSoundEntityPacket`, with entity position resolved
+    /// in the client level) with `seq > after_seq` from the bounded 256-entry ring (cleared on world
+    /// swap/disconnect; `seq` stays monotonic). `sound_hash` is `xxh64("ns:path", 0)` and `category`
+    /// is a `SOUND_SOURCE_*` ordinal (`0..=10`). Packets with unknown entities, missing sound IDs, or
+    /// non-finite position, volume, or pitch are skipped. Client-local sounds (such as the totem pop
+    /// sound played inside `handleEntityEvent`) are not server sound packets; use
+    /// `client_entity_events` for those. Demand-activated on live hosts: the first client read with
+    /// a non-empty `out` arms recording for `CLIENT_EVENT_RING_ARM_TICKS` (200) client ticks while a
+    /// mod holds `.WorldRead`, and each read refreshes that window (disarmed on disconnect).
+    /// Client-only; returns `0` on server hooks and dedicated servers.
+    fn client_sound_events(after_seq: u64, mut out: [ClientSoundEvent]) -> u32
     /// Queries the vanilla scoreboard `PlayerTeam` for an online player UUID on either `.Server` or
     /// `.Client` (including remote online players outside entity-tracking range). Writes the
     /// encoded 24-byte header + 4 UTF-8 slices into `out` (decode with `marrow.decode_player_team`),

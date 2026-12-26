@@ -17033,7 +17033,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-744.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5ACB902A8C299A99L, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1077: prior 744-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 133, "i1077: at least 133 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-745.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x44A96D16D03E532BL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1078: prior 745-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 134, "i1078: at least 134 compatible ABI v4 hashes");
         checkEq(315, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, "i1077: SYNC_OP_HELD_ITEM_TINT_SET == 315");
         check(WearablesCodec.isClientSyncOp(315) && !WearablesCodec.isAttrSyncOp(315), "i1077: 315 is client-only wearables sync op");
         check(!WearablesCodec.isClientSyncOp(316), "i1077: 316 is unassigned");
@@ -17042,7 +17045,30 @@ public final class HostCoreRuntimeTest {
         checkEq(424, ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS, "i1072: SYNC_OP_CLIENT_ENTITY_EVENTS == 424");
         check(ClientVfxCodec.isClientSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 is client sync op");
         check(!ClientVfxCodec.isCommonSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 not common sync op");
-        check(!ClientVfxCodec.isClientSyncOp(425), "i1072: 425 unassigned");
+        checkEq(425, ClientVfxCodec.SYNC_OP_CLIENT_SOUND_EVENTS, "i1078: SYNC_OP_CLIENT_SOUND_EVENTS == 425");
+        check(ClientVfxCodec.isClientSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_SOUND_EVENTS), "i1078: 425 is client sync op");
+        check(!ClientVfxCodec.isCommonSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_SOUND_EVENTS), "i1078: 425 not common sync op");
+        check(!ClientVfxCodec.isClientSyncOp(426), "i1078: 426 unassigned");
+        byte[] sndRec = new byte[ClientVfxCodec.CLIENT_SND_EVENT_BYTES];
+        java.util.Arrays.fill(sndRec, (byte) 0x7F);
+        long shieldHash = Xxh64.hash("minecraft:item.shield.break");
+        ClientVfxCodec.encodeClientSoundEvent(sndRec, 0, 12L, shieldHash, 7, -12.5, 64.25, 100.125, 0.75f, 1.25f);
+        checkEq(12L, PlayerOpsCodec.le64(sndRec, 0), "i1078: snd seq");
+        checkEq(shieldHash, PlayerOpsCodec.le64(sndRec, 8), "i1078: snd hash");
+        checkEq(Double.doubleToRawLongBits(-12.5), PlayerOpsCodec.le64(sndRec, 16), "i1078: snd x");
+        checkEq(Double.doubleToRawLongBits(64.25), PlayerOpsCodec.le64(sndRec, 24), "i1078: snd y");
+        checkEq(Double.doubleToRawLongBits(100.125), PlayerOpsCodec.le64(sndRec, 32), "i1078: snd z");
+        checkEq(Float.floatToRawIntBits(0.75f), PlayerOpsCodec.le32(sndRec, 40), "i1078: snd volume");
+        checkEq(Float.floatToRawIntBits(1.25f), PlayerOpsCodec.le32(sndRec, 44), "i1078: snd pitch");
+        checkEq(7, sndRec[48] & 0xFF, "i1078: snd category");
+        check(sndRec[49] == 0 && sndRec[50] == 0 && sndRec[51] == 0 && PlayerOpsCodec.le32(sndRec, 52) == 0,
+            "i1078: snd reserved padding zeroed");
+        ClientVfxCodec.encodeClientSoundEvent(sndRec, 0, 13L, shieldHash, 10, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN, Float.POSITIVE_INFINITY);
+        checkEq(0L, PlayerOpsCodec.le64(sndRec, 16), "i1078: snd NaN x sanitized");
+        checkEq(0L, PlayerOpsCodec.le64(sndRec, 24), "i1078: snd +Inf y sanitized");
+        checkEq(0L, PlayerOpsCodec.le64(sndRec, 32), "i1078: snd -Inf z sanitized");
+        checkEq(0, PlayerOpsCodec.le32(sndRec, 40), "i1078: snd NaN vol sanitized");
+        checkEq(0, PlayerOpsCodec.le32(sndRec, 44), "i1078: snd +Inf pitch sanitized");
         byte[] entRec = new byte[ClientVfxCodec.CLIENT_ENT_EVENT_BYTES];
         java.util.Arrays.fill(entRec, (byte) 0x7F);
         ClientVfxCodec.encodeClientEntityEvent(entRec, 0, 99L, (1L << 32) | 42L, ClientVfxCodec.ENTITY_EVENT_TOTEM_USED);

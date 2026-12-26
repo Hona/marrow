@@ -146,6 +146,16 @@ public final class Mc264BiomeClimate {
     private static long entNextSeq = 1L;
     private static volatile int entArmedTicks;
 
+    // ---- Bounded demand-activated ClientSoundEvent ring (256 entries x 56 B, flat/lazy) ----
+
+    private static final Object SND_LOCK = new Object();
+    private static byte[] sndRing;
+    private static long[] sndSeq;
+    private static int sndHead;
+    private static int sndCount;
+    private static long sndNextSeq = 1L;
+    private static volatile int sndArmedTicks;
+
     private Mc264BiomeClimate() {}
 
     static void setClientLookup(ClientLookup lookup) {
@@ -188,12 +198,24 @@ public final class Mc264BiomeClimate {
             entHead = 0;
             entCount = 0;
         }
+        synchronized (SND_LOCK) {
+            if (sndSeq != null) {
+                for (int i = 0; i < sndSeq.length; i++) {
+                    sndSeq[i] = 0L;
+                }
+            }
+            sndHead = 0;
+            sndCount = 0;
+        }
     }
 
     /** Disarms demand-activated client event rings (called on disconnect or shutdown). */
     static void disarmClientEventRings() {
         synchronized (ENT_LOCK) {
             entArmedTicks = 0;
+        }
+        synchronized (SND_LOCK) {
+            sndArmedTicks = 0;
         }
     }
 
@@ -206,11 +228,23 @@ public final class Mc264BiomeClimate {
                 }
             }
         }
+        if (sndArmedTicks > 0) {
+            synchronized (SND_LOCK) {
+                if (sndArmedTicks > 0) {
+                    sndArmedTicks--;
+                }
+            }
+        }
     }
 
     /** Returns {@code true} when a client mod recently read {@code WorldRead.client_entity_events}. */
     static boolean isEntityEventsArmed() {
         return entArmedTicks > 0;
+    }
+
+    /** Returns {@code true} when a client mod recently read {@code WorldRead.client_sound_events}. */
+    static boolean isSoundEventsArmed() {
+        return sndArmedTicks > 0;
     }
 
     // ---- PART_FLAG_CONFIG_GATED (.bcfg pre-freeze opt-out) ----
@@ -952,5 +986,56 @@ public final class Mc264BiomeClimate {
         }
         PlayerOpsCodec.putLe32(out, 0, copied);
         return 4 + copied * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES;
+    }
+
+    // ---- Client-side server-sent sound event ring (256 entries x 56 B) ----
+
+    static long pushSoundEvent(
+        long soundHash, int category, double x, double y, double z, float volume, float pitch
+    ) {
+        synchronized (SND_LOCK) {
+            if (sndRing == null) {
+                sndRing = new byte[ClientVfxCodec.CLIENT_SND_RING_CAP * ClientVfxCodec.CLIENT_SND_EVENT_BYTES];
+                sndSeq = new long[ClientVfxCodec.CLIENT_SND_RING_CAP];
+            }
+            long seq = sndNextSeq++;
+            int off = sndHead * ClientVfxCodec.CLIENT_SND_EVENT_BYTES;
+            ClientVfxCodec.encodeClientSoundEvent(sndRing, off, seq, soundHash, category, x, y, z, volume, pitch);
+            sndSeq[sndHead] = seq;
+            sndHead = (sndHead + 1) % ClientVfxCodec.CLIENT_SND_RING_CAP;
+            if (sndCount < ClientVfxCodec.CLIENT_SND_RING_CAP) {
+                sndCount++;
+            }
+            return seq;
+        }
+    }
+
+    static int readSoundEvents(long afterSeq, int maxCount, byte[] out, int outCap) {
+        if (out == null || outCap < 4) {
+            return -1;
+        }
+        int cap = Math.min(Math.max(0, maxCount), ClientVfxCodec.CLIENT_SND_POLL_MAX);
+        cap = Math.min(cap, (outCap - 4) / ClientVfxCodec.CLIENT_SND_EVENT_BYTES);
+        int copied = 0;
+        synchronized (SND_LOCK) {
+            sndArmedTicks = ClientVfxCodec.CLIENT_EVENT_RING_ARM_TICKS;
+            if (sndRing != null && sndCount > 0) {
+                int ringCap = ClientVfxCodec.CLIENT_SND_RING_CAP;
+                int start = (sndHead - sndCount + ringCap) % ringCap;
+                for (int i = 0; i < sndCount && copied < cap; i++) {
+                    int idx = (start + i) % ringCap;
+                    if (Long.compareUnsigned(sndSeq[idx], afterSeq) > 0) {
+                        System.arraycopy(
+                            sndRing, idx * ClientVfxCodec.CLIENT_SND_EVENT_BYTES,
+                            out, 4 + copied * ClientVfxCodec.CLIENT_SND_EVENT_BYTES,
+                            ClientVfxCodec.CLIENT_SND_EVENT_BYTES
+                        );
+                        copied++;
+                    }
+                }
+            }
+        }
+        PlayerOpsCodec.putLe32(out, 0, copied);
+        return 4 + copied * ClientVfxCodec.CLIENT_SND_EVENT_BYTES;
     }
 }

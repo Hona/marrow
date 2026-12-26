@@ -4041,6 +4041,27 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V"),
                 CLIENT_PARTICLES, "onClientEntityEvent",
                 "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundEntityEventPacket;)V",
+                Arg.THIS, Arg.aload(1)),
+            // Record server-sent positioned and entity-bound sound packets once on the client thread.
+            Hook.afterInvoke(
+                "handleSoundEvent",
+                "(Lnet/minecraft/network/protocol/game/ClientboundSoundPacket;)V",
+                InvokeMatch.first(
+                    "net/minecraft/network/protocol/PacketUtils",
+                    "ensureRunningOnSameThread",
+                    "(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V"),
+                CLIENT_PARTICLES, "onClientSoundEvent",
+                "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundSoundPacket;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.afterInvoke(
+                "handleSoundEntityEvent",
+                "(Lnet/minecraft/network/protocol/game/ClientboundSoundEntityPacket;)V",
+                InvokeMatch.first(
+                    "net/minecraft/network/protocol/PacketUtils",
+                    "ensureRunningOnSameThread",
+                    "(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V"),
+                CLIENT_PARTICLES, "onClientSoundEntityEvent",
+                "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundSoundEntityPacket;)V",
                 Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CLIENT_RECIPE_BOOK, List.of(

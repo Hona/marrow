@@ -1397,11 +1397,12 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == SYNC_OP_MENU_MOUNT_ENTITY
         || op == SYNC_OP_ATTR_VALUE
         || op == SYNC_OP_ENTITY_EQUIP_MASK
-        // 400..499: ClientVfxCodec (8 read-only; damage/block/entity events are non-destructive afterSeq reads)
+        // 400..499: ClientVfxCodec (9 read-only; damage/block/entity/sound events are non-destructive afterSeq reads)
         || op == SYNC_OP_BLOCK_TINT_AT
         || op == SYNC_OP_CLIENT_DAMAGE_EVENTS
         || op == SYNC_OP_CLIENT_BLOCK_EVENTS
         || op == SYNC_OP_CLIENT_ENTITY_EVENTS
+        || op == SYNC_OP_CLIENT_SOUND_EVENTS
         || op == SYNC_OP_HEIGHTMAP_Y
         || op == SYNC_OP_BIOME_CLIMATE_AT
         || op == SYNC_OP_ENTITY_VISUAL_META
