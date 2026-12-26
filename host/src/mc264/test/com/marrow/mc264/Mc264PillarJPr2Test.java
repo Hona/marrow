@@ -10,6 +10,7 @@ import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.RegistryIdsCodec;
+import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.WearablesCodec;
 import com.marrow.hostcore.WorldGenCodec;
 import com.marrow.hostcore.Xxh64;
@@ -228,6 +229,15 @@ public final class Mc264PillarJPr2Test {
 
         // 6. Issue #923: compile-only contract & invalid-input checks for heightmap_y / biome_climate_at.
         checkBiomeClimateChunkGenContract();
+
+        // 7. Issue #1044: dust particle scale bounds parity and compile-only wiring contract.
+        checkEq(Float.floatToRawIntBits(net.minecraft.core.particles.ScalableParticleOptionsBase.MIN_SCALE),
+            Float.floatToRawIntBits(ServerEventCodec.DUST_PARTICLE_MIN_SCALE),
+            "i1044: DUST_PARTICLE_MIN_SCALE matches ScalableParticleOptionsBase.MIN_SCALE");
+        checkEq(Float.floatToRawIntBits(net.minecraft.core.particles.ScalableParticleOptionsBase.MAX_SCALE),
+            Float.floatToRawIntBits(ServerEventCodec.DUST_PARTICLE_MAX_SCALE),
+            "i1044: DUST_PARTICLE_MAX_SCALE matches ScalableParticleOptionsBase.MAX_SCALE");
+        checkDustScaleBytecodeContract();
 
         boolean booted = false;
         if (hasBootstrapDeps()) {
@@ -490,6 +500,53 @@ public final class Mc264PillarJPr2Test {
             "i923: syncBiomeClimateAt uses resolveLoadedChunkForRead, LevelChunk.getBiome, and readChunkHeight");
     }
 
+    private static void checkDustScaleBytecodeContract() {
+        ClassModel ei = readClassModel("com/marrow/mc264/Mc264EntityInspect.class");
+        boolean sawThreeArg = false;
+        boolean sawTwoArg = false;
+        boolean sawLushr = false;
+        for (MethodModel mm : ei.methods()) {
+            if (!"handleSpawnParticle".equals(mm.methodName().stringValue())) {
+                continue;
+            }
+            for (CodeElement el : mm.code().orElseThrow()) {
+                if (el instanceof java.lang.classfile.Instruction ins && ins.opcode() == Opcode.LUSHR) {
+                    sawLushr = true;
+                } else if (el instanceof InvokeInstruction inv
+                    && "toParticleOptions".equals(inv.name().stringValue())) {
+                    String desc = inv.typeSymbol().descriptorString();
+                    if ("(Lnet/minecraft/core/particles/ParticleType;II)Lnet/minecraft/core/particles/ParticleOptions;".equals(desc)) {
+                        sawThreeArg = true;
+                    } else if ("(Lnet/minecraft/core/particles/ParticleType;I)Lnet/minecraft/core/particles/ParticleOptions;".equals(desc)) {
+                        sawTwoArg = true;
+                    }
+                }
+            }
+        }
+        check(sawThreeArg && !sawTwoArg && sawLushr,
+            "i1044: Mc264EntityInspect.handleSpawnParticle passes high 32 bits of extra to 3-arg toParticleOptions");
+
+        ClassModel cp = readClassModel("com/marrow/mc264/Mc264ClientParticles.class");
+        boolean sawDelegate = false;
+        boolean sawDirectTwoArg = false;
+        for (MethodModel mm : cp.methods()) {
+            if (!"resolveParticleOptions".equals(mm.methodName().stringValue())) {
+                continue;
+            }
+            for (CodeElement el : mm.code().orElseThrow()) {
+                if (el instanceof InvokeInstruction inv) {
+                    if ("resolveTypedParticleOptions".equals(inv.name().stringValue())) {
+                        sawDelegate = true;
+                    } else if ("toParticleOptions".equals(inv.name().stringValue())) {
+                        sawDirectTwoArg = true;
+                    }
+                }
+            }
+        }
+        check(sawDelegate && !sawDirectTwoArg,
+            "i1044: Mc264ClientParticles.resolveParticleOptions delegates to resolveTypedParticleOptions");
+    }
+
     private static boolean hasBootstrapDeps() {
         try {
             Class.forName("com.mojang.logging.LogUtils");
@@ -536,11 +593,108 @@ public final class Mc264PillarJPr2Test {
             check(Double.isNaN(Mc264BiomeClimate.computeItemAttributeModifier(stick, atkHash, ClientVfxCodec.ITEM_ATTR_SLOT_ANY)),
                 "stick has no attack_damage");
 
+            testIssue1044DustParticleScale();
+
             try {
                 testIssue923ChunkGenHeightmapAndBiome(worldLookup);
             } catch (Exception e) {
                 throw new AssertionError("[Mc264PillarJPr2Test] i923 runtime check failed", e);
             }
+        }
+
+        private static long packDustExtra(int rgba, int scaleBits) {
+            return (Integer.toUnsignedLong(scaleBits) << 32) | Integer.toUnsignedLong(rgba);
+        }
+
+        private static void checkDust(
+            net.minecraft.core.particles.ParticleOptions opts,
+            float expR, float expG, float expB, float expScale, String msg
+        ) {
+            check(opts instanceof net.minecraft.core.particles.DustParticleOptions, msg + ": is DustParticleOptions");
+            var dust = (net.minecraft.core.particles.DustParticleOptions) opts;
+            var col = dust.getColor();
+            check(Math.abs(col.x - expR) < 1e-4f && Math.abs(col.y - expG) < 1e-4f && Math.abs(col.z - expB) < 1e-4f,
+                msg + ": color=" + col.x + "," + col.y + "," + col.z);
+            checkEq(Float.floatToRawIntBits(expScale), Float.floatToRawIntBits(dust.getScale()), msg + ": scale");
+        }
+
+        private static void testIssue1044DustParticleScale() {
+            var dustType = net.minecraft.core.particles.ParticleTypes.DUST;
+            float min = net.minecraft.core.particles.ScalableParticleOptionsBase.MIN_SCALE;
+            float max = net.minecraft.core.particles.ScalableParticleOptionsBase.MAX_SCALE;
+
+            // 2-arg overload keeps scale 1.0f (including 0xFFFF_FFFF without sign-extension).
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0xFF00_00FF), 1f, 0f, 0f, 1.0f, "i1044: 2-arg red");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0xFFFF_FFFF), 1f, 1f, 1f, 1.0f, "i1044: 2-arg white");
+
+            // 3-arg overload (used by WorldWrite.spawn_particle and Gpu.spawn_client_particle).
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0xFF00_00FF, 0), 1f, 0f, 0f, 1.0f, "i1044: 0 bits");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0xFF00_0000, Float.floatToRawIntBits(3.0f)),
+                1f, 0f, 0f, 3.0f, "i1044: scale 3.0 alpha ignored");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x00FF_00FF, Float.floatToRawIntBits(-0.0f)),
+                0f, 1f, 0f, 1.0f, "i1044: -0.0 -> 1.0");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x00FF_00FF, Float.floatToRawIntBits(-2.0f)),
+                0f, 1f, 0f, 1.0f, "i1044: -2.0 -> 1.0");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x00FF_00FF, Float.floatToRawIntBits(Float.NaN)),
+                0f, 1f, 0f, 1.0f, "i1044: NaN -> 1.0");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x00FF_00FF, Float.floatToRawIntBits(Float.POSITIVE_INFINITY)),
+                0f, 1f, 0f, 1.0f, "i1044: +Inf -> 1.0");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x00FF_00FF, Float.floatToRawIntBits(Float.NEGATIVE_INFINITY)),
+                0f, 1f, 0f, 1.0f, "i1044: -Inf -> 1.0");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x0000_FFFF, Float.floatToRawIntBits(0.001f)),
+                0f, 0f, 1f, min, "i1044: 0.001 -> MIN_SCALE");
+            checkDust(Mc264Adapter.toParticleOptions(dustType, 0x0000_FFFF, Float.floatToRawIntBits(9.0f)),
+                0f, 0f, 1f, max, "i1044: 9.0 -> MAX_SCALE");
+
+            // Unhandled dust_color_transition stays null; other particles ignore dustScaleBits.
+            check(Mc264Adapter.toParticleOptions(
+                net.minecraft.core.particles.ParticleTypes.DUST_COLOR_TRANSITION,
+                0xFF00_00FF, Float.floatToRawIntBits(2.0f)) == null,
+                "i1044: dust_color_transition unchanged (null)");
+            var ef = Mc264Adapter.toParticleOptions(
+                net.minecraft.core.particles.ParticleTypes.EFFECT,
+                0xFF00_00FF, Float.floatToRawIntBits(2.5f));
+            check(ef instanceof net.minecraft.core.particles.SpellParticleOption spo && spo.getPower() == 1.0f,
+                "i1044: EFFECT ignores dustScaleBits");
+
+            // Client path: applied with or without PARTICLE_FLAG_TINT, skipped when PARTICLE_FLAG_WIND_COUPLED is set.
+            long red3 = packDustExtra(0xFF00_00FF, Float.floatToRawIntBits(3.0f));
+            long green25 = packDustExtra(0x00FF_00FF, Float.floatToRawIntBits(2.5f));
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(dustType, red3, 0),
+                1f, 0f, 0f, 3.0f, "i1044: client flags=0");
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(dustType, green25, ClientVfxCodec.PARTICLE_FLAG_TINT),
+                0f, 1f, 0f, 2.5f, "i1044: client TINT");
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(
+                dustType, 0x0000_0000_0000_FFFFL, ClientVfxCodec.PARTICLE_FLAG_TINT),
+                0f, 0f, 1f, 1.0f, "i1044: client TINT zero hi");
+            int tintWind = ClientVfxCodec.PARTICLE_FLAG_TINT | ClientVfxCodec.PARTICLE_FLAG_WIND_COUPLED;
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(dustType, green25, tintWind),
+                0f, 1f, 0f, 1.0f, "i1044: client TINT+WIND_COUPLED skips dust scale");
+            checkEq(Float.floatToRawIntBits(2.5f),
+                Float.floatToRawIntBits(ClientVfxCodec.decodeWindScale(green25, tintWind)),
+                "i1044: client TINT+WIND_COUPLED keeps wind scale 2.5");
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(
+                dustType, red3, ClientVfxCodec.PARTICLE_FLAG_WIND_COUPLED),
+                1f, 0f, 0f, 1.0f, "i1044: client WIND_COUPLED skips dust scale");
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(
+                dustType, packDustExtra(0xFF00_00FF, Float.floatToRawIntBits(Float.NaN)), ClientVfxCodec.PARTICLE_FLAG_TINT),
+                1f, 0f, 0f, 1.0f, "i1044: client TINT NaN -> 1.0");
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(
+                dustType, packDustExtra(0xFF00_00FF, Float.floatToRawIntBits(10.0f)), ClientVfxCodec.PARTICLE_FLAG_TINT),
+                1f, 0f, 0f, max, "i1044: client TINT 10.0 -> MAX_SCALE");
+            checkDust(Mc264ClientParticles.resolveTypedParticleOptions(
+                dustType, packDustExtra(0xFF00_00FF, Float.floatToRawIntBits(0.001f)), ClientVfxCodec.PARTICLE_FLAG_TINT),
+                1f, 0f, 0f, min, "i1044: client TINT 0.001 -> MIN_SCALE");
+            var leaf = Mc264ClientParticles.resolveTypedParticleOptions(
+                net.minecraft.core.particles.ParticleTypes.TINTED_LEAVES, green25, ClientVfxCodec.PARTICLE_FLAG_TINT);
+            check(leaf instanceof net.minecraft.core.particles.ColorParticleOption cpo
+                && cpo.getRed() == 0f && cpo.getGreen() == 1f && cpo.getBlue() == 0f && cpo.getAlpha() == 1f,
+                "i1044: client TINTED_LEAVES ignores high bits");
+            check(Mc264ClientParticles.resolveTypedParticleOptions(
+                net.minecraft.core.particles.ParticleTypes.FLAME, red3, ClientVfxCodec.PARTICLE_FLAG_TINT) == null,
+                "i1044: client TINT on FLAME stays null");
+            check(Mc264ClientParticles.resolveTypedParticleOptions(null, red3, 0) == null,
+                "i1044: client null type returns null");
         }
 
         private static final class StubChunkCache extends net.minecraft.server.level.ServerChunkCache {

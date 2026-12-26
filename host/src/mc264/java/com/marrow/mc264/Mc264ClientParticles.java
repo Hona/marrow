@@ -19,7 +19,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.core.particles.ColorParticleOption;
-import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ItemParticleOption;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleType;
@@ -583,7 +582,6 @@ public final class Mc264ClientParticles {
     private static ParticleOptions resolveParticleOptions(Mc264Adapter ad, long partHash, long extra, int flags) {
         boolean wantItem = (flags & ClientVfxCodec.PARTICLE_FLAG_ITEM) != 0;
         boolean wantBlock = (flags & ClientVfxCodec.PARTICLE_FLAG_BLOCK) != 0;
-        boolean wantTint = (flags & ClientVfxCodec.PARTICLE_FLAG_TINT) != 0;
         ParticleType<?> type = partHash != 0L ? resolveTypeByHash(ad, partHash) : null;
         if (wantItem) {
             if (partHash != 0L && type != ParticleTypes.ITEM) {
@@ -615,13 +613,25 @@ public final class Mc264ClientParticles {
             }
             return new BlockParticleOption(bt, bs);
         }
+        return resolveTypedParticleOptions(type, extra, flags);
+    }
+
+    /**
+     * Resolves non-item, non-block client particle options. For {@code minecraft:dust}, the high
+     * 32 bits of {@code extra} hold an optional raw {@code f32} scale only when
+     * {@link ClientVfxCodec#PARTICLE_FLAG_WIND_COUPLED} is clear (otherwise {@code extra} carries
+     * the wind scale and dust stays at {@code 1.0f}).
+     */
+    static ParticleOptions resolveTypedParticleOptions(ParticleType<?> type, long extra, int flags) {
         if (type == null) {
             return null;
         }
+        boolean wantTint = (flags & ClientVfxCodec.PARTICLE_FLAG_TINT) != 0;
+        boolean windCoupled = (flags & ClientVfxCodec.PARTICLE_FLAG_WIND_COUPLED) != 0;
+        int dustScaleBits = windCoupled ? 0 : (int) (extra >>> 32);
         if (wantTint) {
             int rgba = (int) extra;
             int argb = ClientVfxCodec.rgbaToArgb(rgba);
-            int rgb = (rgba >>> 8) & 0x00FF_FFFF;
             if (type instanceof Mc264BiomeClimate.MarrowColorParticleType ctype) {
                 return ColorParticleOption.create(ctype, argb);
             }
@@ -635,14 +645,14 @@ public final class Mc264ClientParticles {
                 return ColorParticleOption.create(ParticleTypes.FLASH, argb);
             }
             if (type == ParticleTypes.DUST) {
-                return new DustParticleOptions(rgb, 1.0f);
+                return Mc264Adapter.toParticleOptions(type, rgba, dustScaleBits);
             }
             return null;
         }
         if (type instanceof SimpleParticleType simple) {
             return simple;
         }
-        return Mc264Adapter.toParticleOptions(type, (int) extra);
+        return Mc264Adapter.toParticleOptions(type, (int) extra, dustScaleBits);
     }
 
     private static int syncSetParticleFilter(byte[] in, int inLen, byte[] out, int outCap) {

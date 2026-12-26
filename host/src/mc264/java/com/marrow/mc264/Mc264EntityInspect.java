@@ -1235,7 +1235,7 @@ public final class Mc264EntityInspect {
             if (type == null) {
                 return true;
             }
-            opts = Mc264Adapter.toParticleOptions(type, (int) extra);
+            opts = Mc264Adapter.toParticleOptions(type, (int) extra, (int) (extra >>> 32));
             if (opts == null) {
                 return true;
             }

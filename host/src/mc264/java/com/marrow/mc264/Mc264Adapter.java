@@ -28,6 +28,7 @@ import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.PublishedSlotTable;
 import com.marrow.hostcore.RenderFrameSync;
 import com.marrow.hostcore.ScreenMetaCodec;
+import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.WorldIdentity;
@@ -6490,13 +6491,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     static ParticleOptions toParticleOptions(ParticleType<?> type, int rgba) {
+        return toParticleOptions(type, rgba, 0);
+    }
+
+    static ParticleOptions toParticleOptions(ParticleType<?> type, int rgba, int dustScaleBits) {
         if (type instanceof SimpleParticleType simple) {
             return simple;
         }
         int rgb = (rgba >>> 8) & 0x00FF_FFFF;
         int argb = ((rgba & 0xFF) << 24) | rgb;
         if (type == ParticleTypes.DUST) {
-            return new DustParticleOptions(rgb, 1.0f);
+            return new DustParticleOptions(rgb, ServerEventCodec.decodeDustScaleBits(dustScaleBits));
         }
         if (type == ParticleTypes.ENTITY_EFFECT) {
             return ColorParticleOption.create(ParticleTypes.ENTITY_EFFECT, argb);

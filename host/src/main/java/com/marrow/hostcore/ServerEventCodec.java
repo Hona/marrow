@@ -233,6 +233,27 @@ public final class ServerEventCodec {
     public static final int PARTICLE_FLAG_BLOCK = 1 << 2;
     /** Bitmask of all valid {@code PARTICLE_FLAG_*} bits. */
     public static final int PARTICLE_FLAG_MASK = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE | PARTICLE_FLAG_BLOCK;
+    /** Minimum {@code minecraft:dust} scale (matches vanilla {@code ScalableParticleOptionsBase.MIN_SCALE}). */
+    public static final float DUST_PARTICLE_MIN_SCALE = 0.01f;
+    /** Maximum {@code minecraft:dust} scale (matches vanilla {@code ScalableParticleOptionsBase.MAX_SCALE}). */
+    public static final float DUST_PARTICLE_MAX_SCALE = 4.0f;
+
+    /**
+     * Decodes the optional {@code minecraft:dust} scale from raw IEEE-754 {@code f32} bits packed
+     * into the high 32 bits of {@code extra}. Zero, non-finite, and non-positive values (including
+     * {@code -0.0f}) return {@code 1.0f}; positive finite values are clamped to
+     * {@code [DUST_PARTICLE_MIN_SCALE, DUST_PARTICLE_MAX_SCALE]}.
+     */
+    public static float decodeDustScaleBits(int scaleBits) {
+        if (scaleBits == 0) {
+            return 1.0f;
+        }
+        float s = Float.intBitsToFloat(scaleBits);
+        if (!Float.isFinite(s) || s <= 0.0f) {
+            return 1.0f;
+        }
+        return Math.clamp(s, DUST_PARTICLE_MIN_SCALE, DUST_PARTICLE_MAX_SCALE);
+    }
 
     /** Exact wire size of one {@code XpOrbEvent} payload ({@code 88 B}). */
     public static final int XP_ORB_EVENT_BYTES = 88;

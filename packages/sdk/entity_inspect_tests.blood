@@ -391,3 +391,69 @@ test "sim_host_drop_item_ex_meta_validation_and_fault_injection" {
     assert drops[0u64].pickup_delay == -1i32 && drops[1u64].pickup_delay == 10i32
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_check_dust_particle_extra_zero_alloc() {
+    assert DUST_PARTICLE_MIN_SCALE == 0.01f32
+    assert DUST_PARTICLE_MAX_SCALE == 4.0f32
+
+    let red: u32 = 0xFF00_00FFu32
+    assert dust_particle_extra(red, 3.0f32) == 0x4040_0000_FF00_00FFu64
+    assert dust_particle_extra(red, 1.0f32) == 0x3F80_0000_FF00_00FFu64
+    assert dust_particle_extra(red, 0.5f32) == 0x3F00_0000_FF00_00FFu64
+
+    let min_hi: u64 = DUST_PARTICLE_MIN_SCALE.to_bits().to_u64() << 32u64
+    let max_hi: u64 = DUST_PARTICLE_MAX_SCALE.to_bits().to_u64() << 32u64
+    assert dust_particle_extra(red, 0.01f32) == (min_hi | red.to_u64())
+    assert dust_particle_extra(red, 4.0f32) == (max_hi | red.to_u64())
+
+    // Positive finite out-of-range scales clamp to vanilla [0.01, 4.0].
+    assert dust_particle_extra(red, 0.001f32) == (min_hi | red.to_u64())
+    assert dust_particle_extra(red, f32.from_bits(1u32)) == (min_hi | red.to_u64())
+    assert dust_particle_extra(red, 4.01f32) == (max_hi | red.to_u64())
+    assert dust_particle_extra(red, 100.0f32) == (max_hi | red.to_u64())
+    assert dust_particle_extra(red, f32.from_bits(0x7F7F_FFFFu32)) == (max_hi | red.to_u64())
+
+    // Zero, -0.0, negative, and non-finite scales leave the high 32 bits 0 (default 1.0).
+    assert dust_particle_extra(red, 0.0f32) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0x8000_0000u32)) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0x8000_0001u32)) == red.to_u64()
+    assert dust_particle_extra(red, -0.01f32) == red.to_u64()
+    assert dust_particle_extra(red, -3.0f32) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0x7FC0_0000u32)) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0x7F80_0001u32)) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0xFFC0_0001u32)) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0x7F80_0000u32)) == red.to_u64()
+    assert dust_particle_extra(red, f32.from_bits(0xFF80_0000u32)) == red.to_u64()
+
+    // Low 32-bit RGBA payload is preserved verbatim across boundary values.
+    assert dust_particle_extra(0x0000_0000u32, 2.0f32) == 0x4000_0000_0000_0000u64
+    assert dust_particle_extra(0x1234_5678u32, 2.0f32) == 0x4000_0000_1234_5678u64
+    assert dust_particle_extra(0xFFFF_FFFFu32, 2.0f32) == 0x4000_0000_FFFF_FFFFu64
+    assert dust_particle_extra(argb_to_rgba(0xFF70_922Du32), 1.5f32) == 0x3FC0_0000_7092_2DFFu64
+}
+
+test "dust_particle_extra_packing_and_sim_host" {
+    ei_check_dust_particle_extra_zero_alloc()
+
+    let s = sim_new()
+    let dust_h: u64 = std.hash.xxh64("minecraft:dust", 0u64)
+    let pos: Vec3d = Vec3d { x: 1.0f64, y: 64.5f64, z: -2.0f64 }
+    let zero: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let packed_srv: u64 = dust_particle_extra(0xFF00_00FFu32, 3.0f32)
+    let packed_cli: u64 = dust_particle_extra(0x00FF_00FFu32, 2.5f32)
+    provide { SimHost(s) } {
+        assert WorldWrite.spawn_particle(0i32, dust_h, pos, zero, 0.0f32, 1u32, packed_srv, 0u32)
+        assert Gpu.spawn_client_particle(dust_h, pos, zero, packed_cli, PARTICLE_FLAG_TINT)
+    }
+    let srv_out: Vec<SimSpawnedParticle> = sim_spawned_particles(s)
+    assert srv_out.len() == 1u64
+    assert srv_out[0u64].particle_hash == dust_h
+    assert srv_out[0u64].extra == 0x4040_0000_FF00_00FFu64
+    let cli_out: Vec<SimClientParticle> = sim_spawned_client_particles(s)
+    assert cli_out.len() == 1u64
+    assert cli_out[0u64].particle_hash == dust_h
+    assert cli_out[0u64].extra == 0x4020_0000_00FF_00FFu64
+    assert cli_out[0u64].flags == PARTICLE_FLAG_TINT
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
