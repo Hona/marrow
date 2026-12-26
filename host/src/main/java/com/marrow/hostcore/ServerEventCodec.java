@@ -221,12 +221,33 @@ public final class ServerEventCodec {
 
     /** Exact wire size of one {@code EntityEffect} entry ({@code 20 B}). */
     public static final int ENTITY_EFFECT_BYTES = 20;
-    /** Maximum active effects returned by {@code WorldRead.entity_effects}. */
+    /** Exact wire size of one {@code EntityEffectEx} entry ({@code 40 B}). */
+    public static final int ENTITY_EFFECT_EX_BYTES = 40;
+    /** Maximum active effects returned by {@code WorldRead.entity_effects} and {@code WorldRead.entity_effects_ex}. */
     public static final int ENTITY_MAX_EFFECTS = 64;
+    /** Vanilla {@code MobEffectInstance.INFINITE_DURATION} sentinel ({@code -1}). */
+    public static final int ENTITY_EFFECT_INFINITE_DURATION = -1;
+    /** Unsigned {@code u64.MAX} sentinel for an unknown {@code EntityEffectEx} elapsed-millisecond value. */
+    public static final long ENTITY_EFFECT_ELAPSED_UNKNOWN = -1L;
     public static final int ENTITY_EFFECT_FLAG_BENEFICIAL = 1;
     public static final int ENTITY_EFFECT_FLAG_AMBIENT = 1 << 1;
     public static final int ENTITY_EFFECT_FLAG_VISIBLE = 1 << 2;
     public static final int ENTITY_EFFECT_FLAG_SHOW_ICON = 1 << 3;
+    public static final int ENTITY_EFFECT_FLAG_HARMFUL = 1 << 4;
+    public static final int ENTITY_EFFECT_FLAG_NEUTRAL = 1 << 5;
+    public static final int ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME = 1 << 6;
+    public static final int ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME = 1 << 7;
+    /** Bitmask of the three mutually exclusive {@code ENTITY_EFFECT_FLAG_*} category bits. */
+    public static final int ENTITY_EFFECT_FLAG_CATEGORY_MASK =
+        ENTITY_EFFECT_FLAG_BENEFICIAL | ENTITY_EFFECT_FLAG_HARMFUL | ENTITY_EFFECT_FLAG_NEUTRAL;
+    /** Bitmask of all valid {@code EntityEffectEx.flags} bits ({@code 0..7}). */
+    public static final int ENTITY_EFFECT_EX_FLAG_MASK =
+        ENTITY_EFFECT_FLAG_CATEGORY_MASK
+            | ENTITY_EFFECT_FLAG_AMBIENT
+            | ENTITY_EFFECT_FLAG_VISIBLE
+            | ENTITY_EFFECT_FLAG_SHOW_ICON
+            | ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+            | ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME;
 
     /** Exact wire size of one {@code BlockSounds} payload ({@code 48 B}). */
     public static final int BLOCK_SOUNDS_BYTES = 48;
@@ -511,6 +532,68 @@ public final class ServerEventCodec {
         }
         long diff = endTime - gameTime;
         return (diff < 0L || diff > Integer.MAX_VALUE) ? Integer.MAX_VALUE : (int) diff;
+    }
+
+    /**
+     * Maps a {@link HostQueryCodec} {@code EFFECT_CAT_*} code ({@code 0..2}) to its matching
+     * {@code ENTITY_EFFECT_FLAG_*} category bit, or {@code 0} when {@code category} is invalid.
+     */
+    public static int entityEffectCategoryFlag(int category) {
+        return switch (category) {
+            case HostQueryCodec.EFFECT_CAT_BENEFICIAL -> ENTITY_EFFECT_FLAG_BENEFICIAL;
+            case HostQueryCodec.EFFECT_CAT_HARMFUL -> ENTITY_EFFECT_FLAG_HARMFUL;
+            case HostQueryCodec.EFFECT_CAT_NEUTRAL -> ENTITY_EFFECT_FLAG_NEUTRAL;
+            default -> 0;
+        };
+    }
+
+    /**
+     * Encodes one 40-byte little-endian {@code EntityEffectEx} entry into {@code dst[off..off+40)}:
+     * {@code effect_hash:u64 @ 0, amplifier:i32 @ 8, duration_ticks:i32 @ 12, flags:u32 @ 16,
+     * category:u8 @ 20, pad:u8[3]=0 @ 21..23, applied_elapsed_ms:u64 @ 24, updated_elapsed_ms:u64 @ 32}.
+     *
+     * <p>Rejects invalid bounds, unknown flag bits, invalid {@code category}, mismatched category
+     * flag bits, or mismatched {@code HAS_*_TIME} vs {@link #ENTITY_EFFECT_ELAPSED_UNKNOWN} by
+     * returning {@code -1} without mutating {@code dst}.
+     */
+    public static int encodeEntityEffectEx(
+        byte[] dst,
+        int off,
+        int cap,
+        long effectHash,
+        int amplifier,
+        int durationTicks,
+        int flags,
+        byte category,
+        long appliedElapsedMs,
+        long updatedElapsedMs
+    ) {
+        if (dst == null || off < 0 || cap < ENTITY_EFFECT_EX_BYTES || off > dst.length - cap) {
+            return -1;
+        }
+        int catFlag = entityEffectCategoryFlag(category & 0xFF);
+        if (catFlag == 0
+            || (flags & ~ENTITY_EFFECT_EX_FLAG_MASK) != 0
+            || (flags & ENTITY_EFFECT_FLAG_CATEGORY_MASK) != catFlag) {
+            return -1;
+        }
+        boolean hasApplied = (flags & ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME) != 0;
+        boolean hasUpdated = (flags & ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME) != 0;
+        if (hasApplied != (appliedElapsedMs != ENTITY_EFFECT_ELAPSED_UNKNOWN)
+            || hasUpdated != (updatedElapsedMs != ENTITY_EFFECT_ELAPSED_UNKNOWN)) {
+            return -1;
+        }
+        PlayerOpsCodec.putLe64(dst, off, effectHash);
+        PlayerOpsCodec.putLe32(dst, off + 8, amplifier);
+        PlayerOpsCodec.putLe32(dst, off + 12, durationTicks);
+        PlayerOpsCodec.putLe32(dst, off + 16, flags);
+        dst[off + 20] = category;
+        dst[off + 21] = 0;
+        dst[off + 22] = 0;
+        dst[off + 23] = 0;
+        PlayerOpsCodec.putLe64(dst, off + 24, appliedElapsedMs);
+        PlayerOpsCodec.putLe64(dst, off + 32, updatedElapsedMs);
+        return ENTITY_EFFECT_EX_BYTES;
     }
 
     /** Encodes a 4-byte little-endian {@code BeehiveInfo} into {@code dst} at {@code off}. */

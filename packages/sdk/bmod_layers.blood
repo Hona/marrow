@@ -8673,6 +8673,19 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         lim.to_u32()
     }
+    fn entity_effects_ex(entity: ai.EntityId, mut out: [EntityEffectEx]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
+        let max_e: u64 = ENTITY_MAX_EFFECTS.to_u64()
+        let want: u64 = if out.len() < max_e { out.len() } else { max_e }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let resp: [u8; 2564] = [0u8; 2564]
+        let need: u64 = 4u64 + want * ENTITY_EFFECT_EX_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_EFFECTS_EX, req, mut resp[0u64..need]) else { return 0u32 }
+        if n > need { return 0u32 }
+        decode_entity_effects_ex_resp(resp[0u64..n], mut out[0u64..want]) ?? 0u32
+    }
     fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
         if ai.EntityId.is_null(entity) { return -1i64 }
         bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_DISPLAY_NAME, entity.bits, mut out, -2i64)

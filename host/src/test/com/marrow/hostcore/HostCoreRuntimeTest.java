@@ -17083,7 +17083,15 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-759.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x566ABCED15BA563AL, 0L, 5141, "0.3.13"),
             HostAbi.MC_26_4_1, true).ok(), "i1154: prior 759-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 146, "i1154: at least 146 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-761.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC78A502C4AE440E1L, 0L, 5141, "0.3.13"),
+            HostAbi.MC_26_4_1, true).ok(), "i1159: prior 761-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 147, "i1159: at least 147 compatible ABI v4 hashes");
+        checkEq(39, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, "i1159: SYNC_OP_ENTITY_EFFECTS_EX == 39");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX), "i1159: 39 in playerOps range");
+        checkEq(12, PlayerOpsCodec.ENTITY_EFFECTS_EX_REQ_BYTES, "i1159: ENTITY_EFFECTS_EX_REQ_BYTES == 12");
+        checkEq(2564, PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES, "i1159: ENTITY_EFFECTS_EX_MAX_RESP_BYTES == 2564");
+        check(PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES <= 4096, "i1159: fits 4096 B FFM sync scratch");
         checkEq(37, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, "i1154: SYNC_OP_VILLAGER_INFO == 37");
         checkEq(38, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, "i1154: SYNC_OP_VILLAGER_RESTOCK == 38");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_INFO), "i1154: 37 in playerOps range");

@@ -132,17 +132,41 @@ pub const ITEM_ENTITY_LIFETIME_TICKS: i32 = 6000i32
 /// this value, `ItemEntity.tick()` stops incrementing it and the item never despawns from age.
 pub const ITEM_ENTITY_INFINITE_LIFETIME: i32 = -32768i32
 
-/// `EntityEffect.flags` bit 0: `MobEffect.isBeneficial()`.
+/// `EntityEffect.flags` / `EntityEffectEx.flags` bit 0: `MobEffectCategory.BENEFICIAL`.
 pub const ENTITY_EFFECT_FLAG_BENEFICIAL: u32 = 1u32 << 0u32
-/// `EntityEffect.flags` bit 1: `MobEffectInstance.isAmbient()`.
+/// `EntityEffect.flags` / `EntityEffectEx.flags` bit 1: `MobEffectInstance.isAmbient()`.
 pub const ENTITY_EFFECT_FLAG_AMBIENT: u32 = 1u32 << 1u32
-/// `EntityEffect.flags` bit 2: `MobEffectInstance.isVisible()`.
+/// `EntityEffect.flags` / `EntityEffectEx.flags` bit 2: `MobEffectInstance.isVisible()`.
 pub const ENTITY_EFFECT_FLAG_VISIBLE: u32 = 1u32 << 2u32
-/// `EntityEffect.flags` bit 3: `MobEffectInstance.showIcon()`.
+/// `EntityEffect.flags` / `EntityEffectEx.flags` bit 3: `MobEffectInstance.showIcon()`.
 pub const ENTITY_EFFECT_FLAG_SHOW_ICON: u32 = 1u32 << 3u32
+/// `EntityEffect.flags` / `EntityEffectEx.flags` bit 4: `MobEffectCategory.HARMFUL`.
+pub const ENTITY_EFFECT_FLAG_HARMFUL: u32 = 1u32 << 4u32
+/// `EntityEffect.flags` / `EntityEffectEx.flags` bit 5: `MobEffectCategory.NEUTRAL`.
+pub const ENTITY_EFFECT_FLAG_NEUTRAL: u32 = 1u32 << 5u32
+/// `EntityEffectEx.flags` bit 6: `applied_elapsed_ms` is known (not `ENTITY_EFFECT_ELAPSED_UNKNOWN`).
+pub const ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME: u32 = 1u32 << 6u32
+/// `EntityEffectEx.flags` bit 7: `updated_elapsed_ms` is known (not `ENTITY_EFFECT_ELAPSED_UNKNOWN`).
+pub const ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME: u32 = 1u32 << 7u32
+/// Bitmask of the three mutually exclusive `ENTITY_EFFECT_FLAG_*` category bits (`0`, `4`, `5`).
+pub const ENTITY_EFFECT_FLAG_CATEGORY_MASK: u32 =
+    ENTITY_EFFECT_FLAG_BENEFICIAL | ENTITY_EFFECT_FLAG_HARMFUL | ENTITY_EFFECT_FLAG_NEUTRAL
+/// Bitmask of all valid `EntityEffectEx.flags` bits (`0..7`).
+pub const ENTITY_EFFECT_EX_FLAG_MASK: u32 = 0xFFu32
+/// Vanilla `MobEffectInstance.INFINITE_DURATION` sentinel (`-1`).
+pub const ENTITY_EFFECT_INFINITE_DURATION: i32 = -1i32
+/// Sentinel (`std.u64.MAX`) for an unknown `EntityEffectEx` elapsed-millisecond value (for example,
+/// an effect loaded from save data before any observed server-side application or update).
+pub const ENTITY_EFFECT_ELAPSED_UNKNOWN: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 /// Fixed little-endian wire size of one `EntityEffect` (`20` bytes).
 pub const ENTITY_EFFECT_WIRE_BYTES: u64 = 20u64
-/// Maximum active effects returned by `WorldRead.entity_effects` (`64`).
+/// Fixed little-endian wire size of one `EntityEffectEx` (`40` bytes).
+pub const ENTITY_EFFECT_EX_WIRE_BYTES: u64 = 40u64
+/// Exact request wire size of `WorldRead.entity_effects_ex` (`12` bytes: `entity_id:u64`, `max_count:u32`).
+pub const ENTITY_EFFECT_EX_REQ_WIRE_BYTES: u64 = 12u64
+/// Maximum response wire size of `WorldRead.entity_effects_ex` (`4 + 64 * 40 = 2564` bytes, within 4096 B FFM scratch).
+pub const ENTITY_EFFECT_EX_MAX_RESP_WIRE_BYTES: u64 = 2564u64
+/// Maximum active effects returned by `WorldRead.entity_effects` and `WorldRead.entity_effects_ex` (`64`).
 pub const ENTITY_MAX_EFFECTS: u32 = 64u32
 
 /// Fixed little-endian wire size of one `BlockSounds` (`48` bytes).
@@ -370,6 +394,121 @@ pub fn entity_effect_empty() -> EntityEffect {
     EntityEffect { effect_hash: 0u64, amplifier: 0i32, duration_ticks: 0i32, flags: 0u32 }
 }
 
+/// One active `MobEffectInstance` with exact category and monotonic elapsed timing returned by
+/// `WorldRead.entity_effects_ex` (server-only).
+@derive(Copy, Eq)
+pub struct EntityEffectEx {
+    /// `xxh64("ns:path", 0)` of the `MobEffect` registry key (`0` for unregistered direct holders).
+    pub effect_hash: u64
+    /// Zero-based amplifier (`0` = level I).
+    pub amplifier: i32
+    /// Remaining duration in ticks (`ENTITY_EFFECT_INFINITE_DURATION = -1` for infinite effects).
+    pub duration_ticks: i32
+    /// Bitmask of `ENTITY_EFFECT_FLAG_*` bits (`0..7`), including the matching category bit and
+    /// `ENTITY_EFFECT_FLAG_HAS_{APPLIED,UPDATED}_TIME`.
+    pub flags: u32
+    /// Exact `MobEffectCategory`: `EFFECT_CAT_BENEFICIAL` (`0`), `EFFECT_CAT_HARMFUL` (`1`), or
+    /// `EFFECT_CAT_NEUTRAL` (`2`).
+    pub category: u8
+    /// Monotonic milliseconds elapsed since server-side application (or `forceAddEffect`
+    /// replacement), or `ENTITY_EFFECT_ELAPSED_UNKNOWN` when unknown (such as loaded from save data).
+    pub applied_elapsed_ms: u64
+    /// Monotonic milliseconds elapsed since the latest accepted server-side update (initial apply,
+    /// accepted `MobEffectInstance.update`, hidden-effect downgrade, or `forceAddEffect`
+    /// replacement), or `ENTITY_EFFECT_ELAPSED_UNKNOWN` when unknown.
+    pub updated_elapsed_ms: u64
+}
+
+/// Maps an `EFFECT_CAT_*` code (`0..=2`) to its `ENTITY_EFFECT_FLAG_*` category bit, or `0` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_category_flag(category: u8) -> u32 {
+    match category {
+        0u8 => ENTITY_EFFECT_FLAG_BENEFICIAL,
+        1u8 => ENTITY_EFFECT_FLAG_HARMFUL,
+        2u8 => ENTITY_EFFECT_FLAG_NEUTRAL,
+        _ => 0u32,
+    }
+}
+
+/// Extracts the exact `EFFECT_CAT_*` code from `EntityEffect.flags` or `EntityEffectEx.flags` when
+/// exactly one category bit (`BENEFICIAL`, `HARMFUL`, or `NEUTRAL`) is set; returns `.None` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_category_from_flags(flags: u32) -> Option<u8> {
+    let cat_bits: u32 = flags & ENTITY_EFFECT_FLAG_CATEGORY_MASK
+    if cat_bits == ENTITY_EFFECT_FLAG_BENEFICIAL { return .Some(EFFECT_CAT_BENEFICIAL) }
+    if cat_bits == ENTITY_EFFECT_FLAG_HARMFUL { return .Some(EFFECT_CAT_HARMFUL) }
+    if cat_bits == ENTITY_EFFECT_FLAG_NEUTRAL { return .Some(EFFECT_CAT_NEUTRAL) }
+    .None
+}
+
+/// Constructs a canonical `EntityEffectEx`, clamping out-of-range `category` to
+/// `EFFECT_CAT_NEUTRAL`, keeping `AMBIENT | VISIBLE | SHOW_ICON` from `vis_flags`, setting the
+/// matching category flag bit, and setting `ENTITY_EFFECT_FLAG_HAS_{APPLIED,UPDATED}_TIME` iff the
+/// corresponding elapsed value differs from `ENTITY_EFFECT_ELAPSED_UNKNOWN`.
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_ex_new(
+    effect_hash: u64,
+    amplifier: i32,
+    duration_ticks: i32,
+    category: u8,
+    vis_flags: u32,
+    applied_elapsed_ms: u64,
+    updated_elapsed_ms: u64,
+) -> EntityEffectEx {
+    let cat: u8 = if category > EFFECT_CAT_MAX { EFFECT_CAT_NEUTRAL } else { category }
+    let vis_mask: u32 = ENTITY_EFFECT_FLAG_AMBIENT | ENTITY_EFFECT_FLAG_VISIBLE | ENTITY_EFFECT_FLAG_SHOW_ICON
+    let flags: u32 = (vis_flags & vis_mask) | entity_effect_category_flag(cat)
+    if applied_elapsed_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN {
+        flags = flags | ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+    }
+    if updated_elapsed_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN {
+        flags = flags | ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME
+    }
+    EntityEffectEx {
+        effect_hash,
+        amplifier,
+        duration_ticks,
+        flags,
+        category: cat,
+        applied_elapsed_ms,
+        updated_elapsed_ms,
+    }
+}
+
+/// Returns a canonical empty `EntityEffectEx` (`EFFECT_CAT_NEUTRAL`, both elapsed times unknown).
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_ex_empty() -> EntityEffectEx {
+    EntityEffectEx {
+        effect_hash: 0u64,
+        amplifier: 0i32,
+        duration_ticks: 0i32,
+        flags: ENTITY_EFFECT_FLAG_NEUTRAL,
+        category: EFFECT_CAT_NEUTRAL,
+        applied_elapsed_ms: ENTITY_EFFECT_ELAPSED_UNKNOWN,
+        updated_elapsed_ms: ENTITY_EFFECT_ELAPSED_UNKNOWN,
+    }
+}
+
+/// Returns `true` when `e.applied_elapsed_ms` is known (not `ENTITY_EFFECT_ELAPSED_UNKNOWN`).
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_ex_has_applied_time(e: EntityEffectEx) -> bool {
+    (e.flags & ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME) != 0u32
+        && e.applied_elapsed_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN
+}
+
+/// Returns `true` when `e.updated_elapsed_ms` is known (not `ENTITY_EFFECT_ELAPSED_UNKNOWN`).
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_ex_has_updated_time(e: EntityEffectEx) -> bool {
+    (e.flags & ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME) != 0u32
+        && e.updated_elapsed_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN
+}
+
+/// Returns `true` when `e.duration_ticks == ENTITY_EFFECT_INFINITE_DURATION` (`-1`).
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_ex_is_infinite(e: EntityEffectEx) -> bool {
+    e.duration_ticks == ENTITY_EFFECT_INFINITE_DURATION
+}
+
 /// Per-block-state `BlockSoundSet` returned by `WorldRead.block_sounds`.
 @derive(Copy)
 pub struct BlockSounds {
@@ -589,6 +728,92 @@ pub fn decode_entity_effect(src: [u8]) -> Option<EntityEffect> {
         duration_ticks: wire.get_i32_le(src, 12u64),
         flags: wire.get_u32_le(src, 16u64),
     })
+}
+
+/// Encodes one 40-byte little-endian `EntityEffectEx` into `dst[0..40]`.
+/// Rejects short buffers, invalid `category`, unknown flag bits, mismatched category flag bits,
+/// or mismatched `HAS_*_TIME` flags versus `ENTITY_EFFECT_ELAPSED_UNKNOWN`.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_effect_ex(e: EntityEffectEx, mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_EFFECT_EX_WIRE_BYTES { return false }
+    let cat_flag: u32 = entity_effect_category_flag(e.category)
+    if cat_flag == 0u32 { return false }
+    if (e.flags & ENTITY_EFFECT_EX_FLAG_MASK) != e.flags { return false }
+    if (e.flags & ENTITY_EFFECT_FLAG_CATEGORY_MASK) != cat_flag { return false }
+    let has_app: bool = (e.flags & ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME) != 0u32
+    let has_upd: bool = (e.flags & ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME) != 0u32
+    if has_app != (e.applied_elapsed_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN) { return false }
+    if has_upd != (e.updated_elapsed_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN) { return false }
+    wire.put_u64_le(mut dst, 0u64, e.effect_hash)
+    wire.put_i32_le(mut dst, 8u64, e.amplifier)
+    wire.put_i32_le(mut dst, 12u64, e.duration_ticks)
+    wire.put_u32_le(mut dst, 16u64, e.flags)
+    dst[20u64] = e.category
+    dst[21u64] = 0u8
+    dst[22u64] = 0u8
+    dst[23u64] = 0u8
+    wire.put_u64_le(mut dst, 24u64, e.applied_elapsed_ms)
+    wire.put_u64_le(mut dst, 32u64, e.updated_elapsed_ms)
+    true
+}
+
+/// Decodes one 40-byte little-endian `EntityEffectEx` from `src[0..40]`.
+/// Fails closed to `.None` on short buffers, non-zero reserved padding bytes (`21..24`), invalid
+/// `category`, unknown or mismatched flag bits, or inconsistent `HAS_*_TIME` sentinels.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_effect_ex(src: [u8]) -> Option<EntityEffectEx> {
+    if src.len() < ENTITY_EFFECT_EX_WIRE_BYTES { return .None }
+    let flags: u32 = wire.get_u32_le(src, 16u64)
+    let category: u8 = src[20u64]
+    if src[21u64] != 0u8 || src[22u64] != 0u8 || src[23u64] != 0u8 { return .None }
+    let cat_flag: u32 = entity_effect_category_flag(category)
+    if cat_flag == 0u32 { return .None }
+    if (flags & ENTITY_EFFECT_EX_FLAG_MASK) != flags { return .None }
+    if (flags & ENTITY_EFFECT_FLAG_CATEGORY_MASK) != cat_flag { return .None }
+    let applied_ms: u64 = wire.get_u64_le(src, 24u64)
+    let updated_ms: u64 = wire.get_u64_le(src, 32u64)
+    let has_app: bool = (flags & ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME) != 0u32
+    let has_upd: bool = (flags & ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME) != 0u32
+    if has_app != (applied_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN) { return .None }
+    if has_upd != (updated_ms != ENTITY_EFFECT_ELAPSED_UNKNOWN) { return .None }
+    .Some(EntityEffectEx {
+        effect_hash: wire.get_u64_le(src, 0u64),
+        amplifier: wire.get_i32_le(src, 8u64),
+        duration_ticks: wire.get_i32_le(src, 12u64),
+        flags,
+        category,
+        applied_elapsed_ms: applied_ms,
+        updated_elapsed_ms: updated_ms,
+    })
+}
+
+/// Decodes a complete `WorldRead.entity_effects_ex` response (`count:u32` + `count * 40` B) into
+/// `out`, checking exact byte length, `count <= min(out.len(), ENTITY_MAX_EFFECTS)`, and every
+/// entry before writing to `out`. Returns `.None` on any malformed or truncated payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_effects_ex_resp(src: [u8], mut out: [EntityEffectEx]) -> Option<u32> {
+    if src.len() < 4u64 { return .None }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    let max_e: u64 = ENTITY_MAX_EFFECTS.to_u64()
+    if cnt > max_e || cnt > out.len() { return .None }
+    if src.len() != 4u64 + cnt * ENTITY_EFFECT_EX_WIRE_BYTES { return .None }
+    let i: u64 = 0u64
+    while i < cnt {
+        let at: u64 = 4u64 + i * ENTITY_EFFECT_EX_WIRE_BYTES
+        if decode_entity_effect_ex(src[at..(at + ENTITY_EFFECT_EX_WIRE_BYTES)]) is .None {
+            return .None
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < cnt {
+        let at: u64 = 4u64 + j * ENTITY_EFFECT_EX_WIRE_BYTES
+        if decode_entity_effect_ex(src[at..(at + ENTITY_EFFECT_EX_WIRE_BYTES)]) is .Some(ef) {
+            out[j] = ef
+        }
+        j += 1u64
+    }
+    .Some(cnt.to_u32())
 }
 
 /// Encodes `bs` into `dst[0..48]` in little-endian order.
@@ -985,6 +1210,8 @@ pub struct SimEntityInspectState {
     pub villager_restock: Map<u64, VillagerRestock>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
     pub effects: Map<u64, Vec<EntityEffect>>
+    /// Simulated `EntityEffectEx` lists keyed by `EntityId.bits`.
+    pub effects_ex: Map<u64, Vec<EntityEffectEx>>
     /// Simulated display names keyed by `EntityId.bits`.
     pub display_names: Map<u64, str>
     /// Simulated UUID-to-username cache.
@@ -1037,6 +1264,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         villager_info: Map.new<u64, VillagerInfo>(),
         villager_restock: Map.new<u64, VillagerRestock>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
+        effects_ex: Map.new<u64, Vec<EntityEffectEx>>(),
         display_names: Map.new<u64, str>(),
         usernames: Vec.new<SimUsernameEntry>(),
         fall_distances: Map.new<u32, f32>(),
@@ -1155,6 +1383,45 @@ pub fn sim_entity_effects_locked(st: SimState, entity: ai.EntityId, mut out: [En
     let i: u64 = 0u64
     while i < n {
         out[i] = list[i]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Reads simulated `EntityEffectEx`s for `entity` from a locked `SimState`. Uses explicit
+/// `sim_set_entity_effects_ex` fixtures when present (including an explicit empty slice);
+/// otherwise falls back to `sim_set_entity_effects` entries with unknown elapsed timing and
+/// category derived from `ENTITY_EFFECT_FLAG_{BENEFICIAL,HARMFUL,NEUTRAL}` (defaulting to
+/// `EFFECT_CAT_NEUTRAL` when no single category bit is set).
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_effects_ex_locked(st: SimState, entity: ai.EntityId, mut out: [EntityEffectEx]) -> u32 {
+    if ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return 0u32 }
+    let cap: u64 = if out.len() < ENTITY_MAX_EFFECTS.to_u64() { out.len() } else { ENTITY_MAX_EFFECTS.to_u64() }
+    if st.ei.effects_ex.get_view(resolved.bits) is .Some(list) {
+        let n: u64 = if list.len() < cap { list.len() } else { cap }
+        let i: u64 = 0u64
+        while i < n {
+            let e: EntityEffectEx = list[i]
+            out[i] = entity_effect_ex_new(
+                e.effect_hash, e.amplifier, e.duration_ticks, e.category, e.flags,
+                e.applied_elapsed_ms, e.updated_elapsed_ms,
+            )
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    let .Some(base) = st.ei.effects.get_view(resolved.bits) else { return 0u32 }
+    let n: u64 = if base.len() < cap { base.len() } else { cap }
+    let i: u64 = 0u64
+    while i < n {
+        let e: EntityEffect = base[i]
+        let cat: u8 = entity_effect_category_from_flags(e.flags) ?? EFFECT_CAT_NEUTRAL
+        out[i] = entity_effect_ex_new(
+            e.effect_hash, e.amplifier, e.duration_ticks, cat, e.flags,
+            ENTITY_EFFECT_ELAPSED_UNKNOWN, ENTITY_EFFECT_ELAPSED_UNKNOWN,
+        )
         i += 1u64
     }
     n.to_u32()
@@ -1623,6 +1890,45 @@ pub fn sim_set_entity_effects(s: std.sync.Shared<std.sync.Mutex<SimState>>, enti
         let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
         if ai.EntityId.is_null(resolved) { return }
         st.ei.effects.insert(resolved.bits, move v)
+    })
+}
+
+/// Sets simulated `EntityEffectEx`s returned by `WorldRead.entity_effects_ex` for `entity` on `s`.
+/// Each entry is normalized with `entity_effect_ex_new` so category and `HAS_*_TIME` flags stay
+/// consistent with `category` and `ENTITY_EFFECT_ELAPSED_UNKNOWN`. Passing an empty slice overrides
+/// any `sim_set_entity_effects` fallback with zero effects; call `sim_clear_entity_effects_ex` to
+/// remove the override. Cleared automatically on `WorldWrite.entity_despawn`.
+pub fn sim_set_entity_effects_ex(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    effects: [EntityEffectEx],
+) {
+    if ai.EntityId.is_null(entity) { return }
+    let v: Vec<EntityEffectEx> = Vec.with_capacity<EntityEffectEx>(effects.len())
+    let i: u64 = 0u64
+    while i < effects.len() {
+        let e: EntityEffectEx = effects[i]
+        v.push(entity_effect_ex_new(
+            e.effect_hash, e.amplifier, e.duration_ticks, e.category, e.flags,
+            e.applied_elapsed_ms, e.updated_elapsed_ms,
+        ))
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.effects_ex.insert(resolved.bits, move v)
+    })
+}
+
+/// Clears any explicit simulated `EntityEffectEx` fixture for `entity` on `s` (restoring fallback
+/// to `sim_set_entity_effects` if one is set).
+pub fn sim_clear_entity_effects_ex(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.ei.effects_ex.remove(resolved.bits)
     })
 }
 

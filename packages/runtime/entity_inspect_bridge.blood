@@ -40,6 +40,8 @@ pub const SYNC_OP_ENTITY_EYE_HEIGHT: u32 = 34u32
 pub const SYNC_OP_VILLAGER_INFO: u32 = 37u32
 /// Synchronous host upcall opcode: read server-only `Villager` restock state without initializing offers.
 pub const SYNC_OP_VILLAGER_RESTOCK: u32 = 38u32
+/// Synchronous host upcall opcode: read server-only active `LivingEntity` effects with exact category and monotonic timing.
+pub const SYNC_OP_ENTITY_EFFECTS_EX: u32 = 39u32
 
 /// Runtime implementation of `Ui.display_item_activation` (client-only).
 pub fn rtu_display_item_activation(mut b: HostBridge, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
@@ -167,6 +169,26 @@ pub fn rtw_entity_effects(b: HostBridge, entity: ai.EntityId, mut out: [marrow.E
         return n.to_u32()
     }
     marrow.sim_entity_effects_locked(b.sim, entity, mut out)
+}
+
+/// Runtime implementation of `WorldRead.entity_effects_ex` (server-only on live hosts).
+@budget(max_heap_allocs: 0)
+pub fn rtw_entity_effects_ex(b: HostBridge, entity: ai.EntityId, mut out: [marrow.EntityEffectEx]) -> u32 needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.mod_cfg.remote_session || b.host_sync_call_fn == 0u64 { return 0u32 }
+        let max_e: u64 = marrow.ENTITY_MAX_EFFECTS.to_u64()
+        let want: u64 = if out.len() < max_e { out.len() } else { max_e }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let resp: [u8; 2564] = [0u8; 2564]
+        let cap: u64 = 4u64 + want * marrow.ENTITY_EFFECT_EX_WIRE_BYTES
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_EFFECTS_EX, req, mut resp[0u64..cap])
+        if rc < 4i32 || rc.to_u64() > cap { return 0u32 }
+        return marrow.decode_entity_effects_ex_resp(resp[0u64..rc.to_u64()], mut out[0u64..want]) ?? 0u32
+    }
+    marrow.sim_entity_effects_ex_locked(b.sim, entity, mut out)
 }
 
 /// Runtime implementation of `WorldRead.entity_display_name`.
@@ -718,6 +740,38 @@ priv fn svc_wr_entity_inspect(
             i += 1u64
         }
         svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + cnt * marrow.ENTITY_EFFECT_WIRE_BYTES)])
+    } else if op == marrow.OP_WR_ENTITY_EFFECTS_EX {
+        if in_bytes.len() != marrow.ENTITY_EFFECT_EX_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let req_max: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let max_e: u64 = marrow.ENTITY_MAX_EFFECTS.to_u64()
+        let want: u64 = if req_max < max_e { req_max } else { max_e }
+        if out_cap.to_u64() < 4u64 + want * marrow.ENTITY_EFFECT_EX_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64])
+            && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session)
+        {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let tmp: [marrow.EntityEffectEx; 64] = [marrow.entity_effect_ex_empty(); 64]
+        let cnt: u64 = rtw_entity_effects_ex(b_sl[0u64], eid, mut tmp[0u64..want]).to_u64()
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 2564] = [0u8; 2564]
+        let written: u64 = 0u64
+        let i: u64 = 0u64
+        while i < cnt {
+            let at: u64 = 4u64 + written * marrow.ENTITY_EFFECT_EX_WIRE_BYTES
+            if marrow.encode_entity_effect_ex(tmp[i], mut resp[at..(at + marrow.ENTITY_EFFECT_EX_WIRE_BYTES)]) {
+                written += 1u64
+            }
+            i += 1u64
+        }
+        wire.put_u32_le(mut resp, 0u64, written.to_u32())
+        svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + written * marrow.ENTITY_EFFECT_EX_WIRE_BYTES)])
     } else if op == marrow.OP_WR_ENTITY_DISPLAY_NAME {
         if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }

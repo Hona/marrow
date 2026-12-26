@@ -2000,6 +2000,16 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 22i32
         }
+        if op_u == SYNC_OP_ENTITY_EFFECTS_EX && out_cap >= 44i32 {
+            let r: [u8; 44] = [0u8; 44]
+            wire.put_u32_le(mut r, 0u64, 1u32)
+            let _ = marrow.encode_entity_effect_ex(
+                marrow.entity_effect_ex_new(9u64, 0i32, -1i32, marrow.EFFECT_CAT_HARMFUL, marrow.ENTITY_EFFECT_FLAG_VISIBLE, 100u64, 20u64),
+                mut r[4u64..44u64],
+            )
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 44i32
+        }
         if op_u == SYNC_OP_ATTR_BASE_VALUE && out_cap >= 9i32 {
             let r: [u8; 9] = [0u8; 9]
             r[0u64] = 1u8
@@ -2225,7 +2235,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 90] = [
+        let read_ops: [u32; 91] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2246,6 +2256,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_PLAYER_RESPAWN,
             SYNC_OP_VILLAGER_INFO,
             SYNC_OP_VILLAGER_RESTOCK,
+            SYNC_OP_ENTITY_EFFECTS_EX,
             HC_BLOCK_PLACEMENT_STATE,
             HC_BLOCK_TOOL_CHECK,
             HC_PORT_INFO,
@@ -2866,8 +2877,10 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert marrow.WorldRead.entity_equip_mask(eid) == .Some(0x3Fu8)
                 assert marrow.WorldRead.villager_info(eid) is .Some(_)
                 assert marrow.WorldRead.villager_restock(eid) is .Some(_)
+                let eff_ex: [marrow.EntityEffectEx; 2] = [marrow.entity_effect_ex_empty(); 2]
+                assert marrow.WorldRead.entity_effects_ex(eid, mut eff_ex) == 1u32
             }
-            assert tlt_spy_read(spy_mem).0 == 22u64
+            assert tlt_spy_read(spy_mem).0 == 23u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

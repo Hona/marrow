@@ -95,6 +95,7 @@ public final class Mc264Hooks {
     public static final String IFACE_TADPOLE_ACCESS = "com/marrow/bridge/MarrowTadpoleAccess";
     public static final String IFACE_CAMPFIRE_ACCESS = "com/marrow/bridge/MarrowCampfireAccess";
     public static final String IFACE_VILLAGER_ACCESS = "com/marrow/bridge/MarrowVillagerAccess";
+    public static final String IFACE_MOB_EFFECT_INSTANCE_ACCESS = "com/marrow/bridge/MarrowMobEffectInstanceAccess";
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
@@ -406,6 +407,7 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/storage/loot/predicates/LootItemRandomChanceWithEnchantedBonusCondition";
     public static final String CLS_ABSTRACT_VILLAGER = "net/minecraft/world/entity/npc/villager/AbstractVillager";
     public static final String CLS_VILLAGER = "net/minecraft/world/entity/npc/villager/Villager";
+    public static final String CLS_MOB_EFFECT_INSTANCE = "net/minecraft/world/effect/MobEffectInstance";
     public static final String CLS_CREEPER = "net/minecraft/world/entity/monster/Creeper";
     public static final String CLS_NEAREST_ATTACKABLE_TARGET_GOAL =
         "net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal";
@@ -4555,6 +4557,7 @@ public final class Mc264Hooks {
         srv.add(CLS_ABSTRACT_VILLAGER);
         srv.add(CLS_TADPOLE);
         srv.add(CLS_CAMPFIRE_BLOCK_ENTITY);
+        srv.add(CLS_MOB_EFFECT_INSTANCE);
         srv.add(CLS_PALETTED_CONTAINER);
         srv.add(CLS_ANVIL_MENU);
         srv.add(CLS_VILLAGE_SIEGE);
@@ -4854,6 +4857,9 @@ public final class Mc264Hooks {
                 ),
                 resolver
             );
+        }
+        if (CLS_MOB_EFFECT_INSTANCE.equals(internalName)) {
+            return patchMobEffectInstanceAccess(classBytes, resolver);
         }
         if (CLS_PALETTED_CONTAINER.equals(internalName)) {
             return patchPalettedContainer(classBytes, resolver);
@@ -7302,21 +7308,85 @@ public final class Mc264Hooks {
     }
 
     /**
+     * Idempotently injects {@code MarrowMobEffectInstanceAccess} with synthetic
+     * {@code long marrow$appliedNanos} and {@code long marrow$updatedNanos} fields (default
+     * {@code 0L} = unknown) onto {@code MobEffectInstance}. Existing constructors, {@code CODEC},
+     * {@code equals}, and {@code hashCode} are left untouched.
+     */
+    static byte[] patchMobEffectInstanceAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, IFACE_MOB_EFFECT_INSTANCE_ACCESS)) {
+            return null;
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_MOB_EFFECT_INSTANCE);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(IFACE_MOB_EFFECT_INSTANCE_ACCESS);
+        java.lang.constant.ClassDesc cdLong = java.lang.constant.ConstantDescs.CD_long;
+        boolean addApplied = !hasField(model, "marrow$appliedNanos", "J");
+        boolean addUpdated = !hasField(model, "marrow$updatedNanos", "J");
+        int privSynth = java.lang.classfile.ClassFile.ACC_PRIVATE | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                if (addApplied) {
+                    cb.withField("marrow$appliedNanos", cdLong, privSynth);
+                }
+                if (addUpdated) {
+                    cb.withField("marrow$updatedNanos", cdLong, privSynth);
+                }
+                cb.withMethodBody("marrow$getAppliedNanos", java.lang.constant.MethodTypeDesc.ofDescriptor("()J"), pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "marrow$appliedNanos", cdLong).lreturn());
+                cb.withMethodBody("marrow$setAppliedNanos", java.lang.constant.MethodTypeDesc.ofDescriptor("(J)V"), pubSynth,
+                    c -> c.aload(0).lload(1).putfield(cdSelf, "marrow$appliedNanos", cdLong).return_());
+                cb.withMethodBody("marrow$getUpdatedNanos", java.lang.constant.MethodTypeDesc.ofDescriptor("()J"), pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "marrow$updatedNanos", cdLong).lreturn());
+                cb.withMethodBody("marrow$setUpdatedNanos", java.lang.constant.MethodTypeDesc.ofDescriptor("(J)V"), pubSynth,
+                    c -> c.aload(0).lload(1).putfield(cdSelf, "marrow$updatedNanos", cdLong).return_());
+            }
+        });
+    }
+
+    /**
      * Idempotently patches {@code LivingEntity.addEffect(MobEffectInstance, Entity)} to filter or
      * cancel incoming effects via {@code Mc264EntityTraits.filterAddEffect} (applying
      * {@code TRAIT_STAT_{GOOD,BAD}_EFFECT_DURATION_MULT} and dispatching {@code .EffectApply}),
-     * and {@code LivingEntity.knockback(DDD,DamageSource,FZ)V} to scale incoming strength via
-     * {@code Mc264EntityTraits.scaleKnockback}.
+     * {@code LivingEntity.knockback(DDD,DamageSource,FZ)V} to scale incoming strength via
+     * {@code Mc264EntityTraits.scaleKnockback}, and {@code onEffectAdded} /
+     * {@code onEffectUpdated} / {@code forceAddEffect} to record monotonic server-side
+     * application and latest-accepted-update stamps via {@code Mc264EntityInspect}.
      */
-    private static byte[] patchLivingEntityEffectsAndTraits(byte[] classBytes, ClassHierarchyResolver resolver) {
+    static byte[] patchLivingEntityEffectsAndTraits(byte[] classBytes, ClassHierarchyResolver resolver) {
         String addDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z";
         String kbDesc = "(DDDLnet/minecraft/world/damagesource/DamageSource;FZ)V";
+        String effAddedDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)V";
+        String effUpdatedDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;ZLnet/minecraft/world/entity/Entity;)V";
         boolean needAdd = !methodCalls(classBytes, "addEffect", addDesc, ENTITY_TRAITS, "filterAddEffect");
         boolean needKb = !methodCalls(classBytes, "knockback", kbDesc, ENTITY_TRAITS, "scaleKnockback");
-        if (!needAdd && !needKb) {
+        boolean needEffAdded = !methodCalls(classBytes, "onEffectAdded", effAddedDesc, ENTITY_INSPECT, "onLivingEffectApplied");
+        boolean needEffUpdated = !methodCalls(classBytes, "onEffectUpdated", effUpdatedDesc, ENTITY_INSPECT, "onLivingEffectUpdated");
+        boolean needForceAdd = !methodCalls(classBytes, "forceAddEffect", effAddedDesc, ENTITY_INSPECT, "onLivingEffectApplied");
+        if (!needAdd && !needKb && !needEffAdded && !needEffUpdated && !needForceAdd) {
             return null;
         }
         var cdTraits = java.lang.constant.ClassDesc.ofInternalName(ENTITY_TRAITS);
+        var cdInspect = java.lang.constant.ClassDesc.ofInternalName(ENTITY_INSPECT);
         var mtdAdd = java.lang.constant.MethodTypeDesc.ofDescriptor(
             "(Lnet/minecraft/world/entity/LivingEntity;"
                 + "Lnet/minecraft/world/effect/MobEffectInstance;"
@@ -7324,12 +7394,21 @@ public final class Mc264Hooks {
                 + "Lnet/minecraft/world/effect/MobEffectInstance;");
         var mtdKb = java.lang.constant.MethodTypeDesc.ofDescriptor(
             "(DLnet/minecraft/world/entity/LivingEntity;)D");
+        var mtdEffApplied = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/entity/LivingEntity;"
+                + "Lnet/minecraft/world/effect/MobEffectInstance;)V");
+        var mtdEffUpdated = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/entity/LivingEntity;"
+                + "Lnet/minecraft/world/effect/MobEffectInstance;Z)V");
         ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
         var cf = java.lang.classfile.ClassFile.of(
             java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
         var model = cf.parse(classBytes);
         boolean[] matchedAdd = { !needAdd };
         boolean[] matchedKb = { !needKb };
+        boolean[] matchedEffAdded = { !needEffAdded };
+        boolean[] matchedEffUpdated = { !needEffUpdated };
+        boolean[] matchedForceAdd = { !needForceAdd };
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof java.lang.classfile.MethodModel mm && mm.code().isPresent()) {
                 String mn = mm.methodName().stringValue();
@@ -7379,6 +7458,68 @@ public final class Mc264Hooks {
                         }));
                     return;
                 }
+                if (needEffAdded && "onEffectAdded".equals(mn) && effAddedDesc.equals(md)) {
+                    matchedEffAdded[0] = true;
+                    cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                        new java.lang.classfile.CodeTransform() {
+                            @Override
+                            public void atStart(java.lang.classfile.CodeBuilder code) {
+                                code.aload(0);
+                                code.aload(1);
+                                code.invokestatic(cdInspect, "onLivingEffectApplied", mtdEffApplied);
+                            }
+
+                            @Override
+                            public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                    return;
+                }
+                if (needEffUpdated && "onEffectUpdated".equals(mn) && effUpdatedDesc.equals(md)) {
+                    matchedEffUpdated[0] = true;
+                    cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                        new java.lang.classfile.CodeTransform() {
+                            @Override
+                            public void atStart(java.lang.classfile.CodeBuilder code) {
+                                code.aload(0);
+                                code.aload(1);
+                                code.iload(2);
+                                code.invokestatic(cdInspect, "onLivingEffectUpdated", mtdEffUpdated);
+                            }
+
+                            @Override
+                            public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                    return;
+                }
+                if (needForceAdd && "forceAddEffect".equals(mn) && effAddedDesc.equals(md)) {
+                    cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                        new java.lang.classfile.CodeTransform() {
+                            private boolean done;
+
+                            @Override
+                            public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                                code.with(el);
+                                // In forceAddEffect's replacement branch (prev != null), vanilla calls
+                                // onEffectUpdated(newInst, true, source) instead of onEffectAdded.
+                                // Reset both applied and updated stamps to the same replacement instant.
+                                if (!done
+                                    && el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && "onEffectUpdated".equals(inv.name().stringValue())
+                                    && effUpdatedDesc.equals(inv.type().stringValue())) {
+                                    code.aload(0);
+                                    code.aload(1);
+                                    code.invokestatic(cdInspect, "onLivingEffectApplied", mtdEffApplied);
+                                    done = true;
+                                    matchedForceAdd[0] = true;
+                                }
+                            }
+                        }));
+                    return;
+                }
             }
             cb.with(ce);
         });
@@ -7387,6 +7528,15 @@ public final class Mc264Hooks {
         }
         if (!matchedKb[0]) {
             throw new IllegalStateException("Mc264Hooks: missing knockback anchor in " + CLS_LIVING_ENTITY);
+        }
+        if (!matchedEffAdded[0]) {
+            throw new IllegalStateException("Mc264Hooks: missing onEffectAdded anchor in " + CLS_LIVING_ENTITY);
+        }
+        if (!matchedEffUpdated[0]) {
+            throw new IllegalStateException("Mc264Hooks: missing onEffectUpdated anchor in " + CLS_LIVING_ENTITY);
+        }
+        if (!matchedForceAdd[0]) {
+            throw new IllegalStateException("Mc264Hooks: missing forceAddEffect/onEffectUpdated anchor in " + CLS_LIVING_ENTITY);
         }
         return out;
     }

@@ -221,6 +221,49 @@ public final class Mc264EntityInteractHookTest {
             }
         }
 
+        private static final class TestMobEffect extends net.minecraft.world.effect.MobEffect {
+            TestMobEffect(net.minecraft.world.effect.MobEffectCategory category, int color) {
+                super(category, color);
+            }
+        }
+
+        private static final class TestMobEffectInstance extends net.minecraft.world.effect.MobEffectInstance
+            implements com.marrow.bridge.MarrowMobEffectInstanceAccess {
+            long appliedNanos;
+            long updatedNanos;
+
+            TestMobEffectInstance(
+                Holder<net.minecraft.world.effect.MobEffect> effect,
+                int duration,
+                int amplifier,
+                boolean ambient,
+                boolean visible,
+                boolean showIcon
+            ) {
+                super(effect, duration, amplifier, ambient, visible, showIcon);
+            }
+
+            @Override
+            public long marrow$getAppliedNanos() {
+                return this.appliedNanos;
+            }
+
+            @Override
+            public void marrow$setAppliedNanos(long nanos) {
+                this.appliedNanos = nanos;
+            }
+
+            @Override
+            public long marrow$getUpdatedNanos() {
+                return this.updatedNanos;
+            }
+
+            @Override
+            public void marrow$setUpdatedNanos(long nanos) {
+                this.updatedNanos = nanos;
+            }
+        }
+
         private static final class SingleClassLoader extends ClassLoader {
             SingleClassLoader(ClassLoader parent) {
                 super(parent);
@@ -1557,6 +1600,327 @@ public final class Mc264EntityInteractHookTest {
                     check(oAcc.marrow$getRawOffers() == pOffers, "patched marrow$getRawOffers returns exact offers ref");
                     checkEq(2, vAcc.marrow$getNumberOfRestocksToday(), "patched marrow$getNumberOfRestocksToday == 2");
                     checkEq(98_765L, vAcc.marrow$getLastRestockGameTime(), "patched marrow$getLastRestockGameTime == 98765");
+                }
+
+                // #1159: WorldRead.entity_effects_ex (39, server-only) + exact category flags on entity_effects (8).
+                {
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_BENEFICIAL,
+                        Mc264EntityInspect.effectCategoryCode(net.minecraft.world.effect.MobEffectCategory.BENEFICIAL), "cat BENEFICIAL");
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_HARMFUL,
+                        Mc264EntityInspect.effectCategoryCode(net.minecraft.world.effect.MobEffectCategory.HARMFUL), "cat HARMFUL");
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_NEUTRAL,
+                        Mc264EntityInspect.effectCategoryCode(net.minecraft.world.effect.MobEffectCategory.NEUTRAL), "cat NEUTRAL");
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_NEUTRAL,
+                        Mc264EntityInspect.effectCategoryCode(null), "cat null -> NEUTRAL");
+                    var speed = net.minecraft.world.effect.MobEffects.SPEED;
+                    var poison = net.minecraft.world.effect.MobEffects.POISON;
+                    var glowing = net.minecraft.world.effect.MobEffects.GLOWING;
+                    var regen = net.minecraft.world.effect.MobEffects.REGENERATION;
+                    long speedHash = Xxh64.hash("minecraft:speed");
+                    long poisonHash = Xxh64.hash("minecraft:poison");
+                    long glowingHash = Xxh64.hash("minecraft:glowing");
+                    long regenHash = Xxh64.hash("minecraft:regeneration");
+
+                    Cow effCow = new Cow(EntityTypes.COW, serverMob.level());
+                    effCow.setId(351);
+                    setField(effCow, Entity.class, "level", serverLevel);
+                    Cow cliCow = new Cow(EntityTypes.COW, serverMob.level());
+                    cliCow.setId(352);
+                    // Ensure cliCow is on a client-side level for isClientSide() gating.
+                    Level cliLvl = alloc(ClientLevel.class);
+                    setField(cliLvl, Level.class, "isClientSide", true);
+                    setField(cliCow, Entity.class, "level", cliLvl);
+
+                    Map<Holder<net.minecraft.world.effect.MobEffect>, net.minecraft.world.effect.MobEffectInstance> activeMap =
+                        effCow.getActiveEffectsMap();
+
+                    // Client-side LivingEntity hooks must not stamp.
+                    TestMobEffectInstance cliInst = new TestMobEffectInstance(speed, 200, 0, false, true, true);
+                    Mc264EntityInspect.onLivingEffectApplied(cliCow, cliInst);
+                    Mc264EntityInspect.onLivingEffectUpdated(cliCow, cliInst, true);
+                    checkEq(0L, cliInst.appliedNanos, "client-side onLivingEffectApplied ignored");
+                    checkEq(0L, cliInst.updatedNanos, "client-side onLivingEffectUpdated ignored");
+
+                    // Server-side apply, 600-tick sync (doRefreshAttributes=false), rejected update, accepted update, replacement.
+                    long t0 = 10_000_000_000L;
+                    TestMobEffectInstance spInst = new TestMobEffectInstance(speed, 400, 1, false, true, true);
+                    Mc264EntityInspect.stampEffectApplied(spInst, t0);
+                    checkEq(t0, spInst.appliedNanos, "speed applied stamped");
+                    checkEq(t0, spInst.updatedNanos, "speed updated stamped");
+
+                    // Periodic 600-tick sync passes doRefreshAttributes=false and MUST NOT bump updatedNanos.
+                    Mc264EntityInspect.onLivingEffectUpdated(effCow, spInst, false);
+                    checkEq(t0, spInst.updatedNanos, "600-tick sync (false) does not bump updatedNanos");
+
+                    // Rejected weaker/shorter MobEffectInstance.update returns false -> caller does not stamp.
+                    TestMobEffectInstance weaker = new TestMobEffectInstance(speed, 100, 0, false, true, true);
+                    check(!spInst.update(weaker), "weaker/shorter update rejected by vanilla");
+                    checkEq(t0, spInst.updatedNanos, "rejected update leaves updatedNanos unchanged");
+
+                    // Accepted refresh (longer duration, same amplifier) returns true -> bumps updated only.
+                    TestMobEffectInstance longer = new TestMobEffectInstance(speed, 800, 1, false, true, true);
+                    check(spInst.update(longer), "longer update accepted by vanilla");
+                    long t1 = t0 + 1_250_000_000L; // +1250 ms
+                    Mc264EntityInspect.stampEffectUpdated(spInst, t1);
+                    checkEq(t0, spInst.appliedNanos, "accepted refresh keeps appliedNanos");
+                    checkEq(t1, spInst.updatedNanos, "accepted refresh bumps updatedNanos");
+
+                    // Live onLivingEffectApplied / onLivingEffectUpdated set non-zero monotonic stamps.
+                    TestMobEffectInstance liveInst = new TestMobEffectInstance(poison, -1, 0, true, true, false);
+                    Mc264EntityInspect.onLivingEffectApplied(effCow, liveInst);
+                    check(liveInst.appliedNanos != 0L && liveInst.appliedNanos == liveInst.updatedNanos,
+                        "onLivingEffectApplied stamps equal non-zero applied/updated");
+                    long savedApp = liveInst.appliedNanos;
+                    liveInst.updatedNanos = savedApp - 5_000_000L;
+                    Mc264EntityInspect.onLivingEffectUpdated(effCow, liveInst, true);
+                    checkEq(savedApp, liveInst.appliedNanos, "onLivingEffectUpdated preserves appliedNanos");
+                    check(liveInst.updatedNanos - savedApp >= 0L, "onLivingEffectUpdated advances updatedNanos");
+                    // Replacement via forceAddEffect calls onLivingEffectApplied -> resets both stamps to equal instant.
+                    long t2 = t0 + 1_450_000_000L; // +1450 ms
+                    Mc264EntityInspect.stampEffectApplied(liveInst, t2);
+                    checkEq(t2, liveInst.appliedNanos, "replacement resets appliedNanos");
+                    checkEq(t2, liveInst.updatedNanos, "replacement resets updatedNanos");
+
+                    // 0L nanoTime collision maps to 1L (never mistaken for unknown sentinel).
+                    TestMobEffectInstance zeroInst = new TestMobEffectInstance(glowing, 100, 0, false, false, true);
+                    Mc264EntityInspect.stampEffectApplied(zeroInst, 0L);
+                    checkEq(1L, zeroInst.appliedNanos, "0L applied mapped to 1L");
+                    checkEq(1L, zeroInst.updatedNanos, "0L updated mapped to 1L");
+
+                    // NBT-loaded effect (applied=0, updated=0), then refreshed -> applied stays UNKNOWN, updated known.
+                    TestMobEffectInstance glowInst = new TestMobEffectInstance(glowing, 300, 0, false, false, true);
+                    long t3 = t0 + 1_480_000_000L; // +1480 ms
+                    Mc264EntityInspect.stampEffectUpdated(glowInst, t3);
+                    checkEq(0L, glowInst.appliedNanos, "NBT-loaded then refreshed keeps appliedNanos 0L");
+                    checkEq(t3, glowInst.updatedNanos, "NBT-loaded then refreshed sets updatedNanos");
+
+                    // Unpatched MobEffectInstance (simulating unmodified/NBT-loaded) reports both times UNKNOWN.
+                    var unpatchedRegen = new net.minecraft.world.effect.MobEffectInstance(regen, 60, 2, false, true, true);
+
+                    activeMap.put(speed, spInst);
+                    activeMap.put(poison, liveInst);
+                    activeMap.put(glowing, glowInst);
+                    activeMap.put(regen, unpatchedRegen);
+
+                    long now = t0 + 1_500_000_000L; // +1500 ms
+                    byte[] exOut = new byte[PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES];
+                    int exLen = Mc264EntityInspect.encodeEntityEffectsEx(effCow, 64, now, exOut, exOut.length);
+                    checkEq(4 + 4 * 40, exLen, "4 active effects encoded (164 B)");
+                    checkEq(4, PlayerOpsCodec.le32(exOut, 0), "count == 4");
+                    Map<Long, Integer> byHash = new HashMap<>();
+                    for (int i = 0; i < 4; i++) {
+                        int at = 4 + i * 40;
+                        byHash.put(PlayerOpsCodec.le64(exOut, at), at);
+                        check(exOut[at + 21] == 0 && exOut[at + 22] == 0 && exOut[at + 23] == 0, "pad bytes zeroed");
+                    }
+                    // Speed: BENEFICIAL, amp 1, dur 800, visible+showIcon, applied 1500 ms, updated 250 ms.
+                    int sAt = byHash.get(speedHash);
+                    checkEq(1, PlayerOpsCodec.le32(exOut, sAt + 8), "speed amp");
+                    checkEq(800, PlayerOpsCodec.le32(exOut, sAt + 12), "speed refreshed duration");
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME,
+                        PlayerOpsCodec.le32(exOut, sAt + 16), "speed flags");
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_BENEFICIAL, exOut[sAt + 20], "speed cat");
+                    checkEq(1500L, PlayerOpsCodec.le64(exOut, sAt + 24), "speed applied 1500 ms");
+                    checkEq(250L, PlayerOpsCodec.le64(exOut, sAt + 32), "speed updated 250 ms");
+
+                    // Poison: HARMFUL, infinite (-1), ambient+visible (no showIcon), replaced at +1450 -> 50/50 ms.
+                    int pAt = byHash.get(poisonHash);
+                    checkEq(0, PlayerOpsCodec.le32(exOut, pAt + 8), "poison amp");
+                    checkEq(net.minecraft.world.effect.MobEffectInstance.INFINITE_DURATION,
+                        PlayerOpsCodec.le32(exOut, pAt + 12), "poison infinite duration -1");
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_FLAG_HARMFUL
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_AMBIENT
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME,
+                        PlayerOpsCodec.le32(exOut, pAt + 16), "poison flags");
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_HARMFUL, exOut[pAt + 20], "poison cat");
+                    checkEq(50L, PlayerOpsCodec.le64(exOut, pAt + 24), "poison applied 50 ms");
+                    checkEq(50L, PlayerOpsCodec.le64(exOut, pAt + 32), "poison updated 50 ms");
+
+                    // Glowing: NEUTRAL, showIcon only, applied UNKNOWN, updated 20 ms.
+                    int gAt = byHash.get(glowingHash);
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME,
+                        PlayerOpsCodec.le32(exOut, gAt + 16), "glowing flags");
+                    checkEq(com.marrow.hostcore.HostQueryCodec.EFFECT_CAT_NEUTRAL, exOut[gAt + 20], "glowing cat");
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN,
+                        PlayerOpsCodec.le64(exOut, gAt + 24), "glowing applied UNKNOWN");
+                    checkEq(20L, PlayerOpsCodec.le64(exOut, gAt + 32), "glowing updated 20 ms");
+
+                    // Regen: unpatched -> BENEFICIAL, both UNKNOWN, HAS_*_TIME clear.
+                    int rAt = byHash.get(regenHash);
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_VISIBLE
+                        | ServerEventCodec.ENTITY_EFFECT_FLAG_SHOW_ICON,
+                        PlayerOpsCodec.le32(exOut, rAt + 16), "regen flags (no HAS_*_TIME)");
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN,
+                        PlayerOpsCodec.le64(exOut, rAt + 24), "regen applied UNKNOWN");
+                    checkEq(ServerEventCodec.ENTITY_EFFECT_ELAPSED_UNKNOWN,
+                        PlayerOpsCodec.le64(exOut, rAt + 32), "regen updated UNKNOWN");
+
+                    // reqMax and outCap bounding.
+                    checkEq(4 + 2 * 40, Mc264EntityInspect.encodeEntityEffectsEx(effCow, 2, now, exOut, exOut.length), "reqMax=2 cap");
+                    checkEq(2, PlayerOpsCodec.le32(exOut, 0), "reqMax=2 count");
+                    checkEq(4 + 1 * 40, Mc264EntityInspect.encodeEntityEffectsEx(effCow, 64, now, exOut, 4 + 79), "outCap=83 fits 1");
+                    checkEq(1, PlayerOpsCodec.le32(exOut, 0), "outCap=83 count 1");
+                    checkEq(4, Mc264EntityInspect.encodeEntityEffectsEx(effCow, 0, now, exOut, exOut.length), "reqMax=0 -> 0");
+                    checkEq(4, Mc264EntityInspect.encodeEntityEffectsEx(effCow, -1, now, exOut, exOut.length), "reqMax=-1 -> 0");
+                    checkEq(4, Mc264EntityInspect.encodeEntityEffectsEx(effCow, 4, now, exOut, 43), "outCap=43 -> 0");
+                    checkEq(0, PlayerOpsCodec.le32(exOut, 0), "outCap=43 count 0");
+
+                    // Non-LivingEntity and non-ServerLevel return 0.
+                    checkEq(4, Mc264EntityInspect.encodeEntityEffectsEx(itemEnt, 64, now, exOut, exOut.length), "ItemEntity -> 0");
+                    checkEq(0, PlayerOpsCodec.le32(exOut, 0), "ItemEntity count 0");
+                    cliCow.getActiveEffectsMap().put(speed, spInst);
+                    checkEq(4, Mc264EntityInspect.encodeEntityEffectsEx(cliCow, 64, now, exOut, exOut.length), "ClientLevel -> 0");
+                    checkEq(0, PlayerOpsCodec.le32(exOut, 0), "ClientLevel count 0");
+
+                    // Full sync dispatch via Mc264PlayerOps (both 39 and legacy 8), transient alias, stopping/stopped, off-thread, removed.
+                    serverLevel.entitiesById.put(351, effCow);
+                    serverLevel.entitiesById.put(353, itemEnt);
+                    Mc264PlayerOps effOps = new Mc264PlayerOps(rt);
+                    byte[] eIn = new byte[12];
+                    try {
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        PlayerOpsCodec.putLe64(eIn, 0, Mc264Adapter.liveEntityId(351));
+                        PlayerOpsCodec.putLe32(eIn, 8, 64);
+                        checkEq(4 + 4 * 40,
+                            effOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, eIn, 12, exOut, exOut.length),
+                            "handleSyncCall SYNC_OP_ENTITY_EFFECTS_EX hit");
+
+                        // Legacy 20 B SYNC_OP_ENTITY_EFFECTS sets HARMFUL and NEUTRAL bits and never sets HAS_*_TIME.
+                        byte[] legOut = new byte[4 + 64 * 20];
+                        int legLen = new Mc264EntityInspect(rt).handleSyncCall(
+                            fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS, eIn, 12, legOut, legOut.length);
+                        checkEq(4 + 4 * 20, legLen, "legacy entity_effects 20 B layout preserved");
+                        Map<Long, Integer> legFlags = new HashMap<>();
+                        for (int i = 0; i < 4; i++) {
+                            int at = 4 + i * 20;
+                            legFlags.put(PlayerOpsCodec.le64(legOut, at), PlayerOpsCodec.le32(legOut, at + 16));
+                        }
+                        check((legFlags.get(speedHash) & ServerEventCodec.ENTITY_EFFECT_FLAG_CATEGORY_MASK)
+                            == ServerEventCodec.ENTITY_EFFECT_FLAG_BENEFICIAL, "legacy speed BENEFICIAL");
+                        check((legFlags.get(poisonHash) & ServerEventCodec.ENTITY_EFFECT_FLAG_CATEGORY_MASK)
+                            == ServerEventCodec.ENTITY_EFFECT_FLAG_HARMFUL, "legacy poison HARMFUL");
+                        check((legFlags.get(glowingHash) & ServerEventCodec.ENTITY_EFFECT_FLAG_CATEGORY_MASK)
+                            == ServerEventCodec.ENTITY_EFFECT_FLAG_NEUTRAL, "legacy glowing NEUTRAL");
+                        check((legFlags.get(speedHash) & (ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_APPLIED_TIME
+                            | ServerEventCodec.ENTITY_EFFECT_FLAG_HAS_UPDATED_TIME)) == 0, "legacy omits HAS_*_TIME");
+
+                        // Transient alias resolves on server thread.
+                        long eAlias = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 351L;
+                        adapter.bindTransientEntity(fakeSrv, eAlias, 351);
+                        PlayerOpsCodec.putLe64(eIn, 0, eAlias);
+                        checkEq(4 + 4 * 40,
+                            effOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, eIn, 12, exOut, exOut.length),
+                            "entity_effects_ex transient alias hit");
+
+                        // Invalid/zero/unknown/non-living IDs return count 0.
+                        for (long missId : new long[] { 0L, 351L, 1L << 32, (2L << 32) | 351L, Mc264Adapter.liveEntityId(9998), Mc264Adapter.liveEntityId(353) }) {
+                            PlayerOpsCodec.putLe64(eIn, 0, missId);
+                            checkEq(4, Mc264EntityInspect.syncEntityEffectsEx(fakeSrv, adapter, eIn, 12, exOut, exOut.length),
+                                "entity_effects_ex miss len id=" + missId);
+                            checkEq(0, PlayerOpsCodec.le32(exOut, 0), "entity_effects_ex miss count 0 id=" + missId);
+                        }
+
+                        // Stopping and stopped server return count 0.
+                        PlayerOpsCodec.putLe64(eIn, 0, Mc264Adapter.liveEntityId(351));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(4, Mc264EntityInspect.syncEntityEffectsEx(fakeSrv, adapter, eIn, 12, exOut, exOut.length), "stopping -> 0");
+                        checkEq(0, PlayerOpsCodec.le32(exOut, 0), "stopping count 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(4, Mc264EntityInspect.syncEntityEffectsEx(fakeSrv, adapter, eIn, 12, exOut, exOut.length), "stopped -> 0");
+                        checkEq(0, PlayerOpsCodec.le32(exOut, 0), "stopped count 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        // Off-thread refused by handleSyncCall (-1) and returns count 0 on direct call.
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1159"));
+                        checkEq(-1, effOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, eIn, 12, exOut, exOut.length),
+                            "off-thread handleSyncCall refused");
+                        checkEq(4, Mc264EntityInspect.syncEntityEffectsEx(fakeSrv, adapter, eIn, 12, exOut, exOut.length),
+                            "off-thread direct -> 0");
+                        checkEq(0, PlayerOpsCodec.le32(exOut, 0), "off-thread count 0");
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+
+                        // 64-entry cap with 70 active effects (unregistered direct holders hash to 0).
+                        activeMap.clear();
+                        for (int k = 0; k < 70; k++) {
+                            var cat = switch (k % 3) {
+                                case 0 -> net.minecraft.world.effect.MobEffectCategory.BENEFICIAL;
+                                case 1 -> net.minecraft.world.effect.MobEffectCategory.HARMFUL;
+                                default -> net.minecraft.world.effect.MobEffectCategory.NEUTRAL;
+                            };
+                            var dh = Holder.<net.minecraft.world.effect.MobEffect>direct(new TestMobEffect(cat, k));
+                            activeMap.put(dh, new TestMobEffectInstance(dh, 100 + k, 0, false, true, true));
+                        }
+                        byte[] bigOut = new byte[4096];
+                        int capLen = Mc264EntityInspect.encodeEntityEffectsEx(effCow, 100, now, bigOut, bigOut.length);
+                        checkEq(PlayerOpsCodec.ENTITY_EFFECTS_EX_MAX_RESP_BYTES, capLen, "70 effects capped at 64 (2564 B)");
+                        checkEq(64, PlayerOpsCodec.le32(bigOut, 0), "70 effects count capped at 64");
+                        checkEq(0L, PlayerOpsCodec.le64(bigOut, 4), "unregistered direct MobEffect hashes to 0");
+
+                        // Removed LivingEntity returns count 0.
+                        setField(effCow, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        checkEq(4, Mc264EntityInspect.syncEntityEffectsEx(fakeSrv, adapter, eIn, 12, exOut, exOut.length), "removed -> 0");
+                        checkEq(0, PlayerOpsCodec.le32(exOut, 0), "removed count 0");
+                    } finally {
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(351);
+                        serverLevel.entitiesById.remove(353);
+                    }
+
+                    // Real 26.4.1 MobEffectInstance.class patched by Mc264Hooks executes injected accessors directly.
+                    ClassLoader baseCl = net.minecraft.world.effect.MobEffectInstance.class.getClassLoader();
+                    var resolver = ClassFileHooker.resolverFor(baseCl);
+                    byte[] rawMei;
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_MOB_EFFECT_INSTANCE + ".class")) {
+                        check(in != null, "MobEffectInstance.class present");
+                        rawMei = in.readAllBytes();
+                    }
+                    byte[] patchedMei = Mc264Hooks.patchClass(Mc264Hooks.CLS_MOB_EFFECT_INSTANCE, rawMei, true, resolver);
+                    check(patchedMei != null, "Mc264Hooks patches real MobEffectInstance");
+                    var meiVerify = ClassFileHooker.verify(patchedMei, resolver);
+                    check(meiVerify.isEmpty(), "patched MobEffectInstance verifies with 0 errors on full CP: " + meiVerify);
+                    byte[] rawLe;
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_LIVING_ENTITY + ".class")) {
+                        check(in != null, "LivingEntity.class present");
+                        rawLe = in.readAllBytes();
+                    }
+                    byte[] patchedLe = Mc264Hooks.patchClass(Mc264Hooks.CLS_LIVING_ENTITY, rawLe, true, resolver);
+                    check(patchedLe != null, "Mc264Hooks patches real LivingEntity");
+                    var leVerify = ClassFileHooker.verify(patchedLe, resolver);
+                    check(leVerify.isEmpty(), "patched LivingEntity verifies with 0 errors on full CP: " + leVerify);
+                    SingleClassLoader mLoader = new SingleClassLoader(baseCl);
+                    for (String nest : new String[] { "Details", "BlendState" }) {
+                        String res = Mc264Hooks.CLS_MOB_EFFECT_INSTANCE + "$" + nest + ".class";
+                        try (java.io.InputStream in = baseCl.getResourceAsStream(res)) {
+                            check(in != null, res + " present");
+                            mLoader.define("net.minecraft.world.effect.MobEffectInstance$" + nest, in.readAllBytes());
+                        }
+                    }
+                    Class<?> pMeiCls = mLoader.define("net.minecraft.world.effect.MobEffectInstance", patchedMei);
+                    Object pMei = pMeiCls.getConstructor(Holder.class, int.class, int.class)
+                        .newInstance(speed, 200, 1);
+                    check(pMei instanceof com.marrow.bridge.MarrowMobEffectInstanceAccess,
+                        "patched MobEffectInstance implements MarrowMobEffectInstanceAccess");
+                    var mAcc = (com.marrow.bridge.MarrowMobEffectInstanceAccess) pMei;
+                    checkEq(0L, mAcc.marrow$getAppliedNanos(), "patched MobEffectInstance default appliedNanos == 0L");
+                    checkEq(0L, mAcc.marrow$getUpdatedNanos(), "patched MobEffectInstance default updatedNanos == 0L");
+                    Mc264EntityInspect.stampEffectApplied(pMei, 0L);
+                    checkEq(1L, mAcc.marrow$getAppliedNanos(), "patched stampEffectApplied(0L) -> 1L");
+                    checkEq(1L, mAcc.marrow$getUpdatedNanos(), "patched stampEffectApplied(0L) updated -> 1L");
+                    Mc264EntityInspect.stampEffectUpdated(pMei, 123_456_789L);
+                    checkEq(1L, mAcc.marrow$getAppliedNanos(), "patched stampEffectUpdated keeps appliedNanos");
+                    checkEq(123_456_789L, mAcc.marrow$getUpdatedNanos(), "patched stampEffectUpdated sets updatedNanos");
                 }
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.

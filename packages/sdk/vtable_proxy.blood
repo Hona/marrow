@@ -6495,6 +6495,21 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < lim { out[i] = buf[i]; i += 1u64 }
         lim.to_u32()
     }
+    fn entity_effects_ex(entity: ai.EntityId, mut out: [EntityEffectEx]) -> u32 {
+        if out.len() == 0u64 { return 0u32 }
+        let (cnt, buf): (u32, [EntityEffectEx; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [EntityEffectEx; 64])>(
+            s,
+            |mut st: SimState| -> (u32, [EntityEffectEx; 64]) {
+                let tmp: [EntityEffectEx; 64] = [entity_effect_ex_empty(); 64]
+                let n: u32 = sim_entity_effects_ex_locked(st, entity, mut tmp)
+                (n, tmp)
+            },
+        )
+        let lim: u64 = if out.len() < cnt.to_u64() { out.len() } else { cnt.to_u64() }
+        let i: u64 = 0u64
+        while i < lim { out[i] = buf[i]; i += 1u64 }
+        lim.to_u32()
+    }
     fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
         let (total, buf): (i64, [u8; 512]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 512])>(
             s,
@@ -10069,6 +10084,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let _ = st.ei.eye_heights.remove(resolved.bits)
                 let _ = st.ei.villager_info.remove(resolved.bits)
                 let _ = st.ei.villager_restock.remove(resolved.bits)
+                let _ = st.ei.effects.remove(resolved.bits)
+                let _ = st.ei.effects_ex.remove(resolved.bits)
                 let _ht: u32 = sim_held_item_tint_remove_entity_locked(mut st.wearables, resolved.bits)
                 let _ = st.client_vfx.entity_ages.remove(resolved.bits)
             }

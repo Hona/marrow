@@ -4063,9 +4063,17 @@ pub shareable service WorldRead {
     /// entities (including `ZombieVillager` and `WanderingTrader`), null/invalid/unknown/removed
     /// entities, client hooks, remote sessions, off-thread calls, or stopping/stopped servers.
     fn villager_restock(entity: ai.EntityId) -> Option<VillagerRestock>
-    /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects (with beneficial flag)
-    /// for `entity` and returns the count written. Server-only on live hosts.
+    /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects (with category and
+    /// visibility flags) for `entity` and returns the count written. Server-only on live hosts.
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32
+    /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects for an already loaded
+    /// `LivingEntity` with exact `EFFECT_CAT_*` category, visibility flags, infinite duration (`-1`),
+    /// and monotonic elapsed milliseconds since application and latest accepted update
+    /// (`ENTITY_EFFECT_ELAPSED_UNKNOWN` when unknown, such as effects loaded from save data). Uses
+    /// no wall clock, no raw NBT, and no chunk loads. Returns `0` for null, invalid, unknown,
+    /// removed, or non-`LivingEntity` handles, client hooks, remote sessions, off-thread calls, or
+    /// stopping/stopped servers.
+    fn entity_effects_ex(entity: ai.EntityId, mut out: [EntityEffectEx]) -> u32
     /// Copies plain UTF-8 `Entity.getName()` (capped at `512` bytes) into `out`. Returns total
     /// byte length (`>= 0`), `-1` when absent/unknown, or `-2` on error or live client hook.
     fn entity_display_name(entity: ai.EntityId, mut out: [u8]) -> i64

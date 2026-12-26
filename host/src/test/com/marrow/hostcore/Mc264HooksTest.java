@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 158, "expected 158 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 159, "expected 159 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9578,13 +9578,13 @@ public final class Mc264HooksTest {
             "server does not target MinecartSpawner");
         check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
             "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 259,
-            "expected 259 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 260,
+            "expected 260 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 260,
-            "expected 260 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 261,
+            "expected 261 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 261, "expected 261 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 262, "expected 262 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9819,6 +9819,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, false, false, false), "base client targets AbstractVillager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VILLAGER, true), "server targets Villager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VILLAGER, false, false, false), "base client targets Villager");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MOB_EFFECT_INSTANCE, true), "server targets MobEffectInstance");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MOB_EFFECT_INSTANCE, false, false, false), "base client targets MobEffectInstance");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, true), "server targets PalettedContainer");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, false, false, false),
             "base client targets PalettedContainer");
@@ -10914,6 +10916,57 @@ public final class Mc264HooksTest {
                                 "(DFLnet/minecraft/world/damagesource/DamageSource;)Z")
                                 .contains(Mc264Hooks.ENTITY_TRAITS + ".shouldCancelBouncyFallDamage"),
                             "patched 26.4.1 LivingEntity.causeFallDamage calls shouldCancelBouncyFallDamage");
+                        String effAddedDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)V";
+                        String effUpdatedDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;ZLnet/minecraft/world/entity/Entity;)V";
+                        check(methodInvokes(patched, "onEffectAdded", effAddedDesc)
+                                .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectApplied"),
+                            "patched 26.4.1 LivingEntity.onEffectAdded calls onLivingEffectApplied");
+                        check(methodInvokes(patched, "onEffectUpdated", effUpdatedDesc)
+                                .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectUpdated"),
+                            "patched 26.4.1 LivingEntity.onEffectUpdated calls onLivingEffectUpdated");
+                        java.util.List<String> faOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patched).methods()) {
+                            if ("forceAddEffect".equals(mm.methodName().stringValue())
+                                && effAddedDesc.equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        faOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int faUpdIdx = faOrder.indexOf(Mc264Hooks.CLS_LIVING_ENTITY + ".onEffectUpdated");
+                        int faAppIdx = faOrder.indexOf(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectApplied");
+                        check(faUpdIdx >= 0 && faAppIdx == faUpdIdx + 1,
+                            "patched 26.4.1 LivingEntity.forceAddEffect calls onLivingEffectApplied right after onEffectUpdated: " + faOrder);
+                        Set<String> readSaveInv = methodInvokes(patched, "readAdditionalSaveData",
+                            "(Lnet/minecraft/world/level/storage/ValueInput;)V");
+                        check(!readSaveInv.contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectApplied")
+                                && !readSaveInv.contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectUpdated")
+                                && !readSaveInv.contains(Mc264Hooks.CLS_LIVING_ENTITY + ".onEffectAdded")
+                                && !readSaveInv.contains(Mc264Hooks.CLS_LIVING_ENTITY + ".onEffectUpdated"),
+                            "26.4.1 LivingEntity.readAdditionalSaveData leaves loaded effect timing unknown");
+                        check(Mc264Hooks.patchLivingEntityEffectsAndTraits(patched, resolver) == null,
+                            "patchLivingEntityEffectsAndTraits is idempotent");
+                        byte[] srvLe = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvLe != null
+                                && methodInvokes(srvLe, "onEffectAdded", effAddedDesc)
+                                    .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectApplied")
+                                && methodInvokes(srvLe, "onEffectUpdated", effUpdatedDesc)
+                                    .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectUpdated")
+                                && methodInvokes(srvLe, "forceAddEffect", effAddedDesc)
+                                    .contains(Mc264Hooks.ENTITY_INSPECT + ".onLivingEffectApplied"),
+                            "dedicated-server 26.4.1 LivingEntity wires effect timing hooks");
+                        Set<String> leBaseline = new java.util.HashSet<>();
+                        for (VerifyError e : ClassFileHooker.verify(raw, resolver)) {
+                            leBaseline.add(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*"));
+                        }
+                        List<VerifyError> leErrs = ClassFileHooker.verify(srvLe, resolver).stream()
+                            .filter(e -> !leBaseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
+                            .toList();
+                        check(leErrs.isEmpty(),
+                            "dedicated-server patched 26.4.1 LivingEntity adds zero ClassFile.verify errors: " + leErrs);
                     } else if (Mc264Hooks.CLS_PISTON_STRUCTURE_RESOLVER.equals(internal)) {
                         check(methodInvokes(patched, "isSticky", "(Lnet/minecraft/world/level/block/state/BlockState;)Z")
                                 .contains(Mc264Hooks.BLOCK_EXTRAS + ".filterPistonIsSticky"),
@@ -11420,6 +11473,45 @@ public final class Mc264HooksTest {
                             "dedicated-server 26.4.1 Villager keeps getVillagerReputation redirect");
                         check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
                             "dedicated-server patched 26.4.1 Villager passes ClassFile.verify");
+                    } else if (Mc264Hooks.CLS_MOB_EFFECT_INSTANCE.equals(internal)) {
+                        ClassModel meiModel = ClassFile.of().parse(patched);
+                        check(meiModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_MOB_EFFECT_INSTANCE_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 MobEffectInstance implements MarrowMobEffectInstanceAccess");
+                        check(meiModel.fields().stream()
+                                .anyMatch(fm -> "marrow$appliedNanos".equals(fm.fieldName().stringValue())
+                                    && "J".equals(fm.fieldType().stringValue())),
+                            "patched 26.4.1 MobEffectInstance has marrow$appliedNanos:J");
+                        check(meiModel.fields().stream()
+                                .anyMatch(fm -> "marrow$updatedNanos".equals(fm.fieldName().stringValue())
+                                    && "J".equals(fm.fieldType().stringValue())),
+                            "patched 26.4.1 MobEffectInstance has marrow$updatedNanos:J");
+                        for (String[] sig : new String[][] {
+                            { "marrow$getAppliedNanos", "()J" },
+                            { "marrow$setAppliedNanos", "(J)V" },
+                            { "marrow$getUpdatedNanos", "()J" },
+                            { "marrow$setUpdatedNanos", "(J)V" },
+                        }) {
+                            check(meiModel.methods().stream()
+                                    .anyMatch(mm -> sig[0].equals(mm.methodName().stringValue())
+                                        && sig[1].equals(mm.methodType().stringValue())),
+                                "patched 26.4.1 MobEffectInstance exposes " + sig[0] + sig[1]);
+                        }
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "MarrowMobEffectInstanceAccess injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_MOB_EFFECT_INSTANCE_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 MobEffectInstance implements MarrowMobEffectInstanceAccess");
+                        Set<String> meiBaseline = new java.util.HashSet<>();
+                        for (VerifyError e : ClassFileHooker.verify(raw, resolver)) {
+                            meiBaseline.add(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*"));
+                        }
+                        List<VerifyError> meiErrs = ClassFileHooker.verify(srvPatched, resolver).stream()
+                            .filter(e -> !meiBaseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
+                            .toList();
+                        check(meiErrs.isEmpty(),
+                            "dedicated-server patched 26.4.1 MobEffectInstance adds zero ClassFile.verify errors: " + meiErrs);
                     } else if (Mc264Hooks.CLS_FENCE_GATE_BLOCK.equals(internal)) {
                         check(methodInvokes(patched, "neighborChanged",
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")
