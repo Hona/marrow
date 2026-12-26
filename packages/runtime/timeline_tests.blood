@@ -1980,6 +1980,26 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 5i32
         }
+        if op_u == SYNC_OP_SET_SIGN_TEXT && out_cap >= 1i32 {
+            let r: [u8; 1] = [0u8; 1]
+            if in_addr != 0u64 && in_len >= 36i32 {
+                let hdr: [u8; 36] = [0u8; 36]
+                sys.SysC.msys_mem_copy(in_addr, mut hdr)
+                let sub: u16 = wire.get_u16_le(hdr, 0u64)
+                let x: i32 = wire.get_i32_le(hdr, 12u64)
+                if sub == RT_PLAYER_OP_SET_SIGN_TEXT {
+                    if x == 999i32 {
+                        r[0u64] = 0u8
+                    } else if x == 222i32 {
+                        r[0u64] = 2u8
+                    } else {
+                        r[0u64] = 1u8
+                    }
+                }
+            }
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 1i32
+        }
         if op_u == SYNC_OP_HEIGHTMAP_Y && out_cap >= 5i32 {
             let r: [u8; 5] = [0u8; 5]
             r[0u64] = 1u8
@@ -2173,7 +2193,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CHUNK_STRUCTURE_REFS,
             SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 128] = [
+        let mut_ops: [u32; 129] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2285,6 +2305,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_STAGED_SET_LOOT_TABLE,
             SYNC_OP_SET_SPAWNER_ENTITY,
             SYNC_OP_SET_BIOME,
+            SYNC_OP_SET_SIGN_TEXT,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,
             SYNC_OP_CLIENT_SOUND_VOICE,
             SYNC_OP_LOCAL_PLAYER_SET_VELOCITY,
@@ -3968,5 +3989,243 @@ test "issue_997_set_biome_runtime_dispatch_and_mirror_sync" {
         assert ok_neg
         assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, -36i32, 64i32, -4i32) }) == 7u32
         assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, -48i32, 64i32, -16i32) }) == 0u32
+    }
+}
+
+test "issue_1026_set_sign_text_runtime_dispatch_and_mirror_sync" {
+    assert rt_is_ww_worldgen_op(marrow.OP_WW_SET_SIGN_TEXT)
+    assert SYNC_OP_SET_SIGN_TEXT == 708u32
+    assert RT_PLAYER_OP_SET_SIGN_TEXT == 32u16
+    assert rt_host_sync_op_is_mutating(SYNC_OP_SET_SIGN_TEXT)
+    assert !rt_host_sync_op_is_read_only(SYNC_OP_SET_SIGN_TEXT)
+
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let p_in: u64 = RtC.mrt_alloc_zero(600u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let srv_ring: u64 = lt_alloc_ring(4096u64)
+        assert p_in != 0u64 && p_out != 0u64 && spy_mem != 0u64 && frame_addr != 0u64 && srv_ring != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(frame_addr)
+        defer RtC.mrt_free(srv_ring)
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let b0: HostBridge = HostBridge.new()
+        marrow.sim_set_chunk_loaded_locked(mut b0.sim, 0i32, 0i32, 0i32, true)
+        b0.sim.block_state_names.insert(100u32, "minecraft:oak_sign".clone())
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let req: [u8; 540] = [0u8; 540]
+        let n: u64 = marrow.encode_set_sign_text_req(mut req, 0i32, 5i32, 64i32, 6i32, true, 0u32, "Exit")
+        assert n == 32u64
+        sys.SysC.msys_mem_write(p_in, req[0u64..n])
+
+        // Buffer-too-small, malformed framing, and missing-cap checks.
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 27u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 541u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 31u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, 0u64, 32u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        req[16u64] = 2u8
+        sys.SysC.msys_mem_write(p_in, req[0u64..n])
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        req[16u64] = 1u8
+        req[17u64] = 1u8
+        sys.SysC.msys_mem_write(p_in, req[0u64..n])
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        req[17u64] = 0u8
+        sys.SysC.msys_mem_write(p_in, req[0u64..n])
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 2u32, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline sim fallback via RuntimeWorldWrite right after set_block.
+        let ok_sim: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 6i32, 100u32)
+            marrow.WorldWrite.set_sign_text(0i32, 5i32, 64i32, 6i32, true, 0u32, "SimExit")
+        }
+        assert ok_sim
+        let rbuf: [u8; 64] = [0u8; 64]
+        let sim_len: Option<u32> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(0i32, 5i32, 64i32, 6i32, true, 0u32, mut rbuf)
+        }
+        assert sim_len == .Some(7u32)
+        assert (std.text.from_utf8_slice(rbuf[0u64..7u64]) ?? "") == "SimExit"
+
+        // Switch bridge to live world (client hook first, no server_cmd ring yet).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].frame_addr = frame_addr
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 2u32, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        assert !(provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(0i32, 5i32, 64i32, 6i32, true, 0u32, "Exit")
+        })
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // SIM_CMD_FORECAST and SIM_CMD_COALESCE suppress the upcall.
+        let out_b: [u8; 1] = [9u8; 1]
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = true
+                b_sl[0u64].sim_cmd_mode = modes[mi]
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+                0u64, 2u32, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 1u32, 0u64, bh
+            ) == 1i32
+            sys.SysC.msys_mem_copy(p_out, mut out_b)
+            assert out_b[0u64] == 0u8
+            assert tlt_spy_read(spy_mem).0 == 0u64
+        }
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Bad line, newline, section sign, and invalid UTF-8 return false (0) without calling host.
+        let bad: [u8; 32] = [0u8; 32]
+        bad[16u64] = 1u8
+        wire.put_u32_le(mut bad, 20u64, 4u32)
+        wire.put_u32_le(mut bad, 24u64, 0u32)
+        sys.SysC.msys_mem_write(p_in, bad[0u64..28u64])
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 28u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+
+        wire.put_u32_le(mut bad, 20u64, 0u32)
+        wire.put_u32_le(mut bad, 24u64, 2u32)
+        bad[28u64] = 0xC3u8
+        bad[29u64] = 0x28u8
+        sys.SysC.msys_mem_write(p_in, bad[0u64..30u64])
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 30u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+
+        bad[28u64] = 0xC2u8
+        bad[29u64] = 0xA7u8
+        sys.SysC.msys_mem_write(p_in, bad[0u64..30u64])
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_SIGN_TEXT, p_in, 30u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // Host REJECTED (x == 999) returns false and leaves world_meta empty.
+        assert !(provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(0i32, 999i32, 64i32, 0i32, true, 0u32, "No")
+        })
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_SET_SIGN_TEXT)
+        let probe: [u8; 0] = []
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(0i32, 999i32, 64i32, 0i32, true, 0u32, mut probe)
+        }) is .None
+
+        // Host APPLIED (1) updates world_meta immediately, splicing lines and preserving others.
+        sys.SysC.msys_mem_write(p_in, req[0u64..n])
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 2u32, marrow.OP_WW_SET_SIGN_TEXT, p_in, 32u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert (provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(0i32, 5i32, 64i32, 6i32, false, 3u32, "Rear")
+        })
+        assert (provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(0i32, 5i32, 64i32, 6i32, true, 0u32, "Way Out")
+        })
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(0i32, 5i32, 64i32, 6i32, true, 0u32, mut rbuf)
+        }) == .Some(7u32)
+        assert (std.text.from_utf8_slice(rbuf[0u64..7u64]) ?? "") == "Way Out"
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(0i32, 5i32, 64i32, 6i32, false, 3u32, mut rbuf)
+        }) == .Some(4u32)
+        assert (std.text.from_utf8_slice(rbuf[0u64..4u64]) ?? "") == "Rear"
+
+        // Inside HOOK_CHUNK_DECORATE (hook_id = 31), APPLIED returns true without polluting world_meta.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].current_event.hook_id = 31u16
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert (provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(0i32, 77i32, 64i32, 77i32, true, 0u32, "Proto")
+        })
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(0i32, 77i32, 64i32, 77i32, true, 0u32, mut probe)
+        }).is_none()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].current_event.hook_id = 0u16
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Host QUEUE (2, x == 222) fails closed when no server_cmd ring is bound.
+        assert !(provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(0i32, 222i32, 64i32, 1i32, true, 1u32, "Queued")
+        })
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(0i32, 222i32, 64i32, 1i32, true, 1u32, mut probe)
+        }).is_none()
+
+        // With server_cmd ring bound, QUEUE pushes CMD_PLAYER_OP(SUB_SET_SIGN_TEXT) and updates world_meta.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].ring_routes.is_dual = true
+            b_sl[0u64].ring_routes.server_cmd = srv_ring
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert (provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_sign_text(-1i32, 222i32, 64i32, -3i32, false, 2u32, "Queued")
+        })
+        let cbuf: [u8; 128] = [0u8; 128]
+        let .Some((cop, cfl, clen)) = dual_ring_cmd_pop(srv_ring, mut cbuf) else { assert false; return }
+        assert cop == wire.CMD_PLAYER_OP && cfl == 0u16 && clen == 42u32
+        assert wire.get_u16_le(cbuf, 0u64) == RT_PLAYER_OP_SET_SIGN_TEXT
+        assert wire.get_i32_le(cbuf, 8u64) == -1i32
+        assert wire.get_i32_le(cbuf, 12u64) == 222i32
+        assert wire.get_i32_le(cbuf, 16u64) == 64i32
+        assert wire.get_i32_le(cbuf, 20u64) == -3i32
+        assert cbuf[24u64] == 0u8 && cbuf[25u64] == 0u8 && cbuf[26u64] == 0u8 && cbuf[27u64] == 0u8
+        assert wire.get_u32_le(cbuf, 28u64) == 2u32
+        assert wire.get_u32_le(cbuf, 32u64) == 6u32
+        assert (std.text.from_utf8_slice(cbuf[36u64..42u64]) ?? "") == "Queued"
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(-1i32, 222i32, 64i32, -3i32, false, 2u32, mut rbuf)
+        }) == .Some(6u32)
+        assert (std.text.from_utf8_slice(rbuf[0u64..6u64]) ?? "") == "Queued"
     }
 }

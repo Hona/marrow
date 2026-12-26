@@ -30,6 +30,8 @@ public final class WorldGenCodec {
     public static final int SYNC_OP_SET_SPAWNER_ENTITY = 706;
     /** Set the per-block biome at {@code (dim, x, y, z)} on a loaded or promoting chunk (mutating, server-only). */
     public static final int SYNC_OP_SET_BIOME = 707;
+    /** Set one plain-text line on a placed {@code SignBlockEntity} (mutating, server-only). */
+    public static final int SYNC_OP_SET_SIGN_TEXT = 708;
 
     /** Returns {@code true} when {@code op} belongs to {@link WorldGenCodec}. */
     public static boolean isWorldGenSyncOp(int op) {
@@ -96,4 +98,32 @@ public final class WorldGenCodec {
     public static final int SET_BIOME_REQ_BYTES = 24;
     /** Fixed response length for {@link #SYNC_OP_SET_BIOME} ({@code ok:u8, raw_biome_id:u32}). */
     public static final int SET_BIOME_RESP_BYTES = 5;
+
+    // --- set_sign_text (SYNC_OP_SET_SIGN_TEXT and CMD_PLAYER_OP sub-op 32) ---
+    /** Fixed header length ({@code PlayerOps hdr:8, dim, x, y, z, front:u8, pad:u8[3], line:u32, slen:u32}). */
+    public static final int SET_SIGN_TEXT_CMD_HDR_BYTES = 36;
+    /** {@link #SYNC_OP_SET_SIGN_TEXT} reply: rejected (invalid input, no sign, unloaded, off-thread, or stopping). */
+    public static final byte SET_SIGN_TEXT_REJECTED = 0;
+    /** {@link #SYNC_OP_SET_SIGN_TEXT} reply: applied synchronously to the {@code SignBlockEntity}. */
+    public static final byte SET_SIGN_TEXT_APPLIED = 1;
+    /** {@link #SYNC_OP_SET_SIGN_TEXT} reply: pending sign {@code set_block} exists; enqueue {@link PlayerOpsCodec#SUB_SET_SIGN_TEXT}. */
+    public static final byte SET_SIGN_TEXT_QUEUE = 2;
+
+    /**
+     * Strictly decodes and validates one plain-text sign line for {@code WorldWrite.set_sign_text}
+     * (at most {@link WorldMetaCodec#SIGN_LINE_MAX_BYTES} UTF-8 bytes, valid UTF-8, only
+     * {@link HudBridgeCodec#isAllowedChatChar} code points, no line breaks or section signs).
+     * Returns {@code null} when invalid.
+     */
+    public static String decodeValidSignTextLine(byte[] buf, int off, int len) {
+        if (buf == null || off < 0 || len < 0 || len > WorldMetaCodec.SIGN_LINE_MAX_BYTES
+            || off > buf.length - len) {
+            return null;
+        }
+        String text = HudBridgeCodec.decodeStrictUtf8(buf, off, len);
+        if (!HudBridgeCodec.isAllowedScreenText(text, WorldMetaCodec.SIGN_LINE_MAX_BYTES, false, 1)) {
+            return null;
+        }
+        return text;
+    }
 }

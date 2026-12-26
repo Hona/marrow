@@ -149,6 +149,56 @@ public final class Mc264PillarTPr2Test {
         byte[] badSlen = new byte[40];
         PlayerOpsCodec.putLe32(badSlen, 32, 9);
         check(!Mc264SpawnerOps.handleSetSpawnerEntity(null, badSlen, 0, 40), "spawner rejects mismatched slen");
+
+        // #1026: set_sign_text constants and malformed-payload rejection.
+        check(WorldGenCodec.SYNC_OP_SET_SIGN_TEXT == 708, "708");
+        check(WorldGenCodec.SET_SIGN_TEXT_CMD_HDR_BYTES == 36, "SET_SIGN_TEXT_CMD_HDR_BYTES == 36");
+        check(WorldGenCodec.isWorldGenSyncOp(708), "708 in range");
+        check(PlayerOpsCodec.SUB_SET_SIGN_TEXT == 32, "SUB_SET_SIGN_TEXT == 32");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, null, 36, out, 16) == -1,
+            "sync set_sign_text rejects null req");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, new byte[35], 35, out, 16) == -1,
+            "sync set_sign_text rejects short req");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, new byte[36], 36, null, 1) == -1,
+            "sync set_sign_text rejects null out");
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, new byte[36], 36, out, 0) == -1,
+            "sync set_sign_text rejects zero outCap");
+        byte[] badSign = new byte[36];
+        badSign[24] = 2;
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, badSign, 36, out, 16) == -1,
+            "sync set_sign_text rejects front=2");
+        check(!Mc264SignOps.handleSetSignText(null, badSign, 0, 36), "queued set_sign_text rejects front=2");
+        badSign[24] = 1;
+        badSign[25] = 1;
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, badSign, 36, out, 16) == -1,
+            "sync set_sign_text rejects non-zero pad");
+        badSign[25] = 0;
+        PlayerOpsCodec.putLe32(badSign, 32, 4);
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, badSign, 36, out, 16) == -1,
+            "sync set_sign_text rejects mismatched slen");
+        byte[] overSign = new byte[36 + 513];
+        PlayerOpsCodec.putLe32(overSign, 32, 513);
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, overSign, overSign.length, out, 16) == -1,
+            "sync set_sign_text rejects slen=513");
+        check(!Mc264SignOps.handleSetSignText(null, overSign, 0, overSign.length), "queued set_sign_text rejects slen=513");
+        out[0] = 9;
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, new byte[36], 36, out, 1) == 1
+            && out[0] == WorldGenCodec.SET_SIGN_TEXT_REJECTED,
+            "sync set_sign_text with null server/adapter returns REJECTED");
+        byte[] badLine = new byte[36];
+        PlayerOpsCodec.putLe32(badLine, 28, 4);
+        check(Mc264StagedChunkGen.handleSyncCall(null, null, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, badLine, 36, out, 1) == 1
+            && out[0] == WorldGenCodec.SET_SIGN_TEXT_REJECTED,
+            "sync set_sign_text rejects line=4");
+        check(!Mc264SignOps.handleSetSignText(null, badLine, 0, 36), "queued set_sign_text rejects line=4");
+        byte[] badUtf8Sign = new byte[38];
+        PlayerOpsCodec.putLe32(badUtf8Sign, 32, 2);
+        badUtf8Sign[36] = (byte) 0xC3;
+        badUtf8Sign[37] = 0x28;
+        check(!Mc264SignOps.handleSetSignText(null, badUtf8Sign, 0, 38), "queued set_sign_text rejects bad UTF-8");
+        badUtf8Sign[36] = (byte) 0xC2;
+        badUtf8Sign[37] = (byte) 0xA7;
+        check(!Mc264SignOps.handleSetSignText(null, badUtf8Sign, 0, 38), "queued set_sign_text rejects section sign");
     }
 
     private static final class RecordingSpawner extends SpawnerBlockEntity {
@@ -798,13 +848,507 @@ public final class Mc264PillarTPr2Test {
         }
     }
 
+    private static void testSetSignTextBytecodeInvariants() throws IOException {
+        ClassModel cm = readClassModel("com/marrow/mc264/Mc264SignOps.class");
+        boolean sawGetChunkNow = false;
+        boolean sawLiteral = false;
+        for (MethodModel mm : cm.methods()) {
+            var codeOpt = mm.code();
+            if (codeOpt.isEmpty()) continue;
+            for (CodeElement ce : codeOpt.get()) {
+                if (ce instanceof InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String name = inv.name().stringValue();
+                    check(!owner.startsWith("net/minecraft/client/"),
+                        "i1026: Mc264SignOps must not reference client class " + owner);
+                    check(!owner.startsWith("java/lang/reflect/"),
+                        "i1026: Mc264SignOps must not use reflection: " + owner + "." + name);
+                    check(!(name.equals("getChunk") || name.equals("getChunkAt")),
+                        "i1026: Mc264SignOps must never call blocking " + owner + "." + name);
+                    check(!(owner.equals("net/minecraft/world/level/block/entity/SignText") && name.equals("asMutable")),
+                        "i1026: Mc264SignOps must avoid 26.4.1 SignText.asMutable filteredMessages bug");
+                    if (name.equals("getChunkNow")) sawGetChunkNow = true;
+                    if (owner.equals("net/minecraft/network/chat/Component") && name.equals("literal")) sawLiteral = true;
+                }
+            }
+        }
+        check(sawGetChunkNow, "i1026: Mc264SignOps uses non-blocking getChunkNow");
+        check(sawLiteral, "i1026: Mc264SignOps uses Component.literal");
+    }
+
+    private static byte[] setSignTextReq(int dim, int x, int y, int z, boolean front, int line, String text) {
+        byte[] tb = text.getBytes(StandardCharsets.UTF_8);
+        byte[] req = new byte[WorldGenCodec.SET_SIGN_TEXT_CMD_HDR_BYTES + tb.length];
+        req[0] = (byte) PlayerOpsCodec.SUB_SET_SIGN_TEXT;
+        PlayerOpsCodec.putLe32(req, 8, dim);
+        PlayerOpsCodec.putLe32(req, 12, x);
+        PlayerOpsCodec.putLe32(req, 16, y);
+        PlayerOpsCodec.putLe32(req, 20, z);
+        req[24] = (byte) (front ? 1 : 0);
+        PlayerOpsCodec.putLe32(req, 28, line);
+        PlayerOpsCodec.putLe32(req, 32, tb.length);
+        System.arraycopy(tb, 0, req, WorldGenCodec.SET_SIGN_TEXT_CMD_HDR_BYTES, tb.length);
+        return req;
+    }
+
+    private static final class SetSignTextRuntime {
+        private static final class RecordingSign extends net.minecraft.world.level.block.entity.SignBlockEntity {
+            int setChangedCount;
+
+            RecordingSign(BlockPos pos) {
+                super(pos, Blocks.OAK_SIGN.defaultBlockState());
+            }
+
+            @Override
+            public void setChanged() {
+                setChangedCount++;
+            }
+        }
+
+        private static final class StubLightEngine extends net.minecraft.server.level.ThreadedLevelLightEngine {
+            StubLightEngine() {
+                super(null, null, false, null, null);
+            }
+
+            @Override public void checkBlock(BlockPos pos) {}
+            @Override public void updateSectionStatus(net.minecraft.core.SectionPos pos, boolean empty) {}
+        }
+
+        private static final class SignStubChunkCache extends net.minecraft.server.level.ServerChunkCache {
+            Map<Long, LevelChunk> loaded;
+            List<BlockPos> blockChangedCalls;
+            StubLightEngine lightEngine;
+
+            @Override
+            public net.minecraft.server.level.ThreadedLevelLightEngine getLightEngine() {
+                return lightEngine;
+            }
+
+            SignStubChunkCache() {
+                super(null, null, null, null, null, null, 0, 0, false, null);
+            }
+
+            @Override
+            public LevelChunk getChunkNow(int cx, int cz) {
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public void blockChanged(BlockPos pos) {
+                blockChangedCalls.add(pos.immutable());
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunk(
+                int cx, int cz, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load
+            ) {
+                throw new AssertionError("i1026: unexpected synchronous getChunk(" + cx + ", " + cz + ")");
+            }
+        }
+
+        private static final class SignStubLevel extends net.minecraft.server.level.ServerLevel {
+            net.minecraft.server.MinecraftServer srv;
+            SignStubChunkCache cache;
+            net.minecraft.world.level.chunk.PalettedContainerFactory pcf;
+            net.minecraft.core.RegistryAccess regAccess;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+            List<BlockPos> sendBlockUpdatedCalls;
+            List<BlockPos> blockEntityChangedCalls;
+
+            SignStubLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override public net.minecraft.server.MinecraftServer getServer() { return srv; }
+            @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return cache; }
+            @Override public net.minecraft.world.level.chunk.PalettedContainerFactory palettedContainerFactory() { return pcf; }
+            @Override public net.minecraft.core.RegistryAccess registryAccess() { return regAccess; }
+            @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dimKey; }
+            @Override public int getMinY() { return -64; }
+            @Override public int getHeight() { return 384; }
+
+            @Override
+            public void sendBlockUpdated(
+                BlockPos pos,
+                net.minecraft.world.level.block.state.BlockState oldState,
+                net.minecraft.world.level.block.state.BlockState newState,
+                int flags
+            ) {
+                sendBlockUpdatedCalls.add(pos.immutable());
+            }
+
+            @Override
+            public void blockEntityChanged(BlockPos pos) {
+                blockEntityChangedCalls.add(pos.immutable());
+            }
+
+            @Override
+            public void updateNeighbourForOutputSignal(BlockPos pos, net.minecraft.world.level.block.Block block) {
+                // No-op in stub level (avoids reading neighbor chunks during setChanged).
+            }
+
+            @Override
+            public boolean setBlock(BlockPos pos, net.minecraft.world.level.block.state.BlockState state, int flags, int limit) {
+                LevelChunk lc = cache.getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                if (lc == null) return false;
+                return lc.setBlockState(pos, state, net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS) != null;
+            }
+
+            @Override
+            public LevelChunk getChunkAt(BlockPos pos) {
+                throw new AssertionError("i1026: unexpected getChunkAt(" + pos + ")");
+            }
+        }
+
+        private static int callSync(
+            net.minecraft.server.MinecraftServer srv,
+            Mc264Adapter ad,
+            int dim, int x, int y, int z, boolean front, int line, String text,
+            byte[] out
+        ) {
+            byte[] req = setSignTextReq(dim, x, y, z, front, line, text);
+            return Mc264StagedChunkGen.handleSyncCall(
+                srv, ad, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, req, req.length, out, out.length);
+        }
+
+        private static byte[] setBlockPayload(int dim, int x, int y, int z, int stateId) {
+            byte[] p = new byte[20];
+            PlayerOpsCodec.putLe32(p, 0, dim);
+            PlayerOpsCodec.putLe32(p, 4, x);
+            PlayerOpsCodec.putLe32(p, 8, y);
+            PlayerOpsCodec.putLe32(p, 12, z);
+            PlayerOpsCodec.putLe32(p, 16, stateId);
+            return p;
+        }
+
+        @SuppressWarnings("unchecked")
+        static void run() throws Exception {
+            var SignTextSlot = net.minecraft.world.level.block.entity.SignTextSlot.class;
+            check(SignTextSlot != null, "i1026: SignTextSlot loaded");
+            var FRONT = net.minecraft.world.level.block.entity.SignTextSlot.FRONT;
+            var BACK = net.minecraft.world.level.block.entity.SignTextSlot.BACK;
+
+            // 1. isSignBlockState covers standing, wall, hanging, and wall-hanging signs only.
+            check(Mc264SignOps.isSignBlockState(Blocks.OAK_SIGN.defaultBlockState()), "i1026: oak_sign");
+            check(Mc264SignOps.isSignBlockState(Blocks.OAK_WALL_SIGN.defaultBlockState()), "i1026: oak_wall_sign");
+            check(Mc264SignOps.isSignBlockState(Blocks.OAK_HANGING_SIGN.defaultBlockState()), "i1026: oak_hanging_sign");
+            check(Mc264SignOps.isSignBlockState(Blocks.OAK_WALL_HANGING_SIGN.defaultBlockState()), "i1026: oak_wall_hanging_sign");
+            check(!Mc264SignOps.isSignBlockState(Blocks.STONE.defaultBlockState()), "i1026: stone not sign");
+            check(!Mc264SignOps.isSignBlockState(Blocks.CHEST.defaultBlockState()), "i1026: chest not sign");
+            check(!Mc264SignOps.isSignBlockState(Blocks.AIR.defaultBlockState()), "i1026: air not sign");
+            check(!Mc264SignOps.isSignBlockState(null), "i1026: null not sign");
+
+            // 2. withPlainLine preserves distinct filteredMessages on untouched lines, color, and glow,
+            // and stores JSON/clickEvent/selector payloads strictly as plain unstyled literals.
+            var orig = new net.minecraft.world.level.block.entity.SignText(
+                List.of(
+                    net.minecraft.network.chat.Component.literal("raw0"),
+                    net.minecraft.network.chat.Component.literal("raw1"),
+                    net.minecraft.network.chat.CommonComponents.EMPTY,
+                    net.minecraft.network.chat.CommonComponents.EMPTY),
+                List.of(
+                    net.minecraft.network.chat.Component.literal("filt0"),
+                    net.minecraft.network.chat.Component.literal("****"),
+                    net.minecraft.network.chat.CommonComponents.EMPTY,
+                    net.minecraft.network.chat.CommonComponents.EMPTY),
+                net.minecraft.world.item.DyeColor.YELLOW,
+                true);
+            String tricky = "{\"text\":\"hi\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/op @a\"}}";
+            var next = Mc264SignOps.withPlainLine(orig, 0, tricky);
+            check(tricky.equals(next.getMessages(false).get(0).getString()), "i1026: raw[0] literal");
+            check(tricky.equals(next.getMessages(true).get(0).getString()), "i1026: filtered[0] matches raw[0]");
+            check(next.getMessages(false).get(0).getStyle().isEmpty(), "i1026: style is empty");
+            check(!next.hasAnyClickCommands(false) && !next.hasAnyClickCommands(true), "i1026: zero click commands");
+            check("raw1".equals(next.getMessages(false).get(1).getString()), "i1026: raw[1] preserved");
+            check("****".equals(next.getMessages(true).get(1).getString()), "i1026: filtered[1] preserved");
+            check(next.getColor() == net.minecraft.world.item.DyeColor.YELLOW, "i1026: color preserved");
+            check(next.hasGlowingText(), "i1026: glowing preserved");
+            var cleared = Mc264SignOps.withPlainLine(next, 0, "");
+            check("".equals(cleared.getMessages(false).get(0).getString())
+                && "".equals(cleared.getMessages(true).get(0).getString()), "i1026: clear line");
+
+            // 3. applySignTextToChunk(notifyLevel=false) skips setChanged, handles null level,
+            // preserves isWaxed and extra DataComponentMap, and works on HangingSignBlockEntity.
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field uf = unsafeCls.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+            Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+
+            RecordingChunk rc = (RecordingChunk) alloc.invoke(unsafe, RecordingChunk.class);
+            RecordingSign rs = new RecordingSign(BlockPos.ZERO);
+            var waxMap = net.minecraft.core.component.DataComponentMap.builder()
+                .set(net.minecraft.core.component.DataComponents.WAXED, net.minecraft.util.Unit.INSTANCE)
+                .set(net.minecraft.core.component.DataComponents.SIGN_TEXT_BACK,
+                    Mc264SignOps.withPlainLine(net.minecraft.world.level.block.entity.SignText.EMPTY, 2, "KeepBack"))
+                .build();
+            rs.applyComponents(waxMap, net.minecraft.core.component.DataComponentPatch.EMPTY);
+            var extraMap = net.minecraft.core.component.DataComponentMap.builder()
+                .set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                    net.minecraft.network.chat.Component.literal("Marker"))
+                .build();
+            rs.setComponents(extraMap);
+            check(rs.isWaxed(), "i1026: seeded waxed");
+            rc.be = rs;
+            check(Mc264SignOps.applySignTextToChunk(null, rc, BlockPos.ZERO, true, 0, "Exit", false) == rs,
+                "i1026: notify=false overwrites waxed sign");
+            check(rs.isWaxed(), "i1026: waxed state preserved");
+            check(rs.setChangedCount == 0 && rc.markUnsavedCount == 1,
+                "i1026: notify=false marks unsaved without setChanged");
+            check("Exit".equals(rs.getText(FRONT).getMessages(false).get(0).getString()), "i1026: front[0] set");
+            check("KeepBack".equals(rs.getText(BACK).getMessages(false).get(2).getString()), "i1026: back preserved");
+            check(rs.components().equals(extraMap), "i1026: extra components preserved");
+
+            var hanging = new net.minecraft.world.level.block.entity.HangingSignBlockEntity(
+                BlockPos.ZERO, Blocks.OAK_HANGING_SIGN.defaultBlockState());
+            rc.be = hanging;
+            check(Mc264SignOps.applySignTextToChunk(null, rc, BlockPos.ZERO, false, 3, "Tavern", false) == hanging,
+                "i1026: hanging sign supported");
+            check("Tavern".equals(hanging.getText(BACK).getMessages(false).get(3).getString()),
+                "i1026: hanging sign back[3] set");
+
+            rc.be = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
+            int unsavedBefore = rc.markUnsavedCount;
+            check(Mc264SignOps.applySignTextToChunk(null, rc, BlockPos.ZERO, true, 0, "No", false) == null,
+                "i1026: chest rejected");
+            rs.setRemoved();
+            rc.be = rs;
+            check(Mc264SignOps.applySignTextToChunk(null, rc, BlockPos.ZERO, true, 0, "No", false) == null,
+                "i1026: removed sign rejected");
+            check(rc.markUnsavedCount == unsavedBefore, "i1026: rejected writes do not dirty chunk");
+
+            // 4. End-to-end syncSetSignText + handleSetSignText across live, same-hook set_block,
+            // HOOK_CHUNK_GEN, HOOK_CHUNK_DECORATE (worker thread), off-thread, and stopping/stopped.
+            var worldLookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+            var biomeLookup = worldLookup.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+            var biomeReg = new net.minecraft.core.MappedRegistry<net.minecraft.world.level.biome.Biome>(
+                net.minecraft.core.registries.Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+            var plains = biomeReg.register(
+                net.minecraft.world.level.biome.Biomes.PLAINS,
+                biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS).value(),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+            biomeReg.freeze();
+            var pcf = net.minecraft.world.level.chunk.PalettedContainerFactory.create(biomeReg);
+            var regAccess = new net.minecraft.core.RegistryAccess.ImmutableRegistryAccess(List.of(biomeReg));
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-i1026-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            rt.setServerCommandListener(adapter);
+            Field serverField = Mc264Adapter.class.getDeclaredField("server");
+            serverField.setAccessible(true);
+            Field stoppingField = Mc264Adapter.class.getDeclaredField("serverStopping");
+            stoppingField.setAccessible(true);
+            Field stoppedField = Mc264Adapter.class.getDeclaredField("serverStopped");
+            stoppedField.setAccessible(true);
+            Field targetField = Mc264Adapter.class.getDeclaredField("activeChunkGenTarget");
+            targetField.setAccessible(true);
+            Field notifyField = Mc264Adapter.class.getDeclaredField("activeChunkGenNotifyClients");
+            notifyField.setAccessible(true);
+            Field threadField = net.minecraft.server.MinecraftServer.class.getDeclaredField("serverThread");
+            threadField.setAccessible(true);
+            Field levelsField = net.minecraft.server.MinecraftServer.class.getDeclaredField("levels");
+            levelsField.setAccessible(true);
+            Field stageField = Mc264StagedChunkGen.class.getDeclaredField("ACTIVE_STAGE");
+            stageField.setAccessible(true);
+            var activeStageTl = (ThreadLocal<Mc264StagedChunkGen.ActiveStage>) stageField.get(null);
+
+            try {
+                var server = (net.minecraft.server.MinecraftServer)
+                    alloc.invoke(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+                threadField.set(server, Thread.currentThread());
+
+                SignStubChunkCache cache = (SignStubChunkCache) alloc.invoke(unsafe, SignStubChunkCache.class);
+                cache.loaded = new HashMap<>();
+                cache.blockChangedCalls = new ArrayList<>();
+                cache.lightEngine = (StubLightEngine) alloc.invoke(unsafe, StubLightEngine.class);
+                SignStubLevel ow = (SignStubLevel) alloc.invoke(unsafe, SignStubLevel.class);
+                ow.srv = server;
+                ow.cache = cache;
+                ow.pcf = pcf;
+                ow.regAccess = regAccess;
+                ow.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+                ow.sendBlockUpdatedCalls = new ArrayList<>();
+                ow.blockEntityChangedCalls = new ArrayList<>();
+
+                Map<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>,
+                    net.minecraft.server.level.ServerLevel> levels = new LinkedHashMap<>();
+                levels.put(net.minecraft.world.level.Level.OVERWORLD, ow);
+                levelsField.set(server, levels);
+                serverField.set(adapter, server);
+
+                var cp0 = new net.minecraft.world.level.ChunkPos(0, 0);
+                var proto0 = new net.minecraft.world.level.chunk.ProtoChunk(
+                    cp0, net.minecraft.world.level.chunk.UpgradeData.EMPTY, ow, pcf, null);
+                proto0.fillBiomes((bx, by, bz) -> plains);
+                proto0.setBlockState(new BlockPos(0, 64, 0), Blocks.STONE.defaultBlockState());
+                LevelChunk lc0 = new LevelChunk(ow, proto0, null);
+                cache.loaded.put(cp0.pack(), lc0);
+
+                // Empty chunk at (2, 0).
+                var cpEmpty = new net.minecraft.world.level.ChunkPos(2, 0);
+                cache.loaded.put(cpEmpty.pack(), new SetBiomeRuntime.EmptyStubChunk(ow, cpEmpty));
+
+                BlockPos signPos = new BlockPos(1, 64, 2);
+                lc0.setBlockState(signPos, Blocks.OAK_SIGN.defaultBlockState(),
+                    net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+                byte[] out = new byte[1];
+
+                // Live loaded chunk: applies, sets changed, sends block update.
+                check(callSync(server, adapter, 0, 1, 64, 2, true, 0, "Exit", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_APPLIED, "i1026: live sign applied");
+                var liveBe = (net.minecraft.world.level.block.entity.SignBlockEntity)
+                    lc0.getBlockEntity(signPos, LevelChunk.EntityCreationType.CHECK);
+                check(liveBe != null && "Exit".equals(liveBe.getText(FRONT).getMessages(false).get(0).getString()),
+                    "i1026: live sign text readable");
+                check(ow.sendBlockUpdatedCalls.contains(signPos), "i1026: live write calls sendBlockUpdated");
+                check(ow.blockEntityChangedCalls.contains(signPos), "i1026: live write calls setChanged");
+
+                // Rejections: no sign, unloaded chunk, empty chunk, unknown dim, OOB y, bad line, newline.
+                check(callSync(server, adapter, 0, 9, 64, 9, true, 0, "No", out) == 1 && out[0] == 0, "i1026: air rejected");
+                check(callSync(server, adapter, 0, 16, 64, 0, true, 0, "No", out) == 1 && out[0] == 0, "i1026: unloaded rejected");
+                check(callSync(server, adapter, 0, 32, 64, 0, true, 0, "No", out) == 1 && out[0] == 0, "i1026: empty chunk rejected");
+                check(callSync(server, adapter, 99, 1, 64, 2, true, 0, "No", out) == 1 && out[0] == 0, "i1026: unknown dim rejected");
+                check(callSync(server, adapter, 0, 1, 400, 2, true, 0, "No", out) == 1 && out[0] == 0, "i1026: OOB y rejected");
+                check(callSync(server, adapter, 0, 1, 64, 2, true, 4, "No", out) == 1 && out[0] == 0, "i1026: line 4 rejected");
+                check(callSync(server, adapter, 0, 1, 64, 2, true, 0, "a\nb", out) == 1 && out[0] == 0, "i1026: newline rejected");
+
+                // Stopping / stopped rejected.
+                stoppingField.setBoolean(adapter, true);
+                check(callSync(server, adapter, 0, 1, 64, 2, true, 0, "Stop", out) == 1 && out[0] == 0,
+                    "i1026: stopping rejected");
+                stoppingField.setBoolean(adapter, false);
+                stoppedField.setBoolean(adapter, true);
+                check(callSync(server, adapter, 0, 1, 64, 2, true, 0, "Stop", out) == 1 && out[0] == 0,
+                    "i1026: stopped rejected");
+                stoppedField.setBoolean(adapter, false);
+
+                // Off-thread outside ACTIVE_STAGE rejected; inside ACTIVE_STAGE (HOOK_CHUNK_DECORATE) succeeds.
+                var cpProto = new net.minecraft.world.level.ChunkPos(5, 5);
+                var protoDec = new net.minecraft.world.level.chunk.ProtoChunk(
+                    cpProto, net.minecraft.world.level.chunk.UpgradeData.EMPTY, ow, pcf, null);
+                BlockPos decPos = new BlockPos(82, 64, 83);
+                protoDec.setBlockState(decPos, Blocks.OAK_SIGN.defaultBlockState());
+                final int[] workerRes = { -9, -9, -9 };
+                Thread worker = new Thread(() -> {
+                    byte[] wo = new byte[1];
+                    callSync(server, adapter, 0, 1, 64, 2, true, 0, "Off", wo);
+                    workerRes[0] = wo[0];
+                    activeStageTl.set(new Mc264StagedChunkGen.ActiveStage(
+                        ow, 0, null, protoDec, WorldGenCodec.CHUNK_STAGE_TOP_LAYER));
+                    try {
+                        callSync(server, adapter, 0, 82, 64, 83, true, 1, "Decor", wo);
+                        workerRes[1] = wo[0];
+                        callSync(server, adapter, 0, 82, 65, 83, true, 0, "Air", wo);
+                        workerRes[2] = wo[0];
+                    } finally {
+                        activeStageTl.remove();
+                    }
+                }, "marrow-i1026-worker");
+                worker.start();
+                worker.join(10_000L);
+                check(workerRes[0] == WorldGenCodec.SET_SIGN_TEXT_REJECTED, "i1026: off-thread rejected");
+                check(workerRes[1] == WorldGenCodec.SET_SIGN_TEXT_APPLIED, "i1026: HOOK_CHUNK_DECORATE worker applied");
+                check(workerRes[2] == WorldGenCodec.SET_SIGN_TEXT_REJECTED, "i1026: HOOK_CHUNK_DECORATE air rejected");
+                var decBe = (net.minecraft.world.level.block.entity.SignBlockEntity) protoDec.getBlockEntity(decPos);
+                check(decBe != null && "Decor".equals(decBe.getText(FRONT).getMessages(false).get(1).getString()),
+                    "i1026: ProtoChunk sign written on worker thread");
+
+                // Same-hook after CMD_SET_BLOCK on loaded chunk: QUEUE -> stone REJECTED -> hanging QUEUE -> FIFO drain.
+                int oakSignId = net.minecraft.world.level.block.Block.getId(Blocks.OAK_SIGN.defaultBlockState());
+                int stoneId = net.minecraft.world.level.block.Block.getId(Blocks.STONE.defaultBlockState());
+                int hangId = net.minecraft.world.level.block.Block.getId(Blocks.OAK_HANGING_SIGN.defaultBlockState());
+                BlockPos qPos = new BlockPos(4, 64, 4);
+                byte[] sbOak = setBlockPayload(0, 4, 64, 4, oakSignId);
+                check(rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sbOak, 0, sbOak.length)), "i1026: push oak");
+                check(callSync(server, adapter, 0, 4, 64, 4, true, 0, "First", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_QUEUE, "i1026: pending oak_sign returns QUEUE");
+                byte[] sbStone = setBlockPayload(0, 4, 64, 4, stoneId);
+                check(rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sbStone, 0, sbStone.length)), "i1026: push stone");
+                check(callSync(server, adapter, 0, 4, 64, 4, true, 0, "Nope", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_REJECTED, "i1026: pending stone returns REJECTED");
+                byte[] sbHang = setBlockPayload(0, 4, 64, 4, hangId);
+                check(rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sbHang, 0, sbHang.length)), "i1026: push hang");
+                check(callSync(server, adapter, 0, 4, 64, 4, true, 0, "Inn", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_QUEUE, "i1026: pending hanging sign returns QUEUE");
+                byte[] qSign = setSignTextReq(0, 4, 64, 4, true, 0, "Inn");
+                check(rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, qSign, 0, qSign.length)), "i1026: push SUB_SET_SIGN_TEXT");
+                rt.drainServerCommands();
+                var qBe = lc0.getBlockEntity(qPos, LevelChunk.EntityCreationType.CHECK);
+                check(qBe instanceof net.minecraft.world.level.block.entity.HangingSignBlockEntity hbe
+                    && "Inn".equals(hbe.getText(FRONT).getMessages(false).get(0).getString()),
+                    "i1026: FIFO drain writes text onto freshly placed hanging sign");
+
+                // HOOK_CHUNK_GEN: promoting chunk NOT in getChunkNow, same-hook set_block + set_sign_text,
+                // plus direct sync write without sendBlockUpdated/setChanged.
+                var cpGen = new net.minecraft.world.level.ChunkPos(3, 0);
+                var protoGen = new net.minecraft.world.level.chunk.ProtoChunk(
+                    cpGen, net.minecraft.world.level.chunk.UpgradeData.EMPTY, ow, pcf, null);
+                protoGen.fillBiomes((bx, by, bz) -> plains);
+                protoGen.setBlockState(new BlockPos(48, 64, 0), Blocks.STONE.defaultBlockState());
+                SetBiomeRuntime.CountingLevelChunk lcGen = new SetBiomeRuntime.CountingLevelChunk(ow, protoGen);
+                lcGen.unsavedCalls = 0;
+                ow.sendBlockUpdatedCalls.clear();
+                ow.blockEntityChangedCalls.clear();
+                cache.blockChangedCalls.clear();
+                targetField.set(adapter, lcGen);
+                notifyField.setBoolean(adapter, false);
+
+                BlockPos genPos = new BlockPos(49, 64, 1);
+                byte[] sbGen = setBlockPayload(0, 49, 64, 1, oakSignId);
+                check(rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sbGen, 0, sbGen.length)), "i1026: push gen oak");
+                check(callSync(server, adapter, 0, 49, 64, 1, true, 0, "Town", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_QUEUE, "i1026: HOOK_CHUNK_GEN pending sign returns QUEUE");
+                byte[] qGen = setSignTextReq(0, 49, 64, 1, true, 0, "Town");
+                check(rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, qGen, 0, qGen.length)), "i1026: push gen sign");
+                rt.drainServerCommands();
+                check(callSync(server, adapter, 0, 49, 64, 1, true, 1, "Gate", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_APPLIED, "i1026: HOOK_CHUNK_GEN direct sign APPLIED");
+                var genBe = (net.minecraft.world.level.block.entity.SignBlockEntity)
+                    lcGen.getBlockEntity(genPos, LevelChunk.EntityCreationType.CHECK);
+                check(genBe != null
+                    && "Town".equals(genBe.getText(FRONT).getMessages(false).get(0).getString())
+                    && "Gate".equals(genBe.getText(FRONT).getMessages(false).get(1).getString()),
+                    "i1026: HOOK_CHUNK_GEN both lines written");
+                check(ow.sendBlockUpdatedCalls.isEmpty() && ow.blockEntityChangedCalls.isEmpty(),
+                    "i1026: HOOK_CHUNK_GEN skips sendBlockUpdated and setChanged");
+                check(cache.blockChangedCalls.isEmpty(), "i1026: HOOK_CHUNK_GEN notify=false skips blockChanged");
+                check(lcGen.unsavedCalls >= 2, "i1026: HOOK_CHUNK_GEN marks promoting chunk unsaved");
+
+                notifyField.setBoolean(adapter, true);
+                check(callSync(server, adapter, 0, 49, 64, 1, true, 2, "Open", out) == 1
+                    && out[0] == WorldGenCodec.SET_SIGN_TEXT_APPLIED, "i1026: HOOK_CHUNK_GEN notify=true applied");
+                check(cache.blockChangedCalls.contains(genPos), "i1026: HOOK_CHUNK_GEN notify=true calls blockChanged");
+                check(ow.sendBlockUpdatedCalls.isEmpty(), "i1026: HOOK_CHUNK_GEN notify=true still skips sendBlockUpdated");
+            } finally {
+                activeStageTl.remove();
+                targetField.set(adapter, null);
+                notifyField.setBoolean(adapter, false);
+                stoppingField.setBoolean(adapter, false);
+                stoppedField.setBoolean(adapter, false);
+                serverField.set(adapter, null);
+                rt.shutdown();
+                SetBiomeRuntime.deleteRecursive(tmp);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testConstantsAndHooks();
         testSetBiomeBytecodeInvariants();
+        testSetSignTextBytecodeInvariants();
         boolean rt = hasRuntimeCp();
         if (rt) {
             testRuntimeBehavior();
             SetBiomeRuntime.run();
+            SetSignTextRuntime.run();
         }
         System.out.println("[Mc264PillarTPr2Test] PASS (" + checks + " checks, runtimeCp=" + rt + ")");
     }

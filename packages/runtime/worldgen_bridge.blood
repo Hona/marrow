@@ -26,9 +26,17 @@ pub const SYNC_OP_STAGED_SET_LOOT_TABLE: u32 = 705u32
 pub const SYNC_OP_SET_SPAWNER_ENTITY: u32 = 706u32
 /// Host sync opcode: set the per-block biome at `(dim, x, y, z)` on a loaded or promoting chunk.
 pub const SYNC_OP_SET_BIOME: u32 = 707u32
+/// Host sync opcode: set one plain-text line on a placed `SignBlockEntity` (or validate for FIFO queueing after `set_block`).
+pub const SYNC_OP_SET_SIGN_TEXT: u32 = 708u32
 
 /// `CMD_PLAYER_OP` sub-opcode for queued `WorldWrite.set_spawner_entity` (`PlayerOpsCodec.SUB_SET_SPAWNER_ENTITY`).
 pub const RT_PLAYER_OP_SET_SPAWNER_ENTITY: u16 = 31u16
+/// `CMD_PLAYER_OP` sub-opcode for FIFO-queued `WorldWrite.set_sign_text` after a pending `set_block` (`PlayerOpsCodec.SUB_SET_SIGN_TEXT`).
+pub const RT_PLAYER_OP_SET_SIGN_TEXT: u16 = 32u16
+/// `SYNC_OP_SET_SIGN_TEXT` reply status: applied synchronously to the live `SignBlockEntity`.
+priv const RT_SET_SIGN_TEXT_APPLIED: u8 = 1u8
+/// `SYNC_OP_SET_SIGN_TEXT` reply status: validated against a pending sign `set_block`; enqueue `RT_PLAYER_OP_SET_SIGN_TEXT`.
+priv const RT_SET_SIGN_TEXT_QUEUE: u8 = 2u8
 
 /// Hook ID (`31`) of `HOOK_CHUNK_DECORATE`.
 priv const RT_HOOK_ID_CHUNK_DECORATE: u16 = 31u16
@@ -50,6 +58,7 @@ pub fn rt_is_ww_worldgen_op(op: u32) -> bool {
         || op == marrow.OP_WW_SET_SPAWNER_ENTITY
         || op == marrow.OP_WW_SET_WORLD_SPAWN
         || op == marrow.OP_WW_SET_BIOME
+        || op == marrow.OP_WW_SET_SIGN_TEXT
 }
 
 @budget(max_heap_allocs: 0)
@@ -326,6 +335,62 @@ pub fn rtw_set_biome(
     marrow.sim_set_biome_locked(mut b.sim, dim, x, y, z, biome_hash)
 }
 
+/// Runtime implementation of `WorldWrite.set_sign_text` (server-only, plain text, no `.Admin` required).
+pub fn rtw_set_sign_text(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    text: str,
+) -> bool needs { sys.SysC } {
+    let tb: [u8] = text
+    if line >= marrow.SIGN_LINES || !marrow.is_valid_sign_text_line(tb) { return false }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return false }
+        let total: u64 = 36u64 + tb.len()
+        let buf: [u8; 548] = [0u8; 548]
+        rtp_put_hdr(mut buf, RT_PLAYER_OP_SET_SIGN_TEXT, 0u16, 0u32)
+        wire.put_i32_le(mut buf, 8u64, dim)
+        wire.put_i32_le(mut buf, 12u64, x)
+        wire.put_i32_le(mut buf, 16u64, y)
+        wire.put_i32_le(mut buf, 20u64, z)
+        buf[24u64] = if front { 1u8 } else { 0u8 }
+        buf[25u64] = 0u8
+        buf[26u64] = 0u8
+        buf[27u64] = 0u8
+        wire.put_u32_le(mut buf, 28u64, line)
+        wire.put_u32_le(mut buf, 32u64, tb.len().to_u32())
+        rtx_copy_bytes(tb, mut buf, 36u64)
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_SET_SIGN_TEXT, buf[0u64..total], mut out)
+        if rc != 1i32 { return false }
+        let status: u8 = out[0u64]
+        let in_decorate: bool = rt_in_chunk_decorate_live(b)
+        if status == RT_SET_SIGN_TEXT_APPLIED {
+            if !in_decorate {
+                let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+                let _um: bool = rt_world_meta_set_sign_line(mut b.world_meta, dim, x, y, z, front, line, tb)
+            }
+            return true
+        }
+        if status == RT_SET_SIGN_TEXT_QUEUE && !in_decorate {
+            if !rtp_push_player_op(b, buf[0u64..total]) { return false }
+            let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+            let _um: bool = rt_world_meta_set_sign_line(mut b.world_meta, dim, x, y, z, front, line, tb)
+            return true
+        }
+        return false
+    }
+    marrow.sim_set_sign_text_locked(mut b.sim, dim, x, y, z, front, line, text)
+}
+
 /// Raw-pointer dispatcher for `OP_WR_SAMPLE_GEN_COLUMNS` and `OP_WR_CHUNK_STRUCTURE_REFS`.
 pub fn rt_dispatch_wr_worldgen_raw(
     bh: u64,
@@ -431,7 +496,7 @@ pub fn rt_dispatch_wr_worldgen_raw(
     svc_reply_bytes(out_ptr, out_cap, resp[0u64..(4u64 + gn * 8u64)])
 }
 
-/// Raw-pointer dispatcher for `OP_WW_WRITE_CHUNK_SECTIONS`, `OP_WW_SET_SPAWNER_ENTITY`, `OP_WW_SET_WORLD_SPAWN`, and `OP_WW_SET_BIOME`.
+/// Raw-pointer dispatcher for `OP_WW_WRITE_CHUNK_SECTIONS`, `OP_WW_SET_SPAWNER_ENTITY`, `OP_WW_SET_WORLD_SPAWN`, `OP_WW_SET_BIOME`, and `OP_WW_SET_SIGN_TEXT`.
 pub fn rt_dispatch_ww_worldgen_raw(
     bh: u64,
     op: u32,
@@ -540,6 +605,39 @@ pub fn rt_dispatch_ww_worldgen_raw(
             wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
             wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
             wire.get_u64_le(req, 16u64))
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_SET_SIGN_TEXT {
+        let il: u64 = in_len.to_u64()
+        let hdr_len: u64 = marrow.SET_SIGN_TEXT_REQ_HDR_BYTES
+        if il < hdr_len || il > marrow.SET_SIGN_TEXT_REQ_MAX_BYTES || in_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req: [u8; 540] = [0u8; 540]
+        sys.SysC.msys_mem_copy(in_ptr, mut req[0u64..il])
+        let front_u8: u8 = req[16u64]
+        if front_u8 > 1u8 || req[17u64] != 0u8 || req[18u64] != 0u8 || req[19u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let line: u32 = wire.get_u32_le(req, 20u64)
+        let slen: u64 = wire.get_u32_le(req, 24u64).to_u64()
+        if slen > marrow.SIGN_LINE_MAX_BYTES.to_u64() || hdr_len + slen != il {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let raw_text: [u8] = req[hdr_len..il]
+        if line >= marrow.SIGN_LINES || !marrow.is_valid_sign_text_line(raw_text) {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let text_str: str = try {
+            std.text.from_utf8_slice(raw_text)?
+        } catch {
+            std.Malformed { .. } => return svc_reply_u8(out_ptr, out_cap, 0u8),
+        }
+        let ok: bool = rtw_set_sign_text(
+            mut b_sl[0u64],
+            wire.get_i32_le(req, 0u64), wire.get_i32_le(req, 4u64),
+            wire.get_i32_le(req, 8u64), wire.get_i32_le(req, 12u64),
+            front_u8 == 1u8, line, text_str)
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
     }
     // OP_WW_SET_WORLD_SPAWN

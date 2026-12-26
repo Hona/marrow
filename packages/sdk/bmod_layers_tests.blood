@@ -606,6 +606,7 @@ priv fn mock_dispatch(
         // 8: WorldWrite
         0x0801u32 => abi_vtable.SVC_ERR_OK,
         0x08A7u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x08ACu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0802u32 => abi_vtable.SVC_ERR_OK,
         0x0803u32 => { let _ = encode_u64_resp(mut out, 0x0000_0002_0000_000Au64); mock_finish(lm, 8u64) },
         0x0804u32 => {
@@ -1774,6 +1775,7 @@ priv layer ZeroAllocInvoker(): VtableInvoker {
             0x0813u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0814u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x08A8u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
+            0x08ACu32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0815u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0816u32 => abi_vtable.SVC_ERR_OK,
             0x0A03u32 => { out[0u64] = 1u8; wire.put_u32_le(mut out, 1u64, 9u32); 5i32 },
@@ -5975,6 +5977,76 @@ test "issue_1038_bmod_container_name_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_set_sign_text_probe() -> bool {
+    let ok: bool = true
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    provide { marrow.VtableInvoker = ZeroAllocInvoker() } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(granted) } {
+            if !WorldWrite.set_sign_text(0i32, 1i32, 64i32, 2i32, true, 0u32, "Exit") { ok = false }
+            if WorldWrite.set_sign_text(0i32, 1i32, 64i32, 2i32, true, 4u32, "Exit") { ok = false }
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(denied) } {
+            if WorldWrite.set_sign_text(0i32, 1i32, 64i32, 2i32, true, 0u32, "Exit") { ok = false }
+        }
+    }
+    ok
+}
+
+test "issue_1026_bmod_world_write_set_sign_text_wire_and_guards" {
+    assert bmod_zero_alloc_set_sign_text_probe()
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let s513: str = std.text.from_utf8(Vec.filled<u8>(513u64, 'a')) ?? ""
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.set_sign_text(-1i32, -33i32, 64i32, 12i32, true, 0u32, "Exit")
+            let r1: Vec<u8> = mock_last_req(s)
+            assert r1.len() == 32u64
+            let rv: [u8] = r1.view_of()
+            assert wire.get_i32_le(rv, 0u64) == -1i32
+            assert wire.get_i32_le(rv, 4u64) == -33i32
+            assert wire.get_i32_le(rv, 8u64) == 64i32
+            assert wire.get_i32_le(rv, 12u64) == 12i32
+            assert rv[16u64] == 1u8 && rv[17u64] == 0u8 && rv[18u64] == 0u8 && rv[19u64] == 0u8
+            assert wire.get_u32_le(rv, 20u64) == 0u32
+            assert wire.get_u32_le(rv, 24u64) == 4u32
+            assert (std.text.from_utf8_slice(rv[28u64..32u64]) ?? "") == "Exit"
+
+            assert WorldWrite.set_sign_text(0i32, 0i32, 0i32, 0i32, false, 3u32, "")
+            let r2: Vec<u8> = mock_last_req(s)
+            assert r2.len() == SET_SIGN_TEXT_REQ_HDR_BYTES
+            assert r2[16u64] == 0u8
+            assert wire.get_u32_le(r2.view_of(), 20u64) == 3u32
+            assert wire.get_u32_le(r2.view_of(), 24u64) == 0u32
+
+            let before: u64 = mock_call_count(s)
+            assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 4u32, "x")
+            assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 0u32, s513)
+            assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 0u32, "a\nb")
+            assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 0u32, "a\u{00A7}b")
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 0u32, "Exit")
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.set_sign_text(0i32, 0i32, 64i32, 0i32, true, 0u32, "Exit")
         }
         assert mock_call_count(s) == before_no
     }

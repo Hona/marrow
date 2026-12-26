@@ -1529,6 +1529,94 @@ pub fn rt_world_meta_sign_text(
     .Some(avail.to_u32())
 }
 
+/// Updates or inserts one line of a mirrored sign in `st` after a confirmed live
+/// `WorldWrite.set_sign_text`, enforcing `SIGN_LINES`, `SIGN_LINE_MAX_BYTES`,
+/// `SIGN_MIRROR_MAX_SIGNS`, and `SIGN_MIRROR_MAX_BYTES`. Returns `true` when `st` holds `text`.
+pub fn rt_world_meta_set_sign_line(
+    mut st: WorldMetaState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    text: [u8],
+) -> bool {
+    if line >= marrow.SIGN_LINES || text.len() > marrow.SIGN_LINE_MAX_BYTES.to_u64() {
+        return false
+    }
+    if text.len() > 0u64 && !std.bytes.is_valid_utf8(text) {
+        return false
+    }
+    let target: u64 = (if front { 0u32 } else { marrow.SIGN_LINES } + line).to_u64()
+    let existing: u32 = wmb_pos_find(st, dim, x, y, z)
+    if existing != WMB_NONE {
+        let eu: u64 = existing.to_u64()
+        let off: u64 = 0u64
+        let k: u64 = 0u64
+        while k < target {
+            off += st.signs[eu].line_lens[k].to_u64()
+            k += 1u64
+        }
+        let old_line_len: u64 = st.signs[eu].line_lens[target].to_u64()
+        let old_total: u64 = st.signs[eu].text.len()
+        if off > old_total || old_line_len > old_total - off {
+            return false
+        }
+        if old_line_len == text.len() {
+            let same: bool = true
+            let j: u64 = 0u64
+            while j < old_line_len {
+                if st.signs[eu].text[off + j] != text[j] {
+                    same = false
+                    break
+                }
+                j += 1u64
+            }
+            if same {
+                return true
+            }
+        }
+        let new_total: u64 = (old_total - old_line_len) + text.len()
+        let max_bytes: u64 = marrow.SIGN_MIRROR_MAX_BYTES.to_u64()
+        let base_bytes: u64 = if st.total_text_bytes >= old_total { st.total_text_bytes - old_total } else { 0u64 }
+        if base_bytes > max_bytes || new_total > max_bytes - base_bytes {
+            wmb_sign_remove_at(mut st, eu)
+            st.touched = true
+            return false
+        }
+        let merged: Vec<u8> = Vec.with_capacity<u8>(new_total)
+        let a: u64 = 0u64
+        while a < off {
+            merged.push(st.signs[eu].text[a])
+            a += 1u64
+        }
+        let m: u64 = 0u64
+        while m < text.len() {
+            merged.push(text[m])
+            m += 1u64
+        }
+        let tail: u64 = off + old_line_len
+        while tail < old_total {
+            merged.push(st.signs[eu].text[tail])
+            tail += 1u64
+        }
+        st.signs[eu].line_lens[target] = text.len().to_u16()
+        st.signs[eu].text = move merged
+        st.total_text_bytes = base_bytes + new_total
+        st.touched = true
+        return true
+    }
+    let lens: [u16; 8] = [0u16; 8]
+    lens[target] = text.len().to_u16()
+    let rec: [u8; 552] = [0u8; 552]
+    let n: u64 = rt_world_meta_encode_sign_set(mut rec, dim, x, y, z, lens, text)
+    if n == 0u64 {
+        return false
+    }
+    rt_world_meta_apply_record(mut st, rec[0u64..n])
+}
+
 /// Drains up to `max_records` `MWM1` records from `ring_addr` into `st`.
 /// Uses a 512-byte stack scratch buffer for small records and returns `0` with zero heap
 /// allocations when the ring is empty.

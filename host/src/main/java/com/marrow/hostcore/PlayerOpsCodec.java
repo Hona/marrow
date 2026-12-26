@@ -75,6 +75,8 @@ public final class PlayerOpsCodec {
     public static final int SUB_SCREEN = 30;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: least-privilege {@code SpawnerBlockEntity} entity type write (36 + slen B). */
     public static final int SUB_SET_SPAWNER_ENTITY = 31;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: least-privilege plain-text {@code SignBlockEntity} line write (36 + slen B). */
+    public static final int SUB_SET_SIGN_TEXT = 32;
     /** Exact byte length of {@link #SUB_SCREEN}: header, {@code screen:u16, pad:u16, dim:i32, pos64:u64, owner_mod_hash:u64}. */
     public static final int SCREEN_CMD_BYTES = 32;
     /** Fixed header byte length of {@link #SUB_JIGSAW_POOL_ADD} (28 B). */

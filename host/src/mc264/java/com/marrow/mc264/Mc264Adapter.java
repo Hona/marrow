@@ -2320,6 +2320,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         );
     }
 
+
     /**
      * Returns the canonical namespaced block ID for a runtime or mod-tagged {@link BlockState}
      * numeric ID, or {@code null} if the ID is unknown or out of range.
@@ -5546,6 +5547,61 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         tracker.recordRemoved(bk);
         return true;
+    }
+
+    /**
+     * Immediately publishes an updated server-side sign to {@code MWM1} (or marks it dirty if
+     * pending removals/chunk-clears must drain first, the mirror budget is full, or the ring is
+     * backpressured). Server thread only.
+     */
+    void syncServerSignAfterWrite(int dim, int x, int y, int z, SignBlockEntity sign) {
+        if (!shouldTrackServerSigns()) {
+            return;
+        }
+        if (sign == null || sign.isRemoved()) {
+            removeServerSignAfterWrite(dim, x, y, z);
+            return;
+        }
+        if (serverSignSync.pendingChunkClearCount() > 0 || serverSignSync.pendingRemovalCount() > 0) {
+            markSignDirtyChecked(serverSignSync, dim, x, y, z);
+            return;
+        }
+        WorldMetaCodec.SignSyncTracker.BlockKey bk = new WorldMetaCodec.SignSyncTracker.BlockKey(dim, x, y, z);
+        byte[] buf = ensureServerWorldMetaBuf();
+        extractSignLines(sign, false, serverSignLinesScratch);
+        int len = WorldMetaCodec.encodeSignSet(buf, 0, dim, x, y, z, serverSignLinesScratch);
+        Arrays.fill(serverSignLinesScratch, null);
+        if (len <= 0) {
+            return;
+        }
+        int textBytes = len - WorldMetaCodec.SIGN_SET_HEADER_BYTES;
+        long hash = Xxh64.hash(buf, 24, len - 24, 0L);
+        if (!serverSignSync.canFit(bk, textBytes)) {
+            markSignDirtyChecked(serverSignSync, dim, x, y, z);
+            return;
+        }
+        if (runtime.tryPublishWorldMetaSignRecord(buf, 0, len)) {
+            serverSignSync.recordPublished(bk, textBytes, hash);
+        } else {
+            markSignDirtyChecked(serverSignSync, dim, x, y, z);
+        }
+    }
+
+    /**
+     * Publishes an {@code OP_SIGN_REMOVE} record when a queued {@code set_sign_text} finds no sign
+     * or an unloaded chunk at drain time, clearing any optimistic native mirror entry.
+     */
+    void removeServerSignAfterWrite(int dim, int x, int y, int z) {
+        if (!shouldTrackServerSigns()) {
+            return;
+        }
+        byte[] buf = ensureServerWorldMetaBuf();
+        int len = WorldMetaCodec.encodeSignRemove(buf, 0, dim, x, y, z);
+        if (len > 0 && runtime.tryPublishWorldMetaSignRecord(buf, 0, len)) {
+            serverSignSync.recordRemoved(new WorldMetaCodec.SignSyncTracker.BlockKey(dim, x, y, z));
+        } else {
+            serverSignSync.markRemoved(dim, x, y, z);
+        }
     }
 
     private void drainDirtySigns(
@@ -10815,7 +10871,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private BlockState resolveBlockStateQuiet(int stateId) {
+    BlockState resolveBlockStateQuiet(int stateId) {
         if (stateId == 0 || stateId == -1) return null;
         if ((stateId & HostCoreRuntime.MOD_BLOCK_STATE_BIT) != 0) {
             Block b = registeredBlocksByDefId.get(stateId & ~HostCoreRuntime.MOD_BLOCK_STATE_BIT);

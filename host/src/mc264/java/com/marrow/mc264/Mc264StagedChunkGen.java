@@ -236,6 +236,7 @@ public final class Mc264StagedChunkGen {
             case WorldGenCodec.SYNC_OP_STAGED_SET_LOOT_TABLE -> syncStagedSetLootTable(ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_SPAWNER_ENTITY -> Mc264SpawnerOps.syncSetSpawnerEntity(ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_BIOME -> syncSetBiome(srv, ad, in, inLen, out, outCap);
+            case WorldGenCodec.SYNC_OP_SET_SIGN_TEXT -> Mc264SignOps.syncSetSignText(srv, ad, in, inLen, out, outCap);
             default -> -1;
         };
     }
