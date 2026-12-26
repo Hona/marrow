@@ -11106,6 +11106,33 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V")
                                 .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onExplosionOpenChanged"),
                             "patched 26.4.1 TrapDoorBlock.onExplosionHit calls onExplosionOpenChanged");
+                        ClassModel tdModel = ClassFile.of().parse(patched);
+                        check(tdModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.TRAPDOOR_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 TrapDoorBlock implements TrapDoorAccess");
+                        check(tdModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getType".equals(mm.methodName().stringValue())
+                                    && "()Lnet/minecraft/world/level/block/state/properties/BlockSetType;"
+                                        .equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 TrapDoorBlock exposes marrow$getType");
+                        check(ClassFileHooker.implementFieldAccessors(
+                                patched,
+                                Mc264Hooks.TRAPDOOR_ACCESS,
+                                List.of(),
+                                List.of(new ClassFileHooker.MethodInvoker(
+                                    "getType",
+                                    "()Lnet/minecraft/world/level/block/state/properties/BlockSetType;",
+                                    "marrow$getType")),
+                                resolver) == null,
+                            "TrapDoorAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.TRAPDOOR_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 TrapDoorBlock implements TrapDoorAccess");
+                        check(srvPatched != null && methodInvokes(srvPatched, "neighborChanged",
+                                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")
+                                .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onRedstoneOpenSetBlock"),
+                            "dedicated-server 26.4.1 TrapDoorBlock keeps onRedstoneOpenSetBlock hook");
                     } else if (Mc264Hooks.CLS_FENCE_GATE_BLOCK.equals(internal)) {
                         check(methodInvokes(patched, "neighborChanged",
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")

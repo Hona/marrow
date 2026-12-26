@@ -94,6 +94,8 @@ public final class BlockFactsCodec {
     public static final int BLOCK_VISUAL_EMPTY = 1 << 26;
     /** {@code BlockFacts.flags} bit 27: {@code BlockState.getVisualShape} is non-empty, differs from collision, and matches outline shape. */
     public static final int BLOCK_VISUAL_OUTLINE = 1 << 27;
+    /** {@code BlockFacts.flags} bit 28: door, trapdoor, or fence gate that opens by hand ({@code BlockSetType.canOpenByHand()} for doors/trapdoors, or any {@code FenceGateBlock}). */
+    public static final int BLOCK_OPENS_BY_HAND = 1 << 28;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
 

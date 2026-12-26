@@ -1477,6 +1477,124 @@ public final class Mc264RegistrySwapTest {
                 check(gateType.get(plainGate) == wtOak
                         && plainGate.defaultBlockState().getSounds().equals(Optional.of(BlockSoundSets.WOOD)),
                     "i1048 default-sound fence gate keeps WoodType.OAK and WOOD sound");
+
+                // 9d1b. BLOCK_OPENS_BY_HAND (#1104): vanilla and MarrowBlockBases doors, trapdoors, and fence gates.
+                McntDefs.BlockDef[] openDefs = {
+                    new McntDefs.BlockDef(0, "ext:i1104_iron_flag_door", Xxh64.hash("ext:i1104_iron_flag_door"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_CHERRY_WOOD, ironExtras),
+                    new McntDefs.BlockDef(1, "ext:i1104_iron_flag_trapdoor", Xxh64.hash("ext:i1104_iron_flag_trapdoor"),
+                        3.0f, 3.0f, 0, 0, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_CHERRY_WOOD, ironExtras),
+                    new McntDefs.BlockDef(2, "ext:i1104_tier2_door", Xxh64.hash("ext:i1104_tier2_door"),
+                        5.0f, 5.0f, 0, 2, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_IRON),
+                    new McntDefs.BlockDef(3, "ext:i1104_tier2_trapdoor", Xxh64.hash("ext:i1104_tier2_trapdoor"),
+                        5.0f, 5.0f, 0, 2, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_IRON),
+                    new McntDefs.BlockDef(4, "ext:i1104_tier1_door", Xxh64.hash("ext:i1104_tier1_door"),
+                        3.0f, 6.0f, 0, 1, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_DOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_STONE),
+                    new McntDefs.BlockDef(5, "ext:i1104_tier1_trapdoor", Xxh64.hash("ext:i1104_tier1_trapdoor"),
+                        3.0f, 6.0f, 0, 1, McntDefs.RENDER_CUTOUT, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                        new McntDefs.BlockBase(McntDefs.BLOCK_BASE_TRAPDOOR, 0, ""), List.of(),
+                        McntDefs.BLOCK_SOUND_STONE),
+                };
+                Mc264RegistrySwap.AppendResult appI1104 = Mc264ClientRegistrySwap.appendContent(
+                    adapter,
+                    new Mc264RegistrySwap.SlotContent(openDefs, null, null, null, null, null, false),
+                    List.of(), null, reloadableLookup);
+                check(appI1104.ok() && appI1104.addedBlocks() == openDefs.length,
+                    "i1104 door/trapdoor blocks append succeeded: " + appI1104.reason());
+
+                Block ironFlagDoor = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1104_iron_flag_door"));
+                Block ironFlagTd = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1104_iron_flag_trapdoor"));
+                Block tier2Door = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1104_tier2_door"));
+                Block tier2Td = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1104_tier2_trapdoor"));
+                Block tier1Door = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1104_tier1_door"));
+                Block tier1Td = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i1104_tier1_trapdoor"));
+
+                Block copperTd = Blocks.COPPER_TRAPDOOR.asList().getFirst();
+                check(Blocks.OAK_TRAPDOOR instanceof TrapDoorAccess
+                        && Blocks.IRON_TRAPDOOR instanceof TrapDoorAccess
+                        && copperTd instanceof TrapDoorAccess
+                        && cherryTd instanceof TrapDoorAccess
+                        && ironFlagTd instanceof TrapDoorAccess,
+                    "i1104 TrapDoorAccess is woven onto vanilla and MarrowTrapDoorBlock");
+                check(((TrapDoorAccess) Blocks.OAK_TRAPDOOR).marrow$getType() == bstWood
+                        && ((TrapDoorAccess) Blocks.IRON_TRAPDOOR).marrow$getType() == bstIron
+                        && ((TrapDoorAccess) copperTd).marrow$getType()
+                            == net.minecraft.world.level.block.state.properties.BlockSetType.COPPER
+                        && ((TrapDoorAccess) cherryTd).marrow$getType() == bstCherry
+                        && ((TrapDoorAccess) ironFlagTd).marrow$getType() == bstIron,
+                    "i1104 TrapDoorAccess.marrow$getType returns exact BlockSetType");
+
+                int openBit = com.marrow.hostcore.BlockFactsCodec.BLOCK_OPENS_BY_HAND;
+                check(openBit == (1 << 28) && (openBit & 0x0FFF_FFFF) == 0,
+                    "i1104 BLOCK_OPENS_BY_HAND is bit 28 and disjoint from bits 0..27");
+                byte[] openMbf1 = Mc264BlockFacts.buildMbf1(
+                    Map.of(0, ironFlagDoor, 1, cherryTd, 2, ironFlagTd, 3, cherryGate), false);
+                check(openMbf1 != null, "i1104 buildMbf1 succeeded");
+                ByteBuffer openBuf = ByteBuffer.wrap(openMbf1).order(ByteOrder.LITTLE_ENDIAN);
+                int hdrBytes = com.marrow.hostcore.BlockFactsCodec.MBF1_HEADER_BYTES;
+                java.util.function.Predicate<Block> mbfOpens = blk -> {
+                    int sid = Block.BLOCK_STATE_REGISTRY.getId(blk.defaultBlockState());
+                    return (openBuf.getInt(hdrBytes + sid * 16) & openBit) != 0;
+                };
+
+                List<Block> wantOpenList = new ArrayList<>(List.of(
+                    Blocks.OAK_DOOR, Blocks.OAK_TRAPDOOR, Blocks.OAK_FENCE_GATE,
+                    cherryDoorBlk, plainDoorBlk, bambooDoor, cherryTd, bambooTd, netherTd,
+                    tier1Door, tier1Td, cherryGate, plainGate
+                ));
+                wantOpenList.addAll(Blocks.COPPER_DOOR.asList());
+                wantOpenList.addAll(Blocks.COPPER_TRAPDOOR.asList());
+                for (Block wantOpen : wantOpenList) {
+                    check(mbfOpens.test(wantOpen),
+                        "i1104 BLOCK_OPENS_BY_HAND set for " + BuiltInRegistries.BLOCK.getKey(wantOpen));
+                }
+                for (Block wantClosed : List.of(
+                    Blocks.IRON_DOOR, Blocks.IRON_TRAPDOOR, Blocks.STONE, Blocks.OAK_BUTTON, Blocks.OAK_FENCE,
+                    ironFlagDoor, ironFlagTd, tier2Door, tier2Td, cherryBtn, ironCherryBtn, netherPlate
+                )) {
+                    check(!mbfOpens.test(wantClosed),
+                        "i1104 BLOCK_OPENS_BY_HAND clear for " + BuiltInRegistries.BLOCK.getKey(wantClosed));
+                }
+
+                // Every state of every registered block (vanilla + mod) matches vanilla hand-open semantics.
+                int checkedOpenBlocks = 0;
+                int checkedRedstoneOnly = 0;
+                for (Block blk : BuiltInRegistries.BLOCK) {
+                    boolean expected;
+                    if (blk instanceof net.minecraft.world.level.block.DoorBlock d) {
+                        expected = d.type().canOpenByHand();
+                        if (expected) checkedOpenBlocks++; else checkedRedstoneOnly++;
+                    } else if (blk instanceof net.minecraft.world.level.block.TrapDoorBlock) {
+                        expected = ((net.minecraft.world.level.block.state.properties.BlockSetType) tdType.get(blk))
+                            .canOpenByHand();
+                        if (expected) checkedOpenBlocks++; else checkedRedstoneOnly++;
+                    } else if (blk instanceof net.minecraft.world.level.block.FenceGateBlock) {
+                        expected = true;
+                        checkedOpenBlocks++;
+                    } else {
+                        expected = false;
+                    }
+                    for (BlockState st : blk.getStateDefinition().getPossibleStates()) {
+                        int sid = Block.BLOCK_STATE_REGISTRY.getId(st);
+                        boolean actual = (openBuf.getInt(hdrBytes + sid * 16) & openBit) != 0;
+                        if (actual != expected) {
+                            check(false, "i1104 BLOCK_OPENS_BY_HAND mismatch for " + st + ": expected " + expected);
+                        }
+                    }
+                }
+                check(checkedOpenBlocks > 30 && checkedRedstoneOnly >= 6,
+                    "i1104 scanned all doors/trapdoors/gates (open=" + checkedOpenBlocks
+                        + ", redstoneOnly=" + checkedRedstoneOnly + ")");
             }
 
             // 9d2. MBLB BLOCK_BASE_FALLING (#994): state count, dust color, sound, push reaction, BLOCK_FALLS, compat guard.

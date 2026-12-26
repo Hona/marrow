@@ -40,10 +40,13 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.BonemealableBlock;
 import net.minecraft.world.level.block.CropBlock;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FallingBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.InfestedBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -56,8 +59,8 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * Builds {@code MBF1} block-state registry snapshots, {@code MTL1} item tool-rule tables,
- * and per-slot player mining attribute snapshots using only public Minecraft {@code 26.4.1}
- * APIs (zero reflection).
+ * and per-slot player mining attribute snapshots using public Minecraft {@code 26.4.1}
+ * APIs and woven {@code Mc264Hooks} accessors (zero reflection).
  */
 final class Mc264BlockFacts {
     private static final float[] EMPTY_BOXES = new float[0];
@@ -240,6 +243,22 @@ final class Mc264BlockFacts {
             || block == Blocks.PUMPKIN;
     }
 
+    /**
+     * Returns {@code true} when {@code block} is a door, trapdoor, or fence gate that opens by hand:
+     * a {@link DoorBlock} or {@link TrapDoorBlock} whose {@code BlockSetType.canOpenByHand()} is
+     * {@code true}, or any {@link FenceGateBlock}. Reads {@code TrapDoorBlock.getType()} through
+     * {@link TrapDoorAccess} with zero reflection and without requiring bound tags.
+     */
+    static boolean opensByHand(Block block) {
+        if (block instanceof DoorBlock door) {
+            return door.type().canOpenByHand();
+        }
+        if (block instanceof TrapDoorBlock) {
+            return block instanceof TrapDoorAccess td && td.marrow$getType().canOpenByHand();
+        }
+        return block instanceof FenceGateBlock;
+    }
+
     /** Builds an {@code MBF1} v1 snapshot covering all entries of {@link Block#BLOCK_STATE_REGISTRY}. */
     static byte[] buildMbf1(Map<Integer, Block> registeredBlocksByDefId, boolean fluidTagsBound) {
         int stateCount = Block.BLOCK_STATE_REGISTRY.size();
@@ -335,6 +354,9 @@ final class Mc264BlockFacts {
             }
             if (isExceptionForConnection(block)) {
                 flags |= BlockFactsCodec.BLOCK_CONNECT_EXCEPTION;
+            }
+            if (opensByHand(block)) {
+                flags |= BlockFactsCodec.BLOCK_OPENS_BY_HAND;
             }
             try {
                 if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.DOWN)) flags |= BlockFactsCodec.BLOCK_STURDY_DOWN;

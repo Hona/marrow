@@ -4499,6 +4499,8 @@ pub const BLOCK_AIR: u32 = 1u32 << 25u32
 pub const BLOCK_VISUAL_EMPTY: u32 = 1u32 << 26u32
 /// `BlockFacts.flags` bit 27: `BlockState.getVisualShape` is non-empty, differs from collision, and matches the outline shape (fences, mud, soul sand, snow layers).
 pub const BLOCK_VISUAL_OUTLINE: u32 = 1u32 << 27u32
+/// `BlockFacts.flags` bit 28: block is a door, trapdoor, or fence gate that opens by hand (`DoorBlock` or `TrapDoorBlock` with `BlockSetType.canOpenByHand() == true`, or any `FenceGateBlock`).
+pub const BLOCK_OPENS_BY_HAND: u32 = 1u32 << 28u32
 
 /// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32
