@@ -17012,7 +17012,14 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-737.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x672B3086B650BF7EL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1054: prior 737-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 126, "i1054: at least 126 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-738.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x1F60D4B172F72EEEL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1038: prior 738-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 127, "i1038: at least 127 compatible ABI v4 hashes");
+        checkEq(175, HostCallCodec.HC_CONTAINER_NAME, "i1038: HC_CONTAINER_NAME == 175");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "i1038: HC_CONTAINER_NAME in range");
+        checkEq(16, HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES, "i1038: req wire bytes == 16");
+        checkEq(512, HostCallCodec.CONTAINER_NAME_MAX_BYTES, "i1038: max bytes == 512");
         checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "i1031: SYNC_OP_ENTITY_EYE_HEIGHT == 34");
         checkEq(8, PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES, "i1031: ENTITY_EYE_HEIGHT_REQ_BYTES == 8");
         checkEq(5, PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES, "i1031: ENTITY_EYE_HEIGHT_RESP_BYTES == 5");

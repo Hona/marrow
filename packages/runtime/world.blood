@@ -6428,6 +6428,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_container_info(b_sl[0u64], dim, x, y, z, player_id, mut loot_table_out)
     }
+    fn container_name(dim: i32, x: i32, y: i32, z: i32) -> Option<str> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_container_name(b_sl[0u64], dim, x, y, z)
+    }
     fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> marrow.StackHandle {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)

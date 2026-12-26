@@ -7123,6 +7123,17 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         while i < cn { loot_table_out[i] = rv[16u64 + i]; i += 1u64 }
         .Some(ContainerInfo { slot_count: wire.get_u32_le(rv.view_of(), 4u64), flags: wire.get_u32_le(rv.view_of(), 8u64), loot_table_len: wire.get_u32_le(rv.view_of(), 12u64) })
     }
+    fn container_name(dim: i32, x: i32, y: i32, z: i32) -> Option<str> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 517] = [0u8; 517]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CONTAINER_NAME, req, mut resp) else { return .None }
+        decode_container_name_resp(resp[0u64..n])
+    }
     fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return stack_handle_empty() }
         let req: [u8; 18] = [0u8; 18]

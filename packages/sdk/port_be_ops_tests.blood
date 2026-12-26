@@ -450,3 +450,144 @@ test "port_be_ops_container_flag_in_use_sim_host" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_decode_container_name_no_alloc(src: [u8]) -> Option<str> {
+    decode_container_name_resp(src)
+}
+
+test "issue_1038_container_name_codec_and_sim_host" {
+    assert CONTAINER_NAME_REQ_WIRE_BYTES == 16u64
+    assert CONTAINER_NAME_MAX_BYTES == 512u64
+    assert OP_WR_CONTAINER_NAME == 0x07ACu32
+
+    // Codec: absent, empty, short inline (zero-alloc), max 512 B, and malformed inputs.
+    assert pbe_decode_container_name_no_alloc([]) is .None
+    assert pbe_decode_container_name_no_alloc([0u8]) is .None
+    assert pbe_decode_container_name_no_alloc([2u8, 0u8, 0u8, 0u8, 0u8]) is .None
+    assert pbe_decode_container_name_no_alloc([1u8, 0u8, 0u8, 0u8]) is .None
+    assert pbe_decode_container_name_no_alloc([1u8, 0u8, 0u8, 0u8, 0u8]) == .Some("")
+    assert pbe_decode_container_name_no_alloc([1u8, 4u8, 0u8, 0u8, 0u8, 0x4Fu8, 0x72u8, 0x65u8, 0x73u8]) == .Some("Ores")
+    // Truncated payload and invalid UTF-8 fail closed.
+    assert pbe_decode_container_name_no_alloc([1u8, 4u8, 0u8, 0u8, 0u8, 0x4Fu8, 0x72u8]) is .None
+    assert pbe_decode_container_name_no_alloc([1u8, 2u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFEu8]) is .None
+    // Parity with encode_opt_str_resp, plus 512 B boundary and 513 B rejection.
+    let enc_none: Vec<u8> = encode_opt_str_resp(.None)
+    assert decode_container_name_resp(enc_none.view_of()) is .None
+    let s512: str = ""
+    let i: u64 = 0u64
+    while i < 512u64 { s512.push("a"); i += 1u64 }
+    let enc_512: Vec<u8> = encode_opt_str_resp(.Some(s512.clone()))
+    assert decode_container_name_resp(enc_512.view_of()) == .Some(s512.clone())
+    let s513: str = s512.clone()
+    s513.push("b")
+    let enc_513: Vec<u8> = encode_opt_str_resp(.Some(s513))
+    assert decode_container_name_resp(enc_513.view_of()) is .None
+
+    // SimHost: single, unnamed, missing, explicit empty, clear, loot chest, and slot preservation.
+    let s = sim_new()
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    sim_set_container(s, 0i32, 1i32, 64i32, 0i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_slot(
+        s, 0i32, 1i32, 64i32, 0i32, 0u16,
+        StackHandle { key: resource.key_from_bits(iron), amount: 12i64, aux_val: 0u64 },
+        "Iron Ingot", 64i64, true, true,
+    )
+    sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, CONTAINER_FLAG_CAN_OPEN, "minecraft:chests/simple_dungeon")
+    sim_set_container_name(s, 0i32, 2i32, 64i32, 0i32, .Some("Dungeon Loot"))
+    // Storage-port-only fallback (not a named container) and missing position.
+    sim_add_storage_port(s, 0i32, 20i32, 64i32, 0i32, 0x3Fu8, 0xFFu8, 9u64, 64i64)
+    sim_set_container_name(s, 0i32, 99i32, 64i32, 99i32, .Some("Ghost"))
+
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) is .None
+        assert WorldRead.container_name(0i32, 99i32, 64i32, 99i32) is .None
+        assert WorldRead.container_name(0i32, 20i32, 64i32, 0i32) is .None
+        // Named loot chest reports its name without clearing the unopened loot table flag.
+        assert WorldRead.container_name(0i32, 2i32, 64i32, 0i32) == .Some("Dungeon Loot")
+        let lt: [u8; 64] = [0u8; 64]
+        let ci: ContainerInfo = WorldRead.container_info(0i32, 2i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (ci.flags & CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32
+    }
+
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .Some("Ores"))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) == .Some("Ores")
+        assert WorldRead.container_slot_get(0i32, 1i32, 64i32, 0i32, 0u16).amount == 12i64
+    }
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .Some(""))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) == .Some("")
+    }
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .None)
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) is .None
+    }
+
+    // Double chest: canonical (first) half wins, then second half, else .None (never "Large Chest").
+    sim_set_container(s, 0i32, 10i32, 64i32, 0i32, 54u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_canon(s, 0i32, 10i32, 64i32, 0i32, 10i32, 64i32, 0i32)
+    sim_set_container(s, 0i32, 11i32, 64i32, 0i32, 54u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_canon(s, 0i32, 11i32, 64i32, 0i32, 10i32, 64i32, 0i32)
+    // Same coordinates in another dimension stay isolated.
+    sim_set_container(s, -1i32, 10i32, 64i32, 0i32, 54u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_canon(s, -1i32, 10i32, 64i32, 0i32, 10i32, 64i32, 0i32)
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 10i32, 64i32, 0i32) is .None
+        assert WorldRead.container_name(0i32, 11i32, 64i32, 0i32) is .None
+    }
+    sim_set_container_name(s, 0i32, 11i32, 64i32, 0i32, .Some("Food"))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 10i32, 64i32, 0i32) == .Some("Food")
+        assert WorldRead.container_name(0i32, 11i32, 64i32, 0i32) == .Some("Food")
+        assert WorldRead.container_name(-1i32, 10i32, 64i32, 0i32) is .None
+    }
+    sim_set_container_name(s, 0i32, 10i32, 64i32, 0i32, .Some("Ores"))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 10i32, 64i32, 0i32) == .Some("Ores")
+        assert WorldRead.container_name(0i32, 11i32, 64i32, 0i32) == .Some("Ores")
+    }
+    // Reversed canonical half (e.g. RIGHT half at x=11) makes (11, 64, 0) win.
+    sim_set_container_canon(s, 0i32, 10i32, 64i32, 0i32, 11i32, 64i32, 0i32)
+    sim_set_container_canon(s, 0i32, 11i32, 64i32, 0i32, 11i32, 64i32, 0i32)
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 10i32, 64i32, 0i32) == .Some("Food")
+        assert WorldRead.container_name(0i32, 11i32, 64i32, 0i32) == .Some("Food")
+    }
+
+    // UTF-8 code-point boundary truncation at 512 bytes (2-byte, 3-byte, 4-byte).
+    let p511: str = ""
+    let k: u64 = 0u64
+    while k < 511u64 { p511.push("a"); k += 1u64 }
+    let two_split: str = p511.clone()
+    two_split.push("é")
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .Some(two_split))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) == .Some(p511.clone())
+    }
+    let p510: str = ""
+    let k2: u64 = 0u64
+    while k2 < 510u64 { p510.push("a"); k2 += 1u64 }
+    let three_split: str = p510.clone()
+    three_split.push("中")
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .Some(three_split))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) == .Some(p510.clone())
+    }
+    let four_split: str = p510.clone()
+    four_split.push("😀")
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .Some(four_split))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) == .Some(p510.clone())
+    }
+    let p508: str = ""
+    let k3: u64 = 0u64
+    while k3 < 508u64 { p508.push("a"); k3 += 1u64 }
+    let four_fit: str = p508
+    four_fit.push("😀")
+    sim_set_container_name(s, 0i32, 1i32, 64i32, 0i32, .Some(four_fit.clone()))
+    provide { SimHost(s) } {
+        assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) == .Some(four_fit)
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

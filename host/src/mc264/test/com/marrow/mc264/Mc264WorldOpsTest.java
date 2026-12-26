@@ -335,11 +335,13 @@ public final class Mc264WorldOpsTest {
         testItemCraftedPure();
         testChunkBlockEntitiesPure();
         testContainerInUsePure();
+        testContainerNamePure();
         testChunkTicketsPure();
         testPlayerItemCooldownPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
             ContainerInUseBootstrapChecks.run();
+            ContainerNameBootstrapChecks.run();
             ChunkTicketBootstrapChecks.run();
             PlayerItemCooldownBootstrapChecks.run();
         }
@@ -1419,6 +1421,421 @@ public final class Mc264WorldOpsTest {
         }
     }
 
+    private static String decodeContainerNameReply(byte[] out, int written, String label) {
+        check(written >= 1, label + ": written >= 1");
+        if (out[0] == 0) {
+            checkEq(1, written, label + ": absent reply len == 1");
+            return null;
+        }
+        checkEq(1, out[0] & 0xFF, label + ": present tag == 1");
+        check(written >= 5, label + ": present written >= 5");
+        int len = com.marrow.hostcore.HostCallCodec.getLe32(out, 1);
+        checkEq(5 + len, written, label + ": exact 5 + len framing");
+        check(len >= 0 && len <= com.marrow.hostcore.HostCallCodec.CONTAINER_NAME_MAX_BYTES,
+            label + ": len within cap");
+        return new String(out, 5, len, StandardCharsets.UTF_8);
+    }
+
+    private static void testContainerNamePure() {
+        final int op = com.marrow.hostcore.HostCallCodec.HC_CONTAINER_NAME;
+        final int cap = com.marrow.hostcore.HostCallCodec.CONTAINER_NAME_MAX_BYTES;
+        checkEq(175, op, "HC_CONTAINER_NAME == 175");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(op), "HC_CONTAINER_NAME in HostCallCodec range");
+        checkEq(16, com.marrow.hostcore.HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES, "CN req wire bytes == 16");
+        checkEq(512, cap, "CN max bytes == 512");
+
+        byte[] req = new byte[16];
+        byte[] out = new byte[5 + cap];
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, null, 16, out, out.length), "CN null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, null, out.length), "CN null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 15, out, out.length), "CN short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[17], 17, out, out.length), "CN long inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[8], 16, out, out.length), "CN short in backing");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, out, 0), "CN outCap == 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, new byte[4], 16), "CN short out backing");
+        out[0] = 9;
+        checkEq(1, Mc264PortBeOps.handleHostCall(null, op, req, 16, out, out.length), "CN null adapter len");
+        checkEq(0, out[0], "CN null adapter absent");
+
+        check(Mc264PortBeOps.singleContainerCustomName(null) == null, "CN single null");
+        check(Mc264PortBeOps.resolveContainerCustomName(null, null) == null,
+            "CN resolve null level");
+        check(Mc264PortBeOps.CHEST_CUSTOM_NAME_COMBINER.acceptNone() == null, "CN combiner acceptNone");
+        check(Mc264PortBeOps.CHEST_CUSTOM_NAME_COMBINER.acceptSingle(null) == null, "CN combiner acceptSingle null");
+        check(Mc264PortBeOps.CHEST_CUSTOM_NAME_COMBINER.acceptDouble(null, null) == null,
+            "CN combiner acceptDouble nulls");
+
+        // encodeContainerName: null, empty, plain, styled, exact fit, too small, and UTF-8 boundary caps.
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeContainerName(null, null, 1), "CN encode null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeContainerName(null, out, 0), "CN encode outCap 0");
+        check(decodeContainerNameReply(out, Mc264PortBeOps.encodeContainerName(null, out, 1), "CN absent") == null,
+            "CN encode null -> absent");
+
+        net.minecraft.network.chat.Component empty = net.minecraft.network.chat.Component.empty();
+        check("".equals(decodeContainerNameReply(out, Mc264PortBeOps.encodeContainerName(empty, out, 5), "CN empty")),
+            "CN encode empty -> Some(\"\")");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeContainerName(empty, out, 4), "CN encode empty outCap 4");
+
+        net.minecraft.network.chat.Component ores = net.minecraft.network.chat.Component.literal("Ores");
+        out[0] = 0x55;
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeContainerName(ores, out, 8), "CN encode Ores outCap 8");
+        checkEq(0x55, out[0] & 0xFF, "CN encode too-small leaves out untouched");
+        check("Ores".equals(decodeContainerNameReply(out, Mc264PortBeOps.encodeContainerName(ores, out, 9), "CN Ores")),
+            "CN encode Ores exact fit");
+
+        net.minecraft.network.chat.Component styled = net.minecraft.network.chat.Component.literal("Rare ")
+            .withStyle(net.minecraft.ChatFormatting.GOLD, net.minecraft.ChatFormatting.BOLD)
+            .append(net.minecraft.network.chat.Component.literal("Ores")
+                .withStyle(net.minecraft.ChatFormatting.AQUA));
+        check("Rare Ores".equals(decodeContainerNameReply(
+            out, Mc264PortBeOps.encodeContainerName(styled, out, out.length), "CN styled")),
+            "CN encode styled flattens to plain text");
+
+        String ascii600 = "a".repeat(600);
+        check("a".repeat(512).equals(decodeContainerNameReply(out,
+            Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(ascii600), out, out.length),
+            "CN ascii600")), "CN ascii truncated to 512");
+        String twoSplit = "a".repeat(511) + "\u00E9";
+        check("a".repeat(511).equals(decodeContainerNameReply(out,
+            Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(twoSplit), out, out.length),
+            "CN 2b split")), "CN 2-byte split drops char");
+        String twoFit = "a".repeat(510) + "\u00E9";
+        check(twoFit.equals(decodeContainerNameReply(out,
+            Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(twoFit), out, out.length),
+            "CN 2b fit")), "CN 2-byte exact fit");
+        String threeSplit = "a".repeat(510) + "\u4E2D";
+        check("a".repeat(510).equals(decodeContainerNameReply(out,
+            Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(threeSplit), out, out.length),
+            "CN 3b split")), "CN 3-byte split drops char");
+        String threeFit = "a".repeat(509) + "\u4E2D";
+        check(threeFit.equals(decodeContainerNameReply(out,
+            Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(threeFit), out, out.length),
+            "CN 3b fit")), "CN 3-byte exact fit");
+        String emoji = "\uD83D\uDE00";
+        for (int prefix : new int[] { 509, 510, 511 }) {
+            String s = "a".repeat(prefix) + emoji;
+            check("a".repeat(prefix).equals(decodeContainerNameReply(out,
+                Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(s), out, out.length),
+                "CN 4b split " + prefix)), "CN 4-byte split drops emoji at " + prefix);
+        }
+        String fourFit = "a".repeat(508) + emoji;
+        check(fourFit.equals(decodeContainerNameReply(out,
+            Mc264PortBeOps.encodeContainerName(net.minecraft.network.chat.Component.literal(fourFit), out, out.length),
+            "CN 4b fit")), "CN 4-byte exact fit");
+    }
+
+    private static final class ContainerNameBootstrapChecks {
+        private ContainerNameBootstrapChecks() {}
+
+        private static void setCustomName(
+            net.minecraft.world.level.block.entity.BlockEntity be,
+            net.minecraft.network.chat.Component name
+        ) {
+            net.minecraft.core.component.DataComponentPatch.Builder b =
+                net.minecraft.core.component.DataComponentPatch.builder();
+            if (name != null) {
+                b.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, name);
+            }
+            be.applyComponents(net.minecraft.core.component.DataComponentMap.EMPTY, b.build());
+        }
+
+        private static net.minecraft.world.level.LevelAccessor mapLevel(
+            java.util.Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState> states,
+            java.util.Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> bes
+        ) {
+            return (net.minecraft.world.level.LevelAccessor) java.lang.reflect.Proxy.newProxyInstance(
+                Mc264WorldOpsTest.class.getClassLoader(),
+                new Class<?>[] { net.minecraft.world.level.LevelAccessor.class },
+                (proxy, method, args) -> {
+                    String m = method.getName();
+                    if ("getBlockState".equals(m) && args != null && args.length == 1) {
+                        return states.getOrDefault(args[0], Blocks.AIR.defaultBlockState());
+                    }
+                    if ("getBlockEntity".equals(m) && args != null && args.length == 1) {
+                        return bes.get(args[0]);
+                    }
+                    throw new UnsupportedOperationException("unexpected LevelAccessor call: " + m);
+                }
+            );
+        }
+
+        @SuppressWarnings("unchecked")
+        private static net.minecraft.world.level.block.DoubleBlockCombiner.Combiner<
+            net.minecraft.world.level.block.entity.ChestBlockEntity,
+            java.util.Optional<net.minecraft.world.MenuProvider>
+        > vanillaMenuCombiner() throws Exception {
+            java.lang.reflect.Field f = net.minecraft.world.level.block.ChestBlock.class
+                .getDeclaredField("MENU_PROVIDER_COMBINER");
+            f.setAccessible(true);
+            return (net.minecraft.world.level.block.DoubleBlockCombiner.Combiner<
+                net.minecraft.world.level.block.entity.ChestBlockEntity,
+                java.util.Optional<net.minecraft.world.MenuProvider>
+            >) f.get(null);
+        }
+
+        private static net.minecraft.network.chat.Component combineChestName(
+            net.minecraft.world.level.block.ChestBlock chestBlock,
+            net.minecraft.world.level.block.state.BlockState state,
+            net.minecraft.world.level.LevelAccessor level,
+            net.minecraft.core.BlockPos pos
+        ) {
+            return net.minecraft.world.level.block.DoubleBlockCombiner.combineWithNeigbour(
+                chestBlock.blockEntityType(),
+                net.minecraft.world.level.block.ChestBlock::getBlockType,
+                net.minecraft.world.level.block.ChestBlock::getConnectedDirection,
+                net.minecraft.world.level.block.ChestBlock.FACING,
+                state,
+                level,
+                pos,
+                (lvl, p) -> false
+            ).apply(Mc264PortBeOps.CHEST_CUSTOM_NAME_COMBINER);
+        }
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] ContainerNameBootstrapChecks failed", e);
+            }
+        }
+
+        private static void runChecked() throws Exception {
+            net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(0, 64, 0);
+            net.minecraft.world.level.block.Block copperBlock = Blocks.COPPER_CHEST.asList().get(0);
+            check(copperBlock instanceof net.minecraft.world.level.block.ChestBlock, "copper chest is ChestBlock");
+            net.minecraft.world.level.block.entity.BlockEntity copperBe =
+                ((net.minecraft.world.level.block.ChestBlock) copperBlock)
+                    .newBlockEntity(pos, copperBlock.defaultBlockState());
+
+            // All vanilla BaseContainerBlockEntity types: unnamed -> null, named -> plain custom name.
+            net.minecraft.world.level.block.entity.BlockEntity[] namedContainers = {
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.TrappedChestBlockEntity(pos, Blocks.TRAPPED_CHEST.defaultBlockState()),
+                copperBe,
+                new net.minecraft.world.level.block.entity.BarrelBlockEntity(pos, Blocks.BARREL.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.HopperBlockEntity(pos, Blocks.HOPPER.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.FurnaceBlockEntity(pos, Blocks.FURNACE.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity(pos, Blocks.BLAST_FURNACE.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.SmokerBlockEntity(pos, Blocks.SMOKER.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.DispenserBlockEntity(pos, Blocks.DISPENSER.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.DropperBlockEntity(pos, Blocks.DROPPER.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity(null, pos, Blocks.SHULKER_BOX.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.BrewingStandBlockEntity(pos, Blocks.BREWING_STAND.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.CrafterBlockEntity(pos, Blocks.CRAFTER.defaultBlockState()),
+            };
+            String[] labels = {
+                "chest", "trapped_chest", "copper_chest", "barrel", "hopper", "furnace",
+                "blast_furnace", "smoker", "dispenser", "dropper", "shulker_box", "brewing_stand", "crafter"
+            };
+            for (int i = 0; i < namedContainers.length; i++) {
+                net.minecraft.world.level.block.entity.BlockEntity be = namedContainers[i];
+                check(Mc264PortBeOps.singleContainerCustomName(be) == null, labels[i] + " unnamed -> null");
+                String want = "Box:" + labels[i];
+                setCustomName(be, net.minecraft.network.chat.Component.literal(want));
+                net.minecraft.network.chat.Component got = Mc264PortBeOps.singleContainerCustomName(be);
+                check(got != null && want.equals(got.getString()), labels[i] + " named -> " + want);
+            }
+            namedContainers[0].setRemoved();
+            check(Mc264PortBeOps.singleContainerCustomName(namedContainers[0]) == null, "removed chest -> null");
+
+            // Non-container Nameable block entities must return null even when named.
+            net.minecraft.world.level.block.entity.BlockEntity[] nonContainers = {
+                new net.minecraft.world.level.block.entity.BeaconBlockEntity(pos, Blocks.BEACON.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.EnchantingTableBlockEntity(pos, Blocks.ENCHANTING_TABLE.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.BannerBlockEntity(pos, Blocks.BANNER.asList().get(0).defaultBlockState()),
+            };
+            for (net.minecraft.world.level.block.entity.BlockEntity be : nonContainers) {
+                setCustomName(be, net.minecraft.network.chat.Component.literal("NotAContainer"));
+                check(Mc264PortBeOps.singleContainerCustomName(be) == null,
+                    be.getClass().getSimpleName() + " excluded");
+            }
+
+            // Non-Nameable Container block entities must return null.
+            net.minecraft.world.level.block.entity.BlockEntity[] unnamedContainers = {
+                new net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity(pos, Blocks.CHISELED_BOOKSHELF.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.DecoratedPotBlockEntity(pos, Blocks.DECORATED_POT.defaultBlockState()),
+                new net.minecraft.world.level.block.entity.JukeboxBlockEntity(pos, Blocks.JUKEBOX.defaultBlockState()),
+            };
+            for (net.minecraft.world.level.block.entity.BlockEntity be : unnamedContainers) {
+                check(Mc264PortBeOps.singleContainerCustomName(be) == null,
+                    be.getClass().getSimpleName() + " -> null");
+            }
+
+            // Never reads items, unpacks loot tables, or serializes NBT.
+            final boolean[] armed = { false };
+            net.minecraft.world.level.block.entity.ChestBlockEntity guarded =
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState()) {
+                    @Override
+                    public net.minecraft.world.item.ItemStack getItem(int slot) {
+                        if (armed[0]) throw new AssertionError("getItem must not be called");
+                        return super.getItem(slot);
+                    }
+
+                    @Override
+                    protected net.minecraft.core.NonNullList<net.minecraft.world.item.ItemStack> getItems() {
+                        if (armed[0]) throw new AssertionError("getItems must not be called");
+                        return super.getItems();
+                    }
+
+                    @Override
+                    public boolean isEmpty() {
+                        if (armed[0]) throw new AssertionError("isEmpty must not be called");
+                        return super.isEmpty();
+                    }
+
+                    @Override
+                    public void unpackLootTable(net.minecraft.world.entity.player.Player player) {
+                        if (armed[0]) throw new AssertionError("unpackLootTable must not be called");
+                        super.unpackLootTable(player);
+                    }
+
+                    @Override
+                    protected void saveAdditional(net.minecraft.world.level.storage.ValueOutput output) {
+                        if (armed[0]) throw new AssertionError("saveAdditional must not be called");
+                        super.saveAdditional(output);
+                    }
+                };
+            setCustomName(guarded, net.minecraft.network.chat.Component.literal("Vault"));
+            armed[0] = true;
+            byte[] out = new byte[64];
+            check("Vault".equals(decodeContainerNameReply(out,
+                Mc264PortBeOps.encodeContainerName(Mc264PortBeOps.singleContainerCustomName(guarded), out, out.length),
+                "CN guarded")), "CN guarded reads name without touching items");
+
+            // Double-chest parity with vanilla ChestBlock.MENU_PROVIDER_COMBINER across chest, trapped, and copper.
+            var vanilla = vanillaMenuCombiner();
+            net.minecraft.world.level.block.ChestBlock[] chestBlocks = {
+                (net.minecraft.world.level.block.ChestBlock) Blocks.CHEST,
+                (net.minecraft.world.level.block.ChestBlock) Blocks.TRAPPED_CHEST,
+                (net.minecraft.world.level.block.ChestBlock) copperBlock,
+            };
+            for (net.minecraft.world.level.block.ChestBlock cb : chestBlocks) {
+                net.minecraft.world.level.block.state.BlockState rightState = cb.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.ChestBlock.FACING, net.minecraft.core.Direction.NORTH)
+                    .setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+                        net.minecraft.world.level.block.state.properties.ChestType.RIGHT);
+                net.minecraft.core.BlockPos rightPos = new net.minecraft.core.BlockPos(10, 64, 10);
+                net.minecraft.core.BlockPos leftPos =
+                    rightPos.relative(net.minecraft.world.level.block.ChestBlock.getConnectedDirection(rightState));
+                net.minecraft.world.level.block.state.BlockState leftState = cb.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.ChestBlock.FACING, net.minecraft.core.Direction.NORTH)
+                    .setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+                        net.minecraft.world.level.block.state.properties.ChestType.LEFT);
+                check(net.minecraft.world.level.block.ChestBlock.getBlockType(rightState)
+                    == net.minecraft.world.level.block.DoubleBlockCombiner.BlockType.FIRST, "RIGHT is FIRST");
+                check(net.minecraft.world.level.block.ChestBlock.getBlockType(leftState)
+                    == net.minecraft.world.level.block.DoubleBlockCombiner.BlockType.SECOND, "LEFT is SECOND");
+
+                net.minecraft.world.level.block.entity.ChestBlockEntity rightBe =
+                    (net.minecraft.world.level.block.entity.ChestBlockEntity) cb.newBlockEntity(rightPos, rightState);
+                net.minecraft.world.level.block.entity.ChestBlockEntity leftBe =
+                    (net.minecraft.world.level.block.entity.ChestBlockEntity) cb.newBlockEntity(leftPos, leftState);
+                java.util.Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState> states =
+                    new java.util.HashMap<>();
+                java.util.Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> bes =
+                    new java.util.HashMap<>();
+                states.put(rightPos, rightState);
+                states.put(leftPos, leftState);
+                bes.put(rightPos, rightBe);
+                bes.put(leftPos, leftBe);
+                net.minecraft.world.level.LevelAccessor lvl = mapLevel(states, bes);
+
+                String[][] cases = {
+                    { null, null, null },
+                    { "Ores", null, "Ores" },
+                    { null, "Food", "Food" },
+                    { "Ores", "Food", "Ores" },
+                };
+                for (String[] tc : cases) {
+                    setCustomName(rightBe, tc[0] != null ? net.minecraft.network.chat.Component.literal(tc[0]) : null);
+                    setCustomName(leftBe, tc[1] != null ? net.minecraft.network.chat.Component.literal(tc[1]) : null);
+                    net.minecraft.network.chat.Component fromRight = combineChestName(cb, rightState, lvl, rightPos);
+                    net.minecraft.network.chat.Component fromLeft = combineChestName(cb, leftState, lvl, leftPos);
+                    if (tc[2] == null) {
+                        check(fromRight == null && fromLeft == null,
+                            cb.getClass().getSimpleName() + " unnamed double -> null (not Large Chest)");
+                    } else {
+                        String vTitle = vanilla.acceptDouble(rightBe, leftBe).orElseThrow().getDisplayName().getString();
+                        check(tc[2].equals(vTitle), "vanilla title matches " + tc[2]);
+                        check(fromRight != null && vTitle.equals(fromRight.getString()),
+                            cb.getClass().getSimpleName() + " fromRight == " + vTitle);
+                        check(fromLeft != null && vTitle.equals(fromLeft.getString()),
+                            cb.getClass().getSimpleName() + " fromLeft == " + vTitle);
+                    }
+                }
+            }
+
+            // Mismatched chest + trapped chest do not combine.
+            net.minecraft.world.level.block.ChestBlock plainCb =
+                (net.minecraft.world.level.block.ChestBlock) Blocks.CHEST;
+            net.minecraft.world.level.block.ChestBlock trapCb =
+                (net.minecraft.world.level.block.ChestBlock) Blocks.TRAPPED_CHEST;
+            net.minecraft.world.level.block.state.BlockState pState = plainCb.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.ChestBlock.FACING, net.minecraft.core.Direction.NORTH)
+                .setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+                    net.minecraft.world.level.block.state.properties.ChestType.LEFT);
+            net.minecraft.core.BlockPos pPos = new net.minecraft.core.BlockPos(20, 64, 10);
+            net.minecraft.core.BlockPos tPos =
+                pPos.relative(net.minecraft.world.level.block.ChestBlock.getConnectedDirection(pState));
+            net.minecraft.world.level.block.state.BlockState tState = trapCb.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.ChestBlock.FACING, net.minecraft.core.Direction.NORTH)
+                .setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+                    net.minecraft.world.level.block.state.properties.ChestType.RIGHT);
+            net.minecraft.world.level.block.entity.ChestBlockEntity pBe =
+                (net.minecraft.world.level.block.entity.ChestBlockEntity) plainCb.newBlockEntity(pPos, pState);
+            net.minecraft.world.level.block.entity.ChestBlockEntity tBe =
+                (net.minecraft.world.level.block.entity.ChestBlockEntity) trapCb.newBlockEntity(tPos, tState);
+            setCustomName(tBe, net.minecraft.network.chat.Component.literal("Trap"));
+            net.minecraft.world.level.LevelAccessor mixLvl = mapLevel(
+                java.util.Map.of(pPos, pState, tPos, tState),
+                java.util.Map.of(pPos, pBe, tPos, tBe)
+            );
+            check(combineChestName(plainCb, pState, mixLvl, pPos) == null,
+                "plain chest does not inherit adjacent trapped chest name");
+
+            // Stopping, stopped, null-server, and off-thread Mc264Adapter calls fail closed to absent.
+            Object unsafe = ContainerInUseBootstrapChecks.getUnsafe();
+            Mc264Adapter ad = ContainerInUseBootstrapChecks.alloc(unsafe, Mc264Adapter.class);
+            byte[] req = new byte[16];
+            int op = com.marrow.hostcore.HostCallCodec.HC_CONTAINER_NAME;
+            out[0] = 1;
+            checkEq(1, Mc264PortBeOps.handleHostCall(ad, op, req, 16, out, out.length), "CN null server len");
+            checkEq(0, out[0], "CN null server absent");
+
+            net.minecraft.server.dedicated.DedicatedServer srv =
+                ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+            ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                "serverThread", new Thread("marrow-cn-other-thread"));
+            ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "server", srv);
+            out[0] = 1;
+            checkEq(1, Mc264PortBeOps.handleHostCall(ad, op, req, 16, out, out.length), "CN off-thread len");
+            checkEq(0, out[0], "CN off-thread absent");
+
+            ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                "serverThread", Thread.currentThread());
+            ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopping", true);
+            out[0] = 1;
+            checkEq(1, Mc264PortBeOps.handleHostCall(ad, op, req, 16, out, out.length), "CN stopping len");
+            checkEq(0, out[0], "CN stopping absent");
+
+            ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopping", false);
+            ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopped", true);
+            out[0] = 1;
+            checkEq(1, Mc264PortBeOps.handleHostCall(ad, op, req, 16, out, out.length), "CN stopped len");
+            checkEq(0, out[0], "CN stopped absent");
+        }
+    }
     private static boolean hasBootstrapRuntimeDeps() {
         ClassLoader cl = Mc264WorldOpsTest.class.getClassLoader();
         String[] req = {

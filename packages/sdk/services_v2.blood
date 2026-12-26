@@ -3812,6 +3812,13 @@ pub shareable service WorldRead {
     /// and `CONTAINER_FLAG_*` bits including `CONTAINER_FLAG_IN_USE`) without calling `unpackLootTable` or sending
     /// lock notifications. Server-only.
     fn container_info(dim: i32, x: i32, y: i32, z: i32, player_id: u32, mut loot_table_out: [u8]) -> Option<ContainerInfo>
+    /// Returns the plain-text custom name of a loaded vanilla container at `(dim, x, y, z)`
+    /// (up to `CONTAINER_NAME_MAX_BYTES` UTF-8 bytes, truncated on a code-point boundary) without
+    /// reading items, unpacking loot tables, or serializing NBT. For a loaded double chest, returns
+    /// the custom title vanilla shows (first half, then second half), never the default
+    /// `"Large Chest"`. Server-only; returns `.None` when unnamed, unloaded, not a container, on a
+    /// client hook, off-thread, or while the server is stopping or stopped.
+    fn container_name(dim: i32, x: i32, y: i32, z: i32) -> Option<str>
     /// Reads unsided raw `Container` slot `slot` (including all `WorldlyContainer` and 54-slot double-chest slots),
     /// interning `meta_id` in `aux_val` low 32 bits. Returns empty for unopened loot containers. Server-only.
     fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle
