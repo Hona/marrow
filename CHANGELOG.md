@@ -2,6 +2,38 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-26 v0.3.14
+
+### Highlights
+
+- **SDK v3 Grows from 758 to 764 Opcodes (Zero Breaking ABI Changes)**: `ABI_SCHEMA_HASH` stays `0x85489C13272F9C82` (`EXT_HOOK_COUNT = 19`), and `SDK_SCHEMA_HASH = 0x7F4F8C1AB3A125D2` keeps all `148` prior additive ABI v4 hashes compatible (`149` total, including `v0.3.13`). You can now inspect campfire slots and timers, villager professions and restock state, active effect categories and timing, mob egg/scute/sniff cooldowns, `ItemDisplay` stacks, and `BlockDisplay`/`FallingBlockEntity` block states through `marrow.WorldRead`. ([#1156](https://github.com/MarrowMC/marrow/pull/1156), [#1158](https://github.com/MarrowMC/marrow/pull/1158), [#1161](https://github.com/MarrowMC/marrow/pull/1161), [#1163](https://github.com/MarrowMC/marrow/pull/1163), [#1165](https://github.com/MarrowMC/marrow/pull/1165))
+- **Creative `Search Items` Tab Works Again**: You can now search the vanilla creative inventory by item name or `#tag` again on Minecraft `26.4.1`, with zero mods or with custom mod creative tabs. Marrow now syncs `SessionSearchTrees` whenever it rebuilds `CreativeModeTabs`, without leaking operator-only items to non-operators. ([#1157](https://github.com/MarrowMC/marrow/pull/1157))
+- **Safer PrismLauncher Installs**: `marrow install --prism` and `marrow play --prism` now stop before touching any file when an existing instance is unreadable, has a corrupt `mmc-pack.json`, has invalid UTF-8 in `instance.cfg`, or targets a different Minecraft version. Your existing instance settings stay intact instead of being overwritten or paired with a mismatched Marrow patch. ([#1166](https://github.com/MarrowMC/marrow/pull/1166))
+
+### SDK
+
+#### Improvements
+
+- Mirror loaded `Display.ItemDisplay` stacks in slot `0` (`ENTITY_HAND_MAIN`) of `WorldRead.entity_item` and `entity_item_details` on client and server, and add common `WorldRead.entity_block_state` (`OP_WR_ENTITY_BLOCK_STATE = 0x07B9`, `.WorldRead`) for loaded `Display.BlockDisplay` and `FallingBlockEntity` instances (keeping `minecraft:air` as `.Some(0)` distinct from `.None`). Thanks [@dillyyss](https://github.com/dillyyss) for [#1162](https://github.com/MarrowMC/marrow/issues/1162). ([#1165](https://github.com/MarrowMC/marrow/pull/1165))
+- Add server-only `WorldRead.entity_drop_timer(entity) -> Option<EntityDropTimer>` (`OP_WR_ENTITY_DROP_TIMER = 0x07B8`, `.WorldRead`) returning remaining `i64` ticks for loaded `Chicken` (`ENTITY_DROP_TIMER_EGG = 1`), `Armadillo` (`ENTITY_DROP_TIMER_SCUTE = 2`), and `Sniffer` (`ENTITY_DROP_TIMER_SNIFF = 3`) entities, keeping `0` ticks distinct from `.None`. Thanks [@dillyyss](https://github.com/dillyyss) for [#1160](https://github.com/MarrowMC/marrow/issues/1160). ([#1163](https://github.com/MarrowMC/marrow/pull/1163))
+- Add server-only `WorldRead.entity_effects_ex` (`OP_WR_ENTITY_EFFECTS_EX = 0x07B7`, `.WorldRead`) with exact effect categories and monotonic elapsed milliseconds since application and latest accepted update (effects loaded from save data report unknown timing explicitly). Also add `ENTITY_EFFECT_FLAG_HARMFUL` (`1 << 4`), `ENTITY_EFFECT_FLAG_NEUTRAL` (`1 << 5`), `ENTITY_EFFECT_FLAG_CATEGORY_MASK`, `entity_effect_category_flag`, and `entity_effect_category_from_flags` on the unchanged 20-byte `EntityEffect` (backwards-compatible with older `.clot`s). Thanks [@dillyyss](https://github.com/dillyyss) for [#1159](https://github.com/MarrowMC/marrow/issues/1159). ([#1161](https://github.com/MarrowMC/marrow/pull/1161))
+- Add common `WorldRead.villager_info` (`OP_WR_VILLAGER_INFO = 0x07B5`, `.WorldRead`) for a villager's or zombie villager's synced profession, biome type, merchant level, work-sound flag, plain name, and translation key, plus server-only `WorldRead.villager_restock` (`OP_WR_VILLAGER_RESTOCK = 0x07B6`, `.WorldRead`) to read restock state without lazily generating trades or exposing trade contents. Thanks [@dillyyss](https://github.com/dillyyss) for [#1154](https://github.com/MarrowMC/marrow/issues/1154). ([#1158](https://github.com/MarrowMC/marrow/pull/1158))
+- Add server-only `WorldRead.campfire_info(dim, x, y, z) -> Option<CampfireInfo>` (`OP_WR_CAMPFIRE_INFO = 0x07B4`, `.WorldRead`) returning all four slots and per-slot `cooking_progress`/`cooking_time` timers (clamped `>= 0`, empty slots zeroed) for loaded normal and soul campfires. Thanks [@dillyyss](https://github.com/dillyyss) for [#1152](https://github.com/MarrowMC/marrow/issues/1152). ([#1156](https://github.com/MarrowMC/marrow/pull/1156))
+
+### Host
+
+#### Bug fixes
+
+- Sync `SessionSearchTrees` (creative tooltips and tags) after every host-triggered `CreativeModeTabs.tryRebuildTabContents` call so the creative `Search Items` tab returns matching results for name and `#tag` queries, restoring `hasPermissions = false` before syncing for non-operators and resetting the tabs cache if a rebuild or sync throws. Thanks [@Dshoopy](https://github.com/Dshoopy) for [#1153](https://github.com/MarrowMC/marrow/issues/1153). ([#1157](https://github.com/MarrowMC/marrow/pull/1157))
+
+### CLI & Installers
+
+#### Bug fixes
+
+- Validate existing PrismLauncher instances in a single upfront, fail-closed read during `marrow install --prism` and `marrow play --prism`, stopping before creating directories or writing files on unreadable files, dangling symlinks, non-directory `<prism-dir>/instances/<name>` paths (including `--dry-run`), invalid UTF-8 in `instance.cfg`, malformed `mmc-pack.json`, or a mismatched Minecraft version. Thanks [@GeneraalMartin](https://github.com/GeneraalMartin) for [#1164](https://github.com/MarrowMC/marrow/pull/1164). ([#1166](https://github.com/MarrowMC/marrow/pull/1166))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.13...v0.3.14
+
 ## 2026-12-26 v0.3.13
 
 ### Highlights
