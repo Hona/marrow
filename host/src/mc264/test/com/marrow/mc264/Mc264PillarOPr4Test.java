@@ -55,8 +55,16 @@ public final class Mc264PillarOPr4Test {
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_PANIC), "isHostCallOp 176");
         checkEq(423, ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES, "SYNC_OP_SET_ENTITY_GLOW_OVERRIDES");
         check(ClientVfxCodec.isClientSyncOp(423), "isClientSyncOp 423");
+        checkEq(426, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, "SYNC_OP_ENTITY_AGE_TICKS");
         check(!ClientVfxCodec.isClientSyncOp(426), "!isClientSyncOp 426");
+        check(ClientVfxCodec.isCommonSyncOp(426), "isCommonSyncOp 426");
+        checkEq(427, ClientVfxCodec.SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES, "SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES");
+        check(ClientVfxCodec.isClientSyncOp(427), "isClientSyncOp 427");
+        check(!ClientVfxCodec.isCommonSyncOp(427), "!isCommonSyncOp 427");
+        check(!ClientVfxCodec.isClientSyncOp(428), "!isClientSyncOp 428");
+        check(!ClientVfxCodec.isCommonSyncOp(428), "!isCommonSyncOp 428");
         checkEq(256, ClientVfxCodec.ENTITY_GLOW_MAX_PER_SLOT, "ENTITY_GLOW_MAX_PER_SLOT");
+        checkEq(256, ClientVfxCodec.ENTITY_HIDDEN_MAX_PER_SLOT, "ENTITY_HIDDEN_MAX_PER_SLOT");
 
         checkEq(16, HostCoreRuntime.EXT_HOOK_ID_EXPLOSION_DETONATE, "EXT_HOOK_ID_EXPLOSION_DETONATE");
         checkEq(0x3158_454D, HostCoreRuntime.EXPLOSION_DETONATE_MAGIC, "EXPLOSION_DETONATE_MAGIC");
@@ -274,6 +282,53 @@ public final class Mc264PillarOPr4Test {
             ByteBuffer bOver = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
             bOver.putInt(1).putInt(257);
             checkEq(-1, Mc264EntityGlow.syncSetEntityGlowOverridesUnchecked(null, bOver.array(), 8, r, 1), "glow over cap");
+
+            // #1070: Mc264EntityGlow hidden overrides per-slot union, glow independence, clearSlot, and reset.
+            check(!Mc264EntityGlow.shouldHideId(42), "hidden initially empty");
+            check(!Mc264EntityGlow.shouldHide(null), "shouldHide(null) false");
+            check(!Mc264DetachedCamera.shouldVetoEntityRender(null), "shouldVetoEntityRender(null) false");
+            checkEq(1, Mc264EntityGlow.syncSetEntityGlowOverridesUnchecked(null, b1.array(), b1.capacity(), r, 1), "glow s3 again");
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, b1.array(), b1.capacity(), r, 1), "hide s3");
+            checkEq(1, r[0], "hide s3 ok");
+            check(Mc264EntityGlow.shouldHideId(42) && Mc264EntityGlow.shouldHideId(99), "42 & 99 hidden");
+            check(!Mc264EntityGlow.shouldHideId(7), "7 not hidden");
+
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, b2.array(), b2.capacity(), r, 1), "hide s5");
+            checkEq(3, Mc264EntityGlow.activeHiddenUnionSize(), "hidden union size 3");
+
+            // Clearing hidden on slot 3 leaves slot 3's glow overrides and slot 5's hidden overrides intact.
+            ByteBuffer bClr3 = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            bClr3.putInt(3).putInt(0);
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, bClr3.array(), 8, r, 1), "hide clear s3");
+            check(Mc264EntityGlow.shouldGlowId(42) && Mc264EntityGlow.shouldGlowId(99), "glow s3 kept when hidden cleared");
+            check(Mc264EntityGlow.shouldHideId(42) && Mc264EntityGlow.shouldHideId(7), "42 & 7 still hidden via s5");
+            check(!Mc264EntityGlow.shouldHideId(99), "99 unhidden with s3");
+
+            // gen == 0 (null EntityId with non-zero low bits) is ignored and clears the slot when alone.
+            ByteBuffer bNull = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+            bNull.putInt(5).putInt(1).putLong(42L);
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, bNull.array(), 16, r, 1), "hide gen0 ignored");
+            checkEq(0, Mc264EntityGlow.activeHiddenUnionSize(), "hidden union empty after gen0-only");
+
+            // clearSlot clears both glow and hidden for that slot.
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, b1.array(), b1.capacity(), r, 1), "hide s3 re-set");
+            Mc264EntityGlow.clearSlot(3);
+            checkEq(0, Mc264EntityGlow.activeUnionSize(), "clearSlot clears glow");
+            checkEq(0, Mc264EntityGlow.activeHiddenUnionSize(), "clearSlot clears hidden");
+
+            // Negative slot, over-cap, mismatched length, and null Minecraft thread guard.
+            ByteBuffer bNegSlot = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            bNegSlot.putInt(-1).putInt(0);
+            checkEq(-1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, bNegSlot.array(), 8, r, 1), "hide neg slot");
+            checkEq(-1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, bOver.array(), 8, r, 1), "hide over cap");
+            checkEq(-1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, b1.array(), 16, r, 1), "hide bad len");
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverrides(null, null, b1.array(), b1.capacity(), r, 1), "hide null mc");
+            checkEq(0, r[0], "hide null mc returns false");
+
+            // reset clears hidden too.
+            checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, b1.array(), b1.capacity(), r, 1), "hide s3 before reset");
+            Mc264EntityGlow.reset();
+            checkEq(0, Mc264EntityGlow.activeHiddenUnionSize(), "reset clears hidden");
         } finally {
             Mc264EntityGlow.reset();
         }

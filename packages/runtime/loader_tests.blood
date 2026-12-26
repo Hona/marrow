@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 754u32
+        assert total_ops == 756u32
 
         // Contiguous Core opcodes through OP_CORE_COMMAND_SUGGESTIONS_SET (0x002A) and bounds check at 0x002B.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -894,7 +894,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_TEX_FROM_SPRITE) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_PLAYER_ARM_DRAW) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_HELD_ITEM_TINT_SET) == abi_vtable.SVC_BIT_GPU
-        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x065Bu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x065Cu32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_BLOCK_PLACEMENT_STATE (0x075A) and bounds check at 0x075B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -1052,7 +1053,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_CLIENT_SOUND_EVENTS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_RESPAWN) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_STRUCTURES_AT) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x07B2u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_AGE_TICKS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x07B3u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)

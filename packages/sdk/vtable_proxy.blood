@@ -4948,6 +4948,20 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_entity_glow_locked(mut st.expl_animal, slot, entities)
         })
     }
+    fn set_entity_hidden_overrides(entities: [ai.EntityId]) -> bool {
+        if entities.len() > ENTITY_HIDDEN_MAX_PER_SLOT { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            let resolved: [ai.EntityId; 256] = [ai.ENTITY_NULL; 256]
+            let i: u64 = 0u64
+            while i < entities.len() {
+                resolved[i] = sim_resolve_entity_locked(st, entities[i])
+                i += 1u64
+            }
+            sim_set_entity_hidden_locked(mut st.expl_animal, slot, resolved[0u64..entities.len()])
+        })
+    }
     fn world_entity_draw(instances: [WorldEntityInstance]) -> u32 {
         if instances.len() == 0u64 { return 0u32 }
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
@@ -6702,6 +6716,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn entity_visual_meta(entity: ai.EntityId) -> Option<EntityVisualMeta> {
         std.sync.Shared.with_mutex<SimState, Option<EntityVisualMeta>>(s, |mut st: SimState| -> Option<EntityVisualMeta> {
             sim_entity_visual_meta_locked(st, entity)
+        })
+    }
+    fn entity_age_ticks(entity: ai.EntityId) -> Option<i32> {
+        std.sync.Shared.with_mutex<SimState, Option<i32>>(s, |mut st: SimState| -> Option<i32> {
+            sim_entity_age_ticks_locked(st, entity)
         })
     }
     fn item_attribute_modifier(item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> {
@@ -10020,6 +10039,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 sim_remove_entity_extras_locked(mut st, resolved)
                 let _ = st.ei.eye_heights.remove(resolved.bits)
                 let _ht: u32 = sim_held_item_tint_remove_entity_locked(mut st.wearables, resolved.bits)
+                let _ = st.client_vfx.entity_ages.remove(resolved.bits)
             }
             ok
         })

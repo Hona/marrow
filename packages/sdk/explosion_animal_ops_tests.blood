@@ -507,3 +507,80 @@ test "issue_1062_entity_panic_sim_host_parity" {
         assert !sim_is_entity_panicking(sim, cow)
     }
 }
+
+test "issue_1070_entity_hidden_overrides_sim_host_parity" {
+    assert ENTITY_HIDDEN_MAX_PER_SLOT == 256u64
+    assert OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES == 0x065Bu32
+
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let a: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let b: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 99u64 }
+    let c: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 7u64 }
+    let empty: [ai.EntityId; 0] = []
+
+    assert !sim_entity_is_hidden(sim, a)
+    assert !sim_entity_is_hidden(sim, ai.ENTITY_NULL)
+
+    // Slot 0 hides a and b (null ignored); slot 3 hides a and c.
+    provide { SimHost(sim) } {
+        assert Gpu.set_entity_hidden_overrides([a, ai.ENTITY_NULL, b])
+    }
+    assert sim_entity_is_hidden(sim, a)
+    assert sim_entity_is_hidden(sim, b)
+    assert !sim_entity_is_hidden(sim, c)
+
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.active_mod_slot = 3u16
+    })
+    provide { SimHost(sim) } {
+        assert Gpu.set_entity_hidden_overrides([a, c])
+    }
+    assert sim_entity_is_hidden(sim, a) && sim_entity_is_hidden(sim, b) && sim_entity_is_hidden(sim, c)
+
+    // Clearing slot 0 leaves slot 3's union intact (a and c stay hidden, b visible).
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.active_mod_slot = 0u16
+    })
+    provide { SimHost(sim) } {
+        assert Gpu.set_entity_hidden_overrides(empty)
+    }
+    assert sim_entity_is_hidden(sim, a) && !sim_entity_is_hidden(sim, b) && sim_entity_is_hidden(sim, c)
+
+    // Over-cap (257) is rejected without clearing slot 3; missing .Render cap is rejected.
+    let over: [ai.EntityId; 257] = [a; 257]
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.active_mod_slot = 3u16
+    })
+    provide { SimHost(sim) } {
+        assert !Gpu.set_entity_hidden_overrides(over)
+    }
+    assert sim_entity_is_hidden(sim, a) && sim_entity_is_hidden(sim, c)
+
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+    })
+    provide { SimHost(sim) } {
+        assert !Gpu.set_entity_hidden_overrides(empty)
+    }
+    assert sim_entity_is_hidden(sim, a)
+
+    // All-null slice clears slot 3 once capability is restored.
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_GPU
+    })
+    provide { SimHost(sim) } {
+        assert Gpu.set_entity_hidden_overrides([ai.ENTITY_NULL])
+    }
+    assert !sim_entity_is_hidden(sim, a) && !sim_entity_is_hidden(sim, c)
+
+    // player_entity handles resolve to their backing SimHost entity.
+    let p_back: ai.EntityId = sim_add_player(sim, 9u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let p_live: ai.EntityId = player_entity(9u32)
+    provide { SimHost(sim) } {
+        assert Gpu.set_entity_hidden_overrides([p_live])
+    }
+    assert sim_entity_is_hidden(sim, p_back)
+    assert sim_entity_is_hidden(sim, p_live)
+}

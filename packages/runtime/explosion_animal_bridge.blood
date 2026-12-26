@@ -9,6 +9,7 @@ namespace runtime
 //   - `WorldWrite.entity_play_ambient_sound` (`HC_ENTITY_PLAY_AMBIENT_SOUND = 174`, mutating, Server)
 //   - `WorldWrite.entity_panic` (`HC_ENTITY_PANIC = 176`, mutating, Server)
 //   - `Gpu.set_entity_glow_overrides` (`SYNC_OP_SET_ENTITY_GLOW_OVERRIDES = 423`, mutating, Client)
+//   - `Gpu.set_entity_hidden_overrides` (`SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES = 427`, mutating, Client)
 
 /// Host sync opcode: check whether a live adult `Animal` can breed (optionally with an item stack).
 pub const HC_ANIMAL_CAN_BREED_WITH: u32 = 165u32
@@ -26,6 +27,8 @@ pub const HC_ENTITY_PLAY_AMBIENT_SOUND: u32 = 174u32
 pub const HC_ENTITY_PANIC: u32 = 176u32
 /// Host sync opcode: replace or clear one mod slot's client-side glowing entity override set.
 pub const SYNC_OP_SET_ENTITY_GLOW_OVERRIDES: u32 = 423u32
+/// Host sync opcode: replace or clear one mod slot's client-side hidden entity override set.
+pub const SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES: u32 = 427u32
 
 /// Returns `true` when `op` is an explosion, animal, or mob ambient-sound `WorldWrite` opcode.
 @budget(max_heap_allocs: 0)
@@ -392,6 +395,71 @@ pub fn rt_dispatch_gpu_entity_glow_raw(
             b_sl[0u64].client_vfx.active_entity_glow[w] = b_sl[0u64].client_vfx.active_entity_glow[w] | bit
         } else {
             b_sl[0u64].client_vfx.active_entity_glow[w] = b_sl[0u64].client_vfx.active_entity_glow[w] & (~bit)
+        }
+    }
+    svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+}
+
+/// Raw-pointer dispatcher for `OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES` (`SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES = 427`).
+pub fn rt_dispatch_gpu_entity_hidden_raw(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    if mod_slot >= MAX_MOD_SLOTS || mod_slot >= CVFX_MAX_SLOTS { return abi_vtable.SVC_ERR_BAD_ARG }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let il: u64 = in_len.to_u64()
+    if (il % 8u64) != 0u64 || (il > 0u64 && in_ptr == 0u64) { return abi_vtable.SVC_ERR_BAD_ARG }
+    let count: u64 = il / 8u64
+    if count > marrow.ENTITY_HIDDEN_MAX_PER_SLOT { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 2056] = [0u8; 2056]
+    wire.put_u32_le(mut req, 0u64, mod_slot)
+    wire.put_u32_le(mut req, 4u64, count.to_u32())
+    if il > 0u64 {
+        sys.SysC.msys_mem_copy(in_ptr, mut req[8u64..(8u64 + il)])
+    }
+    let w: u64 = (mod_slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+    if b_sl[0u64].host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b_sl[0u64]) { return svc_reply_u8(out_ptr, out_cap, 0u8) }
+        let eids: [ai.EntityId; 256] = [ai.ENTITY_NULL; 256]
+        let has_live: bool = false
+        let i: u64 = 0u64
+        while i < count {
+            let raw: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(req, 8u64 + i * 8u64) }
+            let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b_sl[0u64].sim, raw)
+            eids[i] = resolved
+            if !ai.EntityId.is_null(resolved) { has_live = true }
+            i += 1u64
+        }
+        let ok: bool = marrow.sim_set_entity_hidden_locked(mut b_sl[0u64].sim.expl_animal, mod_slot, eids[0u64..count])
+        if ok {
+            if has_live {
+                b_sl[0u64].client_vfx.active_entity_hidden[w] = b_sl[0u64].client_vfx.active_entity_hidden[w] | bit
+            } else {
+                b_sl[0u64].client_vfx.active_entity_hidden[w] = b_sl[0u64].client_vfx.active_entity_hidden[w] & (~bit)
+            }
+        }
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if !rt_host_sync_mut_allowed(b_sl[0u64]) { return svc_reply_u8(out_ptr, out_cap, 0u8) }
+    let out: [u8; 1] = [0u8; 1]
+    let ok: bool = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES, req[0u64..(8u64 + il)], mut out) == 1i32 && out[0u64] == 1u8
+    if ok {
+        if count > 0u64 {
+            b_sl[0u64].client_vfx.active_entity_hidden[w] = b_sl[0u64].client_vfx.active_entity_hidden[w] | bit
+        } else {
+            b_sl[0u64].client_vfx.active_entity_hidden[w] = b_sl[0u64].client_vfx.active_entity_hidden[w] & (~bit)
         }
     }
     svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })

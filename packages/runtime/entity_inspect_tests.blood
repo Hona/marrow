@@ -1293,3 +1293,156 @@ test "issue_1062_entity_panic_runtime_dispatch_and_gates" {
         assert tlt_spy_read(spy_mem).0 == 0u64
     }
 }
+
+test "issue_1070_entity_age_ticks_and_hidden_overrides_runtime_dispatch" {
+    assert SYNC_OP_ENTITY_AGE_TICKS == 426u32
+    assert rt_host_sync_op_is_read_only(SYNC_OP_ENTITY_AGE_TICKS)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_ENTITY_AGE_TICKS)
+    assert SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES == 427u32
+    assert rt_host_sync_op_is_mutating(SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES)
+    assert !rt_host_sync_op_is_read_only(SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES)
+
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        let p_in: u64 = RtC.mrt_alloc_zero(32u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        assert p_in != 0u64 && p_out != 0u64 && spy_mem != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(spy_mem)
+
+        let item_inf: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 71u64 }
+        let item_neg1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 72u64 }
+        let item_miss: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 73u64 }
+
+        let b0: HostBridge = HostBridge.new()
+        b0.sim.client_vfx.entity_ages.insert(item_inf.bits, marrow.ITEM_ENTITY_INFINITE_LIFETIME)
+        b0.sim.client_vfx.entity_ages.insert(item_neg1.bits, -1i32)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        // Offline OP_WR_ENTITY_AGE_TICKS dispatch, validation, and negative values.
+        let req8: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req8, 0u64, item_inf.bits)
+        sys.SysC.msys_mem_write(p_in, req8)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 7u32, p_out, 5u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == 5i32
+        let r5: [u8; 5] = [0u8; 5]
+        sys.SysC.msys_mem_copy(p_out, mut r5)
+        assert r5[0u64] == 1u8 && wire.get_i32_le(r5, 1u64) == marrow.ITEM_ENTITY_INFINITE_LIFETIME
+
+        wire.put_u64_le(mut req8, 0u64, item_neg1.bits)
+        sys.SysC.msys_mem_write(p_in, req8)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == 5i32
+        sys.SysC.msys_mem_copy(p_out, mut r5)
+        assert r5[0u64] == 1u8 && wire.get_i32_le(r5, 1u64) == -1i32
+
+        wire.put_u64_le(mut req8, 0u64, item_miss.bits)
+        sys.SysC.msys_mem_write(p_in, req8)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == 1i32
+        assert tlt_read_u8(p_out) == 0u8
+
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_age_ticks(item_inf) == .Some(marrow.ITEM_ENTITY_INFINITE_LIFETIME)
+            assert marrow.WorldRead.entity_age_ticks(item_neg1) == .Some(-1i32)
+            assert marrow.WorldRead.entity_age_ticks(item_miss) is .None
+            assert marrow.WorldRead.entity_age_ticks(ai.ENTITY_NULL) is .None
+        }
+
+        // Offline OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES validation, slot tracking, glow independence, and slot clear.
+        let req16: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req16, 0u64, item_inf.bits)
+        wire.put_u64_le(mut req16, 8u64, item_neg1.bits)
+        sys.SysC.msys_mem_write(p_in, req16)
+        assert rt_dispatch_gpu_entity_hidden_raw(0u64, 2u32, p_in, 16u32, p_out, 1u32) == abi_vtable.SVC_ERR_UNSUPPORTED
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, MAX_MOD_SLOTS, p_in, 16u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, 2u32, p_in, 16u32, p_out, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, 2u32, p_in, 15u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, 2u32, 0u64, 8u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, 2u32, p_in, 2056u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES, p_in, 16u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_ENTITY_GLOW_OVERRIDES, p_in, 8u32, p_out, 1u32, 0u64, bh) == 1i32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES, p_in, 16u32, p_out, 1u32, 0u64, bh) == 1i32
+        assert tlt_read_u8(p_out) == 1u8
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES, 0u64, 0u32, p_out, 1u32, 0u64, bh) == 1i32
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert (sl[0u64].client_vfx.active_entity_hidden[0u64] & (1u64 << 2u64)) == 0u64
+            assert (sl[0u64].client_vfx.active_entity_glow[0u64] & (1u64 << 2u64)) != 0u64
+            assert !marrow.sim_entity_is_hidden_locked(sl[0u64].sim.expl_animal, item_inf)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES, p_in, 8u32, p_out, 1u32, 0u64, bh) == 1i32
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert marrow.sim_entity_is_hidden_locked(sl[0u64].sim.expl_animal, item_inf)
+            rt_client_vfx_clear_slot(mut sl[0u64], 2u32)
+            assert !marrow.sim_entity_is_hidden_locked(sl[0u64].sim.expl_animal, item_inf)
+            assert (sl[0u64].client_vfx.active_entity_hidden[0u64] & (1u64 << 2u64)) == 0u64
+            assert (sl[0u64].client_vfx.pending_clear_filters[0u64] & (1u64 << 2u64)) != 0u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Live host_sync_call: entity_age_ticks runs on BOTH client and server hooks;
+        // set_entity_hidden_overrides runs on client hook and is denied on server hook / dedicated server.
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].host_sync_call_fn = spy_fn
+            sl[0u64].world_borrowed = true
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == 1i32
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_ENTITY_AGE_TICKS)
+        assert raw_read_u32(spy_mem + 12u64) == 8u32
+
+        tlt_spy_reset(spy_mem)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES, p_in, 16u32, p_out, 1u32, 0u64, bh) == 1i32
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES)
+        assert raw_read_u32(spy_mem + 12u64) == 24u32
+
+        let z8: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_write(p_in, z8)
+        tlt_spy_reset(spy_mem)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == 1i32
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        sys.SysC.msys_mem_write(p_in, req16)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE, 0u64, 2u32, marrow.OP_WR_ENTITY_AGE_TICKS, p_in, 8u32, p_out, 5u32, 0u64, bh) == 1i32
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_ENTITY_AGE_TICKS)
+
+        tlt_spy_reset(spy_mem)
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, 2u32, p_in, 16u32, p_out, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            sl[0u64].host_flags = sl[0u64].host_flags | wire.HOST_FLAG_SERVER
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert rt_dispatch_gpu_entity_hidden_raw(bh, 2u32, p_in, 16u32, p_out, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert tlt_spy_read(spy_mem).0 == 0u64
+    }
+}

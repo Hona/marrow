@@ -187,6 +187,10 @@ public final class ServerEventCodec {
     public static final int ENTITY_DETAILS_BYTES = 72;
     /** Extended {@code EntityDetails} v2 wire size (v1 72 B + {@code type_hash} 8 B + {@code pos} 24 B). */
     public static final int ENTITY_DETAILS_V2_BYTES = 104;
+    /** Vanilla {@code ItemEntity.LIFETIME} in ticks ({@code 6000}, 5 minutes at 20 TPS). */
+    public static final int ITEM_ENTITY_LIFETIME_TICKS = 6000;
+    /** Vanilla {@code ItemEntity.INFINITE_LIFETIME} sentinel ({@code -32768}; never despawns from age). */
+    public static final int ITEM_ENTITY_INFINITE_LIFETIME = -32768;
     public static final int ED_FLAG_LIVING = 1;
     public static final int ED_FLAG_MOB = 1 << 1;
     public static final int ED_FLAG_TAMABLE = 1 << 2;

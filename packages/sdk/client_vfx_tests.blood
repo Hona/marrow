@@ -356,3 +356,63 @@ test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
         assert WorldRead.client_sound_events(0u64, mut sout) == 0u32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn cv_read_entity_age_zero_alloc(eid: ai.EntityId) -> Option<i32> needs { WorldRead } {
+    WorldRead.entity_age_ticks(eid)
+}
+
+test "issue_1070_entity_age_ticks_and_lifetime_constants_sim_host" {
+    assert ITEM_ENTITY_LIFETIME_TICKS == 6000i32
+    assert ITEM_ENTITY_INFINITE_LIFETIME == -32768i32
+    assert OP_WR_ENTITY_AGE_TICKS == 0x07B2u32
+    assert op_count_for_service(abi_vtable.SVC_WORLD_READ) >= 178u32
+
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let item: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 44u64 }
+    let other: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 45u64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 44u64 }
+
+    // Null and gen-0 handles are ignored and always return .None.
+    sim_set_entity_age_ticks(sim, ai.ENTITY_NULL, 100i32)
+    sim_set_entity_age_ticks(sim, gen0, 100i32)
+    provide { SimHost(sim) } {
+        assert cv_read_entity_age_zero_alloc(ai.ENTITY_NULL) is .None
+        assert cv_read_entity_age_zero_alloc(gen0) is .None
+        assert cv_read_entity_age_zero_alloc(item) is .None
+    }
+
+    // Positive, zero, -1, -6000 (extended), -32768 (infinite), and >6000 (client drift) round-trip.
+    let cases: [i32; 7] = [0i32, 4800i32, 5999i32, 6200i32, -1i32, -6000i32, ITEM_ENTITY_INFINITE_LIFETIME]
+    let i: u64 = 0u64
+    while i < cases.len() {
+        sim_set_entity_age_ticks(sim, item, cases[i])
+        provide { SimHost(sim) } {
+            assert cv_read_entity_age_zero_alloc(item) == .Some(cases[i])
+            assert cv_read_entity_age_zero_alloc(other) is .None
+        }
+        i += 1u64
+    }
+
+    // Missing .WorldRead capability fails closed to .None without erasing state.
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_READ)
+    })
+    provide { SimHost(sim) } {
+        assert WorldRead.entity_age_ticks(item) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_WORLD_READ
+    })
+    provide { SimHost(sim) } {
+        assert WorldRead.entity_age_ticks(item) == .Some(ITEM_ENTITY_INFINITE_LIFETIME)
+    }
+
+    // Clearing removes the entry.
+    sim_clear_entity_age_ticks(sim, item)
+    provide { SimHost(sim) } {
+        assert WorldRead.entity_age_ticks(item) is .None
+    }
+}

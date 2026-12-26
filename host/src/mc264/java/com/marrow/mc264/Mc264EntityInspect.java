@@ -1170,6 +1170,8 @@ public final class Mc264EntityInspect {
             itemRot = frame.getRotation() & 0xFF;
         }
         if (e instanceof ItemEntity ie) {
+            // Exact server-side ItemEntity.getAge(); ED_FLAG_AGEABLE stays clear (AgeableMob only).
+            age = ie.getAge();
             if (ie.hasPickUpDelay()) {
                 flags |= ServerEventCodec.ED_FLAG_PICKUP_DELAY;
             }
