@@ -71,6 +71,8 @@ pub const LOCAL_VEL_FLAG_MASK: u32 = LOCAL_VEL_SET | LOCAL_VEL_ADD | LOCAL_VEL_S
 pub const LOCAL_VEL_MAX_COMPONENT: f32 = 3.9f32
 /// Fixed wire byte length of an `OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY` request.
 pub const LOCAL_VEL_REQ_WIRE_BYTES: u64 = 16u64
+/// Fixed wire byte length of an `OP_INPUT_WRITE_DROP_HELD` request (`entire: u8`, `0` or `1`).
+pub const DROP_HELD_REQ_WIRE_BYTES: u64 = 1u64
 
 /// Returns `true` when `flags` is a valid `CreativeTabStack.flags` value (`0`, `1`, or `2`).
 @budget(max_heap_allocs: 0)
@@ -315,6 +317,31 @@ pub fn decode_local_player_vel_req(src: [u8]) -> Option<(f32, f32, f32, u32)> {
     .Some((vx, vy, vz, flags))
 }
 
+/// Encodes a 1-byte `OP_INPUT_WRITE_DROP_HELD` request into `out[0..1]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_drop_held_req(mut out: [u8], entire: bool) -> bool {
+    if out.len() < DROP_HELD_REQ_WIRE_BYTES {
+        return false
+    }
+    out[0u64] = if entire { 1u8 } else { 0u8 }
+    true
+}
+
+/// Decodes a 1-byte `OP_INPUT_WRITE_DROP_HELD` request (`0` or `1`).
+@budget(max_heap_allocs: 0)
+pub fn decode_drop_held_req(src: [u8]) -> Option<bool> {
+    if src.len() != DROP_HELD_REQ_WIRE_BYTES {
+        return .None
+    }
+    if src[0u64] == 0u8 {
+        .Some(false)
+    } else if src[0u64] == 1u8 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SimHost in-memory state
 // ---------------------------------------------------------------------------
@@ -376,6 +403,12 @@ pub struct SimClientMediaState {
     pub stop_fall_flying_count: u64
     /// Count of `LOCAL_VEL_RESET_FALL_DISTANCE` applications in `SimHost`.
     pub reset_fall_distance_count: u64
+    /// Count of accepted `InputWrite.drop_held` calls in `SimHost`.
+    pub drop_held_count: u64
+    /// `entire` argument of the most recent accepted `InputWrite.drop_held` call in `SimHost`.
+    pub last_drop_held_entire: bool
+    /// Stack removed by the most recent accepted `InputWrite.drop_held` call in `SimHost`.
+    pub last_dropped_held: StackHandle
 }
 
 /// Creates an empty `SimClientMediaState`.
@@ -389,6 +422,9 @@ pub fn SimClientMediaState.new() -> SimClientMediaState {
         local_vel_flags: 0u32,
         stop_fall_flying_count: 0u64,
         reset_fall_distance_count: 0u64,
+        drop_held_count: 0u64,
+        last_drop_held_entire: false,
+        last_dropped_held: stack_handle_empty(),
     }
 }
 
@@ -646,6 +682,58 @@ pub fn sim_local_player_set_velocity_locked(
         )
     }
     cm.local_vel_flags = flags
+    true
+}
+
+/// Applies `InputWrite.drop_held` to the simulated `LOCAL_PLAYER_ID` (`0`) on a locked `SimState`.
+/// Returns `false` when no local player exists, when the local player is removed, dead, or in
+/// spectator mode, or when the selected hotbar slot is empty.
+@budget(max_heap_allocs: 0)
+pub fn sim_local_player_drop_held_locked(mut st: SimState, entire: bool) -> bool {
+    let .Some(idx) = find_player_idx(st, LOCAL_PLAYER_ID) else {
+        return false
+    }
+    let eid: ai.EntityId = st.players[idx].entity_id
+    if eid != ai.ENTITY_NULL && ai.EntityWorld.index_of(st.entities, eid).is_none() {
+        return false
+    }
+    if st.players[idx].hp <= 0.0f32 {
+        return false
+    }
+    if sim_player_vitals_locked(st, LOCAL_PLAYER_ID) is .Some(v) {
+        if v.game_mode == GAME_MODE_SPECTATOR || (v.flags & PLAYER_FLAG_DEAD) != 0u32 {
+            return false
+        }
+    }
+    let raw_slot: u32 = if st.local_player_selected_slot != 0u32 {
+        st.local_player_selected_slot
+    } else {
+        st.players[idx].selected_slot
+    }
+    let slot_u32: u32 = if raw_slot > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { raw_slot }
+    let slot: u64 = slot_u32.to_u64()
+    if slot >= st.players[idx].inv.len() {
+        return false
+    }
+    let cur: StackHandle = st.players[idx].inv[slot]
+    if stack_handle_is_empty(cur) {
+        return false
+    }
+    let dropped: StackHandle = if entire || cur.amount <= 1i64 {
+        cur
+    } else {
+        StackHandle { key: cur.key, amount: 1i64, aux_val: cur.aux_val }
+    }
+    let next: StackHandle = if entire || cur.amount <= 1i64 {
+        stack_handle_empty()
+    } else {
+        StackHandle { key: cur.key, amount: cur.amount - 1i64, aux_val: cur.aux_val }
+    }
+    st.players[idx].inv[slot] = next
+    sim_drop_stale_item_details_locked(mut st, LOCAL_PLAYER_ID, slot_u32.to_u16(), cur, next)
+    st.client_media.drop_held_count = std.u64.saturating_add(st.client_media.drop_held_count, 1u64)
+    st.client_media.last_drop_held_entire = entire
+    st.client_media.last_dropped_held = dropped
     true
 }
 
