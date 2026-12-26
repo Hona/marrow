@@ -5433,6 +5433,11 @@ pub shareable service WorldWrite {
     fn craft_input() -> Option<CraftInput>
     /// Submits the assembled output and optional per-slot remainders inside `on_craft_eval()`.
     /// Pass an empty `remainders` slice for vanilla default remainders, or `width * height` entries for exact remainders.
+    /// For `CRAFT_KIND_BREWING` (`2x1`, `[input, reagent]`), a 2-entry slice uses `remainders[1]` (the last entry)
+    /// to replace the single active reagent item before the next bottle slot (`0..2`) is matched, without
+    /// applying vanilla's extra reagent shrink; an empty `remainders[1]` clears it and stops later bottles.
+    /// When the reagent slot holds `count > 1`, the other `count - 1` items stay in the slot, and the final
+    /// remainder merges back if item and components match or drops at the brewing stand otherwise.
     /// First non-empty match wins; returns `false` outside `on_craft_eval()`, after a match, or on invalid input.
     fn set_craft_output(result: StackHandle, remainders: [StackHandle]) -> bool
     /// Returns the active `BlockHookEvent` while executing `on_block_event()` (`.BlockEvent`), or `.None` outside it.

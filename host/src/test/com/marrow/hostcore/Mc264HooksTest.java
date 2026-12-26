@@ -9107,17 +9107,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 150, "expected 150 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 151, "expected 151 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 243,
-            "expected 243 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 244,
+            "expected 244 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 244,
-            "expected 244 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 245,
+            "expected 245 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 245, "expected 245 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 246, "expected 246 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9171,6 +9171,16 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM, true), "server targets Item");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BREWING_STAND_BLOCK_ENTITY, true),
+            "server targets BrewingStandBlockEntity");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BREWING_STAND_BLOCK_ENTITY, false, false, false),
+            "base client targets BrewingStandBlockEntity");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BREWING_STAND_BLOCK_ENTITY, true).stream().anyMatch(hook ->
+            hook.methodName().equals("doBrew")
+                && hook.point() == ClassFileHooker.Point.HEAD_VETO
+                && hook.targetOwner().equals(Mc264Hooks.CUSTOM_BREWING)
+                && hook.targetName().equals("onDoBrew")),
+            "server hooks BrewingStandBlockEntity.doBrew headVeto");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CRAFTING_RECIPE, true), "server targets CraftingRecipe");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CRAFTING_RECIPE, false, false, false),
             "base client targets CraftingRecipe");
@@ -11751,6 +11761,19 @@ public final class Mc264HooksTest {
                             check(!craftInvs.contains(Mc264Hooks.CLS_ITEM + ".onCraftedBy"),
                                 "patched 26.4.1 ItemStack.onCraftedBy redirects Item.onCraftedBy");
                         }
+                    } else if (Mc264Hooks.CLS_BREWING_STAND_BLOCK_ENTITY.equals(internal)) {
+                        String doBrewDesc = "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BrewingStandBlockEntity;)V";
+                        String isBrewableDesc = "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/block/entity/BrewingStandBlockEntity;)Z";
+                        byte[] srvBrew = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvBrew != null, "dedicated server patches 26.4.1 BrewingStandBlockEntity");
+                        for (byte[] bytes : new byte[][] { patched, srvBrew }) {
+                            check(methodInvokes(bytes, "doBrew", doBrewDesc)
+                                    .contains(Mc264Hooks.CUSTOM_BREWING + ".onDoBrew"),
+                                "patched 26.4.1 BrewingStandBlockEntity.doBrew calls onDoBrew");
+                            check(!methodInvokes(bytes, "isBrewable", isBrewableDesc)
+                                    .contains(Mc264Hooks.CUSTOM_BREWING + ".onDoBrew"),
+                                "patched 26.4.1 BrewingStandBlockEntity.isBrewable stays unhooked");
+                        }
                     } else if (Mc264Hooks.CLS_CRAFTING_MENU.equals(internal)) {
                         String qmDesc = "(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;";
                         byte[] srvMenu = Mc264Hooks.patchClass(internal, raw, true, resolver);
@@ -11783,6 +11806,7 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)
                         || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)
                         || Mc264Hooks.CLS_BLOCK_ENTITY.equals(internal)
+                        || Mc264Hooks.CLS_BREWING_STAND_BLOCK_ENTITY.equals(internal)
                         || containerSigs != null
                         || Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)
                         || Mc264Hooks.CLS_PIGLIN_AI.equals(internal)

@@ -388,6 +388,8 @@ public final class Mc264Hooks {
         "net/minecraft/world/entity/ai/goal/RangedBowAttackGoal";
     public static final String CLS_BREWING_POTION_SLOT =
         "net/minecraft/world/inventory/BrewingStandMenu$PotionSlot";
+    public static final String CLS_BREWING_STAND_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/BrewingStandBlockEntity";
     public static final String DESC_MOB_FINALIZE_SPAWN =
         "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/world/entity/SpawnGroupData;)Lnet/minecraft/world/entity/SpawnGroupData;";
     public static final String DESC_ON_MOB_FINALIZE_SPAWN =
@@ -2450,6 +2452,14 @@ public final class Mc264Hooks {
                 CUSTOM_BREWING, "onPotionSlotTake",
                 "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/ItemStack;)V",
                 Arg.aload(1), Arg.aload(2))
+        )),
+        Map.entry(CLS_BREWING_STAND_BLOCK_ENTITY, List.of(
+            Hook.headVeto(
+                "doBrew",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BrewingStandBlockEntity;)V",
+                CUSTOM_BREWING, "onDoBrew",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BrewingStandBlockEntity;)Z",
+                Arg.aload(0), Arg.aload(1), Arg.aload(2))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
             Hook.headOverrideRef(
