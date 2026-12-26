@@ -19,13 +19,18 @@ import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import net.minecraft.client.Camera;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Options;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.renderer.state.LightmapRenderState;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.level.material.FogType;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 /** Unit tests for Pillar K PR 2 (detached camera, lightmap, input capture, HUD texture overlay, respawn_seq). */
 public final class Mc264PillarKFcTest {
@@ -43,9 +48,33 @@ public final class Mc264PillarKFcTest {
         int fl = LodBridgeCodec.CAM_DETACH_FLAG_MASK;
         int n = LodBridgeCodec.encodeDetachedCamera(
             dbuf, 0, fl, 1.0, 64.0, -2.0, 2.0, 65.0, -1.0, 180.0f, 120.0f, 0.1f, 0.2f, 0.3f, 0.4f);
-        check(n == 80, "encodeDetachedCamera 80 B");
-        DetachedCameraSpec dec = LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80);
-        check(dec != null && dec.flags() == fl && dec.pitch() == 90.0f && dec.x() == 2.0, "decodeDetachedCamera clamps pitch");
+        check(n == 84, "encodeDetachedCamera 84 B");
+        DetachedCameraSpec dec = LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84);
+        check(dec != null && dec.flags() == fl && dec.pitch() == 90.0f && dec.x() == 2.0 && dec.roll() == 0.0f,
+            "decodeDetachedCamera clamps pitch and defaults roll to 0");
+        check(LodBridgeCodec.encodeDetachedCamera(
+            dbuf, 0, fl, 1.0, 64.0, -2.0, 2.0, 65.0, -1.0, 180.0f, 10.0f, 0.1f, 0.2f, 0.3f, 0.4f, -35.5f) == 84,
+            "encodeDetachedCamera with roll 84 B");
+        DetachedCameraSpec decRoll = LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84);
+        check(decRoll != null && decRoll.roll() == -35.5f, "decodeDetachedCamera preserves roll");
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) == null, "decode rejects 80 B MRHI packet");
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 83) == null, "decode rejects 83 B MRHI packet");
+        byte[] over = new byte[85];
+        System.arraycopy(dbuf, 0, over, 0, 84);
+        check(LodBridgeCodec.decodeDetachedCamera(over, 0, 85) == null, "decode rejects 85 B MRHI packet");
+        for (float badRoll : new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY }) {
+            check(LodBridgeCodec.encodeDetachedCamera(
+                dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, badRoll) == -1,
+                "encode rejects non-finite roll " + badRoll);
+            ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN).putFloat(80, badRoll);
+            check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84) == null,
+                "decode rejects non-finite roll " + badRoll);
+        }
+        check(LodBridgeCodec.encodeDetachedCamera(
+            dbuf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Float.NaN) == 84,
+            "inactive encode ignores stale non-finite roll");
+        DetachedCameraSpec decOff = LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84);
+        check(decOff != null && decOff.flags() == 0 && decOff.roll() == 0.0f, "inactive decode zeroes roll");
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, 1 << 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "bad flag rejected");
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_SHOW_LOCAL_PLAYER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "flags without ACTIVE rejected");
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, Double.NaN, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "NaN rejected");
@@ -56,12 +85,12 @@ public final class Mc264PillarKFcTest {
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE,
             LodBridgeCodec.CAMERA_COORD_MAX, -LodBridgeCodec.CAMERA_COORD_MAX, 0,
             -LodBridgeCodec.CAMERA_COORD_MAX, LodBridgeCodec.CAMERA_COORD_MAX, 0,
-            0, 0, 0, 0, 0, 0) == 80, "exact +/-CAMERA_COORD_MAX accepted");
-        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) != null, "decode exact +/-CAMERA_COORD_MAX");
+            0, 0, 0, 0, 0, 0) == 84, "exact +/-CAMERA_COORD_MAX accepted");
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84) != null, "decode exact +/-CAMERA_COORD_MAX");
         ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN).putDouble(32, 1.0e20);
-        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) == null, "decode rejects x > CAMERA_COORD_MAX");
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84) == null, "decode rejects x > CAMERA_COORD_MAX");
         ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN).putDouble(32, 0.0).putDouble(24, -(LodBridgeCodec.CAMERA_COORD_MAX + 1.0));
-        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) == null, "decode rejects prevZ < -CAMERA_COORD_MAX");
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 84) == null, "decode rejects prevZ < -CAMERA_COORD_MAX");
 
         byte[] ebuf = new byte[LodBridgeCodec.MRHI_RES_CAMERA_EXT_BYTES];
         check(LodBridgeCodec.encodeCameraExt(ebuf, 0, LodBridgeCodec.INPUT_CAP_FLAG_MASK, 16.0f) == 16, "encodeCameraExt 16 B");
@@ -91,22 +120,37 @@ public final class Mc264PillarKFcTest {
         check(!Mc264DetachedCamera.shouldHideHand(), "hand drawn when inactive");
 
         Mc264CameraOps ops = new Mc264CameraOps();
-        byte[] dbuf = new byte[80];
+        byte[] dbuf = new byte[LodBridgeCodec.MRHI_RES_DETACHED_CAMERA_BYTES];
         int fl = LodBridgeCodec.CAM_DETACH_ACTIVE
             | LodBridgeCodec.CAM_DETACH_LOCK_FIRST_PERSON
             | LodBridgeCodec.CAM_DETACH_HIDE_SUBMERSION_FOG
             | LodBridgeCodec.CAM_DETACH_HIDE_IN_BLOCK_OVERLAY
             | LodBridgeCodec.CAM_DETACH_SNAP_ROTATION;
-        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, fl, 0, 65, 0, 0, 65, 4, 180f, 10f, 0, 0, 0, 0);
+        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, fl, 0, 65, 0, 0, 65, 4, 180f, 10f, 0, 0, 0, 0, 20f);
         check(ops.applyResourcePacket(ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN), null, null), "apply detached via ops");
         check(Mc264DetachedCamera.isActive(), "active");
+        check(Mc264DetachedCamera.liveRoll() == 20.0f, "liveRoll applied");
         check(Mc264DetachedCamera.shouldVetoSetCameraType(), "cameraType locked");
         check(Mc264DetachedCamera.overrideFogType() == FogType.NONE, "fog override NONE");
         check(Mc264DetachedCamera.shouldHideInBlockOverlay(), "in-block overlay hidden");
         check(Mc264DetachedCamera.shouldHideHand(), "hand hidden while it does not follow the camera");
-        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, fl | LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA, 0, 65, 0, 0, 65, 4, 180f, 10f, 0, 0, 0, 0);
-        check(ops.applyResourcePacket(ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN), null, null), "apply hand follow");
+        int flNoSnap = (fl & ~LodBridgeCodec.CAM_DETACH_SNAP_ROTATION) | LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA;
+        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, flNoSnap, 0, 65, 0, 0, 65, 4, 180f, 10f, 0, 0, 0, 0, -15.5f);
+        check(ops.applyResourcePacket(ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN), null, null), "apply hand follow + roll without snap");
         check(!Mc264DetachedCamera.shouldHideHand(), "hand drawn when it follows the camera");
+        check(Mc264DetachedCamera.liveRoll() == -15.5f, "liveRoll updated without SNAP_ROTATION");
+        // Direct applyDetachedSpec ignores non-finite roll without clobbering active state.
+        Mc264DetachedCamera.applyDetachedSpec(
+            new DetachedCameraSpec(flNoSnap, 0, 65, 0, 0, 65, 4, 0f, 0f, 0, 0, 0, 0, Float.NaN), null);
+        check(Mc264DetachedCamera.liveRoll() == -15.5f && Mc264DetachedCamera.liveYaw() == 180.0f,
+            "non-finite roll ignored by applyDetachedSpec");
+        // Inactive packet clears liveRoll.
+        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        check(ops.applyResourcePacket(ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN), null, null), "clear detached via ops");
+        check(!Mc264DetachedCamera.isActive() && Mc264DetachedCamera.liveRoll() == 0.0f, "inactive packet clears liveRoll");
+        // Re-activate with roll = 20 for remaining assertions.
+        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, fl | LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA, 0, 65, 0, 0, 65, 4, 180f, 10f, 0, 0, 0, 0, 20f);
+        check(ops.applyResourcePacket(ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN), null, null), "re-apply detached with roll");
 
         byte[] ebuf = new byte[16];
         LodBridgeCodec.encodeCameraExt(ebuf, 0,
@@ -121,6 +165,7 @@ public final class Mc264PillarKFcTest {
         Mc264DetachedCamera.onMouseTurnPlayer(null, 100.0, 1000.0);
         check(Math.abs(Mc264DetachedCamera.liveYaw() - 195.0f) < 1.0e-4f, "liveYaw updated");
         check(Mc264DetachedCamera.livePitch() == 90.0f, "livePitch clamped");
+        check(Mc264DetachedCamera.liveRoll() == 20.0f, "liveRoll preserved across mouse look");
 
         // Lightmap override forces needsUpdate once on change, then stays idempotent.
         LightmapRenderState lms = new LightmapRenderState();
@@ -136,6 +181,7 @@ public final class Mc264PillarKFcTest {
         // Reset restores everything and forces one lightmap refresh back to vanilla.
         ops.reset(null, null);
         check(!Mc264DetachedCamera.isActive(), "reset clears active");
+        check(Mc264DetachedCamera.liveRoll() == 0.0f, "reset clears liveRoll");
         check(Mc264DetachedCamera.activeInputCapFlags() == 0, "reset clears input cap");
         check(Mc264DetachedCamera.activeLightmapBrightness() < 0.0f, "reset clears lightmap");
         lms.needsUpdate = false;
@@ -491,11 +537,211 @@ public final class Mc264PillarKFcTest {
         }
     }
 
+    private static void checkNear(float got, float want, float eps, String msg) {
+        check(Float.isFinite(got) && Math.abs(got - want) <= eps, msg + " (got " + got + ", want " + want + ")");
+    }
+
+    private static Quaternionf vanillaCamRotation(float yawDeg, float pitchDeg) {
+        float degToRad = (float) (Math.PI / 180.0);
+        return new Quaternionf().rotationYXZ((float) Math.PI - yawDeg * degToRad, -pitchDeg * degToRad, 0.0f);
+    }
+
+    private static void testIssue1037CameraRoll() throws Exception {
+        check(Mc264DetachedCamera.hasCameraRollHandles(), "i1037: Camera basis and dirty-flag VarHandles resolved");
+
+        // Facing North (yaw=180, pitch=0): forwards=(0,0,-1), up=(0,1,0), left=(-1,0,0), right=(+1,0,0).
+        // Positive roll (+20 deg) tilts camera to the right: up tilts toward +X, left rises toward +Y.
+        Quaternionf rot = vanillaCamRotation(180.0f, 0.0f);
+        Vector3f fwd = new Vector3f(0f, 0f, -1f).rotate(rot);
+        Vector3f up = new Vector3f(0f, 1f, 0f).rotate(rot);
+        Vector3f left = new Vector3f(-1f, 0f, 0f).rotate(rot);
+        float s20 = (float) Math.sin(Math.toRadians(20.0));
+        float c20 = (float) Math.cos(Math.toRadians(20.0));
+        check(Mc264DetachedCamera.applyRollToBasis(rot, fwd, up, left, 20.0f), "i1037: +20 deg applied");
+        checkNear(fwd.x, 0f, 1e-5f, "i1037: north fwd.x");
+        checkNear(fwd.y, 0f, 1e-5f, "i1037: north fwd.y");
+        checkNear(fwd.z, -1f, 1e-5f, "i1037: north fwd.z");
+        checkNear(up.x, s20, 1e-5f, "i1037: north +20 up tilts right (+X)");
+        checkNear(up.y, c20, 1e-5f, "i1037: north +20 up.y");
+        checkNear(left.x, -c20, 1e-5f, "i1037: north +20 left.x");
+        checkNear(left.y, s20, 1e-5f, "i1037: north +20 left rises (+Y)");
+
+        // View space matches GameRenderer.bobHurt positive Axis.ZP death tilt: world right rises, world up leans left.
+        Matrix4f view = new Matrix4f().rotation(new Quaternionf(rot).conjugate());
+        Matrix4f expectedView = new Matrix4f().rotateZ((float) Math.toRadians(20.0));
+        check(view.equals(expectedView, 1e-5f), "i1037: viewRotationMatrix equals R_z(+20 deg)");
+        Vector3f worldRightInView = view.transformDirection(new Vector3f(1f, 0f, 0f));
+        Vector3f worldUpInView = view.transformDirection(new Vector3f(0f, 1f, 0f));
+        checkNear(worldRightInView.y, s20, 1e-5f, "i1037: horizon right rises in view space");
+        checkNear(worldUpInView.x, -s20, 1e-5f, "i1037: world up leans left in view space");
+
+        // Hand-follow math (GameRenderer.renderItemInHand): PoseStack = V^-1, ModelView = V.
+        // World-space hand up matches rolled camera up; view-space V * V^-1 stays identity (anchored to camera).
+        Matrix4f invView = view.invert(new Matrix4f());
+        Vector3f handWorldUp = invView.transformDirection(new Vector3f(0f, 1f, 0f));
+        checkNear(handWorldUp.x, up.x, 1e-5f, "i1037: hand world up.x rolls with camera");
+        checkNear(handWorldUp.y, up.y, 1e-5f, "i1037: hand world up.y rolls with camera");
+        check(new Matrix4f(view).mul(invView).equals(new Matrix4f(), 1e-5f), "i1037: hand stays anchored in view space");
+
+        // Facing South (yaw=0): right is -X. Facing West (yaw=90): right is -Z.
+        Quaternionf south = vanillaCamRotation(0.0f, 0.0f);
+        Vector3f sUp = new Vector3f();
+        check(Mc264DetachedCamera.applyRollToBasis(south, null, sUp, null, 90.0f), "i1037: south +90 applied");
+        checkNear(sUp.x, -1f, 1e-5f, "i1037: south +90 up points -X (right)");
+        checkNear(sUp.y, 0f, 1e-5f, "i1037: south +90 up.y");
+
+        Quaternionf west = vanillaCamRotation(90.0f, 0.0f);
+        Vector3f wUp = new Vector3f();
+        check(Mc264DetachedCamera.applyRollToBasis(west, null, wUp, null, 90.0f), "i1037: west +90 applied");
+        checkNear(wUp.z, -1f, 1e-5f, "i1037: west +90 up points -Z (right)");
+
+        // Negative roll, 180, 380 (wraps to +20), and pitched camera preserve forward vector.
+        Quaternionf pitched = vanillaCamRotation(35.0f, -25.0f);
+        Vector3f pFwdBefore = new Vector3f(0f, 0f, -1f).rotate(pitched);
+        Vector3f pFwdAfter = new Vector3f();
+        Vector3f pUp = new Vector3f();
+        Vector3f pLeft = new Vector3f();
+        check(Mc264DetachedCamera.applyRollToBasis(pitched, pFwdAfter, pUp, pLeft, -20.0f), "i1037: pitched -20 applied");
+        check(pFwdBefore.distance(pFwdAfter) < 1e-5f, "i1037: roll preserves pitched forward vector");
+        checkNear(pUp.dot(pLeft), 0f, 1e-5f, "i1037: up orthogonal to left");
+        checkNear(pUp.dot(pFwdAfter), 0f, 1e-5f, "i1037: up orthogonal to fwd");
+
+        Quaternionf wrap = vanillaCamRotation(180.0f, 0.0f);
+        check(Mc264DetachedCamera.applyRollToBasis(wrap, null, null, null, 380.0f), "i1037: 380 deg applied");
+        check(new Matrix4f().rotation(new Quaternionf(wrap).conjugate()).equals(expectedView, 1e-5f),
+            "i1037: 380 deg matches 20 deg");
+
+        // Zero, -0, multiples of 360, null, and non-finite rolls are no-ops; Float.MAX_VALUE stays finite.
+        Quaternionf id = new Quaternionf();
+        for (float noop : new float[] { 0.0f, -0.0f, 360.0f, -720.0f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY }) {
+            check(!Mc264DetachedCamera.applyRollToBasis(id, null, null, null, noop), "i1037: noop roll " + noop);
+            check(id.equals(new Quaternionf(), 0f), "i1037: noop leaves quaternion unchanged");
+        }
+        check(!Mc264DetachedCamera.applyRollToBasis(null, null, null, null, 20.0f), "i1037: null quaternion ignored");
+        Quaternionf huge = new Quaternionf();
+        Mc264DetachedCamera.applyRollToBasis(huge, null, null, null, Float.MAX_VALUE);
+        check(huge.isFinite(), "i1037: Float.MAX_VALUE roll remains finite");
+
+        // Bytecode contracts on 26.4.1 Camera.update (alignWithEntity before prepareCullFrustum)
+        // and GameRenderer.renderItemInHand (PoseStack gets viewRotationMatrix.invert, ModelView gets viewRotationMatrix).
+        try (InputStream in = Camera.class.getResourceAsStream("Camera.class")) {
+            check(in != null, "i1037: Camera.class readable");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            int idxAlign = -1;
+            int idxFrustum = -1;
+            for (MethodModel mm : cm.methods()) {
+                if ("update".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                    int pos = 0;
+                    for (CodeElement el : mm.code().get()) {
+                        if (el instanceof InvokeInstruction inv) {
+                            if ("alignWithEntity".equals(inv.name().stringValue()) && idxAlign < 0) idxAlign = pos;
+                            if ("prepareCullFrustum".equals(inv.name().stringValue()) && idxFrustum < 0) idxFrustum = pos;
+                            pos++;
+                        }
+                    }
+                }
+            }
+            check(idxAlign >= 0 && idxFrustum > idxAlign,
+                "i1037: Camera.update runs alignWithEntity before prepareCullFrustum");
+        }
+        try (InputStream in = Camera.class.getResourceAsStream("/net/minecraft/client/renderer/GameRenderer.class")) {
+            check(in != null, "i1037: GameRenderer.class readable");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            int viewReads = 0;
+            boolean sawInvert = false;
+            boolean sawMulPose = false;
+            boolean sawMvMul = false;
+            for (MethodModel mm : cm.methods()) {
+                if ("renderItemInHand".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                    for (CodeElement el : mm.code().get()) {
+                        if (el instanceof FieldInstruction fi && "viewRotationMatrix".equals(fi.name().stringValue())) {
+                            viewReads++;
+                        } else if (el instanceof InvokeInstruction inv) {
+                            String n = inv.name().stringValue();
+                            String owner = inv.owner().asInternalName();
+                            if ("invert".equals(n) && "org/joml/Matrix4f".equals(owner)) sawInvert = true;
+                            if ("mulPose".equals(n) && "com/mojang/blaze3d/vertex/PoseStack".equals(owner)) sawMulPose = true;
+                            if ("mul".equals(n) && "org/joml/Matrix4fStack".equals(owner)) sawMvMul = true;
+                        }
+                    }
+                }
+            }
+            check(viewReads >= 2 && sawInvert && sawMulPose && sawMvMul,
+                "i1037: GameRenderer.renderItemInHand wraps hand with viewRotationMatrix^-1 and viewRotationMatrix");
+        }
+
+        // Live Camera + CameraRenderState checks (isolated for compile-only 18-JAR MARROW_MC264_CP).
+        try {
+            LiveCameraRuntimeChecks.run();
+        } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+            System.out.println("[Mc264PillarKFcTest] NOTE: skipped LiveCameraRuntimeChecks (compile-only MARROW_MC264_CP): " + e);
+        }
+    }
+
+    /** Isolated so compile-only 18-JAR {@code MARROW_MC264_CP} never fails on {@code Minecraft}/{@code BlockPos} clinit. */
+    private static final class LiveCameraRuntimeChecks {
+        static void run() {
+            Mc264DetachedCamera.reset(null);
+            try {
+                int fl = LodBridgeCodec.CAM_DETACH_ACTIVE | LodBridgeCodec.CAM_DETACH_SNAP_ROTATION;
+                Camera cam = new Camera();
+                Matrix4f view = new Matrix4f();
+
+                Mc264DetachedCamera.applyDetachedSpec(
+                    new DetachedCameraSpec(fl, 0, 64, 0, 0, 64, 0, 180f, 0f, 0, 0, 0, 0, 20f), null);
+                check(Mc264DetachedCamera.onCameraAlignWithEntity(cam, 0.5f), "i1037 live: alignWithEntity +20");
+                float s20 = (float) Math.sin(Math.toRadians(20.0));
+                float c20 = (float) Math.cos(Math.toRadians(20.0));
+                checkNear(cam.upVector().x(), s20, 1e-5f, "i1037 live: cam.upVector.x +20");
+                checkNear(cam.upVector().y(), c20, 1e-5f, "i1037 live: cam.upVector.y +20");
+                checkNear(cam.leftVector().y(), s20, 1e-5f, "i1037 live: cam.leftVector.y +20");
+                checkNear(cam.forwardVector().z(), -1f, 1e-5f, "i1037 live: cam.forwardVector.z");
+                cam.getViewRotationMatrix(view);
+                check(view.equals(new Matrix4f().rotateZ((float) Math.toRadians(20.0)), 1e-5f),
+                    "i1037 live: cam.getViewRotationMatrix +20");
+
+                // Compose with RenderpearlWorldBridge.applyCameraOffset once (no double-application).
+                CameraRenderState crs = new CameraRenderState();
+                crs.orientation.set(cam.rotation());
+                cam.getViewRotationMatrix(crs.viewRotationMatrix);
+                try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+                    bridge.setCameraOffset(new RenderpearlWorldBridge.CameraOffset(
+                        true, false, 3f, -2f, 5f, 1f, 0f, 0f, 0f));
+                    bridge.applyCameraOffset(crs);
+                }
+                Quaternionf wantQ = new Quaternionf(cam.rotation()).rotateYXZ(
+                    (float) Math.toRadians(-3.0), (float) Math.toRadians(2.0), (float) Math.toRadians(5.0));
+                Matrix4f wantView = new Matrix4f().rotation(new Quaternionf(wantQ).conjugate());
+                check(crs.viewRotationMatrix.equals(wantView, 1e-5f),
+                    "i1037 live: applyCameraOffset composes once on top of detached roll");
+
+                // Updating roll to -45 and back to 0 invalidates cachedViewRotMatrix cleanly.
+                Mc264DetachedCamera.applyDetachedSpec(
+                    new DetachedCameraSpec(LodBridgeCodec.CAM_DETACH_ACTIVE, 0, 64, 0, 0, 64, 0, 180f, 0f, 0, 0, 0, 0, -45f), null);
+                check(Mc264DetachedCamera.onCameraAlignWithEntity(cam, 0.5f), "i1037 live: alignWithEntity -45");
+                cam.getViewRotationMatrix(view);
+                check(view.equals(new Matrix4f().rotateZ((float) Math.toRadians(-45.0)), 1e-5f),
+                    "i1037 live: cachedViewRotMatrix invalidated for -45");
+
+                Mc264DetachedCamera.applyDetachedSpec(
+                    new DetachedCameraSpec(LodBridgeCodec.CAM_DETACH_ACTIVE, 0, 64, 0, 0, 64, 0, 180f, 0f, 0, 0, 0, 0, 0f), null);
+                check(Mc264DetachedCamera.onCameraAlignWithEntity(cam, 0.5f), "i1037 live: alignWithEntity 0");
+                cam.getViewRotationMatrix(view);
+                check(view.equals(new Matrix4f(), 1e-5f), "i1037 live: roll 0 restores identity view");
+                checkNear(cam.upVector().x(), 0f, 1e-5f, "i1037 live: roll 0 restores up.x");
+                checkNear(cam.upVector().y(), 1f, 1e-5f, "i1037 live: roll 0 restores up.y");
+            } finally {
+                Mc264DetachedCamera.reset(null);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testCodecs();
         testControllerStateAndReset();
         testIssue981WindowFocusResolution();
         testIssue1040RawInputActionMask();
+        testIssue1037CameraRoll();
         System.out.println("[Mc264PillarKFcTest] PASS (" + checks + " checks)");
     }
 }

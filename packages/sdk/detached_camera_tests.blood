@@ -13,10 +13,22 @@ priv fn fc_t_zero_alloc_codecs() -> bool {
         yaw: 180.0f32, pitch: 120.0f32,
         x_bob_o: 0.1f32, y_bob_o: 0.2f32, x_bob: 0.3f32, y_bob: 0.4f32,
     }
-    let buf: [u8; 76] = [0u8; 76]
+    // Default-omitted roll compiles unchanged and defaults to 0.0.
+    if spec.roll != 0.0f32 { return false }
+    let short_buf: [u8; 76] = [0u8; 76]
+    if encode_detached_camera_spec(mut short_buf, spec) { return false }
+    let buf: [u8; 80] = [0u8; 80]
+    spec.roll = 20.0f32
     if !encode_detached_camera_spec(mut buf, spec) { return false }
     let .Some(dec) = decode_detached_camera_spec(buf) else { return false }
-    if dec.pitch != 90.0f32 || dec.x != 1.5f64 || dec.flags != CAM_DETACH_FLAG_MASK { return false }
+    if dec.pitch != 90.0f32 || dec.x != 1.5f64 || dec.flags != CAM_DETACH_FLAG_MASK || dec.roll != 20.0f32 {
+        return false
+    }
+    // Prior 76-byte ABI v4 payload decodes with roll = 0.0.
+    let .Some(dec_v1) = decode_detached_camera_spec(buf[0u64..76u64]) else { return false }
+    if dec_v1.pitch != 90.0f32 || dec_v1.x != 1.5f64 || dec_v1.flags != CAM_DETACH_FLAG_MASK || dec_v1.roll != 0.0f32 {
+        return false
+    }
 
     let cs: CameraState = camera_state_default_sim()
     cs.pad = 0x1234u16
@@ -70,6 +82,50 @@ test "pillar_k_fc_codecs_and_validation" {
     assert (far.flags & CAM_DETACH_LOCK_FIRST_PERSON) != 0u32
         && (far.flags & CAM_DETACH_DISABLE_SMART_CULL) != 0u32
         && (far.flags & CAM_DETACH_HIDE_IN_BLOCK_OVERLAY) != 0u32
+    // Roll validation, round-trip (including negative and > 360), and length checks.
+    assert DETACHED_CAMERA_SPEC_V1_WIRE_BYTES == 76u64
+    assert DETACHED_CAMERA_SPEC_WIRE_BYTES == 80u64
+    let rspec: DetachedCameraSpec = detached_camera_spec_from_pose(true, 1.0f64, 64.0f64, 2.0f64, 90.0f32, 0.0f32)
+    assert rspec.roll == 0.0f32
+    let rbuf: [u8; 84] = [0u8; 84]
+    for rv in [-35.5f32, -0.0f32, 0.0f32, 20.0f32, 90.0f32, 180.0f32, 380.25f32] {
+        rspec.roll = rv
+        assert detached_camera_spec_valid(rspec)
+        assert encode_detached_camera_spec(mut rbuf[0u64..80u64], rspec)
+        let .Some(rd) = decode_detached_camera_spec(rbuf[0u64..80u64]) else {
+            assert false
+            return
+        }
+        assert rd.roll == rv
+    }
+    for bad_r in [nanf, pinf, ninf] {
+        rspec.roll = bad_r
+        assert !detached_camera_spec_valid(rspec)
+        assert !encode_detached_camera_spec(mut rbuf[0u64..80u64], rspec)
+        wire.put_u32_le(mut rbuf, 76u64, bad_r.to_bits())
+        assert decode_detached_camera_spec(rbuf[0u64..80u64]) is .None
+    }
+    // Only 76-byte (v1) and 80-byte (current) slices are accepted.
+    rspec.roll = 15.0f32
+    assert encode_detached_camera_spec(mut rbuf[0u64..80u64], rspec)
+    for bad_len in [0u64, 75u64, 77u64, 79u64, 81u64, 84u64] {
+        assert decode_detached_camera_spec(rbuf[0u64..bad_len]) is .None
+    }
+    // Inactive spec with stale non-finite roll is valid and normalizes roll to 0.0.
+    let off_spec: DetachedCameraSpec = detached_camera_spec_empty()
+    off_spec.roll = nanf
+    assert detached_camera_spec_valid(off_spec)
+    assert encode_detached_camera_spec(mut rbuf[0u64..80u64], off_spec)
+    let .Some(off_dec) = decode_detached_camera_spec(rbuf[0u64..80u64]) else {
+        assert false
+        return
+    }
+    assert off_dec.flags == 0u32 && off_dec.roll == 0.0f32
+    let .Some(off_v1) = decode_detached_camera_spec(rbuf[0u64..76u64]) else {
+        assert false
+        return
+    }
+    assert off_v1.flags == 0u32 && off_v1.roll == 0.0f32
     // Inactive zero spec valid.
     assert detached_camera_spec_valid(detached_camera_spec_empty())
 
@@ -91,7 +147,16 @@ test "pillar_k_fc_sim_host_per_slot_composition_and_auto_reset" {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
     provide { SimHost(s) } {
         let sp1: DetachedCameraSpec = detached_camera_spec_from_pose(true, 10.0f64, 70.0f64, 20.0f64, 45.0f32, -15.0f32)
+        sp1.roll = 20.0f32
         assert Gpu.set_detached_camera(sp1)
+        // Non-finite roll is rejected without mutating the active SimHost override.
+        let sp_bad: DetachedCameraSpec = sp1
+        sp_bad.roll = std.f32.from_bits(0x7FC0_0000u32)
+        assert !Gpu.set_detached_camera(sp_bad)
+        sp_bad.roll = std.f32.from_bits(0x7F80_0000u32)
+        assert !Gpu.set_detached_camera(sp_bad)
+        sp_bad.roll = std.f32.from_bits(0xFF80_0000u32)
+        assert !Gpu.set_detached_camera(sp_bad)
         assert Gpu.set_lightmap_brightness(8.0f32)
         assert !Gpu.set_lightmap_brightness(17.0f32)
         assert InputWrite.set_player_input_capture(INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK)
@@ -107,16 +172,19 @@ test "pillar_k_fc_sim_host_per_slot_composition_and_auto_reset" {
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         assert st.camera_active && st.camera_pos.x == 30.0f64 && st.camera_pitch == -90.0f32
+        assert st.camera_roll == 0.0f32 && st.detached_camera.roll == 0.0f32
         assert st.lightmap_brightness == 16.0f32
         assert st.player_input_capture == (INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK | INPUT_CAP_LOOK | INPUT_CAP_BLOCK_INTERACT)
-        // Clear slot 2 -> falls back cleanly to slot 1!
+        // Clear slot 2 -> falls back cleanly to slot 1 (including roll)!
         sim_camera_clear_slot(mut st, 2u32)
         assert st.camera_active && st.camera_pos.x == 10.0f64 && st.camera_pitch == -15.0f32
+        assert st.camera_roll == 20.0f32 && st.detached_camera.roll == 20.0f32
         assert st.lightmap_brightness == 8.0f32
         assert st.player_input_capture == (INPUT_CAP_MOVEMENT | INPUT_CAP_KEEP_SNEAK)
         // Clear slot 1 -> everything back to neutral!
         sim_camera_clear_slot(mut st, 1u32)
         assert !st.camera_active && st.detached_camera.flags == 0u32
+        assert st.camera_roll == 0.0f32 && st.detached_camera.roll == 0.0f32
         assert st.lightmap_brightness == LIGHTMAP_BRIGHTNESS_INHERIT
         assert st.player_input_capture == 0u32
     })
@@ -161,6 +229,7 @@ priv fn fc_t_sim_frame_zero_alloc(
 ) -> bool needs { Gpu, InputWrite } {
     Gpu.set_camera(true, x, 64.0f64, 0.0f64, 90.0f32, -10.0f32)
     let sp: DetachedCameraSpec = detached_camera_spec_from_pose(true, x + 1.0f64, 65.0f64, 0.0f64, 90.0f32, 10.0f32)
+    sp.roll = -20.0f32
     if !Gpu.set_detached_camera(sp) { return false }
     if !Gpu.set_lightmap_brightness(brightness) { return false }
     InputWrite.set_player_input_capture(cap_flags)

@@ -14,7 +14,7 @@ pub const CAM_DETACH_DISABLE_SMART_CULL: u32 = 1u32 << 2u32
 pub const CAM_DETACH_SHOW_LOCAL_PLAYER: u32 = 1u32 << 3u32
 /// `DetachedCameraSpec.flags` bit 4: render a glowing outline around the local player in their team color while detached.
 pub const CAM_DETACH_OUTLINE_LOCAL_PLAYER: u32 = 1u32 << 4u32
-/// `DetachedCameraSpec.flags` bit 5: orient, bob, and light first-person hands from the detached camera pose. When unset, the first-person hand is hidden while detached.
+/// `DetachedCameraSpec.flags` bit 5: orient (including `roll`), bob, and light first-person hands from the detached camera pose. When unset, the first-person hand is hidden while detached.
 pub const CAM_DETACH_HAND_FOLLOW_CAMERA: u32 = 1u32 << 5u32
 /// `DetachedCameraSpec.flags` bit 6: suppress submersion fog (`Camera.getFogType() -> FogType.NONE`) while detached.
 pub const CAM_DETACH_HIDE_SUBMERSION_FOG: u32 = 1u32 << 6u32
@@ -30,8 +30,10 @@ pub const CAM_DETACH_FLAG_MASK: u32 = (1u32 << 10u32) - 1u32
 /// Largest absolute camera coordinate in blocks (`30,000,000`, the world border).
 pub const CAMERA_COORD_MAX: f64 = 30_000_000.0f64
 
-/// Exact little-endian wire byte size of `DetachedCameraSpec` (`76` bytes).
-pub const DETACHED_CAMERA_SPEC_WIRE_BYTES: u64 = 76u64
+/// Prior ABI v4 little-endian wire byte size of `DetachedCameraSpec` without trailing `roll` (`76` bytes).
+pub const DETACHED_CAMERA_SPEC_V1_WIRE_BYTES: u64 = 76u64
+/// Exact little-endian wire byte size of `DetachedCameraSpec` including trailing `roll` (`80` bytes).
+pub const DETACHED_CAMERA_SPEC_WIRE_BYTES: u64 = 80u64
 
 /// Sentinel `Gpu.set_lightmap_brightness` value meaning inherit/clear override (`-1.0`).
 pub const LIGHTMAP_BRIGHTNESS_INHERIT: f32 = -1.0f32
@@ -59,7 +61,8 @@ pub const INPUT_CAP_FLAG_MASK: u32 = (1u32 << 7u32) - 1u32
 ///
 /// The host linearly interpolates `(prev_x/y/z)` to `(x/y/z)` by `partialTick` inside
 /// `Camera.alignWithEntity` (keeping `mc.getCameraEntity() == mc.player`, zero fake player entity).
-/// Pitch is clamped to `[-90.0, 90.0]`.
+/// Pitch is clamped to `[-90.0, 90.0]`. `roll` is in degrees, positive to the right (clockwise
+/// looking forward, so the camera's up vector tilts right and the horizon tilts counter-clockwise).
 @derive(Copy, Eq)
 pub struct DetachedCameraSpec {
     /// Bitmask of `CAM_DETACH_*` flags (`0` clears the calling mod's override).
@@ -88,6 +91,8 @@ pub struct DetachedCameraSpec {
     pub x_bob: f32 = 0.0f32
     /// Current-tick first-person hand Y bob (used with `CAM_DETACH_HAND_FOLLOW_CAMERA`).
     pub y_bob: f32 = 0.0f32
+    /// Camera roll in degrees, positive to the right (clockwise looking forward; horizon tilts counter-clockwise).
+    pub roll: f32 = 0.0f32
 }
 
 /// Returns an inactive, zeroed `DetachedCameraSpec`.
@@ -99,6 +104,7 @@ pub fn detached_camera_spec_empty() -> DetachedCameraSpec {
         x: 0.0f64, y: 0.0f64, z: 0.0f64,
         yaw: 0.0f32, pitch: 0.0f32,
         x_bob_o: 0.0f32, y_bob_o: 0.0f32, x_bob: 0.0f32, y_bob: 0.0f32,
+        roll: 0.0f32,
     }
 }
 
@@ -115,6 +121,7 @@ pub fn detached_camera_spec_from_pose(active: bool, x: f64, y: f64, z: f64, yaw:
         x, y, z,
         yaw, pitch: if std.f32.is_finite(pitch) { clamp_camera_pitch(pitch) } else { pitch },
         x_bob_o: 0.0f32, y_bob_o: 0.0f32, x_bob: 0.0f32, y_bob: 0.0f32,
+        roll: 0.0f32,
     }
 }
 
@@ -146,6 +153,7 @@ pub fn detached_camera_spec_valid(spec: DetachedCameraSpec) -> bool {
         && std.f32.is_finite(spec.yaw) && std.f32.is_finite(spec.pitch)
         && std.f32.is_finite(spec.x_bob_o) && std.f32.is_finite(spec.y_bob_o)
         && std.f32.is_finite(spec.x_bob) && std.f32.is_finite(spec.y_bob)
+        && std.f32.is_finite(spec.roll)
 }
 
 /// Returns `true` when `brightness` is finite and either `< 0.0` (clear/inherit) or in `0.0..=16.0`.
@@ -154,7 +162,7 @@ pub fn lightmap_brightness_valid(brightness: f32) -> bool {
     std.f32.is_finite(brightness) && brightness <= LIGHTMAP_BRIGHTNESS_MAX
 }
 
-/// Encodes a 76-byte little-endian `DetachedCameraSpec` into `out[0..76]`.
+/// Encodes an 80-byte little-endian `DetachedCameraSpec` into `out[0..80]`.
 @budget(max_heap_allocs: 0)
 pub fn encode_detached_camera_spec(mut out: [u8], spec: DetachedCameraSpec) -> bool {
     if out.len() < DETACHED_CAMERA_SPEC_WIRE_BYTES || !detached_camera_spec_valid(spec) {
@@ -180,14 +188,21 @@ pub fn encode_detached_camera_spec(mut out: [u8], spec: DetachedCameraSpec) -> b
     wire.put_u32_le(mut out, 64u64, s.y_bob_o.to_bits())
     wire.put_u32_le(mut out, 68u64, s.x_bob.to_bits())
     wire.put_u32_le(mut out, 72u64, s.y_bob.to_bits())
+    wire.put_u32_le(mut out, 76u64, s.roll.to_bits())
     true
 }
 
-/// Decodes a 76-byte little-endian `DetachedCameraSpec` from `src`.
+/// Decodes an 80-byte little-endian `DetachedCameraSpec` from `src`. Also accepts the prior
+/// 76-byte ABI v4 payload (`DETACHED_CAMERA_SPEC_V1_WIRE_BYTES`) with `roll = 0.0`.
 @budget(max_heap_allocs: 0)
 pub fn decode_detached_camera_spec(src: [u8]) -> Option<DetachedCameraSpec> {
-    if src.len() != DETACHED_CAMERA_SPEC_WIRE_BYTES {
+    if src.len() != DETACHED_CAMERA_SPEC_WIRE_BYTES && src.len() != DETACHED_CAMERA_SPEC_V1_WIRE_BYTES {
         return .None
+    }
+    let roll: f32 = if src.len() == DETACHED_CAMERA_SPEC_WIRE_BYTES {
+        std.f32.from_bits(wire.get_u32_le(src, 76u64))
+    } else {
+        0.0f32
     }
     let s: DetachedCameraSpec = DetachedCameraSpec {
         flags: wire.get_u32_le(src, 0u64),
@@ -203,6 +218,7 @@ pub fn decode_detached_camera_spec(src: [u8]) -> Option<DetachedCameraSpec> {
         y_bob_o: std.f32.from_bits(wire.get_u32_le(src, 64u64)),
         x_bob: std.f32.from_bits(wire.get_u32_le(src, 68u64)),
         y_bob: std.f32.from_bits(wire.get_u32_le(src, 72u64)),
+        roll,
     }
     if !detached_camera_spec_valid(s) {
         return .None
@@ -371,6 +387,7 @@ priv fn sim_sync_detached_fields(mut st: SimState) {
     st.camera_pos = Vec3d { x: d.x, y: d.y, z: d.z }
     st.camera_yaw = d.yaw
     st.camera_pitch = d.pitch
+    st.camera_roll = d.roll
 }
 
 /// Adds a simulated captured mouse-look delta `(dyaw_deg, dpitch_deg)` for `Input.take_captured_look()`.

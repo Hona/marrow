@@ -97,10 +97,10 @@ public final class LodBridgeCodec {
     public static final int MRHI_RES_TERRAIN_SUBDIV = 33;
     /** Exact byte size of {@link #MRHI_RES_TERRAIN_SUBDIV}. */
     public static final int MRHI_RES_TERRAIN_SUBDIV_BYTES = 16;
-    /** {@code CMD_MRHI_RESOURCE} sub-op: latched composed detached camera override ({@code 80} bytes). */
+    /** {@code CMD_MRHI_RESOURCE} sub-op: latched composed detached camera override ({@code 84} bytes). */
     public static final int MRHI_RES_DETACHED_CAMERA = 34;
-    /** Exact byte size of {@link #MRHI_RES_DETACHED_CAMERA} ({@code 4 + 76}). */
-    public static final int MRHI_RES_DETACHED_CAMERA_BYTES = 80;
+    /** Exact byte size of {@link #MRHI_RES_DETACHED_CAMERA} ({@code 4 + 80}). */
+    public static final int MRHI_RES_DETACHED_CAMERA_BYTES = 84;
     /** {@code CMD_MRHI_RESOURCE} sub-op: composed {@code INPUT_CAP_*} mask and lightmap brightness ({@code 16} bytes). */
     public static final int MRHI_RES_CAMERA_EXT = 35;
     /** Exact byte size of {@link #MRHI_RES_CAMERA_EXT}. */
@@ -1019,13 +1019,14 @@ public final class LodBridgeCodec {
         return new CameraMatricesSnapshot(cx, cy, cz, view, proj, pt, flags);
     }
 
-    /** Decoded {@link #MRHI_RES_DETACHED_CAMERA} payload. */
+    /** Decoded {@link #MRHI_RES_DETACHED_CAMERA} payload ({@code roll} in degrees, positive to the right). */
     public record DetachedCameraSpec(
         int flags,
         double prevX, double prevY, double prevZ,
         double x, double y, double z,
         float yaw, float pitch,
-        float xBobO, float yBobO, float xBob, float yBob
+        float xBobO, float yBobO, float xBob, float yBob,
+        float roll
     ) {}
 
     /** Decoded {@link #MRHI_RES_CAMERA_EXT} payload. */
@@ -1035,13 +1036,25 @@ public final class LodBridgeCodec {
         return Double.isFinite(v) && Math.abs(v) <= CAMERA_COORD_MAX;
     }
 
-    /** Encodes an 80-byte {@link #MRHI_RES_DETACHED_CAMERA} packet, returning {@code 80} or {@code -1}. */
+    /** Encodes an 84-byte {@link #MRHI_RES_DETACHED_CAMERA} packet with {@code roll = 0.0f}, returning {@code 84} or {@code -1}. */
     public static int encodeDetachedCamera(
         byte[] dst, int off, int flags,
         double prevX, double prevY, double prevZ,
         double x, double y, double z,
         float yaw, float pitch,
         float xBobO, float yBobO, float xBob, float yBob
+    ) {
+        return encodeDetachedCamera(dst, off, flags, prevX, prevY, prevZ, x, y, z, yaw, pitch, xBobO, yBobO, xBob, yBob, 0.0f);
+    }
+
+    /** Encodes an 84-byte {@link #MRHI_RES_DETACHED_CAMERA} packet with {@code roll} (degrees, positive to the right), returning {@code 84} or {@code -1}. */
+    public static int encodeDetachedCamera(
+        byte[] dst, int off, int flags,
+        double prevX, double prevY, double prevZ,
+        double x, double y, double z,
+        float yaw, float pitch,
+        float xBobO, float yBobO, float xBob, float yBob,
+        float roll
     ) {
         if (dst == null || off < 0 || off > dst.length - MRHI_RES_DETACHED_CAMERA_BYTES
             || (flags & ~CAM_DETACH_FLAG_MASK) != 0) {
@@ -1060,7 +1073,8 @@ public final class LodBridgeCodec {
             || !isValidCameraCoord(x) || !isValidCameraCoord(y) || !isValidCameraCoord(z)
             || !Float.isFinite(yaw) || !Float.isFinite(pitch)
             || !Float.isFinite(xBobO) || !Float.isFinite(yBobO)
-            || !Float.isFinite(xBob) || !Float.isFinite(yBob)) {
+            || !Float.isFinite(xBob) || !Float.isFinite(yBob)
+            || !Float.isFinite(roll)) {
             return -1;
         }
         float cp = Math.max(-90.0f, Math.min(90.0f, pitch));
@@ -1078,10 +1092,11 @@ public final class LodBridgeCodec {
         putIntLE(dst, off + 68, Float.floatToRawIntBits(yBobO));
         putIntLE(dst, off + 72, Float.floatToRawIntBits(xBob));
         putIntLE(dst, off + 76, Float.floatToRawIntBits(yBob));
+        putIntLE(dst, off + 80, Float.floatToRawIntBits(roll));
         return MRHI_RES_DETACHED_CAMERA_BYTES;
     }
 
-    /** Decodes an 80-byte {@link #MRHI_RES_DETACHED_CAMERA} packet, or {@code null} if invalid. */
+    /** Decodes an 84-byte {@link #MRHI_RES_DETACHED_CAMERA} packet, or {@code null} if invalid. */
     public static DetachedCameraSpec decodeDetachedCamera(byte[] src, int off, int len) {
         if (src == null || off < 0 || len != MRHI_RES_DETACHED_CAMERA_BYTES || off > src.length - len
             || getIntLE(src, off) != MRHI_RES_DETACHED_CAMERA) {
@@ -1092,7 +1107,7 @@ public final class LodBridgeCodec {
             return null;
         }
         if ((flags & CAM_DETACH_ACTIVE) == 0) {
-            return flags == 0 ? new DetachedCameraSpec(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) : null;
+            return flags == 0 ? new DetachedCameraSpec(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) : null;
         }
         double px = Double.longBitsToDouble(getLongLE(src, off + 8));
         double py = Double.longBitsToDouble(getLongLE(src, off + 16));
@@ -1106,14 +1121,16 @@ public final class LodBridgeCodec {
         float ybo = Float.intBitsToFloat(getIntLE(src, off + 68));
         float xb = Float.intBitsToFloat(getIntLE(src, off + 72));
         float yb = Float.intBitsToFloat(getIntLE(src, off + 76));
+        float roll = Float.intBitsToFloat(getIntLE(src, off + 80));
         if (!isValidCameraCoord(px) || !isValidCameraCoord(py) || !isValidCameraCoord(pz)
             || !isValidCameraCoord(x) || !isValidCameraCoord(y) || !isValidCameraCoord(z)
             || !Float.isFinite(yaw) || !Float.isFinite(pitch)
             || !Float.isFinite(xbo) || !Float.isFinite(ybo)
-            || !Float.isFinite(xb) || !Float.isFinite(yb)) {
+            || !Float.isFinite(xb) || !Float.isFinite(yb)
+            || !Float.isFinite(roll)) {
             return null;
         }
-        return new DetachedCameraSpec(flags, px, py, pz, x, y, z, yaw, Math.max(-90.0f, Math.min(90.0f, pitch)), xbo, ybo, xb, yb);
+        return new DetachedCameraSpec(flags, px, py, pz, x, y, z, yaw, Math.max(-90.0f, Math.min(90.0f, pitch)), xbo, ybo, xb, yb, roll);
     }
 
     /** Encodes a 16-byte {@link #MRHI_RES_CAMERA_EXT} packet, returning {@code 16} or {@code -1}. */

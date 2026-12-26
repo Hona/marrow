@@ -44,6 +44,8 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 /**
  * Client-only Minecraft {@code 26.4.1} controller for detached camera overrides
@@ -56,11 +58,18 @@ import net.minecraft.world.phys.Vec3;
  * Never reference this class from dedicated-server execution paths.
  */
 public final class Mc264DetachedCamera {
+    /** Matches {@code Camera.DIRTY_VIEW_ROT | Camera.DIRTY_VIEW_ROT_PROJ} set by {@code Camera.setRotation}. */
+    private static final int CAM_DIRTY_VIEW_ROT_ALL = 3;
+
     private static final MethodHandle MH_CAM_SET_POS;
     private static final MethodHandle MH_CAM_SET_ROT;
     private static final VarHandle VH_CAM_DETACHED;
     private static final VarHandle VH_CAM_EYE_HEIGHT;
     private static final VarHandle VH_CAM_EYE_HEIGHT_OLD;
+    private static final VarHandle VH_CAM_FORWARDS;
+    private static final VarHandle VH_CAM_UP;
+    private static final VarHandle VH_CAM_LEFT;
+    private static final VarHandle VH_CAM_MATRIX_DIRTY;
 
     static {
         MethodHandle setPos = null;
@@ -68,6 +77,10 @@ public final class Mc264DetachedCamera {
         VarHandle det = null;
         VarHandle eh = null;
         VarHandle ehOld = null;
+        VarHandle fwd = null;
+        VarHandle up = null;
+        VarHandle left = null;
+        VarHandle dirty = null;
         try {
             MethodHandles.Lookup lk = MethodHandles.privateLookupIn(Camera.class, MethodHandles.lookup());
             setPos = lk.findVirtual(Camera.class, "setPosition",
@@ -77,6 +90,10 @@ public final class Mc264DetachedCamera {
             det = lk.findVarHandle(Camera.class, "detached", boolean.class);
             eh = lk.findVarHandle(Camera.class, "eyeHeight", float.class);
             ehOld = lk.findVarHandle(Camera.class, "eyeHeightOld", float.class);
+            fwd = lk.findVarHandle(Camera.class, "forwards", Vector3f.class);
+            up = lk.findVarHandle(Camera.class, "up", Vector3f.class);
+            left = lk.findVarHandle(Camera.class, "left", Vector3f.class);
+            dirty = lk.findVarHandle(Camera.class, "matrixPropertiesDirty", int.class);
         } catch (ReflectiveOperationException | LinkageError ignored) {
             // Left null; onCameraAlignWithEntity fails closed to vanilla.
         }
@@ -85,6 +102,10 @@ public final class Mc264DetachedCamera {
         VH_CAM_DETACHED = det;
         VH_CAM_EYE_HEIGHT = eh;
         VH_CAM_EYE_HEIGHT_OLD = ehOld;
+        VH_CAM_FORWARDS = fwd;
+        VH_CAM_UP = up;
+        VH_CAM_LEFT = left;
+        VH_CAM_MATRIX_DIRTY = dirty;
     }
 
     // Fast-path flags (render/client thread written, volatile for safe visibility).
@@ -95,7 +116,7 @@ public final class Mc264DetachedCamera {
     // Detached camera pose (render thread only).
     private static double prevX, prevY, prevZ;
     private static double curX, curY, curZ;
-    private static float liveYaw, livePitch;
+    private static float liveYaw, livePitch, liveRoll;
     private static float xBobO, yBobO, xBob, yBob;
     private static double lastInterpX, lastInterpY, lastInterpZ;
     private static boolean snapEyeHeightPending;
@@ -160,6 +181,16 @@ public final class Mc264DetachedCamera {
         return livePitch;
     }
 
+    /** Returns the live detached camera roll in degrees (positive to the right). */
+    static float liveRoll() {
+        return liveRoll;
+    }
+
+    /** Returns {@code true} when all {@link Camera} basis and dirty-flag handles resolved. */
+    static boolean hasCameraRollHandles() {
+        return VH_CAM_FORWARDS != null && VH_CAM_UP != null && VH_CAM_LEFT != null && VH_CAM_MATRIX_DIRTY != null;
+    }
+
     /** Applies a decoded {@link LodBridgeCodec#MRHI_RES_DETACHED_CAMERA} packet on the client thread. */
     static void applyDetachedSpec(DetachedCameraSpec spec, Minecraft mc) {
         if (spec == null) {
@@ -170,6 +201,7 @@ public final class Mc264DetachedCamera {
         boolean nowActive = (flags & LodBridgeCodec.CAM_DETACH_ACTIVE) != 0;
         if (!nowActive) {
             detachFlags = 0;
+            liveRoll = 0.0f;
             if (wasActive) {
                 snapEyeHeightPending = true;
                 restoreCameraType(mc);
@@ -178,6 +210,9 @@ public final class Mc264DetachedCamera {
                     snapEyeHeight(mc.gameRenderer.mainCamera());
                 }
             }
+            return;
+        }
+        if (!Float.isFinite(spec.roll())) {
             return;
         }
         boolean snap = !wasActive || (flags & LodBridgeCodec.CAM_DETACH_SNAP_ROTATION) != 0;
@@ -199,6 +234,7 @@ public final class Mc264DetachedCamera {
             liveYaw = spec.yaw() + pendingLookYaw;
             livePitch = Math.clamp(spec.pitch() + pendingLookPitch, -90.0f, 90.0f);
         }
+        liveRoll = spec.roll();
         xBobO = spec.xBobO();
         yBobO = spec.yBobO();
         xBob = spec.xBob();
@@ -232,6 +268,7 @@ public final class Mc264DetachedCamera {
     public static void reset(Minecraft mc) {
         boolean wasActive = isActive();
         detachFlags = 0;
+        liveRoll = 0.0f;
         inputCapFlags = 0;
         lightmapBrightness = LodBridgeCodec.LIGHTMAP_BRIGHTNESS_INHERIT;
         pendingLookYaw = 0.0f;
@@ -437,11 +474,66 @@ public final class Mc264DetachedCamera {
         try {
             VH_CAM_DETACHED.set(cam, showPlayer);
             MH_CAM_SET_ROT.invokeExact(cam, liveYaw, livePitch);
+            applyCameraRoll(cam, liveRoll);
             MH_CAM_SET_POS.invokeExact(cam, ix, iy, iz);
             return true;
         } catch (Throwable ex) {
             return false;
         }
+    }
+
+    /**
+     * Applies a finite roll (degrees, positive to the right / clockwise looking forward) to
+     * {@code cam} right after {@code Camera.setRotation}, before {@code Camera.prepareCullFrustum}
+     * and {@code Camera.extractRenderState}. This keeps the cull frustum, 3D audio listener basis,
+     * {@code CameraRenderState.orientation}, {@code viewRotationMatrix}, {@code Gpu.camera_matrices},
+     * and {@link RenderpearlWorldBridge} aligned while letting {@code CameraOffset} compose on top once.
+     */
+    private static void applyCameraRoll(Camera cam, float rollDeg) {
+        if (!hasCameraRollHandles()) {
+            return;
+        }
+        if (applyRollToBasis(
+            cam.rotation(),
+            (Vector3f) VH_CAM_FORWARDS.get(cam),
+            (Vector3f) VH_CAM_UP.get(cam),
+            (Vector3f) VH_CAM_LEFT.get(cam),
+            rollDeg
+        )) {
+            int dirty = (int) VH_CAM_MATRIX_DIRTY.get(cam);
+            VH_CAM_MATRIX_DIRTY.set(cam, dirty | CAM_DIRTY_VIEW_ROT_ALL);
+        }
+    }
+
+    /**
+     * Rotates a camera's yaw/pitch {@code rotation} and basis vectors by {@code rollDeg} (degrees,
+     * positive to the right / clockwise looking forward) without allocating. Returns {@code true}
+     * when a non-zero finite roll was applied.
+     */
+    static boolean applyRollToBasis(
+        Quaternionf rotation, Vector3f forwards, Vector3f up, Vector3f left, float rollDeg
+    ) {
+        if (rotation == null || !Float.isFinite(rollDeg) || rollDeg == 0.0f) {
+            return false;
+        }
+        double wrappedDeg = ((double) rollDeg) % 360.0;
+        if (wrappedDeg == 0.0) {
+            return false;
+        }
+        // Camera looks along local -Z with +Y up and -X left (+X right). Rotating by -roll around
+        // +Z tilts camera up toward +X (right), matching Camera.setRotation's negated yaw/pitch and
+        // GameRenderer.bobHurt's positive Axis.ZP death tilt (viewRotationMatrix = conjugate(rotation)).
+        rotation.rotateZ((float) Math.toRadians(-wrappedDeg));
+        if (forwards != null) {
+            forwards.set(0.0f, 0.0f, -1.0f).rotate(rotation);
+        }
+        if (up != null) {
+            up.set(0.0f, 1.0f, 0.0f).rotate(rotation);
+        }
+        if (left != null) {
+            left.set(-1.0f, 0.0f, 0.0f).rotate(rotation);
+        }
+        return true;
     }
 
     /** Returns {@code true} while the camera is detached and the hand does not follow it. */
@@ -552,7 +644,14 @@ public final class Mc264DetachedCamera {
         return mc != null && mc.player != null && state.id == mc.player.getId();
     }
 
-    /** {@code TAIL} on {@code FirstPersonHandsAndItems.extractRenderState}. */
+    /**
+     * {@code TAIL} on {@code FirstPersonHandsAndItems.extractRenderState}.
+     *
+     * <p>Roll needs no extra {@code PoseStack} rotation here: {@code GameRenderer.renderItemInHand}
+     * multiplies {@code PoseStack} by {@code viewRotationMatrix.invert()} and {@code ModelViewStack}
+     * by {@code viewRotationMatrix}, so the hand already rolls with the camera in world space
+     * (including rolled world-space lighting) while staying anchored to the camera frame on screen.
+     */
     public static void onFirstPersonHandsExtract(float partialTick, FirstPersonHandsAndItemsRenderState state) {
         int fl = detachFlags;
         if ((fl & LodBridgeCodec.CAM_DETACH_ACTIVE) == 0

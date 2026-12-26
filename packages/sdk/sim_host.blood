@@ -1903,6 +1903,8 @@ pub struct SimState {
     pub camera_yaw: f32
     /// Last detached camera pitch set via `Gpu.set_camera`.
     pub camera_pitch: f32
+    /// Last detached camera roll in degrees set via `Gpu.set_detached_camera` (`0.0` for `Gpu.set_camera`).
+    pub camera_roll: f32
     /// Monotonic counter for `Gpu.tex_create` handles (starts at `1`).
     pub next_tex_id: u32
     /// Allocated 2D GPU textures.
@@ -2786,6 +2788,7 @@ pub fn SimState.new() -> SimState {
         camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         camera_yaw: 0.0f32
         camera_pitch: 0.0f32
+        camera_roll: 0.0f32
         next_tex_id: 1u32
         textures: Vec.new<SimTexture>()
         mesh_hashes: Vec.new<u64>()

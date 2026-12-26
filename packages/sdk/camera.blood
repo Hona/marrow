@@ -493,13 +493,13 @@ pub const CAM_MAT_FLAG_MASK: u32 = CAM_MAT_VALID | CAM_MAT_HAS_BOB | CAM_MAT_HAS
 /// Exact per-frame camera world position and column-major view/projection matrices (`160` bytes).
 ///
 /// Refreshed on `Camera.extractRenderState` and immediately before `HOOK_HUD_PHASE`, so 3D-to-2D
-/// HUD projection matches vanilla rendering with zero 1-frame lag, including `CameraOffset` roll,
-/// `bobHurt`, `bobView`, portal/nausea warp, and active `Gpu.set_fov` zoom.
+/// HUD projection matches vanilla rendering with zero 1-frame lag, including `DetachedCameraSpec.roll`,
+/// `CameraOffset` roll, `bobHurt`, `bobView`, portal/nausea warp, and active `Gpu.set_fov` zoom.
 @derive(Copy)
 pub struct CameraMatrices {
     /// Camera world-space position in blocks (including active `CameraOffset`).
     pub cam_pos: Vec3d
-    /// Column-major 4x4 `viewRotationMatrix` (camera-relative, including `CameraOffset` rotation/roll).
+    /// Column-major 4x4 `viewRotationMatrix` (camera-relative, including `DetachedCameraSpec.roll` and `CameraOffset` rotation/roll).
     pub view: [f32; 16]
     /// Column-major 4x4 `projectionMatrix` (including `bobHurt`, `bobView`, portal/nausea warp, and `Gpu.set_fov`).
     pub proj: [f32; 16]
