@@ -1271,9 +1271,9 @@ priv fn fuse_preflight_target_recipes(mods_dir: str, mc_code: u32) -> Result<(),
 // Largest-input tracking & timing formatting (#165)
 // ---------------------------------------------------------------------------
 
-/// Buckets a VFS path into a concise folder label (`assets/<ns>/<cat>`, `data/<ns>/<cat>`, or `marrow_packs/<mod>/<pack>`).
+/// Buckets a VFS path into a concise folder label (`assets/<ns>/<cat>`, `data/<ns>/<cat>`, `marrow_packs/<mod>/<pack>`, or `marrow_datapacks/<mod>/<pack>`).
 priv fn fuse_vfs_folder_bucket(ns_path: str) -> Option<str> {
-    let norm: str = if ns_path.starts_with("assets/") || ns_path.starts_with("data/") || ns_path.starts_with("marrow_packs/") {
+    let norm: str = if ns_path.starts_with("assets/") || ns_path.starts_with("data/") || ns_path.starts_with("marrow_packs/") || ns_path.starts_with("marrow_datapacks/") {
         ns_path.clone()
     } else {
         let colon: u64 = try { ns_path.find(":")? } catch { NotFound { .. } => return .None }

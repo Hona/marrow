@@ -510,7 +510,7 @@ function parseBool(cur: Cursor, key: string, fieldLine: number): boolean {
   return word === "true";
 }
 
-// Mirrors packages/core/manifest/parser.blood, client_cfg.blood, commands.blood, and keybinds.blood.
+// Mirrors packages/core/manifest/parser.blood, archive.blood, client_cfg.blood, commands.blood, and keybinds.blood.
 const VALID_MANIFEST_BADGES = new Set(["library", "deprecated", "modpack"]);
 const MCFG_MAX_KEYS_PER_MOD = 1024;
 const MCFG_MAX_KEY_BYTES = 1024;
@@ -634,6 +634,64 @@ function parseClientConfig(cur: Cursor, fieldLine: number): string[] {
       throw new ParseError(`duplicate client_config key '${k}' at line ${fieldLine}`, fieldLine);
     }
     seen.add(k);
+  }
+  return raw;
+}
+
+const MAX_BUILTIN_PACK_ID_BYTES = 128;
+const MAX_DATA_PACKS_PER_MOD = 32;
+const MAX_DATA_PACK_NAME_BYTES = 64;
+const DATA_PACK_RESERVED_MOD_IDS = new Set(["file", "marrow", "minecraft"]);
+
+function isSafeBuiltinPackId(id: string): boolean {
+  const n = id.length;
+  if (n === 0 || n > MAX_BUILTIN_PACK_ID_BYTES) return false;
+  if (id.charCodeAt(0) === 0x2e || id.charCodeAt(n - 1) === 0x2e) return false;
+  for (let i = 0; i < n; i++) {
+    const c = id.charCodeAt(i);
+    const ok =
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x5f ||
+      c === 0x2d ||
+      c === 0x2e;
+    if (!ok) return false;
+    if (i > 0 && c === 0x2e && id.charCodeAt(i - 1) === 0x2e) return false;
+  }
+  return true;
+}
+
+function isValidDataPackName(name: string): boolean {
+  if (name.length > MAX_DATA_PACK_NAME_BYTES || !isSafeBuiltinPackId(name)) return false;
+  const dot = name.indexOf(".");
+  const stem = dot >= 0 ? name.slice(0, dot) : name;
+  return !MCFG_WINDOWS_RESERVED.has(stem);
+}
+
+function isValidDataPackModId(modId: string): boolean {
+  return isSafeBuiltinPackId(modId) && !DATA_PACK_RESERVED_MOD_IDS.has(modId);
+}
+
+function parseDataPacks(cur: Cursor, fieldLine: number): string[] {
+  const raw = parseStrList(cur);
+  if (raw.length > MAX_DATA_PACKS_PER_MOD) {
+    throw new ParseError(
+      `data_packs exceeds maximum of ${MAX_DATA_PACKS_PER_MOD} entries at line ${fieldLine}`,
+      fieldLine
+    );
+  }
+  const seen = new Set<string>();
+  for (const name of raw) {
+    if (!isValidDataPackName(name)) {
+      throw new ParseError(
+        `invalid data_packs entry '${name}' at line ${fieldLine} (expected lowercase [a-z0-9_.-]+, 1..=${MAX_DATA_PACK_NAME_BYTES} bytes, no leading/trailing '.', '..', or Windows reserved name)`,
+        fieldLine
+      );
+    }
+    if (seen.has(name)) {
+      throw new ParseError(`duplicate data_packs entry '${name}' at line ${fieldLine}`, fieldLine);
+    }
+    seen.add(name);
   }
   return raw;
 }
@@ -1511,6 +1569,7 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
     let clientConfig: string[] = [];
     let rawCommands: ParsedCommandSpec[] = [];
     let keybindCount = 0;
+    let dataPacks: string[] = [];
 
     const seen = new Set<string>();
     let idLine = startLine;
@@ -1520,6 +1579,7 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
     let configScreenLine = startLine;
     let clientConfigLine = startLine;
     let keybindsLine = startLine;
+    let dataPacksLine = startLine;
 
     while (true) {
       cur.skipTrivia();
@@ -1689,6 +1749,10 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           keybindCount = parseKeybindsList(cur);
           keybindsLine = fieldLine;
           break;
+        case "data_packs":
+          dataPacks = parseDataPacks(cur, fieldLine);
+          dataPacksLine = fieldLine;
+          break;
         default:
           throw new ParseError(`unknown ${head} field '${key}' at line ${fieldLine}`, fieldLine);
       }
@@ -1774,6 +1838,20 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
         `keybinds cannot be declared on side: .Server at line ${keybindsLine}`,
         keybindsLine
       );
+    }
+    if (dataPacks.length > 0) {
+      if (side === "client") {
+        throw new ParseError(
+          `data_packs cannot be declared on side: .Client at line ${dataPacksLine}`,
+          dataPacksLine
+        );
+      }
+      if (!isValidDataPackModId(id)) {
+        throw new ParseError(
+          `data_packs requires a lowercase mod id ([a-z0-9_.-]+, 1..=${MAX_BUILTIN_PACK_ID_BYTES} bytes, no leading/trailing '.' or '..', not 'file', 'marrow', or 'minecraft') at line ${dataPacksLine}`,
+          dataPacksLine
+        );
+      }
     }
     for (const cmd of rawCommands) {
       const cside: RegistryModSide = cmd.explicitSide

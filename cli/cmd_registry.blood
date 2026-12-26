@@ -3164,6 +3164,9 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
     if !asset_scan.file_issues.is_empty() || !asset_scan.limit_issues.is_empty() {
         return .Err(format_pack_asset_scan_error(asset_scan))
     }
+    if validate_declared_data_packs_in_dir(mod_dir, man.data_packs.view_of(), true) is .Err { error } {
+        return .Err(move error)
+    }
 
     let all: Vec<str> = Vec.new<str>()
     collect_files_rec(mod_dir, "", mut all)
@@ -3186,14 +3189,31 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
                 return .Err("refusing asset '${rel}': ${reason}")
             }
             if rel.starts_with("resourcepacks/") {
+                let is_dp: bool = match validate_mod_resourcepack_entry(rel, man.data_packs.view_of()) {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err("refusing asset '${rel}': ${error}"),
+                }
                 let inner: str = rel[14u64..rel.len()].clone()
                 if is_builtin_pack_root_mcmeta(inner) {
                     let meta_full: str = pjoin(mod_dir, rel)
                     let .Some(meta_bytes) = fs_read_bytes(meta_full) else {
                         return .Err("could not read '${meta_full}'")
                     }
-                    if validate_builtin_pack_mcmeta(rel, meta_bytes.view_of()) is .Err { error } {
+                    let meta_res: Result<(), str> = if is_dp {
+                        validate_builtin_datapack_mcmeta(rel, meta_bytes.view_of())
+                    } else {
+                        validate_builtin_pack_mcmeta(rel, meta_bytes.view_of())
+                    }
+                    if meta_res is .Err { error } {
                         return .Err(move error)
+                    }
+                } else if is_dp && prim.has_ext_ci(rel, ".mcfunction") {
+                    let fn_full: str = pjoin(mod_dir, rel)
+                    let .Some(fn_bytes) = fs_read_bytes(fn_full) else {
+                        return .Err("could not read '${fn_full}'")
+                    }
+                    if !std.bytes.is_valid_utf8(fn_bytes.view_of()) {
+                        return .Err("refusing asset '${rel}': .mcfunction is not valid UTF-8")
                     }
                 }
             }

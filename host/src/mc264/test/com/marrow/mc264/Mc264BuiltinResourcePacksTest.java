@@ -23,6 +23,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.packs.AbstractPackMetadataResources;
 import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackMetadataResources;
@@ -33,9 +34,13 @@ import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.repository.RepositorySource;
+import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.IoSupplier;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.world.level.DataPackConfig;
+import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.validation.DirectoryValidator;
 
 /**
  * Unit tests for built-in mod resource packs ({@code marrow_packs/<mod_id>/<pack_id>/...}):
@@ -80,6 +85,7 @@ public final class Mc264BuiltinResourcePacksTest {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
             testPackRepositoryOrderingAndResourceManager();
+            testOptionalDataPacksServerRepository();
             System.out.println("[Mc264BuiltinResourcePacksTest] PASS (" + checks + " checks, including bootstrap)");
         } else {
             System.out.println("[Mc264BuiltinResourcePacksTest] PASS (" + checks + " pure checks; bootstrap skipped on compile-only CP)");
@@ -265,6 +271,127 @@ public final class Mc264BuiltinResourcePacksTest {
             }
         } finally {
             deleteTree(tmp);
+        }
+    }
+
+    private static void testOptionalDataPacksServerRepository() throws Exception {
+        String baseRec = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:book\"],\"result\":{\"id\":\"minecraft:paper\"}}";
+        String hardRec = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:diamond\"],\"result\":{\"id\":\"minecraft:paper\"}}";
+        String hardOnly = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:emerald\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+        String alphaRec = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:gold_ingot\"],\"result\":{\"id\":\"minecraft:stick\"}}";
+        List<Map.Entry<String, byte[]>> entries = new ArrayList<>();
+        entries.add(e("data/xpstorage/recipe/book.json", baseRec));
+        entries.add(e("marrow_datapacks/xpstorage/hard/pack.mcmeta",
+            "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Hard recipes\"},"
+                + "\"marrow\":{\"title\":\"XP Storage: Hard\"}}"));
+        entries.add(e("marrow_datapacks/xpstorage/hard/pack.png", "DP_ICON"));
+        entries.add(e("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json", hardRec));
+        entries.add(e("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/hard_only.json", hardOnly));
+        entries.add(e("marrow_datapacks/xpstorage/hard/data/xpstorage/neoforge/biome_modifier/bad.json", "{}"));
+        entries.add(e("marrow_datapacks/alpha/hard/pack.mcmeta",
+            "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Alpha hard\"}}"));
+        entries.add(e("marrow_datapacks/alpha/hard/data/alpha/recipe/wand.json", alphaRec));
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        mountEntries(vp, 0, entries);
+
+        // 1. CLIENT_RESOURCES never emits optional data packs; SERVER_DATA emits <mod>/<name>.
+        List<String> clientIds = new ArrayList<>();
+        MarrowPackResources.repositorySource(vp, PackType.CLIENT_RESOURCES).loadPacks(p -> clientIds.add(p.getId()));
+        check(clientIds.equals(List.of(MarrowPackResources.PACK_ID)),
+            "dp: CLIENT_RESOURCES excludes optional data packs: " + clientIds);
+
+        List<String> serverIds = new ArrayList<>();
+        MarrowPackResources.repositorySource(vp, PackType.SERVER_DATA).loadPacks(p -> serverIds.add(p.getId()));
+        check(serverIds.equals(List.of(MarrowPackResources.PACK_ID, "alpha/hard", "xpstorage/hard")),
+            "dp: SERVER_DATA emission order: " + serverIds);
+
+        // 2. wrapSources attaches SERVER_DATA repositorySource alongside ServerPacksSource (integrated + dedicated).
+        RepositorySource[] raw = new RepositorySource[] { new ServerPacksSource(new DirectoryValidator(p -> true)) };
+        RepositorySource[] wrapped = (RepositorySource[]) MarrowPackResources.wrapSources(raw, vp);
+        PackRepository repo = new PackRepository(wrapped);
+
+        // 3. MinecraftServer.configurePackRepository leaves optional data packs available and DISABLED by default.
+        WorldDataConfiguration cfg = MinecraftServer.configurePackRepository(
+            repo, WorldDataConfiguration.DEFAULT, true, false
+        );
+        check(repo.isAvailable("xpstorage/hard") && repo.isAvailable("alpha/hard"),
+            "dp: both optional packs listed as available");
+        check(repo.getSelectedIds().contains("vanilla") && repo.getSelectedIds().contains(MarrowPackResources.PACK_ID),
+            "dp: vanilla and marrow:virtual enabled by default: " + repo.getSelectedIds());
+        check(!repo.getSelectedIds().contains("xpstorage/hard") && !repo.getSelectedIds().contains("alpha/hard"),
+            "dp: optional packs NOT enabled by default: " + repo.getSelectedIds());
+        check(!cfg.dataPacks().getEnabled().contains("xpstorage/hard"),
+            "dp: WorldDataConfiguration does not auto-enable xpstorage/hard");
+
+        Pack xpPack = repo.getPack("xpstorage/hard");
+        check(xpPack != null, "dp: xpstorage/hard pack present");
+        check(!xpPack.isRequired() && !xpPack.isFixedPosition(), "dp: not required, not fixed");
+        check(xpPack.getDefaultPosition() == Pack.Position.TOP, "dp: default position TOP");
+        check(!xpPack.getPackSource().shouldAddAutomatically(), "dp: shouldAddAutomatically=false");
+        check(xpPack.getCompatibility().isCompatible(), "dp: 26.4.1 data_major 129 compatible");
+        check("XP Storage: Hard".equals(xpPack.getTitle().getString()), "dp: custom title");
+        check(xpPack.location().knownPackInfo().isEmpty(), "dp: no KnownPack so dynamic entries sync cleanly");
+        try (PackMetadataResources meta = xpPack.openMetadata()) {
+            IoSupplier<InputStream> icon = meta.getRootResource("pack.png");
+            check(icon != null, "dp: pack.png exposed");
+            try (InputStream in = icon.get()) {
+                check(Arrays.equals("DP_ICON".getBytes(StandardCharsets.UTF_8), in.readAllBytes()), "dp: pack.png bytes");
+            }
+            check(meta.getRootResource("pack.mcmeta") != null, "dp: pack.mcmeta exposed");
+        }
+        Pack alphaPack = repo.getPack("alpha/hard");
+        check(alphaPack != null && "alpha/hard".equals(alphaPack.getTitle().getString()), "dp: alpha/hard default title");
+
+        // 4. While disabled, MultiPackResourceManager serves only base marrow:virtual data.
+        Identifier bookId = Identifier.fromNamespaceAndPath("xpstorage", "recipe/book.json");
+        Identifier hardOnlyId = Identifier.fromNamespaceAndPath("xpstorage", "recipe/hard_only.json");
+        Identifier badNfId = Identifier.fromNamespaceAndPath("xpstorage", "neoforge/biome_modifier/bad.json");
+        Identifier wandId = Identifier.fromNamespaceAndPath("alpha", "recipe/wand.json");
+        try (MultiPackResourceManager rm = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected())) {
+            Optional<Resource> book = rm.getResource(bookId);
+            check(book.isPresent(), "dp: base book recipe present while disabled");
+            try (InputStream in = book.get().open()) {
+                check(baseRec.equals(new String(in.readAllBytes(), StandardCharsets.UTF_8)), "dp: base book served");
+            }
+            check(rm.getResource(hardOnlyId).isEmpty(), "dp: hard_only absent while disabled");
+            check(rm.getResource(wandId).isEmpty(), "dp: alpha wand absent while disabled");
+        }
+
+        // 5. Enabling xpstorage/hard (matching /datapack enable) places it at TOP above marrow:virtual
+        //    without enabling alpha/hard, and keeps disallowed SERVER_DATA entries hidden.
+        check(repo.addPack("xpstorage/hard"), "dp: addPack(xpstorage/hard) succeeds");
+        List<String> sel = new ArrayList<>(repo.getSelectedIds());
+        check(sel.indexOf(MarrowPackResources.PACK_ID) < sel.indexOf("xpstorage/hard"),
+            "dp: xpstorage/hard placed above marrow:virtual: " + sel);
+        check(!sel.contains("alpha/hard"), "dp: alpha/hard stays disabled");
+        try (MultiPackResourceManager rm = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected())) {
+            Optional<Resource> book = rm.getResource(bookId);
+            check(book.isPresent(), "dp: book recipe present while enabled");
+            try (InputStream in = book.get().open()) {
+                check(hardRec.equals(new String(in.readAllBytes(), StandardCharsets.UTF_8)), "dp: hard overrides base");
+            }
+            check(rm.getResource(hardOnlyId).isPresent(), "dp: hard_only present while enabled");
+            check(rm.getResource(badNfId).isEmpty(), "dp: neoforge entry still blocked when enabled");
+            check(rm.listResources("recipe", id -> id.equals(hardOnlyId)).containsKey(hardOnlyId),
+                "dp: listResources lists hard_only");
+            check(rm.getResource(wandId).isEmpty(), "dp: alpha wand still absent");
+        }
+
+        // 6. Persisted DataPackConfig with xpstorage/hard enabled stays enabled on reload; disabling reverts.
+        WorldDataConfiguration enabledCfg = new WorldDataConfiguration(
+            new DataPackConfig(List.of("vanilla", MarrowPackResources.PACK_ID, "xpstorage/hard"), List.of()),
+            cfg.enabledFeatures()
+        );
+        MinecraftServer.configurePackRepository(repo, enabledCfg, false, false);
+        check(repo.getSelectedIds().contains("xpstorage/hard") && !repo.getSelectedIds().contains("alpha/hard"),
+            "dp: persisted enabled selection survives configurePackRepository");
+
+        check(repo.removePack("xpstorage/hard"), "dp: removePack(xpstorage/hard) succeeds");
+        try (MultiPackResourceManager rm = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected())) {
+            try (InputStream in = rm.getResource(bookId).orElseThrow().open()) {
+                check(baseRec.equals(new String(in.readAllBytes(), StandardCharsets.UTF_8)), "dp: disabling reverts to base");
+            }
+            check(rm.getResource(hardOnlyId).isEmpty(), "dp: disabling hides hard_only");
         }
     }
 

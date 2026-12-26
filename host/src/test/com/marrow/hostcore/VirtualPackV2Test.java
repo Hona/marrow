@@ -93,6 +93,7 @@ public final class VirtualPackV2Test {
             testMc264ExtraDataLayerWorldgenFiltering();
             testMc264ExtraDataLayerAdvancementCascades();
             testBuiltinResourcePacks();
+            testBuiltinDataPacks();
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
             testIssue725MtagSlot10AndMalformedMcntSourceLabels();
             testIssue815BiomeAmbientParticles();
@@ -10236,6 +10237,189 @@ public final class VirtualPackV2Test {
         // clear() resets built-in packs.
         vp.clear();
         check(vp.getBuiltinPacks().isEmpty(), "bp: clear empties builtinPacks");
+    }
+
+    private static void testBuiltinDataPacks() {
+        // Name and owning mod ID validators mirror archive.blood.
+        check(VirtualPackV2.isValidDataPackName("hard"), "dp name: simple");
+        check(VirtualPackV2.isValidDataPackName("alt_recipes-2.0"), "dp name: dash/underscore/dot");
+        check(VirtualPackV2.isValidDataPackName("a".repeat(64)), "dp name: 64 ok");
+        check(!VirtualPackV2.isValidDataPackName("a".repeat(65)), "dp name: 65 rejected");
+        check(!VirtualPackV2.isValidDataPackName(""), "dp name: empty rejected");
+        check(!VirtualPackV2.isValidDataPackName("."), "dp name: dot rejected");
+        check(!VirtualPackV2.isValidDataPackName(".."), "dp name: dotdot rejected");
+        check(!VirtualPackV2.isValidDataPackName(".lead"), "dp name: leading dot rejected");
+        check(!VirtualPackV2.isValidDataPackName("trail."), "dp name: trailing dot rejected");
+        check(!VirtualPackV2.isValidDataPackName("a..b"), "dp name: double dot rejected");
+        check(!VirtualPackV2.isValidDataPackName("a/b"), "dp name: slash rejected");
+        check(!VirtualPackV2.isValidDataPackName("a\\b"), "dp name: backslash rejected");
+        check(!VirtualPackV2.isValidDataPackName("Hard"), "dp name: uppercase rejected");
+        check(!VirtualPackV2.isValidDataPackName("con"), "dp name: con rejected");
+        check(!VirtualPackV2.isValidDataPackName("nul.1"), "dp name: nul.1 rejected");
+        check(!VirtualPackV2.isValidDataPackName("com9"), "dp name: com9 rejected");
+        check(!VirtualPackV2.isValidDataPackName("lpt1"), "dp name: lpt1 rejected");
+        check(VirtualPackV2.isValidDataPackName("console"), "dp name: console ok");
+        check(VirtualPackV2.isValidDataPackName("com0"), "dp name: com0 ok");
+        check(VirtualPackV2.isValidDataPackModId("xpstorage"), "dp mod: simple");
+        check(!VirtualPackV2.isValidDataPackModId("file"), "dp mod: file reserved");
+        check(!VirtualPackV2.isValidDataPackModId("marrow"), "dp mod: marrow reserved");
+        check(!VirtualPackV2.isValidDataPackModId("minecraft"), "dp mod: minecraft reserved");
+        check(!VirtualPackV2.isValidDataPackModId("BadMod"), "dp mod: uppercase rejected");
+
+        String baseRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:book\"],\"result\":{\"id\":\"minecraft:paper\"}}";
+        String hardRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:diamond\"],\"result\":{\"id\":\"minecraft:paper\"}}";
+        String smeltNoTime = "{\"type\":\"minecraft:smelting\",\"ingredient\":\"minecraft:iron_ore\",\"result\":{\"id\":\"minecraft:iron_ingot\"},\"experience\":0.7}";
+        String baseAdv = "{\"criteria\":{\"ok\":{\"trigger\":\"minecraft:tick\"}}}";
+        String badAdv = "{\"criteria\":{\"u\":{\"trigger\":\"xpstorage:unregistered_trigger\"}}}";
+        String childOfBadAdv = "{\"parent\":\"xpstorage:bad_root\",\"criteria\":{\"ok\":{\"trigger\":\"minecraft:tick\"}}}";
+        String childOfBaseAdv = "{\"parent\":\"xpstorage:base_root\",\"criteria\":{\"ok\":{\"trigger\":\"minecraft:tick\"}}}";
+        String badCfgFeat = "{\"type\":\"xpstorage:custom_ore\",\"config\":{}}";
+        String badPlacedFeat = "{\"feature\":\"xpstorage:custom_ore\",\"placement\":[]}";
+        String badLoot = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stick\",\"functions\":[{\"function\":\"xpstorage:custom_fn\"}]}]}]}";
+        String badRecipe = "{\"type\":\"xpstorage:custom_machine\",\"result\":{\"id\":\"minecraft:stick\"}}";
+        String metaA = "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Hard recipes\"},\"marrow\":{\"title\":\"XP Storage: Hard\",\"activation\":\"optional\"}}";
+        String metaB = "{\"pack\":{\"min_format\":129,\"max_format\":129,\"description\":\"Other hard\"}}";
+
+        // Baseline digest without marrow_datapacks/.
+        VirtualPackV2 baseVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        VfsSection baseSec = buildVfs(
+            entry("data/xpstorage/recipe/book.json", baseRecipe),
+            entry("data/xpstorage/advancement/base_root.json", baseAdv)
+        );
+        baseVp.mountSlot(0, baseSec.vfs, baseSec.arena);
+        String baseDigest = baseVp.serverDataDigestHex();
+
+        VfsSection withDps = buildVfs(
+            entry("data/xpstorage/recipe/book.json", baseRecipe),
+            entry("data/xpstorage/advancement/base_root.json", baseAdv),
+            // Two distinct mods both shipping "hard" without colliding.
+            entry("marrow_datapacks/xpstorage/hard/pack.mcmeta", metaA),
+            entry("marrow_datapacks/xpstorage/hard/pack.png", "DPICON"),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/book.json", hardRecipe),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/smelt.json", smeltNoTime),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/hard_only.json", hardRecipe),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/tags/item/books.json", "{\"values\":[\"minecraft:diamond\"]}"),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/function/init.mcfunction", "say hi\n"),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/advancement/child_ok.json", childOfBaseAdv),
+            // SERVER_DATA restrictions must NOT be bypassable via optional data packs.
+            entry("marrow_datapacks/xpstorage/hard/data/neoforge/loot_modifiers/x.json", "{}"),
+            entry("marrow_datapacks/xpstorage/hard/data/forge/tags/item/x.json", "{\"values\":[]}"),
+            entry("marrow_datapacks/xpstorage/hard/data/c/data_maps/item/fuels.json", "{}"),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/neoforge/biome_modifier/ore.json", "{}"),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/worldgen/configured_feature/custom_ore.json", badCfgFeat),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/worldgen/placed_feature/custom_ore.json", badPlacedFeat),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/recipe/bad_custom.json", badRecipe),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/advancement/bad_root.json", badAdv),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/advancement/bad_child.json", childOfBadAdv),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/advancement/base_root.json", badAdv),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/loot_table/bad.json", badLoot),
+            entry("marrow_datapacks/xpstorage/hard/data/xpstorage/functions/legacy.mcfunction", "say no\n"),
+            entryRaw("marrow_datapacks/xpstorage/hard/data/xpstorage/function/bad_utf8.mcfunction".getBytes(StandardCharsets.UTF_8), new byte[] { (byte) 0xFF, (byte) 0xFE }),
+            // Disallowed layout entries inside marrow_datapacks/.
+            entry("marrow_datapacks/xpstorage/hard/assets/xpstorage/items/x.json", "{}"),
+            entry("marrow_datapacks/xpstorage/hard/stray.json", "{}"),
+            entry("marrow_datapacks/file/hard/pack.mcmeta", metaB),
+            entry("marrow_datapacks/marrow/virtual/pack.mcmeta", metaB),
+            entry("marrow_datapacks/minecraft/hard/pack.mcmeta", metaB),
+            entry("marrow_datapacks/Bad/hard/pack.mcmeta", metaB),
+            // Second mod with the same pack name "hard".
+            entry("marrow_datapacks/alpha/hard/pack.mcmeta", metaB),
+            entry("marrow_datapacks/alpha/hard/data/alpha/recipe/alt.json", baseRecipe),
+            // Malformed pack.mcmeta / missing pack.mcmeta / non-optional activation skipped.
+            entry("marrow_datapacks/bad/nometa/data/bad/recipe/x.json", baseRecipe),
+            entry("marrow_datapacks/bad/nopack/pack.mcmeta", "{}"),
+            entry("marrow_datapacks/bad/badjson/pack.mcmeta", "{nope"),
+            entry("marrow_datapacks/bad/auto/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"default_enabled\"}}"),
+            entry("marrow_datapacks/bad/always/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"activation\":\"always_enabled\"}}"),
+            entry("marrow_datapacks/bad/onlyns/pack.mcmeta", "{\"pack\":{},\"marrow\":{\"only_loaded_namespaces\":true}}")
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, withDps.vfs, withDps.arena);
+
+        // Complete isolation from marrow:virtual and client built-in resource packs.
+        check(vp.getBuiltinPacks().isEmpty(), "dp: does not appear in client builtinPacks");
+        check(vp.getNamespaces(true).equals(Set.of("xpstorage")), "dp: base serverNamespaces isolated");
+        check(Arrays.equals(baseRecipe.getBytes(StandardCharsets.UTF_8),
+            vp.getResource(true, "xpstorage", "recipe/book.json")), "dp: base recipe untouched");
+        check(!vp.resourceExists(true, "xpstorage", "recipe/hard_only.json"), "dp: hard_only not in base");
+        check(vp.resourceExists(true, "xpstorage", "advancement/base_root.json"),
+            "dp: bad override in optional pack does not poison base advancement");
+        check(vp.getRootResource("marrow_datapacks", "xpstorage", "hard", "pack.mcmeta") == null,
+            "dp: base getRootResource blocks marrow_datapacks");
+        check(baseDigest.equals(vp.serverDataDigestHex()), "dp: serverDataDigestHex unchanged");
+        check(vp.skippedInvalidEntryCount() >= 6, "dp: disallowed/reserved entries counted as skipped");
+
+        // Deterministic (modId, packId) ordering and <mod>/<name> IDs.
+        List<String> ids = new ArrayList<>();
+        for (VirtualPackV2.BuiltinDataPack dp : vp.getBuiltinDataPacks()) {
+            ids.add(dp.id());
+        }
+        check(ids.equals(List.of("alpha/hard", "xpstorage/hard")), "dp: sorted <mod>/<name> IDs: " + ids);
+
+        VirtualPackV2.BuiltinDataPack alpha = vp.getBuiltinDataPack("alpha/hard");
+        check(alpha != null && "alpha/hard".equals(alpha.title()) && !alpha.hasIcon(), "dp: alpha defaults");
+        check(vp.getBuiltinDataPackResource("alpha/hard", "alpha", "recipe/alt.json") != null, "dp: alpha recipe");
+        check(vp.getBuiltinDataPackResource("alpha/hard", "xpstorage", "recipe/book.json") == null, "dp: alpha isolated from xpstorage");
+
+        VirtualPackV2.BuiltinDataPack xp = vp.getBuiltinDataPack("xpstorage/hard");
+        check(xp != null && "XP Storage: Hard".equals(xp.title()) && xp.hasIcon(), "dp: xpstorage custom title and icon");
+        check(Arrays.equals(metaA.getBytes(StandardCharsets.UTF_8),
+            vp.getBuiltinDataPackRootResource("xpstorage/hard", "pack.mcmeta")), "dp: root pack.mcmeta");
+        check(Arrays.equals("DPICON".getBytes(StandardCharsets.UTF_8),
+            vp.getBuiltinDataPackRootResource("xpstorage/hard", "pack.png")), "dp: root pack.png");
+        check(vp.getBuiltinDataPackRootResource("xpstorage/hard", "stray.json") == null, "dp: root rejects stray");
+        check(vp.getBuiltinDataPackRootResource("xpstorage/hard", "data", "xpstorage", "recipe", "book.json") == null,
+            "dp: root rejects nested path");
+
+        // Valid entries kept (including 26.4 cookingtime rewrite and child of valid base advancement).
+        check(vp.getBuiltinDataPackNamespaces("xpstorage/hard").equals(Set.of("xpstorage")),
+            "dp: loader-only namespaces stripped: " + vp.getBuiltinDataPackNamespaces("xpstorage/hard"));
+        check(Arrays.equals(hardRecipe.getBytes(StandardCharsets.UTF_8),
+            vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "recipe/book.json")), "dp: hard recipe");
+        byte[] smeltOut = vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "recipe/smelt.json");
+        check(smeltOut != null && new String(smeltOut, StandardCharsets.UTF_8).contains("cookingtime"),
+            "dp: 26.4 smelting cookingtime rewritten");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "function/init.mcfunction") != null,
+            "dp: valid function kept");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "advancement/child_ok.json") != null,
+            "dp: child of valid base advancement kept");
+
+        // Every disallowed SERVER_DATA entry is rejected and recorded in unloadedServerDataReasons.
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "neoforge", "loot_modifiers/x.json") == null, "dp: neoforge blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "forge", "tags/item/x.json") == null, "dp: forge blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "c", "data_maps/item/fuels.json") == null, "dp: c/data_maps blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "neoforge/biome_modifier/ore.json") == null, "dp: <ns>/neoforge blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "worldgen/configured_feature/custom_ore.json") == null, "dp: custom worldgen blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "worldgen/placed_feature/custom_ore.json") == null, "dp: transitive placed_feature blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "recipe/bad_custom.json") == null, "dp: custom recipe blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "advancement/bad_root.json") == null, "dp: unregistered trigger blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "advancement/bad_child.json") == null, "dp: cascaded child advancement blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "advancement/base_root.json") == null, "dp: bad override advancement blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "loot_table/bad.json") == null, "dp: custom loot function blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "functions/legacy.mcfunction") == null, "dp: legacy functions/ blocked");
+        check(vp.getBuiltinDataPackResource("xpstorage/hard", "xpstorage", "function/bad_utf8.mcfunction") == null, "dp: invalid UTF-8 mcfunction blocked");
+        Map<String, String> unloaded = vp.unloadedServerData();
+        check(unloaded.containsKey("marrow_datapacks/xpstorage/hard/data/xpstorage/advancement/bad_root.json"),
+            "dp: unloaded reasons includes bad_root");
+        check(unloaded.containsKey("marrow_datapacks/xpstorage/hard/data/xpstorage/worldgen/placed_feature/custom_ore.json"),
+            "dp: unloaded reasons includes transitive placed_feature");
+
+        // Per-mod cap of 32 optional data packs enforced in VirtualPackV2 for crafted .clot images.
+        List<RawEntry> many = new ArrayList<>();
+        for (int i = 0; i < 35; i++) {
+            String nm = String.format("p%02d", i);
+            many.add(entry("marrow_datapacks/capmod/" + nm + "/pack.mcmeta", metaB));
+        }
+        VfsSection manySec = buildVfsList(many);
+        VirtualPackV2 capVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        capVp.mountSlot(0, manySec.vfs, manySec.arena);
+        check(capVp.getBuiltinDataPacks().size() == VirtualPackV2.MAX_DATA_PACKS_PER_MOD,
+            "dp: capped at 32 per mod, got " + capVp.getBuiltinDataPacks().size());
+
+        // clear() resets optional data packs.
+        vp.clear();
+        check(vp.getBuiltinDataPacks().isEmpty(), "dp: clear empties builtinDataPacks");
     }
 
     private static void testIssue725MtagSlot10AndMalformedMcntSourceLabels() throws Exception {

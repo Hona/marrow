@@ -156,6 +156,8 @@ pub struct ModManifest {
     pub include_c_tags: bool = false
     /// Optional declarative native keybinds compiled statically into `MCNT` `TBL_KEYBIND` (including under `--no-export-content`).
     pub keybinds: Vec<KeybindSpec> = []
+    /// Optional off-by-default data pack folder names under `resourcepacks/<name>/`, offered to the server pack repository as `<mod>/<name>`.
+    pub data_packs: Vec<str> = []
 }
 
 /// Errors produced while parsing or resolving Marrow mod manifests.
@@ -414,6 +416,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         client_config: clone_str_vec(m.client_config)
         include_c_tags: m.include_c_tags
         keybinds: clone_keybind_vec(m.keybinds)
+        data_packs: clone_str_vec(m.data_packs)
     }
 }
 
