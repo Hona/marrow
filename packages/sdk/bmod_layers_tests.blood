@@ -1038,6 +1038,37 @@ priv fn mock_dispatch(
             let _ = encode_copper_golem_is_waxed(mut out, lo == 1u32)
             mock_finish(lm, 2u64)
         },
+        0x07C1u32 => {
+            if in_bytes.len() != TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+            let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+            if x == 1i32 {
+                let n: u64 = encode_trial_spawner_cooldown_ticks_resp(.Some(35999i32), mut out)
+                if n == 0u64 { return abi_vtable.SVC_ERR_TOO_SMALL }
+                mock_finish(lm, n)
+            } else if x == 2i32 {
+                let n: u64 = encode_trial_spawner_cooldown_ticks_resp(.Some(2147483647i32), mut out)
+                mock_finish(lm, n)
+            } else if x == 4i32 {
+                out[0u64] = 9u8
+                mock_finish(lm, 1u64)
+            } else if x == 5i32 {
+                out[0u64] = 1u8
+                mock_finish(lm, 4u64)
+            } else if x == 6i32 {
+                abi_vtable.SVC_ERR_DENIED
+            } else if x == 7i32 {
+                out[0u64] = 1u8
+                wire.put_i32_le(mut out, 1u64, 0i32)
+                mock_finish(lm, 5u64)
+            } else if x == 8i32 {
+                out[0u64] = 1u8
+                wire.put_i32_le(mut out, 1u64, -12i32)
+                mock_finish(lm, 5u64)
+            } else {
+                let n: u64 = encode_trial_spawner_cooldown_ticks_resp(.None, mut out)
+                mock_finish(lm, n)
+            }
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -7499,6 +7530,48 @@ test "issue_1171_bmod_sign_wax_and_copper_golem_wire_and_gates" {
             assert WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 0i32) is .None
             assert WorldRead.copper_golem_weather_state(cg1) is .None
             assert WorldRead.copper_golem_is_waxed(cg1) is .None
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1170_bmod_trial_spawner_cooldown_ticks_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.trial_spawner_cooldown_ticks(-1i32, 1i32, -16i32, -7i32) == .Some(35999i32)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES
+            assert wire.get_i32_le(req.view_of(), 0u64) == -1i32
+            assert wire.get_i32_le(req.view_of(), 4u64) == 1i32
+            assert wire.get_i32_le(req.view_of(), 8u64) == -16i32
+            assert wire.get_i32_le(req.view_of(), 12u64) == -7i32
+
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 2i32, 64i32, 0i32) == .Some(2147483647i32)
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 3i32, 64i32, 0i32) is .None
+            // Malformed tag, truncated 4 B payload, denied, zero, and negative replies fail closed to .None.
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 4i32, 64i32, 0i32) is .None
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 5i32, 64i32, 0i32) is .None
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 6i32, 64i32, 0i32) is .None
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 7i32, 64i32, 0i32) is .None
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 8i32, 64i32, 0i32) is .None
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 1i32, 64i32, 0i32) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.trial_spawner_cooldown_ticks(0i32, 1i32, 64i32, 0i32) is .None
         }
         assert mock_call_count(s) == before_no
     }

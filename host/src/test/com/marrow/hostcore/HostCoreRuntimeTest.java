@@ -17104,7 +17104,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-768.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x8A009F490CAE75BEL, 0L, 5141, "0.3.14"),
             HostAbi.MC_26_4_1, true).ok(), "i1171: prior 768-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 153, "i1171: at least 153 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-771.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x88E4C3761C268E18L, 0L, 5141, "0.3.14"),
+            HostAbi.MC_26_4_1, true).ok(), "i1170: prior 771-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 154, "i1170: at least 154 compatible ABI v4 hashes");
         checkEq(45, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, "i1171: SYNC_OP_COPPER_GOLEM_WEATHER_STATE == 45");
         checkEq(46, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, "i1171: SYNC_OP_COPPER_GOLEM_IS_WAXED == 46");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE), "i1171: 45 in playerOps range");
@@ -17195,6 +17198,10 @@ public final class HostCoreRuntimeTest {
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_SIGN_IS_WAXED), "i1171: HC_SIGN_IS_WAXED in range");
         checkEq(16, HostCallCodec.SIGN_IS_WAXED_REQ_WIRE_BYTES, "i1171: SIGN_IS_WAXED_REQ_WIRE_BYTES == 16");
         checkEq(2, HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES, "i1171: SIGN_IS_WAXED_RESP_WIRE_BYTES == 2");
+        checkEq(181, HostCallCodec.HC_TRIAL_SPAWNER_COOLDOWN_TICKS, "i1170: HC_TRIAL_SPAWNER_COOLDOWN_TICKS == 181");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_TRIAL_SPAWNER_COOLDOWN_TICKS), "i1170: HC_TRIAL_SPAWNER_COOLDOWN_TICKS in range");
+        checkEq(16, HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES, "i1170: TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES == 16");
+        checkEq(5, HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES, "i1170: TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES == 5");
         checkEq(611, ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD, "i1061: SYNC_OP_LOCAL_PLAYER_DROP_HELD == 611");
         checkEq(1, ClientMediaCodec.DROP_HELD_REQ_BYTES, "i1061: DROP_HELD_REQ_BYTES == 1");
         check(ClientMediaCodec.isClientSyncOp(611) && !ClientMediaCodec.isCommonSyncOp(611), "i1061: client-only 611");

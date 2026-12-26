@@ -7252,6 +7252,17 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CAMPFIRE_INFO, req, mut resp) else { return .None }
         decode_campfire_info_resp(resp[0u64..n])
     }
+    fn trial_spawner_cooldown_ticks(dim: i32, x: i32, y: i32, z: i32) -> Option<i32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_TRIAL_SPAWNER_COOLDOWN_TICKS, req, mut resp) else { return .None }
+        decode_trial_spawner_cooldown_ticks_resp(resp[0u64..n])
+    }
     fn sign_is_waxed(dim: i32, x: i32, y: i32, z: i32) -> Option<bool> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let req: [u8; 16] = [0u8; 16]

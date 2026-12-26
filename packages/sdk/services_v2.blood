@@ -4321,6 +4321,13 @@ pub shareable service WorldRead {
     /// clamped to `>= 0`. Server-only; returns `.None` when unloaded, out of bounds, invalid dimension, not a
     /// campfire, on a client hook, in a remote session, off-thread, or while the server is stopping or stopped.
     fn campfire_info(dim: i32, x: i32, y: i32, z: i32) -> Option<CampfireInfo>
+    /// Returns the strictly positive remaining cooldown ticks (`1..=i32.MAX`, `cooldownEndsAt - level.getGameTime()`)
+    /// for a loaded `TrialSpawnerBlockEntity` at `(dim, x, y, z)` when its `TrialSpawner` is in `COOLDOWN` and
+    /// `canSpawnInLevel(level)` is `true`, without loading chunks, mutating state, exposing spawn configuration,
+    /// or serializing NBT. Server-only; returns `.None` for expired or unrepresentable intervals, other states or
+    /// block-entity types, unloaded chunks, out-of-bounds coordinates, unknown dimensions, client hooks, remote
+    /// sessions, off-thread calls, or stopping/stopped servers.
+    fn trial_spawner_cooldown_ticks(dim: i32, x: i32, y: i32, z: i32) -> Option<i32>
     /// Returns the synced wax flag (`SignBlockEntity.isWaxed()`) for a loaded standing, wall, or
     /// hanging sign (`HangingSignBlockEntity`) at `(dim, x, y, z)` on both server and client hooks
     /// without loading chunks, reading NBT or sign text, or mutating state. Returns `.Some(false)`

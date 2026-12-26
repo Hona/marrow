@@ -1373,6 +1373,7 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_CAMPFIRE_INFO
         || op == HC_BLOCK_DESTROY_INFO
         || op == HC_SIGN_IS_WAXED
+        || op == HC_TRIAL_SPAWNER_COOLDOWN_TICKS
         || op == HC_MATCH_CRAFTING
         || op == HC_REDSTONE_WIRE_PROBE_BOX
         || op == HC_REDSTONE_WIRE_PROBE_BATCH

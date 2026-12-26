@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.bridge.MarrowCampfireAccess;
+import com.marrow.bridge.MarrowTrialSpawnerStateDataAccess;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.HostCallCodec;
@@ -51,6 +52,10 @@ import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SkullBlockEntity;
+import net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity;
+import net.minecraft.world.level.block.entity.trialspawner.TrialSpawner;
+import net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerState;
+import net.minecraft.world.level.block.entity.trialspawner.TrialSpawnerStateData;
 import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -72,6 +77,7 @@ final class Mc264PortBeOps {
             case HostCallCodec.HC_CONTAINER_INFO -> hcContainerInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_NAME -> hcContainerName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CAMPFIRE_INFO -> hcCampfireInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_TRIAL_SPAWNER_COOLDOWN_TICKS -> hcTrialSpawnerCooldownTicks(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SIGN_IS_WAXED -> hcSignIsWaxed(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_GET -> hcContainerSlotGet(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_NAME -> hcContainerSlotName(ad, in, inLen, out, outCap);
@@ -736,6 +742,125 @@ final class Mc264PortBeOps {
         }
         SignBlockEntity sign = resolveSign(lvl, new BlockPos(x, y, z));
         return encodeSignIsWaxed(sign, out, outCap);
+    }
+
+    /**
+     * Computes {@code endsAt - now} when strictly within {@code 1..=Integer.MAX_VALUE}, or returns
+     * {@code 0} when expired or unrepresentable as a positive {@code int}. Overflow-safe for all
+     * signed 64-bit {@code (endsAt, now)} pairs, including negative {@code now}.
+     */
+    static int computeRemainingCooldownTicks(long endsAt, long now) {
+        if (endsAt <= now) {
+            return 0;
+        }
+        if (now < 0L) {
+            // now <= -1, so now + Integer.MAX_VALUE cannot overflow Long.MAX_VALUE.
+            if (endsAt > now + Integer.MAX_VALUE) {
+                return 0;
+            }
+            return (int) (endsAt - now);
+        }
+        long diff = endsAt - now;
+        if (diff > Integer.MAX_VALUE) {
+            return 0;
+        }
+        return (int) diff;
+    }
+
+    /**
+     * Resolves a loaded, non-removed vanilla {@link TrialSpawnerBlockEntity} without loading
+     * chunks, creating missing block entities, mutating state, or reading NBT.
+     */
+    static TrialSpawnerBlockEntity resolveTrialSpawner(ServerLevel sl, BlockPos pos) {
+        if (sl == null || pos == null || !sl.isInWorldBounds(pos)) {
+            return null;
+        }
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            return null;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (state == null || state.isAir() || !state.hasBlockEntity()) {
+            return null;
+        }
+        if (state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef) {
+            return null;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof TrialSpawnerBlockEntity spawnerBe) || spawnerBe.isRemoved()) {
+            return null;
+        }
+        return spawnerBe;
+    }
+
+    /**
+     * Encodes the remaining cooldown ticks of a loaded {@link TrialSpawnerBlockEntity}: {@code 0}
+     * (1 B) when absent, removed, not a trial spawner, not in {@link TrialSpawnerState#COOLDOWN},
+     * unable to spawn in {@code sl}, lacking {@link MarrowTrialSpawnerStateDataAccess}, expired, or
+     * outside {@code 1..=Integer.MAX_VALUE}; otherwise {@code 1} + {@code ticks:i32} LE (5 B).
+     * Never mutates the spawner, exposes spawn configuration, uses reflection, or serializes NBT.
+     */
+    static int encodeTrialSpawnerCooldownTicks(ServerLevel sl, BlockEntity be, byte[] out, int outCap) {
+        if (out == null || outCap < 1 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (sl == null || !(be instanceof TrialSpawnerBlockEntity spawnerBe) || spawnerBe.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        TrialSpawner spawner = spawnerBe.getTrialSpawner();
+        if (spawner == null || spawner.getState() != TrialSpawnerState.COOLDOWN) {
+            out[0] = 0;
+            return 1;
+        }
+        TrialSpawnerStateData data = spawner.getStateData();
+        if (!(data instanceof MarrowTrialSpawnerStateDataAccess access)) {
+            out[0] = 0;
+            return 1;
+        }
+        if (!spawner.canSpawnInLevel(sl)) {
+            out[0] = 0;
+            return 1;
+        }
+        int remaining = computeRemainingCooldownTicks(access.marrow$getCooldownEndsAt(), sl.getGameTime());
+        if (remaining <= 0) {
+            out[0] = 0;
+            return 1;
+        }
+        if (outCap < HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        out[0] = 1;
+        HostCallCodec.putLe32(out, 1, remaining);
+        return HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_RESP_WIRE_BYTES;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32 (16 B)
+    // out: 0:u8 (1 B, absent) | 1:u8, ticks:i32 (5 B, strictly positive)
+    private static int hcTrialSpawnerCooldownTicks(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || out == null
+            || inLen != HostCallCodec.TRIAL_SPAWNER_COOLDOWN_TICKS_REQ_WIRE_BYTES
+            || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (outCap < 1 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (ad == null || ad.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        if (sl == null) {
+            out[0] = 0;
+            return 1;
+        }
+        TrialSpawnerBlockEntity spawnerBe = resolveTrialSpawner(sl, new BlockPos(x, y, z));
+        return encodeTrialSpawnerCooldownTicks(sl, spawnerBe, out, outCap);
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)
