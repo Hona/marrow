@@ -1,0 +1,1089 @@
+namespace cli
+
+// Persistent per-mod Blood store cache under `<MARROW_HOME>/cache/blood-db/`.
+//
+// Layout:
+//   <root>/<key>/db/    directory passed to `blood --db`
+//   <root>/<key>/used   atomic decimal ASCII wall-clock nanoseconds (last use)
+//   <root>/<key>.lock   0-byte regular file guarded by OS `ExclusiveNonBlocking` lock
+//
+// Keys are 32 lowercase hex characters (128 bits of BLAKE3-256) over the schema
+// tag, scope (`default` or `sandbox`), canonical mod directory, full `blood
+// --version` line (including build hash and store vintage), `MARROW_VERSION`,
+// `SDK_SCHEMA_HASH`, and canonical SDK root.
+
+priv const BLOOD_STORE_SCHEMA: str = "marrow-blood-store-v1"
+priv const BLOOD_STORE_KEY_LEN: u64 = 32u64
+priv const BLOOD_STORE_MAX_AGE_NS: u64 = 1_209_600_000_000_000u64 // 14 days
+priv const BLOOD_STORE_DEFAULT_MAX_BYTES: u64 = 4_294_967_296u64 // 4 GiB
+priv const BLOOD_STORE_MAX_DIR_DEPTH: u32 = 32u32
+priv const BLOOD_STORE_VERSION_TIMEOUT_MS: u64 = 10_000u64
+priv const BLOOD_STORE_MAX_VERSION_BYTES: u64 = 256u64
+priv const BLOOD_STORE_LOCK_SUFFIX: str = ".lock"
+priv const BLOOD_STORE_DB_SUBDIR: str = "db"
+priv const BLOOD_STORE_USED_FILE: str = "used"
+priv const BLOOD_STORE_DIR_MODE: u32 = 448u32  // 0o700
+priv const BLOOD_STORE_LOCK_MODE: u32 = 384u32 // 0o600
+priv const BLOOD_STORE_MAX_LOCK_ATTEMPTS: u32 = 4u32
+
+@derive(std.Eq, Copy)
+priv enum BloodStoreKind {
+    Persistent,
+    Temp,
+    ExplicitDb,
+    EnvManaged,
+}
+
+@derive(std.Eq, Copy)
+priv enum BloodStoreLockErr {
+    Busy,
+    Unavailable,
+}
+
+@derive(std.Eq)
+priv enum BloodStoreOverride {
+    None,
+    ExplicitDb { path: str },
+    EnvManaged,
+}
+
+priv linear struct BloodStoreLease {
+    priv kind: BloodStoreKind
+    priv db_path: str
+    priv store_root: str
+    priv key: str
+    priv entry_dir: str
+    priv temp_dir: str
+    priv lock_fd: Option<std.os.Fd>
+    priv evict_on_release: bool
+}
+
+@derive(Copy)
+priv struct BloodStoreEvictReport {
+    priv removed_age: u64
+    priv removed_size: u64
+    priv removed_orphan_locks: u64
+    priv skipped_locked: u64
+    priv remaining_bytes: u64
+}
+
+priv struct BloodStoreRequest {
+    priv tag: str
+    priv mod_dir: str
+    priv sdk_root: str
+    priv explicit_db: str
+    priv explicit_slot: bool
+    priv clean: bool
+    priv sandbox: bool
+}
+
+priv fn blood_store_is_valid_key(key: str) -> bool {
+    key.len() == BLOOD_STORE_KEY_LEN && std.enc.is_lower_hex(key)
+}
+
+priv fn blood_store_root_for_home(home: str) -> str {
+    let trimmed: str = home.trim()
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    pjoin_os(pjoin_os(trimmed, "cache"), "blood-db")
+}
+
+priv fn blood_store_root_from_env() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match resolve_marrow_home() {
+        .Ok { value } => move value,
+        .Err { .. } => return .None,
+    }
+    let trimmed: str = home.trim()
+    if trimmed.len() == 0u64 || fuse_has_control_chars(trimmed) {
+        return .None
+    }
+    let abs_home: str = prism_to_abs_path(trimmed)
+    let root: str = blood_store_root_for_home(abs_home)
+    if root.len() == 0u64 { .None } else { .Some(move root) }
+}
+
+priv fn blood_store_strip_verbatim(p: str) -> str {
+    if p.len() >= 8u64 && (p.starts_with("\\\\?\\UNC\\") || p.starts_with("\\\\?\\unc\\")) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+        b.push_str("\\\\")
+        b.push_str(p[8u64..p.len()])
+        return bytes_to_str_lossy(b)
+    }
+    prism_strip_win_verbatim(p)
+}
+
+// Normalizes an absolute (or relative) path to forward slashes, folds `.` and
+// `..` segments, strips trailing slashes (preserving `/`), and folds ASCII case
+// on Windows so equivalent spellings hash and compare identically.
+priv fn blood_store_canon_path_for(raw: str, win: bool) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let stripped: str = if win { blood_store_strip_verbatim(raw) } else { raw.clone() }
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stripped.len())
+    let si: u64 = 0u64
+    while si < stripped.len() {
+        let c: u8 = stripped.byte(si)
+        if win && c == '\\' {
+            sb.push_byte('/')
+        } else {
+            sb.push_byte(c)
+        }
+        si += 1u64
+    }
+    let s: str = bytes_to_str_lossy(sb)
+    let prefix: str = ""
+    let start: u64 = 0u64
+    if win && s.len() >= 2u64 && s.byte(0u64) == '/' && s.byte(1u64) == '/' {
+        prefix = "//"
+        start = 2u64
+    } else if win && s.len() >= 2u64 && cli_ascii_is_alpha(s.byte(0u64)) && s.byte(1u64) == ':' {
+        prefix = s[0u64..2u64].clone()
+        start = 2u64
+    } else if s.len() >= 1u64 && s.byte(0u64) == '/' {
+        prefix = "/"
+        start = 1u64
+    }
+    let is_abs: bool = prefix.len() > 0u64
+    let segs: Vec<str> = Vec.new<str>()
+    let i: u64 = start
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && s.byte(i) == '/' {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let j: u64 = i
+        while j < n && s.byte(j) != '/' {
+            j += 1u64
+        }
+        let seg: str = s[i..j].clone()
+        if seg == "." {
+            // Skip current-directory segment.
+        } else if seg == ".." {
+            if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                let _pop: str = segs.pop() ?? ""
+            } else if !is_abs {
+                segs.push(move seg)
+            }
+        } else {
+            segs.push(move seg)
+        }
+        i = j
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(prefix)
+    let k: u64 = 0u64
+    while k < segs.len() {
+        if k > 0u64 || (prefix.len() == 2u64 && prefix.byte(1u64) == ':') {
+            out.push_byte('/')
+        }
+        out.push_str(segs[k])
+        k += 1u64
+    }
+    let joined: str = bytes_to_str_lossy(out)
+    if win { prim.ascii_to_lower(joined) } else { joined }
+}
+
+priv fn blood_store_canon_path(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return ""
+    }
+    let resolved: str = prism_to_abs_path(path)
+    blood_store_canon_path_for(resolved, is_win())
+}
+
+priv fn blood_store_is_fs_root_canon(canon: str) -> bool {
+    if canon.len() == 0u64 || canon == "/" || canon == "//" {
+        return true
+    }
+    if canon.len() == 2u64 && cli_ascii_is_alpha(canon.byte(0u64)) && canon.byte(1u64) == ':' {
+        return true
+    }
+    if canon.len() == 3u64 && cli_ascii_is_alpha(canon.byte(0u64)) && canon.byte(1u64) == ':' && canon.byte(2u64) == '/' {
+        return true
+    }
+    false
+}
+
+priv fn blood_store_path_is_within_canon(child_canon: str, parent_canon: str) -> bool {
+    if child_canon.len() == 0u64 || parent_canon.len() == 0u64 {
+        return false
+    }
+    if child_canon == parent_canon {
+        return true
+    }
+    if parent_canon == "/" {
+        return child_canon.byte(0u64) == '/'
+    }
+    if parent_canon == "//" {
+        return child_canon.starts_with("//")
+    }
+    if child_canon.len() <= parent_canon.len() + 1u64 {
+        return false
+    }
+    child_canon.starts_with(parent_canon) && child_canon.byte(parent_canon.len()) == '/'
+}
+
+priv fn blood_store_find_checkout_root(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if start_dir.len() == 0u64 {
+        return .None
+    }
+    let cur: str = prism_to_abs_path(start_dir)
+    let best_ws: str = ""
+    let best_pkg: str = ""
+    let steps: u32 = 0u32
+    while cur.len() > 0u64 && steps < 256u32 {
+        if fs_exists(pjoin(cur, "workspace.blood")) {
+            best_ws = cur.clone()
+        } else if best_pkg.len() == 0u64
+            && (fs_exists(pjoin(cur, "package.blood")) || fs_exists(pjoin(cur, "marrow.blood")))
+        {
+            best_pkg = cur.clone()
+        }
+        let next: str = pparent(cur)
+        if next.len() == 0u64 || next == cur {
+            break
+        }
+        cur = move next
+        steps += 1u32
+    }
+    if best_ws.len() > 0u64 {
+        return .Some(move best_ws)
+    }
+    if best_pkg.len() > 0u64 {
+        return .Some(move best_pkg)
+    }
+    .None
+}
+
+// Returns true when `store_root` is a filesystem root or overlaps the mod
+// folder, its enclosing Blood workspace/package checkout, or `sdk_root`.
+priv fn blood_store_root_overlaps_checkout(store_root: str, mod_dir: str, sdk_root: str) -> bool needs { std.sys.Fs } {
+    let sr: str = blood_store_canon_path(store_root)
+    if blood_store_is_fs_root_canon(sr) {
+        return true
+    }
+    if mod_dir.len() > 0u64 {
+        let mc: str = blood_store_canon_path(mod_dir)
+        if blood_store_path_is_within_canon(sr, mc) || blood_store_path_is_within_canon(mc, sr) {
+            return true
+        }
+        if blood_store_find_checkout_root(mod_dir) is .Some(ck) {
+            let cc: str = blood_store_canon_path(ck)
+            if blood_store_path_is_within_canon(sr, cc) || blood_store_path_is_within_canon(cc, sr) {
+                return true
+            }
+        }
+    }
+    if sdk_root.len() > 0u64 {
+        let sc: str = blood_store_canon_path(sdk_root)
+        if blood_store_path_is_within_canon(sr, sc) || blood_store_path_is_within_canon(sc, sr) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn blood_store_key_for(
+    mod_dir_canon: str,
+    blood_version: str,
+    marrow_version: str,
+    sdk_schema_hash: u64,
+    sdk_root_canon: str,
+    sandbox: bool,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    fuse_cache_push_field(mut b, "schema", BLOOD_STORE_SCHEMA)
+    fuse_cache_push_field(mut b, "scope", if sandbox { "sandbox" } else { "default" })
+    fuse_cache_push_field(mut b, "mod_dir", mod_dir_canon)
+    fuse_cache_push_field(mut b, "blood_version", blood_version.trim())
+    fuse_cache_push_field(mut b, "marrow_version", marrow_version)
+    fuse_cache_push_field(mut b, "sdk_schema_hash", format_sdk_schema_hash(sdk_schema_hash))
+    fuse_cache_push_field(mut b, "sdk_root", sdk_root_canon)
+    let full_hex: str = fuse_cache_hash_hex(b.view_of())
+    full_hex[0u64..BLOOD_STORE_KEY_LEN].clone()
+}
+
+priv fn blood_store_entry_dir(root: str, key: str) -> str {
+    if root.len() == 0u64 || !blood_store_is_valid_key(key) {
+        return ""
+    }
+    pjoin_os(root, key)
+}
+
+priv fn blood_store_lock_path(root: str, key: str) -> str {
+    if root.len() == 0u64 || !blood_store_is_valid_key(key) {
+        return ""
+    }
+    pjoin_os(root, "${key}${BLOOD_STORE_LOCK_SUFFIX}")
+}
+
+priv fn blood_store_entry_is_contained(root: str, key: str, candidate: str) -> bool needs { std.sys.Fs } {
+    if root.len() == 0u64 || candidate.len() == 0u64 || !blood_store_is_valid_key(key) {
+        return false
+    }
+    if !fuse_cache_is_real_dir(root) || !fuse_cache_is_real_dir(candidate) {
+        return false
+    }
+    let root_c: str = blood_store_canon_path(root)
+    if blood_store_is_fs_root_canon(root_c) {
+        return false
+    }
+    let cand_c: str = blood_store_canon_path(candidate)
+    cand_c == "${root_c}/${key}"
+}
+
+priv fn blood_store_db_is_contained(root: str, key: str, db_dir: str) -> bool needs { std.sys.Fs } {
+    let entry: str = blood_store_entry_dir(root, key)
+    if !blood_store_entry_is_contained(root, key, entry) || !fuse_cache_is_real_dir(db_dir) {
+        return false
+    }
+    let root_c: str = blood_store_canon_path(root)
+    let db_c: str = blood_store_canon_path(db_dir)
+    db_c == "${root_c}/${key}/${BLOOD_STORE_DB_SUBDIR}"
+}
+
+priv fn blood_store_ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return false
+    }
+    if fuse_cache_lstat(path) is .Some(st) {
+        return st.kind == std.sys.FileKind.Dir
+    }
+    let res: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.create_dir_mode(path, BLOOD_STORE_DIR_MODE)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match res {
+        .Ok(()) => fuse_cache_is_real_dir(path),
+        .Err(kind) => kind == std.sys.IoKind.Exists && fuse_cache_is_real_dir(path),
+    }
+}
+
+priv fn blood_store_ensure_root(root: str) -> bool needs { std.sys.Fs } {
+    if root.len() == 0u64 {
+        return false
+    }
+    let root_c: str = blood_store_canon_path(root)
+    if blood_store_is_fs_root_canon(root_c) {
+        return false
+    }
+    let parent: str = pparent(root)
+    if parent.len() > 0u64 {
+        if fuse_cache_lstat(parent) is .Some(pst) {
+            if pst.kind != std.sys.FileKind.Dir {
+                return false
+            }
+        } else if !fs_mkdir_all(parent) || !fuse_cache_is_real_dir(parent) {
+            return false
+        }
+    }
+    if fuse_cache_lstat(root) is .Some(st) {
+        return st.kind == std.sys.FileKind.Dir
+    }
+    blood_store_ensure_private_dir(root)
+}
+
+priv fn blood_store_close_fd_only(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _cl: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn blood_store_unlock_and_close(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ul: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    blood_store_close_fd_only(move fd)
+}
+
+// Non-blocking exclusive OS lock on `<root>/<key>.lock`. Refuses symlinks and
+// non-regular files, and verifies after locking that the open descriptor still
+// matches the path's `FileId` so a concurrent eviction unlink cannot alias two
+// holders onto different inodes.
+priv fn blood_store_try_lock(root: str, key: str, create: bool) -> Result<std.os.Fd, BloodStoreLockErr> needs { std.sys.Fs } {
+    let lock_path: str = blood_store_lock_path(root, key)
+    if lock_path.len() == 0u64 || !fuse_cache_is_real_dir(root) {
+        return .Err(.Unavailable)
+    }
+    let how: std.sys.OpenHow = if create {
+        std.sys.OpenHow.ReadWriteCreateNoFollow
+    } else {
+        std.sys.OpenHow.ReadWriteNoFollow
+    }
+    let attempt: u32 = 0u32
+    while attempt < BLOOD_STORE_MAX_LOCK_ATTEMPTS {
+        attempt += 1u32
+        if fuse_cache_lstat(lock_path) is .Some(pre_st) {
+            if pre_st.kind != std.sys.FileKind.File {
+                return .Err(.Unavailable)
+            }
+        } else if !create {
+            return .Err(.Unavailable)
+        }
+        let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), how, BLOOD_STORE_LOCK_MODE)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        let fd: std.os.Fd = match move opened {
+            .Ok { value } => move value,
+            .Err { error } => {
+                if error == std.sys.IoKind.WouldBlock {
+                    return .Err(.Busy)
+                }
+                if error == std.sys.IoKind.NotFound && create && attempt < BLOOD_STORE_MAX_LOCK_ATTEMPTS {
+                    continue
+                }
+                return .Err(.Unavailable)
+            },
+        }
+        let fd_st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_fd(fd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(fd_st) = fd_st_opt else {
+            blood_store_close_fd_only(move fd)
+            return .Err(.Unavailable)
+        }
+        if fd_st.kind != std.sys.FileKind.File {
+            blood_store_close_fd_only(move fd)
+            return .Err(.Unavailable)
+        }
+        let locked: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match locked {
+            .Ok(()) => (),
+            .Err(kind) => {
+                blood_store_close_fd_only(move fd)
+                if kind == std.sys.IoKind.WouldBlock {
+                    return .Err(.Busy)
+                }
+                return .Err(.Unavailable)
+            },
+        }
+        let .Some(path_st) = fuse_cache_lstat(lock_path) else {
+            blood_store_unlock_and_close(move fd)
+            if !create {
+                return .Err(.Unavailable)
+            }
+            continue
+        }
+        if path_st.kind != std.sys.FileKind.File {
+            blood_store_unlock_and_close(move fd)
+            return .Err(.Unavailable)
+        }
+        let fd_id: Option<std.sys.FileId> = fd_st.file_id()
+        let path_id: Option<std.sys.FileId> = path_st.file_id()
+        let same_file: bool = match fd_id {
+            .Some(a) => match path_id {
+                .Some(b) => a == b,
+                .None => false,
+            },
+            .None => path_id.is_none(),
+        }
+        if !same_file {
+            blood_store_unlock_and_close(move fd)
+            continue
+        }
+        return .Ok(move fd)
+    }
+    .Err(.Busy)
+}
+
+priv fn blood_store_unlink_locked_and_close(lock_path: str, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let removed: bool = try {
+        std.sys.Fs.remove(lock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    blood_store_unlock_and_close(move fd)
+    if !removed && is_win() {
+        fs_remove_quiet(lock_path)
+    }
+}
+
+priv fn blood_store_touch_at(root: str, key: str, now_ns: u64) needs { std.sys.Fs } {
+    let entry: str = blood_store_entry_dir(root, key)
+    if !blood_store_entry_is_contained(root, key, entry) {
+        return
+    }
+    let stamp: str = fmt_u64(now_ns)
+    let raw: [u8] = stamp
+    let _ = fuse_cache_write_atomic(entry, BLOOD_STORE_USED_FILE, raw)
+}
+
+priv fn blood_store_dir_bytes_rec(dir: str, depth: u32) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(dir)
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if nm.len() > 0u64 && nm != "." && nm != ".." {
+            let full: str = pjoin_os(dir, nm)
+            if fuse_cache_lstat(full) is .Some(st) {
+                if st.kind == std.sys.FileKind.File {
+                    total = fuse_cache_sat_add(total, st.len)
+                } else if st.kind == std.sys.FileKind.Dir && depth < BLOOD_STORE_MAX_DIR_DEPTH {
+                    total = fuse_cache_sat_add(total, blood_store_dir_bytes_rec(full, depth + 1u32))
+                }
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn blood_store_dir_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    if !fuse_cache_is_real_dir(dir) {
+        return 0u64
+    }
+    blood_store_dir_bytes_rec(dir, 0u32)
+}
+
+priv fn blood_store_is_expired(used_ns: u64, now_ns: u64, max_age_ns: u64) -> bool {
+    now_ns > used_ns && (now_ns - used_ns) > max_age_ns
+}
+
+// Returns:
+//   0 = removed (or already gone)
+//   1 = skipped because locked or lock unavailable
+//   2 = kept because a fresh `used` timestamp was written before locking
+//   3 = skipped because containment check or removal failed
+priv fn blood_store_try_evict_entry(
+    root: str,
+    key: str,
+    check_age: bool,
+    now_ns: u64,
+    max_age_ns: u64,
+    mut fresh_used_ns: u64,
+) -> u8 needs { std.sys.Fs } {
+    let entry: str = blood_store_entry_dir(root, key)
+    let lock_path: str = blood_store_lock_path(root, key)
+    if entry.len() == 0u64 || lock_path.len() == 0u64 {
+        return 3u8
+    }
+    let fd: std.os.Fd = match blood_store_try_lock(root, key, true) {
+        .Ok { value } => move value,
+        .Err { .. } => return 1u8,
+    }
+    if fuse_cache_lstat(entry).is_none() {
+        blood_store_unlink_locked_and_close(lock_path, move fd)
+        return 0u8
+    }
+    if !blood_store_entry_is_contained(root, key, entry) {
+        blood_store_unlock_and_close(move fd)
+        return 3u8
+    }
+    if check_age {
+        let cur_used: u64 = fuse_cache_used_ns(entry)
+        fresh_used_ns = cur_used
+        if !blood_store_is_expired(cur_used, now_ns, max_age_ns) {
+            blood_store_unlock_and_close(move fd)
+            return 2u8
+        }
+    }
+    let removed: bool = try {
+        std.sys.Fs.remove_tree(entry)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if removed && fuse_cache_lstat(entry).is_none() {
+        blood_store_unlink_locked_and_close(lock_path, move fd)
+        return 0u8
+    }
+    blood_store_unlock_and_close(move fd)
+    3u8
+}
+
+// Prunes unlocked cached stores strictly inside `root`:
+//   1. Stores unused for strictly more than `max_age_ns`.
+//   2. Oldest unlocked stores (LRU) while total bytes (including locked and
+//      protected stores) exceed `max_bytes`.
+//   3. Orphan `<key>.lock` files whose `<key>/` directory no longer exists.
+// Never deletes a locked store, a protected key, a symlink, a non-key entry,
+// or anything outside `root`.
+priv fn blood_store_evict(
+    root: str,
+    now_ns: u64,
+    max_age_ns: u64,
+    max_bytes: u64,
+    protected_keys: Vec<str>,
+) -> BloodStoreEvictReport needs { std.sys.Fs } {
+    let rep: BloodStoreEvictReport = BloodStoreEvictReport {
+        removed_age: 0u64
+        removed_size: 0u64
+        removed_orphan_locks: 0u64
+        skipped_locked: 0u64
+        remaining_bytes: 0u64
+    }
+    if root.len() == 0u64 || !fuse_cache_is_real_dir(root) {
+        return rep
+    }
+    let root_c: str = blood_store_canon_path(root)
+    if blood_store_is_fs_root_canon(root_c) {
+        return rep
+    }
+
+    let names: Vec<str> = fs_list_sorted_names(root)
+    let keys: Vec<str> = Vec.new<str>()
+    let sizes: Vec<u64> = Vec.new<u64>()
+    let stamps: Vec<u64> = Vec.new<u64>()
+    let dead: Vec<bool> = Vec.new<bool>()
+    let orphan_keys: Vec<str> = Vec.new<str>()
+    let total: u64 = 0u64
+    let lock_len: u64 = BLOOD_STORE_KEY_LEN + BLOOD_STORE_LOCK_SUFFIX.len()
+
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name: str = names[i].clone()
+        if blood_store_is_valid_key(name) {
+            let full: str = pjoin_os(root, name)
+            if blood_store_entry_is_contained(root, name, full) {
+                let sz: u64 = blood_store_dir_bytes(full)
+                total = fuse_cache_sat_add(total, sz)
+                if !protected_keys.contains(name) {
+                    keys.push(move name)
+                    sizes.push(sz)
+                    stamps.push(fuse_cache_used_ns(full))
+                    dead.push(false)
+                }
+            }
+        } else if name.len() == lock_len && name.ends_with(BLOOD_STORE_LOCK_SUFFIX) {
+            let lk: str = name[0u64..BLOOD_STORE_KEY_LEN].clone()
+            if blood_store_is_valid_key(lk) && !protected_keys.contains(lk) {
+                let entry: str = pjoin_os(root, lk)
+                if fuse_cache_lstat(entry).is_none() {
+                    orphan_keys.push(move lk)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 1: evict unlocked stores older than `max_age_ns`.
+    let ai: u64 = 0u64
+    while ai < keys.len() {
+        if blood_store_is_expired(stamps[ai], now_ns, max_age_ns) {
+            let fresh: u64 = stamps[ai]
+            let rc: u8 = blood_store_try_evict_entry(root, keys[ai], true, now_ns, max_age_ns, mut fresh)
+            if rc == 0u8 {
+                dead[ai] = true
+                let sz: u64 = sizes[ai]
+                total = if sz <= total { total - sz } else { 0u64 }
+                rep.removed_age += 1u64
+            } else if rc == 1u8 {
+                dead[ai] = true
+                rep.skipped_locked += 1u64
+            } else if rc == 2u8 {
+                stamps[ai] = fresh
+            } else {
+                dead[ai] = true
+            }
+        }
+        ai += 1u64
+    }
+
+    // Pass 2: evict oldest unlocked stores while total exceeds `max_bytes`.
+    while total > max_bytes {
+        let best: u64 = 0u64
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < keys.len() {
+            if !dead[j] {
+                if !found || stamps[j] < stamps[best] || (stamps[j] == stamps[best] && keys[j] < keys[best]) {
+                    best = j
+                    found = true
+                }
+            }
+            j += 1u64
+        }
+        if !found {
+            break
+        }
+        dead[best] = true
+        let unused_fresh: u64 = 0u64
+        let rc: u8 = blood_store_try_evict_entry(root, keys[best], false, now_ns, max_age_ns, mut unused_fresh)
+        if rc == 0u8 {
+            let sz: u64 = sizes[best]
+            total = if sz <= total { total - sz } else { 0u64 }
+            rep.removed_size += 1u64
+        } else if rc == 1u8 {
+            rep.skipped_locked += 1u64
+        }
+    }
+
+    // Pass 3: remove unlocked orphan `<key>.lock` files.
+    let oi: u64 = 0u64
+    while oi < orphan_keys.len() {
+        let ok_key: str = orphan_keys[oi].clone()
+        let entry: str = pjoin_os(root, ok_key)
+        let lock_path: str = blood_store_lock_path(root, ok_key)
+        match blood_store_try_lock(root, ok_key, false) {
+            .Ok { value } => {
+                if fuse_cache_lstat(entry).is_none() {
+                    blood_store_unlink_locked_and_close(lock_path, move value)
+                    rep.removed_orphan_locks += 1u64
+                } else {
+                    blood_store_unlock_and_close(move value)
+                }
+            },
+            .Err { .. } => (),
+        }
+        oi += 1u64
+    }
+
+    rep.remaining_bytes = total
+    rep
+}
+
+priv fn blood_store_resolve_override_for(
+    explicit_db: str,
+    explicit_slot: bool,
+    env_blood_db: str,
+    env_blood_slot: str,
+    clean: bool,
+) -> Result<BloodStoreOverride, str> {
+    if explicit_db.len() > 0u64 {
+        if explicit_slot {
+            return .Err("--slot cannot be combined with --db")
+        }
+        if clean {
+            return .Err("--clean cannot be combined with --db (refusing to delete a user-supplied store; remove it manually)")
+        }
+        return .Ok(.ExplicitDb { path: explicit_db.clone() })
+    }
+    if explicit_slot {
+        if clean {
+            return .Err("--clean cannot be combined with --slot (refusing to delete a user-supplied store)")
+        }
+        return .Ok(.EnvManaged)
+    }
+    let has_env_db: bool = env_blood_db.len() > 0u64
+    let has_env_slot: bool = env_blood_slot.len() > 0u64
+    if has_env_db && has_env_slot {
+        if clean {
+            return .Err("--clean cannot be used when BLOOD_DB or BLOOD_SLOT is set (refusing to delete a user-supplied store)")
+        }
+        return .Ok(.EnvManaged)
+    }
+    if has_env_slot {
+        if clean {
+            return .Err("--clean cannot be used when BLOOD_SLOT is set (refusing to delete a user-supplied store)")
+        }
+        return .Ok(.EnvManaged)
+    }
+    if has_env_db {
+        if clean {
+            return .Err("--clean cannot be used when BLOOD_DB is set (refusing to delete a user-supplied store)")
+        }
+        return .Ok(.ExplicitDb { path: env_blood_db.clone() })
+    }
+    .Ok(.None)
+}
+
+priv fn blood_store_validate_flags(explicit_db: str, explicit_slot: bool, clean: bool) -> Result<BloodStoreOverride, str> needs { std.sys.Env } {
+    let env_db: str = std.sys.Env.var("BLOOD_DB") ?? ""
+    let env_slot: str = std.sys.Env.var("BLOOD_SLOT") ?? ""
+    blood_store_resolve_override_for(explicit_db, explicit_slot, env_db, env_slot, clean)
+}
+
+priv fn blood_store_will_pass_db(explicit_db: str) -> bool needs { std.sys.Env } {
+    match blood_store_validate_flags(explicit_db, false, false) {
+        .Ok { value } => !(value is .EnvManaged),
+        .Err { .. } => true,
+    }
+}
+
+priv fn blood_store_push_db_args(mut bargs: Vec<str>, db_path: str) {
+    if db_path.len() > 0u64 {
+        bargs.push("--db")
+        bargs.push(db_path.clone())
+    }
+}
+
+priv fn blood_store_noop_lease() -> BloodStoreLease {
+    BloodStoreLease {
+        kind: .EnvManaged
+        db_path: ""
+        store_root: ""
+        key: ""
+        entry_dir: ""
+        temp_dir: ""
+        lock_fd: .None
+        evict_on_release: false
+    }
+}
+
+priv fn blood_store_make_temp_lease(tag: str) -> BloodStoreLease needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let tmp_root: str = std.sys.temp_dir()
+    let prefix: str = "marrow-db-${tag}"
+    let dir: str = match cs_create_exclusive_subdir(tmp_root, prefix) {
+        .Ok(d) => move d,
+        .Err(_) => {
+            let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+            let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
+            let salt: u64 = std.hash.xxh64(prefix, pid_u64 ^ std.sys.Clock.now() ^ nonce)
+            temp_db_path(tag, salt)
+        },
+    }
+    let abs_dir: str = resolve_abs_path(dir)
+    BloodStoreLease {
+        kind: .Temp
+        db_path: abs_dir.clone()
+        store_root: ""
+        key: ""
+        entry_dir: ""
+        temp_dir: move abs_dir
+        lock_fd: .None
+        evict_on_release: false
+    }
+}
+
+priv fn blood_store_probe_version(blood_exe: str, sandbox: bool) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if blood_exe.len() == 0u64 {
+        return .None
+    }
+    if sandbox {
+        return match sync_probe_blood_version(blood_exe) {
+            .Ok { value } => .Some(move value),
+            .Err { .. } => .None,
+        }
+    }
+    let res: TimedCmdResult = run_cmd_capture_env_timeout(
+        blood_exe,
+        ["--no-color", "--version"],
+        "",
+        .None,
+        BLOOD_STORE_VERSION_TIMEOUT_MS,
+    )
+    if res.timed_out || res.code != 0u8 {
+        return .None
+    }
+    let first: str = src_first_nonempty_line(res.output)
+    if first.len() == 0u64 || first.len() > BLOOD_STORE_MAX_VERSION_BYTES {
+        return .None
+    }
+    if sync_has_control_char(first) || !first.starts_with("blood ") {
+        return .None
+    }
+    .Some(move first)
+}
+
+// Acquires a persistent store under `store_root` for `key`, or falls back to a
+// unique temporary store when locked (unless `clean` is true, which refuses to
+// wipe a locked or non-contained store).
+priv fn blood_store_acquire_in(
+    tag: str,
+    store_root: str,
+    key: str,
+    clean: bool,
+    now_ns: u64,
+    evict_on_release: bool,
+) -> Result<BloodStoreLease, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !blood_store_is_valid_key(key) || !blood_store_ensure_root(store_root) {
+        if clean {
+            return .Err("cannot prepare cached Blood store directory '${store_root}'; refusing to clean")
+        }
+        return .Ok(blood_store_make_temp_lease(tag))
+    }
+    let fd: std.os.Fd = match blood_store_try_lock(store_root, key, true) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if clean {
+                if error == .Busy {
+                    return .Err("cached Blood store is locked by another running process; refusing to wipe it (retry after it finishes, or pass --db <dir> without --clean)")
+                }
+                return .Err("cannot lock cached Blood store; refusing to wipe an unlocked store")
+            }
+            return .Ok(blood_store_make_temp_lease(tag))
+        },
+    }
+    let entry_dir: str = blood_store_entry_dir(store_root, key)
+    if !blood_store_ensure_private_dir(entry_dir) || !blood_store_entry_is_contained(store_root, key, entry_dir) {
+        blood_store_unlock_and_close(move fd)
+        if clean {
+            return .Err("refusing to clean cached Blood store '${entry_dir}': path is not a regular directory inside the cache root")
+        }
+        return .Ok(blood_store_make_temp_lease(tag))
+    }
+    let db_dir: str = pjoin_os(entry_dir, BLOOD_STORE_DB_SUBDIR)
+    if fuse_cache_lstat(db_dir).is_some() {
+        if !blood_store_db_is_contained(store_root, key, db_dir) {
+            blood_store_unlock_and_close(move fd)
+            if clean {
+                return .Err("refusing to clean cached Blood store '${db_dir}': path is not a regular directory inside the cache root")
+            }
+            return .Ok(blood_store_make_temp_lease(tag))
+        }
+        if clean {
+            let removed: bool = try {
+                std.sys.Fs.remove_tree(db_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !removed || fuse_cache_lstat(db_dir).is_some() {
+                blood_store_unlock_and_close(move fd)
+                return .Err("failed to remove cached Blood store '${db_dir}'")
+            }
+        }
+    }
+    blood_store_touch_at(store_root, key, now_ns)
+    let abs_db: str = resolve_abs_path(db_dir)
+    .Ok(BloodStoreLease {
+        kind: .Persistent
+        db_path: move abs_db
+        store_root: store_root.clone()
+        key: key.clone()
+        entry_dir: move entry_dir
+        temp_dir: ""
+        lock_fd: .Some(move fd)
+        evict_on_release: evict_on_release
+    })
+}
+
+// Acquires the Blood store lease for a `marrow test`, `build`, `check --blood`,
+// or `fuse --compile` invocation using a pre-probed `blood_version` (empty when
+// unavailable).
+priv fn blood_store_acquire_at_root(
+    req: BloodStoreRequest,
+    store_root: str,
+    blood_version: str,
+    now_ns: u64,
+    evict_on_release: bool,
+) -> Result<BloodStoreLease, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if blood_version.trim().len() == 0u64 {
+        return .Ok(blood_store_make_temp_lease(req.tag))
+    }
+    let mod_c: str = blood_store_canon_path(req.mod_dir)
+    if mod_c.len() == 0u64 {
+        return .Ok(blood_store_make_temp_lease(req.tag))
+    }
+    let sdk_c: str = if req.sdk_root.len() > 0u64 { blood_store_canon_path(req.sdk_root) } else { "" }
+    let key: str = blood_store_key_for(
+        mod_c,
+        blood_version,
+        wire.MARROW_VERSION,
+        marrow.SDK_SCHEMA_HASH,
+        sdk_c,
+        req.sandbox,
+    )
+    blood_store_acquire_in(req.tag, store_root, key, req.clean, now_ns, evict_on_release)
+}
+
+priv fn blood_store_explicit_lease(path: str) -> BloodStoreLease needs { std.sys.Fs } {
+    BloodStoreLease {
+        kind: .ExplicitDb
+        db_path: resolve_abs_path(path)
+        store_root: ""
+        key: ""
+        entry_dir: ""
+        temp_dir: ""
+        lock_fd: .None
+        evict_on_release: false
+    }
+}
+
+priv fn blood_store_acquire_with_version(
+    req: BloodStoreRequest,
+    blood_version: str,
+    now_ns: u64,
+    evict_on_release: bool,
+) -> Result<BloodStoreLease, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ov: BloodStoreOverride = match blood_store_validate_flags(req.explicit_db, req.explicit_slot, req.clean) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    match move ov {
+        .ExplicitDb { path } => return .Ok(blood_store_explicit_lease(path)),
+        .EnvManaged => return .Ok(blood_store_noop_lease()),
+        .None => (),
+    }
+    let .Some(store_root) = blood_store_root_from_env() else {
+        return .Ok(blood_store_make_temp_lease(req.tag))
+    }
+    if blood_store_root_overlaps_checkout(store_root, req.mod_dir, req.sdk_root) {
+        return .Ok(blood_store_make_temp_lease(req.tag))
+    }
+    blood_store_acquire_at_root(req, store_root, blood_version, now_ns, evict_on_release)
+}
+
+priv fn blood_store_acquire(
+    req: BloodStoreRequest,
+    blood_exe: str,
+) -> Result<BloodStoreLease, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let ov: BloodStoreOverride = match blood_store_validate_flags(req.explicit_db, req.explicit_slot, req.clean) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    match move ov {
+        .ExplicitDb { path } => return .Ok(blood_store_explicit_lease(path)),
+        .EnvManaged => return .Ok(blood_store_noop_lease()),
+        .None => (),
+    }
+    let .Some(store_root) = blood_store_root_from_env() else {
+        return .Ok(blood_store_make_temp_lease(req.tag))
+    }
+    if blood_store_root_overlaps_checkout(store_root, req.mod_dir, req.sdk_root) {
+        return .Ok(blood_store_make_temp_lease(req.tag))
+    }
+    let ver: str = blood_store_probe_version(blood_exe, req.sandbox) ?? ""
+    let now_ns: u64 = fuse_cache_clamp_ns(std.sys.Clock.wall().ns)
+    blood_store_acquire_at_root(req, store_root, ver, now_ns, true)
+}
+
+priv fn blood_store_release_at(
+    move lease: BloodStoreLease,
+    now_ns: u64,
+    max_age_ns: u64,
+    max_bytes: u64,
+) needs { std.sys.Fs } {
+    match move lease {
+        BloodStoreLease { kind, db_path: _, store_root, key, entry_dir: _, temp_dir, lock_fd, evict_on_release } => {
+            if kind == .Persistent {
+                blood_store_touch_at(store_root, key, now_ns)
+                if evict_on_release {
+                    let _rep: BloodStoreEvictReport = blood_store_evict(
+                        store_root,
+                        now_ns,
+                        max_age_ns,
+                        max_bytes,
+                        [key.clone()],
+                    )
+                }
+            }
+            match move lock_fd {
+                .Some(fd) => blood_store_unlock_and_close(move fd),
+                .None => (),
+            }
+            if kind == .Temp && temp_dir.len() > 0u64 {
+                fs_remove_tree_quiet(temp_dir)
+            }
+        },
+    }
+}
+
+priv fn blood_store_release(move lease: BloodStoreLease) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns: u64 = fuse_cache_clamp_ns(std.sys.Clock.wall().ns)
+    blood_store_release_at(move lease, now_ns, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+}

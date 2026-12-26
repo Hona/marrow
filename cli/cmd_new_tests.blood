@@ -337,7 +337,7 @@ test "marrow test finds a mod from the same folder that this mod uses" {
         }
         let mod_b: str = pjoin(scratch_dir, "mod_b")
         assert fs_write_text(pjoin(mod_b, "tests.blood"), "namespace mod_b\n\ntest \"uses mod_a\" {\n    assert mod_a.answer() == answer()\n}\n")
-        let rc: u8 = cmd_test(["test", mod_b.clone()])
+        let rc: u8 = cmd_test(["test", mod_b.clone(), "--db", pjoin(scratch_dir, "db")])
         assert install_capture_take(err_cap) == ""
         assert rc == 0u8
     }

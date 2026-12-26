@@ -7466,6 +7466,38 @@ priv fn fuse_cache_key(ws_dir: str, kind: str, mc_ver: str, allow_host_caps: boo
     fuse_cache_key_from_digest(digest, kind, mc_ver, allow_host_caps, args)
 }
 
+priv fn fuse_make_bmod_build_args(db: str, release: bool, abs_out: str) -> Vec<str> {
+    let bargs: Vec<str> = Vec.new<str>()
+    bargs.push("--no-color")
+    blood_store_push_db_args(mut bargs, db)
+    bargs.push("build")
+    bargs.push("fused_pack")
+    bargs.push("--cdylib")
+    bargs.push("--rt-prefix")
+    bargs.push("bmod")
+    let pargs: Vec<str> = fuse_build_profile_args(release)
+    let pi: u64 = 0u64
+    while pi < pargs.len() {
+        bargs.push(pargs[pi].clone())
+        pi += 1u64
+    }
+    bargs.push("-o")
+    bargs.push(abs_out.clone())
+    bargs
+}
+
+priv fn fuse_make_export_build_args(db: str, abs_exp_bin: str) -> Vec<str> {
+    let eargs: Vec<str> = Vec.new<str>()
+    eargs.push("--no-color")
+    blood_store_push_db_args(mut eargs, db)
+    eargs.push("build")
+    eargs.push("${FUSE_CONTENT_EXPORTER_PKG}.main")
+    eargs.push("--dev")
+    eargs.push("-o")
+    eargs.push(abs_exp_bin.clone())
+    eargs
+}
+
 priv fn emit_and_build_fused_bmod(
     ws_dir: str,
     mc_ver: str,
@@ -7482,6 +7514,8 @@ priv fn emit_and_build_fused_bmod(
     no_export_content: bool,
     db_dir: str,
     sandbox: bool,
+    store_mod_dir: str,
+    clean_db: bool,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t_stage0: u64 = std.sys.Clock.now()
     fs_remove_tree_quiet(ws_dir)
@@ -7620,50 +7654,14 @@ priv fn emit_and_build_fused_bmod(
     } else {
         fuse_cache_resolve_tool(find_blood_exe())
     }
-    let owns_db: bool = db_dir.len() == 0u64
-    let db: str = if owns_db {
-        let salt: u64 = std.hash.xxh64(abs_ws, prim.CANONICAL_SEED) ^ std.sys.Clock.now()
-        temp_db_path("fuse", salt)
-    } else {
-        resolve_abs_path(db_dir)
-    }
-    let db_cleanup: str = db.clone()
-    defer {
-        if owns_db {
-            fs_remove_tree_quiet(db_cleanup)
-        }
-    }
-
-    let bargs: Vec<str> = Vec.new<str>()
-    bargs.push("--no-color")
-    bargs.push("--db")
-    bargs.push(db.clone())
-    bargs.push("build")
-    bargs.push("fused_pack")
-    bargs.push("--cdylib")
-    bargs.push("--rt-prefix")
-    bargs.push("bmod")
-    let pargs: Vec<str> = fuse_build_profile_args(release)
-    let pi: u64 = 0u64
-    while pi < pargs.len() {
-        bargs.push(pargs[pi].clone())
-        pi += 1u64
-    }
-    bargs.push("-o")
-    bargs.push(abs_out.clone())
-
+    let key_db: str = if blood_store_will_pass_db(db_dir) { "<db>" } else { "" }
+    let key_bargs: Vec<str> = fuse_make_bmod_build_args(key_db, release, abs_out)
     let exp_bin_name: str = if is_win() { "content_exporter.exe" } else { "content_exporter" }
     let abs_exp_bin: str = pjoin_os(abs_ws, exp_bin_name)
-    let eargs: Vec<str> = Vec.new<str>()
-    if want_export {
-        eargs.push("--no-color")
-        eargs.push("--db")
-        eargs.push(db.clone())
-        eargs.push("build")
-        eargs.push("${FUSE_CONTENT_EXPORTER_PKG}.main")
-        eargs.push("--dev")
-        eargs.push("-o")
-        eargs.push(abs_exp_bin.clone())
+    let key_eargs: Vec<str> = if want_export {
+        fuse_make_export_build_args(key_db, abs_exp_bin)
+    } else {
+        Vec.new<str>()
     }
 
     let tree_digest: str = if cache_root.len() > 0u64 {
@@ -7675,12 +7673,12 @@ priv fn emit_and_build_fused_bmod(
     let compile_kind: str = if sandbox { "compile-sandbox" } else { "compile" }
     let export_kind: str = if sandbox { "export-sandbox" } else { "export" }
     let compile_key: str = if cache_on {
-        fuse_cache_key_from_digest(tree_digest.clone(), compile_kind, mc_ver, allow_host_caps, bargs)
+        fuse_cache_key_from_digest(tree_digest.clone(), compile_kind, mc_ver, allow_host_caps, key_bargs)
     } else {
         "".clone()
     }
     let export_key: str = if cache_on && want_export {
-        fuse_cache_key_from_digest(tree_digest.clone(), export_kind, mc_ver, allow_host_caps, eargs)
+        fuse_cache_key_from_digest(tree_digest.clone(), export_kind, mc_ver, allow_host_caps, key_eargs)
     } else {
         "".clone()
     }
@@ -7694,14 +7692,65 @@ priv fn emit_and_build_fused_bmod(
 
     let t_comp0: u64 = std.sys.Clock.now()
     let stage_workspace_ns: u64 = fuse_elapsed_ns(t_stage0, t_comp0)
-    let cached_bmod: Option<Vec<u8>> = if compile_key.len() > 0u64 {
+    let cached_bmod: Option<Vec<u8>> = if !clean_db && compile_key.len() > 0u64 {
         fuse_cache_read_blob(cache_root, compile_key, "bmod.")
     } else {
         .None
     }
+    let cached_exports: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let export_cache_ready: bool = false
+    if want_export && !clean_db && export_key.len() > 0u64 {
+        let cached: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(builders.len())
+        let all: bool = true
+        let hi: u64 = 0u64
+        while hi < builders.len() {
+            match fuse_cache_read_blob(cache_root, export_key, "exp-${hi}.") {
+                .Some(bytes) => {
+                    let valid_clot: bool = (pack.verify_header(bytes.view_of()) is .Ok { .. })
+                        && (pack.verify_digest(bytes.view_of()) is .Ok { .. })
+                    if valid_clot {
+                        cached.push(move bytes)
+                    } else {
+                        all = false
+                        break
+                    }
+                },
+                .None => {
+                    all = false
+                    break
+                },
+            }
+            hi += 1u64
+        }
+        if all && cached.len() == builders.len() {
+            cached_exports = move cached
+            export_cache_ready = true
+        }
+    }
+    let need_blood: bool = clean_db || cached_bmod.is_none() || (want_export && !export_cache_ready)
+    let lease: BloodStoreLease = if need_blood {
+        let store_req: BloodStoreRequest = BloodStoreRequest {
+            tag: "fuse"
+            mod_dir: store_mod_dir.clone()
+            sdk_root: sdk_root.clone()
+            explicit_db: db_dir.clone()
+            explicit_slot: false
+            clean: clean_db
+            sandbox: sandbox
+        }
+        match blood_store_acquire(store_req, abs_blood) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else {
+        blood_store_noop_lease()
+    }
+    let db: str = lease.db_path.clone()
+    defer { blood_store_release(move lease) }
     let bmod_bytes: Vec<u8> = match cached_bmod {
         .Some(bytes) => move bytes,
         .None => {
+            let bargs: Vec<str> = fuse_make_bmod_build_args(db, release, abs_out)
             match fuse_run_tool_cmd(abs_blood, bargs, abs_ws, sandbox, SANDBOX_BUILD_TIMEOUT_MS, "blood build fused_pack --cdylib") {
                 .Ok { .. } => (),
                 .Err { error } => return .Err(move error),
@@ -7725,57 +7774,36 @@ priv fn emit_and_build_fused_bmod(
     let exported_clot_paths: Vec<str> = Vec.new<str>()
     if want_export {
         let export_hit: bool = false
-        if export_key.len() > 0u64 {
-            let cached: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(builders.len())
-            let all: bool = true
-            let hi: u64 = 0u64
-            while hi < builders.len() {
-                match fuse_cache_read_blob(cache_root, export_key, "exp-${hi}.") {
-                    .Some(bytes) => {
-                        let valid_clot: bool = (pack.verify_header(bytes.view_of()) is .Ok { .. })
-                            && (pack.verify_digest(bytes.view_of()) is .Ok { .. })
-                        if valid_clot {
-                            cached.push(move bytes)
-                        } else {
-                            all = false
-                            break
-                        }
-                    },
-                    .None => {
-                        all = false
-                        break
-                    },
-                }
-                hi += 1u64
+        if export_cache_ready {
+            fs_remove_tree_quiet(export_dir)
+            if !fs_mkdir_all(export_dir) {
+                return .Err("failed to create content export output directory '${export_dir}'")
             }
-            if all && cached.len() == builders.len() {
-                fs_remove_tree_quiet(export_dir)
-                if !fs_mkdir_all(export_dir) {
-                    return .Err("failed to create content export output directory '${export_dir}'")
+            let abs_exp_dir: str = resolve_abs_path(export_dir)
+            let wrote_all: bool = true
+            let ci: u64 = 0u64
+            while ci < builders.len() {
+                let cpath: str = pjoin_os(abs_exp_dir, out_files[ci])
+                if !fs_write_bytes(cpath, cached_exports[ci].view_of()) {
+                    wrote_all = false
+                    break
                 }
-                let abs_exp_dir: str = resolve_abs_path(export_dir)
-                let wrote_all: bool = true
-                let ci: u64 = 0u64
-                while ci < builders.len() {
-                    let cpath: str = pjoin_os(abs_exp_dir, out_files[ci])
-                    if !fs_write_bytes(cpath, cached[ci].view_of()) {
-                        wrote_all = false
-                        break
-                    }
-                    ci += 1u64
+                ci += 1u64
+            }
+            if wrote_all {
+                export_hit = true
+                let mi: u64 = 0u64
+                while mi < builders.len() {
+                    exported_mods.push(builders[mi].mod_id.clone())
+                    exported_clot_paths.push(pjoin_os(abs_exp_dir, out_files[mi]))
+                    mi += 1u64
                 }
-                if wrote_all {
-                    export_hit = true
-                    let mi: u64 = 0u64
-                    while mi < builders.len() {
-                        exported_mods.push(builders[mi].mod_id.clone())
-                        exported_clot_paths.push(pjoin_os(abs_exp_dir, out_files[mi]))
-                        mi += 1u64
-                    }
-                }
+            } else if !need_blood {
+                return .Err("failed to write cached content export output under '${export_dir}'")
             }
         }
         if !export_hit {
+            let eargs: Vec<str> = fuse_make_export_build_args(db, abs_exp_bin)
             match fuse_run_tool_cmd(abs_blood, eargs, abs_ws, sandbox, SANDBOX_BUILD_TIMEOUT_MS, "blood build ${FUSE_CONTENT_EXPORTER_PKG}.main") {
                 .Ok { .. } => (),
                 .Err { error } => return .Err(move error),
@@ -8276,7 +8304,7 @@ priv fn compile_mods_to_bmod_with_db(
     export_dir: str,
     db_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, sandbox_options_default(), false)
+    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, sandbox_options_default(), false, false)
 }
 
 priv fn compile_mods_to_bmod_with_opts(
@@ -8290,6 +8318,7 @@ priv fn compile_mods_to_bmod_with_opts(
     sandbox: bool,
     sb_opts: SandboxOptions,
     allow_external_deps: bool,
+    clean_db: bool,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if sandbox && allow_host_caps {
         return .Err("--sandbox cannot be combined with --allow-host-caps")
@@ -8388,6 +8417,8 @@ priv fn compile_mods_to_bmod_with_opts(
         export_dir.len() == 0u64,
         db_dir,
         sandbox,
+        mods_dir,
+        clean_db,
     ) {
         .Ok { value } => {
             let out: FusedBuildOutput = move value
@@ -8423,7 +8454,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
     db_dir: str,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     provide { std.tasks.Tasks.Deterministic } {
-        fuse_compile_mods_dir_with_outputs_and_db_tasks(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, extra, excluded_keys, db_dir)
+        fuse_compile_mods_dir_with_outputs_and_db_tasks(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, extra, excluded_keys, db_dir, false)
     }
 }
 
@@ -8437,6 +8468,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db_tasks(
     extra: FuseExtraOptions,
     excluded_keys: Vec<str>,
     db_dir: str,
+    clean_db: bool,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let t_fuse0: u64 = std.sys.Clock.now()
     match fuse_resolve_mc_code(mc_ver) {
@@ -8481,6 +8513,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db_tasks(
         extra.sandbox,
         SandboxOptions { allow_input_write: extra.allow_input_write, allow_files: extra.allow_files },
         extra.allow_external_deps,
+        clean_db,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
@@ -8776,7 +8809,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
-priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-files] [--allow-host-caps] [--allow-external-deps] [--include-c-tags] [--timings] [--json]"
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--clean] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-files] [--allow-host-caps] [--allow-external-deps] [--include-c-tags] [--timings] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     provide { std.tasks.Tasks.Deterministic } {
@@ -8797,6 +8830,7 @@ priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
     let mc_arg: Option<str> = .None
     let sdk_dir: str = ""
     let db_dir: str = ""
+    let clean_db: bool = false
     let extra: FuseExtraOptions = fuse_extra_opts_empty()
     let compile_mode: bool = false
     let release_mode: bool = FUSE_DEFAULT_RELEASE
@@ -8909,6 +8943,8 @@ priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             extra.upstream_dirs.push(move v)
         } else if a == "--compile" {
             compile_mode = true
+        } else if a == "--clean" {
+            clean_db = true
         } else if a == "--no-export-content" {
             extra.no_export_content = true
         } else if a == "--no-vessel-patches" {
@@ -8958,6 +8994,19 @@ priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
     if extra.sandbox && allow_host {
         cli_err_out(as_json, "--sandbox cannot be combined with --allow-host-caps")
         return 2u8
+    }
+    if clean_db && !compile_mode {
+        cli_err_out(as_json, "--clean requires --compile")
+        return 2u8
+    }
+    if compile_mode {
+        match blood_store_validate_flags(db_dir, false, clean_db) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                cli_err_out(as_json, error)
+                return 2u8
+            },
+        }
     }
     if c_tags_only {
         if compile_mode {
@@ -9039,7 +9088,7 @@ priv fn cmd_fuse_with_tasks(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         build_c_tags_only_clot()
     } else if compile_mode {
         let excluded_keys: Vec<str> = fuse_build_excluded_output_keys(out_clot, lock_path, dispatch_path)
-        fuse_compile_mods_dir_with_outputs_and_db_tasks(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys, db_dir)
+        fuse_compile_mods_dir_with_outputs_and_db_tasks(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys, db_dir, clean_db)
     } else {
         let opt_sdk: str = if sdk_dir.len() > 0u64 {
             match resolve_sdk_root(sdk_dir, mods_dir) {

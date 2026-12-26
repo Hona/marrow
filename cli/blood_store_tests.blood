@@ -1,0 +1,596 @@
+namespace cli
+
+priv fn bs_test_write_payload(path: str, len: u64, fill: u8) -> bool needs { std.sys.Fs } {
+    let buf: Vec<u8> = Vec.filled<u8>(len, fill)
+    fs_write_bytes(path, buf.view_of())
+}
+
+priv fn bs_test_seed_entry(root: str, key: str, used_ns: u64, payload_len: u64) needs { std.sys.Fs } {
+    let entry: str = blood_store_entry_dir(root, key)
+    let db: str = pjoin_os(entry, BLOOD_STORE_DB_SUBDIR)
+    assert fs_mkdir_all(db)
+    assert bs_test_write_payload(pjoin_os(db, "blob.bin"), payload_len, 0x41u8)
+    blood_store_touch_at(root, key, used_ns)
+}
+
+test "blood_store_canon_path_and_key_stability_and_separation" {
+    // Windows canonicalization folds slashes, verbatim prefixes, `.`/`..`, and ASCII case.
+    let w1: str = blood_store_canon_path_for("C:\\Work\\Mods\\Clumps\\", true)
+    let w2: str = blood_store_canon_path_for("\\\\?\\c:\\work\\mods\\sub\\..\\clumps\\.", true)
+    let w3: str = blood_store_canon_path_for("c:/work/mods/clumps", true)
+    assert w1 == "c:/work/mods/clumps"
+    assert w1 == w2 && w2 == w3
+    assert blood_store_canon_path_for("C:\\", true) == "c:"
+    assert blood_store_canon_path_for("\\\\?\\UNC\\Srv\\Share\\Mod\\", true) == "//srv/share/mod"
+
+    // POSIX canonicalization preserves case and keeps `/` root.
+    let p1: str = blood_store_canon_path_for("/home/dev/mods/./Clumps/../Clumps/", false)
+    let p2: str = blood_store_canon_path_for("/home/dev/mods/clumps", false)
+    assert p1 == "/home/dev/mods/Clumps"
+    assert p1 != p2
+    assert blood_store_canon_path_for("/", false) == "/"
+    assert blood_store_canon_path_for("/../../a", false) == "/a"
+
+    // Containment checks respect path-segment boundaries.
+    assert blood_store_path_is_within_canon("/a/mod", "/a/mod")
+    assert blood_store_path_is_within_canon("/a/mod/.marrow/cache/blood-db", "/a/mod")
+    assert !blood_store_path_is_within_canon("/a/mod2", "/a/mod")
+    assert !blood_store_path_is_within_canon("/a/marrow/cache/blood-db", "/a/marrow/sdk")
+    assert blood_store_path_is_within_canon("c:/foo", "c:")
+    assert blood_store_path_is_within_canon("/foo", "/")
+    assert !blood_store_path_is_within_canon("", "/a")
+    assert blood_store_is_fs_root_canon("/")
+    assert blood_store_is_fs_root_canon("c:")
+    assert blood_store_is_fs_root_canon("")
+    assert !blood_store_is_fs_root_canon("/tmp/blood-db")
+
+    // Key is deterministic, 32 lowercase hex chars, and separates every input axis.
+    let ver_a: str = "blood 0.0.23 (#5451f8f8, store vintage #ce5d0f30)"
+    let ver_b: str = "blood 0.0.23 (#5451f8f8, store vintage #deadbeef)"
+    let k0: str = blood_store_key_for("/mods/a", ver_a, "0.3.12", 0x1111u64, "/sdk/rel", false)
+    let k0_trim: str = blood_store_key_for("/mods/a", "  ${ver_a}\n", "0.3.12", 0x1111u64, "/sdk/rel", false)
+    assert blood_store_is_valid_key(k0)
+    assert k0 == k0_trim
+    assert blood_store_key_for("/mods/b", ver_a, "0.3.12", 0x1111u64, "/sdk/rel", false) != k0
+    assert blood_store_key_for("/mods/a", ver_b, "0.3.12", 0x1111u64, "/sdk/rel", false) != k0
+    assert blood_store_key_for("/mods/a", ver_a, "0.3.13", 0x1111u64, "/sdk/rel", false) != k0
+    assert blood_store_key_for("/mods/a", ver_a, "0.3.12", 0x2222u64, "/sdk/rel", false) != k0
+    assert blood_store_key_for("/mods/a", ver_a, "0.3.12", 0x1111u64, "/sdk/dev", false) != k0
+    assert blood_store_key_for("/mods/a", ver_a, "0.3.12", 0x1111u64, "", false) != k0
+    assert blood_store_key_for("/mods/a", ver_a, "0.3.12", 0x1111u64, "/sdk/rel", true) != k0
+
+    // Invalid keys are rejected.
+    assert !blood_store_is_valid_key("")
+    assert !blood_store_is_valid_key("..")
+    assert !blood_store_is_valid_key("../00000000000000000000000000000")
+    assert !blood_store_is_valid_key("0123456789ABCDEF0123456789abcdef")
+    assert !blood_store_is_valid_key("0123456789abcdef")
+}
+
+test "blood_store_lock_concurrent_fallback_release_and_clean" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let base: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-bs-lock") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert base.len() > 0u64
+        defer { fs_remove_tree_quiet(base) }
+
+        let root: str = pjoin_os(pjoin_os(base, "cache"), "blood-db")
+        let key: str = blood_store_key_for("/mods/clumps", "blood 0.0.23 (#1)", "0.3.12", 1u64, "/sdk", false)
+        let t1: u64 = 1_000_000_000_000u64
+        let t2: u64 = 2_000_000_000_000u64
+
+        // First holder acquires the persistent store and writes a marker inside `db/`.
+        let l1: BloodStoreLease = match blood_store_acquire_in("test", root, key, false, t1, false) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        assert l1.kind == .Persistent
+        let db1: str = l1.db_path.clone()
+        let entry1: str = l1.entry_dir.clone()
+        assert fs_mkdir_all(db1)
+        let marker: str = pjoin_os(db1, "keep.txt")
+        assert fs_write_text(marker, "warm")
+        assert fuse_cache_used_ns(entry1) == t1
+
+        // Concurrent non-clean holder cleanly falls back to a unique temp store.
+        let l2: BloodStoreLease = match blood_store_acquire_in("test", root, key, false, t1, false) {
+            .Ok { value } => move value,
+            .Err { .. } => {
+                blood_store_release_at(move l1, t1, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+                assert false
+                return
+            },
+        }
+        assert l2.kind == .Temp
+        let tmp2: str = l2.db_path.clone()
+        assert tmp2 != db1
+        assert fs_is_dir(tmp2)
+        assert fs_write_text(pjoin_os(tmp2, "ephemeral.txt"), "tmp")
+        blood_store_release_at(move l2, t1, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+        assert !fs_exists(tmp2)
+        assert fs_exists(marker)
+
+        // Concurrent `--clean` refuses to wipe a locked store and leaves it intact.
+        match blood_store_acquire_in("test", root, key, true, t1, false) {
+            .Ok { value } => {
+                blood_store_release_at(move value, t1, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+                blood_store_release_at(move l1, t1, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+                assert false
+                return
+            },
+            .Err { error } => assert error.contains("locked"),
+        }
+        assert fs_exists(marker)
+
+        // Release first holder: updates `used` timestamp and keeps persistent store.
+        blood_store_release_at(move l1, t2, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+        assert fs_exists(marker)
+        assert fuse_cache_used_ns(entry1) == t2
+
+        // Re-acquiring after release reuses the exact same persistent store and data.
+        let l3: BloodStoreLease = match blood_store_acquire_in("test", root, key, false, t2 + 1u64, false) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        assert l3.kind == .Persistent
+        assert l3.db_path == db1
+        assert fs_exists(marker)
+        blood_store_release_at(move l3, t2 + 2u64, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+
+        // `--clean` when unlocked wipes `db/` for that mod while keeping the entry dir.
+        let l4: BloodStoreLease = match blood_store_acquire_in("test", root, key, true, t2 + 3u64, false) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        assert l4.kind == .Persistent
+        assert l4.db_path == db1
+        assert !fs_exists(marker)
+        assert !fs_exists(db1)
+        assert fs_is_dir(entry1)
+        blood_store_release_at(move l4, t2 + 4u64, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+    }
+}
+
+test "blood_store_eviction_age_lru_and_locked_protection" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let base: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-bs-evict") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert base.len() > 0u64
+        defer { fs_remove_tree_quiet(base) }
+
+        let root: str = pjoin_os(pjoin_os(base, "cache"), "blood-db")
+        assert blood_store_ensure_root(root)
+        let now: u64 = 100u64 * BLOOD_STORE_MAX_AGE_NS
+        let k_old_free: str = "00000000000000000000000000000001"
+        let k_old_locked: str = "00000000000000000000000000000002"
+        let k_exact_14d: str = "00000000000000000000000000000003"
+        let k_mid: str = "00000000000000000000000000000004"
+        let k_new: str = "00000000000000000000000000000005"
+        let k_orphan: str = "00000000000000000000000000000006"
+
+        bs_test_seed_entry(root, k_old_free, now - BLOOD_STORE_MAX_AGE_NS - 1u64, 1000u64)
+        bs_test_seed_entry(root, k_old_locked, now - BLOOD_STORE_MAX_AGE_NS - 5000u64, 1000u64)
+        bs_test_seed_entry(root, k_exact_14d, now - BLOOD_STORE_MAX_AGE_NS, 1000u64)
+        bs_test_seed_entry(root, k_mid, now - 2000u64, 1000u64)
+        bs_test_seed_entry(root, k_new, now - 100u64, 1000u64)
+
+        // Orphan lock file with no matching entry directory.
+        let orphan_lock: str = blood_store_lock_path(root, k_orphan)
+        assert fs_write_text(orphan_lock, "")
+
+        // Unrelated non-key directory and file inside root must never be deleted.
+        let unrelated_dir: str = pjoin_os(root, "not-a-store-key")
+        assert fs_mkdir_all(unrelated_dir)
+        let unrelated_file: str = pjoin_os(unrelated_dir, "keep.txt")
+        assert fs_write_text(unrelated_file, "stay")
+
+        // Hold an exclusive lock on `k_old_locked`.
+        let held_fd: std.os.Fd = match blood_store_try_lock(root, k_old_locked, true) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+
+        // 1. Age eviction with generous size cap: removes only `k_old_free` (> 14d),
+        //    keeps `k_old_locked` (locked) and `k_exact_14d` (== 14d, not > 14d).
+        let rep1: BloodStoreEvictReport = blood_store_evict(
+            root,
+            now,
+            BLOOD_STORE_MAX_AGE_NS,
+            1_000_000u64,
+            [k_new.clone()],
+        )
+        assert rep1.removed_age == 1u64
+        assert rep1.removed_size == 0u64
+        assert rep1.skipped_locked == 1u64
+        assert rep1.removed_orphan_locks == 1u64
+        assert !fs_exists(blood_store_entry_dir(root, k_old_free))
+        assert !fs_exists(blood_store_lock_path(root, k_old_free))
+        assert !fs_exists(orphan_lock)
+        assert fs_is_dir(blood_store_entry_dir(root, k_old_locked))
+        assert fs_is_dir(blood_store_entry_dir(root, k_exact_14d))
+        assert fs_is_dir(blood_store_entry_dir(root, k_mid))
+        assert fs_is_dir(blood_store_entry_dir(root, k_new))
+        assert fs_exists(unrelated_file)
+
+        // 2a. Size-cap LRU ordering: remaining 4 entries are ~1018 B each (~4072 B).
+        //     Cap at 3500 B: `k_old_locked` is locked (kept, counted), so only the
+        //     oldest unlocked entry (`k_exact_14d`) is evicted while `k_mid` stays.
+        let rep2a: BloodStoreEvictReport = blood_store_evict(
+            root,
+            now,
+            BLOOD_STORE_MAX_AGE_NS,
+            3500u64,
+            [k_new.clone()],
+        )
+        assert rep2a.removed_size == 1u64
+        assert rep2a.skipped_locked == 1u64
+        assert !fs_exists(blood_store_entry_dir(root, k_exact_14d))
+        assert fs_is_dir(blood_store_entry_dir(root, k_mid))
+        assert fs_is_dir(blood_store_entry_dir(root, k_old_locked))
+        assert fs_is_dir(blood_store_entry_dir(root, k_new))
+        assert rep2a.remaining_bytes <= 3500u64
+
+        // 2b. Tightening cap to 2500 B evicts `k_mid` next, keeping `k_old_locked`
+        //     and protected `k_new`.
+        let rep2: BloodStoreEvictReport = blood_store_evict(
+            root,
+            now,
+            BLOOD_STORE_MAX_AGE_NS,
+            2500u64,
+            [k_new.clone()],
+        )
+        assert rep2.removed_size == 1u64
+        assert rep2.skipped_locked == 1u64
+        assert !fs_exists(blood_store_entry_dir(root, k_mid))
+        assert fs_is_dir(blood_store_entry_dir(root, k_old_locked))
+        assert fs_is_dir(blood_store_entry_dir(root, k_new))
+        assert fs_exists(unrelated_file)
+        assert rep2.remaining_bytes <= 2500u64
+
+        // 3. Once unlocked, `k_old_locked` is evicted on the next pass, and even
+        //    a 0-byte cap leaves the protected `k_new` intact.
+        blood_store_unlock_and_close(move held_fd)
+        let rep3: BloodStoreEvictReport = blood_store_evict(
+            root,
+            now,
+            BLOOD_STORE_MAX_AGE_NS,
+            0u64,
+            [k_new.clone()],
+        )
+        assert rep3.removed_age == 1u64
+        assert !fs_exists(blood_store_entry_dir(root, k_old_locked))
+        assert fs_is_dir(blood_store_entry_dir(root, k_new))
+
+        // 4. Re-acquiring an evicted key succeeds cleanly, and `evict_on_release`
+        //    prunes older unlocked peers while keeping the released store itself.
+        let l_re: BloodStoreLease = match blood_store_acquire_in("test", root, k_old_free, false, now, true) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        assert l_re.kind == .Persistent
+        assert fs_mkdir_all(l_re.db_path)
+        assert bs_test_write_payload(pjoin_os(l_re.db_path, "blob.bin"), 1000u64, 0x42u8)
+        blood_store_release_at(move l_re, now + 10u64, BLOOD_STORE_MAX_AGE_NS, 1500u64)
+        assert fs_is_dir(blood_store_entry_dir(root, k_old_free))
+        assert !fs_exists(blood_store_entry_dir(root, k_new))
+    }
+}
+
+test "blood_store_overrides_checkout_nesting_and_containment" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let base: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-bs-safe") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert base.len() > 0u64
+        defer { fs_remove_tree_quiet(base) }
+
+        let home: str = pjoin_os(base, "home")
+        let mod_dir: str = pjoin_os(base, "my-mod")
+        let sdk_in_home: str = pjoin_os(home, "sdk")
+        let user_db: str = pjoin_os(base, "user-db")
+        let outside: str = pjoin_os(base, "outside")
+        let tmp_dir: str = pjoin_os(base, "tmp")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_mkdir_all(sdk_in_home)
+        assert fs_mkdir_all(user_db)
+        assert fs_mkdir_all(outside)
+        assert fs_mkdir_all(tmp_dir)
+        assert fs_write_text(pjoin_os(mod_dir, "package.blood"), "Package { name: \"my_mod\" caps: [] }\n")
+        let user_sentinel: str = pjoin_os(user_db, "sentinel.txt")
+        assert fs_write_text(user_sentinel, "do-not-delete")
+        let outside_sentinel: str = pjoin_os(outside, "precious.txt")
+        assert fs_write_text(outside_sentinel, "do-not-delete")
+
+        let ver: str = "blood 0.0.23 (#5451f8f8, store vintage #ce5d0f30)"
+        let now: u64 = 5_000_000_000u64
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("TEMP", tmp_dir)
+            std.sys.Env.Test.set("TMP", tmp_dir)
+            std.sys.Env.Test.set("TMPDIR", tmp_dir)
+
+            let base_req: BloodStoreRequest = BloodStoreRequest {
+                tag: "test"
+                mod_dir: mod_dir.clone()
+                sdk_root: sdk_in_home.clone()
+                explicit_db: ""
+                explicit_slot: false
+                clean: false
+                sandbox: false
+            }
+
+            // 1. SDK installed at `<MARROW_HOME>/sdk` is a sibling of `cache/blood-db`, not nested.
+            let lp: BloodStoreLease = match blood_store_acquire_with_version(base_req, ver, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert lp.kind == .Persistent
+            let expected_root: str = blood_store_canon_path(blood_store_root_for_home(home))
+            assert blood_store_path_is_within_canon(blood_store_canon_path(lp.db_path), expected_root)
+            blood_store_release_at(move lp, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+
+            // 2. Explicit `--db` is respected, never deleted on release, and rejects `--clean` / `--slot`.
+            let db_req: BloodStoreRequest = BloodStoreRequest {
+                tag: "test"
+                mod_dir: mod_dir.clone()
+                sdk_root: sdk_in_home.clone()
+                explicit_db: user_db.clone()
+                explicit_slot: false
+                clean: false
+                sandbox: false
+            }
+            let le: BloodStoreLease = match blood_store_acquire_with_version(db_req, ver, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert le.kind == .ExplicitDb
+            assert blood_store_canon_path(le.db_path) == blood_store_canon_path(user_db)
+            blood_store_release_at(move le, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+            assert fs_exists(user_sentinel)
+            assert blood_store_validate_flags(user_db, false, true) is .Err
+            assert blood_store_validate_flags(user_db, true, false) is .Err
+            assert fs_exists(user_sentinel)
+
+            // 3. Explicit `--slot` omits `--db` and rejects `--clean`.
+            let slot_req: BloodStoreRequest = BloodStoreRequest {
+                tag: "test"
+                mod_dir: mod_dir.clone()
+                sdk_root: sdk_in_home.clone()
+                explicit_db: ""
+                explicit_slot: true
+                clean: false
+                sandbox: false
+            }
+            let ls: BloodStoreLease = match blood_store_acquire_with_version(slot_req, ver, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert ls.kind == .EnvManaged
+            assert ls.db_path == ""
+            blood_store_release_at(move ls, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+            assert blood_store_validate_flags("", true, true) is .Err
+
+            // 4. `BLOOD_DB` and `BLOOD_SLOT` env overrides are respected and reject `--clean`.
+            std.sys.Env.Test.set("BLOOD_DB", user_db)
+            assert blood_store_will_pass_db("")
+            assert blood_store_validate_flags("", false, true) is .Err
+            let lenv_db: BloodStoreLease = match blood_store_acquire_with_version(base_req, ver, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert lenv_db.kind == .ExplicitDb
+            assert blood_store_canon_path(lenv_db.db_path) == blood_store_canon_path(user_db)
+            blood_store_release_at(move lenv_db, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+            assert fs_exists(user_sentinel)
+            std.sys.Env.Test.unset("BLOOD_DB")
+
+            std.sys.Env.Test.set("BLOOD_SLOT", "worker-1")
+            assert !blood_store_will_pass_db("")
+            assert blood_store_validate_flags("", false, true) is .Err
+            let lenv_slot: BloodStoreLease = match blood_store_acquire_with_version(base_req, ver, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert lenv_slot.kind == .EnvManaged
+            assert lenv_slot.db_path == ""
+            blood_store_release_at(move lenv_slot, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+            std.sys.Env.Test.unset("BLOOD_SLOT")
+
+            // 5. `MARROW_HOME` nested inside the mod checkout falls back to a temp store
+            //    outside the mod checkout and never creates `cache/blood-db` inside it.
+            let nested_home: str = pjoin_os(mod_dir, ".marrow-home")
+            std.sys.Env.Test.set("MARROW_HOME", nested_home)
+            let ln: BloodStoreLease = match blood_store_acquire_with_version(base_req, ver, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert ln.kind == .Temp
+            let ln_path: str = ln.db_path.clone()
+            assert !blood_store_path_is_within_canon(blood_store_canon_path(ln_path), blood_store_canon_path(mod_dir))
+            assert !fs_exists(blood_store_root_for_home(nested_home))
+            blood_store_release_at(move ln, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+            assert !fs_exists(ln_path)
+
+            // 6. `MARROW_HOME` nested inside an enclosing workspace checkout also falls back.
+            let ws_dir: str = pjoin_os(base, "ws")
+            let ws_mod: str = pjoin_os(pjoin_os(ws_dir, "mods"), "ember")
+            assert fs_mkdir_all(ws_mod)
+            assert fs_write_text(pjoin_os(ws_dir, "workspace.blood"), "Workspace { members: [\"mods/ember\"] }\n")
+            assert fs_write_text(pjoin_os(ws_mod, "package.blood"), "Package { name: \"ember\" caps: [] }\n")
+            let ws_home: str = pjoin_os(ws_dir, ".marrow-home")
+            assert blood_store_root_overlaps_checkout(blood_store_root_for_home(ws_home), ws_mod, "")
+        }
+
+        // 7. Path-containment safety: invalid keys and symlinked entries/db/root are never followed or deleted.
+        let root: str = blood_store_root_for_home(home)
+        assert !blood_store_entry_is_contained(root, "../outside", outside)
+        assert !blood_store_entry_is_contained(root, "00000000000000000000000000000009", outside)
+        assert !blood_store_db_is_contained(root, "00000000000000000000000000000009", outside)
+
+        // A directory planted at `<key>.lock` is refused cleanly (never treated as a lock file).
+        let bad_lock_key: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        assert fs_mkdir_all(blood_store_lock_path(root, bad_lock_key))
+        match blood_store_acquire_in("test", root, bad_lock_key, true, now, false) {
+            .Ok { value } => {
+                blood_store_release_at(move value, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+                assert false
+                return
+            },
+            .Err { .. } => (),
+        }
+        let l_bl: BloodStoreLease = match blood_store_acquire_in("test", root, bad_lock_key, false, now, false) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        assert l_bl.kind == .Temp
+        blood_store_release_at(move l_bl, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+
+        // A regular file planted at `<key>/db` is refused on `--clean` and falls back to temp otherwise.
+        let bad_db_key: str = "cccccccccccccccccccccccccccccccc"
+        let bad_db_file: str = pjoin_os(blood_store_entry_dir(root, bad_db_key), BLOOD_STORE_DB_SUBDIR)
+        assert fs_write_text(bad_db_file, "not-a-dir")
+        match blood_store_acquire_in("test", root, bad_db_key, true, now, false) {
+            .Ok { value } => {
+                blood_store_release_at(move value, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+                assert false
+                return
+            },
+            .Err { .. } => (),
+        }
+        assert fs_exists(bad_db_file)
+        let l_bd: BloodStoreLease = match blood_store_acquire_in("test", root, bad_db_key, false, now, false) {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        assert l_bd.kind == .Temp
+        blood_store_release_at(move l_bd, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+        assert fs_exists(bad_db_file)
+
+        let sym_key: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sym_entry: str = blood_store_entry_dir(root, sym_key)
+        let made_sym: bool = try {
+            std.sys.Fs.symlink(outside, sym_entry)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made_sym {
+            assert !blood_store_entry_is_contained(root, sym_key, sym_entry)
+            let _rep: BloodStoreEvictReport = blood_store_evict(root, now + 10u64 * BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_MAX_AGE_NS, 0u64, Vec.new<str>())
+            assert fs_exists(outside_sentinel)
+            match blood_store_acquire_in("test", root, sym_key, true, now, false) {
+                .Ok { value } => {
+                    blood_store_release_at(move value, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+                    assert false
+                    return
+                },
+                .Err { .. } => (),
+            }
+            assert fs_exists(outside_sentinel)
+            let l_fb: BloodStoreLease = match blood_store_acquire_in("test", root, sym_key, false, now, false) {
+                .Ok { value } => move value,
+                .Err { .. } => { assert false; return },
+            }
+            assert l_fb.kind == .Temp
+            blood_store_release_at(move l_fb, now, BLOOD_STORE_MAX_AGE_NS, BLOOD_STORE_DEFAULT_MAX_BYTES)
+            assert fs_exists(outside_sentinel)
+        }
+    }
+}
+
+test "blood_store_cli_clean_and_db_flag_validation" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-bs-flags") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert base.len() > 0u64
+        defer { fs_remove_tree_quiet(base) }
+        let user_db: str = pjoin_os(base, "keep-db")
+        assert fs_mkdir_all(user_db)
+        let keep_file: str = pjoin_os(user_db, "keep.txt")
+        assert fs_write_text(keep_file, "keep")
+
+        // Help text mentions `--clean` across test, build, check, and fuse.
+        assert cmd_test(["test", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--clean")
+        assert cmd_build(["build", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--clean")
+        assert cmd_check(["check", "--help"]) == 0u8
+        let ch: str = install_capture_take(out_cap)
+        assert ch.contains("--clean") && ch.contains("--db <dir>")
+        assert cmd_fuse(["fuse", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--clean")
+
+        // `--clean` with `--db` is rejected (exit 2) without touching `user_db`.
+        assert cmd_test(["test", base.clone(), "--db", user_db.clone(), "--clean"]) == 2u8
+        assert install_capture_take(err_cap).contains("--clean cannot be combined with --db")
+        assert cmd_test(["test", "--db="]) == 2u8
+        let _ = install_capture_take(err_cap)
+        assert cmd_test(["test", base.clone(), "--db", user_db.clone(), "--slot", "s1"]) == 2u8
+        assert install_capture_take(err_cap).contains("--slot cannot be combined with --db")
+        assert cmd_test(["test", base.clone(), "--slot", "s1", "--clean"]) == 2u8
+        assert install_capture_take(err_cap).contains("--clean cannot be combined with --slot")
+
+        assert cmd_build(["build", base.clone(), "--db", user_db.clone(), "--clean", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--clean cannot be combined with --db")
+
+        assert cmd_check(["check", base.clone(), "--clean", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--clean requires --blood")
+        assert cmd_check(["check", base.clone(), "--db", user_db.clone(), "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--db requires --blood")
+        assert cmd_check(["check", base.clone(), "--blood", "--db", user_db.clone(), "--clean", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--clean cannot be combined with --db")
+
+        let out_clot: str = pjoin_os(base, "out.clot")
+        assert cmd_fuse(["fuse", base.clone(), "-o", out_clot.clone(), "--clean", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--clean requires --compile")
+        assert cmd_fuse(["fuse", "--compile", base.clone(), "-o", out_clot.clone(), "--db", user_db.clone(), "--clean", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--clean cannot be combined with --db")
+
+        // `--clean` with `BLOOD_DB` set is also rejected (exit 2) without touching `user_db`.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOOD_DB", user_db)
+            assert cmd_test(["test", base.clone(), "--clean"]) == 2u8
+            assert install_capture_take(err_cap).contains("BLOOD_DB")
+            assert cmd_build(["build", base.clone(), "--clean", "--json"]) == 2u8
+            assert install_capture_take(out_cap).contains("BLOOD_DB")
+            assert cmd_check(["check", base.clone(), "--blood", "--clean", "--json"]) == 2u8
+            assert install_capture_take(out_cap).contains("BLOOD_DB")
+            assert cmd_fuse(["fuse", "--compile", base.clone(), "-o", out_clot, "--clean", "--json"]) == 2u8
+            assert install_capture_take(out_cap).contains("BLOOD_DB")
+        }
+        assert fs_exists(keep_file)
+    }
+}
