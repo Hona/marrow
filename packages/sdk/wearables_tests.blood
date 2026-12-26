@@ -133,3 +133,109 @@ test "wearables_simhost_roundtrip" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_held_item_tint_codec_zero_alloc() -> bool {
+    let eid: ai.EntityId = player_entity(42u32)
+    let buf: [u8; 16] = [0u8; 16]
+    if !encode_held_item_tint_req(mut buf, eid, HAND_OFF, 0x00FF_0080u32) { return false }
+    let .Some((de, dh, dr)) = decode_held_item_tint_req(buf) else { return false }
+    if de.bits != eid.bits || dh != HAND_OFF || dr != 0x00FF_0080u32 { return false }
+    let short: [u8; 15] = [0u8; 15]
+    if encode_held_item_tint_req(mut short, eid, HAND_MAIN, 0xFF00_00FFu32) { return false }
+    if decode_held_item_tint_req(short).is_some() { return false }
+    let long_buf: [u8; 17] = [0u8; 17]
+    if decode_held_item_tint_req(long_buf).is_some() { return false }
+    if encode_held_item_tint_req(mut buf, ai.ENTITY_NULL, HAND_MAIN, 0xFF00_00FFu32) { return false }
+    if encode_held_item_tint_req(mut buf, eid, 2u8, 0xFF00_00FFu32) { return false }
+    let bad_pad: [u8; 16] = buf
+    bad_pad[10u64] = 1u8
+    if decode_held_item_tint_req(bad_pad).is_some() { return false }
+    if !held_item_tint_is_clear(HELD_ITEM_TINT_CLEAR) { return false }
+    if !held_item_tint_is_clear(HELD_ITEM_TINT_IDENTITY) { return false }
+    if held_item_tint_is_clear(0x00FF_00FFu32) { return false }
+    if held_item_tint_is_clear(0xFF00_0000u32) { return false }
+    true
+}
+
+test "held_item_tint_codec_sim_ownership_caps_and_despawn" {
+    assert check_held_item_tint_codec_zero_alloc()
+    assert HELD_ITEM_TINT_REQ_BYTES == 16u64
+    assert HELD_ITEM_TINT_MAX_PER_SLOT == 512u64
+    assert HELD_ITEM_TINT_MAX_GLOBAL == 4096u64
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let eid: ai.EntityId = player_entity(7u32)
+    let other: ai.EntityId = player_entity(8u32)
+
+    provide { SimHost(s) } {
+        // Validation: null entity (incl. player_entity(LOCAL_PLAYER_ID)) and invalid hand rejected.
+        assert !Gpu.held_item_tint_set(ai.ENTITY_NULL, HAND_MAIN, 0x00FF_00FFu32)
+        assert !Gpu.held_item_tint_set(player_entity(LOCAL_PLAYER_ID), HAND_OFF, 0x00FF_00FFu32)
+        assert !Gpu.held_item_tint_set(eid, 2u8, 0x00FF_00FFu32)
+        assert !Gpu.held_item_tint_set(eid, 255u8, 0x00FF_00FFu32)
+
+        // Independent main/off hand tints; unaffected by entity_attachments_clear.
+        assert Gpu.held_item_tint_set(eid, HAND_MAIN, 0xFF00_00FFu32)
+        assert Gpu.held_item_tint_set(eid, HAND_OFF, 0x00FF_00FFu32)
+        assert sim_held_item_tint_get(s, eid, HAND_MAIN) == .Some(0xFF00_00FFu32)
+        assert sim_held_item_tint_get(s, eid, HAND_OFF) == .Some(0x00FF_00FFu32)
+        assert sim_held_item_tint_get(s, other, HAND_OFF) == .None
+        assert Gpu.entity_attachments_clear(ai.ENTITY_NULL)
+        assert sim_held_item_tint_get(s, eid, HAND_OFF) == .Some(0x00FF_00FFu32)
+
+        // Multi-slot ownership: last writer wins; clearing slot 2 restores slot 0.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+            st.active_mod_slot = 2u16
+        })
+        assert Gpu.held_item_tint_set(eid, HAND_OFF, 0x0000_FFFFu32)
+        assert sim_held_item_tint_get(s, eid, HAND_OFF) == .Some(0x0000_FFFFu32)
+        assert Gpu.held_item_tint_set(eid, HAND_OFF, HELD_ITEM_TINT_IDENTITY)
+        assert sim_held_item_tint_get(s, eid, HAND_OFF) == .Some(0x00FF_00FFu32)
+
+        // Slot 0 clears via 0 and 0xFFFFFFFF.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+            st.active_mod_slot = 0u16
+        })
+        assert Gpu.held_item_tint_set(eid, HAND_OFF, HELD_ITEM_TINT_CLEAR)
+        assert sim_held_item_tint_get(s, eid, HAND_OFF) == .None
+        assert Gpu.held_item_tint_set(eid, HAND_MAIN, HELD_ITEM_TINT_IDENTITY)
+        assert sim_held_item_tint_get(s, eid, HAND_MAIN) == .None
+
+        // Despawning a simulated entity prunes its held-item tints.
+        let spawned: ai.EntityId = WorldWrite.spawn_entity(1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32)
+        assert !ai.EntityId.is_null(spawned)
+        assert Gpu.held_item_tint_set(spawned, HAND_MAIN, 0x1122_33FFu32)
+        assert sim_held_item_tint_get(s, spawned, HAND_MAIN) == .Some(0x1122_33FFu32)
+        assert WorldWrite.entity_despawn(spawned)
+        assert sim_held_item_tint_get(s, spawned, HAND_MAIN) == .None
+
+        // Denied when SVC_BIT_GPU is absent.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+        })
+        assert !Gpu.held_item_tint_set(eid, HAND_OFF, 0x00FF_00FFu32)
+    }
+
+    // Per-slot cap (512) + in-place update + global cap (4096 = 8 * 512) + clear_slot.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let slot: u32 = 0u32
+        while slot < 8u32 {
+            let k: u32 = 1u32
+            while k <= 512u32 {
+                assert sim_held_item_tint_set_locked(mut st, slot, player_entity(k), HAND_MAIN, 0x2244_66FFu32)
+                k += 1u32
+            }
+            assert !sim_held_item_tint_set_locked(mut st, slot, player_entity(513u32), HAND_MAIN, 0x2244_66FFu32)
+            assert sim_held_item_tint_set_locked(mut st, slot, player_entity(1u32), HAND_MAIN, 0x3355_77FFu32)
+            slot += 1u32
+        }
+        assert st.wearables.held_item_tints.len() == HELD_ITEM_TINT_MAX_GLOBAL
+        assert !sim_held_item_tint_set_locked(mut st, 8u32, player_entity(1u32), HAND_MAIN, 0x4466_88FFu32)
+        assert sim_held_item_tint_set_locked(mut st, 8u32, player_entity(1u32), HAND_MAIN, HELD_ITEM_TINT_CLEAR)
+        assert sim_held_item_tint_clear_slot_locked(mut st.wearables, 0u32) == 512u32
+        assert sim_held_item_tint_set_locked(mut st, 8u32, player_entity(1u32), HAND_MAIN, 0x4466_88FFu32)
+        assert !sim_held_item_tint_set_locked(mut st, abi_vtable.BMOD_MAX_MOD_SLOTS, player_entity(1u32), HAND_MAIN, 0x4466_88FFu32)
+    })
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

@@ -3244,6 +3244,38 @@ pub shareable service Gpu {
     /// hidden, during a `CAPTURE_FLAG_HIDE_HAND` capture, or when the local player is invisible or
     /// has no extracted skin. Client-only.
     fn player_arm_draw(main_hand: bool, pos: [f32; 3], quat: [f32; 4], scale: [f32; 3]) -> bool
+    /// Sets or clears a retained client-side multiplicative color tint on the item held in `hand`
+    /// (`HAND_MAIN = 0` or `HAND_OFF = 1`) by `entity`, drawn in both first person (local player)
+    /// and third person (players and armed entities using `ItemInHandLayer`, including spyglass
+    /// held-to-eye rendering).
+    ///
+    /// `rgba` uses canonical `0xRRGGBBAA` byte order (red in bits `24..31`, green in `16..23`,
+    /// blue in `8..15`, alpha in `0..7`; for example `0x00FF00FF` is opaque green and `0xFF0000FF`
+    /// is opaque red). Pass `0` (`HELD_ITEM_TINT_CLEAR`, matching `set_block_tint_batch`) or
+    /// `0xFFFFFFFF` (`HELD_ITEM_TINT_IDENTITY`) to clear the calling mod slot's tint for
+    /// `(entity, hand)`.
+    ///
+    /// Multiplies every rendered color of the held item, including untinted and tinted regular item
+    /// quads as well as special models such as shields (base, banner patterns, and glint),
+    /// tridents, banners, chests, skulls, and decorated pots, without altering glowing outline
+    /// colors or leaking to other items or entities. When alpha is `1..=254`, cutout item sheets,
+    /// `SpriteId`/`Identifier` special models, and shield/banner pattern layers switch to
+    /// translucent blending; pre-built opaque model pipelines (such as enchanted non-patterned
+    /// `entitySolidGlint` and cutout skulls) keep their vanilla pipeline and still multiply RGB and
+    /// vertex alpha. Non-zero `rgba` with alpha `0` skips submitting the held item.
+    ///
+    /// Pass a live `ai.EntityId` (such as `player_entity(pid)` for a non-zero player ID, matching
+    /// `entity_equip_override`); `ai.ENTITY_NULL` and invalid `hand` values return `false`. Entries
+    /// are owned per mod slot (last writer wins; clearing or unloading one mod restores any
+    /// remaining mod's tint on the same `(entity, hand)`), bounded to
+    /// `HELD_ITEM_TINT_MAX_PER_SLOT` (`512`) per slot and `HELD_ITEM_TINT_MAX_GLOBAL` (`4096`)
+    /// total (in-place updates and clears still succeed at cap), and unaffected by
+    /// `entity_attachments_clear`. Zero render-path cost while no mod holds an active tint.
+    ///
+    /// Auto-cleared on mod disable, reload, unload, quarantine, pack swap, disconnect, level
+    /// change, shutdown, and when the target entity is removed from the client level. Client-only
+    /// (requires `.Render`; denied with `SVC_ERR_DENIED` on server hooks and dedicated servers).
+    fn held_item_tint_set(entity: ai.EntityId, hand: u8, rgba: u32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

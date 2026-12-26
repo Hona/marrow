@@ -39,6 +39,8 @@ pub const SYNC_OP_ATTRS_CLEAR_SLOT: u32 = 312u32
 pub const SYNC_OP_DISPENSE_SET_RESULT: u32 = 313u32
 /// Host sync opcode: set or clear a mod slot's per-entity wearable stat scalar (`TRAIT_STAT_*`).
 pub const SYNC_OP_ENTITY_TRAIT_SCALAR_SET: u32 = 314u32
+/// Host sync opcode: set or clear a mod slot's client-side multiplicative held-item tint.
+pub const SYNC_OP_HELD_ITEM_TINT_SET: u32 = 315u32
 
 priv const WEARABLES_SLOT_WORDS: u64 = 16u64
 priv const WEARABLES_MAX_TRACKED_SLOTS: u32 = 1024u32
@@ -67,10 +69,11 @@ pub fn wearables_bridge_state_new() -> WearablesBridgeState {
     }
 }
 
-/// Schedules host-side cleanup of `slot`'s 3D attachments, cosmetic overrides, transient
-/// attribute modifiers, and wearable traits when `slot` is reset, disabled, or quarantined.
+/// Schedules host-side cleanup of `slot`'s client-side 3D attachments, cosmetic overrides, and
+/// held-item tints (and drops `slot`'s simulated held-item tints) when `slot` is reset, disabled,
+/// reloaded, unloaded, or quarantined.
 @budget(max_heap_allocs: 0)
-pub fn rt_wearables_clear_slot(mut b: HostBridge, slot: u32) {
+pub fn rt_wearables_clear_client_slot(mut b: HostBridge, slot: u32) {
     if slot >= MAX_MOD_SLOTS || slot >= WEARABLES_MAX_TRACKED_SLOTS {
         return
     }
@@ -80,6 +83,36 @@ pub fn rt_wearables_clear_slot(mut b: HostBridge, slot: u32) {
         b.wearables.active_client[w] = b.wearables.active_client[w] & (~bit)
         b.wearables.pending_clear_client[w] = b.wearables.pending_clear_client[w] | bit
     }
+    let _ht_rm: u32 = marrow.sim_held_item_tint_clear_slot_locked(mut b.sim.wearables, slot)
+}
+
+/// Clears all client-side wearable ownership bits and simulated held-item tints across every slot,
+/// optionally queueing `SYNC_OP_WEARABLES_CLEAR_SLOT` for previously active client slots.
+@budget(max_heap_allocs: 0)
+pub fn rt_wearables_clear_all_client(mut b: HostBridge, emit_host_clear: bool) {
+    let w: u64 = 0u64
+    while w < WEARABLES_SLOT_WORDS {
+        if emit_host_clear {
+            b.wearables.pending_clear_client[w] = b.wearables.pending_clear_client[w] | b.wearables.active_client[w]
+        } else {
+            b.wearables.pending_clear_client[w] = 0u64
+        }
+        b.wearables.active_client[w] = 0u64
+        w += 1u64
+    }
+    b.sim.wearables.held_item_tints.clear()
+}
+
+/// Schedules host-side cleanup of `slot`'s 3D attachments, cosmetic overrides, held-item tints,
+/// transient attribute modifiers, and wearable traits when `slot` is reset, disabled, or quarantined.
+@budget(max_heap_allocs: 0)
+pub fn rt_wearables_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= WEARABLES_MAX_TRACKED_SLOTS {
+        return
+    }
+    rt_wearables_clear_client_slot(mut b, slot)
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
     if (b.wearables.active_server[w] & bit) != 0u64 {
         b.wearables.active_server[w] = b.wearables.active_server[w] & (~bit)
         b.wearables.pending_clear_server[w] = b.wearables.pending_clear_server[w] | bit
@@ -145,6 +178,7 @@ pub fn rt_is_gpu_wearables_op(op: u32) -> bool {
     op == marrow.OP_GPU_ENTITY_ATTACHMENTS_SET
         || op == marrow.OP_GPU_ENTITY_EQUIP_OVERRIDE
         || op == marrow.OP_GPU_ENTITY_ATTACHMENTS_CLEAR
+        || op == marrow.OP_GPU_HELD_ITEM_TINT_SET
 }
 
 /// Returns `true` when `op` is one of the PR 2 `WorldRead` attribute/equipment opcodes.
@@ -235,6 +269,56 @@ priv fn rt_dispatch_gpu_wearables(bh: u64, mod_slot: u32, op: u32, in_bytes: [u8
         if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let ok: bool = wb_call_bool_prefixed(ctx, SYNC_OP_EQUIP_OVERRIDE, mod_slot, in_bytes)
         if ok && in_bytes[9u64] != marrow.EQUIP_OVERRIDE_CLEAR { wb_mark_slot(bh, mod_slot, false) }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_GPU_HELD_ITEM_TINT_SET {
+        let .Some((eid, hand, rgba)) = marrow.decode_held_item_tint_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let is_clear: bool = marrow.held_item_tint_is_clear(rgba)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if mod_slot >= MAX_MOD_SLOTS {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if b_sl[0u64].host_sync_call_fn == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            let ok_sim: bool = marrow.sim_held_item_tint_set_locked(mut b_sl[0u64].sim, mod_slot, eid, hand, rgba)
+            if ok_sim && !is_clear && mod_slot < WEARABLES_MAX_TRACKED_SLOTS {
+                let w: u64 = (mod_slot / 64u32).to_u64()
+                let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+                b_sl[0u64].wearables.active_client[w] = b_sl[0u64].wearables.active_client[w] | bit
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_bool(out_ptr, out_cap, ok_sim)
+        }
+        let sctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if sctx.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(sctx.sim_sink_handle)
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut req, 0u64, mod_slot)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            req[4u64 + i] = in_bytes[i]
+            i += 1u64
+        }
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut_ctx(sctx, SYNC_OP_HELD_ITEM_TINT_SET, req, mut out)
+        let ok: bool = rc == 1i32 && out[0u64] == 1u8
+        if ok && !is_clear { wb_mark_slot(bh, mod_slot, false) }
         return svc_reply_bool(out_ptr, out_cap, ok)
     }
     if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -350,4 +434,72 @@ test "wearables_bridge_slot_clear_and_sync_ops" {
     assert b.wearables.active_server[1u64] == 0u64
     assert b.wearables.pending_clear_server[1u64] == (1u64 << 3u64)
     rt_wearables_clear_slot(mut b, 9999u32)
+    assert SYNC_OP_HELD_ITEM_TINT_SET == 315u32
+    assert rt_is_gpu_wearables_op(marrow.OP_GPU_HELD_ITEM_TINT_SET)
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_HELD_ITEM_TINT_SET)
+    assert !rt_job_worker_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_HELD_ITEM_TINT_SET)
+}
+
+test "wearables_bridge_held_item_tint_dispatch_and_cleanup" {
+    provide { sys.SysC, RtC } {
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(out_addr)
+        let b: HostBridge = HostBridge.new()
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let out_buf: [u8; 4] = [0u8; 4]
+        let eid: ai.EntityId = marrow.player_entity(42u32)
+        let req: [u8; 16] = [0u8; 16]
+        assert marrow.encode_held_item_tint_req(mut req, eid, marrow.HAND_OFF, 0x00FF_00FFu32)
+
+        // Bad length, non-zero pad, invalid hand, null entity, and small/null output.
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, req[0u64..15u64], out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_pad: [u8; 16] = req
+        bad_pad[9u64] = 1u8
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, bad_pad, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_hand: [u8; 16] = req
+        bad_hand[8u64] = 2u8
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, bad_hand, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_eid: [u8; 16] = [0u8; 16]
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, bad_eid, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, req, out_addr, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, req, 0u64, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Client-only sim path stores tint and marks active_client for slot 3.
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, req, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert out_buf[0u64] == 1u8
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert (sl[0u64].wearables.active_client[0u64] & (1u64 << 3u64)) != 0u64
+            assert marrow.sim_held_item_tint_get_locked(sl[0u64].sim, eid, marrow.HAND_OFF) == .Some(0x00FF_00FFu32)
+            // rt_lod_clear_slot (disable/reload/unload/quarantine/pack-swap) clears client tint and queues host clear.
+            let _ = rt_lod_clear_slot(mut sl[0u64], 3u32)
+            assert (sl[0u64].wearables.active_client[0u64] & (1u64 << 3u64)) == 0u64
+            assert (sl[0u64].wearables.pending_clear_client[0u64] & (1u64 << 3u64)) != 0u64
+            assert marrow.sim_held_item_tint_get_locked(sl[0u64].sim, eid, marrow.HAND_OFF) == .None
+            // Clear-all (world clear / full pack swap) drops sim tints and queues active slots.
+            assert marrow.sim_held_item_tint_set_locked(mut sl[0u64].sim, 5u32, eid, marrow.HAND_MAIN, 0xFF00_00FFu32)
+            sl[0u64].wearables.active_client[0u64] = 1u64 << 5u64
+            rt_lod_clear_all(mut sl[0u64], true)
+            assert sl[0u64].wearables.active_client[0u64] == 0u64
+            assert (sl[0u64].wearables.pending_clear_client[0u64] & (1u64 << 5u64)) != 0u64
+            assert sl[0u64].sim.wearables.held_item_tints.len() == 0u64
+            // Server hook denial.
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, req, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert rt_dispatch_gpu_wearables(bh, 3u32, marrow.OP_GPU_HELD_ITEM_TINT_SET, req, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+    }
 }

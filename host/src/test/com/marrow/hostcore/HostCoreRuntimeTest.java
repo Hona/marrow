@@ -17027,7 +17027,18 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-742.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5A5C144F78B1B70AL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1103: prior 742-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 131, "i1103: at least 131 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-743.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC881BFB81E650B1EL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1077: prior 743-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.checkClotCompat("prev-744.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5ACB902A8C299A99L, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1077: prior 744-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 133, "i1077: at least 133 compatible ABI v4 hashes");
+        checkEq(315, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, "i1077: SYNC_OP_HELD_ITEM_TINT_SET == 315");
+        check(WearablesCodec.isClientSyncOp(315) && !WearablesCodec.isAttrSyncOp(315), "i1077: 315 is client-only wearables sync op");
+        check(!WearablesCodec.isClientSyncOp(316), "i1077: 316 is unassigned");
+        check(WearablesCodec.isHeldItemTintClear(0) && WearablesCodec.isHeldItemTintClear(0xFFFF_FFFF), "i1077: 0 and 0xFFFFFFFF clear");
+        check(!WearablesCodec.isHeldItemTintClear(0x00FF_00FF) && !WearablesCodec.isHeldItemTintClear(0xFF00_0000), "i1077: active tints do not clear");
         checkEq(424, ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS, "i1072: SYNC_OP_CLIENT_ENTITY_EVENTS == 424");
         check(ClientVfxCodec.isClientSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 is client sync op");
         check(!ClientVfxCodec.isCommonSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 not common sync op");

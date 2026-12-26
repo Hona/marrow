@@ -38,6 +38,10 @@ public final class WearablesCodec {
     public static final int SYNC_OP_ENTITY_TRAIT_SCALAR_SET = 314;
     public static final int SYNC_OP_ATTR_END = 314;
 
+    // --- Client-only held-item tint sync op (315) ---
+    /** Client-only: set or clear one mod slot's multiplicative held-item tint ({@code Gpu.held_item_tint_set}). */
+    public static final int SYNC_OP_HELD_ITEM_TINT_SET = 315;
+
     /** Reserved S2C-only host channel replicating merged entity traits and movement/use scalars to remote clients. */
     public static final String CHANNEL_TRAITS = "marrow:traits";
     /** {@code xxh64("marrow:traits", 0)} used to block spoofed mod frames. */
@@ -56,7 +60,8 @@ public final class WearablesCodec {
     public static final int MTR1_SET_BYTES = 56;
 
     public static boolean isClientSyncOp(int op) {
-        return op >= SYNC_OP_CLIENT_BASE && op <= SYNC_OP_CLIENT_END;
+        return (op >= SYNC_OP_CLIENT_BASE && op <= SYNC_OP_CLIENT_END)
+            || op == SYNC_OP_HELD_ITEM_TINT_SET;
     }
 
     public static boolean isAttrSyncOp(int op) {
@@ -105,6 +110,29 @@ public final class WearablesCodec {
     public static final int EQUIP_SLOT_BODY = 6;
     public static final int EQUIP_SLOT_SADDLE = 7;
     public static final int EQUIP_SLOT_COUNT = 8;
+
+    // --- Held-item tint overrides (Gpu.held_item_tint_set, SYNC_OP_HELD_ITEM_TINT_SET = 315) ---
+    /** Maximum valid mod slot count matching {@code BMOD_MAX_MOD_SLOTS}. */
+    public static final int MAX_MOD_SLOTS = 1024;
+    /** Exact LE byte size of {@link #SYNC_OP_HELD_ITEM_TINT_SET}: {@code modSlot(4) + entity(8) + hand(1) + pad(3) + rgba(4)}. */
+    public static final int HELD_ITEM_TINT_REQ_BYTES = 20;
+    /** Hand discriminant for main hand ({@code HAND_MAIN}). */
+    public static final int HELD_ITEM_TINT_HAND_MAIN = 0;
+    /** Hand discriminant for off hand ({@code HAND_OFF}). */
+    public static final int HELD_ITEM_TINT_HAND_OFF = 1;
+    /** Clear sentinel ({@code 0}, matching {@code Gpu.set_block_tint_batch}). */
+    public static final int HELD_ITEM_TINT_CLEAR = 0;
+    /** Opaque white multiplicative identity ({@code 0xFFFFFFFF}, also clears the calling slot's tint). */
+    public static final int HELD_ITEM_TINT_IDENTITY = 0xFFFF_FFFF;
+    /** Maximum active {@code (entity, hand)} held-item tint entries per mod slot. */
+    public static final int HELD_ITEM_TINT_MAX_PER_SLOT = 512;
+    /** Maximum active {@code (modSlot, entity, hand)} held-item tint entries across all mod slots. */
+    public static final int HELD_ITEM_TINT_MAX_GLOBAL = 4096;
+
+    /** Returns {@code true} when {@code rgba} clears the calling slot's held-item tint ({@code 0} or {@code 0xFFFFFFFF}). */
+    public static boolean isHeldItemTintClear(int rgba) {
+        return rgba == HELD_ITEM_TINT_CLEAR || rgba == HELD_ITEM_TINT_IDENTITY;
+    }
 
     // --- AttributeModifier operations ---
     public static final int ATTR_OP_ADD_VALUE = 0;

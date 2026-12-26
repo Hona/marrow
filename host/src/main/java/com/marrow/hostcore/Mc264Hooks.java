@@ -37,6 +37,7 @@ public final class Mc264Hooks {
     public static final String BANNER_CLOTH = "com/marrow/mc264/Mc264BannerCloth";
     public static final String BLOCK_ENTITY_POSE = "com/marrow/mc264/Mc264BlockEntityPose";
     public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
+    public static final String HELD_ITEM_TINT = "com/marrow/mc264/Mc264HeldItemTint";
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
     public static final String FLOWER_POTS = "com/marrow/mc264/Mc264FlowerPots";
@@ -144,6 +145,10 @@ public final class Mc264Hooks {
     public static final String CLS_SHADER_MANAGER = "net/minecraft/client/renderer/ShaderManager";
     public static final String CLS_FIRST_PERSON_HANDS = "net/minecraft/client/renderer/FirstPersonHandsAndItemsRenderer";
     public static final String CLS_FIRST_PERSON_HANDS_STATE = "net/minecraft/client/player/FirstPersonHandsAndItems";
+    public static final String CLS_ITEM_IN_HAND_LAYER =
+        "net/minecraft/client/renderer/entity/layers/ItemInHandLayer";
+    public static final String CLS_PLAYER_ITEM_IN_HAND_LAYER =
+        "net/minecraft/client/renderer/entity/layers/PlayerItemInHandLayer";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
     public static final String CLS_LIVING_ENTITY_RENDER_STATE =
@@ -3132,7 +3137,9 @@ public final class Mc264Hooks {
                 Arg.THIS,
                 Arg.iload(1),
                 Arg.field(CLS_CLIENT_LEVEL, "blockStatePredictionHandler",
-                    "Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;"))
+                    "Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")),
+            Hook.tail("removeEntity", "(ILnet/minecraft/world/entity/Entity$RemovalReason;)V",
+                HELD_ITEM_TINT, "onEntityRemoved", "(I)V", Arg.iload(1))
         )),
         Map.entry(CLS_CLIENT_CHUNK_CACHE, List.of(
             Hook.tail("onLightUpdate",
@@ -3254,6 +3261,16 @@ public final class Mc264Hooks {
                 DETACHED_CAM, "onSubmitHandsExit",
                 "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;)V",
                 Arg.aload(4)),
+            Hook.redirectInvoke(
+                "submitArmWithItem",
+                "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                InvokeMatch.all(
+                    "net/minecraft/client/renderer/item/ItemStackRenderState",
+                    "submit",
+                    "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"),
+                HELD_ITEM_TINT, "submitFirstPersonItem",
+                "(Lnet/minecraft/client/renderer/item/ItemStackRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIILnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/world/InteractionHand;)V",
+                Arg.aload(1), Arg.aload(5)),
             Hook.afterInvoke(
                 "submitArmWithItem",
                 "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
@@ -3291,6 +3308,30 @@ public final class Mc264Hooks {
                 HELD_CANVAS, "onSubmitMap",
                 "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IZ)Z",
                 Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4))
+        )),
+        Map.entry(CLS_ITEM_IN_HAND_LAYER, List.of(
+            Hook.redirectInvoke(
+                "submitArmWithItem",
+                "(Lnet/minecraft/client/renderer/entity/state/ArmedEntityRenderState;Lnet/minecraft/client/renderer/item/ItemStackRenderState;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/HumanoidArm;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/item/ItemStackRenderState",
+                    "submit",
+                    "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"),
+                HELD_ITEM_TINT, "submitThirdPersonItem",
+                "(Lnet/minecraft/client/renderer/item/ItemStackRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIILnet/minecraft/client/renderer/entity/state/ArmedEntityRenderState;Lnet/minecraft/world/entity/HumanoidArm;)V",
+                Arg.aload(1), Arg.aload(4))
+        )),
+        Map.entry(CLS_PLAYER_ITEM_IN_HAND_LAYER, List.of(
+            Hook.redirectInvoke(
+                "renderItemHeldToEye",
+                "(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;Lnet/minecraft/world/entity/HumanoidArm;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/item/ItemStackRenderState",
+                    "submit",
+                    "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"),
+                HELD_ITEM_TINT, "submitThirdPersonItem",
+                "(Lnet/minecraft/client/renderer/item/ItemStackRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIILnet/minecraft/client/renderer/entity/state/ArmedEntityRenderState;Lnet/minecraft/world/entity/HumanoidArm;)V",
+                Arg.aload(1), Arg.aload(2))
         )),
         Map.entry(CLS_ITEM_FRAME_RENDERER, List.of(
             Hook.head(

@@ -1497,6 +1497,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_EQUIP_OVERRIDE
         || op == SYNC_OP_ATTACHMENTS_CLEAR
         || op == SYNC_OP_WEARABLES_CLEAR_SLOT
+        || op == SYNC_OP_HELD_ITEM_TINT_SET
         || op == SYNC_OP_ATTR_MOD_SET
         || op == SYNC_OP_ATTR_MOD_REMOVE
         || op == SYNC_OP_ENTITY_TRAITS_SET

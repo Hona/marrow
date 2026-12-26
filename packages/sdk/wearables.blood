@@ -69,6 +69,64 @@ pub const EQUIP_OVERRIDE_HIDE: u8 = 1u8
 /// `Gpu.entity_equip_override` mode: replace rendered equipment with `(item_hash, meta_id)`.
 pub const EQUIP_OVERRIDE_REPLACE: u8 = 2u8
 
+/// Exact little-endian wire size of `OP_GPU_HELD_ITEM_TINT_SET` (`entity: u64, hand: u8, pad: [u8; 3], rgba: u32`).
+pub const HELD_ITEM_TINT_REQ_BYTES: u64 = 16u64
+/// `Gpu.held_item_tint_set` clear sentinel (`0`, matching `Gpu.set_block_tint_batch`).
+pub const HELD_ITEM_TINT_CLEAR: u32 = 0u32
+/// `Gpu.held_item_tint_set` opaque white multiplicative identity (`0xFFFFFFFF`, also clears the calling slot's tint).
+pub const HELD_ITEM_TINT_IDENTITY: u32 = 0xFFFF_FFFFu32
+/// Maximum active `(entity, hand)` held-item tint entries retained per mod slot (`512`).
+pub const HELD_ITEM_TINT_MAX_PER_SLOT: u64 = 512u64
+/// Maximum active `(mod_slot, entity, hand)` held-item tint entries retained across all mod slots (`4096`).
+pub const HELD_ITEM_TINT_MAX_GLOBAL: u64 = 4096u64
+
+/// Returns `true` when `rgba` clears the calling mod slot's held-item tint (`0` or `0xFFFFFFFF`).
+@budget(max_heap_allocs: 0)
+pub fn held_item_tint_is_clear(rgba: u32) -> bool {
+    rgba == HELD_ITEM_TINT_CLEAR || rgba == HELD_ITEM_TINT_IDENTITY
+}
+
+/// Returns `true` when `entity` is non-null and `hand` is `HAND_MAIN` (`0`) or `HAND_OFF` (`1`).
+@budget(max_heap_allocs: 0)
+pub fn held_item_tint_args_ok(entity: ai.EntityId, hand: u8) -> bool {
+    !ai.EntityId.is_null(entity) && (hand == HAND_MAIN || hand == HAND_OFF)
+}
+
+/// Encodes a 16-byte little-endian `OP_GPU_HELD_ITEM_TINT_SET` request into `dst`.
+/// Returns `false` when `dst.len() < HELD_ITEM_TINT_REQ_BYTES` or arguments fail `held_item_tint_args_ok`.
+@budget(max_heap_allocs: 0)
+pub fn encode_held_item_tint_req(mut dst: [u8], entity: ai.EntityId, hand: u8, rgba: u32) -> bool {
+    if dst.len() < HELD_ITEM_TINT_REQ_BYTES || !held_item_tint_args_ok(entity, hand) {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, entity.bits)
+    dst[8u64] = hand
+    dst[9u64] = 0u8
+    dst[10u64] = 0u8
+    dst[11u64] = 0u8
+    wire.put_u32_le(mut dst, 12u64, rgba)
+    true
+}
+
+/// Decodes and validates an exact 16-byte `OP_GPU_HELD_ITEM_TINT_SET` request.
+/// Rejects wrong lengths, non-zero reserved padding bytes (`9..12`), null entities, and invalid hands.
+@budget(max_heap_allocs: 0)
+pub fn decode_held_item_tint_req(src: [u8]) -> Option<(ai.EntityId, u8, u32)> {
+    if src.len() != HELD_ITEM_TINT_REQ_BYTES {
+        return .None
+    }
+    if src[9u64] != 0u8 || src[10u64] != 0u8 || src[11u64] != 0u8 {
+        return .None
+    }
+    let entity: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(src, 0u64) }
+    let hand: u8 = src[8u64]
+    if !held_item_tint_args_ok(entity, hand) {
+        return .None
+    }
+    let rgba: u32 = wire.get_u32_le(src, 12u64)
+    .Some((entity, hand, rgba))
+}
+
 /// One retained 3D bone-attached accessory rendered on a `LivingEntity` (including `Ui.entity` previews).
 @derive(Copy)
 pub struct EntityAttachment {
@@ -411,6 +469,21 @@ pub struct SimEntityTraits {
     pub looting_bonus: i16
 }
 
+/// Simulated `Gpu.held_item_tint_set` record in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimHeldItemTint {
+    /// Owning mod slot index.
+    pub owner_slot: u32
+    /// Resolved target entity handle bits.
+    pub entity_bits: u64
+    /// Hand discriminant (`HAND_MAIN = 0` or `HAND_OFF = 1`).
+    pub hand: u8
+    /// Canonical `0xRRGGBBAA` multiplicative tint color.
+    pub rgba: u32
+    /// Monotonic write sequence used for last-writer-wins resolution across mod slots.
+    pub seq: u64
+}
+
 /// Simulated `Gpu.entity_equip_override` record in `SimHost`.
 @derive(Copy, Eq)
 pub struct SimEquipOverride {
@@ -461,6 +534,10 @@ pub struct SimWearablesState {
     pub attachments: Map<u64, Vec<EntityAttachment>>
     /// Retained cosmetic equipment overrides.
     pub equip_overrides: Vec<SimEquipOverride>
+    /// Retained per-slot multiplicative held-item tint overrides.
+    pub held_item_tints: Vec<SimHeldItemTint>
+    /// Monotonic write counter for `held_item_tints` last-writer-wins precedence.
+    pub held_item_tint_seq: u64
     /// Base attribute values `(entity_bits, attr_hash, base_value)`.
     pub attr_bases: Vec<(u64, u64, f64)>
     /// Active attribute modifiers.
@@ -486,6 +563,8 @@ pub fn sim_wearables_state_new() -> SimWearablesState {
     SimWearablesState {
         attachments: Map.new<u64, Vec<EntityAttachment>>()
         equip_overrides: Vec.new<SimEquipOverride>()
+        held_item_tints: Vec.new<SimHeldItemTint>()
+        held_item_tint_seq: 0u64
         attr_bases: Vec.new<(u64, u64, f64)>()
         attr_mods: Vec.new<SimAttrModifier>()
         traits: Vec.new<SimEntityTraits>()
@@ -568,6 +647,144 @@ pub fn sim_entity_attr_value_locked(st: SimState, entity: ai.EntityId, attr_hash
         j += 1u64
     }
     .Some(y)
+}
+
+/// Applies `Gpu.held_item_tint_set` for `owner_slot` against locked `SimState`.
+/// Resolves `entity` via `sim_resolve_entity_locked`, clears on `0` or `0xFFFFFFFF`,
+/// preserves per-slot ownership with last-writer-wins precedence, and enforces
+/// `HELD_ITEM_TINT_MAX_PER_SLOT` and `HELD_ITEM_TINT_MAX_GLOBAL` (in-place updates always fit).
+pub fn sim_held_item_tint_set_locked(
+    mut st: SimState,
+    owner_slot: u32,
+    entity: ai.EntityId,
+    hand: u8,
+    rgba: u32,
+) -> bool {
+    if owner_slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !held_item_tint_args_ok(entity, hand) {
+        return false
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) {
+        return false
+    }
+    let is_clear: bool = held_item_tint_is_clear(rgba)
+    let slot_count: u64 = 0u64
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.wearables.held_item_tints.len() {
+        let e: SimHeldItemTint = st.wearables.held_item_tints[i]
+        if e.owner_slot == owner_slot {
+            slot_count += 1u64
+            if e.entity_bits == resolved.bits && e.hand == hand {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    if is_clear {
+        if found is .Some(idx) {
+            let _rm: SimHeldItemTint = st.wearables.held_item_tints.swap_remove(idx)
+                ?? SimHeldItemTint { owner_slot: 0u32, entity_bits: 0u64, hand: 0u8, rgba: 0u32, seq: 0u64 }
+        }
+        return true
+    }
+    if found is .Some(idx) {
+        st.wearables.held_item_tint_seq += 1u64
+        let seq: u64 = st.wearables.held_item_tint_seq
+        st.wearables.held_item_tints[idx] = SimHeldItemTint {
+            owner_slot,
+            entity_bits: resolved.bits,
+            hand,
+            rgba,
+            seq,
+        }
+        return true
+    }
+    if slot_count >= HELD_ITEM_TINT_MAX_PER_SLOT || st.wearables.held_item_tints.len() >= HELD_ITEM_TINT_MAX_GLOBAL {
+        return false
+    }
+    st.wearables.held_item_tint_seq += 1u64
+    let seq: u64 = st.wearables.held_item_tint_seq
+    st.wearables.held_item_tints.push(SimHeldItemTint {
+        owner_slot,
+        entity_bits: resolved.bits,
+        hand,
+        rgba,
+        seq,
+    })
+    true
+}
+
+/// Returns the effective `0xRRGGBBAA` held-item tint (last writer wins) for `(entity, hand)` in locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_held_item_tint_get_locked(st: SimState, entity: ai.EntityId, hand: u8) -> Option<u32> {
+    if !held_item_tint_args_ok(entity, hand) {
+        return .None
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) {
+        return .None
+    }
+    let best_seq: u64 = 0u64
+    let best: Option<u32> = .None
+    let i: u64 = 0u64
+    while i < st.wearables.held_item_tints.len() {
+        let e: SimHeldItemTint = st.wearables.held_item_tints[i]
+        if e.entity_bits == resolved.bits && e.hand == hand && (best.is_none() || e.seq >= best_seq) {
+            best_seq = e.seq
+            best = .Some(e.rgba)
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Returns the effective `0xRRGGBBAA` held-item tint for `(entity, hand)` in `SimHost`.
+pub fn sim_held_item_tint_get(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    hand: u8,
+) -> Option<u32> {
+    std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+        sim_held_item_tint_get_locked(st, entity, hand)
+    })
+}
+
+/// Removes all simulated held-item tints owned by `owner_slot` and returns the removed count.
+@budget(max_heap_allocs: 0)
+pub fn sim_held_item_tint_clear_slot_locked(mut ws: SimWearablesState, owner_slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ws.held_item_tints.len() {
+        if ws.held_item_tints[i].owner_slot == owner_slot {
+            let _rm: SimHeldItemTint = ws.held_item_tints.swap_remove(i)
+                ?? SimHeldItemTint { owner_slot: 0u32, entity_bits: 0u64, hand: 0u8, rgba: 0u32, seq: 0u64 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Removes all simulated held-item tints targeting `entity_bits` and returns the removed count.
+@budget(max_heap_allocs: 0)
+pub fn sim_held_item_tint_remove_entity_locked(mut ws: SimWearablesState, entity_bits: u64) -> u32 {
+    if entity_bits == 0u64 {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ws.held_item_tints.len() {
+        if ws.held_item_tints[i].entity_bits == entity_bits {
+            let _rm: SimHeldItemTint = ws.held_item_tints.swap_remove(i)
+                ?? SimHeldItemTint { owner_slot: 0u32, entity_bits: 0u64, hand: 0u8, rgba: 0u32, seq: 0u64 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
 }
 
 /// Sets `SimState.current_event` for a `.Dispense` event and clears `dispense_result`.
