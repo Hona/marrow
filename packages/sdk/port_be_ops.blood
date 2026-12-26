@@ -73,6 +73,14 @@ pub const CONTAINER_INFO_HDR_WIRE_BYTES: u64 = 16u64
 pub const CONTAINER_NAME_REQ_WIRE_BYTES: u64 = 16u64
 /// Maximum retained plain UTF-8 bytes returned by `WorldRead.container_name` (`512`).
 pub const CONTAINER_NAME_MAX_BYTES: u64 = 512u64
+/// Number of item slots on a vanilla normal or soul `CampfireBlockEntity`.
+pub const CAMPFIRE_SLOTS: u32 = 4u32
+/// Fixed little-endian request size for `OP_WR_CAMPFIRE_INFO` (`dim, x, y, z: i32`).
+pub const CAMPFIRE_INFO_REQ_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian wire size of one `CampfireSlot` (`StackHandle` 24 B + `cooking_progress: i32` + `cooking_time: i32`).
+pub const CAMPFIRE_SLOT_WIRE_BYTES: u64 = 32u64
+/// Fixed little-endian wire size of a present `OP_WR_CAMPFIRE_INFO` reply (`1` B tag + `4 * 32` B slots).
+pub const CAMPFIRE_INFO_RESP_WIRE_BYTES: u64 = 129u64
 /// Fixed wire size of a `BlockEntityInfo` payload (excluding 8-byte presence prefix).
 pub const BLOCK_ENTITY_INFO_WIRE_BYTES: u64 = 64u64
 /// Fixed wire size of a `BlockEntityInfo` reply header (8-byte prefix + 64-byte payload).
@@ -194,6 +202,115 @@ pub struct BlockEntityPos {
 @budget(max_heap_allocs: 0)
 pub fn block_entity_pos_empty() -> BlockEntityPos {
     BlockEntityPos { x: 0i32, y: 0i32, z: 0i32, state_id: 0u32 }
+}
+
+/// One slot in a `CampfireInfo` snapshot returned by `WorldRead.campfire_info`.
+@derive(Copy, Eq)
+pub struct CampfireSlot {
+    /// Local item stack in this slot (`stack_handle_empty()` when empty; `aux_val` low 32 bits hold interned `meta_id`).
+    pub stack: StackHandle
+    /// Elapsed cooking ticks (`>= 0`; `0` when `stack` is empty).
+    pub cooking_progress: i32
+    /// Total cooking ticks required to finish (`>= 0`; `0` when `stack` is empty).
+    pub cooking_time: i32
+}
+
+/// Returns an empty `CampfireSlot` (`stack_handle_empty()`, `0`, `0`).
+@budget(max_heap_allocs: 0)
+pub fn campfire_slot_empty() -> CampfireSlot {
+    CampfireSlot { stack: stack_handle_empty(), cooking_progress: 0i32, cooking_time: 0i32 }
+}
+
+/// Fixed 4-slot snapshot of a loaded normal or soul `CampfireBlockEntity` read on one server tick.
+@derive(Copy, Eq)
+pub struct CampfireInfo {
+    /// All `CAMPFIRE_SLOTS` (`4`) slots in native `0..4` order, preserving empty slots.
+    pub slots: [CampfireSlot; 4]
+}
+
+/// Returns an all-empty `CampfireInfo`.
+@budget(max_heap_allocs: 0)
+pub fn campfire_info_empty() -> CampfireInfo {
+    CampfireInfo { slots: [campfire_slot_empty(); 4] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spbe_normalize_campfire_slot(slot: CampfireSlot) -> CampfireSlot {
+    if stack_handle_is_empty(slot.stack) {
+        return campfire_slot_empty()
+    }
+    CampfireSlot {
+        stack: slot.stack,
+        cooking_progress: if slot.cooking_progress < 0i32 { 0i32 } else { slot.cooking_progress },
+        cooking_time: if slot.cooking_time < 0i32 { 0i32 } else { slot.cooking_time },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spbe_normalize_campfire_info(info: CampfireInfo) -> CampfireInfo {
+    CampfireInfo {
+        slots: [
+            spbe_normalize_campfire_slot(info.slots[0u64]),
+            spbe_normalize_campfire_slot(info.slots[1u64]),
+            spbe_normalize_campfire_slot(info.slots[2u64]),
+            spbe_normalize_campfire_slot(info.slots[3u64]),
+        ],
+    }
+}
+
+/// Encodes an `OP_WR_CAMPFIRE_INFO` response into `out` (`0` = `1` B for `.None`, `1` + `4 * 32` B = `129` B for `.Some`).
+/// Empty slots normalize to `campfire_slot_empty()` and negative timers clamp to `0`. Returns `0` when `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_campfire_info_resp(info: Option<CampfireInfo>, mut out: [u8]) -> u64 {
+    let .Some(v) = info else {
+        if out.len() < 1u64 { return 0u64 }
+        out[0u64] = 0u8
+        return 1u64
+    }
+    if out.len() < CAMPFIRE_INFO_RESP_WIRE_BYTES { return 0u64 }
+    out[0u64] = 1u8
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let sl: CampfireSlot = spbe_normalize_campfire_slot(v.slots[i])
+        let off: u64 = 1u64 + i * CAMPFIRE_SLOT_WIRE_BYTES
+        wire.put_u64_le(mut out, off, sl.stack.key.bits)
+        wire.put_i64_le(mut out, off + 8u64, sl.stack.amount)
+        wire.put_u64_le(mut out, off + 16u64, sl.stack.aux_val)
+        wire.put_i32_le(mut out, off + 24u64, sl.cooking_progress)
+        wire.put_i32_le(mut out, off + 28u64, sl.cooking_time)
+        i += 1u64
+    }
+    CAMPFIRE_INFO_RESP_WIRE_BYTES
+}
+
+/// Decodes an `OP_WR_CAMPFIRE_INFO` response (`0` for `.None`, exact `129` B with tag `1` for `.Some`).
+/// Returns `.None` when absent, truncated, oversized, or carrying an unknown tag.
+/// Empty slots normalize to `campfire_slot_empty()` and negative timers clamp to `0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_campfire_info_resp(src: [u8]) -> Option<CampfireInfo> {
+    if src.len() < 1u64 { return .None }
+    let tag: u8 = src[0u64]
+    if tag == 0u8 { return .None }
+    if tag != 1u8 || src.len() != CAMPFIRE_INFO_RESP_WIRE_BYTES { return .None }
+    let slots: [CampfireSlot; 4] = [campfire_slot_empty(); 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let off: u64 = 1u64 + i * CAMPFIRE_SLOT_WIRE_BYTES
+        let sh: StackHandle = StackHandle {
+            key: resource.key_from_bits(wire.get_u64_le(src, off)),
+            amount: wire.get_i64_le(src, off + 8u64),
+            aux_val: wire.get_u64_le(src, off + 16u64),
+        }
+        let prog: i32 = wire.get_i32_le(src, off + 24u64)
+        let total: i32 = wire.get_i32_le(src, off + 28u64)
+        slots[i] = spbe_normalize_campfire_slot(CampfireSlot {
+            stack: sh,
+            cooking_progress: prog,
+            cooking_time: total,
+        })
+        i += 1u64
+    }
+    .Some(CampfireInfo { slots })
 }
 
 /// Snapshot of one slot exposed by a `PortBus` endpoint (`WorldRead.port_slots_query` / `port_io_reply`).
@@ -602,6 +719,21 @@ pub struct SimBlockEntityEntry {
     pub text: str
 }
 
+/// One simulated `CampfireInfo` entry at `(dim, x, y, z)`.
+@derive(Copy, Eq)
+pub struct SimCampfireEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Normalized 4-slot campfire snapshot.
+    pub info: CampfireInfo
+}
+
 /// One simulated sided redstone signal record at `(dim, x, y, z)`.
 @derive(Copy, Eq)
 pub struct SimRedstoneSidedEntry {
@@ -656,6 +788,8 @@ pub struct SimPortBeState {
     pub containers: Vec<SimContainerEntry>
     /// Simulated block entities.
     pub block_entities: Vec<SimBlockEntityEntry>
+    /// Simulated normal and soul campfire snapshots.
+    pub campfires: Vec<SimCampfireEntry>
     /// Simulated beacon active levels (`0..=4`).
     pub beacons: Vec<SimPosI32Entry>
     /// Simulated sided weak/strong redstone signals (emitted and read).
@@ -673,6 +807,7 @@ pub fn SimPortBeState.new() -> SimPortBeState {
     SimPortBeState {
         containers: Vec.new<SimContainerEntry>(),
         block_entities: Vec.new<SimBlockEntityEntry>(),
+        campfires: Vec.new<SimCampfireEntry>(),
         beacons: Vec.new<SimPosI32Entry>(),
         redstone_sided: Vec.new<SimRedstoneSidedEntry>(),
         dynamic_ports: Vec.new<SimDynamicPortEntry>(),
@@ -936,6 +1071,64 @@ pub fn sim_set_block_entity_info(
             i += 1u64
         }
         st.port_be.block_entities.push(SimBlockEntityEntry { dim, x, y, z, info, text: tx.clone() })
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spbe_find_campfire(st: SimPortBeState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.campfires.len() {
+        let e: SimCampfireEntry = st.campfires[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets or replaces the simulated `CampfireInfo` snapshot at `(dim, x, y, z)`.
+/// Empty slots normalize to `campfire_slot_empty()` and negative timers clamp to `0`.
+pub fn sim_set_campfire_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    info: CampfireInfo,
+) {
+    let norm: CampfireInfo = spbe_normalize_campfire_info(info)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_campfire(st.port_be, dim, x, y, z) is .Some(idx) {
+            st.port_be.campfires[idx].info = norm
+            return
+        }
+        st.port_be.campfires.push(SimCampfireEntry { dim, x, y, z, info: norm })
+    })
+}
+
+/// Removes any simulated `CampfireInfo` snapshot at `(dim, x, y, z)`.
+pub fn sim_clear_campfire_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_campfire(st.port_be, dim, x, y, z) is .None {
+            return
+        }
+        let kept: Vec<SimCampfireEntry> = Vec.with_capacity<SimCampfireEntry>(st.port_be.campfires.len() - 1u64)
+        let i: u64 = 0u64
+        while i < st.port_be.campfires.len() {
+            let e: SimCampfireEntry = st.port_be.campfires[i]
+            if !(e.dim == dim && e.x == x && e.y == y && e.z == z) {
+                kept.push(e)
+            }
+            i += 1u64
+        }
+        st.port_be.campfires = move kept
     })
 }
 
@@ -1240,6 +1433,15 @@ pub fn sim_container_slot_name_locked(st: SimState, dim: i32, x: i32, y: i32, z:
     let len: u64 = st.port_be.containers[idx].slots[si].hover_name.len()
     let _c: u64 = spbe_copy_bytes(st.port_be.containers[idx].slots[si].hover_name, mut out)
     len.to_i64()
+}
+
+/// Locked `SimHost` implementation of `WorldRead.campfire_info`.
+@budget(max_heap_allocs: 0)
+pub fn sim_campfire_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<CampfireInfo> {
+    if spbe_find_campfire(st.port_be, dim, x, y, z) is .Some(idx) {
+        return .Some(spbe_normalize_campfire_info(st.port_be.campfires[idx].info))
+    }
+    .None
 }
 
 /// Locked `SimHost` implementation of `WorldRead.block_entity_info`.

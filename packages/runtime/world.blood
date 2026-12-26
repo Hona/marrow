@@ -6452,6 +6452,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_block_entity_info(b_sl[0u64], dim, x, y, z, mut text_out)
     }
+    fn campfire_info(dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.CampfireInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_campfire_info(b_sl[0u64], dim, x, y, z)
+    }
     fn block_entities(dim: i32, cx: i32, cz: i32, offset: u32, mut out: [marrow.BlockEntityPos]) -> u32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)

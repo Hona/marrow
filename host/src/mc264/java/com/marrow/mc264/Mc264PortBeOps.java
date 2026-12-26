@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowCampfireAccess;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.HostCallCodec;
@@ -45,6 +46,7 @@ import net.minecraft.world.level.block.entity.BeaconBlockEntity;
 import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
+import net.minecraft.world.level.block.entity.CampfireBlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
 import net.minecraft.world.level.block.entity.SkullBlockEntity;
@@ -68,6 +70,7 @@ final class Mc264PortBeOps {
             case HostCallCodec.HC_PORT_INFO -> hcPortInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_INFO -> hcContainerInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_NAME -> hcContainerName(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_CAMPFIRE_INFO -> hcCampfireInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_GET -> hcContainerSlotGet(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_NAME -> hcContainerSlotName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_ENTITY_INFO -> hcBlockEntityInfo(ad, in, inLen, out, outCap);
@@ -534,6 +537,120 @@ final class Mc264PortBeOps {
         }
         Component name = resolveContainerCustomName(sl, new BlockPos(x, y, z));
         return encodeContainerName(name, out, outCap);
+    }
+
+    /**
+     * Resolves a loaded, non-removed vanilla {@link CampfireBlockEntity} (normal or soul campfire)
+     * without loading chunks, creating missing block entities, mutating state, or reading NBT.
+     */
+    static CampfireBlockEntity resolveCampfire(ServerLevel sl, BlockPos pos) {
+        if (sl == null || pos == null || !sl.isInWorldBounds(pos)) {
+            return null;
+        }
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            return null;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (state == null || state.isAir() || !state.hasBlockEntity()) {
+            return null;
+        }
+        if (state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef) {
+            return null;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof CampfireBlockEntity campfire) || campfire.isRemoved()) {
+            return null;
+        }
+        return campfire;
+    }
+
+    /**
+     * Encodes a single-tick 4-slot {@link CampfireBlockEntity} snapshot: {@code 0} (1 B) when
+     * absent, removed, not a campfire, or lacking {@link MarrowCampfireAccess}; otherwise
+     * {@code 1} + 4 x 32 B slots ({@code item_hash:u64, amount:i64, aux_val:u64,
+     * cooking_progress:i32, cooking_time:i32}, 129 B total) in native {@code 0..4} order.
+     * Empty slots encode as all zeros (discarding stale timers left by finished items);
+     * non-empty slot timers are clamped to {@code >= 0}. Never mutates the block entity,
+     * uses reflection, or serializes NBT.
+     */
+    static int encodeCampfireInfo(Mc264Adapter ad, BlockEntity be, byte[] out, int outCap) {
+        if (out == null || outCap < 1 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (!(be instanceof CampfireBlockEntity campfire)
+            || campfire.isRemoved()
+            || !(campfire instanceof MarrowCampfireAccess access)) {
+            out[0] = 0;
+            return 1;
+        }
+        List<ItemStack> items = campfire.getItems();
+        int[] progress = access.marrow$getCookingProgress();
+        int[] total = access.marrow$getCookingTime();
+        if (items == null || progress == null || total == null
+            || items.size() < HostCallCodec.CAMPFIRE_SLOTS
+            || progress.length < HostCallCodec.CAMPFIRE_SLOTS
+            || total.length < HostCallCodec.CAMPFIRE_SLOTS) {
+            out[0] = 0;
+            return 1;
+        }
+        if (outCap < HostCallCodec.CAMPFIRE_INFO_RESP_WIRE_BYTES) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        out[0] = 1;
+        for (int i = 0; i < HostCallCodec.CAMPFIRE_SLOTS; i++) {
+            int off = 1 + i * HostCallCodec.CAMPFIRE_SLOT_WIRE_BYTES;
+            ItemStack stack = items.get(i);
+            long hash = 0L;
+            int count = 0;
+            if (stack != null && !stack.isEmpty()) {
+                hash = itemHashOf(stack.getItem());
+                count = stack.getCount();
+            }
+            if (hash == 0L || count <= 0) {
+                HostCallCodec.putLe64(out, off, 0L);
+                HostCallCodec.putLe64(out, off + 8, 0L);
+                HostCallCodec.putLe64(out, off + 16, 0L);
+                HostCallCodec.putLe32(out, off + 24, 0);
+                HostCallCodec.putLe32(out, off + 28, 0);
+                continue;
+            }
+            int metaId = stack.getComponentsPatch().isEmpty()
+                ? ComponentInternBridge.META_ID_EMPTY
+                : (ad != null ? ad.internItemStackMeta(stack) : ComponentInternBridge.META_ID_INVALID);
+            HostCallCodec.putLe64(out, off, hash);
+            HostCallCodec.putLe64(out, off + 8, count);
+            HostCallCodec.putLe64(out, off + 16, Integer.toUnsignedLong(metaId));
+            HostCallCodec.putLe32(out, off + 24, Math.max(0, progress[i]));
+            HostCallCodec.putLe32(out, off + 28, Math.max(0, total[i]));
+        }
+        return HostCallCodec.CAMPFIRE_INFO_RESP_WIRE_BYTES;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32 (16 B)
+    // out: 0:u8 (1 B, absent) | 1:u8, 4 * CampfireSlot(32 B) (129 B)
+    private static int hcCampfireInfo(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || out == null || inLen != HostCallCodec.CAMPFIRE_INFO_REQ_WIRE_BYTES || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (outCap < 1 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (ad == null || ad.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        if (sl == null) {
+            out[0] = 0;
+            return 1;
+        }
+        CampfireBlockEntity campfire = resolveCampfire(sl, new BlockPos(x, y, z));
+        return encodeCampfireInfo(ad, campfire, out, outCap);
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)

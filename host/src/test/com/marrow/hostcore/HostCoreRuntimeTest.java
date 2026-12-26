@@ -17077,7 +17077,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-757.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xBDA0AFE0361888DFL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1145: prior 757-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 144, "i1145: at least 144 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-758.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC887837B601BD2BCL, 0L, 5141, "0.3.13"),
+            HostAbi.MC_26_4_1, true).ok(), "i1152: prior 758-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 145, "i1152: at least 145 compatible ABI v4 hashes");
         checkEq(6000, ServerEventCodec.ITEM_ENTITY_LIFETIME_TICKS, "i1070: ITEM_ENTITY_LIFETIME_TICKS == 6000");
         checkEq(-32768, ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME, "i1070: ITEM_ENTITY_INFINITE_LIFETIME == -32768");
         checkEq(426, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, "i1070: SYNC_OP_ENTITY_AGE_TICKS == 426");
@@ -17087,6 +17090,12 @@ public final class HostCoreRuntimeTest {
         checkEq(177, HostCallCodec.HC_BLOCK_LID_SET, "i1095: HC_BLOCK_LID_SET == 177");
         checkEq(17, HostCallCodec.BLOCK_LID_SET_REQ_WIRE_BYTES, "i1095: BLOCK_LID_SET_REQ_WIRE_BYTES == 17");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_BLOCK_LID_SET), "i1095: HC_BLOCK_LID_SET in range");
+        checkEq(178, HostCallCodec.HC_CAMPFIRE_INFO, "i1152: HC_CAMPFIRE_INFO == 178");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CAMPFIRE_INFO), "i1152: HC_CAMPFIRE_INFO in range");
+        checkEq(4, HostCallCodec.CAMPFIRE_SLOTS, "i1152: CAMPFIRE_SLOTS == 4");
+        checkEq(16, HostCallCodec.CAMPFIRE_INFO_REQ_WIRE_BYTES, "i1152: CAMPFIRE_INFO_REQ_WIRE_BYTES == 16");
+        checkEq(32, HostCallCodec.CAMPFIRE_SLOT_WIRE_BYTES, "i1152: CAMPFIRE_SLOT_WIRE_BYTES == 32");
+        checkEq(129, HostCallCodec.CAMPFIRE_INFO_RESP_WIRE_BYTES, "i1152: CAMPFIRE_INFO_RESP_WIRE_BYTES == 129");
         checkEq(611, ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD, "i1061: SYNC_OP_LOCAL_PLAYER_DROP_HELD == 611");
         checkEq(1, ClientMediaCodec.DROP_HELD_REQ_BYTES, "i1061: DROP_HELD_REQ_BYTES == 1");
         check(ClientMediaCodec.isClientSyncOp(611) && !ClientMediaCodec.isCommonSyncOp(611), "i1061: client-only 611");

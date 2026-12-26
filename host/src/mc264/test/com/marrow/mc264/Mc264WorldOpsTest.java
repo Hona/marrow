@@ -336,6 +336,7 @@ public final class Mc264WorldOpsTest {
         testChunkBlockEntitiesPure();
         testContainerInUsePure();
         testContainerNamePure();
+        testCampfireInfoPure();
         testChunkTicketsPure();
         testPlayerItemCooldownPure();
         if (ranDigBoot) {
@@ -344,6 +345,7 @@ public final class Mc264WorldOpsTest {
             ContainerNameBootstrapChecks.run();
             ChunkTicketBootstrapChecks.run();
             PlayerItemCooldownBootstrapChecks.run();
+            CampfireInfoBootstrapChecks.run();
         }
 
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
@@ -1836,6 +1838,560 @@ public final class Mc264WorldOpsTest {
             checkEq(0, out[0], "CN stopped absent");
         }
     }
+    private static byte[] campfireReq(int dim, int x, int y, int z) {
+        byte[] req = new byte[com.marrow.hostcore.HostCallCodec.CAMPFIRE_INFO_REQ_WIRE_BYTES];
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 0, dim);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 4, x);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 8, y);
+        com.marrow.hostcore.HostCallCodec.putLe32(req, 12, z);
+        return req;
+    }
+
+    private static void checkCampfireSlot(
+        byte[] out, int slot, long expHash, long expAmt, long expAux, int expProg, int expTime, String label
+    ) {
+        int off = 1 + slot * com.marrow.hostcore.HostCallCodec.CAMPFIRE_SLOT_WIRE_BYTES;
+        checkEq(expHash, com.marrow.hostcore.HostCallCodec.getLe64(out, off), label + " slot " + slot + " hash");
+        checkEq(expAmt, com.marrow.hostcore.HostCallCodec.getLe64(out, off + 8), label + " slot " + slot + " amount");
+        checkEq(expAux, com.marrow.hostcore.HostCallCodec.getLe64(out, off + 16), label + " slot " + slot + " aux");
+        checkEq(expProg, com.marrow.hostcore.HostCallCodec.getLe32(out, off + 24), label + " slot " + slot + " progress");
+        checkEq(expTime, com.marrow.hostcore.HostCallCodec.getLe32(out, off + 28), label + " slot " + slot + " time");
+    }
+
+    private static void testCampfireInfoPure() {
+        final int op = com.marrow.hostcore.HostCallCodec.HC_CAMPFIRE_INFO;
+        final int respBytes = com.marrow.hostcore.HostCallCodec.CAMPFIRE_INFO_RESP_WIRE_BYTES;
+        checkEq(178, op, "HC_CAMPFIRE_INFO == 178");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(op), "HC_CAMPFIRE_INFO in HostCallCodec range");
+        checkEq(4, com.marrow.hostcore.HostCallCodec.CAMPFIRE_SLOTS, "CAMPFIRE_SLOTS == 4");
+        checkEq(16, com.marrow.hostcore.HostCallCodec.CAMPFIRE_INFO_REQ_WIRE_BYTES, "CF req wire bytes == 16");
+        checkEq(32, com.marrow.hostcore.HostCallCodec.CAMPFIRE_SLOT_WIRE_BYTES, "CF slot wire bytes == 32");
+        checkEq(129, respBytes, "CF resp wire bytes == 129");
+
+        byte[] req = campfireReq(0, 1, 64, 2);
+        byte[] out = new byte[respBytes];
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, null, 16, out, out.length), "CF null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, null, out.length), "CF null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 15, out, out.length), "CF short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[17], 17, out, out.length), "CF long inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[8], 16, out, out.length), "CF short in backing");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, out, 0), "CF outCap == 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, new byte[4], 16), "CF short out backing");
+        out[0] = 9;
+        checkEq(1, Mc264PortBeOps.handleHostCall(null, op, req, 16, out, out.length), "CF null adapter len");
+        checkEq(0, out[0], "CF null adapter absent");
+
+        check(Mc264PortBeOps.resolveCampfire(null, null) == null, "CF resolve null level");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeCampfireInfo(null, null, null, 1), "CF encode null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeCampfireInfo(null, null, out, 0), "CF encode outCap 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeCampfireInfo(null, null, new byte[2], 4), "CF encode short out backing");
+        out[0] = 7;
+        checkEq(1, Mc264PortBeOps.encodeCampfireInfo(null, null, out, 1), "CF encode null be len");
+        checkEq(0, out[0], "CF encode null be absent");
+
+        // Bytecode audit: resolveCampfire and encodeCampfireInfo stay non-blocking, NBT-free, and reflection-free.
+        try (java.io.InputStream is = Mc264PortBeOps.class.getResourceAsStream("Mc264PortBeOps.class")) {
+            check(is != null, "CF Mc264PortBeOps.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            boolean sawGetChunkNow = false;
+            boolean sawProgressAcc = false;
+            boolean sawTimeAcc = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                String mn = mm.methodName().stringValue();
+                if (!"resolveCampfire".equals(mn) && !"encodeCampfireInfo".equals(mn) && !"hcCampfireInfo".equals(mn)) {
+                    continue;
+                }
+                for (java.lang.classfile.CodeElement ce : mm.code().orElseThrow()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String owner = ii.owner().asInternalName();
+                        String name = ii.name().stringValue();
+                        check(!owner.startsWith("java/lang/reflect/"), "CF no reflection in " + mn + ": " + owner);
+                        check(!"getChunk".equals(name) && !"getChunkAt".equals(name),
+                            "CF no blocking chunk load in " + mn + ": " + name);
+                        check(!name.startsWith("saveCustom") && !name.startsWith("saveWith")
+                                && !"getUpdateTag".equals(name),
+                            "CF no NBT serialization in " + mn + ": " + name);
+                        if ("getChunkNow".equals(name)) sawGetChunkNow = true;
+                        if ("marrow$getCookingProgress".equals(name)) sawProgressAcc = true;
+                        if ("marrow$getCookingTime".equals(name)) sawTimeAcc = true;
+                    }
+                }
+            }
+            check(sawGetChunkNow, "CF resolveCampfire uses getChunkNow");
+            check(sawProgressAcc && sawTimeAcc, "CF encodeCampfireInfo uses MarrowCampfireAccess getters");
+        } catch (java.io.IOException e) {
+            throw new AssertionError("[Mc264WorldOpsTest] CF bytecode audit failed", e);
+        }
+    }
+
+    private static final class CampfireInfoBootstrapChecks {
+        private CampfireInfoBootstrapChecks() {}
+
+        private static final class SingleClassLoader extends ClassLoader {
+            SingleClassLoader(ClassLoader parent) {
+                super(parent);
+            }
+
+            Class<?> define(String binaryName, byte[] bytes) {
+                return defineClass(binaryName, bytes, 0, bytes.length);
+            }
+        }
+
+        private static final class TestCampfire
+            extends net.minecraft.world.level.block.entity.CampfireBlockEntity
+            implements com.marrow.bridge.MarrowCampfireAccess {
+            final int[] realProgress;
+            final int[] realTime;
+            int[] overrideProgress;
+            int[] overrideTime;
+            boolean useOverrides;
+
+            TestCampfire(net.minecraft.core.BlockPos pos, BlockState state) throws Exception {
+                super(pos, state);
+                java.lang.reflect.Field fp =
+                    net.minecraft.world.level.block.entity.CampfireBlockEntity.class
+                        .getDeclaredField("cookingProgress");
+                fp.setAccessible(true);
+                this.realProgress = (int[]) fp.get(this);
+                java.lang.reflect.Field ft =
+                    net.minecraft.world.level.block.entity.CampfireBlockEntity.class
+                        .getDeclaredField("cookingTime");
+                ft.setAccessible(true);
+                this.realTime = (int[]) ft.get(this);
+            }
+
+            @Override
+            public int[] marrow$getCookingProgress() {
+                return useOverrides ? overrideProgress : realProgress;
+            }
+
+            @Override
+            public int[] marrow$getCookingTime() {
+                return useOverrides ? overrideTime : realTime;
+            }
+        }
+
+        private static final class StubChunk extends net.minecraft.world.level.chunk.LevelChunk {
+            Map<net.minecraft.core.BlockPos, BlockState> states;
+            Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> bes;
+            boolean empty;
+            int checkCalls;
+
+            StubChunk() {
+                super(null, null);
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return empty;
+            }
+
+            @Override
+            public BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+                return states.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(
+                net.minecraft.core.BlockPos pos,
+                net.minecraft.world.level.chunk.LevelChunk.EntityCreationType type
+            ) {
+                check(type == net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.CHECK,
+                    "CF must use EntityCreationType.CHECK");
+                checkCalls++;
+                return bes.get(pos);
+            }
+        }
+
+        private static final class StubChunkCache extends net.minecraft.server.level.ServerChunkCache {
+            Map<Long, net.minecraft.world.level.chunk.LevelChunk> loaded;
+
+            StubChunkCache() {
+                super(null, null, null, null, null, null, 0, 0, false, null);
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkNow(int cx, int cz) {
+                return loaded.get(net.minecraft.world.level.ChunkPos.pack(cx, cz));
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.ChunkAccess getChunk(
+                int cx, int cz, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load
+            ) {
+                throw new AssertionError("CF unexpected synchronous getChunk(" + cx + ", " + cz + ")");
+            }
+        }
+
+        private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
+            StubChunkCache cache;
+            net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey;
+            int blockEntityChangedCalls;
+
+            StubLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return cache; }
+            @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dimKey; }
+            @Override public int getMinY() { return -64; }
+            @Override public int getHeight() { return 384; }
+
+            @Override
+            public void blockEntityChanged(net.minecraft.core.BlockPos pos) {
+                blockEntityChangedCalls++;
+            }
+
+            @Override
+            public void updateNeighbourForOutputSignal(net.minecraft.core.BlockPos pos, Block block) {
+                // No-op in stub level for cooldownTick's setChanged.
+            }
+
+            @Override
+            public net.minecraft.world.level.chunk.LevelChunk getChunkAt(net.minecraft.core.BlockPos pos) {
+                throw new AssertionError("CF unexpected getChunkAt(" + pos + ")");
+            }
+        }
+
+        private static final class StubServer extends net.minecraft.server.dedicated.DedicatedServer {
+            net.minecraft.core.RegistryAccess.Frozen regAccess;
+
+            StubServer() {
+                super(null, null, null, null, java.util.Optional.empty(), null, null, null, null, null);
+            }
+
+            @Override
+            public net.minecraft.core.RegistryAccess.Frozen registryAccess() {
+                return regAccess;
+            }
+        }
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] CampfireInfoBootstrapChecks failed", e);
+            }
+        }
+
+        private static void runChecked() throws Exception {
+            if (!Mc264BlockOps.areItemComponentsBound()) {
+                net.minecraft.core.HolderLookup.Provider worldLookup =
+                    net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+                net.minecraft.core.HolderLookup.Provider reloadable =
+                    net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+                for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
+                    : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                    p.apply();
+                }
+            }
+
+            final int op = com.marrow.hostcore.HostCallCodec.HC_CAMPFIRE_INFO;
+            final int respBytes = com.marrow.hostcore.HostCallCodec.CAMPFIRE_INFO_RESP_WIRE_BYTES;
+            final long beefHash = Xxh64.hash("minecraft:beef");
+            final long salmonHash = Xxh64.hash("minecraft:salmon");
+            final long potatoHash = Xxh64.hash("minecraft:potato");
+            final long kelpHash = Xxh64.hash("minecraft:kelp");
+            final long invalidMeta = Integer.toUnsignedLong(com.marrow.hostcore.ComponentInternBridge.META_ID_INVALID);
+
+            // 1. Both normal and soul campfires produce CampfireBlockEntity in 26.4.1.
+            net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(2, 64, 3);
+            BlockState litNormal = Blocks.CAMPFIRE.defaultBlockState();
+            BlockState litSoul = Blocks.SOUL_CAMPFIRE.defaultBlockState();
+            BlockState unlitSoul = litSoul.setValue(net.minecraft.world.level.block.CampfireBlock.LIT, false);
+            check(((net.minecraft.world.level.block.CampfireBlock) Blocks.CAMPFIRE).newBlockEntity(pos, litNormal)
+                    instanceof net.minecraft.world.level.block.entity.CampfireBlockEntity,
+                "CF normal campfire creates CampfireBlockEntity");
+            check(((net.minecraft.world.level.block.CampfireBlock) Blocks.SOUL_CAMPFIRE).newBlockEntity(pos, litSoul)
+                    instanceof net.minecraft.world.level.block.entity.CampfireBlockEntity,
+                "CF soul campfire creates CampfireBlockEntity");
+
+            // 2. Real Mc264Hooks-patched 26.4.1 CampfireBlockEntity exposes backing int[] fields via MarrowCampfireAccess.
+            Object unsafe = ContainerInUseBootstrapChecks.getUnsafe();
+            byte[] rawCfBytes;
+            ClassLoader baseCl = net.minecraft.world.level.block.entity.CampfireBlockEntity.class.getClassLoader();
+            try (java.io.InputStream in = baseCl.getResourceAsStream(
+                com.marrow.hostcore.Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY + ".class")) {
+                check(in != null, "CF CampfireBlockEntity.class resource present");
+                rawCfBytes = in.readAllBytes();
+            }
+            byte[] patchedCfBytes = com.marrow.hostcore.Mc264Hooks.patchClass(
+                com.marrow.hostcore.Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY,
+                rawCfBytes,
+                true,
+                com.marrow.hostcore.ClassFileHooker.resolverFor(baseCl));
+            check(patchedCfBytes != null, "CF Mc264Hooks patches real CampfireBlockEntity on dedicated server");
+            SingleClassLoader cfLoader = new SingleClassLoader(baseCl);
+            Class<?> patchedCfCls = cfLoader.define(
+                "net.minecraft.world.level.block.entity.CampfireBlockEntity", patchedCfBytes);
+            Object patchedCf = patchedCfCls
+                .getConstructor(net.minecraft.core.BlockPos.class, BlockState.class)
+                .newInstance(pos, litNormal);
+            check(patchedCf instanceof com.marrow.bridge.MarrowCampfireAccess,
+                "CF patched CampfireBlockEntity implements MarrowCampfireAccess");
+            com.marrow.bridge.MarrowCampfireAccess cfAcc = (com.marrow.bridge.MarrowCampfireAccess) patchedCf;
+            checkEq(4, cfAcc.marrow$getCookingProgress().length, "CF patched cookingProgress len 4");
+            checkEq(4, cfAcc.marrow$getCookingTime().length, "CF patched cookingTime len 4");
+            int[] probeProg = { 12, 0, 345, 599 };
+            int[] probeTime = { 600, 0, 600, 600 };
+            ContainerInUseBootstrapChecks.setField(patchedCf, patchedCfCls, "cookingProgress", probeProg);
+            ContainerInUseBootstrapChecks.setField(patchedCf, patchedCfCls, "cookingTime", probeTime);
+            check(cfAcc.marrow$getCookingProgress() == probeProg, "CF patched getter returns exact cookingProgress");
+            check(cfAcc.marrow$getCookingTime() == probeTime, "CF patched getter returns exact cookingTime");
+
+            // 3. Real HostCoreRuntime + Mc264Adapter for meta_id interning and end-to-end handleHostCall.
+            java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("marrow-wops-cf-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpDir, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter ad = new Mc264Adapter(rt);
+                byte[] out = new byte[respBytes];
+
+                // Normal campfire: staggered slots, empty slot with stale 600/600 timers, patched salmon, progress > time.
+                TestCampfire normalCf = new TestCampfire(pos, litNormal);
+                net.minecraft.world.item.ItemStack beef =
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.BEEF, 1);
+                net.minecraft.world.item.ItemStack namedSalmon =
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.SALMON, 1);
+                namedSalmon.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                    net.minecraft.network.chat.Component.literal("Smoked Catch"));
+                net.minecraft.world.item.ItemStack potato =
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.POTATO, 1);
+                normalCf.getItems().set(0, beef);
+                normalCf.realProgress[0] = 180;
+                normalCf.realTime[0] = 600;
+                // Slot 1 left empty with stale timers (as left behind by vanilla cookTick).
+                normalCf.realProgress[1] = 600;
+                normalCf.realTime[1] = 600;
+                normalCf.getItems().set(2, namedSalmon);
+                normalCf.realProgress[2] = 25;
+                normalCf.realTime[2] = 600;
+                normalCf.getItems().set(3, potato);
+                normalCf.realProgress[3] = 700;
+                normalCf.realTime[3] = 600;
+
+                // outCap 128 fails with HC_ERR_TOO_SMALL before interning.
+                checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+                    Mc264PortBeOps.encodeCampfireInfo(ad, normalCf, out, respBytes - 1),
+                    "CF encode outCap 128 too small");
+                checkEq(Mc264ServerState.META_ID_ABSENT, ad.lookupItemStackMeta(namedSalmon),
+                    "CF too-small outCap does not intern meta_id");
+
+                // Null adapter fails closed to META_ID_INVALID on patched stack (never claims plain 0).
+                checkEq(respBytes, Mc264PortBeOps.encodeCampfireInfo(null, normalCf, out, respBytes),
+                    "CF encode null adapter len");
+                checkCampfireSlot(out, 2, salmonHash, 1L, invalidMeta, 25, 600, "CF null-ad patched");
+
+                // With adapter: interns real meta_id and preserves backing arrays/items untouched.
+                checkEq(respBytes, Mc264PortBeOps.encodeCampfireInfo(ad, normalCf, out, respBytes),
+                    "CF encode normal len");
+                checkEq(1, out[0] & 0xFF, "CF encode normal present tag");
+                int expectedSalmonMeta = ad.internItemStackMeta(namedSalmon);
+                check(expectedSalmonMeta != com.marrow.hostcore.ComponentInternBridge.META_ID_EMPTY
+                        && expectedSalmonMeta != com.marrow.hostcore.ComponentInternBridge.META_ID_INVALID,
+                    "CF named salmon meta_id interned");
+                checkCampfireSlot(out, 0, beefHash, 1L, 0L, 180, 600, "CF normal");
+                checkCampfireSlot(out, 1, 0L, 0L, 0L, 0, 0, "CF normal empty-stale");
+                checkCampfireSlot(out, 2, salmonHash, 1L, Integer.toUnsignedLong(expectedSalmonMeta), 25, 600, "CF normal");
+                checkCampfireSlot(out, 3, potatoHash, 1L, 0L, 700, 600, "CF normal over");
+                // Backing arrays and items are never mutated by encodeCampfireInfo.
+                checkEq(600, normalCf.realProgress[1], "CF backing stale progress untouched");
+                checkEq(600, normalCf.realTime[1], "CF backing stale time untouched");
+                checkEq(1, normalCf.getItems().get(0).getCount(), "CF backing beef untouched");
+
+                // Soul campfire at negative coords (-1, 64, -1): negative clamp, i32::MAX, cooldownTick, clearContent.
+                net.minecraft.core.BlockPos soulPos = new net.minecraft.core.BlockPos(-1, 64, -1);
+                TestCampfire soulCf = new TestCampfire(soulPos, unlitSoul);
+                soulCf.getItems().set(0, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.KELP, 1));
+                soulCf.realProgress[0] = 5;
+                soulCf.realTime[0] = 600;
+                soulCf.getItems().set(1, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.BEEF, 1));
+                soulCf.realProgress[1] = Integer.MIN_VALUE;
+                soulCf.realTime[1] = -5;
+                soulCf.getItems().set(3, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.POTATO, 1));
+                soulCf.realProgress[3] = Integer.MAX_VALUE;
+                soulCf.realTime[3] = Integer.MAX_VALUE;
+
+                checkEq(respBytes, Mc264PortBeOps.encodeCampfireInfo(ad, soulCf, out, respBytes), "CF soul len");
+                checkCampfireSlot(out, 0, kelpHash, 1L, 0L, 5, 600, "CF soul");
+                checkCampfireSlot(out, 1, beefHash, 1L, 0L, 0, 0, "CF soul neg-clamp");
+                checkCampfireSlot(out, 2, 0L, 0L, 0L, 0, 0, "CF soul empty");
+                checkCampfireSlot(out, 3, potatoHash, 1L, 0L, Integer.MAX_VALUE, Integer.MAX_VALUE, "CF soul max");
+
+                // Unpatched, null/short arrays, removed, and non-campfire block entities return 1 B absent.
+                net.minecraft.world.level.block.entity.CampfireBlockEntity unpatched =
+                    new net.minecraft.world.level.block.entity.CampfireBlockEntity(pos, litNormal);
+                out[0] = 1;
+                checkEq(1, Mc264PortBeOps.encodeCampfireInfo(ad, unpatched, out, respBytes), "CF unpatched len");
+                checkEq(0, out[0], "CF unpatched absent");
+
+                TestCampfire badArrays = new TestCampfire(pos, litNormal);
+                badArrays.useOverrides = true;
+                badArrays.overrideProgress = null;
+                badArrays.overrideTime = new int[4];
+                checkEq(1, Mc264PortBeOps.encodeCampfireInfo(ad, badArrays, out, 1), "CF null progress len");
+                checkEq(0, out[0], "CF null progress absent");
+                badArrays.overrideProgress = new int[3];
+                checkEq(1, Mc264PortBeOps.encodeCampfireInfo(ad, badArrays, out, 1), "CF short progress len");
+                checkEq(0, out[0], "CF short progress absent");
+                badArrays.overrideProgress = new int[4];
+                badArrays.overrideTime = new int[3];
+                checkEq(1, Mc264PortBeOps.encodeCampfireInfo(ad, badArrays, out, 1), "CF short time len");
+                checkEq(0, out[0], "CF short time absent");
+
+                net.minecraft.world.level.block.entity.ChestBlockEntity chest =
+                    new net.minecraft.world.level.block.entity.ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState());
+                net.minecraft.world.level.block.entity.FurnaceBlockEntity furnace =
+                    new net.minecraft.world.level.block.entity.FurnaceBlockEntity(pos, Blocks.FURNACE.defaultBlockState());
+                checkEq(1, Mc264PortBeOps.encodeCampfireInfo(ad, chest, out, respBytes), "CF chest len");
+                checkEq(0, out[0], "CF chest absent");
+                checkEq(1, Mc264PortBeOps.encodeCampfireInfo(ad, furnace, out, respBytes), "CF furnace len");
+                checkEq(0, out[0], "CF furnace absent");
+
+                // 4. End-to-end Mc264BlockOps -> Mc264PortBeOps dispatch over stub ServerLevel (no sync chunk loads).
+                StubChunk chunk00 = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                chunk00.states = new HashMap<>();
+                chunk00.bes = new HashMap<>();
+                chunk00.states.put(pos, litNormal);
+                chunk00.bes.put(pos, normalCf);
+                net.minecraft.core.BlockPos stonePos = new net.minecraft.core.BlockPos(3, 64, 3);
+                chunk00.states.put(stonePos, Blocks.STONE.defaultBlockState());
+                net.minecraft.core.BlockPos chestPos = new net.minecraft.core.BlockPos(4, 64, 3);
+                chunk00.states.put(chestPos, Blocks.CHEST.defaultBlockState());
+                chunk00.bes.put(chestPos, chest);
+                net.minecraft.core.BlockPos remPos = new net.minecraft.core.BlockPos(5, 64, 3);
+                TestCampfire remCf = new TestCampfire(remPos, litNormal);
+                remCf.setRemoved();
+                chunk00.states.put(remPos, litNormal);
+                chunk00.bes.put(remPos, remCf);
+
+                StubChunk chunkNeg = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                chunkNeg.states = new HashMap<>();
+                chunkNeg.bes = new HashMap<>();
+                chunkNeg.states.put(soulPos, unlitSoul);
+                chunkNeg.bes.put(soulPos, soulCf);
+
+                StubChunk emptyChunk = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunk.class);
+                emptyChunk.states = new HashMap<>();
+                emptyChunk.bes = new HashMap<>();
+                emptyChunk.empty = true;
+
+                StubChunkCache cache = ContainerInUseBootstrapChecks.alloc(unsafe, StubChunkCache.class);
+                cache.loaded = new HashMap<>();
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(0, 0), chunk00);
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(-1, -1), chunkNeg);
+                cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(2, 0), emptyChunk);
+
+                StubLevel overworld = ContainerInUseBootstrapChecks.alloc(unsafe, StubLevel.class);
+                overworld.cache = cache;
+                overworld.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+
+                // Extinguished cooldownTick decrements progress by 2 and snapshot reflects the new server tick.
+                net.minecraft.world.level.block.entity.CampfireBlockEntity.cooldownTick(
+                    overworld, soulPos, unlitSoul, soulCf);
+                checkEq(3, soulCf.realProgress[0], "CF cooldownTick 5 -> 3");
+                net.minecraft.world.level.block.entity.CampfireBlockEntity.cooldownTick(
+                    overworld, soulPos, unlitSoul, soulCf);
+                checkEq(1, soulCf.realProgress[0], "CF cooldownTick 3 -> 1");
+
+                // Null server -> absent.
+                byte[] reqNormal = campfireReq(0, 2, 64, 3);
+                out[0] = 1;
+                checkEq(1, Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes), "CF null server len");
+                checkEq(0, out[0], "CF null server absent");
+
+                StubServer srv = ContainerInUseBootstrapChecks.alloc(unsafe, StubServer.class);
+                srv.regAccess = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, overworld));
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", new Thread("marrow-cf-other-thread"));
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "server", srv);
+
+                // Off-thread -> absent.
+                out[0] = 1;
+                checkEq(1, Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes), "CF off-thread len");
+                checkEq(0, out[0], "CF off-thread absent");
+
+                // On server thread: normal + soul (negative coords) hit cleanly with zero blockEntityChanged calls.
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", Thread.currentThread());
+                int changedBefore = overworld.blockEntityChangedCalls;
+                checkEq(respBytes, Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes),
+                    "CF e2e normal len");
+                checkCampfireSlot(out, 0, beefHash, 1L, 0L, 180, 600, "CF e2e normal");
+                checkCampfireSlot(out, 2, salmonHash, 1L, Integer.toUnsignedLong(expectedSalmonMeta), 25, 600, "CF e2e normal");
+
+                byte[] reqSoul = campfireReq(0, -1, 64, -1);
+                checkEq(respBytes, Mc264BlockOps.handleHostCall(ad, op, reqSoul, 16, out, respBytes),
+                    "CF e2e soul len");
+                checkCampfireSlot(out, 0, kelpHash, 1L, 0L, 1, 600, "CF e2e soul cooled");
+                checkEq(changedBefore, overworld.blockEntityChangedCalls, "CF read never marks BE changed");
+
+                // clearContent() clears items; stale timers are normalized to (0, 0).
+                soulCf.clearContent();
+                checkEq(respBytes, Mc264BlockOps.handleHostCall(ad, op, reqSoul, 16, out, respBytes),
+                    "CF e2e soul cleared len");
+                for (int i = 0; i < 4; i++) {
+                    checkCampfireSlot(out, i, 0L, 0L, 0L, 0, 0, "CF e2e soul cleared");
+                }
+
+                // Absent cases: air, stone, chest, removed campfire, empty chunk, unloaded chunk, OOB, unknown dims.
+                int[][] absentCoords = {
+                    { 0, 0, 64, 0 },          // air
+                    { 0, 3, 64, 3 },          // stone
+                    { 0, 4, 64, 3 },          // chest
+                    { 0, 5, 64, 3 },          // removed campfire
+                    { 0, 32, 64, 0 },         // empty chunk (2, 0)
+                    { 0, 160, 64, 160 },      // unloaded chunk (10, 10)
+                    { 0, 2, -65, 3 },         // below minY
+                    { 0, 2, 320, 3 },         // at/above maxY
+                    { 0, 30_000_001, 64, 3 }, // out-of-bounds X
+                    { 0, 2, 64, -30_000_001 },// out-of-bounds Z
+                    { -1, 2, 64, 3 },         // unregistered nether
+                    { 999, 2, 64, 3 },        // unknown dim
+                };
+                for (int[] c : absentCoords) {
+                    out[0] = 1;
+                    checkEq(1, Mc264BlockOps.handleHostCall(ad, op, campfireReq(c[0], c[1], c[2], c[3]), 16, out, respBytes),
+                        "CF absent len (" + c[0] + "," + c[1] + "," + c[2] + "," + c[3] + ")");
+                    checkEq(0, out[0],
+                        "CF absent tag (" + c[0] + "," + c[1] + "," + c[2] + "," + c[3] + ")");
+                }
+
+                // Stopping and stopped server -> absent.
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopping", true);
+                out[0] = 1;
+                checkEq(1, Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes), "CF stopping len");
+                checkEq(0, out[0], "CF stopping absent");
+
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopping", false);
+                ContainerInUseBootstrapChecks.setField(ad, Mc264Adapter.class, "serverStopped", true);
+                out[0] = 1;
+                checkEq(1, Mc264BlockOps.handleHostCall(ad, op, reqNormal, 16, out, respBytes), "CF stopped len");
+                checkEq(0, out[0], "CF stopped absent");
+            } finally {
+                rt.shutdown();
+                try {
+                    java.nio.file.Files.deleteIfExists(tmpDir);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+            }
+        }
+    }
+
     private static boolean hasBootstrapRuntimeDeps() {
         ClassLoader cl = Mc264WorldOpsTest.class.getClassLoader();
         String[] req = {

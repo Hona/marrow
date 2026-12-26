@@ -591,3 +591,167 @@ test "issue_1038_container_name_codec_and_sim_host" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_campfire_roundtrip_no_alloc(info: Option<CampfireInfo>) -> Option<CampfireInfo> {
+    let buf: [u8; 129] = [0u8; 129]
+    let n: u64 = encode_campfire_info_resp(info, mut buf)
+    if n == 0u64 { return .None }
+    decode_campfire_info_resp(buf[0u64..n])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pbe_decode_campfire_no_alloc(src: [u8]) -> Option<CampfireInfo> {
+    decode_campfire_info_resp(src)
+}
+
+test "issue_1152_campfire_info_codec_and_sim_host" {
+    assert CAMPFIRE_SLOTS == 4u32
+    assert CAMPFIRE_INFO_REQ_WIRE_BYTES == 16u64
+    assert CAMPFIRE_SLOT_WIRE_BYTES == 32u64
+    assert CAMPFIRE_INFO_RESP_WIRE_BYTES == 129u64
+    assert OP_WR_CAMPFIRE_INFO == 0x07B4u32
+
+    let beef: u64 = std.hash.xxh64("minecraft:beef", 0u64)
+    let salmon: u64 = std.hash.xxh64("minecraft:salmon", 0u64)
+    let potato: u64 = std.hash.xxh64("minecraft:potato", 0u64)
+    let kelp: u64 = std.hash.xxh64("minecraft:kelp", 0u64)
+
+    // Codec: absent, empty, buffer-too-small, malformed tag, truncated, and oversized inputs.
+    let out0: [u8; 0] = []
+    let out1: [u8; 1] = [9u8]
+    let out128: [u8; 128] = [0u8; 128]
+    let out129: [u8; 129] = [0u8; 129]
+    let out130: [u8; 130] = [0u8; 130]
+    assert encode_campfire_info_resp(.None, mut out0) == 0u64
+    assert encode_campfire_info_resp(.None, mut out1) == 1u64
+    assert out1[0u64] == 0u8
+    assert encode_campfire_info_resp(.Some(campfire_info_empty()), mut out128) == 0u64
+    assert pbe_campfire_roundtrip_no_alloc(.None) is .None
+    assert pbe_campfire_roundtrip_no_alloc(.Some(campfire_info_empty())) == .Some(campfire_info_empty())
+    assert pbe_decode_campfire_no_alloc([]) is .None
+    assert pbe_decode_campfire_no_alloc([0u8]) is .None
+    assert pbe_decode_campfire_no_alloc([2u8]) is .None
+    out128[0u64] = 1u8
+    assert pbe_decode_campfire_no_alloc(out128) is .None
+    out129[0u64] = 2u8
+    assert pbe_decode_campfire_no_alloc(out129) is .None
+    out130[0u64] = 1u8
+    assert pbe_decode_campfire_no_alloc(out130) is .None
+
+    // Staggered 4-slot snapshot preserves native order, empty slots, meta_id, and progress > time.
+    let staggered: CampfireInfo = CampfireInfo {
+        slots: [
+            CampfireSlot {
+                stack: StackHandle { key: resource.key_from_bits(beef), amount: 1i64, aux_val: 0u64 },
+                cooking_progress: 180i32,
+                cooking_time: 600i32,
+            },
+            campfire_slot_empty(),
+            CampfireSlot {
+                stack: StackHandle { key: resource.key_from_bits(salmon), amount: 1i64, aux_val: 0x0000_0000_0000_002Au64 },
+                cooking_progress: 25i32,
+                cooking_time: 600i32,
+            },
+            CampfireSlot {
+                stack: StackHandle { key: resource.key_from_bits(potato), amount: 1i64, aux_val: 0xFFFF_FFFEu64 },
+                cooking_progress: 700i32,
+                cooking_time: 600i32,
+            },
+        ],
+    }
+    assert pbe_campfire_roundtrip_no_alloc(.Some(staggered)) == .Some(staggered)
+    assert encode_campfire_info_resp(.Some(staggered), mut out129) == 129u64
+    assert out129[0u64] == 1u8
+    assert wire.get_u64_le(out129, 1u64) == beef
+    assert wire.get_i32_le(out129, 25u64) == 180i32
+    assert wire.get_i32_le(out129, 29u64) == 600i32
+    assert wire.get_u64_le(out129, 33u64) == 0u64
+    assert wire.get_u64_le(out129, 65u64) == salmon
+    assert wire.get_u64_le(out129, 81u64) == 42u64
+    assert wire.get_i32_le(out129, 89u64) == 25i32
+    assert wire.get_i32_le(out129, 121u64) == 700i32
+    // Remaining-time subtraction is safe in i32 even when progress > time or at i32::MAX.
+    assert staggered.slots[0u64].cooking_time - staggered.slots[0u64].cooking_progress == 420i32
+    assert staggered.slots[3u64].cooking_time - staggered.slots[3u64].cooking_progress == -100i32
+
+    // Raw wire normalization: empty key or non-positive amount zeroes slot + stale timers; negative timers clamp to 0.
+    let raw: [u8; 129] = [0u8; 129]
+    raw[0u64] = 1u8
+    // Slot 0: empty key with stale count/meta/timers.
+    wire.put_i64_le(mut raw, 9u64, 1i64)
+    wire.put_u64_le(mut raw, 17u64, 99u64)
+    wire.put_i32_le(mut raw, 25u64, 600i32)
+    wire.put_i32_le(mut raw, 29u64, 600i32)
+    // Slot 1: non-empty key with amount <= 0.
+    wire.put_u64_le(mut raw, 33u64, beef)
+    wire.put_i64_le(mut raw, 41u64, 0i64)
+    wire.put_i32_le(mut raw, 57u64, 10i32)
+    wire.put_i32_le(mut raw, 61u64, 600i32)
+    // Slot 2: valid stack with negative timers (including i32::MIN).
+    wire.put_u64_le(mut raw, 65u64, kelp)
+    wire.put_i64_le(mut raw, 73u64, 1i64)
+    wire.put_i32_le(mut raw, 89u64, -2147483648i32)
+    wire.put_i32_le(mut raw, 93u64, -5i32)
+    // Slot 3: valid stack with i32::MAX timers.
+    wire.put_u64_le(mut raw, 97u64, potato)
+    wire.put_i64_le(mut raw, 105u64, 1i64)
+    wire.put_i32_le(mut raw, 121u64, 2147483647i32)
+    wire.put_i32_le(mut raw, 125u64, 2147483647i32)
+    let dec: CampfireInfo = pbe_decode_campfire_no_alloc(raw) ?? campfire_info_empty()
+    assert dec.slots[0u64] == campfire_slot_empty()
+    assert dec.slots[1u64] == campfire_slot_empty()
+    assert dec.slots[2u64].stack.key.bits == kelp
+    assert dec.slots[2u64].cooking_progress == 0i32
+    assert dec.slots[2u64].cooking_time == 0i32
+    assert dec.slots[3u64].cooking_progress == 2147483647i32
+    assert dec.slots[3u64].cooking_time == 2147483647i32
+
+    // SimHost: missing, empty, staggered, extinguish/cooldown update, item removal, dim isolation, and clear.
+    let s = sim_new()
+    sim_clear_campfire_info(s, 0i32, 5i32, 64i32, -3i32)
+    provide { SimHost(s) } {
+        assert WorldRead.campfire_info(0i32, 5i32, 64i32, -3i32) is .None
+    }
+
+    sim_set_campfire_info(s, 0i32, 5i32, 64i32, -3i32, staggered)
+    sim_set_campfire_info(s, -1i32, 5i32, 64i32, -3i32, campfire_info_empty())
+    provide { SimHost(s) } {
+        assert WorldRead.campfire_info(0i32, 5i32, 64i32, -3i32) == .Some(staggered)
+        assert WorldRead.campfire_info(-1i32, 5i32, 64i32, -3i32) == .Some(campfire_info_empty())
+        assert WorldRead.campfire_info(1i32, 5i32, 64i32, -3i32) is .None
+        assert WorldRead.campfire_info(0i32, 6i32, 64i32, -3i32) is .None
+    }
+
+    // Extinguish cools progress and removing slot 0 normalizes stale timers to (0, 0).
+    let cooled: CampfireInfo = CampfireInfo {
+        slots: [
+            CampfireSlot { stack: stack_handle_empty(), cooking_progress: 600i32, cooking_time: 600i32 },
+            campfire_slot_empty(),
+            CampfireSlot {
+                stack: StackHandle { key: resource.key_from_bits(salmon), amount: 1i64, aux_val: 42u64 },
+                cooking_progress: -4i32,
+                cooking_time: 600i32,
+            },
+            campfire_slot_empty(),
+        ],
+    }
+    sim_set_campfire_info(s, 0i32, 5i32, 64i32, -3i32, cooled)
+    provide { SimHost(s) } {
+        let got: CampfireInfo = WorldRead.campfire_info(0i32, 5i32, 64i32, -3i32) ?? campfire_info_empty()
+        assert got.slots[0u64] == campfire_slot_empty()
+        assert got.slots[1u64] == campfire_slot_empty()
+        assert got.slots[2u64].stack.key.bits == salmon
+        assert got.slots[2u64].cooking_progress == 0i32
+        assert got.slots[2u64].cooking_time == 600i32
+        assert got.slots[3u64] == campfire_slot_empty()
+    }
+
+    sim_clear_campfire_info(s, 0i32, 5i32, 64i32, -3i32)
+    provide { SimHost(s) } {
+        assert WorldRead.campfire_info(0i32, 5i32, 64i32, -3i32) is .None
+        // Nether entry at the same (x, y, z) stays intact.
+        assert WorldRead.campfire_info(-1i32, 5i32, 64i32, -3i32) == .Some(campfire_info_empty())
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
