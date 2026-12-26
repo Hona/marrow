@@ -474,3 +474,168 @@ test "runtime_agent_local_msg_routes_only_to_client_ring_and_rejects_server" {
         assert c_off.cmd_ring_dropped == 0u64
     }
 }
+
+priv fn rt_hp_padded_json(total_bytes: u64) -> str {
+    let prefix: [u8] = "{\"text\":\""
+    let suffix: [u8] = "\"}"
+    let fill: u64 = total_bytes - prefix.len() - suffix.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let p: u64 = 0u64
+    while p < prefix.len() { b.push_byte(prefix[p]); p += 1u64 }
+    let i: u64 = 0u64
+    while i < fill { b.push_byte('z'); i += 1u64 }
+    let s: u64 = 0u64
+    while s < suffix.len() { b.push_byte(suffix[s]); s += 1u64 }
+    bytes_to_str(b.view_of())
+}
+
+priv fn rt_hp_stage_add_client_msg(in_s: u64, out_s: u64, kind: u8, pad1: u8, payload: [u8]) -> u32 needs { sys.SysC } {
+    let hdr: [u8; 8] = [0u8; 8]
+    hdr[0u64] = kind
+    hdr[1u64] = pad1
+    wire.put_u32_le(mut hdr, 4u64, payload.len().to_u32())
+    sys.SysC.msys_mem_write(in_s, hdr)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(in_s + 8u64, payload)
+    }
+    let init_out: [u8; 1] = [9u8; 1]
+    sys.SysC.msys_mem_write(out_s, init_out)
+    (8u64 + payload.len()).to_u32()
+}
+
+priv fn rt_hp_read_out_u8(out_s: u64) -> u8 needs { sys.SysC } {
+    let ob: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_s, mut ob)
+    ob[0u64]
+}
+
+test "rt_hud_client_message_json_validation_and_ring_flags" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let cc_addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(16384u64))
+        let sc_addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))
+        let in_s: u64 = RtC.mrt_alloc_zero(8192u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(64u64)
+        defer RtC.mrt_free(cc_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+        assert dual_ring_init(cc_addr, 16384u64)
+        assert dual_ring_init(sc_addr, 4096u64)
+
+        let sa: u32 = BUILTIN_MOD_COUNT
+        let sb: u32 = BUILTIN_MOD_COUNT + 1u32
+        let s_nocap: u32 = BUILTIN_MOD_COUNT + 2u32
+        RtC.mrt_slot_caps_set(sa, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(sb, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(sa, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(sb, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s_nocap, 0u64, 0u32)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.client_cmd = cc_addr
+        nb.ring_routes.server_cmd = sc_addr
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let calc: str = "{\"text\":\"42\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"42\"}}"
+        let j300: str = rt_hp_padded_json(300u64)
+        let j4096: str = rt_hp_padded_json(4096u64)
+        let j4097: str = rt_hp_padded_json(4097u64)
+        let va: marrow.VtableCallCtx = lt_mock_vctx(sa, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+        let vb: marrow.VtableCallCtx = lt_mock_vctx(sb, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(va) } {
+                assert marrow.Ui.add_client_message(calc, marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert marrow.Ui.add_client_message(j300, marrow.CLIENT_MSG_DEBUG | marrow.MSG_FLAG_JSON)
+                assert marrow.Ui.add_client_message(j4096, marrow.CLIENT_MSG_ACTIONBAR | marrow.MSG_FLAG_JSON)
+                // Rejected synchronously via BmodUiLayer.
+                assert !marrow.Ui.add_client_message(j4097, marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message(j4096, marrow.CLIENT_MSG_SYSTEM)
+                assert !marrow.Ui.add_client_message("{not-json", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"text\":\"x\",\"click_event\":{\"action\":\"open_file\",\"path\":\"/etc/passwd\"}}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"text\":\"x\",\"click_event\":{\"action\":\"show_dialog\",\"dialog\":\"a:b\"}}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"text\":\"x\",\"click_event\":{\"action\":\"custom\",\"id\":\"a:b\"}}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"selector\":\"@a\"}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"nbt\":\"x\",\"block\":\"0 0 0\"}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message("{\"score\":{\"name\":\"@p\",\"objective\":\"o\"}}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+                assert !marrow.Ui.add_client_message(calc, marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_TRANSLATABLE)
+                assert !marrow.Ui.add_client_message(calc, marrow.CLIENT_MSG_SYSTEM | 0x20u8)
+                assert !marrow.Ui.add_client_message(calc, marrow.CLIENT_MSG_KIND_COUNT | marrow.MSG_FLAG_JSON)
+            }
+            provide { marrow.Ui = marrow.BmodUiLayer(vb) } {
+                assert marrow.Ui.add_client_message("{\"text\":\"drop-me\"}", marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON)
+            }
+        }
+
+        // Raw vtable dispatch bypassing BmodUiLayer must still validate JSON, limits, UTF-8, and kind bits.
+        let jkind: u8 = marrow.CLIENT_MSG_SYSTEM | marrow.MSG_FLAG_JSON
+        let op_msg: u32 = marrow.OP_UI_ADD_CLIENT_MESSAGE
+        let n_bad: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, "{bad")
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_bad, out_s, 1u32) == 1i32 && rt_hp_read_out_u8(out_s) == 0u8
+        let n_cmd: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, "{\"text\":\"x\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/op\"}}")
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_cmd, out_s, 1u32) == 1i32 && rt_hp_read_out_u8(out_s) == 0u8
+        let n_over: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, j4097)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_over, out_s, 1u32) == 1i32 && rt_hp_read_out_u8(out_s) == 0u8
+        let p1025: str = rt_hp_padded_json(1025u64)
+        let n_pover: u32 = rt_hp_stage_add_client_msg(in_s, out_s, marrow.CLIENT_MSG_SYSTEM, 0u8, p1025)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_pover, out_s, 1u32) == 1i32 && rt_hp_read_out_u8(out_s) == 0u8
+        let bad_utf8: [u8; 3] = [0x22u8, 0xFFu8, 0x22u8]
+        let n_u8: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, bad_utf8)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_u8, out_s, 1u32) == 1i32 && rt_hp_read_out_u8(out_s) == 0u8
+        // Unknown bits / bad base kind / non-zero pad -> SVC_ERR_BAD_ARG on both <= 256 B and > 256 B paths.
+        let n_k1: u32 = rt_hp_stage_add_client_msg(in_s, out_s, marrow.MSG_FLAG_TRANSLATABLE, 0u8, calc)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_k1, out_s, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let n_k2: u32 = rt_hp_stage_add_client_msg(in_s, out_s, marrow.MSG_FLAG_TRANSLATABLE, 0u8, j300)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_k2, out_s, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let n_k3: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind | 0x20u8, 0u8, j300)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_k3, out_s, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let n_k4: u32 = rt_hp_stage_add_client_msg(in_s, out_s, marrow.CLIENT_MSG_KIND_COUNT | marrow.MSG_FLAG_JSON, 0u8, calc)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_k4, out_s, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        let n_pad: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 1u8, calc)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_pad, out_s, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        // Missing CAP_HUD -> SVC_ERR_DENIED.
+        let n_nc: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, calc)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_nocap, op_msg, in_s, n_nc, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Quarantine slot B before flush; only slot A's 3 valid JSON messages hit client_cmd.
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_hud_phase_clear_slot(mut b1, sb)
+        assert rt_flush_pending_local_msgs(mut b1) == 3u64
+        b1.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        // Server-hook denial (both <= 256 B and > 256 B).
+        let n_s1: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, calc)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_s1, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+        let n_s2: u32 = rt_hp_stage_add_client_msg(in_s, out_s, jkind, 0u8, j300)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, op_msg, in_s, n_s2, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+
+        assert dual_ring_peek_len(sc_addr) == DUAL_RING_EMPTY
+        let pop_v: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+        let pop = pop_v.view_of_mut()
+        let base_fl: u16 = wire.CHAT_FLAG_LOCAL | wire.CHAT_FLAG_LOCAL_JSON
+        let .Some((op0, fl0, n0)) = dual_ring_cmd_pop(cc_addr, mut pop) else { assert false; return }
+        assert op0 == wire.CMD_CHAT && fl0 == (base_fl | marrow.CLIENT_MSG_SYSTEM.to_u16())
+        assert bytes_to_str(pop[0u64..n0.to_u64()]) == calc
+        let .Some((op1, fl1, n1)) = dual_ring_cmd_pop(cc_addr, mut pop) else { assert false; return }
+        assert op1 == wire.CMD_CHAT && fl1 == (base_fl | marrow.CLIENT_MSG_DEBUG.to_u16())
+        assert n1 == 300u32 && bytes_to_str(pop[0u64..n1.to_u64()]) == j300
+        let .Some((op2, fl2, n2)) = dual_ring_cmd_pop(cc_addr, mut pop) else { assert false; return }
+        assert op2 == wire.CMD_CHAT && fl2 == (base_fl | marrow.CLIENT_MSG_ACTIONBAR.to_u16())
+        assert n2 == 4096u32 && bytes_to_str(pop[0u64..n2.to_u64()]) == j4096
+        assert dual_ring_peek_len(cc_addr) == DUAL_RING_EMPTY
+    }
+}

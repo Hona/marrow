@@ -89,9 +89,9 @@ pub const MHP_ITEM_FLAG_NO_POP: u8 = 1u8 << 4u8
 pub struct PendingLocalClientMsg {
     /// Owning mod slot (used to drop queued messages on quarantine/disable/unload).
     pub slot: u32
-    /// `marrow.CLIENT_MSG_*` destination kind (`0..=2`).
+    /// `marrow.CLIENT_MSG_*` destination kind (`0..=2`), optionally OR-ed with `marrow.MSG_FLAG_JSON`.
     pub kind: u8
-    /// Validated UTF-8 message text (`1..=marrow.CLIENT_MSG_MAX_BYTES`).
+    /// Validated UTF-8 message text (`1..=marrow.client_msg_max_bytes(kind)`).
     pub text: str
 }
 
@@ -994,9 +994,14 @@ pub fn rt_ui_play_client_sound(
     rt_bridge_cmd_push_domain(b, CMD_DOMAIN_CLIENT, wire.CMD_SOUND, flags, payload)
 }
 
-/// Encodes the `CMD_CHAT` flag word for a strictly local client-only message (`CHAT_FLAG_LOCAL | kind`).
+/// Encodes the `CMD_CHAT` flag word for a strictly local client-only message (`CHAT_FLAG_LOCAL | base_kind [| CHAT_FLAG_LOCAL_JSON]`).
 priv fn rt_local_msg_chat_flags(kind: u8) -> u16 {
-    wire.CHAT_FLAG_LOCAL | (kind.to_u16() & wire.CHAT_LOCAL_KIND_MASK)
+    let json_bit: u16 = if (kind & marrow.MSG_FLAG_JSON) != 0u8 {
+        wire.CHAT_FLAG_LOCAL_JSON
+    } else {
+        0u16
+    }
+    wire.CHAT_FLAG_LOCAL | (kind.to_u16() & wire.CHAT_LOCAL_KIND_MASK) | json_bit
 }
 
 /// Drains queued local-only client messages into the client `CMD_CHAT` ring with `wire.CHAT_FLAG_LOCAL | kind`.
@@ -1114,7 +1119,7 @@ pub fn svc_dispatch_ui_hud_phase(
     } else if op == marrow.OP_UI_ADD_CLIENT_MESSAGE {
         if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let kind: u8 = in_bytes[0u64]
-        if kind >= marrow.CLIENT_MSG_KIND_COUNT
+        if !marrow.client_msg_kind_valid(kind)
             || in_bytes[1u64] != 0u8
             || in_bytes[2u64] != 0u8
             || in_bytes[3u64] != 0u8
@@ -1126,7 +1131,7 @@ pub fn svc_dispatch_ui_hud_phase(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        if decl == 0u64 || decl > marrow.CLIENT_MSG_MAX_BYTES {
+        if decl == 0u64 || decl > marrow.client_msg_max_bytes(kind) {
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let raw: [u8] = in_bytes[8u64..in_bytes.len()]
@@ -1137,6 +1142,9 @@ pub fn svc_dispatch_ui_hud_phase(
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let text: str = bytes_to_str(raw)
+        if (kind & marrow.MSG_FLAG_JSON) != 0u8 && !marrow.client_msg_json_valid(text) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
         if b_sl[0u64].frame_addr == 0u64 {
             b_sl[0u64].sim.local_messages.push(marrow.LocalClientMessage { text: text.clone(), kind })
         }

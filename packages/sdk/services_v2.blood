@@ -1544,9 +1544,36 @@ pub shareable service Ui {
     fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: Vec3d) -> bool
     /// Displays a strictly local client-only message (never sent to the server, even when
     /// starting with `/`) using `kind` (`CLIENT_MSG_SYSTEM`, `CLIENT_MSG_DEBUG`, or
-    /// `CLIENT_MSG_ACTIONBAR`). Supports legacy `§` and `§x§R§R§G§G§B§B` / `§#RRGGBB` formatting.
-    /// Returns `false` when `text` is empty, exceeds `CLIENT_MSG_MAX_BYTES` (`1024`), or the
-    /// pending queue is full. Fails with `SVC_ERR_BAD_ARG` when `kind >= CLIENT_MSG_KIND_COUNT`.
+    /// `CLIENT_MSG_ACTIONBAR`, optionally OR-ed with `MSG_FLAG_JSON`).
+    ///
+    /// Without `MSG_FLAG_JSON`, `text` supports legacy `§` and `§x§R§R§G§G§B§B` / `§#RRGGBB`
+    /// formatting and is bounded to `CLIENT_MSG_MAX_BYTES` (`1024`). With `MSG_FLAG_JSON`, `text`
+    /// is parsed as a strict RFC 8259 Minecraft `26.4.1` JSON text component
+    /// (`ComponentSerialization.CODEC`, snake_case `click_event` / `hover_event`, for example
+    /// `{"text":"42","click_event":{"action":"copy_to_clipboard","value":"42"}}`), bounded to
+    /// `CLIENT_MSG_JSON_MAX_BYTES` (`4096`), `CLIENT_MSG_JSON_MAX_DEPTH` (`16`), and
+    /// `CLIENT_MSG_JSON_MAX_NODES` (`256`).
+    ///
+    /// Only `text`, `translatable`, and `keybind` component contents are accepted (`nbt`,
+    /// `selector`, `score`, and `object` are rejected and never resolved on the client). Only
+    /// `copy_to_clipboard`, `suggest_command` (allowed chat characters only), `change_page`
+    /// (positive integer), and `open_url` (`http://` or `https://` only, no userinfo, whitespace,
+    /// or backslashes; opened through vanilla's link confirmation prompt) are allowed in
+    /// `click_event`, checked recursively across `extra`, `with`, and `hover_event`.
+    /// `open_file`, `run_command`, `show_dialog`, `custom`, and legacy `clickEvent` /
+    /// `hoverEvent` are rejected so a `.Hud`-only mod cannot run commands or open files through a
+    /// spoofed chat line.
+    ///
+    /// Returns `false` synchronously when `text` is empty, oversized, invalid UTF-8, fails
+    /// `client_msg_json_valid` (when `MSG_FLAG_JSON` is set), or the pending queue is full.
+    /// Because delivery is queued onto the client command ring, the `26.4.1` host re-parses with
+    /// `StrictJsonParser` and `ComponentSerialization.CODEC` and re-checks the decoded
+    /// `Component` tree; registry-dependent or codec-only failures (such as an unknown
+    /// `show_item` item ID, unknown `show_entity` entity type, or malformed `font`, `uuid`, or
+    /// `URI`) are dropped on the host with a `CMD_LOCAL_MSG_JSON_BAD` or
+    /// `CMD_LOCAL_MSG_JSON_REJECTED` diagnostic warning. Fails with `SVC_ERR_BAD_ARG` (returning
+    /// `false`) when `kind` fails `client_msg_kind_valid` (out-of-range base kind,
+    /// `MSG_FLAG_TRANSLATABLE`, or any unknown flag bit).
     fn add_client_message(text: str, kind: u8) -> bool
     /// Returns the item stack whose vanilla tooltip is currently displayed under the cursor (or
     /// keyboard-focused slot) together with live modifier and tooltip flags (`TOOLTIP_CTX_*`), or

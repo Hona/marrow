@@ -823,17 +823,621 @@ pub const CLIENT_MSG_DEBUG: u8 = 1u8
 pub const CLIENT_MSG_ACTIONBAR: u8 = 2u8
 /// Total number of `CLIENT_MSG_*` kinds (`0..=2`).
 pub const CLIENT_MSG_KIND_COUNT: u8 = 3u8
-/// Maximum UTF-8 byte length accepted by `Ui.add_client_message`.
+/// Bitmask of valid format flags accepted by `Ui.add_client_message` (`MSG_FLAG_JSON`).
+pub const CLIENT_MSG_FLAG_MASK: u8 = MSG_FLAG_JSON
+/// Maximum UTF-8 byte length accepted by plain-text `Ui.add_client_message` (without `MSG_FLAG_JSON`).
 pub const CLIENT_MSG_MAX_BYTES: u64 = 1024u64
+/// Maximum UTF-8 byte length accepted by `Ui.add_client_message` when `MSG_FLAG_JSON` is set (matches `CLIENT_MESSAGE_MAX_BYTES`).
+pub const CLIENT_MSG_JSON_MAX_BYTES: u64 = 4096u64
+/// Maximum JSON nesting depth accepted by `Ui.add_client_message` when `MSG_FLAG_JSON` is set (matches `PlayerOpsCodec.JSON_COMPONENT_MAX_DEPTH`).
+pub const CLIENT_MSG_JSON_MAX_DEPTH: u64 = 16u64
+/// Maximum JSON value node count accepted by `Ui.add_client_message` when `MSG_FLAG_JSON` is set (matches `PlayerOpsCodec.JSON_COMPONENT_MAX_NODES`).
+pub const CLIENT_MSG_JSON_MAX_NODES: u64 = 256u64
 /// Maximum number of queued local client messages awaiting client command-ring flush.
 pub const CLIENT_MSG_MAX_PENDING: u64 = 64u64
 
 /// Recorded local-only client message emitted via `Ui.add_client_message` on `SimHost`.
 pub struct LocalClientMessage {
-    /// UTF-8 message text (may contain legacy `§` formatting codes).
+    /// UTF-8 message text (legacy `§` formatting codes, or a JSON text component when `MSG_FLAG_JSON` is set).
     pub text: str
-    /// `CLIENT_MSG_*` destination kind.
+    /// Raw `kind` passed to `Ui.add_client_message` (`CLIENT_MSG_*`, optionally OR-ed with `MSG_FLAG_JSON`).
     pub kind: u8
+}
+
+/// Returns `true` when `kind` is a valid `Ui.add_client_message` discriminant
+/// (`CLIENT_MSG_SYSTEM`, `CLIENT_MSG_DEBUG`, or `CLIENT_MSG_ACTIONBAR`, optionally OR-ed with
+/// `MSG_FLAG_JSON`). Rejects `MSG_FLAG_TRANSLATABLE` and all unknown or reserved bits.
+@budget(max_heap_allocs: 0)
+pub fn client_msg_kind_valid(kind: u8) -> bool {
+    if (kind & (0xFFu8 ^ (MSG_KIND_MASK | CLIENT_MSG_FLAG_MASK))) != 0u8 {
+        return false
+    }
+    (kind & MSG_KIND_MASK) < CLIENT_MSG_KIND_COUNT
+}
+
+/// Returns the maximum UTF-8 byte length accepted by `Ui.add_client_message` for `kind`
+/// (`CLIENT_MSG_JSON_MAX_BYTES` when `MSG_FLAG_JSON` is set, otherwise `CLIENT_MSG_MAX_BYTES`).
+@budget(max_heap_allocs: 0)
+pub fn client_msg_max_bytes(kind: u8) -> u64 {
+    if (kind & MSG_FLAG_JSON) != 0u8 {
+        CLIENT_MSG_JSON_MAX_BYTES
+    } else {
+        CLIENT_MSG_MAX_BYTES
+    }
+}
+
+/// Synchronously validates a `Ui.add_client_message` payload carrying `MSG_FLAG_JSON`.
+///
+/// Checks UTF-8, `1..=CLIENT_MSG_JSON_MAX_BYTES`, strict RFC 8259 JSON syntax (no trailing tokens
+/// or unpaired UTF-16 surrogate escapes), `CLIENT_MSG_JSON_MAX_DEPTH` (`16`),
+/// `CLIENT_MSG_JSON_MAX_NODES` (`256`), Minecraft `26.4.1` component shape (`text`,
+/// `translatable`, and `keybind` only; `nbt`, `selector`, `score`, and `object` rejected), and the
+/// recursive `click_event` allowlist (`copy_to_clipboard`, `suggest_command`, `change_page`, and
+/// `http`/`https` `open_url`; `open_file`, `run_command`, `show_dialog`, `custom`, and legacy
+/// `clickEvent`/`hoverEvent` rejected). Registry-dependent fields (such as `show_item` item IDs,
+/// `show_entity` entity types, `font`, and `uuid`) are still verified by the `26.4.1` host codec
+/// when the queued message is drained.
+pub fn client_msg_json_valid(text: str) -> bool {
+    let raw: [u8] = text
+    if raw.len() == 0u64 || raw.len() > CLIENT_MSG_JSON_MAX_BYTES {
+        return false
+    }
+    if !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let start: u64 = std.json.skip_ws(raw, 0u64)
+    if start >= raw.len() {
+        return false
+    }
+    let pre_limit: u64 = CLIENT_MSG_JSON_MAX_DEPTH + 1u64
+    let base_depth: u64 = if pre_limit < std.json.MAX_DEPTH {
+        std.json.MAX_DEPTH - pre_limit
+    } else {
+        0u64
+    }
+    let depth_ok: bool = try {
+        std.json.check_depth_at(raw, start, base_depth)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !depth_ok {
+        return false
+    }
+    let scan: std.json.Cursor = std.json.Cursor.new(raw)
+    let syntax_ok: bool = try {
+        scan.skip_value()?
+        std.json.skip_ws(raw, scan.offset()) == raw.len()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !syntax_ok || !cmj_raw_escapes_valid(raw) {
+        return false
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let nodes: u64 = 0u64
+    cmj_component_valid(root, 0u64, mut nodes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmj_hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmj_parse_hex4(raw: [u8], off: u64) -> Option<u32> {
+    if raw.len() < off || raw.len() - off < 4u64 {
+        return .None
+    }
+    let .Some(d0) = cmj_hex_val(raw[off]) else { return .None }
+    let .Some(d1) = cmj_hex_val(raw[off + 1u64]) else { return .None }
+    let .Some(d2) = cmj_hex_val(raw[off + 2u64]) else { return .None }
+    let .Some(d3) = cmj_hex_val(raw[off + 3u64]) else { return .None }
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+// Rejects unpaired or reversed UTF-16 surrogate escapes on already syntax-checked RFC 8259 JSON.
+@budget(max_heap_allocs: 0)
+priv fn cmj_raw_escapes_valid(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            return false
+        }
+        if raw[i + 1u64] != 'u' {
+            i += 2u64
+            continue
+        }
+        let .Some(code) = cmj_parse_hex4(raw, i + 2u64) else { return false }
+        i += 6u64
+        if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+            return false
+        }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if n - i < 6u64 || raw[i] != '\\' || raw[i + 1u64] != 'u' {
+                return false
+            }
+            let .Some(low) = cmj_parse_hex4(raw, i + 2u64) else { return false }
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                return false
+            }
+            i += 6u64
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmj_enter_node(depth: u64, mut nodes: u64) -> bool {
+    if depth > CLIENT_MSG_JSON_MAX_DEPTH || nodes >= CLIENT_MSG_JSON_MAX_NODES {
+        return false
+    }
+    nodes += 1u64
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmj_is_allowed_chat_str(s: str) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] == 0xA7u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmj_is_safe_http_url(url: str) -> bool {
+    let raw: [u8] = url
+    let is_https: bool = scr_starts_with_ascii_ci(raw, "https://")
+    let is_http: bool = scr_starts_with_ascii_ci(raw, "http://")
+    if !is_https && !is_http {
+        return false
+    }
+    let start: u64 = if is_https { 8u64 } else { 7u64 }
+    if start >= raw.len() || raw[start] == ':' {
+        return false
+    }
+    is_valid_confirm_url(url)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmj_is_valid_color(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        return false
+    }
+    if raw[0u64] == '#' {
+        if raw.len() < 2u64 || raw.len() > 7u64 {
+            return false
+        }
+        let i: u64 = 1u64
+        while i < raw.len() {
+            if cmj_hex_val(raw[i]) is .None {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    s == "black"
+        || s == "dark_blue"
+        || s == "dark_green"
+        || s == "dark_aqua"
+        || s == "dark_red"
+        || s == "dark_purple"
+        || s == "gold"
+        || s == "gray"
+        || s == "dark_gray"
+        || s == "blue"
+        || s == "green"
+        || s == "aqua"
+        || s == "red"
+        || s == "light_purple"
+        || s == "yellow"
+        || s == "white"
+}
+
+priv fn cmj_is_pos_i32(cur: std.json.Cursor) -> bool {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(k is .Number) {
+        return false
+    }
+    let raw: [u8] = try { cur.raw()? } catch { std.json.Bad { .. } => return false }
+    if raw.len() == 0u64 || raw[0u64] == '0' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    let v: u64 = try { cur.as_u64()? } catch { std.json.Bad { .. } => return false }
+    v >= 1u64 && v <= 2147483647u64
+}
+
+priv fn cmj_is_i32(cur: std.json.Cursor) -> bool {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(k is .Number) {
+        return false
+    }
+    let raw: [u8] = try { cur.raw()? } catch { std.json.Bad { .. } => return false }
+    let i: u64 = if raw.len() > 0u64 && raw[0u64] == '-' { 1u64 } else { 0u64 }
+    if i >= raw.len() {
+        return false
+    }
+    while i < raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    let v: i64 = try { cur.as_i64()? } catch { std.json.Bad { .. } => return false }
+    v >= -2147483648i64 && v <= 2147483647i64
+}
+
+priv fn cmj_click_event_valid(cur: std.json.Cursor, depth: u64, mut nodes: u64) -> bool {
+    if !cmj_enter_node(depth, mut nodes) {
+        return false
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(k is .Object) {
+        return false
+    }
+    let has_action: bool = false
+    let action: str = ""
+    let has_value: bool = false
+    let has_command: bool = false
+    let has_url: bool = false
+    let has_page: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
+        let .Some(f) = f_opt else { break }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return false }
+        if !cmj_enter_node(depth + 1u64, mut nodes) {
+            return false
+        }
+        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+        if key == "action" {
+            if has_action || !(vk is .Str) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            action = move s
+            has_action = true
+        } else if key == "value" {
+            if has_value || !(vk is .Str) { return false }
+            has_value = true
+        } else if key == "command" {
+            if has_command || !(vk is .Str) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            if !cmj_is_allowed_chat_str(s) { return false }
+            has_command = true
+        } else if key == "url" {
+            if has_url || !(vk is .Str) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            if !cmj_is_safe_http_url(s) { return false }
+            has_url = true
+        } else if key == "page" {
+            if has_page || !cmj_is_pos_i32(f.value) { return false }
+            has_page = true
+        } else {
+            return false
+        }
+    }
+    if !has_action {
+        return false
+    }
+    if action == "copy_to_clipboard" {
+        has_value && !has_command && !has_url && !has_page
+    } else if action == "suggest_command" {
+        has_command && !has_value && !has_url && !has_page
+    } else if action == "open_url" {
+        has_url && !has_value && !has_command && !has_page
+    } else if action == "change_page" {
+        has_page && !has_value && !has_command && !has_url
+    } else {
+        false
+    }
+}
+
+priv fn cmj_any_safe(cur: std.json.Cursor, depth: u64, mut nodes: u64) -> bool {
+    if !cmj_enter_node(depth, mut nodes) {
+        return false
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if k is .Array {
+        let it: std.json.Cursor = cur
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
+            let .Some(el) = el_opt else { break }
+            if !cmj_any_safe(el, depth + 1u64, mut nodes) {
+                return false
+            }
+        }
+        return true
+    }
+    if k is .Object {
+        let it: std.json.Cursor = cur
+        loop {
+            let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
+            let .Some(f) = f_opt else { break }
+            let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return false }
+            if key == "clickEvent" {
+                return false
+            }
+            if key == "click_event" {
+                if !cmj_click_event_valid(f.value, depth + 1u64, mut nodes) {
+                    return false
+                }
+            } else if !cmj_any_safe(f.value, depth + 1u64, mut nodes) {
+                return false
+            }
+        }
+        return true
+    }
+    true
+}
+
+priv fn cmj_hover_event_valid(cur: std.json.Cursor, depth: u64, mut nodes: u64) -> bool {
+    if !cmj_enter_node(depth, mut nodes) {
+        return false
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(k is .Object) {
+        return false
+    }
+    let has_action: bool = false
+    let action: str = ""
+    let has_value: bool = false
+    let has_id: bool = false
+    let has_uuid: bool = false
+    let has_name: bool = false
+    let has_count: bool = false
+    let has_components: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
+        let .Some(f) = f_opt else { break }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return false }
+        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+        if key == "action" {
+            if has_action || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            action = move s
+            has_action = true
+        } else if key == "value" {
+            if has_value || !cmj_component_valid(f.value, depth + 1u64, mut nodes) { return false }
+            has_value = true
+        } else if key == "name" {
+            if has_name || !cmj_component_valid(f.value, depth + 1u64, mut nodes) { return false }
+            has_name = true
+        } else if key == "id" {
+            if has_id || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            if s.len() == 0u64 { return false }
+            has_id = true
+        } else if key == "uuid" {
+            if has_uuid || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            if vk is .Str {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+                if s.len() == 0u64 { return false }
+            } else if vk is .Array {
+                let uit: std.json.Cursor = f.value
+                let cnt: u64 = 0u64
+                loop {
+                    let el_opt: Option<std.json.Cursor> = try { uit.next_elem()? } catch { std.json.Bad { .. } => return false }
+                    let .Some(el) = el_opt else { break }
+                    if !cmj_enter_node(depth + 2u64, mut nodes) || !cmj_is_i32(el) { return false }
+                    cnt += 1u64
+                }
+                if cnt != 4u64 { return false }
+            } else {
+                return false
+            }
+            has_uuid = true
+        } else if key == "count" {
+            if has_count || !cmj_enter_node(depth + 1u64, mut nodes) || !cmj_is_pos_i32(f.value) { return false }
+            has_count = true
+        } else if key == "components" {
+            if has_components || !(vk is .Object) || !cmj_any_safe(f.value, depth + 1u64, mut nodes) { return false }
+            has_components = true
+        } else {
+            return false
+        }
+    }
+    if !has_action {
+        return false
+    }
+    if action == "show_text" {
+        has_value && !has_id && !has_uuid && !has_name && !has_count && !has_components
+    } else if action == "show_entity" {
+        has_id && has_uuid && !has_value && !has_count && !has_components
+    } else if action == "show_item" {
+        has_id && !has_value && !has_uuid && !has_name
+    } else {
+        false
+    }
+}
+
+priv fn cmj_mark_seen(mut seen: u32, bit: u32) -> bool {
+    let mask: u32 = 1u32 << bit
+    if (seen & mask) != 0u32 {
+        return false
+    }
+    seen = seen | mask
+    true
+}
+
+priv fn cmj_component_valid(cur: std.json.Cursor, depth: u64, mut nodes: u64) -> bool {
+    if !cmj_enter_node(depth, mut nodes) {
+        return false
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    if k is .Str {
+        return true
+    }
+    if k is .Array {
+        let it: std.json.Cursor = cur
+        let count: u64 = 0u64
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
+            let .Some(el) = el_opt else { break }
+            if !cmj_component_valid(el, depth + 1u64, mut nodes) {
+                return false
+            }
+            count += 1u64
+        }
+        return count > 0u64
+    }
+    if !(k is .Object) {
+        return false
+    }
+    let seen: u32 = 0u32
+    let type_kind: u8 = 0u8
+    let has_text: bool = false
+    let has_translate: bool = false
+    let has_keybind: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
+        let .Some(f) = f_opt else { break }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return false }
+        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return false }
+        if key == "clickEvent"
+            || key == "hoverEvent"
+            || key == "nbt"
+            || key == "selector"
+            || key == "score"
+            || key == "object"
+        {
+            return false
+        } else if key == "type" {
+            if !cmj_mark_seen(mut seen, 0u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let t: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            if t == "text" {
+                type_kind = 1u8
+            } else if t == "translatable" {
+                type_kind = 2u8
+            } else if t == "keybind" {
+                type_kind = 3u8
+            } else {
+                return false
+            }
+        } else if key == "text" {
+            if !cmj_mark_seen(mut seen, 1u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            has_text = true
+        } else if key == "translate" {
+            if !cmj_mark_seen(mut seen, 2u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            has_translate = true
+        } else if key == "keybind" {
+            if !cmj_mark_seen(mut seen, 3u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            has_keybind = true
+        } else if key == "fallback" {
+            if !cmj_mark_seen(mut seen, 4u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "with" {
+            if !cmj_mark_seen(mut seen, 5u32) || !(vk is .Array) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let wit: std.json.Cursor = f.value
+            loop {
+                let el_opt: Option<std.json.Cursor> = try { wit.next_elem()? } catch { std.json.Bad { .. } => return false }
+                let .Some(el) = el_opt else { break }
+                let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return false }
+                if ek is .Str || ek is .Number || ek is .Bool {
+                    if !cmj_enter_node(depth + 2u64, mut nodes) { return false }
+                } else if ek is .Object || ek is .Array {
+                    if !cmj_component_valid(el, depth + 2u64, mut nodes) { return false }
+                } else {
+                    return false
+                }
+            }
+        } else if key == "extra" {
+            if !cmj_mark_seen(mut seen, 6u32) || !(vk is .Array) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let eit: std.json.Cursor = f.value
+            let ecnt: u64 = 0u64
+            loop {
+                let el_opt: Option<std.json.Cursor> = try { eit.next_elem()? } catch { std.json.Bad { .. } => return false }
+                let .Some(el) = el_opt else { break }
+                if !cmj_component_valid(el, depth + 2u64, mut nodes) { return false }
+                ecnt += 1u64
+            }
+            if ecnt == 0u64 { return false }
+        } else if key == "click_event" {
+            if !cmj_mark_seen(mut seen, 7u32) || !cmj_click_event_valid(f.value, depth + 1u64, mut nodes) { return false }
+        } else if key == "hover_event" {
+            if !cmj_mark_seen(mut seen, 8u32) || !cmj_hover_event_valid(f.value, depth + 1u64, mut nodes) { return false }
+        } else if key == "color" {
+            if !cmj_mark_seen(mut seen, 9u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            if !cmj_is_valid_color(s) { return false }
+        } else if key == "shadow_color" {
+            if !cmj_mark_seen(mut seen, 10u32) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            if vk is .Number {
+                if !cmj_is_i32(f.value) { return false }
+            } else if vk is .Array {
+                let sit: std.json.Cursor = f.value
+                let scnt: u64 = 0u64
+                loop {
+                    let el_opt: Option<std.json.Cursor> = try { sit.next_elem()? } catch { std.json.Bad { .. } => return false }
+                    let .Some(el) = el_opt else { break }
+                    let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return false }
+                    if !(ek is .Number) || !cmj_enter_node(depth + 2u64, mut nodes) { return false }
+                    scnt += 1u64
+                }
+                if scnt != 4u64 { return false }
+            } else {
+                return false
+            }
+        } else if key == "bold" {
+            if !cmj_mark_seen(mut seen, 11u32) || !(vk is .Bool) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "italic" {
+            if !cmj_mark_seen(mut seen, 12u32) || !(vk is .Bool) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "underlined" {
+            if !cmj_mark_seen(mut seen, 13u32) || !(vk is .Bool) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "strikethrough" {
+            if !cmj_mark_seen(mut seen, 14u32) || !(vk is .Bool) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "obfuscated" {
+            if !cmj_mark_seen(mut seen, 15u32) || !(vk is .Bool) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "insertion" {
+            if !cmj_mark_seen(mut seen, 16u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+        } else if key == "font" {
+            if !cmj_mark_seen(mut seen, 17u32) || !(vk is .Str) || !cmj_enter_node(depth + 1u64, mut nodes) { return false }
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            if s.len() == 0u64 { return false }
+        } else if !cmj_any_safe(f.value, depth + 1u64, mut nodes) {
+            return false
+        }
+    }
+    if type_kind == 1u8 {
+        has_text
+    } else if type_kind == 2u8 {
+        has_translate
+    } else if type_kind == 3u8 {
+        has_keybind
+    } else {
+        has_text || has_translate || has_keybind
+    }
 }
 
 /// Draw-command kind recorded in `SimState.hud_phase_draws` during `HOOK_HUD_PHASE`.

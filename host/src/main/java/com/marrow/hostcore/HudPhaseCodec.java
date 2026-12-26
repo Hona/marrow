@@ -219,6 +219,10 @@ public final class HudPhaseCodec {
     public static final int CLIENT_MSG_ACTIONBAR = 2;
     public static final int CLIENT_MSG_KIND_COUNT = 3;
     public static final int CLIENT_MSG_MAX_BYTES = 1024;
+    /** Maximum UTF-8 byte length for a local JSON client message (matches {@link PlayerOpsCodec#MSG_MAX_BYTES}). */
+    public static final int CLIENT_MSG_JSON_MAX_BYTES = PlayerOpsCodec.MSG_MAX_BYTES;
+    /** {@code CMD_CHAT} client-ring flag bit (paired with {@link HostAbi#CHAT_FLAG_LOCAL}) marking a JSON text component payload ({@code MSG_FLAG_JSON}). */
+    public static final int CHAT_FLAG_LOCAL_JSON = 1 << 6;
 
     /** Returns {@code true} when {@code phase} is a valid {@code PHASE_*} discriminant. */
     public static boolean isValidPhase(int phase) {
@@ -284,12 +288,22 @@ public final class HudPhaseCodec {
      * if reserved bits are set or the kind is out of range.
      */
     public static int decodeLocalChatKind(int flags) {
-        int allowed = HostAbi.CHAT_FLAG_LOCAL | HostAbi.CHAT_LOCAL_KIND_MASK;
+        int allowed = HostAbi.CHAT_FLAG_LOCAL | HostAbi.CHAT_LOCAL_KIND_MASK | CHAT_FLAG_LOCAL_JSON;
         if ((flags & HostAbi.CHAT_FLAG_LOCAL) == 0 || (flags & ~allowed) != 0) {
             return -1;
         }
         int kind = flags & HostAbi.CHAT_LOCAL_KIND_MASK;
         return kind < CLIENT_MSG_KIND_COUNT ? kind : -1;
+    }
+
+    /** Returns {@code true} when {@code flags} is a valid local {@code CMD_CHAT} flag word carrying {@link #CHAT_FLAG_LOCAL_JSON}. */
+    public static boolean isLocalChatJson(int flags) {
+        return decodeLocalChatKind(flags) >= 0 && (flags & CHAT_FLAG_LOCAL_JSON) != 0;
+    }
+
+    /** Returns the maximum UTF-8 payload byte length for a local {@code CMD_CHAT} flag word. */
+    public static int maxLocalChatBytes(int flags) {
+        return isLocalChatJson(flags) ? CLIENT_MSG_JSON_MAX_BYTES : CLIENT_MSG_MAX_BYTES;
     }
 
     /** Encodes a 56-byte {@code HudPhaseContext} into {@code dst[off..off+56)}. */

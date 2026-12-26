@@ -4,10 +4,11 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.marrow.bridge.MarrowFoodDataAccess;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.HudBridgeCodec;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.PackSyncCodec;
@@ -19,18 +20,21 @@ import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldMetaCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -42,8 +46,16 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentContents;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.Style;
+import net.minecraft.network.chat.contents.KeybindContents;
+import net.minecraft.network.chat.contents.PlainTextContents;
+import net.minecraft.network.chat.contents.TranslatableContents;
+import net.minecraft.util.StrictJsonParser;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -1263,33 +1275,157 @@ public final class Mc264PlayerOps {
         return switch (fmt) {
             case PlayerOpsCodec.MSG_FMT_LITERAL -> Component.literal(text);
             case PlayerOpsCodec.MSG_FMT_TRANSLATABLE -> Component.translatable(text);
-            case PlayerOpsCodec.MSG_FMT_JSON -> {
-                try {
-                    JsonElement elem = JsonParser.parseString(text);
-                    if (!isSafeJsonComponent(elem, 0)) {
-                        runtime.diagnostics().warn(
-                            "PLAYER_MSG_JSON_REJECTED",
-                            "Rejected JSON player message containing click_event or exceeding depth limit"
-                        );
-                        yield null;
-                    }
-                    DataResult<Component> res = ComponentSerialization.CODEC.parse(
-                        srv.registryAccess().createSerializationContext(JsonOps.INSTANCE),
-                        elem
-                    );
-                    yield res.result().orElse(null);
-                } catch (JsonParseException e) {
-                    runtime.diagnostics().warn("PLAYER_MSG_JSON_BAD", "Malformed JSON player message: " + e.getMessage());
-                    yield null;
-                }
-            }
+            case PlayerOpsCodec.MSG_FMT_JSON -> parseJsonComponent(
+                srv.registryAccess().createSerializationContext(JsonOps.INSTANCE),
+                text,
+                false,
+                runtime != null ? runtime.diagnostics() : null,
+                "PLAYER_MSG_JSON_REJECTED",
+                "PLAYER_MSG_JSON_BAD"
+            );
             default -> null;
         };
     }
 
-    /** Rejects JSON components with {@code click_event}/{@code clickEvent} or excessive nesting depth. */
+    /**
+     * Parses and validates a strictly local client-only JSON text component for
+     * {@code Ui.add_client_message(..., kind | MSG_FLAG_JSON)}. Never resolves
+     * {@code nbt}, {@code selector}, or {@code score} contents.
+     */
+    static Component parseClientJsonComponent(DynamicOps<JsonElement> ops, String text, HostDiagRing diag) {
+        return parseJsonComponent(ops, text, true, diag, "CMD_LOCAL_MSG_JSON_REJECTED", "CMD_LOCAL_MSG_JSON_BAD");
+    }
+
+    /**
+     * Shared strict RFC 8259 JSON text component parser for server {@code MSG_FLAG_JSON}
+     * ({@code allowClientClicks == false}, all click events rejected) and local client
+     * {@code Ui.add_client_message} ({@code allowClientClicks == true}, allowlisted click events
+     * and {@code text}/{@code translatable}/{@code keybind} contents only).
+     */
+    static Component parseJsonComponent(
+        DynamicOps<JsonElement> ops,
+        String text,
+        boolean allowClientClicks,
+        HostDiagRing diag,
+        String rejectCode,
+        String badCode
+    ) {
+        if (text == null || text.isEmpty()) {
+            if (diag != null) {
+                diag.warn(badCode, "Malformed JSON message: empty input");
+            }
+            return null;
+        }
+        if (!withinJsonNestingDepth(text, PlayerOpsCodec.JSON_COMPONENT_MAX_DEPTH)) {
+            if (diag != null) {
+                diag.warn(rejectCode, "Rejected JSON message exceeding depth limit");
+            }
+            return null;
+        }
+        final JsonElement elem;
+        try {
+            elem = StrictJsonParser.parse(text);
+        } catch (JsonParseException e) {
+            if (diag != null) {
+                diag.warn(badCode, "Malformed JSON message: " + e.getMessage());
+            }
+            return null;
+        }
+        if (elem == null || elem.isJsonNull()) {
+            if (diag != null) {
+                diag.warn(badCode, "Malformed JSON message: null root");
+            }
+            return null;
+        }
+        int[] nodes = new int[1];
+        boolean safe = allowClientClicks
+            ? isSafeClientJsonComponent(elem, 0, nodes)
+            : isSafeJsonComponent(elem, 0, nodes);
+        if (!safe) {
+            if (diag != null) {
+                diag.warn(
+                    rejectCode,
+                    allowClientClicks
+                        ? "Rejected local JSON client message with disallowed click_event/content or exceeding limits"
+                        : "Rejected JSON player message containing click_event or exceeding depth/node limit"
+                );
+            }
+            return null;
+        }
+        DynamicOps<JsonElement> effectiveOps = ops != null ? ops : JsonOps.INSTANCE;
+        DataResult<Component> res = ComponentSerialization.CODEC.parse(effectiveOps, elem);
+        Component comp = res.result().orElse(null);
+        if (comp == null) {
+            if (diag != null) {
+                String reason = res.error().map(DataResult.Error::message).orElse("invalid component");
+                diag.warn(badCode, "Malformed JSON message: " + reason);
+            }
+            return null;
+        }
+        if (allowClientClicks && !isSafeClientComponent(comp, 0, new int[1])) {
+            if (diag != null) {
+                diag.warn(rejectCode, "Rejected decoded local JSON client message with disallowed click_event/content");
+            }
+            return null;
+        }
+        return comp;
+    }
+
+    /**
+     * Linear, zero-allocation bracket-depth pre-scan preventing {@link StackOverflowError} inside
+     * Gson on deeply nested input. Allows {@code maxDepth + 1} open containers because the root
+     * container sits at depth {@code 0}; exact depth is enforced on the parsed tree.
+     */
+    static boolean withinJsonNestingDepth(String text, int maxDepth) {
+        if (text == null || maxDepth < 0) {
+            return false;
+        }
+        int limit = maxDepth + 1;
+        int open = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        int n = text.length();
+        for (int i = 0; i < n; i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{' || c == '[') {
+                open++;
+                if (open > limit) {
+                    return false;
+                }
+            } else if ((c == '}' || c == ']') && open > 0) {
+                open--;
+            }
+        }
+        return true;
+    }
+
+    private static boolean enterJsonNode(int depth, int[] nodes) {
+        if (depth > PlayerOpsCodec.JSON_COMPONENT_MAX_DEPTH || nodes[0] >= PlayerOpsCodec.JSON_COMPONENT_MAX_NODES) {
+            return false;
+        }
+        nodes[0]++;
+        return true;
+    }
+
+    /** Rejects server JSON components with {@code click_event}/{@code clickEvent} or excessive depth/node count. */
     static boolean isSafeJsonComponent(JsonElement elem, int depth) {
-        if (depth > PlayerOpsCodec.JSON_COMPONENT_MAX_DEPTH) {
+        return isSafeJsonComponent(elem, depth, new int[1]);
+    }
+
+    private static boolean isSafeJsonComponent(JsonElement elem, int depth, int[] nodes) {
+        if (!enterJsonNode(depth, nodes)) {
             return false;
         }
         if (elem == null || elem.isJsonNull() || elem.isJsonPrimitive()) {
@@ -1298,7 +1434,7 @@ public final class Mc264PlayerOps {
         if (elem.isJsonArray()) {
             JsonArray arr = elem.getAsJsonArray();
             for (int i = 0; i < arr.size(); i++) {
-                if (!isSafeJsonComponent(arr.get(i), depth + 1)) {
+                if (!isSafeJsonComponent(arr.get(i), depth + 1, nodes)) {
                     return false;
                 }
             }
@@ -1311,13 +1447,443 @@ public final class Mc264PlayerOps {
                 if ("click_event".equals(k) || "clickEvent".equals(k)) {
                     return false;
                 }
-                if (!isSafeJsonComponent(entry.getValue(), depth + 1)) {
+                if (!isSafeJsonComponent(entry.getValue(), depth + 1, nodes)) {
                     return false;
                 }
             }
             return true;
         }
         return false;
+    }
+
+    /**
+     * Pre-codec validator for local client JSON text components. Enforces depth/node bounds,
+     * restricts component contents to {@code text}/{@code translatable}/{@code keybind} (before
+     * {@code ComponentSerialization.CODEC} can compile {@code nbt}/{@code selector}/{@code score}),
+     * and enforces the recursive {@code click_event} allowlist across the entire JSON tree.
+     */
+    static boolean isSafeClientJsonComponent(JsonElement elem) {
+        return isSafeClientJsonComponent(elem, 0, new int[1]);
+    }
+
+    private static boolean isSafeClientJsonComponent(JsonElement elem, int depth, int[] nodes) {
+        if (!enterJsonNode(depth, nodes) || elem == null || elem.isJsonNull()) {
+            return false;
+        }
+        if (elem.isJsonPrimitive()) {
+            return elem.getAsJsonPrimitive().isString();
+        }
+        if (elem.isJsonArray()) {
+            JsonArray arr = elem.getAsJsonArray();
+            if (arr.isEmpty()) {
+                return false;
+            }
+            for (int i = 0; i < arr.size(); i++) {
+                if (!isSafeClientJsonComponent(arr.get(i), depth + 1, nodes)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!elem.isJsonObject()) {
+            return false;
+        }
+        JsonObject obj = elem.getAsJsonObject();
+        String explicitType = null;
+        boolean hasText = false;
+        boolean hasTranslate = false;
+        boolean hasKeybind = false;
+        for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+            String k = entry.getKey();
+            JsonElement v = entry.getValue();
+            switch (k) {
+                case "clickEvent", "hoverEvent", "nbt", "selector", "score", "object" -> {
+                    return false;
+                }
+                case "type" -> {
+                    if (!isJsonString(v) || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    explicitType = v.getAsString();
+                    if (!"text".equals(explicitType)
+                        && !"translatable".equals(explicitType)
+                        && !"keybind".equals(explicitType)) {
+                        return false;
+                    }
+                }
+                case "text" -> {
+                    if (!isJsonString(v) || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasText = true;
+                }
+                case "translate" -> {
+                    if (!isJsonString(v) || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasTranslate = true;
+                }
+                case "keybind" -> {
+                    if (!isJsonString(v) || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasKeybind = true;
+                }
+                case "fallback", "insertion" -> {
+                    if (!isJsonString(v) || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                }
+                case "with" -> {
+                    if (v == null || !v.isJsonArray() || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    JsonArray arr = v.getAsJsonArray();
+                    for (int i = 0; i < arr.size(); i++) {
+                        JsonElement el = arr.get(i);
+                        if (el == null || el.isJsonNull()) {
+                            return false;
+                        }
+                        if (el.isJsonPrimitive()) {
+                            if (!enterJsonNode(depth + 2, nodes)) {
+                                return false;
+                            }
+                        } else if (!isSafeClientJsonComponent(el, depth + 2, nodes)) {
+                            return false;
+                        }
+                    }
+                }
+                case "extra" -> {
+                    if (v == null || !v.isJsonArray() || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    JsonArray arr = v.getAsJsonArray();
+                    if (arr.isEmpty()) {
+                        return false;
+                    }
+                    for (int i = 0; i < arr.size(); i++) {
+                        if (!isSafeClientJsonComponent(arr.get(i), depth + 2, nodes)) {
+                            return false;
+                        }
+                    }
+                }
+                case "click_event" -> {
+                    if (!isSafeClientClickEventJson(v, depth + 1, nodes)) {
+                        return false;
+                    }
+                }
+                case "hover_event" -> {
+                    if (!isSafeClientHoverEventJson(v, depth + 1, nodes)) {
+                        return false;
+                    }
+                }
+                default -> {
+                    if (!isSafeClientJsonAny(v, depth + 1, nodes)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if (explicitType != null) {
+            return switch (explicitType) {
+                case "text" -> hasText;
+                case "translatable" -> hasTranslate;
+                case "keybind" -> hasKeybind;
+                default -> false;
+            };
+        }
+        return hasText || hasTranslate || hasKeybind;
+    }
+
+    private static boolean isSafeClientJsonAny(JsonElement elem, int depth, int[] nodes) {
+        if (!enterJsonNode(depth, nodes)) {
+            return false;
+        }
+        if (elem == null || elem.isJsonNull() || elem.isJsonPrimitive()) {
+            return true;
+        }
+        if (elem.isJsonArray()) {
+            JsonArray arr = elem.getAsJsonArray();
+            for (int i = 0; i < arr.size(); i++) {
+                if (!isSafeClientJsonAny(arr.get(i), depth + 1, nodes)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (elem.isJsonObject()) {
+            for (Map.Entry<String, JsonElement> entry : elem.getAsJsonObject().entrySet()) {
+                String k = entry.getKey();
+                if ("clickEvent".equals(k)) {
+                    return false;
+                }
+                if ("click_event".equals(k)) {
+                    if (!isSafeClientClickEventJson(entry.getValue(), depth + 1, nodes)) {
+                        return false;
+                    }
+                } else if (!isSafeClientJsonAny(entry.getValue(), depth + 1, nodes)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isSafeClientClickEventJson(JsonElement elem, int depth, int[] nodes) {
+        if (!enterJsonNode(depth, nodes) || elem == null || !elem.isJsonObject()) {
+            return false;
+        }
+        JsonObject obj = elem.getAsJsonObject();
+        if (obj.size() != 2) {
+            return false;
+        }
+        JsonElement actEl = obj.get("action");
+        if (!isJsonString(actEl) || !enterJsonNode(depth + 1, nodes) || !enterJsonNode(depth + 1, nodes)) {
+            return false;
+        }
+        return switch (actEl.getAsString()) {
+            case "copy_to_clipboard" -> isJsonString(obj.get("value"));
+            case "suggest_command" -> {
+                JsonElement cmd = obj.get("command");
+                yield isJsonString(cmd) && isAllowedChatString(cmd.getAsString());
+            }
+            case "open_url" -> {
+                JsonElement url = obj.get("url");
+                yield isJsonString(url) && isSafeClientHttpUrl(url.getAsString());
+            }
+            case "change_page" -> isPositiveJsonInt(obj.get("page"));
+            default -> false;
+        };
+    }
+
+    private static boolean isSafeClientHoverEventJson(JsonElement elem, int depth, int[] nodes) {
+        if (!enterJsonNode(depth, nodes) || elem == null || !elem.isJsonObject()) {
+            return false;
+        }
+        JsonObject obj = elem.getAsJsonObject();
+        JsonElement actEl = obj.get("action");
+        if (!isJsonString(actEl)) {
+            return false;
+        }
+        String action = actEl.getAsString();
+        boolean hasValue = false;
+        boolean hasId = false;
+        boolean hasUuid = false;
+        boolean hasName = false;
+        boolean hasCount = false;
+        boolean hasComponents = false;
+        for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+            String k = entry.getKey();
+            JsonElement v = entry.getValue();
+            switch (k) {
+                case "action" -> {
+                    if (!enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                }
+                case "value" -> {
+                    if (!isSafeClientJsonComponent(v, depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasValue = true;
+                }
+                case "name" -> {
+                    if (!isSafeClientJsonComponent(v, depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasName = true;
+                }
+                case "id" -> {
+                    if (!isJsonString(v) || v.getAsString().isEmpty() || !enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasId = true;
+                }
+                case "uuid" -> {
+                    if (!enterJsonNode(depth + 1, nodes)) {
+                        return false;
+                    }
+                    if (isJsonString(v)) {
+                        if (v.getAsString().isEmpty()) {
+                            return false;
+                        }
+                    } else if (v != null && v.isJsonArray()) {
+                        JsonArray arr = v.getAsJsonArray();
+                        if (arr.size() != 4) {
+                            return false;
+                        }
+                        for (int i = 0; i < 4; i++) {
+                            if (!enterJsonNode(depth + 2, nodes) || !isJsonInt32(arr.get(i))) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                    hasUuid = true;
+                }
+                case "count" -> {
+                    if (!enterJsonNode(depth + 1, nodes) || !isPositiveJsonInt(v)) {
+                        return false;
+                    }
+                    hasCount = true;
+                }
+                case "components" -> {
+                    if (v == null || !v.isJsonObject() || !isSafeClientJsonAny(v, depth + 1, nodes)) {
+                        return false;
+                    }
+                    hasComponents = true;
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return switch (action) {
+            case "show_text" -> hasValue && !hasId && !hasUuid && !hasName && !hasCount && !hasComponents;
+            case "show_entity" -> hasId && hasUuid && !hasValue && !hasCount && !hasComponents;
+            case "show_item" -> hasId && !hasValue && !hasUuid && !hasName;
+            default -> false;
+        };
+    }
+
+    /**
+     * Post-codec validator for a decoded local client {@link Component} tree (defense in depth).
+     * Allows only {@link PlainTextContents}, {@link TranslatableContents}, and
+     * {@link KeybindContents}, and only {@link ClickEvent.CopyToClipboard},
+     * {@link ClickEvent.SuggestCommand}, {@link ClickEvent.ChangePage}, and {@code http}/{@code https}
+     * {@link ClickEvent.OpenUrl}.
+     */
+    static boolean isSafeClientComponent(Component comp) {
+        return isSafeClientComponent(comp, 0, new int[1]);
+    }
+
+    private static boolean isSafeClientComponent(Component comp, int depth, int[] nodes) {
+        if (comp == null || !enterJsonNode(depth, nodes)) {
+            return false;
+        }
+        Style style = comp.getStyle();
+        if (style != null) {
+            ClickEvent ce = style.getClickEvent();
+            if (ce != null && !isSafeClientClickEvent(ce)) {
+                return false;
+            }
+            HoverEvent he = style.getHoverEvent();
+            if (he != null) {
+                boolean hoverOk = switch (he) {
+                    case HoverEvent.ShowText st -> isSafeClientComponent(st.value(), depth + 1, nodes);
+                    case HoverEvent.ShowEntity se -> se.entity() != null
+                        && (se.entity().name.isEmpty()
+                            || isSafeClientComponent(se.entity().name.get(), depth + 1, nodes));
+                    case HoverEvent.ShowItem _ -> true;
+                    default -> false;
+                };
+                if (!hoverOk) {
+                    return false;
+                }
+            }
+        }
+        ComponentContents contents = comp.getContents();
+        if (contents instanceof PlainTextContents || contents instanceof KeybindContents) {
+            // Safe, local-only contents.
+        } else if (contents instanceof TranslatableContents tc) {
+            for (Object arg : tc.getArgs()) {
+                if (arg instanceof Component c) {
+                    if (!isSafeClientComponent(c, depth + 1, nodes)) {
+                        return false;
+                    }
+                } else if (!enterJsonNode(depth + 1, nodes)) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        for (Component sib : comp.getSiblings()) {
+            if (!isSafeClientComponent(sib, depth + 1, nodes)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSafeClientClickEvent(ClickEvent ce) {
+        return switch (ce) {
+            case ClickEvent.CopyToClipboard c -> c.value() != null;
+            case ClickEvent.SuggestCommand sc -> sc.command() != null && isAllowedChatString(sc.command());
+            case ClickEvent.ChangePage cp -> cp.page() > 0;
+            case ClickEvent.OpenUrl ou -> ou.uri() != null && isSafeClientHttpUrl(ou.uri().toString());
+            default -> false;
+        };
+    }
+
+    static boolean isSafeClientHttpUrl(String raw) {
+        URI uri = ScreenMetaCodec.parseSafeConfirmUri(raw);
+        if (uri == null || uri.getScheme() == null) {
+            return false;
+        }
+        String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        return "http".equals(scheme) || "https".equals(scheme);
+    }
+
+    private static boolean isJsonString(JsonElement el) {
+        return el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString();
+    }
+
+    private static boolean isAllowedChatString(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\u00a7' || c < ' ' || c == 127) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isPositiveJsonInt(JsonElement el) {
+        if (el == null || !el.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive p = el.getAsJsonPrimitive();
+        if (!p.isNumber()) {
+            return false;
+        }
+        String raw = p.getAsString();
+        if (raw.isEmpty() || raw.length() > 10 || raw.charAt(0) == '0') {
+            return false;
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        long v = Long.parseLong(raw);
+        return v >= 1L && v <= Integer.MAX_VALUE;
+    }
+
+    private static boolean isJsonInt32(JsonElement el) {
+        if (el == null || !el.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive p = el.getAsJsonPrimitive();
+        if (!p.isNumber()) {
+            return false;
+        }
+        String raw = p.getAsString();
+        int i = (!raw.isEmpty() && raw.charAt(0) == '-') ? 1 : 0;
+        if (i >= raw.length() || raw.length() - i > 10) {
+            return false;
+        }
+        for (int j = i; j < raw.length(); j++) {
+            char c = raw.charAt(j);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        long v = Long.parseLong(raw);
+        return v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE;
     }
 
     private void awardStat(ServerPlayer sp, Mc264Adapter adapter, int statType, long targetHash, int amount) {
