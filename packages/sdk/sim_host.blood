@@ -724,6 +724,18 @@ pub struct TexUploadRgba8 {
     pub rgba: Vec<u8>
 }
 
+/// Simulated host-published RGBA8 sprite available to `Gpu.texture_from_sprite` on `SimHost`.
+pub struct SimHostSprite {
+    /// Canonical `xxh64(id, 0)` sprite lookup key (matches `Ui.sprite`).
+    pub sprite_key: u64
+    /// Sprite frame-0 width in texels (`1..=GPU_TEX_MAX_DIM`).
+    pub width: u32
+    /// Sprite frame-0 height in texels (`1..=GPU_TEX_MAX_DIM`).
+    pub height: u32
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>
+}
+
 /// Recorded mesh-to-texture binding emitted via `Gpu.mesh_set_texture`.
 @derive(Copy, Eq)
 pub struct MeshTexBind {
@@ -2094,8 +2106,10 @@ pub struct SimState {
     pub damage_out: f32
     /// Active combat damage mailbox snapshot returned by `Core.combat_info`.
     pub current_combat_info: CombatEventInfo
-    /// Live 1-based texture handles created via `Gpu.texture_upload_rgba8` (bounded by `GPU_TEX_MAX_LIVE`).
+    /// Live 1-based texture handles created via `Gpu.texture_upload_rgba8` or `Gpu.texture_from_sprite` (bounded by `GPU_TEX_MAX_LIVE`).
     pub custom_tex_ids: Set<u32>
+    /// Simulated host-published RGBA8 sprites read by `Gpu.texture_from_sprite`.
+    pub host_sprites: Vec<SimHostSprite>
     /// Retained non-zero per-mesh custom texture attachments set via `Gpu.mesh_set_texture`.
     pub mesh_textures: Vec<MeshTexBind>
     /// Whether `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` see an active host terrain pipeline (`false` initially).
@@ -2883,6 +2897,7 @@ pub fn SimState.new() -> SimState {
         damage_out: 0.0f32
         current_combat_info: combat_event_info_empty()
         custom_tex_ids: Set.new<u32>()
+        host_sprites: Vec.new<SimHostSprite>()
         mesh_textures: Vec.new<MeshTexBind>()
         terrain_host_pass_active: false
         clipboard: ""

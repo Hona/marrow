@@ -6892,41 +6892,17 @@ priv fn svc_dispatch_gpu(
         if !marrow.tex_upload_rgba8_dims_ok(width, height, blen) {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
+        let start: u64 = marrow.TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES
+        let raw: [u8] = in_bytes[start..(start + blen)]
         let b_bx52: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl52: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx52)
-        let id: u32 = if b_sl52[0u64].sim.custom_tex_ids.len() >= marrow.GPU_TEX_MAX_LIVE.to_u64() || b_sl52[0u64].sim.next_tex_id == 0u32 {
-            0u32
-        } else {
-            let start: u64 = marrow.TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES
-            let raw: [u8] = in_bytes[start..(start + blen)]
-            let sim_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
-            let gl_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
-            let norm_flags: u32 = flags & marrow.GPU_TEX_FLAG_MASK
-            let assigned: u32 = b_sl52[0u64].sim.next_tex_id
-            b_sl52[0u64].sim.next_tex_id = if assigned == 0xFFFF_FFFFu32 { 0u32 } else { assigned + 1u32 }
-            b_sl52[0u64].sim.textures.push(marrow.SimTexture {
-                id: assigned,
-                width: width,
-                height: height,
-                format: marrow.TEX_FMT_RGBA8,
-                flags: norm_flags,
-                pixels: move sim_pixels,
-                uploads: 1u32,
-            })
-            b_sl52[0u64].sim.custom_tex_ids.insert(assigned)
-            let _ = b_sl52[0u64].sim.gpu_stream.tex_owners.insert(assigned, mod_slot)
-            let _ = b_sl52[0u64].mrhi_tex_flags.insert(assigned, norm_flags)
-            b_sl52[0u64].pending_tex_uploads.push(marrow.TexUploadRgba8 {
-                tex_id: assigned,
-                width: width,
-                height: height,
-                flags: norm_flags,
-                rgba: move gl_pixels,
-            })
-            assigned
-        }
+        let id: u32 = svc_gpu_alloc_custom_tex_rgba8(
+            mut b_sl52[0u64], mod_slot, width, height, flags & marrow.GPU_TEX_FLAG_MASK, raw,
+        )
         rt_box_put<HostBridge>(bh, move b_bx52)
         svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_TEX_FROM_SPRITE {
+        rt_svc_dispatch_gpu_tex_from_sprite(bh, mod_slot, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_CAMERA_POSE {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < marrow.CAMERA_POSE_WIRE_BYTES.to_u32() {
@@ -7249,6 +7225,46 @@ priv fn svc_gpu_detach_mesh_tex(mut b: HostBridge, mesh_id: u32) {
         }
         i += 1u64
     }
+}
+
+priv fn svc_gpu_alloc_custom_tex_rgba8(
+    mut b: HostBridge,
+    mod_slot: u32,
+    width: u32,
+    height: u32,
+    norm_flags: u32,
+    raw: [u8],
+) -> u32 {
+    if !marrow.tex_upload_rgba8_dims_ok(width, height, raw.len()) {
+        return 0u32
+    }
+    if b.sim.custom_tex_ids.len() >= marrow.GPU_TEX_MAX_LIVE.to_u64() || b.sim.next_tex_id == 0u32 {
+        return 0u32
+    }
+    let sim_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
+    let gpu_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
+    let assigned: u32 = b.sim.next_tex_id
+    b.sim.next_tex_id = if assigned == 0xFFFF_FFFFu32 { 0u32 } else { assigned + 1u32 }
+    b.sim.textures.push(marrow.SimTexture {
+        id: assigned,
+        width: width,
+        height: height,
+        format: marrow.TEX_FMT_RGBA8,
+        flags: norm_flags,
+        pixels: move sim_pixels,
+        uploads: 1u32,
+    })
+    b.sim.custom_tex_ids.insert(assigned)
+    let _ = b.sim.gpu_stream.tex_owners.insert(assigned, mod_slot)
+    let _ = b.mrhi_tex_flags.insert(assigned, norm_flags)
+    b.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+        tex_id: assigned,
+        width: width,
+        height: height,
+        flags: norm_flags,
+        rgba: move gpu_pixels,
+    })
+    assigned
 }
 
 priv fn svc_gpu_cleanup_custom_tex(mut b: HostBridge, tex_id: u32) {

@@ -443,6 +443,12 @@ priv fn mock_dispatch(
             mock_finish(lm, 1u64)
         },
         0x0657u32 => { let _ = encode_u32_resp(mut out, 37u32); mock_finish(lm, 4u64) },
+        0x0658u32 => {
+            let .Some((sk, fl)) = decode_tex_from_sprite_req(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+            let id: u32 = if sk != 0u64 && sk != 0xDEAD_BEEFu64 && (fl & (~GPU_TEX_FLAG_MASK)) == 0u32 { 202u32 } else { 0u32 }
+            let _ = encode_u32_resp(mut out, id)
+            mock_finish(lm, 4u64)
+        },
 
         // 7: WorldRead
         0x0701u32 => { let _ = encode_u32_resp(mut out, 17u32); mock_finish(lm, 4u64) },
@@ -5423,6 +5429,65 @@ test "issue_1006_bmod_chunk_ticket_wire_gates_and_zero_alloc" {
         }
         provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
             assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 10u32)
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_t_tex_from_sprite_codec_zero_alloc(key: u64, flags: u32) -> bool {
+    let buf: [u8; 12] = [0u8; 12]
+    let short: [u8; 11] = [0u8; 11]
+    let long: [u8; 13] = [0u8; 13]
+    if encode_tex_from_sprite_req(mut short, key, flags) { return false }
+    if !encode_tex_from_sprite_req(mut buf, key, flags) { return false }
+    if decode_tex_from_sprite_req(short).is_some() { return false }
+    if decode_tex_from_sprite_req(long).is_some() { return false }
+    decode_tex_from_sprite_req(buf) == .Some((key, flags))
+}
+
+test "issue_1050_bmod_texture_from_sprite_wire_and_gates" {
+    assert OP_GPU_TEX_FROM_SPRITE == 0x0658u32
+    assert TEX_FROM_SPRITE_REQ_WIRE_BYTES == 12u64
+    let k_heart: u64 = std.hash.xxh64("minecraft:hud/heart/full", 0u64)
+    assert bmod_t_tex_from_sprite_codec_zero_alloc(k_heart, TEX_FLAG_LINEAR | TEX_FLAG_REPEAT)
+    assert bmod_t_tex_from_sprite_codec_zero_alloc(0u64, 0u32)
+
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_UI)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.Gpu = BmodGpuLayer(ctx) } {
+            for fl in [TEX_FLAG_NEAREST, TEX_FLAG_LINEAR, TEX_FLAG_REPEAT, TEX_FLAG_LINEAR | TEX_FLAG_REPEAT] {
+                assert Gpu.texture_from_sprite(k_heart, fl) == 202u32
+                let req: Vec<u8> = mock_last_req(s)
+                assert req.len() == 12u64
+                assert decode_tex_from_sprite_req(req.view_of()) == .Some((k_heart, fl))
+            }
+            // Missing sprite returns 0 from host.
+            assert Gpu.texture_from_sprite(0xDEAD_BEEFu64, TEX_FLAG_NEAREST) == 0u32
+
+            // Zero key and unknown flag bits fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert Gpu.texture_from_sprite(0u64, TEX_FLAG_NEAREST) == 0u32
+            assert Gpu.texture_from_sprite(k_heart, 1u32 << 2u32) == 0u32
+            assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_LINEAR | 0x8000_0000u32) == 0u32
+            assert Gpu.texture_from_sprite(k_heart, 0xFFFF_FFFFu32) == 0u32
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.Gpu = BmodGpuLayer(ctx_no) } {
+            assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) == 0u32
+        }
+        provide { marrow.Gpu = BmodGpuLayer(unbound) } {
+            assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) == 0u32
         }
         assert mock_call_count(s) == before_no
     }

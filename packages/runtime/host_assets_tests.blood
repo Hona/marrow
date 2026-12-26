@@ -538,3 +538,301 @@ test "issue_961 Ui.sprite resolves MFLX short sprite IDs from clot, crops fluid 
         assert ups[4u64].w == 4u32 && ups[4u64].h == 4u32 && ups[4u64].pixels[0u64] == 0x9Eu8
     }
 }
+
+priv fn ha_t_make_mspr_one(epoch: u32, key: u64, png: [u8], flags: u32, frame_dims: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(RT_MSPR_MAGIC)
+    out.push_u32_le(RT_MSPR_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(png.len().to_u32())
+    out.push_u32_le(epoch)
+    out.push_u64_le(key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(png.len().to_u32())
+    out.push_u32_le(flags)
+    out.push_u32_le(frame_dims)
+    out.push_bytes(png)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ha_t_fake_png_ihdr(w: u32, h: u32) -> [u8; 24] {
+    [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0u8, 0u8, 0u8, 13u8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        ((w >> 24u32) & 0xFFu32).to_u8(), ((w >> 16u32) & 0xFFu32).to_u8(),
+        ((w >> 8u32) & 0xFFu32).to_u8(), (w & 0xFFu32).to_u8(),
+        ((h >> 24u32) & 0xFFu32).to_u8(), ((h >> 16u32) & 0xFFu32).to_u8(),
+        ((h >> 8u32) & 0xFFu32).to_u8(), (h & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn ha_t_call_tex_from_sprite(bh: u64, slot: u32, key: u64, flags: u32, out_addr: u64) -> (i32, u32) needs { sys.SysC } {
+    let req: [u8; 12] = [0u8; 12]
+    let _ = marrow.encode_tex_from_sprite_req(mut req, key, flags)
+    let rc: i32 = svc_dispatch_gpu(bh, slot, marrow.OP_GPU_TEX_FROM_SPRITE, req, out_addr, 4u32)
+    if rc != 4i32 {
+        return (rc, 0u32)
+    }
+    let ob: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(out_addr, mut ob)
+    (rc, wire.get_u32_le(ob, 0u64))
+}
+
+priv fn ha_t_call_tex_destroy(bh: u64, slot: u32, tex_id: u32, out_addr: u64) -> (i32, bool) needs { sys.SysC } {
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, tex_id)
+    let rc: i32 = svc_dispatch_gpu(bh, slot, marrow.OP_GPU_TEX_DESTROY, req, out_addr, 1u32)
+    if rc != 1i32 {
+        return (rc, false)
+    }
+    let ob: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut ob)
+    (rc, ob[0u64] != 0u8)
+}
+
+test "issue_1050_gpu_texture_from_sprite_mspr_anim_gates_quota_and_cleanup" {
+    provide { sys.SysC, RtC } {
+        let k_heart: u64 = content.id_hash_full("minecraft:hud/heart/full")
+        let k_water: u64 = content.id_hash_full("minecraft:block/water_still")
+        let k_arrow: u64 = content.id_hash_full("minecraft:hud/locator_bar_arrow_down")
+        let k_grid: u64 = content.id_hash_full("demo:hud/grid_anim")
+        let k_miss: u64 = content.id_hash_full("minecraft:hud/does_not_exist")
+
+        // 9x9 static heart PNG.
+        let heart_px: Vec<u8> = Vec.filled<u8>(9u64 * 9u64 * 4u64, 0xE1u8)
+        let heart_png: Vec<u8> = image.encode_png_rgba8_compressed(9u32, 9u32, heart_px.view_of(), false)
+        // 4x16 square-frame animated strip (frame 0 = 0x22, rest = 0x99).
+        let water_px: Vec<u8> = Vec.filled<u8>(4u64 * 16u64 * 4u64, 0x99u8)
+        let wi: u64 = 0u64
+        while wi < 4u64 * 4u64 * 4u64 { water_px[wi] = 0x22u8; wi += 1u64 }
+        let water_png: Vec<u8> = image.encode_png_rgba8_compressed(4u32, 16u32, water_px.view_of(), false)
+
+        // MSPR frame_dims validation: requires FIRST_FRAME and both u16 axes non-zero.
+        let ok_fd: Vec<u8> = ha_t_make_mspr_one(1u32, k_arrow, heart_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME, 7u32 | (5u32 << 16u32))
+        assert rt_host_sprites_validate(ok_fd.view_of()) == .Some(1u32)
+        let no_ff: Vec<u8> = ha_t_make_mspr_one(1u32, k_arrow, heart_png.view_of(), 0u32, 7u32 | (5u32 << 16u32))
+        assert rt_host_sprites_validate(no_ff.view_of()).is_none()
+        let zero_w: Vec<u8> = ha_t_make_mspr_one(1u32, k_arrow, heart_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME, 5u32 << 16u32)
+        assert rt_host_sprites_validate(zero_w.view_of()).is_none()
+        let zero_h: Vec<u8> = ha_t_make_mspr_one(1u32, k_arrow, heart_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME, 7u32)
+        assert rt_host_sprites_validate(zero_h.view_of()).is_none()
+
+        let b: HostBridge = HostBridge.new()
+        b.host_assets.sprites_raw = ha_t_make_mspr_two(
+            1u32, k_heart, heart_png.view_of(), 0u32, k_water, water_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME,
+        )
+        b.host_assets.sprites_epoch = 1u32
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(out_addr)
+
+        // Framing, null-bridge, out_cap, and bad mod_slot checks.
+        let req12: [u8; 12] = [0u8; 12]
+        assert marrow.encode_tex_from_sprite_req(mut req12, k_heart, marrow.TEX_FLAG_NEAREST)
+        let req11: [u8; 11] = [0u8; 11]
+        let req13: [u8; 13] = [0u8; 13]
+        assert svc_dispatch_gpu(0u64, 1u32, marrow.OP_GPU_TEX_FROM_SPRITE, req12, out_addr, 4u32) == abi_vtable.SVC_ERR_UNSUPPORTED
+        assert svc_dispatch_gpu(bh, MAX_MOD_SLOTS, marrow.OP_GPU_TEX_FROM_SPRITE, req12, out_addr, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_gpu(bh, 1u32, marrow.OP_GPU_TEX_FROM_SPRITE, req11, out_addr, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_gpu(bh, 1u32, marrow.OP_GPU_TEX_FROM_SPRITE, req13, out_addr, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_gpu(bh, 1u32, marrow.OP_GPU_TEX_FROM_SPRITE, req12, out_addr, 3u32) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Zero key, missing sprite, and unknown flags return 0 without allocating a texture.
+        assert ha_t_call_tex_from_sprite(bh, 1u32, 0u64, 0u32, out_addr) == (4i32, 0u32)
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_miss, 0u32, out_addr) == (4i32, 0u32)
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 1u32 << 2u32, out_addr) == (4i32, 0u32)
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, marrow.TEX_FLAG_LINEAR | 0xF00u32, out_addr) == (4i32, 0u32)
+
+        // Upload static heart and square-cropped animated water strip.
+        let (rc_h, tid_h): (i32, u32) = ha_t_call_tex_from_sprite(bh, 1u32, k_heart, marrow.TEX_FLAG_NEAREST, out_addr)
+        assert rc_h == 4i32 && tid_h != 0u32
+        let fl_lr: u32 = marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT
+        let (rc_w, tid_w): (i32, u32) = ha_t_call_tex_from_sprite(bh, 1u32, k_water, fl_lr, out_addr)
+        assert rc_w == 4i32 && tid_w != 0u32 && tid_w != tid_h
+        {
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert !b1.host_assets.sprites_used
+            assert b1.sim.custom_tex_ids.len() == 2u64
+            assert b1.sim.gpu_stream.tex_owners.lookup(tid_h) == .Some(1u32)
+            assert b1.sim.gpu_stream.tex_owners.lookup(tid_w) == .Some(1u32)
+            assert b1.mrhi_tex_flags.lookup(tid_h) == .Some(marrow.TEX_FLAG_NEAREST)
+            assert b1.mrhi_tex_flags.lookup(tid_w) == .Some(fl_lr)
+            assert b1.pending_tex_uploads.len() == 2u64
+            assert b1.pending_tex_uploads[0u64].tex_id == tid_h
+            assert b1.pending_tex_uploads[0u64].width == 9u32 && b1.pending_tex_uploads[0u64].height == 9u32
+            assert b1.pending_tex_uploads[0u64].rgba[0u64] == 0xE1u8
+            assert b1.pending_tex_uploads[1u64].tex_id == tid_w
+            assert b1.pending_tex_uploads[1u64].width == 4u32 && b1.pending_tex_uploads[1u64].height == 4u32
+            assert b1.pending_tex_uploads[1u64].flags == fl_lr
+            assert b1.pending_tex_uploads[1u64].rgba.len() == 64u64 && b1.pending_tex_uploads[1u64].rgba[63u64] == 0x22u8
+            rt_slot_put<HostBridge>(bh, move b1)
+        }
+
+        // Cross-mod destroy denied; owner destroy succeeds and removes pending upload.
+        assert ha_t_call_tex_destroy(bh, 2u32, tid_w, out_addr) == (1i32, false)
+        assert ha_t_call_tex_destroy(bh, 1u32, tid_w, out_addr) == (1i32, true)
+        assert ha_t_call_tex_destroy(bh, 1u32, tid_w, out_addr) == (1i32, false)
+
+        // Resource-pack reload: old handle stays live with stale 0xE1 pixels; re-request gets 0x55.
+        let heart2_px: Vec<u8> = Vec.filled<u8>(9u64 * 9u64 * 4u64, 0x55u8)
+        let heart2_png: Vec<u8> = image.encode_png_rgba8_compressed(9u32, 9u32, heart2_px.view_of(), false)
+        {
+            let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+            b2.host_assets.sprites_raw = ha_t_make_mspr_one(2u32, k_heart, heart2_png.view_of(), RT_MSPR_FLAG_PACK_OVERRIDE, 0u32)
+            b2.host_assets.sprites_epoch = 2u32
+            rt_slot_put<HostBridge>(bh, move b2)
+        }
+        let (rc_h2, tid_h2): (i32, u32) = ha_t_call_tex_from_sprite(bh, 2u32, k_heart, marrow.TEX_FLAG_NEAREST, out_addr)
+        assert rc_h2 == 4i32 && tid_h2 != 0u32 && tid_h2 != tid_h
+        {
+            let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+            let .Some(i_old) = rt_find_tex_idx(b3.sim, tid_h) else { assert false; rt_slot_put<HostBridge>(bh, move b3); return }
+            let .Some(i_new) = rt_find_tex_idx(b3.sim, tid_h2) else { assert false; rt_slot_put<HostBridge>(bh, move b3); return }
+            assert b3.sim.textures[i_old].pixels[0u64] == 0xE1u8
+            assert b3.sim.textures[i_new].pixels[0u64] == 0x55u8
+            // Non-square animated sprite (7x10 -> 7x5 frame 0, like locator_bar_arrow_down).
+            let arrow_px: Vec<u8> = Vec.filled<u8>(7u64 * 10u64 * 4u64, 0xBBu8)
+            let ai: u64 = 0u64
+            while ai < 7u64 * 5u64 * 4u64 { arrow_px[ai] = 0x33u8; ai += 1u64 }
+            let arrow_png: Vec<u8> = image.encode_png_rgba8_compressed(7u32, 10u32, arrow_px.view_of(), false)
+            b3.host_assets.sprites_raw = ha_t_make_mspr_one(3u32, k_arrow, arrow_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME, 7u32 | (5u32 << 16u32))
+            b3.host_assets.sprites_epoch = 3u32
+            rt_slot_put<HostBridge>(bh, move b3)
+        }
+        let (rc_a, tid_a): (i32, u32) = ha_t_call_tex_from_sprite(bh, 1u32, k_arrow, 0u32, out_addr)
+        assert rc_a == 4i32 && tid_a != 0u32
+
+        // Multi-column 2D animated sheet (6x4 -> top-left 3x2 frame 0).
+        let grid_px: Vec<u8> = Vec.filled<u8>(6u64 * 4u64 * 4u64, 0xEEu8)
+        let gy: u64 = 0u64
+        while gy < 2u64 {
+            let gx: u64 = 0u64
+            while gx < 3u64 {
+                let base: u64 = (gy * 6u64 + gx) * 4u64
+                grid_px[base] = 0x44u8
+                grid_px[base + 1u64] = 0x44u8
+                grid_px[base + 2u64] = 0x44u8
+                grid_px[base + 3u64] = 0xFFu8
+                gx += 1u64
+            }
+            gy += 1u64
+        }
+        let grid_png: Vec<u8> = image.encode_png_rgba8_compressed(6u32, 4u32, grid_px.view_of(), false)
+        {
+            let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+            let .Some(ia) = rt_find_tex_idx(b4.sim, tid_a) else { assert false; rt_slot_put<HostBridge>(bh, move b4); return }
+            assert b4.sim.textures[ia].width == 7u32 && b4.sim.textures[ia].height == 5u32
+            assert b4.sim.textures[ia].pixels.len() == 140u64 && b4.sim.textures[ia].pixels[139u64] == 0x33u8
+            b4.host_assets.sprites_raw = ha_t_make_mspr_one(4u32, k_grid, grid_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME, 3u32 | (2u32 << 16u32))
+            b4.host_assets.sprites_epoch = 4u32
+            rt_slot_put<HostBridge>(bh, move b4)
+        }
+        let (rc_g, tid_g): (i32, u32) = ha_t_call_tex_from_sprite(bh, 1u32, k_grid, 0u32, out_addr)
+        assert rc_g == 4i32 && tid_g != 0u32
+        {
+            let b5: HostBridge = rt_slot_take<HostBridge>(bh)
+            let .Some(ig) = rt_find_tex_idx(b5.sim, tid_g) else { assert false; rt_slot_put<HostBridge>(bh, move b5); return }
+            assert b5.sim.textures[ig].width == 3u32 && b5.sim.textures[ig].height == 2u32
+            assert b5.sim.textures[ig].pixels.len() == 24u64
+            let pi: u64 = 0u64
+            while pi < 6u64 {
+                assert b5.sim.textures[ig].pixels[pi * 4u64] == 0x44u8
+                assert b5.sim.textures[ig].pixels[pi * 4u64 + 3u64] == 0xFFu8
+                pi += 1u64
+            }
+            // Mod-slot unload/reload/quarantine cleanup frees slot 1's handles and leaves slot 2's alive.
+            rt_gpu_stream_clear_slot(mut b5, 1u32)
+            assert !b5.sim.custom_tex_ids.contains(tid_h)
+            assert !b5.sim.custom_tex_ids.contains(tid_a)
+            assert !b5.sim.custom_tex_ids.contains(tid_g)
+            assert b5.sim.custom_tex_ids.contains(tid_h2)
+            assert b5.sim.custom_tex_ids.len() == 1u64
+            rt_gpu_stream_clear_slot(mut b5, 2u32)
+            assert b5.sim.custom_tex_ids.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move b5)
+        }
+
+        // Oversized IHDR, pixel-bomb animated strip, non-divisible frame_dims, and corrupt PNG all return 0.
+        let ihdr_wide: [u8; 24] = ha_t_fake_png_ihdr(2049u32, 1u32)
+        let ihdr_bomb: [u8; 24] = ha_t_fake_png_ihdr(2048u32, 4096u32)
+        let ihdr_ovf: [u8; 24] = ha_t_fake_png_ihdr(0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+        let corrupt_png: [u8; 24] = ha_t_fake_png_ihdr(4u32, 4u32)
+        let bad_cases: [Vec<u8>; 5] = [
+            ha_t_make_mspr_one(5u32, k_heart, ihdr_wide, 0u32, 0u32),
+            ha_t_make_mspr_one(6u32, k_heart, ihdr_bomb, RT_MSPR_FLAG_FIRST_FRAME, 0u32),
+            ha_t_make_mspr_one(7u32, k_heart, ihdr_ovf, 0u32, 0u32),
+            ha_t_make_mspr_one(8u32, k_heart, corrupt_png, 0u32, 0u32),
+            ha_t_make_mspr_one(9u32, k_heart, grid_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME, 4u32 | (2u32 << 16u32)),
+        ]
+        let ci: u64 = 0u64
+        while ci < 5u64 {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_assets.sprites_raw = bad_cases[ci].clone()
+            rt_slot_put<HostBridge>(bh, move bc)
+            assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr) == (4i32, 0u32)
+            ci += 1u64
+        }
+
+        // Server-side and off-thread gating.
+        let px1: [u8; 4] = [0xFFu8, 0u8, 0u8, 0xFFu8]
+        let png1: Vec<u8> = image.encode_png_rgba8_compressed(1u32, 1u32, px1, false)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(frame_addr)
+        let srv_bytes: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut srv_bytes, 0u64, wire.HOST_FLAG_SERVER)
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_HOST_FLAGS, srv_bytes)
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.host_assets.sprites_raw = ha_t_make_mspr_one(10u32, k_heart, png1.view_of(), 0u32, 0u32)
+            bs.is_server_hook = true
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr) == (abi_vtable.SVC_ERR_DENIED, 0u32)
+        {
+            let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs2.is_server_hook = false
+            bs2.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs2)
+        }
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr) == (abi_vtable.SVC_ERR_DENIED, 0u32)
+        {
+            let bs3: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs3.host_flags = 0u32
+            bs3.frame_addr = frame_addr
+            rt_slot_put<HostBridge>(bh, move bs3)
+        }
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr) == (abi_vtable.SVC_ERR_DENIED, 0u32)
+        {
+            let bs4: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs4.frame_addr = 0u64
+            rt_slot_put<HostBridge>(bh, move bs4)
+        }
+        // Capability and off-thread (AudioTick + job worker) gates.
+        assert svc_validate_call(abi_vtable.SVC_GPU, marrow.OP_GPU_TEX_FROM_SPRITE, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 1u32, out_addr, 12u32, out_addr, 4u32) == abi_vtable.SVC_ERR_DENIED
+        assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_TEX_FROM_SPRITE)
+        let in_addr: u64 = test_alloc_copy(req12)
+        defer RtC.mrt_free(in_addr)
+        RtC.mrt_set_in_job_worker(1i32)
+        RtC.mrt_set_job_worker_ctx(1i32, 1u32, wire.BMOD_OP_JOB, 0u32)
+        let jrc: i32 = mrt_svc_dispatch(abi_vtable.SVC_GPU, 0u64, 1u32, marrow.OP_GPU_TEX_FROM_SPRITE, in_addr, 12u32, out_addr, 4u32)
+        RtC.mrt_set_in_job_worker(0i32)
+        assert jrc == abi_vtable.SVC_ERR_DENIED
+
+        // Shared GPU_TEX_MAX_LIVE quota and replacement after tex_destroy.
+        let first_id: u32 = 0u32
+        let q: u32 = 0u32
+        while q < marrow.GPU_TEX_MAX_LIVE {
+            let (qrc, qid): (i32, u32) = ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr)
+            assert qrc == 4i32 && qid != 0u32
+            if q == 0u32 { first_id = qid }
+            q += 1u32
+        }
+        assert ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr) == (4i32, 0u32)
+        assert ha_t_call_tex_destroy(bh, 1u32, first_id, out_addr) == (1i32, true)
+        let (rrc, rid): (i32, u32) = ha_t_call_tex_from_sprite(bh, 1u32, k_heart, 0u32, out_addr)
+        assert rrc == 4i32 && rid != 0u32
+    }
+}

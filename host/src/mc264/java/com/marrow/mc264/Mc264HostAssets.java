@@ -15,6 +15,8 @@ import java.util.Map;
 import java.util.Optional;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.language.LanguageManager;
+import net.minecraft.client.resources.metadata.animation.AnimationMetadataSection;
+import net.minecraft.client.resources.metadata.animation.FrameSize;
 import net.minecraft.locale.DeprecatedTranslationsInfo;
 import net.minecraft.locale.Language;
 import net.minecraft.resources.Identifier;
@@ -325,15 +327,60 @@ final class Mc264HostAssets {
                 continue;
             }
             int flags = extraFlags;
+            int frameW = 0;
+            int frameH = 0;
             String path = id.getPath();
             if (HostAssetsCodec.isAnimatedFluidPath(path)) {
                 flags |= HostAssetsCodec.MSPR_FLAG_FIRST_FRAME;
             }
+            int animDims = readAnimatedFrameDims(res, bytes);
+            if (animDims != 0) {
+                flags |= HostAssetsCodec.MSPR_FLAG_FIRST_FRAME;
+                frameW = animDims & 0xFFFF;
+                frameH = (animDims >>> 16) & 0xFFFF;
+            }
             if (!(res.source() instanceof MarrowPackResources) && !"vanilla".equals(res.sourcePackId())) {
                 flags |= HostAssetsCodec.MSPR_FLAG_PACK_OVERRIDE;
             }
-            builder.add(id.getNamespace(), path, bytes, flags);
+            builder.add(id.getNamespace(), path, bytes, flags, frameW, frameH);
         }
+    }
+
+    private static int readAnimatedFrameDims(Resource res, byte[] pngBytes) {
+        try {
+            Optional<AnimationMetadataSection> anim = res.metadata().getSection(AnimationMetadataSection.TYPE);
+            return anim.isPresent() ? computeAnimatedFrameDims(anim.get(), pngBytes) : 0;
+        } catch (IOException | RuntimeException ex) {
+            return 0;
+        }
+    }
+
+    /**
+     * Resolves packed {@code MSPR} frame-0 dimensions ({@link HostAssetsCodec#packFrameDims}) for
+     * a PNG with {@link AnimationMetadataSection} metadata. Returns {@code 0} when {@code anim} is
+     * null, the PNG header is unreadable, the resolved frame size does not evenly divide the image,
+     * or the sprite is already a single frame ({@code fw == imgW && fh == imgH}).
+     */
+    static int computeAnimatedFrameDims(AnimationMetadataSection anim, byte[] pngBytes) {
+        if (anim == null) {
+            return 0;
+        }
+        long dims = HostAssetsCodec.peekPngDimensions(pngBytes);
+        if (dims == 0L) {
+            return 0;
+        }
+        int imgW = (int) (dims >>> 32);
+        int imgH = (int) dims;
+        FrameSize fs = anim.calculateFrameSize(imgW, imgH);
+        int fw = fs.width();
+        int fh = fs.height();
+        if (fw <= 0 || fh <= 0 || fw > imgW || fh > imgH || (imgW % fw) != 0 || (imgH % fh) != 0) {
+            return 0;
+        }
+        if (fw == imgW && fh == imgH) {
+            return 0;
+        }
+        return HostAssetsCodec.packFrameDims(fw, fh);
     }
 
     private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {

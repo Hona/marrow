@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 734 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 735 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(734u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(735u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -294,7 +294,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 131u32, name: "OP_UI_COMPONENT_INTERN_SNBT_CLIENT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 132u32, name: "OP_UI_MENU_SELECTABLE_RECIPES", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 133u32, name: "OP_UI_NARRATE", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 87u32 })
+    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 88u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD", wire_rev: 1u32 })
@@ -382,6 +382,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 85u32, name: "OP_GPU_SET_ENTITY_GLOW_OVERRIDES", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 86u32, name: "OP_GPU_SET_BLOCK_TINT_LAYER_BATCH", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 87u32, name: "OP_GPU_DROPPED_INSTANCES", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 88u32, name: "OP_GPU_TEX_FROM_SPRITE", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 170u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
@@ -1003,6 +1004,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 734-opcode ABI v4 snapshot (17 services, #1088 WorldRead.entity_eye_height).
+    let p734_counts: [u32; 17] = [41u32, 27u32, 4u32, 22u32, 6u32, 133u32, 87u32, 170u32, 170u32, 6u32, 18u32, 15u32, 9u32, 7u32, 5u32, 6u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p734_counts) is .Some(h734) {
+        if !out.contains(h734) {
+            out.push(h734)
+        }
     }
     // 733-opcode ABI v4 snapshot (17 services, #1086 WorldWrite.set_blocks).
     let p733_counts: [u32; 17] = [41u32, 27u32, 4u32, 22u32, 6u32, 133u32, 87u32, 169u32, 170u32, 6u32, 18u32, 15u32, 9u32, 7u32, 5u32, 6u32, 8u32]
@@ -1956,7 +1964,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(734u32)
+    assert validate_sdk_schema(schema) == .Ok(735u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -2437,7 +2445,9 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_GPU_DROPPED_INSTANCES: u32 = 0x0657u32")
     assert emitted.contains("pub const OP_WW_SET_BLOCKS: u32 = 0x08AAu32")
     assert emitted.contains("pub const OP_WR_ENTITY_EYE_HEIGHT: u32 = 0x07AAu32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 734u32")
+    assert emitted.contains("pub const OP_GPU_TEX_FROM_SPRITE: u32 = 0x0658u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 735u32")
+    assert emitted.contains("0xE697C55B60AFE20Au64 => true,")
     assert emitted.contains("0x02D515E260EC9DB3u64 => true,")
     assert emitted.contains("0xAFA0AF54B0A3FEB9u64 => true,")
     assert emitted.contains("0x6C7BB546975F9E1Au64 => true,")

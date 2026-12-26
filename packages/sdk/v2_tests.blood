@@ -1395,6 +1395,101 @@ priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
     ]
 }
 
+test "issue_1050_sim_host_texture_from_sprite" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    let k_heart: u64 = std.hash.xxh64("minecraft:hud/heart/full", 0u64)
+    let k_miss: u64 = std.hash.xxh64("minecraft:hud/missing", 0u64)
+    let px_a: Vec<u8> = Vec.filled<u8>(9u64 * 9u64 * 4u64, 0xAAu8)
+    let px_b: Vec<u8> = Vec.filled<u8>(9u64 * 9u64 * 4u64, 0x55u8)
+    let empty: [u8; 0] = []
+
+    // sim_set_host_sprite rejects zero key and invalid dimensions/lengths.
+    assert !sim_set_host_sprite(s, 0u64, 9u32, 9u32, px_a.view_of())
+    assert !sim_set_host_sprite(s, k_heart, 0u32, 9u32, empty)
+    assert !sim_set_host_sprite(s, k_heart, 9u32, 0u32, empty)
+    assert !sim_set_host_sprite(s, k_heart, 2049u32, 1u32, empty)
+    assert !sim_set_host_sprite(s, k_heart, 9u32, 9u32, px_a.view_of()[0u64..10u64])
+    assert sim_set_host_sprite(s, k_heart, 9u32, 9u32, px_a.view_of())
+
+    provide { SimHost(s) } {
+        // Missing, zero key, and unknown flag bits fail closed with 0.
+        assert Gpu.texture_from_sprite(0u64, TEX_FLAG_NEAREST) == 0u32
+        assert Gpu.texture_from_sprite(k_miss, TEX_FLAG_NEAREST) == 0u32
+        assert Gpu.texture_from_sprite(k_heart, 1u32 << 2u32) == 0u32
+        assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_LINEAR | 0xFF00u32) == 0u32
+        assert sim_live_custom_tex_count(s) == 0u32
+
+        // Denied when SVC_BIT_GPU is cleared on host_caps_mask.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+        })
+        assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) == 0u32
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_GPU
+            st.active_mod_slot = 1u16
+        })
+
+        let fl: u32 = TEX_FLAG_LINEAR | TEX_FLAG_REPEAT
+        let t1: u32 = Gpu.texture_from_sprite(k_heart, fl)
+        assert t1 != 0u32
+        assert sim_live_custom_tex_count(s) == 1u32
+
+        // Resource reload replaces sprite; t1 stays stale (0xAA), t2 sees 0x55.
+        assert sim_set_host_sprite(s, k_heart, 9u32, 9u32, px_b.view_of())
+        let t2: u32 = Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST)
+        assert t2 != 0u32 && t2 != t1
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let .Some(i1) = find_tex_idx(st, t1) else { assert false; return }
+            let .Some(i2) = find_tex_idx(st, t2) else { assert false; return }
+            assert st.textures[i1].width == 9u32 && st.textures[i1].height == 9u32
+            assert st.textures[i1].flags == fl && st.textures[i1].pixels[0u64] == 0xAAu8
+            assert st.textures[i2].flags == TEX_FLAG_NEAREST && st.textures[i2].pixels[0u64] == 0x55u8
+            st.active_mod_slot = 2u16
+        })
+
+        // Foreign mod slot cannot destroy slot 1's texture; owner can.
+        assert !Gpu.tex_destroy(t1)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_mod_slot = 1u16
+        })
+        assert Gpu.tex_destroy(t1)
+        assert Gpu.tex_destroy(t2)
+        assert sim_live_custom_tex_count(s) == 0u32
+
+        // Shared GPU_TEX_MAX_LIVE quota and next_tex_id exhaustion.
+        let px1: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0xFFu8]
+        assert sim_set_host_sprite(s, k_heart, 1u32, 1u32, px1)
+        let first: u32 = 0u32
+        let k: u32 = 0u32
+        while k < GPU_TEX_MAX_LIVE {
+            let h: u32 = Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST)
+            assert h != 0u32
+            if k == 0u32 { first = h }
+            k += 1u32
+        }
+        assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) == 0u32
+        assert Gpu.tex_destroy(first)
+        assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) != 0u32
+
+        // Remove and clear helpers stop future lookups without freeing existing handles.
+        assert sim_remove_host_sprite(s, k_heart)
+        assert !sim_remove_host_sprite(s, k_heart)
+        assert sim_set_host_sprite(s, k_heart, 1u32, 1u32, px1)
+        sim_clear_host_sprites(s)
+        assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) == 0u32
+        assert sim_live_custom_tex_count(s) == GPU_TEX_MAX_LIVE
+
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.next_tex_id = 0u32
+            let _ = st.custom_tex_ids.remove(first + 1u32)
+        })
+        assert sim_set_host_sprite(s, k_heart, 1u32, 1u32, px1)
+        assert Gpu.texture_from_sprite(k_heart, TEX_FLAG_NEAREST) == 0u32
+    }
+}
+
 test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
     let pal: [u8; 32] = v2t_demo_palette_atlas_rgba8()
 
@@ -4662,7 +4757,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 734u32
+    assert SDK_OP_COUNT == 735u32
+    assert is_compatible_sdk_schema_hash(0xE697C55B60AFE20Au64)
     assert is_compatible_sdk_schema_hash(0x02D515E260EC9DB3u64)
     assert is_compatible_sdk_schema_hash(0xAFA0AF54B0A3FEB9u64)
     assert is_compatible_sdk_schema_hash(0x6C7BB546975F9E1Au64)

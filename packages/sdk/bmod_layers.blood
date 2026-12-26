@@ -4914,6 +4914,19 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_MESH_UNREGISTER, req)
     }
+    fn texture_from_sprite(sprite_key: u64, flags: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u32
+        }
+        if sprite_key == 0u64 || (flags & (~GPU_TEX_FLAG_MASK)) != 0u32 {
+            return 0u32
+        }
+        let req: [u8; 12] = [0u8; 12]
+        if !encode_tex_from_sprite_req(mut req, sprite_key, flags) {
+            return 0u32
+        }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_TEX_FROM_SPRITE, req)
+    }
     fn texture_upload_rgba8(width: u32, height: u32, rgba: [u8], flags: u32) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
             return 0u32
