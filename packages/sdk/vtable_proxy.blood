@@ -10472,6 +10472,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn block_lid_set(dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_block_lid_set_locked(mut st, dim, x, y, z, open)
+        })
+    }
     fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
         if !max_destroy_progress.is_finite() || max_destroy_progress < 0.0f32 || (flags & (~IMITATE_FLAGS_MASK)) != 0u32 { return false }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {

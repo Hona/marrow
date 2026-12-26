@@ -75,6 +75,7 @@ To change the emitted light level (`0..=15`) of a vanilla block without adding a
 ```blood
 let _ = pack.set_vanilla_block_light("minecraft:torchflower", 10)
 ```
+For animated chests and shulker boxes, pass `content.BlockBase.chest()` (single-only), `content.BlockBase.double_chest()` (or `.Chest { double: true }`, joining only with adjacent blocks of the exact same `Block` and `facing`), or `content.BlockBase.shulker_box()` (6-way `facing`, non-nestable item) to `.with_base(...)` with `state_bits: 0u16`. Both reuse vanilla's `ChestRenderer` and `ShulkerBoxRenderer` and auto-synthesize their blockstate, particle-only block model, and 3D `minecraft:special` item definition. Place your textures at `assets/<ns>/textures/entity/chest/<path>.png` (plus `<path>_left.png` and `<path>_right.png` when `double` is `true`) or `assets/<ns>/textures/entity/shulker/<path>.png`, which vanilla's `chests` and `shulker_boxes` atlases stitch automatically, plus an optional `assets/<ns>/textures/block/<path>.png` for break particles. Toggle the lid from the server with `marrow.WorldWrite.block_lid_set(dim, x, y, z, open)`.
 
 :::details Show manifest, package.blood, model, blockstate & lang JSON
 ```text title="ember/marrow.blood, package.blood & assets/ember/ JSON files"

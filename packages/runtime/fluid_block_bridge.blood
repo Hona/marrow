@@ -11,11 +11,14 @@ pub const HC_SET_BLOCK_FLAGS: u32 = 117u32
 pub const HC_LEVEL_EVENT: u32 = 118u32
 /// Host call opcode: per-position `MarrowBlock` `getCloneItemStack` / `getDestroyProgress` imitation.
 pub const HC_SET_BLOCK_IMITATE: u32 = 119u32
+/// Host call opcode: open or close a loaded chest, shulker box, or ender chest lid (`17 B -> 1 B`).
+pub const HC_BLOCK_LID_SET: u32 = 177u32
 
-/// Returns `true` when `op` is one of the PR 3 `WorldWrite` opcodes.
+/// Returns `true` when `op` is one of the fluid/block `WorldWrite` opcodes handled by this bridge.
 @budget(max_heap_allocs: 0)
 pub fn rt_is_ww_fluid_block_op(op: u32) -> bool {
-    op >= marrow.OP_WW_SET_BLOCK_FLAGS && op <= marrow.OP_WW_SET_BLOCK_IMITATE
+    (op >= marrow.OP_WW_SET_BLOCK_FLAGS && op <= marrow.OP_WW_SET_BLOCK_IMITATE)
+        || op == marrow.OP_WW_BLOCK_LID_SET
 }
 
 priv fn rtw_hc_bool(ctx: HostSyncCtx, hc_op: u32, req: [u8]) -> bool needs { sys.SysC } {
@@ -25,12 +28,37 @@ priv fn rtw_hc_bool(ctx: HostSyncCtx, hc_op: u32, req: [u8]) -> bool needs { sys
     rc == 1i32 && out[0u64] == 1u8
 }
 
+/// Server-only runtime implementation of `WorldWrite.block_lid_set` (`HC_BLOCK_LID_SET = 177`).
+priv fn rtw_block_lid_set(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_block_lid_set_locked(mut b.sim, dim, x, y, z, open)
+    }
+    if !b.is_server_hook || !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 17] = [0u8; 17]
+    if !marrow.encode_block_lid_set_req(mut req, dim, x, y, z, open) { return false }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_BLOCK_LID_SET, req, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
 priv fn rt_dispatch_ww_fluid_block(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
     rt_dispatch_ww_fluid_block_for(bh, NO_ACTIVE_MOD_SLOT, op, in_bytes, out_ptr, out_cap)
 }
 
 priv fn rt_dispatch_ww_fluid_block_for(bh: u64, mod_slot: u32, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
     if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    if op == marrow.OP_WW_BLOCK_LID_SET {
+        let .Some((dim, x, y, z, open)) = marrow.decode_block_lid_set_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = rtw_block_lid_set(mut b_sl[0u64], dim, x, y, z, open)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
     let ctx: HostSyncCtx = rt_host_sync_ctx_take(bh)
     if op == marrow.OP_WW_SET_BLOCK_FLAGS {
         if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }

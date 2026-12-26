@@ -54,7 +54,9 @@ public final class BlockBaseAssets {
         "tags/item/signs.json",
         "tags/item/hanging_signs.json",
         "tags/item/skulls.json",
-        "tags/block/flower_pots.json"
+        "tags/block/flower_pots.json",
+        "tags/block/guarded_by_piglins.json",
+        "tags/block/shulker_boxes.json"
     );
 
     private static final String[] CARDINALS = { "north", "east", "south", "west" };
@@ -152,6 +154,14 @@ public final class BlockBaseAssets {
                 }
                 case McntDefs.BLOCK_BASE_FLOWER_POT -> {
                     addTag(buckets, "tags/block/flower_pots.json", id);
+                }
+                case McntDefs.BLOCK_BASE_CHEST -> {
+                    addTag(buckets, "tags/block/guarded_by_piglins.json", id);
+                }
+                case McntDefs.BLOCK_BASE_SHULKER_BOX -> {
+                    // Omit tags/item/shulker_boxes.json so vanilla shulker_box_dye crafting_transmute
+                    // recipes do not silently downgrade custom shulker boxes into vanilla dyed ones.
+                    addTag(buckets, "tags/block/shulker_boxes.json", id);
                 }
                 default -> {
                     // Pane, Pillar, and Falling have no standard vanilla block/item tag in 26.4.1.
@@ -397,6 +407,33 @@ public final class BlockBaseAssets {
                 out.put("models/block/" + p + ".json", modelOne("minecraft:block/cube_all", "all", tex));
                 if (!hasExplicitItemModel) {
                     out.put("items/" + p + ".json", itemDef(m));
+                }
+            }
+            case McntDefs.BLOCK_BASE_CHEST -> {
+                String particle = rels.contains("textures/block/" + p + ".png") ? tex : "minecraft:block/oak_planks";
+                out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"" + m + "\"}}}");
+                out.put("models/block/" + p + ".json", "{\"textures\":{\"particle\":\"" + particle + "\"}}");
+                if (!hasExplicitItemModel) {
+                    out.put("models/item/" + p + ".json",
+                        modelOne("minecraft:item/template_chest", "particle", particle));
+                    out.put("items/" + p + ".json",
+                        "{\"model\":{\"type\":\"minecraft:special\",\"base\":\"" + ns + ":item/" + p + "\","
+                            + "\"model\":{\"type\":\"minecraft:chest\",\"texture\":\"" + ns + ":" + p + "\"}}}");
+                }
+            }
+            case McntDefs.BLOCK_BASE_SHULKER_BOX -> {
+                String particle = rels.contains("textures/block/" + p + ".png") ? tex : "minecraft:block/shulker_box";
+                out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"" + m + "\"}}}");
+                out.put("models/block/" + p + ".json", "{\"textures\":{\"particle\":\"" + particle + "\"}}");
+                if (!hasExplicitItemModel) {
+                    out.put("models/item/" + p + ".json",
+                        modelOne("minecraft:item/template_shulker_box", "particle", particle));
+                    out.put("items/" + p + ".json",
+                        "{\"model\":{\"type\":\"minecraft:special\",\"base\":\"" + ns + ":item/" + p + "\","
+                            + "\"model\":{\"type\":\"minecraft:shulker_box\",\"texture\":\"" + ns + ":" + p + "\"},"
+                            + "\"transformation\":{\"left_rotation\":[1.0,0.0,0.0,0.0],"
+                            + "\"right_rotation\":[0.0,0.0,0.0,1.0],\"scale\":[0.9995,0.9995,0.9995],"
+                            + "\"translation\":[0.5,1.4995,0.5]}}}");
                 }
             }
             default -> {

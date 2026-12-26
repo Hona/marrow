@@ -10952,6 +10952,12 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 20u64, data)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LEVEL_EVENT, req)
     }
+    fn block_lid_set(dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 17] = [0u8; 17]
+        if !encode_block_lid_set_req(mut req, dim, x, y, z, open) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_BLOCK_LID_SET, req)
+    }
     fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !max_destroy_progress.is_finite()
             || max_destroy_progress < 0.0f32 || (flags & (~IMITATE_FLAGS_MASK)) != 0u32

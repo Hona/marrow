@@ -348,6 +348,7 @@ public final class Mc264BlockExtras {
         return switch (op) {
             case HostCallCodec.HC_SET_BLOCK_FLAGS -> hcSetBlockFlags(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_LEVEL_EVENT -> hcLevelEvent(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_BLOCK_LID_SET -> hcBlockLidSet(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_IMITATE -> hcSetBlockImitate(ad, in, inLen, out, outCap);
             default -> Mc264RedstoneWire.handleHostCall(ad, op, in, inLen, out, outCap);
         };
@@ -421,6 +422,86 @@ public final class Mc264BlockExtras {
         }
         lvl.levelEvent(null, eventId, pos, resolvedData);
         return replyBool(out, outCap, true);
+    }
+
+    /**
+     * Handles {@link HostCallCodec#HC_BLOCK_LID_SET} ({@code 17 B -> 1 B} bool):
+     * {@code dim: i32, x: i32, y: i32, z: i32, open: u8 (0|1)}.
+     */
+    static int hcBlockLidSet(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != HostCallCodec.BLOCK_LID_SET_REQ_WIRE_BYTES || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        int openByte = in[16] & 0xFF;
+        if (openByte > 1) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (out == null || outCap < 1 || out.length < 1) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (ad == null) {
+            return replyBool(out, outCap, false);
+        }
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread()) {
+            return replyBool(out, outCap, false);
+        }
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        ServerLevel lvl = ad.levelForDim(dim);
+        return replyBool(out, outCap, setBlockLid(lvl, new BlockPos(x, y, z), openByte == 1));
+    }
+
+    /** Returns {@code true} when {@code be} supports vanilla {@code EVENT_SET_OPEN_COUNT = 1} lid control. */
+    static boolean supportsBlockLid(net.minecraft.world.level.block.entity.BlockEntity be) {
+        return be instanceof net.minecraft.world.level.block.entity.ChestBlockEntity
+            || be instanceof net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity
+            || be instanceof net.minecraft.world.level.block.entity.EnderChestBlockEntity;
+    }
+
+    /**
+     * Broadcasts vanilla lid-open block event {@code 1} ({@code open ? 1 : 0}) for a loaded chest,
+     * shulker box, or ender chest at {@code pos}. For a joined double chest, also updates its
+     * connected partner half when loaded and matching block, facing, and opposite {@code ChestType}.
+     */
+    static boolean setBlockLid(ServerLevel lvl, BlockPos pos, boolean open) {
+        if (lvl == null || pos == null || !lvl.isInValidBounds(pos)
+            || !lvl.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+            return false;
+        }
+        BlockState state = lvl.getBlockState(pos);
+        net.minecraft.world.level.block.entity.BlockEntity be = lvl.getBlockEntity(pos);
+        if (!supportsBlockLid(be)) {
+            return false;
+        }
+        int param = open ? 1 : 0;
+        Block block = state.getBlock();
+        lvl.blockEvent(pos, block, net.minecraft.world.level.block.ChestBlock.EVENT_SET_OPEN_COUNT, param);
+        if (block instanceof net.minecraft.world.level.block.ChestBlock
+            && !(block instanceof MarrowBlockBases.MarrowChestRef mcr && !mcr.allowsDouble())
+            && state.hasProperty(net.minecraft.world.level.block.ChestBlock.TYPE)
+            && state.hasProperty(net.minecraft.world.level.block.ChestBlock.FACING)) {
+            net.minecraft.world.level.block.state.properties.ChestType type =
+                state.getValue(net.minecraft.world.level.block.ChestBlock.TYPE);
+            if (type != net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
+                BlockPos partnerPos = net.minecraft.world.level.block.ChestBlock.getConnectedBlockPos(pos, state);
+                if (lvl.isInValidBounds(partnerPos)
+                    && lvl.hasChunk(partnerPos.getX() >> 4, partnerPos.getZ() >> 4)) {
+                    BlockState partner = lvl.getBlockState(partnerPos);
+                    if (partner.is(block)
+                        && partner.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) == type.getOpposite()
+                        && partner.getValue(net.minecraft.world.level.block.ChestBlock.FACING)
+                            == state.getValue(net.minecraft.world.level.block.ChestBlock.FACING)
+                        && lvl.getBlockEntity(partnerPos) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity) {
+                        lvl.blockEvent(partnerPos, block,
+                            net.minecraft.world.level.block.ChestBlock.EVENT_SET_OPEN_COUNT, param);
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private static int hcSetBlockImitate(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {

@@ -254,6 +254,12 @@ public final class Mc264CraftBlockOps {
         if (self == BlockEntityTypes.SKULL) {
             return b instanceof MarrowBlockBases.MarrowSkullRef;
         }
+        if (self == BlockEntityTypes.CHEST) {
+            return b instanceof MarrowBlockBases.MarrowChestRef;
+        }
+        if (self == BlockEntityTypes.SHULKER_BOX) {
+            return b instanceof MarrowBlockBases.MarrowShulkerBoxRef;
+        }
         return false;
     }
 

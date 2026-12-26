@@ -119,6 +119,63 @@ final class Mc264PublishedContainers {
         }
     }
 
+    /**
+     * Wraps a plain {@link Container} (such as a single or double {@code ChestBlock} container)
+     * as an all-faces {@link WorldlyContainer} so {@link MarrowBlockBases.MarrowChestBlock} can
+     * prioritize {@code container_publish_slot} and {@code PortBus} while preserving vanilla
+     * hopper access when no mod slots are published.
+     */
+    static WorldlyContainer wrapAsWorldly(Container delegate) {
+        if (delegate == null) return null;
+        if (delegate instanceof WorldlyContainer wc) return wc;
+        return new DelegatingWorldlyContainer(delegate);
+    }
+
+    private static final int[] SLOTS_27 = buildSlotRange(27);
+    private static final int[] SLOTS_54 = buildSlotRange(54);
+
+    private static int[] buildSlotRange(int n) {
+        int[] out = new int[n];
+        for (int i = 0; i < n; i++) out[i] = i;
+        return out;
+    }
+
+    private static final class DelegatingWorldlyContainer implements WorldlyContainer {
+        private final Container delegate;
+
+        DelegatingWorldlyContainer(Container delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public int[] getSlotsForFace(Direction side) {
+            int n = delegate.getContainerSize();
+            if (n == 27) return SLOTS_27;
+            if (n == 54) return SLOTS_54;
+            return buildSlotRange(Math.max(0, n));
+        }
+        @Override public boolean canPlaceItemThroughFace(int slot, ItemStack stack, Direction dir) {
+            return delegate.canPlaceItem(slot, stack);
+        }
+        @Override public boolean canTakeItemThroughFace(int slot, ItemStack stack, Direction dir) {
+            return true;
+        }
+        @Override public int getContainerSize() { return delegate.getContainerSize(); }
+        @Override public boolean isEmpty() { return delegate.isEmpty(); }
+        @Override public ItemStack getItem(int slot) { return delegate.getItem(slot); }
+        @Override public ItemStack removeItem(int slot, int amount) { return delegate.removeItem(slot, amount); }
+        @Override public ItemStack removeItemNoUpdate(int slot) { return delegate.removeItemNoUpdate(slot); }
+        @Override public void setItem(int slot, ItemStack stack) { delegate.setItem(slot, stack); }
+        @Override public int getMaxStackSize() { return delegate.getMaxStackSize(); }
+        @Override public int getMaxStackSize(ItemStack stack) { return delegate.getMaxStackSize(stack); }
+        @Override public void setChanged() { delegate.setChanged(); }
+        @Override public boolean stillValid(Player player) { return delegate.stillValid(player); }
+        @Override public boolean canPlaceItem(int slot, ItemStack stack) { return delegate.canPlaceItem(slot, stack); }
+        @Override public boolean canTakeItem(Container target, int slot, ItemStack stack) {
+            return delegate.canTakeItem(target, slot, stack);
+        }
+        @Override public void clearContent() { delegate.clearContent(); }
+    }
+
     /** Returns the live {@link WorldlyContainer} at {@code (dim, x, y, z)}, or {@code null}. */
     WorldlyContainer getContainer(ServerLevel level, int dim, int x, int y, int z) {
         drainPendingUnloads();
@@ -330,7 +387,12 @@ final class Mc264PublishedContainers {
             return PublishedSlotTable.encodeResult(out, 0, PublishResult.ofStatus(PublishedSlotTable.STATUS_INVALID));
         }
         BlockState bs = lvl.getBlockState(new BlockPos(x, y, z));
-        if (!(bs.getBlock() instanceof MarrowBlock mb)) {
+        int blockDefId;
+        if (bs.getBlock() instanceof MarrowBlock mb) {
+            blockDefId = mb.defId();
+        } else if (bs.getBlock() instanceof MarrowBlockBases.MarrowContainerBaseRef cb) {
+            blockDefId = cb.defId();
+        } else {
             return PublishedSlotTable.encodeResult(out, 0, PublishResult.ofStatus(PublishedSlotTable.STATUS_INVALID));
         }
         if (spec.count() > 0) {
@@ -346,7 +408,7 @@ final class Mc264PublishedContainers {
                 return PublishedSlotTable.encodeResult(out, 0, PublishResult.ofStatus(PublishedSlotTable.STATUS_INVALID));
             }
         }
-        PublishResult res = table.publishSlot(ownerKey, dim, x, y, z, mb.defId(), spec);
+        PublishResult res = table.publishSlot(ownerKey, dim, x, y, z, blockDefId, spec);
         return PublishedSlotTable.encodeResult(out, 0, res);
     }
 

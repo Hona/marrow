@@ -1677,6 +1677,177 @@ public final class Mc264RegistrySwapTest {
             check(!failFallChange.ok() && failFallChange.needsRestart(),
                 "changing BLOCK_BASE_FALLING to NONE fails closed with needsRestart=true");
 
+            // 9d3. MBLB BLOCK_BASE_CHEST & BLOCK_BASE_SHULKER_BOX (#1095): state counts, joining, shapes,
+            //      BlockEntityType.isValid, lid event animation, item nesting, sprites, and compat guard.
+            McntDefs.BlockDef singleChestDef = new McntDefs.BlockDef(
+                0, "ext:iron_chest", Xxh64.hash("ext:iron_chest"), 3.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_PICKAXE, 1, McntDefs.BLK_REQUIRES_TOOL, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_CHEST, 0, ""), List.of(),
+                McntDefs.BLOCK_SOUND_METAL);
+            McntDefs.BlockDef doubleChestADef = new McntDefs.BlockDef(
+                1, "ext:spruce_chest", Xxh64.hash("ext:spruce_chest"), 2.5f, 2.5f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_CHEST, 0, "", McntDefs.BLOCK_BASE_CHEST_DOUBLE),
+                List.of(), McntDefs.BLOCK_SOUND_WOOD);
+            McntDefs.BlockDef doubleChestBDef = new McntDefs.BlockDef(
+                2, "ext:birch_chest", Xxh64.hash("ext:birch_chest"), 2.5f, 2.5f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_AXE, 0, 0, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_CHEST, 0, "", McntDefs.BLOCK_BASE_CHEST_DOUBLE),
+                List.of(), McntDefs.BLOCK_SOUND_WOOD);
+            McntDefs.BlockDef shulkerDef = new McntDefs.BlockDef(
+                3, "ext:iron_shulker", Xxh64.hash("ext:iron_shulker"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_PICKAXE, 0, 0, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_SHULKER_BOX, 0, ""), List.of(),
+                McntDefs.BLOCK_SOUND_METAL);
+            checkEq(24, Mc264RegistrySwap.expectedStateCount(singleChestDef), "single chest expectedStateCount == 24");
+            checkEq(24, Mc264RegistrySwap.expectedStateCount(doubleChestADef), "double chest expectedStateCount == 24");
+            checkEq(6, Mc264RegistrySwap.expectedStateCount(shulkerDef), "shulker box expectedStateCount == 6");
+            ItemDef88[] csItems = Mc264RegistrySwap.parseMcnt(
+                new McntBuilder()
+                    .blockItem("ext:iron_chest", 0, McntDefs.CREATIVE_TAB_HIDDEN)
+                    .blockItem("ext:iron_shulker", 3, McntDefs.CREATIVE_TAB_HIDDEN)
+                    .build()).items();
+            Mc264RegistrySwap.AppendResult appCs = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { singleChestDef, doubleChestADef, doubleChestBDef, shulkerDef },
+                    csItems, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(appCs.ok() && appCs.addedBlocks() == 4 && appCs.addedBlockStates() == 78 && appCs.addedItems() == 2,
+                "chest/shulker blocks + items append succeeded with 78 states: " + appCs.reason());
+
+            MarrowBlockBases.MarrowChestBlock ironChest =
+                (MarrowBlockBases.MarrowChestBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:iron_chest"));
+            MarrowBlockBases.MarrowChestBlock spruceChest =
+                (MarrowBlockBases.MarrowChestBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:spruce_chest"));
+            MarrowBlockBases.MarrowChestBlock birchChest =
+                (MarrowBlockBases.MarrowChestBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:birch_chest"));
+            MarrowBlockBases.MarrowShulkerBoxBlock ironShulker =
+                (MarrowBlockBases.MarrowShulkerBoxBlock) BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:iron_shulker"));
+
+            // Double-chest joining: only double-enabled, only exact same Block, never vanilla or another mod chest.
+            check(!ironChest.allowsDouble() && !ironChest.chestCanConnectTo(ironChest.defaultBlockState()),
+                "single-only chest never connects to itself");
+            check(spruceChest.allowsDouble() && spruceChest.chestCanConnectTo(spruceChest.defaultBlockState()),
+                "double chest connects to exact same Block");
+            check(!spruceChest.chestCanConnectTo(birchChest.defaultBlockState())
+                    && !spruceChest.chestCanConnectTo(ironChest.defaultBlockState())
+                    && !spruceChest.chestCanConnectTo(Blocks.CHEST.defaultBlockState())
+                    && !((net.minecraft.world.level.block.ChestBlock) Blocks.CHEST)
+                        .chestCanConnectTo(spruceChest.defaultBlockState()),
+                "double chest never connects to different mod chest or vanilla oak chest");
+            // 14x14x14 single chest voxel shape matches vanilla ChestBlock.
+            check(ironChest.defaultBlockState().getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).bounds()
+                    .equals(Blocks.CHEST.defaultBlockState().getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).bounds()),
+                "MarrowChestBlock single shape matches vanilla 14x14x14 ChestBlock");
+            check(ironShulker.defaultBlockState().getValue(net.minecraft.world.level.block.ShulkerBoxBlock.FACING)
+                    == net.minecraft.core.Direction.UP
+                    && ironShulker.getStateDefinition().getPossibleStates().size() == 6
+                    && ironShulker.defaultBlockState().getPistonPushReaction()
+                        == Blocks.SHULKER_BOX.defaultBlockState().getPistonPushReaction(),
+                "MarrowShulkerBoxBlock has 6-way facing and vanilla POPPED push reaction");
+
+            // BlockEntityType.isValid filter accepts Marrow chests/shulkers only on their matching vanilla BE type.
+            check(Mc264CraftBlockOps.filterBlockEntityValid(false,
+                    net.minecraft.world.level.block.entity.BlockEntityTypes.CHEST, ironChest.defaultBlockState())
+                && Mc264CraftBlockOps.filterBlockEntityValid(false,
+                    net.minecraft.world.level.block.entity.BlockEntityTypes.CHEST, spruceChest.defaultBlockState())
+                && !Mc264CraftBlockOps.filterBlockEntityValid(false,
+                    net.minecraft.world.level.block.entity.BlockEntityTypes.CHEST, ironShulker.defaultBlockState())
+                && Mc264CraftBlockOps.filterBlockEntityValid(false,
+                    net.minecraft.world.level.block.entity.BlockEntityTypes.SHULKER_BOX, ironShulker.defaultBlockState())
+                && !Mc264CraftBlockOps.filterBlockEntityValid(false,
+                    net.minecraft.world.level.block.entity.BlockEntityTypes.SHULKER_BOX, ironChest.defaultBlockState()),
+                "filterBlockEntityValid routes CHEST and SHULKER_BOX strictly");
+
+            // Lid animation via vanilla triggerEvent(1, open ? 1 : 0) and HC_BLOCK_LID_SET wire validation.
+            net.minecraft.world.level.block.entity.ChestBlockEntity cbe =
+                new net.minecraft.world.level.block.entity.ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
+            check(Mc264BlockExtras.supportsBlockLid(cbe), "supportsBlockLid accepts ChestBlockEntity");
+            check(cbe.triggerEvent(1, 1), "ChestBlockEntity accepts lid open event 1");
+            net.minecraft.world.level.block.entity.ChestBlockEntity.lidAnimateTick(null, BlockPos.ZERO, Blocks.CHEST.defaultBlockState(), cbe);
+            check(cbe.getOpenNess(1.0f) > 0.0f, "ChestLidController interpolates open after lidAnimateTick");
+            check(cbe.triggerEvent(1, 0), "ChestBlockEntity accepts lid close event 0");
+            net.minecraft.world.level.block.entity.ChestBlockEntity.lidAnimateTick(null, BlockPos.ZERO, Blocks.CHEST.defaultBlockState(), cbe);
+            check(cbe.getOpenNess(1.0f) == 0.0f, "ChestLidController closes back to 0");
+            net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity sbe =
+                new net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity(null, BlockPos.ZERO, Blocks.SHULKER_BOX.defaultBlockState());
+            check(Mc264BlockExtras.supportsBlockLid(sbe) && !Mc264BlockExtras.supportsBlockLid(null),
+                "supportsBlockLid accepts ShulkerBoxBlockEntity and rejects null");
+            check(sbe.triggerEvent(1, 1)
+                    && sbe.getAnimationStatus() == net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity.AnimationStatus.OPENING,
+                "ShulkerBoxBlockEntity enters OPENING on event (1, 1)");
+            check(sbe.triggerEvent(1, 0)
+                    && sbe.getAnimationStatus() == net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity.AnimationStatus.CLOSING,
+                "ShulkerBoxBlockEntity enters CLOSING on event (1, 0)");
+
+            byte[] lidOut = new byte[1];
+            byte[] lidReq = new byte[com.marrow.hostcore.HostCallCodec.BLOCK_LID_SET_REQ_WIRE_BYTES];
+            lidReq[16] = 1;
+            checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+                Mc264BlockExtras.handleHostCall(null, com.marrow.hostcore.HostCallCodec.HC_BLOCK_LID_SET, new byte[16], 16, lidOut, 1),
+                "HC_BLOCK_LID_SET rejects 16 B request");
+            byte[] badLidReq = lidReq.clone();
+            badLidReq[16] = 2;
+            checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+                Mc264BlockExtras.handleHostCall(null, com.marrow.hostcore.HostCallCodec.HC_BLOCK_LID_SET, badLidReq, 17, lidOut, 1),
+                "HC_BLOCK_LID_SET rejects open=2");
+            checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+                Mc264BlockExtras.handleHostCall(null, com.marrow.hostcore.HostCallCodec.HC_BLOCK_LID_SET, lidReq, 17, lidOut, 0),
+                "HC_BLOCK_LID_SET rejects outCap=0");
+            checkEq(1,
+                Mc264BlockExtras.handleHostCall(null, com.marrow.hostcore.HostCallCodec.HC_BLOCK_LID_SET, lidReq, 17, lidOut, 1),
+                "HC_BLOCK_LID_SET with null adapter returns 1 B");
+            checkEq(0, lidOut[0] & 0xFF, "HC_BLOCK_LID_SET with null adapter returns false");
+
+            // Shulker MarrowBlockItem cannot nest inside container items by default; chest can.
+            Item shulkerItem = BuiltInRegistries.ITEM.getValue(Identifier.parse("ext:iron_shulker"));
+            Item chestItem = BuiltInRegistries.ITEM.getValue(Identifier.parse("ext:iron_chest"));
+            check(shulkerItem instanceof MarrowBlockItem && chestItem instanceof MarrowBlockItem
+                    && !shulkerItem.canFitInsideContainerItems() && chestItem.canFitInsideContainerItems(),
+                "MarrowShulkerBoxBlock item rejects container nesting by default while chest allows it");
+
+            // DelegatingWorldlyContainer exposes all 27/54 slots for vanilla hopper interop.
+            net.minecraft.world.WorldlyContainer wrapped27 = Mc264PublishedContainers.wrapAsWorldly(cbe);
+            check(wrapped27 != null && wrapped27.getSlotsForFace(net.minecraft.core.Direction.UP).length == 27
+                    && Mc264PublishedContainers.wrapAsWorldly(sbe) == sbe
+                    && Mc264PublishedContainers.wrapAsWorldly(null) == null,
+                "wrapAsWorldly wraps ChestBlockEntity (27 slots), passes through ShulkerBoxBlockEntity, and preserves null");
+
+            // Client sprite mapping matches vanilla 26.4.1 chests/shulker_boxes directory atlases.
+            net.minecraft.client.resources.model.sprite.SpriteId spSingle =
+                Mc264ChestsClient.chestSpriteFor(spruceChest.chestTextureId(),
+                    net.minecraft.world.level.block.state.properties.ChestType.SINGLE);
+            net.minecraft.client.resources.model.sprite.SpriteId spLeft =
+                Mc264ChestsClient.chestSpriteFor(spruceChest.chestTextureId(),
+                    net.minecraft.world.level.block.state.properties.ChestType.LEFT);
+            net.minecraft.client.resources.model.sprite.SpriteId spRight =
+                Mc264ChestsClient.chestSpriteFor(spruceChest.chestTextureId(),
+                    net.minecraft.world.level.block.state.properties.ChestType.RIGHT);
+            net.minecraft.client.resources.model.sprite.SpriteId spShulker =
+                Mc264ChestsClient.shulkerSpriteFor(ironShulker.shulkerTextureId());
+            check(spSingle.atlasLocation().equals(net.minecraft.client.renderer.Sheets.CHEST_SHEET)
+                    && spSingle.texture().equals(Identifier.parse("ext:entity/chest/spruce_chest"))
+                    && spLeft.texture().equals(Identifier.parse("ext:entity/chest/spruce_chest_left"))
+                    && spRight.texture().equals(Identifier.parse("ext:entity/chest/spruce_chest_right"))
+                    && spShulker.atlasLocation().equals(net.minecraft.client.renderer.Sheets.SHULKER_SHEET)
+                    && spShulker.texture().equals(Identifier.parse("ext:entity/shulker/iron_shulker")),
+                "Mc264ChestsClient maps chest/double/shulker SpriteIds to vanilla directory atlases");
+
+            // Compat guard: toggling chest double flag requires restart.
+            McntDefs.BlockDef singleToDouble = new McntDefs.BlockDef(
+                0, "ext:iron_chest", Xxh64.hash("ext:iron_chest"), 3.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, McntDefs.TOOL_PICKAXE, 1, McntDefs.BLK_REQUIRES_TOOL, 0, 0, 0,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_CHEST, 0, "", McntDefs.BLOCK_BASE_CHEST_DOUBLE),
+                List.of(), McntDefs.BLOCK_SOUND_METAL);
+            Mc264RegistrySwap.AppendResult failDblChange = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { singleToDouble }, null, null, null, null, null, false),
+                List.of(), null, reloadableLookup);
+            check(!failDblChange.ok() && failDblChange.needsRestart(),
+                "changing BLOCK_BASE_CHEST double flag fails closed with needsRestart=true");
+
             // 9e. MITM item metadata parsed by parseMcnt and applied in appendContent.
             byte[] mitmPack = new McntBuilder()
                 .toolItem("ext:wrench", 100, 2, 5.0f, McntDefs.CREATIVE_TAB_HIDDEN)

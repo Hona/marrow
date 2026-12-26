@@ -9573,13 +9573,13 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, false, false, false), "base client targets FenceGateBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 251,
-            "expected 251 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 254,
+            "expected 254 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 252,
-            "expected 252 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 255,
+            "expected 255 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 253, "expected 253 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 256, "expected 256 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9893,7 +9893,10 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_BANNER_RENDERER,
             Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_DISPATCHER,
             Mc264Hooks.CLS_ITEM_IN_HAND_LAYER,
-            Mc264Hooks.CLS_PLAYER_ITEM_IN_HAND_LAYER
+            Mc264Hooks.CLS_PLAYER_ITEM_IN_HAND_LAYER,
+            Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_STATE,
+            Mc264Hooks.CLS_CHEST_RENDERER,
+            Mc264Hooks.CLS_SHULKER_BOX_RENDERER
         )) {
             check(Mc264Hooks.isTargetClass(poseCls, false, false, false), "base client targets " + poseCls);
             check(!Mc264Hooks.isTargetClass(poseCls, true), "dedicated server skips " + poseCls);
@@ -12191,6 +12194,39 @@ public final class Mc264HooksTest {
                             "LivingEntityRenderState EntityRenderStateAccess patch is idempotent");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 LivingEntityRenderState");
+                    } else if (Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_STATE.equals(internal)) {
+                        ClassModel bers = ClassFile.of().parse(patched);
+                        check(bers.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.BLOCK_ENTITY_RENDER_STATE_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 BlockEntityRenderState implements BlockEntityRenderStateAccess");
+                        check(bers.methods().stream()
+                                .anyMatch(mm -> "marrow$getBlockState".equals(mm.methodName().stringValue())
+                                    && "()Lnet/minecraft/world/level/block/state/BlockState;".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 BlockEntityRenderState defines marrow$getBlockState");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "BlockEntityRenderState accessor patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 BlockEntityRenderState");
+                    } else if (Mc264Hooks.CLS_CHEST_RENDERER.equals(internal)) {
+                        Set<String> subInv = methodInvokes(
+                            patched,
+                            "submit",
+                            "(Lnet/minecraft/client/renderer/blockentity/state/ChestRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V");
+                        check(subInv.contains(Mc264Hooks.CHESTS_CLIENT + ".chooseChestSprite"),
+                            "patched 26.4.1 ChestRenderer.submit calls Mc264ChestsClient.chooseChestSprite: " + subInv);
+                        check(!subInv.contains("net/minecraft/client/renderer/Sheets.chooseSprite"),
+                            "patched 26.4.1 ChestRenderer.submit redirects Sheets.chooseSprite");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ChestRenderer");
+                    } else if (Mc264Hooks.CLS_SHULKER_BOX_RENDERER.equals(internal)) {
+                        Set<String> subInv = methodInvokes(
+                            patched,
+                            "submit",
+                            "(Lnet/minecraft/client/renderer/blockentity/state/ShulkerBoxRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V");
+                        check(subInv.contains(Mc264Hooks.CHESTS_CLIENT + ".submitCustomShulkerBox"),
+                            "patched 26.4.1 ShulkerBoxRenderer.submit calls Mc264ChestsClient.submitCustomShulkerBox: " + subInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ShulkerBoxRenderer");
                     } else if (Mc264Hooks.CLS_LIVING_ENTITY_RENDERER.equals(internal)) {
                         Set<String> extInv = methodInvokes(
                             patched,

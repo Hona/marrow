@@ -317,6 +317,7 @@ public final class SyncOpRegistryTest {
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS), "block_sounds not shadowed");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "container_name routed to hostCall");
         check(!HostCallCodec.isHostCallOp(DebugScreenCodec.SYNC_OP_DEBUG_OVERLAY_STATE), "debug op not in hostCall range");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_BLOCK_LID_SET), "block_lid_set routed to hostCall");
         check(!HostCallCodec.isHostCallOp(300), "op 300 not swallowed by hostCall range");
 
         // 3. Sibling internal opcode namespaces stay collision-free.
@@ -399,6 +400,7 @@ public final class SyncOpRegistryTest {
         check(mutatingOps.contains("SYNC_OP_SET_SIGN_TEXT"), "set_sign_text must be mutating");
         check(mutatingOps.contains("HC_CHUNK_TICKET"), "chunk_ticket must be mutating");
         check(mutatingOps.contains("HC_ENTITY_PLAY_AMBIENT_SOUND"), "entity_play_ambient_sound must be mutating");
+        check(mutatingOps.contains("HC_BLOCK_LID_SET"), "block_lid_set must be mutating");
         check(mutatingOps.contains("SYNC_OP_EXEC_CMD_RESERVE"), "exec_cmd_reserve must be mutating");
         check(mutatingOps.contains("SYNC_OP_EXEC_CMD_RELEASE"), "exec_cmd_release must be mutating");
         check(mutatingOps.contains("SYNC_OP_EXEC_CMD_TAKE"), "exec_cmd_take must be mutating");

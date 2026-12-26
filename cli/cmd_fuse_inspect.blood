@@ -3159,19 +3159,22 @@ priv fn fuse_synthesize_missing_client_items(
                 {
                     let kh: u64 = fuse_client_id_hash(ns, id)
                     if !st.seen_client_items.contains(kh) && !st.seen_item_models.contains(kh) {
-                        if st.seen_block_models.contains(kh) {
+                        // BlockBaseAssets synthesizes 3D minecraft:special items/<id>.json for skulls, chests, and shulker boxes
+                        // (even when a mod supplies a particle-only models/block/<id>.json).
+                        let is_synth_special: bool = match content.find_block_base_by_hash(mcnt_bytes, idef.id_hash) {
+                            .Some(be) => be.kind == content.BLOCK_BASE_SKULL
+                                || be.kind == content.BLOCK_BASE_CHEST
+                                || be.kind == content.BLOCK_BASE_SHULKER_BOX,
+                            .None => false,
+                        }
+                        if is_synth_special {
+                            // Leave items/<id>.json to BlockBaseAssets.
+                        } else if st.seen_block_models.contains(kh) {
                             let item_path: str = "assets/${ns}/items/${id}.json"
                             let body: std.bytes.Bytes = fuse_build_client_item_def_json(ns, "block", id)
                             let _ = fuse_stage_add_vfs(mut st, mut cb, item_path, body.view_of())
                         } else {
-                            // BlockBaseAssets synthesizes the 3D minecraft:head items/<id>.json for BLOCK_BASE_SKULL.
-                            let is_synth_skull: bool = match content.find_block_base_by_hash(mcnt_bytes, idef.id_hash) {
-                                .Some(be) => be.kind == content.BLOCK_BASE_SKULL,
-                                .None => false,
-                            }
-                            if !is_synth_skull {
-                                warnings.push("item '${ns}:${id}' has no items/${id}.json, models/item/${id}.json, or models/block/${id}.json")
-                            }
+                            warnings.push("item '${ns}:${id}' has no items/${id}.json, models/item/${id}.json, or models/block/${id}.json")
                         }
                     }
                 }

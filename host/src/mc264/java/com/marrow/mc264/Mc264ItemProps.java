@@ -350,7 +350,8 @@ public final class Mc264ItemProps {
         ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
         ItemDisplay.BarDef bar = it.display != null ? it.display.bar : null;
         boolean canNest = (it.flags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0
-            && !ex.hasFlag(ItemExtras.FLAG_NO_CONTAINER_NEST);
+            && !ex.hasFlag(ItemExtras.FLAG_NO_CONTAINER_NEST)
+            && !(paired instanceof net.minecraft.world.level.block.ShulkerBoxBlock);
         int contTicks = Math.max(0, ex.continuousUseTicks);
         ItemUseAnimation animOverride = (contTicks > 0 && ex.useAnim != ItemExtras.USE_ANIM_NONE)
             ? resolveUseAnimation(ex.useAnim) : null;

@@ -194,8 +194,12 @@ pub const BLOCK_BASE_WALL_SKULL: u8 = 17u8
 pub const BLOCK_BASE_FLOWER_POT: u8 = 18u8
 /// `MBLB` block-base kind: vanilla `ColoredFallingBlock` (`FallingBlock`, optional 24-bit `0x00RRGGBB` dust color in `of_off`).
 pub const BLOCK_BASE_FALLING: u8 = 19u8
+/// `MBLB` block-base kind: vanilla `ChestBlock` with animated lid (`ChestBlockEntity` / `ChestRenderer`; `BLOCK_BASE_CHEST_DOUBLE` in `param` enables same-block double-chest joining).
+pub const BLOCK_BASE_CHEST: u8 = 20u8
+/// `MBLB` block-base kind: vanilla `ShulkerBoxBlock` with 6-way `facing` and animated lid (`ShulkerBoxBlockEntity` / `ShulkerBoxRenderer`).
+pub const BLOCK_BASE_SHULKER_BOX: u8 = 21u8
 /// Highest valid `MBLB` block-base kind ID.
-pub const BLOCK_BASE_MAX: u8 = 19u8
+pub const BLOCK_BASE_MAX: u8 = 21u8
 /// Sentinel `default_text_color` keeping vanilla's default black sign text.
 pub const SIGN_COLOR_DEFAULT: u8 = 0xFFu8
 /// `MBLB` `param` byte (offset `+6`) bit indicating an explicit `DyeColor` ID (`0..=15`) in the low nibble.
@@ -204,6 +208,8 @@ pub const BLOCK_BASE_SIGN_COLOR_SET: u8 = 0x80u8
 pub const BLOCK_BASE_FALLING_DUST_COLOR_SET: u8 = 0x01u8
 /// Maximum valid 24-bit RGB dust color for `BlockBase.Falling` (`0x00FFFFFF`).
 pub const BLOCK_BASE_DUST_COLOR_MAX: u32 = 0x00FF_FFFFu32
+/// `MBLB` `param` byte (offset `+6`) bit on `BLOCK_BASE_CHEST` enabling double-chest joining with adjacent blocks of the exact same `Block` and `facing`.
+pub const BLOCK_BASE_CHEST_DOUBLE: u8 = 0x01u8
 
 /// `MBLB` block-base flag: omit this block from synthesized default `minecraft:*` tags for its kind.
 pub const BLOCK_BASE_FLAG_NO_DEFAULT_TAGS: u8 = 1u8 << 0u8
@@ -750,6 +756,20 @@ pub enum BlockBase {
         /// Optional 24-bit RGB falling-dust particle color (`0x000000..=0x00FFFFFF`), or `.None` to use `MapColor`.
         dust_color_rgb: Option<u32>
     }
+    /// Vanilla `ChestBlock` (`facing`, `type`, `waterlogged`, `14x14x14` shape) rendered with `ChestRenderer` and an animated lid.
+    ///
+    /// Uses `assets/<ns>/textures/entity/chest/<path>.png` (plus `<path>_left.png` and `<path>_right.png` when `double` is `true`),
+    /// stitched automatically by vanilla's `chests` atlas, and optional `assets/<ns>/textures/block/<path>.png` for break particles.
+    /// Control the lid from the server with `WorldWrite.block_lid_set`.
+    Chest {
+        /// When `true`, joins into a double chest only with an adjacent block of the exact same `Block` facing the same direction.
+        double: bool
+    }
+    /// Vanilla `ShulkerBoxBlock` (6-way `facing`, dynamic shape, non-nestable block item) rendered with `ShulkerBoxRenderer` and an animated lid.
+    ///
+    /// Uses `assets/<ns>/textures/entity/shulker/<path>.png`, stitched automatically by vanilla's `shulker_boxes` atlas,
+    /// and optional `assets/<ns>/textures/block/<path>.png` for break particles. Control the lid from the server with `WorldWrite.block_lid_set`.
+    ShulkerBox
 }
 
 /// Constructs a `BlockBase.Stairs` referencing `of` (`"ns:path"`).
@@ -804,6 +824,15 @@ pub fn BlockBase.falling_colored(dust_color_rgb: u32) -> BlockBase {
     .Falling { dust_color_rgb: .Some(dust_color_rgb) }
 }
 
+/// Constructs a single-only `BlockBase.Chest` (`double: false`) that never joins with adjacent chests.
+pub fn BlockBase.chest() -> BlockBase { .Chest { double: false } }
+
+/// Constructs a `BlockBase.Chest` (`double: true`) that joins only with adjacent chests of the exact same `Block` and `facing`.
+pub fn BlockBase.double_chest() -> BlockBase { .Chest { double: true } }
+
+/// Constructs a `BlockBase.ShulkerBox` (6-way `facing` with an animated lid).
+pub fn BlockBase.shulker_box() -> BlockBase { .ShulkerBox }
+
 /// Returns the canonical `MBLB` wire kind byte (`BLOCK_BASE_*`) for `base`.
 pub fn BlockBase.kind(base: BlockBase) -> u8 {
     match base {
@@ -827,6 +856,8 @@ pub fn BlockBase.kind(base: BlockBase) -> u8 {
         .WallSkull { .. } => BLOCK_BASE_WALL_SKULL,
         .FlowerPot { .. } => BLOCK_BASE_FLOWER_POT,
         .Falling { .. } => BLOCK_BASE_FALLING,
+        .Chest { .. } => BLOCK_BASE_CHEST,
+        .ShulkerBox => BLOCK_BASE_SHULKER_BOX,
     }
 }
 
@@ -861,6 +892,10 @@ pub fn BlockBase.param(base: BlockBase) -> u8 {
             if dust_color_rgb.is_some() { BLOCK_BASE_FALLING_DUST_COLOR_SET }
             else { 0u8 }
         },
+        .Chest { double } => {
+            if double { BLOCK_BASE_CHEST_DOUBLE }
+            else { 0u8 }
+        },
         _ => 0u8,
     }
 }
@@ -870,6 +905,14 @@ pub fn BlockBase.dust_color_rgb(base: BlockBase) -> Option<u32> {
     match base {
         .Falling { dust_color_rgb } => dust_color_rgb,
         _ => .None,
+    }
+}
+
+/// Returns `true` when `base` is `BlockBase.Chest { double: true }`.
+pub fn BlockBase.is_double_chest(base: BlockBase) -> bool {
+    match base {
+        .Chest { double } => double,
+        _ => false,
     }
 }
 
@@ -901,6 +944,9 @@ pub fn block_base_param_valid(kind: u8, param: u8, rsv_hi: u8) -> bool {
     }
     if kind == BLOCK_BASE_FALLING {
         return param == 0u8 || param == BLOCK_BASE_FALLING_DUST_COLOR_SET
+    }
+    if kind == BLOCK_BASE_CHEST {
+        return param == 0u8 || param == BLOCK_BASE_CHEST_DOUBLE
     }
     param == 0u8
 }
@@ -962,7 +1008,7 @@ pub struct BlockBaseEntry {
     pub kind: u8
     /// Behaviour flags (`BLOCK_BASE_FLAG_*`).
     pub flags: u8
-    /// Kind-specific parameter byte (`0x80 | dye_id` for sign text color, `BLOCK_BASE_FALLING_DUST_COLOR_SET` for falling dust color, `0` otherwise).
+    /// Kind-specific parameter byte (`0x80 | dye_id` for sign text color, `BLOCK_BASE_FALLING_DUST_COLOR_SET` for falling dust color, `BLOCK_BASE_CHEST_DOUBLE` for double chests, `0` otherwise).
     pub param: u8
     /// Byte offset of the `of` / `wood_type` `"ns:path"` identifier in the string pool, or 24-bit `0x00RRGGBB` dust color for `BLOCK_BASE_FALLING` when `BLOCK_BASE_FALLING_DUST_COLOR_SET` is set (`0` otherwise).
     pub of_off: u32
@@ -993,6 +1039,11 @@ pub fn BlockBaseEntry.dust_color_rgb(entry: BlockBaseEntry) -> Option<u32> {
     } else {
         .None
     }
+}
+
+/// Returns `true` when `entry` is a `BLOCK_BASE_CHEST` with `BLOCK_BASE_CHEST_DOUBLE` enabled.
+pub fn BlockBaseEntry.is_double_chest(entry: BlockBaseEntry) -> bool {
+    entry.kind == BLOCK_BASE_CHEST && (entry.param & BLOCK_BASE_CHEST_DOUBLE) != 0u8
 }
 
 priv fn is_mc_ns_byte(c: u8) -> bool {

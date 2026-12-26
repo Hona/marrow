@@ -186,6 +186,10 @@ public final class HostCallCodec {
     public static boolean isValidEntityPanicTicks(int ticks) {
         return ticks >= 1 && ticks <= ENTITY_PANIC_MAX_TICKS;
     }
+    /** Open or close the animated lid of a loaded chest, shulker box, or ender chest ({@code 17 B -> 1 B}). */
+    public static final int HC_BLOCK_LID_SET = 177;
+    /** Exact request byte length for {@link #HC_BLOCK_LID_SET} ({@code dim, x, y, z: i32}, {@code open: u8}). */
+    public static final int BLOCK_LID_SET_REQ_WIRE_BYTES = 17;
     /** Exact request byte length for {@link #HC_CHUNK_TICKET} ({@code slot: u32} + 20 B SDK payload). */
     public static final int CHUNK_TICKET_REQ_WIRE_BYTES = 24;
     /** Maximum Chebyshev chunk radius accepted by {@link #HC_CHUNK_TICKET} ({@code 0..=4}). */

@@ -4784,7 +4784,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 753u32
+    assert SDK_OP_COUNT == 754u32
+    assert is_compatible_sdk_schema_hash(0xDDF1325993212855u64)
     assert is_compatible_sdk_schema_hash(0x99D5B667DD24CF4Au64)
     assert is_compatible_sdk_schema_hash(0xAE9F998E93634360u64)
     assert is_compatible_sdk_schema_hash(0xC11DD59C5CF55AD0u64)
@@ -5666,4 +5667,76 @@ test "issue_1098_chat_input_codec_and_sim_host" {
         assert !Ui.gui_screen_open()
     }
     assert sim_pending_chat_count(s) == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_block_lid_codec_zero_alloc() -> bool {
+    let buf: [u8; 17] = [0u8; 17]
+    if !encode_block_lid_set_req(mut buf, -1i32, 12i32, -64i32, 345i32, true) { return false }
+    let .Some((d, x, y, z, o)) = decode_block_lid_set_req(buf) else { return false }
+    if d != -1i32 || x != 12i32 || y != -64i32 || z != 345i32 || !o { return false }
+    if !encode_block_lid_set_req(mut buf, 0i32, std.i32.MIN, 319i32, std.i32.MAX, false) { return false }
+    let .Some((d2, x2, y2, z2, o2)) = decode_block_lid_set_req(buf) else { return false }
+    if d2 != 0i32 || x2 != std.i32.MIN || y2 != 319i32 || z2 != std.i32.MAX || o2 { return false }
+    let short: [u8; 16] = [0u8; 16]
+    if encode_block_lid_set_req(mut short, 0i32, 0i32, 0i32, 0i32, true) { return false }
+    if decode_block_lid_set_req(short).is_some() { return false }
+    let long_b: [u8; 18] = [0u8; 18]
+    if decode_block_lid_set_req(long_b).is_some() { return false }
+    buf[16u64] = 2u8
+    if decode_block_lid_set_req(buf).is_some() { return false }
+    buf[16u64] = 0xFFu8
+    decode_block_lid_set_req(buf).is_none()
+}
+
+test "issue_1095_block_lid_set_codec_and_sim_host" {
+    assert OP_WW_BLOCK_LID_SET == 0x08AFu32
+    assert BLOCK_LID_SET_REQ_WIRE_BYTES == 17u64
+    assert check_block_lid_codec_zero_alloc()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex(move s)
+    assert !sim_block_lid_is_open(s, 0i32, 10i32, 64i32, -5i32)
+
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, 10i32, 64i32, -5i32, 42u32)
+        assert WorldWrite.block_lid_set(0i32, 10i32, 64i32, -5i32, true)
+        assert WorldWrite.block_lid_set(0i32, 10i32, 64i32, -5i32, true)
+        assert WorldWrite.block_lid_set(0i32, 11i32, 64i32, -5i32, true)
+    }
+    assert sim_block_lid_is_open(s, 0i32, 10i32, 64i32, -5i32)
+    assert sim_block_lid_is_open(s, 0i32, 11i32, 64i32, -5i32)
+    assert !sim_block_lid_is_open(s, -1i32, 10i32, 64i32, -5i32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.containers.open_lids.len() == 2u64
+    })
+
+    // Closing clears only the target position; setting block to air and evicting also clear.
+    provide { SimHost(s) } {
+        assert WorldWrite.block_lid_set(0i32, 11i32, 64i32, -5i32, false)
+        assert WorldWrite.block_lid_set(0i32, 99i32, 64i32, -5i32, false)
+    }
+    assert !sim_block_lid_is_open(s, 0i32, 11i32, 64i32, -5i32)
+    assert sim_block_lid_is_open(s, 0i32, 10i32, 64i32, -5i32)
+
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, 10i32, 64i32, -5i32, 0u32)
+    }
+    assert !sim_block_lid_is_open(s, 0i32, 10i32, 64i32, -5i32)
+
+    provide { SimHost(s) } {
+        assert WorldWrite.block_lid_set(1i32, 2i32, 3i32, 4i32, true)
+    }
+    assert sim_block_lid_is_open(s, 1i32, 2i32, 3i32, 4i32)
+    let _ = sim_container_evict_pos(s, 1i32, 2i32, 3i32, 4i32)
+    assert !sim_block_lid_is_open(s, 1i32, 2i32, 3i32, 4i32)
+
+    // Denied when host_caps_mask omits SVC_BIT_WORLD_WRITE.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.block_lid_set(0i32, 1i32, 2i32, 3i32, true)
+    }
+    assert !sim_block_lid_is_open(s, 0i32, 1i32, 2i32, 3i32)
 }
