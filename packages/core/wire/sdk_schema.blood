@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 758 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 759 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(758u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(759u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 42u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -390,7 +390,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 90u32, name: "OP_GPU_HELD_ITEM_TINT_SET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 91u32, name: "OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 92u32, name: "OP_GPU_SET_SKY_OVERRIDE", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 179u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 180u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
@@ -570,6 +570,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 177u32, name: "OP_WR_STRUCTURES_AT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 178u32, name: "OP_WR_ENTITY_AGE_TICKS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 179u32, name: "OP_WR_ENTITY_ATTR_BASE_VALUE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 180u32, name: "OP_WR_CAMPFIRE_INFO", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 175u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
@@ -1027,6 +1028,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 758-opcode ABI v4 snapshot (17 services, v0.3.13 / #1150 WorldRead.entity_attr_base_value).
+    let p758_counts: [u32; 17] = [42u32, 28u32, 4u32, 22u32, 6u32, 134u32, 92u32, 179u32, 175u32, 6u32, 18u32, 17u32, 9u32, 7u32, 5u32, 6u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p758_counts) is .Some(h758) {
+        if !out.contains(h758) {
+            out.push(h758)
+        }
     }
     // 757-opcode ABI v4 snapshot (17 services, #1149 Gpu.set_sky_override).
     let p757_counts: [u32; 17] = [42u32, 28u32, 4u32, 22u32, 6u32, 134u32, 92u32, 178u32, 175u32, 6u32, 18u32, 17u32, 9u32, 7u32, 5u32, 6u32, 8u32]
@@ -2134,7 +2142,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(758u32)
+    assert validate_sdk_schema(schema) == .Ok(759u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -2639,7 +2647,9 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WR_ENTITY_AGE_TICKS: u32 = 0x07B2u32")
     assert emitted.contains("pub const OP_GPU_SET_SKY_OVERRIDE: u32 = 0x065Cu32")
     assert emitted.contains("pub const OP_WR_ENTITY_ATTR_BASE_VALUE: u32 = 0x07B3u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 758u32")
+    assert emitted.contains("pub const OP_WR_CAMPFIRE_INFO: u32 = 0x07B4u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 759u32")
+    assert emitted.contains("0xC887837B601BD2BCu64 => true,")
     assert emitted.contains("0xBDA0AFE0361888DFu64 => true,")
     assert emitted.contains("0x74D64DDBA19B83FCu64 => true,")
     assert emitted.contains("0x64D297B3E55FF7FCu64 => true,")

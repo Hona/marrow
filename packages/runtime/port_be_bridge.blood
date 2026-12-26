@@ -35,6 +35,8 @@ pub const HC_COMPARATOR_SIGNAL: u32 = 143u32
 pub const HC_BLOCK_ENTITIES: u32 = 169u32
 /// Synchronous host-call opcode: `WorldRead.container_name`.
 pub const HC_CONTAINER_NAME: u32 = 175u32
+/// Synchronous host-call opcode: `WorldRead.campfire_info`.
+pub const HC_CAMPFIRE_INFO: u32 = 178u32
 
 priv const PIO1_MAGIC: u32 = 0x314F_4950u32
 priv const PIO1_VERSION: u16 = 1u16
@@ -854,6 +856,22 @@ priv fn rtw_container_name(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> O
     marrow.sim_container_name_locked(b.sim, dim, x, y, z)
 }
 
+priv fn rtw_campfire_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.CampfireInfo> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.mod_cfg.remote_session || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 129] = [0u8; 129]
+        let rc: i32 = rt_host_sync_call_read(b, HC_CAMPFIRE_INFO, req, mut resp)
+        if rc < 1i32 || rc.to_u64() > resp.len() { return .None }
+        return marrow.decode_campfire_info_resp(resp[0u64..rc.to_u64()])
+    }
+    marrow.sim_campfire_info_locked(b.sim, dim, x, y, z)
+}
+
 priv fn rtw_container_slot_get(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, slot: u16) -> marrow.StackHandle needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
         if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return marrow.stack_handle_empty() }
@@ -1366,6 +1384,39 @@ priv fn svc_wr_port_be_ops(
                     return abi_vtable.SVC_ERR_TOO_SMALL
                 }
                 svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, raw)
+            },
+        }
+    }
+    if op == marrow.OP_WR_CAMPFIRE_INFO {
+        if in_bytes.len() != marrow.CAMPFIRE_INFO_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64])
+            && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session)
+        {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: Option<marrow.CampfireInfo> = rtw_campfire_info(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+        )
+        return match res {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(info) => {
+                if out_cap.to_u64() < marrow.CAMPFIRE_INFO_RESP_WIRE_BYTES {
+                    return abi_vtable.SVC_ERR_TOO_SMALL
+                }
+                let out: [u8; 129] = [0u8; 129]
+                let n: u64 = marrow.encode_campfire_info_resp(.Some(info), mut out)
+                if n != marrow.CAMPFIRE_INFO_RESP_WIRE_BYTES {
+                    return abi_vtable.SVC_ERR_TOO_SMALL
+                }
+                svc_reply_bytes(out_ptr, out_cap, out)
             },
         }
     }
