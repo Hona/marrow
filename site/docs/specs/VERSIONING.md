@@ -96,6 +96,8 @@ $MARROW_HOME/
     26.4.1-1/                   # used once adapters split from agent-core at 27.1
   toolchains/
     blood-0.0.23/               # managed by launcher / source-build workflows
+  cache/
+    blood-db/                   # persistent per-mod Blood stores (14-day / 4 GiB LRU)
   store/                        # content-addressed BLAKE3 mod & asset layers
   lib/                          # active default stable runtime (copied from runtimes/<ver>/lib)
   sdk/                          # active default stable SDK (copied from runtimes/<ver>/sdk)

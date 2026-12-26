@@ -28,7 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("commands:\n")
     b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--world] scaffold a starter Blood mod\n")
     b.push_str("  check [root] [--blood] [--strict-wiring] [--assets-dir <d>] [--json] verify DAG, manifests, assets & wiring\n")
-    b.push_str("  test [mod-dir] [--sdk <d>] [--db <d>] [args]  run `blood test` (auto-stages SDK)\n")
+    b.push_str("  test [mod-dir] [--sdk <d>] [--db <d>] [--clean] [args]  run `blood test` (cached store, auto-stages SDK)\n")
     b.push_str("  prop [--seed <N|0xHEX>] [--cases <N>] [--json] run deterministic property-based test suites\n")
     b.push_str("  fuzz --clot <p>... [--dll <p>] [--replay <f>] [--self-test] [opts] fuzz .clot item conservation\n")
     b.push_str("  abi-gen [--out-blood <p>] [--out-java <p>] [--out-manifest <p>] [--check] emit ABI files\n")

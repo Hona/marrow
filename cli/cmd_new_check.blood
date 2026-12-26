@@ -1614,11 +1614,13 @@ priv fn check_load_from_workspace(
     1i32
 }
 
-priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--strict-wiring] [--assets-dir <dir>]... [--sandbox] [--allow-input-write] [--allow-files] [--json]"
+priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--db <dir>] [--clean] [--strict-wiring] [--assets-dir <dir>]... [--sandbox] [--allow-input-write] [--allow-files] [--json]"
 
 priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let root: str = "."
     let run_blood: bool = false
+    let db_arg: str = ""
+    let clean_db: bool = false
     let strict_wiring: bool = false
     let sandbox: bool = false
     let allow_input_write: bool = false
@@ -1633,6 +1635,23 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             return 0u8
         } else if a == "--blood" {
             run_blood = true
+        } else if a == "--db" {
+            match fuse_take_flag_val(args, mut i, "--db") {
+                .Ok { value } => db_arg = move value,
+                .Err { error } => {
+                    cli_err_out(as_json, error)
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--db=") {
+            let v: str = a[5u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                cli_err_out(as_json, "--db received an invalid path")
+                return 2u8
+            }
+            db_arg = move v
+        } else if a == "--clean" {
+            clean_db = true
         } else if a == "--strict-wiring" {
             strict_wiring = true
         } else if a == "--sandbox" {
@@ -1673,6 +1692,23 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     if allow_files && !sandbox {
         cli_err_out(as_json, "--allow-files requires --sandbox")
         return 2u8
+    }
+    if clean_db && !run_blood {
+        cli_err_out(as_json, "--clean requires --blood")
+        return 2u8
+    }
+    if db_arg.len() > 0u64 && !run_blood {
+        cli_err_out(as_json, "--db requires --blood")
+        return 2u8
+    }
+    if run_blood {
+        match blood_store_validate_flags(db_arg, false, clean_db) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                cli_err_out(as_json, error)
+                return 2u8
+            },
+        }
     }
     let adi: u64 = 0u64
     while adi < assets_dirs.len() {
@@ -2011,9 +2047,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         let raw_blood: str = find_blood_exe()
         let blood: str = if fs_exists(raw_blood) { resolve_abs_path(raw_blood) } else { raw_blood }
         let salt: u64 = std.hash.xxh64(root, sys.SysC.msys_pid() ^ std.sys.Clock.now())
-        let db: str = temp_db_path("check", salt)
-        let db_cleanup: str = db.clone()
-        defer { fs_remove_tree_quiet(db_cleanup) }
+        let store_sdk_root: str = ""
         let run_cwd: str = root.clone()
         let run_target: str = ""
         let stage_cleanup: str = ""
@@ -2025,7 +2059,10 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         if standalone_pkg && pkg_uses_marrow_sdk(root) {
             let ws_anc: Option<str> = find_sdk_workspace_ancestor(root)
             let in_sdk_ws: bool = match ws_anc {
-                .Some(ws_root) => is_listed_workspace_member(ws_root, root),
+                .Some(ws_root) => {
+                    store_sdk_root = ws_root.clone()
+                    is_listed_workspace_member(ws_root, root)
+                },
                 .None => false,
             }
             if !in_sdk_ws || sandbox {
@@ -2036,6 +2073,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                         return 1u8
                     },
                 }
+                store_sdk_root = sdk_root.clone()
                 let stage_dir: str = temp_stage_dir("check", salt)
                 fs_remove_tree_quiet(stage_dir)
                 stage_cleanup = stage_dir.clone()
@@ -2074,10 +2112,30 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 }
             }
         }
+        if store_sdk_root.len() == 0u64 && is_sdk_root(root) {
+            store_sdk_root = resolve_abs_path(root)
+        }
+        let store_req: BloodStoreRequest = BloodStoreRequest {
+            tag: "check"
+            mod_dir: root.clone()
+            sdk_root: store_sdk_root
+            explicit_db: db_arg
+            explicit_slot: false
+            clean: clean_db
+            sandbox: sandbox
+        }
+        let lease: BloodStoreLease = match blood_store_acquire(store_req, blood) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line("error: ${error}")
+                return 1u8
+            },
+        }
+        let db: str = lease.db_path.clone()
+        defer { blood_store_release(move lease) }
         let bargs: Vec<str> = Vec.new<str>()
         bargs.push("--no-color")
-        bargs.push("--db")
-        bargs.push(move db)
+        blood_store_push_db_args(mut bargs, db)
         bargs.push("check")
         if run_target.len() > 0u64 {
             bargs.push(move run_target)
@@ -2157,12 +2215,14 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let target: str = ""
     let sdk_arg: str = ""
     let db_arg: str = ""
+    let slot_arg: str = ""
+    let clean_db: bool = false
     let extra: Vec<str> = Vec.new<str>()
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow test [mod-dir] [--sdk <dir>] [--db <dir>] [blood-test-args...]")
+            out_line("usage: marrow test [mod-dir] [--sdk <dir>] [--db <dir>] [--clean] [blood-test-args...]")
             return 0u8
         } else if a == "--sdk" {
             if i + 1u64 >= args.len() {
@@ -2179,9 +2239,40 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 return 2u8
             }
             i += 1u64
-            db_arg = args[i].clone()
+            let v: str = args[i].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --db received an invalid path")
+                return 2u8
+            }
+            db_arg = move v
         } else if a.starts_with("--db=") {
-            db_arg = a[5u64..a.len()].clone()
+            let v: str = a[5u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --db received an invalid path")
+                return 2u8
+            }
+            db_arg = move v
+        } else if a == "--slot" {
+            if i + 1u64 >= args.len() {
+                err_line("error: --slot requires a name argument")
+                return 2u8
+            }
+            i += 1u64
+            let v: str = args[i].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --slot received an invalid name")
+                return 2u8
+            }
+            slot_arg = move v
+        } else if a.starts_with("--slot=") {
+            let v: str = a[7u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --slot received an invalid name")
+                return 2u8
+            }
+            slot_arg = move v
+        } else if a == "--clean" {
+            clean_db = true
         } else if blood_test_flag_takes_value(a) && i + 1u64 < args.len() {
             extra.push(move a)
             i += 1u64
@@ -2193,21 +2284,18 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
         i += 1u64
     }
+    let has_slot: bool = slot_arg.len() > 0u64
+    match blood_store_validate_flags(db_arg, has_slot, clean_db) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
 
-    let abs_blood: str = resolve_abs_path(find_blood_exe())
+    let raw_blood: str = find_blood_exe()
+    let abs_blood: str = if fs_exists(raw_blood) { resolve_abs_path(raw_blood) } else { raw_blood }
     let salt: u64 = std.hash.xxh64(target, sys.SysC.msys_pid() ^ std.sys.Clock.now())
-    let owns_db: bool = db_arg.len() == 0u64
-    let db_path: str = if owns_db {
-        temp_db_path("test", salt)
-    } else {
-        resolve_abs_path(db_arg)
-    }
-    let db_cleanup: str = db_path.clone()
-    defer {
-        if owns_db {
-            fs_remove_tree_quiet(db_cleanup)
-        }
-    }
 
     let target_is_dir: bool = target.len() > 0u64 && fs_is_dir(target)
     let target_is_file: bool = target.len() > 0u64 && !target_is_dir && fs_exists(target)
@@ -2230,8 +2318,15 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     }
     let has_pkg: bool = fs_exists(pjoin(target_dir, "package.blood"))
     let ws_anc: Option<str> = find_sdk_workspace_ancestor(target_dir)
+    let store_sdk_root: str = ""
     let in_sdk_ws: bool = match ws_anc {
-        .Some(ws_root) => is_listed_workspace_member(ws_root, target_dir),
+        .Some(ws_root) => {
+            let listed: bool = is_listed_workspace_member(ws_root, target_dir)
+            if listed {
+                store_sdk_root = ws_root.clone()
+            }
+            listed
+        },
         .None => false,
     }
     let need_stage: bool = has_pkg && (!in_sdk_ws || sdk_arg.len() > 0u64) && (sdk_arg.len() > 0u64 || pkg_uses_marrow_sdk(target_dir))
@@ -2253,6 +2348,7 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 return 1u8
             },
         }
+        store_sdk_root = sdk_root.clone()
         let stage_dir: str = temp_stage_dir("test", salt)
         fs_remove_tree_quiet(stage_dir)
         stage_cleanup = stage_dir.clone()
@@ -2288,10 +2384,32 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         run_target = target.clone()
     }
 
+    let store_req: BloodStoreRequest = BloodStoreRequest {
+        tag: "test"
+        mod_dir: target_dir
+        sdk_root: store_sdk_root
+        explicit_db: db_arg
+        explicit_slot: has_slot
+        clean: clean_db
+        sandbox: false
+    }
+    let lease: BloodStoreLease = match blood_store_acquire(store_req, abs_blood) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+    let db_path: str = lease.db_path.clone()
+    defer { blood_store_release(move lease) }
+
     let bargs: Vec<str> = Vec.new<str>()
     bargs.push("--no-color")
-    bargs.push("--db")
-    bargs.push(move db_path)
+    blood_store_push_db_args(mut bargs, db_path)
+    if has_slot {
+        bargs.push("--slot")
+        bargs.push(move slot_arg)
+    }
     bargs.push("test")
     if run_target.len() > 0u64 {
         bargs.push(move run_target)
@@ -2308,7 +2426,7 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 // 4. `marrow build <mod-dir> [--dev|--release] [-o <out>] [--sdk <dir>]`
 // ---------------------------------------------------------------------------
 
-priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--db <dir>] [--allow-host-caps] [--json]"
+priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--db <dir>] [--clean] [--allow-host-caps] [--json]"
 
 priv fn resolve_mod_id_from_dir(mod_dir: str) -> str needs { std.sys.Fs } {
     let mp: str = pjoin(mod_dir, "marrow.blood")
@@ -2355,7 +2473,19 @@ priv fn build_mod_library_with_db(
     db_dir: str,
     allow_host_caps: bool,
 ) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    match compile_mods_to_bmod_with_db(mod_dir, "", sdk_dir, allow_host_caps, release, "", db_dir) {
+    build_mod_library_with_db_clean(mod_dir, sdk_dir, release, out_path, db_dir, allow_host_caps, false)
+}
+
+priv fn build_mod_library_with_db_clean(
+    mod_dir: str,
+    sdk_dir: str,
+    release: bool,
+    out_path: str,
+    db_dir: str,
+    allow_host_caps: bool,
+    clean_db: bool,
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match compile_mods_to_bmod_with_opts(mod_dir, "", sdk_dir, allow_host_caps, release, "", db_dir, false, sandbox_options_default(), false, clean_db) {
         .Ok { value } => {
             let parent: str = pparent(out_path)
             if (parent.len() > 0u64 && !fs_mkdir_all(parent)) || !fs_write_bytes(out_path, value.bmod_bytes.view_of()) {
@@ -2377,6 +2507,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let out_path: str = ""
     let sdk_dir: str = ""
     let db_dir: str = ""
+    let clean_db: bool = false
     let allow_host: bool = false
     let as_json: bool = has_flag(args, "--json")
     let i: u64 = 1u64
@@ -2410,6 +2541,8 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 return 2u8
             }
             db_dir = move v
+        } else if a == "--clean" {
+            clean_db = true
         } else if a == "--allow-host-caps" {
             allow_host = true
         } else if a == "--json" {
@@ -2421,6 +2554,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             return 2u8
         }
         i += 1u64
+    }
+    match blood_store_validate_flags(db_dir, false, clean_db) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            cli_err_out(as_json, error)
+            return 2u8
+        },
     }
     if mod_dir.len() == 0u64 {
         cli_err_out(as_json, "missing <mod-dir>")
@@ -2435,7 +2575,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     let t0: u64 = std.sys.Clock.now()
-    let failure: str = match build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, db_dir, allow_host) {
+    let failure: str = match build_mod_library_with_db_clean(mod_dir, sdk_dir, release, out_path, db_dir, allow_host, clean_db) {
         .Ok { .. } => "",
         .Err { error } => move error,
     }
@@ -2584,7 +2724,7 @@ pub fn skill_markdown() -> str {
     b.push_str("marrow new ping [--empty|--ui|--gpu|--world] # scaffold a mod (--empty: minimal 1-file sandboxed lib.blood)\n")
     b.push_str("marrow logo --name ping -o assets/ping/icon.png # deterministic mod icon PNG/SVG (--list-traits --json)\n")
     b.push_str("marrow check [root] [--sandbox]         # verify DAG, manifest, hook caps & strict sandbox policy\n")
-    b.push_str("marrow test ping                        # check hook caps + < 10 ms SimHost unit test (isolated --db)\n")
+    b.push_str("marrow test ping                        # check hook caps + SimHost unit test (cached store; --clean resets)\n")
     b.push_str("marrow build ping [--dev|--release]     # compile the mod library alone (host caps denied by default)\n")
     b.push_str("marrow dev ping --game-dir <mc>         # watch *.blood, rebuild, reload the mod in the live game\n")
     b.push_str("marrow fuse ./mods -o pack.clot [--sandbox] # topo solve + BLAKE3 .clot (--sandbox: offline, 60s/10s caps)\n")
