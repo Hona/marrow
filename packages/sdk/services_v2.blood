@@ -72,8 +72,18 @@ pub const EDIT_FLAG_SELECT_ALL_ON_FOCUS: u8 = 1u8 << 1u8
 pub const EDIT_FLAG_READ_ONLY: u8 = 1u8 << 2u8
 /// `Ui.text_edit` flag disabling `Up`/`Down` history browsing and history recording on submit.
 pub const EDIT_FLAG_NO_HISTORY: u8 = 1u8 << 3u8
-/// `Ui.text_edit` flag retaining keyboard focus when `Enter` submits the field.
+/// `Ui.text_edit` flag retaining keyboard focus when `Enter` (or `Ctrl+Enter` with
+/// `EDIT_FLAG_MULTILINE`) submits the field.
 pub const EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT: u8 = 1u8 << 4u8
+/// `Ui.text_edit` flag enabling multi-line editing: `Enter` inserts `\n`, pasted
+/// `\r\n` and `\r` normalize to `\n`, `Ctrl+Enter` submits, text wraps at the
+/// inner field width and scrolls vertically to keep the caret visible (with
+/// mouse-wheel scrolling and click/drag selection across lines), and `Up`/`Down`
+/// move between visual lines (`Shift` extends selection) instead of browsing history.
+/// `Home`/`End` move within the current visual line (`Ctrl+Home`/`Ctrl+End` jump
+/// to the start/end of the buffer). Combined with `EDIT_FLAG_READ_ONLY`, edits
+/// and submission are disabled while scrolling, navigation, selection, and copy work.
+pub const EDIT_FLAG_MULTILINE: u8 = 1u8 << 5u8
 
 /// `Ui.slot_ex` flag selecting the dark recessed slot frame style.
 pub const SLOT_FLAG_DARK: u8 = 1u8 << 0u8
@@ -107,7 +117,7 @@ pub struct InputResult {
     pub value: str
     /// True when `value` changed relative to the caller-supplied input this frame.
     pub changed: bool
-    /// True on the frame the user submitted the field (for example pressing Enter).
+    /// True on the frame the user submitted the field (`Enter`, or `Ctrl+Enter` with `EDIT_FLAG_MULTILINE`).
     pub submitted: bool
     /// True while the text field holds keyboard focus.
     pub focused: bool
@@ -1202,7 +1212,8 @@ pub shareable service Ui {
     fn nine_slice(sprite_id: u32, r: Rect, scale: f32, tile_center: bool, tint: u32)
     /// Draws a tiled sprite `sprite_id` inside `r` filled to `fill_px` with optional scrolling.
     fn tiled_sprite(sprite_id: u32, r: Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32)
-    /// Runs an editable single-line text field with `EDIT_FLAG_*` options and returns its state.
+    /// Runs an editable text field (single-line by default, or wrapped multi-line with
+    /// `EDIT_FLAG_MULTILINE`) with `EDIT_FLAG_*` options and returns its state.
     fn text_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: Rect, opts: u8) -> InputResult
     /// Performs layer-aware hit-testing, focus tracking, and `UiNode` emission.
     fn sense(id: str, role: UiRole, label: str, r: Rect) -> Interaction
@@ -1562,7 +1573,7 @@ pub shareable service Ui {
     /// next `Ui.text_edit` call in the same frame replaces the field text. Denied on `.Server` hooks.
     fn text_edit_set_cursor(id: str, byte_offset: u32)
     /// Stages per-frame inline syntax-highlight spans (capped at `MAX_TEXT_STYLE_SPANS`) for the next
-    /// `Ui.text_edit` draw of field `id`, rendered in sync with horizontal scroll, selection, and caret.
+    /// `Ui.text_edit` draw of field `id`, rendered in sync with scroll, wrapping, selection, and caret.
     /// Denied on `.Server` hooks.
     fn text_edit_set_spans(id: str, spans: [TextStyleSpan])
     /// Returns the active `TooltipContext` during `HOOK_ITEM_TOOLTIP`, or `.None` outside `HOOK_ITEM_TOOLTIP`.

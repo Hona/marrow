@@ -6292,13 +6292,16 @@ priv fn svc_dispatch_ui_bytes_aux(
         ui.apply_pending_focus(mut ctx, id)
         let gained_pending_focus: bool = !had_focus && ui.is_widget_focused(ctx, id)
         let read_only: bool = (opts & marrow.EDIT_FLAG_READ_ONLY) != 0u8
+        let multiline: bool = (opts & marrow.EDIT_FLAG_MULTILINE) != 0u8
+        let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
+        let byte_cap: u32 = if max_bytes == 0u32 { 4096u32 } else { max_bytes }
+        ui.text_field_configure(mut ctx, id, max_chars, byte_cap, multiline)
         let res: marrow.InputResult = if read_only {
             let clipped: str = svc_trunc_utf8(val, max_bytes)
             if ui.text_field_text(ctx, id) != clipped {
                 ui.text_field_set_text(mut ctx, id, clipped)
             }
-            let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
-            let ev: ui.TextFieldEvent = ui.draw_text_field_flags(mut ctx, id, rect, placeholder, max_chars, false, opts)
+            let ev: ui.TextFieldEvent = ui.draw_text_field_flags_ex(mut ctx, id, rect, placeholder, max_chars, byte_cap, false, opts)
             marrow.InputResult {
                 changed: clipped != val,
                 value: move clipped,
@@ -6312,11 +6315,10 @@ priv fn svc_dispatch_ui_bytes_aux(
             if ui.text_field_text(ctx, id) != val {
                 ui.text_field_set_text(mut ctx, id, val)
             }
-            let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
             if (opts & marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS) != 0u8 && gained_pending_focus {
                 ui.text_field_select_all(mut ctx, id)
             }
-            let ev: ui.TextFieldEvent = ui.draw_text_field_flags(mut ctx, id, rect, placeholder, max_chars, false, opts)
+            let ev: ui.TextFieldEvent = ui.draw_text_field_flags_ex(mut ctx, id, rect, placeholder, max_chars, byte_cap, false, opts)
             let clipped: str = svc_trunc_utf8(ev.text, max_bytes)
             let changed: bool = clipped != val
             marrow.InputResult {

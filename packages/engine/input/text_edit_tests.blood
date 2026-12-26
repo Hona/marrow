@@ -392,11 +392,12 @@ test "text_edit_fuzz_256_cases_utf8_invariants" {
         0x00E9u32, 0x0416u32, 0x4E2Du32, 0x1F525u32, 0x10_FFFFu32,
         0xD800u32, 0xDBFFu32, 0xDC00u32, 0xDFFFu32, 0x11_0000u32,
     ]
-    let keys: [u32; 16] = [
-        KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END,
-        KEY_BACKSPACE, KEY_DELETE, KEY_ENTER, KEY_KP_ENTER,
-        KEY_ESCAPE, KEY_A, KEY_C, KEY_X,
-        KEY_V, KEY_Z, KEY_Y, KEY_SPACE,
+    let keys: [u32; 18] = [
+        KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN,
+        KEY_HOME, KEY_END, KEY_BACKSPACE, KEY_DELETE,
+        KEY_ENTER, KEY_KP_ENTER, KEY_ESCAPE, KEY_A,
+        KEY_C, KEY_X, KEY_V, KEY_Z,
+        KEY_Y, KEY_SPACE,
     ]
     let dirty_clip: str = te_test_str_from_bytes([
         'x', 0x00u8, '\r', '\n', 0xC3u8, 0xA9u8, 0x7Fu8,
@@ -430,7 +431,7 @@ test "text_edit_fuzz_256_cases_utf8_invariants" {
                     total_changes += 1u64
                 }
             } else if op < 7u64 {
-                let ki: u64 = te_test_rng_range(mut rng, 0u64, 16u64)
+                let ki: u64 = te_test_rng_range(mut rng, 0u64, 18u64)
                 let mods: u8 = (te_test_rng_next(mut rng) & 0x3Fu64).to_u8()
                 let act: TextEditAction = TextEditController.on_key(mut t, keys[ki], mods)
                 match act {
@@ -812,4 +813,93 @@ test "text_edit_combining_marks_zwj_emoji_multiline_empty_and_slot_edge_cases" {
     assert SlotGesture.on_hover(mut g, 2u32, 36u32)
     let small: SlotAction = SlotGesture.on_mouse_up(mut g)
     assert small.valid && small.kind == SlotActionKind.QuickCraft && small.per_slot == 0i64 && small.remainder == 2i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn te_test_multiline_nav_zero_alloc(mut t: TextEditController) -> u64 {
+    let _u1: TextEditAction = TextEditController.on_key(mut t, KEY_UP, MOD_NONE)
+    let _u2: TextEditAction = TextEditController.on_key(mut t, KEY_UP, MOD_SHIFT)
+    let _d1: TextEditAction = TextEditController.on_key(mut t, KEY_DOWN, MOD_NONE)
+    let _h: TextEditAction = TextEditController.on_key(mut t, KEY_HOME, MOD_NONE)
+    let _e: TextEditAction = TextEditController.on_key(mut t, KEY_END, MOD_SHIFT)
+    let _s: TextEditAction = TextEditController.on_key(mut t, KEY_ENTER, MOD_CTRL)
+    t.cursor + t.anchor
+}
+
+test "text_edit_multiline_ctrl_enter_and_vertical_utf8_nav" {
+    // Single-line Enter / Ctrl+Enter / Shift+Enter / Up / Down remain unchanged.
+    let sl: TextEditController = TextEditController.with_limits(64u32, 64u32, true)
+    TextEditController.set_text(mut sl, "hello")
+    TextEditController.move_cursor_to_char(mut sl, 2u64)
+    assert te_test_press(mut sl, KEY_ENTER, MOD_CTRL) == TextEditAction.None
+    assert te_test_press(mut sl, KEY_ENTER, MOD_SHIFT) == TextEditAction.None
+    assert te_test_press(mut sl, KEY_KP_ENTER, MOD_CTRL) == TextEditAction.None
+    assert te_test_press(mut sl, KEY_UP, MOD_NONE) == TextEditAction.None
+    assert sl.cursor == 2u64
+    assert te_test_press(mut sl, KEY_DOWN, MOD_NONE) == TextEditAction.None
+    assert sl.cursor == 2u64
+    assert te_test_press(mut sl, KEY_ENTER, MOD_NONE) == TextEditAction.Submit
+    assert TextEditController.text(sl) == "hello"
+
+    // Multi-line Enter / Shift+Enter insert '\n'; Ctrl+Enter and Ctrl+KPEnter submit.
+    let ml: TextEditController = TextEditController.with_limits(64u32, 64u32, false)
+    TextEditController.set_text(mut ml, "ab")
+    assert te_test_press(mut ml, KEY_ENTER, MOD_NONE) == TextEditAction.Changed
+    assert te_test_press(mut ml, KEY_ENTER, MOD_SHIFT) == TextEditAction.Changed
+    assert te_test_press(mut ml, KEY_KP_ENTER, MOD_NONE) == TextEditAction.Changed
+    assert TextEditController.text(ml) == "ab\n\n\n"
+    assert te_test_press(mut ml, KEY_ENTER, MOD_CTRL) == TextEditAction.Submit
+    assert te_test_press(mut ml, KEY_KP_ENTER, MOD_CTRL) == TextEditAction.Submit
+    assert te_test_press(mut ml, KEY_ENTER, MOD_CTRL | MOD_SHIFT) == TextEditAction.None
+    assert TextEditController.text(ml) == "ab\n\n\n"
+
+    // Logical-line Up/Down with multi-byte UTF-8 and Shift selection.
+    // Line 0: "a\u{00E9}\u{1F525}z" (bytes 0..8, chars: 0='a', 1='e-acute', 2=fire, 3='z')
+    // '\n' at byte 8
+    // Line 1: "x" (bytes 9..10)
+    // '\n' at byte 10
+    // Line 2: "\u{4E2D}\u{0416}q" (bytes 11..17, chars: 0=CJK(3B), 1=Cyr(2B), 2='q'(1B))
+    TextEditController.set_text(mut ml, "a\u{00E9}\u{1F525}z\nx\n\u{4E2D}\u{0416}q")
+    assert ml.cursor == 17u64
+    // Ctrl+Up/Down are ignored.
+    assert te_test_press(mut ml, KEY_UP, MOD_CTRL) == TextEditAction.None
+    assert ml.cursor == 17u64
+    // From line 2 col 2 (byte 16, before 'q') -> Up to line 1 (clamped to byte 10).
+    ml.cursor = 16u64
+    ml.anchor = 16u64
+    assert te_test_press(mut ml, KEY_UP, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 10u64 && ml.anchor == 10u64
+    // Up from line 1 col 1 -> line 0 col 1 (byte 1, before '\u{00E9}').
+    assert te_test_press(mut ml, KEY_UP, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 1u64
+    // Up on first line clamps to 0.
+    assert te_test_press(mut ml, KEY_UP, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 0u64
+    // Shift+Down extends selection across lines on UTF-8 boundaries.
+    ml.cursor = 3u64 // line 0 col 2 (after '\u{00E9}')
+    ml.anchor = 3u64
+    assert te_test_press(mut ml, KEY_DOWN, MOD_SHIFT) == TextEditAction.None
+    assert ml.anchor == 3u64 && ml.cursor == 10u64
+    assert te_test_press(mut ml, KEY_DOWN, MOD_SHIFT) == TextEditAction.None
+    assert ml.anchor == 3u64 && ml.cursor == 14u64 // line 2 col 1 (after 3-byte CJK)
+    te_test_assert_invariants(ml)
+    // Unshifted Up collapses from selection start (byte 3, line 0) -> 0.
+    assert te_test_press(mut ml, KEY_UP, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 0u64 && ml.anchor == 0u64
+    // Down on last line clamps to buf.len().
+    ml.cursor = 14u64
+    ml.anchor = 14u64
+    assert te_test_press(mut ml, KEY_DOWN, MOD_NONE) == TextEditAction.None
+    assert ml.cursor == 17u64 && ml.anchor == 17u64
+
+    // Zero-alloc vertical navigation and Ctrl+Enter.
+    let _acc: u64 = te_test_multiline_nav_zero_alloc(mut ml)
+    te_test_assert_invariants(ml)
+
+    // max_bytes and max_chars block Enter and clamp CRLF paste cleanly.
+    let cap: TextEditController = TextEditController.with_limits(4u32, 4u32, false)
+    assert TextEditController.paste(mut cap, "a\r\nb\r\nc")
+    assert TextEditController.text(cap) == "a\nb\n"
+    assert te_test_press(mut cap, KEY_ENTER, MOD_NONE) == TextEditAction.None
+    assert TextEditController.text(cap) == "a\nb\n"
 }

@@ -5,7 +5,8 @@ namespace ui
 // stepping, cursor and selection highlight quads, navigation (`Left`, `Right`,
 // `Ctrl+Left`, `Ctrl+Right`, `Home`, `End`), editing (`Backspace`, `Delete`,
 // `Ctrl+Backspace`, `Ctrl+Delete`, `Ctrl+A/C/X/V/Z/Y`), right-click clear,
-// `Up`/`Down` history, `Enter` submit, `Escape` blur, and a sharp `0px`
+// `Up`/`Down` history (or wrapped visual-line navigation with `EDIT_FLAG_MULTILINE`),
+// `Enter` submit (`Ctrl+Enter` in multi-line mode), `Escape` blur, and a sharp `0px`
 // Minecraft-native recessed inset well.
 
 /// Maximum number of distinct text-field controllers retained simultaneously in a pool.
@@ -36,12 +37,34 @@ pub const TEXT_FIELD_BORDER_HIGHLIGHT: u32 = 0xFFFF55FFu32
 
 priv const TEXT_FIELD_DEFAULT_INK: u32 = 0xE0E0E0FFu32
 priv const TEXT_FIELD_PLACEHOLDER_INK: u32 = 0x707070FFu32
+// Vanilla Minecraft Font.lineHeight (7 px cap + 1 px shadow + 1 px row gap).
+priv const TEXT_FIELD_MULTILINE_LINE_H: f32 = 9.0f32
+priv const TEXT_FIELD_SCROLLBAR_SHADOW: u32 = 0x808080FFu32
+priv const TEXT_FIELD_SCROLLBAR_FACE: u32 = 0xC0C0C0FFu32
+priv const TEXT_FIELD_MAX_SCROLL_PX: f32 = 1_000_000_000.0f32
+
+@derive(Copy)
+priv struct TfVisualLine {
+    pub start: u64
+    pub end: u64
+    pub hard_break: bool
+}
+
+@derive(Copy)
+priv struct TfMultilineGeom {
+    pub inner: marrow.Rect
+    pub tx_base: f32
+    pub ty_base: f32
+    pub avail_w: f32
+    pub avail_h: f32
+    pub line_h: f32
+}
 
 /// Single pooled `input.TextEditController` slot keyed by qualified widget ID.
 pub struct TextFieldEntry {
     /// Qualified widget identifier (`"mod:<owner>/<id>"` or `"<id>"`).
     pub id: str
-    /// Backing UTF-8 single-line text editor (caret, selection, 32-entry undo/redo).
+    /// Backing UTF-8 text editor (caret, selection, 32-entry undo/redo).
     pub controller: input.TextEditController
     /// Monotonic pool access tick when this entry was last used.
     pub last_used_tick: u64
@@ -59,6 +82,11 @@ pub struct TextFieldEntry {
     priv has_blink_origin_ms: bool
     priv pending_cursor: Option<u64>
     priv spans: Vec<marrow.TextStyleSpan>
+    priv scroll_y_px: i32
+    priv preferred_x: f32
+    priv wrap_eol: bool
+    priv dragging: bool
+    priv pending_reveal: bool
 }
 
 /// Bounded LRU pool of `input.TextEditController` instances keyed by qualified widget ID.
@@ -81,7 +109,7 @@ pub struct TextFieldEvent {
     pub text: str
     /// `true` when the text content changed on this frame.
     pub changed: bool
-    /// `true` when Enter (or keypad Enter) was pressed while focused.
+    /// `true` when Enter (or `Ctrl+Enter` with `EDIT_FLAG_MULTILINE`) submitted the field while focused.
     pub submitted: bool
     /// `true` when Escape was pressed while focused (focus was cleared).
     pub cancelled: bool
@@ -145,6 +173,11 @@ pub fn UiTextFieldState.get_text(st: UiTextFieldState, full_id: str) -> str {
 pub fn UiTextFieldState.set_text(mut st: UiTextFieldState, full_id: str, value: str, max_chars: u32) {
     let idx: u64 = tf_ensure_entry(mut st, full_id, max_chars)
     input.TextEditController.set_text(mut st.entries[idx].controller, value)
+    st.entries[idx].scroll_y_px = 0i32
+    st.entries[idx].preferred_x = -1.0f32
+    st.entries[idx].wrap_eol = false
+    st.entries[idx].dragging = false
+    st.entries[idx].pending_reveal = false
 }
 
 /// Removes the pooled entry for qualified widget ID `full_id`, returning `true` if removed.
@@ -185,48 +218,93 @@ priv fn tf_max_bytes_for_chars(max_chars: u32) -> u32 {
     }
 }
 
-priv fn tf_sync_limits(mut ctrl: input.TextEditController, max_chars: u32) {
-    let max_bytes: u32 = tf_max_bytes_for_chars(max_chars)
-    if ctrl.max_chars == max_chars && ctrl.max_bytes == max_bytes && ctrl.single_line {
-        return
+priv fn tf_resolve_max_bytes(max_chars: u32, max_bytes_arg: u32) -> u32 {
+    if max_bytes_arg == 0u32 {
+        tf_max_bytes_for_chars(max_chars)
+    } else {
+        max_bytes_arg
     }
+}
+
+priv fn tf_sync_limits(mut ctrl: input.TextEditController, max_chars: u32, max_bytes: u32, single_line: bool) -> bool {
+    if ctrl.max_chars == max_chars && ctrl.max_bytes == max_bytes && ctrl.single_line == single_line {
+        return false
+    }
+    let became_single: bool = single_line && !ctrl.single_line
     ctrl.max_chars = max_chars
     ctrl.max_bytes = max_bytes
-    ctrl.single_line = true
+    ctrl.single_line = single_line
     let cur: str = input.TextEditController.text(ctrl)
-    if cur.len() > max_bytes.to_u64() {
-        input.TextEditController.set_text(mut ctrl, cur)
-    } else {
-        let raw: [u8] = cur
+    let raw: [u8] = cur
+    let need_reset: bool = raw.len() > max_bytes.to_u64()
+    if !need_reset {
         let chars: u64 = 0u64
         let i: u64 = 0u64
         while i < raw.len() {
             let b: u8 = raw[i]
+            if became_single && (b == '\n' || b == '\r') {
+                need_reset = true
+                break
+            }
             if (b & 0xC0u8) != 0x80u8 {
                 chars += 1u64
             }
             i += 1u64
         }
         if chars > max_chars.to_u64() {
-            input.TextEditController.set_text(mut ctrl, cur)
+            need_reset = true
         }
     }
+    if need_reset {
+        input.TextEditController.set_text(mut ctrl, cur)
+    }
+    became_single || need_reset
 }
 
 priv fn tf_ensure_entry(mut st: UiTextFieldState, full_id: str, max_chars: u32) -> u64 {
+    let single_line: bool = true
+    let max_bytes: u32 = tf_max_bytes_for_chars(max_chars)
+    if tf_map_get(st.index, full_id) is .Some(existing) {
+        if existing < st.entries.len() {
+            single_line = st.entries[existing].controller.single_line
+            if st.entries[existing].controller.max_chars == max_chars {
+                max_bytes = st.entries[existing].controller.max_bytes
+            }
+        }
+    }
+    tf_ensure_entry_mode(mut st, full_id, max_chars, max_bytes, single_line)
+}
+
+priv fn tf_ensure_entry_mode(
+    mut st: UiTextFieldState,
+    full_id: str,
+    max_chars: u32,
+    max_bytes: u32,
+    single_line: bool,
+) -> u64 {
     st.tick += 1u64
     let now: u64 = st.tick
     if tf_map_get(st.index, full_id) is .Some(existing) {
         if existing < st.entries.len() {
             st.entries[existing].last_used_tick = now
-            tf_sync_limits(mut st.entries[existing].controller, max_chars)
+            let reset_ml: bool = tf_sync_limits(mut st.entries[existing].controller, max_chars, max_bytes, single_line)
+            if reset_ml || single_line {
+                if single_line {
+                    st.entries[existing].scroll_y_px = 0i32
+                    st.entries[existing].dragging = false
+                }
+                st.entries[existing].preferred_x = -1.0f32
+                st.entries[existing].wrap_eol = false
+                if reset_ml && !single_line {
+                    st.entries[existing].pending_reveal = true
+                }
+            }
             return existing
         }
     }
-    let max_bytes: u32 = tf_max_bytes_for_chars(max_chars)
     let entry: TextFieldEntry = TextFieldEntry {
         id: full_id.clone()
-        controller: input.TextEditController.with_limits(max_bytes, max_chars, true)
+        controller: input.TextEditController.with_limits(max_bytes, max_chars, single_line)
         last_used_tick: now
         highlight: false
         blink_frames: 0u32
@@ -237,6 +315,11 @@ priv fn tf_ensure_entry(mut st: UiTextFieldState, full_id: str, max_chars: u32) 
         has_blink_origin_ms: false
         pending_cursor: .None
         spans: Vec.new<marrow.TextStyleSpan>()
+        scroll_y_px: 0i32
+        preferred_x: -1.0f32
+        wrap_eol: false
+        dragging: false
+        pending_reveal: false
     }
     if st.entries.len() < MAX_TEXT_FIELDS {
         let idx: u64 = st.entries.len()
@@ -353,8 +436,29 @@ pub fn text_field_caret_visible(ctx: UiContext, id: str) -> bool {
     }
 }
 
+/// Configures the character limit, UTF-8 byte limit (`0` uses `max_chars * 4`), and
+/// multi-line mode of pooled field `id` (qualified with `ctx.owner_mod`), creating the
+/// entry if absent. Call before `text_field_set_text` so initial multi-line text keeps
+/// its line breaks.
+pub fn text_field_configure(mut ctx: UiContext, id: str, max_chars: u32, max_bytes: u32, multiline: bool) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let byte_cap: u32 = tf_resolve_max_bytes(max_chars, max_bytes)
+    let _idx: u64 = tf_ensure_entry_mode(mut ctx.text_fields, full_id, max_chars, byte_cap, !multiline)
+}
+
+/// Returns the current vertical scroll offset in pixels of pooled field `id`
+/// (qualified with `ctx.owner_mod`), or `0` when absent or single-line.
+pub fn text_field_scroll_y(ctx: UiContext, id: str) -> i32 {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    match tf_map_get(ctx.text_fields.index, full_id) {
+        .Some(idx) => if idx < ctx.text_fields.entries.len() { ctx.text_fields.entries[idx].scroll_y_px } else { 0i32 },
+        .None => 0i32,
+    }
+}
+
 /// Sets the UTF-8 text of pooled field `id` (qualified with `ctx.owner_mod`), using
-/// `input.TEXT_EDIT_DEFAULT_MAX_CHARS` when creating a new entry.
+/// `input.TEXT_EDIT_DEFAULT_MAX_CHARS` when creating a new entry and preserving an
+/// existing entry's limits and multi-line mode.
 pub fn text_field_set_text(mut ctx: UiContext, id: str, value: str) {
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let max_c: u32 = tf_existing_or_default_max_chars(ctx.text_fields, full_id)
@@ -499,6 +603,8 @@ pub fn text_field_set_cursor(mut ctx: UiContext, id: str, byte_offset: u64) {
     ctx.text_fields.entries[idx].controller.cursor = aligned
     ctx.text_fields.entries[idx].controller.anchor = aligned
     ctx.text_fields.entries[idx].pending_cursor = .Some(byte_offset)
+    ctx.text_fields.entries[idx].preferred_x = -1.0f32
+    ctx.text_fields.entries[idx].wrap_eol = false
 }
 
 /// Stages per-frame inline syntax-highlight spans (capped at `marrow.MAX_TEXT_STYLE_SPANS`)
@@ -539,6 +645,9 @@ pub fn text_field_delete_prev_word(mut ctx: UiContext, id: str) -> bool {
         ctx.text_fields.entries[idx].history_draft = ""
         ctx.text_fields.entries[idx].blink_frames = 0u32
         ctx.text_fields.entries[idx].has_blink_origin_ms = false
+        ctx.text_fields.entries[idx].preferred_x = -1.0f32
+        ctx.text_fields.entries[idx].wrap_eol = false
+        ctx.text_fields.entries[idx].pending_reveal = true
         return true
     }
     false
@@ -562,6 +671,9 @@ pub fn text_field_delete_next_word(mut ctx: UiContext, id: str) -> bool {
         ctx.text_fields.entries[idx].history_draft = ""
         ctx.text_fields.entries[idx].blink_frames = 0u32
         ctx.text_fields.entries[idx].has_blink_origin_ms = false
+        ctx.text_fields.entries[idx].preferred_x = -1.0f32
+        ctx.text_fields.entries[idx].wrap_eol = false
+        ctx.text_fields.entries[idx].pending_reveal = true
         return true
     }
     false
@@ -615,6 +727,23 @@ priv fn tf_is_edit_key(key: u32, mods: u8) -> bool {
             || key == input.KEY_Y
     }
     false
+}
+
+priv fn tf_is_readonly_nav_key(key: u32, mods: u8) -> bool {
+    if (mods & (input.MOD_ALT | input.MOD_SUPER)) != 0u8 {
+        return false
+    }
+    if key == input.KEY_LEFT
+        || key == input.KEY_RIGHT
+        || key == input.KEY_HOME
+        || key == input.KEY_END
+        || key == input.KEY_ESCAPE
+    {
+        return true
+    }
+    let ctrl: bool = (mods & input.MOD_CTRL) != 0u8
+    let shift: bool = (mods & input.MOD_SHIFT) != 0u8
+    ctrl && !shift && (key == input.KEY_A || key == input.KEY_C)
 }
 
 priv fn tf_measure_prefix_px(ctx: UiContext, s: str, byte_end: u64, scale: f32) -> f32 {
@@ -695,9 +824,11 @@ priv fn tf_measure_prefix_styled_px(
     total
 }
 
-priv fn tf_draw_styled_spans(
+priv fn tf_draw_styled_spans_range(
     mut ctx: UiContext,
     s: str,
+    range_start: u64,
+    range_end: u64,
     draw_x: f32,
     ty: f32,
     scale: f32,
@@ -705,15 +836,16 @@ priv fn tf_draw_styled_spans(
     spans: [marrow.TextStyleSpan],
 ) {
     let raw: [u8] = s
-    let total_len: u64 = raw.len()
-    let pos: u64 = 0u64
+    let start: u64 = prim.utf8_clamp_boundary(raw, range_start)
+    let limit: u64 = prim.utf8_clamp_boundary(raw, range_end)
+    let pos: u64 = start
     let cur_x: f32 = draw_x
-    while pos < total_len {
+    while pos < limit {
         let (col, fl, next_cut): (u32, u8, u64) = tf_span_at(spans, pos, default_rgba)
-        let raw_end: u64 = if next_cut < total_len { next_cut } else { total_len }
+        let raw_end: u64 = if next_cut < limit { next_cut } else { limit }
         let seg_end: u64 = prim.utf8_clamp_boundary(raw, raw_end)
         let step_end: u64 = if seg_end > pos { seg_end } else { text_field_utf8_next(s, pos) }
-        let end: u64 = if step_end > total_len { total_len } else { step_end }
+        let end: u64 = if step_end > limit { limit } else { step_end }
         if end <= pos { break }
         let seg: str = s[pos..end].clone()
         let bold: bool = (fl & marrow.TEXT_SPAN_FLAG_BOLD) != 0u8
@@ -737,6 +869,596 @@ priv fn tf_draw_styled_spans(
     }
 }
 
+priv fn tf_draw_styled_spans(
+    mut ctx: UiContext,
+    s: str,
+    draw_x: f32,
+    ty: f32,
+    scale: f32,
+    default_rgba: u32,
+    spans: [marrow.TextStyleSpan],
+) {
+    tf_draw_styled_spans_range(mut ctx, s, 0u64, s.len(), draw_x, ty, scale, default_rgba, spans)
+}
+
+priv fn tf_inner_rect(sr: marrow.Rect, s: f32, borderless: bool) -> marrow.Rect {
+    if borderless {
+        sr
+    } else {
+        marrow.Rect {
+            x: sr.x + s * 2.0f32
+            y: sr.y + s
+            w: max_f32(sr.w - s * 4.0f32, 0.0f32)
+            h: max_f32(sr.h - s * 2.0f32, 0.0f32)
+        }
+    }
+}
+
+priv fn tf_multiline_geom(sr: marrow.Rect, s: f32, borderless: bool) -> TfMultilineGeom {
+    let inner: marrow.Rect = tf_inner_rect(sr, s, borderless)
+    let line_h: f32 = TEXT_FIELD_MULTILINE_LINE_H * s
+    let pad_x: f32 = if borderless { 0.0f32 } else { s * 2.0f32 }
+    let raw_pad_y: f32 = if borderless { 0.0f32 } else { s * 2.0f32 }
+    let spare_h: f32 = max_f32(inner.h - line_h, 0.0f32)
+    let max_pad_y: f32 = if s > 0.0f32 { std.f32.floor(spare_h / (2.0f32 * s)) * s } else { 0.0f32 }
+    let pad_y: f32 = min_f32(raw_pad_y, max_pad_y)
+    TfMultilineGeom {
+        inner: inner
+        tx_base: snap_px(inner.x + pad_x)
+        ty_base: snap_px(inner.y + pad_y)
+        avail_w: max_f32(inner.w - pad_x * 2.0f32, 0.0f32)
+        avail_h: max_f32(inner.h - pad_y * 2.0f32, 0.0f32)
+        line_h: line_h
+    }
+}
+
+priv fn tf_glyph_adv_at(ctx: UiContext, raw: [u8], i: u64, scale: f32, bold: bool) -> (f32, u64) {
+    let n: u64 = raw.len()
+    if i >= n {
+        return (0.0f32, 0u64)
+    }
+    let (adv, raw_step): (f32, u64) = if bold {
+        let g: StyledGlyph = styled_glyph_at(ctx, raw, i, scale, false)
+        let extra: f32 = if g.blank { 0.0f32 } else { scale }
+        (g.advance + extra, g.step)
+    } else {
+        let (unit_adv, step): (f32, u64) = ctx_glyph_advance_at(ctx, raw, i)
+        (unit_adv * scale, step)
+    }
+    let next_b: u64 = text.utf8_next_boundary(raw, i)
+    let step: u64 = if raw_step > 0u64 && i + raw_step <= n && prim.utf8_clamp_boundary(raw, i + raw_step) == i + raw_step {
+        raw_step
+    } else if next_b > i {
+        next_b - i
+    } else {
+        1u64
+    }
+    (adv, step)
+}
+
+priv fn tf_measure_range_styled_px(
+    ctx: UiContext,
+    s: str,
+    byte_start: u64,
+    byte_end: u64,
+    scale: f32,
+    spans: [marrow.TextStyleSpan],
+) -> f32 {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) || s.len() == 0u64 {
+        return 0.0f32
+    }
+    let raw: [u8] = s
+    let start: u64 = prim.utf8_clamp_boundary(raw, byte_start)
+    let end: u64 = prim.utf8_clamp_boundary(raw, byte_end)
+    if end <= start {
+        return 0.0f32
+    }
+    let has_bold: bool = spans.len() > 0u64 && tf_has_bold_span(spans)
+    let total: f32 = 0.0f32
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw[i]
+        if b == '\n' || b == '\r' {
+            break
+        }
+        let bold: bool = if has_bold {
+            let (_c, fl, _nc): (u32, u8, u64) = tf_span_at(spans, i, 0u32)
+            (fl & marrow.TEXT_SPAN_FLAG_BOLD) != 0u8
+        } else {
+            false
+        }
+        let (adv, step): (f32, u64) = tf_glyph_adv_at(ctx, raw, i, scale, bold)
+        if step == 0u64 || i + step > end {
+            break
+        }
+        total += adv
+        i += step
+    }
+    total
+}
+
+// Splits `s` into visual lines wrapped at `wrap_w` (when `wrap_w > 0`). Every
+// non-newline byte belongs to exactly one row so caret and selection offsets
+// stay lossless across soft wraps and UTF-8 codepoint boundaries.
+priv fn tf_wrap_lines(
+    ctx: UiContext,
+    s: str,
+    wrap_w: f32,
+    scale: f32,
+    spans: [marrow.TextStyleSpan],
+    mut out: Vec<TfVisualLine>,
+) {
+    out.clear()
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let limit_w: f32 = if std.f32.is_finite(wrap_w) && wrap_w > 0.0f32 && std.f32.is_finite(scale) && scale > 0.0f32 {
+        wrap_w
+    } else {
+        0.0f32
+    }
+    let has_bold: bool = spans.len() > 0u64 && tf_has_bold_span(spans)
+    let row_start: u64 = 0u64
+    let row_w: f32 = 0.0f32
+    let last_space_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '\n' || b == '\r' {
+            out.push(TfVisualLine { start: row_start, end: i, hard_break: true })
+            if b == '\r' && i + 1u64 < n && raw[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            row_start = i
+            row_w = 0.0f32
+            last_space_end = 0u64
+            continue
+        }
+        let bold: bool = if has_bold {
+            let (_c, fl, _nc): (u32, u8, u64) = tf_span_at(spans, i, 0u32)
+            (fl & marrow.TEXT_SPAN_FLAG_BOLD) != 0u8
+        } else {
+            false
+        }
+        let (adv, step): (f32, u64) = tf_glyph_adv_at(ctx, raw, i, scale, bold)
+        if step == 0u64 {
+            break
+        }
+        let next_i: u64 = i + step
+        if limit_w > 0.0f32 && i > row_start && row_w + adv > limit_w {
+            if b == ' ' {
+                if next_i < n && raw[next_i] != '\n' && raw[next_i] != '\r' {
+                    out.push(TfVisualLine { start: row_start, end: next_i, hard_break: false })
+                    row_start = next_i
+                    row_w = 0.0f32
+                    last_space_end = 0u64
+                    i = next_i
+                    continue
+                }
+                row_w += adv
+                last_space_end = next_i
+                i = next_i
+                continue
+            }
+            if last_space_end > row_start {
+                out.push(TfVisualLine { start: row_start, end: last_space_end, hard_break: false })
+                row_start = last_space_end
+                row_w = 0.0f32
+                last_space_end = 0u64
+                i = row_start
+                continue
+            }
+            out.push(TfVisualLine { start: row_start, end: i, hard_break: false })
+            row_start = i
+            row_w = 0.0f32
+            last_space_end = 0u64
+            continue
+        }
+        row_w += adv
+        if b == ' ' {
+            last_space_end = next_i
+        }
+        i = next_i
+    }
+    out.push(TfVisualLine { start: row_start, end: n, hard_break: true })
+}
+
+priv fn tf_line_for_offset(lines: [TfVisualLine], pos: u64, wrap_eol: bool) -> u64 {
+    let n: u64 = lines.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ln: TfVisualLine = lines[i]
+        if pos < ln.start {
+            return if i > 0u64 { i - 1u64 } else { 0u64 }
+        }
+        if pos < ln.end {
+            return i
+        }
+        if pos == ln.end && (ln.hard_break || wrap_eol || i + 1u64 == n) {
+            return i
+        }
+        i += 1u64
+    }
+    n - 1u64
+}
+
+priv fn tf_offset_for_x(
+    ctx: UiContext,
+    s: str,
+    start: u64,
+    end: u64,
+    rel_x: f32,
+    scale: f32,
+    spans: [marrow.TextStyleSpan],
+) -> u64 {
+    let raw: [u8] = s
+    let lo: u64 = prim.utf8_clamp_boundary(raw, start)
+    let hi: u64 = prim.utf8_clamp_boundary(raw, end)
+    if lo >= hi || !std.f32.is_finite(rel_x) || rel_x <= 0.0f32 {
+        return lo
+    }
+    let has_bold: bool = spans.len() > 0u64 && tf_has_bold_span(spans)
+    let x: f32 = 0.0f32
+    let i: u64 = lo
+    while i < hi {
+        let bold: bool = if has_bold {
+            let (_c, fl, _nc): (u32, u8, u64) = tf_span_at(spans, i, 0u32)
+            (fl & marrow.TEXT_SPAN_FLAG_BOLD) != 0u8
+        } else {
+            false
+        }
+        let (adv, step): (f32, u64) = tf_glyph_adv_at(ctx, raw, i, scale, bold)
+        if step == 0u64 {
+            break
+        }
+        let next_i: u64 = if i + step <= hi { i + step } else { hi }
+        if rel_x < x + adv * 0.5f32 {
+            return i
+        }
+        x += adv
+        i = next_i
+    }
+    hi
+}
+
+priv fn tf_hit_test_multiline(
+    ctx: UiContext,
+    s: str,
+    lines: [TfVisualLine],
+    geom: TfMultilineGeom,
+    scroll_y_f: f32,
+    mx: f32,
+    my: f32,
+    scale: f32,
+    spans: [marrow.TextStyleSpan],
+) -> (u64, bool) {
+    let n: u64 = lines.len()
+    if n == 0u64 {
+        return (0u64, false)
+    }
+    let rel_y: f32 = my - geom.ty_base + scroll_y_f
+    let row_idx: u64 = if !std.f32.is_finite(rel_y) || rel_y <= 0.0f32 || !(geom.line_h > 0.0f32) {
+        0u64
+    } else {
+        let max_row: u64 = n - 1u64
+        let rf: f32 = std.f32.floor(rel_y / geom.line_h)
+        if !std.f32.is_finite(rf) || rf <= 0.0f32 {
+            0u64
+        } else if rf >= max_row.to_f32() {
+            max_row
+        } else {
+            let ri: u64 = rf.to_u64()
+            if ri > max_row { max_row } else { ri }
+        }
+    }
+    let ln: TfVisualLine = lines[row_idx]
+    let off: u64 = tf_offset_for_x(ctx, s, ln.start, ln.end, mx - geom.tx_base, scale, spans)
+    let eol: bool = !ln.hard_break && off == ln.end
+    (off, eol)
+}
+
+priv fn tf_move_visual_vertical(
+    ctx: UiContext,
+    s: str,
+    lines: [TfVisualLine],
+    scale: f32,
+    spans: [marrow.TextStyleSpan],
+    up: bool,
+    select: bool,
+    cur: u64,
+    anc: u64,
+    wrap_eol: bool,
+    pref_x: f32,
+) -> (u64, u64, bool, f32) {
+    let n: u64 = lines.len()
+    if n == 0u64 {
+        return (0u64, 0u64, false, -1.0f32)
+    }
+    let raw: [u8] = s
+    let c: u64 = prim.utf8_clamp_boundary(raw, cur)
+    let a: u64 = prim.utf8_clamp_boundary(raw, anc)
+    let ref_pos: u64 = if !select && c != a {
+        if up {
+            if c <= a { c } else { a }
+        } else {
+            if c >= a { c } else { a }
+        }
+    } else {
+        c
+    }
+    let ref_eol: bool = if ref_pos == c { wrap_eol } else { false }
+    let cur_line: u64 = tf_line_for_offset(lines, ref_pos, ref_eol)
+    let cln: TfVisualLine = lines[cur_line]
+    let want_x: f32 = if pref_x >= 0.0f32 && std.f32.is_finite(pref_x) && (select || c == a) {
+        pref_x
+    } else {
+        tf_measure_range_styled_px(ctx, s, cln.start, ref_pos, scale, spans)
+    }
+    let (target, next_eol): (u64, bool) = if up {
+        if cur_line == 0u64 {
+            (0u64, false)
+        } else {
+            let dst: TfVisualLine = lines[cur_line - 1u64]
+            let off: u64 = tf_offset_for_x(ctx, s, dst.start, dst.end, want_x, scale, spans)
+            (off, !dst.hard_break && off == dst.end)
+        }
+    } else {
+        if cur_line + 1u64 >= n {
+            (raw.len(), false)
+        } else {
+            let dst: TfVisualLine = lines[cur_line + 1u64]
+            let off: u64 = tf_offset_for_x(ctx, s, dst.start, dst.end, want_x, scale, spans)
+            (off, !dst.hard_break && off == dst.end)
+        }
+    }
+    let next_anc: u64 = if select { a } else { target }
+    (target, next_anc, next_eol, want_x)
+}
+
+priv fn tf_move_visual_home_end(
+    raw: [u8],
+    lines: [TfVisualLine],
+    to_end: bool,
+    select: bool,
+    cur: u64,
+    anc: u64,
+    wrap_eol: bool,
+) -> (u64, u64, bool) {
+    let c: u64 = prim.utf8_clamp_boundary(raw, cur)
+    let a: u64 = prim.utf8_clamp_boundary(raw, anc)
+    if lines.len() == 0u64 {
+        return (c, if select { a } else { c }, false)
+    }
+    let li: u64 = tf_line_for_offset(lines, c, wrap_eol)
+    let ln: TfVisualLine = lines[li]
+    let target: u64 = if to_end { ln.end } else { ln.start }
+    let next_eol: bool = to_end && !ln.hard_break
+    let next_anc: u64 = if select { a } else { target }
+    (target, next_anc, next_eol)
+}
+
+priv fn tf_clamp_scroll_i32(v: f32) -> i32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0i32
+    }
+    let clamped: f32 = if v > TEXT_FIELD_MAX_SCROLL_PX { TEXT_FIELD_MAX_SCROLL_PX } else { v }
+    clamped.to_i32()
+}
+
+priv fn tf_render_multiline(
+    mut ctx: UiContext,
+    sr: marrow.Rect,
+    geom: TfMultilineGeom,
+    s: f32,
+    borderless: bool,
+    focused: bool,
+    hovered: bool,
+    read_only: bool,
+    caret_on: bool,
+    reveal_caret: bool,
+    cur_text: str,
+    placeholder: str,
+    lines: [TfVisualLine],
+    cursor: u64,
+    wrap_eol: bool,
+    sel_lo: u64,
+    sel_hi: u64,
+    scroll_y_px: i32,
+    text_col: u32,
+    sel_col: u32,
+    spans: [marrow.TextStyleSpan],
+) -> i32 {
+    let inner: marrow.Rect = geom.inner
+    let content_h: f32 = lines.len().to_f32() * geom.line_h
+    let max_scroll_y: f32 = max_f32(content_h - geom.avail_h, 0.0f32)
+    let init_sy: f32 = if scroll_y_px > 0i32 { scroll_y_px.to_f32() } else { 0.0f32 }
+    let scroll_y_f: f32 = math.clamp_f32(init_sy, 0.0f32, max_scroll_y)
+
+    if hovered && ctx.scroll_y != 0.0f32 && max_scroll_y > 0.0f32 {
+        ctx.capture_mouse = true
+        let wst: layout.ScrollState = layout.ScrollState.new(content_h, geom.avail_h, geom.line_h)
+        wst.offset_y = scroll_y_f
+        layout.ScrollState.wheel(mut wst, ctx.scroll_y)
+        let next_sy: f32 = math.clamp_f32(snap_px(wst.offset_y), 0.0f32, max_scroll_y)
+        if next_sy != scroll_y_f {
+            scroll_y_f = next_sy
+            ctx.scroll_y = 0.0f32
+        }
+    }
+
+    let caret_line: u64 = tf_line_for_offset(lines, cursor, wrap_eol)
+    if reveal_caret {
+        let caret_top: f32 = caret_line.to_f32() * geom.line_h
+        if geom.avail_h <= geom.line_h || caret_top < scroll_y_f {
+            scroll_y_f = caret_top
+        } else if caret_top + geom.line_h > scroll_y_f + geom.avail_h {
+            scroll_y_f = caret_top + geom.line_h - geom.avail_h
+        }
+        scroll_y_f = math.clamp_f32(snap_px(scroll_y_f), 0.0f32, max_scroll_y)
+    } else {
+        scroll_y_f = math.clamp_f32(snap_px(scroll_y_f), 0.0f32, max_scroll_y)
+    }
+
+    let track_h: f32 = max_f32(sr.h - s * 2.0f32, 0.0f32)
+    let show_scrollbar: bool = !borderless
+        && max_scroll_y > 0.0f32
+        && content_h > 0.0f32
+        && sr.w >= 16.0f32 * s
+        && track_h >= 4.0f32 * s
+    let right_limit: f32 = if show_scrollbar {
+        min_f32(inner.x + inner.w, sr.x + sr.w - 3.0f32 * s)
+    } else {
+        inner.x + inner.w
+    }
+
+    let _: u8 = push_clip(mut ctx, inner)
+    let inner_bottom: f32 = inner.y + inner.h
+
+    if focused && sel_lo < sel_hi && geom.avail_w > 0.0f32 {
+        let si: u64 = 0u64
+        while si < lines.len() {
+            let ly: f32 = snap_px(geom.ty_base + si.to_f32() * geom.line_h - scroll_y_f)
+            if ly >= inner_bottom {
+                break
+            }
+            if ly + geom.line_h > inner.y {
+                let ln: TfVisualLine = lines[si]
+                let r_lo: u64 = if sel_lo > ln.start { sel_lo } else { ln.start }
+                let r_hi: u64 = if sel_hi < ln.end { sel_hi } else { ln.end }
+                let nl_sel: bool = ln.hard_break && si + 1u64 < lines.len() && sel_lo <= ln.end && sel_hi > ln.end
+                if r_lo < r_hi || nl_sel {
+                    let lo_off: u64 = if r_lo <= ln.end { r_lo } else { ln.end }
+                    let raw_x0: f32 = snap_px(geom.tx_base + tf_measure_range_styled_px(ctx, cur_text, ln.start, lo_off, s, spans))
+                    let raw_x1: f32 = if r_lo < r_hi {
+                        snap_px(geom.tx_base + tf_measure_range_styled_px(ctx, cur_text, ln.start, r_hi, s, spans))
+                    } else {
+                        raw_x0
+                    }
+                    let ext_x1: f32 = if nl_sel { raw_x1 + 3.0f32 * s } else { raw_x1 }
+                    let sx0: f32 = math.clamp_f32(raw_x0, inner.x, right_limit)
+                    let sx1: f32 = math.clamp_f32(ext_x1, inner.x, right_limit)
+                    let sy0: f32 = max_f32(ly, inner.y)
+                    let sy1: f32 = min_f32(ly + geom.line_h, inner_bottom)
+                    if sx1 > sx0 && sy1 > sy0 {
+                        rect_fill(
+                            mut ctx,
+                            marrow.Rect { x: sx0, y: sy0, w: sx1 - sx0, h: sy1 - sy0 },
+                            sel_col,
+                            0u8,
+                        )
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if cur_text.len() > 0u64 {
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let ly: f32 = snap_px(geom.ty_base + li.to_f32() * geom.line_h - scroll_y_f)
+            if ly >= inner_bottom {
+                break
+            }
+            if ly + geom.line_h > inner.y {
+                let ln: TfVisualLine = lines[li]
+                if ln.end > ln.start {
+                    if spans.len() > 0u64 {
+                        tf_draw_styled_spans_range(mut ctx, cur_text, ln.start, ln.end, geom.tx_base, ly, s, text_col, spans)
+                    } else {
+                        let seg: str = cur_text[ln.start..ln.end].clone()
+                        draw_text_shadow(mut ctx, seg, geom.tx_base, ly, s, text_col)
+                    }
+                }
+            }
+            li += 1u64
+        }
+    } else if placeholder.len() > 0u64 && !focused && geom.avail_w > 0.0f32 {
+        let empty_spans: [marrow.TextStyleSpan; 0] = []
+        let ph_lines: Vec<TfVisualLine> = Vec.new<TfVisualLine>()
+        tf_wrap_lines(ctx, placeholder, geom.avail_w, s, empty_spans, mut ph_lines)
+        let pi: u64 = 0u64
+        while pi < ph_lines.len() {
+            let ly: f32 = snap_px(geom.ty_base + pi.to_f32() * geom.line_h)
+            if ly >= inner_bottom {
+                break
+            }
+            if ly + geom.line_h > inner.y {
+                let pln: TfVisualLine = ph_lines[pi]
+                if pln.end > pln.start {
+                    let seg: str = placeholder[pln.start..pln.end].clone()
+                    draw_text_shadow(mut ctx, seg, geom.tx_base, ly, s, TEXT_FIELD_PLACEHOLDER_INK)
+                }
+            }
+            pi += 1u64
+        }
+    }
+
+    if caret_on && !read_only && geom.avail_w >= s && caret_line < lines.len() {
+        let cln: TfVisualLine = lines[caret_line]
+        let cly: f32 = snap_px(geom.ty_base + caret_line.to_f32() * geom.line_h - scroll_y_f)
+        if cly + geom.line_h > inner.y && cly < inner_bottom {
+            let caret_w: f32 = tf_measure_range_styled_px(ctx, cur_text, cln.start, cursor, s, spans)
+            let max_cx: f32 = max_f32(right_limit - s, inner.x)
+            let caret_x: f32 = math.clamp_f32(snap_px(geom.tx_base + caret_w), inner.x, max_cx)
+            if cursor == cur_text.len() {
+                let uw: f32 = min_f32(5.0f32 * s, max_f32(right_limit - caret_x, s))
+                let uy: f32 = snap_px(cly + FONT_CAP_H * s)
+                if uy + s > inner.y && uy < inner_bottom {
+                    rect_fill(
+                        mut ctx,
+                        marrow.Rect { x: caret_x, y: uy, w: uw, h: s },
+                        text_col,
+                        0u8,
+                    )
+                }
+            } else {
+                let cy0: f32 = max_f32(cly, inner.y)
+                let cy1: f32 = min_f32(cly + geom.line_h, inner_bottom)
+                if cy1 > cy0 {
+                    rect_fill(
+                        mut ctx,
+                        marrow.Rect { x: caret_x, y: cy0, w: s, h: cy1 - cy0 },
+                        text_col,
+                        0u8,
+                    )
+                }
+            }
+        }
+    }
+    pop_clip(mut ctx)
+
+    if show_scrollbar {
+        let track_x: f32 = snap_px(sr.x + sr.w - 3.0f32 * s)
+        let track_y: f32 = snap_px(sr.y + s)
+        let min_thumb: f32 = min_f32(6.0f32 * s, track_h)
+        let raw_thumb: f32 = snap_px(track_h * (geom.avail_h / content_h))
+        let thumb_h: f32 = math.clamp_f32(raw_thumb, min_thumb, track_h)
+        let travel: f32 = max_f32(track_h - thumb_h, 0.0f32)
+        let frac: f32 = math.clamp01(scroll_y_f / max_scroll_y)
+        let thumb_y: f32 = snap_px(track_y + travel * frac)
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: track_x, y: thumb_y, w: 2.0f32 * s, h: thumb_h },
+            TEXT_FIELD_SCROLLBAR_SHADOW,
+            0u8,
+        )
+        let face_h: f32 = max_f32(thumb_h - s, s)
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: track_x, y: thumb_y, w: s, h: face_h },
+            TEXT_FIELD_SCROLLBAR_FACE,
+            0u8,
+        )
+    }
+
+    tf_clamp_scroll_i32(scroll_y_f)
+}
+
 /// Draws and updates a persistent single-line Minecraft `EditBox` text field keyed by
 /// qualified `id` inside `r`.
 ///
@@ -757,7 +1479,7 @@ pub fn draw_text_field(
     placeholder: str,
     max_chars: u32,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false, 0u8)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, 0u32, false, 0u8)
 }
 
 /// Variant of `draw_text_field` that activates the golden-yellow `#FFFFFF55`
@@ -771,7 +1493,7 @@ pub fn draw_text_field_styled(
     max_chars: u32,
     highlight: bool,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, 0u8)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, 0u32, highlight, 0u8)
 }
 
 /// Variant of `draw_text_field` supporting both the inventory-highlight border and
@@ -787,7 +1509,7 @@ pub fn draw_text_field_ex(
     borderless: bool,
 ) -> TextFieldEvent {
     let opts: u8 = if borderless { marrow.EDIT_FLAG_BORDERLESS } else { 0u8 }
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, opts)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, 0u32, highlight, opts)
 }
 
 /// Variant of `draw_text_field_ex` that also supports `select_all_on_focus`
@@ -805,23 +1527,28 @@ pub fn draw_text_field_opts(
 ) -> TextFieldEvent {
     let opts: u8 = (if borderless { marrow.EDIT_FLAG_BORDERLESS } else { 0u8 })
         | (if select_all_on_focus { marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS } else { 0u8 })
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, opts)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, 0u32, highlight, opts)
 }
 
-/// Selects the entire current text of text field `id` (qualified with `ctx.owner_mod`).
+/// Selects the entire current text of text field `id` (qualified with `ctx.owner_mod`),
+/// preserving any existing entry's limits and multi-line mode.
 pub fn text_field_select_all(mut ctx: UiContext, id: str) {
     let full_id: str = qualify_id(ctx.owner_mod, id)
     if full_id.len() == 0u64 {
         return
     }
-    let idx: u64 = tf_ensure_entry(mut ctx.text_fields, full_id, 1024u32)
+    let max_c: u32 = tf_existing_or_default_max_chars(ctx.text_fields, full_id)
+    let idx: u64 = tf_ensure_entry(mut ctx.text_fields, full_id, max_c)
     let n: u64 = ctx.text_fields.entries[idx].controller.buf.len()
     ctx.text_fields.entries[idx].controller.anchor = 0u64
     ctx.text_fields.entries[idx].controller.cursor = n
+    ctx.text_fields.entries[idx].preferred_x = -1.0f32
+    ctx.text_fields.entries[idx].wrap_eol = false
 }
 
 /// Variant of `draw_text_field` accepting the full `marrow.EDIT_FLAG_*` option bitmask
-/// (`BORDERLESS`, `SELECT_ALL_ON_FOCUS`, `READ_ONLY`, `NO_HISTORY`, `KEEP_FOCUS_ON_SUBMIT`).
+/// (`BORDERLESS`, `SELECT_ALL_ON_FOCUS`, `READ_ONLY`, `NO_HISTORY`, `KEEP_FOCUS_ON_SUBMIT`,
+/// `MULTILINE`).
 pub fn draw_text_field_flags(
     mut ctx: UiContext,
     id: str,
@@ -831,7 +1558,22 @@ pub fn draw_text_field_flags(
     highlight: bool,
     opts: u8,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, opts)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, 0u32, highlight, opts)
+}
+
+/// Variant of `draw_text_field_flags` that also enforces an explicit UTF-8 `max_bytes`
+/// cap (`0` uses `max_chars * 4`).
+pub fn draw_text_field_flags_ex(
+    mut ctx: UiContext,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+    max_bytes: u32,
+    highlight: bool,
+    opts: u8,
+) -> TextFieldEvent {
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, max_bytes, highlight, opts)
 }
 
 priv fn draw_text_field_impl(
@@ -840,6 +1582,7 @@ priv fn draw_text_field_impl(
     r: marrow.Rect,
     placeholder: str,
     max_chars: u32,
+    max_bytes_arg: u32,
     highlight_arg: bool,
     opts: u8,
 ) -> TextFieldEvent {
@@ -848,6 +1591,7 @@ priv fn draw_text_field_impl(
     let read_only: bool = (opts & marrow.EDIT_FLAG_READ_ONLY) != 0u8
     let no_history: bool = (opts & marrow.EDIT_FLAG_NO_HISTORY) != 0u8
     let keep_focus_on_submit: bool = (opts & marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT) != 0u8
+    let multiline: bool = (opts & marrow.EDIT_FLAG_MULTILINE) != 0u8
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let has_id: bool = full_id.len() > 0u64
@@ -874,7 +1618,8 @@ priv fn draw_text_field_impl(
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let pointer_clicked: bool = hovered && ctx.mouse_clicked
+    let clicked: bool = pointer_clicked || consume_click_raw(mut ctx, full_id)
     let right_clicked: bool = hovered && ctx.mouse_right_clicked
     let other_click: bool = !clicked && !right_clicked && has_other_click_raw(ctx, full_id)
     let outside_click: bool = ((ctx.mouse_clicked || ctx.mouse_right_clicked) && !hovered) || other_click
@@ -907,18 +1652,38 @@ priv fn draw_text_field_impl(
         }
     }
 
-    let idx: u64 = tf_ensure_entry(mut ctx.text_fields, full_id, max_chars)
+    let byte_cap: u32 = tf_resolve_max_bytes(max_chars, max_bytes_arg)
+    let idx: u64 = tf_ensure_entry_mode(mut ctx.text_fields, full_id, max_chars, byte_cap, !multiline)
+    let frame_spans: Vec<marrow.TextStyleSpan> = std.mem.replace<Vec<marrow.TextStyleSpan>>(
+        mut ctx.text_fields.entries[idx].spans,
+        Vec.new<marrow.TextStyleSpan>(),
+    )
+    let s: f32 = ui_scale(ctx)
+    let ml_geom: TfMultilineGeom = tf_multiline_geom(sr, s, borderless)
+    let ml_lines: Vec<TfVisualLine> = Vec.new<TfVisualLine>()
+    let ml_lines_valid: bool = false
+    let reveal_caret: bool = ctx.text_fields.entries[idx].pending_reveal
+    ctx.text_fields.entries[idx].pending_reveal = false
+
     if ctx.text_fields.entries[idx].pending_cursor is .Some(pc) {
         let aligned_pc: u64 = prim.utf8_clamp_boundary(ctx.text_fields.entries[idx].controller.buf.view_of(), pc)
         ctx.text_fields.entries[idx].controller.cursor = aligned_pc
         ctx.text_fields.entries[idx].controller.anchor = aligned_pc
         ctx.text_fields.entries[idx].pending_cursor = .None
+        ctx.text_fields.entries[idx].preferred_x = -1.0f32
+        ctx.text_fields.entries[idx].wrap_eol = false
+        reveal_caret = true
     }
     let gained_focus: bool = (has_id && ctx.focused_id == full_id) && !was_focused
     if gained_focus && select_all_on_focus {
         let blen: u64 = ctx.text_fields.entries[idx].controller.buf.len()
         ctx.text_fields.entries[idx].controller.anchor = 0u64
         ctx.text_fields.entries[idx].controller.cursor = blen
+        ctx.text_fields.entries[idx].preferred_x = -1.0f32
+        ctx.text_fields.entries[idx].wrap_eol = false
+        reveal_caret = true
+    } else if gained_focus && multiline && !read_only && !pointer_clicked {
+        reveal_caret = true
     }
     let changed: bool = false
     let submitted: bool = false
@@ -931,13 +1696,82 @@ priv fn draw_text_field_impl(
     let paste_requested: bool = false
     let clipboard_write: Option<str> = .None
 
+    if multiline && has_id {
+        if right_clicked {
+            ctx.text_fields.entries[idx].dragging = false
+            if ctx.active_id == full_id {
+                ctx.active_id = ""
+            }
+        } else if pointer_clicked && !(gained_focus && select_all_on_focus) && ml_geom.inner.w > 0.0f32 && ml_geom.inner.h > 0.0f32 {
+            let hit_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+            tf_wrap_lines(ctx, hit_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+            ml_lines_valid = true
+            let sy_cur: f32 = if ctx.text_fields.entries[idx].scroll_y_px > 0i32 {
+                ctx.text_fields.entries[idx].scroll_y_px.to_f32()
+            } else {
+                0.0f32
+            }
+            let (hit_off, hit_eol): (u64, bool) = tf_hit_test_multiline(
+                ctx, hit_txt, ml_lines.view_of(), ml_geom, sy_cur, ctx.mouse_x, ctx.mouse_y, s, frame_spans.view_of(),
+            )
+            ctx.text_fields.entries[idx].controller.cursor = hit_off
+            if !ctx.shift_down {
+                ctx.text_fields.entries[idx].controller.anchor = hit_off
+            }
+            ctx.text_fields.entries[idx].wrap_eol = hit_eol
+            ctx.text_fields.entries[idx].preferred_x = -1.0f32
+            reset_blink = true
+            reveal_caret = true
+            if ctx.mouse_down {
+                ctx.text_fields.entries[idx].dragging = true
+                ctx.active_id = full_id.clone()
+            } else {
+                ctx.text_fields.entries[idx].dragging = false
+            }
+        } else if ctx.text_fields.entries[idx].dragging {
+            if ctx.mouse_down && ctx.focused_id == full_id && !ctx.mouse_clicked && ml_geom.inner.w > 0.0f32 && ml_geom.inner.h > 0.0f32 {
+                ctx.capture_mouse = true
+                let hit_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                tf_wrap_lines(ctx, hit_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+                ml_lines_valid = true
+                let sy_cur: f32 = if ctx.text_fields.entries[idx].scroll_y_px > 0i32 {
+                    ctx.text_fields.entries[idx].scroll_y_px.to_f32()
+                } else {
+                    0.0f32
+                }
+                let (hit_off, hit_eol): (u64, bool) = tf_hit_test_multiline(
+                    ctx, hit_txt, ml_lines.view_of(), ml_geom, sy_cur, ctx.mouse_x, ctx.mouse_y, s, frame_spans.view_of(),
+                )
+                let prev_c: u64 = ctx.text_fields.entries[idx].controller.cursor
+                let prev_eol: bool = ctx.text_fields.entries[idx].wrap_eol
+                if hit_off != prev_c || hit_eol != prev_eol {
+                    ctx.text_fields.entries[idx].controller.cursor = hit_off
+                    ctx.text_fields.entries[idx].wrap_eol = hit_eol
+                    ctx.text_fields.entries[idx].preferred_x = -1.0f32
+                    reset_blink = true
+                    reveal_caret = true
+                }
+            } else if !ctx.mouse_down || ctx.focused_id != full_id || ctx.mouse_clicked {
+                ctx.text_fields.entries[idx].dragging = false
+                if ctx.active_id == full_id {
+                    ctx.active_id = ""
+                }
+            }
+        }
+    }
+
     if right_clicked && !read_only {
         let prev_rc: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
         if prev_rc.len() > 0u64 {
             input.TextEditController.set_text(mut ctx.text_fields.entries[idx].controller, "")
             ctx.text_fields.entries[idx].controller.scroll_x_px = 0i32
+            ctx.text_fields.entries[idx].scroll_y_px = 0i32
+            ctx.text_fields.entries[idx].preferred_x = -1.0f32
+            ctx.text_fields.entries[idx].wrap_eol = false
+            ml_lines_valid = false
             changed = true
             cleared = true
+            reveal_caret = true
         }
         ctx.text_fields.entries[idx].history_index = -1i64
         ctx.text_fields.entries[idx].history_draft = ""
@@ -964,23 +1798,60 @@ priv fn draw_text_field_impl(
         }
         ctx.text_fields.entries[idx].history_index = -1i64
         ctx.text_fields.entries[idx].history_draft = ""
+        ctx.text_fields.entries[idx].preferred_x = -1.0f32
+        ctx.text_fields.entries[idx].wrap_eol = false
+        ml_lines_valid = false
         reset_blink = true
-    } else if !read_only && has_id && ctx.focused_id == full_id && !skip_tab_input {
+        reveal_caret = true
+    } else if (!read_only || multiline) && has_id && ctx.focused_id == full_id && !skip_tab_input {
         let mods: u8 = tf_current_mods(ctx)
         let clip_in: str = ctx.text_fields.clipboard.clone()
         let blurred: bool = false
 
+        let raw_kn_pre: u64 = ctx.key_count.to_u64()
+        let kn_pre: u64 = if raw_kn_pre > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn_pre }
+        let enter_keys_pending: u64 = 0u64
+        if multiline {
+            let ek: u64 = 0u64
+            while ek < kn_pre {
+                let pkc: u32 = ctx.key_queue[ek]
+                if pkc == input.KEY_ENTER || pkc == input.KEY_KP_ENTER {
+                    enter_keys_pending += 1u64
+                }
+                ek += 1u64
+            }
+        }
+
         let raw_cn: u64 = ctx.char_count.to_u64()
         let cn: u64 = if raw_cn > MAX_CHAR_QUEUE { MAX_CHAR_QUEUE } else { raw_cn }
         let ci: u64 = 0u64
+        let prev_char_cr: bool = false
         while ci < cn {
             let cp: u32 = ctx.char_queue[ci]
             ctx.char_queue[ci] = 0u32
+            let was_cr: bool = prev_char_cr
+            prev_char_cr = cp == 0x0Du32
             if !blurred {
-                if cp == 0x08u32 {
+                if cp == 0x1Bu32 {
+                    if input.TextEditController.has_selection(ctx.text_fields.entries[idx].controller) {
+                        input.TextEditController.clear_selection(mut ctx.text_fields.entries[idx].controller)
+                        reset_blink = true
+                    } else {
+                        cancelled = true
+                        blurred = true
+                    }
+                } else if read_only {
+                    // Multi-line read-only fields discard typed characters without mutating or submitting.
+                } else if cp == 0x08u32 {
                     reset_blink = true
+                    reveal_caret = true
+                    ctx.text_fields.entries[idx].preferred_x = -1.0f32
+                    ctx.text_fields.entries[idx].wrap_eol = false
                     match input.TextEditController.on_key(mut ctx.text_fields.entries[idx].controller, input.KEY_BACKSPACE, mods) {
-                        .Changed => { changed = true },
+                        .Changed => {
+                            changed = true
+                            ml_lines_valid = false
+                        },
                         .None => {},
                         .Submit => {},
                         .Cancel => {},
@@ -989,23 +1860,43 @@ priv fn draw_text_field_impl(
                         .RequestPaste => {},
                     }
                 } else if cp == 0x0Au32 || cp == 0x0Du32 {
-                    if !no_history {
-                        let sub_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
-                        tf_entry_push_history(mut ctx.text_fields.entries[idx], sub_txt)
-                    }
-                    submitted = true
-                    if !keep_focus_on_submit { blurred = true }
-                } else if cp == 0x1Bu32 {
-                    if input.TextEditController.has_selection(ctx.text_fields.entries[idx].controller) {
-                        input.TextEditController.clear_selection(mut ctx.text_fields.entries[idx].controller)
-                        reset_blink = true
+                    if multiline {
+                        if cp == 0x0Au32 && was_cr {
+                            // Coalesce CRLF pairs in char_queue into a single newline.
+                        } else if enter_keys_pending > 0u64 {
+                            // Avoid duplicating a newline when a host queues both EV_KEY(Enter) and EV_CHAR.
+                            enter_keys_pending -= 1u64
+                        } else if (mods & (input.MOD_ALT | input.MOD_SUPER)) == 0u8
+                            && (mods & input.MOD_CTRL) != 0u8
+                            && (mods & input.MOD_SHIFT) == 0u8
+                        {
+                            submitted = true
+                            if !keep_focus_on_submit { blurred = true }
+                        } else if (mods & (input.MOD_CTRL | input.MOD_ALT | input.MOD_SUPER)) == 0u8 {
+                            if input.TextEditController.on_char(mut ctx.text_fields.entries[idx].controller, 0x0Au32) {
+                                changed = true
+                                ml_lines_valid = false
+                                reset_blink = true
+                                reveal_caret = true
+                                ctx.text_fields.entries[idx].preferred_x = -1.0f32
+                                ctx.text_fields.entries[idx].wrap_eol = false
+                            }
+                        }
                     } else {
-                        cancelled = true
-                        blurred = true
+                        if !no_history {
+                            let sub_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                            tf_entry_push_history(mut ctx.text_fields.entries[idx], sub_txt)
+                        }
+                        submitted = true
+                        if !keep_focus_on_submit { blurred = true }
                     }
                 } else if input.TextEditController.on_char(mut ctx.text_fields.entries[idx].controller, cp) {
                     changed = true
+                    ml_lines_valid = false
                     reset_blink = true
+                    reveal_caret = true
+                    ctx.text_fields.entries[idx].preferred_x = -1.0f32
+                    ctx.text_fields.entries[idx].wrap_eol = false
                 }
             }
             ci += 1u64
@@ -1031,7 +1922,58 @@ priv fn draw_text_field_impl(
                 tabbed_out = true
                 reset_blink = true
                 tab_move_dir = if (mods & input.MOD_SHIFT) != 0u8 { -1i8 } else { 1i8 }
-            } else if !blurred && !no_history && no_nav_mods && (kc == input.KEY_UP || kc == input.KEY_DOWN) {
+            } else if !blurred && multiline && no_nav_mods && (kc == input.KEY_UP || kc == input.KEY_DOWN) {
+                handled = true
+                reset_blink = true
+                reveal_caret = true
+                let nav_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                if !ml_lines_valid {
+                    tf_wrap_lines(ctx, nav_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+                    ml_lines_valid = true
+                }
+                let shift: bool = (mods & input.MOD_SHIFT) != 0u8
+                let (nc, na, neol, npx): (u64, u64, bool, f32) = tf_move_visual_vertical(
+                    ctx,
+                    nav_txt,
+                    ml_lines.view_of(),
+                    s,
+                    frame_spans.view_of(),
+                    kc == input.KEY_UP,
+                    shift,
+                    ctx.text_fields.entries[idx].controller.cursor,
+                    ctx.text_fields.entries[idx].controller.anchor,
+                    ctx.text_fields.entries[idx].wrap_eol,
+                    ctx.text_fields.entries[idx].preferred_x,
+                )
+                ctx.text_fields.entries[idx].controller.cursor = nc
+                ctx.text_fields.entries[idx].controller.anchor = na
+                ctx.text_fields.entries[idx].wrap_eol = neol
+                ctx.text_fields.entries[idx].preferred_x = npx
+            } else if !blurred && multiline && no_nav_mods && (kc == input.KEY_HOME || kc == input.KEY_END) {
+                handled = true
+                reset_blink = true
+                reveal_caret = true
+                let nav_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                if !ml_lines_valid {
+                    tf_wrap_lines(ctx, nav_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+                    ml_lines_valid = true
+                }
+                let shift: bool = (mods & input.MOD_SHIFT) != 0u8
+                let nav_raw: [u8] = nav_txt
+                let (nc, na, neol): (u64, u64, bool) = tf_move_visual_home_end(
+                    nav_raw,
+                    ml_lines.view_of(),
+                    kc == input.KEY_END,
+                    shift,
+                    ctx.text_fields.entries[idx].controller.cursor,
+                    ctx.text_fields.entries[idx].controller.anchor,
+                    ctx.text_fields.entries[idx].wrap_eol,
+                )
+                ctx.text_fields.entries[idx].controller.cursor = nc
+                ctx.text_fields.entries[idx].controller.anchor = na
+                ctx.text_fields.entries[idx].wrap_eol = neol
+                ctx.text_fields.entries[idx].preferred_x = -1.0f32
+            } else if !blurred && !multiline && !no_history && no_nav_mods && (kc == input.KEY_UP || kc == input.KEY_DOWN) {
                 handled = true
                 reset_blink = true
                 let hlen: u64 = ctx.text_fields.entries[idx].history.len()
@@ -1077,21 +2019,30 @@ priv fn draw_text_field_impl(
                         history_browsed = true
                     }
                 }
+            } else if !blurred && read_only && tf_is_edit_key(kc, mods) && !tf_is_readonly_nav_key(kc, mods) {
+                handled = true
             } else if !blurred && tf_is_edit_key(kc, mods) {
                 handled = true
                 reset_blink = true
+                let is_copy: bool = (mods & input.MOD_CTRL) != 0u8 && kc == input.KEY_C
                 let act: input.TextEditAction = input.TextEditController.on_key(
                     mut ctx.text_fields.entries[idx].controller,
                     kc,
                     mods,
                 )
+                if !is_copy && kc != input.KEY_ESCAPE {
+                    ctx.text_fields.entries[idx].preferred_x = -1.0f32
+                    ctx.text_fields.entries[idx].wrap_eol = false
+                    reveal_caret = true
+                }
                 match act {
                     .None => {},
                     .Changed => {
                         changed = true
+                        ml_lines_valid = false
                     },
                     .Submit => {
-                        if !no_history {
+                        if !no_history && !multiline {
                             let sub_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
                             tf_entry_push_history(mut ctx.text_fields.entries[idx], sub_txt)
                         }
@@ -1107,20 +2058,22 @@ priv fn draw_text_field_impl(
                             blurred = true
                         }
                     },
-                    .Copy(s) => {
-                        clip_in = s.clone()
-                        clipboard_write = .Some(s)
+                    .Copy(copied) => {
+                        clip_in = copied.clone()
+                        clipboard_write = .Some(copied)
                     },
-                    .Cut(s) => {
+                    .Cut(cut) => {
                         changed = true
-                        clip_in = s.clone()
-                        clipboard_write = .Some(s)
+                        ml_lines_valid = false
+                        clip_in = cut.clone()
+                        clipboard_write = .Some(cut)
                     },
                     .RequestPaste => {
                         paste_requested = true
                         if clip_in.len() > 0u64 {
                             if input.TextEditController.paste(mut ctx.text_fields.entries[idx].controller, clip_in) {
                                 changed = true
+                                ml_lines_valid = false
                             }
                         }
                     },
@@ -1164,6 +2117,11 @@ priv fn draw_text_field_impl(
     let focused: bool = has_id && ctx.focused_id == full_id && !tabbed_out
     if focused {
         ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+    } else if ctx.text_fields.entries[idx].dragging {
+        ctx.text_fields.entries[idx].dragging = false
+        if ctx.active_id == full_id {
+            ctx.active_id = ""
+        }
     }
     let caret_on: bool = false
     if focused {
@@ -1205,7 +2163,6 @@ priv fn draw_text_field_impl(
 
     let tok: theme.ThemeTokens = ctx.active_tokens
     let dark: bool = theme_is_dark(tok)
-    let s: f32 = ui_scale(ctx)
     let bw: u8 = clamp_border_u8(s)
 
     if !borderless && sr.w > 0.0f32 && sr.h > 0.0f32 {
@@ -1223,17 +2180,40 @@ priv fn draw_text_field_impl(
     }
 
     let text_col: u32 = if dark { tok.text_primary } else { TEXT_FIELD_DEFAULT_INK }
-    let inner: marrow.Rect = if borderless {
-        sr
-    } else {
-        marrow.Rect {
-            x: sr.x + s * 2.0f32
-            y: sr.y + s
-            w: max_f32(sr.w - s * 4.0f32, 0.0f32)
-            h: max_f32(sr.h - s * 2.0f32, 0.0f32)
+    let inner: marrow.Rect = ml_geom.inner
+    if inner.w > 0.0f32 && inner.h > 0.0f32 && multiline {
+        if !ml_lines_valid {
+            tf_wrap_lines(ctx, cur_text, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
         }
-    }
-    if inner.w > 0.0f32 && inner.h > 0.0f32 {
+        let sel_col: u32 = (tok.border_focus & 0xFFFF_FF00u32) | 0x66u32
+        let cur_sy: i32 = ctx.text_fields.entries[idx].scroll_y_px
+        let cur_eol: bool = ctx.text_fields.entries[idx].wrap_eol
+        let next_sy: i32 = tf_render_multiline(
+            mut ctx,
+            sr,
+            ml_geom,
+            s,
+            borderless,
+            focused,
+            hovered,
+            read_only,
+            caret_on,
+            reveal_caret,
+            cur_text,
+            placeholder,
+            ml_lines.view_of(),
+            cursor,
+            cur_eol,
+            sel_lo,
+            sel_hi,
+            cur_sy,
+            text_col,
+            sel_col,
+            frame_spans.view_of(),
+        )
+        ctx.text_fields.entries[idx].scroll_y_px = next_sy
+        ctx.text_fields.entries[idx].controller.scroll_x_px = 0i32
+    } else if inner.w > 0.0f32 && inner.h > 0.0f32 {
         let _: u8 = push_clip(mut ctx, inner)
         let pad_x: f32 = if borderless { 0.0f32 } else { s * 2.0f32 }
         let tx_base: f32 = inner.x + pad_x
@@ -1242,7 +2222,6 @@ priv fn draw_text_field_impl(
         // matching vanilla EditBox `y + (height - 8) / 2` with no 1 px downward bias on even heights.
         let raw_ty: f32 = sr.y + (sr.h - FONT_LINE_H * s) * 0.5f32
         let ty: f32 = if std.f32.is_finite(raw_ty) { std.f32.floor(raw_ty) } else { 0.0f32 }
-        let frame_spans: Vec<marrow.TextStyleSpan> = std.mem.replace<Vec<marrow.TextStyleSpan>>(mut ctx.text_fields.entries[idx].spans, Vec.new<marrow.TextStyleSpan>())
         let caret_w: f32 = tf_measure_prefix_styled_px(ctx, cur_text, cursor, s, frame_spans.view_of())
         let scroll_f: f32 = if scroll_x_px > 0i32 { scroll_x_px.to_f32() } else { 0.0f32 }
         let caret_budget: f32 = max_f32(avail_w - s, 0.0f32)

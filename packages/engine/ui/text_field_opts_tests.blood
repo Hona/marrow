@@ -62,3 +62,509 @@ test "text_field_opts_flags_cursor_and_spans" {
     assert !ev5.submitted
     assert ctx.inst_count > 2u32
 }
+
+priv fn tfo_count_quads_rgba(ctx: UiContext, rgba: u32, only_non_glyph: bool) -> u64 {
+    let want: u32 = pack_rgba_le(rgba)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        let fl: u8 = raw[base + 31u64]
+        let is_glyph: bool = (fl & FLAG_GLYPH) != 0u8
+        let is_border: bool = (fl & FLAG_BORDER) != 0u8
+        if (!only_non_glyph || (!is_glyph && !is_border)) && wire.get_u32_le(raw, base + 24u64) == want {
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    hits
+}
+
+priv fn tfo_assert_sharp_integer_quads(ctx: UiContext) {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        let x: f32 = wire.get_f32_le(raw, base)
+        let y: f32 = wire.get_f32_le(raw, base + 4u64)
+        let w: f32 = wire.get_f32_le(raw, base + 8u64)
+        let h: f32 = wire.get_f32_le(raw, base + 12u64)
+        assert raw[base + 28u64] == 0u8
+        assert x == std.f32.floor(x)
+        assert y == std.f32.floor(y)
+        assert w == std.f32.floor(w)
+        assert h == std.f32.floor(h)
+        i += 1u64
+    }
+}
+
+priv fn tfo_distinct_glyph_ys_with_rgba(ctx: UiContext, rgba: u32) -> Vec<f32> {
+    let want: u32 = pack_rgba_le(rgba)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let ys: Vec<f32> = Vec.new<f32>()
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        if (raw[base + 31u64] & FLAG_GLYPH) != 0u8 && wire.get_u32_le(raw, base + 24u64) == want {
+            let y: f32 = wire.get_f32_le(raw, base + 4u64)
+            let seen: bool = false
+            let j: u64 = 0u64
+            while j < ys.len() {
+                if ys[j] == y {
+                    seen = true
+                    break
+                }
+                j += 1u64
+            }
+            if !seen {
+                ys.push(y)
+            }
+        }
+        i += 1u64
+    }
+    ys
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tfo_multiline_measure_zero_alloc(ctx: UiContext, s: str, lines: [TfVisualLine]) -> u64 {
+    let empty: [marrow.TextStyleSpan; 0] = []
+    let w: f32 = tf_measure_range_styled_px(ctx, s, 0u64, 5u64, 1.0f32, empty)
+    let off: u64 = tf_offset_for_x(ctx, s, 0u64, 5u64, w * 0.5f32, 1.0f32, empty)
+    let li: u64 = tf_line_for_offset(lines, off, false)
+    let raw: [u8] = s
+    let (hc, _ha, _he): (u64, u64, bool) = tf_move_visual_home_end(raw, lines, true, false, off, off, false)
+    off + li + hc
+}
+
+test "text_field_multiline_enter_ctrl_enter_paste_and_single_line_regression" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 160.0f32, h: 60.0f32 }
+    let ml: u8 = marrow.EDIT_FLAG_MULTILINE
+
+    // Focus empty multiline field and type "hi", Enter, "yo".
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    push_char_input(mut ctx, 0x68u32)
+    push_char_input(mut ctx, 0x69u32)
+    let e0: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert e0.focused && e0.text == "hi" && !e0.submitted
+    assert !ctx.text_fields.entries[0u64].controller.single_line
+
+    // Enter inserts '\n' and does not submit or blur; paired EV_CHAR(0x0D) is not duplicated.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x0Du32)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let e1: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert e1.text == "hi\n" && e1.changed && !e1.submitted && e1.focused
+
+    // Keypad Enter also inserts '\n'.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_KP_ENTER)
+    let e2: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert e2.text == "hi\n\n" && !e2.submitted && e2.focused
+
+    // char_queue CRLF coalesces into one '\n', and lone CR becomes '\n'.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x61u32)
+    push_char_input(mut ctx, 0x0Du32)
+    push_char_input(mut ctx, 0x0Au32)
+    push_char_input(mut ctx, 0x62u32)
+    push_char_input(mut ctx, 0x0Du32)
+    push_char_input(mut ctx, 0x63u32)
+    let e3: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert e3.text == "hi\n\na\nb\nc" && !e3.submitted
+
+    // Paste normalizes CRLF and CR to LF and preserves LF.
+    text_field_set_clipboard(mut ctx, "\r\nline1\rline2\nline3")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_V)
+    let e4: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert e4.text == "hi\n\na\nb\nc\nline1\nline2\nline3"
+    assert e4.paste_requested && e4.changed && !e4.submitted
+
+    // Ctrl+A then Ctrl+C preserves line breaks in copied text.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_A)
+    push_key_input(mut ctx, input.KEY_C)
+    let _ec: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert text_field_take_clipboard_write(mut ctx) == .Some("hi\n\na\nb\nc\nline1\nline2\nline3")
+
+    // Ctrl+Enter submits and keeps focus when KEEP_FOCUS_ON_SUBMIT is set.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let e5: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml | marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT)
+    assert e5.submitted && e5.focused && !e5.changed
+    assert ctx.text_fields.entries[0u64].history.len() == 0u64
+
+    // Ctrl+Enter submits and blurs by default.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let e6: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, ml)
+    assert e6.submitted && !e6.focused && !e6.changed
+
+    // Switching the same pooled field back to single-line flattens newlines and clears scroll_y.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let e7: TextFieldEvent = draw_text_field_flags(mut ctx, "note", r, "", 256u32, false, 0u8)
+    assert e7.text == "hi  a b c line1 line2 line3"
+    assert text_field_scroll_y(ctx, "note") == 0i32
+
+    // Single-line regression: paste turns CRLF/CR/LF into spaces, Ctrl+Enter does nothing, Enter submits.
+    text_field_set_clipboard(mut ctx, "one\r\ntwo\rthree\nfour")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_V)
+    let s1: TextFieldEvent = draw_text_field_flags(mut ctx, "single", r, "", 256u32, false, 0u8)
+    assert s1.text == "one two three four" && s1.focused && !s1.submitted
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let s2: TextFieldEvent = draw_text_field_flags(mut ctx, "single", r, "", 256u32, false, 0u8)
+    assert !s2.submitted && !s2.changed && s2.focused
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let s3: TextFieldEvent = draw_text_field_flags(mut ctx, "single", r, "", 256u32, false, 0u8)
+    assert s3.submitted && !s3.focused
+}
+
+test "text_field_multiline_wrapping_up_down_home_end_and_utf8" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    let empty_spans: [marrow.TextStyleSpan; 0] = []
+    let lines: Vec<TfVisualLine> = Vec.new<TfVisualLine>()
+
+    // Word wrap keeps every non-newline byte in a row and starts the next word cleanly.
+    let w_hello: f32 = measure_text_ctx(ctx, "hello", 1.0f32)
+    let w_hello_wo: f32 = measure_text_ctx(ctx, "hello wo", 1.0f32)
+    tf_wrap_lines(ctx, "hello world", w_hello_wo, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 2u64
+    assert lines[0u64].start == 0u64 && lines[0u64].end == 6u64 && !lines[0u64].hard_break
+    assert lines[1u64].start == 6u64 && lines[1u64].end == 11u64 && lines[1u64].hard_break
+
+    // Overflowing trailing space before EOF or '\n' does not create a spurious blank row.
+    tf_wrap_lines(ctx, "hello ", w_hello, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 1u64
+    tf_wrap_lines(ctx, "hello \n", w_hello, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 2u64
+    assert lines[1u64].start == 7u64 && lines[1u64].end == 7u64
+
+    // Empty string and trailing newline.
+    tf_wrap_lines(ctx, "", 40.0f32, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 1u64
+    tf_wrap_lines(ctx, "\n", 40.0f32, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 2u64
+
+    // Multi-byte UTF-8 wrapping at tiny width never splits a codepoint and always progresses.
+    let utf8_s: str = "a\u{00E9}\u{4E2D}\u{1F525}b"
+    tf_wrap_lines(ctx, utf8_s, 1.0f32, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 5u64
+    let u_idx: u64 = 0u64
+    while u_idx < lines.len() {
+        assert text_field_is_utf8_boundary(utf8_s, lines[u_idx].start)
+        assert text_field_is_utf8_boundary(utf8_s, lines[u_idx].end)
+        u_idx += 1u64
+    }
+
+    // Zero-alloc measurement/hit-test/home-end helper check.
+    let _za: u64 = tfo_multiline_measure_zero_alloc(ctx, "hello world", lines.view_of())
+
+    // Soft-wrapped 3-line navigation: "0123" / "4567" / "8901" (tabular digits, exact 4-char width).
+    let w4: f32 = measure_text_ctx(ctx, "0123", 1.0f32)
+    let r_wrap: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: w4 + 8.0f32, h: 60.0f32 }
+    let ml: u8 = marrow.EDIT_FLAG_MULTILINE | marrow.EDIT_FLAG_NO_HISTORY
+    text_field_configure(mut ctx, "wrap", 64u32, 0u32, true)
+    text_field_set_text(mut ctx, "wrap", "012345678901")
+    text_field_push_history(mut ctx, "wrap", "should_not_load")
+    ctx.focused_id = "wrap"
+
+    // Start at EOF (12, end of row 2). Up -> 8 (end of row 1), Up -> 4 (end of row 0), Up -> 0.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_UP)
+    let u1: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert u1.cursor == 8u64 && u1.text == "012345678901" && ctx.key_count == 0u8
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_UP)
+    let u2: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert u2.cursor == 4u64
+
+    // Home from soft-wrapped end of row 0 returns to 0 (not stuck at 4).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_HOME)
+    let h0: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert h0.cursor == 0u64
+
+    // Shift+End selects row 0 [0, 4), then Shift+Down extends to end of row 1 [0, 8).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_END)
+    let se: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert se.selection == (0u64, 4u64) && se.cursor == 4u64
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let sd: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert sd.selection == (0u64, 8u64) && sd.cursor == 8u64
+
+    // Ctrl+End and Ctrl+Home jump to full buffer boundaries.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_END)
+    let ce: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert ce.cursor == 12u64 && ce.selection == (12u64, 12u64)
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_HOME)
+    let ch: TextFieldEvent = draw_text_field_flags(mut ctx, "wrap", r_wrap, "", 64u32, false, ml)
+    assert ch.cursor == 0u64
+
+    // Sticky preferred_x across a short middle line.
+    let r_wide: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 200.0f32, h: 60.0f32 }
+    text_field_configure(mut ctx, "sticky", 64u32, 0u32, true)
+    text_field_set_text(mut ctx, "sticky", "012345\n9\n012345")
+    text_field_set_cursor(mut ctx, "sticky", 4u64)
+    ctx.focused_id = "sticky"
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let st1: TextFieldEvent = draw_text_field_flags(mut ctx, "sticky", r_wide, "", 64u32, false, marrow.EDIT_FLAG_MULTILINE)
+    assert st1.cursor == 8u64 // end of "9"
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let st2: TextFieldEvent = draw_text_field_flags(mut ctx, "sticky", r_wide, "", 64u32, false, marrow.EDIT_FLAG_MULTILINE)
+    assert st2.cursor == 13u64 // col 4 of line 2 ("012345" starts at 9)
+}
+
+test "text_field_multiline_scroll_wheel_click_drag_and_render" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    // h = 33 -> inner.h = 31 -> pad_y = 2 -> avail_h = 27 (exactly 3 lines of 9 px).
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 120.0f32, h: 33.0f32 }
+    let ml: u8 = marrow.EDIT_FLAG_MULTILINE
+    let eight: str = "L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7"
+    text_field_configure(mut ctx, "sc", 256u32, 0u32, true)
+    text_field_set_text(mut ctx, "sc", eight)
+
+    // Unfocused starts at top (scroll_y == 0), renders 0px-radius integer-snapped quads,
+    // clips glyphs to inner, culls off-screen rows, and shows the scrollbar thumb.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _e0: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert text_field_scroll_y(ctx, "sc") == 0i32
+    assemble_layers(mut ctx)
+    tfo_assert_sharp_integer_quads(ctx)
+    let tok: theme.ThemeTokens = ctx.active_tokens
+    let ink: u32 = if theme_is_dark(tok) { tok.text_primary } else { TEXT_FIELD_DEFAULT_INK }
+    let ys: Vec<f32> = tfo_distinct_glyph_ys_with_rgba(ctx, ink)
+    assert ys.len() >= 3u64 && ys.len() <= 4u64
+    assert ys[0u64] == 13.0f32 && ys[1u64] == 22.0f32 && ys[2u64] == 31.0f32
+    assert tfo_count_quads_rgba(ctx, TEXT_FIELD_SCROLLBAR_SHADOW, true) == 1u64
+    assert tfo_count_quads_rgba(ctx, TEXT_FIELD_SCROLLBAR_FACE, true) == 1u64
+    // Every glyph carries a clip rect equal to inner (12, 11, 116, 31).
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let gi: u64 = 0u64
+    while gi < ctx.inst_count.to_u64() {
+        let base: u64 = gi * UI_INSTANCE_BYTES
+        if (raw[base + 31u64] & FLAG_GLYPH) != 0u8 {
+            let ci: u64 = raw[base + 30u64].to_u64()
+            assert ci > 0u64
+            let cr: marrow.Rect = ctx.clips[ci]
+            assert cr.x == 12.0f32 && cr.y == 11.0f32 && cr.w == 116.0f32 && cr.h == 31.0f32
+        }
+        gi += 1u64
+    }
+
+    // Setting cursor to EOF scrolls down to show line 7 (8*9 - 27 = 45 px).
+    text_field_set_cursor(mut ctx, "sc", eight.len())
+    ctx.focused_id = "sc"
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _e1: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert text_field_scroll_y(ctx, "sc") == 45i32
+    assemble_layers(mut ctx)
+    // Underscore caret is visible at EOF.
+    assert tfo_count_quads_rgba(ctx, ink, true) == 1u64
+
+    // Mouse wheel up (+5 notches) scrolls to top and consumes ctx.scroll_y; caret is off-screen.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 30.0f32, 20.0f32, false, false, 5.0f32)
+    let _ew1: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert text_field_scroll_y(ctx, "sc") == 0i32
+    assert ctx.scroll_y == 0.0f32
+    assemble_layers(mut ctx)
+    assert tfo_count_quads_rgba(ctx, ink, true) == 0u64
+
+    // Idle frame preserves wheel scroll (does not snap back to EOF caret).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 30.0f32, 20.0f32, false, false, 0.0f32)
+    let _ew2: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert text_field_scroll_y(ctx, "sc") == 0i32
+
+    // Wheel up when already at top leaves ctx.scroll_y unconsumed.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 30.0f32, 20.0f32, false, false, 1.0f32)
+    let _ew3: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert ctx.scroll_y == 1.0f32
+
+    // Wheel down (-2 notches) scrolls to 18 px (line 2 at top).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 30.0f32, 20.0f32, false, false, -2.0f32)
+    let _ew4: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert text_field_scroll_y(ctx, "sc") == 18i32
+    assert ctx.scroll_y == 0.0f32
+
+    // Click at row 1 of the scrolled viewport (ty_base=13, +9 = 22 -> line 3 "L3", starts at byte 9).
+    let w_l: f32 = measure_text_ctx(ctx, "L", 1.0f32)
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32 + w_l, 24.0f32, true, true, 0.0f32)
+    let eclk: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert eclk.cursor == 10u64 && eclk.selection == (10u64, 10u64)
+
+    // Drag down below the bottom of the field to line 5 (y = 13 + 3*9 + 2 = 42, rel_y = 29 + 18 = 47 -> row 5).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 42.0f32, true, false, 0.0f32)
+    let edrg: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert edrg.selection == (10u64, 15u64) && edrg.cursor == 15u64
+    assert text_field_scroll_y(ctx, "sc") == 27i32 // auto-scrolled to reveal row 5
+
+    // Release mouse and move away: selection stays intact.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 14.0f32, false, false, 0.0f32)
+    let erel: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert erel.selection == (10u64, 15u64)
+
+    // Ctrl+Home scrolls back to 0.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_HOME)
+    let _eh: TextFieldEvent = draw_text_field_flags(mut ctx, "sc", r, "", 256u32, false, ml)
+    assert text_field_scroll_y(ctx, "sc") == 0i32
+
+    // Multi-line selection across an empty middle line emits 3 selection quads.
+    let ctx2: UiContext = UiContext.new()
+    ctx2.use_unicode_atlas = false
+    text_field_configure(mut ctx2, "sel", 64u32, 0u32, true)
+    text_field_set_text(mut ctx2, "sel", "ab\n\ncd")
+    begin_frame(mut ctx2, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    let esel: TextFieldEvent = draw_text_field_flags(mut ctx2, "sel", r, "", 64u32, false, ml | marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS)
+    assert esel.selection == (0u64, 6u64)
+    assemble_layers(mut ctx2)
+    let sel_col: u32 = (ctx2.active_tokens.border_focus & 0xFFFF_FF00u32) | 0x66u32
+    assert tfo_count_quads_rgba(ctx2, sel_col, true) == 3u64
+    // Non-overflowing wheel leaves ctx.scroll_y untouched.
+    begin_frame(mut ctx2, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, -1.0f32)
+    let _ = draw_text_field_flags(mut ctx2, "sel", r, "", 64u32, false, ml)
+    assert ctx2.scroll_y == -1.0f32
+
+    // Wrapped placeholder renders across multiple rows when unfocused and hides when focused.
+    let ctx3: UiContext = UiContext.new()
+    ctx3.use_unicode_atlas = false
+    begin_frame(mut ctx3, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let r2: marrow.Rect = marrow.Rect { x: 20.0f32, y: 20.0f32, w: 200.0f32, h: 80.0f32 }
+    let _ = draw_text_field_flags(mut ctx3, "ph", r2, "Line one\r\nLine two", 64u32, false, ml)
+    assemble_layers(mut ctx3)
+    tfo_assert_sharp_integer_quads(ctx3)
+    let ph_ys: Vec<f32> = tfo_distinct_glyph_ys_with_rgba(ctx3, TEXT_FIELD_PLACEHOLDER_INK)
+    assert ph_ys.len() == 2u64
+    assert ph_ys[1u64] - ph_ys[0u64] == 18.0f32 // 9 * scale(2)
+
+    begin_frame(mut ctx3, 640i32, 360i32, 2.0f32, 30.0f32, 30.0f32, true, true, 0.0f32)
+    let _ = draw_text_field_flags(mut ctx3, "ph", r2, "Line one\r\nLine two", 64u32, false, ml)
+    assemble_layers(mut ctx3)
+    assert tfo_distinct_glyph_ys_with_rgba(ctx3, TEXT_FIELD_PLACEHOLDER_INK).len() == 0u64
+
+    // Borderless overflowing multiline omits background, border, and scrollbar; spans work across lines.
+    let ctx4: UiContext = UiContext.new()
+    ctx4.use_unicode_atlas = false
+    text_field_configure(mut ctx4, "nb", 256u32, 0u32, true)
+    text_field_set_text(mut ctx4, "nb", eight)
+    text_field_set_spans(mut ctx4, "nb", [
+        marrow.TextStyleSpan { start: 0u32, end: 5u32, rgba: 0x55FF_55FFu32, flags: marrow.TEXT_SPAN_FLAG_BOLD | marrow.TEXT_SPAN_FLAG_UNDERLINE },
+    ])
+    begin_frame(mut ctx4, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = draw_text_field_flags(mut ctx4, "nb", r, "", 256u32, false, ml | marrow.EDIT_FLAG_BORDERLESS)
+    assemble_layers(mut ctx4)
+    assert tfo_count_quads_rgba(ctx4, TEXT_FIELD_BG, true) == 0u64
+    assert tfo_count_quads_rgba(ctx4, TEXT_FIELD_SCROLLBAR_SHADOW, true) == 0u64
+    assert tfo_distinct_glyph_ys_with_rgba(ctx4, 0x55FF_55FFu32).len() == 2u64
+}
+
+test "text_field_multiline_limits_and_read_only" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 120.0f32, h: 33.0f32 }
+    let ml: u8 = marrow.EDIT_FLAG_MULTILINE
+
+    // Explicit max_bytes = 5 with "a\u{2603}" (4 bytes): Enter at 0 fits once, second is rejected
+    // without chopping the trailing 3-byte codepoint.
+    text_field_configure(mut ctx, "cap", 5u32, 5u32, true)
+    text_field_set_text(mut ctx, "cap", "a\u{2603}")
+    text_field_set_cursor(mut ctx, "cap", 0u64)
+    // Helper calls preserve multiline mode and byte limit.
+    text_field_set_highlight(mut ctx, "cap", false)
+    assert !ctx.text_fields.entries[0u64].controller.single_line
+    assert ctx.text_fields.entries[0u64].controller.max_bytes == 5u32
+    ctx.focused_id = "cap"
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let c1: TextFieldEvent = draw_text_field_flags_ex(mut ctx, "cap", r, "", 5u32, 5u32, false, ml)
+    assert c1.text == "\na\u{2603}" && c1.changed
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let c2: TextFieldEvent = draw_text_field_flags_ex(mut ctx, "cap", r, "", 5u32, 5u32, false, ml)
+    assert c2.text == "\na\u{2603}" && !c2.changed
+
+    // Read-only multiline: blocks edits and Ctrl+Enter submit, allows nav/selection/copy/wheel/Escape.
+    let ro_opts: u8 = ml | marrow.EDIT_FLAG_READ_ONLY
+    let ro_txt: str = "r0\nr1\nr2\nr3\nr4"
+    text_field_configure(mut ctx, "ro", 64u32, 64u32, true)
+    text_field_set_text(mut ctx, "ro", ro_txt)
+    text_field_set_clipboard(mut ctx, "injected")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, true, true, 0.0f32)
+    push_char_input(mut ctx, 0x78u32)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    push_key_input(mut ctx, input.KEY_BACKSPACE)
+    let r1: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
+    assert r1.focused && r1.text == ro_txt && !r1.changed && !r1.submitted && r1.cursor == 0u64
+    assemble_layers(mut ctx)
+    let tok: theme.ThemeTokens = ctx.active_tokens
+    let ink: u32 = if theme_is_dark(tok) { tok.text_primary } else { TEXT_FIELD_DEFAULT_INK }
+    assert tfo_count_quads_rgba(ctx, ink, true) == 0u64 // no caret in read-only
+
+    // Right-click clear, Ctrl+V, Ctrl+X, and Ctrl+Enter are all rejected.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, false, false, 0.0f32)
+    set_right_click(mut ctx, true)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_V)
+    push_key_input(mut ctx, input.KEY_X)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let r2: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
+    assert r2.text == ro_txt && !r2.changed && !r2.cleared && !r2.submitted && !r2.paste_requested
+
+    // Shift+Down selects line 0 + newline, Ctrl+C copies it.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let r3: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
+    assert r3.selection == (0u64, 3u64)
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, false, false, -1.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_C)
+    let r4: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
+    assert r4.text == ro_txt && text_field_take_clipboard_write(mut ctx) == .Some("r0\n")
+    assert text_field_scroll_y(ctx, "ro") == 9i32
+
+    // Escape clears selection first, then blurs.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_ESCAPE)
+    let r5: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
+    assert r5.focused && r5.selection == (3u64, 3u64)
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_ESCAPE)
+    let r6: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
+    assert !r6.focused && r6.cancelled
+}
