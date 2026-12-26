@@ -124,6 +124,27 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
         assert WorldWrite.player_set_item_cooldown(1u32, scroll_h, 0i32)
         assert WorldRead.player_item_cooldown(1u32, scroll_h) == 0.0f32
 
+        // LOCAL_PLAYER_ID and partial cooldowns via sim_set_player_item_cooldown (#1076).
+        let shield_h: u64 = std.hash.xxh64("minecraft:shield", 0u64)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 0.0f32
+        sim_set_player_item_cooldown(sim, LOCAL_PLAYER_ID, shield_h, 80i32, 100i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 0.8f32
+        assert WorldRead.player_item_cooldown(2u32, shield_h) == 0.0f32
+        sim_set_player_item_cooldown(sim, LOCAL_PLAYER_ID, shield_h, 150i32, 100i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 1.0f32
+        sim_set_player_item_cooldown(sim, LOCAL_PLAYER_ID, 0u64, 50i32, 100i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, 0u64) == 0.0f32
+        sim_set_player_item_cooldown(sim, LOCAL_PLAYER_ID, shield_h, 0i32, 100i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 0.0f32
+        sim_set_player_item_cooldown(sim, LOCAL_PLAYER_ID, shield_h, 25i32, 100i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 0.25f32
+        sim_set_player_item_cooldown(sim, LOCAL_PLAYER_ID, shield_h, 25i32, 0i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 0.0f32
+        assert WorldWrite.player_set_item_cooldown(LOCAL_PLAYER_ID, shield_h, 100i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 1.0f32
+        assert WorldWrite.player_set_item_cooldown(LOCAL_PLAYER_ID, shield_h, 0i32)
+        assert WorldRead.player_item_cooldown(LOCAL_PLAYER_ID, shield_h) == 0.0f32
+
         let z_h: u64 = std.hash.xxh64("minecraft:zombie", 0u64)
         let p_h: u64 = std.hash.xxh64("minecraft:player", 0u64)
         let cm_h: u64 = std.hash.xxh64("minecraft:command_block_minecart", 0u64)

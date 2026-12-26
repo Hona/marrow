@@ -336,15 +336,326 @@ public final class Mc264WorldOpsTest {
         testChunkBlockEntitiesPure();
         testContainerInUsePure();
         testChunkTicketsPure();
+        testPlayerItemCooldownPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
             ContainerInUseBootstrapChecks.run();
             ChunkTicketBootstrapChecks.run();
+            PlayerItemCooldownBootstrapChecks.run();
         }
 
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
             + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP")
             + (ranDigBoot ? ", incl. DigBootstrap" : "; DigBootstrap skipped on compile-only CP") + ")");
+    }
+
+    private static byte[] cooldownReq(int mcId, int pad, long itemHash) {
+        byte[] req = new byte[16];
+        PlayerOpsCodec.putLe32(req, 0, mcId);
+        PlayerOpsCodec.putLe32(req, 4, pad);
+        PlayerOpsCodec.putLe64(req, 8, itemHash);
+        return req;
+    }
+
+    private static void testPlayerItemCooldownPure() {
+        final int op = PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN;
+        final long shieldHash = Xxh64.hash("minecraft:shield");
+        byte[] req = cooldownReq(0, 0, shieldHash);
+        byte[] out = new byte[4];
+
+        // Buffer-bound validation.
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, null, 16, out, 4), "cd: null in");
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, req, 16, null, 4), "cd: null out");
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, req, 15, out, 4), "cd: short inLen");
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, new byte[17], 17, out, 4), "cd: long inLen");
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, new byte[15], 16, out, 4), "cd: short backing in");
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, req, 16, out, 3), "cd: short outCap");
+        checkEq(-1, Mc264WorldOps.syncPlayerItemCooldown(null, null, req, 16, new byte[3], 4), "cd: short backing out");
+
+        // Null server + null adapter fails closed across both dispatchers.
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, op, req, 16, out, 4), "cd: null srv+adapter");
+        Mc264PlayerOps ops = new Mc264PlayerOps(null);
+        checkEq(-1, ops.handleSyncCall(null, null, op, req, 16, out, 4), "cd: playerOps null srv+adapter");
+
+        // ClientLookup helpers fail closed without a lookup or off the client thread.
+        Mc264BlockOps.setClientLookup(null);
+        try {
+            check(!Mc264BlockOps.isClientThread(), "cd: no lookup not client thread");
+            check(Mc264BlockOps.resolveClientLocalPlayer(0) == null, "cd: no lookup null player");
+            final boolean[] onClient = { false };
+            Mc264BlockOps.setClientLookup(new Mc264BlockOps.ClientLookup() {
+                @Override public net.minecraft.world.level.Level levelForDim(int dim) { return null; }
+                @Override public net.minecraft.world.entity.player.Player localPlayer() { return null; }
+                @Override public boolean isClientThread() { return onClient[0]; }
+            });
+            check(!Mc264BlockOps.isClientThread(), "cd: off client thread");
+            check(Mc264BlockOps.resolveClientLocalPlayer(0) == null, "cd: off client thread null player");
+            onClient[0] = true;
+            check(Mc264BlockOps.isClientThread(), "cd: on client thread");
+            check(Mc264BlockOps.resolveClientLocalPlayer(0) == null, "cd: null localPlayer");
+        } finally {
+            Mc264BlockOps.setClientLookup(null);
+        }
+
+        // Bytecode contract: Mc264PlayerOps.handleSyncCall routes SYNC_OP_PLAYER_ITEM_COOLDOWN before
+        // MinecraftServer.isSameThread, and no shared handler references net/minecraft/client/.
+        try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream("Mc264PlayerOps.class")) {
+            check(is != null, "cd: readable Mc264PlayerOps.class");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            int cdIdx = -1;
+            int sameThreadIdx = -1;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (!mm.methodName().stringValue().equals("handleSyncCall") || mm.code().isEmpty()) {
+                    continue;
+                }
+                int idx = 0;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        if (cdIdx < 0 && owner.equals("com/marrow/mc264/Mc264WorldOps")
+                            && name.equals("syncPlayerItemCooldown")) {
+                            cdIdx = idx;
+                        }
+                        if (sameThreadIdx < 0 && name.equals("isSameThread")) {
+                            sameThreadIdx = idx;
+                        }
+                    }
+                    idx++;
+                }
+            }
+            check(cdIdx >= 0, "cd: handleSyncCall invokes Mc264WorldOps.syncPlayerItemCooldown");
+            check(sameThreadIdx > cdIdx, "cd: syncPlayerItemCooldown runs before isSameThread guard");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] failed reading Mc264PlayerOps.class", ioe);
+        }
+        for (String cls : new String[] { "Mc264PlayerOps.class", "Mc264WorldOps.class", "Mc264BlockOps.class" }) {
+            try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream(cls)) {
+                check(is != null, "cd: readable " + cls);
+                java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+                boolean refsClient = false;
+                for (java.lang.classfile.constantpool.PoolEntry pe : cm.constantPool()) {
+                    if (pe instanceof java.lang.classfile.constantpool.ClassEntry ce
+                        && ce.asInternalName().startsWith("net/minecraft/client/")) {
+                        refsClient = true;
+                        break;
+                    }
+                }
+                check(!refsClient, "cd: " + cls + " has zero net/minecraft/client/ class refs");
+            } catch (java.io.IOException ioe) {
+                throw new AssertionError("[Mc264WorldOpsTest] failed reading " + cls, ioe);
+            }
+        }
+    }
+
+    /** Isolated so compile-only MARROW_MC264_CP never loads LocalPlayer, Items, or Bootstrap. */
+    private static final class PlayerItemCooldownBootstrapChecks {
+        private PlayerItemCooldownBootstrapChecks() {}
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] PlayerItemCooldownBootstrapChecks failed", e);
+            }
+        }
+
+        private static float readPct(
+            Mc264PlayerOps ops,
+            net.minecraft.server.MinecraftServer srv,
+            Mc264Adapter adapter,
+            int mcId,
+            int pad,
+            long itemHash,
+            String label
+        ) {
+            byte[] out = new byte[] { 1, 2, 3, 4 };
+            int rc = ops.handleSyncCall(
+                srv, adapter, PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN,
+                cooldownReq(mcId, pad, itemHash), 16, out, 4);
+            checkEq(4, rc, label + " rc");
+            return Float.intBitsToFloat(PlayerOpsCodec.le32(out, 0));
+        }
+
+        private static void runChecked() throws Exception {
+            Object unsafe = ContainerInUseBootstrapChecks.getUnsafe();
+            java.nio.file.Path tmpClient = java.nio.file.Files.createTempDirectory("marrow-wops-cd-c-");
+            java.nio.file.Path tmpDed = java.nio.file.Files.createTempDirectory("marrow-wops-cd-d-");
+            HostCoreRuntime clientRt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpClient, HostAbi.MC_26_4_1, true, false, false);
+            HostCoreRuntime dedRt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpDed, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter clientAd = new Mc264Adapter(clientRt);
+                Mc264Adapter dedAd = new Mc264Adapter(dedRt);
+                Mc264PlayerOps clientOps = new Mc264PlayerOps(clientRt);
+                Mc264PlayerOps dedOps = new Mc264PlayerOps(dedRt);
+
+                final int op = PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN;
+                final long shieldHash = Xxh64.hash("minecraft:shield");
+                final long pearlHash = Xxh64.hash("minecraft:ender_pearl");
+                final long airHash = Xxh64.hash("minecraft:air");
+                final long unknownHash = Xxh64.hash("marrow_test:does_not_exist");
+                byte[] out = new byte[4];
+
+                // Without ClientLookup installed, client-thread call fails closed with -1.
+                Mc264BlockOps.setClientLookup(null);
+                checkEq(-1, clientOps.handleSyncCall(null, clientAd, op, cooldownReq(0, 0, shieldHash), 16, out, 4),
+                    "cd boot: missing lookup rejected");
+
+                // Real 26.4.1 LocalPlayer with real ItemCooldowns (remote vanilla server: srv == null).
+                net.minecraft.client.player.LocalPlayer lp =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.client.player.LocalPlayer.class);
+                net.minecraft.world.item.ItemCooldowns lpCds = new net.minecraft.world.item.ItemCooldowns();
+                ContainerInUseBootstrapChecks.setField(lp, net.minecraft.world.entity.Entity.class, "id", 42);
+                ContainerInUseBootstrapChecks.setField(lp, net.minecraft.world.entity.player.Player.class, "cooldowns", lpCds);
+
+                final boolean[] onClient = { false };
+                final net.minecraft.world.entity.player.Player[] activeLp = { lp };
+                Mc264BlockOps.setClientLookup(new Mc264BlockOps.ClientLookup() {
+                    @Override public net.minecraft.world.level.Level levelForDim(int dim) { return null; }
+                    @Override public net.minecraft.world.entity.player.Player localPlayer() { return activeLp[0]; }
+                    @Override public boolean isClientThread() { return onClient[0]; }
+                });
+
+                // Off client thread -> -1.
+                checkEq(-1, clientOps.handleSyncCall(null, clientAd, op, cooldownReq(0, 0, shieldHash), 16, out, 4),
+                    "cd boot: off client thread rejected");
+
+                onClient[0] = true;
+                // Dedicated server rejects off-server-thread reads even if a ClientLookup is present.
+                checkEq(-1, dedOps.handleSyncCall(null, dedAd, op, cooldownReq(0, 0, shieldHash), 16, out, 4),
+                    "cd boot: dedicated server off-thread rejected");
+
+                // Pre-bind item components fail closed to 0.0 without throwing.
+                if (!Mc264BlockOps.areItemComponentsBound()) {
+                    checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, shieldHash, "cd boot: pre-bind"),
+                        "cd boot: pre-bind 0");
+                    net.minecraft.core.HolderLookup.Provider worldLookup =
+                        net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+                    net.minecraft.core.HolderLookup.Provider reloadable =
+                        net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+                    for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
+                        : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                        p.apply();
+                    }
+                }
+
+                // Ready before any cooldown.
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, shieldHash, "cd boot: ready"), "cd boot: ready");
+
+                // 100-tick shield disable (axe hit), then 20 ticks elapsed -> 0.8 (80/100).
+                lpCds.addCooldown(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.SHIELD), 100);
+                checkNear(1.0f, readPct(clientOps, null, clientAd, 0, 0, shieldHash, "cd boot: shield 100/100 local"),
+                    "cd boot: shield 100/100 local");
+                checkNear(1.0f, readPct(clientOps, null, clientAd, 42, 0, shieldHash, "cd boot: shield 100/100 id"),
+                    "cd boot: shield 100/100 id");
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 99, 0, shieldHash, "cd boot: other player"),
+                    "cd boot: other player 0");
+                for (int i = 0; i < 20; i++) {
+                    lpCds.tick();
+                }
+                checkNear(0.8f, readPct(clientOps, null, clientAd, 0, 0, shieldHash, "cd boot: shield 80/100 local"),
+                    "cd boot: shield 80/100 local");
+                checkNear(0.8f, readPct(clientOps, null, clientAd, 42, 0, shieldHash, "cd boot: shield 80/100 id"),
+                    "cd boot: shield 80/100 id");
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 99, 0, shieldHash, "cd boot: other player 80"),
+                    "cd boot: other player still 0");
+
+                // Cooldown inserted by Identifier (matching ClientPacketListener.handleItemCooldown).
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, pearlHash, "cd boot: pearl ready"),
+                    "cd boot: pearl ready");
+                lpCds.addCooldown(Identifier.withDefaultNamespace("ender_pearl"), 20);
+                for (int i = 0; i < 5; i++) {
+                    lpCds.tick();
+                }
+                checkNear(0.75f, readPct(clientOps, null, clientAd, 0, 0, pearlHash, "cd boot: pearl 15/20"),
+                    "cd boot: pearl 15/20");
+                checkNear(0.75f, readPct(clientOps, null, clientAd, 0, 0, shieldHash, "cd boot: shield 75/100"),
+                    "cd boot: shield 75/100");
+
+                // Edge cases: air, unknown item, zero hash, non-zero pad, null localPlayer.
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, airHash, "cd boot: air"), "cd boot: air");
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, unknownHash, "cd boot: unknown"), "cd boot: unknown");
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, 0L, "cd boot: zero hash"), "cd boot: zero hash");
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 1, shieldHash, "cd boot: bad pad"), "cd boot: bad pad");
+                activeLp[0] = null;
+                checkNear(0.0f, readPct(clientOps, null, clientAd, 0, 0, shieldHash, "cd boot: null lp"), "cd boot: null lp");
+                activeLp[0] = lp;
+
+                // Integrated server: client thread reads LocalPlayer (0.75) and never leaks ServerPlayer 99 (0.9);
+                // server thread reads ServerPlayer 42 (0.5) and 99 (0.9) and never wildcards mcId == 0.
+                net.minecraft.server.level.ServerPlayer sp42 =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.level.ServerPlayer.class);
+                net.minecraft.world.item.ItemCooldowns sp42Cds = new net.minecraft.world.item.ItemCooldowns();
+                sp42Cds.addCooldown(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.SHIELD), 10);
+                for (int i = 0; i < 5; i++) {
+                    sp42Cds.tick();
+                }
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.world.entity.Entity.class, "id", 42);
+                ContainerInUseBootstrapChecks.setField(sp42, net.minecraft.world.entity.player.Player.class, "cooldowns", sp42Cds);
+
+                net.minecraft.server.level.ServerPlayer sp99 =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.level.ServerPlayer.class);
+                net.minecraft.world.item.ItemCooldowns sp99Cds = new net.minecraft.world.item.ItemCooldowns();
+                sp99Cds.addCooldown(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.SHIELD), 10);
+                sp99Cds.tick();
+                ContainerInUseBootstrapChecks.setField(sp99, net.minecraft.world.entity.Entity.class, "id", 99);
+                ContainerInUseBootstrapChecks.setField(sp99, net.minecraft.world.entity.player.Player.class, "cooldowns", sp99Cds);
+
+                net.minecraft.server.dedicated.DedicatedPlayerList plist =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.dedicated.DedicatedPlayerList.class);
+                ContainerInUseBootstrapChecks.setField(
+                    plist, net.minecraft.server.players.PlayerList.class, "players", List.of(sp42, sp99));
+
+                net.minecraft.server.dedicated.DedicatedServer srv =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
+                ContainerInUseBootstrapChecks.setField(
+                    srv, net.minecraft.server.MinecraftServer.class, "playerList", plist);
+                ContainerInUseBootstrapChecks.setField(
+                    srv, net.minecraft.server.MinecraftServer.class, "serverThread", new Thread("fake-server"));
+
+                checkNear(0.75f, readPct(clientOps, srv, clientAd, 0, 0, shieldHash, "cd boot: integ client 0"),
+                    "cd boot: integ client reads LocalPlayer for 0");
+                checkNear(0.75f, readPct(clientOps, srv, clientAd, 42, 0, shieldHash, "cd boot: integ client 42"),
+                    "cd boot: integ client reads LocalPlayer for 42");
+                checkNear(0.0f, readPct(clientOps, srv, clientAd, 99, 0, shieldHash, "cd boot: integ client 99"),
+                    "cd boot: integ client hides other player 99");
+
+                // Switch to server thread.
+                onClient[0] = false;
+                ContainerInUseBootstrapChecks.setField(
+                    srv, net.minecraft.server.MinecraftServer.class, "serverThread", Thread.currentThread());
+                checkNear(0.5f, readPct(dedOps, srv, dedAd, 42, 0, shieldHash, "cd boot: srv 42"),
+                    "cd boot: srv 42 reads ServerPlayer");
+                checkNear(0.9f, readPct(dedOps, srv, dedAd, 99, 0, shieldHash, "cd boot: srv 99"),
+                    "cd boot: srv 99 reads ServerPlayer");
+                checkNear(0.0f, readPct(dedOps, srv, dedAd, 0, 0, shieldHash, "cd boot: srv 0"),
+                    "cd boot: srv 0 does not wildcard");
+                checkNear(0.0f, readPct(dedOps, srv, dedAd, 777, 0, shieldHash, "cd boot: srv 777"),
+                    "cd boot: srv missing 777");
+                checkEq(4, Mc264WorldOps.handleSyncCall(srv, dedAd, op, cooldownReq(99, 0, shieldHash), 16, out, 4),
+                    "cd boot: direct handleSyncCall rc");
+                checkNear(0.9f, Float.intBitsToFloat(PlayerOpsCodec.le32(out, 0)),
+                    "cd boot: direct handleSyncCall 99");
+            } finally {
+                Mc264BlockOps.setClientLookup(null);
+                clientRt.shutdown();
+                dedRt.shutdown();
+                try {
+                    java.nio.file.Files.deleteIfExists(tmpClient);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+                try {
+                    java.nio.file.Files.deleteIfExists(tmpDed);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+            }
+        }
     }
 
     private static void testChunkTicketsPure() {
