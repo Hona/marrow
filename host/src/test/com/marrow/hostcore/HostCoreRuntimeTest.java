@@ -17068,7 +17068,16 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-753.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xDDF1325993212855L, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1095: prior 753-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 141, "i1095: at least 141 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-754.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x64D297B3E55FF7FCL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1070: prior 754-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 142, "i1070: at least 142 compatible ABI v4 hashes");
+        checkEq(6000, ServerEventCodec.ITEM_ENTITY_LIFETIME_TICKS, "i1070: ITEM_ENTITY_LIFETIME_TICKS == 6000");
+        checkEq(-32768, ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME, "i1070: ITEM_ENTITY_INFINITE_LIFETIME == -32768");
+        checkEq(426, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, "i1070: SYNC_OP_ENTITY_AGE_TICKS == 426");
+        checkEq(427, ClientVfxCodec.SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES, "i1070: SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES == 427");
+        checkEq(256, ClientVfxCodec.ENTITY_HIDDEN_MAX_PER_SLOT, "i1070: ENTITY_HIDDEN_MAX_PER_SLOT == 256");
+        check(!ClientVfxCodec.isClientSyncOp(428) && !ClientVfxCodec.isCommonSyncOp(428), "i1070: 428 unassigned");
         checkEq(177, HostCallCodec.HC_BLOCK_LID_SET, "i1095: HC_BLOCK_LID_SET == 177");
         checkEq(17, HostCallCodec.BLOCK_LID_SET_REQ_WIRE_BYTES, "i1095: BLOCK_LID_SET_REQ_WIRE_BYTES == 17");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_BLOCK_LID_SET), "i1095: HC_BLOCK_LID_SET in range");

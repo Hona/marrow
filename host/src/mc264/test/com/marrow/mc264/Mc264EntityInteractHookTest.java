@@ -6,6 +6,7 @@ import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.ClientVfxCodec;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.ServerEventCodec;
 import java.lang.reflect.Field;
@@ -198,6 +199,11 @@ public final class Mc264EntityInteractHookTest {
             @Override
             public int getNextEntityId() {
                 return 10_000 + (++nextId);
+            }
+
+            @Override
+            public boolean isRaining() {
+                return false;
             }
         }
 
@@ -1194,6 +1200,136 @@ public final class Mc264EntityInteractHookTest {
                 } finally {
                     Mc264ExplosionAnimalOps.resetPanics();
                 }
+                }
+
+                // #1070: ItemEntity age in EntityDetails (v1/v2), SYNC_OP_ENTITY_AGE_TICKS, and hidden render veto.
+                checkEq(6000, ServerEventCodec.ITEM_ENTITY_LIFETIME_TICKS, "ITEM_ENTITY_LIFETIME_TICKS");
+                checkEq(-32768, ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME, "ITEM_ENTITY_INFINITE_LIFETIME");
+                byte[] edOut = new byte[1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES];
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(itemEnt, edOut, edOut.length), "item EntityDetails v2 len");
+                checkEq((byte) 1, edOut[0], "item EntityDetails present");
+                checkEq(0, PlayerOpsCodec.le32(edOut, 1 + 16), "item default age 0");
+                check((PlayerOpsCodec.le32(edOut, 1) & ServerEventCodec.ED_FLAG_AGEABLE) == 0,
+                    "item EntityDetails keeps ED_FLAG_AGEABLE clear");
+
+                itemEnt.setExtendedLifetime();
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(itemEnt, edOut, 1 + ServerEventCodec.ENTITY_DETAILS_BYTES),
+                    "item EntityDetails v1 len");
+                checkEq(-6000, PlayerOpsCodec.le32(edOut, 1 + 16), "item extended age -6000");
+
+                itemEnt.setUnlimitedLifetime();
+                Mc264EntityInspect.encodeEntityDetails(itemEnt, edOut, edOut.length);
+                checkEq(ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME, PlayerOpsCodec.le32(edOut, 1 + 16),
+                    "item infinite age -32768");
+
+                itemEnt.makeFakeItem();
+                Mc264EntityInspect.encodeEntityDetails(itemEnt, edOut, edOut.length);
+                checkEq(5999, PlayerOpsCodec.le32(edOut, 1 + 16), "item fake age 5999");
+                check((PlayerOpsCodec.le32(edOut, 1) & ServerEventCodec.ED_FLAG_PICKUP_DELAY) != 0,
+                    "fake item sets ED_FLAG_PICKUP_DELAY");
+
+                setField(itemEnt, ItemEntity.class, "age", -1);
+                Mc264EntityInspect.encodeEntityDetails(itemEnt, edOut, edOut.length);
+                checkEq(-1, PlayerOpsCodec.le32(edOut, 1 + 16), "item age -1");
+
+                // SYNC_OP_ENTITY_AGE_TICKS on the server thread (live, transient alias, invalid gen, non-item).
+                serverLevel.entitiesById.put(44, itemEnt);
+                byte[] srvAgeIn = new byte[8];
+                byte[] srvAgeOut = new byte[5];
+                setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                PlayerOpsCodec.putLe64(srvAgeIn, 0, Mc264Adapter.liveEntityId(44));
+                checkEq(5, Mc264BiomeClimate.handleSyncCall(fakeSrv, adapter, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, srvAgeIn, 8, srvAgeOut, 5), "srv age live len");
+                checkEq((byte) 1, srvAgeOut[0], "srv age live present");
+                checkEq(-1, PlayerOpsCodec.le32(srvAgeOut, 1), "srv age live -1");
+                long itemTransient = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 78L;
+                adapter.bindTransientEntity(fakeSrv, itemTransient, 44);
+                PlayerOpsCodec.putLe64(srvAgeIn, 0, itemTransient);
+                checkEq(5, Mc264BiomeClimate.handleSyncCall(fakeSrv, adapter, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, srvAgeIn, 8, srvAgeOut, 5), "srv age transient len");
+                checkEq(-1, PlayerOpsCodec.le32(srvAgeOut, 1), "srv age transient -1");
+                PlayerOpsCodec.putLe64(srvAgeIn, 0, (2L << 32) | 44L);
+                checkEq(1, Mc264BiomeClimate.handleSyncCall(fakeSrv, adapter, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, srvAgeIn, 8, srvAgeOut, 5), "srv age bad gen len");
+                checkEq((byte) 0, srvAgeOut[0], "srv age bad gen absent");
+                PlayerOpsCodec.putLe64(srvAgeIn, 0, Mc264Adapter.liveEntityId(101));
+                checkEq(1, Mc264BiomeClimate.handleSyncCall(fakeSrv, adapter, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, srvAgeIn, 8, srvAgeOut, 5), "srv age zombie len");
+                checkEq((byte) 0, srvAgeOut[0], "srv age zombie absent");
+
+                // SYNC_OP_ENTITY_AGE_TICKS via client lookup (including -1, -6000, -32768, 4800, non-item, removed, bad args).
+                ItemEntity clientItem = new ItemEntity(clientMob.level(), 1.0, 64.0, 1.0, new ItemStack(Items.STONE));
+                clientItem.setId(47);
+                byte[] ageIn = new byte[8];
+                byte[] ageOut = new byte[5];
+                boolean[] onClient = { true };
+                Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                    @Override public boolean isClientThread() { return onClient[0]; }
+                    @Override public Level clientLevelForDim(int dim) { return null; }
+                    @Override public Entity clientEntityById(int id) {
+                        if (id == 47) return clientItem;
+                        if (id == 43) return stand;
+                        return null;
+                    }
+                    @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                    @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                });
+                try {
+                    checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 7, ageOut, 5), "age bad inLen");
+                    checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, new byte[4], 8, ageOut, 5), "age short in array");
+                    checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 4), "age short out");
+                    checkEq(-1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, new byte[4], 5), "age short out array");
+
+                    // Null, gen-0, lowId-0, and invalid-gen handles return absent.
+                    for (long badBits : new long[] { 0L, 47L, 1L << 32, (99L << 32) | 47L }) {
+                        PlayerOpsCodec.putLe64(ageIn, 0, badBits);
+                        checkEq(1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 5), "age bad bits len " + badBits);
+                        checkEq((byte) 0, ageOut[0], "age bad bits absent " + badBits);
+                    }
+
+                    // Non-ItemEntity and unknown return absent.
+                    PlayerOpsCodec.putLe64(ageIn, 0, (1L << 32) | 43L);
+                    checkEq(1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 5), "age stand len");
+                    checkEq((byte) 0, ageOut[0], "age stand absent");
+                    PlayerOpsCodec.putLe64(ageIn, 0, (1L << 32) | 999L);
+                    checkEq(1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 5), "age missing len");
+                    checkEq((byte) 0, ageOut[0], "age missing absent");
+
+                    // ItemEntity default 0, 4800, -1, -6000, -32768.
+                    PlayerOpsCodec.putLe64(ageIn, 0, (1L << 32) | 47L);
+                    for (int expectedAge : new int[] { 0, 4800, -1, -6000, ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME }) {
+                        setField(clientItem, ItemEntity.class, "age", expectedAge);
+                        checkEq(5, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 5), "age len " + expectedAge);
+                        checkEq((byte) 1, ageOut[0], "age present " + expectedAge);
+                        checkEq(expectedAge, PlayerOpsCodec.le32(ageOut, 1), "age val " + expectedAge);
+                    }
+
+                    // Off-thread returns absent.
+                    onClient[0] = false;
+                    checkEq(1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 5), "age off-thread len");
+                    checkEq((byte) 0, ageOut[0], "age off-thread absent");
+                    onClient[0] = true;
+
+                    // Removed ItemEntity returns absent.
+                    clientItem.discard();
+                    checkEq(1, Mc264BiomeClimate.handleSyncCall(null, null, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, ageIn, 8, ageOut, 5), "age removed len");
+                    checkEq((byte) 0, ageOut[0], "age removed absent");
+                } finally {
+                    clField.set(null, prevCl);
+                }
+
+                // Mc264DetachedCamera.shouldVetoEntityRender skips a hidden ItemEntity without detached camera active.
+                Mc264EntityGlow.reset();
+                try {
+                    check(!Mc264DetachedCamera.shouldVetoEntityRender(itemEnt), "item visible before hide");
+                    byte[] hideReq = new byte[16];
+                    PlayerOpsCodec.putLe32(hideReq, 0, 1);
+                    PlayerOpsCodec.putLe32(hideReq, 4, 1);
+                    PlayerOpsCodec.putLe64(hideReq, 8, (1L << 32) | 44L);
+                    byte[] hideOut = new byte[1];
+                    checkEq(1, Mc264EntityGlow.syncSetEntityHiddenOverridesUnchecked(null, hideReq, 16, hideOut, 1), "hide item 44");
+                    check(Mc264DetachedCamera.shouldVetoEntityRender(itemEnt), "item 44 vetoed when hidden");
+                    check(!Mc264DetachedCamera.shouldVetoEntityRender(stand), "stand 43 still visible");
+                } finally {
+                    Mc264EntityGlow.reset();
                 }
             } finally {
                 rt.shutdown();

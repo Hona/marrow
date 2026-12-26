@@ -3,6 +3,7 @@ namespace marrow
 // SDK types, zero-allocation codecs, and SimHost state for:
 //   - `.ExplosionDetonate` (`EXT_HOOK_ID_EXPLOSION_DETONATE = 16`, `MEX1`, 56 B)
 //   - `Gpu.set_entity_glow_overrides` (`OP_GPU_SET_ENTITY_GLOW_OVERRIDES = 0x0655`)
+//   - `Gpu.set_entity_hidden_overrides` (`OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES = 0x065B`)
 //   - `WorldRead.animal_can_breed_with` (`OP_WR_ANIMAL_CAN_BREED_WITH = 0x07A0`)
 //   - `WorldWrite.animal_set_in_love` (`OP_WW_ANIMAL_SET_IN_LOVE = 0x0892`)
 //   - `WorldWrite.explosion_targets` (`OP_WW_EXPLOSION_TARGETS = 0x0893`)
@@ -31,6 +32,8 @@ pub const ENTITY_PANIC_MAX_TICKS: i32 = 1200i32
 pub const ENTITY_PANIC_MAX_TRACKED: u64 = 4096u64
 /// Maximum entity IDs per mod slot in `Gpu.set_entity_glow_overrides`.
 pub const ENTITY_GLOW_MAX_PER_SLOT: u64 = 256u64
+/// Maximum entity IDs per mod slot in `Gpu.set_entity_hidden_overrides`.
+pub const ENTITY_HIDDEN_MAX_PER_SLOT: u64 = 256u64
 
 /// Typed server-side event passed to `pub fn on_explosion_detonate(ev: marrow.ExplosionDetonateEvent)`.
 @derive(Copy)
@@ -175,6 +178,8 @@ pub struct SimExplosionAnimalState {
     pub glow_slots: Vec<SimGlowSlot>
     /// Resolved entity IDs for non-silent `WorldWrite.entity_play_ambient_sound` calls in order.
     pub ambient_sounds: Vec<ai.EntityId>
+    /// Per-slot client hidden entity overrides (`Gpu.set_entity_hidden_overrides`).
+    pub hidden_slots: Vec<SimGlowSlot>
 }
 
 /// Returns an empty `SimExplosionAnimalState`.
@@ -190,6 +195,7 @@ pub fn sim_explosion_animal_state_new() -> SimExplosionAnimalState {
         panic_overrides: Vec.new<(u64, bool)>(),
         glow_slots: Vec.new<SimGlowSlot>(),
         ambient_sounds: Vec.new<ai.EntityId>(),
+        hidden_slots: Vec.new<SimGlowSlot>(),
     }
 }
 
@@ -745,4 +751,74 @@ pub fn sim_clear_entity_glow_slot_locked(mut ea: SimExplosionAnimalState, slot: 
         }
         i += 1u64
     }
+}
+
+/// Locked `SimExplosionAnimalState` implementation of `Gpu.set_entity_hidden_overrides`.
+pub fn sim_set_entity_hidden_locked(mut ea: SimExplosionAnimalState, slot: u32, entities: [ai.EntityId]) -> bool {
+    if entities.len() > ENTITY_HIDDEN_MAX_PER_SLOT { return false }
+    if entities.len() == 0u64 {
+        sim_clear_entity_hidden_slot_locked(mut ea, slot)
+        return true
+    }
+    let v: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(entities.len())
+    let i: u64 = 0u64
+    while i < entities.len() {
+        if !ai.EntityId.is_null(entities[i]) { v.push(entities[i]) }
+        i += 1u64
+    }
+    if v.len() == 0u64 {
+        sim_clear_entity_hidden_slot_locked(mut ea, slot)
+        return true
+    }
+    i = 0u64
+    while i < ea.hidden_slots.len() {
+        if ea.hidden_slots[i].slot == slot {
+            ea.hidden_slots[i].entities = move v
+            return true
+        }
+        i += 1u64
+    }
+    ea.hidden_slots.push(SimGlowSlot { slot: slot, entities: move v })
+    true
+}
+
+/// Zero-allocation slot clear for simulated client entity hidden overrides.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_entity_hidden_slot_locked(mut ea: SimExplosionAnimalState, slot: u32) {
+    let i: u64 = 0u64
+    while i < ea.hidden_slots.len() {
+        if ea.hidden_slots[i].slot == slot {
+            ea.hidden_slots[i].entities.clear()
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when any mod slot currently hides `entity` in `ea`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_is_hidden_locked(ea: SimExplosionAnimalState, entity: ai.EntityId) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    let i: u64 = 0u64
+    while i < ea.hidden_slots.len() {
+        let j: u64 = 0u64
+        while j < ea.hidden_slots[i].entities.len() {
+            if ea.hidden_slots[i].entities[j].bits == entity.bits {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when any mod slot currently hides `entity` via `Gpu.set_entity_hidden_overrides` on `SimHost`.
+pub fn sim_entity_is_hidden(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return false }
+        sim_entity_is_hidden_locked(st.expl_animal, resolved)
+    })
 }

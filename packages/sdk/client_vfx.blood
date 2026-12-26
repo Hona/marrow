@@ -829,6 +829,8 @@ pub struct SimClientVfxState {
     pub block_tints: Map<u64, u32>
     /// Simulated `EntityVisualMeta` values keyed by `EntityId.bits`.
     pub entity_meta: Map<u64, EntityVisualMeta>
+    /// Simulated `WorldRead.entity_age_ticks` (`ItemEntity.getAge()`) values keyed by `EntityId.bits`.
+    pub entity_ages: Map<u64, i32>
     /// Simulated `item_attribute_modifier` values keyed by mixed `(item_hash, meta_id, attr_hash, slot)`.
     pub item_attrs: Map<u64, f64>
     /// Bounded simulated `ClientDamageEvent` ring (up to 128 entries).
@@ -876,6 +878,7 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         climates: Map.new<u64, BiomeClimate>(),
         block_tints: Map.new<u64, u32>(),
         entity_meta: Map.new<u64, EntityVisualMeta>(),
+        entity_ages: Map.new<u64, i32>(),
         item_attrs: Map.new<u64, f64>(),
         damage_events: Vec.new<ClientDamageEvent>(),
         next_dmg_seq: 1u64,
@@ -991,6 +994,27 @@ pub fn sim_set_entity_visual_meta(s: std.sync.Shared<std.sync.Mutex<SimState>>, 
         let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
         if ai.EntityId.is_null(resolved) { return }
         st.client_vfx.entity_meta.insert(resolved.bits, meta)
+    })
+}
+
+/// Sets a simulated `WorldRead.entity_age_ticks` entry (in ticks, including negative values such as
+/// `-1`, `-6000`, and `ITEM_ENTITY_INFINITE_LIFETIME`) on `SimHost`.
+pub fn sim_set_entity_age_ticks(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, age: i32) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.client_vfx.entity_ages.insert(resolved.bits, age)
+    })
+}
+
+/// Removes a simulated `WorldRead.entity_age_ticks` entry on `SimHost`.
+pub fn sim_clear_entity_age_ticks(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.client_vfx.entity_ages.remove(resolved.bits)
     })
 }
 
@@ -1183,6 +1207,17 @@ pub fn sim_entity_visual_meta_locked(st: SimState, entity: ai.EntityId) -> Optio
     let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
     if ai.EntityId.is_null(resolved) { return .None }
     st.client_vfx.entity_meta.lookup(resolved.bits)
+}
+
+/// Locked `SimState` implementation of `WorldRead.entity_age_ticks`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_age_ticks_locked(st: SimState, entity: ai.EntityId) -> Option<i32> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || ai.EntityId.is_null(entity) {
+        return .None
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.client_vfx.entity_ages.lookup(resolved.bits)
 }
 
 /// Locked `SimState` implementation of `WorldRead.item_attribute_modifier`.

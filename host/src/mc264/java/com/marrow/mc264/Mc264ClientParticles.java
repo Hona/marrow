@@ -672,6 +672,7 @@ public final class Mc264ClientParticles {
             case ClientVfxCodec.SYNC_OP_SET_BLOCK_TINT_BATCH -> Mc264MimicModels.syncSetBlockTintBatch(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_WORLD_ENTITY_DRAW -> Mc264WorldItemText.syncWorldEntityDraw(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES -> Mc264EntityGlow.syncSetEntityGlowOverrides(ad, mc, in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES -> Mc264EntityGlow.syncSetEntityHiddenOverrides(ad, mc, in, inLen, out, outCap);
             default -> -1;
         };
     }

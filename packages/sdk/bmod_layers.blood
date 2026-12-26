@@ -5555,6 +5555,16 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_ENTITY_GLOW_OVERRIDES, req[0u64..(entities.len() * 8u64)])
     }
+    fn set_entity_hidden_overrides(entities: [ai.EntityId]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || entities.len() > ENTITY_HIDDEN_MAX_PER_SLOT { return false }
+        let req: [u8; 2048] = [0u8; 2048]
+        let i: u64 = 0u64
+        while i < entities.len() {
+            wire.put_u64_le(mut req, i * 8u64, entities[i].bits)
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_ENTITY_HIDDEN_OVERRIDES, req[0u64..(entities.len() * 8u64)])
+    }
     fn world_entity_draw(instances: [WorldEntityInstance]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || instances.len() == 0u64 { return 0u32 }
         let cap: u64 = if instances.len() < WORLD_ENTITY_MAX_PER_FRAME { instances.len() } else { WORLD_ENTITY_MAX_PER_FRAME }
@@ -8131,6 +8141,17 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         if n < 17u64 || resp[0u64] != 1u8 { return .None }
         decode_entity_visual_meta(resp[1u64..17u64])
+    }
+    fn entity_age_ticks(entity: ai.EntityId) -> Option<i32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_AGE_TICKS, req, mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] != 1u8 { return .None }
+        .Some(wire.get_i32_le(resp, 1u64))
     }
     fn item_attribute_modifier(item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ)

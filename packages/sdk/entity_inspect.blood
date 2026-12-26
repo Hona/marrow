@@ -120,6 +120,13 @@ pub const ED_NONE_U8: u8 = 0xFFu8
 pub const ENTITY_DETAILS_WIRE_BYTES: u64 = 72u64
 /// Extended little-endian wire size of one `EntityDetails` v2 (`104` bytes: v1 `72` B + `type_hash` `8` B + `pos` `24` B).
 pub const ENTITY_DETAILS_V2_WIRE_BYTES: u64 = 104u64
+/// Vanilla `ItemEntity.LIFETIME` in ticks (`6000`, 5 minutes at 20 TPS). The server discards a
+/// dropped item once `age >= ITEM_ENTITY_LIFETIME_TICKS`. Vanilla `26.4.1` has no per-entity
+/// lifetime field; `ItemEntity.setExtendedLifetime()` instead sets `age = -6000`.
+pub const ITEM_ENTITY_LIFETIME_TICKS: i32 = 6000i32
+/// Vanilla `ItemEntity.INFINITE_LIFETIME` sentinel (`-32768`). When a dropped item's `age` equals
+/// this value, `ItemEntity.tick()` stops incrementing it and the item never despawns from age.
+pub const ITEM_ENTITY_INFINITE_LIFETIME: i32 = -32768i32
 
 /// `EntityEffect.flags` bit 0: `MobEffect.isBeneficial()`.
 pub const ENTITY_EFFECT_FLAG_BENEFICIAL: u32 = 1u32 << 0u32
@@ -282,7 +289,10 @@ pub struct EntityDetails {
     pub absorption: f32
     /// Armor points (`LivingEntity.getArmorValue()`).
     pub armor: u32
-    /// Growing/breeding age in ticks (`AgeableMob.getAge()`, negative for babies).
+    /// Growing/breeding age in ticks for `AgeableMob` (`ED_FLAG_AGEABLE`, negative for babies),
+    /// or exact server-side `ItemEntity.getAge()` for dropped items (`ED_FLAG_AGEABLE` stays clear;
+    /// despawns at `ITEM_ENTITY_LIFETIME_TICKS`, never despawns at `ITEM_ENTITY_INFINITE_LIFETIME`,
+    /// and may be negative such as `-6000` after `setExtendedLifetime()`). `0` for other entities.
     pub age: i32
     /// Idle ticks (`LivingEntity.getNoActionTime()`).
     pub no_action_time: i32

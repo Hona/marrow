@@ -3387,6 +3387,22 @@ pub shareable service Gpu {
     /// slice clears). Auto-cleared on disable, quarantine, trap, unload, world swap, disconnect, and
     /// shutdown. Client-only.
     fn set_entity_glow_overrides(entities: [ai.EntityId]) -> bool
+    /// Replaces the calling mod slot's client-side hidden entity override set (max
+    /// `ENTITY_HIDDEN_MAX_PER_SLOT = 256` IDs; empty slice clears; null IDs are ignored). Unioned
+    /// across active mod slots.
+    ///
+    /// Matching entities are skipped during `GameRenderer.extract` via
+    /// `EntityRenderDispatcher.shouldRender` (skipping the entity, its shadow, and its name tag;
+    /// vanilla still keeps a vehicle currently carrying the local player visible). In Minecraft
+    /// `26.4.1`, `GameRenderer.extract` runs after `Minecraft.tick` (`on_client_tick`) and before
+    /// `GameRenderer.render` (`on_frame_begin`). The set stays active until replaced or cleared,
+    /// so updates from `on_client_tick` apply immediately on that tick's frames across any frame
+    /// rate, and updates from `on_frame_begin` or `on_frame_end` apply on the next frame's extract
+    /// pass.
+    ///
+    /// Auto-cleared on disable, reload, quarantine, trap, unload, world swap, disconnect, and
+    /// shutdown. Client-only (denied with `SVC_ERR_DENIED` on server hooks and dedicated servers).
+    fn set_entity_hidden_overrides(entities: [ai.EntityId]) -> bool
     /// Sets or clears client-side per-position `0xRRGGBBAA` block-tint overrides on a single model
     /// quad `tint_index` (`0..=BLOCK_TINT_LAYER_MAX`, replacing that layer's default `MBTN`/`MBTP`
     /// color while leaving other layers untouched), or across all quads when
@@ -3995,9 +4011,12 @@ pub shareable service WorldRead {
     fn living_death_event() -> Option<LivingDeathEvent>
     /// Returns the active `EntityInteractEvent` during `HOOK_ENTITY_INTERACT`, or `.None` otherwise.
     fn entity_interact_event() -> Option<EntityInteractEvent>
-    /// Reads extended server-side `EntityDetails` (health, max health, absorption, armor, age,
-    /// owner UUID, horse speed/jump, wolf/cat collar color, item frame rotation, and `ED_FLAG_*`
-    /// bits including `ED_FLAG_LEASHED` and `ED_FLAG_SITTING`). Server-only on live hosts.
+    /// Reads extended server-side `EntityDetails` (health, max health, absorption, armor,
+    /// `AgeableMob` or `ItemEntity` age, owner UUID, horse speed/jump, wolf/cat collar color,
+    /// item frame rotation, and `ED_FLAG_*` bits including `ED_FLAG_LEASHED` and `ED_FLAG_SITTING`).
+    /// For dropped items, `age` is exact server-side `ItemEntity.getAge()` (compare against
+    /// `ITEM_ENTITY_LIFETIME_TICKS` and `ITEM_ENTITY_INFINITE_LIFETIME`; `ED_FLAG_AGEABLE` stays
+    /// clear). Server-only on live hosts.
     fn entity_details(entity: ai.EntityId) -> Option<EntityDetails>
     /// Returns `entity`'s exact current eye height in blocks (`Entity.getEyeHeight`), reflecting
     /// baby dimensions, pose, and `Attributes.SCALE`, on both server and client hooks.
@@ -4063,6 +4082,25 @@ pub shareable service WorldRead {
     /// Returns synced variant registry-key hash, `AbstractCubeMob.getSize()`, and extra `ENTITY_FLAG_*`
     /// bits (`11..=22`) for `entity`, or `.None` when absent. Works on both client and server hooks.
     fn entity_visual_meta(entity: ai.EntityId) -> Option<EntityVisualMeta>
+    /// Returns `ItemEntity.getAge()` in ticks for a loaded, non-removed dropped item (`ItemEntity`),
+    /// or `.None` for null, unknown, removed, or non-`ItemEntity` entities. Works on both client
+    /// and server hooks.
+    ///
+    /// Returns `Option<i32>` so valid negative ages (such as `-1`, `-6000` from
+    /// `ItemEntity.setExtendedLifetime()`, and `ITEM_ENTITY_INFINITE_LIFETIME = -32768`) never
+    /// collide with an absent sentinel. On the server, vanilla discards a dropped item once
+    /// `age >= ITEM_ENTITY_LIFETIME_TICKS` (`6000`, 5 minutes at 20 TPS), and stops incrementing
+    /// `age` when it equals `ITEM_ENTITY_INFINITE_LIFETIME`.
+    ///
+    /// Vanilla `26.4.1` protocol note: `ItemEntity.defineSynchedData` only syncs `DATA_ITEM`, and
+    /// `ItemEntity` does not override `getAddEntityPacket` or `recreateFromPacket` (and has no
+    /// `setAge`). On the server thread (dedicated or integrated), the returned age is exact. On
+    /// the client thread (`ClientLevel`), vanilla starts `age` at `0` when the entity spawns on the
+    /// client and adds `1` each client tick (even past `6000` until the server removes it); it does
+    /// not reflect time spent before entering tracking range, negative or unlimited ages, or
+    /// server-side stack-merge resets. Mods that need exact ages for pre-existing items on the
+    /// client should read on the server and sync them over `marrow.Net`.
+    fn entity_age_ticks(entity: ai.EntityId) -> Option<i32>
     /// Returns the effective `DataComponents.ATTRIBUTE_MODIFIERS` delta (from base `0.0`, including
     /// prototype defaults) for `(item_hash, meta_id, attr_hash, slot)` (`0..=7` or `ITEM_ATTR_SLOT_ANY`),
     /// or `.None` when no matching modifier exists. Works on both client and server hooks.

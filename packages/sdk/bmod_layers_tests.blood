@@ -454,6 +454,14 @@ priv fn mock_dispatch(
         0x0659u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x065Au32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
 
+        0x065Bu32 => {
+            if (in_bytes.len() % 8u64) != 0u64 || in_bytes.len() > ENTITY_HIDDEN_MAX_PER_SLOT * 8u64 {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let _ = encode_bool_resp(mut out, true)
+            mock_finish(lm, 1u64)
+        },
+
         // 7: WorldRead
         0x0701u32 => { let _ = encode_u32_resp(mut out, 17u32); mock_finish(lm, 4u64) },
         0x0702u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -663,6 +671,29 @@ priv fn mock_dispatch(
                 })
             }
             mock_finish(lm, 4u64 + n.to_u64() * STRUCTURE_AT_BYTES)
+        },
+        0x07B2u32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            if absent {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            let bits: u64 = wire.get_u64_le(in_bytes, 0u64)
+            let low: u64 = bits & 0xFFFF_FFFFu64
+            if low == 99u64 {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            let age: i32 = if low == 41u64 {
+                ITEM_ENTITY_INFINITE_LIFETIME
+            } else if low == 42u64 {
+                -1i32
+            } else {
+                4800i32
+            }
+            out[0u64] = 1u8
+            wire.put_i32_le(mut out, 1u64, age)
+            mock_finish(lm, 5u64)
         },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
@@ -6500,6 +6531,65 @@ test "issue_1097_bmod_structures_at_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.structures_at(0i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1070_bmod_entity_age_ticks_and_hidden_overrides_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx_wr: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_gpu: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let e_inf: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 41u64 }
+    let e_neg1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let e_pos: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 43u64 }
+    let e_miss: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 99u64 }
+    let empty: [ai.EntityId; 0] = []
+    let over: [ai.EntityId; 257] = [e_pos; 257]
+
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_wr) } {
+            assert WorldRead.entity_age_ticks(e_inf) == .Some(ITEM_ENTITY_INFINITE_LIFETIME)
+            let r1: Vec<u8> = mock_last_req(s)
+            assert r1.len() == 8u64 && wire.get_u64_le(r1.view_of(), 0u64) == e_inf.bits
+            assert WorldRead.entity_age_ticks(e_neg1) == .Some(-1i32)
+            assert WorldRead.entity_age_ticks(e_pos) == .Some(4800i32)
+            assert WorldRead.entity_age_ticks(e_miss) is .None
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.entity_age_ticks(ai.ENTITY_NULL) is .None
+            assert mock_call_count(s) == before
+        }
+        provide { marrow.Gpu = BmodGpuLayer(ctx_gpu) } {
+            assert Gpu.set_entity_hidden_overrides([e_pos, e_neg1])
+            let rh: Vec<u8> = mock_last_req(s)
+            assert rh.len() == 16u64
+            assert wire.get_u64_le(rh.view_of(), 0u64) == e_pos.bits
+            assert wire.get_u64_le(rh.view_of(), 8u64) == e_neg1.bits
+            assert Gpu.set_entity_hidden_overrides(empty)
+            assert mock_last_req(s).len() == 0u64
+            let before_over: u64 = mock_call_count(s)
+            assert !Gpu.set_entity_hidden_overrides(over)
+            assert mock_call_count(s) == before_over
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_gpu) } {
+            assert WorldRead.entity_age_ticks(e_pos) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.entity_age_ticks(e_pos) is .None
+        }
+        provide { marrow.Gpu = BmodGpuLayer(ctx_wr) } {
+            assert !Gpu.set_entity_hidden_overrides([e_pos])
+        }
+        provide { marrow.Gpu = BmodGpuLayer(unbound) } {
+            assert !Gpu.set_entity_hidden_overrides([e_pos])
         }
         assert mock_call_count(s) == before_no
     }

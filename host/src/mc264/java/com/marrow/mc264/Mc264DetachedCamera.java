@@ -571,6 +571,9 @@ public final class Mc264DetachedCamera {
 
     /** {@code HEAD_VETO} (return {@code false}) on {@code EntityRenderDispatcher.shouldRender}. */
     public static boolean shouldVetoEntityRender(Entity entity) {
+        if (Mc264EntityGlow.shouldHide(entity)) {
+            return true;
+        }
         int fl = detachFlags;
         if ((fl & LodBridgeCodec.CAM_DETACH_ACTIVE) == 0
             || (fl & LodBridgeCodec.CAM_DETACH_SHOW_LOCAL_PLAYER) != 0

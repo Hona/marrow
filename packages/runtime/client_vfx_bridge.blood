@@ -44,6 +44,8 @@ pub const SYNC_OP_SET_WEATHER_LEAN: u32 = 420u32
 pub const SYNC_OP_CLIENT_ENTITY_EVENTS: u32 = 424u32
 /// Host sync opcode: read bounded server-sent client sound events after `after_seq`.
 pub const SYNC_OP_CLIENT_SOUND_EVENTS: u32 = 425u32
+/// Host sync opcode: query `ItemEntity.getAge()` in ticks (common: client and server).
+pub const SYNC_OP_ENTITY_AGE_TICKS: u32 = 426u32
 
 priv const CVFX_SLOT_WORDS: u64 = 16u64
 priv const CVFX_MAX_SLOTS: u32 = 1024u32
@@ -62,6 +64,8 @@ pub struct ClientVfxBridgeState {
     pub active_block_tints: [u64; 16]
     /// 1024-bit mask of mod slots with active client-side entity glow overrides.
     pub active_entity_glow: [u64; 16]
+    /// 1024-bit mask of mod slots with active client-side entity hidden overrides.
+    pub active_entity_hidden: [u64; 16]
     /// 1024-bit mask of mod slots awaiting `SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT`.
     pub pending_clear_filters: [u64; 16]
 }
@@ -75,6 +79,7 @@ pub fn client_vfx_bridge_state_new() -> ClientVfxBridgeState {
         active_scenes: [0u64; 16],
         active_block_tints: [0u64; 16],
         active_entity_glow: [0u64; 16],
+        active_entity_hidden: [0u64; 16],
         pending_clear_filters: [0u64; 16],
     }
 }
@@ -88,18 +93,20 @@ pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
     marrow.sim_clear_weather_lean_slot_locked(mut b.sim, slot)
     let w: u64 = (slot / 64u32).to_u64()
     let bit: u64 = 1u64 << (slot % 64u32).to_u64()
-    if ((b.client_vfx.active_filters[w] | b.client_vfx.active_weather[w] | b.client_vfx.active_scenes[w] | b.client_vfx.active_block_tints[w] | b.client_vfx.active_entity_glow[w]) & bit) != 0u64 {
+    if ((b.client_vfx.active_filters[w] | b.client_vfx.active_weather[w] | b.client_vfx.active_scenes[w] | b.client_vfx.active_block_tints[w] | b.client_vfx.active_entity_glow[w] | b.client_vfx.active_entity_hidden[w]) & bit) != 0u64 {
         b.client_vfx.active_filters[w] = b.client_vfx.active_filters[w] & (~bit)
         b.client_vfx.active_weather[w] = b.client_vfx.active_weather[w] & (~bit)
         b.client_vfx.active_scenes[w] = b.client_vfx.active_scenes[w] & (~bit)
         b.client_vfx.active_block_tints[w] = b.client_vfx.active_block_tints[w] & (~bit)
         b.client_vfx.active_entity_glow[w] = b.client_vfx.active_entity_glow[w] & (~bit)
+        b.client_vfx.active_entity_hidden[w] = b.client_vfx.active_entity_hidden[w] & (~bit)
         b.client_vfx.pending_clear_filters[w] = b.client_vfx.pending_clear_filters[w] | bit
     }
     let _cleared_scenes: u32 = marrow.sim_block_scene_clear_slot_locked(mut b.sim.block_scene, slot)
     marrow.sim_clear_client_particle_wind_field_locked(mut b.sim.client_vfx, slot)
     let _cleared_tints: u32 = marrow.sim_block_tint_clear_slot_locked(mut b.sim.block_policy, slot)
     marrow.sim_clear_entity_glow_slot_locked(mut b.sim.expl_animal, slot)
+    marrow.sim_clear_entity_hidden_slot_locked(mut b.sim.expl_animal, slot)
 }
 
 /// Flushes pending quarantined/unloaded particle-filter clears (host handler is thread-safe).
@@ -153,6 +160,7 @@ pub fn rt_is_wr_client_vfx_op(op: u32) -> bool {
     (op >= marrow.OP_WR_HEIGHTMAP_Y && op <= marrow.OP_WR_CLIENT_BLOCK_EVENTS)
         || op == marrow.OP_WR_CLIENT_ENTITY_EVENTS
         || op == marrow.OP_WR_CLIENT_SOUND_EVENTS
+        || op == marrow.OP_WR_ENTITY_AGE_TICKS
 }
 
 /// Runtime implementation of `WorldRead.heightmap_y`.
@@ -233,6 +241,24 @@ pub fn rtw_entity_visual_meta(b: HostBridge, entity: ai.EntityId) -> Option<marr
         return .None
     }
     marrow.sim_entity_visual_meta_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.entity_age_ticks` (`SYNC_OP_ENTITY_AGE_TICKS = 426`).
+@budget(max_heap_allocs: 0)
+pub fn rtw_entity_age_ticks(b: HostBridge, entity: ai.EntityId) -> Option<i32> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_AGE_TICKS, req, mut resp)
+        if rc == 5i32 && resp[0u64] == 1u8 {
+            return .Some(wire.get_i32_le(resp, 1u64))
+        }
+        return .None
+    }
+    marrow.sim_entity_age_ticks_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.item_attribute_modifier`.
@@ -895,6 +921,21 @@ priv fn rt_dispatch_wr_client_vfx(
             return svc_reply_bytes(out_ptr, out_cap, resp)
         }
         return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
+    } else if op == marrow.OP_WR_ENTITY_AGE_TICKS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<i32> = rtw_entity_age_ticks(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 5] = [0u8; 5]
+        if res is .Some(age) {
+            resp[0u64] = 1u8
+            wire.put_i32_le(mut resp, 1u64, age)
+            return svc_reply_bytes(out_ptr, out_cap, resp)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp[0u64..1u64])
     } else if op == marrow.OP_WR_ITEM_ATTRIBUTE_MODIFIER {
         if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 9u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -1118,5 +1159,10 @@ test "client_vfx_bridge slot cleanup bitmask and sync op predicates" {
     assert rt_is_wr_client_vfx_op(marrow.OP_WR_CLIENT_BLOCK_EVENTS)
     assert rt_is_wr_client_vfx_op(marrow.OP_WR_CLIENT_ENTITY_EVENTS)
     assert rt_is_wr_client_vfx_op(marrow.OP_WR_CLIENT_SOUND_EVENTS)
+    assert rt_is_wr_client_vfx_op(marrow.OP_WR_ENTITY_AGE_TICKS)
     assert !rt_is_wr_client_vfx_op(marrow.OP_WR_PLAYER_ITEM_COOLDOWN)
+    b.client_vfx.active_entity_hidden[0u64] = 1u64 << 5u64
+    rt_client_vfx_clear_slot(mut b, 5u32)
+    assert b.client_vfx.active_entity_hidden[0u64] == 0u64
+    assert b.client_vfx.pending_clear_filters[0u64] == (1u64 << 5u64)
 }

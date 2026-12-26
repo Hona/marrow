@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.ClientVfxCodec;
 import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.WearablesCodec;
@@ -34,6 +35,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.cubemob.AbstractCubeMob;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -329,6 +331,7 @@ public final class Mc264BiomeClimate {
             case ClientVfxCodec.SYNC_OP_BIOME_CLIMATE_AT -> syncBiomeClimateAt(srv, ad, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_ENTITY_VISUAL_META -> syncEntityVisualMeta(srv, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_ITEM_ATTRIBUTE_MODIFIER -> syncItemAttributeModifier(ad, in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS -> syncEntityAgeTicks(srv, ad, in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -564,6 +567,63 @@ public final class Mc264BiomeClimate {
         PlayerOpsCodec.putLe32(out, 9, entityVisualSize(e));
         PlayerOpsCodec.putLe32(out, 13, Mc264EntityInspect.extraEntityFlags(e));
         return 1 + ClientVfxCodec.ENTITY_VISUAL_META_BYTES;
+    }
+
+    /**
+     * Handles {@link ClientVfxCodec#SYNC_OP_ENTITY_AGE_TICKS} on the owning server or client thread.
+     * Note: vanilla {@code 26.4.1} does not sync {@code ItemEntity.age} to the client (only
+     * {@code DATA_ITEM} is in {@code SynchedEntityData}), so client reads reflect local
+     * {@code ClientLevel} ticks since spawn while server reads are exact.
+     */
+    static int syncEntityAgeTicks(
+        MinecraftServer srv, Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap
+    ) {
+        if (in == null || inLen != 8 || in.length < 8 || out == null || outCap < 5 || out.length < 5) {
+            return -1;
+        }
+        long eidBits = PlayerOpsCodec.le64(in, 0);
+        long gen = eidBits >>> 32;
+        int mcId = (int) eidBits;
+        if (eidBits == 0L || gen == 0L || mcId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e = null;
+        if (srv != null && srv.isSameThread()) {
+            if (ad != null && (gen == 1L || gen == EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                e = ad.resolveTargetEntity(srv, eidBits, mcId);
+            } else if (ad == null && gen == 1L) {
+                for (ServerLevel sl : srv.getAllLevels()) {
+                    Entity cand = sl.getEntity(mcId);
+                    if (cand != null) {
+                        e = cand;
+                        break;
+                    }
+                }
+            }
+        } else if (gen == 1L) {
+            if (ad == null || ad.hostRuntime() == null || !ad.hostRuntime().isDedicatedServer()) {
+                e = clientEntityOnClientThread(mcId);
+            }
+        } else if (gen == EntityAliasCodec.TRANSIENT_ENTITY_GEN && ad != null) {
+            HostCoreRuntime rt = ad.hostRuntime();
+            ClientLookup cl = clientLookup;
+            if (rt != null && !rt.isDedicatedServer() && cl != null && cl.isClientThread()) {
+                e = ad.resolveClientEntityForGlow(eidBits);
+            }
+        }
+        return encodeEntityAgeTicks(e, out);
+    }
+
+    /** Encodes {@code ItemEntity.getAge()} as {@code [1, i32 LE]}, or {@code [0]} when absent/non-item/removed. */
+    static int encodeEntityAgeTicks(Entity e, byte[] out) {
+        if (!(e instanceof ItemEntity ie) || ie.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        out[0] = 1;
+        PlayerOpsCodec.putLe32(out, 1, ie.getAge());
+        return 5;
     }
 
     private static int syncItemAttributeModifier(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {

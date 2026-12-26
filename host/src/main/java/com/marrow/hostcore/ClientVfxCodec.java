@@ -76,8 +76,14 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_CLIENT_ENTITY_EVENTS = 424;
     /** Read bounded server-sent client sound events with {@code seq > afterSeq}. */
     public static final int SYNC_OP_CLIENT_SOUND_EVENTS = 425;
+    /** Query {@code ItemEntity.getAge()} in ticks on client or server ({@code WorldRead.entity_age_ticks}). */
+    public static final int SYNC_OP_ENTITY_AGE_TICKS = 426;
+    /** Replace or clear one mod slot's client-side hidden entity override set ({@code Gpu.set_entity_hidden_overrides}). */
+    public static final int SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES = 427;
     /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_GLOW_OVERRIDES}. */
     public static final int ENTITY_GLOW_MAX_PER_SLOT = 256;
+    /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES}. */
+    public static final int ENTITY_HIDDEN_MAX_PER_SLOT = 256;
 
     /** Maximum {@code (x, y, z)} triples per {@link #SYNC_OP_SET_BLOCK_TINT_BATCH} call. */
     public static final int BLOCK_TINT_BATCH_MAX = 4096;
@@ -105,12 +111,14 @@ public final class ClientVfxCodec {
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_CLIENT_SOUND_EVENTS);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_CLIENT_SOUND_EVENTS)
+            || op == SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES;
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
     public static boolean isCommonSyncOp(int op) {
-        return op >= SYNC_OP_HEIGHTMAP_Y && op <= SYNC_OP_ITEM_ATTRIBUTE_MODIFIER;
+        return (op >= SYNC_OP_HEIGHTMAP_Y && op <= SYNC_OP_ITEM_ATTRIBUTE_MODIFIER)
+            || op == SYNC_OP_ENTITY_AGE_TICKS;
     }
 
     // ---- Gpu.spawn_client_particle flags (bits 0..2 match ServerEventCodec.PARTICLE_FLAG_*) ----
