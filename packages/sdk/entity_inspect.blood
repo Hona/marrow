@@ -957,6 +957,8 @@ pub struct SimEntityInspectState {
     pub current_interact_event: Option<EntityInteractEvent>
     /// Simulated `EntityDetails` keyed by `EntityId.bits`.
     pub details: Map<u64, EntityDetails>
+    /// Simulated `Entity.getEyeHeight()` overrides (in blocks) keyed by `EntityId.bits`.
+    pub eye_heights: Map<u64, f32>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
     pub effects: Map<u64, Vec<EntityEffect>>
     /// Simulated display names keyed by `EntityId.bits`.
@@ -1007,6 +1009,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         current_death_event: .None,
         current_interact_event: .None,
         details: Map.new<u64, EntityDetails>(),
+        eye_heights: Map.new<u64, f32>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
         display_names: Map.new<u64, str>(),
         usernames: Vec.new<SimUsernameEntry>(),
@@ -1041,6 +1044,69 @@ priv fn ei_copy_str_i64(s: str, max_total: u64, mut out: [u8]) -> i64 {
         i += 1u64
     }
     total.to_i64()
+}
+
+/// Vanilla `EntityDimensions.defaultEyeHeight` factor (`0.85`) used by `SimHost` when no explicit
+/// `sim_set_entity_eye_height` override is set on a live non-player entity.
+pub const DEFAULT_ENTITY_EYE_HEIGHT_FACTOR: f32 = 0.85f32
+
+/// Wire byte length of an `OP_WR_ENTITY_EYE_HEIGHT` request (`entity: u64` LE).
+pub const ENTITY_EYE_HEIGHT_REQ_WIRE_BYTES: u64 = 8u64
+
+/// Wire byte length of an `OP_WR_ENTITY_EYE_HEIGHT` response (`present: u8`, `eye_height: f32` LE).
+pub const ENTITY_EYE_HEIGHT_RESP_WIRE_BYTES: u64 = 5u64
+
+/// Normalizes a candidate entity eye height in blocks, returning `.None` for non-finite or
+/// negative values and folding `-0.0` to `+0.0`.
+@budget(max_heap_allocs: 0)
+pub fn sanitize_entity_eye_height(v: f32) -> Option<f32> {
+    if !std.f32.is_finite(v) || v < 0.0f32 {
+        return .None
+    }
+    if v == 0.0f32 { .Some(0.0f32) } else { .Some(v) }
+}
+
+/// Decodes a 5-byte `OP_WR_ENTITY_EYE_HEIGHT` response (`present: u8`, `eye_height: f32` LE).
+/// Returns `.None` when short, `present != 1`, non-finite, or negative.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_eye_height(raw: [u8]) -> Option<f32> {
+    if raw.len() < ENTITY_EYE_HEIGHT_RESP_WIRE_BYTES || raw[0u64] != 1u8 {
+        return .None
+    }
+    sanitize_entity_eye_height(f32.from_bits(wire.get_u32_le(raw, 1u64)))
+}
+
+/// Reads simulated `Entity.getEyeHeight()` for `entity` from a locked `SimState`.
+///
+/// Returns an explicit `sim_set_entity_eye_height` override first, then `sim_player_eye_height_locked`
+/// for a live `SimPlayer` backing entity, then `height * DEFAULT_ENTITY_EYE_HEIGHT_FACTOR` for any
+/// other live entity in `st.entities`, or `.None` when null, unknown, removed, or invalid.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_eye_height_locked(st: SimState, entity: ai.EntityId) -> Option<f32> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    if st.ei.eye_heights.lookup(resolved.bits) is .Some(h) {
+        return sanitize_entity_eye_height(h)
+    }
+    let .Some(idx) = ai.EntityWorld.index_of(st.entities, resolved) else {
+        return .None
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == resolved.bits {
+            return match sim_player_eye_height_locked(st, st.players[pi].id) {
+                .Some(ph) => sanitize_entity_eye_height(ph),
+                .None => .None,
+            }
+        }
+        pi += 1u64
+    }
+    let h: f32 = st.entities.height[idx.to_u64()]
+    if !std.f32.is_finite(h) || h < 0.0f32 {
+        return .None
+    }
+    sanitize_entity_eye_height(h * DEFAULT_ENTITY_EYE_HEIGHT_FACTOR)
 }
 
 /// Reads simulated `EntityDetails` for `entity` from a locked `SimState`.
@@ -1226,6 +1292,28 @@ pub fn sim_set_entity_details(s: std.sync.Shared<std.sync.Mutex<SimState>>, enti
         match d {
             .Some(v) => { st.ei.details.insert(resolved.bits, v) },
             .None => { let _ = st.ei.details.remove(resolved.bits) },
+        }
+    })
+}
+
+/// Sets or clears a simulated `Entity.getEyeHeight()` override (in blocks) for `entity` on `s`.
+/// Non-finite or negative values clear any existing override; `-0.0` is normalized to `+0.0`.
+pub fn sim_set_entity_eye_height(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    eye_height: Option<f32>,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    let clean: Option<f32> = match eye_height {
+        .Some(v) => sanitize_entity_eye_height(v),
+        .None => .None,
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        match clean {
+            .Some(v) => { st.ei.eye_heights.insert(resolved.bits, v) },
+            .None => { let _ = st.ei.eye_heights.remove(resolved.bits) },
         }
     })
 }

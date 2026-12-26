@@ -4981,6 +4981,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             if rm {
                 marrow.sim_remove_ride_links_for_locked(mut b_sl35[0u64].sim, resolved)
                 marrow.sim_remove_entity_extras_locked(mut b_sl35[0u64].sim, resolved)
+                let _ = b_sl35[0u64].sim.ei.eye_heights.remove(resolved.bits)
             }
             rm
         }
@@ -6874,6 +6875,11 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_entity_details(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
+    fn entity_eye_height(entity: ai.EntityId) -> Option<f32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_eye_height(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
     }
     fn entity_effects(entity: ai.EntityId, mut out: [marrow.EntityEffect]) -> u32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

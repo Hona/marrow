@@ -4345,7 +4345,7 @@ pub fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.Entity
 /// entity handle (generation `>= 2`, so it never collides with `player_entity(id)`).
 ///
 /// For non-zero `player_id`, `SimHost` entity reads and writes (including `entity_get`,
-/// `entity_details`, `entity_effects`, `entity_display_name`, `entity_uuid`, `entity_custom_name`,
+/// `entity_details`, `entity_eye_height`, `entity_effects`, `entity_display_name`, `entity_uuid`, `entity_custom_name`,
 /// `entity_item`, `entity_item_details`, `entity_data_*`, `entity_attr_*`, `entity_sounds`,
 /// `entity_visual_meta`, riding/pose/control ops, `apply_damage`, `player_effect`, and
 /// `player_selected_slot`) and `sim_set_entity_*` / `sim_entity_*` helpers accept both the returned

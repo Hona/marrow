@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PlayerOpsCodec;
@@ -788,6 +789,78 @@ public final class Mc264EntityInspect {
 
     private static double safeF64(double v) {
         return Double.isFinite(v) ? v : 0.0;
+    }
+
+    /**
+     * Handles {@link PlayerOpsCodec#SYNC_OP_ENTITY_EYE_HEIGHT} ({@code WorldRead.entity_eye_height})
+     * on either the server thread or the client thread (never loading client classes on a dedicated
+     * server). Returns {@code -1} on malformed buffers, {@code 1} with {@code out[0] == 0} when
+     * absent/invalid/removed/off-thread/non-finite/negative, or {@code 5} with {@code out[0] == 1}
+     * and the little-endian IEEE-754 {@code f32} eye height in {@code out[1..5]}.
+     */
+    static int syncEntityEyeHeight(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES
+            || in.length < PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES
+            || out.length < PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e;
+        if (srv != null && srv.isSameThread()) {
+            if (adapter == null || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                out[0] = 0;
+                return 1;
+            }
+            e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        } else {
+            if (gen != 1L || adapter == null) {
+                out[0] = 0;
+                return 1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            e = Mc264BiomeClimate.clientEntityOnClientThread(lowId);
+        }
+        return encodeEntityEyeHeight(e, out);
+    }
+
+    /**
+     * Encodes {@link Entity#getEyeHeight()} into {@code out} (at least
+     * {@link PlayerOpsCodec#ENTITY_EYE_HEIGHT_RESP_BYTES} bytes). Returns {@code 1} with
+     * {@code out[0] == 0} for null or removed entities and non-finite or negative values; folds
+     * {@code -0.0f} to {@code +0.0f}.
+     */
+    static int encodeEntityEyeHeight(Entity e, byte[] out) {
+        if (e == null || e.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        float eye = e.getEyeHeight();
+        if (!Float.isFinite(eye) || eye < 0.0f) {
+            out[0] = 0;
+            return 1;
+        }
+        float clean = eye == 0.0f ? 0.0f : eye;
+        out[0] = 1;
+        PlayerOpsCodec.putLe32(out, 1, Float.floatToRawIntBits(clean));
+        return PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES;
     }
 
     private int syncEntityDetails(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {

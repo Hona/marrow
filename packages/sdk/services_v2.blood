@@ -3599,6 +3599,11 @@ pub shareable service WorldRead {
     /// Reads extended server-side `EntityDetails` (health, max health, absorption, armor, age,
     /// owner UUID, horse speed/jump, wolf/cat collar color, item frame rotation). Server-only on live hosts.
     fn entity_details(entity: ai.EntityId) -> Option<EntityDetails>
+    /// Returns `entity`'s exact current eye height in blocks (`Entity.getEyeHeight`), reflecting
+    /// baby dimensions, pose, and `Attributes.SCALE`, on both server and client hooks.
+    /// Returns `.None` for null, invalid, unknown, or removed entities, off-thread calls, or
+    /// non-finite/negative values.
+    fn entity_eye_height(entity: ai.EntityId) -> Option<f32>
     /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects (with beneficial flag)
     /// for `entity` and returns the count written. Server-only on live hosts.
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32

@@ -1,6 +1,8 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.OffHeapRegion;
@@ -9,7 +11,9 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Objects;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -24,6 +28,8 @@ import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
@@ -34,6 +40,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.world.entity.animal.parrot.Parrot;
 import net.minecraft.world.entity.animal.sheep.Sheep;
@@ -103,6 +111,8 @@ public final class Mc264EntityInteractHookTest {
         private static long tick = 100L;
 
         private static final class TestServerLevel extends ServerLevel {
+            Map<Integer, Entity> entitiesById;
+
             TestServerLevel() {
                 super(null, null, null, null, null, null, null, false);
             }
@@ -110,6 +120,11 @@ public final class Mc264EntityInteractHookTest {
             @Override
             public long getGameTime() {
                 return tick;
+            }
+
+            @Override
+            public Entity getEntity(int id) {
+                return entitiesById != null ? entitiesById.get(id) : null;
             }
         }
 
@@ -215,7 +230,8 @@ public final class Mc264EntityInteractHookTest {
             Path tmp = Files.createTempDirectory("mc264-entity-interact-hook");
             HostCoreRuntime rt = new HostCoreRuntime(mod, tmp, HostAbi.MC_26_4_1, true, false, true);
             try {
-                new Mc264Adapter(rt).install();
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                adapter.install();
                 setField(rt, HostCoreRuntime.class, "initialized", true);
                 setField(rt, HostCoreRuntime.class, "activeHooksMask", HostAbi.HOOK_ENTITY_INTERACT);
                 Field hf = HostCoreRuntime.class.getDeclaredField("hostFrame");
@@ -223,6 +239,7 @@ public final class Mc264EntityInteractHookTest {
                 ((OffHeapRegion) hf.get(rt)).putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_ENTITY_INTERACT);
 
                 TestServerLevel serverLevel = alloc(TestServerLevel.class);
+                serverLevel.entitiesById = new HashMap<>();
                 setField(serverLevel, Level.class, "isClientSide", false);
                 setField(serverLevel, Level.class, "dimension", Level.OVERWORLD);
 
@@ -461,6 +478,158 @@ public final class Mc264EntityInteractHookTest {
                 check(!Mc264ExplosionAnimalOps.applyEntitySetAge(stand, 0), "armor stand rejected");
                 check(!Mc264ExplosionAnimalOps.applyEntitySetAge(itemEnt, 0), "item entity rejected");
                 check(!Mc264ExplosionAnimalOps.applyEntitySetAge(player, 0), "player rejected");
+
+                // #1031: WorldRead.entity_eye_height encodes Entity.getEyeHeight() for babies, poses, and scale,
+                // and returns absent for null/removed/invalid/off-thread/non-finite/negative values.
+                byte[] eyeOut = new byte[PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES];
+                byte[] eyeIn = new byte[PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES];
+                Zombie eyeZombie = new Zombie(EntityTypes.ZOMBIE, serverMob.level());
+                eyeZombie.setId(101);
+                float adultZombieEye = eyeZombie.getEyeHeight();
+                check(adultZombieEye > 1.0f, "adult zombie eye height > 1.0");
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "adult zombie encoded len");
+                checkEq((byte) 1, eyeOut[0], "adult zombie present");
+                checkEq(Float.floatToRawIntBits(adultZombieEye), PlayerOpsCodec.le32(eyeOut, 1), "adult zombie eye bits");
+
+                eyeZombie.setBaby(true);
+                eyeZombie.refreshDimensions();
+                float babyZombieEye = eyeZombie.getEyeHeight();
+                check(babyZombieEye > 0.0f && babyZombieEye < adultZombieEye, "baby zombie eye height smaller than adult");
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "baby zombie encoded len");
+                checkEq(Float.floatToRawIntBits(babyZombieEye), PlayerOpsCodec.le32(eyeOut, 1), "baby zombie eye bits");
+
+                eyeZombie.setBaby(false);
+                eyeZombie.setPose(Pose.SLEEPING);
+                eyeZombie.refreshDimensions();
+                float sleepingEye = eyeZombie.getEyeHeight();
+                check(sleepingEye < babyZombieEye, "sleeping zombie eye height smaller than baby");
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "sleeping zombie encoded len");
+                checkEq(Float.floatToRawIntBits(sleepingEye), PlayerOpsCodec.le32(eyeOut, 1), "sleeping zombie eye bits");
+
+                eyeZombie.setPose(Pose.STANDING);
+                Objects.requireNonNull(eyeZombie.getAttribute(Attributes.SCALE)).setBaseValue(2.0);
+                eyeZombie.refreshDimensions();
+                float scaledEye = eyeZombie.getEyeHeight();
+                check(Math.abs(scaledEye - adultZombieEye * 2.0f) < 1e-4f, "scaled zombie eye height doubles");
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "scaled zombie encoded len");
+                checkEq(Float.floatToRawIntBits(scaledEye), PlayerOpsCodec.le32(eyeOut, 1), "scaled zombie eye bits");
+
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(stand, eyeOut), "armor stand encoded len");
+                checkEq(Float.floatToRawIntBits(stand.getEyeHeight()), PlayerOpsCodec.le32(eyeOut, 1), "armor stand eye bits");
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(itemEnt, eyeOut), "item entity encoded len");
+                checkEq(Float.floatToRawIntBits(itemEnt.getEyeHeight()), PlayerOpsCodec.le32(eyeOut, 1), "item entity eye bits");
+
+                // Removed, null, 0.0f, -0.0f, negative, and non-finite eye heights.
+                checkEq(1, Mc264EntityInspect.encodeEntityEyeHeight(null, eyeOut), "null entity absent len");
+                checkEq((byte) 0, eyeOut[0], "null entity absent");
+                checkEq(1, Mc264EntityInspect.encodeEntityEyeHeight(removedSheep, eyeOut), "removed sheep absent len");
+                checkEq((byte) 0, eyeOut[0], "removed sheep absent");
+                setField(eyeZombie, Entity.class, "eyeHeight", 0.0f);
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "zero eye height allowed");
+                checkEq(0, PlayerOpsCodec.le32(eyeOut, 1), "zero eye height bits");
+                setField(eyeZombie, Entity.class, "eyeHeight", -0.0f);
+                checkEq(5, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "neg zero eye height allowed");
+                checkEq(0, PlayerOpsCodec.le32(eyeOut, 1), "neg zero folded to +0.0f");
+                for (float badEye : new float[] { -0.001f, -1.5f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY }) {
+                    setField(eyeZombie, Entity.class, "eyeHeight", badEye);
+                    eyeOut[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityEyeHeight(eyeZombie, eyeOut), "bad eye height absent len: " + badEye);
+                    checkEq((byte) 0, eyeOut[0], "bad eye height absent: " + badEye);
+                }
+                setField(eyeZombie, Entity.class, "eyeHeight", adultZombieEye);
+
+                // Server-thread vs off-thread lookup (including transient alias and invalid generations).
+                serverLevel.entitiesById.put(101, eyeZombie);
+                removedSheep.setId(102);
+                serverLevel.entitiesById.put(102, removedSheep);
+                DedicatedServer fakeSrv = alloc(DedicatedServer.class);
+                setField(fakeSrv, MinecraftServer.class, "levels", Map.of(Level.OVERWORLD, serverLevel));
+                setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                PlayerOpsCodec.putLe64(eyeIn, 0, Mc264Adapter.liveEntityId(101));
+                checkEq(5, Mc264EntityInspect.syncEntityEyeHeight(fakeSrv, adapter, eyeIn, 8, eyeOut, 5), "server live hit");
+                checkEq(Float.floatToRawIntBits(adultZombieEye), PlayerOpsCodec.le32(eyeOut, 1), "server live bits");
+                long transientId = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 77L;
+                adapter.bindTransientEntity(fakeSrv, transientId, 101);
+                PlayerOpsCodec.putLe64(eyeIn, 0, transientId);
+                checkEq(5, Mc264EntityInspect.syncEntityEyeHeight(fakeSrv, adapter, eyeIn, 8, eyeOut, 5), "server transient hit");
+                checkEq(Float.floatToRawIntBits(adultZombieEye), PlayerOpsCodec.le32(eyeOut, 1), "server transient bits");
+                for (long missId : new long[] {
+                    0L, 101L, 1L << 32, (2L << 32) | 101L,
+                    Mc264Adapter.liveEntityId(102), Mc264Adapter.liveEntityId(999),
+                    (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 999L
+                }) {
+                    PlayerOpsCodec.putLe64(eyeIn, 0, missId);
+                    eyeOut[0] = 9;
+                    checkEq(1, Mc264EntityInspect.syncEntityEyeHeight(fakeSrv, adapter, eyeIn, 8, eyeOut, 5),
+                        "server miss len id=" + missId);
+                    checkEq((byte) 0, eyeOut[0], "server miss absent id=" + missId);
+                }
+
+                // Client-thread lookup, off-thread refusal, and dedicated-server refusal via Mc264BiomeClimate.ClientLookup.
+                Field clField = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+                clField.setAccessible(true);
+                Object prevCl = clField.get(null);
+                boolean[] onClientThread = { true };
+                int[] clientCalls = { 0 };
+                clientMob.setId(201);
+                Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                    @Override public boolean isClientThread() { return onClientThread[0]; }
+                    @Override public Level clientLevelForDim(int dim) { return null; }
+                    @Override public Entity clientEntityById(int mcId) {
+                        clientCalls[0]++;
+                        if (mcId == 201) return clientMob;
+                        if (mcId == 102) return removedSheep;
+                        return null;
+                    }
+                    @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                    @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                });
+                Path clientTmp = Files.createDirectories(tmp.resolve("client-eye"));
+                HostCoreRuntime clientRt = new HostCoreRuntime(mod, clientTmp, HostAbi.MC_26_4_1, true, false, false);
+                try {
+                    setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-server"));
+                    // Dedicated server refuses client fallback when off server thread.
+                    PlayerOpsCodec.putLe64(eyeIn, 0, Mc264Adapter.liveEntityId(201));
+                    checkEq(1, Mc264EntityInspect.syncEntityEyeHeight(fakeSrv, adapter, eyeIn, 8, eyeOut, 5),
+                        "dedicated server off-thread absent");
+                    checkEq((byte) 0, eyeOut[0], "dedicated server off-thread byte 0");
+                    checkEq(0, clientCalls[0], "dedicated server never invokes client lookup");
+
+                    Mc264Adapter clientAd = alloc(Mc264Adapter.class);
+                    setField(clientAd, Mc264Adapter.class, "runtime", clientRt);
+                    Mc264PlayerOps clientOps = new Mc264PlayerOps(clientRt);
+                    checkEq(5, clientOps.handleSyncCall(fakeSrv, clientAd, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, eyeIn, 8, eyeOut, 5),
+                        "client thread hit via Mc264PlayerOps");
+                    checkEq((byte) 1, eyeOut[0], "client thread present");
+                    checkEq(Float.floatToRawIntBits(clientMob.getEyeHeight()), PlayerOpsCodec.le32(eyeOut, 1),
+                        "client thread eye bits");
+                    checkEq(1, clientCalls[0], "client lookup called once");
+
+                    // Transient/bogus gen/zero/removed/unknown on client thread return absent.
+                    for (long missId : new long[] {
+                        0L, 201L, 1L << 32, (2L << 32) | 201L,
+                        (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 201L,
+                        Mc264Adapter.liveEntityId(102), Mc264Adapter.liveEntityId(999)
+                    }) {
+                        PlayerOpsCodec.putLe64(eyeIn, 0, missId);
+                        eyeOut[0] = 9;
+                        checkEq(1, Mc264EntityInspect.syncEntityEyeHeight(null, clientAd, eyeIn, 8, eyeOut, 5),
+                            "client miss len id=" + missId);
+                        checkEq((byte) 0, eyeOut[0], "client miss absent id=" + missId);
+                    }
+
+                    // Off both server and client threads: returns absent without calling clientEntityById.
+                    onClientThread[0] = false;
+                    int beforeOff = clientCalls[0];
+                    PlayerOpsCodec.putLe64(eyeIn, 0, Mc264Adapter.liveEntityId(201));
+                    checkEq(1, Mc264EntityInspect.syncEntityEyeHeight(fakeSrv, clientAd, eyeIn, 8, eyeOut, 5),
+                        "off-thread absent len");
+                    checkEq((byte) 0, eyeOut[0], "off-thread absent");
+                    checkEq(beforeOff, clientCalls[0], "off-thread does not call clientEntityById");
+                } finally {
+                    clientRt.shutdown();
+                    clField.set(null, prevCl);
+                }
             } finally {
                 rt.shutdown();
             }
