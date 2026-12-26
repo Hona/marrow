@@ -39,7 +39,21 @@ test "world_item, world_text, and ui_entity codecs roundtrip and validate zero-a
     assert !world_item_valid(bad_meta)
     let bad_ctx: WorldItemInstance = inst; bad_ctx.display_ctx = 10u8
     assert !world_item_valid(bad_ctx)
-    let bad_sp: WorldItemInstance = inst; bad_sp.space = 3u8
+    let cam_i: WorldItemInstance = inst
+    cam_i.space = WORLD_ITEM_SPACE_CAMERA
+    cam_i.pos = [0.25f64, -0.3f64, -0.5f64]
+    assert WORLD_ITEM_SPACE_CAMERA == 3u8
+    assert wr_t_item_rt(cam_i) == .Some(cam_i)
+    let cam_blk: WorldItemInstance = cam_i
+    cam_blk.item_hash = 0u64
+    cam_blk.meta_id = 7u32
+    cam_blk.flags = WORLD_ITEM_FLAG_BLOCK_STATE | WORLD_ITEM_FLAG_AUTO_LIGHT
+    assert wr_t_item_rt(cam_blk) == .Some(cam_blk)
+    let cam_ep: WorldItemInstance = cam_i
+    cam_ep.flags = WORLD_ITEM_FLAG_ENTITY_PHASE | WORLD_ITEM_FLAG_AUTO_LIGHT
+    assert !world_item_valid(cam_ep)
+    assert wr_t_item_rt(cam_ep) == .None
+    let bad_sp: WorldItemInstance = inst; bad_sp.space = 4u8
     assert !world_item_valid(bad_sp)
     let bad_q: WorldItemInstance = inst; bad_q.quat = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
     assert !world_item_valid(bad_q)
@@ -149,6 +163,38 @@ test "SimHost records world_item_draw, world_text_draw, and Ui.entity and clears
         assert st.world_item_draws.is_empty()
         assert st.world_text_draws.is_empty()
         assert st.ui_entity_draws.is_empty()
+    })
+
+    // WORLD_ITEM_SPACE_CAMERA shares the 64-item hand-space cap and rejects ENTITY_PHASE.
+    provide { SimHost(sh) } {
+        assert Gpu.set_hand_hidden(true)
+        let batch: Vec<WorldItemInstance> = Vec.new<WorldItemInstance>()
+        let i: u32 = 0u32
+        while i < 32u32 {
+            let mh: WorldItemInstance = WorldItemInstance.at(0x100u64 + i.to_u64(), 0.0f64, 0.0f64, -0.5f64)
+            mh.space = WORLD_ITEM_SPACE_FIRST_PERSON_MAIN_HAND
+            batch.push(mh)
+            i += 1u32
+        }
+        let j: u32 = 0u32
+        while j < 40u32 {
+            let ci: WorldItemInstance = WorldItemInstance.at(0x200u64 + j.to_u64(), 0.0f64, -0.2f64, -0.5f64)
+            ci.space = WORLD_ITEM_SPACE_CAMERA
+            batch.push(ci)
+            j += 1u32
+        }
+        let bad_cam: WorldItemInstance = WorldItemInstance.at(0x999u64, 0.0f64, 0.0f64, -0.5f64)
+        bad_cam.space = WORLD_ITEM_SPACE_CAMERA
+        bad_cam.flags = WORLD_ITEM_FLAG_ENTITY_PHASE
+        assert Gpu.world_item_draw([bad_cam]) == 0u32
+        assert Gpu.world_item_draw(batch.view_of()) == WORLD_ITEM_MAX_HAND_PER_FRAME
+        // World-space items still fit inside WORLD_ITEM_MAX_PER_FRAME after hand cap is full.
+        let wi: WorldItemInstance = WorldItemInstance.at(0x300u64, 0.0f64, 64.0f64, 0.0f64)
+        assert Gpu.world_item_draw([wi]) == 1u32
+    }
+    sim_advance_frame(sh)
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.world_item_draws.is_empty()
     })
 }
 

@@ -6,7 +6,7 @@ namespace marrow
 
 /// Maximum `WorldItemInstance` records accepted across all mods per frame.
 pub const WORLD_ITEM_MAX_PER_FRAME: u32 = 4096u32
-/// Maximum first-person held-item sub-item instances accepted per frame (counted inside `WORLD_ITEM_MAX_PER_FRAME`).
+/// Maximum first-person hand-space and camera-space item instances accepted per frame (counted inside `WORLD_ITEM_MAX_PER_FRAME`).
 pub const WORLD_ITEM_MAX_HAND_PER_FRAME: u32 = 64u32
 /// Exact little-endian wire byte size of one `WorldItemInstance` (`72` bytes).
 pub const WORLD_ITEM_WIRE_BYTES: u64 = 72u64
@@ -38,6 +38,17 @@ pub const WORLD_ITEM_SPACE_WORLD: u8 = 0u8
 pub const WORLD_ITEM_SPACE_FIRST_PERSON_MAIN_HAND: u8 = 1u8
 /// `WorldItemInstance.space`: `pos` is relative to the local player's first-person off-hand item `PoseStack`.
 pub const WORLD_ITEM_SPACE_FIRST_PERSON_OFF_HAND: u8 = 2u8
+/// `WorldItemInstance.space`: `pos` and `quat` are relative to the first-person camera
+/// (`+X` right, `+Y` up, `-Z` forward), with no vanilla hand swing, bob, hurt tilt, or equip
+/// offset. Drawn in the first-person hand pass with the unscaled `hud_fov_deg` projection and
+/// cleared hand depth buffer, so `Gpu.set_fov` does not zoom it and nearby walls do not clip it.
+///
+/// Still renders while `Gpu.set_hand_hidden(true)` is active. Skipped outside the first-person
+/// hand pass (third person, panoramic mode, sleeping, hidden HUD, spectator, detached camera
+/// without `CAM_DETACH_HAND_FOLLOW_CAMERA`, or a capture requesting a hidden hand). Shares the
+/// `WORLD_ITEM_MAX_HAND_PER_FRAME` (`64`) cap with `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`, and
+/// cannot be combined with `WORLD_ITEM_FLAG_ENTITY_PHASE`.
+pub const WORLD_ITEM_SPACE_CAMERA: u8 = 3u8
 
 /// `WorldItemInstance.flags` bit 0: render at fullbright (`block=15, sky=15`), ignoring world light.
 pub const WORLD_ITEM_FLAG_FULLBRIGHT: u16 = 1u16 << 0u16
@@ -45,7 +56,8 @@ pub const WORLD_ITEM_FLAG_FULLBRIGHT: u16 = 1u16 << 0u16
 /// `ITEMS_3D` for 3D block models) so flattened drawer-face labels avoid dark angled normals.
 pub const WORLD_ITEM_FLAG_FLAT_LIGHT: u16 = 1u16 << 1u16
 /// `WorldItemInstance.flags` bit 2: sample live `(block_light, sky_light)` from the client world at
-/// `pos` (or inherit the held hand's packed light for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
+/// `pos` (at the camera position for `WORLD_ITEM_SPACE_CAMERA`, or inherit the held hand's packed
+/// light for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
 pub const WORLD_ITEM_FLAG_AUTO_LIGHT: u16 = 1u16 << 2u16
 /// `WorldItemInstance.flags` bit 3: nudge slightly toward the camera (`0.002` blocks) to avoid
 /// Z-fighting when placed flush on a block face.
@@ -68,7 +80,8 @@ pub const WORLD_ITEM_FLAG_BLOCK_CORNER_ORIGIN: u16 = 1u16 << 6u16
 /// Queue these from `on_frame_begin`, which runs before the world of the same frame is drawn. By
 /// `on_world_render_instanced` the world is finished: the item is then drawn as if the bit were not set,
 /// with one `WORLD_ITEM_ENTITY_PHASE_LATE` warning. Cannot be combined with `WORLD_ITEM_FLAG_FLAT_LIGHT`
-/// (entities share the world's lighting); has no effect on `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`.
+/// (entities share the world's lighting) or `WORLD_ITEM_SPACE_CAMERA` (drawn in the post-world hand
+/// pass); has no effect on `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`.
 pub const WORLD_ITEM_FLAG_ENTITY_PHASE: u16 = 1u16 << 7u16
 /// Bitmask of all recognized `WorldItemInstance.flags` bits.
 pub const WORLD_ITEM_FLAG_VALID_MASK: u16 =
@@ -150,13 +163,13 @@ pub struct WorldItemInstance {
     pub meta_id: u32
     /// Vanilla `ItemDisplayContext` code (`ITEM_DISPLAY_*`, `0..=9`).
     pub display_ctx: u8
-    /// Coordinate space (`WORLD_ITEM_SPACE_*`, `0..=2`).
+    /// Coordinate space (`WORLD_ITEM_SPACE_*`, `0..=3`).
     pub space: u8
     /// Block light level (`0..=15`, clamped on encode/host).
     pub block_light: u8
     /// Sky light level (`0..=15`, clamped on encode/host).
     pub sky_light: u8
-    /// World-space position `[x, y, z]` (or hand-local offset for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
+    /// World-space position `[x, y, z]` (hand-local for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`, or camera-local for `WORLD_ITEM_SPACE_CAMERA`).
     pub pos: [f64; 3]
     /// Orientation quaternion `[qx, qy, qz, qw]` (identity `[0, 0, 0, 1]`; normalized by the host).
     pub quat: [f32; 4]
@@ -386,7 +399,7 @@ pub fn world_item_valid(inst: WorldItemInstance) -> bool {
     if (inst.item_hash == 0u64 && !is_block_by_id) || inst.meta_id == 0xFFFF_FFFFu32 {
         return false
     }
-    if inst.display_ctx > ITEM_DISPLAY_ON_SHELF || inst.space > WORLD_ITEM_SPACE_FIRST_PERSON_OFF_HAND {
+    if inst.display_ctx > ITEM_DISPLAY_ON_SHELF || inst.space > WORLD_ITEM_SPACE_CAMERA {
         return false
     }
     if (inst.flags & (~WORLD_ITEM_FLAG_VALID_MASK)) != 0u16 {
@@ -394,6 +407,9 @@ pub fn world_item_valid(inst: WorldItemInstance) -> bool {
     }
     let lit_apart: u16 = WORLD_ITEM_FLAG_ENTITY_PHASE | WORLD_ITEM_FLAG_FLAT_LIGHT
     if (inst.flags & lit_apart) == lit_apart {
+        return false
+    }
+    if inst.space == WORLD_ITEM_SPACE_CAMERA && (inst.flags & WORLD_ITEM_FLAG_ENTITY_PHASE) != 0u16 {
         return false
     }
     if !wr_pos_valid(inst.pos) || !wr_quat_valid(inst.quat) {

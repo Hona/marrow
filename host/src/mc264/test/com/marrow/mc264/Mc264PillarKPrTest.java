@@ -589,7 +589,9 @@ public final class Mc264PillarKPrTest {
         ArrayList<WorldItem> world = new ArrayList<>();
         ArrayList<WorldItem> main = new ArrayList<>();
         ArrayList<WorldItem> off = new ArrayList<>();
-        checkEq(2, WorldRenderCodec.decodeWorldItems(bb, world, main, off), "2 valid block items");
+        ArrayList<WorldItem> cam = new ArrayList<>();
+        checkEq(2, WorldRenderCodec.decodeWorldItems(bb, world, main, off, cam), "2 valid block items");
+        checkEq(0, cam.size(), "no camera items");
         checkEq(42, world.get(0).metaId(), "item 0 metaId");
         checkEq(0xCAFEL, world.get(1).itemHash(), "item 1 hash");
     }

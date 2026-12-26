@@ -10663,6 +10663,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return co != null && co.isHandHidden() || Mc264DetachedCamera.shouldHideHand() || Mc264FrameReadback.shouldHideHand();
     }
 
+    /**
+     * After-invoke hook on {@code GameRenderer.render3dHud}'s {@code renderItemInHand} call for
+     * camera-space first-person draws ({@code WORLD_ITEM_SPACE_CAMERA}). Runs even when
+     * {@code Gpu.set_hand_hidden(true)} vetoes vanilla hands.
+     */
+    public static void onAfterRenderItemInHand(
+        CameraRenderState camera,
+        net.minecraft.client.renderer.state.level.PlayerRenderState player,
+        com.mojang.renderpearl.api.textures.GpuTextureView depthView
+    ) {
+        Mc264Adapter ad = active;
+        Mc264WorldItemText wit = ad != null ? ad.worldItemText : null;
+        if (wit != null) {
+            wit.flushCameraSpace(ad.client, ad.runtime, camera, player, depthView);
+        }
+    }
+
     private Mc264WorldItemText ensureWorldItemText() {
         Mc264WorldItemText wit = this.worldItemText;
         if (wit == null) {
