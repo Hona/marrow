@@ -1,0 +1,2964 @@
+namespace cli
+
+// ---------------------------------------------------------------------------
+// Asset & data reference verification for `marrow check` (issue #1056)
+// ---------------------------------------------------------------------------
+
+priv const CAR_MAX_PARENT_DEPTH: u64 = 32u64
+priv const CAR_MAX_TEX_VAR_DEPTH: u64 = 32u64
+priv const CAR_MAX_JSON_WALK_DEPTH: u64 = 64u64
+priv const CAR_MAX_SOUND_EVENT_DEPTH: u64 = 32u64
+
+/// Single diagnostic produced when `marrow check` follows a mod's asset and data references.
+pub struct AssetRefItem {
+    /// `true` for a hard error (causes `marrow check` to exit `1`), `false` for a warning.
+    pub is_error: bool
+    /// Stable machine-readable rule identifier (for example `missing_model` or `missing_texture`).
+    pub rule: str
+    /// Normalized path of the file containing the reference (or the missing `en_us.json` path).
+    pub path: str
+    /// Referenced identifier, texture variable, or translation key (empty when not applicable).
+    pub target: str
+    /// Concise human-readable explanation of the diagnostic.
+    pub message: str
+}
+
+/// Aggregated asset and data reference report across all mods scanned by `marrow check`.
+pub struct AssetRefReport {
+    /// Number of mod directories that had an `assets/` tree or compiled `MCNT` to check.
+    pub checked_mods: u64
+    /// Total number of error items in `items`.
+    pub error_count: u64
+    /// Total number of warning items in `items`.
+    pub warning_count: u64
+    /// Deterministic list of error and warning diagnostics.
+    pub items: Vec<AssetRefItem>
+    /// Sorted list of own-namespace models, `block/` or `item/` textures, and `.ogg` files not referenced by any scanned file.
+    pub unreferenced: Vec<str>
+}
+
+/// Returns an empty `AssetRefReport` with zero checked mods and zero diagnostics.
+pub fn asset_ref_report_empty() -> AssetRefReport {
+    AssetRefReport {
+        checked_mods: 0u64
+        error_count: 0u64
+        warning_count: 0u64
+        items: Vec.new<AssetRefItem>()
+        unreferenced: Vec.new<str>()
+    }
+}
+
+/// Appends the `"asset_refs":{...}` JSON field (without a leading comma) to `jb`.
+pub fn asset_ref_push_json_field(mut jb: std.bytes.Bytes, report: AssetRefReport) {
+    jb.push_str("\"asset_refs\":{\"ok\":")
+    jb.push_str(if report.error_count == 0u64 { "true" } else { "false" })
+    jb.push_str(",\"errors\":")
+    jb.push_u64(report.error_count)
+    jb.push_str(",\"warnings\":")
+    jb.push_u64(report.warning_count)
+    jb.push_str(",\"items\":[")
+    let i: u64 = 0u64
+    while i < report.items.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        jb.push_str("{\"severity\":")
+        json_push_str(mut jb, if report.items[i].is_error { "error" } else { "warning" })
+        jb.push_str(",\"rule\":")
+        json_push_str(mut jb, report.items[i].rule)
+        jb.push_str(",\"path\":")
+        json_push_str(mut jb, report.items[i].path)
+        jb.push_str(",\"target\":")
+        json_push_str(mut jb, report.items[i].target)
+        jb.push_str(",\"message\":")
+        json_push_str(mut jb, report.items[i].message)
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_str("],\"unreferenced\":")
+    fuse_json_push_str_array(mut jb, report.unreferenced)
+    jb.push_byte('}')
+}
+
+// ---------------------------------------------------------------------------
+// Host-matched Minecraft 26.4.1 vanilla rename tables (mirrors VirtualPackV2)
+// ---------------------------------------------------------------------------
+
+priv fn car_vanilla_sub_path(raw: str) -> Option<str> {
+    if raw.len() == 0u64 || raw.byte(0u64) == '#' {
+        return .None
+    }
+    let colon: u64 = 0u64
+    while colon < raw.len() && raw.byte(colon) != ':' {
+        colon += 1u64
+    }
+    if colon == raw.len() {
+        return .Some(raw.clone())
+    }
+    if colon == 9u64 && raw.starts_with("minecraft:") {
+        return .Some(raw[10u64..raw.len()].clone())
+    }
+    .None
+}
+
+/// Maps a legacy vanilla model or texture reference to its Minecraft `26.4.1` name,
+/// matching `VirtualPackV2.remapVanilla26ModelOrTextureRef`.
+pub fn remap_vanilla_26_model_or_texture(raw: str) -> Option<str> {
+    let .Some(sub) = car_vanilla_sub_path(raw) else {
+        return .None
+    }
+    if sub == "block/chain" {
+        return .Some("minecraft:block/iron_chain")
+    }
+    if sub == "item/chain" {
+        return .Some("minecraft:item/iron_chain")
+    }
+    .None
+}
+
+/// Maps a legacy vanilla model `parent` reference to its Minecraft `26.4.1` name,
+/// matching `VirtualPackV2.remapVanilla26Parent`.
+pub fn remap_vanilla_26_parent(raw: str) -> Option<str> {
+    if remap_vanilla_26_model_or_texture(raw) is .Some(direct) {
+        return .Some(move direct)
+    }
+    let .Some(sub) = car_vanilla_sub_path(raw) else {
+        return .None
+    }
+    if sub == "item/acacia_pressure_plate" { return .Some("minecraft:block/acacia_pressure_plate") }
+    if sub == "item/birch_pressure_plate" { return .Some("minecraft:block/birch_pressure_plate") }
+    if sub == "item/crimson_pressure_plate" { return .Some("minecraft:block/crimson_pressure_plate") }
+    if sub == "item/dark_oak_pressure_plate" { return .Some("minecraft:block/dark_oak_pressure_plate") }
+    if sub == "item/heavy_weighted_pressure_plate" { return .Some("minecraft:block/heavy_weighted_pressure_plate") }
+    if sub == "item/jungle_pressure_plate" { return .Some("minecraft:block/jungle_pressure_plate") }
+    if sub == "item/light_weighted_pressure_plate" { return .Some("minecraft:block/light_weighted_pressure_plate") }
+    if sub == "item/oak_pressure_plate" { return .Some("minecraft:block/oak_pressure_plate") }
+    if sub == "item/polished_blackstone_pressure_plate" { return .Some("minecraft:block/polished_blackstone_pressure_plate") }
+    if sub == "item/spruce_pressure_plate" { return .Some("minecraft:block/spruce_pressure_plate") }
+    if sub == "item/stone_pressure_plate" { return .Some("minecraft:block/stone_pressure_plate") }
+    if sub == "item/warped_pressure_plate" { return .Some("minecraft:block/warped_pressure_plate") }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal state & helpers
+// ---------------------------------------------------------------------------
+
+priv struct CarModel {
+    pub pack_path: str
+    pub id: str
+    pub ns: str
+    pub rel: str
+    pub is_source: bool
+    pub parse_ok: bool
+    pub parent: str
+    pub tex_keys: Vec<str>
+    pub tex_vals: Vec<str>
+    pub has_elements: bool
+    pub face_tex_refs: Vec<str>
+    pub override_models: Vec<str>
+}
+
+priv struct CarSoundEntry {
+    pub pack_path: str
+    pub event_id: str
+    pub name: str
+    pub is_event: bool
+}
+
+priv struct CarBuilderInfo {
+    pub scanned: bool
+    pub fn_name: str
+    pub calls_add_asset: bool
+    pub literals: Map<str, bool>
+}
+
+priv struct CarCtx {
+    pub mod_dir: str
+    pub mod_id: str
+    pub pkg_name: str
+    pub path_prefix: str
+    pub has_assets_tree: bool
+    pub has_external_clot: bool
+    pub has_mcnt: bool
+    pub own_ns: Map<str, bool>
+    pub vfs_files: Map<str, bool>
+    pub disk_files: Map<str, str>
+    pub clot_json: Map<str, Vec<u8>>
+    pub source_files: Vec<str>
+    pub source_set: Map<str, bool>
+    pub mod_dir_data: Map<str, bool>
+    pub referenced: Map<str, bool>
+    pub root_models: Map<str, bool>
+    pub item_def_referenced_models: Map<str, bool>
+    pub used_as_parent: Map<str, bool>
+    pub mcnt_blocks: Map<str, bool>
+    pub mcnt_items: Map<str, bool>
+    pub mcnt_all: Map<str, bool>
+    pub mcnt_enchantments: Map<str, bool>
+    pub asset_blocks: Map<str, bool>
+    pub asset_items: Map<str, bool>
+    pub item_def_ids: Map<str, bool>
+    pub item_model_ids: Map<str, bool>
+    pub builder: CarBuilderInfo
+}
+
+priv fn car_ctx_new(mod_dir: str, mod_id: str, pkg_name: str, path_prefix: str) -> CarCtx {
+    let clean_prefix: str = car_clean_prefix(path_prefix)
+    CarCtx {
+        mod_dir: mod_dir.clone()
+        mod_id: mod_id.clone()
+        pkg_name: pkg_name.clone()
+        path_prefix: move clean_prefix
+        has_assets_tree: false
+        has_external_clot: false
+        has_mcnt: false
+        own_ns: Map.new<str, bool>()
+        vfs_files: Map.new<str, bool>()
+        disk_files: Map.new<str, str>()
+        clot_json: Map.new<str, Vec<u8>>()
+        source_files: Vec.new<str>()
+        source_set: Map.new<str, bool>()
+        mod_dir_data: Map.new<str, bool>()
+        referenced: Map.new<str, bool>()
+        root_models: Map.new<str, bool>()
+        item_def_referenced_models: Map.new<str, bool>()
+        used_as_parent: Map.new<str, bool>()
+        mcnt_blocks: Map.new<str, bool>()
+        mcnt_items: Map.new<str, bool>()
+        mcnt_all: Map.new<str, bool>()
+        mcnt_enchantments: Map.new<str, bool>()
+        asset_blocks: Map.new<str, bool>()
+        asset_items: Map.new<str, bool>()
+        item_def_ids: Map.new<str, bool>()
+        item_model_ids: Map.new<str, bool>()
+        builder: CarBuilderInfo {
+            scanned: false
+            fn_name: ""
+            calls_add_asset: false
+            literals: Map.new<str, bool>()
+        }
+    }
+}
+
+priv fn car_clean_prefix(raw: str) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let norm: str = doc_normalize_path(raw)
+    let start: u64 = 0u64
+    while start + 2u64 <= norm.len() && norm.byte(start) == '.' && norm.byte(start + 1u64) == '/' {
+        start += 2u64
+    }
+    let end: u64 = norm.len()
+    while end > start && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end <= start {
+        return ""
+    }
+    let sub: str = norm[start..end].clone()
+    if sub == "." {
+        ""
+    } else {
+        sub
+    }
+}
+
+priv fn car_display_path(prefix: str, pack_path: str) -> str {
+    if prefix.len() == 0u64 {
+        pack_path.clone()
+    } else {
+        "${prefix}/${pack_path}"
+    }
+}
+
+priv fn car_push_item(
+    mut report: AssetRefReport,
+    prefix: str,
+    is_error: bool,
+    rule: str,
+    pack_path: str,
+    target: str,
+    message: str,
+) {
+    if is_error {
+        report.error_count += 1u64
+    } else {
+        report.warning_count += 1u64
+    }
+    report.items.push(AssetRefItem {
+        is_error: is_error
+        rule: rule.clone()
+        path: car_display_path(prefix, pack_path)
+        target: target.clone()
+        message: message.clone()
+    })
+}
+
+priv fn car_is_valid_ns(ns: str) -> bool {
+    if ns.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ns.len() {
+        if !fuse_is_ns_char(ns.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn car_is_external_ns(ns: str, mod_id: str) -> bool {
+    ns == "minecraft"
+        || ns == "realms"
+        || ns == "c"
+        || (ns == "marrow" && mod_id != "marrow")
+}
+
+priv fn car_add_own_ns(mut ctx: CarCtx, ns: str) {
+    if car_is_valid_ns(ns) && !car_is_external_ns(ns, ctx.mod_id) {
+        ctx.own_ns.insert(ns.clone(), true)
+    }
+}
+
+/// Parses a Minecraft `26.4.1` resource identifier (`[ns:]path`), defaulting to `default_ns`.
+priv fn car_parse_res_loc(raw: str, default_ns: str) -> Option<(str, str)> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let colon: u64 = 0u64
+    let found: bool = false
+    while colon < n {
+        if raw.byte(colon) == ':' {
+            found = true
+            break
+        }
+        colon += 1u64
+    }
+    let ns: str = if found {
+        if colon == 0u64 || colon + 1u64 >= n {
+            return .None
+        }
+        raw[0u64..colon].clone()
+    } else {
+        default_ns.clone()
+    }
+    let path: str = if found {
+        raw[(colon + 1u64)..n].clone()
+    } else {
+        raw.clone()
+    }
+    if !car_is_valid_ns(ns) {
+        return .None
+    }
+    let pbytes: [u8] = path
+    if !fuse_is_valid_id_path(pbytes) {
+        return .None
+    }
+    .Some((move ns, move path))
+}
+
+/// Splits `assets/<ns>/<rest>` or `data/<ns>/<rest>` into `(ns, rest)`.
+priv fn car_split_pack_ns(pack_path: str, root_prefix: str) -> Option<(str, str)> {
+    if !pack_path.starts_with(root_prefix) {
+        return .None
+    }
+    let start: u64 = root_prefix.len()
+    let n: u64 = pack_path.len()
+    let sep: u64 = start
+    while sep < n && pack_path.byte(sep) != '/' {
+        sep += 1u64
+    }
+    if sep <= start || sep + 1u64 >= n {
+        return .None
+    }
+    let ns: str = pack_path[start..sep].clone()
+    let rest: str = pack_path[(sep + 1u64)..n].clone()
+    .Some((move ns, move rest))
+}
+
+priv fn car_strip_json_suffix(s: str) -> Option<str> {
+    if s.len() <= 5u64 || !s.ends_with(".json") {
+        return .None
+    }
+    .Some(s[0u64..(s.len() - 5u64)].clone())
+}
+
+priv fn car_strip_mc_prefix(s: str) -> str {
+    if s.starts_with("minecraft:") {
+        s[10u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn car_is_builtin_model(ns: str, path: str) -> bool {
+    ns == "minecraft" && path.starts_with("builtin/") && path.len() > 8u64
+}
+
+priv fn car_should_cache_clot_json(pack_path: str) -> bool {
+    let .Some((_ns, rest)) = car_split_pack_ns(pack_path, "assets/") else {
+        return false
+    }
+    (rest.starts_with("models/") && rest.ends_with(".json"))
+        || rest == "sounds.json"
+        || rest == "lang/en_us.json"
+}
+
+priv fn car_parse_json_doc(raw: [u8]) -> Result<std.json.Doc, str> {
+    let body: [u8] = fuse_strip_bom_bytes(raw)
+    try {
+        .Ok(std.json.Doc.parse_bytes(body)?)
+    } catch {
+        e => .Err(e.format()),
+    }
+}
+
+priv fn car_read_bytes(ctx: CarCtx, pack_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if ctx.disk_files.get_view(pack_path) is .Some(full) {
+        return fs_read_bytes(full.to_owned())
+    }
+    if ctx.clot_json.get_view(pack_path) is .Some(buf) {
+        return .Some(buf.to_owned())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Companion `.clot` builder lazy scan (for mods like `examples/grapple` that
+// synthesize PNGs or other VFS entries via `ClotBuilder.add_asset` at fuse time)
+// ---------------------------------------------------------------------------
+
+priv fn car_collect_pack_str_literals(src: str, mut out: Map<str, bool>) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            i += 2u64
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+        } else if c == '"' {
+            let start: u64 = i + 1u64
+            i += 1u64
+            let has_esc_or_interp: bool = false
+            while i < n && src.byte(i) != '"' {
+                let sc: u8 = src.byte(i)
+                if sc == '\\' {
+                    has_esc_or_interp = true
+                    i += 2u64
+                } else {
+                    if sc == '$' || sc == '\n' || sc == '\r' {
+                        has_esc_or_interp = true
+                    }
+                    i += 1u64
+                }
+            }
+            if i < n && !has_esc_or_interp && i > start {
+                let lit: str = src[start..i].clone()
+                if lit.starts_with("assets/") || lit.starts_with("data/") {
+                    out.insert(move lit, true)
+                }
+            }
+            if i < n {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn car_scan_blood_for_add_asset_rec(
+    base_dir: str,
+    rel_prefix: str,
+    unloaded: Vec<str>,
+    mut calls_add_asset: bool,
+    mut literals: Map<str, bool>,
+) needs { std.sys.Fs } {
+    let cur: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
+    if rel_prefix.len() > 0u64 && fs_exists(pjoin(cur, "package.blood")) {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(cur)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        let kind: std.sys.FileKind = entries[i].kind
+        if nm.len() > 0u64 && nm.byte(0u64) != '.' {
+            let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { "${rel_prefix}/${nm}" }
+            if dir_entry_is_dir(kind, cur, nm) {
+                let skip_dir: bool = rel_prefix.len() == 0u64
+                    && (nm == "assets" || nm == "data" || nm == "build" || nm == "target" || nm == "resourcepacks")
+                if !skip_dir && !is_excluded_build_dir_rel(rel) {
+                    car_scan_blood_for_add_asset_rec(base_dir, rel, unloaded, mut calls_add_asset, mut literals)
+                }
+            } else if nm.ends_with(".blood")
+                && nm != "package.blood"
+                && nm != "marrow.blood"
+                && !is_sdk_test_file(rel)
+                && !fuse_cex_is_unloaded_rel(rel, unloaded)
+            {
+                if fs_read_text(pjoin(cur, nm)) is .Some(src) {
+                    if src.contains("add_asset(") {
+                        calls_add_asset = true
+                    }
+                    car_collect_pack_str_literals(src, mut literals)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn car_ensure_builder_scanned(mut ctx: CarCtx) needs { std.sys.Fs } {
+    if ctx.builder.scanned {
+        return
+    }
+    ctx.builder.scanned = true
+    if ctx.has_external_clot {
+        return
+    }
+    let mod_dir: str = ctx.mod_dir.clone()
+    let mod_id: str = ctx.mod_id.clone()
+    let pkg_name: str = ctx.pkg_name.clone()
+    let .Some(hit) = fuse_cex_scan_mod_dir(mod_dir, mod_id, pkg_name) else {
+        return
+    }
+    if hit.is_registrar {
+        return
+    }
+    let unloaded: Vec<str> = match fs_read_text(pjoin(mod_dir, "package.blood")) {
+        .Some(psrc) => fuse_cex_parse_unloaded(psrc),
+        .None => Vec.new<str>(),
+    }
+    let calls: bool = false
+    let lits: Map<str, bool> = Map.new<str, bool>()
+    car_scan_blood_for_add_asset_rec(mod_dir, "", unloaded, mut calls, mut lits)
+    ctx.builder.fn_name = hit.fn_name
+    ctx.builder.calls_add_asset = calls
+    ctx.builder.literals = move lits
+}
+
+/// Reports a missing own-namespace file, accounting for auto-exported companion
+/// `.clot` builders that populate `ASSET_VFS` via `add_asset` during `marrow fuse --compile`.
+priv fn car_report_missing_file(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    rule: str,
+    source_path: str,
+    target_id: str,
+    expected_vfs_path: str,
+    base_msg: str,
+) needs { std.sys.Fs } {
+    car_ensure_builder_scanned(mut ctx)
+    if ctx.builder.calls_add_asset {
+        if ctx.builder.literals.contains(expected_vfs_path) {
+            return
+        }
+        let fn_name: str = ctx.builder.fn_name.clone()
+        let prefix: str = ctx.path_prefix.clone()
+        let msg: str = "${base_msg} (not on disk; '${fn_name}' calls add_asset, pass --assets-dir with the built .clot to verify)"
+        car_push_item(mut report, prefix, false, rule, source_path, target_id, msg)
+        return
+    }
+    let prefix: str = ctx.path_prefix.clone()
+    car_push_item(mut report, prefix, true, rule, source_path, target_id, base_msg)
+}
+
+// ---------------------------------------------------------------------------
+// Input collection (mod_dir, --assets-dir trees, content.mcnt, *.clot)
+// ---------------------------------------------------------------------------
+
+priv fn car_ingest_mcnt_bytes(mut ctx: CarCtx, mcnt_bytes: [u8]) -> bool {
+    if mcnt_bytes.len() == 0u64 {
+        return false
+    }
+    let .Ok { value: view } = content.ContentPackView.open(mcnt_bytes) else {
+        return false
+    }
+    ctx.has_mcnt = true
+    let i: u32 = 0u32
+    let n_blk: u32 = content.ContentPackView.count(view, content.TBL_BLOCK)
+    while i < n_blk {
+        if content.block_at(mcnt_bytes, i) is .Some(d) {
+            fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut ctx.mcnt_blocks)
+        }
+        i += 1u32
+    }
+    i = 0u32
+    let n_itm: u32 = content.ContentPackView.count(view, content.TBL_ITEM)
+    while i < n_itm {
+        if content.item_at(mcnt_bytes, i) is .Some(d) {
+            fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut ctx.mcnt_items)
+        }
+        i += 1u32
+    }
+    let all_ids: Map<str, bool> = fuse_collect_mcnt_ids(mcnt_bytes)
+    let all_keys: [str] = all_ids.keys_view()
+    let ki: u64 = 0u64
+    while ki < all_keys.len() {
+        let k: str = all_keys[ki].clone()
+        if car_parse_res_loc(k, "minecraft") is .Some((ns, _p)) {
+            car_add_own_ns(mut ctx, ns)
+        }
+        ctx.mcnt_all.insert(move k, true)
+        ki += 1u64
+    }
+    let ench_ids: Map<str, bool> = fuse_collect_mcnt_enchantment_ids(mcnt_bytes)
+    let ench_keys: [str] = ench_ids.keys_view()
+    let ei: u64 = 0u64
+    while ei < ench_keys.len() {
+        ctx.mcnt_enchantments.insert(ench_keys[ei].clone(), true)
+        ei += 1u64
+    }
+    true
+}
+
+priv fn car_ingest_mcnt_file(mut ctx: CarCtx, mut report: AssetRefReport, full_path: str, label: str) needs { std.sys.Fs } {
+    if !fs_exists(full_path) || fs_is_dir(full_path) {
+        return
+    }
+    let .Some(raw) = fs_read_bytes(full_path) else {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_mcnt", label, "", "could not read MCNT file")
+        return
+    }
+    if !car_ingest_mcnt_bytes(mut ctx, raw.view_of()) {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_mcnt", label, "", "corrupt MCNT payload")
+    }
+}
+
+priv fn car_record_disk_tree(
+    mut ctx: CarCtx,
+    tree_dir: str,
+    root_name: str,
+    is_mod_dir_data: bool,
+) needs { std.sys.Fs } {
+    if !fs_is_dir(tree_dir) {
+        return
+    }
+    if root_name == "assets" {
+        ctx.has_assets_tree = true
+    }
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(tree_dir, "", mut rels)
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let norm_rel: str = rels[i].replace("\\", "/")
+        let pack_path: str = "${root_name}/${norm_rel}"
+        let full_path: str = pjoin(tree_dir, rels[i])
+        if root_name == "assets" {
+            if car_split_pack_ns(pack_path, "assets/") is .Some((ns, _rest)) {
+                car_add_own_ns(mut ctx, ns)
+            }
+        }
+        ctx.vfs_files.insert(pack_path.clone(), true)
+        if !ctx.disk_files.contains(pack_path) {
+            ctx.disk_files.insert(pack_path.clone(), move full_path)
+            if is_mod_dir_data {
+                ctx.mod_dir_data.insert(pack_path.clone(), true)
+            }
+        }
+        if !ctx.source_set.contains(pack_path) {
+            ctx.source_set.insert(pack_path.clone(), true)
+            ctx.source_files.push(move pack_path)
+        }
+        i += 1u64
+    }
+}
+
+priv fn car_ingest_clot_file(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    full_path: str,
+    label: str,
+) needs { std.sys.Fs } {
+    let .Some(raw_vec) = fs_read_bytes(full_path) else {
+        car_push_item(mut report, "", true, "invalid_clot", label, "", "could not read .clot file")
+        return
+    }
+    let raw: [u8] = raw_vec.view_of()
+    if pack.verify_header(raw) is .Err { error } {
+        car_push_item(mut report, "", true, "invalid_clot", label, "", "invalid .clot header: ${format_clot_err(error)}")
+        return
+    }
+    if pack.verify_digest(raw) is .Err { error } {
+        car_push_item(mut report, "", true, "invalid_clot", label, "", "invalid .clot digest: ${format_clot_err(error)}")
+        return
+    }
+    ctx.has_external_clot = true
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    if s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == content.CONTENT_MAGIC {
+        if !car_ingest_mcnt_bytes(mut ctx, s10) {
+            car_push_item(mut report, "", true, "invalid_mcnt", label, "", "corrupt MCNT payload in SECT_CONTENT_DEFS")
+        }
+    } else {
+        let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+        if lookup_bin_subtable(s5, content.CONTENT_MAGIC) is .Some((off, len)) {
+            if !car_ingest_mcnt_bytes(mut ctx, s5[off..off + len]) {
+                car_push_item(mut report, "", true, "invalid_mcnt", label, "", "corrupt MCNT payload in SECT_BIN_TABLES")
+            }
+        }
+    }
+    let n: u64 = pack.asset_count(raw).to_u64()
+    let vfs_sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    if n == 0u64 {
+        return
+    }
+    if n * FUSE_ASSET_STRIDE_BYTES != vfs_sec.len() {
+        car_push_item(mut report, "", true, "invalid_clot", label, "", "malformed SECT_ASSET_VFS stride")
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let stored_h: u64 = std.bytes.load_u64_le(vfs_sec, i * 8u64)
+        let p_off: u64 = std.bytes.load_u32_le(vfs_sec, 8u64 * n + i * 4u64).to_u64()
+        let p_len: u64 = std.bytes.load_u32_le(vfs_sec, 12u64 * n + i * 4u64).to_u64()
+        let d_off: u64 = std.bytes.load_u64_le(vfs_sec, 16u64 * n + i * 8u64)
+        let d_len: u64 = std.bytes.load_u32_le(vfs_sec, 24u64 * n + i * 4u64).to_u64()
+        if p_off > arena.len() || p_len > arena.len() - p_off || d_off > arena.len() || d_len > arena.len() - d_off {
+            car_push_item(mut report, "", true, "invalid_clot", label, "", "SECT_ASSET_VFS entry ${i} out of DATA_ARENA bounds")
+            return
+        }
+        let p_bytes: [u8] = arena[p_off..p_off + p_len]
+        let d_bytes: [u8] = arena[d_off..d_off + d_len]
+        if fuse_try_utf8_str(p_bytes) is .Some(p_str) {
+            if std.hash.xxh64(p_str, 0u64) != stored_h {
+                car_push_item(mut report, "", true, "invalid_clot", label, "", "SECT_ASSET_VFS hash mismatch for '${p_str}'")
+                return
+            }
+            if p_str.starts_with("assets/") || p_str.starts_with("data/") {
+                if p_str.starts_with("assets/") {
+                    ctx.has_assets_tree = true
+                    if car_split_pack_ns(p_str, "assets/") is .Some((cns, crest)) {
+                        if crest.starts_with("blockstates/") {
+                            if car_strip_json_suffix(crest[12u64..crest.len()].clone()) is .Some(cid) {
+                                ctx.asset_blocks.insert("${cns}:${cid}", true)
+                            }
+                        } else if crest.starts_with("items/") {
+                            if car_strip_json_suffix(crest[6u64..crest.len()].clone()) is .Some(cid) {
+                                ctx.asset_items.insert("${cns}:${cid}", true)
+                            }
+                        } else if crest.starts_with("models/item/") {
+                            if car_strip_json_suffix(crest[12u64..crest.len()].clone()) is .Some(cid) {
+                                ctx.asset_items.insert("${cns}:${cid}", true)
+                            }
+                        }
+                    }
+                }
+                ctx.vfs_files.insert(p_str.clone(), true)
+                if car_should_cache_clot_json(p_str) && !ctx.disk_files.contains(p_str) && !ctx.clot_json.contains(p_str) {
+                    ctx.clot_json.insert(p_str.clone(), fuse_clone_slice(d_bytes))
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn car_ingest_assets_dir(mut ctx: CarCtx, mut report: AssetRefReport, dir: str) needs { std.sys.Fs } {
+    car_record_disk_tree(mut ctx, pjoin(dir, "assets"), "assets", false)
+    car_record_disk_tree(mut ctx, pjoin(dir, "data"), "data", false)
+    car_ingest_mcnt_file(mut ctx, mut report, pjoin(dir, "content.mcnt"), "content.mcnt")
+    let entries: Vec<std.sys.DirEntry> = fs_list_sorted_entries(dir)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if !dir_entry_is_dir(entries[i].kind, dir, nm) && fuse_ends_with_ci(nm, ".clot") {
+            let full: str = pjoin(dir, nm)
+            car_ingest_clot_file(mut ctx, mut report, full, doc_normalize_path(full))
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model reference & blockstate / item definition checks
+// ---------------------------------------------------------------------------
+
+priv fn car_check_model_ref(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    raw_ref: str,
+    rule: str,
+    is_root: bool,
+    from_item_def: bool,
+    is_parent: bool,
+) needs { std.sys.Fs } {
+    let .Some((ns, path)) = car_parse_res_loc(raw_ref, "minecraft") else {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_id", source_path, raw_ref, "invalid model identifier '${raw_ref}'")
+        return
+    }
+    if car_is_builtin_model(ns, path) {
+        return
+    }
+    let vfs_path: str = "assets/${ns}/models/${path}.json"
+    if ns == "minecraft" {
+        if ctx.vfs_files.contains(vfs_path) {
+            ctx.referenced.insert(vfs_path.clone(), true)
+            let id: str = "${ns}:${path}"
+            if is_root { ctx.root_models.insert(id.clone(), true) }
+            if from_item_def { ctx.item_def_referenced_models.insert(id.clone(), true) }
+            if is_parent { ctx.used_as_parent.insert(id, true) }
+            return
+        }
+        let remapped: Option<str> = if is_parent {
+            remap_vanilla_26_parent(raw_ref)
+        } else {
+            remap_vanilla_26_model_or_texture(raw_ref)
+        }
+        if remapped is .Some(new_ref) {
+            let kind_label: str = if is_parent { "parent" } else { "model" }
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(
+                mut report,
+                prefix,
+                false,
+                "legacy_vanilla_ref",
+                source_path,
+                raw_ref,
+                "legacy vanilla ${kind_label} '${raw_ref}' is remapped by the 26.4.1 host to '${new_ref}'",
+            )
+        }
+        return
+    }
+    let id: str = "${ns}:${path}"
+    if ctx.own_ns.contains(ns) {
+        ctx.referenced.insert(vfs_path.clone(), true)
+        let fb_path: str = "assets/${ns}/models/marrow_fallback/${path}.json"
+        if ctx.vfs_files.contains(fb_path) {
+            ctx.referenced.insert(move fb_path, true)
+        }
+        if is_root { ctx.root_models.insert(id.clone(), true) }
+        if from_item_def { ctx.item_def_referenced_models.insert(id.clone(), true) }
+        if is_parent { ctx.used_as_parent.insert(id.clone(), true) }
+        if !ctx.vfs_files.contains(vfs_path) {
+            let kind_label: str = if is_parent { "parent model" } else { "model" }
+            car_report_missing_file(
+                mut ctx,
+                mut report,
+                rule,
+                source_path,
+                id,
+                vfs_path,
+                "missing ${kind_label} '${id}' (expected '${vfs_path}')",
+            )
+        }
+    } else if ctx.vfs_files.contains(vfs_path) {
+        ctx.referenced.insert(move vfs_path, true)
+    }
+}
+
+priv fn car_check_variant_node(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    node: std.json.DocNode,
+) needs { std.sys.Fs } {
+    if node.is_object() {
+        if node.get("model") is .Some(mn) {
+            if mn.as_str() is .Some(mref) {
+                car_check_model_ref(mut ctx, mut report, source_path, mref, "missing_model", true, false, false)
+            }
+        }
+    } else if node.is_array() {
+        let n: u64 = node.len()
+        let i: u64 = 0u64
+        while i < n {
+            if node.at(i) is .Some(elem) {
+                if elem.is_object() {
+                    if elem.get("model") is .Some(mn) {
+                        if mn.as_str() is .Some(mref) {
+                            car_check_model_ref(mut ctx, mut report, source_path, mref, "missing_model", true, false, false)
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn car_check_blockstate(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    pack_path: str,
+) needs { std.sys.Fs } {
+    let .Some(raw) = car_read_bytes(ctx, pack_path) else {
+        return
+    }
+    let doc: std.json.Doc = match car_parse_json_doc(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid blockstate JSON: ${error}")
+            return
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid blockstate JSON (expected a JSON object)")
+        return
+    }
+    if root.get("variants") is .Some(vars) {
+        if vars.is_object() {
+            let it: std.json.DocFields = vars.fields()
+            loop {
+                let .Some(f) = it.next(vars) else {
+                    break
+                }
+                car_check_variant_node(mut ctx, mut report, pack_path, f.value)
+            }
+        }
+    }
+    if root.get("multipart") is .Some(mp) {
+        if mp.is_array() {
+            let n: u64 = mp.len()
+            let i: u64 = 0u64
+            while i < n {
+                if mp.at(i) is .Some(part) {
+                    if part.is_object() {
+                        if part.get("apply") is .Some(app) {
+                            car_check_variant_node(mut ctx, mut report, pack_path, app)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn car_walk_item_model_node(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    node: std.json.DocNode,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > CAR_MAX_JSON_WALK_DEPTH || !node.is_object() {
+        return
+    }
+    let .Some(tn) = node.get("type") else {
+        return
+    }
+    let .Some(raw_ty) = tn.as_str() else {
+        return
+    }
+    let ty: str = car_strip_mc_prefix(raw_ty)
+    if ty == "model" {
+        if node.get("model") is .Some(mn) {
+            if mn.as_str() is .Some(mref) {
+                car_check_model_ref(mut ctx, mut report, source_path, mref, "missing_model", true, true, false)
+            }
+        }
+    } else if ty == "special" {
+        if node.get("base") is .Some(bn) {
+            if bn.as_str() is .Some(bref) {
+                car_check_model_ref(mut ctx, mut report, source_path, bref, "missing_model", true, true, false)
+            }
+        }
+    } else if ty == "condition" {
+        if node.get("on_true") is .Some(ot) {
+            car_walk_item_model_node(mut ctx, mut report, source_path, ot, depth + 1u64)
+        }
+        if node.get("on_false") is .Some(of) {
+            car_walk_item_model_node(mut ctx, mut report, source_path, of, depth + 1u64)
+        }
+    } else if ty == "select" {
+        if node.get("cases") is .Some(cases) {
+            if cases.is_array() {
+                let n: u64 = cases.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if cases.at(i) is .Some(c) {
+                        if c.is_object() {
+                            if c.get("model") is .Some(cm) {
+                                car_walk_item_model_node(mut ctx, mut report, source_path, cm, depth + 1u64)
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        if node.get("fallback") is .Some(fb) {
+            car_walk_item_model_node(mut ctx, mut report, source_path, fb, depth + 1u64)
+        }
+    } else if ty == "range_dispatch" {
+        if node.get("entries") is .Some(entries) {
+            if entries.is_array() {
+                let n: u64 = entries.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if entries.at(i) is .Some(e) {
+                        if e.is_object() {
+                            if e.get("model") is .Some(em) {
+                                car_walk_item_model_node(mut ctx, mut report, source_path, em, depth + 1u64)
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        if node.get("fallback") is .Some(fb) {
+            car_walk_item_model_node(mut ctx, mut report, source_path, fb, depth + 1u64)
+        }
+    } else if ty == "composite" {
+        if node.get("models") is .Some(ms) {
+            if ms.is_array() {
+                let n: u64 = ms.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if ms.at(i) is .Some(em) {
+                        car_walk_item_model_node(mut ctx, mut report, source_path, em, depth + 1u64)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn car_check_item_def(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    pack_path: str,
+) needs { std.sys.Fs } {
+    let .Some(raw) = car_read_bytes(ctx, pack_path) else {
+        return
+    }
+    let doc: std.json.Doc = match car_parse_json_doc(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid item definition JSON: ${error}")
+            return
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid item definition JSON (expected a JSON object)")
+        return
+    }
+    if root.get("model") is .Some(mn) {
+        car_walk_item_model_node(mut ctx, mut report, pack_path, mn, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model parsing, parent chains, concrete textures, and `#name` resolution
+// ---------------------------------------------------------------------------
+
+priv fn car_parse_model(
+    ctx: CarCtx,
+    mut report: AssetRefReport,
+    pack_path: str,
+    ns: str,
+    rel: str,
+    is_source: bool,
+) -> CarModel needs { std.sys.Fs } {
+    let id: str = "${ns}:${rel}"
+    let m: CarModel = CarModel {
+        pack_path: pack_path.clone()
+        id: move id
+        ns: ns.clone()
+        rel: rel.clone()
+        is_source: is_source
+        parse_ok: false
+        parent: ""
+        tex_keys: Vec.new<str>()
+        tex_vals: Vec.new<str>()
+        has_elements: false
+        face_tex_refs: Vec.new<str>()
+        override_models: Vec.new<str>()
+    }
+    let .Some(raw) = car_read_bytes(ctx, pack_path) else {
+        return m
+    }
+    let doc: std.json.Doc = match car_parse_json_doc(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if is_source {
+                car_push_item(mut report, ctx.path_prefix, true, "invalid_json", pack_path, "", "invalid model JSON: ${error}")
+            }
+            return m
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        if is_source {
+            car_push_item(mut report, ctx.path_prefix, true, "invalid_json", pack_path, "", "invalid model JSON (expected a JSON object)")
+        }
+        return m
+    }
+    m.parse_ok = true
+    if root.get("parent") is .Some(pn) {
+        if pn.as_str() is .Some(ps) {
+            m.parent = move ps
+        }
+    }
+    if root.get("textures") is .Some(tn) {
+        if tn.is_object() {
+            let it: std.json.DocFields = tn.fields()
+            loop {
+                let .Some(f) = it.next(tn) else {
+                    break
+                }
+                let k: str = f.key_str()
+                let val_opt: Option<str> = if f.value.is_str() {
+                    f.value.as_str()
+                } else if f.value.is_object() {
+                    match f.value.get("sprite") {
+                        .Some(sn) => sn.as_str(),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                if val_opt is .Some(vs) {
+                    m.tex_keys.push(move k)
+                    m.tex_vals.push(move vs)
+                }
+            }
+        }
+    }
+    if root.get("elements") is .Some(en) {
+        if en.is_array() {
+            m.has_elements = true
+            let seen_face: Map<str, bool> = Map.new<str, bool>()
+            let n: u64 = en.len()
+            let i: u64 = 0u64
+            while i < n {
+                if en.at(i) is .Some(elem) {
+                    if elem.is_object() {
+                        if elem.get("faces") is .Some(faces) {
+                            if faces.is_object() {
+                                let fit: std.json.DocFields = faces.fields()
+                                loop {
+                                    let .Some(ff) = fit.next(faces) else {
+                                        break
+                                    }
+                                    if ff.value.is_object() {
+                                        if ff.value.get("texture") is .Some(ftn) {
+                                            if ftn.as_str() is .Some(ft) {
+                                                if !seen_face.contains(ft) {
+                                                    seen_face.insert(ft.clone(), true)
+                                                    m.face_tex_refs.push(move ft)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    if root.get("overrides") is .Some(on) {
+        if on.is_array() {
+            let n: u64 = on.len()
+            let i: u64 = 0u64
+            while i < n {
+                if on.at(i) is .Some(ov) {
+                    if ov.is_object() {
+                        if ov.get("model") is .Some(omn) {
+                            if omn.as_str() is .Some(om) {
+                                m.override_models.push(move om)
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    m
+}
+
+priv fn car_check_texture_ref(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    raw_ref: str,
+) needs { std.sys.Fs } {
+    let .Some((ns, path)) = car_parse_res_loc(raw_ref, "minecraft") else {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_id", source_path, raw_ref, "invalid texture identifier '${raw_ref}'")
+        return
+    }
+    let vfs_path: str = "assets/${ns}/textures/${path}.png"
+    if ns == "minecraft" {
+        if ctx.vfs_files.contains(vfs_path) {
+            ctx.referenced.insert(move vfs_path, true)
+            return
+        }
+        if remap_vanilla_26_model_or_texture(raw_ref) is .Some(new_ref) {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(
+                mut report,
+                prefix,
+                false,
+                "legacy_vanilla_ref",
+                source_path,
+                raw_ref,
+                "legacy vanilla texture '${raw_ref}' is remapped by the 26.4.1 host to '${new_ref}'",
+            )
+        }
+        return
+    }
+    if ctx.own_ns.contains(ns) {
+        ctx.referenced.insert(vfs_path.clone(), true)
+        if !ctx.vfs_files.contains(vfs_path) {
+            let id: str = "${ns}:${path}"
+            car_report_missing_file(
+                mut ctx,
+                mut report,
+                "missing_texture",
+                source_path,
+                id,
+                vfs_path,
+                "missing texture '${id}' (expected '${vfs_path}')",
+            )
+        }
+    } else if ctx.vfs_files.contains(vfs_path) {
+        ctx.referenced.insert(move vfs_path, true)
+    }
+}
+
+priv fn car_find_str_idx(items: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn car_canonical_cycle(chain: Vec<str>, repeat_idx: u64, item_prefix: str) -> (str, str) {
+    let clen: u64 = chain.len() - repeat_idx
+    let min_off: u64 = 0u64
+    let i: u64 = 1u64
+    while i < clen {
+        if chain[repeat_idx + i] < chain[repeat_idx + min_off] {
+            min_off = i
+        }
+        i += 1u64
+    }
+    let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let db: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < clen {
+        let idx: u64 = repeat_idx + ((min_off + k) % clen)
+        if k > 0u64 {
+            kb.push_str(" -> ")
+            db.push_str(" -> ")
+        }
+        kb.push_str(chain[idx])
+        db.push_str(item_prefix)
+        db.push_str(chain[repeat_idx + k])
+        k += 1u64
+    }
+    db.push_str(" -> ")
+    db.push_str(item_prefix)
+    db.push_str(chain[repeat_idx])
+    (bytes_to_str_lossy(kb), bytes_to_str_lossy(db))
+}
+
+/// Seeds texture-variable aliases for known vanilla root/template models whose
+/// full texture slot map is known (no hidden concrete textures). Returns `true`
+/// when the parent is known and non-opaque, `false` when it may supply unknown
+/// textures from the vanilla JAR or another mod.
+priv fn car_seed_vanilla_parent_textures(ns: str, path: str, mut merged: Map<str, str>) -> bool {
+    if ns != "minecraft" {
+        return false
+    }
+    if path == "block/block"
+        || path == "block/cube"
+        || path == "block/cube_mirrored"
+        || path == "block/cube_directional"
+        || path == "block/thin_block"
+    {
+        return true
+    }
+    if path == "block/cube_all" || path == "block/cube_mirrored_all" || path == "block/leaves" {
+        merged.insert("particle", "#all")
+        merged.insert("down", "#all")
+        merged.insert("up", "#all")
+        merged.insert("north", "#all")
+        merged.insert("south", "#all")
+        merged.insert("west", "#all")
+        merged.insert("east", "#all")
+        return true
+    }
+    if path == "block/cube_column"
+        || path == "block/cube_column_horizontal"
+        || path == "block/cube_column_uv_locked_x"
+        || path == "block/cube_column_uv_locked_y"
+        || path == "block/cube_column_uv_locked_z"
+    {
+        merged.insert("particle", "#side")
+        merged.insert("down", "#end")
+        merged.insert("up", "#end")
+        merged.insert("north", "#side")
+        merged.insert("south", "#side")
+        merged.insert("west", "#side")
+        merged.insert("east", "#side")
+        return true
+    }
+    if path == "block/cube_bottom_top" {
+        merged.insert("particle", "#side")
+        merged.insert("down", "#bottom")
+        merged.insert("up", "#top")
+        merged.insert("north", "#side")
+        merged.insert("south", "#side")
+        merged.insert("west", "#side")
+        merged.insert("east", "#side")
+        return true
+    }
+    if path == "block/cube_top" {
+        merged.insert("particle", "#side")
+        merged.insert("down", "#side")
+        merged.insert("up", "#top")
+        merged.insert("north", "#side")
+        merged.insert("south", "#side")
+        merged.insert("west", "#side")
+        merged.insert("east", "#side")
+        return true
+    }
+    if path == "block/orientable" {
+        merged.insert("particle", "#front")
+        merged.insert("down", "#top")
+        merged.insert("up", "#top")
+        merged.insert("north", "#front")
+        merged.insert("south", "#side")
+        merged.insert("west", "#side")
+        merged.insert("east", "#side")
+        return true
+    }
+    if path == "block/orientable_with_bottom" {
+        merged.insert("particle", "#front")
+        merged.insert("down", "#bottom")
+        merged.insert("up", "#top")
+        merged.insert("north", "#front")
+        merged.insert("south", "#side")
+        merged.insert("west", "#side")
+        merged.insert("east", "#side")
+        return true
+    }
+    if path == "block/orientable_vertical" {
+        merged.insert("particle", "#front")
+        merged.insert("down", "#side")
+        merged.insert("up", "#front")
+        merged.insert("north", "#side")
+        merged.insert("south", "#side")
+        merged.insert("west", "#side")
+        merged.insert("east", "#side")
+        return true
+    }
+    if path == "block/cross" || path == "block/tinted_cross" {
+        merged.insert("particle", "#cross")
+        return true
+    }
+    if path == "item/generated"
+        || path == "item/handheld"
+        || path == "item/handheld_rod"
+        || path == "builtin/generated"
+    {
+        merged.insert("particle", "#layer0")
+        return true
+    }
+    if path == "builtin/entity" {
+        merged.insert("particle", "minecraft:block/stone")
+        return true
+    }
+    if path.starts_with("builtin/") {
+        return true
+    }
+    false
+}
+
+priv fn car_resolve_one_tex_var(
+    mut report: AssetRefReport,
+    prefix: str,
+    source_path: str,
+    start_key: str,
+    merged: Map<str, str>,
+    opaque_parent: bool,
+    mut reported_missing: Map<str, bool>,
+    mut reported_cycles: Map<str, bool>,
+) {
+    if start_key.len() == 0u64 {
+        if !reported_missing.contains("#") {
+            reported_missing.insert("#", true)
+            car_push_item(mut report, prefix, true, "unresolved_texture_var", source_path, "#", "empty texture variable reference '#'")
+        }
+        return
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    let cur: str = start_key.clone()
+    let hops: u64 = 0u64
+    loop {
+        if car_find_str_idx(seen, cur) is .Some(ridx) {
+            let (ckey, cdisp) = car_canonical_cycle(seen, ridx, "#")
+            if !reported_cycles.contains(ckey) {
+                reported_cycles.insert(move ckey, true)
+                car_push_item(
+                    mut report,
+                    prefix,
+                    true,
+                    "texture_var_cycle",
+                    source_path,
+                    "#${start_key}",
+                    "texture variable cycle: ${cdisp}",
+                )
+            }
+            return
+        }
+        if hops > CAR_MAX_TEX_VAR_DEPTH {
+            let dkey: str = "depth:${start_key}"
+            if !reported_cycles.contains(dkey) {
+                reported_cycles.insert(move dkey, true)
+                car_push_item(
+                    mut report,
+                    prefix,
+                    true,
+                    "texture_var_depth",
+                    source_path,
+                    "#${start_key}",
+                    "texture variable chain for '#${start_key}' exceeds maximum depth of ${CAR_MAX_TEX_VAR_DEPTH}",
+                )
+            }
+            return
+        }
+        let next_opt: Option<str> = match merged.get_view(cur) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+        let .Some(val) = next_opt else {
+            if !opaque_parent && !reported_missing.contains(cur) {
+                reported_missing.insert(cur.clone(), true)
+                let msg: str = if cur == start_key {
+                    "unresolved texture variable '#${cur}'"
+                } else {
+                    "unresolved texture variable '#${cur}' (referenced via '#${start_key}')"
+                }
+                car_push_item(mut report, prefix, true, "unresolved_texture_var", source_path, "#${cur}", msg)
+            }
+            return
+        }
+        if val.len() == 0u64 {
+            return
+        }
+        if val.byte(0u64) != '#' {
+            return
+        }
+        if val.len() == 1u64 {
+            if !reported_missing.contains("#") {
+                reported_missing.insert("#", true)
+                car_push_item(mut report, prefix, true, "unresolved_texture_var", source_path, "#", "empty texture variable reference '#'")
+            }
+            return
+        }
+        seen.push(cur.clone())
+        cur = val[1u64..val.len()].clone()
+        hops += 1u64
+    }
+}
+
+priv fn car_check_models(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    model_paths: Vec<str>,
+) needs { std.sys.Fs } {
+    let models: Vec<CarModel> = Vec.new<CarModel>()
+    let model_idx: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < model_paths.len() {
+        let pp: str = model_paths[i].clone()
+        if car_split_pack_ns(pp, "assets/") is .Some((ns, rest)) {
+            if rest.starts_with("models/") {
+                if car_strip_json_suffix(rest[7u64..rest.len()].clone()) is .Some(rel) {
+                    let is_src: bool = ctx.source_set.contains(pp)
+                    let m: CarModel = car_parse_model(ctx, mut report, pp, ns, rel, is_src)
+                    let mid: str = m.id.clone()
+                    let idx: u64 = models.len()
+                    models.push(move m)
+                    model_idx.insert(move mid, idx)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 1: direct parent, concrete texture, and legacy override references.
+    i = 0u64
+    while i < models.len() {
+        if models[i].parse_ok && models[i].is_source {
+            let sp: str = models[i].pack_path.clone()
+            let parent: str = models[i].parent.clone()
+            if parent.len() > 0u64 {
+                car_check_model_ref(mut ctx, mut report, sp, parent, "missing_parent", false, false, true)
+            }
+            let ti: u64 = 0u64
+            while ti < models[i].tex_vals.len() {
+                let tv: str = models[i].tex_vals[ti].clone()
+                if tv.len() == 0u64 || tv.byte(0u64) != '#' {
+                    car_check_texture_ref(mut ctx, mut report, sp, tv)
+                }
+                ti += 1u64
+            }
+            let oi: u64 = 0u64
+            while oi < models[i].override_models.len() {
+                let om: str = models[i].override_models[oi].clone()
+                car_check_model_ref(mut ctx, mut report, sp, om, "missing_model", true, true, false)
+                oi += 1u64
+            }
+        } else if models[i].parse_ok && models[i].parent.len() > 0u64 {
+            if car_parse_res_loc(models[i].parent, "minecraft") is .Some((pns, ppath)) {
+                ctx.used_as_parent.insert("${pns}:${ppath}", true)
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 2: parent-chain cycle/depth checks and `#name` texture variable resolution.
+    let reported_parent_cycles: Map<str, bool> = Map.new<str, bool>()
+    let prefix: str = ctx.path_prefix.clone()
+    i = 0u64
+    while i < models.len() {
+        if !models[i].parse_ok || !models[i].is_source {
+            i += 1u64
+            continue
+        }
+        let chain_idx: Vec<u64> = Vec.new<u64>()
+        let chain_ids: Vec<str> = Vec.new<str>()
+        let cur_idx: u64 = i
+        let opaque_parent: bool = false
+        let terminal_ns: str = ""
+        let terminal_path: str = ""
+        let has_terminal: bool = false
+        loop {
+            chain_idx.push(cur_idx)
+            chain_ids.push(models[cur_idx].id.clone())
+            let p_raw: str = models[cur_idx].parent.clone()
+            if p_raw.len() == 0u64 {
+                break
+            }
+            let .Some((pns, ppath)) = car_parse_res_loc(p_raw, "minecraft") else {
+                opaque_parent = true
+                break
+            }
+            let pid: str = "${pns}:${ppath}"
+            if car_find_str_idx(chain_ids, pid) is .Some(ridx) {
+                let (ckey, cdisp) = car_canonical_cycle(chain_ids, ridx, "")
+                if !reported_parent_cycles.contains(ckey) {
+                    reported_parent_cycles.insert(move ckey, true)
+                    car_push_item(
+                        mut report,
+                        prefix,
+                        true,
+                        "parent_cycle",
+                        models[i].pack_path,
+                        pid,
+                        "model parent cycle: ${cdisp}",
+                    )
+                }
+                opaque_parent = true
+                break
+            }
+            if chain_idx.len() > CAR_MAX_PARENT_DEPTH {
+                car_push_item(
+                    mut report,
+                    prefix,
+                    true,
+                    "parent_depth",
+                    models[i].pack_path,
+                    pid,
+                    "model parent chain exceeds maximum depth of ${CAR_MAX_PARENT_DEPTH}",
+                )
+                opaque_parent = true
+                break
+            }
+            if model_idx.lookup(pid) is .Some(next_idx) {
+                if !models[next_idx].parse_ok {
+                    opaque_parent = true
+                    break
+                }
+                cur_idx = next_idx
+            } else {
+                terminal_ns = move pns
+                terminal_path = move ppath
+                has_terminal = true
+                break
+            }
+        }
+
+        // Only require `#var` bindings on concrete models (directly referenced by a
+        // blockstate, item definition, synthesized item model, or override, OR a leaf
+        // model not used as another model's parent). Abstract template parents are
+        // allowed to leave `#var` slots for their children to supply.
+        let is_concrete: bool = ctx.root_models.contains(models[i].id) || !ctx.used_as_parent.contains(models[i].id)
+        if is_concrete {
+            let merged: Map<str, str> = Map.new<str, str>()
+            if has_terminal {
+                if !car_seed_vanilla_parent_textures(terminal_ns, terminal_path, mut merged) {
+                    opaque_parent = true
+                }
+            }
+            let own_has_particle: bool = false
+            let ci: u64 = chain_idx.len()
+            while ci > 0u64 {
+                ci -= 1u64
+                let mi: u64 = chain_idx[ci]
+                let tk: u64 = 0u64
+                while tk < models[mi].tex_keys.len() {
+                    let k: str = models[mi].tex_keys[tk].clone()
+                    let v: str = models[mi].tex_vals[tk].clone()
+                    if k == "particle" {
+                        own_has_particle = true
+                    }
+                    merged.insert(move k, move v)
+                    tk += 1u64
+                }
+            }
+            let reported_missing: Map<str, bool> = Map.new<str, bool>()
+            let reported_cycles: Map<str, bool> = Map.new<str, bool>()
+            let sp: str = models[i].pack_path.clone()
+
+            // Active `elements` come from the closest model in the chain defining `elements`.
+            let ei: u64 = 0u64
+            while ei < chain_idx.len() {
+                let mi: u64 = chain_idx[ei]
+                if models[mi].has_elements {
+                    let fi: u64 = 0u64
+                    while fi < models[mi].face_tex_refs.len() {
+                        let fref: str = models[mi].face_tex_refs[fi].clone()
+                        let key: str = if fref.len() > 0u64 && fref.byte(0u64) == '#' {
+                            fref[1u64..fref.len()].clone()
+                        } else {
+                            fref
+                        }
+                        car_resolve_one_tex_var(
+                            mut report, prefix, sp, key, merged, opaque_parent,
+                            mut reported_missing, mut reported_cycles,
+                        )
+                        fi += 1u64
+                    }
+                    break
+                }
+                ei += 1u64
+            }
+
+            // Resolve `particle` if any model in the chain declared it.
+            if own_has_particle {
+                car_resolve_one_tex_var(
+                    mut report, prefix, sp, "particle", merged, opaque_parent,
+                    mut reported_missing, mut reported_cycles,
+                )
+            }
+
+            // Resolve every `#var` declared directly in this model's own `textures`.
+            let tk: u64 = 0u64
+            while tk < models[i].tex_keys.len() {
+                let tv: str = models[i].tex_vals[tk].clone()
+                if tv.len() > 0u64 && tv.byte(0u64) == '#' {
+                    let k: str = models[i].tex_keys[tk].clone()
+                    car_resolve_one_tex_var(
+                        mut report, prefix, sp, k, merged, opaque_parent,
+                        mut reported_missing, mut reported_cycles,
+                    )
+                }
+                tk += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `sounds.json` checks (`.ogg` files, `event` refs, and event cycles)
+// ---------------------------------------------------------------------------
+
+priv fn car_check_sound_event_cycle_dfs(
+    mut report: AssetRefReport,
+    prefix: str,
+    source_path: str,
+    cur: str,
+    adj_keys: Map<str, Vec<str>>,
+    mut stack: Vec<str>,
+    mut done: Map<str, bool>,
+    mut reported_cycles: Map<str, bool>,
+) {
+    if done.contains(cur) {
+        return
+    }
+    if car_find_str_idx(stack, cur) is .Some(ridx) {
+        let (ckey, cdisp) = car_canonical_cycle(stack, ridx, "")
+        if !reported_cycles.contains(ckey) {
+            reported_cycles.insert(move ckey, true)
+            car_push_item(
+                mut report,
+                prefix,
+                true,
+                "sound_event_cycle",
+                source_path,
+                cur,
+                "sound event cycle: ${cdisp}",
+            )
+        }
+        return
+    }
+    if stack.len() > CAR_MAX_SOUND_EVENT_DEPTH {
+        return
+    }
+    let nexts: Vec<str> = match adj_keys.get_view(cur) {
+        .Some(v) => v.to_owned(),
+        .None => return,
+    }
+    stack.push(cur.clone())
+    let i: u64 = 0u64
+    while i < nexts.len() {
+        car_check_sound_event_cycle_dfs(mut report, prefix, source_path, nexts[i], adj_keys, mut stack, mut done, mut reported_cycles)
+        i += 1u64
+    }
+    let _ = try { stack.pop()? } catch { NotFound { .. } => "" }
+    done.insert(cur.clone(), true)
+}
+
+priv fn car_check_sounds(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    sound_json_paths: Vec<str>,
+) needs { std.sys.Fs } {
+    let declared_events: Map<str, bool> = Map.new<str, bool>()
+    let entries: Vec<CarSoundEntry> = Vec.new<CarSoundEntry>()
+    let event_sources: Map<str, str> = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < sound_json_paths.len() {
+        let pp: str = sound_json_paths[i].clone()
+        let is_src: bool = ctx.source_set.contains(pp)
+        if car_split_pack_ns(pp, "assets/") is .Some((ns, _rest)) {
+            if car_read_bytes(ctx, pp) is .Some(raw) {
+                match car_parse_json_doc(raw.view_of()) {
+                    .Err { error } => {
+                        if is_src {
+                            let prefix: str = ctx.path_prefix.clone()
+                            car_push_item(mut report, prefix, true, "invalid_json", pp, "", "invalid sounds.json: ${error}")
+                        }
+                    },
+                    .Ok { value: doc } => {
+                        let root: std.json.DocNode = doc.root()
+                        if !root.is_object() {
+                            if is_src {
+                                let prefix: str = ctx.path_prefix.clone()
+                                car_push_item(mut report, prefix, true, "invalid_json", pp, "", "invalid sounds.json (expected a JSON object)")
+                            }
+                        } else {
+                            let it: std.json.DocFields = root.fields()
+                            loop {
+                                let .Some(f) = it.next(root) else {
+                                    break
+                                }
+                                let ev_key: str = f.key_str()
+                                let ev_id: str = "${ns}:${ev_key}"
+                                declared_events.insert(ev_id.clone(), true)
+                                if is_src {
+                                    event_sources.insert(ev_id.clone(), pp.clone())
+                                }
+                                if is_src && f.value.is_object() {
+                                    if f.value.get("sounds") is .Some(sarr) {
+                                        if sarr.is_array() {
+                                            let sn: u64 = sarr.len()
+                                            let si: u64 = 0u64
+                                            while si < sn {
+                                                if sarr.at(si) is .Some(elem) {
+                                                    if elem.is_str() {
+                                                        if elem.as_str() is .Some(sname) {
+                                                            entries.push(CarSoundEntry {
+                                                                pack_path: pp.clone()
+                                                                event_id: ev_id.clone()
+                                                                name: move sname
+                                                                is_event: false
+                                                            })
+                                                        }
+                                                    } else if elem.is_object() {
+                                                        let sname: str = match elem.get("name") {
+                                                            .Some(nn) => nn.as_str() ?? "",
+                                                            .None => "",
+                                                        }
+                                                        let sty: str = match elem.get("type") {
+                                                            .Some(tn) => tn.as_str() ?? "",
+                                                            .None => "file",
+                                                        }
+                                                        if sty != "file" && sty != "event" {
+                                                            let prefix: str = ctx.path_prefix.clone()
+                                                            car_push_item(
+                                                                mut report,
+                                                                prefix,
+                                                                true,
+                                                                "invalid_sound_type",
+                                                                pp,
+                                                                sty,
+                                                                "sound event '${ev_key}' has invalid sound type '${sty}' (expected 'file' or 'event')",
+                                                            )
+                                                        } else {
+                                                            entries.push(CarSoundEntry {
+                                                                pack_path: pp.clone()
+                                                                event_id: ev_id.clone()
+                                                                name: move sname
+                                                                is_event: sty == "event"
+                                                            })
+                                                        }
+                                                    }
+                                                }
+                                                si += 1u64
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let adj: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let adj_order: Vec<str> = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let pp: str = entries[ei].pack_path.clone()
+        let ev_id: str = entries[ei].event_id.clone()
+        let raw_name: str = entries[ei].name.clone()
+        let is_ev: bool = entries[ei].is_event
+        let .Some((sns, spath)) = car_parse_res_loc(raw_name, "minecraft") else {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(mut report, prefix, true, "invalid_id", pp, raw_name, "invalid sound identifier '${raw_name}' in event '${ev_id}'")
+            ei += 1u64
+            continue
+        }
+        let target_id: str = "${sns}:${spath}"
+        if is_ev {
+            if ctx.own_ns.contains(sns) {
+                if !declared_events.contains(target_id) {
+                    let prefix: str = ctx.path_prefix.clone()
+                    car_push_item(
+                        mut report,
+                        prefix,
+                        true,
+                        "missing_sound_event",
+                        pp,
+                        target_id,
+                        "sound event '${ev_id}' references undeclared sound event '${target_id}'",
+                    )
+                } else {
+                    let list: Vec<str> = match adj.get_view(ev_id) {
+                        .Some(v) => v.to_owned(),
+                        .None => {
+                            adj_order.push(ev_id.clone())
+                            Vec.new<str>()
+                        },
+                    }
+                    list.push(target_id)
+                    adj.insert(ev_id, move list)
+                }
+            }
+        } else {
+            let vfs_path: str = "assets/${sns}/sounds/${spath}.ogg"
+            if ctx.own_ns.contains(sns) {
+                ctx.referenced.insert(vfs_path.clone(), true)
+                if !ctx.vfs_files.contains(vfs_path) {
+                    car_report_missing_file(
+                        mut ctx,
+                        mut report,
+                        "missing_sound_file",
+                        pp,
+                        target_id,
+                        vfs_path,
+                        "missing sound file '${target_id}' (expected '${vfs_path}')",
+                    )
+                }
+            } else if ctx.vfs_files.contains(vfs_path) {
+                ctx.referenced.insert(move vfs_path, true)
+            }
+        }
+        ei += 1u64
+    }
+
+    adj_order.sort()
+    let reported_cycles: Map<str, bool> = Map.new<str, bool>()
+    let done_events: Map<str, bool> = Map.new<str, bool>()
+    let prefix: str = ctx.path_prefix.clone()
+    let ai: u64 = 0u64
+    while ai < adj_order.len() {
+        let ev_id: str = adj_order[ai].clone()
+        let sp: str = match event_sources.get_view(ev_id) {
+            .Some(v) => v.to_owned(),
+            .None => "sounds.json",
+        }
+        let stack: Vec<str> = Vec.new<str>()
+        car_check_sound_event_cycle_dfs(mut report, prefix, sp, ev_id, adj, mut stack, mut done_events, mut reported_cycles)
+        ai += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `data/` checks: recipes, loot tables, and tags
+// ---------------------------------------------------------------------------
+
+priv fn car_tag_registry_dir(pack_path: str) -> Option<str> {
+    let .Some((_ns, rest)) = car_split_pack_ns(pack_path, "data/") else {
+        return .None
+    }
+    if !rest.starts_with("tags/") || !rest.ends_with(".json") {
+        return .None
+    }
+    let sub: str = rest[5u64..(rest.len() - 5u64)].clone()
+    let s1: u64 = 0u64
+    while s1 < sub.len() && sub.byte(s1) != '/' {
+        s1 += 1u64
+    }
+    if s1 == 0u64 || s1 + 1u64 >= sub.len() {
+        return .None
+    }
+    if sub[0u64..s1].clone() == "worldgen" {
+        let s2: u64 = s1 + 1u64
+        while s2 < sub.len() && sub.byte(s2) != '/' {
+            s2 += 1u64
+        }
+        if s2 == s1 + 1u64 || s2 + 1u64 >= sub.len() {
+            return .None
+        }
+        return .Some(sub[0u64..(s2 + 1u64)].clone())
+    }
+    .Some(sub[0u64..(s1 + 1u64)].clone())
+}
+
+priv fn car_tag_alt_registry_dir(reg: str) -> Option<str> {
+    if reg == "block/" { return .Some("blocks/") }
+    if reg == "blocks/" { return .Some("block/") }
+    if reg == "item/" { return .Some("items/") }
+    if reg == "items/" { return .Some("item/") }
+    if reg == "fluid/" { return .Some("fluids/") }
+    if reg == "fluids/" { return .Some("fluid/") }
+    if reg == "entity_type/" { return .Some("entity_types/") }
+    if reg == "entity_types/" { return .Some("entity_type/") }
+    if reg == "game_event/" { return .Some("game_events/") }
+    if reg == "game_events/" { return .Some("game_event/") }
+    .None
+}
+
+priv fn car_check_tag_ref(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    reg_dir: str,
+    raw_tag_id: str,
+) needs { std.sys.Fs } {
+    let .Some((ns, path)) = car_parse_res_loc(raw_tag_id, "minecraft") else {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_id", source_path, "#${raw_tag_id}", "invalid tag identifier '#${raw_tag_id}'")
+        return
+    }
+    if !ctx.own_ns.contains(ns) {
+        return
+    }
+    let primary: str = "data/${ns}/tags/${reg_dir}${path}.json"
+    if ctx.vfs_files.contains(primary) {
+        return
+    }
+    if car_tag_alt_registry_dir(reg_dir) is .Some(alt) {
+        let alt_path: str = "data/${ns}/tags/${alt}${path}.json"
+        if ctx.vfs_files.contains(alt_path) {
+            return
+        }
+    }
+    let id: str = "#${ns}:${path}"
+    car_report_missing_file(
+        mut ctx,
+        mut report,
+        "missing_tag",
+        source_path,
+        id,
+        primary,
+        "missing tag '${id}' (expected '${primary}')",
+    )
+}
+
+priv fn car_check_item_id_ref(
+    ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    raw_id: str,
+    rule: str,
+    role: str,
+) {
+    let .Some((ns, path)) = car_parse_res_loc(raw_id, "minecraft") else {
+        car_push_item(mut report, ctx.path_prefix, true, "invalid_id", source_path, raw_id, "invalid ${role} identifier '${raw_id}'")
+        return
+    }
+    if !ctx.own_ns.contains(ns) {
+        return
+    }
+    let id: str = "${ns}:${path}"
+    if ctx.has_mcnt {
+        if !ctx.mcnt_items.contains(id) {
+            car_push_item(
+                mut report,
+                ctx.path_prefix,
+                true,
+                rule,
+                source_path,
+                id,
+                "${role} '${id}' is not registered as an item in MCNT",
+            )
+        }
+    } else if !ctx.asset_items.contains(id) && !ctx.asset_blocks.contains(id) {
+        car_push_item(
+            mut report,
+            ctx.path_prefix,
+            false,
+            rule,
+            source_path,
+            id,
+            "${role} '${id}' has no matching item definition, item model, or blockstate (MCNT not compiled; pass content.mcnt or --assets-dir with a .clot to verify)",
+        )
+    }
+}
+
+priv fn car_check_block_id_ref(
+    ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    raw_id: str,
+    rule: str,
+    role: str,
+) {
+    let .Some((ns, path)) = car_parse_res_loc(raw_id, "minecraft") else {
+        car_push_item(mut report, ctx.path_prefix, true, "invalid_id", source_path, raw_id, "invalid ${role} identifier '${raw_id}'")
+        return
+    }
+    if !ctx.own_ns.contains(ns) {
+        return
+    }
+    let id: str = "${ns}:${path}"
+    if ctx.has_mcnt {
+        if !ctx.mcnt_blocks.contains(id) {
+            car_push_item(
+                mut report,
+                ctx.path_prefix,
+                true,
+                rule,
+                source_path,
+                id,
+                "${role} '${id}' is not registered as a block in MCNT",
+            )
+        }
+    } else if !ctx.asset_blocks.contains(id) {
+        car_push_item(
+            mut report,
+            ctx.path_prefix,
+            false,
+            rule,
+            source_path,
+            id,
+            "${role} '${id}' has no matching blockstate (MCNT not compiled; pass content.mcnt or --assets-dir with a .clot to verify)",
+        )
+    }
+}
+
+priv fn car_check_recipe_ingredient(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    node: std.json.DocNode,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > CAR_MAX_JSON_WALK_DEPTH {
+        return
+    }
+    if node.is_str() {
+        if node.as_str() is .Some(s) {
+            if s.len() > 0u64 && s.byte(0u64) == '#' {
+                car_check_tag_ref(mut ctx, mut report, source_path, "item/", s[1u64..s.len()].clone())
+            } else if s.len() > 0u64 {
+                car_check_item_id_ref(ctx, mut report, source_path, s, "missing_recipe_item", "recipe ingredient")
+            }
+        }
+    } else if node.is_array() {
+        let n: u64 = node.len()
+        let i: u64 = 0u64
+        while i < n {
+            if node.at(i) is .Some(elem) {
+                car_check_recipe_ingredient(mut ctx, mut report, source_path, elem, depth + 1u64)
+            }
+            i += 1u64
+        }
+    } else if node.is_object() {
+        if node.get("item") is .Some(item_node) {
+            if item_node.as_str() is .Some(s) {
+                car_check_item_id_ref(ctx, mut report, source_path, s, "missing_recipe_item", "recipe ingredient")
+            }
+        }
+        if node.get("tag") is .Some(tn) {
+            if tn.as_str() is .Some(s) {
+                car_check_tag_ref(mut ctx, mut report, source_path, "item/", s)
+            }
+        }
+    }
+}
+
+priv fn car_check_recipe(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    pack_path: str,
+) needs { std.sys.Fs } {
+    let .Some(raw) = car_read_bytes(ctx, pack_path) else {
+        return
+    }
+    let already_syntax_checked: bool = ctx.mod_dir_data.contains(pack_path)
+    let doc: std.json.Doc = match car_parse_json_doc(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if !already_syntax_checked {
+                let prefix: str = ctx.path_prefix.clone()
+                car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid recipe JSON: ${error}")
+            }
+            return
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        if !already_syntax_checked {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid recipe JSON (expected a JSON object)")
+        }
+        return
+    }
+    let raw_ty: str = match root.get("type") {
+        .Some(tn) => tn.as_str() ?? "",
+        .None => "",
+    }
+    if raw_ty.len() > 0u64 {
+        let ty_norm: str = if raw_ty.contains(":") { raw_ty } else { "minecraft:${raw_ty}" }
+        if !datapack.is_vanilla_recipe_type(ty_norm) {
+            return
+        }
+    }
+    if root.get("result") is .Some(rn) {
+        if rn.is_str() {
+            if rn.as_str() is .Some(rid) {
+                car_check_item_id_ref(ctx, mut report, pack_path, rid, "missing_recipe_result", "recipe result")
+            }
+        } else if rn.is_object() {
+            let rid_opt: Option<str> = match rn.get("id") {
+                .Some(idn) => idn.as_str(),
+                .None => match rn.get("item") {
+                    .Some(itn) => itn.as_str(),
+                    .None => .None,
+                },
+            }
+            if rid_opt is .Some(rid) {
+                car_check_item_id_ref(ctx, mut report, pack_path, rid, "missing_recipe_result", "recipe result")
+            }
+        }
+    }
+    if root.get("key") is .Some(kn) {
+        if kn.is_object() {
+            let it: std.json.DocFields = kn.fields()
+            loop {
+                let .Some(f) = it.next(kn) else {
+                    break
+                }
+                car_check_recipe_ingredient(mut ctx, mut report, pack_path, f.value, 0u64)
+            }
+        }
+    }
+    let ing_fields: [str; 7] = ["ingredients", "ingredient", "base", "addition", "template", "input", "material"]
+    let fi: u64 = 0u64
+    while fi < ing_fields.len() {
+        if root.get(ing_fields[fi]) is .Some(node) {
+            car_check_recipe_ingredient(mut ctx, mut report, pack_path, node, 0u64)
+        }
+        fi += 1u64
+    }
+}
+
+priv fn car_is_loot_table_path(pack_path: str) -> bool {
+    let .Some((_ns, rest)) = car_split_pack_ns(pack_path, "data/") else {
+        return false
+    }
+    if !rest.ends_with(".json") {
+        return false
+    }
+    (rest.starts_with("loot_table/") && rest.len() > 16u64)
+        || (rest.starts_with("loot_tables/") && rest.len() > 17u64)
+}
+
+priv fn car_walk_loot_table_obj(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    obj: std.json.DocNode,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > CAR_MAX_JSON_WALK_DEPTH || !obj.is_object() {
+        return
+    }
+    let .Some(pools) = obj.get("pools") else {
+        return
+    }
+    if !pools.is_array() {
+        return
+    }
+    let pn: u64 = pools.len()
+    let pi: u64 = 0u64
+    while pi < pn {
+        if pools.at(pi) is .Some(pool) {
+            if pool.is_object() {
+                if pool.get("entries") is .Some(entries) {
+                    if entries.is_array() {
+                        let en: u64 = entries.len()
+                        let ei: u64 = 0u64
+                        while ei < en {
+                            if entries.at(ei) is .Some(entry) {
+                                car_walk_loot_entry(mut ctx, mut report, source_path, entry, depth + 1u64)
+                            }
+                            ei += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        pi += 1u64
+    }
+}
+
+priv fn car_check_loot_table_ref(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    raw_id: str,
+) needs { std.sys.Fs } {
+    let .Some((ns, path)) = car_parse_res_loc(raw_id, "minecraft") else {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_id", source_path, raw_id, "invalid loot table identifier '${raw_id}'")
+        return
+    }
+    if !ctx.own_ns.contains(ns) {
+        return
+    }
+    let primary: str = "data/${ns}/loot_table/${path}.json"
+    let legacy: str = "data/${ns}/loot_tables/${path}.json"
+    if ctx.vfs_files.contains(primary) || ctx.vfs_files.contains(legacy) {
+        return
+    }
+    let id: str = "${ns}:${path}"
+    car_report_missing_file(
+        mut ctx,
+        mut report,
+        "missing_loot_table",
+        source_path,
+        id,
+        primary,
+        "missing loot table '${id}' (expected '${primary}')",
+    )
+}
+
+priv fn car_walk_loot_entry(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    source_path: str,
+    entry: std.json.DocNode,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > CAR_MAX_JSON_WALK_DEPTH || !entry.is_object() {
+        return
+    }
+    let .Some(tn) = entry.get("type") else {
+        return
+    }
+    let .Some(raw_ty) = tn.as_str() else {
+        return
+    }
+    let ty: str = car_strip_mc_prefix(raw_ty)
+    if ty == "item" {
+        if entry.get("name") is .Some(nn) {
+            if nn.as_str() is .Some(id) {
+                car_check_item_id_ref(ctx, mut report, source_path, id, "missing_loot_item", "loot table item")
+            }
+        }
+    } else if ty == "tag" {
+        if entry.get("name") is .Some(nn) {
+            if nn.as_str() is .Some(id) {
+                car_check_tag_ref(mut ctx, mut report, source_path, "item/", id)
+            }
+        }
+    } else if ty == "loot_table" {
+        if entry.get("value") is .Some(vn) {
+            if vn.is_str() {
+                if vn.as_str() is .Some(id) {
+                    car_check_loot_table_ref(mut ctx, mut report, source_path, id)
+                }
+            } else if vn.is_object() {
+                car_walk_loot_table_obj(mut ctx, mut report, source_path, vn, depth + 1u64)
+            }
+        } else if entry.get("name") is .Some(nn) {
+            if nn.as_str() is .Some(id) {
+                car_check_loot_table_ref(mut ctx, mut report, source_path, id)
+            }
+        }
+    } else if ty == "alternatives" || ty == "group" || ty == "sequence" {
+        if entry.get("children") is .Some(ch) {
+            if ch.is_array() {
+                let n: u64 = ch.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if ch.at(i) is .Some(child) {
+                        car_walk_loot_entry(mut ctx, mut report, source_path, child, depth + 1u64)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn car_check_loot_table(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    pack_path: str,
+) needs { std.sys.Fs } {
+    let .Some(raw) = car_read_bytes(ctx, pack_path) else {
+        return
+    }
+    let doc: std.json.Doc = match car_parse_json_doc(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid loot table JSON: ${error}")
+            return
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        let prefix: str = ctx.path_prefix.clone()
+        car_push_item(mut report, prefix, true, "invalid_json", pack_path, "", "invalid loot table JSON (expected a JSON object)")
+        return
+    }
+    car_walk_loot_table_obj(mut ctx, mut report, pack_path, root, 0u64)
+}
+
+priv fn car_check_tag(
+    mut ctx: CarCtx,
+    mut report: AssetRefReport,
+    pack_path: str,
+) needs { std.sys.Fs } {
+    let .Some(reg_dir) = car_tag_registry_dir(pack_path) else {
+        return
+    }
+    let .Some(raw) = car_read_bytes(ctx, pack_path) else {
+        return
+    }
+    let already_syntax_checked: bool = ctx.mod_dir_data.contains(pack_path)
+    let doc: std.json.Doc = match car_parse_json_doc(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if !already_syntax_checked {
+                let prefix: str = ctx.path_prefix.clone()
+                car_push_item(mut report, prefix, false, "invalid_json", pack_path, "", "invalid tag JSON: ${error}")
+            }
+            return
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        if !already_syntax_checked {
+            let prefix: str = ctx.path_prefix.clone()
+            car_push_item(mut report, prefix, false, "invalid_json", pack_path, "", "invalid tag JSON (expected a JSON object)")
+        }
+        return
+    }
+    let .Some(vals) = root.get("values") else {
+        return
+    }
+    if !vals.is_array() {
+        return
+    }
+    let data_reg: str = fuse_tag_data_registry_dir(pack_path) ?? ""
+    let is_data_reg: bool = data_reg.len() > 0u64
+    let is_block_tag: bool = reg_dir == "block/" || reg_dir == "blocks/"
+    let is_item_tag: bool = reg_dir == "item/" || reg_dir == "items/"
+    let n: u64 = vals.len()
+    let i: u64 = 0u64
+    while i < n {
+        if vals.at(i) is .Some(elem) {
+            let raw_id: str = ""
+            let required: bool = true
+            if elem.is_str() {
+                if elem.as_str() is .Some(s) {
+                    raw_id = move s
+                }
+            } else if elem.is_object() {
+                if elem.get("id") is .Some(idn) {
+                    if idn.as_str() is .Some(s) {
+                        raw_id = move s
+                    }
+                }
+                if elem.get("required") is .Some(rn) {
+                    if rn.as_bool() is .Some(b) {
+                        required = b
+                    }
+                }
+            }
+            if required && raw_id.len() > 0u64 {
+                if raw_id.byte(0u64) == '#' {
+                    car_check_tag_ref(mut ctx, mut report, pack_path, reg_dir, raw_id[1u64..raw_id.len()].clone())
+                } else if is_data_reg {
+                    if car_parse_res_loc(raw_id, "minecraft") is .Some((ens, epath)) {
+                        if ctx.own_ns.contains(ens) {
+                            let id: str = "${ens}:${epath}"
+                            let is_ench: bool = data_reg == "enchantment/"
+                            if !(is_ench && ctx.mcnt_enchantments.contains(id)) {
+                                let vfs_path: str = "data/${ens}/${data_reg}${epath}.json"
+                                if !ctx.vfs_files.contains(vfs_path) {
+                                    if is_ench && !ctx.has_mcnt {
+                                        let prefix: str = ctx.path_prefix.clone()
+                                        car_push_item(
+                                            mut report,
+                                            prefix,
+                                            false,
+                                            "missing_tag_entry",
+                                            pack_path,
+                                            id,
+                                            "required tag entry '${id}' has no '${vfs_path}' (may be registered in MCNT; pass content.mcnt or --assets-dir with a .clot to verify, or set \"required\": false)",
+                                        )
+                                    } else {
+                                        car_report_missing_file(
+                                            mut ctx,
+                                            mut report,
+                                            "missing_tag_entry",
+                                            pack_path,
+                                            id,
+                                            vfs_path,
+                                            "required tag entry '${id}' has no '${vfs_path}' (use {\"id\": \"${id}\", \"required\": false} if optional)",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let prefix: str = ctx.path_prefix.clone()
+                        car_push_item(mut report, prefix, true, "invalid_id", pack_path, raw_id, "invalid tag entry identifier '${raw_id}'")
+                    }
+                } else if is_block_tag {
+                    car_check_block_id_ref(ctx, mut report, pack_path, raw_id, "missing_tag_entry", "required block tag entry")
+                } else if is_item_tag {
+                    car_check_item_id_ref(ctx, mut report, pack_path, raw_id, "missing_tag_entry", "required item tag entry")
+                } else if ctx.has_mcnt {
+                    if car_parse_res_loc(raw_id, "minecraft") is .Some((ens, epath)) {
+                        if ctx.own_ns.contains(ens) {
+                            let id: str = "${ens}:${epath}"
+                            if !ctx.mcnt_all.contains(id) {
+                                let prefix: str = ctx.path_prefix.clone()
+                                car_push_item(
+                                    mut report,
+                                    prefix,
+                                    true,
+                                    "missing_tag_entry",
+                                    pack_path,
+                                    id,
+                                    "required tag entry '${id}' is not registered in MCNT (use {\"id\": \"${id}\", \"required\": false} if optional)",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `assets/<ns>/lang/en_us.json` check
+// ---------------------------------------------------------------------------
+
+priv fn car_check_en_us_lang(
+    ctx: CarCtx,
+    mut report: AssetRefReport,
+    lang_paths: Vec<str>,
+) needs { std.sys.Fs } {
+    if !ctx.has_assets_tree {
+        return
+    }
+    let keys: Map<str, bool> = Map.new<str, bool>()
+    let has_lang_ns: Map<str, bool> = Map.new<str, bool>()
+    let i: u64 = 0u64
+    while i < lang_paths.len() {
+        let pp: str = lang_paths[i].clone()
+        let is_src: bool = ctx.source_set.contains(pp)
+        if car_split_pack_ns(pp, "assets/") is .Some((ns, _rest)) {
+            has_lang_ns.insert(ns, true)
+        }
+        if car_read_bytes(ctx, pp) is .Some(raw) {
+            match car_parse_json_doc(raw.view_of()) {
+                .Err { error } => {
+                    if is_src {
+                        car_push_item(mut report, ctx.path_prefix, true, "invalid_json", pp, "", "invalid en_us.json: ${error}")
+                    }
+                },
+                .Ok { value: doc } => {
+                    let root: std.json.DocNode = doc.root()
+                    if !root.is_object() {
+                        if is_src {
+                            car_push_item(mut report, ctx.path_prefix, true, "invalid_json", pp, "", "invalid en_us.json (expected a JSON object)")
+                        }
+                    } else {
+                        let it: std.json.DocFields = root.fields()
+                        loop {
+                            let .Some(f) = it.next(root) else {
+                                break
+                            }
+                            if f.value.as_str() is .Some(val) {
+                                if val.len() > 0u64 {
+                                    keys.insert(f.key_str(), true)
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    // Collect items and blocks that should have an English name, deduplicated and sorted.
+    // Value in `want`: 1 = item, 2 = block (both accept `block.<ns>.<k>` for block-items).
+    let want: Map<str, u8> = Map.new<str, u8>()
+    let want_ids: Vec<str> = Vec.new<str>()
+    if ctx.has_mcnt {
+        let ik: [str] = ctx.mcnt_items.keys_view()
+        let ii: u64 = 0u64
+        while ii < ik.len() {
+            let id: str = ik[ii].clone()
+            if !want.contains(id) {
+                want.insert(id.clone(), 1u8)
+                want_ids.push(move id)
+            }
+            ii += 1u64
+        }
+        let bk: [str] = ctx.mcnt_blocks.keys_view()
+        let bi: u64 = 0u64
+        while bi < bk.len() {
+            let id: str = bk[bi].clone()
+            if !want.contains(id) {
+                want.insert(id.clone(), 2u8)
+                want_ids.push(move id)
+            }
+            bi += 1u64
+        }
+    } else {
+        let idk: [str] = ctx.item_def_ids.keys_view()
+        let ii: u64 = 0u64
+        while ii < idk.len() {
+            let id: str = idk[ii].clone()
+            if !want.contains(id) {
+                want.insert(id.clone(), 1u8)
+                want_ids.push(move id)
+            }
+            ii += 1u64
+        }
+        let imk: [str] = ctx.item_model_ids.keys_view()
+        let mi: u64 = 0u64
+        while mi < imk.len() {
+            let id: str = imk[mi].clone()
+            if !want.contains(id) {
+                if car_parse_res_loc(id, "minecraft") is .Some((ns, path)) {
+                    let mid: str = "${ns}:item/${path}"
+                    // Skip sub-models used by `items/*.json`, overrides, or as parents (e.g. `bow_pulling_0`).
+                    if !ctx.item_def_referenced_models.contains(mid) && !ctx.used_as_parent.contains(mid) {
+                        want.insert(id.clone(), 1u8)
+                        want_ids.push(move id)
+                    }
+                }
+            }
+            mi += 1u64
+        }
+        let bk: [str] = ctx.asset_blocks.keys_view()
+        let bi: u64 = 0u64
+        while bi < bk.len() {
+            let id: str = bk[bi].clone()
+            if !want.contains(id) {
+                want.insert(id.clone(), 2u8)
+                want_ids.push(move id)
+            }
+            bi += 1u64
+        }
+    }
+    want_ids.sort()
+
+    // Group namespaces with no `en_us.json` at all into a single concise warning per namespace.
+    let missing_file_counts: Map<str, u64> = Map.new<str, u64>()
+    let missing_file_sample: Map<str, str> = Map.new<str, str>()
+    let missing_file_ns: Vec<str> = Vec.new<str>()
+
+    let wi: u64 = 0u64
+    while wi < want_ids.len() {
+        let id: str = want_ids[wi].clone()
+        let kind: u8 = want.lookup(id) ?? 1u8
+        if car_parse_res_loc(id, "minecraft") is .Some((ns, path)) {
+            if ctx.own_ns.contains(ns) {
+                let dotted: str = path.replace("/", ".")
+                let item_key: str = "item.${ns}.${dotted}"
+                let block_key: str = "block.${ns}.${dotted}"
+                let present: bool = if kind == 2u8 {
+                    keys.contains(block_key)
+                } else {
+                    keys.contains(item_key) || keys.contains(block_key)
+                }
+                if !present {
+                    let expected_key: str = if kind == 2u8 { block_key.clone() } else { item_key.clone() }
+                    if !has_lang_ns.contains(ns) {
+                        let prev: u64 = missing_file_counts.lookup(ns) ?? 0u64
+                        if prev == 0u64 {
+                            missing_file_ns.push(ns.clone())
+                            missing_file_sample.insert(ns.clone(), expected_key)
+                        }
+                        missing_file_counts.insert(ns, prev + 1u64)
+                    } else {
+                        let lp: str = "assets/${ns}/lang/en_us.json"
+                        let msg: str = if kind == 2u8 {
+                            "missing English name for block '${id}' (expected '${block_key}')"
+                        } else {
+                            "missing English name for item '${id}' (expected '${item_key}' or '${block_key}')"
+                        }
+                        car_push_item(mut report, ctx.path_prefix, false, "missing_lang", lp, expected_key, msg)
+                    }
+                }
+            }
+        }
+        wi += 1u64
+    }
+
+    missing_file_ns.sort()
+    let ni: u64 = 0u64
+    while ni < missing_file_ns.len() {
+        let ns: str = missing_file_ns[ni].clone()
+        let cnt: u64 = missing_file_counts.lookup(ns) ?? 1u64
+        let sample: str = match missing_file_sample.get_view(ns) {
+            .Some(s) => s.to_owned(),
+            .None => "",
+        }
+        let lp: str = "assets/${ns}/lang/en_us.json"
+        let noun: str = if cnt == 1u64 { "item/block" } else { "items/blocks" }
+        car_push_item(
+            mut report,
+            ctx.path_prefix,
+            false,
+            "missing_lang_file",
+            lp,
+            sample,
+            "missing English language file (${cnt} ${noun} without a name, including '${sample}')",
+        )
+        ni += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unreferenced file collection (reported in `--json` as `asset_refs.unreferenced`)
+// ---------------------------------------------------------------------------
+
+priv fn car_is_unreferenced_candidate(ctx: CarCtx, pack_path: str) -> bool {
+    let .Some((ns, rest)) = car_split_pack_ns(pack_path, "assets/") else {
+        return false
+    }
+    if !ctx.own_ns.contains(ns) {
+        return false
+    }
+    if rest.starts_with("models/") && rest.ends_with(".json") {
+        return true
+    }
+    if (rest.starts_with("textures/block/") || rest.starts_with("textures/item/")) && rest.ends_with(".png") {
+        return true
+    }
+    if rest.starts_with("sounds/") && rest.ends_with(".ogg") {
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Follows own-namespace `assets/` and `data/` references for one mod directory,
+/// optionally augmented by split-layer `--assets-dir` folders (raw `assets/`,
+/// `data/`, `content.mcnt`, and `*.clot` images), and appends diagnostics and
+/// unreferenced files to `report`.
+///
+/// Mods with no `assets/` tree and no compiled `MCNT` are skipped cleanly.
+pub fn check_mod_dir_asset_refs(
+    mod_dir: str,
+    pkg_name: str,
+    path_prefix: str,
+    assets_dirs: Vec<str>,
+    mut report: AssetRefReport,
+) needs { std.sys.Fs } {
+    let mod_id: str = resolve_mod_id_from_dir(mod_dir)
+    let ctx: CarCtx = car_ctx_new(mod_dir, mod_id, pkg_name, path_prefix)
+    car_add_own_ns(mut ctx, ctx.mod_id.clone())
+    let mod_id_under: str = ctx.mod_id.replace("-", "_")
+    if mod_id_under != ctx.mod_id {
+        car_add_own_ns(mut ctx, mod_id_under)
+    }
+
+    // Fast skip when the mod has no assets/, no content.mcnt, and no --assets-dir.
+    let mod_assets: str = pjoin(mod_dir, "assets")
+    let mod_mcnt: str = pjoin(mod_dir, "content.mcnt")
+    let has_mod_assets: bool = fs_is_dir(mod_assets)
+    let has_mod_mcnt: bool = fs_exists(mod_mcnt) && !fs_is_dir(mod_mcnt)
+    if !has_mod_assets && !has_mod_mcnt && assets_dirs.len() == 0u64 {
+        return
+    }
+
+    let err_before: u64 = report.error_count
+    if has_mod_assets {
+        car_record_disk_tree(mut ctx, mod_assets, "assets", false)
+    }
+    car_record_disk_tree(mut ctx, pjoin(mod_dir, "data"), "data", true)
+    if has_mod_mcnt {
+        car_ingest_mcnt_file(mut ctx, mut report, mod_mcnt, "content.mcnt")
+    }
+    let di: u64 = 0u64
+    while di < assets_dirs.len() {
+        car_ingest_assets_dir(mut ctx, mut report, assets_dirs[di])
+        di += 1u64
+    }
+
+    if !ctx.has_assets_tree && !ctx.has_mcnt {
+        if report.error_count > err_before {
+            report.checked_mods += 1u64
+        }
+        return
+    }
+    report.checked_mods += 1u64
+
+    ctx.source_files.sort()
+
+    // Classify source files and seed asset-derived block/item ID sets.
+    let blockstate_paths: Vec<str> = Vec.new<str>()
+    let item_def_paths: Vec<str> = Vec.new<str>()
+    let model_paths: Vec<str> = Vec.new<str>()
+    let sound_json_paths: Vec<str> = Vec.new<str>()
+    let lang_paths: Vec<str> = Vec.new<str>()
+    let recipe_paths: Vec<str> = Vec.new<str>()
+    let loot_paths: Vec<str> = Vec.new<str>()
+    let tag_paths: Vec<str> = Vec.new<str>()
+
+    let si: u64 = 0u64
+    while si < ctx.source_files.len() {
+        let pp: str = ctx.source_files[si].clone()
+        if car_split_pack_ns(pp, "assets/") is .Some((ns, rest)) {
+            if rest.starts_with("blockstates/") {
+                if car_strip_json_suffix(rest[12u64..rest.len()].clone()) is .Some(id_path) {
+                    ctx.asset_blocks.insert("${ns}:${id_path}", true)
+                    blockstate_paths.push(pp)
+                }
+            } else if rest.starts_with("items/") {
+                if car_strip_json_suffix(rest[6u64..rest.len()].clone()) is .Some(id_path) {
+                    let id: str = "${ns}:${id_path}"
+                    ctx.asset_items.insert(id.clone(), true)
+                    ctx.item_def_ids.insert(move id, true)
+                    item_def_paths.push(pp)
+                }
+            } else if rest.starts_with("models/") && rest.ends_with(".json") {
+                if rest.starts_with("models/item/") {
+                    if car_strip_json_suffix(rest[12u64..rest.len()].clone()) is .Some(id_path) {
+                        let id: str = "${ns}:${id_path}"
+                        ctx.asset_items.insert(id.clone(), true)
+                        ctx.item_model_ids.insert(move id, true)
+                    }
+                }
+                model_paths.push(pp)
+            } else if rest == "sounds.json" {
+                sound_json_paths.push(pp)
+            } else if rest == "lang/en_us.json" {
+                lang_paths.push(pp)
+            }
+        } else if fuse_classify_recipe_pack_path(pp) != 0u8 {
+            recipe_paths.push(pp)
+        } else if car_is_loot_table_path(pp) {
+            loot_paths.push(pp)
+        } else if fuse_is_tag_pack_path(pp) {
+            tag_paths.push(pp)
+        }
+        si += 1u64
+    }
+
+    // Also include cached `.clot` JSON files for model-parent, sound-event, and lang resolution.
+    let ck: [str] = ctx.clot_json.keys_view()
+    let extra_models: Vec<str> = Vec.new<str>()
+    let extra_sounds: Vec<str> = Vec.new<str>()
+    let extra_langs: Vec<str> = Vec.new<str>()
+    let ci: u64 = 0u64
+    while ci < ck.len() {
+        let pp: str = ck[ci].clone()
+        if !ctx.source_set.contains(pp) {
+            if car_split_pack_ns(pp, "assets/") is .Some((_ns, rest)) {
+                if rest.starts_with("models/") && rest.ends_with(".json") {
+                    extra_models.push(pp)
+                } else if rest == "sounds.json" {
+                    extra_sounds.push(pp)
+                } else if rest == "lang/en_us.json" {
+                    extra_langs.push(pp)
+                }
+            }
+        }
+        ci += 1u64
+    }
+    let emi: u64 = 0u64
+    while emi < extra_models.len() {
+        model_paths.push(extra_models[emi].clone())
+        emi += 1u64
+    }
+    let esi: u64 = 0u64
+    while esi < extra_sounds.len() {
+        sound_json_paths.push(extra_sounds[esi].clone())
+        esi += 1u64
+    }
+    let eli: u64 = 0u64
+    while eli < extra_langs.len() {
+        lang_paths.push(extra_langs[eli].clone())
+        eli += 1u64
+    }
+    model_paths.sort()
+    sound_json_paths.sort()
+    lang_paths.sort()
+
+    // Seed host-synthesized `items/<id>.json` roots (mirrors `VirtualPackV2`):
+    // 1. Every `models/item/<id>.json` without an explicit `items/<id>.json`.
+    let im_keys_copy: Vec<str> = Vec.new<str>()
+    let im_view: [str] = ctx.item_model_ids.keys_view()
+    let imi: u64 = 0u64
+    while imi < im_view.len() {
+        im_keys_copy.push(im_view[imi].clone())
+        imi += 1u64
+    }
+    imi = 0u64
+    while imi < im_keys_copy.len() {
+        let id: str = im_keys_copy[imi].clone()
+        if !ctx.item_def_ids.contains(id) {
+            if car_parse_res_loc(id, "minecraft") is .Some((ns, path)) {
+                if ns != "minecraft" {
+                    let mp: str = "assets/${ns}/models/item/${path}.json"
+                    ctx.referenced.insert(move mp, true)
+                    // Leaf item models are already checked as concrete; only force
+                    // parent item models concrete when MCNT registers them as items.
+                    if ctx.has_mcnt && ctx.mcnt_items.contains(id) {
+                        ctx.root_models.insert("${ns}:item/${path}", true)
+                    }
+                }
+            }
+        }
+        imi += 1u64
+    }
+    // 2. Every registered `MCNT` item without `items/<id>.json` or `models/item/<id>.json`
+    //    that has `models/block/<id>.json`.
+    if ctx.has_mcnt {
+        let mi_copy: Vec<str> = Vec.new<str>()
+        let mi_view: [str] = ctx.mcnt_items.keys_view()
+        let mk: u64 = 0u64
+        while mk < mi_view.len() {
+            mi_copy.push(mi_view[mk].clone())
+            mk += 1u64
+        }
+        mk = 0u64
+        while mk < mi_copy.len() {
+            let id: str = mi_copy[mk].clone()
+            if car_parse_res_loc(id, "minecraft") is .Some((ns, path)) {
+                if ns != "minecraft" {
+                    let ip: str = "assets/${ns}/items/${path}.json"
+                    let imp: str = "assets/${ns}/models/item/${path}.json"
+                    let bmp: str = "assets/${ns}/models/block/${path}.json"
+                    if !ctx.vfs_files.contains(ip) && !ctx.vfs_files.contains(imp) && ctx.vfs_files.contains(bmp) {
+                        ctx.referenced.insert(move bmp, true)
+                        ctx.root_models.insert("${ns}:block/${path}", true)
+                    }
+                }
+            }
+            mk += 1u64
+        }
+    }
+
+    // 1. Blockstates -> models.
+    let bi: u64 = 0u64
+    while bi < blockstate_paths.len() {
+        car_check_blockstate(mut ctx, mut report, blockstate_paths[bi])
+        bi += 1u64
+    }
+
+    // 2. Item definitions -> models.
+    let ii: u64 = 0u64
+    while ii < item_def_paths.len() {
+        car_check_item_def(mut ctx, mut report, item_def_paths[ii])
+        ii += 1u64
+    }
+
+    // 3. Models -> parent (cycles/depth), textures, and `#name` variables.
+    car_check_models(mut ctx, mut report, model_paths)
+
+    // 4. `sounds.json` -> `.ogg` files and sound events.
+    car_check_sounds(mut ctx, mut report, sound_json_paths)
+
+    // 5. `data/` recipes, loot tables, and tags.
+    let ri: u64 = 0u64
+    while ri < recipe_paths.len() {
+        car_check_recipe(mut ctx, mut report, recipe_paths[ri])
+        ri += 1u64
+    }
+    let li: u64 = 0u64
+    while li < loot_paths.len() {
+        car_check_loot_table(mut ctx, mut report, loot_paths[li])
+        li += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < tag_paths.len() {
+        car_check_tag(mut ctx, mut report, tag_paths[ti])
+        ti += 1u64
+    }
+
+    // 6. `assets/<ns>/lang/en_us.json` names.
+    car_check_en_us_lang(ctx, mut report, lang_paths)
+
+    // 7. Unreferenced own-namespace models, block/item textures, and `.ogg` sounds.
+    let ui: u64 = 0u64
+    while ui < ctx.source_files.len() {
+        let pp: str = ctx.source_files[ui].clone()
+        if car_is_unreferenced_candidate(ctx, pp) && !ctx.referenced.contains(pp) {
+            report.unreferenced.push(car_display_path(ctx.path_prefix, pp))
+        }
+        ui += 1u64
+    }
+    report.unreferenced.sort()
+}

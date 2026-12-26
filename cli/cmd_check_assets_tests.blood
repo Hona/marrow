@@ -1,0 +1,509 @@
+namespace cli
+
+priv fn car_test_write_mod_shell(dir: str, mod_id: str, lib_src: str) needs { std.sys.Fs } {
+    assert fs_mkdir_all(dir)
+    let man: str = "Mod {\n    id: \"${mod_id}\"\n    name: \"${mod_id}\"\n    version: \"0.1.0\"\n    side: .Both\n    sdk: \"^${wire.MARROW_VERSION}\"\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n"
+    let pkg_name: str = mod_id.replace("-", "_")
+    let pkg: str = "Package {\n    name: \"${pkg_name}\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: []\n}\n"
+    assert fs_write_text(pjoin(dir, "marrow.blood"), man)
+    assert fs_write_text(pjoin(dir, "package.blood"), pkg)
+    assert fs_write_text(pjoin(dir, "lib.blood"), lib_src)
+}
+
+priv fn car_test_has_item(rep: AssetRefReport, is_error: bool, rule: str, target: str) -> bool {
+    let i: u64 = 0u64
+    while i < rep.items.len() {
+        if rep.items[i].is_error == is_error
+            && rep.items[i].rule == rule
+            && (target.len() == 0u64 || rep.items[i].target == target)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn car_test_count_rule(rep: AssetRefReport, rule: str) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rep.items.len() {
+        if rep.items[i].rule == rule {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn car_test_run(dir: str) -> AssetRefReport needs { std.sys.Fs } {
+    let rep: AssetRefReport = asset_ref_report_empty()
+    check_mod_dir_asset_refs(dir, "demo", "", Vec.new<str>(), mut rep)
+    rep
+}
+
+test "cli_check_assets_vanilla_26_remap_table" {
+    assert remap_vanilla_26_model_or_texture("block/chain") == .Some("minecraft:block/iron_chain")
+    assert remap_vanilla_26_model_or_texture("minecraft:block/chain") == .Some("minecraft:block/iron_chain")
+    assert remap_vanilla_26_model_or_texture("item/chain") == .Some("minecraft:item/iron_chain")
+    assert remap_vanilla_26_model_or_texture("minecraft:item/chain") == .Some("minecraft:item/iron_chain")
+    assert remap_vanilla_26_model_or_texture("demo:block/chain") == .None
+    assert remap_vanilla_26_model_or_texture("minecraft:block/chain_command_block") == .None
+    assert remap_vanilla_26_model_or_texture("minecraft:item/oak_pressure_plate") == .None
+    assert remap_vanilla_26_model_or_texture("#all") == .None
+
+    let plates: [str; 12] = [
+        "acacia_pressure_plate",
+        "birch_pressure_plate",
+        "crimson_pressure_plate",
+        "dark_oak_pressure_plate",
+        "heavy_weighted_pressure_plate",
+        "jungle_pressure_plate",
+        "light_weighted_pressure_plate",
+        "oak_pressure_plate",
+        "polished_blackstone_pressure_plate",
+        "spruce_pressure_plate",
+        "stone_pressure_plate",
+        "warped_pressure_plate",
+    ]
+    let i: u64 = 0u64
+    while i < plates.len() {
+        let p: str = plates[i].clone()
+        let exp: str = "minecraft:block/${p}"
+        assert remap_vanilla_26_parent("item/${p}") == .Some(exp.clone())
+        assert remap_vanilla_26_parent("minecraft:item/${p}") == .Some(exp)
+        assert remap_vanilla_26_parent("demo:item/${p}") == .None
+        i += 1u64
+    }
+    assert remap_vanilla_26_parent("block/chain") == .Some("minecraft:block/iron_chain")
+    assert remap_vanilla_26_parent("minecraft:block/cube_all") == .None
+}
+
+test "cli_check_assets_valid_and_no_assets_mod" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-car-valid") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        // 1. Mod with no assets/ folder skips cleanly and omits `asset_refs` from --json.
+        let bare: str = pjoin(root, "bare")
+        car_test_write_mod_shell(bare, "bare", "namespace bare\n")
+        assert car_test_run(bare).checked_mods == 0u64
+        assert cmd_check(["check", bare.clone(), "--json"]) == 0u8
+        let bare_json: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(bare_json.trim())
+        assert bare_json.contains("\"ok\":true")
+        assert !bare_json.contains("\"asset_refs\"")
+
+        // 2. Complete valid mod exercising every reference kind.
+        let m: str = pjoin(root, "demo")
+        car_test_write_mod_shell(m, "demo", "namespace demo\n")
+        // Blockstates: variants (single + array) and multipart (single + array).
+        assert fs_write_text(pjoin(m, "assets/demo/blockstates/crate.json"),
+            "{\"variants\":{\"facing=north\":{\"model\":\"demo:block/crate\"},\"facing=south\":[{\"model\":\"demo:block/crate\"},{\"model\":\"demo:block/crate_alt\"}]}}")
+        assert fs_write_text(pjoin(m, "assets/demo/blockstates/pipe.json"),
+            "{\"multipart\":[{\"apply\":{\"model\":\"demo:block/pipe_core\"}},{\"when\":{\"north\":\"true\"},\"apply\":[{\"model\":\"demo:block/pipe_arm\"}]}]}")
+        // Models (including template parent, object sprite, and vanilla/builtin/external refs).
+        assert fs_write_text(pjoin(m, "assets/demo/models/block/template_box.json"),
+            "{\"textures\":{\"particle\":\"#side\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"up\":{\"texture\":\"#top\"},\"north\":{\"texture\":\"#side\"}}}]}")
+        assert fs_write_text(pjoin(m, "assets/demo/models/block/crate.json"),
+            "{\"parent\":\"demo:block/template_box\",\"textures\":{\"top\":\"demo:block/crate_top\",\"side\":{\"sprite\":\"demo:block/crate_side\"}}}")
+        assert fs_write_text(pjoin(m, "assets/demo/models/block/crate_alt.json"),
+            "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/crate_side\"}}")
+        assert fs_write_text(pjoin(m, "assets/demo/models/block/pipe_core.json"),
+            "{\"parent\":\"builtin/entity\"}")
+        assert fs_write_text(pjoin(m, "assets/demo/models/block/pipe_arm.json"),
+            "{\"parent\":\"minecraft:block/oak_planks\",\"elements\":[{\"from\":[0,0,0],\"to\":[4,4,4],\"faces\":{\"up\":{\"texture\":\"#all\"}}}]}")
+        // Item definitions covering model, condition, select, range_dispatch, composite, special, empty, bundle/selected_item.
+        assert fs_write_text(pjoin(m, "assets/demo/items/crate.json"),
+            "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:block/crate\"}}")
+        assert fs_write_text(pjoin(m, "assets/demo/items/bow.json"),
+            "{\"model\":{\"type\":\"minecraft:condition\",\"property\":\"minecraft:using_item\",\"on_true\":{\"type\":\"minecraft:range_dispatch\",\"property\":\"minecraft:use_duration\",\"entries\":[{\"threshold\":0.5,\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/bow_pulling_0\"}}],\"fallback\":{\"type\":\"minecraft:empty\"}},\"on_false\":{\"type\":\"minecraft:select\",\"property\":\"minecraft:display_context\",\"cases\":[{\"when\":\"gui\",\"model\":{\"type\":\"minecraft:composite\",\"models\":[{\"type\":\"minecraft:model\",\"model\":\"demo:item/bow\"},{\"type\":\"minecraft:bundle/selected_item\"}]}}],\"fallback\":{\"type\":\"minecraft:special\",\"base\":\"demo:item/bow\",\"model\":{\"type\":\"minecraft:chest\",\"texture\":\"minecraft:normal\"}}}}}")
+        assert fs_write_text(pjoin(m, "assets/demo/models/item/bow.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/bow\"}}")
+        assert fs_write_text(pjoin(m, "assets/demo/models/item/bow_pulling_0.json"),
+            "{\"parent\":\"minecraft:builtin/generated\",\"textures\":{\"layer0\":\"minecraft:item/bow_pulling_0\"}}")
+        // Textures (plus non-model textures that must not be reported as unreferenced).
+        assert fs_write_text(pjoin(m, "assets/demo/textures/block/crate_top.png"), "PNG")
+        assert fs_write_text(pjoin(m, "assets/demo/textures/block/crate_side.png"), "PNG")
+        assert fs_write_text(pjoin(m, "assets/demo/textures/item/bow.png"), "PNG")
+        assert fs_write_text(pjoin(m, "assets/demo/textures/gui/panel.png"), "PNG")
+        assert fs_write_text(pjoin(m, "assets/demo/textures/entity/bot.png"), "PNG")
+        assert fs_write_text(pjoin(m, "assets/demo/icon.png"), "PNG")
+        // Sounds.
+        assert fs_write_text(pjoin(m, "assets/demo/sounds.json"),
+            "{\"crate.open\":{\"sounds\":[\"demo:crate_open\",{\"name\":\"demo:crate_open_2\",\"type\":\"file\"},\"dig/stone1\"]},\"crate.alias\":{\"sounds\":[{\"name\":\"demo:crate.open\",\"type\":\"event\"},{\"name\":\"minecraft:block.wood.break\",\"type\":\"event\"}]}}")
+        assert fs_write_text(pjoin(m, "assets/demo/sounds/crate_open.ogg"), "OGG")
+        assert fs_write_text(pjoin(m, "assets/demo/sounds/crate_open_2.ogg"), "OGG")
+        // Lang (note: `block.demo.crate` covers both block and item `demo:crate`; `bow_pulling_0` is a sub-model).
+        assert fs_write_text(pjoin(m, "assets/demo/lang/en_us.json"),
+            "{\"block.demo.crate\":\"Crate\",\"block.demo.pipe\":\"Pipe\",\"item.demo.bow\":\"Bow\"}")
+        // Data: recipe, loot_table, tags (including cross-namespace minecraft tag and external c:/othermod:).
+        assert fs_write_text(pjoin(m, "data/demo/recipe/crate.json"),
+            "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"PP\"],\"key\":{\"P\":\"#demo:crate_parts\"},\"result\":{\"id\":\"demo:crate\",\"count\":1}}")
+        assert fs_write_text(pjoin(m, "data/demo/tags/item/crate_parts.json"),
+            "{\"values\":[\"minecraft:oak_planks\",\"#c:rods/wooden\",\"othermod:plank\",\"demo:bow\",{\"id\":\"demo:optional_missing\",\"required\":false},{\"id\":\"#demo:optional_tag\",\"required\":false}]}")
+        assert fs_write_text(pjoin(m, "data/minecraft/tags/block/mineable/axe.json"),
+            "{\"values\":[\"demo:crate\",\"demo:pipe\"]}")
+        assert fs_write_text(pjoin(m, "data/demo/loot_table/blocks/crate.json"),
+            "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:alternatives\",\"children\":[{\"type\":\"minecraft:item\",\"name\":\"demo:crate\"},{\"type\":\"minecraft:tag\",\"name\":\"demo:crate_parts\"},{\"type\":\"minecraft:loot_table\",\"value\":\"demo:blocks/pipe\"},{\"type\":\"minecraft:loot_table\",\"value\":{\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:bow\"}]}]}}]}]}]}")
+        assert fs_write_text(pjoin(m, "data/demo/loot_table/blocks/pipe.json"),
+            "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:pipe\"}]}]}")
+
+        assert cmd_check(["check", m.clone()]) == 0u8
+        let txt: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert txt.contains("ok: asset references verified (0 errors)")
+
+        assert cmd_check(["check", m.clone(), "--json"]) == 0u8
+        let js: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(js.trim())
+        assert js.contains("\"ok\":true")
+        assert js.contains("\"asset_refs\":{\"ok\":true,\"errors\":0,\"warnings\":0,\"items\":[],\"unreferenced\":[]}")
+    }
+}
+
+test "cli_check_assets_models_parents_textures_and_vars" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-car-models") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        // 1. Missing blockstate models (variants & multipart, single & array) and item-def models.
+        let m1: str = pjoin(root, "m1")
+        car_test_write_mod_shell(m1, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m1, "assets/demo/blockstates/b.json"),
+            "{\"variants\":{\"a\":{\"model\":\"demo:block/miss_v1\"},\"b\":[{\"model\":\"demo:block/miss_v2\"}]},\"multipart\":[{\"apply\":{\"model\":\"demo:block/miss_m1\"}},{\"apply\":[{\"model\":\"demo:block/miss_m2\"}]}]}")
+        assert fs_write_text(pjoin(m1, "assets/demo/items/i.json"),
+            "{\"model\":{\"type\":\"minecraft:condition\",\"on_true\":{\"type\":\"minecraft:select\",\"cases\":[{\"when\":\"a\",\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/miss_sel\"}}],\"fallback\":{\"type\":\"minecraft:range_dispatch\",\"entries\":[{\"threshold\":1,\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/miss_rd\"}}],\"fallback\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/miss_rdfb\"}}},\"on_false\":{\"type\":\"minecraft:composite\",\"models\":[{\"type\":\"minecraft:special\",\"base\":\"demo:item/miss_sp\",\"model\":{\"type\":\"minecraft:chest\"}},{\"type\":\"model\",\"model\":\"demo:item/miss_comp\"}]}}}")
+        assert fs_write_text(pjoin(m1, "assets/demo/lang/en_us.json"),
+            "{\"block.demo.b\":\"B\",\"item.demo.i\":\"I\"}")
+        let r1: AssetRefReport = car_test_run(m1)
+        assert r1.error_count == 9u64
+        assert car_test_has_item(r1, true, "missing_model", "demo:block/miss_v1")
+        assert car_test_has_item(r1, true, "missing_model", "demo:block/miss_v2")
+        assert car_test_has_item(r1, true, "missing_model", "demo:block/miss_m1")
+        assert car_test_has_item(r1, true, "missing_model", "demo:block/miss_m2")
+        assert car_test_has_item(r1, true, "missing_model", "demo:item/miss_sel")
+        assert car_test_has_item(r1, true, "missing_model", "demo:item/miss_rd")
+        assert car_test_has_item(r1, true, "missing_model", "demo:item/miss_rdfb")
+        assert car_test_has_item(r1, true, "missing_model", "demo:item/miss_sp")
+        assert car_test_has_item(r1, true, "missing_model", "demo:item/miss_comp")
+
+        // 2. Missing parent (no cascading unresolved #var), parent cycle (deduplicated), and depth cap.
+        let m2: str = pjoin(root, "m2")
+        car_test_write_mod_shell(m2, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m2, "assets/demo/models/block/orphan.json"),
+            "{\"parent\":\"demo:block/no_such_parent\",\"elements\":[{\"faces\":{\"up\":{\"texture\":\"#maybe_from_parent\"}}}]}")
+        assert fs_write_text(pjoin(m2, "assets/demo/models/block/cyc_a.json"), "{\"parent\":\"demo:block/cyc_b\"}")
+        assert fs_write_text(pjoin(m2, "assets/demo/models/block/cyc_b.json"), "{\"parent\":\"demo:block/cyc_a\"}")
+        assert fs_write_text(pjoin(m2, "assets/demo/models/block/cyc_tail.json"), "{\"parent\":\"demo:block/cyc_a\"}")
+        assert fs_write_text(pjoin(m2, "assets/demo/models/block/self_cyc.json"), "{\"parent\":\"demo:block/self_cyc\"}")
+        let di: u64 = 0u64
+        while di <= 33u64 {
+            let body: str = if di == 33u64 {
+                "{}"
+            } else {
+                "{\"parent\":\"demo:block/deep_${di + 1u64}\"}"
+            }
+            assert fs_write_text(pjoin(m2, "assets/demo/models/block/deep_${di}.json"), body)
+            di += 1u64
+        }
+        let r2: AssetRefReport = car_test_run(m2)
+        assert car_test_has_item(r2, true, "missing_parent", "demo:block/no_such_parent")
+        assert car_test_count_rule(r2, "unresolved_texture_var") == 0u64
+        assert car_test_count_rule(r2, "parent_cycle") == 2u64
+        assert car_test_count_rule(r2, "parent_depth") == 1u64
+
+        // 3. Missing texture (string & sprite object), unresolved #var (deduplicated + particle + empty #), #var cycle.
+        let m3: str = pjoin(root, "m3")
+        car_test_write_mod_shell(m3, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m3, "assets/demo/models/block/bad_tex.json"),
+            "{\"textures\":{\"a\":\"demo:block/nope1\",\"b\":{\"sprite\":\"demo:block/nope2\"},\"particle\":\"#ghost\"},\"elements\":[{\"faces\":{\"up\":{\"texture\":\"#miss\"},\"down\":{\"texture\":\"#miss\"},\"north\":{\"texture\":\"#\"}}}]}")
+        assert fs_write_text(pjoin(m3, "assets/demo/models/block/var_cyc.json"),
+            "{\"parent\":\"minecraft:block/oak_planks\",\"textures\":{\"a\":\"#b\",\"b\":\"#a\"}}")
+        let r3: AssetRefReport = car_test_run(m3)
+        assert car_test_has_item(r3, true, "missing_texture", "demo:block/nope1")
+        assert car_test_has_item(r3, true, "missing_texture", "demo:block/nope2")
+        assert car_test_has_item(r3, true, "unresolved_texture_var", "#miss")
+        assert car_test_has_item(r3, true, "unresolved_texture_var", "#ghost")
+        assert car_test_has_item(r3, true, "unresolved_texture_var", "#")
+        assert car_test_count_rule(r3, "unresolved_texture_var") == 3u64
+        assert car_test_count_rule(r3, "texture_var_cycle") == 1u64
+
+        // 4. Inherited #var: child supplies/overrides parent (including breaking a parent cycle & replacing elements).
+        let m4: str = pjoin(root, "m4")
+        car_test_write_mod_shell(m4, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m4, "assets/demo/textures/block/ok.png"), "PNG")
+        assert fs_write_text(pjoin(m4, "assets/demo/textures/item/blade.png"), "PNG")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/tpl.json"),
+            "{\"textures\":{\"top\":\"#base\",\"particle\":\"#top\"},\"elements\":[{\"faces\":{\"up\":{\"texture\":\"#top\"}}}]}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/child_base.json"),
+            "{\"parent\":\"demo:block/tpl\",\"textures\":{\"base\":\"demo:block/ok\"}}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/child_override.json"),
+            "{\"parent\":\"demo:block/tpl\",\"textures\":{\"top\":\"demo:block/ok\"}}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/child_missing.json"),
+            "{\"parent\":\"demo:block/tpl\"}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/tpl_cyc.json"),
+            "{\"textures\":{\"a\":\"#b\",\"b\":\"#a\"},\"elements\":[{\"faces\":{\"up\":{\"texture\":\"#b\"}}}]}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/child_breaks_cyc.json"),
+            "{\"parent\":\"demo:block/tpl_cyc\",\"textures\":{\"a\":\"demo:block/ok\"}}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/block/child_replaces_elems.json"),
+            "{\"parent\":\"demo:block/tpl\",\"textures\":{\"particle\":\"demo:block/ok\",\"custom\":\"demo:block/ok\"},\"elements\":[{\"faces\":{\"up\":{\"texture\":\"#custom\"}}}]}")
+        // Item template parent without explicit items/*.json should not be flagged as concrete.
+        assert fs_write_text(pjoin(m4, "assets/demo/models/item/tpl_tool.json"),
+            "{\"elements\":[{\"faces\":{\"up\":{\"texture\":\"#blade\"}}}]}")
+        assert fs_write_text(pjoin(m4, "assets/demo/models/item/dagger.json"),
+            "{\"parent\":\"demo:item/tpl_tool\",\"textures\":{\"blade\":\"demo:item/blade\"}}")
+        assert fs_write_text(pjoin(m4, "assets/demo/lang/en_us.json"), "{\"item.demo.dagger\":\"Dagger\"}")
+        let r4: AssetRefReport = car_test_run(m4)
+        assert r4.error_count == 1u64
+        assert r4.items[0u64].path == "assets/demo/models/block/child_missing.json"
+        assert r4.items[0u64].rule == "unresolved_texture_var"
+        assert r4.items[0u64].target == "#base"
+        assert r4.warning_count == 0u64
+    }
+}
+
+test "cli_check_assets_sounds_data_lang_aliases_json_and_split" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-car-rest") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        // 1. sounds.json: missing file, missing event, event cycle, invalid type, unused .ogg.
+        let ms: str = pjoin(root, "ms")
+        car_test_write_mod_shell(ms, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(ms, "assets/demo/sounds/ok.ogg"), "OGG")
+        assert fs_write_text(pjoin(ms, "assets/demo/sounds/unused.ogg"), "OGG")
+        assert fs_write_text(pjoin(ms, "assets/demo/sounds.json"),
+            "{\"ok\":{\"sounds\":[\"demo:ok\"]},\"bad_file\":{\"sounds\":[\"demo:gone\",{\"name\":\"demo:gone2\",\"type\":\"file\"}]},\"bad_ev\":{\"sounds\":[{\"name\":\"demo:no_event\",\"type\":\"event\"}]},\"bad_ty\":{\"sounds\":[{\"name\":\"demo:ok\",\"type\":\"stream\"}]},\"ca\":{\"sounds\":[{\"name\":\"demo:cb\",\"type\":\"event\"}]},\"cb\":{\"sounds\":[{\"name\":\"demo:ca\",\"type\":\"event\"}]}}")
+        let rs: AssetRefReport = car_test_run(ms)
+        assert car_test_has_item(rs, true, "missing_sound_file", "demo:gone")
+        assert car_test_has_item(rs, true, "missing_sound_file", "demo:gone2")
+        assert car_test_has_item(rs, true, "missing_sound_event", "demo:no_event")
+        assert car_test_has_item(rs, true, "invalid_sound_type", "stream")
+        assert car_test_count_rule(rs, "sound_event_cycle") == 1u64
+        assert rs.unreferenced.len() == 1u64
+        assert rs.unreferenced[0u64] == "assets/demo/sounds/unused.ogg"
+
+        // 2. Data refs without MCNT (warnings for missing item/block, hard errors for missing #tag / loot_table / biome)
+        //    and with content.mcnt (hard errors for missing item/block; block-only is not an item).
+        let md: str = pjoin(root, "md")
+        car_test_write_mod_shell(md, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(md, "assets/demo/textures/item/gem.png"), "PNG")
+        assert fs_write_text(pjoin(md, "assets/demo/models/item/gem.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/gem\"}}")
+        assert fs_write_text(pjoin(md, "assets/demo/lang/en_us.json"),
+            "{\"item.demo.gem\":\"Gem\",\"block.demo.wall_only\":\"Wall\"}")
+        assert fs_write_text(pjoin(md, "data/demo/recipe/bad.json"),
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"demo:gem\",\"demo:miss_ing\"],\"result\":{\"id\":\"demo:miss_res\"}}")
+        assert fs_write_text(pjoin(md, "data/demo/recipe/custom.json"),
+            "{\"type\":\"demo:crushing\",\"ingredient\":\"demo:gas_not_item\",\"result\":{\"id\":\"demo:slurry\"}}")
+        assert fs_write_text(pjoin(md, "data/demo/loot_table/blocks/x.json"),
+            "{\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:miss_loot\"}]}]}")
+        assert fs_write_text(pjoin(md, "data/demo/tags/item/gems.json"),
+            "{\"values\":[\"demo:gem\",\"demo:miss_tag_item\",{\"id\":\"demo:opt_item\",\"required\":false}]}")
+        assert fs_write_text(pjoin(md, "data/demo/tags/block/walls.json"),
+            "{\"values\":[\"demo:miss_tag_block\"]}")
+        assert fs_write_text(pjoin(md, "data/demo/tags/enchantment/cool.json"),
+            "{\"values\":[\"demo:miss_ench\"]}")
+        let rd_no_mcnt: AssetRefReport = car_test_run(md)
+        assert rd_no_mcnt.error_count == 0u64
+        assert car_test_has_item(rd_no_mcnt, false, "missing_recipe_result", "demo:miss_res")
+        assert car_test_has_item(rd_no_mcnt, false, "missing_recipe_item", "demo:miss_ing")
+        assert car_test_has_item(rd_no_mcnt, false, "missing_loot_item", "demo:miss_loot")
+        assert car_test_has_item(rd_no_mcnt, false, "missing_tag_entry", "demo:miss_tag_item")
+        assert car_test_has_item(rd_no_mcnt, false, "missing_tag_entry", "demo:miss_tag_block")
+        assert car_test_has_item(rd_no_mcnt, false, "missing_tag_entry", "demo:miss_ench")
+        assert !car_test_has_item(rd_no_mcnt, false, "missing_tag_entry", "demo:opt_item")
+        assert !car_test_has_item(rd_no_mcnt, false, "missing_recipe_result", "demo:slurry")
+
+        // File-backed #tag, nested loot_table, and data-driven biome tag are hard errors even without MCNT.
+        let mdf: str = pjoin(root, "mdf")
+        car_test_write_mod_shell(mdf, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(mdf, "assets/demo/lang/en_us.json"), "{}")
+        assert fs_write_text(pjoin(mdf, "data/demo/tags/item/a.json"), "{\"values\":[\"#demo:no_tag\",{\"id\":\"#demo:opt_tag\",\"required\":false}]}")
+        assert fs_write_text(pjoin(mdf, "data/demo/tags/worldgen/biome/b.json"), "{\"values\":[\"demo:no_biome\"]}")
+        assert fs_write_text(pjoin(mdf, "data/demo/loot_tables/c.json"),
+            "{\"pools\":[{\"entries\":[{\"type\":\"minecraft:loot_table\",\"value\":\"demo:no_lt\"}]}]}")
+        assert fs_write_text(pjoin(mdf, "data/demo/recipes/d.json"),
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"#demo:no_rec_tag\"],\"result\":\"minecraft:stone\"}")
+        let rdf: AssetRefReport = car_test_run(mdf)
+        assert car_test_has_item(rdf, true, "missing_tag", "#demo:no_tag")
+        assert !car_test_has_item(rdf, true, "missing_tag", "#demo:opt_tag")
+        assert car_test_has_item(rdf, true, "missing_tag", "#demo:no_rec_tag")
+        assert car_test_has_item(rdf, true, "missing_tag_entry", "demo:no_biome")
+        assert car_test_has_item(rdf, true, "missing_loot_table", "demo:no_lt")
+
+        // Add content.mcnt to `md`: missing item/block/enchantment become hard errors, and block-only fails item ref.
+        let cp: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cp.add_item("demo", "gem", fuse_test_item_def(64u16))
+        cp.add_block("demo", "wall_only", fuse_test_block_def())
+        let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cp)
+        assert fs_write_bytes(pjoin(md, "content.mcnt"), mcnt.view_of())
+        assert fs_write_text(pjoin(md, "data/demo/recipe/wall_as_item.json"),
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"demo:gem\"],\"result\":{\"id\":\"demo:wall_only\"}}")
+        let rd_mcnt: AssetRefReport = car_test_run(md)
+        assert car_test_has_item(rd_mcnt, true, "missing_recipe_result", "demo:miss_res")
+        assert car_test_has_item(rd_mcnt, true, "missing_recipe_result", "demo:wall_only")
+        assert car_test_has_item(rd_mcnt, true, "missing_recipe_item", "demo:miss_ing")
+        assert car_test_has_item(rd_mcnt, true, "missing_loot_item", "demo:miss_loot")
+        assert car_test_has_item(rd_mcnt, true, "missing_tag_entry", "demo:miss_tag_item")
+        assert car_test_has_item(rd_mcnt, true, "missing_tag_entry", "demo:miss_tag_block")
+        assert car_test_has_item(rd_mcnt, true, "missing_tag_entry", "demo:miss_ench")
+        assert !car_test_has_item(rd_mcnt, true, "missing_tag_entry", "demo:opt_item")
+
+        // 3. Missing en_us.json (file missing -> 1 warning, partial/empty -> per-key warnings, malformed -> error).
+        let ml: str = pjoin(root, "ml")
+        car_test_write_mod_shell(ml, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(ml, "assets/demo/items/a.json"), "{\"model\":{\"type\":\"minecraft:empty\"}}")
+        assert fs_write_text(pjoin(ml, "assets/demo/items/b.json"), "{\"model\":{\"type\":\"minecraft:empty\"}}")
+        let rl1: AssetRefReport = car_test_run(ml)
+        assert rl1.error_count == 0u64
+        assert car_test_count_rule(rl1, "missing_lang_file") == 1u64
+        assert fs_write_text(pjoin(ml, "assets/demo/lang/en_us.json"), "{\"item.demo.a\":\"\"}")
+        let rl2: AssetRefReport = car_test_run(ml)
+        assert rl2.error_count == 0u64
+        assert car_test_has_item(rl2, false, "missing_lang", "item.demo.a")
+        assert car_test_has_item(rl2, false, "missing_lang", "item.demo.b")
+        assert fs_write_text(pjoin(ml, "assets/demo/lang/en_us.json"), "{bad")
+        let rl3: AssetRefReport = car_test_run(ml)
+        assert car_test_has_item(rl3, true, "invalid_json", "")
+
+        // 4. Legacy vanilla 26.4.1 aliases warn (exit 0); explicit minecraft override suppresses warning.
+        let mv: str = pjoin(root, "mv")
+        car_test_write_mod_shell(mv, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(mv, "assets/demo/models/item/pp.json"), "{\"parent\":\"item/oak_pressure_plate\"}")
+        assert fs_write_text(pjoin(mv, "assets/demo/models/block/ch.json"),
+            "{\"parent\":\"minecraft:block/chain\",\"textures\":{\"all\":\"block/chain\"}}")
+        assert fs_write_text(pjoin(mv, "assets/demo/blockstates/ch.json"),
+            "{\"variants\":{\"\":{\"model\":\"demo:block/ch\"}}}")
+        assert fs_write_text(pjoin(mv, "assets/demo/lang/en_us.json"),
+            "{\"item.demo.pp\":\"PP\",\"block.demo.ch\":\"CH\"}")
+        assert fs_write_text(pjoin(mv, "assets/demo/textures/block/unused_b.png"), "PNG")
+        assert fs_write_text(pjoin(mv, "assets/demo/textures/item/unused_i.png"), "PNG")
+        assert fs_write_text(pjoin(mv, "assets/demo/models/block/unused_m.json"), "{}")
+        assert cmd_check(["check", mv.clone(), "--json"]) == 0u8
+        let mvj: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(mvj.trim())
+        assert mvj.contains("\"ok\":true")
+        assert mvj.contains("minecraft:block/oak_pressure_plate")
+        assert mvj.contains("minecraft:block/iron_chain")
+        assert mvj.contains("assets/demo/models/block/unused_m.json")
+        assert mvj.contains("assets/demo/textures/block/unused_b.png")
+        assert mvj.contains("assets/demo/textures/item/unused_i.png")
+        // Explicit override of minecraft:models/block/chain.json suppresses the parent warning.
+        assert fs_write_text(pjoin(mv, "assets/minecraft/models/block/chain.json"), "{}")
+        let rv2: AssetRefReport = car_test_run(mv)
+        assert !car_test_has_item(rv2, false, "legacy_vanilla_ref", "minecraft:block/chain")
+        assert car_test_has_item(rv2, false, "legacy_vanilla_ref", "block/chain")
+
+        // 5. Split-layer --assets-dir (raw tree + companion .clot) and CLI error JSON / bad --assets-dir.
+        let sp_mod: str = pjoin(root, "sp_mod")
+        let sp_ext: str = pjoin(root, "sp_ext")
+        car_test_write_mod_shell(sp_mod, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(sp_mod, "assets/demo/items/orb.json"),
+            "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/orb\"}}")
+        assert fs_write_text(pjoin(sp_mod, "assets/demo/models/item/orb.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/orb\"}}")
+        assert fs_write_text(pjoin(sp_mod, "assets/demo/lang/en_us.json"), "{\"item.demo.orb\":\"Orb\"}")
+        // Fails without --assets-dir and emits structured --json error.
+        assert cmd_check(["check", sp_mod.clone(), "--json"]) == 1u8
+        let fail_j: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert is_valid_json_text(fail_j.trim())
+        assert fail_j.contains("\"ok\":false")
+        assert fail_j.contains("\"rule\":\"missing_texture\"")
+        assert fail_j.contains("demo:item/orb")
+        // Fails in text mode with exit 1.
+        assert cmd_check(["check", sp_mod.clone()]) == 1u8
+        let _ = install_capture_take(out_cap)
+        let fail_e: str = install_capture_take(err_cap)
+        assert fail_e.contains("[missing_texture]")
+        assert fail_e.contains("error: asset references found 1 error(s)")
+        // Missing --assets-dir returns exit 2.
+        assert cmd_check(["check", sp_mod.clone(), "--assets-dir", pjoin(root, "does-not-exist")]) == 2u8
+        let _ = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).contains("--assets-dir directory not found")
+        // Passes when companion .clot in --assets-dir provides the PNG and MCNT.
+        assert fs_mkdir_all(sp_ext)
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb.add_asset("assets/demo/textures/item/orb.png", "PNG")
+        let cp_orb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cp_orb.add_item("demo", "orb", fuse_test_item_def(16u16))
+        let orb_mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cp_orb)
+        cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, orb_mcnt.view_of())
+        let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        assert fs_write_bytes(pjoin(sp_ext, "orb.clot"), clot_bytes.view_of())
+        assert cmd_check(["check", sp_mod.clone(), "--assets-dir=${sp_ext}", "--json"]) == 0u8
+        let ok_sp: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert ok_sp.contains("\"ok\":true") && ok_sp.contains("\"errors\":0")
+
+        // 6. Companion .clot builder calling add_asset: literal path passes, unlisted path warns;
+        //    register_content-only still hard-errors on missing PNG.
+        let mc: str = pjoin(root, "mc")
+        let mc_lib: str = "namespace demo\npub const P: str = \"assets/demo/textures/item/gen.png\"\npub fn build_demo_companion_clot() -> Vec<u8> {\n    let c = pack.ClotBuilder.new()\n    c.add_asset(P, [])\n    pack.ClotBuilder.finish(move c)\n}\n"
+        car_test_write_mod_shell(mc, "demo", mc_lib)
+        assert fs_write_text(pjoin(mc, "assets/demo/models/item/gen.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/gen\",\"layer1\":\"demo:item/dyn\"}}")
+        assert fs_write_text(pjoin(mc, "assets/demo/lang/en_us.json"), "{\"item.demo.gen\":\"Gen\"}")
+        let rc: AssetRefReport = car_test_run(mc)
+        assert rc.error_count == 0u64
+        assert !car_test_has_item(rc, false, "missing_texture", "demo:item/gen")
+        assert car_test_has_item(rc, false, "missing_texture", "demo:item/dyn")
+
+        let mr: str = pjoin(root, "mr")
+        car_test_write_mod_shell(mr, "demo", "namespace demo\npub fn register_content(mut b: content.ContentPackBuilder) {}\n")
+        assert fs_write_text(pjoin(mr, "assets/demo/models/item/gen.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/gen\"}}")
+        assert fs_write_text(pjoin(mr, "assets/demo/lang/en_us.json"), "{\"item.demo.gen\":\"Gen\"}")
+        let rr: AssetRefReport = car_test_run(mr)
+        assert car_test_has_item(rr, true, "missing_texture", "demo:item/gen")
+    }
+}

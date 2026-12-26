@@ -169,7 +169,7 @@ Do not write out the other ops by hand. A layer that lists them stops compiling 
 
 ## 4. Test, fuse --compile, and inspect {#bundle}
 
-Run the unit test, compile and fuse `coords` (or a parent `mods/` folder containing multiple mods) into a BLAKE3-verified `pack.clot`, and inspect the output JSON. Outside a Marrow checkout, pass `--sdk <dir>` or export `MARROW_SDK` pointing at a folder containing `packages/sdk/package.blood`.
+Run the unit test, compile and fuse `coords` (or a parent `mods/` folder containing multiple mods) into a BLAKE3-verified `pack.clot`, and inspect the output JSON. Outside a Marrow checkout, pass `--sdk <dir>` or export `MARROW_SDK` pointing at a folder containing `packages/sdk/package.blood`. Note that `marrow test` does not copy `assets/` or `data/` into the staged workspace, so tests cannot read those files from disk; run `marrow check` to validate asset and data references instead.
 
 ```sh title=Terminal
 export MARROW_SDK=/path/to/marrow
@@ -185,6 +185,8 @@ marrow inspect pack.clot --json
 ## 5. Ship data files with your mod {#data-files}
 
 Put non-code files under `assets/<mod_id>/` in the mod folder. `marrow fuse --compile` packs them into the `.clot` `ASSET_VFS`, and the mod reads them by path hash with `marrow.Assets.read_asset` without a filesystem capability. For release archives, `marrow pack` allows plain data files (`.bin`, `.dat`, `.csv`, `.tsv`, plus `.txt` and `.json`) under `assets/<ns>/data/` (up to 256 MiB total unpacked, 64 MiB per file, and 128 MiB packed per mod); `marrow check` prints unpacked asset usage, and `marrow check` and `marrow fuse` warn from 80% of the unpacked size or entry-count limit and on files or sizes that `marrow pack` will refuse. In `marrow.blood`, add `.Assets` to `caps` and `.Init` to `hooks`. Without `.Init`, `on_init` is never called. Keep `Dep { name: "marrow", caps: [] }` in `package.blood`.
+
+When a mod has an `assets/` folder (or a split asset folder passed with `--assets-dir <dir>`), `marrow check` also follows its own-namespace references. It checks blockstates and `items/` definitions to models, model `parent` chains (with cycle and depth checks), model textures and `#name` face or `particle` variables, `sounds.json` entries to `.ogg` files and declared sound events, and own-namespace `#tag` and nested `loot_table` links as errors. It checks recipe results and ingredients, loot table item entries, and required tag entries (`required: false` is skipped) against `content.mcnt` or a `.clot` in `--assets-dir` as errors, or as warnings against `items/`, `models/item/`, and `blockstates/` when `MCNT` is not compiled yet. Missing `lang/en_us.json` names and legacy `minecraft:` names that the `26.4.1` host remaps (such as `block/chain` and `item/oak_pressure_plate`) emit warnings. References into `minecraft:` and other external namespaces are not flagged as missing, and `--json` lists unused models, `block/` and `item/` textures, and `.ogg` sounds under `asset_refs.unreferenced`.
 
 ```text title=sample/
 sample/

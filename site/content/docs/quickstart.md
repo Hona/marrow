@@ -89,8 +89,8 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | Command | What it does |
 |---|---|
 | marrow new \<mod-id> | Scaffolds a starter Blood mod (`--dir`, `--ui`, `--gpu`, `--world` or `--sim`, `--json`). |
-| marrow check \[root\] | Verifies the strict `Tier 0..7` DAG and optional `--blood`, `--strict-wiring`, `--sandbox`, `--allow-input-write`, `--allow-files`, `--json` checks. |
-| marrow test \[dir\] | Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`). |
+| marrow check \[root\] | Verifies the strict `Tier 0..7` DAG, mod manifests, hook capabilities, and own-namespace `assets/` and `data/` references (blockstates, `items/`, models, `#name` texture variables, `sounds.json`, recipes, loot tables, tags, and `lang/en_us.json`, plus `asset_refs.unreferenced` in `--json`). Supports `--assets-dir` (repeatable), `--blood`, `--strict-wiring`, `--sandbox`, `--allow-input-write`, `--allow-files`, and `--json`. |
+| marrow test \[dir\] | Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`). Does not copy `assets/` or `data/` into the staged workspace; use `marrow check` to validate those files. |
 | marrow prop | Runs all 9 deterministic property-based test suites (`900/900` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`, `storage`; `--seed`, `--cases`, `--json`). |
 | marrow fuzz | Black-box `.clot` item conservation and dupe fuzzer over a headless in-process host with fault injection, 3-pass `ddmin` shrinking, and cold-worker replay (`--clot`, `--dll`, `--seed`, `--runs`, `--steps`, `--fault-rate`, `--blocks`, `--oracle`, `--no-shrink`, `--replay`, `--out-repro`, `--max-episodes-per-proc`, `--timeout-ms`, `--self-test`, `--json`). |
 | marrow abi-gen | Emits or `--check`s Blood, Java, and SDK v3 opcode ABI files from `wire` schema (`--out-blood`, `--out-java`, `--out-manifest`, `--out-sdk-opcodes`). |
