@@ -85,6 +85,7 @@ test "keybind_codecs_and_validation_zero_alloc" {
     assert keybind_contexts_overlap(KEYBIND_CTX_INGAME, KEYBIND_CTX_UNIVERSAL)
     assert keybind_contexts_overlap(KEYBIND_CTX_GUI, KEYBIND_CTX_ANY)
     assert KEY_PAGE_UP == 266u32 && KEY_PAGE_DOWN == 267u32
+    assert KEY_INSERT == 260u32 && KEY_HOME == 268u32 && KEY_END == 269u32
 }
 
 test "sim_host_keybinds_known_keys_raw_events_and_text_edit" {
