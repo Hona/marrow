@@ -2001,6 +2001,9 @@ public final class Mc264PlayerOps {
         if (op == PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING) {
             return Mc264EntityInspect.syncZombieVillagerConverting(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO) {
+            return Mc264EntityInspect.syncEntityPoseInfo(srv, adapter, in, inLen, out, outCap);
+        }
         if (op == PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN) {
             return Mc264WorldOps.syncPlayerItemCooldown(srv, adapter, in, inLen, out, outCap);
         }

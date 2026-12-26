@@ -8675,6 +8675,15 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n != ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES { return .None }
         decode_zombie_villager_conversion_ticks(resp)
     }
+    fn entity_pose_info(entity: ai.EntityId) -> Option<EntityPoseInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 6] = [0u8; 6]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_POSE_INFO, req, mut resp) else { return .None }
+        if n != ENTITY_POSE_INFO_RESP_WIRE_BYTES { return .None }
+        decode_entity_pose_info(resp)
+    }
     fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
         let req: [u8; 8] = [0u8; 8]

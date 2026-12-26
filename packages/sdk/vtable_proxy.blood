@@ -6496,6 +6496,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_zombie_villager_conversion_ticks_locked(st, entity)
         })
     }
+    fn entity_pose_info(entity: ai.EntityId) -> Option<EntityPoseInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<EntityPoseInfo>>(s, |mut st: SimState| -> Option<EntityPoseInfo> {
+            sim_entity_pose_info_locked(st, entity)
+        })
+    }
     fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer> {
         std.sync.Shared.with_mutex<SimState, Option<EntityDropTimer>>(s, |mut st: SimState| -> Option<EntityDropTimer> {
             sim_entity_drop_timer_locked(st, entity)
@@ -10106,6 +10111,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let _ = st.ei.villager_info.remove(resolved.bits)
                 let _ = st.ei.villager_restock.remove(resolved.bits)
                 let _ = st.ei.zombie_villager_conversion.remove(resolved.bits)
+                let _ = st.ei.pose_info.remove(resolved.bits)
                 let _ = st.ei.effects.remove(resolved.bits)
                 let _ = st.ei.effects_ex.remove(resolved.bits)
                 let _ = st.ei.drop_timers.remove(resolved.bits)

@@ -205,7 +205,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 206] = [
+    let ops: [u32; 207] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -248,6 +248,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_ENTITY_BLOCK_STATE,
         SYNC_OP_ZOMBIE_VILLAGER_CONVERTING,
         SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS,
+        SYNC_OP_ENTITY_POSE_INFO,
         // 50..99: published container slots
         SYNC_OP_CONTAINER_PUBLISH_SLOT,
         SYNC_OP_CONTAINER_UNPUBLISH,
@@ -451,6 +452,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
     assert SYNC_OP_ENTITY_BLOCK_STATE == 41u32
     assert SYNC_OP_ZOMBIE_VILLAGER_CONVERTING == 42u32
     assert SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS == 43u32
+    assert SYNC_OP_ENTITY_POSE_INFO == 44u32
     assert HC_CAMPFIRE_INFO == 178u32
     assert SYNC_OP_ATTR_BASE_VALUE == 316u32
     assert SYNC_OP_STRUCTURES_AT == 709u32

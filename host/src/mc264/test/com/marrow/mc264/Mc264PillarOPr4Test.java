@@ -336,6 +336,32 @@ public final class Mc264PillarOPr4Test {
         checkEq(0, zvtOut[0], "encodeZombieVillagerConversionTicks null absent");
         verifyEntityInspectZombieVillagerBytecode();
 
+        // #1172: SYNC_OP_ENTITY_POSE_INFO (44, common: server and client thread).
+        checkEq(44, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, "SYNC_OP_ENTITY_POSE_INFO");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO), "isPlayerSyncOp 44");
+        byte[] epiOut = new byte[PlayerOpsCodec.ENTITY_POSE_INFO_RESP_BYTES];
+        PlayerOpsCodec.putLe64(vReq, 0, (1L << 32) | 42L);
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, null, 8, epiOut, 6), "epi null in");
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, vReq, 7, epiOut, 6), "epi short inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, vReq, 9, epiOut, 6), "epi long inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, new byte[7], 8, epiOut, 6), "epi short in");
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, vReq, 8, null, 6), "epi null out");
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, vReq, 8, epiOut, 5), "epi short outCap");
+        checkEq(-1, Mc264EntityInspect.syncEntityPoseInfo(null, null, vReq, 8, new byte[5], 6), "epi short out");
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(vReq, 0, badId);
+            epiOut[0] = 9;
+            checkEq(1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ENTITY_POSE_INFO, vReq, 8, epiOut, 6),
+                "epi routed before server-thread check for id=" + badId);
+            checkEq(0, epiOut[0], "epi absent for null srv/adapter id=" + badId);
+        }
+        epiOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeEntityPoseInfo(null, epiOut, 6), "encodeEntityPoseInfo null len");
+        checkEq(0, epiOut[0], "encodeEntityPoseInfo null absent");
+        checkEq(-1, Mc264EntityInspect.encodeEntityPoseInfo(null, epiOut, 5), "encodeEntityPoseInfo short outCap");
+        checkEq(-1, Mc264EntityInspect.encodeEntityPoseInfo(null, null, 6), "encodeEntityPoseInfo null out");
+        verifyEntityInspectPoseInfoBytecode();
+
         // #1159: SYNC_OP_ENTITY_EFFECTS_EX (39, server-only) + monotonic timing helpers.
         checkEq(39, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, "SYNC_OP_ENTITY_EFFECTS_EX");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX), "isPlayerSyncOp 39");
@@ -643,6 +669,92 @@ public final class Mc264PillarOPr4Test {
             check(callsNanoTime, "Mc264EntityInspect uses monotonic System.nanoTime");
             check(callsGetApplied && callsSetApplied && callsGetUpdated && callsSetUpdated,
                 "Mc264EntityInspect uses MarrowMobEffectInstanceAccess getters and setters");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+    }
+
+    private static void verifyEntityInspectPoseInfoBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present for pose info check");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                    check(!ce.asInternalName().startsWith("net/minecraft/client/"),
+                        "Mc264EntityInspect must not reference net.minecraft.client.*: " + ce.asInternalName());
+                }
+            }
+            java.lang.classfile.MethodModel enc = null;
+            for (var mm : cm.methods()) {
+                if ("encodeEntityPoseInfo".equals(mm.methodName().stringValue())) {
+                    enc = mm;
+                    break;
+                }
+            }
+            check(enc != null && enc.code().isPresent(), "encodeEntityPoseInfo method with code present");
+            boolean callsGetPose = false;
+            boolean callsPoseId = false;
+            boolean callsTamableSitPose = false;
+            boolean callsPandaSit = false;
+            boolean callsCamelSit = false;
+            boolean callsFoxSit = false;
+            boolean callsLivingSleep = false;
+            boolean callsAxolotlDead = false;
+            boolean callsArmadilloState = false;
+            boolean readsRolling = false;
+            for (var el : enc.code().get()) {
+                if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String name = inv.name().stringValue();
+                    String desc = inv.type().stringValue();
+                    check(!owner.startsWith("java/lang/reflect/") && !owner.startsWith("java/lang/invoke/"),
+                        "encodeEntityPoseInfo must not use reflection: " + owner + "." + name);
+                    check(!"isOrderedToSit".equals(name) && !"setOrderedToSit".equals(name)
+                        && !"setInSittingPose".equals(name) && !"setPose".equals(name)
+                        && !"sit".equals(name) && !"sitDown".equals(name) && !"setSitting".equals(name)
+                        && !"setSleeping".equals(name) && !"setPlayingDead".equals(name)
+                        && !"switchToState".equals(name) && !"rollUp".equals(name) && !"rollOut".equals(name)
+                        && !"startSleeping".equals(name) && !"stopSleeping".equals(name)
+                        && !"isRolling".equals(name),
+                        "encodeEntityPoseInfo must not read AI orders or mutate state: " + owner + "." + name);
+                    if ("net/minecraft/world/entity/Entity".equals(owner) && "getPose".equals(name)
+                        && "()Lnet/minecraft/world/entity/Pose;".equals(desc)) {
+                        callsGetPose = true;
+                    } else if ("net/minecraft/world/entity/Pose".equals(owner) && "id".equals(name) && "()I".equals(desc)) {
+                        callsPoseId = true;
+                    } else if ("net/minecraft/world/entity/TamableAnimal".equals(owner) && "isInSittingPose".equals(name) && "()Z".equals(desc)) {
+                        callsTamableSitPose = true;
+                    } else if ("net/minecraft/world/entity/animal/panda/Panda".equals(owner) && "isSitting".equals(name) && "()Z".equals(desc)) {
+                        callsPandaSit = true;
+                    } else if ("net/minecraft/world/entity/animal/camel/Camel".equals(owner) && "isCamelSitting".equals(name) && "()Z".equals(desc)) {
+                        callsCamelSit = true;
+                    } else if ("net/minecraft/world/entity/animal/fox/Fox".equals(owner) && "isSitting".equals(name) && "()Z".equals(desc)) {
+                        callsFoxSit = true;
+                    } else if ("net/minecraft/world/entity/LivingEntity".equals(owner) && "isSleeping".equals(name) && "()Z".equals(desc)) {
+                        callsLivingSleep = true;
+                    } else if ("net/minecraft/world/entity/animal/axolotl/Axolotl".equals(owner) && "isPlayingDead".equals(name) && "()Z".equals(desc)) {
+                        callsAxolotlDead = true;
+                    } else if ("net/minecraft/world/entity/animal/armadillo/Armadillo".equals(owner) && "getState".equals(name)
+                        && "()Lnet/minecraft/world/entity/animal/armadillo/Armadillo$ArmadilloState;".equals(desc)) {
+                        callsArmadilloState = true;
+                    }
+                } else if (el instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                    if ("net/minecraft/world/entity/animal/armadillo/Armadillo$ArmadilloState".equals(fi.owner().asInternalName())
+                        && "ROLLING".equals(fi.name().stringValue())) {
+                        readsRolling = true;
+                    }
+                }
+            }
+            check(callsGetPose, "encodeEntityPoseInfo calls Entity.getPose()");
+            check(callsPoseId, "encodeEntityPoseInfo calls Pose.id()");
+            check(callsTamableSitPose, "encodeEntityPoseInfo calls TamableAnimal.isInSittingPose()");
+            check(callsPandaSit, "encodeEntityPoseInfo calls Panda.isSitting()");
+            check(callsCamelSit, "encodeEntityPoseInfo calls Camel.isCamelSitting()");
+            check(callsFoxSit, "encodeEntityPoseInfo calls Fox.isSitting()");
+            check(callsLivingSleep, "encodeEntityPoseInfo calls LivingEntity.isSleeping()");
+            check(callsAxolotlDead, "encodeEntityPoseInfo calls Axolotl.isPlayingDead()");
+            check(callsArmadilloState, "encodeEntityPoseInfo calls Armadillo.getState()");
+            check(readsRolling, "encodeEntityPoseInfo checks ArmadilloState.ROLLING");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
         }

@@ -59,6 +59,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -67,11 +68,15 @@ import net.minecraft.world.entity.ai.control.LookControl;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.entity.animal.armadillo.Armadillo;
+import net.minecraft.world.entity.animal.axolotl.Axolotl;
 import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.entity.animal.camel.Camel;
 import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.entity.animal.feline.Cat;
+import net.minecraft.world.entity.animal.fox.Fox;
 import net.minecraft.world.entity.animal.frog.Tadpole;
+import net.minecraft.world.entity.animal.panda.Panda;
 import net.minecraft.world.entity.animal.sniffer.Sniffer;
 import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
@@ -1484,6 +1489,115 @@ public final class Mc264EntityInspect {
             return 1;
         }
         return PlayerOpsCodec.encodeZombieVillagerConversionTicks(out, 0, outCap, ticks);
+    }
+
+    /**
+     * Handles {@link PlayerOpsCodec#SYNC_OP_ENTITY_POSE_INFO} ({@code WorldRead.entity_pose_info})
+     * on either the server thread or the client thread (never loading client classes on a dedicated
+     * server). Reads only synced entity data with zero reflection, zero chunk loads, zero AI orders,
+     * zero NBT, and zero mutation. Returns {@code -1} on malformed buffers, {@code 1} with
+     * {@code out[0] == 0} when absent/invalid/removed/unloaded/off-thread/stopping, or {@code 6}
+     * ({@code 1, pose_id:u8, flags:u32} LE) when present.
+     */
+    static int syncEntityPoseInfo(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ENTITY_POSE_INFO_REQ_BYTES
+            || in.length < PlayerOpsCodec.ENTITY_POSE_INFO_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.ENTITY_POSE_INFO_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e;
+        if (srv != null && srv.isSameThread()) {
+            if (adapter == null || adapter.isServerStoppingOrStopped()
+                || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                out[0] = 0;
+                return 1;
+            }
+            e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        } else {
+            if (gen != 1L || adapter == null) {
+                out[0] = 0;
+                return 1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            e = Mc264BiomeClimate.clientEntityOnClientThread(lowId);
+        }
+        return encodeEntityPoseInfo(e, out, outCap);
+    }
+
+    /**
+     * Encodes synced {@link Entity#getPose()} {@link Pose#id()} and visible posture flags into
+     * {@code out[0..outCap)}. Never reads {@link TamableAnimal#isOrderedToSit()} (which stays
+     * exclusively on {@link ServerEventCodec#ED_FLAG_SITTING}). Returns {@code 1} with
+     * {@code out[0] == 0} for null or removed entities or null/out-of-range poses, or {@code -1} on
+     * invalid output bounds.
+     */
+    static int encodeEntityPoseInfo(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.ENTITY_POSE_INFO_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        Pose pose = e.getPose();
+        if (pose == null) {
+            out[0] = 0;
+            return 1;
+        }
+        int poseId = pose.id();
+        if (poseId < 0 || poseId > 0xFF) {
+            out[0] = 0;
+            return 1;
+        }
+        int flags = 0;
+        if (e instanceof TamableAnimal ta) {
+            if (ta.isInSittingPose()) {
+                flags |= PlayerOpsCodec.ENTITY_POSTURE_SITTING;
+            }
+        } else if (e instanceof Panda panda) {
+            if (panda.isSitting()) {
+                flags |= PlayerOpsCodec.ENTITY_POSTURE_SITTING;
+            }
+        } else if (e instanceof Camel camel) {
+            if (camel.isCamelSitting()) {
+                flags |= PlayerOpsCodec.ENTITY_POSTURE_SITTING;
+            }
+        } else if (e instanceof Fox fox) {
+            if (fox.isSitting()) {
+                flags |= PlayerOpsCodec.ENTITY_POSTURE_SITTING;
+            }
+        } else if (e instanceof Axolotl axolotl) {
+            if (axolotl.isPlayingDead()) {
+                flags |= PlayerOpsCodec.ENTITY_POSTURE_PLAYING_DEAD;
+            }
+        } else if (e instanceof Armadillo armadillo) {
+            if (armadillo.getState() == Armadillo.ArmadilloState.ROLLING) {
+                flags |= PlayerOpsCodec.ENTITY_POSTURE_ROLLING;
+            }
+        }
+        if (e instanceof LivingEntity le && le.isSleeping()) {
+            flags |= PlayerOpsCodec.ENTITY_POSTURE_SLEEPING;
+        }
+        return PlayerOpsCodec.encodeEntityPoseInfo(out, 0, outCap, poseId, flags);
     }
 
     /**

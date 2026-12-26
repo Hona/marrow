@@ -1212,6 +1212,8 @@ pub struct SimEntityInspectState {
     pub villager_restock: Map<u64, VillagerRestock>
     /// Simulated `ZombieVillager` curing state keyed by `EntityId.bits`.
     pub zombie_villager_conversion: Map<u64, SimZombieVillagerConversion>
+    /// Simulated `EntityPoseInfo` snapshots keyed by `EntityId.bits` (independent of `ED_FLAG_SITTING`).
+    pub pose_info: Map<u64, EntityPoseInfo>
     /// Simulated `EntityDropTimer` snapshots keyed by `EntityId.bits`.
     pub drop_timers: Map<u64, EntityDropTimer>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
@@ -1271,6 +1273,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         villager_info: Map.new<u64, VillagerInfo>(),
         villager_restock: Map.new<u64, VillagerRestock>(),
         zombie_villager_conversion: Map.new<u64, SimZombieVillagerConversion>(),
+        pose_info: Map.new<u64, EntityPoseInfo>(),
         drop_timers: Map.new<u64, EntityDropTimer>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
         effects_ex: Map.new<u64, Vec<EntityEffectEx>>(),
@@ -2175,6 +2178,145 @@ pub fn sim_clear_zombie_villager_conversion(
         let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
         if ai.EntityId.is_null(resolved) { return }
         let _ = st.ei.zombie_villager_conversion.remove(resolved.bits)
+    })
+}
+
+/// Wire byte length of an `OP_WR_ENTITY_POSE_INFO` request (`entity: u64` LE).
+pub const ENTITY_POSE_INFO_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_ENTITY_POSE_INFO` response
+/// (`present: u8`, `pose_id: u8`, `flags: u32` LE).
+pub const ENTITY_POSE_INFO_RESP_WIRE_BYTES: u64 = 6u64
+
+/// Minecraft 26.4.1 `Pose.STANDING.id()` (`0`).
+pub const ENTITY_POSE_STANDING: u8 = 0u8
+/// Minecraft 26.4.1 `Pose.FALL_FLYING.id()` (`1`).
+pub const ENTITY_POSE_FALL_FLYING: u8 = 1u8
+/// Minecraft 26.4.1 `Pose.SLEEPING.id()` (`2`).
+pub const ENTITY_POSE_SLEEPING: u8 = 2u8
+/// Minecraft 26.4.1 `Pose.SWIMMING.id()` (`3`).
+pub const ENTITY_POSE_SWIMMING: u8 = 3u8
+/// Minecraft 26.4.1 `Pose.SPIN_ATTACK.id()` (`4`).
+pub const ENTITY_POSE_SPIN_ATTACK: u8 = 4u8
+/// Minecraft 26.4.1 `Pose.CROUCHING.id()` (`5`).
+pub const ENTITY_POSE_CROUCHING: u8 = 5u8
+/// Minecraft 26.4.1 `Pose.LONG_JUMPING.id()` (`6`).
+pub const ENTITY_POSE_LONG_JUMPING: u8 = 6u8
+/// Minecraft 26.4.1 `Pose.DYING.id()` (`7`).
+pub const ENTITY_POSE_DYING: u8 = 7u8
+/// Minecraft 26.4.1 `Pose.CROAKING.id()` (`8`).
+pub const ENTITY_POSE_CROAKING: u8 = 8u8
+/// Minecraft 26.4.1 `Pose.USING_TONGUE.id()` (`9`).
+pub const ENTITY_POSE_USING_TONGUE: u8 = 9u8
+/// Minecraft 26.4.1 `Pose.SITTING.id()` (`10`).
+pub const ENTITY_POSE_SITTING: u8 = 10u8
+/// Minecraft 26.4.1 `Pose.ROARING.id()` (`11`).
+pub const ENTITY_POSE_ROARING: u8 = 11u8
+/// Minecraft 26.4.1 `Pose.SNIFFING.id()` (`12`).
+pub const ENTITY_POSE_SNIFFING: u8 = 12u8
+/// Minecraft 26.4.1 `Pose.EMERGING.id()` (`13`).
+pub const ENTITY_POSE_EMERGING: u8 = 13u8
+/// Minecraft 26.4.1 `Pose.DIGGING.id()` (`14`).
+pub const ENTITY_POSE_DIGGING: u8 = 14u8
+/// Minecraft 26.4.1 `Pose.SLIDING.id()` (`15`).
+pub const ENTITY_POSE_SLIDING: u8 = 15u8
+/// Minecraft 26.4.1 `Pose.SHOOTING.id()` (`16`).
+pub const ENTITY_POSE_SHOOTING: u8 = 16u8
+/// Minecraft 26.4.1 `Pose.INHALING.id()` (`17`).
+pub const ENTITY_POSE_INHALING: u8 = 17u8
+
+/// `EntityPoseInfo.flags` bit 0: synced visible sitting posture from
+/// `TamableAnimal.isInSittingPose()`, `Panda.isSitting()`, `Camel.isCamelSitting()` (including
+/// `CamelHusk`), or `Fox.isSitting()`. Distinct from `ED_FLAG_SITTING`, which reports the
+/// server-authoritative `TamableAnimal.isOrderedToSit()` order.
+pub const ENTITY_POSTURE_SITTING: u32 = 1u32 << 0u32
+/// `EntityPoseInfo.flags` bit 1: synced `LivingEntity.isSleeping()`. On `Fox`, this dispatches to
+/// `Fox.isSleeping()` (synced `DATA_FLAGS_ID` bit 5, even while `pose_id` is
+/// `ENTITY_POSE_STANDING`). On other `LivingEntity` subclasses, this reads synced
+/// `SLEEPING_POS_ID.isPresent()`.
+pub const ENTITY_POSTURE_SLEEPING: u32 = 1u32 << 1u32
+/// `EntityPoseInfo.flags` bit 2: synced `Axolotl.isPlayingDead()`.
+pub const ENTITY_POSTURE_PLAYING_DEAD: u32 = 1u32 << 2u32
+/// `EntityPoseInfo.flags` bit 3: synced `Armadillo.getState() == ArmadilloState.ROLLING`.
+/// `IDLE`, `SCARED`, and `UNROLLING` leave this bit clear, and `Panda.isRolling()` is not included.
+pub const ENTITY_POSTURE_ROLLING: u32 = 1u32 << 3u32
+
+/// Synced entity pose ID and visible posture flags returned by `WorldRead.entity_pose_info`.
+@derive(Copy, Eq)
+pub struct EntityPoseInfo {
+    /// Synced `Entity.getPose().id()` (`0..=17` on Minecraft 26.4.1; see `ENTITY_POSE_*`).
+    /// Unknown future IDs are preserved as-is.
+    pub pose_id: u8
+    /// Bitmask of synced visible posture flags (`ENTITY_POSTURE_*`). Unknown future bits are
+    /// preserved rather than rejected so additive posture flags remain compatible with older
+    /// `.clot` binaries.
+    pub flags: u32
+}
+
+/// Encodes a present 6-byte `OP_WR_ENTITY_POSE_INFO` response
+/// (`1`, `pose_id: u8`, `flags: u32` LE) into `out`. Returns `false` when
+/// `out.len() < ENTITY_POSE_INFO_RESP_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_pose_info(mut out: [u8], info: EntityPoseInfo) -> bool {
+    if out.len() < ENTITY_POSE_INFO_RESP_WIRE_BYTES {
+        return false
+    }
+    out[0u64] = 1u8
+    out[1u64] = info.pose_id
+    wire.put_u32_le(mut out, 2u64, info.flags)
+    true
+}
+
+/// Decodes a 6-byte `OP_WR_ENTITY_POSE_INFO` response. Returns `.None` when absent, wrong length,
+/// or `present != 1`. Preserves unknown `pose_id` values and unknown `flags` bits so future
+/// additive posture flags do not break older `.clot` binaries.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_pose_info(src: [u8]) -> Option<EntityPoseInfo> {
+    if src.len() != ENTITY_POSE_INFO_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    .Some(EntityPoseInfo {
+        pose_id: src[1u64],
+        flags: wire.get_u32_le(src, 2u64),
+    })
+}
+
+/// Reads simulated `EntityPoseInfo` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_pose_info_locked(st: SimState, entity: ai.EntityId) -> Option<EntityPoseInfo> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.ei.pose_info.lookup(resolved.bits)
+}
+
+/// Sets the simulated `EntityPoseInfo` returned by `WorldRead.entity_pose_info` for `entity`.
+/// Stored independently of `EntityDetails.flags` (`ED_FLAG_SITTING`) so visible sitting posture
+/// can differ from the sit order, and independently of `WorldWrite.entity_set_pose` (position and
+/// rotation) and `Gpu.entity_pose_offset`. Ignores null/unresolvable handles. Cleared
+/// automatically on `WorldWrite.entity_despawn`.
+pub fn sim_set_entity_pose_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    info: EntityPoseInfo,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.pose_info.insert(resolved.bits, info)
+    })
+}
+
+/// Removes the simulated `EntityPoseInfo` returned by `WorldRead.entity_pose_info` for `entity`.
+pub fn sim_clear_entity_pose_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.ei.pose_info.remove(resolved.bits)
     })
 }
 

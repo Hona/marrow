@@ -4083,6 +4083,14 @@ pub shareable service WorldRead {
     /// for non-`ZombieVillager`, null/invalid/unknown/removed/unloaded/unpatched entities, client
     /// hooks, remote sessions, off-thread calls, or stopping/stopped servers.
     fn zombie_villager_conversion_ticks(entity: ai.EntityId) -> Option<i32>
+    /// Returns the synced `Entity.getPose().id()` and visible posture flags (`ENTITY_POSTURE_*`)
+    /// for a loaded entity on both server and client hooks without loading chunks, reading AI
+    /// orders or NBT, or mutating state. Keeps `ED_FLAG_SITTING` (`TamableAnimal.isOrderedToSit()`)
+    /// unchanged; `ENTITY_POSTURE_SITTING` reads the synced visible sitting posture instead
+    /// (`TamableAnimal.isInSittingPose()`, `Panda.isSitting()`, `Camel.isCamelSitting()`,
+    /// `Fox.isSitting()`). Returns `.None` for null/invalid/unknown/removed/unloaded handles,
+    /// off-thread calls, or stopping/stopped servers.
+    fn entity_pose_info(entity: ai.EntityId) -> Option<EntityPoseInfo>
     /// Returns the server-only remaining drop or cooldown timer for an already loaded `Chicken`
     /// (`ENTITY_DROP_TIMER_EGG`, raw `Chicken.eggTime`), `Armadillo` (`ENTITY_DROP_TIMER_SCUTE`,
     /// raw `Armadillo.scuteTime`), or `Sniffer` (`ENTITY_DROP_TIMER_SNIFF`, remaining

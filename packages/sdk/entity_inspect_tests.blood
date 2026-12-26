@@ -1806,3 +1806,178 @@ test "issue_1168_zombie_villager_conversion_codec_and_sim_host" {
         assert st.ei.zombie_villager_conversion.lookup(zv.bits) is .None
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_pose_info_zero_alloc(
+    st: SimState,
+    eid: ai.EntityId,
+    mut buf: [u8],
+) -> (bool, Option<EntityPoseInfo>, Option<EntityPoseInfo>) {
+    let sample: EntityPoseInfo = EntityPoseInfo {
+        pose_id: ENTITY_POSE_SITTING,
+        flags: ENTITY_POSTURE_SITTING | ENTITY_POSTURE_SLEEPING | (1u32 << 31u32),
+    }
+    let ok: bool = encode_entity_pose_info(mut buf, sample)
+    let dec: Option<EntityPoseInfo> = decode_entity_pose_info(buf)
+    let sim_v: Option<EntityPoseInfo> = sim_entity_pose_info_locked(st, eid)
+    (ok, dec, sim_v)
+}
+
+test "issue_1172_entity_pose_info_codec_and_sim_host" {
+    assert OP_WR_ENTITY_POSE_INFO == 0x07BCu32
+    assert ENTITY_POSE_INFO_REQ_WIRE_BYTES == 8u64
+    assert ENTITY_POSE_INFO_RESP_WIRE_BYTES == 6u64
+    // ED_FLAG_SITTING stays unchanged at bit 24.
+    assert ED_FLAG_SITTING == (1u32 << 24u32)
+
+    // Minecraft 26.4.1 Pose.id() constants (0..=17).
+    assert ENTITY_POSE_STANDING == 0u8
+    assert ENTITY_POSE_FALL_FLYING == 1u8
+    assert ENTITY_POSE_SLEEPING == 2u8
+    assert ENTITY_POSE_SWIMMING == 3u8
+    assert ENTITY_POSE_SPIN_ATTACK == 4u8
+    assert ENTITY_POSE_CROUCHING == 5u8
+    assert ENTITY_POSE_LONG_JUMPING == 6u8
+    assert ENTITY_POSE_DYING == 7u8
+    assert ENTITY_POSE_CROAKING == 8u8
+    assert ENTITY_POSE_USING_TONGUE == 9u8
+    assert ENTITY_POSE_SITTING == 10u8
+    assert ENTITY_POSE_ROARING == 11u8
+    assert ENTITY_POSE_SNIFFING == 12u8
+    assert ENTITY_POSE_EMERGING == 13u8
+    assert ENTITY_POSE_DIGGING == 14u8
+    assert ENTITY_POSE_SLIDING == 15u8
+    assert ENTITY_POSE_SHOOTING == 16u8
+    assert ENTITY_POSE_INHALING == 17u8
+
+    // Distinct posture flag bits.
+    assert ENTITY_POSTURE_SITTING == (1u32 << 0u32)
+    assert ENTITY_POSTURE_SLEEPING == (1u32 << 1u32)
+    assert ENTITY_POSTURE_PLAYING_DEAD == (1u32 << 2u32)
+    assert ENTITY_POSTURE_ROLLING == (1u32 << 3u32)
+    let all_known: u32 = ENTITY_POSTURE_SITTING | ENTITY_POSTURE_SLEEPING | ENTITY_POSTURE_PLAYING_DEAD | ENTITY_POSTURE_ROLLING
+    assert all_known == 0x0Fu32
+
+    // Codec round-trip across all 18 pose IDs, flag combinations, and future unknown bits/pose IDs.
+    let buf: [u8; 6] = [0u8; 6]
+    let short5: [u8; 5] = [0u8; 5]
+    assert !encode_entity_pose_info(mut short5, EntityPoseInfo { pose_id: 0u8, flags: 0u32 })
+    let pid: u8 = 0u8
+    while pid <= ENTITY_POSE_INHALING {
+        let info: EntityPoseInfo = EntityPoseInfo { pose_id: pid, flags: all_known }
+        assert encode_entity_pose_info(mut buf, info)
+        assert buf[0u64] == 1u8 && buf[1u64] == pid
+        assert decode_entity_pose_info(buf) == .Some(info)
+        pid += 1u8
+    }
+    let zero_info: EntityPoseInfo = EntityPoseInfo { pose_id: ENTITY_POSE_STANDING, flags: 0u32 }
+    assert encode_entity_pose_info(mut buf, zero_info)
+    assert decode_entity_pose_info(buf) == .Some(zero_info)
+
+    // Forward compatibility: unknown future flags bits and pose IDs are preserved, never rejected.
+    let future_info: EntityPoseInfo = EntityPoseInfo { pose_id: 255u8, flags: 0xFFFF_FFF0u32 }
+    assert encode_entity_pose_info(mut buf, future_info)
+    assert decode_entity_pose_info(buf) == .Some(future_info)
+    let mixed_future: EntityPoseInfo = EntityPoseInfo { pose_id: 18u8, flags: ENTITY_POSTURE_SITTING | (1u32 << 19u32) }
+    assert encode_entity_pose_info(mut buf, mixed_future)
+    assert decode_entity_pose_info(buf) == .Some(mixed_future)
+
+    // Malformed / absent rejections.
+    assert decode_entity_pose_info([]) is .None
+    assert decode_entity_pose_info([0u8]) is .None
+    assert decode_entity_pose_info([1u8]) is .None
+    assert decode_entity_pose_info(buf[0u64..5u64]) is .None
+    let long7: [u8; 7] = [0u8; 7]
+    assert encode_entity_pose_info(mut long7, zero_info)
+    assert decode_entity_pose_info(long7) is .None
+    let bad: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_entity_pose_info(bad) is .None
+    bad[0u64] = 2u8
+    assert decode_entity_pose_info(bad) is .None
+    bad[0u64] = 255u8
+    assert decode_entity_pose_info(bad) is .None
+
+    // SimHost parity: independent of ED_FLAG_SITTING, entity_set_pose, and Gpu.entity_pose_offset.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let pos: Vec3d = Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 88u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 998u64 }
+    let parrot: ai.EntityId = ai.ENTITY_NULL
+    let other: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        parrot = WorldWrite.spawn_entity(1u32, 0i32, pos, 0.25f32, 0.9f32, 6.0f32)
+        other = WorldWrite.spawn_entity(2u32, 0i32, pos, 0.3f32, 0.7f32, 10.0f32)
+        assert WorldRead.entity_pose_info(parrot) is .None
+        assert WorldRead.entity_pose_info(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_pose_info(gen0) is .None
+        assert WorldRead.entity_pose_info(unknown) is .None
+    }
+
+    // Null and gen-0 writes are ignored.
+    sim_set_entity_pose_info(s, ai.ENTITY_NULL, zero_info)
+    sim_set_entity_pose_info(s, gen0, zero_info)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.pose_info.lookup(0u64) is .None
+        assert st.ei.pose_info.lookup(gen0.bits) is .None
+    })
+
+    // Direction 1: visible sitting pose = true, ED_FLAG_SITTING (order) = false.
+    let det: EntityDetails = entity_details_empty()
+    det.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_TAMABLE | ED_FLAG_TAMED
+    sim_set_entity_details(s, parrot, .Some(det))
+    let vis_sit: EntityPoseInfo = EntityPoseInfo { pose_id: ENTITY_POSE_STANDING, flags: ENTITY_POSTURE_SITTING }
+    sim_set_entity_pose_info(s, parrot, vis_sit)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_pose_info(parrot) == .Some(vis_sit)
+        assert WorldRead.entity_pose_info(other) is .None
+        let .Some(d1) = WorldRead.entity_details(parrot) else { assert false; return }
+        assert (d1.flags & ED_FLAG_SITTING) == 0u32
+    }
+
+    // Zero-alloc check on encode, decode, and locked SimState lookup.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let (ok, dec, sv) = ei_pose_info_zero_alloc(st, parrot, mut buf)
+        assert ok
+        assert dec == .Some(EntityPoseInfo {
+            pose_id: ENTITY_POSE_SITTING,
+            flags: ENTITY_POSTURE_SITTING | ENTITY_POSTURE_SLEEPING | (1u32 << 31u32),
+        })
+        assert sv == .Some(vis_sit)
+    })
+
+    // Direction 2: visible sitting pose = false, ED_FLAG_SITTING (order) = true.
+    let det_ord: EntityDetails = det
+    det_ord.flags = det.flags | ED_FLAG_SITTING
+    sim_set_entity_details(s, parrot, .Some(det_ord))
+    sim_set_entity_pose_info(s, parrot, zero_info)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_pose_info(parrot) == .Some(zero_info)
+        let .Some(d2) = WorldRead.entity_details(parrot) else { assert false; return }
+        assert (d2.flags & ED_FLAG_SITTING) != 0u32
+        // WorldWrite.entity_set_pose does not clobber entity_pose_info.
+        assert WorldWrite.entity_set_pose(parrot, 5.0f64, 65.0f64, 6.0f64, 90.0f32, 0.0f32)
+        assert WorldRead.entity_pose_info(parrot) == .Some(zero_info)
+    }
+
+    // Explicit clear and automatic cleanup on entity_despawn (leaving other entities intact).
+    sim_clear_entity_pose_info(s, parrot)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_pose_info(parrot) is .None
+        let .Some(d3) = WorldRead.entity_details(parrot) else { assert false; return }
+        assert (d3.flags & ED_FLAG_SITTING) != 0u32
+    }
+    let fox_sleep: EntityPoseInfo = EntityPoseInfo { pose_id: ENTITY_POSE_STANDING, flags: ENTITY_POSTURE_SLEEPING }
+    sim_set_entity_pose_info(s, parrot, vis_sit)
+    sim_set_entity_pose_info(s, other, fox_sleep)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_pose_info(parrot) == .Some(vis_sit)
+        assert WorldWrite.entity_despawn(parrot)
+        assert WorldRead.entity_pose_info(parrot) is .None
+        assert WorldRead.entity_pose_info(other) == .Some(fox_sleep)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.pose_info.lookup(parrot.bits) is .None
+        assert st.ei.pose_info.lookup(other.bits) == .Some(fox_sleep)
+    })
+}
