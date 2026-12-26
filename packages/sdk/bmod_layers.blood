@@ -8512,6 +8512,27 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let r: i64 = bmod_decode_read_i64_slice(resp[0u64..n], mut out, want, -1i64, 0u64)
         if r < 0i64 || r > BLOCK_STATE_PROP_VALUE_MAX_BYTES.to_i64() { -1i32 } else { r.to_i32() }
     }
+    fn block_state_with(state_id: u32, prop_name: str, value: str) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let raw_name: [u8] = prop_name
+        let raw_val: [u8] = value
+        let nlen: u64 = raw_name.len()
+        let vlen: u64 = raw_val.len()
+        if nlen == 0u64 || nlen > BLOCK_STATE_PROP_NAME_MAX_BYTES { return .None }
+        if vlen == 0u64 || vlen > BLOCK_STATE_PROP_VALUE_MAX_BYTES { return .None }
+        let req: [u8; 204] = [0u8; 204]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        wire.put_u32_le(mut req, 4u64, nlen.to_u32())
+        wire.put_u32_le(mut req, 8u64, vlen.to_u32())
+        let _nw: u64 = copy_bytes_into(raw_name, mut req[12u64..(12u64 + nlen)])
+        let _vw: u64 = copy_bytes_into(raw_val, mut req[(12u64 + nlen)..(12u64 + nlen + vlen)])
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_WITH, req[0u64..(12u64 + nlen + vlen)], mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] != 1u8 { return .None }
+        .Some(wire.get_u32_le(resp, 1u64))
+    }
     fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<BeehiveInfo> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
         let req: [u8; 16] = [0u8; 16]

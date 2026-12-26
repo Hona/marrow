@@ -6067,3 +6067,206 @@ test "chunk mirror overflow episode lifecycle and clear_all_chunks reset" {
     assert !section_overflow_active(cm)
     assert finish_overflow_episode(mut cm) is .None
 }
+
+@budget(max_heap_allocs: 0)
+priv fn test_assert_block_state_with_zero_alloc(tbl: BlockFactsTable) {
+    // Oak door: open/close while keeping facing, half, hinge, powered.
+    assert get_block_state_with(tbl, 2u32, "open", "true", 64u64, 128u64) == .Some(3u32)
+    assert get_block_state_with(tbl, 3u32, "open", "false", 64u64, 128u64) == .Some(2u32)
+    // First and last property in canonical order, plus chaining.
+    assert get_block_state_with(tbl, 2u32, "facing", "west", 64u64, 128u64) == .Some(4u32)
+    assert get_block_state_with(tbl, 2u32, "powered", "false", 64u64, 128u64) == .Some(5u32)
+    // Same value is a no-op returning the global state ID.
+    assert get_block_state_with(tbl, 2u32, "open", "false", 64u64, 128u64) == .Some(2u32)
+    assert get_block_state_with(tbl, 2u32, "hinge", "right", 64u64, 128u64) == .Some(2u32)
+
+    // Campfire, oak log, wheat (canonical integer values only).
+    assert get_block_state_with(tbl, 6u32, "lit", "true", 64u64, 128u64) == .Some(7u32)
+    assert get_block_state_with(tbl, 8u32, "axis", "x", 64u64, 128u64) == .Some(9u32)
+    assert get_block_state_with(tbl, 10u32, "age", "7", 64u64, 128u64) == .Some(11u32)
+    assert get_block_state_with(tbl, 10u32, "age", "07", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 10u32, "age", "+7", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 10u32, "age", "8", 64u64, 128u64) is .None
+
+    // High state IDs (> 65535) with custom MBSP-style enum/bool/int properties.
+    assert get_block_state_with(tbl, 65536u32, "mode", "turbo", 64u64, 128u64) == .Some(65537u32)
+    assert get_block_state_with(tbl, 65537u32, "active", "true", 64u64, 128u64) == .Some(65538u32)
+    assert get_block_state_with(tbl, 65536u32, "mode", "nope", 64u64, 128u64) is .None
+
+    // Property-less blocks, gaps, out-of-range, and bit-31 IDs.
+    assert get_block_state_with(tbl, 0u32, "open", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 1u32, "lit", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 12u32, "open", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 65539u32, "open", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 0x8000_0000u32, "open", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 0xC000_0000u32, "open", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, BLOCK_UNLOADED, "open", "true", 64u64, 128u64) is .None
+
+    // Missing/prefix properties, invalid values, case, whitespace, empty, and delimiters.
+    assert get_block_state_with(tbl, 2u32, "waterlogged", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "ope", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open_", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", "TRUE", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", " true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", "", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", "true,powered=false", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", "a=b", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", "[true]", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open,x", "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open=", "true", 64u64, 128u64) is .None
+    let nul_val: [u8; 3] = ['a', 0u8, 'b']
+    assert get_block_state_with(tbl, 2u32, "open", nul_val, 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, nul_val, "true", 64u64, 128u64) is .None
+
+    // Oversized property name/value and invalid UTF-8 rejected.
+    let over_name: [u8; 65] = ['a'; 65]
+    let over_val: [u8; 129] = ['b'; 129]
+    assert get_block_state_with(tbl, 2u32, over_name, "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", over_val, 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, [0xFFu8], "true", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", [0xC0u8, 0xAFu8], 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, "open", [0xEDu8, 0xA0u8, 0x80u8], 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 2u32, [0xE4u8, 0xB8u8], "true", 64u64, 128u64) is .None
+
+    // Malformed canonical names rejected.
+    assert get_block_state_with(tbl, 13u32, "a", "1", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 14u32, "a", "1", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 15u32, "a", "1", 64u64, 128u64) is .None
+    assert get_block_state_with(tbl, 16u32, "a", "1", 64u64, 128u64) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_assert_block_state_with_long_zero_alloc(tbl: BlockFactsTable, k64: [u8], v128: [u8]) {
+    assert get_block_state_with(tbl, 0u32, "a", "1", 64u64, 128u64) == .Some(1u32)
+    assert get_block_state_with(tbl, 0u32, "a", "12", 64u64, 128u64) == .Some(2u32)
+    assert get_block_state_with(tbl, 2u32, "a", "0", 64u64, 128u64) == .Some(0u32)
+    assert get_block_state_with(tbl, 3u32, k64, v128, 64u64, 128u64) == .Some(4u32)
+    assert get_block_state_with(tbl, 4u32, k64, "x", 64u64, 128u64) == .Some(3u32)
+}
+
+test "issue_1090_mbf1_get_block_state_with_zero_alloc_and_mod_map" {
+    let empty_tbl: BlockFactsTable = BlockFactsTable.new()
+    assert get_block_state_with(empty_tbl, 0u32, "open", "true", 64u64, 128u64) is .None
+
+    let sids: [u32; 19] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32,
+        6u32, 7u32, 8u32, 9u32, 10u32, 11u32,
+        13u32, 14u32, 15u32, 16u32,
+        65536u32, 65537u32, 65538u32,
+    ]
+    let names: [str; 19] = [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:oak_door[facing=east,half=upper,hinge=right,open=false,powered=true]",
+        "minecraft:oak_door[facing=east,half=upper,hinge=right,open=true,powered=true]",
+        "minecraft:oak_door[facing=west,half=upper,hinge=right,open=false,powered=true]",
+        "minecraft:oak_door[facing=east,half=upper,hinge=right,open=false,powered=false]",
+        "minecraft:campfire[facing=north,lit=false,signal_fire=false,waterlogged=false]",
+        "minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]",
+        "minecraft:oak_log[axis=y]",
+        "minecraft:oak_log[axis=x]",
+        "minecraft:wheat[age=0]",
+        "minecraft:wheat[age=7]",
+        "m:bad[]",
+        "m:bad[a=1,]",
+        "m:bad[a=1,a=2]",
+        "m:bad[a=1=2]",
+        "modpack:machine[active=false,mode=idle,tier=2]",
+        "modpack:machine[active=false,mode=turbo,tier=2]",
+        "modpack:machine[active=true,mode=turbo,tier=2]",
+    ]
+    let is_def: [bool; 19] = [
+        false, false, true, false, false, false,
+        true, false, true, false, true, false,
+        false, false, false, false,
+        true, false, false,
+    ]
+    let flags: [u32; 19] = [BLOCK_KNOWN; 19]
+    let raw: Vec<u8> = test_build_sparse_mbf1(65539u64, sids, names, is_def, flags)
+    let .Some(tbl) = parse_block_facts_mbf1(move raw) else {
+        assert false
+        return
+    }
+    test_assert_block_state_with_zero_alloc(tbl)
+
+    // >512-byte canonical names and exact 64 B / 128 B token limits (still zero-alloc).
+    let pad: str = ""
+    let pi: u64 = 0u64
+    while pi < 501u64 { pad.push("x"); pi += 1u64 }
+    let k64: str = ""
+    pi = 0u64
+    while pi < 64u64 { k64.push("k"); pi += 1u64 }
+    let v128: str = ""
+    pi = 0u64
+    while pi < 128u64 { v128.push("v"); pi += 1u64 }
+    let s0: str = "m:b[a=0,z=${pad}]"
+    let s1: str = "m:b[a=1,z=${pad}]"
+    let s2: str = "m:b[a=12,z=${pad}]"
+    let s3: str = "m:lim[${k64}=x]"
+    let s4: str = "m:lim[${k64}=${v128}]"
+    assert s2.len() == 513u64
+    let lraw: Vec<u8> = test_build_sparse_mbf1(
+        5u64,
+        [0u32, 1u32, 2u32, 3u32, 4u32],
+        [s0, s1, s2, s3, s4],
+        [true, false, false, true, false],
+        [BLOCK_KNOWN; 5],
+    )
+    let .Some(ltbl) = parse_block_facts_mbf1(move lraw) else {
+        assert false
+        return
+    }
+    test_assert_block_state_with_long_zero_alloc(ltbl, k64, v128)
+
+    // MOD_BLOCK_STATE_BIT resolution (change + same-value -> resolved global ID + unmapped).
+    let mn0: [u8] = "demo:lamp[lit=false]"
+    let mn1: [u8] = "demo:lamp[lit=true]"
+    let mnl: u64 = mn0.len() + mn1.len()
+    let m_facts: u64 = MBF1_HEADER_BYTES
+    let m_bids: u64 = m_facts + 2u64 * 16u64
+    let m_spans: u64 = m_bids + 2u64 * 4u64
+    let m_mod: u64 = m_spans + 2u64 * 8u64
+    let m_idx: u64 = m_mod + 8u64
+    let m_names: u64 = m_idx + 4u64 * 4u64
+    let m_total: u64 = m_names + mnl
+    let mraw: Vec<u8> = Vec.filled<u8>(m_total, 0u8)
+    {
+        let sl: [u8] = mraw.view_of_mut()
+        wire.put_u32_le(mut sl, 0u64, MBF1_MAGIC)
+        wire.put_u32_le(mut sl, 4u64, MBF1_VERSION)
+        wire.put_u32_le(mut sl, 8u64, m_total.to_u32())
+        wire.put_u32_le(mut sl, 12u64, 2u32)
+        wire.put_u32_le(mut sl, 16u64, 1u32)
+        wire.put_u32_le(mut sl, 28u64, 1u32)
+        wire.put_u32_le(mut sl, 32u64, mnl.to_u32())
+        wire.put_u32_le(mut sl, 36u64, 4u32)
+        wire.put_u32_le(mut sl, m_facts, BLOCK_KNOWN)
+        wire.put_u32_le(mut sl, m_facts + 16u64, BLOCK_KNOWN)
+        wire.put_u32_le(mut sl, m_spans, 0u32)
+        wire.put_u32_le(mut sl, m_spans + 4u64, mn0.len().to_u32())
+        wire.put_u32_le(mut sl, m_spans + 8u64, mn0.len().to_u32())
+        wire.put_u32_le(mut sl, m_spans + 12u64, mn1.len().to_u32())
+        wire.put_u32_le(mut sl, m_mod, 7u32)
+        wire.put_u32_le(mut sl, m_mod + 4u64, 0u32)
+        let it: [u32; 4] = [MBF1_INDEX_EMPTY; 4]
+        let h0: u64 = std.hash.xxh64(mn0, 0u64) & 3u64
+        it[h0] = 0u32
+        let h1: u64 = std.hash.xxh64(mn1, 0u64) & 3u64
+        while it[h1] != MBF1_INDEX_EMPTY { h1 = (h1 + 1u64) & 3u64 }
+        it[h1] = 1u32
+        let k: u64 = 0u64
+        while k < 4u64 { wire.put_u32_le(mut sl, m_idx + k * 4u64, it[k]); k += 1u64 }
+        k = 0u64
+        while k < mn0.len() { sl[m_names + k] = mn0[k]; k += 1u64 }
+        k = 0u64
+        while k < mn1.len() { sl[m_names + mn0.len() + k] = mn1[k]; k += 1u64 }
+    }
+    let .Some(mtbl) = parse_block_facts_mbf1(move mraw) else {
+        assert false
+        return
+    }
+    assert get_block_state_with(mtbl, MOD_BLOCK_STATE_BIT | 7u32, "lit", "true", 64u64, 128u64) == .Some(1u32)
+    assert get_block_state_with(mtbl, MOD_BLOCK_STATE_BIT | 7u32, "lit", "false", 64u64, 128u64) == .Some(0u32)
+    assert get_block_state_with(mtbl, MOD_BLOCK_STATE_BIT | 9u32, "lit", "true", 64u64, 128u64) is .None
+}

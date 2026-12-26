@@ -1354,6 +1354,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let bn: [u8; 32] = [0u8; 32]
                         assert WorldRead.block_state_name(0u32, mut bn) == -1i64
                         assert WorldRead.block_state_id("minecraft:stone") is .None
+                        assert WorldRead.block_state_with(1u32, "open", "true") is .None
                         let bt: [i32; 2] = [0i32; 2]
                         assert WorldRead.block_break_ticks(0u32, 0u32, [0u32, 1u32], mut bt) == 0u32
                         let gb: [u32; 4] = [0u32; 4]
@@ -3794,6 +3795,30 @@ priv layer BlockFactsMockInvoker(st_ref: std.sync.Shared<std.sync.Mutex<BlockFac
             out_buf[0u64] = 0u8
             return 1i32
         }
+        if op == OP_WR_BLOCK_STATE_WITH {
+            let sid: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let nlen: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+            let vlen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+            if in_bytes.len() != 12u64 + nlen + vlen { return abi_vtable.SVC_ERR_BAD_ARG }
+            let pn: str = std.text.from_utf8_lossy(in_bytes[12u64..(12u64 + nlen)])
+            let pv: str = std.text.from_utf8_lossy(in_bytes[(12u64 + nlen)..(12u64 + nlen + vlen)])
+            if sid == 70001u32 && pn == "open" && pv == "true" {
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, 70002u32)
+                return 5i32
+            }
+            if sid == 70001u32 && pn == "badtag" {
+                out_buf[0u64] = 2u8
+                wire.put_u32_le(mut out_buf, 1u64, 70002u32)
+                return 5i32
+            }
+            if sid == 70001u32 && pn == "short" {
+                out_buf[0u64] = 1u8
+                return 2i32
+            }
+            out_buf[0u64] = 0u8
+            return 1i32
+        }
         if op == OP_WR_BLOCK_BREAK_TICKS {
             let slot: u32 = wire.get_u32_le(in_bytes, 4u64)
             let cnt: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
@@ -3851,6 +3876,20 @@ test "bmod_world_read_block_facts_and_chunked_get_blocks" {
             assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east]") == .Some(70001u32)
             assert WorldRead.block_state_id("minecraft:oak_stairs[]") is .None
             assert WorldRead.block_state_id("minecraft:dirt") is .None
+            assert WorldRead.block_state_with(70001u32, "open", "true") == .Some(70002u32)
+            assert WorldRead.block_state_with(70001u32, "open", "nope") is .None
+            assert WorldRead.block_state_with(70001u32, "badtag", "true") is .None
+            assert WorldRead.block_state_with(70001u32, "short", "true") is .None
+            assert WorldRead.block_state_with(70001u32, "", "true") is .None
+            assert WorldRead.block_state_with(70001u32, "open", "") is .None
+            let bsw_k65: str = ""
+            let bsw_i: u64 = 0u64
+            while bsw_i < 65u64 { bsw_k65.push("a"); bsw_i += 1u64 }
+            let bsw_v129: str = ""
+            bsw_i = 0u64
+            while bsw_i < 129u64 { bsw_v129.push("b"); bsw_i += 1u64 }
+            assert WorldRead.block_state_with(70001u32, bsw_k65, "true") is .None
+            assert WorldRead.block_state_with(70001u32, "open", bsw_v129) is .None
 
             let tq: Vec<u32> = Vec.filled<u32>(40u64, 10u32)
             let to: Vec<i32> = Vec.filled<i32>(40u64, 0i32)

@@ -17016,7 +17016,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-738.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x1F60D4B172F72EEEL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1038: prior 738-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 127, "i1038: at least 127 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-739.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x3B62A8BF774D92BAL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1090: prior 739-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 128, "i1090: at least 128 compatible ABI v4 hashes");
         checkEq(175, HostCallCodec.HC_CONTAINER_NAME, "i1038: HC_CONTAINER_NAME == 175");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "i1038: HC_CONTAINER_NAME in range");
         checkEq(16, HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES, "i1038: req wire bytes == 16");

@@ -675,3 +675,84 @@ test "issue_1063_ed_flag_leashed_and_sitting_codec_and_sim_host" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "sim_host_block_state_with_parity_and_edges" {
+    let s = sim_new()
+    let no_boxes: [f32; 0] = []
+    sim_register_block_state(s, 0u32, "minecraft:air", true, BLOCK_KNOWN, 0.0f32, no_boxes)
+    sim_register_block_state(s, 1u32, "minecraft:stone", true, BLOCK_KNOWN, 1.5f32, no_boxes)
+    sim_register_block_state(s, 10u32, "minecraft:oak_door[facing=east,half=upper,hinge=right,open=false,powered=true]", true, BLOCK_KNOWN, 3.0f32, no_boxes)
+    sim_register_block_state(s, 11u32, "minecraft:oak_door[facing=east,half=upper,hinge=right,open=true,powered=true]", false, BLOCK_KNOWN, 3.0f32, no_boxes)
+    sim_register_block_state(s, 12u32, "minecraft:oak_door[facing=west,half=upper,hinge=right,open=false,powered=true]", false, BLOCK_KNOWN, 3.0f32, no_boxes)
+    sim_register_block_state(s, 13u32, "minecraft:oak_door[facing=east,half=upper,hinge=right,open=false,powered=false]", false, BLOCK_KNOWN, 3.0f32, no_boxes)
+    sim_register_block_state(s, 20u32, "minecraft:wheat[age=0]", true, BLOCK_KNOWN, 0.0f32, no_boxes)
+    sim_register_block_state(s, 21u32, "minecraft:wheat[age=7]", false, BLOCK_KNOWN, 0.0f32, no_boxes)
+    sim_register_block_state(s, 70000u32, "demo:machine[active=false,mode=idle]", true, BLOCK_KNOWN, 2.0f32, no_boxes)
+    sim_register_block_state(s, 70001u32, "demo:machine[active=true,mode=idle]", false, BLOCK_KNOWN, 2.0f32, no_boxes)
+    sim_register_block_state(s, 70002u32, "demo:machine[active=false,mode=turbo]", false, BLOCK_KNOWN, 2.0f32, no_boxes)
+    sim_set_mod_block_state(s, 7u32, 70000u32)
+
+    let pad: str = ""
+    let i: u64 = 0u64
+    while i < 501u64 { pad.push("x"); i += 1u64 }
+    let long0: str = "m:b[a=0,z=${pad}]"
+    let long1: str = "m:b[a=12,z=${pad}]"
+    assert long1.len() == 513u64
+    sim_register_block_state(s, 80u32, long0, true, BLOCK_KNOWN, 1.0f32, no_boxes)
+    sim_register_block_state(s, 81u32, long1, false, BLOCK_KNOWN, 1.0f32, no_boxes)
+
+    let k64: str = ""
+    i = 0u64
+    while i < 64u64 { k64.push("k"); i += 1u64 }
+    let k65: str = "${k64}k"
+    let v128: str = ""
+    i = 0u64
+    while i < 128u64 { v128.push("v"); i += 1u64 }
+    let v129: str = "${v128}v"
+    sim_register_block_state(s, 82u32, "m:lim[${k64}=x]", true, BLOCK_KNOWN, 1.0f32, no_boxes)
+    sim_register_block_state(s, 83u32, "m:lim[${k64}=${v128}]", false, BLOCK_KNOWN, 1.0f32, no_boxes)
+
+    provide { SimHost(s) } {
+        assert WorldRead.block_state_with(10u32, "open", "true") == .Some(11u32)
+        assert WorldRead.block_state_with(11u32, "open", "false") == .Some(10u32)
+        assert WorldRead.block_state_with(10u32, "facing", "west") == .Some(12u32)
+        assert WorldRead.block_state_with(10u32, "powered", "false") == .Some(13u32)
+        assert WorldRead.block_state_with(10u32, "open", "false") == .Some(10u32)
+        assert WorldRead.block_state_with(20u32, "age", "7") == .Some(21u32)
+        assert WorldRead.block_state_with(20u32, "age", "07") is .None
+        assert WorldRead.block_state_with(20u32, "age", "8") is .None
+
+        // MOD_BLOCK_STATE_BIT resolves to global state ID (including same-value).
+        assert WorldRead.block_state_with(mod_block_state(7u32), "active", "true") == .Some(70001u32)
+        assert WorldRead.block_state_with(mod_block_state(7u32), "mode", "turbo") == .Some(70002u32)
+        assert WorldRead.block_state_with(mod_block_state(7u32), "active", "false") == .Some(70000u32)
+        assert WorldRead.block_state_with(mod_block_state(9u32), "active", "true") is .None
+
+        // >512 B canonical name and exact 64/128 B limits.
+        assert WorldRead.block_state_with(80u32, "a", "12") == .Some(81u32)
+        assert WorldRead.block_state_with(81u32, "a", "0") == .Some(80u32)
+        assert WorldRead.block_state_with(82u32, k64, v128) == .Some(83u32)
+        assert WorldRead.block_state_with(82u32, k65, "x") is .None
+        assert WorldRead.block_state_with(82u32, k64, v129) is .None
+
+        // Rejections: property-less, unknown, bit-31, missing prop, bad val, empty, delimiters.
+        assert WorldRead.block_state_with(0u32, "open", "true") is .None
+        assert WorldRead.block_state_with(1u32, "lit", "true") is .None
+        assert WorldRead.block_state_with(999u32, "open", "true") is .None
+        assert WorldRead.block_state_with(BLOCK_UNLOADED, "open", "true") is .None
+        assert WorldRead.block_state_with(0xC000_0000u32, "open", "true") is .None
+        assert WorldRead.block_state_with(10u32, "waterlogged", "true") is .None
+        assert WorldRead.block_state_with(10u32, "open", "TRUE") is .None
+        assert WorldRead.block_state_with(10u32, "", "true") is .None
+        assert WorldRead.block_state_with(10u32, "open", "") is .None
+        assert WorldRead.block_state_with(10u32, "open", "true,powered=false") is .None
+        assert WorldRead.block_state_with(10u32, "open", "a=b") is .None
+        assert WorldRead.block_state_with(10u32, "open", "[true]") is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert sim_block_state_with_bytes_locked(st, 10u32, [0xFFu8], "true") is .None
+        assert sim_block_state_with_bytes_locked(st, 10u32, "open", [0xC0u8, 0xAFu8]) is .None
+        assert sim_block_state_with_bytes_locked(st, 10u32, "open", ['t', 0u8]) is .None
+    })
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

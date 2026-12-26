@@ -3894,6 +3894,15 @@ pub shareable service WorldRead {
     /// `state_id` is unknown or the property is absent. Safe on short or empty `out` (pass empty
     /// `out` to query the length). Resolves `MOD_BLOCK_STATE_BIT`. Common (backed by `MBF1`).
     fn block_state_prop(state_id: u32, prop_name: str, mut out: [u8]) -> i32
+    /// Returns the global block-state ID of `state_id` with property `prop_name` set to canonical
+    /// `value` (for example `("open", "true")`, `("lit", "true")`, `("axis", "x")`, or
+    /// `("age", "7")`), keeping every other property unchanged. Returns `.None` when `state_id` is
+    /// unknown, `prop_name` or `value` is empty, invalid UTF-8, or exceeds
+    /// `BLOCK_STATE_PROP_NAME_MAX_BYTES` / `BLOCK_STATE_PROP_VALUE_MAX_BYTES`, the block has no
+    /// such property, or `value` is not a valid canonical value for that property. Resolves
+    /// `MOD_BLOCK_STATE_BIT` (returning the resolved global state ID even when `value` is already
+    /// set). Common (backed by `MBF1`, zero heap allocations).
+    fn block_state_with(state_id: u32, prop_name: str, value: str) -> Option<u32>
     /// Reads `BeehiveBlockEntity` state (occupant count, `honey_level`, and campfire sedation)
     /// at `(dim, x, y, z)` when the chunk is already loaded. Never forces a chunk load. Returns
     /// `.None` if unloaded, out of build height, or not a beehive/bee nest. Server-only on live hosts.
