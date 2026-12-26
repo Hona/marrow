@@ -10854,6 +10854,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_biome_locked(mut st, dim, x, y, z, biome_hash)
         })
     }
+    fn set_sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, text: str) -> bool {
+        let raw: [u8] = text
+        if line >= SIGN_LINES || !is_valid_sign_text_line(raw) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_set_sign_text_locked(mut st, dim, x, y, z, front, line, text)
+        })
+    }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
         if fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 { return FLUID_PLACE_FAILED }
         std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {

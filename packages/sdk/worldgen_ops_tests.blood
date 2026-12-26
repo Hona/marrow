@@ -269,3 +269,168 @@ test "worldgen_ops_set_biome_simhost_parity" {
         assert WorldRead.biome_at(0i32, 4i32, 64i32, 4i32) == 0u32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn set_sign_text_zero_alloc_probe() -> bool {
+    if !is_valid_sign_text_line("") { return false }
+    if !is_valid_sign_text_line("Exit") { return false }
+    if !is_valid_sign_text_line("{\"text\":\"hi\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/op @a\"}}") {
+        return false
+    }
+    // 4-byte UTF-8 (U+1F600) is allowed.
+    let emoji: [u8; 4] = [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    if !is_valid_sign_text_line(emoji) { return false }
+    // Control chars, DEL, newline, and U+00A7 section sign are rejected.
+    let nul: [u8; 1] = [0x00u8]
+    let tab: [u8; 1] = [0x09u8]
+    let lf: [u8; 1] = [0x0Au8]
+    let cr: [u8; 1] = [0x0Du8]
+    let del: [u8; 1] = [0x7Fu8]
+    let sect: [u8; 2] = [0xC2u8, 0xA7u8]
+    let bad_utf8: [u8; 2] = [0xC3u8, 0x28u8]
+    let trunc_utf8: [u8; 2] = [0xE2u8, 0x82u8]
+    if is_valid_sign_text_line(nul) { return false }
+    if is_valid_sign_text_line(tab) { return false }
+    if is_valid_sign_text_line(lf) { return false }
+    if is_valid_sign_text_line(cr) { return false }
+    if is_valid_sign_text_line(del) { return false }
+    if is_valid_sign_text_line(sect) { return false }
+    if is_valid_sign_text_line(bad_utf8) { return false }
+    if is_valid_sign_text_line(trunc_utf8) { return false }
+    // Exact SIGN_LINE_MAX_BYTES (512) boundary (ASCII and 3-byte UTF-8).
+    let max_ok: [u8; 512] = ['a'; 512]
+    let too_long: [u8; 513] = ['a'; 513]
+    if !is_valid_sign_text_line(max_ok) { return false }
+    if is_valid_sign_text_line(too_long) { return false }
+    let snow_ok: [u8; 510] = [0u8; 510]
+    let i: u64 = 0u64
+    while i < 170u64 {
+        snow_ok[i * 3u64] = 0xE2u8
+        snow_ok[i * 3u64 + 1u64] = 0x98u8
+        snow_ok[i * 3u64 + 2u64] = 0x83u8
+        i += 1u64
+    }
+    if !is_valid_sign_text_line(snow_ok) { return false }
+    let snow_bad: [u8; 513] = [0u8; 513]
+    let j: u64 = 0u64
+    while j < 171u64 {
+        snow_bad[j * 3u64] = 0xE2u8
+        snow_bad[j * 3u64 + 1u64] = 0x98u8
+        snow_bad[j * 3u64 + 2u64] = 0x83u8
+        j += 1u64
+    }
+    if is_valid_sign_text_line(snow_bad) { return false }
+
+    // Request encoding and header layout.
+    let buf: [u8; 540] = [0xEEu8; 540]
+    let n: u64 = encode_set_sign_text_req(mut buf, -1i32, -5i32, 64i32, 17i32, true, 2u32, "Exit")
+    if n != 32u64 { return false }
+    if wire.get_i32_le(buf, 0u64) != -1i32 { return false }
+    if wire.get_i32_le(buf, 4u64) != -5i32 { return false }
+    if wire.get_i32_le(buf, 8u64) != 64i32 { return false }
+    if wire.get_i32_le(buf, 12u64) != 17i32 { return false }
+    if buf[16u64] != 1u8 || buf[17u64] != 0u8 || buf[18u64] != 0u8 || buf[19u64] != 0u8 { return false }
+    if wire.get_u32_le(buf, 20u64) != 2u32 || wire.get_u32_le(buf, 24u64) != 4u32 { return false }
+    if buf[28u64] != 'E' || buf[29u64] != 'x' || buf[30u64] != 'i' || buf[31u64] != 't' { return false }
+
+    let n_back: u64 = encode_set_sign_text_req(mut buf, 0i32, 0i32, 0i32, 0i32, false, 3u32, "")
+    if n_back != 28u64 || buf[16u64] != 0u8 || wire.get_u32_le(buf, 20u64) != 3u32 || wire.get_u32_le(buf, 24u64) != 0u32 {
+        return false
+    }
+    if encode_set_sign_text_req(mut buf, 0i32, 0i32, 0i32, 0i32, true, 4u32, "x") != 0u64 { return false }
+    if encode_set_sign_text_req(mut buf, 0i32, 0i32, 0i32, 0i32, true, std.u32.MAX, "x") != 0u64 { return false }
+    if encode_set_sign_text_req(mut buf, 0i32, 0i32, 0i32, 0i32, true, 0u32, "a\nb") != 0u64 { return false }
+    if encode_set_sign_text_req(mut buf[0u64..31u64], 0i32, 0i32, 0i32, 0i32, true, 0u32, "Exit") != 0u64 { return false }
+    true
+}
+
+test "issue_1026_set_sign_text_codec_and_simhost_parity" {
+    assert OP_WW_SET_SIGN_TEXT == 0x08ACu32
+    assert SET_SIGN_TEXT_REQ_HDR_BYTES == 28u64
+    assert SET_SIGN_TEXT_REQ_MAX_BYTES == SET_SIGN_TEXT_REQ_HDR_BYTES + SIGN_LINE_MAX_BYTES.to_u64()
+    assert set_sign_text_zero_alloc_probe()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let empty_boxes: [f32; 0] = []
+    sim_register_block_state(s, 1u32, "minecraft:stone", true, 0u32, 1.5f32, empty_boxes)
+    sim_register_block_state(s, 100u32, "minecraft:oak_sign", true, BLOCK_ENTITY, 1.0f32, empty_boxes)
+    sim_register_block_state(s, 101u32, "minecraft:oak_wall_sign", true, BLOCK_ENTITY, 1.0f32, empty_boxes)
+    sim_register_block_state(s, 102u32, "minecraft:oak_hanging_sign[rotation=0]", true, BLOCK_ENTITY, 1.0f32, empty_boxes)
+    sim_register_block_state(s, 103u32, "mymod:sign", true, BLOCK_ENTITY, 1.0f32, empty_boxes)
+
+    // Seed a sign in an unloaded chunk and verify set_sign_text rejects it until loaded.
+    sim_set_sign_text(s, 0i32, 2i32, 64i32, 3i32, true, 0u32, "Seed")
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "Nope")
+        assert !WorldWrite.set_sign_text(99i32, 0i32, 64i32, 0i32, true, 0u32, "Nope")
+    }
+
+    sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, true)
+
+    let s512: str = std.text.from_utf8(Vec.filled<u8>(512u64, 'z')) ?? ""
+    let s513: str = std.text.from_utf8(Vec.filled<u8>(513u64, 'z')) ?? ""
+    assert s512.len() == 512u64 && s513.len() == 513u64
+
+    provide { SimHost(s) } {
+        let out: [u8; 64] = [0u8; 64]
+        let probe: [u8; 0] = []
+
+        // No sign at (9, 64, 9) and non-sign stone at (8, 64, 8) return false.
+        assert !WorldWrite.set_sign_text(0i32, 9i32, 64i32, 9i32, true, 0u32, "Exit")
+        WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 1u32)
+        assert !WorldWrite.set_sign_text(0i32, 8i32, 64i32, 8i32, true, 0u32, "Exit")
+
+        // Seeded sign updates front/back and clears cleanly; other lines stay intact.
+        assert WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "Exit")
+        assert WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, false, 3u32, "Back")
+        assert WorldRead.sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, mut out) == .Some(4u32)
+        assert (std.text.from_utf8_slice(out[0u64..4u64]) ?? "") == "Exit"
+        assert WorldRead.sign_text(0i32, 2i32, 64i32, 3i32, true, 1u32, mut probe) == .Some(0u32)
+        assert WorldRead.sign_text(0i32, 2i32, 64i32, 3i32, false, 3u32, mut out) == .Some(4u32)
+        assert (std.text.from_utf8_slice(out[0u64..4u64]) ?? "") == "Back"
+        assert WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "")
+        assert WorldRead.sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, mut probe) == .Some(0u32)
+
+        // Same-hook right after set_block for standing, wall, hanging, and custom signs.
+        WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, 100u32)
+        assert WorldWrite.set_sign_text(0i32, 4i32, 64i32, 4i32, true, 0u32, "Oak")
+        assert WorldRead.sign_text(0i32, 4i32, 64i32, 4i32, true, 0u32, mut out) == .Some(3u32)
+        assert (std.text.from_utf8_slice(out[0u64..3u64]) ?? "") == "Oak"
+
+        WorldWrite.set_block(0i32, 5i32, 64i32, 4i32, 101u32)
+        assert WorldWrite.set_sign_text(0i32, 5i32, 64i32, 4i32, true, 1u32, "Wall")
+        WorldWrite.set_block(0i32, -5i32, 64i32, -17i32, 102u32)
+        assert WorldWrite.set_sign_text(0i32, -5i32, 64i32, -17i32, false, 2u32, "Hang")
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, false, 2u32, mut out) == .Some(4u32)
+        assert (std.text.from_utf8_slice(out[0u64..4u64]) ?? "") == "Hang"
+        WorldWrite.set_block(0i32, 6i32, 64i32, 4i32, 103u32)
+        assert WorldWrite.set_sign_text(0i32, 6i32, 64i32, 4i32, true, 0u32, "Mod")
+
+        // Replacing a sign with stone causes set_sign_text to fail closed.
+        WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, 1u32)
+        assert !WorldWrite.set_sign_text(0i32, 4i32, 64i32, 4i32, true, 0u32, "Gone")
+
+        // Exact 512-byte limit, 513 rejected, bad line, control chars, section sign, OOB coords.
+        assert WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 1u32, s512)
+        assert WorldRead.sign_text(0i32, 2i32, 64i32, 3i32, true, 1u32, mut probe) == .Some(512u32)
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 1u32, s513)
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 4u32, "oob")
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "a\nb")
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "a\u{00A7}c")
+        assert !WorldWrite.set_sign_text(0i32, 2i32, -65i32, 3i32, true, 0u32, "low")
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 320i32, 3i32, true, 0u32, "high")
+        assert !WorldWrite.set_sign_text(0i32, 30_000_000i32, 64i32, 0i32, true, 0u32, "far")
+        assert !WorldWrite.set_sign_text(0i32, 16i32, 64i32, 0i32, true, 0u32, "unloaded")
+    }
+
+    // Missing SVC_BIT_WORLD_WRITE fails closed.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "Denied")
+    }
+}

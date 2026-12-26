@@ -2414,6 +2414,16 @@ pub fn sign_line_valid(raw: [u8]) -> bool {
     screen_text_valid(raw, SIGN_LINE_MAX_CHARS, false, 1u32, false)
 }
 
+/// Returns `true` when `raw` is valid plain UTF-8 accepted by `WorldWrite.set_sign_text` (at most
+/// `SIGN_LINE_MAX_BYTES` UTF-8 bytes, only `StringUtil.isAllowedChatCharacter` code points, no
+/// ASCII control characters, no `U+007F`, no line breaks, and no `U+00A7` section sign; empty clears
+/// the line).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_sign_text_line(raw: [u8]) -> bool {
+    raw.len() <= SIGN_LINE_MAX_BYTES.to_u64()
+        && screen_text_valid(raw, SIGN_LINE_MAX_BYTES, false, 1u32, false)
+}
+
 /// Returns `true` when `raw` is valid UTF-8 accepted by `InputWrite.book_set_page` before the
 /// client-thread wrapped line-count check (at most `BOOK_PAGE_MAX_CHARS` UTF-16 code units, at
 /// most `BOOK_PAGE_MAX_LINES` explicit newline-separated lines, only
@@ -6046,6 +6056,39 @@ pub shareable service WorldWrite {
     /// register known biomes with `sim_set_registry_ids` under `xxh64("minecraft:worldgen/biome", 0)` and
     /// mark chunks loaded with `sim_set_chunk_loaded`.
     fn set_biome(dim: i32, x: i32, y: i32, z: i32, biome_hash: u64) -> bool
+    /// Sets one plain-text line (`0..SIGN_LINES`) on a placed standing, wall, or hanging sign
+    /// (`SignBlockEntity`, including `HangingSignBlockEntity`) at `(dim, x, y, z)` without requiring
+    /// `.Admin` or `BE_NBT_ALLOW_OPERATOR`. Server-only (requires `.WorldWrite`).
+    ///
+    /// Writes strictly plain text via `Component.literal` (never JSON, `clickEvent`, `hoverEvent`,
+    /// selectors, or operator NBT) and updates both the unfiltered and filtered message for `line`
+    /// while preserving the other lines (including their existing filtered messages), dye color,
+    /// glowing state, and waxed state. Overwrites waxed signs (waxing only blocks player editing,
+    /// not server-side `.WorldWrite` mutations) and keeps them waxed. Pass `""` to clear a line.
+    ///
+    /// `front = true` selects the front face; `false` selects the back face. `text` must be valid
+    /// UTF-8 of at most `SIGN_LINE_MAX_BYTES` (`512`) bytes containing only
+    /// `StringUtil.isAllowedChatCharacter` code points (no ASCII control characters, `U+007F`, line
+    /// breaks, or `U+00A7` section sign; see `is_valid_sign_text_line`).
+    ///
+    /// Usable in the same hook right after `WorldWrite.set_block` (or `fill_box`): when a pending
+    /// block write at `(dim, x, y, z)` in the server command ring places a sign, the write is
+    /// validated and queued right behind it in FIFO order (and rejected if the pending write places
+    /// a non-sign). Safe in `HOOK_CHUNK_GEN` (promoting chunk or loaded neighbor, without calling
+    /// `setChanged()` or `sendBlockUpdated()`) and `HOOK_CHUNK_DECORATE` (active `ProtoChunk` or
+    /// writable `WorldGenRegion` neighbor, including on worldgen worker threads, after synchronous
+    /// `write_chunk_sections`). On loaded chunks and in `HOOK_CHUNK_GEN`, `WorldRead.sign_text`
+    /// reflects the new line immediately; `HOOK_CHUNK_DECORATE` writes become visible in
+    /// `WorldRead.sign_text` once the chunk loads.
+    ///
+    /// Returns `false` when `line >= SIGN_LINES`, `text` fails `is_valid_sign_text_line`, `dim` is
+    /// unknown, `(x, y, z)` is out of bounds, the chunk is unloaded or empty, no `SignBlockEntity`
+    /// is present (or pending), the server is stopping or stopped, or the caller is in a client
+    /// hook or off the server thread outside an active `HOOK_CHUNK_DECORATE`. In `SimHost`, mark
+    /// the chunk loaded with `sim_set_chunk_loaded` and either seed the sign with
+    /// `sim_set_sign_text` or place a block state registered via `sim_register_block_state` whose
+    /// base ID ends with `_sign` or `:sign`.
+    fn set_sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, text: str) -> bool
     /// Binds (`bind = true`) or unbinds (`bind = false`) a live vanilla `Creaking` entity to a
     /// loaded `MarrowBlock` carrying `content.MBLX_HI_CREAKING_HEART` at `(dim, x, y, z)`.
     /// While bound, the `Creaking` stays heart-bound (calling `setTransient`), plays its hurt

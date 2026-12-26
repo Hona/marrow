@@ -15676,6 +15676,130 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Scans unread server-command records in FIFO order (deferred queue followed by
+     * {@code rings.serverCmd}) without popping or draining, returning the unsigned 32-bit wire
+     * {@code stateId} of the most recent pending {@link HostAbi#CMD_SET_BLOCK} or
+     * {@link HostAbi#CMD_BLOCK_BATCH} write targeting {@code (dim, x, y, z)}, or {@code -1L} when
+     * none is pending (server thread only).
+     */
+    public long findPendingBlockWrite(int dim, int x, int y, int z) {
+        if (shutdownDone || rings == null || rings.serverCmd == null) {
+            return -1L;
+        }
+        DualSpscRing cmdRing = rings.serverCmd;
+        final long[] found = { -1L };
+        if (!this.pendingClearServerCmdAux && !deferredServerCmds.isEmpty()) {
+            for (DeferredServerCmd def : deferredServerCmds) {
+                if (def.ring != cmdRing) {
+                    continue;
+                }
+                long hit = matchPendingBlockWriteBytes(def.data, def.len, dim, x, y, z);
+                if (hit != -1L) {
+                    found[0] = hit;
+                }
+            }
+        }
+        final int hdrBytes = (int) HostAbi.CMD_HEADER_BYTES;
+        cmdRing.forEachUnread((ring, recPos, len) -> {
+            if (len < hdrBytes) {
+                return;
+            }
+            int opcode = ring.readU16LEAt(recPos);
+            if (opcode != HostAbi.CMD_SET_BLOCK && opcode != HostAbi.CMD_BLOCK_BATCH) {
+                return;
+            }
+            long payloadLenLong = Integer.toUnsignedLong(ring.readIntLEAt(recPos + 4L));
+            if (payloadLenLong > len - hdrBytes) {
+                return;
+            }
+            int payloadLen = (int) payloadLenLong;
+            long p = recPos + hdrBytes;
+            if (payloadLen < HostAbi.cmdMinPayloadBytes(opcode)) {
+                return;
+            }
+            if (opcode == HostAbi.CMD_SET_BLOCK) {
+                if (payloadLen == 20
+                    && ring.readIntLEAt(p) == dim
+                    && ring.readIntLEAt(p + 4L) == x
+                    && ring.readIntLEAt(p + 8L) == y
+                    && ring.readIntLEAt(p + 12L) == z) {
+                    found[0] = Integer.toUnsignedLong(ring.readIntLEAt(p + 16L));
+                }
+            } else if (payloadLen >= 16) {
+                if (ring.readIntLEAt(p) != dim) {
+                    return;
+                }
+                long countLong = Integer.toUnsignedLong(ring.readIntLEAt(p + 4L));
+                int rem = payloadLen - 16;
+                if (countLong > rem / 16 || countLong * 16L != rem) {
+                    return;
+                }
+                int count = (int) countLong;
+                for (int i = 0; i < count; i++) {
+                    long base = p + 16L + (long) i * 16L;
+                    long pos64 = ring.readLongLEAt(base);
+                    if (WorldEventGate.unpackX(pos64) == x
+                        && WorldEventGate.unpackY(pos64) == y
+                        && WorldEventGate.unpackZ(pos64) == z) {
+                        found[0] = Integer.toUnsignedLong(ring.readIntLEAt(base + 8L));
+                    }
+                }
+            }
+        });
+        return found[0];
+    }
+
+    private static long matchPendingBlockWriteBytes(byte[] buf, int len, int dim, int x, int y, int z) {
+        final int hdrBytes = (int) HostAbi.CMD_HEADER_BYTES;
+        if (buf == null || len < hdrBytes || len > buf.length) {
+            return -1L;
+        }
+        int opcode = readU16Le(buf, 0);
+        if (opcode != HostAbi.CMD_SET_BLOCK && opcode != HostAbi.CMD_BLOCK_BATCH) {
+            return -1L;
+        }
+        long payloadLenLong = Integer.toUnsignedLong(Xxh64.le32(buf, 4));
+        if (payloadLenLong > len - hdrBytes) {
+            return -1L;
+        }
+        int payloadLen = (int) payloadLenLong;
+        if (payloadLen < HostAbi.cmdMinPayloadBytes(opcode)) {
+            return -1L;
+        }
+        if (opcode == HostAbi.CMD_SET_BLOCK) {
+            if (payloadLen == 20
+                && Xxh64.le32(buf, hdrBytes) == dim
+                && Xxh64.le32(buf, hdrBytes + 4) == x
+                && Xxh64.le32(buf, hdrBytes + 8) == y
+                && Xxh64.le32(buf, hdrBytes + 12) == z) {
+                return Integer.toUnsignedLong(Xxh64.le32(buf, hdrBytes + 16));
+            }
+            return -1L;
+        }
+        if (payloadLen < 16 || Xxh64.le32(buf, hdrBytes) != dim) {
+            return -1L;
+        }
+        long countLong = Integer.toUnsignedLong(Xxh64.le32(buf, hdrBytes + 4));
+        int rem = payloadLen - 16;
+        if (countLong > rem / 16 || countLong * 16L != rem) {
+            return -1L;
+        }
+        long found = -1L;
+        int count = (int) countLong;
+        for (int i = 0; i < count; i++) {
+            int base = hdrBytes + 16 + i * 16;
+            long pos64 = Integer.toUnsignedLong(Xxh64.le32(buf, base))
+                | (Integer.toUnsignedLong(Xxh64.le32(buf, base + 4)) << 32);
+            if (WorldEventGate.unpackX(pos64) == x
+                && WorldEventGate.unpackY(pos64) == y
+                && WorldEventGate.unpackZ(pos64) == z) {
+                found = Integer.toUnsignedLong(Xxh64.le32(buf, base + 8));
+            }
+        }
+        return found;
+    }
+
+    /**
      * Queues a server-thread action (validated synchronously inside a {@code host_sync_call}) to run
      * during {@link #drainServerCommands()} once the active native dispatch and
      * {@code eventContextLock} have exited, so cascading hooks such as {@code HOOK_COMBAT_DAMAGE},

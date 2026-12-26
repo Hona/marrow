@@ -17018,8 +17018,136 @@ public final class HostCoreRuntimeTest {
             HostAbi.MC_26_4_1, true).ok(), "i1038: prior 738-op SDK_SCHEMA_HASH stays compatible");
         check(VersionPolicy.checkClotCompat("prev-739.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x3B62A8BF774D92BAL, 0L, 5141, "0.3.12"),
-            HostAbi.MC_26_4_1, true).ok(), "i1090: prior 739-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 128, "i1090: at least 128 compatible ABI v4 hashes");
+            HostAbi.MC_26_4_1, true).ok(), "i1090: prior 739-op SDK_SCHEMA_HASH stays compatible");        check(VersionPolicy.checkClotCompat("prev-740.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x8BB7922192F9E2EEL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1026: prior 740-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 129, "i1026: at least 129 compatible ABI v4 hashes");
+
+        // #1026: WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, decodeValidSignTextLine, and findPendingBlockWrite.
+        checkEq(708, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, "i1026: SYNC_OP_SET_SIGN_TEXT == 708");
+        checkEq(32, PlayerOpsCodec.SUB_SET_SIGN_TEXT, "i1026: SUB_SET_SIGN_TEXT == 32");
+        check(WorldGenCodec.isWorldGenSyncOp(WorldGenCodec.SYNC_OP_SET_SIGN_TEXT), "i1026: 708 in WorldGenCodec range");
+        check("".equals(WorldGenCodec.decodeValidSignTextLine(new byte[0], 0, 0)), "i1026: empty line valid");
+        byte[] exitBytes = "Exit".getBytes(StandardCharsets.UTF_8);
+        check("Exit".equals(WorldGenCodec.decodeValidSignTextLine(exitBytes, 0, exitBytes.length)), "i1026: Exit valid");
+        byte[] jsonBytes = "{\"text\":\"x\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/op @a\"}}"
+            .getBytes(StandardCharsets.UTF_8);
+        check(new String(jsonBytes, StandardCharsets.UTF_8).equals(
+            WorldGenCodec.decodeValidSignTextLine(jsonBytes, 0, jsonBytes.length)), "i1026: JSON stays literal text");
+        byte[] emojiBytes = new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 };
+        check("\uD83D\uDE00".equals(WorldGenCodec.decodeValidSignTextLine(emojiBytes, 0, 4)), "i1026: 4-byte UTF-8 valid");
+        byte[] b512 = "a".repeat(512).getBytes(StandardCharsets.UTF_8);
+        byte[] b513 = "a".repeat(513).getBytes(StandardCharsets.UTF_8);
+        check(WorldGenCodec.decodeValidSignTextLine(b512, 0, 512) != null, "i1026: 512 B ASCII valid");
+        check(WorldGenCodec.decodeValidSignTextLine(b513, 0, 513) == null, "i1026: 513 B ASCII rejected");
+        byte[] snow510 = "\u2603".repeat(170).getBytes(StandardCharsets.UTF_8);
+        byte[] snow513 = "\u2603".repeat(171).getBytes(StandardCharsets.UTF_8);
+        check(WorldGenCodec.decodeValidSignTextLine(snow510, 0, snow510.length) != null, "i1026: 510 B UTF-8 valid");
+        check(WorldGenCodec.decodeValidSignTextLine(snow513, 0, snow513.length) == null, "i1026: 513 B UTF-8 rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { 0 }, 0, 1) == null, "i1026: NUL rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { '\n' }, 0, 1) == null, "i1026: LF rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { '\r' }, 0, 1) == null, "i1026: CR rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { '\t' }, 0, 1) == null, "i1026: TAB rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { 0x7F }, 0, 1) == null, "i1026: DEL rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { (byte) 0xC2, (byte) 0xA7 }, 0, 2) == null,
+            "i1026: section sign rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(new byte[] { (byte) 0xC3, 0x28 }, 0, 2) == null,
+            "i1026: malformed UTF-8 rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(null, 0, 0) == null, "i1026: null buf rejected");
+        check(WorldGenCodec.decodeValidSignTextLine(exitBytes, 2, 4) == null, "i1026: OOB slice rejected");
+        {
+            Path pDir = Files.createTempDirectory("marrow-i1026-pending-");
+            HostCoreRuntime pRt = new HostCoreRuntime(NativeBackend.create(), pDir, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                checkEq(-1L, pRt.findPendingBlockWrite(0, 1, 64, 2), "i1026: empty ring returns -1");
+                // Push unrelated CMD_CHAT, then 20 B CMD_SET_BLOCK, then 16 B legacy CMD_SET_BLOCK (dim 0),
+                // then CMD_BLOCK_BATCH overwriting the same coord with a mod-tagged stateId.
+                byte[] chatRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 0, new byte[] { 'h', 'i' }, 0, 2);
+                check(pRt.rings().serverCmd.tryPush(chatRec), "i1026: push chat");
+                byte[] sb20 = new byte[20];
+                PlayerOpsCodec.putLe32(sb20, 0, -1);
+                PlayerOpsCodec.putLe32(sb20, 4, -5);
+                PlayerOpsCodec.putLe32(sb20, 8, 64);
+                PlayerOpsCodec.putLe32(sb20, 12, 17);
+                PlayerOpsCodec.putLe32(sb20, 16, 1234);
+                check(pRt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sb20, 0, 20)), "i1026: push sb20");
+                long tailBefore = pRt.rings().serverCmd.tail();
+                checkEq(1234L, pRt.findPendingBlockWrite(-1, -5, 64, 17), "i1026: finds 20 B CMD_SET_BLOCK");
+                checkEq(-1L, pRt.findPendingBlockWrite(0, -5, 64, 17), "i1026: wrong dim returns -1");
+                checkEq(tailBefore, pRt.rings().serverCmd.tail(), "i1026: scan does not advance tail");
+
+                byte[] sb16 = new byte[16];
+                PlayerOpsCodec.putLe32(sb16, 0, 3);
+                PlayerOpsCodec.putLe32(sb16, 4, 70);
+                PlayerOpsCodec.putLe32(sb16, 8, -9);
+                PlayerOpsCodec.putLe32(sb16, 12, 77);
+                check(pRt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sb16, 0, 16)), "i1026: push sb16");
+                checkEq(-1L, pRt.findPendingBlockWrite(0, 3, 70, -9), "i1026: short 16 B CMD_SET_BLOCK ignored (min=20)");
+
+                int modState = HostCoreRuntime.MOD_BLOCK_STATE_BIT | 9;
+                byte[] batch = new byte[16 + 2 * 16];
+                PlayerOpsCodec.putLe32(batch, 0, -1);
+                PlayerOpsCodec.putLe32(batch, 4, 2);
+                PlayerOpsCodec.putLe64(batch, 16, WorldEventGate.packBlockPos(1, 2, 3));
+                PlayerOpsCodec.putLe32(batch, 24, 55);
+                PlayerOpsCodec.putLe64(batch, 32, WorldEventGate.packBlockPos(-5, 64, 17));
+                PlayerOpsCodec.putLe32(batch, 40, modState);
+                check(pRt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_BLOCK_BATCH, 0, batch, 0, batch.length)),
+                    "i1026: push batch");
+                checkEq(Integer.toUnsignedLong(modState), pRt.findPendingBlockWrite(-1, -5, 64, 17),
+                    "i1026: latest CMD_BLOCK_BATCH wins and keeps mod bit");
+
+                // Negative (bit-31) stateId is returned unsigned and stays distinct from -1L.
+                PlayerOpsCodec.putLe32(sb20, 16, -1);
+                check(pRt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, sb20, 0, 20)), "i1026: push neg state");
+                checkEq(0xFFFF_FFFFL, pRt.findPendingBlockWrite(-1, -5, 64, 17),
+                    "i1026: 0xFFFFFFFF stateId distinct from -1L");
+
+                final int[] seen = { 0 };
+                pRt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                    @Override
+                    public boolean onServerCommand(int op, int fl, byte[] pl, int off, int len) {
+                        seen[0]++;
+                        return true;
+                    }
+                });
+                pRt.drainServerCommands();
+                checkEq(4, seen[0], "i1026: all 4 valid records still drained in FIFO (short 16 B dropped)");
+                checkEq(-1L, pRt.findPendingBlockWrite(-1, -5, 64, 17), "i1026: cleared after drain");
+
+                // Wrap-around check on a small DualSpscRing.
+                DualSpscRing small = DualSpscRing.allocate(pRt.backend(), 64L);
+                {
+                    byte[] pad = new byte[44];
+                    check(small.tryPush(pad), "i1026: push pad");
+                    check(small.tryPop() != null, "i1026: pop pad");
+                    byte[] wrap = new byte[20];
+                    PlayerOpsCodec.putLe32(wrap, 0, 0x1122_3344);
+                    PlayerOpsCodec.putLe64(wrap, 8, 0x0102_0304_0506_0708L);
+                    PlayerOpsCodec.putLe32(wrap, 16, 0xAABB_CCDD);
+                    check(small.tryPush(wrap), "i1026: push wrapping record");
+                    final int[] got = { 0, 0, 0 };
+                    final long[] gotL = { 0L };
+                    small.forEachUnread((r, pos, len) -> {
+                        got[0] = len;
+                        got[1] = r.readU16LEAt(pos);
+                        got[2] = r.readIntLEAt(pos + 16L);
+                        gotL[0] = r.readLongLEAt(pos + 8L);
+                    });
+                    checkEq(20, got[0], "i1026: wrap len");
+                    checkEq(0x3344, got[1], "i1026: wrap u16");
+                    checkEq(0xAABB_CCDD, got[2], "i1026: wrap i32");
+                    checkEq(0x0102_0304_0506_0708L, gotL[0], "i1026: wrap i64");
+                }
+            } finally {
+                pRt.shutdown();
+            }
+            checkEq(-1L, pRt.findPendingBlockWrite(-1, -5, 64, 17), "i1026: shutdown returns -1");
+        }
         checkEq(175, HostCallCodec.HC_CONTAINER_NAME, "i1038: HC_CONTAINER_NAME == 175");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "i1038: HC_CONTAINER_NAME in range");
         checkEq(16, HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES, "i1038: req wire bytes == 16");

@@ -11610,6 +11610,13 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         if !encode_set_biome_req(mut req, dim, x, y, z, biome_hash) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BIOME, req)
     }
+    fn set_sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, text: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 540] = [0u8; 540]
+        let n: u64 = encode_set_sign_text_req(mut req, dim, x, y, z, front, line, text)
+        if n == 0u64 { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_SIGN_TEXT, req[0u64..n])
+    }
     fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 {
             return FLUID_PLACE_FAILED

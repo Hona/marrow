@@ -300,6 +300,69 @@ public final class DualSpscRing {
         return out;
     }
 
+    @FunctionalInterface
+    interface UnreadRecordVisitor {
+        void visit(DualSpscRing ring, long payloadPos, int len);
+    }
+
+    /**
+     * Visits every unread record in {@code [tail, head)} in FIFO order without advancing
+     * {@code tail} or copying payloads (consumer thread only).
+     */
+    void forEachUnread(UnreadRecordVisitor visitor) {
+        if (visitor == null) {
+            throw new IllegalArgumentException("visitor must not be null");
+        }
+        long tail = region.getLong(RING_OFF_TAIL);
+        long head = region.loadLongAcquire(RING_OFF_HEAD);
+        long avail = head - tail;
+        if (avail == 0L) {
+            return;
+        }
+        if (Long.compareUnsigned(avail, capacity) > 0) {
+            throw new IllegalStateException(
+                "Corrupt DualSpscRing cursors: head=" + head + " tail=" + tail + " cap=" + capacity
+            );
+        }
+        long cur = tail;
+        while (cur != head) {
+            long rem = head - cur;
+            if (Long.compareUnsigned(rem, RECORD_PREFIX_BYTES) < 0) {
+                throw new IllegalStateException(
+                    "Corrupt DualSpscRing cursors: head=" + head + " cur=" + cur + " cap=" + capacity
+                );
+            }
+            long pos = cur & mask;
+            int len = readIntLEWrap(pos);
+            long total = (long) RECORD_PREFIX_BYTES + (long) len;
+            if (len < 0 || Long.compareUnsigned(total, rem) > 0) {
+                throw new IllegalStateException(
+                    "Corrupt DualSpscRing record length: len=" + len + " rem=" + rem
+                );
+            }
+            visitor.visit(this, (pos + RECORD_PREFIX_BYTES) & mask, len);
+            cur += total;
+        }
+    }
+
+    int readU16LEAt(long ringPos) {
+        long p = ringPos & mask;
+        int b0 = region.getByte(HEADER_BYTES + p) & 0xFF;
+        int b1 = region.getByte(HEADER_BYTES + ((p + 1L) & mask)) & 0xFF;
+        return b0 | (b1 << 8);
+    }
+
+    int readIntLEAt(long ringPos) {
+        return readIntLEWrap(ringPos & mask);
+    }
+
+    long readLongLEAt(long ringPos) {
+        long p = ringPos & mask;
+        long lo = Integer.toUnsignedLong(readIntLEWrap(p));
+        long hi = Integer.toUnsignedLong(readIntLEWrap((p + 4L) & mask));
+        return lo | (hi << 32);
+    }
+
     private void incrementDropped() {
         long cur = region.getLong(RING_OFF_DROPPED);
         region.storeLongRelease(RING_OFF_DROPPED, cur + 1L);

@@ -76,6 +76,11 @@ pub const SET_BIOME_RESP_BYTES: u64 = 5u64
 /// Exclusive upper (and negated inclusive lower) horizontal bound for `WorldWrite.set_biome` (`Level.MAX_LEVEL_SIZE`).
 pub const SET_BIOME_MAX_XZ: i32 = 30_000_000i32
 
+/// Fixed header byte length of an `OP_WW_SET_SIGN_TEXT` request (`dim, x, y, z, front:u8, pad:u8[3], line:u32, slen:u32`).
+pub const SET_SIGN_TEXT_REQ_HDR_BYTES: u64 = 28u64
+/// Maximum encoded byte length of an `OP_WW_SET_SIGN_TEXT` request (`28 + SIGN_LINE_MAX_BYTES`).
+pub const SET_SIGN_TEXT_REQ_MAX_BYTES: u64 = 540u64
+
 /// `WorldSpawnEvent.kind`: fired at the head of `MinecraftServer.setInitialSpawn` on newly created worlds.
 pub const WORLD_SPAWN_INITIAL: u8 = 1u8
 /// `WorldSpawnEvent.kind`: fired at the head of `PlayerSpawnFinder.findSpawn` before vanilla scans the surface.
@@ -368,6 +373,42 @@ pub fn encode_set_biome_req(mut dst: [u8], dim: i32, x: i32, y: i32, z: i32, bio
     wire.put_i32_le(mut dst, 12u64, z)
     wire.put_u64_le(mut dst, 16u64, biome_hash)
     true
+}
+
+/// Encodes an `OP_WW_SET_SIGN_TEXT` request (`28 + text.len()` bytes LE) into `dst`, returning the
+/// encoded byte count or `0` when `line >= SIGN_LINES`, `text` fails `is_valid_sign_text_line`, or
+/// `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_set_sign_text_req(
+    mut dst: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    text: str,
+) -> u64 {
+    let raw: [u8] = text
+    if line >= SIGN_LINES || !is_valid_sign_text_line(raw) { return 0u64 }
+    let need: u64 = SET_SIGN_TEXT_REQ_HDR_BYTES + raw.len()
+    if dst.len() < need { return 0u64 }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, x)
+    wire.put_i32_le(mut dst, 8u64, y)
+    wire.put_i32_le(mut dst, 12u64, z)
+    dst[16u64] = if front { 1u8 } else { 0u8 }
+    dst[17u64] = 0u8
+    dst[18u64] = 0u8
+    dst[19u64] = 0u8
+    wire.put_u32_le(mut dst, 20u64, line)
+    wire.put_u32_le(mut dst, 24u64, raw.len().to_u32())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        dst[SET_SIGN_TEXT_REQ_HDR_BYTES + i] = raw[i]
+        i += 1u64
+    }
+    need
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +816,88 @@ pub fn sim_set_biome_locked(
         let sy_i32: i32 = y >> 4i32
         let sy: i16 = if sy_i32 < -32768i32 { -32768i16 } else if sy_i32 > 32767i32 { 32767i16 } else { sy_i32.to_i16() }
         let _cseq: u64 = sim_push_chunk_event_locked(mut st, dim, cx, cz, CHUNK_EVENT_BIOME, sy, 1u64, g)
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_is_sign_block_name(name: str) -> bool {
+    let raw: [u8] = name
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != '[' {
+        end += 1u64
+    }
+    if end < 5u64 { return false }
+    let b0: u8 = raw[end - 5u64]
+    (b0 == '_' || b0 == ':')
+        && raw[end - 4u64] == 's'
+        && raw[end - 3u64] == 'i'
+        && raw[end - 2u64] == 'g'
+        && raw[end - 1u64] == 'n'
+}
+
+/// Locked `SimState` implementation of `WorldWrite.set_sign_text`.
+/// Fails closed on `line >= SIGN_LINES`, invalid or oversized `text`, out-of-bounds coordinates,
+/// unloaded chunks, or positions without a seeded sign (`sim_set_sign_text`) or a placed block
+/// state registered via `sim_register_block_state` whose base ID ends with `_sign` or `:sign`.
+pub fn sim_set_sign_text_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    text: str,
+) -> bool {
+    let raw: [u8] = text
+    if line >= SIGN_LINES || !is_valid_sign_text_line(raw) { return false }
+    if !is_valid_set_biome_xz(x, z) { return false }
+    let (min_sy, max_sy): (i32, i32) = sim_dim_section_range(st, dim)
+    let min_y: i32 = min_sy * 16i32
+    let max_y: i32 = max_sy * 16i32 + 15i32
+    if y < min_y || y > max_y { return false }
+    let .Some(idx) = find_dim_idx(st, dim) else { return false }
+    let cx: i32 = x >> 4i32
+    let cz: i32 = z >> 4i32
+    let ck: u64 = pack_chunk_pos(cx, cz)
+    if !st.dims[idx].loaded_chunks.contains(ck) && !st.dims[idx].forced_chunks.contains(ck) {
+        return false
+    }
+    let sid: u32 = st.dims[idx].blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+    let has_sign_block: bool = false
+    if sid != 0u32 {
+        if st.block_state_names.get_view(sid) is .Some(name) {
+            if !sim_is_sign_block_name(name) {
+                return false
+            }
+            has_sign_block = true
+        }
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.signs.len() {
+        if st.signs[i].dim == dim
+            && st.signs[i].x == x
+            && st.signs[i].y == y
+            && st.signs[i].z == z
+        {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if found is .None && !has_sign_block {
+        return false
+    }
+    let slot: u64 = (if front { 0u32 } else { SIGN_LINES } + line).to_u64()
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    if found is .Some(si) {
+        st.signs[si].lines[slot] = move bytes
+    } else {
+        let entry: SimSignEntry = SimSignEntry.new(dim, x, y, z)
+        entry.lines[slot] = move bytes
+        st.signs.push(move entry)
     }
     true
 }

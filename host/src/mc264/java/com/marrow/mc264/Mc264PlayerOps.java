@@ -1056,6 +1056,9 @@ public final class Mc264PlayerOps {
         if (subOp == PlayerOpsCodec.SUB_SET_SPAWNER_ENTITY) {
             return Mc264SpawnerOps.handleSetSpawnerEntity(adapter, payload, offset, length);
         }
+        if (subOp == PlayerOpsCodec.SUB_SET_SIGN_TEXT) {
+            return Mc264SignOps.handleSetSignText(adapter, payload, offset, length);
+        }
         if (subOp == PlayerOpsCodec.SUB_EMIT_GAME_EVENT) {
             return Mc264EntityCombat.handleEmitGameEvent(srv, adapter, payload, offset, length);
         }
