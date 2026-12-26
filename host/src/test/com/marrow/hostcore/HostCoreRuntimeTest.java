@@ -16731,7 +16731,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op, 725-op (v0.3.11), 726-op, and 727-op ABI v4 snapshots stay compatible alongside the new 728-op hash.
+        // Prior 724-op, 725-op (v0.3.11), 726-op, 727-op, and 728-op ABI v4 snapshots stay compatible alongside the new 730-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -16744,7 +16744,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-727.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xAA4D8A43C45D537BL, 0L, 5141, "0.3.11"),
             HostAbi.MC_26_4_1, true).ok(), "i1006: prior 727-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 117, "i1006: at least 117 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-728.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x2713BB0C21AC53BAL, 0L, 5141, "0.3.11"),
+            HostAbi.MC_26_4_1, true).ok(), "i1020: prior 728-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 118, "i1020: at least 118 compatible ABI v4 hashes");
 
         // #1006: HostCallCodec.HC_CHUNK_TICKET and overflow-safe argument bounds.
         checkEq(173, HostCallCodec.HC_CHUNK_TICKET, "i1006: HC_CHUNK_TICKET == 173");
@@ -16760,6 +16763,249 @@ public final class HostCoreRuntimeTest {
         check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, -1L), "i1006: negative ticks rejected");
         check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, 1_201L), "i1006: ticks 1201 rejected");
         check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, 0xFFFF_FFFFL), "i1006: u32 max ticks rejected");
+
+        testCommandResultsIssue1020();
+    }
+
+    private static void testCommandResultsIssue1020() {
+        // Owner token packing and validation.
+        checkEq(0L, CommandResults.ownerToken(-1, 1L), "i1020: negative slot rejected");
+        checkEq(0L, CommandResults.ownerToken(CommandResults.MAX_MOD_SLOTS, 1L), "i1020: overflow slot rejected");
+        checkEq(0L, CommandResults.ownerToken(0, 0L), "i1020: zero gen rejected");
+        checkEq(0L, CommandResults.ownerToken(0, -1L), "i1020: negative gen rejected");
+        checkEq(0L, CommandResults.ownerToken(0, 1L << 48), "i1020: >48-bit gen rejected");
+        checkEq(-1, CommandResults.slotOf(0L), "i1020: slotOf(0) invalid");
+        checkEq(-1, CommandResults.slotOf(1L), "i1020: slotOf(gen=0) invalid");
+        checkEq(-1, CommandResults.slotOf(1L << 16), "i1020: slotOf(rawSlot=0) invalid");
+        checkEq(-1, CommandResults.slotOf((1L << 16) | 1025L), "i1020: slotOf(rawSlot=1025) invalid");
+
+        final long a1 = CommandResults.ownerToken(3, 1L);
+        final long a2 = CommandResults.ownerToken(3, 2L);
+        final long b1 = CommandResults.ownerToken(4, 1L);
+        checkEq(3, CommandResults.slotOf(a1), "i1020: slotOf(a1)");
+        checkEq(3, CommandResults.slotOf(a2), "i1020: slotOf(a2)");
+        checkEq(4, CommandResults.slotOf(b1), "i1020: slotOf(b1)");
+
+        CommandResults t = new CommandResults();
+        checkEq(0L, t.reserve(0L), "i1020: reserve rejects 0 owner");
+        checkEq(0L, t.reserve(1L), "i1020: reserve rejects gen 0");
+        check(!t.start(0L), "i1020: start rejects 0 id");
+
+        // Lifecycle, duplicate-start rejection, and strict slot + generation isolation.
+        long id = t.reserve(a1);
+        check(id == 1L, "i1020: first id is 1");
+        t.report(id, true, 99); // ignored before start
+        t.sealFinished();
+        check(t.take(a1, id).equals(new CommandResults.Result(CommandResults.STATUS_PENDING, 0, 0)),
+            "i1020: queued stays pending");
+        check(t.start(id), "i1020: start known request");
+        check(!t.start(id), "i1020: duplicate start rejected");
+        t.report(id, true, 7);
+        check(t.take(a1, id).equals(new CommandResults.Result(CommandResults.STATUS_PENDING, 0, 0)),
+            "i1020: running stays pending until seal");
+        check(t.take(b1, id).equals(new CommandResults.Result(CommandResults.STATUS_MISSING, 0, 0)),
+            "i1020: other slot cannot poll pending");
+        check(t.take(a2, id).equals(new CommandResults.Result(CommandResults.STATUS_MISSING, 0, 0)),
+            "i1020: newer gen cannot poll pending");
+        t.sealFinished();
+        t.report(id, true, 123); // ignored after seal
+        check(t.take(b1, id).equals(new CommandResults.Result(CommandResults.STATUS_MISSING, 0, 0)),
+            "i1020: other slot cannot take");
+        check(t.take(a2, id).equals(new CommandResults.Result(CommandResults.STATUS_MISSING, 0, 0)),
+            "i1020: newer gen cannot take");
+        check(!t.release(b1, id) && !t.release(a2, id), "i1020: other slot/gen cannot release");
+        check(t.take(a1, id).equals(new CommandResults.Result(CommandResults.STATUS_OK, 7, 1)),
+            "i1020: owner takes sealed result");
+        check(t.take(a1, id).equals(new CommandResults.Result(CommandResults.STATUS_MISSING, 0, 0)),
+            "i1020: result taken once");
+        check(t.take(a1, 0L).equals(new CommandResults.Result(CommandResults.STATUS_MISSING, 0, 0)),
+            "i1020: id 0 is missing");
+
+        // Multi-branch, failed, no-result, invalid, vetoed, and u32 successes saturation.
+        long multi = t.reserve(a1);
+        check(t.start(multi), "i1020: start multi");
+        t.report(multi, true, 3);
+        t.report(multi, true, 5);
+        t.report(multi, false, 0);
+        long failed = t.reserve(a1);
+        check(t.start(failed), "i1020: start failed");
+        t.report(failed, false, 42);
+        long silent = t.reserve(a1);
+        check(t.start(silent), "i1020: start silent");
+        long invalid = t.reserve(a1);
+        check(t.start(invalid), "i1020: start invalid");
+        t.reject(invalid, CommandResults.STATUS_OK); // ignored: not a rejection status
+        t.reject(invalid, CommandResults.STATUS_INVALID);
+        t.reject(invalid, CommandResults.STATUS_VETOED); // ignored: already sealed
+        long vetoed = t.reserve(a1);
+        check(t.start(vetoed), "i1020: start vetoed");
+        t.reject(vetoed, CommandResults.STATUS_VETOED);
+        long sat1 = t.reserve(a1);
+        check(t.start(sat1), "i1020: start sat1");
+        t.setSuccessesForTest(sat1, Integer.MAX_VALUE);
+        t.report(sat1, true, 11); // crosses signed boundary to 0x8000_0000
+        long sat2 = t.reserve(a1);
+        check(t.start(sat2), "i1020: start sat2");
+        t.setSuccessesForTest(sat2, -2); // 0xFFFF_FFFE
+        t.report(sat2, true, 12);
+        t.report(sat2, true, 13); // saturates at 0xFFFF_FFFF (-1)
+        t.sealFinished();
+        check(t.take(a1, multi).equals(new CommandResults.Result(CommandResults.STATUS_OK, 5, 2)), "i1020: multi");
+        check(t.take(a1, failed).equals(new CommandResults.Result(CommandResults.STATUS_FAILED, 0, 0)), "i1020: failed");
+        check(t.take(a1, silent).equals(new CommandResults.Result(CommandResults.STATUS_NO_RESULT, 0, 0)), "i1020: silent");
+        check(t.take(a1, invalid).equals(new CommandResults.Result(CommandResults.STATUS_INVALID, 0, 0)), "i1020: invalid");
+        check(t.take(a1, vetoed).equals(new CommandResults.Result(CommandResults.STATUS_VETOED, 0, 0)), "i1020: vetoed");
+        check(t.take(a1, sat1).equals(new CommandResults.Result(CommandResults.STATUS_OK, 11, Integer.MIN_VALUE)),
+            "i1020: u32 successes above INT_MAX stays OK");
+        check(t.take(a1, sat2).equals(new CommandResults.Result(CommandResults.STATUS_OK, 13, -1)),
+            "i1020: u32 successes saturates at 0xFFFFFFFF");
+
+        // Per-slot cap (256) counts across generations and untaken sealed results.
+        long first = 0L;
+        for (int i = 0; i < CommandResults.MAX_PER_SLOT; i++) {
+            long n = t.reserve(i < 128 ? a1 : a2);
+            check(n != 0L, "i1020: fill slot " + i);
+            if (i == 0) first = n;
+            check(t.start(n), "i1020: start fill " + i);
+        }
+        checkEq(0L, t.reserve(a1), "i1020: full slot gen1 refused");
+        checkEq(0L, t.reserve(a2), "i1020: full slot gen2 refused");
+        long other = t.reserve(b1);
+        check(other != 0L, "i1020: other slot unaffected");
+        t.sealFinished();
+        checkEq(0L, t.reserve(a2), "i1020: untaken results still count");
+        check(t.take(a1, first).status() == CommandResults.STATUS_NO_RESULT, "i1020: take frees 1");
+        long afterTake = t.reserve(a2);
+        check(afterTake != 0L, "i1020: room after take");
+        check(t.start(afterTake), "i1020: start afterTake");
+        checkEq(1, t.runningCountForTest(), "i1020: running count 1");
+        // clearSlot removes all generations of slot 3 AND removes from running list.
+        t.clearSlot(3);
+        checkEq(0, t.runningCountForTest(), "i1020: clearSlot prunes running list");
+        check(t.take(a1, first + 1).status() == CommandResults.STATUS_MISSING, "i1020: gen1 cleared");
+        check(t.take(a2, afterTake).status() == CommandResults.STATUS_MISSING, "i1020: gen2 cleared");
+        check(t.take(b1, other).status() == CommandResults.STATUS_PENDING, "i1020: slot 4 preserved");
+        check(t.release(b1, other), "i1020: release b1");
+        checkEq(0, t.size(), "i1020: table empty");
+
+        // Global cap (4096 = 16 * 256).
+        long gFirst = 0L;
+        long gOwner0 = CommandResults.ownerToken(0, 1L);
+        for (int s = 0; s < 16; s++) {
+            long ow = CommandResults.ownerToken(s, 1L);
+            for (int i = 0; i < CommandResults.MAX_PER_SLOT; i++) {
+                long n = t.reserve(ow);
+                check(n != 0L, "i1020: global fill");
+                if (s == 0 && i == 0) gFirst = n;
+            }
+        }
+        checkEq(CommandResults.MAX_TOTAL, t.size(), "i1020: at MAX_TOTAL");
+        checkEq(0L, t.reserve(CommandResults.ownerToken(16, 1L)), "i1020: 17th slot refused at MAX_TOTAL");
+        check(t.release(gOwner0, gFirst), "i1020: release 1 global");
+        check(t.reserve(CommandResults.ownerToken(16, 1L)) != 0L, "i1020: 17th slot succeeds after release");
+        t.clear();
+        checkEq(0, t.size(), "i1020: clear empties table");
+
+        // TTL eviction for orphaned unstarted and untaken sealed entries.
+        long orphan = t.reserve(a1);
+        long sealed = t.reserve(a1);
+        check(t.start(sealed), "i1020: start ttl sealed");
+        t.report(sealed, true, 9);
+        t.sealFinished(); // tick +1: sealed now has deadline tick+6000; orphan has deadline (tick-1)+6000
+        for (int i = 1; i < (int) CommandResults.TTL_TICKS - 1; i++) {
+            t.sealFinished();
+        }
+        check(t.take(a1, orphan).status() == CommandResults.STATUS_PENDING, "i1020: orphan alive before TTL");
+        t.sealFinished(); // orphan expires at +6000; sealed still has 1 tick left
+        check(t.take(a1, orphan).status() == CommandResults.STATUS_MISSING, "i1020: orphan evicted at TTL");
+        checkEq(1, t.size(), "i1020: sealed still alive 1 tick before its TTL");
+        t.sealFinished(); // sealed expires at +6001
+        check(t.take(a1, sealed).status() == CommandResults.STATUS_MISSING, "i1020: sealed evicted at TTL");
+        checkEq(0, t.size(), "i1020: all expired entries evicted");
+
+        // 64-bit ID wrap-around skips 0 sentinel and any still-live ID.
+        t.setNextIdForTest(1L);
+        long liveOne = t.reserve(a1);
+        checkEq(1L, liveOne, "i1020: liveOne == 1");
+        t.setNextIdForTest(-1L); // 0xFFFF_FFFF_FFFF_FFFF
+        long maxId = t.reserve(a1);
+        checkEq(-1L, maxId, "i1020: max u64 id accepted");
+        long wrapped = t.reserve(a1);
+        checkEq(2L, wrapped, "i1020: wrap skips 0 and live id 1");
+
+        // closeAndClear blocks reserve/start until resetAndOpen, without reusing IDs.
+        long preClose = t.reserve(a1);
+        t.closeAndClear();
+        checkEq(0, t.size(), "i1020: closeAndClear empties");
+        checkEq(0L, t.reserve(a1), "i1020: closed rejects reserve");
+        check(!t.start(preClose), "i1020: closed rejects start");
+        t.resetAndOpen();
+        long postOpen = t.reserve(a1);
+        check(postOpen > preClose, "i1020: IDs continue monotonically after reopen");
+        t.clear();
+
+        // Defense-in-depth command byte validation.
+        check(!CommandResults.isValidTrackedCommandBytes(null, 0, 2), "i1020: null bytes");
+        check(!CommandResults.isValidTrackedCommandBytes("/".getBytes(StandardCharsets.UTF_8), 0, 1), "i1020: bare slash");
+        check(!CommandResults.isValidTrackedCommandBytes("seed".getBytes(StandardCharsets.UTF_8), 0, 4), "i1020: no slash");
+        check(!CommandResults.isValidTrackedCommandBytes("/a\nb".getBytes(StandardCharsets.UTF_8), 0, 4), "i1020: LF");
+        check(!CommandResults.isValidTrackedCommandBytes(new byte[] { '/', 'a', 0x00 }, 0, 3), "i1020: NUL");
+        check(!CommandResults.isValidTrackedCommandBytes(new byte[] { '/', 'a', 0x7F }, 0, 3), "i1020: DEL");
+        check(!CommandResults.isValidTrackedCommandBytes(new byte[] { '/', (byte) 0xC2, (byte) 0x85 }, 0, 3), "i1020: C1");
+        check(CommandResults.isValidTrackedCommandBytes(new byte[] { 'x', '/', 's' }, 1, 2), "i1020: offset valid");
+        check(!CommandResults.isValidTrackedCommandBytes(new byte[] { '/', 's' }, 1, 2), "i1020: oob rejected");
+        byte[] maxCmd = new byte[CommandResults.MAX_CMD_TEXT_BYTES + 1];
+        Arrays.fill(maxCmd, (byte) 'a');
+        maxCmd[0] = '/';
+        check(CommandResults.isValidTrackedCommandBytes(maxCmd, 0, CommandResults.MAX_CMD_TEXT_BYTES), "i1020: 4096 ok");
+        check(!CommandResults.isValidTrackedCommandBytes(maxCmd, 0, CommandResults.MAX_CMD_TEXT_BYTES + 1), "i1020: 4097 bad");
+
+        // Sync-call codec and canAccess gating (800..804).
+        byte[] in = new byte[16];
+        byte[] out = new byte[12];
+        PublishedSlotTable.putLe64(in, 0, a1);
+        checkEq(8, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_RESERVE, in, 8, out, 12), "i1020: reserve !canAccess rc");
+        checkEq(0L, PublishedSlotTable.getLe64(out, 0), "i1020: reserve !canAccess returns 0");
+        checkEq(8, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_RESERVE, in, 8, out, 12), "i1020: reserve ok");
+        long sid = PublishedSlotTable.getLe64(out, 0);
+        check(sid != 0L, "i1020: sid non-zero");
+        PublishedSlotTable.putLe64(in, 8, sid);
+        check(t.start(sid), "i1020: start sid");
+        t.report(sid, true, -4);
+        t.sealFinished();
+        // !canAccess take returns MISSING without consuming the result.
+        checkEq(12, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_TAKE, in, 16, out, 12), "i1020: take !canAccess rc");
+        checkEq(CommandResults.STATUS_MISSING, PublishedSlotTable.getLe32(out, 0), "i1020: take !canAccess missing");
+        checkEq(12, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_TAKE, in, 16, out, 12), "i1020: take ok");
+        checkEq(CommandResults.STATUS_OK, PublishedSlotTable.getLe32(out, 0), "i1020: take status");
+        checkEq(-4, PublishedSlotTable.getLe32(out, 4), "i1020: take value");
+        checkEq(1, PublishedSlotTable.getLe32(out, 8), "i1020: take successes");
+        // Buffer/arg guards.
+        checkEq(-1, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_RESERVE, null, 8, out, 8), "i1020: null in");
+        checkEq(-1, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_RESERVE, in, 8, null, 8), "i1020: null out");
+        checkEq(-1, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_RESERVE, new byte[4], 8, out, 8), "i1020: short in arr");
+        checkEq(-1, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_TAKE, in, 15, out, 12), "i1020: short take req");
+        checkEq(-1, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_TAKE, in, 16, out, 11), "i1020: short take resp");
+        checkEq(-1, t.handleSyncCall(true, CommandResults.SYNC_OP_EXEC_CMD_CLEAR_ALL, in, 1, out, 0), "i1020: non-empty clear_all");
+        checkEq(-1, t.handleSyncCall(true, 805, in, 0, out, 0), "i1020: unknown op 805");
+        // Release, clear_slot, and clear_all work even when !canAccess.
+        long r1 = t.reserve(a1);
+        long r2 = t.reserve(a1);
+        long r3 = t.reserve(b1);
+        PublishedSlotTable.putLe64(in, 0, a1);
+        PublishedSlotTable.putLe64(in, 8, r1);
+        checkEq(0, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_RELEASE, in, 16, out, 0), "i1020: release !canAccess");
+        checkEq(2, t.size(), "i1020: r1 released");
+        PublishedSlotTable.putLe32(in, 0, -1);
+        checkEq(-1, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_CLEAR_SLOT, in, 4, out, 0), "i1020: clear_slot -1");
+        PublishedSlotTable.putLe32(in, 0, CommandResults.MAX_MOD_SLOTS);
+        checkEq(-1, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_CLEAR_SLOT, in, 4, out, 0), "i1020: clear_slot 1024");
+        PublishedSlotTable.putLe32(in, 0, 3);
+        checkEq(0, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_CLEAR_SLOT, in, 4, out, 0), "i1020: clear_slot 3");
+        check(t.take(a1, r2).status() == CommandResults.STATUS_MISSING, "i1020: r2 cleared");
+        check(t.take(b1, r3).status() == CommandResults.STATUS_PENDING, "i1020: r3 kept");
+        checkEq(0, t.handleSyncCall(false, CommandResults.SYNC_OP_EXEC_CMD_CLEAR_ALL, null, 0, null, 0), "i1020: clear_all");
+        checkEq(0, t.size(), "i1020: all cleared via sync call");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

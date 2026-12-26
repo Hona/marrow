@@ -281,6 +281,8 @@ public final class SyncOpRegistryTest {
             ClientMediaCodec.CLIENT_MEDIA_SYNC_OP_BASE, ClientMediaCodec.CLIENT_MEDIA_SYNC_OP_END, reflected);
         checkReflectedClass(WorldGenCodec.class,
             WorldGenCodec.WORLDGEN_SYNC_OP_BASE, WorldGenCodec.WORLDGEN_SYNC_OP_END, reflected);
+        checkReflectedClass(CommandResults.class,
+            CommandResults.COMMAND_SYNC_OP_BASE, CommandResults.COMMAND_SYNC_OP_END, reflected);
 
         // 2. Dispatch predicates used by Mc264Adapter are pairwise disjoint across 0..1000.
         for (int op = 0; op <= 1000; op++) {
@@ -297,6 +299,7 @@ public final class SyncOpRegistryTest {
             if (ClientMediaCodec.isClientSyncOp(op)) hits++;
             if (ClientMediaCodec.isCommonSyncOp(op)) hits++;
             if (WorldGenCodec.isWorldGenSyncOp(op)) hits++;
+            if (CommandResults.isCommandSyncOp(op)) hits++;
             check(hits <= 1, "multiple CFG_HOST_SYNC_CALL dispatch predicates claimed op " + op);
         }
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");
@@ -377,6 +380,11 @@ public final class SyncOpRegistryTest {
         check(mutatingOps.contains("SYNC_OP_SPAWN_ENTITY_NBT"), "spawn_entity_nbt must be mutating");
         check(mutatingOps.contains("SYNC_OP_SET_BIOME"), "set_biome must be mutating");
         check(mutatingOps.contains("HC_CHUNK_TICKET"), "chunk_ticket must be mutating");
+        check(mutatingOps.contains("SYNC_OP_EXEC_CMD_RESERVE"), "exec_cmd_reserve must be mutating");
+        check(mutatingOps.contains("SYNC_OP_EXEC_CMD_RELEASE"), "exec_cmd_release must be mutating");
+        check(mutatingOps.contains("SYNC_OP_EXEC_CMD_TAKE"), "exec_cmd_take must be mutating");
+        check(mutatingOps.contains("SYNC_OP_EXEC_CMD_CLEAR_SLOT"), "exec_cmd_clear_slot must be mutating");
+        check(mutatingOps.contains("SYNC_OP_EXEC_CMD_CLEAR_ALL"), "exec_cmd_clear_all must be mutating");
         check(readOnlyOps.contains("HC_MATCH_CRAFTING"), "match_crafting must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_DAMAGE_EVENTS"), "client_damage_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_BLOCK_EVENTS"), "client_block_events is a read-only ring read");

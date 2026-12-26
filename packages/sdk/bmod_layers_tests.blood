@@ -293,6 +293,11 @@ priv fn mock_dispatch(
         0x0402u32 => abi_vtable.SVC_ERR_OK,
         0x0403u32 => abi_vtable.SVC_ERR_OK,
         0x0404u32 => abi_vtable.SVC_ERR_OK,
+        0x0405u32 => { wire.put_u64_le(mut out, 0u64, 41u64); mock_finish(lm, 8u64) },
+        0x0406u32 => {
+            let _ = encode_cmd_result(mut out, CmdResult { status: CMD_RESULT_OK, value: 7i32, successes: 1u32 })
+            mock_finish(lm, CMD_RESULT_WIRE_BYTES)
+        },
 
         // 5: Ui
         0x0501u32 => { let _ = encode_f32_pair(mut out, 640.0f32, 360.0f32); mock_finish(lm, 8u64) },
@@ -853,13 +858,18 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             let nbuf: [u8; 8] = [0u8; 8]
             assert Net.recv(10u64, mut nbuf) == .Some((19u32, 280u32)) && nbuf[0u64] == 0x5Au8
 
-            // 4: Admin (4)
+            // 4: Admin (6)
             Admin.exec_cmd("/time set day")
             Admin.set_weather(0i32, 0.5f32, 0.25f32)
             assert decode_weather_req(mock_last_req(s).view_of()) == .Some((0i32, 0.5f32, 0.25f32))
             Admin.set_time(-1i32, 6000i64)
             assert decode_set_time_req(mock_last_req(s).view_of()) == .Some((-1i32, 6000i64))
             Admin.broadcast("ready")
+            assert Admin.exec_cmd_req("no-slash") == 0u64
+            assert Admin.exec_cmd_take(0u64) == cmd_result_status(CMD_RESULT_MISSING)
+            assert Admin.exec_cmd_req("/function demo:count") == 41u64
+            assert Admin.exec_cmd_take(41u64) == CmdResult { status: CMD_RESULT_OK, value: 7i32, successes: 1u32 }
+            assert decode_u64_resp(mock_last_req(s).view_of()) == .Some(41u64)
 
             // 5: Ui (32)
             let (vw, vh): (f32, f32) = Ui.viewport()
@@ -1054,9 +1064,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 141 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 143 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 141u64 {
+        if st.calls.len() != 143u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1169,6 +1179,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                     },
                     4u32 => {
                         Admin.exec_cmd("/op me")
+                        assert Admin.exec_cmd_req("/op me") == 0u64
+                        assert Admin.exec_cmd_take(1u64) == cmd_result_status(CMD_RESULT_MISSING)
                         Admin.set_weather(0i32, 1.0f32, 1.0f32)
                     },
                     5u32 => {

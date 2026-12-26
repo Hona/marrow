@@ -1,0 +1,389 @@
+namespace runtime
+
+// Live + simulated runtime bridge and vtable dispatcher for `Admin.exec_cmd_req` and
+// `Admin.exec_cmd_take`. Each active mod-slot incarnation gets a unique `(gen << 16) | (slot + 1)`
+// owner token (independent of `mod_id` and `PublishedSlotTable`) so another slot or a reloaded
+// incarnation of the same slot can never poll or take a prior request's result.
+//
+// Reserved CFG_HOST_SYNC_CALL range 800..899 (canonical table in HostCallCodec.java).
+// Lock order: `mrt_state_lock` (and borrowed `SLOT_BRIDGE`) -> `CommandResults.this` (strict leaf lock).
+
+/// Synchronous host upcall opcode: reserve a tracked command request.
+pub const SYNC_OP_EXEC_CMD_RESERVE: u32 = 800u32
+/// Synchronous host upcall opcode: release a reserved request whose command could not be queued.
+pub const SYNC_OP_EXEC_CMD_RELEASE: u32 = 801u32
+/// Synchronous host upcall opcode: take the result of a tracked command.
+pub const SYNC_OP_EXEC_CMD_TAKE: u32 = 802u32
+/// Synchronous host upcall opcode: clear all tracked command requests for one mod slot.
+pub const SYNC_OP_EXEC_CMD_CLEAR_SLOT: u32 = 803u32
+/// Synchronous host upcall opcode: clear all tracked command requests across all mod slots.
+pub const SYNC_OP_EXEC_CMD_CLEAR_ALL: u32 = 804u32
+
+/// `wire.CMD_EXEC` flag: an `id:u64` little-endian request ID precedes the UTF-8 command text.
+pub const CMD_EXEC_FLAG_TRACKED: u16 = 1u16
+
+priv const CMD_RESULT_GEN_MAX: u64 = 0x0000_FFFF_FFFF_FFFFu64
+priv const CMD_RESULT_STACK_TEXT_MAX: u64 = 248u64
+
+/// Per-slot ownership and deferred host-clear state for `Admin.exec_cmd_req` and `exec_cmd_take`.
+pub struct CmdResultBridgeState {
+    /// 1024-bit mask of mod slots that queued at least one tracked command since their last clear.
+    pub slots_seen: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting a host-side `SYNC_OP_EXEC_CMD_CLEAR_SLOT`.
+    pub pending_clears: [u64; 16]
+    /// Active `(gen << 16) | (slot + 1)` owner token per mod slot (`0` until first request after clear).
+    pub slot_owners: Vec<u64>
+    /// Next 48-bit non-zero monotonic slot-incarnation generation.
+    pub next_gen: u64
+    /// Whether a host-side `SYNC_OP_EXEC_CMD_CLEAR_ALL` is awaiting flush.
+    pub pending_clear_all: bool
+}
+
+/// Creates an empty `CmdResultBridgeState` sized for `MAX_MOD_SLOTS`.
+pub fn cmd_result_bridge_state_new() -> CmdResultBridgeState {
+    CmdResultBridgeState {
+        slots_seen: [0u64; 16],
+        pending_clears: [0u64; 16],
+        slot_owners: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
+        next_gen: 1u64,
+        pending_clear_all: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcr_ensure_owner(mut b: HostBridge, slot: u32) -> u64 {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= b.cmd_results.slot_owners.len() {
+        return 0u64
+    }
+    let cur: u64 = b.cmd_results.slot_owners[idx]
+    if cur != 0u64 {
+        return cur
+    }
+    let g: u64 = if b.cmd_results.next_gen == 0u64 || b.cmd_results.next_gen > CMD_RESULT_GEN_MAX {
+        1u64
+    } else {
+        b.cmd_results.next_gen
+    }
+    b.cmd_results.next_gen = if g == CMD_RESULT_GEN_MAX { 1u64 } else { g + 1u64 }
+    let owner: u64 = (g << 16u64) | (idx + 1u64)
+    b.cmd_results.slot_owners[idx] = owner
+    owner
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcr_mark_slot_seen(mut b: HostBridge, slot: u32) {
+    if slot < MAX_MOD_SLOTS {
+        let word: u64 = (slot >> 6u32).to_u64()
+        let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+        b.cmd_results.slots_seen[word] = b.cmd_results.slots_seen[word] | bit
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtcr_slot_has_pending_clear(b: HostBridge, slot: u32) -> bool {
+    if b.cmd_results.pending_clear_all {
+        return true
+    }
+    if slot < MAX_MOD_SLOTS {
+        let word: u64 = (slot >> 6u32).to_u64()
+        let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+        return (b.cmd_results.pending_clears[word] & bit) != 0u64
+    }
+    true
+}
+
+/// Invalidates `slot`'s tracked-command owner token immediately and stages a host-side
+/// `SYNC_OP_EXEC_CMD_CLEAR_SLOT` when the slot had live requests (unload, reload, disable, quarantine).
+@budget(max_heap_allocs: 0)
+pub fn rt_cmd_result_clear_slot(mut b: HostBridge, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= b.cmd_results.slot_owners.len() {
+        return
+    }
+    let old_owner: u64 = b.cmd_results.slot_owners[idx]
+    b.cmd_results.slot_owners[idx] = 0u64
+    if old_owner != 0u64 {
+        marrow.sim_cmd_results_clear_owner_locked(mut b.sim, old_owner)
+    }
+    let word: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if (b.cmd_results.slots_seen[word] & bit) == 0u64 {
+        return
+    }
+    b.cmd_results.slots_seen[word] = b.cmd_results.slots_seen[word] & (~bit)
+    if rt_bridge_uses_live_world(b) && !b.cmd_results.pending_clear_all {
+        b.cmd_results.pending_clears[word] = b.cmd_results.pending_clears[word] | bit
+    }
+}
+
+/// Clears tracked-command ownership for `[base_slot, base_slot + count)`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cmd_result_clear_range(mut b: HostBridge, base_slot: u32, count: u32) {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let i: u32 = 0u32
+    while i < lim {
+        rt_cmd_result_clear_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+}
+
+/// Invalidates all tracked-command owner tokens and optionally stages `SYNC_OP_EXEC_CMD_CLEAR_ALL`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cmd_result_clear_all(mut b: HostBridge, emit_host_clear: bool) {
+    let had_any: bool = rt_slot_mask_any(b.cmd_results.slots_seen)
+        || rt_slot_mask_any(b.cmd_results.pending_clears)
+        || b.cmd_results.pending_clear_all
+    b.cmd_results.slots_seen = [0u64; 16]
+    b.cmd_results.pending_clears = [0u64; 16]
+    rt_fill_u64_vec(mut b.cmd_results.slot_owners, 0u64)
+    b.sim.cmd_results.requests.clear()
+    if !rt_bridge_uses_live_world(b) {
+        b.cmd_results.pending_clear_all = false
+        return
+    }
+    b.cmd_results.pending_clear_all = emit_host_clear && had_any
+}
+
+/// Flushes staged tracked-command clears through `b.host_sync_call_fn`.
+/// Returns the number of sync calls acknowledged by the host.
+@budget(max_heap_allocs: 0)
+pub fn rt_flush_pending_cmd_result_clears(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.cmd_results.pending_clear_all && !rt_slot_mask_any(b.cmd_results.pending_clears) {
+        return 0u64
+    }
+    if b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u64
+    }
+    let dummy_in: [u8; 1] = [0u8; 1]
+    let dummy_out: [u8; 1] = [0u8; 1]
+    if b.cmd_results.pending_clear_all {
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
+            SYNC_OP_EXEC_CMD_CLEAR_ALL,
+            dummy_in[0u64..0u64],
+            mut dummy_out[0u64..0u64],
+        )
+        if rc < 0i32 {
+            return 0u64
+        }
+        b.cmd_results.pending_clear_all = false
+        b.cmd_results.pending_clears = [0u64; 16]
+        return 1u64
+    }
+    let sent: u64 = 0u64
+    let req: [u8; 4] = [0u8; 4]
+    let w: u64 = 0u64
+    while w < MOD_SLOT_MASK_WORDS {
+        let mask: u64 = b.cmd_results.pending_clears[w]
+        if mask != 0u64 {
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let bit: u64 = 1u64 << k
+                if (mask & bit) != 0u64 {
+                    let slot: u32 = (w * 64u64 + k).to_u32()
+                    wire.put_u32_le(mut req, 0u64, slot)
+                    let rc: i32 = rt_host_sync_call_mut(
+                        b,
+                        SYNC_OP_EXEC_CMD_CLEAR_SLOT,
+                        req,
+                        mut dummy_out[0u64..0u64],
+                    )
+                    if rc >= 0i32 {
+                        b.cmd_results.pending_clears[w] = b.cmd_results.pending_clears[w] & (~bit)
+                        sent += 1u64
+                    }
+                }
+                k += 1u64
+            }
+        }
+        w += 1u64
+    }
+    sent
+}
+
+priv fn rtcr_push_tracked_cmd(b: HostBridge, id: u64, raw: [u8]) -> bool needs { sys.SysC } {
+    let n: u64 = raw.len()
+    if n <= CMD_RESULT_STACK_TEXT_MAX {
+        let buf: [u8; 256] = [0u8; 256]
+        wire.put_u64_le(mut buf, 0u64, id)
+        let _c: u64 = rt_copy_bytes_into(raw, mut buf[8u64..(8u64 + n)])
+        return rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_EXEC, CMD_EXEC_FLAG_TRACKED, buf[0u64..(8u64 + n)])
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + n)
+    w.push_u64_le(id)
+    w.push_bytes(raw)
+    let payload: Vec<u8> = w.into_vec()
+    rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_EXEC, CMD_EXEC_FLAG_TRACKED, payload.view_of())
+}
+
+/// Runtime implementation of `Admin.exec_cmd_req` for `mod_slot`.
+pub fn rtw_exec_cmd_req_for(mut b: HostBridge, mod_slot: u32, text: str) -> u64 needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return 0u64
+    }
+    if !marrow.cmd_req_text_is_valid(text) || !is_safe_exec_cmd(text) {
+        return 0u64
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return 0u64
+    }
+    if !rt_bridge_uses_live_world(b) {
+        let owner: u64 = rtcr_ensure_owner(mut b, mod_slot)
+        let sid: u64 = marrow.sim_exec_cmd_req_locked(mut b.sim, owner, text)
+        if sid != 0u64 {
+            rtcr_mark_slot_seen(mut b, mod_slot)
+        }
+        return sid
+    }
+    if !b.is_server_hook || b.mod_cfg.remote_session || !rt_host_sync_mut_allowed(b) {
+        return 0u64
+    }
+    if !rt_bridge_has_server_cmd_ring(b) {
+        return 0u64
+    }
+    let _fl: u64 = rt_flush_pending_cmd_result_clears(mut b)
+    if rtcr_slot_has_pending_clear(b, mod_slot) {
+        return 0u64
+    }
+    let raw: [u8] = text
+    if !rt_bridge_cmd_has_space(b, wire.CMD_EXEC, 8u64 + raw.len()) {
+        return 0u64
+    }
+    let owner: u64 = rtcr_ensure_owner(mut b, mod_slot)
+    if owner == 0u64 {
+        return 0u64
+    }
+    let req: [u8; 16] = [0u8; 16]
+    let resp: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, owner)
+    if rt_host_sync_call_mut(b, SYNC_OP_EXEC_CMD_RESERVE, req[0u64..8u64], mut resp) != 8i32 {
+        return 0u64
+    }
+    let id: u64 = wire.get_u64_le(resp, 0u64)
+    if id == 0u64 {
+        return 0u64
+    }
+    if !rtcr_push_tracked_cmd(b, id, raw) {
+        wire.put_u64_le(mut req, 8u64, id)
+        let _rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_EXEC_CMD_RELEASE, req, mut resp[0u64..0u64])
+        return 0u64
+    }
+    rtcr_mark_slot_seen(mut b, mod_slot)
+    id
+}
+
+/// Runtime implementation of `Admin.exec_cmd_take` for `mod_slot`.
+@budget(max_heap_allocs: 0)
+pub fn rtw_exec_cmd_take_for(mut b: HostBridge, mod_slot: u32, id: u64) -> marrow.CmdResult needs { sys.SysC } {
+    let missing: marrow.CmdResult = marrow.cmd_result_status(marrow.CMD_RESULT_MISSING)
+    let idx: u64 = mod_slot.to_u64()
+    if mod_slot >= MAX_MOD_SLOTS || idx >= b.cmd_results.slot_owners.len() || id == 0u64 {
+        return missing
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return missing
+    }
+    if !rt_bridge_uses_live_world(b) {
+        let owner: u64 = b.cmd_results.slot_owners[idx]
+        if owner == 0u64 {
+            return missing
+        }
+        return marrow.sim_exec_cmd_take_locked(mut b.sim, owner, id)
+    }
+    if !b.is_server_hook || b.mod_cfg.remote_session || !rt_host_sync_mut_allowed(b) {
+        return missing
+    }
+    let _fl: u64 = rt_flush_pending_cmd_result_clears(mut b)
+    if rtcr_slot_has_pending_clear(b, mod_slot) {
+        return missing
+    }
+    let owner: u64 = b.cmd_results.slot_owners[idx]
+    if owner == 0u64 {
+        return missing
+    }
+    let req: [u8; 16] = [0u8; 16]
+    let resp: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, owner)
+    wire.put_u64_le(mut req, 8u64, id)
+    if rt_host_sync_call_mut(b, SYNC_OP_EXEC_CMD_TAKE, req, mut resp) != marrow.CMD_RESULT_WIRE_BYTES.to_i32() {
+        return missing
+    }
+    marrow.decode_cmd_result(resp) ?? missing
+}
+
+/// Vtable dispatcher for `OP_ADMIN_EXEC_CMD_REQ` and `OP_ADMIN_EXEC_CMD_TAKE`.
+priv fn svc_dispatch_admin_cmd_result(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if mod_slot >= MAX_MOD_SLOTS {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let is_req: bool = op == marrow.OP_ADMIN_EXEC_CMD_REQ
+    if !is_req && op != marrow.OP_ADMIN_EXEC_CMD_TAKE {
+        return abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    let need: u32 = if is_req { 8u32 } else { marrow.CMD_RESULT_WIRE_BYTES.to_u32() }
+    // Validate output buffer before executing or consuming a result so nothing is lost.
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if is_req {
+        let .Some(raw) = svc_decode_raw_bytes_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if raw.len() > marrow.CMD_REQ_TEXT_MAX_BYTES {
+            let b_chk: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_csl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_chk)
+            let denied: bool = rt_bridge_uses_live_world(b_csl[0u64]) && !b_csl[0u64].is_server_hook
+            rt_box_put<HostBridge>(bh, move b_chk)
+            if denied {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            return svc_reply_u64(out_ptr, out_cap, 0u64)
+        }
+        if !std.bytes.is_valid_utf8(raw) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let text: str = bytes_to_str(raw)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let id: u64 = rtw_exec_cmd_req_for(mut b_sl[0u64], mod_slot, text)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u64(out_ptr, out_cap, id)
+    }
+    if in_bytes.len() != 8u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let r: marrow.CmdResult = rtw_exec_cmd_take_for(mut b_sl[0u64], mod_slot, id)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let resp: [u8; 12] = [0u8; 12]
+    let _enc: bool = marrow.encode_cmd_result(mut resp, r)
+    svc_reply_bytes(out_ptr, out_cap, resp)
+}

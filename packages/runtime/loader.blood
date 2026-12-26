@@ -959,6 +959,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_gpu_stream_clear_slot(mut b, slot)
     rt_acts_cancel_slot(mut b, slot)
     rt_container_unload_slot(mut b, slot)
+    rt_cmd_result_clear_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
     rt_world_query_close_slot(mut b, slot)
     rt_sb_close_slot(mut b, slot)
@@ -1035,6 +1036,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_gpu_stream_clear_slot(mut b_sl5[0u64], slot)
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
     rt_container_unload_slot(mut b_sl5[0u64], slot)
+    rt_cmd_result_clear_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
     rt_world_query_close_slot(mut b_sl5[0u64], slot)
     rt_rwe_clear_slot(mut b_sl5[0u64], slot)
@@ -1069,6 +1071,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         rt_gpu_stream_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         rt_container_unload_slot(mut b_sl6[0u64], base_slot + i)
+        rt_cmd_result_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_rwe_clear_slot(mut b_sl6[0u64], base_slot + i)
@@ -1114,6 +1117,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_hud_phase_clear_all_controls(mut b_sl7[0u64])
     rt_container_unload_all(mut b_sl7[0u64], true)
+    rt_cmd_result_clear_all(mut b_sl7[0u64], true)
     rt_bulk_net_close_all(mut b_sl7[0u64], true)
     rt_world_query_close_all(mut b_sl7[0u64], true)
     rt_rwe_clear_all(mut b_sl7[0u64], true)
@@ -9361,7 +9365,11 @@ priv fn svc_dispatch_decoded(
             svc_dispatch_net(bh, op, in_bytes, out_ptr, out_cap)
         }
     } else if svc_id == abi_vtable.SVC_ADMIN {
-        svc_dispatch_admin(bh, op, in_bytes)
+        if op == marrow.OP_ADMIN_EXEC_CMD_REQ || op == marrow.OP_ADMIN_EXEC_CMD_TAKE {
+            svc_dispatch_admin_cmd_result(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+        } else {
+            svc_dispatch_admin(bh, op, in_bytes)
+        }
     } else if svc_id == abi_vtable.SVC_UI {
         if op == marrow.OP_UI_GUI_SCREEN_OPEN
             || op == marrow.OP_UI_GUI_SCREEN_ID

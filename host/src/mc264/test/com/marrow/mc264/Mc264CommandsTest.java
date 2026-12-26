@@ -85,6 +85,7 @@ public final class Mc264CommandsTest {
         testClientLocalXraySyncsRemoteSubscription();
         testPackLoadRequestResultAndEffectParticleGuard();
         testCommandTreeCodecAndBrigadier();
+        testTrackedCommandResultsWiring();
         if (hasRuntimeDeps()) {
             testSuggestionBoxRegistration();
             System.out.println("Mc264CommandsTest: ALL PASSED (" + checks + " checks, incl. SuggestionBox)");
@@ -993,6 +994,70 @@ public final class Mc264CommandsTest {
         check(com.marrow.hostcore.CommandTreeCodec.isReservedRoot("marrow"), "mcmd: marrow reserved");
         check(!com.marrow.hostcore.CommandTreeCodec.isValidToken("bad name"), "mcmd: space rejected");
         check(!com.marrow.hostcore.CommandTreeCodec.isValidToken("/slash"), "mcmd: slash rejected");
+    }
+
+    private static void testTrackedCommandResultsWiring() throws Exception {
+        ClassLoader cl = Mc264CommandsTest.class.getClassLoader();
+        ClassModel cm = ClassFile.of().parse(readClassBytes(cl, "com/marrow/mc264/Mc264Adapter.class"));
+        boolean sawSyncPred = false;
+        boolean sawHandleSync = false;
+        boolean sawValidBytes = false;
+        boolean sawStart = false;
+        boolean sawReport = false;
+        boolean sawReject = false;
+        boolean sawSeal = false;
+        boolean sawResetOpen = false;
+        boolean sawOpen = false;
+        boolean sawCloseClearStop = false;
+        boolean sawCloseClearBeforeStop = false;
+        boolean sawCloseClearUninstall = false;
+        boolean sawPerformCmd = false;
+        boolean sawUnpack = false;
+        boolean sawRunTracked = false;
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            String mname = mm.methodName().stringValue();
+            if (mname.equals("runTrackedCommand")) {
+                sawRunTracked = true;
+            }
+            for (CodeElement ce : mm.code().get()) {
+                if (!(ce instanceof InvokeInstruction inv)) {
+                    continue;
+                }
+                String owner = inv.owner().asInternalName();
+                String name = inv.name().stringValue();
+                if (owner.equals("com/marrow/hostcore/CommandResults")) {
+                    if (name.equals("isCommandSyncOp")) sawSyncPred = true;
+                    if (name.equals("handleSyncCall")) sawHandleSync = true;
+                    if (name.equals("isValidTrackedCommandBytes") && mname.equals("onServerCommand")) sawValidBytes = true;
+                    if (name.equals("start") && mname.equals("onServerCommand")) sawStart = true;
+                    if (name.equals("report")) sawReport = true;
+                    if (name.equals("reject")) sawReject = true;
+                    if (name.equals("sealFinished") && mname.equals("onServerTick")) sawSeal = true;
+                    if (name.equals("resetAndOpen") && mname.equals("onBeforeServerLoadLevel")) sawResetOpen = true;
+                    if (name.equals("open") && mname.equals("onServerLoadLevel")) sawOpen = true;
+                    if (name.equals("closeAndClear") && mname.equals("onServerStop")) sawCloseClearStop = true;
+                    if (name.equals("closeAndClear") && mname.equals("onBeforeServerStop")) sawCloseClearBeforeStop = true;
+                    if (name.equals("closeAndClear") && mname.equals("uninstall")) sawCloseClearUninstall = true;
+                } else if (mname.equals("runTrackedCommand")) {
+                    if (owner.equals("net/minecraft/commands/Commands") && name.equals("performCommand")) {
+                        sawPerformCmd = true;
+                    } else if (owner.equals("net/minecraft/commands/ParseBox$Result") && name.equals("unpack")) {
+                        sawUnpack = true;
+                    }
+                }
+            }
+        }
+        check(sawSyncPred && sawHandleSync, "i1020: Mc264Adapter routes CommandResults sync ops");
+        check(sawValidBytes && sawStart && sawReport && sawReject, "i1020: onServerCommand validates/tracks CMD_EXEC");
+        check(sawSeal, "i1020: onServerTick calls CommandResults.sealFinished");
+        check(sawResetOpen && sawOpen, "i1020: world load resets and opens CommandResults");
+        check(sawCloseClearBeforeStop && sawCloseClearStop && sawCloseClearUninstall,
+            "i1020: server stop and uninstall call CommandResults.closeAndClear");
+        check(sawRunTracked && sawPerformCmd && sawUnpack,
+            "i1020: runTrackedCommand uses Commands.performCommand and ParseBox$Result.unpack");
     }
 
     private static void putMcmdStr(ByteBuffer bb, String s) {

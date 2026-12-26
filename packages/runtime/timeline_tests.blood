@@ -2133,7 +2133,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CHUNK_STRUCTURE_REFS,
             SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 121] = [
+        let mut_ops: [u32; 126] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2255,6 +2255,11 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_SET_POTION_COLOR_OVERRIDE,
             SYNC_OP_NARRATE,
             SYNC_OP_LECTERN_SET,
+            SYNC_OP_EXEC_CMD_RESERVE,
+            SYNC_OP_EXEC_CMD_RELEASE,
+            SYNC_OP_EXEC_CMD_TAKE,
+            SYNC_OP_EXEC_CMD_CLEAR_SLOT,
+            SYNC_OP_EXEC_CMD_CLEAR_ALL,
         ]
 
         // Classification is disjoint and unknown opcodes fail closed.

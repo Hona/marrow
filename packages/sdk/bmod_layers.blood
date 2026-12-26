@@ -2892,6 +2892,25 @@ pub layer BmodAdminLayer(ctx: VtableCallCtx): Admin needs { VtableInvoker } {
         let req: Vec<u8> = bmod_encode_str_only(text)
         bmod_call_void(ctx, abi_vtable.SVC_ADMIN, OP_ADMIN_EXEC_CMD, req.view_of())
     }
+    fn exec_cmd_req(text: str) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_ADMIN) || !cmd_req_text_is_valid(text) {
+            return 0u64
+        }
+        let req: Vec<u8> = bmod_encode_str_only(text)
+        bmod_call_u64(ctx, abi_vtable.SVC_ADMIN, OP_ADMIN_EXEC_CMD_REQ, req.view_of())
+    }
+    fn exec_cmd_take(id: u64) -> CmdResult {
+        if !bmod_can_call(ctx, abi_vtable.SVC_ADMIN) || id == 0u64 {
+            return cmd_result_status(CMD_RESULT_MISSING)
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id)
+        let out: [u8; 12] = [0u8; 12]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_ADMIN, OP_ADMIN_EXEC_CMD_TAKE, req, mut out) else {
+            return cmd_result_status(CMD_RESULT_MISSING)
+        }
+        decode_cmd_result(out[0u64..n]) ?? cmd_result_status(CMD_RESULT_MISSING)
+    }
     fn set_weather(dim: i32, rain: f32, thunder: f32) {
         if !bmod_can_call(ctx, abi_vtable.SVC_ADMIN) {
             return

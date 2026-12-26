@@ -1,0 +1,349 @@
+namespace runtime
+
+priv fn crb_take(bh: u64, slot: u32, id: u64, in_addr: u64, out_addr: u64) -> marrow.CmdResult needs { sys.SysC } {
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, id)
+    sys.SysC.msys_mem_write(in_addr, req)
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_ADMIN,
+        abi_vtable.SVC_BIT_ADMIN,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_ADMIN_EXEC_CMD_TAKE,
+        in_addr,
+        8u32,
+        out_addr,
+        12u32,
+        0u64,
+        bh,
+    )
+    assert rc == 12i32
+    let out: [u8; 12] = [0u8; 12]
+    sys.SysC.msys_mem_copy(out_addr, mut out)
+    marrow.decode_cmd_result(out) ?? marrow.cmd_result_status(255u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crb_clear_slot_zero_alloc(mut b: HostBridge, slot: u32) {
+    rt_cmd_result_clear_slot(mut b, slot)
+}
+
+test "exec_cmd_req and exec_cmd_take gate caps, quarantine, side, sim_cmd_mode, and slot generations" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        assert in_addr != 0u64 && out_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(in_addr)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = true
+        while b.mod_ids.len() < 16u64 {
+            b.mod_ids.push("")
+        }
+        // Identical mod_id on two distinct slots must still be strictly isolated.
+        b.mod_ids[3u64] = "same_id"
+        b.mod_ids[4u64] = "same_id"
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b)
+        defer {
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+        let adm: u32 = abi_vtable.SVC_ADMIN
+        let cap: u64 = abi_vtable.SVC_BIT_ADMIN
+        let on: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let quar: u32 = BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED
+        let text: [u8] = "/function demo:count"
+        let req: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut req, 0u64, text.len().to_u32())
+        let _n: u64 = rt_copy_bytes_into(text, mut req[4u64..(4u64 + text.len())])
+        let n: u32 = 4u32 + text.len().to_u32()
+        sys.SysC.msys_mem_write(in_addr, req)
+
+        // Denied, quarantined, inactive, or short/null output buffer calls never queue the command.
+        assert svc_dispatch_with_handles(adm, 0u64, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, abi_vtable.SVC_ALL_MASK & (~cap), on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, cap, quar, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, cap, 0u32, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 7u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, 0u64, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, MAX_MOD_SLOTS, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Invalid UTF-8 is rejected with SVC_ERR_BAD_ARG.
+        let bad_utf8: [u8; 6] = [2u8, 0u8, 0u8, 0u8, '/', 0xFFu8]
+        sys.SysC.msys_mem_write(in_addr, bad_utf8)
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, 6u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == 8i32
+        let idb: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(out_addr, mut idb)
+        let id: u64 = wire.get_u64_le(idb, 0u64)
+        assert id != 0u64
+
+        // Pending for slot 3, missing for slot 4 even with identical mod_id.
+        assert crb_take(bh, 3u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_PENDING
+        assert crb_take(bh, 4u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_MISSING
+
+        // Take without SVC_BIT_ADMIN or while quarantined is denied, and short output does not consume the result.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].sim.commands.len() == 1u64
+            sl[0u64].sim.cmd_results.requests[0u64].result = marrow.CmdResult { status: marrow.CMD_RESULT_OK, value: 7i32, successes: 1u32 }
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        sys.SysC.msys_mem_write(in_addr, idb)
+        assert svc_dispatch_with_handles(adm, 0u64, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 8u32, out_addr, 12u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, cap, quar, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 8u32, out_addr, 12u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 8u32, out_addr, 11u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 7u32, out_addr, 12u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert crb_take(bh, 4u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_MISSING
+        assert crb_take(bh, 3u32, id, in_addr, out_addr) == marrow.CmdResult { status: marrow.CMD_RESULT_OK, value: 7i32, successes: 1u32 }
+        assert crb_take(bh, 3u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_MISSING
+
+        // Slot clear rotates the generation token and clears only that slot (zero heap allocs).
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            let a: u64 = rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed")
+            let owner_before: u64 = sl[0u64].cmd_results.slot_owners[3u64]
+            let c: u64 = rtw_exec_cmd_req_for(mut sl[0u64], 4u32, "/seed")
+            assert a > id && c > a && owner_before != 0u64
+            assert sl[0u64].cmd_results.slot_owners[4u64] != owner_before
+            crb_clear_slot_zero_alloc(mut sl[0u64], 3u32)
+            assert sl[0u64].cmd_results.slot_owners[3u64] == 0u64
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 3u32, a).status == marrow.CMD_RESULT_MISSING
+            let a2: u64 = rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed")
+            assert a2 > c && sl[0u64].cmd_results.slot_owners[3u64] != owner_before
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 4u32, c).status == marrow.CMD_RESULT_PENDING
+
+            // Forecast and coalesce modes suppress both req and take even in sim mode.
+            sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed") == 0u64
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 4u32, c).status == marrow.CMD_RESULT_MISSING
+            sl[0u64].sim_cmd_mode = SIM_CMD_COALESCE
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed") == 0u64
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 4u32, c).status == marrow.CMD_RESULT_MISSING
+            sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+
+            // reset_bridge_slot_in (used on unload/quarantine) clears slot 4.
+            reset_bridge_slot_in(mut sl[0u64], 4u32)
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 4u32, c).status == marrow.CMD_RESULT_MISSING
+            rt_cmd_result_clear_all(mut sl[0u64], true)
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 3u32, a2).status == marrow.CMD_RESULT_MISSING
+
+            // Out-of-range slot and invalid command text fail closed.
+            assert rtw_exec_cmd_req_for(mut sl[0u64], MAX_MOD_SLOTS, "/seed") == 0u64
+            assert rtw_exec_cmd_take_for(mut sl[0u64], MAX_MOD_SLOTS, 1u64).status == marrow.CMD_RESULT_MISSING
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "say hi") == 0u64
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/say a\nb") == 0u64
+
+            // Live bridge: client hook is denied, unbound host/ring refuses, and live clear stages pending bits.
+            sl[0u64].is_headless_sim = false
+            sl[0u64].world_borrowed = true
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, idb)
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 8u32, out_addr, 12u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed") == 0u64
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 3u32, 1u64).status == marrow.CMD_RESULT_MISSING
+
+            // Even with a non-zero sync callback, missing server cmd ring or remote session refuses before upcall.
+            sl[0u64].host_sync_call_fn = 0x1000u64
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed") == 0u64
+            sl[0u64].mod_cfg.remote_session = true
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 3u32, 1u64).status == marrow.CMD_RESULT_MISSING
+            sl[0u64].mod_cfg.remote_session = false
+            sl[0u64].host_sync_call_fn = 0u64
+
+            // Staging live slot clear sets pending_clears bit and does not touch container_bridge.
+            let _ow: u64 = rtcr_ensure_owner(mut sl[0u64], 5u32)
+            rtcr_mark_slot_seen(mut sl[0u64], 5u32)
+            crb_clear_slot_zero_alloc(mut sl[0u64], 5u32)
+            assert (sl[0u64].cmd_results.pending_clears[0u64] & (1u64 << 5u64)) != 0u64
+            assert sl[0u64].pending_container_unloads[0u64] == 0u64
+            assert rt_flush_pending_cmd_result_clears(mut sl[0u64]) == 0u64
+            assert rtcr_slot_has_pending_clear(sl[0u64], 5u32)
+            rt_cmd_result_clear_all(mut sl[0u64], true)
+            assert sl[0u64].cmd_results.pending_clear_all
+            rt_cmd_result_clear_all(mut sl[0u64], false)
+            assert !sl[0u64].cmd_results.pending_clear_all
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}
+
+priv shareable extern service CrbSyncSpySym {
+    @c_symbol("mrt_crb_sync_spy")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+@c_fn("mrt_crb_sync_spy")
+priv fn mrt_crb_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC, RtC } {
+        let base: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        if base == 0u64 || op < 0i32 {
+            return -1i32
+        }
+        let op_u: u32 = op.to_u32()
+        let st: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(base, mut st)
+        let prev_calls: u64 = wire.get_u64_le(st, 0u64)
+        wire.put_u64_le(mut st, 0u64, prev_calls + 1u64)
+        wire.put_u32_le(mut st, 8u64, op_u)
+        let fail_clear: bool = wire.get_u32_le(st, 12u64) != 0u32
+        if op_u == SYNC_OP_EXEC_CMD_RESERVE {
+            if in_len != 8i32 || out_cap < 8i32 {
+                return -1i32
+            }
+            let ib: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_copy(in_addr, mut ib)
+            let ow: u64 = wire.get_u64_le(ib, 0u64)
+            let id: u64 = wire.get_u64_le(st, 16u64)
+            wire.put_u64_le(mut st, 16u64, id + 1u64)
+            wire.put_u64_le(mut st, 24u64, ow)
+            wire.put_u64_le(mut st, 32u64, id)
+            let prev_res: u32 = wire.get_u32_le(st, 44u64)
+            wire.put_u32_le(mut st, 44u64, prev_res + 1u32)
+            sys.SysC.msys_mem_write(base, st)
+            let ob: [u8; 8] = [0u8; 8]
+            wire.put_u64_le(mut ob, 0u64, id)
+            sys.SysC.msys_mem_write(out_addr, ob)
+            return 8i32
+        }
+        if op_u == SYNC_OP_EXEC_CMD_TAKE {
+            if in_len != 16i32 || out_cap < 12i32 {
+                return -1i32
+            }
+            let ib: [u8; 16] = [0u8; 16]
+            sys.SysC.msys_mem_copy(in_addr, mut ib)
+            let ow: u64 = wire.get_u64_le(ib, 0u64)
+            let id: u64 = wire.get_u64_le(ib, 8u64)
+            wire.put_u64_le(mut st, 24u64, ow)
+            wire.put_u64_le(mut st, 32u64, id)
+            sys.SysC.msys_mem_write(base, st)
+            let ob: [u8; 12] = [0u8; 12]
+            let _ = marrow.encode_cmd_result(mut ob, marrow.CmdResult { status: marrow.CMD_RESULT_OK, value: 42i32, successes: 2u32 })
+            sys.SysC.msys_mem_write(out_addr, ob)
+            return 12i32
+        }
+        if op_u == SYNC_OP_EXEC_CMD_CLEAR_SLOT {
+            if in_len != 4i32 {
+                return -1i32
+            }
+            let ib: [u8; 4] = [0u8; 4]
+            sys.SysC.msys_mem_copy(in_addr, mut ib)
+            wire.put_u32_le(mut st, 40u64, wire.get_u32_le(ib, 0u64))
+            sys.SysC.msys_mem_write(base, st)
+            return if fail_clear { -1i32 } else { 0i32 }
+        }
+        if op_u == SYNC_OP_EXEC_CMD_CLEAR_ALL {
+            sys.SysC.msys_mem_write(base, st)
+            return if fail_clear { -1i32 } else { 0i32 }
+        }
+        sys.SysC.msys_mem_write(base, st)
+        0i32
+    }
+}
+
+test "exec_cmd_req live ring framing, full-ring refusal, and failed-clear isolation" {
+    provide { sys.SysC, RtC, CrbSyncSpySym } {
+        let spy_mem: u64 = RtC.mrt_alloc_zero(48u64)
+        defer RtC.mrt_free(spy_mem)
+        let saved: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved)
+        let init_st: [u8; 48] = [0u8; 48]
+        wire.put_u64_le(mut init_st, 16u64, 100u64)
+        sys.SysC.msys_mem_write(spy_mem, init_st)
+
+        let cap: u64 = 512u64
+        let ring: u64 = sys.SysC.msys_mem_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        assert ring != 0u64
+        defer sys.SysC.msys_mem_free(ring)
+        assert dual_ring_init(ring, cap)
+
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.world_borrowed = true
+        b.is_server_hook = true
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = ring
+        b.host_sync_call_fn = std.ffi.CFn.raw(CrbSyncSpySym.entry())
+        assert b.host_sync_call_fn != 0u64
+
+        // Short command (stack-buffered <= 248 B) emits CMD_EXEC with CMD_EXEC_FLAG_TRACKED and LE id prefix.
+        let id1: u64 = rtw_exec_cmd_req_for(mut b, 2u32, "/seed")
+        assert id1 == 100u64
+        let ow1: u64 = b.cmd_results.slot_owners[2u64]
+        assert (ow1 & 0xFFFFu64) == 3u64 && (ow1 >> 16u64) != 0u64
+        let pop_buf: [u8; 512] = [0u8; 512]
+        let .Some((op1, fl1, len1)) = dual_ring_cmd_pop(ring, mut pop_buf) else { assert false; return }
+        assert op1 == wire.CMD_EXEC && fl1 == CMD_EXEC_FLAG_TRACKED && len1 == 13u32
+        assert wire.get_u64_le(pop_buf, 0u64) == 100u64
+        assert bytes_to_str(pop_buf[8u64..13u64]) == "/seed"
+
+        // Long command (> 248 B heap path) fits in 512 B ring and preserves exact prefix + text.
+        let long_v: Vec<u8> = Vec.filled<u8>(300u64, 'z')
+        let long_m: [u8] = long_v.view_of_mut()
+        long_m[0u64] = '/'
+        let long_s: str = bytes_to_str(long_v.view_of())
+        let id2: u64 = rtw_exec_cmd_req_for(mut b, 2u32, long_s)
+        assert id2 == 101u64
+        let .Some((op2, fl2, len2)) = dual_ring_cmd_pop(ring, mut pop_buf) else { assert false; return }
+        assert op2 == wire.CMD_EXEC && fl2 == CMD_EXEC_FLAG_TRACKED && len2 == 308u32
+        assert wire.get_u64_le(pop_buf, 0u64) == 101u64
+        assert pop_buf[8u64] == '/' && pop_buf[307u64] == 'z'
+
+        // Command larger than ring capacity fails closed BEFORE calling SYNC_OP_EXEC_CMD_RESERVE.
+        let huge_v: Vec<u8> = Vec.filled<u8>(600u64, 'q')
+        let huge_m: [u8] = huge_v.view_of_mut()
+        huge_m[0u64] = '/'
+        let huge_s: str = bytes_to_str(huge_v.view_of())
+        assert rtw_exec_cmd_req_for(mut b, 2u32, huge_s) == 0u64
+        let st: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 44u64) == 2u32
+
+        // Take passes the exact owner token and decodes the 12-byte result.
+        let r1: marrow.CmdResult = rtw_exec_cmd_take_for(mut b, 2u32, id1)
+        assert r1 == marrow.CmdResult { status: marrow.CMD_RESULT_OK, value: 42i32, successes: 2u32 }
+        // Slot 3 has never requested in this incarnation -> returns MISSING without a host upcall.
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        let calls_before: u64 = wire.get_u64_le(st, 0u64)
+        assert rtw_exec_cmd_take_for(mut b, 3u32, id1).status == marrow.CMD_RESULT_MISSING
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u64_le(st, 0u64) == calls_before
+
+        // Clear slot 2 while host CLEAR_SLOT fails: both take and req fail closed until flush succeeds.
+        rt_cmd_result_clear_slot(mut b, 2u32)
+        wire.put_u32_le(mut st, 12u64, 1u32)
+        sys.SysC.msys_mem_write(spy_mem, st)
+        assert rtw_exec_cmd_take_for(mut b, 2u32, id1).status == marrow.CMD_RESULT_MISSING
+        assert rtw_exec_cmd_req_for(mut b, 2u32, "/seed") == 0u64
+        assert rtcr_slot_has_pending_clear(b, 2u32)
+        sys.SysC.msys_mem_copy(spy_mem, mut st)
+        assert wire.get_u32_le(st, 44u64) == 2u32
+        assert wire.get_u32_le(st, 40u64) == 2u32
+
+        // Once CLEAR_SLOT succeeds, take still returns MISSING (new incarnation has no owner) and req gets a new gen.
+        wire.put_u32_le(mut st, 12u64, 0u32)
+        sys.SysC.msys_mem_write(spy_mem, st)
+        assert rtw_exec_cmd_take_for(mut b, 2u32, id1).status == marrow.CMD_RESULT_MISSING
+        assert !rtcr_slot_has_pending_clear(b, 2u32)
+        let id3: u64 = rtw_exec_cmd_req_for(mut b, 2u32, "/seed")
+        assert id3 == 102u64
+        let ow2: u64 = b.cmd_results.slot_owners[2u64]
+        assert ow2 != ow1 && (ow2 & 0xFFFFu64) == 3u64 && (ow2 >> 16u64) > (ow1 >> 16u64)
+    }
+}

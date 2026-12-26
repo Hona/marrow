@@ -29,7 +29,8 @@ public final class HostCallCodec {
     //   500..599 CombatEntityCodec  (500..510 cooking/default-snbt/explode/projectiles/attack-strength/start-use/anvil/use-state/potions, 511..516 entity-save-nbt/tick-be/entity-flags/entity-target/air-supply/break-speed-mult, 517 entity-set-size, 518..527 xp-reward/brewing/potion-effects/biome-mobs/fireworks/shear/roll-loot/enchant-random/destroy-progress/spin-attack; 528..599 reserved for entity/combat/projectile/brewing ops)
     //   600..699 ClientMediaCodec   (600..610 client media/capture/canvas/potion tint/narrate; 650..651 lectern get/set; rest reserved)
     //   700..799 WorldGenCodec      (700..706 staged chunk-gen, column sampling, structure refs, world spawn, staged reads/loot/spawner; 707..799 reserved)
-    //   800+     Unassigned (allocate a new 100-wide block here before adding constants)
+    //   800..899 CommandResults     (800..804 exec_cmd_req reserve/release/take/clear-slot/clear-all; 805..899 reserved)
+    //   900+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;

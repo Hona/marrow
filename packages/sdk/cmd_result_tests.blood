@@ -1,0 +1,127 @@
+namespace marrow
+
+priv fn crt_make_slash_cmd(total_len: u64) -> str {
+    let buf: Vec<u8> = Vec.filled<u8>(total_len, 'a')
+    let bm: [u8] = buf.view_of_mut()
+    if total_len > 0u64 {
+        bm[0u64] = '/'
+    }
+    match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+test "exec_cmd_req stays pending until completed and is taken once" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        let a: u64 = Admin.exec_cmd_req("/scoreboard players get Steve gold")
+        let b: u64 = Admin.exec_cmd_req("/function demo:count")
+        assert a != 0u64 && b > a
+        assert Admin.exec_cmd_take(a) == cmd_result_status(CMD_RESULT_PENDING)
+        assert sim_cmd_next_pending(s) == .Some((a, "/scoreboard players get Steve gold"))
+
+        assert !sim_cmd_complete(s, 0u64, cmd_result_status(CMD_RESULT_FAILED))
+        assert !sim_cmd_complete(s, a, cmd_result_status(CMD_RESULT_MISSING))
+        assert !sim_cmd_complete(s, a, cmd_result_status(CMD_RESULT_PENDING))
+        assert !sim_cmd_complete(s, 999u64, cmd_result_status(CMD_RESULT_FAILED))
+        assert sim_cmd_complete(s, a, CmdResult { status: CMD_RESULT_OK, value: 12i32, successes: 1u32 })
+        assert !sim_cmd_complete(s, a, cmd_result_status(CMD_RESULT_FAILED))
+        assert Admin.exec_cmd_take(a) == CmdResult { status: CMD_RESULT_OK, value: 12i32, successes: 1u32 }
+        assert Admin.exec_cmd_take(a) == cmd_result_status(CMD_RESULT_MISSING)
+        assert Admin.exec_cmd_take(0u64) == cmd_result_status(CMD_RESULT_MISSING)
+
+        // Non-OK completions normalize value and successes to 0.
+        assert sim_cmd_complete(s, b, CmdResult { status: CMD_RESULT_FAILED, value: 99i32, successes: 4u32 })
+        assert Admin.exec_cmd_take(b) == cmd_result_status(CMD_RESULT_FAILED)
+
+        // Tracked commands preserve FIFO order alongside plain exec_cmd.
+        Admin.exec_cmd("/say hi")
+        let c: u64 = Admin.exec_cmd_req("/seed")
+        let n: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.commands.len() })
+        assert n == 4u64
+
+        // Reset forgets pending requests without reusing IDs.
+        sim_cmd_results_reset(s)
+        assert Admin.exec_cmd_take(c) == cmd_result_status(CMD_RESULT_MISSING)
+        assert Admin.exec_cmd_req("/seed") > c
+    }
+}
+
+test "exec_cmd_req validates text, enforces bounds, wraps IDs safely, and isolates slots" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        assert Admin.exec_cmd_req("") == 0u64
+        assert Admin.exec_cmd_req("/") == 0u64
+        assert Admin.exec_cmd_req("chat line") == 0u64
+        assert Admin.exec_cmd_req("/say a\nb") == 0u64
+        assert Admin.exec_cmd_req("/say a\rb") == 0u64
+        assert Admin.exec_cmd_req("/say a\u{0}b") == 0u64
+        assert Admin.exec_cmd_req("/say a\u{7F}b") == 0u64
+        assert Admin.exec_cmd_req("/say \u{85}") == 0u64
+        assert Admin.exec_cmd_req("/say \u{9F}") == 0u64
+        assert cmd_req_text_is_valid(crt_make_slash_cmd(CMD_REQ_TEXT_MAX_BYTES))
+        assert !cmd_req_text_is_valid(crt_make_slash_cmd(CMD_REQ_TEXT_MAX_BYTES + 1u64))
+        assert Admin.exec_cmd_req(crt_make_slash_cmd(CMD_REQ_TEXT_MAX_BYTES + 1u64)) == 0u64
+
+        let first: u64 = Admin.exec_cmd_req("/seed")
+        let i: u32 = 1u32
+        while i < CMD_RESULT_MAX_PER_MOD {
+            assert Admin.exec_cmd_req("/seed") != 0u64
+            i += 1u32
+        }
+        assert Admin.exec_cmd_req("/seed") == 0u64
+        assert sim_cmd_complete(s, first, cmd_result_status(CMD_RESULT_NONE))
+        assert Admin.exec_cmd_req("/seed") == 0u64
+
+        // Another slot has its own quota and cannot take or poll the first slot's request.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+            st.active_mod_slot = st.active_mod_slot + 1u16
+        })
+        assert Admin.exec_cmd_take(first) == cmd_result_status(CMD_RESULT_MISSING)
+        let other: u64 = Admin.exec_cmd_req("/seed")
+        assert other != 0u64
+
+        // Wrap-around past u64::MAX skips 0 and any live ID (1 is still live as `first`).
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+            st.cmd_results.next_id = 0xFFFF_FFFF_FFFF_FFFFu64
+        })
+        let max_id: u64 = Admin.exec_cmd_req("/seed")
+        assert max_id == 0xFFFF_FFFF_FFFF_FFFFu64
+        let wrapped: u64 = Admin.exec_cmd_req("/seed")
+        assert wrapped != 0u64 && wrapped != first && wrapped > other
+
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+            st.active_mod_slot = st.active_mod_slot - 1u16
+        })
+        assert Admin.exec_cmd_take(other) == cmd_result_status(CMD_RESULT_MISSING)
+        assert Admin.exec_cmd_take(first) == cmd_result_status(CMD_RESULT_NONE)
+        assert Admin.exec_cmd_req("/seed") != 0u64
+    }
+}
+
+test "cmd_result codec round trips and rejects bad length, padding, and status" {
+    let buf: [u8; 12] = [0u8; 12]
+    let r: CmdResult = CmdResult { status: CMD_RESULT_OK, value: -7i32, successes: 0xFFFF_FFFFu32 }
+    assert encode_cmd_result(mut buf, r)
+    assert decode_cmd_result(buf) == .Some(r)
+    assert !encode_cmd_result(mut buf[0u64..11u64], r)
+    assert !encode_cmd_result(mut buf, cmd_result_status(CMD_RESULT_VETOED + 1u8))
+    assert decode_cmd_result(buf[0u64..11u64]).is_none()
+
+    // Non-zero padding byte in status word is rejected.
+    buf[1u64] = 1u8
+    assert decode_cmd_result(buf).is_none()
+    buf[1u64] = 0u8
+    buf[0u64] = CMD_RESULT_VETOED + 1u8
+    assert decode_cmd_result(buf).is_none()
+
+    // Non-OK status encodes and decodes with zeroed value and successes.
+    assert encode_cmd_result(mut buf, CmdResult { status: CMD_RESULT_VETOED, value: 5i32, successes: 2u32 })
+    assert decode_cmd_result(buf) == .Some(cmd_result_status(CMD_RESULT_VETOED))
+    wire.put_i32_le(mut buf, 4u64, 5i32)
+    wire.put_u32_le(mut buf, 8u64, 2u32)
+    assert decode_cmd_result(buf) == .Some(cmd_result_status(CMD_RESULT_VETOED))
+}

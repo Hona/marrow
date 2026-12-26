@@ -1,0 +1,288 @@
+namespace marrow
+
+// Asynchronous command results (`Admin.exec_cmd_req` and `Admin.exec_cmd_take`):
+// status constants, bounds, vtable wire codecs, and deterministic `SimHost` helpers.
+
+/// `CmdResult.status`: `id` is `0`, unknown, already taken, expired, owned by another mod or
+/// prior reload incarnation, or from a closed world.
+pub const CMD_RESULT_MISSING: u8 = 0u8
+/// `CmdResult.status`: the command has not finished yet. Poll again on a later server tick.
+pub const CMD_RESULT_PENDING: u8 = 1u8
+/// `CmdResult.status`: at least one run succeeded; `value` and `successes` hold the outcome.
+pub const CMD_RESULT_OK: u8 = 2u8
+/// `CmdResult.status`: Minecraft ran the command and it failed (for example `/execute if` with no match).
+pub const CMD_RESULT_FAILED: u8 = 3u8
+/// `CmdResult.status`: the command ran without reporting a result, such as a function without `return`.
+pub const CMD_RESULT_NONE: u8 = 4u8
+/// `CmdResult.status`: Minecraft could not parse the command, so nothing ran.
+pub const CMD_RESULT_INVALID: u8 = 5u8
+/// `CmdResult.status`: an `on_command` hook or built-in `/marrow` handler handled or cancelled the command before Minecraft ran it.
+pub const CMD_RESULT_VETOED: u8 = 6u8
+
+/// Maximum unfinished and untaken `Admin.exec_cmd_req` requests per mod slot (`256`).
+pub const CMD_RESULT_MAX_PER_MOD: u32 = 256u32
+
+/// Maximum unfinished and untaken `Admin.exec_cmd_req` requests across all mod slots (`4096`).
+pub const CMD_RESULT_MAX_TOTAL: u32 = 4096u32
+
+/// Server-tick TTL after which the live host evicts untaken command results (`6000`, 5 minutes at 20 TPS).
+pub const CMD_RESULT_TTL_TICKS: u32 = 6000u32
+
+/// Maximum UTF-8 byte length of a command passed to `Admin.exec_cmd_req` (`4096`, matching `Admin.exec_cmd`).
+pub const CMD_REQ_TEXT_MAX_BYTES: u64 = 4096u64
+
+/// Fixed little-endian wire size of `CmdResult` (`12` bytes).
+pub const CMD_RESULT_WIRE_BYTES: u64 = 12u64
+
+/// Result returned by `Admin.exec_cmd_take`.
+@derive(Copy, Eq)
+pub struct CmdResult {
+    /// `CMD_RESULT_*` status code.
+    pub status: u8
+    /// Result of the last successful run (what `/execute store result` stores). Always `0` unless `CMD_RESULT_OK`.
+    pub value: i32
+    /// Number of successful runs (saturated at `u32` max): `1` for most commands, one per matching branch of `/execute as @a run ...`. Always `0` unless `CMD_RESULT_OK`.
+    pub successes: u32
+}
+
+/// Returns a `CmdResult` with `status` and zeroed `value` and `successes`.
+@budget(max_heap_allocs: 0)
+pub fn cmd_result_status(status: u8) -> CmdResult {
+    CmdResult { status: status, value: 0i32, successes: 0u32 }
+}
+
+/// Encodes `r` into `out[0..12]` (little-endian). Returns `false` when `out` is short or `r.status` is unknown.
+@budget(max_heap_allocs: 0)
+pub fn encode_cmd_result(mut out: [u8], r: CmdResult) -> bool {
+    if out.len() < CMD_RESULT_WIRE_BYTES || r.status > CMD_RESULT_VETOED {
+        return false
+    }
+    let val: i32 = if r.status == CMD_RESULT_OK { r.value } else { 0i32 }
+    let cnt: u32 = if r.status == CMD_RESULT_OK { r.successes } else { 0u32 }
+    wire.put_u32_le(mut out, 0u64, r.status.to_u32())
+    wire.put_i32_le(mut out, 4u64, val)
+    wire.put_u32_le(mut out, 8u64, cnt)
+    true
+}
+
+/// Decodes a `CmdResult` from `src[0..12]` (little-endian), or `.None` when short, non-zero-padded, or out of range.
+@budget(max_heap_allocs: 0)
+pub fn decode_cmd_result(src: [u8]) -> Option<CmdResult> {
+    if src.len() < CMD_RESULT_WIRE_BYTES {
+        return .None
+    }
+    let raw_status: u32 = wire.get_u32_le(src, 0u64)
+    if raw_status > CMD_RESULT_VETOED.to_u32() {
+        return .None
+    }
+    let status: u8 = src[0u64]
+    if status != CMD_RESULT_OK {
+        return .Some(cmd_result_status(status))
+    }
+    .Some(CmdResult {
+        status: status
+        value: wire.get_i32_le(src, 4u64)
+        successes: wire.get_u32_le(src, 8u64)
+    })
+}
+
+/// Returns `true` when `text` is a valid slash command for `Admin.exec_cmd_req`:
+/// `2..=4096` UTF-8 bytes starting with `/`, with no ASCII (`0x00..=0x1F`, `0x7F`) or
+/// C1 (`U+0080..=U+009F`) control characters.
+@budget(max_heap_allocs: 0)
+pub fn cmd_req_text_is_valid(text: str) -> bool {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n < 2u64 || n > CMD_REQ_TEXT_MAX_BYTES || raw[0u64] != '/' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// One simulated `Admin.exec_cmd_req` entry stored in `SimCmdResultState`.
+pub struct SimCmdRequest {
+    /// Non-zero request ID.
+    pub id: u64
+    /// Owner token of the requesting mod slot incarnation.
+    pub owner_key: u64
+    /// Submitted command text, including the leading `/`.
+    pub text: str
+    /// Current result (`CMD_RESULT_PENDING` until completed by a test).
+    pub result: CmdResult
+}
+
+/// Deterministic in-memory `Admin.exec_cmd_req` state stored on `SimState`.
+pub struct SimCmdResultState {
+    /// Next candidate request ID (skips `0` and any live ID on 64-bit wrap).
+    pub next_id: u64
+    /// Unfinished and untaken requests across all simulated mod slots, oldest first.
+    pub requests: Vec<SimCmdRequest>
+}
+
+/// Creates an empty `SimCmdResultState`.
+pub fn sim_cmd_result_state_new() -> SimCmdResultState {
+    SimCmdResultState {
+        next_id: 1u64
+        requests: Vec.new<SimCmdRequest>()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_cmd_active_owner(st: SimState) -> u64 {
+    (1u64 << 16u64) | (st.active_mod_slot.to_u64() + 1u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_cmd_has_id(reqs: [SimCmdRequest], id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < reqs.len() {
+        if reqs[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Queues a simulated `Admin.exec_cmd_req` for `owner_key` and appends `text` to `SimState.commands`.
+/// Returns `0` for `owner_key == 0`, invalid text, or when per-mod (`256`) or total (`4096`) limits are reached.
+pub fn sim_exec_cmd_req_locked(mut st: SimState, owner_key: u64, text: str) -> u64 {
+    if owner_key == 0u64 || !cmd_req_text_is_valid(text) {
+        return 0u64
+    }
+    if st.cmd_results.requests.len() >= CMD_RESULT_MAX_TOTAL.to_u64() {
+        return 0u64
+    }
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.cmd_results.requests.len() {
+        if st.cmd_results.requests[i].owner_key == owner_key {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    if n >= CMD_RESULT_MAX_PER_MOD {
+        return 0u64
+    }
+    let id: u64 = if st.cmd_results.next_id == 0u64 { 1u64 } else { st.cmd_results.next_id }
+    while id == 0u64 || sim_cmd_has_id(st.cmd_results.requests.view_of(), id) {
+        id = if id == 0xFFFF_FFFF_FFFF_FFFFu64 { 1u64 } else { id + 1u64 }
+    }
+    st.cmd_results.next_id = if id == 0xFFFF_FFFF_FFFF_FFFFu64 { 1u64 } else { id + 1u64 }
+    st.commands.push(text.clone())
+    st.cmd_results.requests.push(SimCmdRequest {
+        id: id
+        owner_key: owner_key
+        text: text.clone()
+        result: cmd_result_status(CMD_RESULT_PENDING)
+    })
+    id
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_cmd_remove_at(mut v: Vec<SimCmdRequest>, idx: u64) {
+    let i: u64 = idx
+    while i + 1u64 < v.len() {
+        let hole: SimCmdRequest = SimCmdRequest {
+            id: 0u64
+            owner_key: 0u64
+            text: ""
+            result: cmd_result_status(CMD_RESULT_MISSING)
+        }
+        v[i] = std.mem.replace<SimCmdRequest>(mut v[i + 1u64], move hole)
+        i += 1u64
+    }
+    let _p: Option<SimCmdRequest> = try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Returns the simulated result for `(owner_key, id)`, removing it once it holds a final status.
+@budget(max_heap_allocs: 0)
+pub fn sim_exec_cmd_take_locked(mut st: SimState, owner_key: u64, id: u64) -> CmdResult {
+    if owner_key == 0u64 || id == 0u64 {
+        return cmd_result_status(CMD_RESULT_MISSING)
+    }
+    let i: u64 = 0u64
+    while i < st.cmd_results.requests.len() {
+        if st.cmd_results.requests[i].id == id && st.cmd_results.requests[i].owner_key == owner_key {
+            let r: CmdResult = st.cmd_results.requests[i].result
+            if r.status != CMD_RESULT_PENDING {
+                sim_cmd_remove_at(mut st.cmd_results.requests, i)
+            }
+            return r
+        }
+        i += 1u64
+    }
+    cmd_result_status(CMD_RESULT_MISSING)
+}
+
+/// Removes all simulated requests belonging to `owner_key` (used on slot unload, reload, or quarantine).
+@budget(max_heap_allocs: 0)
+pub fn sim_cmd_results_clear_owner_locked(mut st: SimState, owner_key: u64) {
+    if owner_key == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.cmd_results.requests.len() {
+        if st.cmd_results.requests[i].owner_key == owner_key {
+            sim_cmd_remove_at(mut st.cmd_results.requests, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Completes a pending `Admin.exec_cmd_req` request on `SimHost`. Returns `false` when `id` is not
+/// pending or `result.status` is outside `CMD_RESULT_OK..=CMD_RESULT_VETOED`. Non-OK statuses clear
+/// `value` and `successes` to `0`.
+pub fn sim_cmd_complete(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: u64, result: CmdResult) -> bool {
+    if id == 0u64 || result.status < CMD_RESULT_OK || result.status > CMD_RESULT_VETOED {
+        return false
+    }
+    let norm: CmdResult = if result.status == CMD_RESULT_OK { result } else { cmd_result_status(result.status) }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.cmd_results.requests.len() {
+            if st.cmd_results.requests[i].id == id {
+                if st.cmd_results.requests[i].result.status != CMD_RESULT_PENDING {
+                    return false
+                }
+                st.cmd_results.requests[i].result = norm
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+/// Returns the oldest pending `Admin.exec_cmd_req` request on `SimHost` as `(id, text)`.
+pub fn sim_cmd_next_pending(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<(u64, str)> {
+    std.sync.Shared.with_mutex<SimState, Option<(u64, str)>>(s, |mut st: SimState| -> Option<(u64, str)> {
+        let i: u64 = 0u64
+        while i < st.cmd_results.requests.len() {
+            if st.cmd_results.requests[i].result.status == CMD_RESULT_PENDING {
+                return .Some((st.cmd_results.requests[i].id, st.cmd_results.requests[i].text.clone()))
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Clears all simulated `Admin.exec_cmd_req` requests without resetting `next_id`.
+pub fn sim_cmd_results_reset(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.cmd_results.requests.clear()
+    })
+}
