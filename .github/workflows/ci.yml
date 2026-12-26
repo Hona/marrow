@@ -1193,6 +1193,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Do not leak the repo-root BLOOD_DB into staged marrow fuse workspaces.
+          Remove-Item Env:BLOOD_DB -ErrorAction SilentlyContinue
           $stRaw = & $env:MARROW_BIN fuzz --self-test --json
           if ($LASTEXITCODE -ne 0) {
             Write-Host $stRaw
@@ -1270,6 +1272,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Do not leak the repo-root BLOOD_DB into out-of-tree mod builds.
+          Remove-Item Env:BLOOD_DB -ErrorAction SilentlyContinue
           $smokeRoot = Join-Path $env:RUNNER_TEMP 'marrow-sdk-smoke'
           $sdkDir = Join-Path $smokeRoot 'sdk'
           $modDir = Join-Path $smokeRoot 'sdk_smoke_mod'

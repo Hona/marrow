@@ -1447,12 +1447,6 @@ public final class Mc264DoubleHighItemTest {
             }
         }
 
-        private static final class StubServerPlayer extends ServerPlayer implements Mc264FakePlayer.SynthAccess {
-            StubServerPlayer() { super(null, null, null, null); }
-            @Override public void marrow$setAttackStrengthTicker(int ticks) {}
-            @Override public void awardStat(net.minecraft.stats.Stat<?> stat, int amount) {}
-        }
-
         private static net.minecraft.world.InteractionResult simulatePatchedUseItemOn(
             ServerPlayer sp,
             ServerLevel sl,
@@ -1547,7 +1541,15 @@ public final class Mc264DoubleHighItemTest {
                 setField(dummyClient, Level.class, "dimension", Level.OVERWORLD);
                 MarrowEntity dataSrc = new MarrowEntity(EntityTypes.PIG, dummyClient, 1091, 0L, List.of(), false);
 
-                ServerPlayer sp = allocUnsafe(unsafe, StubServerPlayer.class);
+                Class<?> synthCls;
+                try {
+                    synthCls = Class.forName("com.marrow.mc264.MarrowSyntheticPlayer", false,
+                        Mc264FakePlayer.class.getClassLoader());
+                } catch (ClassNotFoundException e) {
+                    synthCls = java.lang.invoke.MethodHandles.lookup()
+                        .defineClass(Mc264FakePlayer.buildSyntheticPlayerClassBytes());
+                }
+                ServerPlayer sp = (ServerPlayer) allocUnsafe(unsafe, synthCls);
                 EntityEquipment eq = new PlayerEquipment(sp);
                 Inventory inv = new Inventory(sp, eq);
                 inv.setSelectedSlot(0);
