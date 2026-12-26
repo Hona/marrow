@@ -2354,7 +2354,12 @@ test "explain_manifest_error names offending fields hooks caps and variants" {
     assert msg_cap.contains(".Process")
 
     let bad_allow: str = "Pack { id: \"p\", version: \"0.1.0\", allow_caps: [.Bogus] }"
-    assert explain_of(bad_allow).contains("unknown capability '.Bogus' at line 1")
+    assert explain_of(bad_allow).contains("unknown capability '.Bogus' at line 1 (valid: ")
+
+    // A service name in place of its differently named capability says which one to declare.
+    for (svc, need) in [("Admin", ".Host"), ("Ui", ".Hud"), ("Gpu", ".Render"), ("Data", "one of .WorldRead, .Assets, .Gen, or .Machine")] {
+        assert explain_of("Mod { id: \"a\", version: \"1\", caps: [.${svc}] }").contains("unknown capability '.${svc}' at line 1: marrow.${svc} needs ${need} (valid: ")
+    }
 
     // Unknown Side and PkgKind variants, plus heading mismatch and bad keeps_state.
     assert explain_of("Mod { id: \"a\", version: \"1\", side: .Proxy }") == "unknown side '.Proxy' at line 1 (valid: .Client, .Server, .Both)"

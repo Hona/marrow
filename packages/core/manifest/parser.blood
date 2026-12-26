@@ -299,7 +299,11 @@ priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32, collect: bool, mu
             mask = mask | bit
         } else {
             if collect {
-                detail = "unknown capability '.${variant}' at line ${item_line} (valid: ${valid_caps_csv()})"
+                let hint: str = match svc_bit_from_name("marrow.${variant}") {
+                    .Some(svc) => ": marrow.${variant} needs ${svc_required_caps_hint(svc)}",
+                    .None => "",
+                }
+                detail = "unknown capability '.${variant}' at line ${item_line}${hint} (valid: ${valid_caps_csv()})"
             }
             fail ManifestError.UnknownCap { line: item_line }
         }
