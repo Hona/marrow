@@ -16977,7 +16977,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op through 748-op ABI v4 snapshots stay compatible alongside the new 750-op hash.
+        // Prior 724-op through 750-op ABI v4 snapshots stay compatible alongside the new 751-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -17046,7 +17046,13 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-748.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x4D901B3A5CC7919DL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1098: prior 748-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 137, "i1098: at least 137 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-750.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC11DD59C5CF55AD0L, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1061: prior 750-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 138, "i1061: at least 138 compatible ABI v4 hashes");
+        checkEq(611, ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD, "i1061: SYNC_OP_LOCAL_PLAYER_DROP_HELD == 611");
+        checkEq(1, ClientMediaCodec.DROP_HELD_REQ_BYTES, "i1061: DROP_HELD_REQ_BYTES == 1");
+        check(ClientMediaCodec.isClientSyncOp(611) && !ClientMediaCodec.isCommonSyncOp(611), "i1061: client-only 611");
         checkEq(315, WearablesCodec.SYNC_OP_HELD_ITEM_TINT_SET, "i1077: SYNC_OP_HELD_ITEM_TINT_SET == 315");
         check(WearablesCodec.isClientSyncOp(315) && !WearablesCodec.isAttrSyncOp(315), "i1077: 315 is client-only wearables sync op");
         check(!WearablesCodec.isClientSyncOp(316), "i1077: 316 is unassigned");

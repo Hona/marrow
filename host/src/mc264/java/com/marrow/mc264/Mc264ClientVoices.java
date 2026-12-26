@@ -10,12 +10,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.sounds.AbstractTickableSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.SoundManager;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -163,6 +165,8 @@ final class Mc264ClientVoices {
                 Mc264ItemDisplay.handleSyncSetPotionColorOverride(in, inLen, out, outCap);
             case ClientMediaCodec.SYNC_OP_NARRATE ->
                 syncNarrate(ad, ad.clientInstance(), in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD ->
+                syncLocalPlayerDropHeld(ad.clientInstance(), in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -391,6 +395,53 @@ final class Mc264ClientVoices {
             );
         }
         out[0] = 1;
+        return 1;
+    }
+
+    /** Pure player-state eligibility check for {@link ClientMediaCodec#SYNC_OP_LOCAL_PLAYER_DROP_HELD}. */
+    static boolean canPlayerDropHeld(boolean removed, boolean alive, boolean spectator, boolean heldEmpty) {
+        return !removed && alive && !spectator && !heldEmpty;
+    }
+
+    /**
+     * Drops one item or the entire selected hotbar stack on the client thread via vanilla
+     * {@link MultiPlayerGameMode#dropItem(LocalPlayer, boolean)}, which removes from the selected
+     * slot, calls {@code ensureHasSentCarriedItem()}, sends {@code ServerboundPlayerActionPacket}
+     * ({@code DROP_ALL_ITEMS} or {@code DROP_ITEM}), and swings {@code MAIN_HAND}.
+     */
+    static boolean applyDropHeld(LocalPlayer player, MultiPlayerGameMode gameMode, boolean entire) {
+        if (player == null || gameMode == null) {
+            return false;
+        }
+        Inventory inv = player.getInventory();
+        boolean heldEmpty = inv == null || inv.getSelectedItem().isEmpty();
+        if (!canPlayerDropHeld(player.isRemoved(), player.isAlive(), player.isSpectator(), heldEmpty)) {
+            return false;
+        }
+        gameMode.dropItem(player, entire);
+        return true;
+    }
+
+    static int syncLocalPlayerDropHeld(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != ClientMediaCodec.DROP_HELD_REQ_BYTES
+            || in.length < ClientMediaCodec.DROP_HELD_REQ_BYTES
+            || out == null || outCap < 1 || out.length < 1) {
+            return -1;
+        }
+        int entireByte = in[0] & 0xFF;
+        if (entireByte > 1) {
+            return -1;
+        }
+        out[0] = 0;
+        if (mc == null || !mc.isSameThread()) {
+            return 1;
+        }
+        if (mc.level == null || mc.getConnection() == null) {
+            return 1;
+        }
+        if (applyDropHeld(mc.player, mc.gameMode, entireByte == 1)) {
+            out[0] = 1;
+        }
         return 1;
     }
 

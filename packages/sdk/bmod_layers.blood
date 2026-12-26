@@ -12720,6 +12720,16 @@ pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvo
         let clamped: u32 = chat_input_clamp_cursor(raw, cursor)
         bmod_call_bool_u32_str(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_CHAT_INPUT_SET, clamped, text)
     }
+    fn drop_held(entire: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let req: [u8; 1] = [0u8; 1]
+        if !encode_drop_held_req(mut req, entire) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_DROP_HELD, req)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -149,3 +149,132 @@ test "sdk_reexports_wire_sound_flags" {
     let z: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
     assert encode_ui_play_client_sound_voice_req(mut vbuf, 0x55u64, 1u64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, SOUND_UI_2D, z)
 }
+
+test "issue_1061_drop_held_codec_and_sim_host" {
+    assert OP_INPUT_WRITE_DROP_HELD == 0x0B11u32
+    assert DROP_HELD_REQ_WIRE_BYTES == 1u64
+
+    // Codec round-trip and strict validation.
+    let empty_buf: [u8; 0] = []
+    assert !encode_drop_held_req(mut empty_buf, false)
+    assert !encode_drop_held_req(mut empty_buf, true)
+    let buf: [u8; 1] = [0xAAu8]
+    assert encode_drop_held_req(mut buf, false)
+    assert buf[0u64] == 0u8
+    assert decode_drop_held_req(buf) == .Some(false)
+    assert encode_drop_held_req(mut buf, true)
+    assert buf[0u64] == 1u8
+    assert decode_drop_held_req(buf) == .Some(true)
+    assert decode_drop_held_req(empty_buf).is_none()
+    let two: [u8; 2] = [1u8, 0u8]
+    assert decode_drop_held_req(two).is_none()
+    for bad in [2u8, 3u8, 127u8, 128u8, 255u8] {
+        let b: [u8; 1] = [bad]
+        assert decode_drop_held_req(b).is_none()
+    }
+
+    // SimHost parity.
+    let s = sim_new()
+    defer sim_close(move s)
+    let dirt: StackHandle = StackHandle {
+        key: resource.key_from_bits(0xD127_0001u64),
+        amount: 64i64,
+        aux_val: 7u64,
+    }
+
+    // Missing local player -> false.
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(false)
+        assert !InputWrite.drop_held(true)
+    }
+
+    let eid: ai.EntityId = sim_add_player(s, LOCAL_PLAYER_ID, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    sim_set_player_selected_slot(s, 0u64, 2u32)
+
+    // Empty selected slot -> false.
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(false)
+        assert !InputWrite.drop_held(true)
+    }
+
+    // Seed 64 dirt in slot 2.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].inv[2u64] = dirt
+    })
+
+    // Single-item drop removes 1 and keeps aux_val; full-stack drop removes remaining 63 even with a screen open.
+    provide { SimHost(s) } {
+        assert InputWrite.drop_held(false)
+        let after_one: StackHandle = WorldRead.player_slot_get(LOCAL_PLAYER_ID, 2u16)
+        assert after_one.key == dirt.key && after_one.amount == 63i64 && after_one.aux_val == 7u64
+
+        assert Ui.open_local_screen(7u16)
+        assert InputWrite.drop_held(true)
+        assert stack_handle_is_empty(WorldRead.player_slot_get(LOCAL_PLAYER_ID, 2u16))
+        assert !InputWrite.drop_held(true)
+        assert Ui.close_local_screen()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.client_media.drop_held_count == 2u64
+        assert st.client_media.last_drop_held_entire
+        assert st.client_media.last_dropped_held.key == dirt.key
+        assert st.client_media.last_dropped_held.amount == 63i64
+        assert st.client_media.last_dropped_held.aux_val == 7u64
+        // Dropping 1 from a 1-item stack empties the slot.
+        st.players[0u64].inv[2u64] = StackHandle { key: dirt.key, amount: 1i64, aux_val: 0u64 }
+    })
+    provide { SimHost(s) } {
+        assert InputWrite.drop_held(false)
+        assert stack_handle_is_empty(WorldRead.player_slot_get(LOCAL_PLAYER_ID, 2u16))
+    }
+
+    // Spectator, dead flag, zero HP, denied capability, and removed backing entity all return false without mutating.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].inv[2u64] = dirt
+        assert !st.client_media.last_drop_held_entire
+        assert st.client_media.drop_held_count == 3u64
+    })
+    let spec: PlayerVitals = player_vitals_empty()
+    spec.game_mode = GAME_MODE_SPECTATOR
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(spec))
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(true)
+        assert WorldRead.player_slot_get(LOCAL_PLAYER_ID, 2u16).amount == 64i64
+    }
+
+    let dead: PlayerVitals = player_vitals_empty()
+    dead.game_mode = GAME_MODE_SURVIVAL
+    dead.flags = PLAYER_FLAG_DEAD
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(dead))
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(true)
+        assert WorldRead.player_slot_get(LOCAL_PLAYER_ID, 2u16).amount == 64i64
+    }
+
+    let alive: PlayerVitals = player_vitals_empty()
+    alive.game_mode = GAME_MODE_SURVIVAL
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(alive))
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].hp = 0.0f32
+    })
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(false)
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].hp = 20.0f32
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_INPUT_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(true)
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_INPUT_WRITE
+        let _ok: bool = ai.EntityWorld.despawn(mut st.entities, eid)
+    })
+    provide { SimHost(s) } {
+        assert !InputWrite.drop_held(true)
+        assert WorldRead.player_slot_get(LOCAL_PLAYER_ID, 2u16).amount == 64i64
+    }
+}

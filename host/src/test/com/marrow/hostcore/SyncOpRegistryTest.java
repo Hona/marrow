@@ -308,6 +308,7 @@ public final class SyncOpRegistryTest {
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_SPAWN_ENTITY_NBT), "spawn_entity_nbt routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_SET_GAME_MODE), "player_set_game_mode routed to playerOps");
+        check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD), "local_player_drop_held routed to clientMedia");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT), "entity_eye_height routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_USE_BLOCK), "player_use_block routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN), "player_respawn routed to playerOps");
@@ -391,6 +392,7 @@ public final class SyncOpRegistryTest {
         check(mutatingOps.contains("SYNC_OP_EXPLODE"), "explode must be mutating");
         check(mutatingOps.contains("SYNC_OP_SPAWN_ENTITY_NBT"), "spawn_entity_nbt must be mutating");
         check(mutatingOps.contains("SYNC_OP_PLAYER_SET_GAME_MODE"), "player_set_game_mode must be mutating");
+        check(mutatingOps.contains("SYNC_OP_LOCAL_PLAYER_DROP_HELD"), "local_player_drop_held must be mutating");
         check(mutatingOps.contains("SYNC_OP_PLAYER_USE_BLOCK"), "player_use_block must be mutating");
         check(mutatingOps.contains("SYNC_OP_SET_BIOME"), "set_biome must be mutating");
         check(mutatingOps.contains("SYNC_OP_SET_SIGN_TEXT"), "set_sign_text must be mutating");

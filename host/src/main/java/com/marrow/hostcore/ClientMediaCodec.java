@@ -40,6 +40,10 @@ public final class ClientMediaCodec {
     public static final int SYNC_OP_SET_POTION_COLOR_OVERRIDE = 609;
     /** Speak a bounded, rate-limited plain-text string through vanilla {@code GameNarrator}. */
     public static final int SYNC_OP_NARRATE = 610;
+    /** Drop one item or the entire selected hotbar stack via {@code MultiPlayerGameMode.dropItem}. */
+    public static final int SYNC_OP_LOCAL_PLAYER_DROP_HELD = 611;
+    /** Fixed byte length of {@link #SYNC_OP_LOCAL_PLAYER_DROP_HELD} ({@code entire: u8}, {@code 0} or {@code 1}). */
+    public static final int DROP_HELD_REQ_BYTES = 1;
     /** Maximum UTF-8 bytes accepted by {@link #SYNC_OP_NARRATE}. */
     public static final int NARRATE_MAX_BYTES = 256;
     /** Minimum interval between accepted {@link #SYNC_OP_NARRATE} calls (1 second). */
@@ -239,7 +243,7 @@ public final class ClientMediaCodec {
 
     /** Returns {@code true} when {@code op} is a client-only {@link ClientMediaCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
-        return op >= SYNC_OP_CREATIVE_TAB_SET_STACKS && op <= SYNC_OP_NARRATE;
+        return op >= SYNC_OP_CREATIVE_TAB_SET_STACKS && op <= SYNC_OP_LOCAL_PLAYER_DROP_HELD;
     }
 
     /** Returns {@code true} when {@code op} is a common/server {@link ClientMediaCodec} sync op. */

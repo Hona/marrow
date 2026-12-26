@@ -6646,7 +6646,7 @@ pub shareable service InputWrite {
     /// Queues a single press / click impulse on logical player `action` (`ACTION_*`),
     /// such as `ACTION_ATTACK`, `ACTION_HOTBAR_3` or `ACTION_DROP`. Clicks of one action within a tick
     /// count once, and are dropped while a screen is open, so `ACTION_INVENTORY` only opens. A key the
-    /// player left unbound does nothing. `ACTION_DROP` drops one item, or the stack while Ctrl is down. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    /// player left unbound does nothing. `ACTION_DROP` drops one item, or the stack while Ctrl is down (use `drop_held` to choose explicitly). Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_click(action: u32)
     /// Accumulates a relative local player view rotation `(delta_yaw, delta_pitch)` in degrees,
     /// applied like mouse look with pitch clamped to `[-90, 90]`.
@@ -6740,6 +6740,19 @@ pub shareable service InputWrite {
     /// connection is active, off the client thread, or on a dedicated server. Denied on `.Server`
     /// hooks with `SVC_ERR_DENIED`.
     fn chat_input_set(text: str, cursor: u32) -> bool
+    /// Drops one item (`entire = false`) or the entire stack (`entire = true`) from the local
+    /// player's selected hotbar slot, regardless of whether Ctrl is held, by calling vanilla
+    /// `MultiPlayerGameMode.dropItem(player, entire)`.
+    ///
+    /// Vanilla removes the item or stack from the selected slot, syncs the selected hotbar slot if
+    /// needed, sends `ServerboundPlayerActionPacket` (`DROP_ITEM` or `DROP_ALL_ITEMS`), and swings
+    /// the main hand. Unlike `action_click(ACTION_DROP)`, this does not depend on the player's
+    /// `keyDrop` binding or Ctrl key and also works while a confirmation screen is open. The server
+    /// checks the drop the same way as the key. Returns `false` without sending a packet when
+    /// called off the client thread, on a dedicated server or `.Server` hook, without `.InputWrite`,
+    /// when no client level, connection, player, or `gameMode` is active, when the local player is
+    /// a spectator, dead, or removed, or when the selected hotbar slot is empty.
+    fn drop_held(entire: bool) -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like

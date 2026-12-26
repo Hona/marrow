@@ -55,7 +55,8 @@ public final class Mc264PillarRPr2Test {
         checkEq(163, HostCallCodec.HC_FLUID_INFO, "HC_FLUID_INFO");
         checkEq(610, ClientMediaCodec.SYNC_OP_NARRATE, "SYNC_OP_NARRATE");
         check(ClientMediaCodec.isClientSyncOp(610), "610 isClientSyncOp");
-        check(!ClientMediaCodec.isClientSyncOp(611), "611 unassigned");
+        check(ClientMediaCodec.isClientSyncOp(611), "611 isClientSyncOp");
+        check(!ClientMediaCodec.isClientSyncOp(612), "612 unassigned");
         check(!ClientMediaCodec.isCommonSyncOp(610), "610 not common");
 
         // Narrate payload validation & rate limit helper (pure, no MC classes).
@@ -153,8 +154,125 @@ public final class Mc264PillarRPr2Test {
         check(!loot.contains("seed") && loot.contains("loot_table"), "loot seed redacted");
     }
 
+    private static java.util.Set<String> methodRefs(String resource, String methodName) {
+        try (java.io.InputStream in = Mc264PillarRPr2Test.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                throw new AssertionError("Missing class resource " + resource);
+            }
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            boolean found = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (!mm.methodName().equalsString(methodName)) {
+                    continue;
+                }
+                found = true;
+                mm.code().ifPresent(code -> {
+                    for (java.lang.classfile.CodeElement el : code) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                            seen.add(inv.name().stringValue());
+                        } else if (el instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                            seen.add(fi.name().stringValue());
+                        }
+                    }
+                });
+            }
+            check(found, resource + "#" + methodName + " exists");
+            return seen;
+        } catch (java.io.IOException e) {
+            throw new AssertionError("Failed reading " + resource, e);
+        }
+    }
+
+    private static boolean hasMethod(String resource, String methodName, String descriptor) {
+        try (java.io.InputStream in = Mc264PillarRPr2Test.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                return false;
+            }
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (mm.methodName().equalsString(methodName) && mm.methodType().equalsString(descriptor)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (java.io.IOException e) {
+            throw new AssertionError("Failed reading " + resource, e);
+        }
+    }
+
+    private static void testDropHeld() {
+        checkEq(611, ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD, "SYNC_OP_LOCAL_PLAYER_DROP_HELD");
+        checkEq(1, ClientMediaCodec.DROP_HELD_REQ_BYTES, "DROP_HELD_REQ_BYTES");
+        check(ClientMediaCodec.isClientSyncOp(611), "611 isClientSyncOp");
+        check(!ClientMediaCodec.isCommonSyncOp(611), "611 not common");
+        check(!ClientMediaCodec.isClientSyncOp(612), "612 unassigned");
+
+        // Pure player eligibility predicate.
+        check(Mc264ClientVoices.canPlayerDropHeld(false, true, false, false), "eligible player can drop");
+        check(!Mc264ClientVoices.canPlayerDropHeld(true, true, false, false), "removed player rejected");
+        check(!Mc264ClientVoices.canPlayerDropHeld(false, false, false, false), "dead player rejected");
+        check(!Mc264ClientVoices.canPlayerDropHeld(false, true, true, false), "spectator rejected");
+        check(!Mc264ClientVoices.canPlayerDropHeld(false, true, false, true), "empty held stack rejected");
+
+        // Wire validation and null-client / null-adapter guards.
+        byte[] one = new byte[] { 1 };
+        byte[] zero = new byte[] { 0 };
+        byte[] out = new byte[4];
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, null, 1, out, 1), "null in rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, one, 0, out, 1), "empty inLen rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, new byte[2], 2, out, 1), "long inLen rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, new byte[0], 1, out, 1), "short backing in rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, new byte[] { 2 }, 1, out, 1), "entire=2 rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, new byte[] { (byte) 0xFF }, 1, out, 1), "entire=255 rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, one, 1, null, 1), "null out rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, one, 1, out, 0), "zero outCap rejected");
+        checkEq(-1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, one, 1, new byte[0], 1), "empty out rejected");
+
+        out[0] = 9;
+        checkEq(1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, zero, 1, out, 1), "null mc entire=false returns 1B");
+        checkEq(0, out[0], "null mc entire=false -> false");
+        out[0] = 9;
+        checkEq(1, Mc264ClientVoices.syncLocalPlayerDropHeld(null, one, 1, out, 1), "null mc entire=true returns 1B");
+        checkEq(0, out[0], "null mc entire=true -> false");
+
+        checkEq(-1, Mc264ClientVoices.handleSyncCall(
+            null, ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD, one, 1, out, 1),
+            "handleSyncCall rejects null adapter");
+        check(!Mc264ClientVoices.applyDropHeld(null, null, false), "applyDropHeld null false");
+        check(!Mc264ClientVoices.applyDropHeld(null, null, true), "applyDropHeld null true");
+
+        // Bytecode contract against Mc264ClientVoices and real Minecraft 26.4.1 classes.
+        java.util.Set<String> dispatchRefs = methodRefs("com/marrow/mc264/Mc264ClientVoices.class", "handleSyncCall");
+        check(dispatchRefs.contains("syncLocalPlayerDropHeld"), "handleSyncCall routes drop_held");
+        check(dispatchRefs.contains("isDedicatedServer"), "handleSyncCall guards dedicated server");
+
+        java.util.Set<String> syncRefs = methodRefs("com/marrow/mc264/Mc264ClientVoices.class", "syncLocalPlayerDropHeld");
+        for (String req : new String[] { "isSameThread", "level", "getConnection", "player", "gameMode", "applyDropHeld" }) {
+            check(syncRefs.contains(req), "syncLocalPlayerDropHeld checks " + req);
+        }
+
+        java.util.Set<String> applyRefs = methodRefs("com/marrow/mc264/Mc264ClientVoices.class", "applyDropHeld");
+        for (String req : new String[] { "getInventory", "getSelectedItem", "isEmpty", "isRemoved", "isAlive", "isSpectator", "canPlayerDropHeld", "dropItem" }) {
+            check(applyRefs.contains(req), "applyDropHeld references " + req);
+        }
+        check(!applyRefs.contains("swing"), "applyDropHeld does not double-swing");
+
+        check(hasMethod("net/minecraft/client/multiplayer/MultiPlayerGameMode.class", "dropItem",
+            "(Lnet/minecraft/client/player/LocalPlayer;Z)V"),
+            "26.4.1 MultiPlayerGameMode.dropItem(LocalPlayer, boolean)V present");
+        java.util.Set<String> gmRefs = methodRefs("net/minecraft/client/multiplayer/MultiPlayerGameMode.class", "dropItem");
+        for (String req : new String[] { "DROP_ALL_ITEMS", "DROP_ITEM", "removeFromSelected", "ensureHasSentCarriedItem", "swing" }) {
+            check(gmRefs.contains(req), "26.4.1 dropItem performs " + req);
+        }
+        check(hasMethod("net/minecraft/world/entity/player/Inventory.class", "getSelectedItem",
+            "()Lnet/minecraft/world/item/ItemStack;"),
+            "26.4.1 Inventory.getSelectedItem()ItemStack present");
+    }
+
     public static void main(String[] args) {
         testConstantsAndValidation();
+        testDropHeld();
         testBootstrapped();
         System.out.println("[Mc264PillarRPr2Test] PASS (" + checks + " checks)");
     }

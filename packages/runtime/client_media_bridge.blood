@@ -28,6 +28,8 @@ pub const SYNC_OP_SET_ITEM_FRAME_CANVAS: u32 = 608u32
 pub const SYNC_OP_SET_POTION_COLOR_OVERRIDE: u32 = 609u32
 /// Host sync opcode: speak a bounded, rate-limited string via vanilla client `GameNarrator`.
 pub const SYNC_OP_NARRATE: u32 = 610u32
+/// Host sync opcode: drop one item or the entire selected hotbar stack on the local client player.
+pub const SYNC_OP_LOCAL_PLAYER_DROP_HELD: u32 = 611u32
 /// Host sync opcode: read a vanilla lectern's placed book, `meta_id`, page, page count, and signal.
 pub const SYNC_OP_LECTERN_GET: u32 = 650u32
 /// Host sync opcode: set page, take book, place from hand, or update book `meta_id` on a vanilla lectern.
@@ -301,6 +303,27 @@ pub fn rt_input_write_local_player_set_velocity(
     }
     let out: [u8; 1] = [0u8; 1]
     let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_LOCAL_PLAYER_SET_VELOCITY, in_bytes, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+/// Applies `InputWrite.drop_held` via `SYNC_OP_LOCAL_PLAYER_DROP_HELD` (or offline `SimState`).
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_drop_held(
+    mut b: HostBridge,
+    in_bytes: [u8],
+    entire: bool,
+) -> bool needs { sys.SysC } {
+    if b.frame_addr == 0u64 && b.host_sync_call_fn == 0u64 {
+        if b.sim_cmd_mode != SIM_CMD_LIVE {
+            return false
+        }
+        return marrow.sim_local_player_drop_held_locked(mut b.sim, entire)
+    }
+    if b.host_sync_call_fn == 0u64 {
+        return false
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_LOCAL_PLAYER_DROP_HELD, in_bytes, mut out)
     rc == 1i32 && out[0u64] == 1u8
 }
 
