@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowTadpoleAccess;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
@@ -57,6 +58,7 @@ import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.entity.animal.bee.Bee;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.entity.animal.feline.Cat;
+import net.minecraft.world.entity.animal.frog.Tadpole;
 import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.decoration.ArmorStand;
@@ -1082,8 +1084,11 @@ public final class Mc264EntityInspect {
         if (e instanceof net.minecraft.world.entity.Shearable sh && sh.readyForShearing()) {
             flags |= ServerEventCodec.ED_FLAG_SHEARABLE;
         }
-        if (e instanceof net.minecraft.world.entity.animal.Animal) {
+        if (e instanceof net.minecraft.world.entity.animal.Animal animal) {
             flags |= ServerEventCodec.ED_FLAG_IS_ANIMAL;
+            if (animal.isInLove()) {
+                flags |= ServerEventCodec.ED_FLAG_IN_LOVE;
+            }
         }
         if (e instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart) {
             flags |= ServerEventCodec.ED_FLAG_IS_MINECART;
@@ -1124,6 +1129,19 @@ public final class Mc264EntityInspect {
         if (e instanceof AgeableMob am) {
             flags |= ServerEventCodec.ED_FLAG_AGEABLE;
             age = am.getAge();
+            if (am.isAgeLocked()) {
+                flags |= ServerEventCodec.ED_FLAG_AGE_LOCKED;
+            }
+        } else if (e instanceof Tadpole tp) {
+            // Negative ticks left until adulthood matches AgeableMob's baby-age convention;
+            // ED_FLAG_AGEABLE stays clear because Tadpole extends AbstractFish, not AgeableMob.
+            if (tp instanceof MarrowTadpoleAccess acc) {
+                int ticksLeft = acc.marrow$getTicksLeftUntilAdult();
+                age = ticksLeft > 0 ? -ticksLeft : 0;
+            }
+            if (tp.isAgeLocked()) {
+                flags |= ServerEventCodec.ED_FLAG_AGE_LOCKED;
+            }
         }
         if (e instanceof TamableAnimal ta) {
             flags |= ServerEventCodec.ED_FLAG_TAMABLE;

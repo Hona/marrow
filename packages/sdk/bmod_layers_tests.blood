@@ -696,6 +696,40 @@ priv fn mock_dispatch(
             wire.put_i32_le(mut out, 1u64, age)
             mock_finish(lm, 5u64)
         },
+        0x07B3u32 => {
+            if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let ah: u64 = wire.get_u64_le(in_bytes, 8u64)
+            if ah == 0xDEADu64 {
+                out[0u64] = 0u8
+                wire.put_u64_le(mut out, 1u64, 0u64)
+                return mock_finish(lm, 9u64)
+            }
+            if ah == 0xBAD1u64 {
+                out[0u64] = 1u8
+                wire.put_u64_le(mut out, 1u64, 0x7FF8_0000_0000_0000u64)
+                return mock_finish(lm, 9u64)
+            }
+            if ah == 0xBAD2u64 {
+                out[0u64] = 1u8
+                wire.put_u64_le(mut out, 1u64, 0x7FF0_0000_0000_0000u64)
+                return mock_finish(lm, 9u64)
+            }
+            if ah == 0xBAD3u64 {
+                out[0u64] = 1u8
+                wire.put_u64_le(mut out, 1u64, 0xFFF0_0000_0000_0000u64)
+                return mock_finish(lm, 9u64)
+            }
+            if ah == 0xBAD4u64 {
+                out[0u64] = 1u8
+                return mock_finish(lm, 5u64)
+            }
+            if ah == 0xBAD5u64 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            out[0u64] = 1u8
+            wire.put_u64_le(mut out, 1u64, 0.25f64.to_bits())
+            mock_finish(lm, 9u64)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -6599,6 +6633,54 @@ test "issue_1070_bmod_entity_age_ticks_and_hidden_overrides_wire_and_gates" {
         }
         provide { marrow.Gpu = BmodGpuLayer(unbound) } {
             assert !Gpu.set_entity_hidden_overrides([e_pos])
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1145_bmod_entity_attr_base_value_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let horse: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 77u64 }
+    let speed: u64 = 0x1234_5678_9ABC_DEF0u64
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.entity_attr_base_value(horse, speed) == .Some(0.25f64)
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ATTR_BASE_VALUE)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == 16u64
+            let rv: [u8] = req.view_of()
+            assert wire.get_u64_le(rv, 0u64) == horse.bits
+            assert wire.get_u64_le(rv, 8u64) == speed
+
+            // Absent, NaN, +Inf, -Inf, truncated, and denied replies fail closed to .None.
+            assert WorldRead.entity_attr_base_value(horse, 0xDEADu64) is .None
+            assert WorldRead.entity_attr_base_value(horse, 0xBAD1u64) is .None
+            assert WorldRead.entity_attr_base_value(horse, 0xBAD2u64) is .None
+            assert WorldRead.entity_attr_base_value(horse, 0xBAD3u64) is .None
+            assert WorldRead.entity_attr_base_value(horse, 0xBAD4u64) is .None
+            assert WorldRead.entity_attr_base_value(horse, 0xBAD5u64) is .None
+
+            // Null entity and zero attr_hash skip the vtable call.
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.entity_attr_base_value(ai.ENTITY_NULL, speed) is .None
+            assert WorldRead.entity_attr_base_value(horse, 0u64) is .None
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.entity_attr_base_value(horse, speed) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.entity_attr_base_value(horse, speed) is .None
         }
         assert mock_call_count(s) == before_no
     }

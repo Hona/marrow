@@ -216,6 +216,8 @@ public final class ServerEventCodec {
     public static final int ED_FLAG_SILENT = 1 << 22;
     public static final int ED_FLAG_LEASHED = 1 << 23;
     public static final int ED_FLAG_SITTING = 1 << 24;
+    public static final int ED_FLAG_AGE_LOCKED = 1 << 25;
+    public static final int ED_FLAG_IN_LOVE = 1 << 26;
 
     /** Exact wire size of one {@code EntityEffect} entry ({@code 20 B}). */
     public static final int ENTITY_EFFECT_BYTES = 20;

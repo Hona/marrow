@@ -1,6 +1,11 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowTadpoleAccess;
+import com.marrow.hostcore.ClassFileHooker;
 import com.marrow.hostcore.EntityAliasCodec;
+import com.marrow.hostcore.Mc264Hooks;
+import com.marrow.hostcore.WearablesCodec;
+import com.marrow.hostcore.Xxh64;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.PlayerOpsCodec;
@@ -70,8 +75,10 @@ import net.minecraft.world.entity.animal.armadillo.Armadillo;
 import net.minecraft.world.entity.animal.axolotl.Axolotl;
 import net.minecraft.world.entity.animal.camel.Camel;
 import net.minecraft.world.entity.animal.cow.Cow;
+import net.minecraft.world.entity.animal.equine.Horse;
 import net.minecraft.world.entity.animal.equine.Llama;
 import net.minecraft.world.entity.animal.frog.Frog;
+import net.minecraft.world.entity.animal.frog.Tadpole;
 import net.minecraft.world.entity.animal.goat.Goat;
 import net.minecraft.world.entity.animal.nautilus.ZombieNautilus;
 import net.minecraft.world.entity.animal.panda.Panda;
@@ -80,6 +87,7 @@ import net.minecraft.world.entity.animal.polarbear.PolarBear;
 import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.animal.sniffer.Sniffer;
 import net.minecraft.world.entity.animal.squid.Squid;
 import net.minecraft.world.entity.animal.wolf.Wolf;
@@ -162,6 +170,41 @@ public final class Mc264EntityInteractHookTest {
     private static final class BootstrapRunner {
         private static Object unsafe;
         private static long tick = 100L;
+
+        private static final class TestTadpole extends Tadpole implements MarrowTadpoleAccess {
+            int ticksLeft;
+
+            TestTadpole(Level level) {
+                super(EntityTypes.TADPOLE, level);
+                this.ticksLeft = Tadpole.ticksToBeFrog;
+            }
+
+            void setAgeLockedForTest(boolean locked) {
+                super.setAgeLocked(locked);
+            }
+
+            @Override
+            public int marrow$getTicksLeftUntilAdult() {
+                return this.ticksLeft;
+            }
+        }
+
+        private static final class SingleClassLoader extends ClassLoader {
+            SingleClassLoader(ClassLoader parent) {
+                super(parent);
+            }
+
+            Class<?> define(String binaryName, byte[] bytes) {
+                return defineClass(binaryName, bytes, 0, bytes.length);
+            }
+        }
+
+        private static byte[] attrReq(long entityBits, long attrHash) {
+            byte[] req = new byte[16];
+            WearablesCodec.putLe64(req, 0, entityBits);
+            WearablesCodec.putLe64(req, 8, attrHash);
+            return req;
+        }
 
         private static final class TestServerLevel extends ServerLevel {
             Map<Integer, Entity> entitiesById;
@@ -868,6 +911,279 @@ public final class Mc264EntityInteractHookTest {
                 checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "item entity clears both bits");
                 checkEq(-1, Mc264EntityInspect.encodeEntityDetails(leashSheep, edV1, ServerEventCodec.ENTITY_DETAILS_BYTES),
                     "short outCap rejected");
+
+                // #1145: ED_FLAG_AGE_LOCKED (bit 25), ED_FLAG_IN_LOVE (bit 26), Tadpole age, and entity_attr_base_value.
+                int alMask = ServerEventCodec.ED_FLAG_AGE_LOCKED | ServerEventCodec.ED_FLAG_IN_LOVE;
+                setField(serverMob.level(), Level.class, "registryAccess", toRegistryAccess(worldLookup));
+                if (serverMob.level() instanceof ServerLevel sl1145) {
+                    setField(sl1145, ServerLevel.class, "environmentAttributes",
+                        net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build());
+                } else if (serverMob.level() instanceof ClientLevel cl1145) {
+                    setField(cl1145, ClientLevel.class, "environmentAttributes",
+                        net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build());
+                }
+                Cow calf = new Cow(EntityTypes.COW, serverMob.level());
+                calf.setId(60);
+                calf.setAge(-12000);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV2, edV2.length), "growing calf v2 len");
+                int calfGrowFlags = PlayerOpsCodec.le32(edV2, 1);
+                checkEq(0, calfGrowFlags & alMask, "growing calf clears age_locked/in_love");
+                check((calfGrowFlags & ServerEventCodec.ED_FLAG_AGEABLE) != 0
+                    && (calfGrowFlags & ServerEventCodec.ED_FLAG_BABY) != 0
+                    && (calfGrowFlags & ServerEventCodec.ED_FLAG_IS_ANIMAL) != 0, "growing calf ageable/baby/animal");
+                checkEq(-12000, PlayerOpsCodec.le32(edV2, 1 + 16), "growing calf age -12000");
+
+                calf.setAgeLocked(true);
+                check(calf.isAgeLocked(), "calf age locked");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV1, edV1.length), "locked calf v1 len");
+                checkEq(ServerEventCodec.ED_FLAG_AGE_LOCKED, PlayerOpsCodec.le32(edV1, 1) & alMask,
+                    "locked calf v1 sets ED_FLAG_AGE_LOCKED");
+                checkEq(-12000, PlayerOpsCodec.le32(edV1, 1 + 16), "locked calf keeps age -12000");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV2, edV2.length), "locked calf v2 len");
+                checkEq(calfGrowFlags | ServerEventCodec.ED_FLAG_AGE_LOCKED, PlayerOpsCodec.le32(edV2, 1),
+                    "locked calf v2 sets only ED_FLAG_AGE_LOCKED over growing calf");
+
+                calf.setAgeLocked(false);
+                calf.setAge(0);
+                check(!calf.isInLove(), "adult cow not in love before feeding");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV2, edV2.length), "adult cow v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & alMask, "adult cow clears age_locked/in_love");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1 + 16), "adult cow age 0");
+
+                calf.setInLoveTime(600);
+                check(calf.isInLove(), "adult cow in love after feeding");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV1, edV1.length), "fed cow v1 len");
+                checkEq(ServerEventCodec.ED_FLAG_IN_LOVE, PlayerOpsCodec.le32(edV1, 1) & alMask,
+                    "fed cow v1 sets ED_FLAG_IN_LOVE");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV2, edV2.length), "fed cow v2 len");
+                checkEq(ServerEventCodec.ED_FLAG_IN_LOVE, PlayerOpsCodec.le32(edV2, 1) & alMask,
+                    "fed cow v2 sets ED_FLAG_IN_LOVE");
+
+                calf.resetLove();
+                check(!calf.isInLove(), "cow love reset");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(calf, edV2, edV2.length), "reset cow v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & alMask, "reset cow clears ED_FLAG_IN_LOVE");
+
+                // Non-animal AgeableMob (Villager): supports ED_FLAG_AGE_LOCKED, never ED_FLAG_IN_LOVE.
+                Villager babyVillager = new Villager(EntityTypes.VILLAGER, serverMob.level());
+                babyVillager.setId(61);
+                babyVillager.setAge(-6000);
+                babyVillager.setAgeLocked(true);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(babyVillager, edV2, edV2.length), "locked villager v2 len");
+                checkEq(ServerEventCodec.ED_FLAG_AGE_LOCKED, PlayerOpsCodec.le32(edV2, 1) & alMask,
+                    "locked villager sets ED_FLAG_AGE_LOCKED only");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & ServerEventCodec.ED_FLAG_IS_ANIMAL,
+                    "villager is not an animal");
+                checkEq(-6000, PlayerOpsCodec.le32(edV2, 1 + 16), "locked villager age -6000");
+
+                // Non-ageable entities leave both bits clear.
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(stand, edV2, edV2.length), "stand 1145 v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & alMask, "armor stand clears age_locked/in_love");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(itemEnt, edV2, edV2.length), "item 1145 v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & alMask, "item entity clears age_locked/in_love");
+
+                // Tadpole: ED_FLAG_AGE_LOCKED and -ticksLeftUntilAdult in EntityDetails.age (ED_FLAG_AGEABLE stays clear).
+                checkEq(24000, Tadpole.ticksToBeFrog, "vanilla Tadpole.ticksToBeFrog == 24000");
+                TestTadpole tadpole = new TestTadpole(serverMob.level());
+                tadpole.setId(62);
+                check(!tadpole.isBaby(), "vanilla Tadpole.isBaby() is false");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(tadpole, edV2, edV2.length), "newborn tadpole v2 len");
+                int tpFlags = PlayerOpsCodec.le32(edV2, 1);
+                check((tpFlags & ServerEventCodec.ED_FLAG_LIVING) != 0
+                    && (tpFlags & ServerEventCodec.ED_FLAG_MOB) != 0, "tadpole is living mob");
+                checkEq(0, tpFlags & (ServerEventCodec.ED_FLAG_AGEABLE | ServerEventCodec.ED_FLAG_IS_ANIMAL | alMask),
+                    "newborn tadpole clears ageable/animal/age_locked/in_love");
+                checkEq(-24000, PlayerOpsCodec.le32(edV2, 1 + 16), "newborn tadpole age -24000");
+
+                tadpole.ticksLeft = 18000;
+                tadpole.setAgeLockedForTest(true);
+                check(tadpole.isAgeLocked(), "tadpole age locked");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(tadpole, edV1, edV1.length), "locked tadpole v1 len");
+                checkEq(ServerEventCodec.ED_FLAG_AGE_LOCKED, PlayerOpsCodec.le32(edV1, 1) & alMask,
+                    "locked tadpole sets ED_FLAG_AGE_LOCKED");
+                checkEq(-18000, PlayerOpsCodec.le32(edV1, 1 + 16), "locked tadpole age -18000");
+
+                tadpole.ticksLeft = 0;
+                tadpole.setAgeLockedForTest(false);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(tadpole, edV2, edV2.length), "mature tadpole v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & alMask, "unlocked tadpole clears ED_FLAG_AGE_LOCKED");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1 + 16), "mature tadpole age 0");
+
+                // Unpatched Tadpole (without agent) does not throw and keeps age 0 while reading isAgeLocked().
+                Tadpole rawTadpole = new Tadpole(EntityTypes.TADPOLE, serverMob.level());
+                rawTadpole.setId(63);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(rawTadpole, edV2, edV2.length), "raw tadpole v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1 + 16), "unpatched tadpole age 0");
+
+                // Real 26.4.1 Tadpole.class patched by Mc264Hooks executes marrow$getTicksLeftUntilAdult() cleanly.
+                byte[] rawTpBytes;
+                try (java.io.InputStream in = Tadpole.class.getClassLoader()
+                    .getResourceAsStream(Mc264Hooks.CLS_TADPOLE + ".class")) {
+                    check(in != null, "Tadpole.class resource present");
+                    rawTpBytes = in.readAllBytes();
+                }
+                byte[] patchedTpBytes = Mc264Hooks.patchClass(
+                    Mc264Hooks.CLS_TADPOLE,
+                    rawTpBytes,
+                    true,
+                    ClassFileHooker.resolverFor(Tadpole.class.getClassLoader()));
+                check(patchedTpBytes != null, "Mc264Hooks patches real Tadpole.class on dedicated server");
+                SingleClassLoader tpLoader = new SingleClassLoader(Tadpole.class.getClassLoader());
+                Class<?> patchedTpCls = tpLoader.define("net.minecraft.world.entity.animal.frog.Tadpole", patchedTpBytes);
+                Object patchedTp = alloc(patchedTpCls);
+                check(patchedTp instanceof MarrowTadpoleAccess, "patched Tadpole implements MarrowTadpoleAccess");
+                MarrowTadpoleAccess tpAcc = (MarrowTadpoleAccess) patchedTp;
+                setField(patchedTp, patchedTpCls, "age", 0);
+                checkEq(24000, tpAcc.marrow$getTicksLeftUntilAdult(), "patched Tadpole age=0 -> 24000 left");
+                setField(patchedTp, patchedTpCls, "age", 6000);
+                checkEq(18000, tpAcc.marrow$getTicksLeftUntilAdult(), "patched Tadpole age=6000 -> 18000 left");
+                setField(patchedTp, patchedTpCls, "age", 24000);
+                checkEq(0, tpAcc.marrow$getTicksLeftUntilAdult(), "patched Tadpole age=24000 -> 0 left");
+                setField(patchedTp, patchedTpCls, "age", 30000);
+                checkEq(0, tpAcc.marrow$getTicksLeftUntilAdult(), "patched Tadpole age=30000 clamps to 0");
+
+                // WorldRead.entity_attr_base_value (SYNC_OP_ATTR_BASE_VALUE = 316) vs effective entity_attr_value (307).
+                Horse horse = new Horse(EntityTypes.HORSE, serverMob.level());
+                horse.setId(64);
+                AttributeInstance hSpeed = Objects.requireNonNull(horse.getAttribute(Attributes.MOVEMENT_SPEED));
+                AttributeInstance hJump = Objects.requireNonNull(horse.getAttribute(Attributes.JUMP_STRENGTH));
+                hSpeed.setBaseValue(0.25);
+                hJump.setBaseValue(0.75);
+
+                Map<Integer, Entity> lookupMap = new HashMap<>();
+                lookupMap.put(64, horse);
+                lookupMap.put(60, calf);
+                lookupMap.put(65, itemEnt);
+                Mc264Attributes attrs = new Mc264Attributes(rt, lookupMap::get);
+                long horseBits = (1L << 32) | 64L;
+                long calfBits = (1L << 32) | 60L;
+                long itemBits = (1L << 32) | 65L;
+                long spdHash = Xxh64.hash("minecraft:movement_speed");
+                long jmpHash = Xxh64.hash("minecraft:jump_strength");
+                long flyHash = Xxh64.hash("minecraft:flying_speed");
+                long gravHash = Xxh64.hash("minecraft:gravity");
+                long unknownHash = Xxh64.hash("marrow_test:does_not_exist");
+                byte[] aOut = new byte[9];
+
+                // Unmodified: base and effective match.
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, spdHash), 16, aOut, 9), "horse base speed len");
+                checkEq(1, aOut[0] & 0xFF, "horse base speed present");
+                check(Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.25, "horse base speed 0.25");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, jmpHash), 16, aOut, 9), "horse base jump len");
+                checkEq(1, aOut[0] & 0xFF, "horse base jump present");
+                check(Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.75, "horse base jump 0.75");
+
+                // Add transient and permanent modifiers: base stays constant while effective and EntityDetails change.
+                Identifier spdModId = Objects.requireNonNull(Identifier.tryParse("marrow_test:speed_boost"));
+                Identifier spdMulId = Objects.requireNonNull(Identifier.tryParse("marrow_test:speed_mul"));
+                Identifier jmpModId = Objects.requireNonNull(Identifier.tryParse("marrow_test:jump_boost"));
+                hSpeed.addTransientModifier(new AttributeModifier(spdModId, 0.125, AttributeModifier.Operation.ADD_VALUE));
+                hSpeed.addTransientModifier(new AttributeModifier(spdMulId, 1.0, AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL));
+                hJump.addPermanentModifier(new AttributeModifier(jmpModId, 0.25, AttributeModifier.Operation.ADD_VALUE));
+
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, spdHash), 16, aOut, 9), "modified horse base speed len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.25,
+                    "horse base speed stays 0.25 with modifiers");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_VALUE,
+                    attrReq(horseBits, spdHash), 16, aOut, 9), "modified horse eff speed len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.75,
+                    "horse effective speed becomes 0.75");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, jmpHash), 16, aOut, 9), "modified horse base jump len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.75,
+                    "horse base jump stays 0.75 with permanent modifier");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_VALUE,
+                    attrReq(horseBits, jmpHash), 16, aOut, 9), "modified horse eff jump len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 1.0,
+                    "horse effective jump becomes 1.0");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(horse, edV2, edV2.length), "horse details len");
+                check(Double.longBitsToDouble(PlayerOpsCodec.le64(edV2, 1 + 32)) == 0.75,
+                    "EntityDetails.attr_speed keeps effective 0.75");
+                check(Double.longBitsToDouble(PlayerOpsCodec.le64(edV2, 1 + 40)) == 1.0,
+                    "EntityDetails.jump_strength keeps effective 1.0");
+
+                // Remove modifiers: base stays constant and effective returns to base.
+                hSpeed.removeModifier(spdModId);
+                hSpeed.removeModifier(spdMulId);
+                hJump.removeModifier(jmpModId);
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, spdHash), 16, aOut, 9), "restored horse base speed len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.25,
+                    "horse base speed still 0.25 after remove");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_VALUE,
+                    attrReq(horseBits, spdHash), 16, aOut, 9), "restored horse eff speed len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1)) == 0.25,
+                    "horse effective speed returns to 0.25");
+
+                // Supplier-only (not yet materialized) attribute reads cleanly without allocating an instance.
+                check(calf.getAttributes().hasAttribute(Attributes.GRAVITY), "cow has gravity in supplier");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(calfBits, gravHash), 16, aOut, 9), "cow base gravity len");
+                check(aOut[0] == 1 && Double.longBitsToDouble(WearablesCodec.le64(aOut, 1))
+                    == calf.getAttributeBaseValue(Attributes.GRAVITY), "cow base gravity matches supplier");
+
+                // Absent, unregistered, zero, unknown, non-living, non-finite, and removed entities return None (no throw).
+                check(!horse.getAttributes().hasAttribute(Attributes.FLYING_SPEED), "horse lacks flying_speed");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, flyHash), 16, aOut, 9), "absent attr len");
+                checkEq(0, aOut[0] & 0xFF, "absent attr returns None without throwing");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, unknownHash), 16, aOut, 9), "unregistered attr len");
+                checkEq(0, aOut[0] & 0xFF, "unregistered attr returns None");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, 0L), 16, aOut, 9), "zero attr hash len");
+                checkEq(0, aOut[0] & 0xFF, "zero attr hash returns None");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(0L, spdHash), 16, aOut, 9), "zero entity len");
+                checkEq(0, aOut[0] & 0xFF, "zero entity returns None");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq((1L << 32) | 9999L, spdHash), 16, aOut, 9), "unknown entity len");
+                checkEq(0, aOut[0] & 0xFF, "unknown entity returns None");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(itemBits, spdHash), 16, aOut, 9), "non-living entity len");
+                checkEq(0, aOut[0] & 0xFF, "non-living entity returns None");
+                for (double bad : new double[] { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY }) {
+                    hSpeed.setBaseValue(bad);
+                    checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                        attrReq(horseBits, spdHash), 16, aOut, 9), "non-finite base len");
+                    checkEq(0, aOut[0] & 0xFF, "non-finite base returns None: " + bad);
+                }
+                hSpeed.setBaseValue(0.25);
+                horse.setRemoved(Entity.RemovalReason.DISCARDED);
+                check(horse.isRemoved(), "horse marked removed");
+                checkEq(9, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(horseBits, spdHash), 16, aOut, 9), "removed horse len");
+                checkEq(0, aOut[0] & 0xFF, "removed horse returns None");
+
+                // Bad request/output lengths and dedicated-server null client lookup.
+                checkEq(-1, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    new byte[15], 15, aOut, 9), "short inLen rejected");
+                checkEq(-1, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    new byte[17], 17, aOut, 9), "long inLen rejected");
+                checkEq(-1, attrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(calfBits, spdHash), 16, aOut, 8), "short outCap rejected");
+                Mc264Attributes dedAttrs = new Mc264Attributes(rt, null);
+                checkEq(9, dedAttrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
+                    attrReq(calfBits, spdHash), 16, aOut, 9), "ded null srv len");
+                checkEq(0, aOut[0] & 0xFF, "ded null srv returns None");
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.
                 TestServerLevel soundLevel = alloc(TestServerLevel.class);

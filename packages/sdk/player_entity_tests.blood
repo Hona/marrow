@@ -863,9 +863,12 @@ test "issue_972_sim_host_entity_details_and_siblings_resolve_player_entity" {
         // Attributes, traits, equip mask/set, attachments/overrides.
         assert WorldWrite.entity_attr_modifier_set(p1_live, reach, "demo:ring", 2.0f64, ATTR_OP_ADD_VALUE, false)
         assert WorldRead.entity_attr_value(p1_back, reach) == .Some(5.0f64)
+        assert WorldRead.entity_attr_base_value(p1_back, reach) == .Some(3.0f64)
         assert WorldWrite.entity_attr_modifier_remove(p1_back, reach, "demo:ring")
         assert WorldRead.entity_attr_value(p1_live, reach) == .Some(3.0f64)
+        assert WorldRead.entity_attr_base_value(p1_live, reach) == .Some(3.0f64)
         assert WorldRead.entity_attr_value(unknown, reach) is .None
+        assert WorldRead.entity_attr_base_value(unknown, reach) is .None
         assert WorldWrite.entity_set_traits(p1_back, TRAIT_PIGLIN_SAFE, 0u32, 1i16, 0i16)
         assert WorldWrite.entity_set_traits(p1_live, TRAIT_CAN_GLIDE, TRAIT_PIGLIN_SAFE, 2i16, 0i16)
         assert !WorldWrite.entity_equip_set(p1_live, 6u8, elytra, 0u32, 1u32)

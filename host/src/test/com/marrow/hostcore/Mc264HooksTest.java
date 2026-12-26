@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 155, "expected 155 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 156, "expected 156 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9578,13 +9578,13 @@ public final class Mc264HooksTest {
             "server does not target MinecartSpawner");
         check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
             "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 256,
-            "expected 256 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 257,
+            "expected 257 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 257,
-            "expected 257 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 258,
+            "expected 258 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 258, "expected 258 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 259, "expected 259 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9811,6 +9811,8 @@ public final class Mc264HooksTest {
             check(Mc264Hooks.isTargetClass(swapCls, false, false, false), "base client targets " + swapCls);
         }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOOD_DATA, true), "server targets FoodData");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TADPOLE, true), "server targets Tadpole");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TADPOLE, false, false, false), "base client targets Tadpole");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, true), "server targets PalettedContainer");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, false, false, false),
             "base client targets PalettedContainer");
@@ -11278,6 +11280,26 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")
                                 .contains(Mc264Hooks.BLOCK_LIFECYCLE + ".onRedstoneOpenSetBlock"),
                             "dedicated-server 26.4.1 TrapDoorBlock keeps onRedstoneOpenSetBlock hook");
+                    } else if (Mc264Hooks.CLS_TADPOLE.equals(internal)) {
+                        ClassModel tpModel = ClassFile.of().parse(patched);
+                        check(tpModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_TADPOLE_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 Tadpole implements MarrowTadpoleAccess");
+                        check(tpModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getTicksLeftUntilAdult".equals(mm.methodName().stringValue())
+                                    && "()I".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 Tadpole exposes marrow$getTicksLeftUntilAdult()I");
+                        check(methodInvokes(patched, "marrow$getTicksLeftUntilAdult", "()I")
+                                .contains(Mc264Hooks.CLS_TADPOLE + ".getTicksLeftUntilAdult"),
+                            "patched 26.4.1 Tadpole.marrow$getTicksLeftUntilAdult calls getTicksLeftUntilAdult");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "MarrowTadpoleAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_TADPOLE_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 Tadpole implements MarrowTadpoleAccess");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 Tadpole passes ClassFile.verify");
                     } else if (Mc264Hooks.CLS_FENCE_GATE_BLOCK.equals(internal)) {
                         check(methodInvokes(patched, "neighborChanged",
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")

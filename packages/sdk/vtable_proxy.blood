@@ -7364,6 +7364,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_attr_value_locked(st, entity, attr_hash)
         })
     }
+    fn entity_attr_base_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
+        std.sync.Shared.with_mutex<SimState, Option<f64>>(s, |mut st: SimState| -> Option<f64> {
+            sim_entity_attr_base_value_locked(st, entity, attr_hash)
+        })
+    }
     fn entity_equip_mask(entity: ai.EntityId) -> Option<u8> {
         std.sync.Shared.with_mutex<SimState, Option<u8>>(s, |mut st: SimState| -> Option<u8> {
             let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
@@ -10910,7 +10915,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
             let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
-            sim_animal_set_in_love_locked(mut st.expl_animal, resolved, ticks)
+            let ok: bool = sim_animal_set_in_love_locked(mut st.expl_animal, resolved, ticks)
+            if ok {
+                if st.ei.details.lookup(resolved.bits) is .Some(d0) {
+                    let d: EntityDetails = d0
+                    d.flags = d.flags | ED_FLAG_IN_LOVE
+                    st.ei.details.insert(resolved.bits, d)
+                }
+            }
+            ok
         })
     }
     fn entity_set_age(entity: ai.EntityId, age: i32) -> bool {

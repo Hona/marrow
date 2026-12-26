@@ -42,6 +42,10 @@ public final class WearablesCodec {
     /** Client-only: set or clear one mod slot's multiplicative held-item tint ({@code Gpu.held_item_tint_set}). */
     public static final int SYNC_OP_HELD_ITEM_TINT_SET = 315;
 
+    // --- Server / common attribute base-value read (316) ---
+    /** Read-only (server/common): read an entity's unmodified {@code AttributeMap.getBaseValue} ({@code WorldRead.entity_attr_base_value}). */
+    public static final int SYNC_OP_ATTR_BASE_VALUE = 316;
+
     /** Reserved S2C-only host channel replicating merged entity traits and movement/use scalars to remote clients. */
     public static final String CHANNEL_TRAITS = "marrow:traits";
     /** {@code xxh64("marrow:traits", 0)} used to block spoofed mod frames. */
@@ -65,7 +69,8 @@ public final class WearablesCodec {
     }
 
     public static boolean isAttrSyncOp(int op) {
-        return op >= SYNC_OP_ATTR_BASE && op <= SYNC_OP_ATTR_END;
+        return (op >= SYNC_OP_ATTR_BASE && op <= SYNC_OP_ATTR_END)
+            || op == SYNC_OP_ATTR_BASE_VALUE;
     }
 
     // --- EntityAttachment wire layout (56 bytes LE) ---

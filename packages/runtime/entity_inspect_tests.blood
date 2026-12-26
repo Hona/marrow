@@ -1446,3 +1446,188 @@ test "issue_1070_entity_age_ticks_and_hidden_overrides_runtime_dispatch" {
         assert tlt_spy_read(spy_mem).0 == 0u64
     }
 }
+
+priv shareable extern service Ei1145SyncMockSym {
+    @c_symbol("mrt_ei_1145_sync_mock")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `SYNC_OP_ATTR_BASE_VALUE` and `SYNC_OP_ENTITY_DETAILS`.
+@c_fn("mrt_ei_1145_sync_mock")
+priv fn mrt_ei_1145_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC } {
+        if op == SYNC_OP_ATTR_BASE_VALUE.to_i32() {
+            if in_addr == 0u64 || in_len != 16i32 || out_addr == 0u64 || out_cap < 9i32 {
+                return -2i32
+            }
+            let req: [u8; 16] = [0u8; 16]
+            sys.SysC.msys_mem_copy(in_addr, mut req)
+            let ah: u64 = wire.get_u64_le(req, 8u64)
+            let resp: [u8; 9] = [0u8; 9]
+            if ah == 1u64 {
+                resp[0u64] = 1u8
+                wire.put_u64_le(mut resp, 1u64, 0.25f64.to_bits())
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 9i32
+            }
+            if ah == 2u64 {
+                resp[0u64] = 1u8
+                wire.put_u64_le(mut resp, 1u64, 0x7FF8_0000_0000_0000u64)
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 9i32
+            }
+            if ah == 3u64 {
+                resp[0u64] = 1u8
+                wire.put_u64_le(mut resp, 1u64, 0x7FF0_0000_0000_0000u64)
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 9i32
+            }
+            if ah == 4u64 {
+                resp[0u64] = 1u8
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..4u64])
+                return 4i32
+            }
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 9i32
+        }
+        if op == SYNC_OP_ENTITY_DETAILS.to_i32() {
+            if in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 || out_cap < 73i32 {
+                return -2i32
+            }
+            let req: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_copy(in_addr, mut req)
+            let id_lo: u32 = wire.get_u32_le(req, 0u64)
+            let resp: [u8; 105] = [0u8; 105]
+            let d: marrow.EntityDetails = marrow.entity_details_empty()
+            if id_lo == 1u32 && out_cap >= 105i32 {
+                d.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB | marrow.ED_FLAG_AGE_LOCKED
+                d.age = -18000i32
+                d.type_hash = 0x7ADu64
+                resp[0u64] = 1u8
+                let _ = marrow.encode_entity_details(d, mut resp[1u64..105u64])
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 105i32
+            }
+            if id_lo == 2u32 {
+                d.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB | marrow.ED_FLAG_AGEABLE | marrow.ED_FLAG_IS_ANIMAL | marrow.ED_FLAG_IN_LOVE
+                d.age = 0i32
+                resp[0u64] = 1u8
+                let _ = marrow.encode_entity_details(d, mut resp[1u64..73u64])
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..73u64])
+                return 73i32
+            }
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+            return 1i32
+        }
+        -2i32
+    }
+}
+
+test "issue_1145_attr_base_value_and_ed_flags_runtime_dispatch" {
+    assert SYNC_OP_ATTR_BASE_VALUE == 316u32
+    assert rt_is_wr_wearables_op(marrow.OP_WR_ENTITY_ATTR_BASE_VALUE)
+    assert rt_host_sync_op_is_read_only(SYNC_OP_ATTR_BASE_VALUE)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_ATTR_BASE_VALUE)
+
+    provide { sys.SysC, RtC, Ei1145SyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 29u32
+        let slot_nocap: u32 = 30u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        let tadpole: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+        let cow: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, cow.bits)
+        wire.put_u64_le(mut req, 8u64, 1u64)
+        let out8: [u8; 8] = [0u8; 8]
+        let out9: [u8; 9] = [0u8; 9]
+
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_ENTITY_ATTR_BASE_VALUE, req, mut out9) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_ATTR_BASE_VALUE, [0u8; 15], mut out9) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_ATTR_BASE_VALUE, [0u8; 17], mut out9) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_ATTR_BASE_VALUE, req, mut out8) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Unbound host_sync_call_fn returns absent (9 B, tag 0).
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_ATTR_BASE_VALUE, req, mut out9) == 9i32
+        assert out9[0u64] == 0u8
+
+        let mock_fn: u64 = std.ffi.CFn.raw(Ei1145SyncMockSym.entry())
+        assert mock_fn != 0u64
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+
+        // Raw vtable clears non-finite and truncated replies to absent (tag 0, zero payload).
+        let req_nan: [u8; 16] = req
+        wire.put_u64_le(mut req_nan, 8u64, 2u64)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_ATTR_BASE_VALUE, req_nan, mut out9) == 9i32
+        assert out9[0u64] == 0u8 && wire.get_u64_le(out9, 1u64) == 0u64
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_attr_base_value(cow, 1u64) == .Some(0.25f64)
+                assert marrow.WorldRead.entity_attr_base_value(cow, 2u64) is .None
+                assert marrow.WorldRead.entity_attr_base_value(cow, 3u64) is .None
+                assert marrow.WorldRead.entity_attr_base_value(cow, 4u64) is .None
+                assert marrow.WorldRead.entity_attr_base_value(cow, 9u64) is .None
+                assert marrow.WorldRead.entity_attr_base_value(ai.ENTITY_NULL, 1u64) is .None
+                assert marrow.WorldRead.entity_attr_base_value(cow, 0u64) is .None
+
+                let .Some(dt) = marrow.WorldRead.entity_details(tadpole) else { assert false; return }
+                assert dt.age == -18000i32 && dt.type_hash == 0x7ADu64
+                assert (dt.flags & (marrow.ED_FLAG_AGE_LOCKED | marrow.ED_FLAG_IN_LOVE)) == marrow.ED_FLAG_AGE_LOCKED
+                assert (dt.flags & marrow.ED_FLAG_AGEABLE) == 0u32
+
+                let .Some(dc) = marrow.WorldRead.entity_details(cow) else { assert false; return }
+                assert dc.age == 0i32
+                assert (dc.flags & (marrow.ED_FLAG_AGE_LOCKED | marrow.ED_FLAG_IN_LOVE)) == marrow.ED_FLAG_IN_LOVE
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_attr_base_value(cow, 1u64) == .Some(0.25f64)
+            assert marrow.WorldRead.entity_attr_base_value(cow, 2u64) is .None
+            assert marrow.WorldRead.entity_attr_base_value(cow, 4u64) is .None
+            assert marrow.WorldRead.entity_attr_base_value(cow, 9u64) is .None
+            assert marrow.WorldRead.entity_attr_base_value(ai.ENTITY_NULL, 1u64) is .None
+            assert marrow.WorldRead.entity_attr_base_value(cow, 0u64) is .None
+        }
+
+        // Common side gating matches entity_attr_value: client hooks also forward to the host sync call.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_attr_base_value(cow, 1u64) == .Some(0.25f64)
+            }
+        }
+    }
+}
