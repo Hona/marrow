@@ -17080,7 +17080,19 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-758.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC887837B601BD2BCL, 0L, 5141, "0.3.13"),
             HostAbi.MC_26_4_1, true).ok(), "i1152: prior 758-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 145, "i1152: at least 145 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-759.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x566ABCED15BA563AL, 0L, 5141, "0.3.13"),
+            HostAbi.MC_26_4_1, true).ok(), "i1154: prior 759-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 146, "i1154: at least 146 compatible ABI v4 hashes");
+        checkEq(37, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, "i1154: SYNC_OP_VILLAGER_INFO == 37");
+        checkEq(38, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, "i1154: SYNC_OP_VILLAGER_RESTOCK == 38");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_INFO), "i1154: 37 in playerOps range");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK), "i1154: 38 in playerOps range");
+        checkEq(8, PlayerOpsCodec.VILLAGER_INFO_REQ_BYTES, "i1154: VILLAGER_INFO_REQ_BYTES == 8");
+        checkEq(29, PlayerOpsCodec.VILLAGER_INFO_HDR_BYTES, "i1154: VILLAGER_INFO_HDR_BYTES == 29");
+        checkEq(541, PlayerOpsCodec.VILLAGER_INFO_MAX_RESP_BYTES, "i1154: VILLAGER_INFO_MAX_RESP_BYTES == 541");
+        checkEq(8, PlayerOpsCodec.VILLAGER_RESTOCK_REQ_BYTES, "i1154: VILLAGER_RESTOCK_REQ_BYTES == 8");
+        checkEq(22, PlayerOpsCodec.VILLAGER_RESTOCK_RESP_BYTES, "i1154: VILLAGER_RESTOCK_RESP_BYTES == 22");
         checkEq(6000, ServerEventCodec.ITEM_ENTITY_LIFETIME_TICKS, "i1070: ITEM_ENTITY_LIFETIME_TICKS == 6000");
         checkEq(-32768, ServerEventCodec.ITEM_ENTITY_INFINITE_LIFETIME, "i1070: ITEM_ENTITY_INFINITE_LIFETIME == -32768");
         checkEq(426, ClientVfxCodec.SYNC_OP_ENTITY_AGE_TICKS, "i1070: SYNC_OP_ENTITY_AGE_TICKS == 426");

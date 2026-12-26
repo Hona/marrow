@@ -6471,6 +6471,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_eye_height_locked(st, entity)
         })
     }
+    fn villager_info(entity: ai.EntityId) -> Option<VillagerInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<VillagerInfo>>(s, |mut st: SimState| -> Option<VillagerInfo> {
+            sim_villager_info_locked(st, entity)
+        })
+    }
+    fn villager_restock(entity: ai.EntityId) -> Option<VillagerRestock> {
+        std.sync.Shared.with_mutex<SimState, Option<VillagerRestock>>(s, |mut st: SimState| -> Option<VillagerRestock> {
+            sim_villager_restock_locked(st, entity)
+        })
+    }
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
         let (cnt, buf): (u32, [EntityEffect; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [EntityEffect; 64])>(
             s,
@@ -10057,6 +10067,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 sim_remove_ride_links_for_locked(mut st, resolved)
                 sim_remove_entity_extras_locked(mut st, resolved)
                 let _ = st.ei.eye_heights.remove(resolved.bits)
+                let _ = st.ei.villager_info.remove(resolved.bits)
+                let _ = st.ei.villager_restock.remove(resolved.bits)
                 let _ht: u32 = sim_held_item_tint_remove_entity_locked(mut st.wearables, resolved.bits)
                 let _ = st.client_vfx.entity_ages.remove(resolved.bits)
             }

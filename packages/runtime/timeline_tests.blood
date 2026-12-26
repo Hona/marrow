@@ -1983,6 +1983,23 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 9i32
         }
+        if op_u == SYNC_OP_VILLAGER_INFO && out_cap >= 36i32 {
+            let r: [u8; 64] = [0u8; 64]
+            let n: i64 = marrow.encode_villager_info(mut r, marrow.VillagerInfo {
+                profession_hash: 11u64, type_hash: 22u64, level: 2u32, has_work_sound: true,
+                profession_name: "Farmer", profession_key: "k",
+            })
+            sys.SysC.msys_mem_write(out_addr, r[0u64..n.to_u64()])
+            return n.to_i32()
+        }
+        if op_u == SYNC_OP_VILLAGER_RESTOCK && out_cap >= 22i32 {
+            let r: [u8; 22] = [0u8; 22]
+            let _ = marrow.encode_villager_restock(mut r, marrow.VillagerRestock {
+                has_used_offer: true, restocks_today: 1u32, last_restock_game_time: 100i64, game_time: 500i64,
+            })
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 22i32
+        }
         if op_u == SYNC_OP_ATTR_BASE_VALUE && out_cap >= 9i32 {
             let r: [u8; 9] = [0u8; 9]
             r[0u64] = 1u8
@@ -2208,7 +2225,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 88] = [
+        let read_ops: [u32; 90] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2227,6 +2244,8 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_PLAYER_OPEN_MENU,
             SYNC_OP_ENTITY_EYE_HEIGHT,
             SYNC_OP_PLAYER_RESPAWN,
+            SYNC_OP_VILLAGER_INFO,
+            SYNC_OP_VILLAGER_RESTOCK,
             HC_BLOCK_PLACEMENT_STATE,
             HC_BLOCK_TOOL_CHECK,
             HC_PORT_INFO,
@@ -2845,8 +2864,10 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert marrow.WorldRead.entity_attr_value(eid, 1u64) == .Some(20.0f64)
                 assert marrow.WorldRead.entity_attr_base_value(eid, 1u64) == .Some(12.5f64)
                 assert marrow.WorldRead.entity_equip_mask(eid) == .Some(0x3Fu8)
+                assert marrow.WorldRead.villager_info(eid) is .Some(_)
+                assert marrow.WorldRead.villager_restock(eid) is .Some(_)
             }
-            assert tlt_spy_read(spy_mem).0 == 20u64
+            assert tlt_spy_read(spy_mem).0 == 22u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

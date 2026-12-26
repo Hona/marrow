@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 157, "expected 157 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 158, "expected 158 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9578,13 +9578,13 @@ public final class Mc264HooksTest {
             "server does not target MinecartSpawner");
         check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
             "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 258,
-            "expected 258 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 259,
+            "expected 259 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 259,
-            "expected 259 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 260,
+            "expected 260 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 260, "expected 260 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 261, "expected 261 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9815,6 +9815,10 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TADPOLE, false, false, false), "base client targets Tadpole");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY, true), "server targets CampfireBlockEntity");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY, false, false, false), "base client targets CampfireBlockEntity");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, true), "server targets AbstractVillager");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, false, false, false), "base client targets AbstractVillager");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VILLAGER, true), "server targets Villager");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VILLAGER, false, false, false), "base client targets Villager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, true), "server targets PalettedContainer");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PALETTED_CONTAINER, false, false, false),
             "base client targets PalettedContainer");
@@ -11337,6 +11341,85 @@ public final class Mc264HooksTest {
                             "dedicated-server 26.4.1 CampfireBlockEntity implements MarrowCampfireAccess");
                         check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
                             "dedicated-server patched 26.4.1 CampfireBlockEntity passes ClassFile.verify");
+                    } else if (Mc264Hooks.CLS_ABSTRACT_VILLAGER.equals(internal)) {
+                        ClassModel avModel = ClassFile.of().parse(patched);
+                        check(avModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.ABSTRACT_VILLAGER_OFFERS_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 AbstractVillager implements AbstractVillagerOffersAccess");
+                        check(avModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getRawOffers".equals(mm.methodName().stringValue())
+                                    && "()Lnet/minecraft/world/item/trading/MerchantOffers;".equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                            && Mc264Hooks.CLS_ABSTRACT_VILLAGER.equals(fi.owner().asInternalName())
+                                            && "offers".equals(fi.name().stringValue())
+                                            && "Lnet/minecraft/world/item/trading/MerchantOffers;".equals(fi.type().stringValue()))),
+                            "patched 26.4.1 AbstractVillager exposes marrow$getRawOffers via GETFIELD");
+                        check(methodInvokes(patched, "marrow$getRawOffers",
+                                "()Lnet/minecraft/world/item/trading/MerchantOffers;").isEmpty(),
+                            "patched 26.4.1 AbstractVillager.marrow$getRawOffers invokes no methods (never getOffers)");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "AbstractVillagerOffersAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.ABSTRACT_VILLAGER_OFFERS_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 AbstractVillager implements AbstractVillagerOffersAccess");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 AbstractVillager passes ClassFile.verify");
+                    } else if (Mc264Hooks.CLS_VILLAGER.equals(internal)) {
+                        ClassModel vModel = ClassFile.of().parse(patched);
+                        check(vModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_VILLAGER_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 Villager implements MarrowVillagerAccess");
+                        check(vModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getNumberOfRestocksToday".equals(mm.methodName().stringValue())
+                                    && "()I".equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                            && Mc264Hooks.CLS_VILLAGER.equals(fi.owner().asInternalName())
+                                            && "numberOfRestocksToday".equals(fi.name().stringValue())
+                                            && "I".equals(fi.type().stringValue()))),
+                            "patched 26.4.1 Villager exposes marrow$getNumberOfRestocksToday()I via GETFIELD");
+                        check(vModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getLastRestockGameTime".equals(mm.methodName().stringValue())
+                                    && "()J".equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                            && Mc264Hooks.CLS_VILLAGER.equals(fi.owner().asInternalName())
+                                            && "lastRestockGameTime".equals(fi.name().stringValue())
+                                            && "J".equals(fi.type().stringValue()))),
+                            "patched 26.4.1 Villager exposes marrow$getLastRestockGameTime()J via GETFIELD");
+                        check(methodInvokes(patched, "updateSpecialPrices",
+                                "(Lnet/minecraft/world/entity/player/Player;)V")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".getVillagerReputation"),
+                            "patched 26.4.1 Villager keeps getVillagerReputation redirect");
+                        check(ClassFileHooker.implementFieldAccessors(
+                                patched,
+                                Mc264Hooks.IFACE_VILLAGER_ACCESS,
+                                List.of(
+                                    new ClassFileHooker.FieldAccessor(
+                                        "numberOfRestocksToday", "I", "marrow$getNumberOfRestocksToday", null),
+                                    new ClassFileHooker.FieldAccessor(
+                                        "lastRestockGameTime", "J", "marrow$getLastRestockGameTime", null)),
+                                List.of(),
+                                resolver) == null,
+                            "MarrowVillagerAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_VILLAGER_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 Villager implements MarrowVillagerAccess");
+                        check(methodInvokes(srvPatched, "updateSpecialPrices",
+                                "(Lnet/minecraft/world/entity/player/Player;)V")
+                                .contains(Mc264Hooks.ENTITY_TRAITS + ".getVillagerReputation"),
+                            "dedicated-server 26.4.1 Villager keeps getVillagerReputation redirect");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 Villager passes ClassFile.verify");
                     } else if (Mc264Hooks.CLS_FENCE_GATE_BLOCK.equals(internal)) {
                         check(methodInvokes(patched, "neighborChanged",
                                 "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V")

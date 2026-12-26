@@ -428,6 +428,83 @@ public final class PlayerOpsTest {
         }
     }
 
+    private static void testVillagerSyncCodecs() {
+        checkEq(37, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, "SYNC_OP_VILLAGER_INFO == 37");
+        checkEq(8, PlayerOpsCodec.VILLAGER_INFO_REQ_BYTES, "villager info req == 8");
+        checkEq(29, PlayerOpsCodec.VILLAGER_INFO_HDR_BYTES, "villager info hdr == 29");
+        checkEq(256, PlayerOpsCodec.VILLAGER_INFO_MAX_NAME_BYTES, "villager info max name == 256");
+        checkEq(256, PlayerOpsCodec.VILLAGER_INFO_MAX_KEY_BYTES, "villager info max key == 256");
+        checkEq(541, PlayerOpsCodec.VILLAGER_INFO_MAX_RESP_BYTES, "villager info max resp == 541");
+        checkEq(1, PlayerOpsCodec.VILLAGER_FLAG_HAS_WORK_SOUND, "VILLAGER_FLAG_HAS_WORK_SOUND == 1");
+        checkEq(1, PlayerOpsCodec.VILLAGER_FLAG_MASK, "VILLAGER_FLAG_MASK == 1");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_INFO), "37 in player sync op range");
+
+        checkEq(38, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, "SYNC_OP_VILLAGER_RESTOCK == 38");
+        checkEq(8, PlayerOpsCodec.VILLAGER_RESTOCK_REQ_BYTES, "villager restock req == 8");
+        checkEq(22, PlayerOpsCodec.VILLAGER_RESTOCK_RESP_BYTES, "villager restock resp == 22");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK), "38 in player sync op range");
+
+        byte[] buf = new byte[560];
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        int n = PlayerOpsCodec.encodeVillagerInfo(
+            buf, 4, 541,
+            0x1122_3344_5566_7788L, 0x8877_6655_4433_2211L,
+            3, PlayerOpsCodec.VILLAGER_FLAG_HAS_WORK_SOUND,
+            "Librarian", "entity.minecraft.villager.librarian");
+        checkEq(29 + 9 + 35, n, "encodeVillagerInfo len");
+        checkEq(0x5A, buf[3] & 0xFF, "prefix untouched");
+        checkEq(1, buf[4] & 0xFF, "present tag");
+        checkEq(0x1122_3344_5566_7788L, PlayerOpsCodec.le64(buf, 5), "prof hash");
+        checkEq(0x8877_6655_4433_2211L, PlayerOpsCodec.le64(buf, 13), "type hash");
+        checkEq(3, PlayerOpsCodec.le32(buf, 21), "level");
+        checkEq(1, PlayerOpsCodec.le32(buf, 25), "flags");
+        checkEq(9, (buf[29] & 0xFF) | ((buf[30] & 0xFF) << 8), "name len");
+        checkEq(35, (buf[31] & 0xFF) | ((buf[32] & 0xFF) << 8), "key len");
+        check("Librarian".equals(new String(buf, 33, 9, java.nio.charset.StandardCharsets.UTF_8)), "name utf8");
+        check("entity.minecraft.villager.librarian".equals(
+            new String(buf, 42, 35, java.nio.charset.StandardCharsets.UTF_8)), "key utf8");
+
+        // Negative level clamps to 0; null strings encode as empty; multibyte UTF-8 truncates on code-point boundary.
+        String mb = "a".repeat(255) + "\u00E9";
+        int nm = PlayerOpsCodec.encodeVillagerInfo(buf, 0, 541, 0L, 0L, -7, 0, mb, mb);
+        checkEq(29 + 255 + 255, nm, "multibyte clamp drops split 2-byte char");
+        checkEq(0, PlayerOpsCodec.le32(buf, 17), "negative level clamped to 0");
+        checkEq(255, (buf[25] & 0xFF) | ((buf[26] & 0xFF) << 8), "clamped name len");
+        checkEq(255, (buf[27] & 0xFF) | ((buf[28] & 0xFF) << 8), "clamped key len");
+        checkEq(29, PlayerOpsCodec.encodeVillagerInfo(buf, 0, 29, 1L, 2L, 1, 0, null, null), "null strings empty");
+
+        // Invalid bounds and unknown flags rejected.
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(null, 0, 29, 0L, 0L, 1, 0, "", ""), "null dst");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(buf, -1, 29, 0L, 0L, 1, 0, "", ""), "neg off");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(buf, 0, 28, 0L, 0L, 1, 0, "", ""), "short hdr cap");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(buf, 0, 29, 0L, 0L, 1, 0, "x", ""), "short payload cap");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(buf, 540, 29, 0L, 0L, 1, 0, "", ""), "off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(buf, Integer.MAX_VALUE, 29, 0L, 0L, 1, 0, "", ""), "off overflow");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerInfo(buf, 0, 541, 0L, 0L, 1, 2, "", ""), "unknown flag bit");
+
+        // VillagerRestock codec.
+        byte[] rb = new byte[32];
+        java.util.Arrays.fill(rb, (byte) 0x5A);
+        checkEq(22, PlayerOpsCodec.encodeVillagerRestock(rb, 2, 22, true, 2, 12_345L, 24_345L), "restock len");
+        checkEq(0x5A, rb[1] & 0xFF, "restock prefix untouched");
+        checkEq(1, rb[2] & 0xFF, "restock present");
+        checkEq(1, rb[3] & 0xFF, "restock hasUsed true");
+        checkEq(2, PlayerOpsCodec.le32(rb, 4), "restocksToday 2");
+        checkEq(12_345L, PlayerOpsCodec.le64(rb, 8), "lastRestockGameTime");
+        checkEq(24_345L, PlayerOpsCodec.le64(rb, 16), "gameTime");
+
+        checkEq(22, PlayerOpsCodec.encodeVillagerRestock(rb, 0, 22, false, -3, 0L, Long.MAX_VALUE), "restock clamp");
+        checkEq(0, rb[1] & 0xFF, "restock hasUsed false");
+        checkEq(0, PlayerOpsCodec.le32(rb, 2), "negative restocksToday clamped to 0");
+        checkEq(Long.MAX_VALUE, PlayerOpsCodec.le64(rb, 14), "max gameTime");
+
+        checkEq(-1, PlayerOpsCodec.encodeVillagerRestock(null, 0, 22, false, 0, 0L, 0L), "restock null dst");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerRestock(rb, -1, 22, false, 0, 0L, 0L), "restock neg off");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerRestock(rb, 0, 21, false, 0, 0L, 0L), "restock short cap");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerRestock(rb, 12, 22, false, 0, 0L, 0L), "restock off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeVillagerRestock(rb, Integer.MAX_VALUE, 22, false, 0, 0L, 0L), "restock overflow");
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
@@ -435,6 +512,7 @@ public final class PlayerOpsTest {
         testPlayerSetGameModeSyncCodec();
         testPlayerUseBlockSyncCodec();
         testPlayerRespawnSyncCodec();
+        testVillagerSyncCodecs();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

@@ -246,6 +246,53 @@ public final class Mc264PillarOPr4Test {
         checkEq(0, eyeOut[0], "encodeEntityEyeHeight null absent");
         verifyEntityInspectEyeHeightBytecode();
 
+        // #1154: SYNC_OP_VILLAGER_INFO (37, common) and SYNC_OP_VILLAGER_RESTOCK (38, server-only).
+        checkEq(37, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, "SYNC_OP_VILLAGER_INFO");
+        checkEq(38, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, "SYNC_OP_VILLAGER_RESTOCK");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_INFO), "isPlayerSyncOp 37");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK), "isPlayerSyncOp 38");
+        byte[] vReq = new byte[8];
+        PlayerOpsCodec.putLe64(vReq, 0, (1L << 32) | 42L);
+        byte[] viOut = new byte[PlayerOpsCodec.VILLAGER_INFO_MAX_RESP_BYTES];
+        byte[] vrOut = new byte[PlayerOpsCodec.VILLAGER_RESTOCK_RESP_BYTES];
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, null, 8, viOut, viOut.length), "villager_info null in");
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, vReq, 7, viOut, viOut.length), "villager_info short inLen");
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, vReq, 9, viOut, viOut.length), "villager_info long inLen");
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, new byte[7], 8, viOut, viOut.length), "villager_info short in");
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, vReq, 8, null, 1), "villager_info null out");
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, vReq, 8, viOut, 0), "villager_info zero outCap");
+        checkEq(-1, Mc264EntityInspect.syncVillagerInfo(null, null, vReq, 8, new byte[4], 5), "villager_info short out");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, null, 8, vrOut, 22), "villager_restock null in");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, vReq, 7, vrOut, 22), "villager_restock short inLen");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, vReq, 9, vrOut, 22), "villager_restock long inLen");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, new byte[7], 8, vrOut, 22), "villager_restock short in");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, vReq, 8, null, 22), "villager_restock null out");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, vReq, 8, vrOut, 21), "villager_restock short outCap");
+        checkEq(-1, Mc264EntityInspect.syncVillagerRestock(null, null, vReq, 8, new byte[21], 22), "villager_restock short out");
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(vReq, 0, badId);
+            viOut[0] = 9;
+            checkEq(1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, vReq, 8, viOut, viOut.length),
+                "villager_info routed before server-thread check for id=" + badId);
+            checkEq(0, viOut[0], "villager_info absent for null srv/adapter id=" + badId);
+            checkEq(-1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, vReq, 8, vrOut, 22),
+                "villager_restock gated behind server-thread check for id=" + badId);
+            vrOut[0] = 9;
+            checkEq(1, Mc264EntityInspect.syncVillagerRestock(null, null, vReq, 8, vrOut, 22),
+                "syncVillagerRestock direct null srv absent len id=" + badId);
+            checkEq(0, vrOut[0], "syncVillagerRestock direct null srv absent id=" + badId);
+        }
+        viOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeVillagerInfo(null, viOut, viOut.length), "encodeVillagerInfo null len");
+        checkEq(0, viOut[0], "encodeVillagerInfo null absent");
+        viOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeVillagerData(null, viOut, viOut.length), "encodeVillagerData null len");
+        checkEq(0, viOut[0], "encodeVillagerData null absent");
+        vrOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeVillagerRestock(null, vrOut, 22), "encodeVillagerRestock null len");
+        checkEq(0, vrOut[0], "encodeVillagerRestock null absent");
+        verifyEntityInspectVillagerBytecode();
+
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
             Mc264ExplosionAnimalOps.handleHostCall(null, 199, new byte[0], 0, out, 64), "unknown op 199");
 
@@ -402,6 +449,73 @@ public final class Mc264PillarOPr4Test {
             check(callsIsRemoved, "Mc264EntityInspect invokes Entity.isRemoved()Z directly");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+    }
+
+    private static void verifyEntityInspectVillagerBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present for villager check");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean callsForbidden = false;
+            boolean callsRawOffers = false;
+            boolean callsRestocksToday = false;
+            boolean callsLastRestock = false;
+            boolean callsGetUses = false;
+            boolean callsGetGameTime = false;
+            boolean callsGetResourceKey = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    if ("getOffers".equals(name) || "needsToRestock".equals(name) || "shouldRestock".equals(name)) {
+                        callsForbidden = true;
+                    } else if ("net/minecraft/world/item/trading/MerchantOffer".equals(owner) && "getUses".equals(name)) {
+                        callsGetUses = true;
+                    } else if (("net/minecraft/server/level/ServerLevel".equals(owner)
+                        || "net/minecraft/world/level/Level".equals(owner)) && "getGameTime".equals(name)) {
+                        callsGetGameTime = true;
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.InterfaceMethodRefEntry imr) {
+                    String owner = imr.owner().asInternalName();
+                    String name = imr.name().stringValue();
+                    if ("getOffers".equals(name) || "needsToRestock".equals(name) || "shouldRestock".equals(name)) {
+                        callsForbidden = true;
+                    } else if ("com/marrow/mc264/AbstractVillagerOffersAccess".equals(owner)
+                        && "marrow$getRawOffers".equals(name)) {
+                        callsRawOffers = true;
+                    } else if ("com/marrow/bridge/MarrowVillagerAccess".equals(owner)
+                        && "marrow$getNumberOfRestocksToday".equals(name)) {
+                        callsRestocksToday = true;
+                    } else if ("com/marrow/bridge/MarrowVillagerAccess".equals(owner)
+                        && "marrow$getLastRestockGameTime".equals(name)) {
+                        callsLastRestock = true;
+                    } else if ("net/minecraft/core/Registry".equals(owner) && "getResourceKey".equals(name)) {
+                        callsGetResourceKey = true;
+                    }
+                }
+            }
+            check(!callsForbidden, "Mc264EntityInspect never invokes getOffers/needsToRestock/shouldRestock");
+            check(callsRawOffers, "Mc264EntityInspect reads AbstractVillagerOffersAccess.marrow$getRawOffers");
+            check(callsRestocksToday, "Mc264EntityInspect reads MarrowVillagerAccess.marrow$getNumberOfRestocksToday");
+            check(callsLastRestock, "Mc264EntityInspect reads MarrowVillagerAccess.marrow$getLastRestockGameTime");
+            check(callsGetUses, "Mc264EntityInspect reads MerchantOffer.getUses");
+            check(callsGetGameTime, "Mc264EntityInspect reads Level/ServerLevel.getGameTime");
+            check(callsGetResourceKey, "Mc264EntityInspect uses Registry.getResourceKey (not DefaultedRegistry.getKey)");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/AbstractVillagerOffersAccess.class")) {
+            check(in != null, "AbstractVillagerOffersAccess.class present");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean usesClient = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce && ce.asInternalName().startsWith("net/minecraft/client/")) {
+                    usesClient = true;
+                }
+            }
+            check(!usesClient, "AbstractVillagerOffersAccess has zero net.minecraft.client refs");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading AbstractVillagerOffersAccess.class", ex);
         }
     }
 

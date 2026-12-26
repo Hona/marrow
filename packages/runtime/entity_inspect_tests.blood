@@ -1631,3 +1631,254 @@ test "issue_1145_attr_base_value_and_ed_flags_runtime_dispatch" {
         }
     }
 }
+
+priv shareable extern service Ei1154SyncMockSym {
+    @c_symbol("mrt_ei_1154_sync_mock")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `SYNC_OP_VILLAGER_INFO` and `SYNC_OP_VILLAGER_RESTOCK`.
+@c_fn("mrt_ei_1154_sync_mock")
+priv fn mrt_ei_1154_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC } {
+        if in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 {
+            return -2i32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req)
+        let id_lo: u32 = wire.get_u32_le(req, 0u64)
+        if op == SYNC_OP_VILLAGER_INFO.to_i32() {
+            if out_cap < 1i32 { return -2i32 }
+            let resp: [u8; 541] = [0u8; 541]
+            if id_lo == 1u32 {
+                let info: marrow.VillagerInfo = marrow.VillagerInfo {
+                    profession_hash: 0x101u64,
+                    type_hash: 0x202u64,
+                    level: 3u32,
+                    has_work_sound: true,
+                    profession_name: "Cleric",
+                    profession_key: "entity.minecraft.villager.cleric",
+                }
+                let n: i64 = marrow.encode_villager_info(mut resp, info)
+                if n <= 0i64 || n > out_cap.to_i64() { return -2i32 }
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..n.to_u64()])
+                return n.to_i32()
+            }
+            if id_lo == 2u32 {
+                // Malformed: unknown flag bit.
+                resp[0u64] = 1u8
+                wire.put_u32_le(mut resp, 21u64, 0x80u32)
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..29u64])
+                return 29i32
+            }
+            if id_lo == 3u32 {
+                // Malformed: truncated present payload.
+                resp[0u64] = 1u8
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..12u64])
+                return 12i32
+            }
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+            return 1i32
+        }
+        if op == SYNC_OP_VILLAGER_RESTOCK.to_i32() {
+            if out_cap < 22i32 { return -2i32 }
+            let resp: [u8; 22] = [0u8; 22]
+            if id_lo == 1u32 {
+                let _ = marrow.encode_villager_restock(mut resp, marrow.VillagerRestock {
+                    has_used_offer: true,
+                    restocks_today: 1u32,
+                    last_restock_game_time: 2000i64,
+                    game_time: 4400i64,
+                })
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 22i32
+            }
+            if id_lo == 2u32 {
+                // Malformed: has_used_offer = 9.
+                resp[0u64] = 1u8
+                resp[1u64] = 9u8
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 22i32
+            }
+            if id_lo == 3u32 {
+                // Malformed: short length.
+                resp[0u64] = 1u8
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..10u64])
+                return 10i32
+            }
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+            return 1i32
+        }
+        -2i32
+    }
+}
+
+test "issue_1154_villager_info_and_restock_runtime_dispatch" {
+    assert SYNC_OP_VILLAGER_INFO == 37u32
+    assert SYNC_OP_VILLAGER_RESTOCK == 38u32
+    assert rt_host_sync_op_is_read_only(SYNC_OP_VILLAGER_INFO)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_VILLAGER_INFO)
+    assert rt_host_sync_op_is_read_only(SYNC_OP_VILLAGER_RESTOCK)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_VILLAGER_RESTOCK)
+
+    provide { sys.SysC, RtC, Ei1154SyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 29u32
+        let slot_nocap: u32 = 30u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        // Sim-mode RuntimeWorld.entity_despawn clears both villager_info and villager_restock.
+        let sim_vil: ai.EntityId = ai.ENTITY_NULL
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            sim_vil = ai.EntityWorld.spawn(mut b_sl[0u64].sim.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f32, 1.95f32, 20.0f32)
+            let vi0: marrow.VillagerInfo = marrow.VillagerInfo {
+                profession_hash: 7u64, type_hash: 8u64, level: 2u32, has_work_sound: true,
+                profession_name: "Mason", profession_key: "entity.minecraft.villager.mason",
+            }
+            b_sl[0u64].sim.ei.villager_info.insert(sim_vil.bits, move vi0)
+            b_sl[0u64].sim.ei.villager_restock.insert(sim_vil.bits, marrow.VillagerRestock {
+                has_used_offer: false, restocks_today: 0u32, last_restock_game_time: 0i64, game_time: 100i64,
+            })
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.villager_info(sim_vil) is .Some(_)
+            assert marrow.WorldRead.villager_restock(sim_vil) is .Some(_)
+        }
+        provide { RuntimeWorld(bh) } {
+            assert RtWorld.entity_despawn(sim_vil)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.villager_info(sim_vil) is .None
+            assert marrow.WorldRead.villager_restock(sim_vil) is .None
+        }
+
+        let vil: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+        let bad_flag: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        let bad_short: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 3u64 }
+        let miss: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9u64 }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, vil.bits)
+        let out0: [u8; 0] = []
+        let out1: [u8; 1] = [0u8; 1]
+        let out21: [u8; 21] = [0u8; 21]
+        let out22: [u8; 22] = [0u8; 22]
+        let out541: [u8; 541] = [0u8; 541]
+
+        // Capability, argument-length, and output-capacity checks.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_VILLAGER_INFO, req, mut out541) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_VILLAGER_RESTOCK, req, mut out22) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_INFO, [0u8; 7], mut out541) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_INFO, [0u8; 9], mut out541) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_INFO, req, mut out0) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_RESTOCK, [0u8; 7], mut out22) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_RESTOCK, [0u8; 9], mut out22) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_RESTOCK, req, mut out21) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Live world with unbound host_sync_call_fn returns absent.
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = 0u64
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_INFO, req, mut out1) == 1i32
+        assert out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_RESTOCK, req, mut out22) == 1i32
+        assert out22[0u64] == 0u8
+
+        // Bind mock sync call on live server hook.
+        let mock_fn: u64 = std.ffi.CFn.raw(Ei1154SyncMockSym.entry())
+        assert mock_fn != 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+        // Present villager_info requires full payload capacity.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_INFO, req, mut out1) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        let exp_r: marrow.VillagerRestock = marrow.VillagerRestock {
+            has_used_offer: true, restocks_today: 1u32, last_restock_game_time: 2000i64, game_time: 4400i64,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let .Some(vi) = marrow.WorldRead.villager_info(vil) else { assert false; return }
+                assert vi.profession_hash == 0x101u64 && vi.type_hash == 0x202u64
+                assert vi.level == 3u32 && vi.has_work_sound
+                assert vi.profession_name == "Cleric" && vi.profession_key == "entity.minecraft.villager.cleric"
+                assert marrow.WorldRead.villager_info(bad_flag) is .None
+                assert marrow.WorldRead.villager_info(bad_short) is .None
+                assert marrow.WorldRead.villager_info(miss) is .None
+                assert marrow.WorldRead.villager_info(ai.ENTITY_NULL) is .None
+
+                assert marrow.WorldRead.villager_restock(vil) == .Some(exp_r)
+                assert marrow.WorldRead.villager_restock(bad_flag) is .None
+                assert marrow.WorldRead.villager_restock(bad_short) is .None
+                assert marrow.WorldRead.villager_restock(miss) is .None
+                assert marrow.WorldRead.villager_restock(ai.ENTITY_NULL) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.villager_info(vil) is .Some(_)
+            assert marrow.WorldRead.villager_restock(vil) == .Some(exp_r)
+        }
+
+        // Live client hook: villager_info stays allowed; villager_restock returns SVC_ERR_DENIED / .None.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_RESTOCK, req, mut out22) == abi_vtable.SVC_ERR_DENIED
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let .Some(vi_c) = marrow.WorldRead.villager_info(vil) else { assert false; return }
+                assert vi_c.profession_name == "Cleric"
+                assert marrow.WorldRead.villager_restock(vil) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.villager_info(vil) is .Some(_)
+            assert marrow.WorldRead.villager_restock(vil) is .None
+        }
+
+        // Remote session: villager_restock is denied even when is_server_hook is true.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_VILLAGER_RESTOCK, req, mut out22) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.villager_restock(vil) is .None
+        }
+    }
+}

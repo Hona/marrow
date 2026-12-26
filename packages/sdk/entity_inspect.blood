@@ -979,6 +979,10 @@ pub struct SimEntityInspectState {
     pub details: Map<u64, EntityDetails>
     /// Simulated `Entity.getEyeHeight()` overrides (in blocks) keyed by `EntityId.bits`.
     pub eye_heights: Map<u64, f32>
+    /// Simulated `VillagerInfo` snapshots keyed by `EntityId.bits`.
+    pub villager_info: Map<u64, VillagerInfo>
+    /// Simulated `VillagerRestock` snapshots keyed by `EntityId.bits`.
+    pub villager_restock: Map<u64, VillagerRestock>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
     pub effects: Map<u64, Vec<EntityEffect>>
     /// Simulated display names keyed by `EntityId.bits`.
@@ -1030,6 +1034,8 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         current_interact_event: .None,
         details: Map.new<u64, EntityDetails>(),
         eye_heights: Map.new<u64, f32>(),
+        villager_info: Map.new<u64, VillagerInfo>(),
+        villager_restock: Map.new<u64, VillagerRestock>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
         display_names: Map.new<u64, str>(),
         usernames: Vec.new<SimUsernameEntry>(),
@@ -1334,6 +1340,275 @@ pub fn sim_set_entity_eye_height(
         match clean {
             .Some(v) => { st.ei.eye_heights.insert(resolved.bits, v) },
             .None => { let _ = st.ei.eye_heights.remove(resolved.bits) },
+        }
+    })
+}
+
+/// Wire byte length of an `OP_WR_VILLAGER_INFO` request (`entity: u64` LE).
+pub const VILLAGER_INFO_REQ_WIRE_BYTES: u64 = 8u64
+/// Fixed wire header byte length of a present `OP_WR_VILLAGER_INFO` response
+/// (`present: u8`, `profession_hash: u64`, `type_hash: u64`, `level: u32`, `flags: u32`, `name_len: u16`, `key_len: u16`).
+pub const VILLAGER_INFO_HDR_WIRE_BYTES: u64 = 29u64
+/// Maximum retained UTF-8 byte length of `VillagerInfo.profession_name`.
+pub const VILLAGER_INFO_MAX_NAME_BYTES: u64 = 256u64
+/// Maximum retained UTF-8 byte length of `VillagerInfo.profession_key`.
+pub const VILLAGER_INFO_MAX_KEY_BYTES: u64 = 256u64
+/// Maximum total wire byte length of an `OP_WR_VILLAGER_INFO` response (`29 + 256 + 256`).
+pub const VILLAGER_INFO_MAX_RESP_WIRE_BYTES: u64 = 541u64
+/// `OP_WR_VILLAGER_INFO` wire flag bit 0: `VillagerProfession.workSound()` is non-null.
+pub const VILLAGER_FLAG_HAS_WORK_SOUND: u32 = 1u32 << 0u32
+/// Bitmask of all valid `OP_WR_VILLAGER_INFO` wire flag bits.
+pub const VILLAGER_FLAG_MASK: u32 = VILLAGER_FLAG_HAS_WORK_SOUND
+/// Wire byte length of an `OP_WR_VILLAGER_RESTOCK` request (`entity: u64` LE).
+pub const VILLAGER_RESTOCK_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_VILLAGER_RESTOCK` response
+/// (`present: u8`, `has_used_offer: u8`, `restocks_today: u32`, `last_restock_game_time: i64`, `game_time: i64`).
+pub const VILLAGER_RESTOCK_RESP_WIRE_BYTES: u64 = 22u64
+
+/// Synced `VillagerData` snapshot for a tracked `Villager` or `ZombieVillager`
+/// returned by `WorldRead.villager_info` (server and client hooks).
+pub struct VillagerInfo {
+    /// `xxh64("ns:path", 0)` of the `VillagerProfession` registry ID, or `0` for an unregistered direct holder.
+    pub profession_hash: u64
+    /// `xxh64("ns:path", 0)` of the `VillagerType` registry ID, or `0` for an unregistered direct holder.
+    pub type_hash: u64
+    /// Synced merchant level from `VillagerData.level()` (vanilla range `1..=5`; negative values clamped to `0`).
+    pub level: u32
+    /// `true` when `VillagerProfession.workSound()` is non-null (`false` for `none` and `nitwit`).
+    pub has_work_sound: bool
+    /// Plain-text `VillagerProfession.name()`, capped at `VILLAGER_INFO_MAX_NAME_BYTES` UTF-8 bytes
+    /// on a code-point boundary.
+    pub profession_name: str
+    /// Translation key when `VillagerProfession.name()` carries `TranslatableContents` (such as
+    /// `"entity.minecraft.villager.librarian"` or a custom `MVPR` `name_key`), or `""` otherwise,
+    /// capped at `VILLAGER_INFO_MAX_KEY_BYTES` UTF-8 bytes on a code-point boundary.
+    pub profession_key: str
+}
+
+/// Server-only restock state snapshot for an already loaded `Villager` returned by
+/// `WorldRead.villager_restock`. Never initializes offers, opens a menu, or exposes trade contents.
+@derive(Copy, Eq)
+pub struct VillagerRestock {
+    /// `true` when `AbstractVillager.offers` is already non-null and at least one `MerchantOffer`
+    /// has `getUses() > 0`. Always `false` when `offers` is `null`.
+    pub has_used_offer: bool
+    /// `Villager.numberOfRestocksToday` (negative values clamped to `0`).
+    pub restocks_today: u32
+    /// `Villager.lastRestockGameTime` in `Level.getGameTime()` ticks.
+    pub last_restock_game_time: i64
+    /// Current `Level.getGameTime()` of the villager's `ServerLevel`.
+    pub game_time: i64
+}
+
+priv fn ei_clamp_utf8(text: str, limit: u64) -> str {
+    let raw: [u8] = text
+    if raw.len() <= limit {
+        return text.clone()
+    }
+    let n: u64 = utf8_truncate_len(raw, limit)
+    try { std.text.from_utf8_slice(raw[0u64..n])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Returns a deep clone of `info`.
+pub fn villager_info_clone(info: VillagerInfo) -> VillagerInfo {
+    VillagerInfo {
+        profession_hash: info.profession_hash,
+        type_hash: info.type_hash,
+        level: info.level,
+        has_work_sound: info.has_work_sound,
+        profession_name: info.profession_name.clone(),
+        profession_key: info.profession_key.clone(),
+    }
+}
+
+/// Encodes a present `OP_WR_VILLAGER_INFO` response (`29 + name_len + key_len` bytes) into `out`.
+/// Returns the encoded byte length (`29..=541`), or `-1` when `out` is too small or either string
+/// exceeds its UTF-8 byte cap.
+@budget(max_heap_allocs: 0)
+pub fn encode_villager_info(mut out: [u8], info: VillagerInfo) -> i64 {
+    let nb: [u8] = info.profession_name
+    let kb: [u8] = info.profession_key
+    if nb.len() > VILLAGER_INFO_MAX_NAME_BYTES || kb.len() > VILLAGER_INFO_MAX_KEY_BYTES {
+        return -1i64
+    }
+    let total: u64 = VILLAGER_INFO_HDR_WIRE_BYTES + nb.len() + kb.len()
+    if total > VILLAGER_INFO_MAX_RESP_WIRE_BYTES || out.len() < total {
+        return -1i64
+    }
+    let flags: u32 = if info.has_work_sound { VILLAGER_FLAG_HAS_WORK_SOUND } else { 0u32 }
+    out[0u64] = 1u8
+    wire.put_u64_le(mut out, 1u64, info.profession_hash)
+    wire.put_u64_le(mut out, 9u64, info.type_hash)
+    wire.put_u32_le(mut out, 17u64, info.level)
+    wire.put_u32_le(mut out, 21u64, flags)
+    wire.put_u16_le(mut out, 25u64, nb.len().to_u16())
+    wire.put_u16_le(mut out, 27u64, kb.len().to_u16())
+    let pos: u64 = VILLAGER_INFO_HDR_WIRE_BYTES
+    let i: u64 = 0u64
+    while i < nb.len() {
+        out[pos + i] = nb[i]
+        i += 1u64
+    }
+    pos += nb.len()
+    i = 0u64
+    while i < kb.len() {
+        out[pos + i] = kb[i]
+        i += 1u64
+    }
+    total.to_i64()
+}
+
+/// Decodes an `OP_WR_VILLAGER_INFO` response (`0` for absent, or `1` + 28-byte LE header + UTF-8
+/// `profession_name` and `profession_key`). Returns `.None` when absent, truncated, carrying
+/// trailing bytes or unknown flag bits, over cap, or containing invalid UTF-8.
+pub fn decode_villager_info(src: [u8]) -> Option<VillagerInfo> {
+    if src.len() < 1u64 || src[0u64] != 1u8 {
+        return .None
+    }
+    if src.len() < VILLAGER_INFO_HDR_WIRE_BYTES || src.len() > VILLAGER_INFO_MAX_RESP_WIRE_BYTES {
+        return .None
+    }
+    let profession_hash: u64 = wire.get_u64_le(src, 1u64)
+    let type_hash: u64 = wire.get_u64_le(src, 9u64)
+    let level: u32 = wire.get_u32_le(src, 17u64)
+    let flags: u32 = wire.get_u32_le(src, 21u64)
+    if (flags & (~VILLAGER_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    let nlen: u64 = wire.get_u16_le(src, 25u64).to_u64()
+    let klen: u64 = wire.get_u16_le(src, 27u64).to_u64()
+    if nlen > VILLAGER_INFO_MAX_NAME_BYTES || klen > VILLAGER_INFO_MAX_KEY_BYTES {
+        return .None
+    }
+    let total: u64 = VILLAGER_INFO_HDR_WIRE_BYTES + nlen + klen
+    if total != src.len() {
+        return .None
+    }
+    let p0: u64 = VILLAGER_INFO_HDR_WIRE_BYTES
+    let p1: u64 = p0 + nlen
+    let p2: u64 = p1 + klen
+    let profession_name: str = std.text.from_utf8_slice(src[p0..p1]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let profession_key: str = std.text.from_utf8_slice(src[p1..p2]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(VillagerInfo {
+        profession_hash,
+        type_hash,
+        level,
+        has_work_sound: (flags & VILLAGER_FLAG_HAS_WORK_SOUND) != 0u32,
+        profession_name,
+        profession_key,
+    })
+}
+
+/// Encodes a present 22-byte `OP_WR_VILLAGER_RESTOCK` response into `out`.
+/// Returns `false` when `out.len() < VILLAGER_RESTOCK_RESP_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_villager_restock(mut out: [u8], r: VillagerRestock) -> bool {
+    if out.len() < VILLAGER_RESTOCK_RESP_WIRE_BYTES {
+        return false
+    }
+    out[0u64] = 1u8
+    out[1u64] = if r.has_used_offer { 1u8 } else { 0u8 }
+    wire.put_u32_le(mut out, 2u64, r.restocks_today)
+    wire.put_i64_le(mut out, 6u64, r.last_restock_game_time)
+    wire.put_i64_le(mut out, 14u64, r.game_time)
+    true
+}
+
+/// Decodes a 22-byte `OP_WR_VILLAGER_RESTOCK` response. Returns `.None` when absent, wrong length,
+/// `present != 1`, or `has_used_offer` is not `0` or `1`.
+@budget(max_heap_allocs: 0)
+pub fn decode_villager_restock(src: [u8]) -> Option<VillagerRestock> {
+    if src.len() != VILLAGER_RESTOCK_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let used_b: u8 = src[1u64]
+    if used_b != 0u8 && used_b != 1u8 {
+        return .None
+    }
+    .Some(VillagerRestock {
+        has_used_offer: used_b == 1u8,
+        restocks_today: wire.get_u32_le(src, 2u64),
+        last_restock_game_time: wire.get_i64_le(src, 6u64),
+        game_time: wire.get_i64_le(src, 14u64),
+    })
+}
+
+/// Reads simulated `VillagerInfo` for `entity` from a locked `SimState`.
+pub fn sim_villager_info_locked(st: SimState, entity: ai.EntityId) -> Option<VillagerInfo> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    let .Some(v) = st.ei.villager_info.get_view(resolved.bits) else { return .None }
+    .Some(villager_info_clone(v))
+}
+
+/// Reads simulated `VillagerRestock` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_villager_restock_locked(st: SimState, entity: ai.EntityId) -> Option<VillagerRestock> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.ei.villager_restock.lookup(resolved.bits)
+}
+
+/// Sets or clears the simulated `VillagerInfo` returned by `WorldRead.villager_info` for `entity`.
+/// Strings longer than `VILLAGER_INFO_MAX_NAME_BYTES` / `VILLAGER_INFO_MAX_KEY_BYTES` are truncated
+/// on a UTF-8 code-point boundary. Cleared automatically on `WorldWrite.entity_despawn`.
+pub fn sim_set_villager_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    info: Option<VillagerInfo>,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    let has_info: bool = info.is_some()
+    let clamped: VillagerInfo = match info {
+        .Some(v) => VillagerInfo {
+            profession_hash: v.profession_hash,
+            type_hash: v.type_hash,
+            level: v.level,
+            has_work_sound: v.has_work_sound,
+            profession_name: ei_clamp_utf8(v.profession_name, VILLAGER_INFO_MAX_NAME_BYTES),
+            profession_key: ei_clamp_utf8(v.profession_key, VILLAGER_INFO_MAX_KEY_BYTES),
+        },
+        .None => VillagerInfo {
+            profession_hash: 0u64,
+            type_hash: 0u64,
+            level: 0u32,
+            has_work_sound: false,
+            profession_name: "",
+            profession_key: "",
+        },
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        if has_info {
+            let owned: VillagerInfo = villager_info_clone(clamped)
+            st.ei.villager_info.insert(resolved.bits, move owned)
+        } else {
+            let _ = st.ei.villager_info.remove(resolved.bits)
+        }
+    })
+}
+
+/// Sets or clears the simulated `VillagerRestock` returned by `WorldRead.villager_restock` for
+/// `entity`. Cleared automatically on `WorldWrite.entity_despawn`.
+pub fn sim_set_villager_restock(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    restock: Option<VillagerRestock>,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        match restock {
+            .Some(v) => { st.ei.villager_restock.insert(resolved.bits, v) },
+            .None => { let _ = st.ei.villager_restock.remove(resolved.bits) },
         }
     })
 }

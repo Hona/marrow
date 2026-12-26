@@ -94,6 +94,7 @@ public final class Mc264Hooks {
     public static final String IFACE_FOOD_DATA_ACCESS = "com/marrow/bridge/MarrowFoodDataAccess";
     public static final String IFACE_TADPOLE_ACCESS = "com/marrow/bridge/MarrowTadpoleAccess";
     public static final String IFACE_CAMPFIRE_ACCESS = "com/marrow/bridge/MarrowCampfireAccess";
+    public static final String IFACE_VILLAGER_ACCESS = "com/marrow/bridge/MarrowVillagerAccess";
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
@@ -122,6 +123,7 @@ public final class Mc264Hooks {
     public static final String LECTERN_ACCESS = "com/marrow/mc264/LecternAccess";
     public static final String LIVING_ENTITY_SOUND_ACCESS = "com/marrow/mc264/LivingEntitySoundAccess";
     public static final String HORSE_INVENTORY_ACCESS = "com/marrow/mc264/HorseInventoryAccess";
+    public static final String ABSTRACT_VILLAGER_OFFERS_ACCESS = "com/marrow/mc264/AbstractVillagerOffersAccess";
     public static final String TRAPDOOR_ACCESS = "com/marrow/mc264/TrapDoorAccess";
     public static final String SERVER_GAME_NET_ACCESS = "com/marrow/mc264/ServerGameNetAccess";
     public static final String HELD_CANVAS = "com/marrow/mc264/Mc264HeldCanvas";
@@ -402,6 +404,7 @@ public final class Mc264Hooks {
     public static final String CLS_ENCHANTMENT_HELPER = "net/minecraft/world/item/enchantment/EnchantmentHelper";
     public static final String CLS_LOOT_RANDOM_CHANCE_ENCHANTED =
         "net/minecraft/world/level/storage/loot/predicates/LootItemRandomChanceWithEnchantedBonusCondition";
+    public static final String CLS_ABSTRACT_VILLAGER = "net/minecraft/world/entity/npc/villager/AbstractVillager";
     public static final String CLS_VILLAGER = "net/minecraft/world/entity/npc/villager/Villager";
     public static final String CLS_CREEPER = "net/minecraft/world/entity/monster/Creeper";
     public static final String CLS_NEAREST_ATTACKABLE_TARGET_GOAL =
@@ -4549,6 +4552,7 @@ public final class Mc264Hooks {
         srv.add(CLS_CREATIVE_MODE_TABS);
         srv.add(CLS_FOOD_DATA);
         srv.add(CLS_ABSTRACT_HORSE);
+        srv.add(CLS_ABSTRACT_VILLAGER);
         srv.add(CLS_TADPOLE);
         srv.add(CLS_CAMPFIRE_BLOCK_ENTITY);
         srv.add(CLS_PALETTED_CONTAINER);
@@ -4819,6 +4823,15 @@ public final class Mc264Hooks {
                 resolver
             );
         }
+        if (CLS_ABSTRACT_VILLAGER.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                ABSTRACT_VILLAGER_OFFERS_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "offers", "Lnet/minecraft/world/item/trading/MerchantOffers;", "marrow$getRawOffers", null)),
+                resolver
+            );
+        }
         if (CLS_TADPOLE.equals(internalName)) {
             return ClassFileHooker.implementFieldAccessors(
                 classBytes,
@@ -4954,6 +4967,22 @@ public final class Mc264Hooks {
                 ANVIL_SCREEN_ACCESS,
                 List.of(new ClassFileHooker.FieldAccessor(
                     "name", "Lnet/minecraft/client/gui/components/EditBox;", "marrow$getNameBox", null)),
+                List.of(),
+                resolver
+            );
+            return next != null ? next : patched;
+        }
+        if (CLS_VILLAGER.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                IFACE_VILLAGER_ACCESS,
+                List.of(
+                    new ClassFileHooker.FieldAccessor(
+                        "numberOfRestocksToday", "I", "marrow$getNumberOfRestocksToday", null),
+                    new ClassFileHooker.FieldAccessor(
+                        "lastRestockGameTime", "J", "marrow$getLastRestockGameTime", null)
+                ),
                 List.of(),
                 resolver
             );

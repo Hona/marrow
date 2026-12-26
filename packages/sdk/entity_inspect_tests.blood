@@ -867,3 +867,238 @@ test "issue_1145_ed_flag_age_locked_in_love_and_tadpole_age" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_villager_zero_alloc(
+    st: SimState,
+    eid: ai.EntityId,
+    info: VillagerInfo,
+    mut info_buf: [u8],
+    restock: VillagerRestock,
+    mut restock_buf: [u8],
+) -> (i64, bool, Option<VillagerRestock>, Option<VillagerRestock>) {
+    let n: i64 = encode_villager_info(mut info_buf, info)
+    let ok: bool = encode_villager_restock(mut restock_buf, restock)
+    let dec: Option<VillagerRestock> = decode_villager_restock(restock_buf)
+    let sim_r: Option<VillagerRestock> = sim_villager_restock_locked(st, eid)
+    (n, ok, dec, sim_r)
+}
+
+test "issue_1154_villager_info_and_restock_codec_and_sim_host" {
+    assert OP_WR_VILLAGER_INFO == 0x07B5u32
+    assert OP_WR_VILLAGER_RESTOCK == 0x07B6u32
+    assert VILLAGER_INFO_REQ_WIRE_BYTES == 8u64
+    assert VILLAGER_INFO_HDR_WIRE_BYTES == 29u64
+    assert VILLAGER_INFO_MAX_NAME_BYTES == 256u64
+    assert VILLAGER_INFO_MAX_KEY_BYTES == 256u64
+    assert VILLAGER_INFO_MAX_RESP_WIRE_BYTES == 541u64
+    assert VILLAGER_FLAG_HAS_WORK_SOUND == 1u32
+    assert VILLAGER_FLAG_MASK == 1u32
+    assert VILLAGER_RESTOCK_REQ_WIRE_BYTES == 8u64
+    assert VILLAGER_RESTOCK_RESP_WIRE_BYTES == 22u64
+
+    // VillagerInfo codec round-trip (vanilla and empty/literal).
+    let lib_info: VillagerInfo = VillagerInfo {
+        profession_hash: 0x1122_3344_5566_7788u64,
+        type_hash: 0x8877_6655_4433_2211u64,
+        level: 3u32,
+        has_work_sound: true,
+        profession_name: "Librarian",
+        profession_key: "entity.minecraft.villager.librarian",
+    }
+    let ibuf: [u8; 541] = [0u8; 541]
+    let n: i64 = encode_villager_info(mut ibuf, lib_info)
+    assert n == (29u64 + 9u64 + 35u64).to_i64()
+    let nu: u64 = n.to_u64()
+    let .Some(dec_lib) = decode_villager_info(ibuf[0u64..nu]) else { assert false; return }
+    assert dec_lib.profession_hash == 0x1122_3344_5566_7788u64
+    assert dec_lib.type_hash == 0x8877_6655_4433_2211u64
+    assert dec_lib.level == 3u32
+    assert dec_lib.has_work_sound
+    assert dec_lib.profession_name == "Librarian"
+    assert dec_lib.profession_key == "entity.minecraft.villager.librarian"
+
+    // Short output buffer and over-cap string rejected by encoder.
+    let short_out: [u8; 28] = [0u8; 28]
+    assert encode_villager_info(mut short_out, lib_info) == -1i64
+    let s257: str = std.text.from_utf8(Vec.filled<u8>(257u64, 'a')) ?? ""
+    let over_name: VillagerInfo = VillagerInfo {
+        profession_hash: 1u64, type_hash: 2u64, level: 1u32, has_work_sound: false,
+        profession_name: s257.clone(), profession_key: "",
+    }
+    let over_key: VillagerInfo = VillagerInfo {
+        profession_hash: 1u64, type_hash: 2u64, level: 1u32, has_work_sound: false,
+        profession_name: "", profession_key: s257.clone(),
+    }
+    assert encode_villager_info(mut ibuf, over_name) == -1i64
+    assert encode_villager_info(mut ibuf, over_key) == -1i64
+
+    // Exact 256 + 256 = 541 B boundary round-trip.
+    let s256: str = std.text.from_utf8(Vec.filled<u8>(256u64, 'k')) ?? ""
+    let max_info: VillagerInfo = VillagerInfo {
+        profession_hash: 0u64, type_hash: 0u64, level: 0u32, has_work_sound: false,
+        profession_name: s256.clone(), profession_key: s256.clone(),
+    }
+    assert encode_villager_info(mut ibuf, max_info) == 541i64
+    let .Some(dec_max) = decode_villager_info(ibuf) else { assert false; return }
+    assert !dec_max.has_work_sound && dec_max.level == 0u32
+    assert dec_max.profession_name.len() == 256u64 && dec_max.profession_key.len() == 256u64
+
+    // Decoder rejects absent, wrong tag, truncated, trailing byte, unknown flags, over-cap len, and invalid UTF-8.
+    assert decode_villager_info([]) is .None
+    assert decode_villager_info([0u8]) is .None
+    assert decode_villager_info([2u8]) is .None
+    assert encode_villager_info(mut ibuf, lib_info) == n
+    assert decode_villager_info(ibuf[0u64..28u64]) is .None
+    assert decode_villager_info(ibuf[0u64..(nu - 1u64)]) is .None
+    assert decode_villager_info(ibuf[0u64..(nu + 1u64)]) is .None
+    let bad_flag: [u8; 541] = ibuf
+    wire.put_u32_le(mut bad_flag, 21u64, 2u32)
+    assert decode_villager_info(bad_flag[0u64..nu]) is .None
+    let bad_tag: [u8; 541] = ibuf
+    bad_tag[0u64] = 2u8
+    assert decode_villager_info(bad_tag[0u64..nu]) is .None
+    let bad_utf8_name: [u8; 541] = ibuf
+    bad_utf8_name[29u64] = 0xFFu8
+    assert decode_villager_info(bad_utf8_name[0u64..nu]) is .None
+    let bad_utf8_key: [u8; 541] = ibuf
+    bad_utf8_key[29u64 + 9u64] = 0xC3u8
+    bad_utf8_key[29u64 + 10u64] = 0x28u8
+    assert decode_villager_info(bad_utf8_key[0u64..nu]) is .None
+    let bad_len: [u8; 542] = [0u8; 542]
+    bad_len[0u64] = 1u8
+    wire.put_u16_le(mut bad_len, 25u64, 257u16)
+    assert decode_villager_info(bad_len[0u64..286u64]) is .None
+    assert decode_villager_info(bad_len) is .None
+
+    // VillagerRestock codec round-trip and malformed rejections.
+    let r1: VillagerRestock = VillagerRestock {
+        has_used_offer: true,
+        restocks_today: 1u32,
+        last_restock_game_time: 1000i64,
+        game_time: 3400i64,
+    }
+    let rbuf: [u8; 22] = [0u8; 22]
+    let rshort: [u8; 21] = [0u8; 21]
+    assert !encode_villager_restock(mut rshort, r1)
+    assert encode_villager_restock(mut rbuf, r1)
+    assert decode_villager_restock(rbuf) == .Some(r1)
+    assert decode_villager_restock([]) is .None
+    assert decode_villager_restock([0u8]) is .None
+    assert decode_villager_restock(rbuf[0u64..21u64]) is .None
+    let rlong: [u8; 23] = [0u8; 23]
+    assert encode_villager_restock(mut rlong, r1)
+    assert decode_villager_restock(rlong) is .None
+    let rbad: [u8; 22] = rbuf
+    rbad[1u64] = 2u8
+    assert decode_villager_restock(rbad) is .None
+    rbad[1u64] = 0u8
+    rbad[0u64] = 0u8
+    assert decode_villager_restock(rbad) is .None
+    rbad[0u64] = 2u8
+    assert decode_villager_restock(rbad) is .None
+    let rneg: VillagerRestock = VillagerRestock {
+        has_used_offer: false,
+        restocks_today: 0u32,
+        last_restock_game_time: -5i64,
+        game_time: 900000000000i64,
+    }
+    assert encode_villager_restock(mut rbuf, rneg)
+    assert decode_villager_restock(rbuf) == .Some(rneg)
+
+    // SimHost fixtures: job changes, no trades, 2400/12000 cooldowns, UTF-8 clamp, clear, and entity_despawn.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 55u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 999u64 }
+    let vil: ai.EntityId = ai.ENTITY_NULL
+    let zvil: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        vil = WorldWrite.spawn_entity(1u32, 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+        zvil = WorldWrite.spawn_entity(2u32, 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+        assert WorldRead.villager_info(vil) is .None
+        assert WorldRead.villager_restock(vil) is .None
+        assert WorldRead.villager_info(ai.ENTITY_NULL) is .None
+        assert WorldRead.villager_restock(ai.ENTITY_NULL) is .None
+        assert WorldRead.villager_info(gen0) is .None
+        assert WorldRead.villager_restock(gen0) is .None
+        assert WorldRead.villager_info(unknown) is .None
+        assert WorldRead.villager_restock(unknown) is .None
+    }
+
+    // Null and gen0 writes are ignored.
+    sim_set_villager_info(s, ai.ENTITY_NULL, .Some(villager_info_clone(lib_info)))
+    sim_set_villager_info(s, gen0, .Some(villager_info_clone(lib_info)))
+    sim_set_villager_restock(s, ai.ENTITY_NULL, .Some(r1))
+    sim_set_villager_restock(s, gen0, .Some(r1))
+
+    // Unemployed villager with no trades yet, plus zombie villager (info only, no restock).
+    sim_set_villager_info(s, vil, .Some(VillagerInfo {
+        profession_hash: 0x01u64, type_hash: 0x10u64, level: 1u32, has_work_sound: false,
+        profession_name: "Villager", profession_key: "entity.minecraft.villager.none",
+    }))
+    sim_set_villager_restock(s, vil, .Some(VillagerRestock {
+        has_used_offer: false, restocks_today: 0u32, last_restock_game_time: 0i64, game_time: 500i64,
+    }))
+    sim_set_villager_info(s, zvil, .Some(VillagerInfo {
+        profession_hash: 0x02u64, type_hash: 0x20u64, level: 2u32, has_work_sound: true,
+        profession_name: "Industrialist", profession_key: "entity.minecraft.villager.mymod.industrialist",
+    }))
+    provide { SimHost(s) } {
+        let .Some(v0) = WorldRead.villager_info(vil) else { assert false; return }
+        assert !v0.has_work_sound && v0.level == 1u32 && v0.profession_key == "entity.minecraft.villager.none"
+        let .Some(rv0) = WorldRead.villager_restock(vil) else { assert false; return }
+        assert !rv0.has_used_offer && rv0.restocks_today == 0u32 && rv0.game_time == 500i64
+        let .Some(zv) = WorldRead.villager_info(zvil) else { assert false; return }
+        assert zv.has_work_sound && zv.level == 2u32 && zv.profession_name == "Industrialist"
+        assert WorldRead.villager_restock(zvil) is .None
+        assert WorldRead.villager_info(gen0) is .None
+        assert WorldRead.villager_restock(gen0) is .None
+    }
+
+    // Job change and 2400-tick / 12000-tick cooldown states.
+    sim_set_villager_info(s, vil, .Some(villager_info_clone(lib_info)))
+    sim_set_villager_restock(s, vil, .Some(r1))
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let (zn, zok, zdec, zsim) = ei_villager_zero_alloc(st, vil, lib_info, mut ibuf, r1, mut rbuf)
+        assert zn == n && zok && zdec == .Some(r1) && zsim == .Some(r1)
+    })
+    let r2: VillagerRestock = VillagerRestock {
+        has_used_offer: true, restocks_today: 2u32, last_restock_game_time: 5000i64, game_time: 17000i64,
+    }
+    sim_set_villager_restock(s, vil, .Some(r2))
+    provide { SimHost(s) } {
+        let .Some(v1) = WorldRead.villager_info(vil) else { assert false; return }
+        assert v1.profession_name == "Librarian" && v1.level == 3u32 && v1.has_work_sound
+        assert WorldRead.villager_restock(vil) == .Some(r2)
+    }
+
+    // Multibyte UTF-8 clamping on code-point boundary (255 'a' + 2-byte U+00E9 -> 255 bytes).
+    let mb: Vec<u8> = Vec.filled<u8>(255u64, 'a')
+    mb.push(0xC3u8)
+    mb.push(0xA9u8)
+    let mb_str: str = std.text.from_utf8(mb) ?? ""
+    assert mb_str.len() == 257u64
+    sim_set_villager_info(s, zvil, .Some(VillagerInfo {
+        profession_hash: 9u64, type_hash: 8u64, level: 5u32, has_work_sound: true,
+        profession_name: mb_str.clone(), profession_key: mb_str.clone(),
+    }))
+    provide { SimHost(s) } {
+        let .Some(zc) = WorldRead.villager_info(zvil) else { assert false; return }
+        assert zc.profession_name.len() == 255u64 && zc.profession_key.len() == 255u64
+    }
+
+    // Explicit clear via .None, and automatic cleanup on entity_despawn.
+    sim_set_villager_info(s, zvil, .None)
+    provide { SimHost(s) } {
+        assert WorldRead.villager_info(zvil) is .None
+        assert WorldWrite.entity_despawn(vil)
+        assert WorldRead.villager_info(vil) is .None
+        assert WorldRead.villager_restock(vil) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.villager_info.get_view(vil.bits) is .None
+        assert st.ei.villager_restock.lookup(vil.bits) is .None
+    })
+}

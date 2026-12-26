@@ -189,6 +189,38 @@ public final class Mc264EntityInteractHookTest {
             }
         }
 
+        private static final class TestVillager extends Villager
+            implements com.marrow.bridge.MarrowVillagerAccess, AbstractVillagerOffersAccess {
+            int restocksToday;
+            long lastRestockGameTime;
+            int getOffersCalls;
+
+            TestVillager(Level level) {
+                super(EntityTypes.VILLAGER, level);
+            }
+
+            @Override
+            public net.minecraft.world.item.trading.MerchantOffers getOffers() {
+                this.getOffersCalls++;
+                throw new AssertionError("villager_restock must never call getOffers()");
+            }
+
+            @Override
+            public net.minecraft.world.item.trading.MerchantOffers marrow$getRawOffers() {
+                return this.offers;
+            }
+
+            @Override
+            public int marrow$getNumberOfRestocksToday() {
+                return this.restocksToday;
+            }
+
+            @Override
+            public long marrow$getLastRestockGameTime() {
+                return this.lastRestockGameTime;
+            }
+        }
+
         private static final class SingleClassLoader extends ClassLoader {
             SingleClassLoader(ClassLoader parent) {
                 super(parent);
@@ -1184,6 +1216,348 @@ public final class Mc264EntityInteractHookTest {
                 checkEq(9, dedAttrs.handleSyncCall(null, null, WearablesCodec.SYNC_OP_ATTR_BASE_VALUE,
                     attrReq(calfBits, spdHash), 16, aOut, 9), "ded null srv len");
                 checkEq(0, aOut[0] & 0xFF, "ded null srv returns None");
+
+                // #1154: WorldRead.villager_info (37, common) and WorldRead.villager_restock (38, server-only).
+                {
+                    byte[] viBuf = new byte[PlayerOpsCodec.VILLAGER_INFO_MAX_RESP_BYTES];
+                    byte[] vrBuf = new byte[PlayerOpsCodec.VILLAGER_RESTOCK_RESP_BYTES];
+                    byte[] vIn = new byte[8];
+                    Field offersField = net.minecraft.world.entity.npc.villager.AbstractVillager.class
+                        .getDeclaredField("offers");
+                    offersField.setAccessible(true);
+
+                    var profReg = net.minecraft.core.registries.BuiltInRegistries.VILLAGER_PROFESSION;
+                    var typeReg = net.minecraft.core.registries.BuiltInRegistries.VILLAGER_TYPE;
+                    var libHolder = profReg.getOrThrow(net.minecraft.world.entity.npc.villager.VillagerProfession.LIBRARIAN);
+                    var noneHolder = profReg.getOrThrow(net.minecraft.world.entity.npc.villager.VillagerProfession.NONE);
+                    var nitwitHolder = profReg.getOrThrow(net.minecraft.world.entity.npc.villager.VillagerProfession.NITWIT);
+                    var desertHolder = typeReg.getOrThrow(net.minecraft.world.entity.npc.villager.VillagerType.DESERT);
+                    var plainsHolder = typeReg.getOrThrow(net.minecraft.world.entity.npc.villager.VillagerType.PLAINS);
+
+                    TestVillager tv = new TestVillager(serverMob.level());
+                    tv.setId(301);
+                    tv.setCustomName(net.minecraft.network.chat.Component.literal("Bob"));
+                    tv.setVillagerData(new net.minecraft.world.entity.npc.villager.VillagerData(desertHolder, libHolder, 3));
+                    setField(tv, Entity.class, "level", serverLevel);
+
+                    // Named villager with a job: profession, type, level, work sound, localized name, and translation key.
+                    int vn = Mc264EntityInspect.encodeVillagerInfo(tv, viBuf, viBuf.length);
+                    check(vn > PlayerOpsCodec.VILLAGER_INFO_HDR_BYTES, "librarian villager_info present");
+                    checkEq(1, viBuf[0] & 0xFF, "librarian present tag");
+                    checkEq(Xxh64.hash("minecraft:librarian"), PlayerOpsCodec.le64(viBuf, 1), "librarian prof hash");
+                    checkEq(Xxh64.hash("minecraft:desert"), PlayerOpsCodec.le64(viBuf, 9), "desert type hash");
+                    checkEq(3, PlayerOpsCodec.le32(viBuf, 17), "librarian level 3");
+                    checkEq(PlayerOpsCodec.VILLAGER_FLAG_HAS_WORK_SOUND, PlayerOpsCodec.le32(viBuf, 21), "librarian has work sound");
+                    int nlen = (viBuf[25] & 0xFF) | ((viBuf[26] & 0xFF) << 8);
+                    int klen = (viBuf[27] & 0xFF) | ((viBuf[28] & 0xFF) << 8);
+                    checkEq(29 + nlen + klen, vn, "librarian exact len");
+                    String vName = new String(viBuf, 29, nlen, java.nio.charset.StandardCharsets.UTF_8);
+                    String vKey = new String(viBuf, 29 + nlen, klen, java.nio.charset.StandardCharsets.UTF_8);
+                    checkEq("Librarian", vName, "librarian name ignores custom name Bob");
+                    checkEq("entity.minecraft.villager.librarian", vKey, "librarian translation key");
+                    checkEq(-1, Mc264EntityInspect.encodeVillagerInfo(tv, viBuf, vn - 1), "villager_info short outCap rejected");
+
+                    // Unemployed (NONE) and NITWIT have has_work_sound == false.
+                    int nNone = Mc264EntityInspect.encodeVillagerData(
+                        new net.minecraft.world.entity.npc.villager.VillagerData(plainsHolder, noneHolder, 1),
+                        viBuf, viBuf.length);
+                    check(nNone >= 29, "none villager_info present");
+                    checkEq(Xxh64.hash("minecraft:none"), PlayerOpsCodec.le64(viBuf, 1), "none prof hash");
+                    checkEq(0, PlayerOpsCodec.le32(viBuf, 21), "none has no work sound");
+                    int nNit = Mc264EntityInspect.encodeVillagerData(
+                        new net.minecraft.world.entity.npc.villager.VillagerData(plainsHolder, nitwitHolder, 1),
+                        viBuf, viBuf.length);
+                    check(nNit >= 29, "nitwit villager_info present");
+                    checkEq(Xxh64.hash("minecraft:nitwit"), PlayerOpsCodec.le64(viBuf, 1), "nitwit prof hash");
+                    checkEq(0, PlayerOpsCodec.le32(viBuf, 21), "nitwit has no work sound");
+
+                    // Custom MVPR-style direct VillagerProfession (unregistered): DefaultedRegistry must NOT return minecraft:none.
+                    var customMvprProf = new net.minecraft.world.entity.npc.villager.VillagerProfession(
+                        net.minecraft.network.chat.Component.translatable("entity.minecraft.villager.mymod.industrialist"),
+                        h -> false, h -> false,
+                        com.google.common.collect.ImmutableSet.of(),
+                        com.google.common.collect.ImmutableSet.of(),
+                        SoundEvents.VILLAGER_WORK_ARMORER,
+                        it.unimi.dsi.fastutil.ints.Int2ObjectMaps.emptyMap());
+                    int nCust = Mc264EntityInspect.encodeVillagerData(
+                        new net.minecraft.world.entity.npc.villager.VillagerData(
+                            Holder.direct(new net.minecraft.world.entity.npc.villager.VillagerType()),
+                            Holder.direct(customMvprProf),
+                            5),
+                        viBuf, viBuf.length);
+                    check(nCust >= 29, "custom direct villager_info present");
+                    checkEq(0L, PlayerOpsCodec.le64(viBuf, 1), "unregistered direct prof hash is 0, not minecraft:none");
+                    checkEq(0L, PlayerOpsCodec.le64(viBuf, 9), "unregistered direct type hash is 0, not minecraft:plains");
+                    checkEq(5, PlayerOpsCodec.le32(viBuf, 17), "custom level 5");
+                    checkEq(PlayerOpsCodec.VILLAGER_FLAG_HAS_WORK_SOUND, PlayerOpsCodec.le32(viBuf, 21), "custom has work sound");
+                    int cnLen = (viBuf[25] & 0xFF) | ((viBuf[26] & 0xFF) << 8);
+                    int ckLen = (viBuf[27] & 0xFF) | ((viBuf[28] & 0xFF) << 8);
+                    checkEq("entity.minecraft.villager.mymod.industrialist",
+                        new String(viBuf, 29 + cnLen, ckLen, java.nio.charset.StandardCharsets.UTF_8),
+                        "custom MVPR translation key preserved");
+
+                    // Literal Component profession name: empty profession_key and multibyte UTF-8 truncation.
+                    String longLit = "x".repeat(255) + "\u00E9";
+                    var litProf = new net.minecraft.world.entity.npc.villager.VillagerProfession(
+                        net.minecraft.network.chat.Component.literal(longLit),
+                        h -> false, h -> false,
+                        com.google.common.collect.ImmutableSet.of(),
+                        com.google.common.collect.ImmutableSet.of(),
+                        null,
+                        it.unimi.dsi.fastutil.ints.Int2ObjectMaps.emptyMap());
+                    int nLit = Mc264EntityInspect.encodeVillagerData(
+                        new net.minecraft.world.entity.npc.villager.VillagerData(plainsHolder, Holder.direct(litProf), 2),
+                        viBuf, viBuf.length);
+                    checkEq(29 + 255, nLit, "literal multibyte name clamped on code-point boundary");
+                    checkEq(255, (viBuf[25] & 0xFF) | ((viBuf[26] & 0xFF) << 8), "literal clamped name len");
+                    checkEq(0, (viBuf[27] & 0xFF) | ((viBuf[28] & 0xFF) << 8), "literal has empty key");
+
+                    // ZombieVillager: villager_info returns present; villager_restock returns absent.
+                    var zv = new net.minecraft.world.entity.monster.zombie.ZombieVillager(
+                        EntityTypes.ZOMBIE_VILLAGER, serverMob.level());
+                    zv.setId(302);
+                    zv.setVillagerData(new net.minecraft.world.entity.npc.villager.VillagerData(plainsHolder, libHolder, 4));
+                    setField(zv, Entity.class, "level", serverLevel);
+                    int nZv = Mc264EntityInspect.encodeVillagerInfo(zv, viBuf, viBuf.length);
+                    check(nZv > 29 && viBuf[0] == 1, "zombie villager has villager_info");
+                    checkEq(Xxh64.hash("minecraft:librarian"), PlayerOpsCodec.le64(viBuf, 1), "zombie villager prof hash");
+                    checkEq(4, PlayerOpsCodec.le32(viBuf, 17), "zombie villager level 4");
+                    checkEq(1, Mc264EntityInspect.encodeVillagerRestock(zv, vrBuf, 22), "zombie villager restock absent len");
+                    checkEq(0, vrBuf[0] & 0xFF, "zombie villager restock absent");
+
+                    // WanderingTrader, Cow, ItemEntity: absent for both.
+                    var wt = new net.minecraft.world.entity.npc.wanderingtrader.WanderingTrader(
+                        EntityTypes.WANDERING_TRADER, serverMob.level());
+                    wt.setId(303);
+                    setField(wt, Entity.class, "level", serverLevel);
+                    for (Entity nonV : new Entity[] { wt, calf, itemEnt }) {
+                        checkEq(1, Mc264EntityInspect.encodeVillagerInfo(nonV, viBuf, viBuf.length),
+                            "non-holder villager_info absent: " + nonV.getClass().getSimpleName());
+                        checkEq(0, viBuf[0] & 0xFF, "non-holder villager_info tag 0");
+                        checkEq(1, Mc264EntityInspect.encodeVillagerRestock(nonV, vrBuf, 22),
+                            "non-villager villager_restock absent: " + nonV.getClass().getSimpleName());
+                        checkEq(0, vrBuf[0] & 0xFF, "non-villager villager_restock tag 0");
+                    }
+
+                    // Unpatched Villager fails closed (no reflection, no getOffers fallback) and leaves offers null.
+                    Villager rawVil = new Villager(EntityTypes.VILLAGER, serverMob.level());
+                    rawVil.setId(304);
+                    setField(rawVil, Entity.class, "level", serverLevel);
+                    check(offersField.get(rawVil) == null, "raw villager offers initially null");
+                    checkEq(1, Mc264EntityInspect.encodeVillagerRestock(rawVil, vrBuf, 22), "unpatched villager absent len");
+                    checkEq(0, vrBuf[0] & 0xFF, "unpatched villager absent");
+                    check(offersField.get(rawVil) == null, "raw villager offers stays null");
+
+                    // CRITICAL: villager_restock with offers == null NEVER calls getOffers() and leaves offers == null!
+                    long prevTick = tick;
+                    serverLevel.entitiesById.put(301, tv);
+                    serverLevel.entitiesById.put(302, zv);
+                    serverLevel.entitiesById.put(303, wt);
+                    Mc264PlayerOps srvOps = new Mc264PlayerOps(rt);
+                    try {
+                        tick = 5_400L;
+                        tv.restocksToday = 0;
+                        tv.lastRestockGameTime = 1_000L;
+                        check(offersField.get(tv) == null, "TestVillager offers initially null");
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        PlayerOpsCodec.putLe64(vIn, 0, Mc264Adapter.liveEntityId(301));
+
+                        checkEq(22, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, vIn, 8, vrBuf, 22),
+                            "restock with null offers len");
+                        checkEq(1, vrBuf[0] & 0xFF, "restock present");
+                        checkEq(0, vrBuf[1] & 0xFF, "null offers -> has_used_offer false");
+                        checkEq(0, PlayerOpsCodec.le32(vrBuf, 2), "restocks_today 0");
+                        checkEq(1_000L, PlayerOpsCodec.le64(vrBuf, 6), "last_restock_game_time 1000");
+                        checkEq(5_400L, PlayerOpsCodec.le64(vrBuf, 14), "game_time 5400 (getGameTime)");
+                        check(offersField.get(tv) == null, "TestVillager offers MUST stay null after villager_restock");
+                        checkEq(0, tv.getOffersCalls, "getOffers() never called");
+
+                        // Empty offers -> false; unused offer (uses == 0) -> false; used offer (uses > 0) -> true.
+                        var offers = new net.minecraft.world.item.trading.MerchantOffers();
+                        tv.setOffers(offers);
+                        checkEq(22, Mc264EntityInspect.encodeVillagerRestock(tv, vrBuf, 22), "empty offers len");
+                        checkEq(0, vrBuf[1] & 0xFF, "empty offers -> has_used_offer false");
+
+                        var offer = new net.minecraft.world.item.trading.MerchantOffer(
+                            new net.minecraft.world.item.trading.ItemCost(Items.EMERALD, 1),
+                            new ItemStack(Items.BOOK, 1),
+                            12, 2, 0.05f);
+                        offers.add(offer);
+                        checkEq(0, offer.getUses(), "fresh offer uses 0");
+                        checkEq(22, Mc264EntityInspect.encodeVillagerRestock(tv, vrBuf, 22), "unused offer len");
+                        checkEq(0, vrBuf[1] & 0xFF, "unused offer -> has_used_offer false");
+
+                        offer.increaseUses();
+                        tv.restocksToday = 1;
+                        tv.lastRestockGameTime = 3_000L;
+                        tick = 5_401L;
+                        checkEq(22, Mc264EntityInspect.encodeVillagerRestock(tv, vrBuf, 22), "used offer len");
+                        checkEq(1, vrBuf[1] & 0xFF, "used offer -> has_used_offer true");
+                        checkEq(1, PlayerOpsCodec.le32(vrBuf, 2), "restocks_today 1");
+                        checkEq(3_000L, PlayerOpsCodec.le64(vrBuf, 6), "last_restock_game_time 3000");
+                        checkEq(5_401L, PlayerOpsCodec.le64(vrBuf, 14), "game_time 5401");
+
+                        // Negative restocksToday clamps to 0.
+                        tv.restocksToday = -4;
+                        checkEq(22, Mc264EntityInspect.encodeVillagerRestock(tv, vrBuf, 22), "neg restocks len");
+                        checkEq(0, PlayerOpsCodec.le32(vrBuf, 2), "neg restocks clamped to 0");
+                        tv.restocksToday = 2;
+
+                        // Transient alias resolves on server thread for both ops.
+                        long vAlias = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 301L;
+                        adapter.bindTransientEntity(fakeSrv, vAlias, 301);
+                        PlayerOpsCodec.putLe64(vIn, 0, vAlias);
+                        checkEq(vn, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, vIn, 8, viBuf, viBuf.length),
+                            "villager_info transient alias hit");
+                        checkEq(22, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, vIn, 8, vrBuf, 22),
+                            "villager_restock transient alias hit");
+
+                        // Invalid/zero/unknown IDs return absent for both.
+                        for (long missId : new long[] { 0L, 301L, 1L << 32, (2L << 32) | 301L, Mc264Adapter.liveEntityId(9999) }) {
+                            PlayerOpsCodec.putLe64(vIn, 0, missId);
+                            checkEq(1, Mc264EntityInspect.syncVillagerInfo(fakeSrv, adapter, vIn, 8, viBuf, viBuf.length),
+                                "villager_info server miss id=" + missId);
+                            checkEq(0, viBuf[0] & 0xFF, "villager_info server miss tag 0");
+                            checkEq(1, Mc264EntityInspect.syncVillagerRestock(fakeSrv, adapter, vIn, 8, vrBuf, 22),
+                                "villager_restock server miss id=" + missId);
+                            checkEq(0, vrBuf[0] & 0xFF, "villager_restock server miss tag 0");
+                        }
+
+                        // Stopping and stopped server return absent.
+                        PlayerOpsCodec.putLe64(vIn, 0, Mc264Adapter.liveEntityId(301));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(1, Mc264EntityInspect.syncVillagerRestock(fakeSrv, adapter, vIn, 8, vrBuf, 22), "stopping restock absent");
+                        checkEq(0, vrBuf[0] & 0xFF, "stopping restock tag 0");
+                        checkEq(1, Mc264EntityInspect.syncVillagerInfo(fakeSrv, adapter, vIn, 8, viBuf, viBuf.length), "stopping info absent");
+                        checkEq(0, viBuf[0] & 0xFF, "stopping info tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(1, Mc264EntityInspect.syncVillagerRestock(fakeSrv, adapter, vIn, 8, vrBuf, 22), "stopped restock absent");
+                        checkEq(0, vrBuf[0] & 0xFF, "stopped restock tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        // Client-thread villager_info via Mc264BiomeClimate.ClientLookup; dedicated-server & off-thread refused; restock refused.
+                        Field clF = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+                        clF.setAccessible(true);
+                        Object savedCl = clF.get(null);
+                        boolean[] onCli = { true };
+                        int[] cliHits = { 0 };
+                        TestVillager cliVil = new TestVillager(serverMob.level());
+                        cliVil.setId(401);
+                        cliVil.setVillagerData(new net.minecraft.world.entity.npc.villager.VillagerData(desertHolder, libHolder, 2));
+                        Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                            @Override public boolean isClientThread() { return onCli[0]; }
+                            @Override public Level clientLevelForDim(int dim) { return null; }
+                            @Override public Entity clientEntityById(int mcId) {
+                                cliHits[0]++;
+                                if (mcId == 401) return cliVil;
+                                if (mcId == 302) return zv;
+                                return null;
+                            }
+                            @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                            @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                        });
+                        Path vCliTmp = Files.createDirectories(tmp.resolve("client-villager"));
+                        HostCoreRuntime vCliRt = new HostCoreRuntime(mod, vCliTmp, HostAbi.MC_26_4_1, true, false, false);
+                        try {
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1154"));
+                            PlayerOpsCodec.putLe64(vIn, 0, Mc264Adapter.liveEntityId(401));
+                            // Dedicated server off-thread never touches client lookup.
+                            checkEq(1, Mc264EntityInspect.syncVillagerInfo(fakeSrv, adapter, vIn, 8, viBuf, viBuf.length),
+                                "ded off-thread villager_info absent");
+                            checkEq(0, viBuf[0] & 0xFF, "ded off-thread villager_info tag 0");
+                            checkEq(0, cliHits[0], "ded never calls clientLookup");
+                            checkEq(1, Mc264EntityInspect.syncVillagerRestock(fakeSrv, adapter, vIn, 8, vrBuf, 22),
+                                "off-thread villager_restock absent");
+                            checkEq(0, vrBuf[0] & 0xFF, "off-thread villager_restock tag 0");
+
+                            Mc264Adapter vCliAd = alloc(Mc264Adapter.class);
+                            setField(vCliAd, Mc264Adapter.class, "runtime", vCliRt);
+                            Mc264PlayerOps vCliOps = new Mc264PlayerOps(vCliRt);
+                            int cLen = vCliOps.handleSyncCall(null, vCliAd, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, vIn, 8, viBuf, viBuf.length);
+                            check(cLen > 29 && viBuf[0] == 1, "client-thread villager_info hit");
+                            checkEq(2, PlayerOpsCodec.le32(viBuf, 17), "client-thread villager level 2");
+                            checkEq(-1, vCliOps.handleSyncCall(null, vCliAd, PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK, vIn, 8, vrBuf, 22),
+                                "client-thread villager_restock refused");
+                            checkEq(1, Mc264EntityInspect.encodeVillagerRestock(cliVil, vrBuf, 22),
+                                "non-ServerLevel villager_restock absent");
+                            checkEq(0, vrBuf[0] & 0xFF, "non-ServerLevel villager_restock tag 0");
+
+                            // ZombieVillager on client thread.
+                            PlayerOpsCodec.putLe64(vIn, 0, Mc264Adapter.liveEntityId(302));
+                            check(vCliOps.handleSyncCall(fakeSrv, vCliAd, PlayerOpsCodec.SYNC_OP_VILLAGER_INFO, vIn, 8, viBuf, viBuf.length) > 29,
+                                "client-thread zombie villager_info hit");
+
+                            // Transient gen rejected on client thread; off client thread rejected.
+                            PlayerOpsCodec.putLe64(vIn, 0, (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 401L);
+                            checkEq(1, Mc264EntityInspect.syncVillagerInfo(null, vCliAd, vIn, 8, viBuf, viBuf.length),
+                                "client transient gen absent");
+                            onCli[0] = false;
+                            PlayerOpsCodec.putLe64(vIn, 0, Mc264Adapter.liveEntityId(401));
+                            checkEq(1, Mc264EntityInspect.syncVillagerInfo(null, vCliAd, vIn, 8, viBuf, viBuf.length),
+                                "off-client-thread villager_info absent");
+                            checkEq(0, viBuf[0] & 0xFF, "off-client-thread tag 0");
+                        } finally {
+                            vCliRt.shutdown();
+                            clF.set(null, savedCl);
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        }
+
+                        // Removed villager returns absent for both ops.
+                        setField(tv, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        check(tv.isRemoved(), "villager marked removed");
+                        checkEq(1, Mc264EntityInspect.encodeVillagerInfo(tv, viBuf, viBuf.length), "removed villager_info absent");
+                        checkEq(0, viBuf[0] & 0xFF, "removed villager_info tag 0");
+                        checkEq(1, Mc264EntityInspect.encodeVillagerRestock(tv, vrBuf, 22), "removed villager_restock absent");
+                        checkEq(0, vrBuf[0] & 0xFF, "removed villager_restock tag 0");
+                        checkEq(0, tv.getOffersCalls, "getOffers() still never called");
+                    } finally {
+                        tick = prevTick;
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(301);
+                        serverLevel.entitiesById.remove(302);
+                        serverLevel.entitiesById.remove(303);
+                    }
+
+                    // Real 26.4.1 AbstractVillager.class + Villager.class patched by Mc264Hooks execute accessors directly.
+                    ClassLoader baseCl = Villager.class.getClassLoader();
+                    var resolver = ClassFileHooker.resolverFor(baseCl);
+                    byte[] rawAv;
+                    byte[] rawV;
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_ABSTRACT_VILLAGER + ".class")) {
+                        check(in != null, "AbstractVillager.class present");
+                        rawAv = in.readAllBytes();
+                    }
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_VILLAGER + ".class")) {
+                        check(in != null, "Villager.class present");
+                        rawV = in.readAllBytes();
+                    }
+                    byte[] patchedAv = Mc264Hooks.patchClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, rawAv, true, resolver);
+                    byte[] patchedV = Mc264Hooks.patchClass(Mc264Hooks.CLS_VILLAGER, rawV, true, resolver);
+                    check(patchedAv != null && patchedV != null, "Mc264Hooks patches real AbstractVillager and Villager");
+                    SingleClassLoader vLoader = new SingleClassLoader(baseCl);
+                    Class<?> pAvCls = vLoader.define("net.minecraft.world.entity.npc.villager.AbstractVillager", patchedAv);
+                    Class<?> pVCls = vLoader.define("net.minecraft.world.entity.npc.villager.Villager", patchedV);
+                    check(pVCls.getSuperclass() == pAvCls, "patched Villager extends patched AbstractVillager");
+                    Object pVil = alloc(pVCls);
+                    check(pVil instanceof AbstractVillagerOffersAccess, "patched Villager implements AbstractVillagerOffersAccess");
+                    check(pVil instanceof com.marrow.bridge.MarrowVillagerAccess, "patched Villager implements MarrowVillagerAccess");
+                    AbstractVillagerOffersAccess oAcc = (AbstractVillagerOffersAccess) pVil;
+                    com.marrow.bridge.MarrowVillagerAccess vAcc = (com.marrow.bridge.MarrowVillagerAccess) pVil;
+                    Field pOffersField = pAvCls.getDeclaredField("offers");
+                    pOffersField.setAccessible(true);
+                    check(oAcc.marrow$getRawOffers() == null, "patched marrow$getRawOffers returns null when uninitialized");
+                    check(pOffersField.get(pVil) == null, "patched AbstractVillager.offers stays null after read");
+                    var pOffers = new net.minecraft.world.item.trading.MerchantOffers();
+                    setField(pVil, pAvCls, "offers", pOffers);
+                    setField(pVil, pVCls, "numberOfRestocksToday", 2);
+                    setField(pVil, pVCls, "lastRestockGameTime", 98_765L);
+                    check(oAcc.marrow$getRawOffers() == pOffers, "patched marrow$getRawOffers returns exact offers ref");
+                    checkEq(2, vAcc.marrow$getNumberOfRestocksToday(), "patched marrow$getNumberOfRestocksToday == 2");
+                    checkEq(98_765L, vAcc.marrow$getLastRestockGameTime(), "patched marrow$getLastRestockGameTime == 98765");
+                }
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.
                 TestServerLevel soundLevel = alloc(TestServerLevel.class);

@@ -260,6 +260,46 @@ public final class PlayerOpsCodec {
     /** Exact response byte size of {@link #SYNC_OP_PLAYER_RESPAWN} when present. */
     public static final int PLAYER_RESPAWN_RESP_BYTES = 25;
 
+    /**
+     * Common (server and client thread), read-only: read synced {@code VillagerData} for a
+     * {@code VillagerDataHolder} ({@code Villager} or {@code ZombieVillager}) without loading
+     * chunks or reading NBT. Request is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0})
+     * when absent, or {@code 29 + name_len + key_len} B when present.
+     */
+    public static final int SYNC_OP_VILLAGER_INFO = 37;
+
+    /** Exact request byte size of {@link #SYNC_OP_VILLAGER_INFO} ({@code entity_id:u64}). */
+    public static final int VILLAGER_INFO_REQ_BYTES = 8;
+    /**
+     * Fixed header byte size of a present {@link #SYNC_OP_VILLAGER_INFO} response
+     * ({@code present:u8, profession_hash:u64, type_hash:u64, level:u32, flags:u32, name_len:u16, key_len:u16}).
+     */
+    public static final int VILLAGER_INFO_HDR_BYTES = 29;
+    /** Maximum retained UTF-8 byte length of {@code profession_name} in {@link #SYNC_OP_VILLAGER_INFO}. */
+    public static final int VILLAGER_INFO_MAX_NAME_BYTES = 256;
+    /** Maximum retained UTF-8 byte length of {@code profession_key} in {@link #SYNC_OP_VILLAGER_INFO}. */
+    public static final int VILLAGER_INFO_MAX_KEY_BYTES = 256;
+    /** Maximum total response byte size of {@link #SYNC_OP_VILLAGER_INFO} ({@code 29 + 256 + 256}). */
+    public static final int VILLAGER_INFO_MAX_RESP_BYTES = 541;
+    /** {@link #SYNC_OP_VILLAGER_INFO} flag bit 0: {@code VillagerProfession.workSound()} is non-null. */
+    public static final int VILLAGER_FLAG_HAS_WORK_SOUND = 1;
+    /** Bitmask of all valid {@link #SYNC_OP_VILLAGER_INFO} flag bits. */
+    public static final int VILLAGER_FLAG_MASK = VILLAGER_FLAG_HAS_WORK_SOUND;
+
+    /**
+     * Server-only, read-only: read an already loaded {@code Villager}'s restock state directly from
+     * {@code AbstractVillager.offers}, {@code Villager.numberOfRestocksToday}, and
+     * {@code Villager.lastRestockGameTime} without calling {@code getOffers()} or loading chunks.
+     * Request is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent, or 22 B when
+     * present ({@code present:u8, has_used_offer:u8, restocks_today:u32, last_restock_game_time:i64, game_time:i64}).
+     */
+    public static final int SYNC_OP_VILLAGER_RESTOCK = 38;
+
+    /** Exact request byte size of {@link #SYNC_OP_VILLAGER_RESTOCK} ({@code entity_id:u64}). */
+    public static final int VILLAGER_RESTOCK_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_VILLAGER_RESTOCK} when present. */
+    public static final int VILLAGER_RESTOCK_RESP_BYTES = 22;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */
@@ -705,6 +745,77 @@ public final class PlayerOpsCodec {
         putLe32(dst, off + 20, Float.floatToRawIntBits(pitch));
         dst[off + 24] = (byte) (forced ? 1 : 0);
         return PLAYER_RESPAWN_RESP_BYTES;
+    }
+
+    /**
+     * Encodes a present {@link #SYNC_OP_VILLAGER_INFO} response ({@code 29}-byte LE header +
+     * {@code profession_name} and {@code profession_key} UTF-8 slices, each truncated on a UTF-8
+     * code-point boundary to its cap) into {@code dst[off..off+cap)}. Negative {@code level} values
+     * are clamped to {@code 0}. Returns the total encoded byte count ({@code 29..=541}), or
+     * {@code -1} when {@code dst}/{@code off}/{@code cap} is invalid or {@code flags} has unknown bits.
+     */
+    public static int encodeVillagerInfo(
+        byte[] dst,
+        int off,
+        int cap,
+        long professionHash,
+        long typeHash,
+        int level,
+        int flags,
+        String professionName,
+        String professionKey
+    ) {
+        if (dst == null || off < 0 || cap < VILLAGER_INFO_HDR_BYTES || off > dst.length - cap
+            || (flags & ~VILLAGER_FLAG_MASK) != 0) {
+            return -1;
+        }
+        byte[] nb = ItemDetailsCodec.encodeBoundedUtf8(professionName, VILLAGER_INFO_MAX_NAME_BYTES);
+        byte[] kb = ItemDetailsCodec.encodeBoundedUtf8(professionKey, VILLAGER_INFO_MAX_KEY_BYTES);
+        int total = VILLAGER_INFO_HDR_BYTES + nb.length + kb.length;
+        if (total > VILLAGER_INFO_MAX_RESP_BYTES || total > cap) {
+            return -1;
+        }
+        dst[off] = 1;
+        putLe64(dst, off + 1, professionHash);
+        putLe64(dst, off + 9, typeHash);
+        putLe32(dst, off + 17, Math.max(0, level));
+        putLe32(dst, off + 21, flags);
+        putLe16(dst, off + 25, nb.length);
+        putLe16(dst, off + 27, kb.length);
+        int p = off + VILLAGER_INFO_HDR_BYTES;
+        if (nb.length > 0) {
+            System.arraycopy(nb, 0, dst, p, nb.length);
+            p += nb.length;
+        }
+        if (kb.length > 0) {
+            System.arraycopy(kb, 0, dst, p, kb.length);
+        }
+        return total;
+    }
+
+    /**
+     * Encodes a present 22-byte {@link #SYNC_OP_VILLAGER_RESTOCK} response into
+     * {@code dst[off..off+cap)}. Negative {@code restocksToday} values are clamped to {@code 0}.
+     * Returns {@link #VILLAGER_RESTOCK_RESP_BYTES} ({@code 22}), or {@code -1} on invalid bounds.
+     */
+    public static int encodeVillagerRestock(
+        byte[] dst,
+        int off,
+        int cap,
+        boolean hasUsedOffer,
+        int restocksToday,
+        long lastRestockGameTime,
+        long gameTime
+    ) {
+        if (dst == null || off < 0 || cap < VILLAGER_RESTOCK_RESP_BYTES || off > dst.length - cap) {
+            return -1;
+        }
+        dst[off] = 1;
+        dst[off + 1] = (byte) (hasUsedOffer ? 1 : 0);
+        putLe32(dst, off + 2, Math.max(0, restocksToday));
+        putLe64(dst, off + 6, lastRestockGameTime);
+        putLe64(dst, off + 14, gameTime);
+        return VILLAGER_RESTOCK_RESP_BYTES;
     }
 
     private static byte[] utf8Bytes(String s) {

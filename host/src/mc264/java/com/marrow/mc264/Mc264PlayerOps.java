@@ -1992,6 +1992,9 @@ public final class Mc264PlayerOps {
         if (op == PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT) {
             return Mc264EntityInspect.syncEntityEyeHeight(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == PlayerOpsCodec.SYNC_OP_VILLAGER_INFO) {
+            return Mc264EntityInspect.syncVillagerInfo(srv, adapter, in, inLen, out, outCap);
+        }
         if (op == PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN) {
             return Mc264WorldOps.syncPlayerItemCooldown(srv, adapter, in, inLen, out, outCap);
         }
@@ -2011,6 +2014,8 @@ public final class Mc264PlayerOps {
                 syncPlayerUseBlock(srv, adapter, this, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN ->
                 syncPlayerRespawn(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK ->
+                Mc264EntityInspect.syncVillagerRestock(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
                  PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,
