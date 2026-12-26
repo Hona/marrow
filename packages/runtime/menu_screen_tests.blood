@@ -257,6 +257,8 @@ test "rt_mms1_mirror_mma1_actions_and_cap_denial" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
         wire.put_u32_le(mut bad_meta, 0u64, marrow.MENU_SCREEN_FLAG_PAUSES)
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut bad_meta, 0u64, marrow.MENU_SCREEN_FLAG_TEXT_FOCUSED)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
         wire.put_u32_le(mut bad_meta, 0u64, marrow.MENU_SCREEN_FLAG_DISABLE_OVERLAYS)
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, bad_meta, mut out65) == abi_vtable.SVC_ERR_OK
         let u_chk: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
@@ -740,5 +742,162 @@ test "rt_non_container_marrow_screen_flags_and_overlay_opt_out" {
         assert ctx.frame_menu_flags == 0u32 && ctx.frame_menu_owner_hash == 0u64 && ctx.frame_slots.is_empty()
         assert rtw_close_local_screen(mut b)
         assert rt_active_menu_screen_info(b) is .None
+    }
+}
+
+test "rt_menu_screen_text_focused_flag" {
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        let ctx: ui.UiContext = ui.UiContext.new()
+        let iv: marrow.ItemView = marrow.item_view_empty()
+        iv.id = "minecraft:iron_ingot"
+        iv.count = 1u32
+        let slot_r: marrow.Rect = marrow.rect(100.0f32, 50.0f32, 18.0f32, 18.0f32)
+        let box_r: marrow.Rect = marrow.rect(100.0f32, 20.0f32, 120.0f32, 18.0f32)
+
+        // 1. Container MarrowScreen: focused editable text field sets TEXT_FOCUSED without blocking overlays.
+        assert rtw_show_screen_here(mut b, 0u32, 12u16, 0i32, 0u64)
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 25.0f32, true, true, 0.0f32)
+        ui.set_owner_mod(mut ctx, "tomsstorage")
+        let _s0 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), slot_r, 0u8)
+        let tf0: ui.TextFieldEvent = ui.draw_text_field(mut ctx, "search", box_r, "", 64u32)
+        assert tf0.focused
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        let .Some(c0) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert c0.flags == (marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_TEXT_FOCUSED)
+        assert marrow.menu_screen_text_focused(c0)
+        assert marrow.menu_screen_allows_overlays(c0)
+
+        // Next frame's begin_hud preserves TEXT_FOCUSED during HOOK_HUD_2D without flicker.
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        let .Some(c0_mid) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert marrow.menu_screen_text_focused(c0_mid)
+
+        // 2. Read-only text field does not report TEXT_FOCUSED (cannot accept typed input).
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 25.0f32, true, true, 0.0f32)
+        ui.set_owner_mod(mut ctx, "tomsstorage")
+        let _s1 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), slot_r, 0u8)
+        let _ro: ui.TextFieldEvent = ui.draw_text_field_flags(mut ctx, "ro", box_r, "", 64u32, false, marrow.EDIT_FLAG_READ_ONLY)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        let .Some(c_ro) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert !marrow.menu_screen_text_focused(c_ro)
+
+        // 3. Focused button, hidden input, or removed input clears TEXT_FOCUSED.
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "tomsstorage")
+        let _s2 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), slot_r, 0u8)
+        let _btn = ui.sense(mut ctx, "ok", marrow.UiRole.Button, "OK", box_r)
+        ctx.focused_id = ctx.nodes[ctx.nodes.len() - 1u64].id.clone()
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        let .Some(c_btn) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert !marrow.menu_screen_text_focused(c_btn)
+
+        // 4. Pushing OPEN_CONFIG clears stale TEXT_FOCUSED immediately; focusing input on the
+        //    non-container child sets TEXT_FOCUSED; popping clears it again.
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 25.0f32, true, true, 0.0f32)
+        ui.set_owner_mod(mut ctx, "tomsstorage")
+        let _s3 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), slot_r, 0u8)
+        let _tf1: ui.TextFieldEvent = ui.draw_text_field(mut ctx, "search", box_r, "", 64u32)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        assert b.menu.ui_text_focused
+
+        b.screen_meta.in_open_config = true
+        b.screen_meta.open_config_opened = false
+        assert rtw_open_local_screen_ex(mut b, 4u32, 99u16, 0u32)
+        b.screen_meta.in_open_config = false
+        let .Some(cfg0) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert !marrow.menu_screen_text_focused(cfg0)
+
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 25.0f32, true, true, 0.0f32)
+        ui.set_owner_mod(mut ctx, "cfg")
+        let _tf2: ui.TextFieldEvent = ui.draw_text_field(mut ctx, "filter", box_r, "", 64u32)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        let .Some(cfg1) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert marrow.menu_screen_text_focused(cfg1)
+        assert !marrow.menu_screen_allows_overlays(cfg1)
+
+        // Non-container begin_hud does not flicker TEXT_FOCUSED off.
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        let .Some(cfg1_mid) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert marrow.menu_screen_text_focused(cfg1_mid)
+
+        assert rtw_close_local_screen(mut b)
+        assert !b.menu.ui_text_focused
+        assert rtw_close_local_screen(mut b)
+
+        // 5. Slotless plain MarrowScreen stays .None even with a focused text input.
+        assert rtw_open_local_screen_ex(mut b, 5u32, 61u16, 0u32)
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 25.0f32, true, true, 0.0f32)
+        ui.set_owner_mod(mut ctx, "guide")
+        let _tf3: ui.TextFieldEvent = ui.draw_text_field(mut ctx, "q", box_r, "", 64u32)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        assert rt_active_menu_screen_info(b) is .None
+        assert rtw_close_local_screen(mut b)
+        assert !b.menu.ui_text_focused
+
+        // 6. Vanilla container screen: preserves host TEXT_FOCUSED and ORs focused Marrow overlay input.
+        b.menu.info = .Some(marrow.MenuInfo {
+            menu_type_hash: 1u64,
+            container_id: 7i32,
+            state_id: 1i32,
+            slot_count: 0u32,
+            player_slot_count: 0u32,
+            data_count: 0u32,
+            offer_count: 0u32,
+        })
+        let vsi: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+        vsi.screen_gen = 9u64
+        vsi.container_id = 7i32
+        vsi.flags = marrow.MENU_SCREEN_FLAG_CREATIVE
+        b.menu.screen_info = .Some(vsi)
+        let .Some(v0) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert !marrow.menu_screen_text_focused(v0)
+
+        rt_virt_menu_begin_hud(mut b, mut ctx)
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 25.0f32, true, true, 0.0f32)
+        ui.set_owner_mod(mut ctx, "jei")
+        let _tf4: ui.TextFieldEvent = ui.draw_text_field(mut ctx, "search", box_r, "", 64u32)
+        rt_virt_menu_end_hud(mut b, mut ctx)
+        let .Some(v1) = rt_active_menu_screen_info(b) else { assert false; return }
+        assert v1.flags == (marrow.MENU_SCREEN_FLAG_CREATIVE | marrow.MENU_SCREEN_FLAG_TEXT_FOCUSED)
+
+        // 7. rt_clear_ui_focus and svc_stage_ui_focus(0) clear ui_text_focused immediately,
+        //    while a host-published vanilla TEXT_FOCUSED bit remains intact.
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let prev_uh: u64 = RtC.mrt_slot_get(SLOT_UI)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b)
+        let uh: u64 = rt_slot_new_local<ui.UiContext>(move ctx)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        RtC.mrt_slot_set(SLOT_UI, uh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            RtC.mrt_slot_set(SLOT_UI, prev_uh)
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        }
+        rt_clear_ui_focus()
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
+        let .Some(v2) = rt_active_menu_screen_info(b_after) else { assert false; return }
+        assert !marrow.menu_screen_text_focused(v2)
+        b_after.menu.ui_text_focused = true
+        rt_slot_put<HostBridge>(bh, move b_after)
+
+        svc_stage_ui_focus(bh, 0u64, false)
+        let b_after2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !b_after2.menu.ui_text_focused
+        let vsi_tf: marrow.MenuScreenInfo = vsi
+        vsi_tf.flags = marrow.MENU_SCREEN_FLAG_CREATIVE | marrow.MENU_SCREEN_FLAG_TEXT_FOCUSED
+        b_after2.menu.screen_info = .Some(vsi_tf)
+        let .Some(v3) = rt_active_menu_screen_info(b_after2) else { assert false; return }
+        assert marrow.menu_screen_text_focused(v3)
+        rt_menu_close_local(mut b_after2)
+        assert !b_after2.menu.ui_text_focused
+        assert rt_active_menu_screen_info(b_after2) is .None
+        rt_slot_put<HostBridge>(bh, move b_after2)
     }
 }

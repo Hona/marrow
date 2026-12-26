@@ -3367,6 +3367,7 @@ priv fn rt_sync_bridge_screen_from_frame(mut b: HostBridge, shown: u32, is_clien
                 b.sim.gui_screen_id = 0u32
                 marrow.sim_reset_screen_owner_locked(mut b.sim)
                 rt_screen_stack_reset(mut b.screen_meta)
+                b.menu.ui_text_focused = false
                 rt_virt_menu_clear(mut b.menu.virt)
             }
         } else {
@@ -5062,13 +5063,19 @@ priv fn rt_has_live_focused_input() -> bool needs { RtC } {
 
 priv fn rt_clear_ui_focus() needs { RtC } {
     let uh: u64 = ui_handle()
-    if uh == 0u64 {
-        return
+    if uh != 0u64 {
+        let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+        ui.clear_focus(mut ctx_sl[0u64])
+        rt_box_put<ui.UiContext>(uh, move ctx_bx)
     }
-    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
-    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
-    ui.clear_focus(mut ctx_sl[0u64])
-    rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].menu.ui_text_focused = false
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -6374,6 +6381,7 @@ priv fn flush_bridge_outputs(
     let bridge_clear_focus: bool = !defer_client_out && b_sl37[0u64].screen_meta.clear_focus_pending
     if bridge_clear_focus {
         b_sl37[0u64].screen_meta.clear_focus_pending = false
+        b_sl37[0u64].menu.ui_text_focused = false
     }
     let bridge_marrow_screen: bool = rt_bridge_has_marrow_screen(b_sl37[0u64])
     let flush_dom: u32 = RtC.mrt_active_domain()
@@ -12603,6 +12611,7 @@ priv fn rt_dispatch_hud_post(
         write_right_excl_x(mut core, frame_addr, right_excl_x)
         let b_tm_bx71: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_tm_sl71: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tm_bx71)
+        b_tm_sl71[0u64].menu.ui_text_focused = wants_text
         if clip_write is .Some(cw) {
             if cw.len() <= marrow.CLIPBOARD_MAX_BYTES {
                 b_tm_sl71[0u64].pending_clipboard = .Some(move cw)
@@ -13804,6 +13813,7 @@ priv fn rt_drain_pending_open_config_boxed(
         } else {
             b_sl[0u64].screen_meta.last_config_open_status = marrow.CONFIG_OPEN_OK
             b_sl[0u64].screen_meta.clear_focus_pending = true
+            b_sl[0u64].menu.ui_text_focused = false
         }
     }
     rt_set_bridge_current_event(marrow.event_context_empty())
@@ -15667,6 +15677,9 @@ priv fn apply_config_inner(
         && core.builtin_screen == 0u16
         && key == gpu.HUD_HIDDEN_CFG_KEY
         && bcfg.parse_bool_scalar(val) == .Some(true)
+    if clear_hidden_hud_tree {
+        b_sl87[0u64].menu.ui_text_focused = false
+    }
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")

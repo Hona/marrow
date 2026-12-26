@@ -124,6 +124,7 @@ public final class Mc264ContainerScreen {
     private static final int[] EXCL_COUNT = new int[1];
     private static final SlotWidget[] WIDGETS_BY_INDEX = new SlotWidget[MenuScreenCodec.MENU_MAX_SLOTS];
     private static boolean lastMetaOpen;
+    private static boolean lastMetaTextFocused;
     private static int lastMetaLen;
     private static long lastMetaHash;
     private static int lastExclLen;
@@ -157,6 +158,7 @@ public final class Mc264ContainerScreen {
         nextEqId = 1L;
         eqEpoch = 0L;
         lastMetaOpen = false;
+        lastMetaTextFocused = false;
         lastMetaLen = 0;
         lastMetaHash = 0L;
         lastExclLen = 0;
@@ -193,6 +195,7 @@ public final class Mc264ContainerScreen {
                 }
             }
             lastMetaOpen = false;
+            lastMetaTextFocused = false;
             lastMetaLen = 0;
             lastMetaHash = 0L;
             lastExclLen = 0;
@@ -234,6 +237,7 @@ public final class Mc264ContainerScreen {
             nextEqId = 1L;
             eqEpoch = 0L;
             lastMetaOpen = false;
+            lastMetaTextFocused = false;
             lastMetaLen = 0;
             lastMetaHash = 0L;
             lastExclLen = 0;
@@ -411,6 +415,19 @@ public final class Mc264ContainerScreen {
     }
 
     /**
+     * Returns {@code true} when an open vanilla container screen's focused text-input state
+     * differs from the last published {@code MMS1} snapshot.
+     */
+    static boolean isTextFocusStale(Minecraft mc) {
+        if (!lastMetaOpen || mc == null || mc.gui == null) {
+            return false;
+        }
+        Screen screen = mc.gui.screen();
+        return screen instanceof AbstractContainerScreen<?>
+            && Mc264ScreenFlags.hasFocusedTextInput(screen) != lastMetaTextFocused;
+    }
+
+    /**
      * Publishes a deduplicated {@code MMS1} companion record for the open {@link AbstractContainerScreen}
      * onto {@link HostCoreRuntime#CFG_MENU_MIRROR_RING}.
      */
@@ -475,6 +492,9 @@ public final class Mc264ContainerScreen {
         InputType lastInput = mc.getLastInputType();
         if (lastInput != null && lastInput.isKeyboard()) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_KEYBOARD_FOCUS;
+        }
+        if (Mc264ScreenFlags.hasFocusedTextInput(screen)) {
+            screenFlags |= MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED;
         }
 
         indexSlotWidgets(access, menu, sc);
@@ -617,6 +637,7 @@ public final class Mc264ContainerScreen {
             if (!lastMetaOpen || total != lastMetaLen || hash != lastMetaHash) {
                 if (runtime.publishMenuMirrorSnapshot(buf, 0, total)) {
                     lastMetaOpen = true;
+                    lastMetaTextFocused = (screenFlags & MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED) != 0;
                     lastMetaLen = total;
                     lastMetaHash = hash;
                 }
@@ -757,6 +778,9 @@ public final class Mc264ContainerScreen {
         InputType lastInput = mc.getLastInputType();
         if (lastInput != null && lastInput.isKeyboard()) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_KEYBOARD_FOCUS;
+        }
+        if (Mc264ScreenFlags.hasFocusedTextInput(screen)) {
+            screenFlags |= MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED;
         }
 
         indexSlotWidgets(access, menu, sc);

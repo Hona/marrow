@@ -427,6 +427,7 @@ pub fn rt_screen_meta_clear_slot(mut b: HostBridge, slot: u32) {
             if is_mod_screen {
                 b.screen_meta.active_screen_orphaned = true
                 b.screen_meta.clear_focus_pending = true
+                b.menu.ui_text_focused = false
                 rt_virt_menu_clear(mut b.menu.virt)
                 if !rt_bridge_uses_live_world(b) {
                     b.sim.screen_meta.active_screen_owner = marrow.SIM_NO_SCREEN_OWNER
@@ -862,6 +863,7 @@ pub fn rt_end_screen_lifecycle() -> bool needs { sys.SysC, RtC } {
         b_sl[0u64].screen_meta.suspended_for_vanilla_child = false
         b_sl[0u64].screen_meta.pop_suspend_pending = false
         b_sl[0u64].screen_meta.clear_focus_pending = true
+        b_sl[0u64].menu.ui_text_focused = false
         rt_virt_menu_clear(mut b_sl[0u64].menu.virt)
         b_sl[0u64].out_flags = (b_sl[0u64].out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
         return true
@@ -923,6 +925,7 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
                 b.screen_meta.suspended_for_vanilla_child = false
                 b.screen_meta.pop_suspend_pending = false
                 b.screen_meta.clear_focus_pending = true
+                b.menu.ui_text_focused = false
                 rt_virt_menu_clear(mut b.menu.virt)
             }
             if action_id != 0u32 && b.screen_meta.pending_clicks.len() < MAX_PENDING_MENU_CLICKS {
@@ -1096,6 +1099,7 @@ pub fn rtw_open_local_screen_ex(
         b.screen_meta.pop_suspend_pending = false
         b.screen_meta.accept_mod_drop = false
         b.screen_meta.clear_focus_pending = true
+        b.menu.ui_text_focused = false
         rt_virt_menu_clear(mut b.menu.virt)
         if !rt_bridge_uses_live_world(b) {
             b.sim.gui_screen_open = true
@@ -1171,6 +1175,7 @@ pub fn rtw_open_local_screen_ex(
     b.screen_meta.suspended_for_vanilla_child = false
     b.screen_meta.pop_suspend_pending = false
     b.screen_meta.accept_mod_drop = false
+    b.menu.ui_text_focused = false
     rt_virt_menu_clear(mut b.menu.virt)
     if b.screen_meta.in_open_config {
         b.screen_meta.open_config_opened = true
@@ -1199,6 +1204,7 @@ pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
     b.screen_meta.active_screen_flags = top.flags
     b.screen_meta.accept_mod_drop = false
     b.screen_meta.clear_focus_pending = true
+    b.menu.ui_text_focused = false
     if !b.is_server_hook && b.active_hook_id == rt_hook_arg_to_diag_id(wire.HOOK_HUD_2D) {
         b.screen_meta.pop_suspend_pending = true
     }

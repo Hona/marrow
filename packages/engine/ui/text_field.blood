@@ -1317,7 +1317,7 @@ priv fn draw_text_field_impl(
         ctx.text_fields.entries[idx].spans.clear()
     }
 
-    record_node(mut ctx, full_id, marrow.UiRole.Input, cur_text, 0.0f32, false, focused, sr)
+    record_node_raw(mut ctx, full_id, marrow.UiRole.Input, cur_text, 0.0f32, false, !read_only, focused, sr)
     TextFieldEvent {
         text: cur_text
         changed: changed

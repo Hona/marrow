@@ -11,6 +11,12 @@ import com.marrow.hostcore.ScreenMetaCodec;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.events.AbstractContainerEventHandler;
+import net.minecraft.client.gui.components.events.ContainerEventHandler;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.narration.NarrationElementOutput;
 
 /**
  * Unit tests for Pillar P PR 1 (GAP-EMI-01, GAP-EMI-03, GAP-EMI-06; GAP-EMI-02 landed in #809):
@@ -34,6 +40,7 @@ public final class Mc264PillarPPr1Test {
 
     public static void main(String[] args) {
         testFlagsAndCodecs();
+        testFocusedTextInputDetection();
         testMmx1Encoding();
         testMobEffectAliases();
         testEffectsHeightMath();
@@ -53,9 +60,19 @@ public final class Mc264PillarPPr1Test {
         checkEq(1 << 14, MenuScreenCodec.SCREEN_FLAG_PAUSES, "SCREEN_FLAG_PAUSES bit 14");
         checkEq(1 << 15, MenuScreenCodec.SCREEN_FLAG_NON_CONTAINER, "SCREEN_FLAG_NON_CONTAINER bit 15");
         checkEq(1 << 16, MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS, "SCREEN_FLAG_DISABLE_OVERLAYS bit 16");
+        checkEq(1 << 17, MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED, "SCREEN_FLAG_TEXT_FOCUSED bit 17");
+        checkEq(0, MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED & 0x1_FFFF,
+            "SCREEN_FLAG_TEXT_FOCUSED disjoint from bits 0..16");
+        checkEq(0, MenuScreenCodec.SCREEN_META_OPT_MASK & MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED,
+            "SCREEN_FLAG_TEXT_FOCUSED excluded from SCREEN_META_OPT_MASK");
+        check(!MenuScreenCodec.isTextFocused(0), "isTextFocused false when clear");
+        check(MenuScreenCodec.isTextFocused(MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED), "isTextFocused true when set");
+        check(MenuScreenCodec.allowsOverlays(MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED),
+            "TEXT_FOCUSED allows overlays");
         int newScreenBits = MenuScreenCodec.SCREEN_FLAG_PAUSES
             | MenuScreenCodec.SCREEN_FLAG_NON_CONTAINER
-            | MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS;
+            | MenuScreenCodec.SCREEN_FLAG_DISABLE_OVERLAYS
+            | MenuScreenCodec.SCREEN_FLAG_TEXT_FOCUSED;
         checkEq(0, newScreenBits & 0x3FFF, "new MenuScreenInfo flags disjoint from bits 0..13");
         checkEq(
             MenuScreenCodec.SCREEN_FLAG_DISABLE_TWEAKS
@@ -79,7 +96,7 @@ public final class Mc264PillarPPr1Test {
         byte[] siBuf = new byte[MenuScreenCodec.MENU_SCREEN_INFO_BYTES];
         int modMenuFlags = MenuScreenCodec.SCREEN_FLAG_MARROW_SCREEN | newScreenBits;
         MenuScreenCodec.putScreenInfo(siBuf, 0, 0L, -20789, 0, 0, 0, 0, -1, -1, modMenuFlags, 0L, 0, 0, 0, 0);
-        checkEq(modMenuFlags, PlayerOpsCodec.le32(siBuf, 36), "putScreenInfo preserves bits 14..16");
+        checkEq(modMenuFlags, PlayerOpsCodec.le32(siBuf, 36), "putScreenInfo preserves bits 14..17");
         checkEq(16976, MenuScreenCodec.MMS1_MAX_RECORD_BYTES, "MMS1_MAX_RECORD_BYTES unchanged");
 
         checkEq(1 << 0, ScreenMetaCodec.SCREEN_FLAG_ALLOW_OVER_MENU, "SCREEN_FLAG_ALLOW_OVER_MENU bit 0");
@@ -176,5 +193,173 @@ public final class Mc264PillarPPr1Test {
         checkEq(ComponentInternBridge.META_ID_INVALID,
             Mc264EmiMenu.internSnbtClient(null, null, null, 0, PlayerOpsCodec.SNBT_ITEM_COMPONENTS, snbtReq, 12, 2),
             "null registries -> META_ID_INVALID");
+    }
+
+    private static void testFocusedTextInputDetection() {
+        check(!Mc264ScreenFlags.hasFocusedTextInput(null), "null has no focused text input");
+        check(!Mc264ScreenFlags.hasFocusedTextInput("screen"), "non-container has no focused text input");
+        check(!Mc264ContainerScreen.isTextFocusStale(null), "null mc is never stale");
+
+        StubContainer root = new StubContainer();
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "empty focus has no text input");
+
+        GuiEventListener nonText = new GuiEventListener() {
+            private boolean focused;
+            @Override public void setFocused(boolean f) { this.focused = f; }
+            @Override public boolean isFocused() { return focused; }
+        };
+        root.setFocused(nonText);
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "non-EditBox focus is not text input");
+
+        StubTextWidget box = new StubTextWidget();
+        box.captures = true;
+        root.setFocused(box);
+        check(Mc264ScreenFlags.hasFocusedTextInput(root), "direct capturing text widget sets text focus");
+
+        box.captures = false;
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "non-capturing text widget (uneditable/arrow-nav) clears text focus");
+
+        box.captures = true;
+        box.setVisible(false);
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "hidden text widget clears text focus");
+
+        box.setVisible(true);
+        box.active = false;
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "inactive text widget clears text focus");
+
+        box.active = true;
+        StubContainerWidget nested = new StubContainerWidget();
+        root.setFocused(nested);
+        nested.setFocused(box);
+        check(Mc264ScreenFlags.hasFocusedTextInput(root), "nested container widget text focus detected");
+
+        // Mirrors RecipeBookComponent.setVisible(false) leaving a stale focused searchBox.
+        nested.setVisible(false);
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "hidden nested container clears text focus");
+        check(!Mc264ScreenFlags.hasFocusedTextInput(nested), "hidden root container widget clears text focus");
+
+        // Mirrors RecipeBookComponent.capturesInput() returning true directly while visible, ignored when hidden.
+        nested.setFocused((GuiEventListener) null);
+        nested.captures = true;
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "hidden capturing container clears text focus");
+        nested.setVisible(true);
+        check(Mc264ScreenFlags.hasFocusedTextInput(root), "visible capturing container sets text focus");
+
+        nested.captures = false;
+        nested.setFocused(box);
+        nested.active = false;
+        check(!Mc264ScreenFlags.hasFocusedTextInput(root), "inactive nested container clears text focus");
+
+        // Depth cap (MAX_FOCUS_DEPTH = 8) bounds cycles and overly deep focus chains.
+        StubContainer cycle = new StubContainer();
+        cycle.directFocused = cycle;
+        check(!Mc264ScreenFlags.hasFocusedTextInput(cycle), "cyclic focus chain terminates cleanly");
+
+        StubContainer deep = new StubContainer();
+        StubContainer cur = deep;
+        for (int i = 0; i < 8; i++) {
+            StubContainer next = new StubContainer();
+            cur.directFocused = next;
+            cur = next;
+        }
+        cur.directFocused = box;
+        check(!Mc264ScreenFlags.hasFocusedTextInput(deep), "focus chain past MAX_FOCUS_DEPTH returns false");
+    }
+
+    private static final class StubContainer extends AbstractContainerEventHandler {
+        GuiEventListener directFocused;
+
+        @Override
+        public List<? extends GuiEventListener> children() {
+            return List.of();
+        }
+
+        @Override
+        public GuiEventListener getFocused() {
+            return directFocused != null ? directFocused : super.getFocused();
+        }
+    }
+
+    // Extends AbstractWidget directly (not AbstractScrollArea/EditBox) so the test avoids
+    // Identifier.<clinit> on CI's minimal compile-only MARROW_MC264_CP (no netty-codec).
+    private static final class StubContainerWidget extends AbstractWidget implements ContainerEventHandler {
+        private GuiEventListener focusedChild;
+        private boolean dragging;
+        boolean captures;
+
+        StubContainerWidget() {
+            super(0, 0, 100, 100, null);
+        }
+
+        @Override
+        public List<? extends GuiEventListener> children() {
+            return List.of();
+        }
+
+        @Override
+        public boolean isDragging() {
+            return dragging;
+        }
+
+        @Override
+        public void setDragging(boolean dragging) {
+            this.dragging = dragging;
+        }
+
+        @Override
+        public GuiEventListener getFocused() {
+            return focusedChild;
+        }
+
+        @Override
+        public void setFocused(GuiEventListener listener) {
+            if (this.focusedChild != null) {
+                this.focusedChild.setFocused(false);
+            }
+            if (listener != null) {
+                listener.setFocused(true);
+            }
+            this.focusedChild = listener;
+        }
+
+        @Override
+        public boolean isFocused() {
+            return ContainerEventHandler.super.isFocused();
+        }
+
+        @Override
+        public void setFocused(boolean focused) {
+            ContainerEventHandler.super.setFocused(focused);
+        }
+
+        @Override
+        public boolean capturesInput() {
+            return captures;
+        }
+
+        @Override
+        protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {}
+
+        @Override
+        protected void updateWidgetNarration(NarrationElementOutput output) {}
+    }
+
+    private static final class StubTextWidget extends AbstractWidget {
+        boolean captures;
+
+        StubTextWidget() {
+            super(0, 0, 100, 20, null);
+        }
+
+        @Override
+        public boolean capturesInput() {
+            return captures && isActive() && isFocused();
+        }
+
+        @Override
+        protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {}
+
+        @Override
+        protected void updateWidgetNarration(NarrationElementOutput output) {}
     }
 }

@@ -3871,6 +3871,7 @@ pub fn rtw_show_screen_here_for(
     b.screen_meta.suspended_for_vanilla_child = false
     b.screen_meta.pop_suspend_pending = false
     b.screen_meta.accept_mod_drop = false
+    b.menu.ui_text_focused = false
     rt_virt_menu_clear(mut b.menu.virt)
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
@@ -4700,6 +4701,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             b_sl33[0u64].marrow_screen_host_acked = false
             b_sl33[0u64].screen_open = false
             rt_screen_stack_reset(mut b_sl33[0u64].screen_meta)
+            b_sl33[0u64].menu.ui_text_focused = false
             rt_virt_menu_clear(mut b_sl33[0u64].menu.virt)
             return true
         }
@@ -4722,6 +4724,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             b_sl33[0u64].marrow_screen_host_acked = false
             b_sl33[0u64].screen_open = false
             rt_screen_stack_reset(mut b_sl33[0u64].screen_meta)
+            b_sl33[0u64].menu.ui_text_focused = false
             rt_virt_menu_clear(mut b_sl33[0u64].menu.virt)
             true
         } else {
@@ -5001,6 +5004,7 @@ priv fn rtw_open_local_screen_unchecked_for(mut b: HostBridge, owner_slot: u32, 
     b.screen_meta.suspended_for_vanilla_child = false
     b.screen_meta.pop_suspend_pending = false
     b.screen_meta.accept_mod_drop = false
+    b.menu.ui_text_focused = false
     rt_virt_menu_clear(mut b.menu.virt)
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true

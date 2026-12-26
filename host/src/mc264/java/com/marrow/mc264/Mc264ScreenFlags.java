@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.events.ContainerEventHandler;
 import net.minecraft.client.gui.components.events.GuiEventListener;
@@ -39,8 +40,7 @@ final class Mc264ScreenFlags {
         boolean container = screen instanceof MenuAccess<?>;
         if (container) {
             flags |= FLAG_CONTAINER;
-            EditBox focused = findFocusedEditBox(screen);
-            if (focused != null && focused.canConsumeInput()) {
+            if (hasFocusedTextInput(screen)) {
                 flags |= FLAG_CREATIVE_SEARCH;
             }
         }
@@ -122,9 +122,48 @@ final class Mc264ScreenFlags {
         }
     }
 
+    /**
+     * Returns {@code true} when {@code screenObj} is an active {@link ContainerEventHandler} whose
+     * focused descendant chain (up to {@link #MAX_FOCUS_DEPTH}) reaches an active widget that
+     * currently captures text input via {@link GuiEventListener#capturesInput()} (in 26.4.1, only
+     * {@link EditBox}, {@code MultiLineEditBox}, and {@code RecipeBookComponent} override it).
+     *
+     * <p>Mirrors {@link Screen#isInputCaptured()} without allocating a {@code ComponentPath}, and
+     * stops at hidden or inactive {@link AbstractWidget} ancestors (such as a closed
+     * {@code RecipeBookComponent} still holding a stale focused {@code searchBox}).
+     */
+    static boolean hasFocusedTextInput(Object screenObj) {
+        if (!(screenObj instanceof ContainerEventHandler root)) {
+            return false;
+        }
+        if (root instanceof AbstractWidget aw && !aw.isActive()) {
+            return false;
+        }
+        GuiEventListener cur = root.getFocused();
+        for (int depth = 0; depth < MAX_FOCUS_DEPTH && cur != null; depth++) {
+            if (cur instanceof AbstractWidget aw && !aw.isActive()) {
+                return false;
+            }
+            if (cur.capturesInput()) {
+                return true;
+            }
+            if (cur instanceof ContainerEventHandler nested) {
+                cur = nested.getFocused();
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
     private static EditBox findFocusedEditBox(ContainerEventHandler root) {
         GuiEventListener cur = root.getFocused();
         for (int depth = 0; depth < MAX_FOCUS_DEPTH && cur != null; depth++) {
+            // Skip hidden/inactive intermediate containers (for example a RecipeBookComponent
+            // hidden via setVisible(false) while still holding a stale focused searchBox).
+            if (cur instanceof AbstractWidget aw && !aw.isActive()) {
+                return null;
+            }
             if (cur instanceof EditBox eb) {
                 return eb;
             }

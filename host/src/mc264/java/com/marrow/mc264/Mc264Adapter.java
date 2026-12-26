@@ -11210,6 +11210,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
         }
+        if (!wasMarrow
+            && wireAction != InputDpiNormalizer.KEY_ACTION_RELEASE
+            && ad.runtime.isMenuMetaMirrorActive()
+            && ad.client != null
+            && ad.client.isSameThread()
+            && Mc264ContainerScreen.isTextFocusStale(ad.client)) {
+            ad.syncMenuMirror(ad.client);
+        }
         boolean cancelled = ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
         // Keep F2/F3/F11 working while MarrowScreen absorbs gameplay keys; swallow the key if it
         // just closed the Marrow screen (so Esc does not open the pause menu) or before attach.
