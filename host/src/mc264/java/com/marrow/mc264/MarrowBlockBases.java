@@ -16,6 +16,8 @@ import net.minecraft.stats.Stats;
 import net.minecraft.util.ColorRGBA;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.InsideBlockEffectApplier;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.DyeColor;
@@ -78,6 +80,11 @@ public final class MarrowBlockBases {
 
     /** Marker implemented by Marrow standing and wall skulls for {@code BlockEntityTypes.SKULL.isValid}. */
     public interface MarrowSkullRef extends MarrowBlockRef {}
+
+    /** Internal post-construction hook implemented by every vanilla-base subclass in this file. */
+    private interface EntityInsideTarget {
+        void configureEntityInside(long blockHash, boolean enabled);
+    }
 
     /** Custom {@link net.minecraft.world.level.block.SkullBlock.Type} registered in {@code SkullBlock.Type.TYPES}. */
     public static final class MarrowSkullType implements net.minecraft.world.level.block.SkullBlock.Type {
@@ -288,13 +295,15 @@ public final class MarrowBlockBases {
     ) {
         int defId = bd.defId();
         int kind = bd.base().kind();
+        long blockHash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
+        boolean entityInsideEvent = bd.extras() != null && bd.extras().hasFlag(McntDefs.MBLX_ENTITY_INSIDE_EVENT);
         // Door, trapdoor, button, pressure plate, and fence gate constructors overwrite props.sound(...)
         // with their BlockSetType/WoodType sound set. Keep an explicit non-default BlockSound instead,
         // while leaving default (STONE = 0) blocks on their existing BlockSetType/WoodType sound.
         Optional<ResourceKey<BlockSoundSet>> soundOverride = bd.sound() != McntDefs.BLOCK_SOUND_STONE
             ? Optional.of(Mc264Adapter.resolveBlockSound(bd.sound()))
             : null;
-        return switch (kind) {
+        Block block = switch (kind) {
             case McntDefs.BLOCK_BASE_STAIRS -> {
                 if (stairBaseState == null) {
                     throw new IllegalStateException("Stairs block '" + bd.id() + "' missing resolved base state");
@@ -340,8 +349,7 @@ public final class MarrowBlockBases {
                 yield ws;
             }
             case McntDefs.BLOCK_BASE_SKULL -> {
-                long bh = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
-                com.marrow.hostcore.McntExtDir.SkullDef skDef = runtime != null ? runtime.skullDef(bh) : null;
+                com.marrow.hostcore.McntExtDir.SkullDef skDef = runtime != null ? runtime.skullDef(blockHash) : null;
                 MarrowSkullType st = registerSkullType(bd.id(), skDef);
                 net.minecraft.resources.Identifier noteSound =
                     (skDef != null && !skDef.noteBlockSound().isEmpty())
@@ -375,6 +383,8 @@ public final class MarrowBlockBases {
                 new MarrowFallingBlock(defId, bd.base().dustColorRgb(), props, runtime);
             default -> throw new IllegalArgumentException("Unsupported MBLB block base kind " + kind + " for '" + bd.id() + "'");
         };
+        ((EntityInsideTarget) block).configureEntityInside(blockHash, entityInsideEvent);
+        return block;
     }
 
     static boolean fireInteract(
@@ -560,10 +570,12 @@ public final class MarrowBlockBases {
         return base;
     }
 
-    static final class MarrowFallingBlock extends ColoredFallingBlock implements MarrowBlockRef {
+    static final class MarrowFallingBlock extends ColoredFallingBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final boolean hasExplicitDustColor;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowFallingBlock(int defId, int dustColorRgb, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(new ColorRGBA(dustColorRgb >= 0 ? (0xFF00_0000 | (dustColorRgb & McntDefs.BLOCK_BASE_DUST_COLOR_MAX)) : 0), props);
             this.defId = defId;
@@ -602,11 +614,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowFlowerPotBlock extends net.minecraft.world.level.block.FlowerPotBlock implements MarrowBlockRef {
+    static final class MarrowFlowerPotBlock extends net.minecraft.world.level.block.FlowerPotBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowFlowerPotBlock(int defId, Block potted, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(potted, props); this.defId = defId; this.runtime = runtime;
         }
@@ -639,11 +660,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowStairBlock extends StairBlock implements MarrowBlockRef {
+    static final class MarrowStairBlock extends StairBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowStairBlock(int defId, BlockState baseState, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(baseState, props); this.defId = defId; this.runtime = runtime;
         }
@@ -676,11 +706,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowSlabBlock extends SlabBlock implements MarrowBlockRef {
+    static final class MarrowSlabBlock extends SlabBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowSlabBlock(int defId, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(props); this.defId = defId; this.runtime = runtime;
         }
@@ -713,11 +752,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowWallBlock extends WallBlock implements MarrowBlockRef {
+    static final class MarrowWallBlock extends WallBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowWallBlock(int defId, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(props); this.defId = defId; this.runtime = runtime;
         }
@@ -750,11 +798,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowFenceBlock extends FenceBlock implements MarrowBlockRef {
+    static final class MarrowFenceBlock extends FenceBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowFenceBlock(int defId, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(props); this.defId = defId; this.runtime = runtime;
         }
@@ -787,11 +844,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowFenceGateBlock extends FenceGateBlock implements MarrowBlockRef {
+    static final class MarrowFenceGateBlock extends FenceGateBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
         MarrowFenceGateBlock(int defId, WoodType woodType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
                 Optional<ResourceKey<BlockSoundSet>> soundOverride) {
@@ -829,11 +895,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowPaneBlock extends IronBarsBlock implements MarrowBlockRef {
+    static final class MarrowPaneBlock extends IronBarsBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowPaneBlock(int defId, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(props); this.defId = defId; this.runtime = runtime;
         }
@@ -866,11 +941,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowDoorBlock extends DoorBlock implements MarrowBlockRef {
+    static final class MarrowDoorBlock extends DoorBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
         MarrowDoorBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
                 Optional<ResourceKey<BlockSoundSet>> soundOverride) {
@@ -908,11 +992,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowTrapDoorBlock extends TrapDoorBlock implements MarrowBlockRef {
+    static final class MarrowTrapDoorBlock extends TrapDoorBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
         MarrowTrapDoorBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
                 Optional<ResourceKey<BlockSoundSet>> soundOverride) {
@@ -950,11 +1043,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowButtonBlock extends ButtonBlock implements MarrowBlockRef {
+    static final class MarrowButtonBlock extends ButtonBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
         MarrowButtonBlock(int defId, BlockSetType setType, int ticks, BlockBehaviour.Properties props, HostCoreRuntime runtime,
                 Optional<ResourceKey<BlockSoundSet>> soundOverride) {
@@ -992,11 +1094,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowPressurePlateBlock extends PressurePlateBlock implements MarrowBlockRef {
+    static final class MarrowPressurePlateBlock extends PressurePlateBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
         MarrowPressurePlateBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
                 Optional<ResourceKey<BlockSoundSet>> soundOverride) {
@@ -1034,11 +1145,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowPillarBlock extends RotatedPillarBlock implements MarrowBlockRef {
+    static final class MarrowPillarBlock extends RotatedPillarBlock implements MarrowBlockRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         MarrowPillarBlock(int defId, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(props); this.defId = defId; this.runtime = runtime;
         }
@@ -1071,11 +1191,20 @@ public final class MarrowBlockBases {
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowStandingSignBlock extends StandingSignBlock implements MarrowSignRef {
+    static final class MarrowStandingSignBlock extends StandingSignBlock implements MarrowSignRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         final DyeColor defaultTextColor;
         private volatile Block pairedWallBlock;
         MarrowStandingSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
@@ -1103,11 +1232,20 @@ public final class MarrowBlockBases {
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowWallSignBlock extends WallSignBlock implements MarrowSignRef {
+    static final class MarrowWallSignBlock extends WallSignBlock implements MarrowSignRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         final DyeColor defaultTextColor;
         MarrowWallSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(wt, props); this.defId = defId; this.defaultTextColor = color; this.runtime = runtime;
@@ -1132,11 +1270,20 @@ public final class MarrowBlockBases {
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowCeilingHangingSignBlock extends CeilingHangingSignBlock implements MarrowHangingSignRef {
+    static final class MarrowCeilingHangingSignBlock extends CeilingHangingSignBlock implements MarrowHangingSignRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         final DyeColor defaultTextColor;
         private volatile Block pairedWallBlock;
         MarrowCeilingHangingSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
@@ -1164,11 +1311,20 @@ public final class MarrowBlockBases {
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowWallHangingSignBlock extends WallHangingSignBlock implements MarrowHangingSignRef {
+    static final class MarrowWallHangingSignBlock extends WallHangingSignBlock implements MarrowHangingSignRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         final DyeColor defaultTextColor;
         MarrowWallHangingSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
             super(wt, props); this.defId = defId; this.defaultTextColor = color; this.runtime = runtime;
@@ -1193,11 +1349,20 @@ public final class MarrowBlockBases {
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowSkullBlock extends net.minecraft.world.level.block.SkullBlock implements MarrowSkullRef {
+    static final class MarrowSkullBlock extends net.minecraft.world.level.block.SkullBlock implements MarrowSkullRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final net.minecraft.resources.Identifier noteBlockSound;
         private volatile Block pairedWallBlock;
         MarrowSkullBlock(
@@ -1227,11 +1392,20 @@ public final class MarrowBlockBases {
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
         }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
+        }
     }
 
-    static final class MarrowWallSkullBlock extends net.minecraft.world.level.block.WallSkullBlock implements MarrowSkullRef {
+    static final class MarrowWallSkullBlock extends net.minecraft.world.level.block.WallSkullBlock implements MarrowSkullRef, EntityInsideTarget {
         private final int defId;
         private final HostCoreRuntime runtime;
+        private volatile long blockHash;
+        private volatile boolean entityInsideEvent;
         private final net.minecraft.resources.Identifier noteBlockSound;
         MarrowWallSkullBlock(
             int defId, net.minecraft.world.level.block.SkullBlock.Type type,
@@ -1257,6 +1431,13 @@ public final class MarrowBlockBases {
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+        @Override public void configureEntityInside(long blockHash, boolean enabled) {
+            this.blockHash = blockHash; this.entityInsideEvent = enabled;
+        }
+        @Override protected void entityInside(BlockState s, Level l, BlockPos p, Entity e, InsideBlockEffectApplier a, boolean i) {
+            super.entityInside(s, l, p, e, a, i);
+            MarrowBlock.fireEntityInside(runtime, defId, blockHash, entityInsideEvent, s, l, p, e);
         }
     }
 }
