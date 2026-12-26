@@ -22,11 +22,16 @@ import {
   hasForbiddenBinaryExt,
   inspectMarrowArchive,
   inspectPackageBlood,
+  isAllowedContentMcntPath,
   isAllowedReleaseUrl,
   MAX_ARCHIVE_ENTRIES,
+  MAX_CONTENT_MCNT_BYTES,
   MAX_MANIFEST_BYTES,
+  MCNT_HEADER_AND_DIR_BYTES,
   parseMarrowManifest,
+  scanMcntBinary,
 } from "./marrowArchive";
+import { blake3Hex, inspectModArchive } from "./blake3";
 import { MOD_CATEGORIES, MOD_CATEGORY_LABELS, MOD_SIDE_LABELS } from "../data/catalogSeed";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..");
@@ -1015,6 +1020,151 @@ describe("inspectMarrowArchive", () => {
 
     const tiny = await inspectMarrowArchive(new Uint8Array([1, 2, 3]));
     expect(tiny.ok).toBe(false);
+  });
+  test("validates data-only content.mcnt placement, envelope, and BLAKE3 digest", async () => {
+    const strides = [48, 88, 56, 48, 56, 40, 32, 32, 40, 40, 64, 48, 32, 32, 56, 32];
+    const signMcnt = (buf: Uint8Array): Uint8Array => {
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      dv.setBigUint64(16, BigInt(buf.length), true);
+      const inp = new Uint8Array(buf.length - 32);
+      inp.set(buf.subarray(0, 32), 0);
+      inp.set(buf.subarray(64), 32);
+      const hex = blake3Hex(inp);
+      for (let i = 0; i < 32; i++) buf[32 + i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      return buf;
+    };
+    const makeEmptyMcnt = (extra = 0): Uint8Array => {
+      const buf = new Uint8Array(MCNT_HEADER_AND_DIR_BYTES + extra);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x4d434e54, true);
+      dv.setUint32(4, 1, true);
+      dv.setUint32(8, 1, true);
+      dv.setUint32(12, 16, true);
+      for (let t = 0; t < 16; t++) dv.setUint32(64 + t * 16 + 8, strides[t], true);
+      return signMcnt(buf);
+    };
+
+    const validMcnt = makeEmptyMcnt();
+    expect(scanMcntBinary(validMcnt).errs).toEqual([]);
+    expect(isAllowedContentMcntPath("content.mcnt")).toBe(true);
+    expect(isAllowedContentMcntPath("mods/alpha/content.mcnt")).toBe(true);
+    expect(isAllowedContentMcntPath("CONTENT.MCNT")).toBe(false);
+    expect(isAllowedContentMcntPath("sub/content.mcnt")).toBe(false);
+    expect(isAllowedContentMcntPath("mods/.hidden/content.mcnt")).toBe(false);
+    expect(isAllowedContentMcntPath("mods/a/b/content.mcnt")).toBe(false);
+    expect(isAllowedContentMcntPath("other.mcnt")).toBe(false);
+
+    // Valid stored and deflated root content.mcnt on a Mod archive.
+    for (const method of [0, 8]) {
+      const ok = await inspectMarrowArchive(
+        buildZip([
+          { name: "marrow.blood", data: EARSHOT_MANIFEST, method },
+          { name: "content.mcnt", data: validMcnt, method },
+        ])
+      );
+      expect(ok.ok, ok.ok ? "" : ok.error).toBe(true);
+      if (ok.ok) {
+        expect(ok.contentMcnt?.length).toBe(1);
+        expect(ok.contentMcnt?.[0].entry).toBe("content.mcnt");
+        expect(ok.contentMcnt?.[0].bytes).toBe(320);
+        expect(ok.contentMcnt?.[0].coreRecords).toBe(0);
+      }
+    }
+
+    // Valid Pack sub-mod content.mcnt; rejects root and orphan sub-mod content.mcnt.
+    const packMan = 'Pack { id: "suite" version: "0.1.0" mc: ["26.4.1"] }';
+    const subMan = 'Mod { id: "alpha" version: "0.1.0" mc: ["26.4.1"] }';
+    const packOk = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: packMan },
+        { name: "mods/alpha/marrow.blood", data: subMan },
+        { name: "mods/alpha/content.mcnt", data: validMcnt },
+      ])
+    );
+    expect(packOk.ok).toBe(true);
+
+    const packRoot = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: packMan },
+        { name: "content.mcnt", data: validMcnt },
+      ])
+    );
+    expect(packRoot.ok).toBe(false);
+
+    const packOrphan = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: packMan },
+        { name: "mods/alpha/content.mcnt", data: validMcnt },
+      ])
+    );
+    expect(packOrphan.ok).toBe(false);
+
+    // Rejects misplaced/wrong-case/directory .mcnt on Mod archives.
+    for (const badName of ["CONTENT.MCNT", "sub/content.mcnt", "extra.mcnt", "mods/alpha/content.mcnt", "content.mcnt/"]) {
+      const r = await inspectMarrowArchive(
+        buildZip([
+          { name: "marrow.blood", data: EARSHOT_MANIFEST },
+          { name: badName, data: badName.endsWith("/") ? "" : validMcnt, method: 0 },
+        ])
+      );
+      expect(r.ok, badName).toBe(false);
+    }
+
+    // Rejects bad magic, bad version, unknown flags, trailing bytes, tampered digest, inactive ext_off, unknown MEXT tag, and oversized.
+    const badMagic = validMcnt.slice();
+    badMagic[0] ^= 0xff;
+    expect(scanMcntBinary(badMagic).errs[0]).toContain("bad magic");
+
+    const badVer = validMcnt.slice();
+    new DataView(badVer.buffer).setUint32(4, 2, true);
+    expect(scanMcntBinary(signMcnt(badVer)).errs[0]).toContain("version");
+
+    const badFlag = validMcnt.slice();
+    new DataView(badFlag.buffer).setUint32(8, 1 | (1 << 17), true);
+    expect(scanMcntBinary(signMcnt(badFlag)).errs[0]).toContain("unknown header flag");
+
+    const trailing = new Uint8Array(validMcnt.length + 4);
+    trailing.set(validMcnt);
+    expect(scanMcntBinary(trailing).errs[0]).toContain("trailing bytes");
+
+    const tampered = validMcnt.slice();
+    tampered[32] ^= 1;
+    expect(scanMcntBinary(tampered).errs[0]).toContain("digest mismatch");
+
+    const badExtOff = validMcnt.slice();
+    new DataView(badExtOff.buffer).setUint32(64 + 12, 320, true);
+    expect(scanMcntBinary(signMcnt(badExtOff)).errs[0]).toContain("ext_off");
+
+    const unkMext = makeEmptyMcnt(48);
+    const mdv = new DataView(unkMext.buffer);
+    mdv.setUint32(8, 1 | (1 << 16), true);
+    mdv.setUint32(64 + 13 * 16 + 12, 336, true);
+    mdv.setUint32(336, 0x5458454d, true);
+    mdv.setUint16(340, 1, true);
+    mdv.setUint16(342, 1, true);
+    mdv.setUint32(352, 0x4c495645, true); // "EVIL"
+    mdv.setUint32(356, 320, true);
+    mdv.setUint32(360, 16, true);
+    mdv.setUint16(364, 1, true);
+    expect(scanMcntBinary(signMcnt(unkMext)).errs[0]).toContain("unknown MEXT");
+
+    // MVBL v1 (0x4C42564D) is an allowed MEXT tag.
+    mdv.setUint32(352, 0x4c42564d, true);
+    expect(scanMcntBinary(signMcnt(unkMext)).errs).toEqual([]);
+
+    expect(scanMcntBinary(new Uint8Array(MAX_CONTENT_MCNT_BYTES + 1)).errs[0]).toContain("exceeds maximum size");
+
+    const badArchive = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: EARSHOT_MANIFEST },
+        { name: "content.mcnt", data: tampered },
+      ])
+    );
+    expect(badArchive.ok).toBe(false);
+
+    // Assets .zip (requireManifest = false) rejects .mcnt.
+    const assetWithMcnt = buildZip([{ name: "content.mcnt", data: validMcnt }]);
+    expect(inspectModArchive(assetWithMcnt, false).ok).toBe(false);
   });
 });
 

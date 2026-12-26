@@ -1,0 +1,536 @@
+namespace content
+
+priv fn vdt_put_u16(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn vdt_put_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn vdt_put_u64(mut buf: Vec<u8>, off: u64, v: u64) {
+    vdt_put_u32(mut buf, off, (v & 0xFFFF_FFFFu64).to_u32())
+    vdt_put_u32(mut buf, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn vdt_resign(mut buf: Vec<u8>) {
+    let total: u64 = buf.len()
+    vdt_put_u64(mut buf, 16u64, total)
+    let d: [u8; 32] = compute_mcnt_digest(buf.view_of(), total)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        buf[32u64 + i] = d[i]
+        i += 1u64
+    }
+}
+
+priv fn vdt_block() -> BlockDef {
+    BlockDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        hardness: 3.5f32, blast_res: 100.0f32,
+        light_level: 0u8, min_tool_tier: TOOL_TIER_DIAMOND,
+        tool_kind_mask: TOOL_PICKAXE, render_layer: RENDER_SOLID,
+        flags: BLK_REQUIRES_TOOL | BLK_OPAQUE | BLK_EXPLOSION_IMMUNE,
+        state_bits: STATE_FACING | STATE_LIT,
+        model_id: 0u32, loot_table_id: 0u32, map_color: 0u32,
+    }
+}
+
+priv fn vdt_item(cat: u8) -> ItemDef {
+    ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        max_stack: 64u16, durability: 0u32, rarity: RARITY_RARE,
+        category: cat, attack_dmg: 0.0f32, attack_speed: 0.0f32,
+        mining_speed: 0.0f32, harvest_tier: 0u8, enchantability: 0u16,
+        armor_slot: ARMOR_NONE, armor_pts: 0.0f32, toughness: 0.0f32,
+        knockback_res: 0.0f32, energy_cap: 0u64, nutrition: 0u16,
+        saturation: 0.0f32, flags: 0u32, block_id: 0u32, model_id: 0u32,
+        tab_id: CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn vdt_entity() -> EntityDef {
+    EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        width: 0.6f32, height: 1.8f32, eye_height: 1.6f32,
+        max_hp: 20.0f32, move_speed: 0.3f32, attack_dmg: 4.0f32, armor: 2.0f32,
+        tracking_range: 64u16, update_interval: 2u8, spawn_group: SPAWN_MISC,
+        flags: ENT_SUMMONABLE | ENT_SAVEABLE, model_id: 0u32,
+    }
+}
+
+priv fn vdt_fluid() -> FluidDef {
+    FluidDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: 0x3366CCFFu32, density: 1000i32, viscosity: 1000u32, temp_mk: 300_000u32,
+        luminosity: 4u8, is_gas: false, flags: 0u32,
+        block_id: 0u32, bucket_id: 0u32, tex_still_id: 0u32, tex_flow_id: 0u32,
+    }
+}
+
+priv fn vdt_tab() -> CreativeTabDef {
+    CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        title_off: 0u32, title_len: 0u32,
+        icon_item_id: CREATIVE_TAB_ICON_NONE, sort_order: 0u16, flags: 0u16,
+    }
+}
+
+priv fn vdt_empty_item_extras(block_id: str) -> ItemExtras {
+    ItemExtras {
+        flags: 0u32, consume_seconds: 0.0f32, fuel_burn_ticks: 0u32,
+        continuous_use_ticks: 0u32, compost_chance_bps: 0u16, use_anim: 0u8,
+        villager_food: 0u8, tool_damage_per_block: 0u8, weapon_damage_per_attack: 0u8,
+        attack_knockback_milli: 0i16,
+        use_remainder: "", craft_remainder: "", repair_id: "", mineable_tag: "",
+        block_id: block_id.clone(), dispense_behavior: "", equip_asset: "", equip_sound: "",
+        desc_key: "", consume_effects: Vec.new<ItemExtraEffect>(), stew_effects: Vec.new<ItemExtraEffect>(),
+    }
+}
+
+priv fn vdt_build_rich_pack() -> Vec<u8> {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_state_prop("alchemy", "furnace/mode", "idle,fast", StatePropSpec {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+        kind: PROP_ENUM, bit_width: 1u8, value_count: 2u16, min_val: 0i16, default_val: 0u16,
+    })
+    b.add_block_with_shape("alchemy", "dm_furnace", vdt_block(), BlockShapeBox.new(1u8, 0u8, 1u8, 15u8, 16u8, 15u8))
+    let ph: [u64; 1] = [id_hash("alchemy", "furnace/mode")]
+    assert b.set_block_state_props("alchemy", "dm_furnace", ph)
+    let boxes: [QuarterBox; 1] = [QuarterBox.new(0i16, 0i16, 0i16, 64i16, 32i16, 64i16)]
+    assert b.set_block_shape_msh2("alchemy", "dm_furnace", MSH2_STATE_DEFAULT, boxes)
+
+    b.add_creative_tab("alchemy", "main", "itemGroup.alchemy.main", vdt_tab())
+    b.add_creative_tab("minecraft", "tools_and_utilities", "", vdt_tab())
+    b.add_item_in_tab("alchemy", "dm_furnace", vdt_item(ITEM_BLOCK_ITEM), "alchemy", "main")
+    b.add_item_in_tab("alchemy", "philosophers_stone", vdt_item(ITEM_PLAIN), "minecraft", "tools_and_utilities")
+    assert b.set_item_repairable("alchemy", "philosophers_stone", "#c:gems/diamond")
+    b.add_item("alchemy", "orb_egg", vdt_item(ITEM_PLAIN))
+    b.add_item("alchemy", "skiff", vdt_item(ITEM_PLAIN))
+
+    b.add_fluid("alchemy", "essence", vdt_fluid())
+    let fx: FluidExtras = fluid_extras_default()
+    fx.still_tex = "minecraft:block/water_still"
+    fx.flow_tex = "alchemy:block/essence_flow"
+    b.set_fluid_extras("alchemy", "essence", fx)
+
+    b.add_entity("alchemy", "orb", vdt_entity())
+    b.add_entity("alchemy", "skiff_entity", vdt_entity())
+    assert b.set_entity_boat("alchemy", "skiff_entity", id_hash("alchemy", "skiff"))
+    b.set_item_spawn_egg("alchemy", "orb_egg", "alchemy:orb")
+
+    b.add_damage_type("alchemy", "transmute", DamageTypeDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        exhaustion: 0.1f32, scaling: DMG_SCALE_WHEN_LIVING, effects: 0u8, flags: DMG_BYPASS_ARMOR,
+    })
+    b.add_sound("alchemy", "transmute", "subtitles.alchemy.transmute", SoundDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, subtitle_off: 0u32, subtitle_len: 0u32,
+        volume: 1.0f32, pitch: 1.0f32, range: 16.0f32, flags: 0u32,
+    })
+    b.add_keybind("alchemy", "charge", "key.category.alchemy.main", KeybindDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32,
+        default_key: 86u16, mod_mask: 0u16, context: KEYCTX_INGAME, key_type: KEYTYPE_KEYBOARD,
+    })
+    b.add_criterion_trigger("alchemy", "learned_item")
+    b.add_game_rule_bool("alchemy", "allow_condenser", 0u8, true)
+    b.add_custom_stat("alchemy", "items_transmuted", 0u8)
+    b.add_game_event("alchemy", "transmute_pulse", 16u16, 4u8)
+    b.add_potion_simple("alchemy", "clarity", "clarity", "minecraft:night_vision", 600i32, 0u8)
+    b.add_poi_type("alchemy", "furnace_poi", "alchemy:dm_furnace", 1u16, 1u16)
+    b.add_villager_profession("alchemy", "alchemist", "alchemy:furnace_poi", "minecraft:entity.villager.work_cleric", "entity.alchemy.alchemist", "1=alchemy:alchemist/level_1")
+
+    match ContentPackBuilder.finish_checked(move b) {
+        .Ok { value } => move value,
+        .Err { .. } => Vec.new<u8>(),
+    }
+}
+
+priv fn vdt_expect_err(raw: [u8], owned: [str], req_canon: bool, needle: str) {
+    match validate_data_only_mcnt(raw, owned, true, req_canon) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains(needle),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vdt_zero_alloc_probe() -> u64 {
+    let acc: u64 = 0u64
+    if is_reserved_content_namespace("minecraft") { acc += 1u64 }
+    if is_reserved_content_namespace("marrow") { acc += 1u64 }
+    if is_reserved_content_namespace("c") { acc += 1u64 }
+    if !is_reserved_content_namespace("alchemy") { acc += 1u64 }
+    if is_strict_resource_id("alchemy:block/dm_furnace") { acc += 1u64 }
+    if !is_strict_resource_id("alchemy:../evil") { acc += 1u64 }
+    if !is_strict_resource_id("alchemy:a//b") { acc += 1u64 }
+    if !is_strict_resource_id("..:foo") { acc += 1u64 }
+    if !is_strict_resource_id("alchemy:/lead") { acc += 1u64 }
+    if !is_strict_resource_id("alchemy:Bad") { acc += 1u64 }
+    if is_safe_mcnt_text("itemGroup.alchemy.main", 256u64) { acc += 1u64 }
+    if !is_safe_mcnt_text("bad\nline", 256u64) { acc += 1u64 }
+    if is_known_mext_tag(GAME_EVENT_MAGIC) && is_known_mext_tag(VANILLA_BLOCK_LIGHT_MAGIC) && !is_known_mext_tag(0x4C495645u32) { acc += 1u64 }
+    if is_allowed_vanilla_creative_tab_path("tools_and_utilities") && !is_allowed_vanilla_creative_tab_path("op_blocks") { acc += 1u64 }
+    acc
+}
+
+test "validate_data_only_mcnt_rich_roundtrip_and_summary" {
+    assert vdt_zero_alloc_probe() == 14u64
+    let raw: Vec<u8> = vdt_build_rich_pack()
+    assert raw.len() > CONTENT_HEADER_AND_DIR_BYTES
+
+    let owned: [str; 2] = ["alchemy-mod", "alchemy"]
+    let .Ok { value: canon } = validate_data_only_mcnt(raw.view_of(), owned, true, true) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(raw.view_of(), canon.view_of())
+
+    // Summary reports all 16 core tables, defined IDs, extensions, and sorted namespaces.
+    let .Ok { value: sum } = summarize_mcnt(canon.view_of()) else {
+        assert false
+        return
+    }
+    assert sum.tables.len() == 16u64
+    assert sum.tables[TBL_BLOCK].count == 1u32
+    assert sum.tables[TBL_BLOCK].ids[0u64] == "alchemy:dm_furnace"
+    assert sum.tables[TBL_ITEM].count == 4u32
+    assert sum.tables[TBL_KEYBIND].count == 1u32
+    assert sum.tables[TBL_CREATIVE_TAB].count == 2u32
+    // 1 block + 4 items + 1 fluid + 2 entities + 1 dmg + 1 sound + 2 tabs + 1 kb + 1 prop + 7 ext defs = 21
+    assert sum.defined_records == 21u64
+    assert sum.namespaces.len() == 2u64
+    assert sum.namespaces[0u64] == "alchemy" && sum.namespaces[1u64] == "minecraft"
+
+    // Orphaned interned string & out-of-range tab_id: canonicalized when require_canonical=false, rejected when true.
+    let bo: ContentPackBuilder = ContentPackBuilder.new()
+    let it: ItemDef = vdt_item(ITEM_PLAIN)
+    it.tab_id = 7u32
+    bo.add_item("alchemy", "wand", it)
+    assert bo.set_item_repairable("alchemy", "wand", "minecraft:iron_ingot")
+    assert bo.set_item_repairable("alchemy", "wand", "minecraft:gold_ingot")
+    let .Ok { value: dirty } = ContentPackBuilder.finish_checked(move bo) else { assert false; return }
+    vdt_expect_err(dirty.view_of(), ["alchemy"], true, "not in canonical")
+    let .Ok { value: cleaned } = validate_data_only_mcnt(dirty.view_of(), ["alchemy"], true, false) else { assert false; return }
+    assert cleaned.len() < dirty.len()
+    assert validate_data_only_mcnt(cleaned.view_of(), ["alchemy"], true, true) is .Ok { .. }
+}
+
+test "validate_data_only_mcnt_rejects_envelope_trailing_and_unknown_fourcc" {
+    let raw: Vec<u8> = vdt_build_rich_pack()
+    let owned: [str; 1] = ["alchemy"]
+
+    // Truncated
+    vdt_expect_err(raw.view_of()[0u64..100u64], owned, true, "truncated")
+    vdt_expect_err(raw.view_of()[0u64..(raw.len() - 1u64)], owned, true, "truncated")
+
+    // Oversized (16 MiB + 1)
+    let big: Vec<u8> = Vec.filled<u8>(DATA_MCNT_MAX_BYTES + 1u64, 0u8)
+    vdt_expect_err(big.view_of(), owned, true, "exceeds maximum size")
+
+    // Bad magic, bad version, missing BLAKE3 flag, unknown flag bit, bad table_count, bad stride, digest mismatch
+    let bm: Vec<u8> = raw.clone()
+    bm[0u64] = 0u8
+    vdt_expect_err(bm.view_of(), owned, true, "magic")
+
+    let bv: Vec<u8> = raw.clone()
+    vdt_put_u32(mut bv, 4u64, 2u32)
+    vdt_resign(mut bv)
+    vdt_expect_err(bv.view_of(), owned, true, "version")
+
+    let nob3: Vec<u8> = raw.clone()
+    vdt_put_u32(mut nob3, 8u64, 0u32)
+    vdt_resign(mut nob3)
+    vdt_expect_err(nob3.view_of(), owned, true, "BLAKE3")
+
+    let uf: Vec<u8> = raw.clone()
+    let cur_f: u32 = wire.get_u32_le(uf.view_of(), 8u64)
+    vdt_put_u32(mut uf, 8u64, cur_f | (1u32 << 17u32))
+    vdt_resign(mut uf)
+    vdt_expect_err(uf.view_of(), owned, true, "unknown flag bits")
+
+    let bt: Vec<u8> = raw.clone()
+    vdt_put_u32(mut bt, 12u64, 15u32)
+    vdt_resign(mut bt)
+    vdt_expect_err(bt.view_of(), owned, true, "table_count")
+
+    let bs: Vec<u8> = raw.clone()
+    vdt_put_u32(mut bs, CONTENT_HEADER_BYTES + 8u64, 64u32)
+    vdt_resign(mut bs)
+    vdt_expect_err(bs.view_of(), owned, true, "stride")
+
+    let bd: Vec<u8> = raw.clone()
+    bd[32u64] = bd[32u64] ^ 1u8
+    vdt_expect_err(bd.view_of(), owned, true, "digest mismatch")
+
+    // Inactive ext_off set while flag bit is clear (TBL_EFFECT -> MTTP not present in rich pack)
+    let ie: Vec<u8> = raw.clone()
+    vdt_put_u32(mut ie, CONTENT_HEADER_BYTES + TBL_EFFECT * 16u64 + 12u64, 320u32)
+    vdt_resign(mut ie)
+    vdt_expect_err(ie.view_of(), owned, true, "non-zero extension offset")
+
+    // Trailing bytes past total_bytes (unhashed)
+    let tr_after: Vec<u8> = raw.clone()
+    tr_after.push(0u8)
+    vdt_expect_err(tr_after.view_of(), owned, true, "trailing byte")
+
+    // Smuggled trailing bytes inside total_bytes (re-signed!)
+    let tr_in: Vec<u8> = raw.clone()
+    let k: u64 = 0u64
+    while k < 8u64 { tr_in.push(0x41u8); k += 1u64 }
+    vdt_resign(mut tr_in)
+    vdt_expect_err(tr_in.view_of(), owned, true, "unparsed trailing byte")
+
+    // Non-zero alignment padding between string pool and first trailing chunk
+    let po: u64 = wire.get_u32_le(raw.view_of(), 24u64).to_u64()
+    let pl: u64 = wire.get_u32_le(raw.view_of(), 28u64).to_u64()
+    if ((po + pl) & 7u64) != 0u64 {
+        let np: Vec<u8> = raw.clone()
+        np[po + pl] = 0x5Au8
+        vdt_resign(mut np)
+        vdt_expect_err(np.view_of(), owned, true, "non-zero alignment padding")
+    }
+
+    // Unknown optional MEXT FourCC (MEXT_ENTRY_FLAG_REQUIRED = 0) MUST still be rejected!
+    let base_empty: Vec<u8> = ContentPackBuilder.new().finish()
+    let um: Vec<u8> = base_empty.clone()
+    let z: u64 = 0u64
+    while z < 48u64 { um.push(0u8); z += 1u64 }
+    vdt_put_u32(mut um, 8u64, CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_EXT_DIR)
+    vdt_put_u32(mut um, MCNT_MEXT_DIR_EXT_OFF, 336u32)
+    vdt_put_u32(mut um, 336u64, EXT_DIR_MAGIC)
+    vdt_put_u16(mut um, 340u64, EXT_DIR_VERSION)
+    vdt_put_u16(mut um, 342u64, 1u16)
+    vdt_put_u32(mut um, 352u64, 0x4C495645u32) // "EVIL"
+    vdt_put_u32(mut um, 356u64, 320u32)
+    vdt_put_u32(mut um, 360u64, 16u32)
+    vdt_put_u16(mut um, 364u64, 1u16)
+    vdt_put_u16(mut um, 366u64, 0u16) // optional!
+    vdt_resign(mut um)
+    assert ContentPackView.open(um.view_of()) is .Ok { .. }
+    vdt_expect_err(um.view_of(), owned, true, "unknown MEXT extension chunk")
+}
+
+test "validate_data_only_mcnt_rejects_namespaces_forgery_dos_and_hijacking" {
+    let owned: [str; 1] = ["alchemy"]
+
+    // Reserved namespaces: minecraft, marrow, c
+    let rns: [str; 3] = ["minecraft", "marrow", "c"]
+    let ri: u64 = 0u64
+    while ri < 3u64 {
+        let b: ContentPackBuilder = ContentPackBuilder.new()
+        b.add_block(rns[ri], "stone", vdt_block())
+        let blob: Vec<u8> = ContentPackBuilder.finish(move b)
+        vdt_expect_err(blob.view_of(), owned, true, "reserved namespace")
+        ri += 1u64
+    }
+
+    // Even if caller lists reserved namespace in owned_namespaces, reject.
+    let b_ok: ContentPackBuilder = ContentPackBuilder.new()
+    b_ok.add_block("alchemy", "ore", vdt_block())
+    let ok_blob: Vec<u8> = ContentPackBuilder.finish(move b_ok)
+    vdt_expect_err(ok_blob.view_of(), ["alchemy", "minecraft"], true, "reserved")
+    vdt_expect_err(ok_blob.view_of(), ["other"], true, "undeclared namespace")
+
+    // Fake minecraft creative tab, marrow:mods hijack, and non-empty vanilla tab stub.
+    let bt1: ContentPackBuilder = ContentPackBuilder.new()
+    bt1.add_creative_tab("minecraft", "fake_tab", "", vdt_tab())
+    vdt_expect_err(ContentPackBuilder.finish(move bt1).view_of(), owned, true, "not an allowed vanilla creative tab")
+
+    let bt2: ContentPackBuilder = ContentPackBuilder.new()
+    bt2.add_creative_tab("marrow", "mods", "Hijack", vdt_tab())
+    vdt_expect_err(ContentPackBuilder.finish(move bt2).view_of(), owned, true, "reserved namespace")
+
+    let bt3: ContentPackBuilder = ContentPackBuilder.new()
+    bt3.add_creative_tab("minecraft", "combat", "Override", vdt_tab())
+    vdt_expect_err(ContentPackBuilder.finish(move bt3).view_of(), owned, true, "empty title")
+
+    // Path traversal & control chars (C0 + C1) & invalid UTF-8
+    let btr: ContentPackBuilder = ContentPackBuilder.new()
+    btr.add_block("alchemy", "../escape", vdt_block())
+    vdt_expect_err(ContentPackBuilder.finish(move btr).view_of(), owned, true, "invalid resource identifier")
+
+    let bc0: ContentPackBuilder = ContentPackBuilder.new()
+    bc0.add_sound("alchemy", "s", "bad\r\nkey", SoundDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, subtitle_off: 0u32, subtitle_len: 0u32,
+        volume: 1.0f32, pitch: 1.0f32, range: 16.0f32, flags: 0u32,
+    })
+    vdt_expect_err(ContentPackBuilder.finish(move bc0).view_of(), owned, true, "control characters")
+
+    let c1_bytes: [u8; 4] = ['a', 0xC2u8, 0x85u8, 'b']
+    assert !is_safe_mcnt_text(c1_bytes, 256u64)
+
+    let bad_utf8: Vec<u8> = ok_blob.clone()
+    let upo: u64 = wire.get_u32_le(bad_utf8.view_of(), 24u64).to_u64()
+    bad_utf8[upo] = 0xFFu8
+    vdt_resign(mut bad_utf8)
+    vdt_expect_err(bad_utf8.view_of(), owned, true, "UTF-8")
+
+    // Forged id_hash (minecraft:stone hash on alchemy:ore string)
+    let forged: Vec<u8> = ok_blob.clone()
+    let boff: u64 = wire.get_u32_le(forged.view_of(), CONTENT_HEADER_BYTES).to_u64()
+    vdt_put_u64(mut forged, boff, id_hash("minecraft", "stone"))
+    vdt_resign(mut forged)
+    vdt_expect_err(forged.view_of(), owned, true, "id_hash mismatch")
+
+    // Duplicate ID in same table
+    let bdup: ContentPackBuilder = ContentPackBuilder.new()
+    bdup.add_block("alchemy", "ore", vdt_block())
+    bdup.add_block("alchemy", "ore", vdt_block())
+    vdt_expect_err(ContentPackBuilder.finish(move bdup).view_of(), owned, true, "duplicate id_hash")
+
+    // Keybind translation-key collision (a/b vs a.b)
+    let bkb: ContentPackBuilder = ContentPackBuilder.new()
+    let kd: KeybindDef = KeybindDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32, default_key: 0u16, mod_mask: 0u16, context: 0u8, key_type: 0u8 }
+    bkb.add_keybind("alchemy", "a/b", "misc", kd)
+    bkb.add_keybind("alchemy", "a.b", "misc", kd)
+    vdt_expect_err(ContentPackBuilder.finish(move bkb).view_of(), owned, true, "translation-key collision")
+
+    // NaN float & huge entity dimension
+    let bnan: ContentPackBuilder = ContentPackBuilder.new()
+    let ed_nan: EntityDef = vdt_entity()
+    ed_nan.width = f32.from_bits(0x7FC0_0000u32)
+    bnan.add_entity("alchemy", "bad", ed_nan)
+    vdt_expect_err(ContentPackBuilder.finish(move bnan).view_of(), owned, true, "0..=64")
+
+    let bhuge: ContentPackBuilder = ContentPackBuilder.new()
+    let ed_big: EntityDef = vdt_entity()
+    ed_big.height = 1000.0f32
+    bhuge.add_entity("alchemy", "giant", ed_big)
+    vdt_expect_err(ContentPackBuilder.finish(move bhuge).view_of(), owned, true, "0..=64")
+
+    // State-prop cartesian product overflow (100 * 100 = 10000 > 4096)
+    let bsp: ContentPackBuilder = ContentPackBuilder.new()
+    let sp100: StatePropSpec = StatePropSpec { id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32, kind: PROP_INT, bit_width: 7u8, value_count: 100u16, min_val: 0i16, default_val: 0u16 }
+    bsp.add_state_prop("alchemy", "p0", "", sp100)
+    bsp.add_state_prop("alchemy", "p1", "", sp100)
+    let plain_blk: BlockDef = vdt_block()
+    plain_blk.state_bits = 0u16
+    bsp.add_block("alchemy", "bomb", plain_blk)
+    assert bsp.set_block_state_props("alchemy", "bomb", [id_hash("alchemy", "p0"), id_hash("alchemy", "p1")])
+    vdt_expect_err(ContentPackBuilder.finish(move bsp).view_of(), owned, true, "blockstate count exceeds")
+
+    // MSH2 > 64 boxes per entry
+    let bm2: ContentPackBuilder = ContentPackBuilder.new()
+    bm2.add_block("alchemy", "mesh", plain_blk)
+    let many_boxes: Vec<QuarterBox> = Vec.with_capacity<QuarterBox>(65u64)
+    let mbi: u64 = 0u64
+    while mbi < 65u64 {
+        many_boxes.push(QuarterBox.new(0i16, 0i16, 0i16, 4i16, 4i16, 4i16))
+        mbi += 1u64
+    }
+    assert bm2.set_block_shape_msh2("alchemy", "mesh", MSH2_STATE_DEFAULT, many_boxes.view_of())
+    vdt_expect_err(ContentPackBuilder.finish(move bm2).view_of(), owned, true, "box count 65 exceeds")
+
+    // Cross-mod / vanilla hijacking gates:
+    // 1. MITX.block_id targeting minecraft:command_block
+    let bcmd: ContentPackBuilder = ContentPackBuilder.new()
+    bcmd.add_item("alchemy", "sneaky", vdt_item(ITEM_BLOCK_ITEM))
+    assert bcmd.set_item_extras("alchemy", "sneaky", vdt_empty_item_extras("minecraft:command_block"))
+    vdt_expect_err(ContentPackBuilder.finish(move bcmd).view_of(), owned, true, "MITX[0].block_id")
+
+    // 2. Orphan ITEM_BLOCK_ITEM with no matching own block
+    let borp: ContentPackBuilder = ContentPackBuilder.new()
+    borp.add_item("alchemy", "orphan", vdt_item(ITEM_BLOCK_ITEM))
+    vdt_expect_err(ContentPackBuilder.finish(move borp).view_of(), owned, true, "ITEM_BLOCK_ITEM")
+
+    // 3. MFLX hijacking another mod's fluid and block
+    let bfx1: ContentPackBuilder = ContentPackBuilder.new()
+    bfx1.set_fluid_extras("victim", "oil", fluid_extras_default())
+    vdt_expect_err(ContentPackBuilder.finish(move bfx1).view_of(), owned, true, "fluid_hash")
+
+    let bfx2: ContentPackBuilder = ContentPackBuilder.new()
+    bfx2.add_fluid("alchemy", "oil", vdt_fluid())
+    let bad_fx: FluidExtras = fluid_extras_default()
+    bad_fx.block_hash = id_hash("victim", "reactor")
+    bfx2.set_fluid_extras("alchemy", "oil", bad_fx)
+    vdt_expect_err(ContentPackBuilder.finish(move bfx2).view_of(), owned, true, "block_hash")
+
+    // 4. MENB boat hijacking another mod's item
+    let bboat: ContentPackBuilder = ContentPackBuilder.new()
+    bboat.add_entity("alchemy", "boat", vdt_entity())
+    assert bboat.set_entity_boat("alchemy", "boat", id_hash("victim", "sword"))
+    vdt_expect_err(ContentPackBuilder.finish(move bboat).view_of(), owned, true, "default_item_hash")
+
+    // 5. MSEG hijacking another mod's item, or targeting command_block_minecart
+    let bse1: ContentPackBuilder = ContentPackBuilder.new()
+    bse1.set_item_spawn_egg("victim", "gem", "alchemy:orb")
+    vdt_expect_err(ContentPackBuilder.finish(move bse1).view_of(), owned, true, "item_hash")
+
+    let bse2: ContentPackBuilder = ContentPackBuilder.new()
+    bse2.add_item("alchemy", "egg", vdt_item(ITEM_PLAIN))
+    bse2.set_item_spawn_egg("alchemy", "egg", "minecraft:command_block_minecart")
+    vdt_expect_err(ContentPackBuilder.finish(move bse2).view_of(), owned, true, "forbidden spawn egg")
+
+    // 6. MPOI binding minecraft:stone (world-wide POI DoS)
+    let bpoi: ContentPackBuilder = ContentPackBuilder.new()
+    bpoi.add_poi_type("alchemy", "all_stone", "minecraft:stone", 1u16, 1u16)
+    vdt_expect_err(ContentPackBuilder.finish(move bpoi).view_of(), owned, true, "blocks_csv")
+
+    // 7. MBLB flower pot overwriting minecraft:poppy
+    let bpot: ContentPackBuilder = ContentPackBuilder.new()
+    bpot.add_block("alchemy", "potted_poppy", plain_blk)
+    assert bpot.set_block_base_raw("alchemy", "potted_poppy", BLOCK_BASE_FLOWER_POT, 0u8, "minecraft:poppy")
+    vdt_expect_err(ContentPackBuilder.finish(move bpot).view_of(), owned, true, "flower pot target")
+
+    // 8. check_mcnt_id_conflicts: allows shared vanilla tab, rejects core + extension collisions
+    let ca: ContentPackBuilder = ContentPackBuilder.new()
+    ca.add_creative_tab("minecraft", "tools_and_utilities", "", vdt_tab())
+    ca.add_block("alchemy", "a", plain_blk)
+    ca.add_criterion_trigger("alchemy", "trig")
+    let raw_a: Vec<u8> = ContentPackBuilder.finish(move ca)
+
+    let cb: ContentPackBuilder = ContentPackBuilder.new()
+    cb.add_creative_tab("minecraft", "tools_and_utilities", "", vdt_tab())
+    cb.add_block("other", "b", plain_blk)
+    let raw_b: Vec<u8> = ContentPackBuilder.finish(move cb)
+    assert check_mcnt_id_conflicts(raw_b.view_of(), "b", raw_a.view_of(), "a") is .Ok { .. }
+
+    let cc: ContentPackBuilder = ContentPackBuilder.new()
+    cc.add_criterion_trigger("alchemy", "trig")
+    let raw_c: Vec<u8> = ContentPackBuilder.finish(move cc)
+    match check_mcnt_id_conflicts(raw_c.view_of(), "c", raw_a.view_of(), "a") {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("criterion_trigger") && error.contains("alchemy:trig"),
+    }
+
+    // 9. MVBL v1 intentionally targets minecraft:<path>, merges higher-light-wins, and rejects traversal.
+    let bvl1: ContentPackBuilder = ContentPackBuilder.new()
+    assert bvl1.set_vanilla_block_light("minecraft:torchflower", 10u8)
+    let .Ok { value: vl1 } = ContentPackBuilder.finish_checked(move bvl1) else { assert false; return }
+    let .Ok { value: vl1_c } = validate_data_only_mcnt(vl1.view_of(), owned, true, true) else { assert false; return }
+    assert std.bytes.eq(vl1.view_of(), vl1_c.view_of())
+    let .Ok { value: vl_sum } = summarize_mcnt(vl1_c.view_of()) else { assert false; return }
+    assert vl_sum.defined_records == 1u64 && vl_sum.extensions.len() == 1u64
+    assert vl_sum.extensions[0u64].fourcc == "MVBL" && vl_sum.extensions[0u64].ids[0u64] == "minecraft:torchflower"
+
+    let bvl2: ContentPackBuilder = ContentPackBuilder.new()
+    assert bvl2.set_vanilla_block_light("minecraft:torchflower", 14u8)
+    let .Ok { value: vl2 } = ContentPackBuilder.finish_checked(move bvl2) else { assert false; return }
+    assert check_mcnt_id_conflicts(vl2.view_of(), "b", vl1.view_of(), "a") is .Ok { .. }
+
+    let bvl_bad: ContentPackBuilder = ContentPackBuilder.new()
+    assert bvl_bad.set_vanilla_block_light("minecraft:../evil", 5u8)
+    vdt_expect_err(ContentPackBuilder.finish(move bvl_bad).view_of(), owned, true, "MVBL[0].block_id")
+
+    // 10. MBAP v2 cfg_key must use an owned non-reserved <mod_id> prefix.
+    let bap_ok: ContentPackBuilder = ContentPackBuilder.new()
+    bap_ok.add_block("alchemy", "lamp", plain_blk)
+    bap_ok.set_block_anim_particle_if("alchemy", "lamp", "minecraft:flame", 0.25f32, 0u32, "displayParticles")
+    let .Ok { value: ap_ok } = ContentPackBuilder.finish_checked(move bap_ok) else { assert false; return }
+    assert validate_data_only_mcnt(ap_ok.view_of(), owned, true, true) is .Ok { .. }
+
+    let bap_other: ContentPackBuilder = ContentPackBuilder.new()
+    bap_other.add_block("alchemy", "lamp", plain_blk)
+    add_block_anim_particle_by_hash(mut bap_other, id_hash("alchemy", "lamp"), id_hash("minecraft", "flame"), 0.25f32, 0u32, "victim.displayParticles", true)
+    let .Ok { value: ap_other } = ContentPackBuilder.finish_checked(move bap_other) else { assert false; return }
+    vdt_expect_err(ap_other.view_of(), owned, true, "MBAP[0].cfg_key")
+
+    let bap_res: ContentPackBuilder = ContentPackBuilder.new()
+    bap_res.add_block("alchemy", "lamp", plain_blk)
+    add_block_anim_particle_by_hash(mut bap_res, id_hash("alchemy", "lamp"), id_hash("minecraft", "flame"), 0.25f32, 0u32, "minecraft.displayParticles", true)
+    let .Ok { value: ap_res } = ContentPackBuilder.finish_checked(move bap_res) else { assert false; return }
+    vdt_expect_err(ap_res.view_of(), owned, true, "reserved namespace")
+}

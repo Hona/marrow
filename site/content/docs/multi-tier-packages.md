@@ -14,7 +14,7 @@ Marrow organizes all **68** workspace members declared in `workspace.blood` (**2
 | Tier 2 | `23` | Higher-level engines, compilers, and ABI contracts | `manifest`, `save`, `craft`, `layout`, `mesh`, `content`, `combat`, `collide`, `ai`, `net`, `noise`, `anim`, `schematic`, `particle`, `diag`, `portal`, `chunk`, `video`, `launcher`, `abi_vtable`, `glsl`, `component`, `datapack` |
 | Tier 3 | `9` | Mod SDK, storage, GPU renderer, and world runtime | `marrow` (17-service capability-split mod SDK v3, 736 schema-generated opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, with open `u64` `PortBus` domains, fail-loud `SdkError`, `state_claim`/`state_release`/`state_drop`, pure-`Common` `Core`, `Ui.gui_screen_open/id`/`set_clipboard`/`send_chat`, `Gpu.camera_pose`, and explicit `player_id` on `player_pos`/`player_dim`/`close_screen`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool` |
 | Tier 4 | `1` | Immediate-mode 2D pixel UI toolkit | `ui` |
-| Tier 5 | `4` | Kits, headless test agent, and native CLI | `agent`, `kit_studio`, `kit_vanilla`, `cli` (49 CLI commands) |
+| Tier 5 | `4` | Kits, headless test agent, and native CLI | `agent`, `kit_studio`, `kit_vanilla`, `cli` (50 CLI commands) |
 | Tier 6 | `7` | Examples (`7`), plus all external mods | Examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase`, `grapple` |
 | Tier 7 | `1` | Fused native `--cdylib` entrypoint | `runtime` |
 
@@ -45,7 +45,7 @@ marrow check --strict-wiring --json
 | Area | Summary |
 |---|---|
 | Workspace DAG | `68` packages (`Tier 0..7`), `270` edges, `0` cycles, `0` upward deps |
-| Single native CLI | `49` CLI commands covering scaffolding, tests, fusion, registry, driving, MCP, logos, and benchmarks |
+| Single native CLI | `50` CLI commands covering scaffolding, tests, fusion, registry, driving, MCP, logos, and benchmarks |
 | Rendering & shaders | `MRHI` v1 over `Renderpearl` (Vulkan and native Metal 3) plus `glsl` shaderpack compiler |
 | Bytecode hooks | Direct-compiled `com.marrow.mc264` and JDK 25 `java.lang.classfile` (`ClassFileHooker`) on unobfuscated `26.4.1` |
 | Host bridge | JDK 25 FFM `marrow-agent-core.jar` (`--release 25`, zero JNI, Mixin, or ASM) |

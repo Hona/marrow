@@ -1,0 +1,1253 @@
+namespace cli
+
+// Data-only `content.mcnt` export, strict fail-closed ingest, and static inspection
+// for `marrow export-content`, `marrow pack`, `marrow fuse --no-export-content`,
+// `marrow check`, `marrow check --sandbox`, and `marrow inspect`.
+
+/// Result of running a single mod's content exporter to produce canonical `content.mcnt` bytes.
+priv struct ExportedModMcnt {
+    /// True when the mod declares a recognized `register_content` or `build_*_clot` exporter.
+    pub has_exporter: bool
+    /// Name of the detected exporter function (empty when `has_exporter` is false).
+    pub fn_name: str
+    /// True when `fn_name` is a `ContentPackBuilder` registrar (ranks 5..6).
+    pub is_registrar: bool
+    /// Canonical validated `MCNT` v1 bytes, or `.None` when no exporter exists or 0 records were emitted.
+    pub mcnt: Option<Vec<u8>>
+    /// Number of defined content records (16 core tables + 7 ID-defining extensions).
+    pub defined_records: u64
+    /// Non-fatal diagnostics (for example non-`MCNT` sections emitted by a `build_*_clot` builder).
+    pub warnings: Vec<str>
+}
+
+/// In-memory `content.mcnt` override passed from `cmd_pack` into `pack_mod_layers_with_mcnt`.
+priv struct PackMcntOverride {
+    /// Normalized archive-relative path (`"content.mcnt"` or `"mods/<dir>/content.mcnt"`).
+    pub rel: str
+    /// Canonical validated `MCNT` v1 bytes, or `.None` to omit a stale on-disk empty export.
+    pub bytes: Option<Vec<u8>>
+}
+
+/// Outcome of `fuse_stage_apply_data_only_mcnt`.
+priv struct FuseDataMcntOutcome {
+    /// Mod IDs whose `content.mcnt` was validated and merged into `st.mcnts`.
+    pub loaded_mods: Vec<str>
+    /// Mod IDs that received a specific missing-`content.mcnt` warning under `--no-export-content`.
+    pub warned_missing_mods: Vec<str>
+    /// Non-fatal warnings emitted during data-only `content.mcnt` ingest.
+    pub warnings: Vec<str>
+}
+
+/// Returns the deterministic list of non-reserved resource namespaces owned by `man`
+/// for `content.mcnt` validation: `man.id` (when it is a valid namespace) plus every
+/// entry in `man.namespaces`. Fails closed on reserved (`minecraft`, `marrow`, `c`)
+/// or syntactically invalid declared namespaces.
+priv fn mod_owned_content_namespaces(man: manifest.ModManifest) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let id_b: [u8] = man.id
+    if content.is_reserved_content_namespace(id_b) {
+        return .Err("mod '${man.id}': reserved mod id cannot own content.mcnt definitions")
+    }
+    if content.is_strict_resource_namespace(id_b) {
+        out.push(man.id.clone())
+    }
+    let i: u64 = 0u64
+    while i < man.namespaces.len() {
+        let ns: str = man.namespaces[i]
+        let nb: [u8] = ns
+        if !content.is_strict_resource_namespace(nb) {
+            return .Err("mod '${man.id}': invalid namespace '${ns}' in marrow.blood namespaces (expected lowercase [a-z0-9_.-]{1,64}, no leading/trailing '.' or '..')")
+        }
+        if content.is_reserved_content_namespace(nb) {
+            return .Err("mod '${man.id}': reserved namespace '${ns}' cannot be declared for content.mcnt definitions")
+        }
+        if !str_vec_contains(out, ns) {
+            out.push(ns.clone())
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        return .Err("mod '${man.id}': no valid owned resource namespace (declare 'namespaces: [\"...\"]' in marrow.blood)")
+    }
+    .Ok(move out)
+}
+
+/// Validates raw `content.mcnt` bytes against `man`'s owned namespaces and side rules,
+/// returning the canonically re-encoded `MCNT` v1 bytes.
+priv fn validate_mod_content_mcnt_bytes(
+    raw: [u8],
+    man: manifest.ModManifest,
+    require_canonical: bool,
+) -> Result<Vec<u8>, str> {
+    if man.kind is manifest.PkgKind.Pack {
+        return .Err("Pack manifest '${man.id}' cannot own a root content.mcnt (place content.mcnt inside each mods/<dir>/ sub-mod)")
+    }
+    let owned: Vec<str> = match mod_owned_content_namespaces(man) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let canon: Vec<u8> = match content.validate_data_only_mcnt(raw, owned.view_of(), true, require_canonical) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("mod '${man.id}' content.mcnt: ${error}"),
+    }
+    if (man.side is manifest.Side.Server) && content.count_of(canon.view_of(), content.TBL_KEYBIND) > 0u32 {
+        return .Err("mod '${man.id}' content.mcnt: TBL_KEYBIND entries are not allowed on side: .Server")
+    }
+    .Ok(move canon)
+}
+
+/// Checks `content.mcnt` metadata at `path` (if present), rejecting symlinks,
+/// redirected/junction paths, non-regular files, and files above `DATA_MCNT_MAX_BYTES`.
+/// Returns `.Ok(.None)` only when `path` does not exist.
+priv fn read_regular_mcnt_file_opt(path: str, expected_parent: str, label: str) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    match parity_lstat_res(path) {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Ok(.None)
+            }
+            return .Err("${label}: cannot inspect file metadata")
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("${label}: symlinks and reparse points are not allowed")
+            }
+            if st.kind != std.sys.FileKind.File {
+                return .Err("${label}: must be a regular file")
+            }
+            if expected_parent.len() > 0u64 {
+                let abs_parent: str = parity_resolve_clean_path(expected_parent)
+                let expected: str = normalize_posix_path(pjoin(abs_parent, pbase(path)))
+                let resolved: str = parity_resolve_clean_path(path)
+                if !parity_paths_equal(resolved, expected) {
+                    return .Err("${label}: redirected or junction path is not allowed")
+                }
+            }
+            if st.len > content.DATA_MCNT_MAX_BYTES {
+                return .Err("${label}: exceeds maximum size (${st.len} > ${content.DATA_MCNT_MAX_BYTES} bytes)")
+            }
+        },
+    }
+    let .Some(bytes) = fs_read_bytes(path) else {
+        return .Err("${label}: could not read file")
+    }
+    if bytes.len() > content.DATA_MCNT_MAX_BYTES {
+        return .Err("${label}: exceeds maximum size (${bytes.len()} > ${content.DATA_MCNT_MAX_BYTES} bytes)")
+    }
+    .Ok(.Some(move bytes))
+}
+
+/// Reads and strictly validates `<mod_dir>/content.mcnt` (if present) against `man`.
+/// Also rejects case-variant `CONTENT.MCNT` filenames in `mod_dir`.
+priv fn read_and_validate_mod_content_mcnt(
+    mod_dir: str,
+    man: manifest.ModManifest,
+    require_canonical: bool,
+) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(mod_dir)
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let nm: str = entries[ei].name
+        let nm_raw: [u8] = nm
+        if prim.ascii_eq_ignore_case(nm_raw, manifest.CONTENT_MCNT_FILENAME) && nm != manifest.CONTENT_MCNT_FILENAME {
+            return .Err("mod '${man.id}': '${nm}' must be exact lowercase '${manifest.CONTENT_MCNT_FILENAME}'")
+        }
+        ei += 1u64
+    }
+    let mcnt_path: str = pjoin(mod_dir, manifest.CONTENT_MCNT_FILENAME)
+    let label: str = "mod '${man.id}' content.mcnt"
+    let raw_opt: Option<Vec<u8>> = match read_regular_mcnt_file_opt(mcnt_path, mod_dir, label) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let .Some(raw) = raw_opt else {
+        return .Ok(.None)
+    }
+    match validate_mod_content_mcnt_bytes(raw.view_of(), man, require_canonical) {
+        .Ok { value } => .Ok(.Some(move value)),
+        .Err { error } => .Err(move error),
+    }
+}
+
+/// Detects a mod's canonical content exporter function without executing any mod code.
+priv fn detect_mod_content_exporter(mod_dir: str, mod_id: str) -> Option<FuseContentBuilderHit> needs { std.sys.Fs } {
+    let pkg_path: str = pjoin(mod_dir, "package.blood")
+    let .Some(psrc) = fs_read_text(pkg_path) else {
+        return .None
+    }
+    let parsed: ParsedPkg = parse_package_blood(psrc)
+    let pname: str = if parsed.name.len() > 0u64 { parsed.name.clone() } else { sanitize_ident(mod_id) }
+    fuse_cex_scan_mod_dir(mod_dir, mod_id, pname)
+}
+
+/// Checks `<mod_dir>/content.mcnt` during `marrow check` (static, never executes mod code).
+priv fn check_mod_dir_content_mcnt(mod_dir: str, mut data_errors: Vec<str>) needs { std.sys.Fs } {
+    let .Some(man_src) = fs_read_text(pjoin(mod_dir, "marrow.blood")) else {
+        return
+    }
+    let .Ok { value: man } = (try manifest.parse_manifest(man_src)) else {
+        return
+    }
+    if read_and_validate_mod_content_mcnt(mod_dir, man, true) is .Err { error } {
+        data_errors.push(move error)
+    }
+}
+
+/// Preflights `content.mcnt` across all initial target mods before compiling under
+/// `--no-export-content` so symlinks, oversized files, and invalid payloads fail fast.
+priv fn fuse_preflight_data_only_mcnt(mods_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    let mod_dirs: Vec<str> = Vec.new<str>()
+    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    let i: u64 = 0u64
+    while i < mods.len() && i < mod_dirs.len() {
+        match read_and_validate_mod_content_mcnt(mod_dirs[i], mods[i], true) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Reads, strictly validates, conflict-checks, and merges each mod's data-only
+/// `content.mcnt` into `st.mcnts` without executing any mod code.
+///
+/// When `warn_missing_exporter` is `true` (i.e. `--no-export-content`), emits an
+/// actionable warning for any mod defining a content exporter with no `content.mcnt`.
+priv fn fuse_stage_apply_data_only_mcnt(
+    mut st: FuseAssetStage,
+    mods: [manifest.ModManifest],
+    mod_dirs: [str],
+    order: [u32],
+    warn_missing_exporter: bool,
+) -> Result<FuseDataMcntOutcome, str> needs { std.sys.Fs } {
+    let loaded: Vec<str> = Vec.new<str>()
+    let warned_missing: Vec<str> = Vec.new<str>()
+    let warnings: Vec<str> = Vec.new<str>()
+
+    let kb_total: u64 = 0u64
+    let kmi: u64 = 0u64
+    while kmi < st.mcnts.len() {
+        kb_total += content.count_of(st.mcnts[kmi].view_of(), content.TBL_KEYBIND).to_u64()
+        kmi += 1u64
+    }
+
+    let oi_scan: u64 = 0u64
+    while oi_scan < order.len() {
+        let oi: u64 = order[oi_scan].to_u64()
+        oi_scan += 1u64
+        if oi >= mods.len() || oi >= mod_dirs.len() {
+            continue
+        }
+        let mid: str = mods[oi].id
+        let mdir: str = mod_dirs[oi]
+        let canon_opt: Option<Vec<u8>> = match read_and_validate_mod_content_mcnt(mdir, mods[oi], true) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        match canon_opt {
+            .Some(canon) => {
+                let label: str = "${mid}/content.mcnt"
+                let mi: u64 = 0u64
+                while mi < st.mcnts.len() {
+                    let ex_label: str = if mi < st.mcnt_paths.len() { st.mcnt_paths[mi].clone() } else { "MCNT" }
+                    match content.check_mcnt_id_conflicts(canon.view_of(), label, st.mcnts[mi].view_of(), ex_label) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err(move error),
+                    }
+                    mi += 1u64
+                }
+                let add_kb: u64 = content.count_of(canon.view_of(), content.TBL_KEYBIND).to_u64()
+                if add_kb > manifest.KEYBIND_MAX_TOTAL - kb_total {
+                    return .Err("merged TBL_KEYBIND count (${kb_total + add_kb}) exceeds maximum of ${manifest.KEYBIND_MAX_TOTAL}")
+                }
+                kb_total += add_kb
+                if fuse_mcnt_total_records(canon.view_of()) > 0u64 {
+                    match fuse_stage_add_mcnt(mut st, label, canon.view_of(), "content.mcnt") {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err(move error),
+                    }
+                }
+                loaded.push(mid.clone())
+                if warn_missing_exporter {
+                    if detect_mod_content_exporter(mdir, mid) is .Some(hit) {
+                        if !hit.is_registrar {
+                            warnings.push("mod '${mid}' defines '${hit.fn_name}'; --no-export-content loaded content.mcnt (MCNT only) and skipped any non-MCNT sections that builder emits (ship recipes, tags, models, and lang under assets/ and data/)")
+                        }
+                    }
+                }
+            },
+            .None => {
+                if warn_missing_exporter && !(mods[oi].kind is manifest.PkgKind.Pack) {
+                    if detect_mod_content_exporter(mdir, mid) is .Some(hit) {
+                        let norm_dir: str = doc_normalize_path(mdir)
+                        warnings.push("mod '${mid}' defines '${hit.fn_name}' but has no content.mcnt; --no-export-content skipped running it, so its exported content tables were omitted (run 'marrow export-content ${norm_dir}' or 'marrow pack ${norm_dir}' to generate content.mcnt)")
+                        warned_missing.push(mid.clone())
+                    }
+                }
+            },
+        }
+    }
+    .Ok(FuseDataMcntOutcome {
+        loaded_mods: move loaded
+        warned_missing_mods: move warned_missing
+        warnings: move warnings
+    })
+}
+
+/// Emits a non-fatal warning when a default `marrow fuse --compile` auto-exported a
+/// mod whose on-disk `content.mcnt` differs from the freshly exported canonical `MCNT`.
+priv fn fuse_warn_stale_content_mcnt(
+    mods_dir: str,
+    exported_mods: [str],
+    exported_clot_paths: [str],
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    if exported_mods.is_empty() {
+        return
+    }
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    let mod_dirs: Vec<str> = Vec.new<str>()
+    if fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) is .Err { .. } {
+        return
+    }
+    let ei: u64 = 0u64
+    while ei < exported_mods.len() && ei < exported_clot_paths.len() {
+        let mid: str = exported_mods[ei]
+        let cpath: str = exported_clot_paths[ei]
+        ei += 1u64
+        let mi: u64 = 0u64
+        while mi < mods.len() && mi < mod_dirs.len() {
+            if mods[mi].id == mid {
+                let mdir: str = mod_dirs[mi]
+                let disk_path: str = pjoin(mdir, manifest.CONTENT_MCNT_FILENAME)
+                if read_regular_mcnt_file_opt(disk_path, mdir, "content.mcnt") is .Ok { value: .Some(disk_bytes) } {
+                    if fs_read_bytes(cpath) is .Some(cbytes) {
+                        let s10: [u8] = pack.section_slice(cbytes.view_of(), pack.SECT_CONTENT_DEFS)
+                        let same: bool = if s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == content.CONTENT_MAGIC {
+                            match content.validate_data_only_mcnt(s10, [], false, false) {
+                                .Ok { value: canon } => std.bytes.eq(disk_bytes.view_of(), canon.view_of()),
+                                .Err { .. } => false,
+                            }
+                        } else {
+                            false
+                        }
+                        if !same {
+                            warnings.push("mod '${mid}': content.mcnt on disk is out of date with freshly exported content (this build used the fresh export; run 'marrow export-content ${doc_normalize_path(mdir)}' to refresh it)")
+                        }
+                    }
+                }
+                break
+            }
+            mi += 1u64
+        }
+    }
+}
+
+priv fn check_mcnt_against_manifest_keybinds(man: manifest.ModManifest, canon: [u8]) -> Result<(), str> {
+    if man.keybinds.is_empty() {
+        return .Ok(())
+    }
+    let st: FuseAssetStage = fuse_stage_new(false)
+    match fuse_stage_add_mcnt(mut st, "content.mcnt", canon, "content.mcnt") {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    let ms: [manifest.ModManifest; 1] = [manifest.clone_manifest(man)]
+    let ord: [u32; 1] = [0u32]
+    fuse_stage_apply_manifest_keybinds(mut st, ms, ord)
+}
+
+priv fn collect_non_mcnt_clot_sections(craw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let slots: [u64; 10] = [
+        pack.SECT_ASSET_VFS,
+        pack.SECT_BIN_TABLES,
+        pack.SECT_CLASS_PATCHES,
+        pack.SECT_TEX_ATLAS,
+        pack.SECT_SHADER_CACHE,
+        pack.SECT_RECIPE_GRAPH,
+        pack.SECT_MODELS_PACK,
+        pack.SECT_LOCALIZATION,
+        pack.SECT_ENTITIES_COMBAT,
+        pack.SECT_WORLDGEN_DIMS,
+    ]
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let s: u64 = slots[i]
+        if pack.section_slice(craw, s).len() > 0u64 || pack.section_elem_count(craw, s) > 0u32 {
+            out.push(inspect_section_name(s).clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Compiles and runs a single mod's content exporter (`register_content` or `build_*_clot`)
+/// in a temporary staged workspace (without compiling `fused_pack --cdylib`), then strictly
+/// validates and canonically re-encodes the resulting `MCNT` v1 payload.
+priv fn export_mod_content_mcnt(
+    mod_dir: str,
+    sdk_dir: str,
+    db_dir: str,
+    sandbox: bool,
+    sb_opts: SandboxOptions,
+) -> Result<ExportedModMcnt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !fs_is_dir(mod_dir) {
+        return .Err("mod directory not found: ${mod_dir}")
+    }
+    let man_path: str = pjoin(mod_dir, "marrow.blood")
+    let .Some(man_src) = fs_read_text(man_path) else {
+        return .Err("missing '${man_path}'")
+    }
+    let man: manifest.ModManifest = match (try manifest.parse_manifest(man_src)) {
+        .Ok { value } => move value,
+        .Err { .. } => return .Err("invalid marrow.blood in '${mod_dir}'"),
+    }
+    if man.kind is manifest.PkgKind.Pack {
+        return .Err("'${mod_dir}' is a Pack manifest; run 'marrow export-content' on each sub-mod under mods/<dir>")
+    }
+    let pkg_path: str = pjoin(mod_dir, "package.blood")
+    let .Some(pkg_src) = fs_read_text(pkg_path) else {
+        return .Ok(ExportedModMcnt {
+            has_exporter: false, fn_name: "", is_registrar: false, mcnt: .None, defined_records: 0u64, warnings: Vec.new<str>(),
+        })
+    }
+    if package_blood_policy_error(pkg_src) is .Some(reason) {
+        return .Err("refusing '${pkg_path}': ${reason}")
+    }
+    let parsed_pkg: ParsedPkg = parse_package_blood(pkg_src)
+    let init_pname: str = if parsed_pkg.name.len() > 0u64 { parsed_pkg.name.clone() } else { sanitize_ident(man.id) }
+    let .Some(_pre_hit) = fuse_cex_scan_mod_dir(mod_dir, man.id, init_pname) else {
+        return .Ok(ExportedModMcnt {
+            has_exporter: false, fn_name: "", is_registrar: false, mcnt: .None, defined_records: 0u64, warnings: Vec.new<str>(),
+        })
+    }
+
+    // Validate owned namespaces before spending time compiling.
+    let _owned_pre: Vec<str> = match mod_owned_content_namespaces(man) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+
+    let sdk_root: str = match resolve_sdk_root(sdk_dir, mod_dir) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let mods: Vec<manifest.ModManifest> = [manifest.clone_manifest(man)]
+    let mod_dirs: Vec<str> = [mod_dir.clone()]
+    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    if sandbox {
+        match fuse_run_sandbox_gate(mod_dirs, sdk_root, sb_opts) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+    }
+    match manifest.check_sdk_compat(mods, wire.MARROW_VERSION) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+
+    let stage_dirs: Vec<str> = Vec.new<str>()
+    let di: u64 = 0u64
+    while di < mod_dirs.len() {
+        if fs_exists(pjoin(mod_dirs[di], "package.blood")) {
+            stage_dirs.push(mod_dirs[di].clone())
+        }
+        di += 1u64
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let salt: u64 = std.hash.xxh64(mod_dir, prim.CANONICAL_SEED) ^ t0
+    let ws_dir: str = temp_stage_dir("export-mcnt-ws", salt)
+    fs_remove_tree_quiet(ws_dir)
+    let ws_cleanup: str = ws_dir.clone()
+    defer { fs_remove_tree_quiet(ws_cleanup) }
+
+    let staged: StagedWorkspace = match stage_sdk_and_mods_workspace_for_fuse(ws_dir, sdk_root, stage_dirs) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    if staged.mods.is_empty() {
+        return .Err("failed to stage mod '${man.id}' for content export")
+    }
+    if sandbox {
+        if staged.mods.len() != stage_dirs.len() {
+            return .Err("sandbox staging mismatch: expected ${stage_dirs.len()} staged mod(s), got ${staged.mods.len()}")
+        }
+        let sbi: u64 = 0u64
+        while sbi < staged.mods.len() {
+            if !fuse_is_own_sdk_kit_dir(stage_dirs[sbi], sdk_root) {
+                let spkg_path: str = pjoin_os(staged.mods[sbi].staged_dir, "package.blood")
+                let .Some(spkg_src) = fs_read_text(spkg_path) else {
+                    return .Err("missing staged package.blood at '${spkg_path}'")
+                }
+                let parsed_sb: SandboxPkg = match parse_sandbox_package_blood(spkg_src) {
+                    .Ok { value } => move value,
+                    .Err { error } => return .Err("sandbox rejected staged package.blood for '${staged.mods[sbi].pkg_name}': ${error}"),
+                }
+                if !fs_write_text(spkg_path, synthesize_sandbox_package_blood(parsed_sb)) {
+                    return .Err("failed to write synthesized package.blood at '${spkg_path}'")
+                }
+            }
+            sbi += 1u64
+        }
+    }
+
+    let pname: str = staged.mods[0u64].pkg_name.clone()
+    let sdir: str = staged.mods[0u64].staged_dir.clone()
+    if pname == FUSE_CONTENT_EXPORTER_PKG {
+        return .Err("mod package name '${FUSE_CONTENT_EXPORTER_PKG}' collides with the generated content exporter package")
+    }
+    let .Some(hit) = fuse_cex_scan_mod_dir(sdir, man.id, pname) else {
+        return .Ok(ExportedModMcnt {
+            has_exporter: false, fn_name: "", is_registrar: false, mcnt: .None, defined_records: 0u64, warnings: Vec.new<str>(),
+        })
+    }
+    let fn_name: str = hit.fn_name.clone()
+    let is_reg: bool = hit.is_registrar
+    let out_file: str = fuse_mcnt_export_filename(0u64, man.id)
+    let builders: Vec<FuseContentBuilderSpec> = [FuseContentBuilderSpec {
+        mod_id: man.id.clone()
+        pkg_name: move pname
+        file_ns: move hit.file_ns
+        fn_name: move hit.fn_name
+        is_registrar: is_reg
+    }]
+    let out_files: Vec<str> = [out_file.clone()]
+
+    let exp_pkg_dir: str = pjoin_os(ws_dir, FUSE_CONTENT_EXPORTER_PKG)
+    if !fs_mkdir_all(exp_pkg_dir) {
+        return .Err("failed to create content exporter workspace '${exp_pkg_dir}'")
+    }
+    let exp_pkg_src: str = gen_content_exporter_package(builders)
+    let exp_main_src: str = gen_content_exporter_source(builders, out_files)
+    let all_members: Vec<str> = Vec.with_capacity<str>(staged.members.len() + 1u64)
+    let mi: u64 = 0u64
+    while mi < staged.members.len() {
+        all_members.push(staged.members[mi].clone())
+        mi += 1u64
+    }
+    all_members.push(FUSE_CONTENT_EXPORTER_PKG.clone())
+    if !fs_write_text(pjoin_os(exp_pkg_dir, "package.blood"), exp_pkg_src)
+        || !fs_write_text(pjoin_os(exp_pkg_dir, "content_exporter.blood"), exp_main_src)
+        || !write_workspace_blood(ws_dir, all_members)
+    {
+        return .Err("failed to emit content exporter sources under '${exp_pkg_dir}'")
+    }
+
+    let abs_ws: str = resolve_abs_path(ws_dir)
+    let abs_blood: str = if sandbox {
+        match sync_resolve_blood_exe() {
+            .Ok { value } => move value,
+            .Err { .. } => fuse_cache_resolve_tool(find_blood_exe()),
+        }
+    } else {
+        fuse_cache_resolve_tool(find_blood_exe())
+    }
+    let owns_db: bool = db_dir.len() == 0u64
+    let db: str = if owns_db {
+        temp_db_path("export-mcnt", salt ^ std.sys.Clock.now())
+    } else {
+        resolve_abs_path(db_dir)
+    }
+    let db_cleanup: str = db.clone()
+    defer {
+        if owns_db {
+            fs_remove_tree_quiet(db_cleanup)
+        }
+    }
+
+    let exp_bin_name: str = if is_win() { "content_exporter.exe" } else { "content_exporter" }
+    let abs_exp_bin: str = pjoin_os(abs_ws, exp_bin_name)
+    let eargs: Vec<str> = [
+        "--no-color",
+        "--db",
+        db.clone(),
+        "build",
+        "${FUSE_CONTENT_EXPORTER_PKG}.main",
+        "--dev",
+        "-o",
+        abs_exp_bin.clone(),
+    ]
+    match fuse_run_tool_cmd(abs_blood, eargs, abs_ws, sandbox, SANDBOX_BUILD_TIMEOUT_MS, "blood build ${FUSE_CONTENT_EXPORTER_PKG}.main") {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+
+    let export_dir: str = temp_stage_dir("export-mcnt-out", salt ^ 0x51F15E01u64)
+    fs_remove_tree_quiet(export_dir)
+    let exp_cleanup: str = export_dir.clone()
+    defer { fs_remove_tree_quiet(exp_cleanup) }
+    if !fs_mkdir_all(export_dir) {
+        return .Err("failed to create content export output directory '${export_dir}'")
+    }
+    let abs_exp_dir: str = resolve_abs_path(export_dir)
+    match fuse_run_tool_cmd(abs_exp_bin, Vec.new<str>(), abs_exp_dir, sandbox, SANDBOX_EXPORTER_TIMEOUT_MS, "content_exporter") {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+
+    let cpath: str = pjoin_os(abs_exp_dir, out_file)
+    let .Some(cbytes) = fs_read_bytes(cpath) else {
+        return .Err("content_exporter did not produce '${out_file}' for mod '${man.id}'")
+    }
+    let craw: [u8] = cbytes.view_of()
+    match pack.verify_header(craw) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err("exported content .clot for mod '${man.id}' failed header verification: ${format_clot_err(error)}"),
+    }
+    match pack.verify_digest(craw) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err("exported content .clot for mod '${man.id}' failed digest verification: ${format_clot_err(error)}"),
+    }
+
+    let warnings: Vec<str> = Vec.new<str>()
+    if !is_reg {
+        let extra_secs: Vec<str> = collect_non_mcnt_clot_sections(craw)
+        if !extra_secs.is_empty() {
+            warnings.push("mod '${man.id}': '${fn_name}' also emitted non-MCNT section(s) [${fuse_join_csv(extra_secs)}]; content.mcnt stores only MCNT (SECT_CONTENT_DEFS). Ship recipes, tags, models, and lang under assets/ and data/ for --no-export-content builds.")
+        }
+    }
+
+    let s10: [u8] = pack.section_slice(craw, pack.SECT_CONTENT_DEFS)
+    if s10.len() == 0u64 {
+        return .Ok(ExportedModMcnt {
+            has_exporter: true, fn_name: move fn_name, is_registrar: is_reg, mcnt: .None, defined_records: 0u64, warnings: move warnings,
+        })
+    }
+    if s10.len() < 4u64 || std.bytes.load_u32_le(s10, 0u64) != content.CONTENT_MAGIC {
+        if s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == datapack.MTAG_MAGIC {
+            warnings.push("mod '${man.id}': '${fn_name}' emitted MTAG (not MCNT) in SECT_CONTENT_DEFS; ship tags as JSON under data/<ns>/tags/ for --no-export-content builds.")
+            return .Ok(ExportedModMcnt {
+                has_exporter: true, fn_name: move fn_name, is_registrar: is_reg, mcnt: .None, defined_records: 0u64, warnings: move warnings,
+            })
+        }
+        return .Err("mod '${man.id}': '${fn_name}' emitted non-MCNT payload in SECT_CONTENT_DEFS")
+    }
+
+    let canon: Vec<u8> = match validate_mod_content_mcnt_bytes(s10, man, false) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    // Confirm the canonicalized output passes strict byte-exact ingest validation.
+    match validate_mod_content_mcnt_bytes(canon.view_of(), man, true) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    match check_mcnt_against_manifest_keybinds(man, canon.view_of()) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    let def_cnt: u64 = fuse_mcnt_total_records(canon.view_of())
+    if def_cnt == 0u64 {
+        return .Ok(ExportedModMcnt {
+            has_exporter: true, fn_name: move fn_name, is_registrar: is_reg, mcnt: .None, defined_records: 0u64, warnings: move warnings,
+        })
+    }
+    .Ok(ExportedModMcnt {
+        has_exporter: true
+        fn_name: move fn_name
+        is_registrar: is_reg
+        mcnt: .Some(move canon)
+        defined_records: def_cnt
+        warnings: move warnings
+    })
+}
+
+priv const EXPORT_CONTENT_USAGE: str = "usage: marrow export-content [mod-dir] [-o <out.mcnt>] [--check] [--sdk <dir>] [--db <dir>] [--sandbox] [--allow-input-write] [--allow-files] [--json]"
+
+/// Subcommand `marrow export-content`: runs a mod's content exporter locally and writes
+/// (or `--check`s) a deterministic, canonical, strictly validated `content.mcnt` file.
+priv fn cmd_export_content(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let want_json: bool = args.contains("--json")
+    let mod_dir: str = "."
+    let out_path: str = ""
+    let sdk_dir: str = ""
+    let db_dir: str = ""
+    let check_only: bool = false
+    let sandbox: bool = false
+    let allow_input_write: bool = false
+    let allow_files: bool = false
+    let as_json: bool = false
+    let saw_dir: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            out_line(EXPORT_CONTENT_USAGE)
+            return 0u8
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--check" {
+            check_only = true
+        } else if a == "--sandbox" {
+            sandbox = true
+        } else if a == "--allow-input-write" {
+            allow_input_write = true
+        } else if a == "--allow-files" {
+            allow_files = true
+        } else if a == "-o" || a == "--out" {
+            match fuse_take_flag_val(args, mut i, a) {
+                .Ok { value } => out_path = move value,
+                .Err { error } => { cli_err_out(as_json || want_json, error); return 2u8 },
+            }
+        } else if a == "--sdk" {
+            match fuse_take_flag_val(args, mut i, a) {
+                .Ok { value } => sdk_dir = move value,
+                .Err { error } => { cli_err_out(as_json || want_json, error); return 2u8 },
+            }
+        } else if a == "--db" {
+            match fuse_take_flag_val(args, mut i, a) {
+                .Ok { value } => db_dir = move value,
+                .Err { error } => { cli_err_out(as_json || want_json, error); return 2u8 },
+            }
+        } else if !a.starts_with("-") && !saw_dir {
+            mod_dir = move a
+            saw_dir = true
+        } else {
+            cli_err_out(as_json || want_json, "unknown argument '${a}'")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if allow_input_write && !sandbox {
+        cli_err_out(as_json, "--allow-input-write requires --sandbox")
+        return 2u8
+    }
+    if allow_files && !sandbox {
+        cli_err_out(as_json, "--allow-files requires --sandbox")
+        return 2u8
+    }
+    if out_path.len() == 0u64 {
+        out_path = pjoin_os(mod_dir, manifest.CONTENT_MCNT_FILENAME)
+    }
+
+    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write, allow_files: allow_files }
+    let exported: ExportedModMcnt = match export_mod_content_mcnt(mod_dir, sdk_dir, db_dir, sandbox, sb_opts) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            cli_err_out(as_json, error)
+            return 1u8
+        },
+    }
+    if !exported.has_exporter {
+        cli_err_out(as_json, "no content exporter found in '${mod_dir}' (define 'pub fn register_content(mut pack: content.ContentPackBuilder)')")
+        return 1u8
+    }
+
+    let expected_parent: str = pparent(out_path)
+    if check_only {
+        let disk_opt: Option<Vec<u8>> = match read_regular_mcnt_file_opt(out_path, expected_parent, out_path) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                cli_err_out(as_json, error)
+                return 1u8
+            },
+        }
+        let matches: bool = false
+        let want_b3: str = ""
+        let got_b3: str = ""
+        let want_len: u64 = 0u64
+        let got_len: u64 = 0u64
+        if exported.mcnt is .Some(ref_want) {
+            want_len = ref_want.len()
+            want_b3 = fmt_hex_bytes(std.hash.blake3(ref_want.view_of()))
+            if disk_opt is .Some(ref_got) {
+                got_len = ref_got.len()
+                got_b3 = fmt_hex_bytes(std.hash.blake3(ref_got.view_of()))
+                matches = std.bytes.eq(ref_want.view_of(), ref_got.view_of())
+            }
+        } else if disk_opt is .Some(ref_got) {
+            got_len = ref_got.len()
+            got_b3 = fmt_hex_bytes(std.hash.blake3(ref_got.view_of()))
+            matches = false
+        } else {
+            matches = true
+        }
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":")
+            jb.push_str(if matches { "true" } else { "false" })
+            jb.push_str(",\"check\":true,\"up_to_date\":")
+            jb.push_str(if matches { "true" } else { "false" })
+            jb.push_str(",\"path\":")
+            json_push_str(mut jb, out_path)
+            jb.push_str(",\"exporter\":")
+            json_push_str(mut jb, exported.fn_name)
+            jb.push_str(",\"records\":")
+            jb.push_u64(exported.defined_records)
+            jb.push_str(",\"expected_bytes\":")
+            jb.push_u64(want_len)
+            jb.push_str(",\"actual_bytes\":")
+            jb.push_u64(got_len)
+            jb.push_str(",\"expected_blake3\":")
+            json_push_str(mut jb, want_b3)
+            jb.push_str(",\"actual_blake3\":")
+            json_push_str(mut jb, got_b3)
+            jb.push_str(",\"warnings\":")
+            fuse_json_push_str_array(mut jb, exported.warnings)
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else if matches {
+            out_line("ok: ${out_path} matches '${exported.fn_name}' (${exported.defined_records} records, ${want_len} B)")
+            let wi: u64 = 0u64
+            while wi < exported.warnings.len() {
+                err_line("warning: ${exported.warnings[wi]}")
+                wi += 1u64
+            }
+        } else if got_b3.len() == 0u64 {
+            err_line("error: ${out_path} is missing (expected ${want_len} B, blake3=${want_b3}; run 'marrow export-content ${mod_dir}')")
+        } else if want_b3.len() == 0u64 {
+            err_line("error: ${out_path} is stale (${got_len} B on disk, but '${exported.fn_name}' emitted 0 MCNT records; remove it)")
+        } else {
+            err_line("error: ${out_path} is out of date with '${exported.fn_name}' (expected ${want_len} B blake3=${want_b3}, got ${got_len} B blake3=${got_b3}; run 'marrow export-content ${mod_dir}')")
+        }
+        return if matches { 0u8 } else { 1u8 }
+    }
+
+    let .Some(canon) = exported.mcnt else {
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"written\":false,\"path\":")
+            json_push_str(mut jb, out_path)
+            jb.push_str(",\"exporter\":")
+            json_push_str(mut jb, exported.fn_name)
+            jb.push_str(",\"records\":0,\"bytes\":0,\"blake3\":\"\",\"warnings\":")
+            fuse_json_push_str_array(mut jb, exported.warnings)
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            out_line("no MCNT records emitted by '${exported.fn_name}'; did not write ${out_path}")
+            let wi: u64 = 0u64
+            while wi < exported.warnings.len() {
+                err_line("warning: ${exported.warnings[wi]}")
+                wi += 1u64
+            }
+        }
+        return 0u8
+    }
+
+    // Refuse overwriting a symlink, directory, or special file.
+    match parity_lstat_res(out_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                cli_err_out(as_json, "refusing to overwrite symlink '${out_path}'")
+                return 1u8
+            }
+            if st.kind != std.sys.FileKind.File {
+                cli_err_out(as_json, "refusing to overwrite non-regular path '${out_path}'")
+                return 1u8
+            }
+        },
+        .Err(kind) => {
+            if kind != std.sys.IoKind.NotFound {
+                cli_err_out(as_json, "cannot inspect output path '${out_path}'")
+                return 1u8
+            }
+        },
+    }
+    if expected_parent.len() > 0u64 && !fs_mkdir_all(expected_parent) {
+        cli_err_out(as_json, "could not create output directory '${expected_parent}'")
+        return 1u8
+    }
+    let wrote: bool = try {
+        std.sys.Fs.write_atomic(out_path, canon.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => fs_write_bytes(out_path, canon.view_of()),
+    }
+    if !wrote {
+        cli_err_out(as_json, "failed to write '${out_path}'")
+        return 1u8
+    }
+    let b3: str = fmt_hex_bytes(std.hash.blake3(canon.view_of()))
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"written\":true,\"path\":")
+        json_push_str(mut jb, out_path)
+        jb.push_str(",\"exporter\":")
+        json_push_str(mut jb, exported.fn_name)
+        jb.push_str(",\"records\":")
+        jb.push_u64(exported.defined_records)
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(canon.len())
+        jb.push_str(",\"blake3\":")
+        json_push_str(mut jb, b3)
+        jb.push_str(",\"warnings\":")
+        fuse_json_push_str_array(mut jb, exported.warnings)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        out_line("exported ${exported.defined_records} MCNT record(s) from '${exported.fn_name}' -> ${out_path} (${canon.len()} B, blake3=${b3})")
+        let wi: u64 = 0u64
+        while wi < exported.warnings.len() {
+            err_line("warning: ${exported.warnings[wi]}")
+            wi += 1u64
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Static `marrow inspect` support for `.mcnt`, `.marrow`, and `.clot --content`
+// ---------------------------------------------------------------------------
+
+priv fn push_mcnt_summary_json_fields(mut jb: std.bytes.Bytes, sum: content.McntSummary) {
+    jb.push_str("\"defined_records\":")
+    jb.push_u64(sum.defined_records)
+    jb.push_str(",\"total_records\":")
+    jb.push_u64(sum.total_records)
+    jb.push_str(",\"namespaces\":")
+    fuse_json_push_str_array(mut jb, sum.namespaces)
+    jb.push_str(",\"tables\":[")
+    let ti: u64 = 0u64
+    while ti < sum.tables.len() {
+        if ti > 0u64 { jb.push_byte(',') }
+        jb.push_str("{\"index\":")
+        jb.push_u64(sum.tables[ti].index)
+        jb.push_str(",\"name\":")
+        json_push_str(mut jb, sum.tables[ti].name)
+        jb.push_str(",\"count\":")
+        jb.push_u64(sum.tables[ti].count.to_u64())
+        jb.push_str(",\"ids\":")
+        fuse_json_push_str_array(mut jb, sum.tables[ti].ids)
+        jb.push_byte('}')
+        ti += 1u64
+    }
+    jb.push_str("],\"extensions\":[")
+    let ei: u64 = 0u64
+    while ei < sum.extensions.len() {
+        if ei > 0u64 { jb.push_byte(',') }
+        jb.push_str("{\"fourcc\":")
+        json_push_str(mut jb, sum.extensions[ei].fourcc)
+        jb.push_str(",\"name\":")
+        json_push_str(mut jb, sum.extensions[ei].name)
+        jb.push_str(",\"count\":")
+        jb.push_u64(sum.extensions[ei].count.to_u64())
+        jb.push_str(",\"ids\":")
+        fuse_json_push_str_array(mut jb, sum.extensions[ei].ids)
+        jb.push_byte('}')
+        ei += 1u64
+    }
+    jb.push_byte(']')
+}
+
+priv fn print_mcnt_summary_text(sum: content.McntSummary, indent: str) needs { std.sys.Stdio } {
+    out_line("${indent}defined_records: ${sum.defined_records}  total_records: ${sum.total_records}  namespaces: [${fuse_join_csv(sum.namespaces)}]")
+    out_line("${indent}tables:")
+    let ti: u64 = 0u64
+    while ti < sum.tables.len() {
+        if sum.tables[ti].count > 0u32 {
+            out_line("${indent}  [${sum.tables[ti].index}] ${sum.tables[ti].name} (${sum.tables[ti].count}):")
+            let ii: u64 = 0u64
+            while ii < sum.tables[ti].ids.len() {
+                out_line("${indent}    - ${sum.tables[ti].ids[ii]}")
+                ii += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    if !sum.extensions.is_empty() {
+        out_line("${indent}extensions:")
+        let ei: u64 = 0u64
+        while ei < sum.extensions.len() {
+            out_line("${indent}  ${sum.extensions[ei].fourcc} ${sum.extensions[ei].name} (${sum.extensions[ei].count})")
+            let ii: u64 = 0u64
+            while ii < sum.extensions[ei].ids.len() {
+                out_line("${indent}    - ${sum.extensions[ei].ids[ii]}")
+                ii += 1u64
+            }
+            ei += 1u64
+        }
+    }
+}
+
+priv fn inspect_clot_mcnt_slice(raw: [u8]) -> [u8] from { raw } {
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    if s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == content.CONTENT_MAGIC {
+        return s10
+    }
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    if lookup_bin_subtable(s5, content.CONTENT_MAGIC) is .Some((off, len)) {
+        return s5[off..(off + len)]
+    }
+    raw[0u64..0u64]
+}
+
+priv fn cmd_inspect_mcnt(path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = match read_regular_mcnt_file_opt(path, "", path) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            cli_err_out(as_json, error)
+            return 1u8
+        },
+    }
+    let .Some(bytes) = raw_opt else {
+        cli_err_out(as_json, "file not found: ${path}")
+        return 1u8
+    }
+    let raw: [u8] = bytes.view_of()
+    let b3_hex: str = fmt_hex_bytes(std.hash.blake3(raw))
+    let digest_ok: bool = content.verify_digest(raw).is_ok()
+    let valid_err: str = ""
+    let valid_data_only: bool = false
+    let canonical: bool = false
+    let can_summarize: bool = false
+    match content.validate_data_only_mcnt(raw, [], false, true) {
+        .Ok { .. } => {
+            valid_data_only = true
+            canonical = true
+            can_summarize = true
+        },
+        .Err { error } => {
+            valid_err = move error
+            can_summarize = content.validate_data_only_mcnt(raw, [], false, false).is_ok()
+        },
+    }
+    let sum_res: Result<content.McntSummary, str> = if can_summarize {
+        content.summarize_mcnt(raw)
+    } else {
+        .Err(valid_err.clone())
+    }
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":")
+        jb.push_str(if valid_data_only { "true" } else { "false" })
+        jb.push_str(",\"kind\":\"mcnt\",\"path\":")
+        json_push_str(mut jb, path)
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(raw.len())
+        jb.push_str(",\"blake3\":")
+        json_push_str(mut jb, b3_hex)
+        jb.push_str(",\"digest_ok\":")
+        jb.push_str(if digest_ok { "true" } else { "false" })
+        jb.push_str(",\"canonical\":")
+        jb.push_str(if canonical { "true" } else { "false" })
+        jb.push_str(",\"valid_data_only\":")
+        jb.push_str(if valid_data_only { "true" } else { "false" })
+        if valid_err.len() > 0u64 {
+            jb.push_str(",\"error\":")
+            json_push_str(mut jb, valid_err)
+        }
+        if sum_res is .Ok { value: sum } {
+            jb.push_byte(',')
+            push_mcnt_summary_json_fields(mut jb, sum)
+        }
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        let status: str = if valid_data_only { "ok (canonical MCNT v1, BLAKE3-256 verified)" } else { "FAILED (${valid_err})" }
+        out_line("mcnt: ${path} - ${status}")
+        out_line("  bytes:  ${raw.len()}  blake3: ${b3_hex}")
+        if sum_res is .Ok { value: sum } {
+            print_mcnt_summary_text(sum, "  ")
+        }
+    }
+    if valid_data_only { 0u8 } else { 1u8 }
+}
+
+priv fn read_zip_sub_manifest(raw: [u8], arch: zip.ZipArchive, rel: str) -> Result<manifest.ModManifest, str> {
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        i += 1u64
+        if !e.is_dir && std.bytes.eq(zip.entry_name(raw, e), rel) {
+            let ratio: u32 = if e.uncomp_size <= manifest.ARCHIVE_RATIO_FLOOR_BYTES {
+                SANDBOX_SMALL_ENTRY_READ_RATIO
+            } else {
+                manifest.MAX_ARCHIVE_RATIO
+            }
+            let .Ok { value: data } = (try zip.read_entry(raw, e, manifest.MAX_MANIFEST_BYTES, ratio)) else {
+                return .Err("could not read '${rel}' from archive")
+            }
+            let .Ok { value: src } = (try std.text.from_utf8_slice(data.view_of())) else {
+                return .Err("'${rel}' is not valid UTF-8")
+            }
+            let .Ok { value: m } = (try manifest.parse_manifest(src)) else {
+                return .Err("invalid manifest '${rel}'")
+            }
+            return .Ok(move m)
+        }
+    }
+    .Err("missing '${rel}' in archive")
+}
+
+priv fn cmd_inspect_marrow(path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    match parity_lstat_res(path) {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                cli_err_out(as_json, "file not found: ${path}")
+            } else {
+                cli_err_out(as_json, "cannot inspect '${path}'")
+            }
+            return 1u8
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                cli_err_out(as_json, "refusing symlink '${path}'")
+                return 1u8
+            }
+            if st.kind != std.sys.FileKind.File {
+                cli_err_out(as_json, "'${path}' is not a regular file")
+                return 1u8
+            }
+            if st.len > SANDBOX_MAX_ARCHIVE_FILE_BYTES {
+                cli_err_out(as_json, "'${path}' exceeds 72 MiB archive limit (${st.len} bytes)")
+                return 1u8
+            }
+        },
+    }
+    let .Some(bytes) = fs_read_bytes(path) else {
+        cli_err_out(as_json, "could not read '${path}'")
+        return 1u8
+    }
+    let raw: [u8] = bytes.view_of()
+    let man: manifest.ModManifest = match manifest.validate_marrow_archive_detailed(raw) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            cli_err_out(as_json, "invalid .marrow archive: ${manifest.format_archive_error(error)}")
+            return 1u8
+        },
+    }
+    let .Ok { value: arch } = (try zip.open_zip(raw, manifest.MAX_ARCHIVE_ENTRIES, manifest.MAX_ARCHIVE_BYTES)) else {
+        cli_err_out(as_json, "failed to reopen validated .marrow archive '${path}'")
+        return 1u8
+    }
+    let b3_hex: str = fmt_hex_bytes(std.hash.blake3(raw))
+    let all_ok: bool = true
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mcnt_json: std.bytes.Bytes = std.bytes.Bytes.new()
+    mcnt_json.push_byte('[')
+    let mcnt_seen: u64 = 0u64
+
+    if !as_json {
+        out_line("marrow: ${path} - ${man.id} ${man.version} (${manifest.pkg_kind_name(man.kind)}, ${manifest.side_name(man.side)})")
+        out_line("  bytes: ${raw.len()}  entries: ${arch.entries.len()}  blake3: ${b3_hex}")
+        out_line("  caps:  ${manifest.format_caps(man.caps_mask)}  namespaces: [${fuse_join_csv(man.namespaces)}]")
+    }
+
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        i += 1u64
+        if e.is_dir {
+            continue
+        }
+        let nraw: [u8] = zip.entry_name(raw, e)
+        if !manifest.is_content_mcnt_entry_path(nraw) {
+            continue
+        }
+        let rel: str = std.text.from_utf8_lossy(nraw)
+        let owner_res: Result<manifest.ModManifest, str> = if rel == manifest.CONTENT_MCNT_FILENAME {
+            .Ok(manifest.clone_manifest(man))
+        } else {
+            let sub_man_rel: str = "${rel[0u64..(rel.len() - 12u64)]}marrow.blood"
+            read_zip_sub_manifest(raw, arch, sub_man_rel)
+        }
+        let ratio: u32 = if e.uncomp_size <= manifest.ARCHIVE_RATIO_FLOOR_BYTES {
+            SANDBOX_SMALL_ENTRY_READ_RATIO
+        } else {
+            manifest.MAX_ARCHIVE_RATIO
+        }
+        let entry_ok: bool = false
+        let entry_err: str = ""
+        let entry_b3: str = ""
+        let entry_len: u64 = e.uncomp_size
+        let sum_opt: Option<content.McntSummary> = .None
+        match owner_res {
+            .Err { error } => entry_err = move error,
+            .Ok { value: owner } => {
+                match (try zip.read_entry(raw, e, manifest.MAX_CONTENT_MCNT_BYTES, ratio)) {
+                    .Err { .. } => entry_err = "failed to extract '${rel}' (CRC, size, or ratio check)",
+                    .Ok { value: data } => {
+                        entry_len = data.len()
+                        entry_b3 = fmt_hex_bytes(std.hash.blake3(data.view_of()))
+                        match validate_mod_content_mcnt_bytes(data.view_of(), owner, true) {
+                            .Ok { .. } => {
+                                entry_ok = true
+                                if content.summarize_mcnt(data.view_of()) is .Ok { value: s } {
+                                    sum_opt = .Some(move s)
+                                }
+                            },
+                            .Err { error } => entry_err = move error,
+                        }
+                    },
+                }
+            },
+        }
+        if !entry_ok {
+            all_ok = false
+        }
+        if as_json {
+            if mcnt_seen > 0u64 { mcnt_json.push_byte(',') }
+            mcnt_json.push_str("{\"entry\":")
+            json_push_str(mut mcnt_json, rel)
+            mcnt_json.push_str(",\"bytes\":")
+            mcnt_json.push_u64(entry_len)
+            mcnt_json.push_str(",\"blake3\":")
+            json_push_str(mut mcnt_json, entry_b3)
+            mcnt_json.push_str(",\"valid_data_only\":")
+            mcnt_json.push_str(if entry_ok { "true" } else { "false" })
+            if entry_err.len() > 0u64 {
+                mcnt_json.push_str(",\"error\":")
+                json_push_str(mut mcnt_json, entry_err)
+            }
+            if sum_opt is .Some(sum) {
+                mcnt_json.push_byte(',')
+                push_mcnt_summary_json_fields(mut mcnt_json, sum)
+            }
+            mcnt_json.push_byte('}')
+        } else {
+            let st_s: str = if entry_ok { "ok" } else { "FAILED (${entry_err})" }
+            out_line("  ${rel}: ${st_s} (${entry_len} B, blake3=${entry_b3})")
+            if sum_opt is .Some(sum) {
+                print_mcnt_summary_text(sum, "    ")
+            }
+        }
+        mcnt_seen += 1u64
+    }
+    mcnt_json.push_byte(']')
+
+    if as_json {
+        jb.push_str("{\"ok\":")
+        jb.push_str(if all_ok { "true" } else { "false" })
+        jb.push_str(",\"kind\":\"marrow\",\"path\":")
+        json_push_str(mut jb, path)
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(raw.len())
+        jb.push_str(",\"entries\":")
+        jb.push_u64(arch.entries.len())
+        jb.push_str(",\"blake3\":")
+        json_push_str(mut jb, b3_hex)
+        jb.push_str(",\"manifest\":{\"id\":")
+        json_push_str(mut jb, man.id)
+        jb.push_str(",\"name\":")
+        json_push_str(mut jb, man.name)
+        jb.push_str(",\"version\":")
+        json_push_str(mut jb, man.version)
+        jb.push_str(",\"kind\":")
+        json_push_str(mut jb, manifest.pkg_kind_name(man.kind))
+        jb.push_str(",\"side\":")
+        json_push_str(mut jb, manifest.side_name(man.side))
+        jb.push_str(",\"mc\":")
+        fuse_json_push_str_array(mut jb, man.mc)
+        jb.push_str(",\"caps\":")
+        json_push_str(mut jb, manifest.format_caps(man.caps_mask))
+        jb.push_str(",\"namespaces\":")
+        fuse_json_push_str_array(mut jb, man.namespaces)
+        jb.push_str("},\"content_mcnt\":")
+        jb.push_bytes(mcnt_json.view_of())
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else if mcnt_seen == 0u64 {
+        out_line("  content.mcnt: none")
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}

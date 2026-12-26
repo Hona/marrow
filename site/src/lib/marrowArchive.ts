@@ -26,6 +26,218 @@ export const MAX_PACKAGE_BLOOD_FILES = 32;
 export const MAX_PKG_ID_LEN = 256;
 export const REGISTRY_ID_RE = /^[a-z][a-z0-9-]{1,62}$/;
 
+export const MAX_CONTENT_MCNT_BYTES = 16 * 1024 * 1024;
+export const MAX_TOTAL_CONTENT_MCNT_BYTES = 32 * 1024 * 1024;
+const MAX_CONTENT_MCNT_STR_POOL_BYTES = 8 * 1024 * 1024;
+const MCNT_MAGIC = 0x4d434e54;
+const MCNT_VERSION = 1;
+const MCNT_FLAG_BLAKE3 = 1;
+const MCNT_FLAG_EXT_DIR = 1 << 16;
+const MCNT_FLAGS_KNOWN_MASK = 0x0001ffff;
+const MCNT_HEADER_BYTES = 64;
+const MCNT_DIR_ENTRY_BYTES = 16;
+const MCNT_TABLE_COUNT = 16;
+export const MCNT_HEADER_AND_DIR_BYTES = 320;
+const MCNT_MAX_TOTAL_RECORDS = 65536;
+const MEXT_MAGIC = 0x5458454d;
+const MEXT_VERSION = 1;
+const MEXT_MAX_ENTRIES = 256;
+const MCNT_TABLE_NAMES = [
+  "block", "item", "fluid", "chemical", "entity", "enchantment", "effect", "damage_type",
+  "sound", "particle", "biome", "dimension", "creative_tab", "keybind", "advancement", "state_prop",
+] as const;
+const MCNT_TABLE_STRIDES = [48, 88, 56, 48, 56, 40, 32, 32, 40, 40, 64, 48, 32, 32, 56, 32] as const;
+const MCNT_TABLE_MAX_RECORDS = [
+  16384, 16384, 4096, 16384, 4096, 16384, 16384, 16384,
+  16384, 16384, 4096, 256, 256, 256, 16384, 16384,
+] as const;
+const MCNT_DIR_SLOT_FLAGS = [
+  1 << 1, 1 << 2, 1 << 4, 1 << 6, 1 << 5, 1 << 8, 1 << 10, 1 << 13,
+  1 << 15, 1 << 14, 1 << 12, 1 << 11, 1 << 9, 1 << 16, 1 << 7, 1 << 3,
+] as const;
+const MCNT_KNOWN_MEXT_TAGS = new Set<number>([
+  0x5645474d, 0x4745534d, 0x4a52504d, 0x3254494d, 0x4d41494d, 0x4c4b534d,
+  0x544d534d, 0x4e54424d, 0x5041424d, 0x5054424d, 0x544f504d, 0x584e454d,
+  0x4e50534d, 0x424d5a4d, 0x3258424d, 0x494f504d, 0x5250564d, 0x4c42564d,
+]);
+const CONTENT_MCNT_SUBMOD_RE = /^mods\/([^/\\.][^/\\]*)\/content\.mcnt$/;
+
+export interface ContentMcntSummary {
+  entry: string;
+  bytes: number;
+  blake3: string;
+  flags: number;
+  coreRecords: number;
+  hasExtensions: boolean;
+  tableCounts: Record<string, number>;
+}
+
+export function hasMcntExt(name: string): boolean {
+  return name.replace(/[. ]+$/, "").toLowerCase().endsWith(".mcnt");
+}
+
+export function isAllowedContentMcntPath(name: string): boolean {
+  return name === "content.mcnt" || CONTENT_MCNT_SUBMOD_RE.test(name);
+}
+
+/**
+ * Statically validates an `MCNT` v1 data-only `content.mcnt` envelope, directory,
+ * `MEXT` tag allowlist, and embedded BLAKE3-256 digest without executing code.
+ * Full per-record, namespace, and canonical round-trip validation runs in `marrow fuse`.
+ */
+export function scanMcntBinary(
+  buf: Uint8Array,
+  entry = "content.mcnt"
+): { errs: string[]; summary?: ContentMcntSummary } {
+  if (buf.length > MAX_CONTENT_MCNT_BYTES) {
+    return { errs: [`${entry} exceeds maximum size (${buf.length} > ${MAX_CONTENT_MCNT_BYTES} bytes)`] };
+  }
+  if (buf.length < MCNT_HEADER_AND_DIR_BYTES) {
+    return { errs: [`${entry} truncated: ${buf.length} bytes (need at least ${MCNT_HEADER_AND_DIR_BYTES})`] };
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (dv.getUint32(0, true) !== MCNT_MAGIC) {
+    return { errs: [`${entry} bad magic (expected MCNT / 0x4D434E54)`] };
+  }
+  const ver = dv.getUint32(4, true);
+  if (ver !== MCNT_VERSION) {
+    return { errs: [`${entry} unsupported MCNT version ${ver} (expected ${MCNT_VERSION})`] };
+  }
+  const flags = dv.getUint32(8, true);
+  if ((flags & MCNT_FLAG_BLAKE3) === 0) {
+    return { errs: [`${entry} missing required BLAKE3 digest flag`] };
+  }
+  if ((flags & ~MCNT_FLAGS_KNOWN_MASK) !== 0) {
+    const unk = (flags & ~MCNT_FLAGS_KNOWN_MASK) >>> 0;
+    return { errs: [`${entry} contains unknown header flag bits 0x${unk.toString(16).padStart(8, "0")}`] };
+  }
+  const tableCount = dv.getUint32(12, true);
+  if (tableCount !== MCNT_TABLE_COUNT) {
+    return { errs: [`${entry} invalid table_count ${tableCount} (expected ${MCNT_TABLE_COUNT})`] };
+  }
+  const totalBig = dv.getBigUint64(16, true);
+  if (totalBig < BigInt(MCNT_HEADER_AND_DIR_BYTES)) {
+    return { errs: [`${entry} invalid total_bytes ${totalBig.toString()}`] };
+  }
+  if (totalBig > BigInt(buf.length)) {
+    return { errs: [`${entry} truncated: header declares ${totalBig.toString()} bytes, got ${buf.length}`] };
+  }
+  if (totalBig !== BigInt(buf.length)) {
+    return { errs: [`${entry} trailing bytes: header declares ${totalBig.toString()} bytes, got ${buf.length}`] };
+  }
+  const total = Number(totalBig);
+  const poolOff = dv.getUint32(24, true);
+  const poolLen = dv.getUint32(28, true);
+  if (poolLen > MAX_CONTENT_MCNT_STR_POOL_BYTES) {
+    return { errs: [`${entry} string pool exceeds ${MAX_CONTENT_MCNT_STR_POOL_BYTES} bytes (${poolLen})`] };
+  }
+  const ranges: Array<[number, number]> = [];
+  if (poolLen === 0) {
+    if (poolOff !== 0) return { errs: [`${entry} empty string pool must have offset 0`] };
+  } else {
+    if (poolOff < MCNT_HEADER_AND_DIR_BYTES || (poolOff & 7) !== 0 || poolOff > total || poolLen > total - poolOff) {
+      return { errs: [`${entry} string pool offset/length is unaligned or out of bounds`] };
+    }
+    ranges.push([poolOff, poolOff + poolLen]);
+  }
+
+  let coreRecords = 0;
+  const tableCounts: Record<string, number> = {};
+  for (let t = 0; t < MCNT_TABLE_COUNT; t++) {
+    const base = MCNT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES;
+    const off = dv.getUint32(base, true);
+    const cnt = dv.getUint32(base + 4, true);
+    const stride = dv.getUint32(base + 8, true);
+    const extOff = dv.getUint32(base + 12, true);
+    const tname = MCNT_TABLE_NAMES[t];
+    if (stride !== MCNT_TABLE_STRIDES[t]) {
+      return { errs: [`${entry} table '${tname}' has invalid stride ${stride} (expected ${MCNT_TABLE_STRIDES[t]})`] };
+    }
+    if (cnt > MCNT_TABLE_MAX_RECORDS[t]) {
+      return { errs: [`${entry} table '${tname}' count ${cnt} exceeds limit ${MCNT_TABLE_MAX_RECORDS[t]}`] };
+    }
+    if (cnt === 0) {
+      if (off !== 0) return { errs: [`${entry} empty table '${tname}' must have offset 0`] };
+    } else {
+      if (off < MCNT_HEADER_AND_DIR_BYTES || (off & 7) !== 0 || off > total || cnt > Math.floor((total - off) / stride)) {
+        return { errs: [`${entry} table '${tname}' offset/count is unaligned or out of bounds`] };
+      }
+      const end = off + cnt * stride;
+      for (const [rs, re] of ranges) {
+        if (off < re && rs < end) return { errs: [`${entry} table '${tname}' overlaps another section`] };
+      }
+      ranges.push([off, end]);
+      tableCounts[tname] = cnt;
+    }
+    const bit = MCNT_DIR_SLOT_FLAGS[t];
+    if ((flags & bit) === 0) {
+      if (extOff !== 0) return { errs: [`${entry} directory slot ${t} has non-zero ext_off while flag is clear`] };
+    } else if (extOff < MCNT_HEADER_AND_DIR_BYTES || (extOff & 7) !== 0 || extOff >= total) {
+      return { errs: [`${entry} directory slot ${t} has invalid or unaligned ext_off`] };
+    }
+    coreRecords += cnt;
+  }
+  if (coreRecords > MCNT_MAX_TOTAL_RECORDS) {
+    return { errs: [`${entry} core record count ${coreRecords} exceeds limit ${MCNT_MAX_TOTAL_RECORDS}`] };
+  }
+
+  if ((flags & MCNT_FLAG_EXT_DIR) !== 0) {
+    const moff = dv.getUint32(MCNT_HEADER_BYTES + 13 * MCNT_DIR_ENTRY_BYTES + 12, true);
+    if (16 > total - moff || dv.getUint32(moff, true) !== MEXT_MAGIC) {
+      return { errs: [`${entry} has invalid or truncated MEXT directory header`] };
+    }
+    const mver = dv.getUint16(moff + 4, true);
+    const mcnt = dv.getUint16(moff + 6, true);
+    const nextOff = dv.getUint32(moff + 8, true);
+    const mrsv = dv.getUint32(moff + 12, true);
+    if (mver !== MEXT_VERSION || mrsv !== 0 || nextOff !== 0) {
+      return { errs: [`${entry} has unsupported, chained, or malformed MEXT directory header`] };
+    }
+    if (mcnt === 0 || mcnt > MEXT_MAX_ENTRIES || mcnt > Math.floor((total - moff - 16) / 16)) {
+      return { errs: [`${entry} MEXT entry count ${mcnt} is empty or out of bounds`] };
+    }
+    for (let i = 0; i < mcnt; i++) {
+      const at = moff + 16 + i * 16;
+      const tag = dv.getUint32(at, true);
+      const eOff = dv.getUint32(at + 4, true);
+      const eLen = dv.getUint32(at + 8, true);
+      const eFlags = dv.getUint16(at + 14, true);
+      if (!MCNT_KNOWN_MEXT_TAGS.has(tag)) {
+        return { errs: [`${entry} contains unknown MEXT extension chunk 0x${tag.toString(16).padStart(8, "0")}`] };
+      }
+      if (eFlags !== 0) {
+        return { errs: [`${entry} MEXT chunk 0x${tag.toString(16).padStart(8, "0")} has unsupported flags ${eFlags}`] };
+      }
+      if (eLen < 16 || eOff < MCNT_HEADER_AND_DIR_BYTES || (eOff & 7) !== 0 || eOff > total || eLen > total - eOff) {
+        return { errs: [`${entry} MEXT chunk 0x${tag.toString(16).padStart(8, "0")} is out of bounds or unaligned`] };
+      }
+    }
+  }
+
+  let wantDigest = "";
+  for (let i = 32; i < 64; i++) wantDigest += buf[i].toString(16).padStart(2, "0");
+  const digestInput = new Uint8Array(total - 32);
+  digestInput.set(buf.subarray(0, 32), 0);
+  digestInput.set(buf.subarray(64, total), 32);
+  const gotDigest = blake3Hex(digestInput);
+  if (gotDigest !== wantDigest) {
+    return { errs: [`${entry} BLAKE3-256 digest mismatch (expected ${wantDigest}, got ${gotDigest})`] };
+  }
+
+  return {
+    errs: [],
+    summary: {
+      entry,
+      bytes: total,
+      blake3: blake3Hex(buf),
+      flags,
+      coreRecords,
+      hasExtensions: (flags & ~MCNT_FLAG_BLAKE3) !== 0,
+      tableCounts,
+    },
+  };
+}
+
 const ZIP_SIG_EOCD = 0x06054b50;
 const ZIP_SIG_CD = 0x02014b50;
 const ZIP_SIG_LOCAL = 0x04034b50;
@@ -98,6 +310,7 @@ export type InspectedMarrowArchive =
       needsPcAccess: boolean;
       pcAccessReasons: string[];
       warnings: string[];
+      contentMcnt?: ContentMcntSummary[];
     }
   | {
       ok: false;
@@ -2147,7 +2360,7 @@ async function inflateRawBounded(
   return out;
 }
 
-async function readTextEntry(buf: Uint8Array, entry: ZipEntryRef, maxBytes: number): Promise<string> {
+async function readBytesEntry(buf: Uint8Array, entry: ZipEntryRef, maxBytes: number): Promise<Uint8Array> {
   if (entry.uncompSize > maxBytes) {
     throw new Error(`${entry.name} exceeds the ${Math.floor(maxBytes / 1024)} KiB limit.`);
   }
@@ -2164,6 +2377,11 @@ async function readTextEntry(buf: Uint8Array, entry: ZipEntryRef, maxBytes: numb
   if (crc32(raw) !== entry.crc32) {
     throw new Error(`${entry.name} failed its CRC-32 integrity check.`);
   }
+  return raw;
+}
+
+async function readTextEntry(buf: Uint8Array, entry: ZipEntryRef, maxBytes: number): Promise<string> {
+  const raw = await readBytesEntry(buf, entry, maxBytes);
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(raw);
   } catch {
@@ -2232,6 +2450,8 @@ export async function inspectMarrowArchive(buf: Uint8Array): Promise<InspectedMa
   const spans: { start: number; end: number }[] = [];
   let manifestEntry: ZipEntryRef | null = null;
   const packageEntries: ZipEntryRef[] = [];
+  const mcntEntries: ZipEntryRef[] = [];
+  const exactFiles = new Set<string>();
   let totalUncomp = 0;
   let pos = cdOff;
   const cdEnd = cdOff + cdSize;
@@ -2290,6 +2510,21 @@ export async function inspectMarrowArchive(buf: Uint8Array): Promise<InspectedMa
     }
     if (!isDir && hasForbiddenBinaryExt(name)) {
       return failArchive(`Blocked binary file "${name}". Marrow mods are source-only.`, size, count);
+    }
+    if (hasMcntExt(isDir ? name.slice(0, -1) : name)) {
+      if (isDir) {
+        return failArchive(`"${name}" must be a regular file, not a directory.`, size, count);
+      }
+      if (!isAllowedContentMcntPath(name)) {
+        return failArchive(
+          `Disallowed .mcnt path "${name}". Only exact lowercase root content.mcnt (or mods/<dir>/content.mcnt in Pack archives) is allowed.`,
+          size,
+          count
+        );
+      }
+      if (uncompSize > MAX_CONTENT_MCNT_BYTES) {
+        return failArchive(`"${name}" exceeds the 16 MiB content.mcnt limit.`, size, count);
+      }
     }
 
     if (isDir) {
@@ -2369,9 +2604,12 @@ export async function inspectMarrowArchive(buf: Uint8Array): Promise<InspectedMa
     spans.push({ start: localHdrOff, end: dataOff + compSize });
 
     if (!isDir) {
+      exactFiles.add(name);
       const ref: ZipEntryRef = { name, method, crc32: entryCrc, compSize, uncompSize, dataOff };
       if (name === "marrow.blood") {
         manifestEntry = ref;
+      } else if (isAllowedContentMcntPath(name)) {
+        mcntEntries.push(ref);
       } else {
         const base = norm.slice(norm.lastIndexOf("/") + 1);
         if (base === "package.blood") {
@@ -2470,6 +2708,46 @@ export async function inspectMarrowArchive(buf: Uint8Array): Promise<InspectedMa
     warnings.push("marrow.blood does not list any Minecraft versions in mc.");
   }
 
+  const contentMcnt: ContentMcntSummary[] = [];
+  let totalMcntBytes = 0;
+  for (const me of mcntEntries) {
+    if (manifest.kind === "Pack") {
+      if (me.name === "content.mcnt") {
+        return failArchive(
+          "Pack archives must place content.mcnt under mods/<dir>/content.mcnt, not at the archive root.",
+          size,
+          count
+        );
+      }
+      const subMan = `${me.name.slice(0, -"content.mcnt".length)}marrow.blood`;
+      if (!exactFiles.has(subMan)) {
+        return failArchive(`"${me.name}" has no matching "${subMan}".`, size, count);
+      }
+    } else if (me.name !== "content.mcnt") {
+      return failArchive(
+        `"${me.name}" is only allowed in Pack archives; place content.mcnt at the archive root.`,
+        size,
+        count
+      );
+    }
+    totalMcntBytes += me.uncompSize;
+    if (totalMcntBytes > MAX_TOTAL_CONTENT_MCNT_BYTES) {
+      return failArchive("Total content.mcnt size exceeds the 32 MiB archive limit.", size, count);
+    }
+    let mcntRaw: Uint8Array;
+    try {
+      mcntRaw = await readBytesEntry(buf, me, MAX_CONTENT_MCNT_BYTES);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Could not read ${me.name}.`;
+      return failArchive(msg, size, count);
+    }
+    const scanned = scanMcntBinary(mcntRaw, me.name);
+    if (scanned.errs.length > 0 || !scanned.summary) {
+      return failArchive(`Invalid ${scanned.errs[0] ?? me.name}.`, size, count);
+    }
+    contentMcnt.push(scanned.summary);
+  }
+
   const needsPcAccess = hasHostCaps(manifest.caps) || pcAccessReasons.length > 0;
   const permissions = derivePermissionsFromCaps(manifest.caps);
 
@@ -2483,6 +2761,7 @@ export async function inspectMarrowArchive(buf: Uint8Array): Promise<InspectedMa
     needsPcAccess,
     pcAccessReasons,
     warnings,
+    ...(contentMcnt.length > 0 ? { contentMcnt } : {}),
   };
 }
 

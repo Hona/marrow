@@ -1,0 +1,231 @@
+namespace cli
+
+priv fn cet_make_mcnt(ns: str, blk: str, include_kb: bool, kb_key: u16) -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    b.add_block(ns, blk, content.BlockDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        hardness: 2.0f32, blast_res: 6.0f32, light_level: 0u8,
+        min_tool_tier: content.TOOL_TIER_STONE, tool_kind_mask: content.TOOL_PICKAXE,
+        render_layer: content.RENDER_SOLID, flags: content.BLK_OPAQUE,
+        state_bits: content.STATE_FACING, model_id: 0u32, loot_table_id: 0u32, map_color: 0u32,
+    })
+    b.add_item(ns, blk, content.ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        max_stack: 64u16, durability: 0u32, rarity: content.RARITY_COMMON,
+        category: content.ITEM_BLOCK_ITEM, attack_dmg: 0.0f32, attack_speed: 0.0f32,
+        mining_speed: 0.0f32, harvest_tier: 0u8, enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE, armor_pts: 0.0f32, toughness: 0.0f32,
+        knockback_res: 0.0f32, energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+        flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    })
+    b.add_criterion_trigger(ns, "opened")
+    if include_kb {
+        b.add_keybind(ns, "charge", "key.category.${ns}.main", content.KeybindDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32,
+            default_key: kb_key, mod_mask: 0u16, context: content.KEYCTX_INGAME, key_type: content.KEYTYPE_KEYBOARD,
+        })
+    }
+    match content.ContentPackBuilder.finish_checked(move b) {
+        .Ok { value } => move value,
+        .Err { .. } => Vec.new<u8>(),
+    }
+}
+
+test "cli_data_only_content_mcnt_fuse_pack_sandbox_check_and_inspect" {
+    assert fuse_stage_skip_mod_rel("content.mcnt")
+    assert fuse_stage_skip_mod_rel("CONTENT.MCNT")
+    assert !fuse_stage_skip_mod_rel("lib.blood")
+    assert manifest.MAX_CONTENT_MCNT_BYTES == content.DATA_MCNT_MAX_BYTES
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-mcnt-1034-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        // 0. export-content --help and unknown flag JSON error.
+        assert cmd_export_content(["export-content", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--check")
+        assert cmd_export_content(["export-content", "--json", "--bogus"]) == 2u8
+        let ec_err: str = install_capture_take(out_cap)
+        assert ec_err.contains("\"ok\":false") && ec_err.contains("--bogus")
+
+        // 1. Mod with declared `namespaces: ["alchemy"]`, matching declarative keybind,
+        //    and poisoned register_content (never executed under --no-export-content!).
+        let mod_dir: str = pjoin(base, "alchemy-mod")
+        assert fs_mkdir_all(mod_dir)
+        let man_ok: str = "Mod {\n    id: \"alchemy-mod\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Input]\n    hooks: []\n    deps: []\n    namespaces: [\"alchemy\"]\n    keybinds: [\n        Keybind { id: \"alchemy:charge\", category: \"key.category.alchemy.main\", default_key: 86 },\n        Keybind { id: \"alchemy:mode\", category: \"key.category.alchemy.main\", default_key: 71 },\n    ]\n}\n"
+        assert fs_write_text(pjoin(mod_dir, "marrow.blood"), man_ok)
+        assert fs_write_text(pjoin(mod_dir, "package.blood"), "Package {\n    name: \"alchemy\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [Dep { name: \"content\", caps: [] }]\n}\n")
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace alchemy\npub fn register_content(mut pack: content.ContentPackBuilder) { assert false }\n")
+
+        // 1a. Missing content.mcnt under --no-export-content warns even when keybinds make mcnt > 0!
+        let no_exp: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp.no_export_content = true
+        let miss_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, no_exp)
+        assert miss_run.summary.err.is_empty()
+        assert inspect_clot_metrics(miss_run.summary.image.view_of()).mcnt == 2u64
+        let miss_joined: str = fuse_join_csv(miss_run.warnings)
+        assert miss_joined.contains("register_content") && miss_joined.contains("no content.mcnt") && miss_joined.contains("marrow export-content")
+
+        // 1b. Write valid canonical content.mcnt -> sandbox, check, pack (--no-export-content), fuse, and inspect all pass!
+        let mcnt_ok: Vec<u8> = cet_make_mcnt("alchemy", "dm_furnace", true, 86u16)
+        assert mcnt_ok.len() > 320u64
+        let mcnt_path: str = pjoin(mod_dir, "content.mcnt")
+        assert fs_write_bytes(mcnt_path, mcnt_ok.view_of())
+
+        assert check_mod_dir_sandbox(mod_dir, sandbox_options_default()).is_empty()
+        assert cmd_check(["check", mod_dir.clone(), "--sandbox"]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+
+        // Pack with --no-export-content (never executes poisoned register_content) and verify STORED method.
+        let pack_out: str = pjoin(base, "packed")
+        assert cmd_pack(["pack", mod_dir.clone(), "-o", pack_out.clone(), "--no-export-content", "--json"]) == 0u8
+        let pj: str = install_capture_take(out_cap)
+        assert pj.contains("\"ok\":true") && pj.contains("alchemy-mod-0.1.0.marrow")
+        let arch_path: str = pjoin(pack_out, "alchemy-mod-0.1.0.marrow")
+        assert check_archive_file_sandbox(arch_path, sandbox_options_default()).is_empty()
+        let arch_bytes: Vec<u8> = fs_read_bytes(arch_path) ?? Vec.new<u8>()
+        let .Ok { value: zarch } = (try zip.open_zip(arch_bytes.view_of(), manifest.MAX_ARCHIVE_ENTRIES, manifest.MAX_ARCHIVE_BYTES)) else {
+            assert false
+            return
+        }
+        let saw_stored_mcnt: bool = false
+        let zi: u64 = 0u64
+        while zi < zarch.entries.len() {
+            let ze: zip.ZipEntry = zarch.entries[zi]
+            if std.bytes.eq(zip.entry_name(arch_bytes.view_of(), ze), "content.mcnt") {
+                saw_stored_mcnt = ze.method == 0u16
+            }
+            zi += 1u64
+        }
+        assert saw_stored_mcnt
+
+        // Fuse (assembled --no-export-content): 1 block + 1 item + 1 trigger + 2 keybinds (charge deduplicated, mode added) = 5.
+        let no_exp2: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp2.no_export_content = true
+        let .Ok { value: asm_run } = assemble_compiled_clot_with_opts(mod_dir, "26.4.1", "", false, false, [0x4Du8, 0x5Au8], no_exp2) else {
+            assert false
+            return
+        }
+        assert asm_run.auto_exported_mcnt_mods.is_empty()
+        assert asm_run.data_mcnt_mods.len() == 1u64 && asm_run.data_mcnt_mods[0u64] == "alchemy-mod"
+        assert inspect_clot_metrics(asm_run.summary.image.view_of()).mcnt == 5u64
+        let s10: [u8] = pack.section_slice(asm_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS)
+        assert content.count_of(s10, content.TBL_BLOCK) == 1u32
+        assert content.count_of(s10, content.TBL_ITEM) == 1u32
+        assert content.count_of(s10, content.TBL_KEYBIND) == 2u32
+
+        // Default assembled fuse (no_export_content = false) does NOT ingest/double-count content.mcnt.
+        let .Ok { value: def_run } = assemble_compiled_clot_with_opts(mod_dir, "26.4.1", "", false, false, [0x4Du8, 0x5Au8], fuse_extra_opts_empty()) else {
+            assert false
+            return
+        }
+        assert def_run.data_mcnt_mods.is_empty()
+        assert inspect_clot_metrics(def_run.summary.image.view_of()).mcnt == 2u64
+
+        // Inspect .mcnt, .marrow, and .clot --content (JSON + text).
+        assert cmd_inspect(["inspect", mcnt_path.clone(), "--json"]) == 0u8
+        let im_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(im_json)
+        assert im_json.contains("\"kind\":\"mcnt\"") && im_json.contains("\"valid_data_only\":true") && im_json.contains("alchemy:dm_furnace") && im_json.contains("alchemy:opened")
+
+        assert cmd_inspect(["inspect", arch_path.clone(), "--json"]) == 0u8
+        let ia_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(ia_json)
+        assert ia_json.contains("\"kind\":\"marrow\"") && ia_json.contains("alchemy:dm_furnace")
+
+        let clot_path: str = pjoin(base, "out.clot")
+        assert fs_write_bytes(clot_path, asm_run.summary.image.view_of())
+        assert cmd_inspect(["inspect", clot_path.clone(), "--content", "--json"]) == 0u8
+        let ic_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(ic_json)
+        assert ic_json.contains("\"content\":{") && ic_json.contains("alchemy:dm_furnace") && ic_json.contains("alchemy:mode")
+
+        // 2. Conflicting keybind between content.mcnt (key 88) and marrow.blood (key 86) fails closed.
+        let mcnt_kb_bad: Vec<u8> = cet_make_mcnt("alchemy", "dm_furnace", true, 88u16)
+        assert fs_write_bytes(mcnt_path, mcnt_kb_bad.view_of())
+        let no_exp3: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp3.no_export_content = true
+        let kb_err: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, no_exp3)
+        assert kb_err.summary.err.contains("conflicts") && kb_err.summary.err.contains("alchemy:charge")
+
+        // 3. Undeclared namespace & reserved namespace & trailing bytes fail in fuse, pack, check, and sandbox.
+        let mcnt_unowned: Vec<u8> = cet_make_mcnt("other", "dm_furnace", false, 0u16)
+        assert fs_write_bytes(mcnt_path, mcnt_unowned.view_of())
+        assert !check_mod_dir_sandbox(mod_dir, sandbox_options_default()).is_empty()
+        assert pack_mod_layers(mod_dir, pjoin(base, "bad-pack")) is .Err { .. }
+        assert cmd_check(["check", mod_dir.clone()]) == 1u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        let no_exp4: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp4.no_export_content = true
+        assert fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, no_exp4).summary.err.contains("undeclared namespace")
+
+        let mcnt_res: Vec<u8> = cet_make_mcnt("minecraft", "dm_furnace", false, 0u16)
+        assert fs_write_bytes(mcnt_path, mcnt_res.view_of())
+        let no_exp5: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp5.no_export_content = true
+        assert fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, no_exp5).summary.err.contains("reserved namespace")
+
+        let mcnt_trail: Vec<u8> = mcnt_ok.clone()
+        mcnt_trail.push(0x99u8)
+        assert fs_write_bytes(mcnt_path, mcnt_trail.view_of())
+        assert cmd_inspect(["inspect", mcnt_path.clone(), "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("trailing byte")
+
+        // 4. Directory named content.mcnt and wrong-case CONTENT.MCNT are rejected.
+        fs_remove_quiet(mcnt_path)
+        assert fs_mkdir_all(mcnt_path)
+        let no_exp6: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp6.no_export_content = true
+        assert fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, no_exp6).summary.err.contains("regular file")
+        fs_remove_tree_quiet(mcnt_path)
+
+        let upper_path: str = pjoin(mod_dir, "CONTENT.MCNT")
+        assert fs_write_bytes(upper_path, mcnt_ok.view_of())
+        let no_exp7: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp7.no_export_content = true
+        assert fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, no_exp7).summary.err.contains("lowercase")
+        assert pack_mod_layers(mod_dir, pjoin(base, "bad-upper")) is .Err { .. }
+        fs_remove_quiet(upper_path)
+
+        // 5. side: .Server rejects content.mcnt containing TBL_KEYBIND.
+        let srv_dir: str = pjoin(base, "srv")
+        assert fs_mkdir_all(srv_dir)
+        assert fs_write_text(pjoin(srv_dir, "marrow.blood"), "Mod { id: \"srv\" version: \"0.1.0\" side: .Server mc: [\"26.4.1\"] caps: [] hooks: [] deps: [] }\n")
+        assert fs_write_bytes(pjoin(srv_dir, "content.mcnt"), cet_make_mcnt("srv", "box", true, 86u16).view_of())
+        let no_exp8: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp8.no_export_content = true
+        assert fuse_mods_from_dir_with_opts(srv_dir, "", "26.4.1", false, false, no_exp8).summary.err.contains(".Server")
+
+        // 6. Cross-mod duplicate ID across two content.mcnt files fails closed.
+        let multi: str = pjoin(base, "multi")
+        let ma: str = pjoin(multi, "a")
+        let mb: str = pjoin(multi, "b")
+        assert fs_mkdir_all(ma) && fs_mkdir_all(mb)
+        assert fs_write_text(pjoin(ma, "marrow.blood"), "Mod { id: \"moda\" version: \"0.1.0\" mc: [\"26.4.1\"] namespaces: [\"shared\"] }\n")
+        assert fs_write_text(pjoin(mb, "marrow.blood"), "Mod { id: \"modb\" version: \"0.1.0\" mc: [\"26.4.1\"] namespaces: [\"shared\"] }\n")
+        let shared_mcnt: Vec<u8> = cet_make_mcnt("shared", "dup", false, 0u16)
+        assert fs_write_bytes(pjoin(ma, "content.mcnt"), shared_mcnt.view_of())
+        assert fs_write_bytes(pjoin(mb, "content.mcnt"), shared_mcnt.view_of())
+        let no_exp9: FuseExtraOptions = fuse_extra_opts_empty()
+        no_exp9.no_export_content = true
+        let dup_run: FuseRunResult = fuse_mods_from_dir_with_opts(multi, "", "26.4.1", false, false, no_exp9)
+        assert dup_run.summary.err.contains("conflicting") && dup_run.summary.err.contains("shared:dup")
+    }
+}

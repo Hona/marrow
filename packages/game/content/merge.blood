@@ -399,6 +399,13 @@ priv fn merge_blob(
                 fog_rgba: fe.fog_rgba, fog_start: fe.fog_start, fog_end: fe.fog_end,
                 fire_ignite: fe.fire_ignite, fire_burn: fe.fire_burn,
             })
+            while counted_texts < b.pool_strs.len() {
+                text_bytes += b.pool_strs[counted_texts].len()
+                counted_texts += 1u64
+            }
+            if text_bytes > view.str_pool_len.to_u64() {
+                return .Err(.InvalidInput { slot_idx: slot_idx, error: .PoolOutOfBounds })
+            }
         }
         fxi += 1u32
     }
@@ -462,6 +469,13 @@ priv fn merge_blob(
     merge_mext_world_tables(raw, view, mut b)
     merge_mext_villager_tables(raw, view, mut b)
     merge_mext_potion_entity_tables(raw, view, mut b)
+    while counted_texts < b.pool_strs.len() {
+        text_bytes += b.pool_strs[counted_texts].len()
+        counted_texts += 1u64
+    }
+    if text_bytes > view.str_pool_len.to_u64() {
+        return .Err(.InvalidInput { slot_idx: slot_idx, error: .PoolOutOfBounds })
+    }
     copy_multi_box_shapes(raw, kept_blocks, mut b)
     .Ok(())
 }

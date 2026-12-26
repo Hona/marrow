@@ -1,0 +1,2585 @@
+namespace content
+
+// Strict fail-closed validator, canonical re-encoder, conflict checker, and
+// static summary extractor for untrusted pre-exported data-only `content.mcnt`
+// blobs (used by `marrow fuse --no-export-content`, `marrow export-content`,
+// `marrow pack`, `marrow check`, and `marrow inspect`).
+//
+// Zero mod code is executed. Wire format (`MCNT` v1) is unchanged.
+
+/// Maximum accepted byte length (`16 MiB`) of a single data-only `content.mcnt` file.
+pub const DATA_MCNT_MAX_BYTES: u64 = 16_777_216u64
+
+/// Bitmask of all defined `MCNT` v1 header flag bits (`0..=16`).
+pub const CONTENT_FLAGS_KNOWN_MASK: u32 = 0x0001_FFFFu32
+
+/// Maximum UTF-8 string pool byte length (`8 MiB`) in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_STR_POOL_BYTES: u64 = 8_388_608u64
+
+/// Maximum total expanded byte length (`16 MiB`) across all referenced string spans
+/// in a data-only `content.mcnt` (blocks overlapping-slice and shared-string OOM).
+pub const DATA_MCNT_MAX_EXPANDED_STR_BYTES: u64 = 16_777_216u64
+
+/// Maximum record count per general core `MCNT` table in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_TABLE_RECORDS: u64 = 16_384u64
+
+/// Maximum total record count across all core and extension tables in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_TOTAL_RECORDS: u64 = 65_536u64
+
+/// Maximum `TBL_KEYBIND` entries in one data-only `content.mcnt` (matches `manifest.KEYBIND_MAX_PER_MOD`).
+pub const DATA_MCNT_MAX_KEYBINDS: u64 = 256u64
+
+/// Maximum `BlockState` cartesian product allowed for a single block in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_STATES_PER_BLOCK: u64 = 4_096u64
+
+/// Maximum summed `BlockState` cartesian product across all blocks in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_STATES_TOTAL: u64 = 262_144u64
+
+/// Maximum `MSH2` index entries allowed in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_MSH2_ENTRIES: u64 = 16_384u64
+
+/// Maximum `MSH2` `QuarterBox` boxes allowed in a single `(block, state, channel)` entry.
+pub const DATA_MCNT_MAX_MSH2_BOXES_PER_ENTRY: u64 = 64u64
+
+/// Maximum total `MSH2` `QuarterBox` boxes allowed in a data-only `content.mcnt`.
+pub const DATA_MCNT_MAX_MSH2_BOXES_TOTAL: u64 = 65_536u64
+
+priv const VD_MAX_NS_BYTES: u64 = 64u64
+priv const VD_MAX_PATH_BYTES: u64 = 191u64
+priv const VD_MAX_ID_BYTES: u64 = 256u64
+priv const VD_MAX_KB_PATH_BYTES: u64 = 128u64
+priv const VD_MAX_KB_CAT_BYTES: u64 = 128u64
+priv const VD_MAX_TEXT_BYTES: u64 = 256u64
+priv const VD_MAX_DESC_BYTES: u64 = 512u64
+priv const VD_MAX_CSV_BYTES: u64 = 4_096u64
+priv const VD_MAX_CSV_ITEMS: u64 = 256u64
+priv const VD_MAX_TRADE_ITEMS: u64 = 16u64
+priv const VD_MAX_CREATIVE_TABS: u64 = 256u64
+priv const VD_MAX_DIMENSIONS: u64 = 256u64
+priv const VD_MAX_MID_TABLE: u64 = 4_096u64
+priv const VD_MAX_MITD_TABS: u64 = 8_192u64
+priv const VD_MAX_MITD_WORK: u64 = 67_108_864u64
+priv const VD_MAX_STATE_PROP_VALUES: u16 = 256u16
+priv const VD_MAX_ENTITY_DIM: f32 = 64.0f32
+priv const VD_MAX_ENTITY_STAT: f32 = 1_000_000.0f32
+priv const VD_MAX_TRACKING_RANGE: u16 = 512u16
+priv const VD_MAX_SEAT_COORD: f32 = 64.0f32
+priv const VD_MAX_SOUND_SCALAR: f32 = 10_000.0f32
+priv const VD_MAX_PARTICLE_SCALAR: f32 = 1_024.0f32
+priv const VD_MAX_ATTR_AMOUNT: f64 = 1_000_000.0f64
+priv const VD_MAX_SKULL_TEX_DIM: u16 = 4_096u16
+priv const VD_MAX_ITEM_STACK: u16 = 99u16
+
+priv const VD_TOOL_KIND_MASK: u16 = 0x003Fu16
+priv const VD_STATE_BITS_MASK: u16 = 0x03FFu16
+priv const VD_BLK_FLAGS_MASK: u32 = 0x00FF_FFFFu32
+priv const VD_ITEM_FLAGS_MASK: u32 = 0x0000_07FFu32
+priv const VD_ENT_FLAGS_MASK: u32 = 0x0003_FFFFu32
+priv const VD_EFF_FLAGS_MASK: u32 = 0x0000_0003u32
+priv const VD_DMG_FLAGS_MASK: u32 = 0x0000_000Fu32
+priv const VD_SND_FLAGS_MASK: u32 = 0x0000_0007u32
+priv const VD_PART_FLAGS_MASK: u32 = 0x0000_0FFFu32
+priv const VD_DIM_FLAGS_MASK: u32 = 0x0000_003Fu32
+priv const VD_KEYMOD_MASK: u16 = 0x000Fu16
+priv const VD_ADV_FLAGS_MASK: u32 = 0x0000_0007u32
+
+/// Summary of one core `MCNT` table (`0..15`) produced by `summarize_mcnt`.
+pub struct McntTableSummary {
+    /// Zero-based `MCNT` table directory index (`0..15`).
+    pub index: u64
+    /// Canonical lowercase table name (for example `"block"` or `"keybind"`).
+    pub name: str
+    /// Number of records in this table.
+    pub count: u32
+    /// Declared `"ns:path"` identifiers in sorted wire order.
+    pub ids: Vec<str>
+}
+
+/// Summary of one present trailing `MCNT` extension chunk or `MEXT` sub-table.
+pub struct McntExtSummary {
+    /// FourCC tag string (for example `"MSHP"`, `"MCRT"`, or `"MPOT"`).
+    pub fourcc: str
+    /// Canonical lowercase extension name.
+    pub name: str
+    /// Number of primary records in this extension chunk.
+    pub count: u32
+    /// Declared `"ns:path"` identifiers for ID-defining extensions (empty for attachment-only chunks).
+    pub ids: Vec<str>
+}
+
+/// Static audit summary of a verified `MCNT` v1 blob produced without executing mod code.
+pub struct McntSummary {
+    /// Declared `total_bytes` of the `MCNT` blob.
+    pub total_bytes: u64
+    /// Sum of records across all 16 core tables and all 7 ID-defining extensions.
+    pub defined_records: u64
+    /// Sum of records across all 16 core tables and all present extension chunks.
+    pub total_records: u64
+    /// Sorted unique namespaces appearing on defined content IDs.
+    pub namespaces: Vec<str>
+    /// All 16 core table summaries in index order (`0..15`).
+    pub tables: Vec<McntTableSummary>
+    /// Present trailing extension chunks and `MEXT` sub-tables (non-zero count).
+    pub extensions: Vec<McntExtSummary>
+}
+
+/// Returns the canonical lowercase name for a core `MCNT` table index (`0..15`).
+@budget(max_heap_allocs: 0)
+pub fn mcnt_table_name(table_idx: u64) -> str {
+    if table_idx == TBL_BLOCK { "block" }
+    else if table_idx == TBL_ITEM { "item" }
+    else if table_idx == TBL_FLUID { "fluid" }
+    else if table_idx == TBL_CHEMICAL { "chemical" }
+    else if table_idx == TBL_ENTITY { "entity" }
+    else if table_idx == TBL_ENCHANTMENT { "enchantment" }
+    else if table_idx == TBL_EFFECT { "effect" }
+    else if table_idx == TBL_DAMAGE_TYPE { "damage_type" }
+    else if table_idx == TBL_SOUND { "sound" }
+    else if table_idx == TBL_PARTICLE { "particle" }
+    else if table_idx == TBL_BIOME { "biome" }
+    else if table_idx == TBL_DIMENSION { "dimension" }
+    else if table_idx == TBL_CREATIVE_TAB { "creative_tab" }
+    else if table_idx == TBL_KEYBIND { "keybind" }
+    else if table_idx == TBL_ADVANCEMENT { "advancement" }
+    else if table_idx == TBL_STATE_PROP { "state_prop" }
+    else { "unknown" }
+}
+
+/// Returns `true` when `ns` is reserved and cannot be used to define content in `content.mcnt`.
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_content_namespace(ns: [u8]) -> bool {
+    std.bytes.eq(ns, "minecraft") || std.bytes.eq(ns, "marrow") || std.bytes.eq(ns, "c")
+}
+
+/// Returns `true` when `path` is one of the 10 existing vanilla Minecraft item creative tabs
+/// that a mod may target as an empty `TBL_CREATIVE_TAB` stub to append its own items.
+@budget(max_heap_allocs: 0)
+pub fn is_allowed_vanilla_creative_tab_path(path: [u8]) -> bool {
+    std.bytes.eq(path, "building_blocks")
+        || std.bytes.eq(path, "colored_blocks")
+        || std.bytes.eq(path, "natural_blocks")
+        || std.bytes.eq(path, "functional_blocks")
+        || std.bytes.eq(path, "redstone_blocks")
+        || std.bytes.eq(path, "tools_and_utilities")
+        || std.bytes.eq(path, "combat")
+        || std.bytes.eq(path, "food_and_drinks")
+        || std.bytes.eq(path, "ingredients")
+        || std.bytes.eq(path, "spawn_eggs")
+}
+
+/// Returns `true` when `tag` is one of the 18 recognized `MEXT` v1 sub-table FourCC magics.
+@budget(max_heap_allocs: 0)
+pub fn is_known_mext_tag(tag: u32) -> bool {
+    tag == GAME_EVENT_MAGIC
+        || tag == SPAWN_EGG_MAGIC
+        || tag == PROJ_EXTRA_MAGIC
+        || tag == ITEM_EXT2_MAGIC
+        || tag == ITEM_ATTR_MOD_MAGIC
+        || tag == SKULL_DEF_MAGIC
+        || tag == SMITHING_TMPL_MAGIC
+        || tag == BLOCK_TINT_MAGIC
+        || tag == BLOCK_ANIM_PARTICLE_MAGIC
+        || tag == BLOCK_TINT_PROC_MAGIC
+        || tag == POTION_DEF_MAGIC
+        || tag == ENTITY_EXT_MAGIC
+        || tag == SPAWN_PLACEMENT_MAGIC
+        || tag == ZOMBIE_DEF_MAGIC
+        || tag == BLOCK_EXT2_MAGIC
+        || tag == POI_TYPE_MAGIC
+        || tag == VILLAGER_PROF_MAGIC
+        || tag == VANILLA_BLOCK_LIGHT_MAGIC
+}
+
+/// Returns `true` when `ns` is a strict lowercase resource namespace (`1..=64` bytes,
+/// `[a-z0-9_.-]`, no leading or trailing `.`, and no `..`).
+@budget(max_heap_allocs: 0)
+pub fn is_strict_resource_namespace(ns: [u8]) -> bool {
+    let n: u64 = ns.len()
+    if n == 0u64 || n > VD_MAX_NS_BYTES {
+        return false
+    }
+    if ns[0u64] == '.' || ns[n - 1u64] == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = ns[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        if c == '.' && i > 0u64 && ns[i - 1u64] == '.' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `path` is a strict lowercase resource path (`1..=191` bytes,
+/// `[a-z0-9_./-]`, no empty segments, no leading/trailing `/`, no `.` or `..` segment,
+/// and no `..` substring).
+@budget(max_heap_allocs: 0)
+pub fn is_strict_resource_path(path: [u8]) -> bool {
+    vd_is_strict_path_len(path, VD_MAX_PATH_BYTES)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_strict_path_len(path: [u8], max_len: u64) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 || n > max_len {
+        return false
+    }
+    if path[0u64] == '/' || path[n - 1u64] == '/' {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = path[i]
+        if c == '/' {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 || (slen == 1u64 && path[seg_start] == '.') {
+                return false
+            }
+            seg_start = i + 1u64
+        } else {
+            let ok: bool = (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '_'
+                || c == '-'
+                || c == '.'
+            if !ok {
+                return false
+            }
+            if c == '.' && i > 0u64 && path[i - 1u64] == '.' {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    let tail_len: u64 = n - seg_start
+    !(tail_len == 0u64 || (tail_len == 1u64 && path[seg_start] == '.'))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_find_colon(raw: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == ':' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `id` is a strict lowercase `<ns>:<path>` resource identifier (`<= 256` bytes)
+/// with no traversal segments, empty segments, backslashes, or control characters.
+@budget(max_heap_allocs: 0)
+pub fn is_strict_resource_id(id: [u8]) -> bool {
+    let n: u64 = id.len()
+    if n < 3u64 || n > VD_MAX_ID_BYTES {
+        return false
+    }
+    let .Some(colon) = vd_find_colon(id) else {
+        return false
+    }
+    is_strict_resource_namespace(id[0u64..colon])
+        && is_strict_resource_path(id[(colon + 1u64)..n])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_strict_id_or_tag(raw: [u8]) -> bool {
+    if raw.len() > 0u64 && raw[0u64] == '#' {
+        return is_strict_resource_id(raw[1u64..raw.len()])
+    }
+    is_strict_resource_id(raw)
+}
+
+/// Returns `true` when `s` is valid UTF-8 of at most `max_bytes` with no C0 (`0x00..0x1F`),
+/// DEL (`0x7F`), or C1 (`U+0080..U+009F`) control characters.
+@budget(max_heap_allocs: 0)
+pub fn is_safe_mcnt_text(s: [u8], max_bytes: u64) -> bool {
+    let n: u64 = s.len()
+    if n > max_bytes || !std.bytes.is_valid_utf8(s) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        if b == 0xC2u8 && i + 1u64 < n {
+            let b1: u8 = s[i + 1u64]
+            if b1 >= 0x80u8 && b1 <= 0x9Fu8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_kb_part_ok(raw: [u8], max_len: u64, allow_slash: bool) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > max_len {
+        return false
+    }
+    let prev_sep: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '.' || (allow_slash && c == '/') {
+            if prev_sep {
+                return false
+            }
+            prev_sep = true
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            prev_sep = false
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    !prev_sep
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_starts_with(raw: [u8], pfx: [u8]) -> bool {
+    raw.len() >= pfx.len() && std.bytes.eq(raw[0u64..pfx.len()], pfx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_valid_kb_category(cat: [u8]) -> bool {
+    let n: u64 = cat.len()
+    if n == 0u64 || n > VD_MAX_KB_CAT_BYTES {
+        return false
+    }
+    if vd_starts_with(cat, "key.category.") {
+        let rest: [u8] = cat[13u64..n]
+        let i: u64 = 0u64
+        while i < rest.len() {
+            if rest[i] == '.' {
+                return vd_kb_part_ok(rest[0u64..i], VD_MAX_NS_BYTES, false)
+                    && vd_kb_part_ok(rest[(i + 1u64)..rest.len()], VD_MAX_KB_CAT_BYTES, true)
+            }
+            i += 1u64
+        }
+        return vd_kb_part_ok(rest, VD_MAX_KB_CAT_BYTES, true)
+    }
+    if vd_starts_with(cat, "key.categories.") {
+        return vd_kb_part_ok(cat[15u64..n], VD_MAX_KB_CAT_BYTES, true)
+    }
+    if vd_find_colon(cat) is .Some(colon) {
+        return vd_kb_part_ok(cat[0u64..colon], VD_MAX_NS_BYTES, false)
+            && vd_kb_part_ok(cat[(colon + 1u64)..n], VD_MAX_KB_CAT_BYTES, true)
+    }
+    vd_kb_part_ok(cat, VD_MAX_KB_CAT_BYTES, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_prop_ident(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_valid_id_csv(raw: [u8], max_items: u64, allow_empty: bool) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return allow_empty
+    }
+    if n > VD_MAX_CSV_BYTES {
+        return false
+    }
+    let items: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == ',' {
+            let tok: [u8] = raw[start..i]
+            if !is_strict_resource_id(tok) {
+                return false
+            }
+            items += 1u64
+            if items > max_items {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    items > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_valid_trade_sets_csv(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return true
+    }
+    if n > VD_MAX_CSV_BYTES {
+        return false
+    }
+    let items: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == ',' {
+            let tok: [u8] = raw[start..i]
+            if tok.len() < 5u64 || tok[0u64] < '1' || tok[0u64] > '5' || tok[1u64] != '=' {
+                return false
+            }
+            if !is_strict_resource_id(tok[2u64..tok.len()]) {
+                return false
+            }
+            items += 1u64
+            if items > VD_MAX_TRADE_ITEMS {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_is_forbidden_spawn_egg_entity(id: [u8]) -> bool {
+    std.bytes.eq(id, "minecraft:command_block_minecart")
+        || std.bytes.eq(id, "minecraft:player")
+        || std.bytes.eq(id, "minecraft:marker")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_dir_slot_flag(slot: u64) -> u32 {
+    if slot == TBL_BLOCK { CONTENT_FLAG_BLOCK_SHAPES }
+    else if slot == TBL_ITEM { CONTENT_FLAG_BLOCK_SHAPES_V2 }
+    else if slot == TBL_FLUID { CONTENT_FLAG_BLOCK_BASES }
+    else if slot == TBL_CHEMICAL { CONTENT_FLAG_ITEM_META }
+    else if slot == TBL_ENTITY { CONTENT_FLAG_ENTITY_SEATS }
+    else if slot == TBL_ENCHANTMENT { CONTENT_FLAG_ITEM_EXTRAS }
+    else if slot == TBL_EFFECT { CONTENT_FLAG_ITEM_TOOLTIPS }
+    else if slot == TBL_DAMAGE_TYPE { CONTENT_FLAG_BLOCK_EXTRAS }
+    else if slot == TBL_SOUND { CONTENT_FLAG_FLUID_EXTRAS }
+    else if slot == TBL_PARTICLE { CONTENT_FLAG_CRITERION_TRIGGERS }
+    else if slot == TBL_BIOME { CONTENT_FLAG_ENTITY_BASES }
+    else if slot == TBL_DIMENSION { CONTENT_FLAG_GAME_RULES }
+    else if slot == TBL_CREATIVE_TAB { CONTENT_FLAG_ITEM_DISPLAY }
+    else if slot == TBL_KEYBIND { CONTENT_FLAG_EXT_DIR }
+    else if slot == TBL_ADVANCEMENT { CONTENT_FLAG_CUSTOM_STATS }
+    else if slot == TBL_STATE_PROP { CONTENT_FLAG_BLOCK_STATE_PROPS }
+    else { 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_table_max_records(slot: u64) -> u64 {
+    if slot == TBL_KEYBIND { DATA_MCNT_MAX_KEYBINDS }
+    else if slot == TBL_CREATIVE_TAB { VD_MAX_CREATIVE_TABS }
+    else if slot == TBL_DIMENSION { VD_MAX_DIMENSIONS }
+    else if slot == TBL_FLUID || slot == TBL_ENTITY || slot == TBL_BIOME { VD_MAX_MID_TABLE }
+    else { DATA_MCNT_MAX_TABLE_RECORDS }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_align_up_8(v: u64) -> u64 {
+    (v + 7u64) & (~7u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_table_has_hash(raw: [u8], view: ContentPackView, table: u64, target: u64) -> bool {
+    if target == 0u64 {
+        return false
+    }
+    let cnt: u64 = view.tab_count[table].to_u64()
+    if cnt == 0u64 {
+        return false
+    }
+    let base: u64 = view.tab_off[table].to_u64()
+    let stride: u64 = view.tab_stride[table].to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = cnt
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = wire.get_u64_le(raw, base + mid * stride)
+        if cur == target {
+            return true
+        }
+        if cur < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_ns_is_owned(ns: [u8], owned: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < owned.len() {
+        let ob: [u8] = owned[i]
+        if std.bytes.eq(ns, ob) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vd_fmt_owned(owned: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < owned.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(owned[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn vd_fmt_fourcc(tag: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bs: [u8; 4] = [
+        (tag & 0xFFu32).to_u8(),
+        ((tag >> 8u32) & 0xFFu32).to_u8(),
+        ((tag >> 16u32) & 0xFFu32).to_u8(),
+        ((tag >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    let printable: bool = true
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if bs[i] < 0x20u8 || bs[i] > 0x7Eu8 {
+            printable = false
+        }
+        i += 1u64
+    }
+    if printable {
+        b.push_bytes(bs)
+        b.push_str(" (0x")
+        b.push_str(std.text.fmt_hex_u64(tag.to_u64(), 8u64))
+        b.push_byte(')')
+    } else {
+        b.push_str("0x")
+        b.push_str(std.text.fmt_hex_u64(tag.to_u64(), 8u64))
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn vd_fmt_content_err(err: ContentError) -> str {
+    match err {
+        .BadMagic => "invalid MCNT magic (expected MCNT / 0x4D434E54)",
+        .BadVersion => "unsupported MCNT or extension format version",
+        .Truncated => "truncated MCNT payload",
+        .BadTableCount => "invalid MCNT table_count (expected 16)",
+        .BadStride => "invalid MCNT table or extension record stride",
+        .TableOutOfBounds => "MCNT table or extension chunk is out of bounds, overlapping, unaligned, or unsorted",
+        .PoolOutOfBounds => "MCNT string pool or string span is out of bounds",
+        .DigestMismatch => "MCNT BLAKE3-256 digest mismatch",
+        .MalformedPacket => "malformed MCNT record, extension payload, or invalid UTF-8 string",
+        .PropPoolOverflow => "MCNT MBSP state-property link pool exceeds 65535 entries",
+        .InvalidBlockBase => "invalid MCNT MBLB block-base definition",
+    }
+}
+
+priv fn vd_add_expanded(mut acc: u64, len: u32, label: str) -> Result<(), str> {
+    let l: u64 = len.to_u64()
+    if l > DATA_MCNT_MAX_EXPANDED_STR_BYTES - acc {
+        return .Err("${label}: total expanded string bytes exceed ${DATA_MCNT_MAX_EXPANDED_STR_BYTES} byte limit")
+    }
+    acc += l
+    .Ok(())
+}
+
+priv fn vd_check_opt_span(
+    raw: [u8],
+    view: ContentPackView,
+    off: u32,
+    len: u32,
+    max_len: u64,
+    mut expanded: u64,
+    label: str,
+) -> Result<[u8], str> from { raw } {
+    if len == 0u32 {
+        if off != 0u32 {
+            return .Err("${label}: empty string span must have offset 0 (got ${off})")
+        }
+        return .Ok(raw[0u64..0u64])
+    }
+    if len.to_u64() > max_len {
+        return .Err("${label}: string length ${len} exceeds limit of ${max_len} bytes")
+    }
+    let po: u64 = view.str_pool_off.to_u64()
+    let pl: u64 = view.str_pool_len.to_u64()
+    let so: u64 = off.to_u64()
+    let sl: u64 = len.to_u64()
+    if so > pl || sl > pl - so {
+        return .Err("${label}: string span out of string pool bounds")
+    }
+    match vd_add_expanded(mut expanded, len, label) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    .Ok(raw[(po + so)..(po + so + sl)])
+}
+
+priv fn vd_check_opt_ref_id(
+    raw: [u8],
+    view: ContentPackView,
+    off: u32,
+    len: u32,
+    allow_tag: bool,
+    mut expanded: u64,
+    label: str,
+) -> Result<(), str> {
+    let s: [u8] = match vd_check_opt_span(raw, view, off, len, VD_MAX_ID_BYTES + 1u64, mut expanded, label) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if s.len() == 0u64 {
+        return .Ok(())
+    }
+    let ok: bool = if allow_tag { vd_is_strict_id_or_tag(s) } else { is_strict_resource_id(s) }
+    if !ok {
+        return .Err("${label}: invalid resource identifier syntax")
+    }
+    .Ok(())
+}
+
+priv fn vd_check_req_ref_id(
+    raw: [u8],
+    view: ContentPackView,
+    off: u32,
+    len: u32,
+    mut expanded: u64,
+    label: str,
+) -> Result<[u8], str> from { raw } {
+    if len == 0u32 {
+        return .Err("${label}: required resource identifier is empty")
+    }
+    let s: [u8] = match vd_check_opt_span(raw, view, off, len, VD_MAX_ID_BYTES, mut expanded, label) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if !is_strict_resource_id(s) {
+        return .Err("${label}: invalid resource identifier syntax")
+    }
+    .Ok(s)
+}
+
+priv fn vd_check_opt_text(
+    raw: [u8],
+    view: ContentPackView,
+    off: u32,
+    len: u32,
+    max_len: u64,
+    required: bool,
+    mut expanded: u64,
+    label: str,
+) -> Result<(), str> {
+    if required && len == 0u32 {
+        return .Err("${label}: required text field is empty")
+    }
+    let s: [u8] = match vd_check_opt_span(raw, view, off, len, max_len, mut expanded, label) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if s.len() > 0u64 && !is_safe_mcnt_text(s, max_len) {
+        return .Err("${label}: text contains invalid UTF-8 or control characters")
+    }
+    .Ok(())
+}
+
+priv fn vd_check_defined_id(
+    raw: [u8],
+    view: ContentPackView,
+    declared_hash: u64,
+    off: u32,
+    len: u32,
+    owned: [str],
+    check_ownership: bool,
+    allow_vanilla_tab: bool,
+    mut expanded: u64,
+    label: str,
+) -> Result<bool, str> {
+    let s: [u8] = match vd_check_req_ref_id(raw, view, off, len, mut expanded, label) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    let .Some(colon) = vd_find_colon(s) else {
+        return .Err("${label}: invalid resource identifier")
+    }
+    let ns: [u8] = s[0u64..colon]
+    let path: [u8] = s[(colon + 1u64)..s.len()]
+    let want_hash: u64 = std.hash.xxh64(s, 0u64)
+    if declared_hash != want_hash {
+        let id_s: str = std.text.from_utf8_lossy(s)
+        return .Err("${label}: id_hash mismatch for '${id_s}'")
+    }
+    if allow_vanilla_tab && std.bytes.eq(ns, "minecraft") {
+        if !is_allowed_vanilla_creative_tab_path(path) {
+            let id_s: str = std.text.from_utf8_lossy(s)
+            return .Err("${label}: '${id_s}' is not an allowed vanilla creative tab target")
+        }
+        return .Ok(true)
+    }
+    if is_reserved_content_namespace(ns) {
+        let id_s: str = std.text.from_utf8_lossy(s)
+        let ns_s: str = std.text.from_utf8_lossy(ns)
+        return .Err("${label}: '${id_s}' uses reserved namespace '${ns_s}'")
+    }
+    if check_ownership && !vd_ns_is_owned(ns, owned) {
+        let id_s: str = std.text.from_utf8_lossy(s)
+        let ns_s: str = std.text.from_utf8_lossy(ns)
+        return .Err("${label}: '${id_s}' uses undeclared namespace '${ns_s}' (allowed: ${vd_fmt_owned(owned)}; add 'namespaces: [\"${ns_s}\"]' to marrow.blood if owned)")
+    }
+    .Ok(false)
+}
+
+priv fn vd_kb_mapping_name(id: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id.len() + 4u64)
+    b.push_str("key.")
+    let i: u64 = 0u64
+    while i < id.len() {
+        let c: u8 = id[i]
+        if c == ':' || c == '/' {
+            b.push_byte('.')
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@derive(Copy, Eq)
+priv struct VdRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn vd_sort_ranges(mut rs: Vec<VdRange>) {
+    let n: u64 = rs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: VdRange = rs[i]
+        let j: u64 = i
+        while j > 0u64 && rs[j - 1u64].start > key.start {
+            rs[j] = rs[j - 1u64]
+            j -= 1u64
+        }
+        rs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn vd_check_envelope_pre_open(raw: [u8]) -> Result<u32, str> {
+    if raw.len() > DATA_MCNT_MAX_BYTES {
+        return .Err("content.mcnt exceeds maximum size (${raw.len()} > ${DATA_MCNT_MAX_BYTES} bytes)")
+    }
+    if raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+        return .Err("truncated MCNT header (${raw.len()} bytes, need at least ${CONTENT_HEADER_AND_DIR_BYTES})")
+    }
+    let magic: u32 = wire.get_u32_le(raw, 0u64)
+    if magic != CONTENT_MAGIC {
+        return .Err("invalid MCNT magic (expected 0x4D434E54)")
+    }
+    let ver: u32 = wire.get_u32_le(raw, 4u64)
+    if ver != CONTENT_VERSION {
+        return .Err("unsupported MCNT version ${ver} (expected ${CONTENT_VERSION})")
+    }
+    let flags: u32 = wire.get_u32_le(raw, 8u64)
+    if (flags & CONTENT_FLAG_BLAKE3) == 0u32 {
+        return .Err("MCNT header is missing required BLAKE3 digest flag")
+    }
+    if (flags & (~CONTENT_FLAGS_KNOWN_MASK)) != 0u32 {
+        let unk: u32 = flags & (~CONTENT_FLAGS_KNOWN_MASK)
+        return .Err("MCNT header contains unknown flag bits 0x${std.text.fmt_hex_u64(unk.to_u64(), 8u64)}")
+    }
+    let tcnt: u32 = wire.get_u32_le(raw, 12u64)
+    if tcnt.to_u64() != TABLE_COUNT {
+        return .Err("invalid MCNT table_count ${tcnt} (expected ${TABLE_COUNT})")
+    }
+    let total: u64 = wire.get_u64_le(raw, 16u64)
+    if total < CONTENT_HEADER_AND_DIR_BYTES {
+        return .Err("invalid MCNT total_bytes ${total} (must be >= ${CONTENT_HEADER_AND_DIR_BYTES})")
+    }
+    if total > raw.len() {
+        return .Err("truncated MCNT file: header declares ${total} bytes, got ${raw.len()}")
+    }
+    if total < raw.len() {
+        return .Err("MCNT file has ${raw.len() - total} unexpected trailing byte(s) after total_bytes (${total})")
+    }
+    let pool_off: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let pool_len: u64 = wire.get_u32_le(raw, 28u64).to_u64()
+    if pool_len > DATA_MCNT_MAX_STR_POOL_BYTES {
+        return .Err("MCNT string pool exceeds ${DATA_MCNT_MAX_STR_POOL_BYTES} byte limit (${pool_len} bytes)")
+    }
+    if pool_len == 0u64 {
+        if pool_off != 0u64 {
+            return .Err("MCNT empty string pool must have offset 0 (got ${pool_off})")
+        }
+    } else if pool_off < CONTENT_HEADER_AND_DIR_BYTES || (pool_off & MCNT_ALIGN_MASK) != 0u64 || pool_off > total || pool_len > total - pool_off {
+        return .Err("MCNT string pool offset/length is unaligned or out of bounds")
+    }
+
+    let core_sum: u64 = 0u64
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let base: u64 = CONTENT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES
+        let off: u64 = wire.get_u32_le(raw, base).to_u64()
+        let cnt: u64 = wire.get_u32_le(raw, base + 4u64).to_u64()
+        let stride: u32 = wire.get_u32_le(raw, base + 8u64)
+        let ext_off: u64 = wire.get_u32_le(raw, base + 12u64).to_u64()
+        let tname: str = mcnt_table_name(t)
+        let want_stride: u32 = expected_stride(t)
+        if stride != want_stride {
+            return .Err("table '${tname}' has invalid stride ${stride} (expected ${want_stride})")
+        }
+        let max_cnt: u64 = vd_table_max_records(t)
+        if cnt > max_cnt {
+            return .Err("table '${tname}' record count ${cnt} exceeds limit of ${max_cnt}")
+        }
+        if cnt == 0u64 {
+            if off != 0u64 {
+                return .Err("empty table '${tname}' must have offset 0 (got ${off})")
+            }
+        } else {
+            let s64: u64 = stride.to_u64()
+            if off < CONTENT_HEADER_AND_DIR_BYTES || (off & MCNT_ALIGN_MASK) != 0u64 || off > total || cnt > (total - off) / s64 {
+                return .Err("table '${tname}' offset/count is unaligned or out of bounds")
+            }
+        }
+        let bit: u32 = vd_dir_slot_flag(t)
+        if (flags & bit) == 0u32 {
+            if ext_off != 0u64 {
+                return .Err("directory slot ${t} ('${tname}') has non-zero extension offset ${ext_off} while its flag bit is clear")
+            }
+        } else if ext_off < CONTENT_HEADER_AND_DIR_BYTES || (ext_off & MCNT_ALIGN_MASK) != 0u64 || ext_off >= total {
+            return .Err("directory slot ${t} ('${tname}') has invalid or unaligned extension offset ${ext_off}")
+        }
+        core_sum += cnt
+        t += 1u64
+    }
+    if core_sum > DATA_MCNT_MAX_TOTAL_RECORDS {
+        return .Err("MCNT core record count ${core_sum} exceeds limit of ${DATA_MCNT_MAX_TOTAL_RECORDS}")
+    }
+
+    // Pre-check strictly ascending TBL_BLOCK id_hash before ContentPackView.open so
+    // validate_mblb_body pass 2 cannot go quadratic on duplicate forged hashes.
+    let blk_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES).to_u64()
+    let blk_cnt: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 4u64).to_u64()
+    let blk_str: u64 = expected_stride(TBL_BLOCK).to_u64()
+    let bi: u64 = 1u64
+    while bi < blk_cnt {
+        let prev_h: u64 = wire.get_u64_le(raw, blk_off + (bi - 1u64) * blk_str)
+        let cur_h: u64 = wire.get_u64_le(raw, blk_off + bi * blk_str)
+        if cur_h == prev_h {
+            return .Err("table 'block': duplicate id_hash at index ${bi}")
+        }
+        if cur_h < prev_h {
+            return .Err("table 'block': records are not sorted ascending by id_hash at index ${bi}")
+        }
+        bi += 1u64
+    }
+
+    // Reject unknown MEXT FourCCs (even when MEXT_ENTRY_FLAG_REQUIRED is clear),
+    // chained or empty MEXT blocks, and non-zero MEXT entry flags.
+    if (flags & CONTENT_FLAG_EXT_DIR) != 0u32 {
+        let moff: u64 = wire.get_u32_le(raw, MCNT_MEXT_DIR_EXT_OFF).to_u64()
+        if EXT_DIR_HEADER_BYTES > total - moff {
+            return .Err("MEXT directory header is truncated")
+        }
+        if wire.get_u32_le(raw, moff) != EXT_DIR_MAGIC {
+            return .Err("invalid MEXT directory magic")
+        }
+        let mver: u16 = wire.get_u16_le(raw, moff + 4u64)
+        let mcnt: u64 = wire.get_u16_le(raw, moff + 6u64).to_u64()
+        let next_off: u32 = wire.get_u32_le(raw, moff + 8u64)
+        let mrsv: u32 = wire.get_u32_le(raw, moff + 12u64)
+        if mver != EXT_DIR_VERSION {
+            return .Err("unsupported MEXT directory version ${mver}")
+        }
+        if mrsv != 0u32 {
+            return .Err("MEXT directory has non-zero reserved field")
+        }
+        if next_off != 0u32 {
+            return .Err("chained MEXT directory blocks are not allowed in data-only content.mcnt")
+        }
+        if mcnt == 0u64 || mcnt > EXT_DIR_MAX_ENTRIES || mcnt > (total - moff - EXT_DIR_HEADER_BYTES) / EXT_DIR_ENTRY_BYTES {
+            return .Err("MEXT directory entry count ${mcnt} is empty or out of bounds")
+        }
+        let ei: u64 = 0u64
+        while ei < mcnt {
+            let at: u64 = moff + EXT_DIR_HEADER_BYTES + ei * EXT_DIR_ENTRY_BYTES
+            let tag: u32 = wire.get_u32_le(raw, at)
+            let e_len: u64 = wire.get_u32_le(raw, at + 8u64).to_u64()
+            let e_flags: u16 = wire.get_u16_le(raw, at + 14u64)
+            if !is_known_mext_tag(tag) {
+                return .Err("unknown MEXT extension chunk ${vd_fmt_fourcc(tag)} is not allowed in data-only content.mcnt")
+            }
+            if e_flags != 0u16 {
+                return .Err("MEXT extension chunk ${vd_fmt_fourcc(tag)} has unsupported flags ${e_flags}")
+            }
+            if e_len < 16u64 {
+                return .Err("MEXT extension chunk ${vd_fmt_fourcc(tag)} is truncated (${e_len} bytes)")
+            }
+            ei += 1u64
+        }
+    }
+
+    .Ok(flags)
+}
+
+priv fn vd_push_table_ext_range(
+    mut rs: Vec<VdRange>,
+    raw: [u8],
+    flags: u32,
+    flag: u32,
+    slot: u64,
+    span: TableSpan,
+    name: str,
+) -> Result<(), str> {
+    if (flags & flag) == 0u32 {
+        return .Ok(())
+    }
+    if span.count == 0u64 {
+        return .Err("extension chunk ${name} must not be empty when its header flag is set")
+    }
+    let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + slot * MCNT_DIR_ENTRY_BYTES + 12u64).to_u64()
+    rs.push(VdRange { start: ext_off, end: span.off + span.count * span.stride })
+    .Ok(())
+}
+
+priv fn vd_check_exact_coverage(raw: [u8], flags: u32, view: ContentPackView) -> Result<(), str> {
+    let rs: Vec<VdRange> = Vec.with_capacity<VdRange>(64u64)
+    rs.push(VdRange { start: 0u64, end: CONTENT_HEADER_AND_DIR_BYTES })
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let cnt: u64 = view.tab_count[t].to_u64()
+        if cnt > 0u64 {
+            let off: u64 = view.tab_off[t].to_u64()
+            rs.push(VdRange { start: off, end: off + cnt * view.tab_stride[t].to_u64() })
+        }
+        t += 1u64
+    }
+    if view.str_pool_len > 0u32 {
+        let po: u64 = view.str_pool_off.to_u64()
+        rs.push(VdRange { start: po, end: po + view.str_pool_len.to_u64() })
+    }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_BLOCK_SHAPES, TBL_BLOCK, view.shapes, "MSHP") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    if (flags & CONTENT_FLAG_BLOCK_SHAPES_V2) != 0u32 {
+        let off: u64 = wire.get_u32_le(raw, MCNT_MSH2_DIR_EXT_OFF).to_u64()
+        let sl: [u8] = mcnt_msh2_slice(raw)
+        if sl.len() == 0u64 {
+            return .Err("extension chunk MSH2 is invalid or empty")
+        }
+        rs.push(VdRange { start: off, end: off + sl.len() })
+    }
+    if (flags & CONTENT_FLAG_BLOCK_STATE_PROPS) != 0u32 {
+        if !view.prop_links.present || view.prop_links.entry_count == 0u64 {
+            return .Err("extension chunk MBSP must not be empty when its header flag is set")
+        }
+        rs.push(VdRange { start: view.prop_links.off, end: view.prop_links.off + view.prop_links.len })
+    }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_BLOCK_BASES, TBL_FLUID, view.bases, "MBLB") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    if (flags & CONTENT_FLAG_ENTITY_SEATS) != 0u32 {
+        if !view.entity_seats.present || view.entity_seats.entry_count == 0u64 {
+            return .Err("extension chunk MSET must not be empty when its header flag is set")
+        }
+        rs.push(VdRange { start: view.entity_seats.off, end: view.entity_seats.off + view.entity_seats.len })
+    }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_ITEM_META, TBL_CHEMICAL, view.item_metas, "MITM") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_CUSTOM_STATS, TBL_ADVANCEMENT, view.custom_stats, "MCST") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    if (flags & CONTENT_FLAG_ITEM_EXTRAS) != 0u32 {
+        if !view.item_extras.present || view.item_extras.entry_count == 0u64 {
+            return .Err("extension chunk MITX must not be empty when its header flag is set")
+        }
+        rs.push(VdRange { start: view.item_extras.off, end: view.item_extras.off + view.item_extras.len })
+    }
+    if (flags & CONTENT_FLAG_ITEM_DISPLAY) != 0u32 {
+        if !view.item_display.present || (view.item_display.bar_count == 0u64 && view.item_display.tab_count == 0u64) {
+            return .Err("extension chunk MITD must not be empty when its header flag is set")
+        }
+        rs.push(VdRange { start: view.item_display.off, end: view.item_display.off + view.item_display.len })
+    }
+    if (flags & CONTENT_FLAG_ITEM_TOOLTIPS) != 0u32 {
+        if !view.item_tooltips.present || view.item_tooltips.entry_count == 0u64 {
+            return .Err("extension chunk MTTP must not be empty when its header flag is set")
+        }
+        rs.push(VdRange { start: view.item_tooltips.off, end: view.item_tooltips.off + view.item_tooltips.len })
+    }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_GAME_RULES, TBL_DIMENSION, view.game_rules, "MGRL") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_ENTITY_BASES, TBL_BIOME, view.entity_bases, "MENB") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_BLOCK_EXTRAS, TBL_DAMAGE_TYPE, view.block_extras, "MBLX") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_CRITERION_TRIGGERS, TBL_PARTICLE, view.criterion_triggers, "MCRT") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_push_table_ext_range(mut rs, raw, flags, CONTENT_FLAG_FLUID_EXTRAS, TBL_SOUND, view.fluid_extras, "MFLX") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    if (flags & CONTENT_FLAG_EXT_DIR) != 0u32 {
+        let moff: u64 = wire.get_u32_le(raw, MCNT_MEXT_DIR_EXT_OFF).to_u64()
+        let mcnt: u64 = wire.get_u16_le(raw, moff + 6u64).to_u64()
+        rs.push(VdRange { start: moff, end: moff + EXT_DIR_HEADER_BYTES + mcnt * EXT_DIR_ENTRY_BYTES })
+        let ei: u64 = 0u64
+        while ei < mcnt {
+            let at: u64 = moff + EXT_DIR_HEADER_BYTES + ei * EXT_DIR_ENTRY_BYTES
+            let tag: u32 = wire.get_u32_le(raw, at)
+            let e_off: u64 = wire.get_u32_le(raw, at + 4u64).to_u64()
+            let e_len: u64 = wire.get_u32_le(raw, at + 8u64).to_u64()
+            let sub_cnt: u32 = wire.get_u32_le(raw, e_off + 4u64)
+            if sub_cnt == 0u32 {
+                return .Err("MEXT sub-table ${vd_fmt_fourcc(tag)} must not be empty")
+            }
+            rs.push(VdRange { start: e_off, end: e_off + e_len })
+            ei += 1u64
+        }
+    }
+
+    vd_sort_ranges(mut rs)
+    let prev_end: u64 = rs[0u64].end
+    let ri: u64 = 1u64
+    while ri < rs.len() {
+        let cur: VdRange = rs[ri]
+        if cur.start < prev_end {
+            return .Err("MCNT sections overlap at offset ${cur.start}")
+        }
+        let want_start: u64 = vd_align_up_8(prev_end)
+        if cur.start != want_start {
+            return .Err("MCNT contains ${cur.start - prev_end} unparsed gap byte(s) between offsets ${prev_end} and ${cur.start}")
+        }
+        let pi: u64 = prev_end
+        while pi < cur.start {
+            if raw[pi] != 0u8 {
+                return .Err("MCNT contains non-zero alignment padding at offset ${pi}")
+            }
+            pi += 1u64
+        }
+        prev_end = cur.end
+        ri += 1u64
+    }
+    if prev_end != raw.len() {
+        return .Err("MCNT contains ${raw.len() - prev_end} unparsed trailing byte(s) at offset ${prev_end}")
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_state_bits_cardinality(bits: u16) -> u64 {
+    let prod: u64 = 1u64
+    if (bits & STATE_FACING_6) != 0u16 {
+        prod *= 6u64
+    } else if (bits & STATE_FACING) != 0u16 {
+        prod *= 4u64
+    }
+    if (bits & STATE_LIT) != 0u16 { prod *= 2u64 }
+    if (bits & STATE_TIER) != 0u16 { prod *= 4u64 }
+    if (bits & STATE_AXIS) != 0u16 { prod *= 3u64 }
+    if (bits & STATE_OPEN) != 0u16 { prod *= 2u64 }
+    if (bits & STATE_POWERED) != 0u16 { prod *= 2u64 }
+    if (bits & STATE_WATERLOGGED) != 0u16 { prod *= 2u64 }
+    if (bits & STATE_ACTIVE) != 0u16 { prod *= 2u64 }
+    if (bits & STATE_DOUBLE_HALF) != 0u16 { prod *= 2u64 }
+    prod
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vd_prop_cardinality(sp: StatePropSpec) -> u64 {
+    if sp.kind == PROP_BOOL { 2u64 }
+    else if sp.kind == PROP_DIR {
+        if sp.value_count == 4u16 { 4u64 } else { 6u64 }
+    } else if sp.kind == PROP_AXIS { 3u64 }
+    else { sp.value_count.to_u64() }
+}
+
+priv fn vd_check_enum_values_csv(raw: [u8], want_count: u16, label: str) -> Result<(), str> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Err("${label}: PROP_ENUM requires non-empty values CSV")
+    }
+    let starts: Vec<u64> = Vec.new<u64>()
+    let ends: Vec<u64> = Vec.new<u64>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == ',' {
+            let tok: [u8] = raw[start..i]
+            if !vd_is_prop_ident(tok) {
+                return .Err("${label}: PROP_ENUM value must match [a-z0-9_]{1,64}")
+            }
+            let k: u64 = 0u64
+            while k < starts.len() {
+                if std.bytes.eq(tok, raw[starts[k]..ends[k]]) {
+                    return .Err("${label}: duplicate PROP_ENUM value")
+                }
+                k += 1u64
+            }
+            starts.push(start)
+            ends.push(i)
+            if starts.len() > VD_MAX_STATE_PROP_VALUES.to_u64() {
+                return .Err("${label}: PROP_ENUM exceeds ${VD_MAX_STATE_PROP_VALUES} values")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if starts.len() != want_count.to_u64() {
+        return .Err("${label}: PROP_ENUM values count (${starts.len()}) does not match value_count (${want_count})")
+    }
+    .Ok(())
+}
+
+priv fn vd_is_fluid_block_hash(raw: [u8], view: ContentPackView, h: u64) -> bool {
+    if vd_table_has_hash(raw, view, TBL_FLUID, h) {
+        match view.find_fluid_extras(raw, h) {
+            .Some(fe) => {
+                if (fe.flags & MFLX_NO_BLOCK) == 0u32 && (fe.block_hash == 0u64 || fe.block_hash == h) {
+                    return true
+                }
+            },
+            .None => return true,
+        }
+    }
+    let fxc: u32 = view.fluid_extras_count()
+    let i: u32 = 0u32
+    while i < fxc {
+        if view.fluid_extras_at(raw, i) is .Some(fe) {
+            if (fe.flags & MFLX_NO_BLOCK) == 0u32 && fe.block_hash == h {
+                return true
+            }
+        }
+        i += 1u32
+    }
+    false
+}
+
+priv fn vd_check_core_tables(
+    raw: [u8],
+    view: ContentPackView,
+    owned: [str],
+    check_ownership: bool,
+    mut expanded: u64,
+) -> Result<u64, str> {
+    let total_recs: u64 = 0u64
+    let kb_maps: Vec<str> = Vec.new<str>()
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let cnt: u64 = view.tab_count[t].to_u64()
+        let base: u64 = view.tab_off[t].to_u64()
+        let stride: u64 = view.tab_stride[t].to_u64()
+        let tname: str = mcnt_table_name(t)
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < cnt {
+            let at: u64 = base + i * stride
+            let h: u64 = wire.get_u64_le(raw, at)
+            let noff: u32 = wire.get_u32_le(raw, at + 8u64)
+            let nlen: u32 = wire.get_u32_le(raw, at + 12u64)
+            let label: str = "table '${tname}'[${i}]"
+            if i > 0u64 {
+                if h == prev_h {
+                    return .Err("${label}: duplicate id_hash")
+                }
+                if h < prev_h {
+                    return .Err("${label}: records are not sorted ascending by id_hash")
+                }
+            }
+            prev_h = h
+            let is_vanilla_tab: bool = match vd_check_defined_id(
+                raw, view, h, noff, nlen, owned, check_ownership, t == TBL_CREATIVE_TAB, mut expanded, label,
+            ) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(move error),
+            }
+
+            if t == TBL_BLOCK {
+                let d: BlockDef = decode_block(raw, at)
+                let snd: u8 = raw[at + 27u64]
+                if !std.f32.is_finite(d.hardness) || (d.hardness < 0.0f32 && d.hardness != -1.0f32) {
+                    return .Err("${label}: invalid hardness (must be finite >= 0.0 or -1.0)")
+                }
+                if !std.f32.is_finite(d.blast_res) || d.blast_res < 0.0f32 {
+                    return .Err("${label}: invalid blast_res (must be finite >= 0.0)")
+                }
+                if d.light_level > 15u8 || d.min_tool_tier > TOOL_TIER_MAX || d.render_layer > RENDER_TRANSLUCENT || snd > BLOCK_SOUND_MAX {
+                    return .Err("${label}: out-of-range block light_level, min_tool_tier, render_layer, or sound")
+                }
+                if (d.tool_kind_mask & (~VD_TOOL_KIND_MASK)) != 0u16 {
+                    return .Err("${label}: unknown tool_kind_mask bits")
+                }
+                if (d.state_bits & (~VD_STATE_BITS_MASK)) != 0u16 {
+                    return .Err("${label}: unknown state_bits")
+                }
+                if (d.flags & (~VD_BLK_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: unknown block flags")
+                }
+            } else if t == TBL_ITEM {
+                if wire.get_u16_le(raw, at + 54u64) != 0u16 || wire.get_u32_le(raw, at + 84u64) != 0u32 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let d: ItemDef = decode_item(raw, at)
+                if d.max_stack > VD_MAX_ITEM_STACK || d.rarity > RARITY_EPIC || d.category > ITEM_BLOCK_ITEM || d.harvest_tier > TOOL_TIER_MAX || d.armor_slot > ARMOR_FEET {
+                    return .Err("${label}: out-of-range item max_stack, rarity, category, harvest_tier, or armor_slot")
+                }
+                if !std.f32.is_finite(d.attack_dmg)
+                    || !std.f32.is_finite(d.attack_speed)
+                    || !std.f32.is_finite(d.mining_speed) || d.mining_speed < 0.0f32
+                    || !std.f32.is_finite(d.armor_pts) || d.armor_pts < 0.0f32
+                    || !std.f32.is_finite(d.toughness) || d.toughness < 0.0f32
+                    || !std.f32.is_finite(d.knockback_res) || d.knockback_res < 0.0f32
+                    || !std.f32.is_finite(d.saturation) || d.saturation < 0.0f32
+                {
+                    return .Err("${label}: non-finite or negative item float field")
+                }
+                if (d.flags & (~VD_ITEM_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: unknown item flags")
+                }
+                if d.category == ITEM_BLOCK_ITEM {
+                    let has_mitx_blk: bool = match view.item_extras(raw, i.to_u32()) {
+                        .Some(ie) => ie.str_len[4u64] > 0u32,
+                        .None => false,
+                    }
+                    if !has_mitx_blk {
+                        if !vd_table_has_hash(raw, view, TBL_BLOCK, h) || vd_is_fluid_block_hash(raw, view, h) {
+                            return .Err("${label}: ITEM_BLOCK_ITEM must match a non-fluid block of the same ID in this content.mcnt or set MITX block_id to an owned block")
+                        }
+                    }
+                }
+            } else if t == TBL_FLUID {
+                if wire.get_u16_le(raw, at + 34u64) != 0u16 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                if raw[at + 32u64] > 15u8 || raw[at + 33u64] > 1u8 {
+                    return .Err("${label}: out-of-range fluid luminosity or is_gas")
+                }
+            } else if t == TBL_CHEMICAL {
+                if raw[at + 21u64] != 0u8 || raw[at + 22u64] != 0u8 || raw[at + 23u64] != 0u8 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let d: ChemicalDef = decode_chemical(raw, at)
+                if d.kind > CHEM_SLURRY || !std.f32.is_finite(d.radioactivity_usv) || d.radioactivity_usv < 0.0f32 || !std.f32.is_finite(d.coolant_heat_cap) || d.coolant_heat_cap < 0.0f32 {
+                    return .Err("${label}: invalid chemical kind or float field")
+                }
+            } else if t == TBL_ENTITY {
+                let d: EntityDef = decode_entity(raw, at)
+                if !std.f32.is_finite(d.width) || d.width < 0.0f32 || d.width > VD_MAX_ENTITY_DIM
+                    || !std.f32.is_finite(d.height) || d.height < 0.0f32 || d.height > VD_MAX_ENTITY_DIM
+                    || !std.f32.is_finite(d.eye_height) || d.eye_height < 0.0f32 || d.eye_height > VD_MAX_ENTITY_DIM
+                {
+                    return .Err("${label}: entity width/height/eye_height must be finite in 0..=64")
+                }
+                if !std.f32.is_finite(d.max_hp) || d.max_hp < 0.0f32 || d.max_hp > VD_MAX_ENTITY_STAT
+                    || !std.f32.is_finite(d.move_speed) || d.move_speed < 0.0f32 || d.move_speed > VD_MAX_ENTITY_STAT
+                    || !std.f32.is_finite(d.attack_dmg) || d.attack_dmg < 0.0f32 || d.attack_dmg > VD_MAX_ENTITY_STAT
+                    || !std.f32.is_finite(d.armor) || d.armor < 0.0f32 || d.armor > VD_MAX_ENTITY_STAT
+                {
+                    return .Err("${label}: entity stat float must be finite in 0..=1000000")
+                }
+                if d.tracking_range > VD_MAX_TRACKING_RANGE || d.spawn_group > SPAWN_MISC || (d.flags & (~VD_ENT_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: invalid entity tracking_range, spawn_group, or flags")
+                }
+            } else if t == TBL_ENCHANTMENT {
+                let d: EnchantmentDef = decode_enchantment(raw, at)
+                if d.max_level > 0u8 && d.min_level > d.max_level {
+                    return .Err("${label}: enchantment min_level (${d.min_level}) exceeds max_level (${d.max_level})")
+                }
+            } else if t == TBL_EFFECT {
+                if wire.get_u16_le(raw, at + 22u64) != 0u16 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                if raw[at + 20u64] > EFF_NEUTRAL || raw[at + 21u64] > 1u8 {
+                    return .Err("${label}: invalid effect category or is_instant")
+                }
+                let fl: u32 = wire.get_u32_le(raw, at + 28u64)
+                if (fl & (~VD_EFF_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: unknown effect flags")
+                }
+            } else if t == TBL_DAMAGE_TYPE {
+                if wire.get_u16_le(raw, at + 22u64) != 0u16 || wire.get_u32_le(raw, at + 28u64) != 0u32 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let d: DamageTypeDef = decode_damage_type(raw, at)
+                if !std.f32.is_finite(d.exhaustion) || d.exhaustion < 0.0f32 || d.scaling > DMG_SCALE_ALWAYS || (d.flags & (~VD_DMG_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: invalid damage_type exhaustion, scaling, or flags")
+                }
+            } else if t == TBL_SOUND {
+                let d: SoundDef = decode_sound(raw, at)
+                match vd_check_opt_text(raw, view, d.subtitle_off, d.subtitle_len, VD_MAX_TEXT_BYTES, false, mut expanded, "${label}.subtitle") {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
+                if !std.f32.is_finite(d.volume) || d.volume < 0.0f32 || d.volume > VD_MAX_SOUND_SCALAR
+                    || !std.f32.is_finite(d.pitch) || d.pitch < 0.0f32 || d.pitch > VD_MAX_SOUND_SCALAR
+                    || !std.f32.is_finite(d.range) || d.range < 0.0f32 || d.range > VD_MAX_SOUND_SCALAR
+                    || (d.flags & (~VD_SND_FLAGS_MASK)) != 0u32
+                {
+                    return .Err("${label}: invalid sound volume, pitch, range, or flags")
+                }
+            } else if t == TBL_PARTICLE {
+                if wire.get_u16_le(raw, at + 30u64) != 0u16 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let d: ParticleDef = decode_particle(raw, at)
+                if !std.f32.is_finite(d.size) || d.size < 0.0f32 || d.size > VD_MAX_PARTICLE_SCALAR
+                    || !std.f32.is_finite(d.gravity) || d.gravity < -VD_MAX_PARTICLE_SCALAR || d.gravity > VD_MAX_PARTICLE_SCALAR
+                    || (d.flags & (~VD_PART_FLAGS_MASK)) != 0u32
+                {
+                    return .Err("${label}: invalid particle size, gravity, or flags")
+                }
+            } else if t == TBL_BIOME {
+                let d: BiomeDef = decode_biome(raw, at)
+                if !std.f32.is_finite(d.temperature) || !std.f32.is_finite(d.humidity)
+                    || !std.f32.is_finite(d.continentalness) || !std.f32.is_finite(d.erosion)
+                    || !std.f32.is_finite(d.depth) || !std.f32.is_finite(d.weirdness)
+                {
+                    return .Err("${label}: non-finite biome climate float")
+                }
+            } else if t == TBL_DIMENSION {
+                if wire.get_u32_le(raw, at + 44u64) != 0u32 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let d: DimensionDef = decode_dimension(raw, at)
+                if !std.f64.is_finite(d.coord_scale) || d.coord_scale < 0.0f64 || (d.flags & (~VD_DIM_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: invalid dimension coord_scale or flags")
+                }
+            } else if t == TBL_CREATIVE_TAB {
+                let d: CreativeTabDef = decode_creative_tab(raw, at)
+                match vd_check_opt_text(raw, view, d.title_off, d.title_len, VD_MAX_TEXT_BYTES, false, mut expanded, "${label}.title") {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
+                if is_vanilla_tab && (d.title_len != 0u32 || d.icon_item_id != CREATIVE_TAB_ICON_NONE || d.flags != 0u16) {
+                    return .Err("${label}: vanilla creative tab target stub must have empty title, CREATIVE_TAB_ICON_NONE, and flags 0")
+                }
+            } else if t == TBL_KEYBIND {
+                if wire.get_u16_le(raw, at + 30u64) != 0u16 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let .Some(d) = decode_keybind(raw, at, view.str_pool_off.to_u64(), view.str_pool_len.to_u64()) else {
+                    return .Err("${label}: malformed keybind record")
+                }
+                let id_b: [u8] = view.read_str(raw, noff, nlen)
+                let .Some(colon) = vd_find_colon(id_b) else {
+                    return .Err("${label}: invalid keybind id")
+                }
+                if !vd_kb_part_ok(id_b[0u64..colon], VD_MAX_NS_BYTES, false)
+                    || !vd_kb_part_ok(id_b[(colon + 1u64)..id_b.len()], VD_MAX_KB_PATH_BYTES, true)
+                {
+                    return .Err("${label}: invalid keybind id syntax or length")
+                }
+                let cat_b: [u8] = match vd_check_opt_span(raw, view, d.category_off, d.category_len, VD_MAX_KB_CAT_BYTES, mut expanded, "${label}.category") {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err(move error),
+                }
+                if !vd_is_valid_kb_category(cat_b) {
+                    return .Err("${label}: invalid keybind category syntax")
+                }
+                if (d.mod_mask & (~VD_KEYMOD_MASK)) != 0u16 || d.context > KEYCTX_ANY || d.key_type > KEYTYPE_MOUSE {
+                    return .Err("${label}: invalid keybind mod_mask, context, or key_type")
+                }
+                if d.key_type == KEYTYPE_MOUSE && (d.default_key == 0u16 || d.default_key > KEYBIND_MAX_MOUSE_BUTTON) {
+                    return .Err("${label}: mouse keybind button must be in 1..=${KEYBIND_MAX_MOUSE_BUTTON}")
+                }
+                let mname: str = vd_kb_mapping_name(id_b)
+                let ki: u64 = 0u64
+                while ki < kb_maps.len() {
+                    if kb_maps[ki] == mname {
+                        return .Err("${label}: keybind translation-key collision on '${mname}'")
+                    }
+                    ki += 1u64
+                }
+                kb_maps.push(move mname)
+            } else if t == TBL_ADVANCEMENT {
+                if raw[at + 49u64] != 0u8 || raw[at + 50u64] != 0u8 || raw[at + 51u64] != 0u8 {
+                    return .Err("${label}: non-zero reserved padding")
+                }
+                let d: AdvancementDef = decode_advancement(raw, at)
+                match vd_check_opt_text(raw, view, d.title_off, d.title_len, VD_MAX_TEXT_BYTES, false, mut expanded, "${label}.title") {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
+                match vd_check_opt_text(raw, view, d.desc_off, d.desc_len, VD_MAX_DESC_BYTES, false, mut expanded, "${label}.desc") {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
+                if d.frame > ADV_CHALLENGE || (d.flags & (~VD_ADV_FLAGS_MASK)) != 0u32 {
+                    return .Err("${label}: invalid advancement frame or flags")
+                }
+            } else if t == TBL_STATE_PROP {
+                let d: StatePropSpec = decode_state_prop(raw, at)
+                if d.kind > PROP_AXIS {
+                    return .Err("${label}: invalid state_prop kind ${d.kind}")
+                }
+                let vals: [u8] = match vd_check_opt_span(raw, view, d.values_off, d.values_len, VD_MAX_CSV_BYTES, mut expanded, "${label}.values") {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err(move error),
+                }
+                if vals.len() > 0u64 && !is_safe_mcnt_text(vals, VD_MAX_CSV_BYTES) {
+                    return .Err("${label}.values: contains control characters")
+                }
+                if d.kind == PROP_INT {
+                    if d.min_val < 0i16 || d.value_count == 0u16 || d.value_count > VD_MAX_STATE_PROP_VALUES {
+                        return .Err("${label}: PROP_INT requires min_val >= 0 and value_count in 1..=${VD_MAX_STATE_PROP_VALUES}")
+                    }
+                } else if d.kind == PROP_ENUM {
+                    if d.value_count == 0u16 || d.value_count > VD_MAX_STATE_PROP_VALUES {
+                        return .Err("${label}: PROP_ENUM requires value_count in 1..=${VD_MAX_STATE_PROP_VALUES}")
+                    }
+                    match vd_check_enum_values_csv(vals, d.value_count, label) {
+                        .Ok { .. } => (),
+                        .Err { error } => return .Err(move error),
+                    }
+                } else if d.value_count > VD_MAX_STATE_PROP_VALUES {
+                    return .Err("${label}: state_prop value_count ${d.value_count} exceeds ${VD_MAX_STATE_PROP_VALUES}")
+                }
+            }
+            i += 1u64
+        }
+        total_recs += cnt
+        t += 1u64
+    }
+    .Ok(total_recs)
+}
+
+priv fn vd_check_block_state_products(raw: [u8], view: ContentPackView) -> Result<(), str> {
+    let blk_cnt: u64 = view.tab_count[TBL_BLOCK].to_u64()
+    let blk_off: u64 = view.tab_off[TBL_BLOCK].to_u64()
+    let blk_str: u64 = view.tab_stride[TBL_BLOCK].to_u64()
+    let total_states: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < blk_cnt {
+        let bits: u16 = wire.get_u16_le(raw, blk_off + bi * blk_str + 30u64)
+        let prod: u64 = vd_state_bits_cardinality(bits)
+        if prod > DATA_MCNT_MAX_STATES_PER_BLOCK {
+            return .Err("table 'block'[${bi}]: state_bits produces ${prod} states (max ${DATA_MCNT_MAX_STATES_PER_BLOCK})")
+        }
+        if view.block_state_props(raw, bi.to_u32()) is .Some(span) {
+            if span.prop_count == 0u8 {
+                return .Err("MBSP entry for block ${bi} must link at least one property")
+            }
+            let pool_off: u64 = view.prop_links.off + BLOCK_STATE_PROP_HEADER_BYTES
+                + view.prop_links.entry_count * STRIDE_BLOCK_STATE_PROP.to_u64()
+            let pi: u64 = 0u64
+            while pi < span.prop_count.to_u64() {
+                let pidx: u32 = wire.get_u32_le(raw, pool_off + (span.prop_start.to_u64() + pi) * 4u64)
+                let pj: u64 = 0u64
+                while pj < pi {
+                    let prev_pidx: u32 = wire.get_u32_le(raw, pool_off + (span.prop_start.to_u64() + pj) * 4u64)
+                    if prev_pidx == pidx {
+                        return .Err("MBSP entry for block ${bi} links duplicate state_prop index ${pidx}")
+                    }
+                    pj += 1u64
+                }
+                let .Some(sp) = view.linked_state_prop(raw, span, pi.to_u8()) else {
+                    return .Err("MBSP entry for block ${bi} references invalid state_prop")
+                }
+                let card: u64 = vd_prop_cardinality(sp)
+                if card == 0u64 || card > DATA_MCNT_MAX_STATES_PER_BLOCK / prod {
+                    return .Err("table 'block'[${bi}]: combined blockstate count exceeds limit of ${DATA_MCNT_MAX_STATES_PER_BLOCK}")
+                }
+                prod *= card
+                pi += 1u64
+            }
+        }
+        if prod > DATA_MCNT_MAX_STATES_TOTAL - total_states {
+            return .Err("total blockstate count across content.mcnt exceeds limit of ${DATA_MCNT_MAX_STATES_TOTAL}")
+        }
+        total_states += prod
+        bi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn vd_check_direct_extensions(
+    raw: [u8],
+    flags: u32,
+    view: ContentPackView,
+    owned: [str],
+    check_ownership: bool,
+    mut expanded: u64,
+    mut total_recs: u64,
+) -> Result<(), str> {
+    // MSHP
+    if (flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32 {
+        let ext_off: u64 = wire.get_u32_le(raw, MCNT_MSHP_DIR_EXT_OFF).to_u64()
+        if wire.get_u32_le(raw, ext_off + 12u64) != 0u32 {
+            return .Err("MSHP header has non-zero reserved field")
+        }
+        let i: u64 = 0u64
+        while i < view.shapes.count {
+            let rec: u64 = view.shapes.off + i * view.shapes.stride
+            if wire.get_u32_le(raw, rec + 4u64) != 0u32 {
+                return .Err("MSHP[${i}]: non-zero reserved field")
+            }
+            let packed: u64 = wire.get_u64_le(raw, rec + 8u64)
+            if (packed >> 48u64) != 0u64 {
+                return .Err("MSHP[${i}]: non-zero high 16 bits in packed shape")
+            }
+            i += 1u64
+        }
+        total_recs += view.shapes.count
+    }
+
+    // MSH2
+    if (flags & CONTENT_FLAG_BLOCK_SHAPES_V2) != 0u32 {
+        let sl: [u8] = mcnt_msh2_slice(raw)
+        let ec: u64 = msh2_entry_count(sl).to_u64()
+        let bc: u64 = msh2_box_count(sl).to_u64()
+        if ec == 0u64 || ec > DATA_MCNT_MAX_MSH2_ENTRIES {
+            return .Err("MSH2 entry count ${ec} out of range (1..=${DATA_MCNT_MAX_MSH2_ENTRIES})")
+        }
+        if bc > DATA_MCNT_MAX_MSH2_BOXES_TOTAL {
+            return .Err("MSH2 total box count ${bc} exceeds limit of ${DATA_MCNT_MAX_MSH2_BOXES_TOTAL}")
+        }
+        let i: u64 = 0u64
+        while i < ec {
+            let rec: u64 = MSH2_HEADER_BYTES + i * MSH2_INDEX_ENTRY_BYTES
+            let sk: u16 = wire.get_u16_le(sl, rec + 4u64)
+            let cnt: u64 = wire.get_u32_le(sl, rec + 12u64).to_u64()
+            if sk > MSH2_MAX_STATE_KEY && sk != MSH2_STATE_DEFAULT {
+                return .Err("MSH2[${i}]: invalid state_key ${sk}")
+            }
+            if cnt > DATA_MCNT_MAX_MSH2_BOXES_PER_ENTRY {
+                return .Err("MSH2[${i}]: box count ${cnt} exceeds limit of ${DATA_MCNT_MAX_MSH2_BOXES_PER_ENTRY}")
+            }
+            i += 1u64
+        }
+        let pool_off: u64 = MSH2_HEADER_BYTES + ec * MSH2_INDEX_ENTRY_BYTES
+        let bi: u64 = 0u64
+        while bi < bc {
+            let qb: QuarterBox = mm2_decode_box(sl, pool_off + bi * MSH2_BOX_BYTES)
+            if !QuarterBox.is_in_range(qb) {
+                return .Err("MSH2 box ${bi}: coordinates outside [-32, 96] quarter-pixel range")
+            }
+            bi += 1u64
+        }
+        total_recs += ec
+    }
+
+    // MBSP + blockstate cartesian product
+    match vd_check_block_state_products(raw, view) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    if view.prop_links.present {
+        total_recs += view.prop_links.entry_count
+    }
+
+    // MBLB
+    if (flags & CONTENT_FLAG_BLOCK_BASES) != 0u32 {
+        let i: u64 = 0u64
+        while i < view.bases.count {
+            let rec: u64 = view.bases.off + i * view.bases.stride
+            let kind: u8 = raw[rec + 4u64]
+            let of_off: u32 = wire.get_u32_le(raw, rec + 8u64)
+            let of_len: u32 = wire.get_u32_le(raw, rec + 12u64)
+            if block_base_uses_of(kind) {
+                let of_s: [u8] = match vd_check_req_ref_id(raw, view, of_off, of_len, mut expanded, "MBLB[${i}].of") {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err(move error),
+                }
+                if kind == BLOCK_BASE_FLOWER_POT {
+                    let of_h: u64 = std.hash.xxh64(of_s, 0u64)
+                    if !vd_table_has_hash(raw, view, TBL_BLOCK, of_h) {
+                        return .Err("MBLB[${i}]: flower pot target must be a block defined in this content.mcnt")
+                    }
+                } else if kind == BLOCK_BASE_STANDING_SIGN || kind == BLOCK_BASE_CEILING_HANGING_SIGN {
+                    let .Some(colon) = vd_find_colon(of_s) else {
+                        return .Err("MBLB[${i}].of: invalid wood_type")
+                    }
+                    let wns: [u8] = of_s[0u64..colon]
+                    if !std.bytes.eq(wns, "minecraft") {
+                        if is_reserved_content_namespace(wns) || (check_ownership && !vd_ns_is_owned(wns, owned)) {
+                            return .Err("MBLB[${i}]: sign wood_type namespace must be 'minecraft' or owned by this mod")
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+        total_recs += view.bases.count
+    }
+
+    // MSET
+    if view.entity_seats.present {
+        let pool_off: u64 = view.entity_seats.off + ENTITY_SEAT_HEADER_BYTES
+            + view.entity_seats.entry_count * STRIDE_ENTITY_SEAT_ENTRY.to_u64()
+        let si: u64 = 0u64
+        while si < view.entity_seats.seat_count {
+            let at: u64 = pool_off + si * STRIDE_ENTITY_SEAT.to_u64()
+            let x: f32 = f32.from_bits(wire.get_u32_le(raw, at))
+            let y: f32 = f32.from_bits(wire.get_u32_le(raw, at + 4u64))
+            let z: f32 = f32.from_bits(wire.get_u32_le(raw, at + 8u64))
+            if !std.f32.is_finite(x) || x < -VD_MAX_SEAT_COORD || x > VD_MAX_SEAT_COORD
+                || !std.f32.is_finite(y) || y < -VD_MAX_SEAT_COORD || y > VD_MAX_SEAT_COORD
+                || !std.f32.is_finite(z) || z < -VD_MAX_SEAT_COORD || z > VD_MAX_SEAT_COORD
+            {
+                return .Err("MSET seat ${si}: offset must be finite in -64..=64")
+            }
+            si += 1u64
+        }
+        total_recs += view.entity_seats.entry_count
+    }
+
+    // MITM
+    if (flags & CONTENT_FLAG_ITEM_META) != 0u32 {
+        let i: u64 = 0u64
+        while i < view.item_metas.count {
+            let rec: u64 = view.item_metas.off + i * view.item_metas.stride
+            match vd_check_opt_ref_id(raw, view, wire.get_u32_le(raw, rec + 8u64), wire.get_u32_le(raw, rec + 12u64), true, mut expanded, "MITM[${i}].repair") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            match vd_check_opt_ref_id(raw, view, wire.get_u32_le(raw, rec + 16u64), wire.get_u32_le(raw, rec + 20u64), false, mut expanded, "MITM[${i}].equip_asset") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            match vd_check_opt_ref_id(raw, view, wire.get_u32_le(raw, rec + 24u64), wire.get_u32_le(raw, rec + 28u64), false, mut expanded, "MITM[${i}].equip_sound") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            i += 1u64
+        }
+        total_recs += view.item_metas.count
+    }
+
+    // MCST
+    let csc: u32 = view.custom_stat_count()
+    let prev_cs: u64 = 0u64
+    let csi: u32 = 0u32
+    while csi < csc {
+        let .Some(cs) = view.custom_stat_at(raw, csi) else { return .Err("MCST[${csi}]: unreadable") }
+        if csi > 0u32 && cs.id_hash <= prev_cs { return .Err("MCST[${csi}]: duplicate or unsorted id_hash") }
+        prev_cs = cs.id_hash
+        match vd_check_defined_id(raw, view, cs.id_hash, cs.name_off, cs.name_len, owned, check_ownership, false, mut expanded, "MCST[${csi}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        csi += 1u32
+    }
+    total_recs += csc.to_u64()
+
+    // MITX
+    if view.item_extras.present {
+        let entries_off: u64 = view.item_extras.off + ITEM_EXTRAS_HEADER_BYTES
+        let stride: u64 = STRIDE_ITEM_EXTRAS.to_u64()
+        let next_eff: u64 = 0u64
+        let i: u64 = 0u64
+        while i < view.item_extras.entry_count {
+            let ie: ItemExtrasEntry = decode_mitx_entry(raw, entries_off + i * stride)
+            let tot_eff: u64 = ie.consume_eff_count.to_u64() + ie.stew_eff_count.to_u64()
+            if tot_eff > 0u64 {
+                if ie.effect_start.to_u64() != next_eff {
+                    return .Err("MITX[${i}]: effect pool spans must be contiguous and non-overlapping")
+                }
+                next_eff += tot_eff
+            }
+            let fi: u64 = 0u64
+            while fi < MITX_STR_COUNT {
+                let so: u32 = ie.str_off[fi]
+                let sl: u32 = ie.str_len[fi]
+                if fi == 8u64 {
+                    match vd_check_opt_text(raw, view, so, sl, VD_MAX_TEXT_BYTES, false, mut expanded, "MITX[${i}].desc_key") {
+                        .Ok { .. } => (), .Err { error } => return .Err(move error),
+                    }
+                } else if fi == 4u64 && sl > 0u32 {
+                    let bs: [u8] = match vd_check_req_ref_id(raw, view, so, sl, mut expanded, "MITX[${i}].block_id") {
+                        .Ok { value } => value, .Err { error } => return .Err(move error),
+                    }
+                    if !vd_table_has_hash(raw, view, TBL_BLOCK, std.hash.xxh64(bs, 0u64)) {
+                        return .Err("MITX[${i}].block_id must reference a block defined in this content.mcnt")
+                    }
+                } else {
+                    match vd_check_opt_ref_id(raw, view, so, sl, fi == 2u64, mut expanded, "MITX[${i}].str[${fi}]") {
+                        .Ok { .. } => (), .Err { error } => return .Err(move error),
+                    }
+                }
+                fi += 1u64
+            }
+            let ei: u32 = 0u32
+            while ei.to_u64() < tot_eff {
+                let .Some(ef) = view.item_extra_effect_at(raw, ie, ei) else {
+                    return .Err("MITX[${i}]: unreadable effect ${ei}")
+                }
+                match vd_check_req_ref_id(raw, view, ef.id_off, ef.id_len, mut expanded, "MITX[${i}].effect[${ei}]") {
+                    .Ok { .. } => (), .Err { error } => return .Err(move error),
+                }
+                ei += 1u32
+            }
+            i += 1u64
+        }
+        if next_eff != view.item_extras.effect_count {
+            return .Err("MITX contains unreferenced trailing effect entries")
+        }
+        total_recs += view.item_extras.entry_count
+    }
+
+    // MITD
+    if view.item_display.present {
+        let item_cnt: u64 = view.tab_count[TBL_ITEM].to_u64()
+        let tab_cnt: u64 = view.item_display.tab_count
+        if tab_cnt > VD_MAX_MITD_TABS || (item_cnt > 0u64 && tab_cnt > VD_MAX_MITD_WORK / item_cnt) {
+            return .Err("MITD tab placement count ${tab_cnt} exceeds limit for ${item_cnt} items")
+        }
+        let bar_base: u64 = view.item_display.off + ITEM_DISPLAY_HEADER_BYTES
+        let bi: u64 = 0u64
+        while bi < view.item_display.bar_count {
+            let be: ItemBarEntry = decode_mitd_bar_entry(raw, bar_base + bi * STRIDE_ITEM_BAR)
+            match vd_check_opt_text(raw, view, be.value_key_off, be.value_key_len, VD_MAX_TEXT_BYTES, false, mut expanded, "MITD.bar[${bi}].value_key") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            match vd_check_opt_text(raw, view, be.max_key_off, be.max_key_len, VD_MAX_TEXT_BYTES, false, mut expanded, "MITD.bar[${bi}].max_key") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            match vd_check_opt_text(raw, view, be.color_key_off, be.color_key_len, VD_MAX_TEXT_BYTES, false, mut expanded, "MITD.bar[${bi}].color_key") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            bi += 1u64
+        }
+        let ti: u32 = 0u32
+        while ti.to_u64() < tab_cnt {
+            let .Some(tp) = view.item_tab_placement_at(raw, ti) else { return .Err("MITD.tab[${ti}]: unreadable") }
+            match vd_check_req_ref_id(raw, view, tp.tab_off, tp.tab_len, mut expanded, "MITD.tab[${ti}].tab_id") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            match vd_check_opt_ref_id(raw, view, tp.after_off, tp.after_len, false, mut expanded, "MITD.tab[${ti}].after_item_id") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            ti += 1u32
+        }
+        total_recs += view.item_display.bar_count + tab_cnt
+    }
+
+    // MTTP
+    if view.item_tooltips.present {
+        let line_base: u64 = view.item_tooltips.off + ITEM_TOOLTIP_HEADER_BYTES
+            + view.item_tooltips.entry_count * STRIDE_ITEM_TOOLTIP_ENTRY.to_u64()
+        let li: u64 = 0u64
+        while li < view.item_tooltips.line_count {
+            let at: u64 = line_base + li * STRIDE_ITEM_TOOLTIP_LINE.to_u64()
+            let ko: u32 = wire.get_u32_le(raw, at)
+            let kl: u32 = wire.get_u32_le(raw, at + 4u64)
+            match vd_check_opt_text(raw, view, ko, kl, VD_MAX_TEXT_BYTES, true, mut expanded, "MTTP.line[${li}]") {
+                .Ok { .. } => (), .Err { error } => return .Err(move error),
+            }
+            li += 1u64
+        }
+        total_recs += view.item_tooltips.entry_count
+    }
+
+    // MGRL
+    let grc: u32 = view.game_rule_count()
+    let prev_gr: u64 = 0u64
+    let gri: u32 = 0u32
+    while gri < grc {
+        let .Some(gr) = view.game_rule_at(raw, gri) else { return .Err("MGRL[${gri}]: unreadable") }
+        if gri > 0u32 && gr.id_hash <= prev_gr { return .Err("MGRL[${gri}]: duplicate or unsorted id_hash") }
+        prev_gr = gr.id_hash
+        match vd_check_defined_id(raw, view, gr.id_hash, gr.name_off, gr.name_len, owned, check_ownership, false, mut expanded, "MGRL[${gri}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        gri += 1u32
+    }
+    total_recs += grc.to_u64()
+
+    // MENB
+    if (flags & CONTENT_FLAG_ENTITY_BASES) != 0u32 {
+        let i: u64 = 0u64
+        while i < view.entity_bases.count {
+            let rec: u64 = view.entity_bases.off + i * view.entity_bases.stride
+            let kind: u8 = raw[rec + 4u64]
+            let efl: u8 = raw[rec + 6u64]
+            let hd: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 8u64))
+            let gr: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 12u64))
+            let def_item: u64 = wire.get_u64_le(raw, rec + 24u64)
+            if !std.f32.is_finite(hd) || hd < 0.0f32 || hd > VD_MAX_ENTITY_STAT
+                || !std.f32.is_finite(gr) || gr < 0.0f32 || gr > VD_MAX_ENTITY_STAT
+            {
+                return .Err("MENB[${i}]: hit_damage or gravity out of range")
+            }
+            let binds_item: bool = kind == ENT_BASE_BOAT
+                || kind == ENT_BASE_CHEST_BOAT
+                || ((kind == ENT_BASE_THROWN_ITEM || kind == ENT_BASE_FUSED_THROWN) && (efl & ENT_BASE_FLAG_NO_DISPENSE) == 0u8)
+            if binds_item && def_item != 0u64 && !vd_table_has_hash(raw, view, TBL_ITEM, def_item) {
+                return .Err("MENB[${i}]: default_item_hash must reference an item defined in this content.mcnt")
+            }
+            i += 1u64
+        }
+        total_recs += view.entity_bases.count
+    }
+
+    // MBLX
+    if (flags & CONTENT_FLAG_BLOCK_EXTRAS) != 0u32 {
+        let i: u64 = 0u64
+        while i < view.block_extras.count {
+            let rec: u64 = view.block_extras.off + i * view.block_extras.stride
+            let bidx: u32 = wire.get_u32_le(raw, rec)
+            let .Some(ex) = view.block_extras(raw, bidx) else { return .Err("MBLX[${i}]: unreadable") }
+            if !std.f32.is_finite(ex.fall_damage_mult) || !std.f32.is_finite(ex.bounce_living) || !std.f32.is_finite(ex.bounce_other) {
+                return .Err("MBLX[${i}]: non-finite float field")
+            }
+            match vd_check_opt_ref_id(raw, view, ex.support_tag_off, ex.support_tag_len, false, mut expanded, "MBLX[${i}].support_tag") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            match vd_check_opt_text(raw, view, ex.desc_key_off, ex.desc_key_len, VD_MAX_TEXT_BYTES, false, mut expanded, "MBLX[${i}].desc_key") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+            i += 1u64
+        }
+        total_recs += view.block_extras.count
+    }
+
+    // MCRT
+    let ctc: u32 = view.criterion_trigger_count()
+    let prev_ct: u64 = 0u64
+    let cti: u32 = 0u32
+    while cti < ctc {
+        let .Some(ct) = view.criterion_trigger_at(raw, cti) else { return .Err("MCRT[${cti}]: unreadable") }
+        if cti > 0u32 && ct.id_hash <= prev_ct { return .Err("MCRT[${cti}]: duplicate or unsorted id_hash") }
+        prev_ct = ct.id_hash
+        match vd_check_defined_id(raw, view, ct.id_hash, ct.name_off, ct.name_len, owned, check_ownership, false, mut expanded, "MCRT[${cti}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        cti += 1u32
+    }
+    total_recs += ctc.to_u64()
+
+    // MFLX
+    let fxc: u32 = view.fluid_extras_count()
+    let fxi: u32 = 0u32
+    while fxi < fxc {
+        let .Some(fe) = view.fluid_extras_at(raw, fxi) else { return .Err("MFLX[${fxi}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_FLUID, fe.fluid_hash) {
+            return .Err("MFLX[${fxi}]: fluid_hash must reference a fluid defined in this content.mcnt")
+        }
+        if fe.block_hash != 0u64 && !vd_table_has_hash(raw, view, TBL_BLOCK, fe.block_hash) {
+            return .Err("MFLX[${fxi}]: block_hash must be 0 or reference a block defined in this content.mcnt")
+        }
+        if !std.f32.is_finite(fe.explosion_res) || !std.f32.is_finite(fe.fall_dist_mult)
+            || !std.f32.is_finite(fe.fog_start) || !std.f32.is_finite(fe.fog_end)
+        {
+            return .Err("MFLX[${fxi}]: non-finite float field")
+        }
+        match vd_check_opt_ref_id(raw, view, fe.still_off, fe.still_len, false, mut expanded, "MFLX[${fxi}].still_tex") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, fe.flow_off, fe.flow_len, false, mut expanded, "MFLX[${fxi}].flow_tex") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, fe.overlay_off, fe.overlay_len, false, mut expanded, "MFLX[${fxi}].overlay_tex") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        fxi += 1u32
+    }
+    total_recs += fxc.to_u64()
+    .Ok(())
+}
+
+priv fn vd_check_mext_subtables(
+    raw: [u8],
+    view: ContentPackView,
+    owned: [str],
+    check_ownership: bool,
+    mut expanded: u64,
+    mut total_recs: u64,
+) -> Result<(), str> {
+    // MGEV (defined ID)
+    let gec: u32 = view.game_event_count()
+    let prev_ge: u64 = 0u64
+    let i: u32 = 0u32
+    while i < gec {
+        let .Some(d) = view.game_event_at(raw, i) else { return .Err("MGEV[${i}]: unreadable") }
+        if i > 0u32 && d.id_hash <= prev_ge { return .Err("MGEV[${i}]: duplicate or unsorted id_hash") }
+        prev_ge = d.id_hash
+        match vd_check_defined_id(raw, view, d.id_hash, d.name_off, d.name_len, owned, check_ownership, false, mut expanded, "MGEV[${i}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        i += 1u32
+    }
+    total_recs += gec.to_u64()
+
+    // MSEG (item-owned)
+    let sec: u32 = view.spawn_egg_count()
+    i = 0u32
+    while i < sec {
+        let .Some(d) = view.spawn_egg_at(raw, i) else { return .Err("MSEG[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ITEM, d.item_hash) {
+            return .Err("MSEG[${i}]: item_hash must reference an item defined in this content.mcnt")
+        }
+        let es: [u8] = match vd_check_req_ref_id(raw, view, d.entity_id_off, d.entity_id_len, mut expanded, "MSEG[${i}].entity_id") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if d.entity_hash != std.hash.xxh64(es, 0u64) {
+            return .Err("MSEG[${i}]: entity_hash does not match entity_id")
+        }
+        if vd_is_forbidden_spawn_egg_entity(es) {
+            return .Err("MSEG[${i}]: forbidden spawn egg target entity '${std.text.from_utf8_lossy(es)}'")
+        }
+        i += 1u32
+    }
+    total_recs += sec.to_u64()
+
+    // MPRJ (entity-owned)
+    let prc: u32 = view.proj_extra_count()
+    i = 0u32
+    while i < prc {
+        let .Some(d) = view.proj_extra_at(raw, i) else { return .Err("MPRJ[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ENTITY, d.entity_hash) {
+            return .Err("MPRJ[${i}]: entity_hash must reference an entity defined in this content.mcnt")
+        }
+        match vd_check_opt_ref_id(raw, view, d.texture_off, d.texture_len, false, mut expanded, "MPRJ[${i}].texture") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        i += 1u32
+    }
+    total_recs += prc.to_u64()
+
+    // MIT2 (item-owned)
+    let i2c: u32 = view.item_ext2_count()
+    i = 0u32
+    while i < i2c {
+        let .Some(d) = view.item_ext2_at(raw, i) else { return .Err("MIT2[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ITEM, d.item_hash) {
+            return .Err("MIT2[${i}]: item_hash must reference an item defined in this content.mcnt")
+        }
+        let allow_tag: bool = d.item_base == ITEM_BASE_BOW || d.item_base == ITEM_BASE_CROSSBOW
+        match vd_check_opt_ref_id(raw, view, d.ref_off, d.ref_len, allow_tag, mut expanded, "MIT2[${i}].ref_id") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, d.transformer_off, d.transformer_len, false, mut expanded, "MIT2[${i}].transformer") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        let enc: [u8] = match vd_check_opt_span(raw, view, d.enchants_off, d.enchants_len, VD_MAX_CSV_BYTES, mut expanded, "MIT2[${i}].enchants") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if !vd_is_valid_id_csv(enc, VD_MAX_CSV_ITEMS, true) {
+            return .Err("MIT2[${i}].enchants: invalid resource identifier CSV")
+        }
+        i += 1u32
+    }
+    total_recs += i2c.to_u64()
+
+    // MIAM (item-owned)
+    let amc: u32 = view.item_attr_mod_count()
+    i = 0u32
+    while i < amc {
+        let .Some(d) = view.item_attr_mod_at(raw, i) else { return .Err("MIAM[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ITEM, d.item_hash) {
+            return .Err("MIAM[${i}]: item_hash must reference an item defined in this content.mcnt")
+        }
+        match vd_check_req_ref_id(raw, view, d.attr_off, d.attr_len, mut expanded, "MIAM[${i}].attr_id") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        let ms: [u8] = match vd_check_req_ref_id(raw, view, d.mod_id_off, d.mod_id_len, mut expanded, "MIAM[${i}].modifier_id") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if d.mod_id_hash != std.hash.xxh64(ms, 0u64) {
+            return .Err("MIAM[${i}]: mod_id_hash does not match modifier_id")
+        }
+        if !std.f64.is_finite(d.amount) || d.amount < -VD_MAX_ATTR_AMOUNT || d.amount > VD_MAX_ATTR_AMOUNT {
+            return .Err("MIAM[${i}]: amount must be finite in -1000000..=1000000")
+        }
+        i += 1u32
+    }
+    total_recs += amc.to_u64()
+
+    // MSKL (block-owned)
+    let skc: u32 = view.skull_count()
+    i = 0u32
+    while i < skc {
+        let .Some(d) = view.skull_at(raw, i) else { return .Err("MSKL[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_BLOCK, d.block_hash) {
+            return .Err("MSKL[${i}]: block_hash must reference a block defined in this content.mcnt")
+        }
+        if d.tex_w > VD_MAX_SKULL_TEX_DIM || d.tex_h > VD_MAX_SKULL_TEX_DIM {
+            return .Err("MSKL[${i}]: texture dimensions exceed ${VD_MAX_SKULL_TEX_DIM}")
+        }
+        match vd_check_req_ref_id(raw, view, d.texture_off, d.texture_len, mut expanded, "MSKL[${i}].texture") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, d.overlay_off, d.overlay_len, false, mut expanded, "MSKL[${i}].overlay") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, d.note_sound_off, d.note_sound_len, false, mut expanded, "MSKL[${i}].note_sound") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        i += 1u32
+    }
+    total_recs += skc.to_u64()
+
+    // MSMT (item-owned)
+    let smc: u32 = view.smithing_template_count()
+    i = 0u32
+    while i < smc {
+        let .Some(d) = view.smithing_template_at(raw, i) else { return .Err("MSMT[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ITEM, d.item_hash) {
+            return .Err("MSMT[${i}]: item_hash must reference an item defined in this content.mcnt")
+        }
+        match vd_check_opt_text(raw, view, d.applies_to_off, d.applies_to_len, VD_MAX_TEXT_BYTES, true, mut expanded, "MSMT[${i}].applies_to") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_text(raw, view, d.ingredients_off, d.ingredients_len, VD_MAX_TEXT_BYTES, true, mut expanded, "MSMT[${i}].ingredients") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_text(raw, view, d.base_desc_off, d.base_desc_len, VD_MAX_TEXT_BYTES, true, mut expanded, "MSMT[${i}].base_desc") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_text(raw, view, d.add_desc_off, d.add_desc_len, VD_MAX_TEXT_BYTES, true, mut expanded, "MSMT[${i}].add_desc") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        let bic: [u8] = match vd_check_opt_span(raw, view, d.base_icons_off, d.base_icons_len, VD_MAX_CSV_BYTES, mut expanded, "MSMT[${i}].base_icons") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        let aic: [u8] = match vd_check_opt_span(raw, view, d.add_icons_off, d.add_icons_len, VD_MAX_CSV_BYTES, mut expanded, "MSMT[${i}].add_icons") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if !vd_is_valid_id_csv(bic, VD_MAX_CSV_ITEMS, true) || !vd_is_valid_id_csv(aic, VD_MAX_CSV_ITEMS, true) {
+            return .Err("MSMT[${i}]: invalid icon identifier CSV")
+        }
+        i += 1u32
+    }
+    total_recs += smc.to_u64()
+
+    // MBTN, MBTP, MBAP (block-owned)
+    let btc: u32 = view.block_tint_count()
+    i = 0u32
+    while i < btc {
+        let .Some(d) = view.block_tint_at(raw, i) else { return .Err("MBTN[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_BLOCK, d.block_hash) {
+            return .Err("MBTN[${i}]: block_hash must reference a block defined in this content.mcnt")
+        }
+        i += 1u32
+    }
+    total_recs += btc.to_u64()
+
+    let bpc: u32 = view.block_tint_proc_count()
+    i = 0u32
+    while i < bpc {
+        let .Some(d) = view.block_tint_proc_at(raw, i) else { return .Err("MBTP[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_BLOCK, d.block_hash) {
+            return .Err("MBTP[${i}]: block_hash must reference a block defined in this content.mcnt")
+        }
+        i += 1u32
+    }
+    total_recs += bpc.to_u64()
+
+    let apc: u32 = view.block_anim_particle_count()
+    i = 0u32
+    while i < apc {
+        let .Some(d) = view.block_anim_particle_at(raw, i) else { return .Err("MBAP[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_BLOCK, d.block_hash) {
+            return .Err("MBAP[${i}]: block_hash must reference a block defined in this content.mcnt")
+        }
+        let ks: [u8] = match vd_check_opt_span(raw, view, d.cfg_key_off, d.cfg_key_len, BLOCK_ANIM_PARTICLE_MAX_CFG_KEY_BYTES, mut expanded, "MBAP[${i}].cfg_key") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if ks.len() > 0u64 {
+            if !is_valid_block_anim_particle_cfg_key(ks) {
+                return .Err("MBAP[${i}].cfg_key: invalid scoped config key")
+            }
+            let dot: u64 = 0u64
+            while dot < ks.len() && ks[dot] != '.' {
+                dot += 1u64
+            }
+            let kns: [u8] = ks[0u64..dot]
+            if is_reserved_content_namespace(kns) {
+                return .Err("MBAP[${i}].cfg_key: prefix '${std.text.from_utf8_lossy(kns)}' is a reserved namespace")
+            }
+            if check_ownership && !vd_ns_is_owned(kns, owned) {
+                return .Err("MBAP[${i}].cfg_key: prefix '${std.text.from_utf8_lossy(kns)}' must be owned by this mod (allowed: ${vd_fmt_owned(owned)})")
+            }
+        }
+        i += 1u32
+    }
+    total_recs += apc.to_u64()
+
+    // MPOT (defined ID)
+    let poc: u32 = view.potion_count()
+    let prev_po: u64 = 0u64
+    i = 0u32
+    while i < poc {
+        let .Some(d) = view.potion_at(raw, i) else { return .Err("MPOT[${i}]: unreadable") }
+        if i > 0u32 && d.id_hash <= prev_po { return .Err("MPOT[${i}]: duplicate or unsorted id_hash") }
+        prev_po = d.id_hash
+        match vd_check_defined_id(raw, view, d.id_hash, d.name_off, d.name_len, owned, check_ownership, false, mut expanded, "MPOT[${i}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        match vd_check_opt_text(raw, view, d.base_name_off, d.base_name_len, VD_MAX_TEXT_BYTES, false, mut expanded, "MPOT[${i}].base_name") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        let ei: u32 = 0u32
+        while ei < d.eff_count.to_u32() {
+            let .Some(ef) = view.potion_effect_at(raw, d.eff_start + ei) else { return .Err("MPOT[${i}].effect[${ei}]: unreadable") }
+            match vd_check_req_ref_id(raw, view, ef.effect_off, ef.effect_len, mut expanded, "MPOT[${i}].effect[${ei}]") {
+                .Ok { .. } => (), .Err { error } => return .Err(move error),
+            }
+            ei += 1u32
+        }
+        i += 1u32
+    }
+    total_recs += poc.to_u64()
+
+    // MENX (entity-owned)
+    let exc: u32 = view.entity_ext_count()
+    i = 0u32
+    while i < exc {
+        let .Some(d) = view.entity_ext_at(raw, i) else { return .Err("MENX[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ENTITY, d.entity_hash) {
+            return .Err("MENX[${i}]: entity_hash must reference an entity defined in this content.mcnt")
+        }
+        match vd_check_opt_ref_id(raw, view, d.texture_off, d.texture_len, false, mut expanded, "MENX[${i}].texture") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, d.aux_id_off, d.aux_id_len, false, mut expanded, "MENX[${i}].aux_id") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        i += 1u32
+    }
+    total_recs += exc.to_u64()
+
+    // MSPN (entity-owned)
+    let spc: u32 = view.spawn_placement_count()
+    i = 0u32
+    while i < spc {
+        let .Some(d) = view.spawn_placement_at(raw, i) else { return .Err("MSPN[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ENTITY, d.entity_hash) {
+            return .Err("MSPN[${i}]: entity_hash must reference an entity defined in this content.mcnt")
+        }
+        i += 1u32
+    }
+    total_recs += spc.to_u64()
+
+    // MZMB (entity-owned)
+    let zmc: u32 = view.zombie_count()
+    i = 0u32
+    while i < zmc {
+        let .Some(d) = view.zombie_at(raw, i) else { return .Err("MZMB[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_ENTITY, d.entity_hash) {
+            return .Err("MZMB[${i}]: entity_hash must reference an entity defined in this content.mcnt")
+        }
+        match vd_check_opt_ref_id(raw, view, d.texture_off, d.texture_len, false, mut expanded, "MZMB[${i}].texture") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_ref_id(raw, view, d.eyes_off, d.eyes_len, false, mut expanded, "MZMB[${i}].eyes") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        i += 1u32
+    }
+    total_recs += zmc.to_u64()
+
+    // MBX2 (block-owned)
+    let b2c: u32 = view.block_ext2_count()
+    i = 0u32
+    while i < b2c {
+        let .Some(d) = view.block_ext2_at(raw, i) else { return .Err("MBX2[${i}]: unreadable") }
+        if !vd_table_has_hash(raw, view, TBL_BLOCK, d.block_hash) {
+            return .Err("MBX2[${i}]: block_hash must reference a block defined in this content.mcnt")
+        }
+        match vd_check_opt_ref_id(raw, view, d.sound_set_off, d.sound_set_len, false, mut expanded, "MBX2[${i}].sound_set") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        i += 1u32
+    }
+    total_recs += b2c.to_u64()
+
+    // MPOI (defined ID; blocks_csv must reference own TBL_BLOCK)
+    let pic: u32 = view.poi_type_count()
+    let prev_pi: u64 = 0u64
+    i = 0u32
+    while i < pic {
+        let .Some(d) = view.poi_type_at(raw, i) else { return .Err("MPOI[${i}]: unreadable") }
+        if i > 0u32 && d.id_hash <= prev_pi { return .Err("MPOI[${i}]: duplicate or unsorted id_hash") }
+        prev_pi = d.id_hash
+        match vd_check_defined_id(raw, view, d.id_hash, d.name_off, d.name_len, owned, check_ownership, false, mut expanded, "MPOI[${i}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        let bcsv: [u8] = match vd_check_opt_span(raw, view, d.blocks_off, d.blocks_len, VD_MAX_CSV_BYTES, mut expanded, "MPOI[${i}].blocks_csv") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if !vd_is_valid_id_csv(bcsv, VD_MAX_CSV_ITEMS, false) {
+            return .Err("MPOI[${i}].blocks_csv: invalid block identifier CSV")
+        }
+        let st: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci <= bcsv.len() {
+            if ci == bcsv.len() || bcsv[ci] == ',' {
+                let tok: [u8] = bcsv[st..ci]
+                if !vd_table_has_hash(raw, view, TBL_BLOCK, std.hash.xxh64(tok, 0u64)) {
+                    return .Err("MPOI[${i}].blocks_csv: '${std.text.from_utf8_lossy(tok)}' must be a block defined in this content.mcnt")
+                }
+                st = ci + 1u64
+            }
+            ci += 1u64
+        }
+        i += 1u32
+    }
+    total_recs += pic.to_u64()
+
+    // MVPR (defined ID)
+    let vpc: u32 = view.villager_prof_count()
+    let prev_vp: u64 = 0u64
+    i = 0u32
+    while i < vpc {
+        let .Some(d) = view.villager_prof_at(raw, i) else { return .Err("MVPR[${i}]: unreadable") }
+        if i > 0u32 && d.id_hash <= prev_vp { return .Err("MVPR[${i}]: duplicate or unsorted id_hash") }
+        prev_vp = d.id_hash
+        match vd_check_defined_id(raw, view, d.id_hash, d.name_off, d.name_len, owned, check_ownership, false, mut expanded, "MVPR[${i}]") {
+            .Ok { .. } => (), .Err { error } => return .Err(move error),
+        }
+        let poi_s: [u8] = match vd_check_req_ref_id(raw, view, d.poi_off, d.poi_len, mut expanded, "MVPR[${i}].poi_id") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if vd_find_colon(poi_s) is .Some(colon) {
+            let pns: [u8] = poi_s[0u64..colon]
+            if is_reserved_content_namespace(pns) || (check_ownership && !vd_ns_is_owned(pns, owned)) {
+                return .Err("MVPR[${i}].poi_id: namespace must be owned by this mod")
+            }
+        }
+        match vd_check_opt_ref_id(raw, view, d.sound_off, d.sound_len, false, mut expanded, "MVPR[${i}].work_sound") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        match vd_check_opt_text(raw, view, d.name_key_off, d.name_key_len, VD_MAX_TEXT_BYTES, false, mut expanded, "MVPR[${i}].name_key") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        let tcsv: [u8] = match vd_check_opt_span(raw, view, d.trades_off, d.trades_len, VD_MAX_CSV_BYTES, mut expanded, "MVPR[${i}].trade_sets") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if !vd_is_valid_trade_sets_csv(tcsv) {
+            return .Err("MVPR[${i}].trade_sets: expected comma-separated '<1..5>=<ns:path>' entries")
+        }
+        match vd_check_opt_ref_id(raw, view, d.hero_gift_off, d.hero_gift_len, false, mut expanded, "MVPR[${i}].hero_gift") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+        i += 1u32
+    }
+    total_recs += vpc.to_u64()
+
+    // MVBL (vanilla block light overrides: intentionally targets minecraft:<path>,
+    // 11..=256 bytes, light in 0..=15, zeroed reserved bytes; higher-light-wins on merge).
+    let vlc: u32 = view.vanilla_block_light_count()
+    if vlc.to_u64() > VANILLA_BLOCK_LIGHT_MAX_COUNT {
+        return .Err("MVBL record count ${vlc} exceeds limit of ${VANILLA_BLOCK_LIGHT_MAX_COUNT}")
+    }
+    let prev_vl: u64 = 0u64
+    i = 0u32
+    while i < vlc {
+        let .Some(d) = view.vanilla_block_light_at(raw, i) else { return .Err("MVBL[${i}]: unreadable") }
+        if d.block_hash == 0u64 || (i > 0u32 && d.block_hash <= prev_vl) {
+            return .Err("MVBL[${i}]: zero, duplicate, or unsorted block_hash")
+        }
+        prev_vl = d.block_hash
+        let s: [u8] = match vd_check_opt_span(raw, view, d.name_off, d.name_len, VANILLA_BLOCK_LIGHT_MAX_ID_BYTES, mut expanded, "MVBL[${i}].block_id") {
+            .Ok { value } => value, .Err { error } => return .Err(move error),
+        }
+        if s.len() < 11u64 || !vd_starts_with(s, "minecraft:")
+            || !vd_is_strict_path_len(s[10u64..s.len()], VANILLA_BLOCK_LIGHT_MAX_ID_BYTES - 10u64)
+        {
+            return .Err("MVBL[${i}].block_id: expected strict lowercase 'minecraft:<path>' (11..=256 bytes, no traversal)")
+        }
+        if d.block_hash != std.hash.xxh64(s, 0u64) {
+            return .Err("MVBL[${i}]: block_hash does not match block_id")
+        }
+        let rec: u64 = view.vanilla_block_lights.off + i.to_u64() * view.vanilla_block_lights.stride
+        if d.light > VANILLA_BLOCK_LIGHT_MAX || raw[rec + 17u64] != 0u8 || wire.get_u16_le(raw, rec + 18u64) != 0u16 || wire.get_u32_le(raw, rec + 20u64) != 0u32 {
+            return .Err("MVBL[${i}]: invalid light level or non-zero reserved bytes")
+        }
+        i += 1u32
+    }
+    total_recs += vlc.to_u64()
+    .Ok(())
+}
+
+priv fn vd_reencode_single(raw: [u8], view: ContentPackView) -> Result<Vec<u8>, str> {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let seen: Vec<Set<u64>> = new_seen_tables()
+    let seen_stats: Set<u64> = Set.new<u64>()
+    let seen_rules: Set<u64> = Set.new<u64>()
+    let seen_triggers: Set<u64> = Set.new<u64>()
+    let seen_game_events: Set<u64> = Set.new<u64>()
+    let seen_spawn_eggs: Set<u64> = Set.new<u64>()
+    match merge_blob(0u32, raw, view, true, mut seen, mut seen_stats, mut seen_rules, mut seen_triggers, mut seen_game_events, mut seen_spawn_eggs, mut b) {
+        .Ok { .. } => (),
+        .Err { error } => match error {
+            .DuplicateId { table_idx, .. } => return .Err("duplicate identifier in table ${table_idx} during canonical re-encode"),
+            .PropPoolOverflow => return .Err("MBSP state-property link pool exceeds 65535 entries"),
+            .InvalidInput { error: ce, .. } => return .Err("canonical re-encode failed: ${vd_fmt_content_err(ce)}"),
+            .NoReadableInput => return .Err("canonical re-encode failed: unreadable input"),
+        },
+    }
+    match finish_merge(move b) {
+        .Ok { value } => .Ok(move value),
+        .Err { error } => match error {
+            .PropPoolOverflow => .Err("MBSP state-property link pool exceeds 65535 entries"),
+            .InvalidInput { error: ce, .. } => .Err("canonical re-encode failed: ${vd_fmt_content_err(ce)}"),
+            _ => .Err("canonical re-encode failed"),
+        },
+    }
+}
+
+/// Strictly validates a data-only `content.mcnt` blob fail-closed and returns its
+/// canonically decoded and re-encoded `MCNT` v1 bytes.
+///
+/// When `check_ownership` is `true`, every defined content ID must belong to
+/// `owned_namespaces` (reserved namespaces `minecraft`, `marrow`, and `c` are
+/// always rejected, except empty stubs targeting the 10 standard vanilla item
+/// creative tabs in `TBL_CREATIVE_TAB`). When `require_canonical` is `true`,
+/// also rejects any input whose bytes differ from the canonical re-encoding.
+pub fn validate_data_only_mcnt(
+    raw: [u8],
+    owned_namespaces: [str],
+    check_ownership: bool,
+    require_canonical: bool,
+) -> Result<Vec<u8>, str> {
+    if check_ownership {
+        if owned_namespaces.len() == 0u64 {
+            return .Err("mod declares no valid owned resource namespace for content.mcnt")
+        }
+        let ni: u64 = 0u64
+        while ni < owned_namespaces.len() {
+            let nb: [u8] = owned_namespaces[ni]
+            if !is_strict_resource_namespace(nb) {
+                return .Err("invalid declared namespace '${owned_namespaces[ni]}' in marrow.blood")
+            }
+            if is_reserved_content_namespace(nb) {
+                return .Err("declared namespace '${owned_namespaces[ni]}' is reserved and cannot own content.mcnt definitions")
+            }
+            ni += 1u64
+        }
+    }
+
+    let flags: u32 = match vd_check_envelope_pre_open(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    let view: ContentPackView = match ContentPackView.open(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(vd_fmt_content_err(error)),
+    }
+    match vd_check_exact_coverage(raw, flags, view) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+
+    let expanded: u64 = 0u64
+    let total_recs: u64 = match vd_check_core_tables(raw, view, owned_namespaces, check_ownership, mut expanded) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    match vd_check_direct_extensions(raw, flags, view, owned_namespaces, check_ownership, mut expanded, mut total_recs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    match vd_check_mext_subtables(raw, view, owned_namespaces, check_ownership, mut expanded, mut total_recs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    if total_recs > DATA_MCNT_MAX_TOTAL_RECORDS {
+        return .Err("MCNT total record count ${total_recs} exceeds limit of ${DATA_MCNT_MAX_TOTAL_RECORDS}")
+    }
+
+    let canon: Vec<u8> = match vd_reencode_single(raw, view) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    if canon.len() > DATA_MCNT_MAX_BYTES {
+        return .Err("canonical MCNT exceeds maximum size (${canon.len()} > ${DATA_MCNT_MAX_BYTES} bytes)")
+    }
+    if require_canonical && !std.bytes.eq(raw, canon.view_of()) {
+        return .Err("content.mcnt is not in canonical MCNT encoding (re-generate with 'marrow export-content' or 'marrow pack')")
+    }
+    .Ok(move canon)
+}
+
+priv fn vd_span_has_hash(raw: [u8], span: TableSpan, target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < span.count {
+        if wire.get_u64_le(raw, span.off + i * span.stride) == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vd_check_ext_span_conflicts(
+    cand: [u8],
+    cv: ContentPackView,
+    cspan: TableSpan,
+    cand_label: str,
+    existing: [u8],
+    espan: TableSpan,
+    existing_label: str,
+    name: str,
+) -> Result<(), str> {
+    if cspan.count == 0u64 || espan.count == 0u64 {
+        return .Ok(())
+    }
+    let i: u64 = 0u64
+    while i < cspan.count {
+        let at: u64 = cspan.off + i * cspan.stride
+        let h: u64 = wire.get_u64_le(cand, at)
+        if vd_span_has_hash(existing, espan, h) {
+            let id_s: str = std.text.from_utf8_lossy(cv.read_str(cand, wire.get_u32_le(cand, at + 8u64), wire.get_u32_le(cand, at + 12u64)))
+            return .Err("conflicting ${name} ID '${id_s}' in '${cand_label}' (already defined in '${existing_label}')")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Checks whether `candidate` (a validated `MCNT` blob) defines any identifier that
+/// collides with `existing` across all 16 core tables (excluding shared allowlisted
+/// `minecraft:*` `TBL_CREATIVE_TAB` stubs), `TBL_KEYBIND` translation keys, and all
+/// 7 ID-defining extension tables (`MCST`, `MGRL`, `MCRT`, `MGEV`, `MPOT`, `MPOI`, `MVPR`).
+pub fn check_mcnt_id_conflicts(
+    candidate: [u8],
+    cand_label: str,
+    existing: [u8],
+    existing_label: str,
+) -> Result<(), str> {
+    let .Ok { value: cv } = ContentPackView.open(candidate) else {
+        return .Err("${cand_label}: unreadable MCNT payload")
+    }
+    let .Ok { value: ev } = ContentPackView.open(existing) else {
+        return .Err("${existing_label}: unreadable MCNT payload")
+    }
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let cc: u64 = cv.tab_count[t].to_u64()
+        let ec: u64 = ev.tab_count[t].to_u64()
+        if cc > 0u64 && ec > 0u64 {
+            let ebase: u64 = ev.tab_off[t].to_u64()
+            let estr: u64 = ev.tab_stride[t].to_u64()
+            let tname: str = mcnt_table_name(t)
+            let ei: u64 = 0u64
+            while ei < ec {
+                let eat: u64 = ebase + ei * estr
+                let eid_b: [u8] = ev.read_str(existing, wire.get_u32_le(existing, eat + 8u64), wire.get_u32_le(existing, eat + 12u64))
+                let eh_raw: u64 = wire.get_u64_le(existing, eat)
+                let eh: u64 = if eid_b.len() > 0u64 { std.hash.xxh64(eid_b, 0u64) } else { eh_raw }
+                let is_shared_vanilla_tab: bool = t == TBL_CREATIVE_TAB
+                    && vd_starts_with(eid_b, "minecraft:")
+                    && is_allowed_vanilla_creative_tab_path(eid_b[10u64..eid_b.len()])
+                if !is_shared_vanilla_tab && (vd_table_has_hash(candidate, cv, t, eh) || (eh_raw != eh && vd_table_has_hash(candidate, cv, t, eh_raw))) {
+                    let id_s: str = std.text.from_utf8_lossy(eid_b)
+                    return .Err("conflicting ${tname} ID '${id_s}' in '${cand_label}' (already defined in '${existing_label}')")
+                }
+                if t == TBL_KEYBIND && eid_b.len() > 0u64 {
+                    let emap: str = vd_kb_mapping_name(eid_b)
+                    let cbase: u64 = cv.tab_off[TBL_KEYBIND].to_u64()
+                    let cstr: u64 = cv.tab_stride[TBL_KEYBIND].to_u64()
+                    let ci: u64 = 0u64
+                    while ci < cc {
+                        let cat: u64 = cbase + ci * cstr
+                        let cid_b: [u8] = cv.read_str(candidate, wire.get_u32_le(candidate, cat + 8u64), wire.get_u32_le(candidate, cat + 12u64))
+                        if vd_kb_mapping_name(cid_b) == emap {
+                            return .Err("keybind '${std.text.from_utf8_lossy(cid_b)}' in '${cand_label}' collides with '${std.text.from_utf8_lossy(eid_b)}' in '${existing_label}' on translation key '${emap}'")
+                        }
+                        ci += 1u64
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        t += 1u64
+    }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.custom_stats, cand_label, existing, ev.custom_stats, existing_label, "custom_stat") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.game_rules, cand_label, existing, ev.game_rules, existing_label, "game_rule") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.criterion_triggers, cand_label, existing, ev.criterion_triggers, existing_label, "criterion_trigger") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.game_events, cand_label, existing, ev.game_events, existing_label, "game_event") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.potions, cand_label, existing, ev.potions, existing_label, "potion") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.poi_types, cand_label, existing, ev.poi_types, existing_label, "poi_type") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    match vd_check_ext_span_conflicts(candidate, cv, cv.villager_profs, cand_label, existing, ev.villager_profs, existing_label, "villager_profession") { .Ok { .. } => (), .Err { error } => return .Err(move error) }
+    .Ok(())
+}
+
+priv fn vd_record_ns(mut nss: Vec<str>, id_b: [u8]) {
+    let .Some(colon) = vd_find_colon(id_b) else { return }
+    let ns: str = std.text.from_utf8_lossy(id_b[0u64..colon])
+    let i: u64 = 0u64
+    while i < nss.len() {
+        if nss[i] == ns { return }
+        i += 1u64
+    }
+    nss.push(move ns)
+}
+
+priv fn vd_push_ext_count(mut exts: Vec<McntExtSummary>, fourcc: str, name: str, count: u64, mut total: u64) {
+    if count > 0u64 {
+        total += count
+        exts.push(McntExtSummary { fourcc: fourcc.clone(), name: name.clone(), count: count.to_u32(), ids: Vec.new<str>() })
+    }
+}
+
+priv fn vd_push_ext_ids(
+    mut exts: Vec<McntExtSummary>,
+    raw: [u8],
+    view: ContentPackView,
+    span: TableSpan,
+    fourcc: str,
+    name: str,
+    mut nss: Vec<str>,
+    mut defined: u64,
+    mut total: u64,
+) {
+    if span.count == 0u64 {
+        return
+    }
+    let ids: Vec<str> = Vec.with_capacity<str>(span.count)
+    let i: u64 = 0u64
+    while i < span.count {
+        let at: u64 = span.off + i * span.stride
+        let id_b: [u8] = view.read_str(raw, wire.get_u32_le(raw, at + 8u64), wire.get_u32_le(raw, at + 12u64))
+        vd_record_ns(mut nss, id_b)
+        ids.push(std.text.from_utf8_lossy(id_b))
+        i += 1u64
+    }
+    defined += span.count
+    total += span.count
+    exts.push(McntExtSummary { fourcc: fourcc.clone(), name: name.clone(), count: span.count.to_u32(), ids: move ids })
+}
+
+/// Extracts a deterministic static summary of all 16 core `MCNT` tables, present
+/// extension chunks, namespaces, and defined IDs from a BLAKE3-verified `MCNT` blob.
+pub fn summarize_mcnt(raw: [u8]) -> Result<McntSummary, str> {
+    let view: ContentPackView = match ContentPackView.open(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(vd_fmt_content_err(error)),
+    }
+    let nss: Vec<str> = Vec.new<str>()
+    let tables: Vec<McntTableSummary> = Vec.with_capacity<McntTableSummary>(TABLE_COUNT)
+    let defined: u64 = 0u64
+    let total: u64 = 0u64
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let cnt: u64 = view.tab_count[t].to_u64()
+        let base: u64 = view.tab_off[t].to_u64()
+        let stride: u64 = view.tab_stride[t].to_u64()
+        let ids: Vec<str> = Vec.with_capacity<str>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            let at: u64 = base + i * stride
+            let id_b: [u8] = view.read_str(raw, wire.get_u32_le(raw, at + 8u64), wire.get_u32_le(raw, at + 12u64))
+            vd_record_ns(mut nss, id_b)
+            ids.push(std.text.from_utf8_lossy(id_b))
+            i += 1u64
+        }
+        defined += cnt
+        total += cnt
+        tables.push(McntTableSummary {
+            index: t
+            name: mcnt_table_name(t).clone()
+            count: cnt.to_u32()
+            ids: move ids
+        })
+        t += 1u64
+    }
+
+    let exts: Vec<McntExtSummary> = Vec.new<McntExtSummary>()
+    vd_push_ext_count(mut exts, "MSHP", "block_shape", view.shapes.count, mut total)
+    let msh2: [u8] = mcnt_msh2_slice(raw)
+    if msh2.len() > 0u64 {
+        vd_push_ext_count(mut exts, "MSH2", "block_shape_v2", msh2_entry_count(msh2).to_u64(), mut total)
+    }
+    if view.prop_links.present {
+        vd_push_ext_count(mut exts, "MBSP", "block_state_props", view.prop_links.entry_count, mut total)
+    }
+    vd_push_ext_count(mut exts, "MBLB", "block_base", view.bases.count, mut total)
+    if view.entity_seats.present {
+        vd_push_ext_count(mut exts, "MSET", "entity_seats", view.entity_seats.entry_count, mut total)
+    }
+    vd_push_ext_count(mut exts, "MITM", "item_meta", view.item_metas.count, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.custom_stats, "MCST", "custom_stat", mut nss, mut defined, mut total)
+    if view.item_extras.present {
+        vd_push_ext_count(mut exts, "MITX", "item_extras", view.item_extras.entry_count, mut total)
+    }
+    if view.item_display.present {
+        vd_push_ext_count(mut exts, "MITD", "item_display", view.item_display.bar_count + view.item_display.tab_count, mut total)
+    }
+    if view.item_tooltips.present {
+        vd_push_ext_count(mut exts, "MTTP", "item_tooltips", view.item_tooltips.entry_count, mut total)
+    }
+    vd_push_ext_ids(mut exts, raw, view, view.game_rules, "MGRL", "game_rule", mut nss, mut defined, mut total)
+    vd_push_ext_count(mut exts, "MENB", "entity_base", view.entity_bases.count, mut total)
+    vd_push_ext_count(mut exts, "MBLX", "block_extras", view.block_extras.count, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.criterion_triggers, "MCRT", "criterion_trigger", mut nss, mut defined, mut total)
+    vd_push_ext_count(mut exts, "MFLX", "fluid_extras", view.fluid_extras.count, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.game_events, "MGEV", "game_event", mut nss, mut defined, mut total)
+    vd_push_ext_count(mut exts, "MSEG", "spawn_egg", view.spawn_eggs.count, mut total)
+    vd_push_ext_count(mut exts, "MPRJ", "projectile_extra", view.proj_extras.count, mut total)
+    vd_push_ext_count(mut exts, "MIT2", "item_ext2", view.item_ext2.count, mut total)
+    vd_push_ext_count(mut exts, "MIAM", "item_attr_mod", view.item_attr_mods.count, mut total)
+    vd_push_ext_count(mut exts, "MSKL", "skull", view.skulls.count, mut total)
+    vd_push_ext_count(mut exts, "MSMT", "smithing_template", view.smithing_tmpls.count, mut total)
+    vd_push_ext_count(mut exts, "MBTN", "block_tint", view.block_tints.count, mut total)
+    vd_push_ext_count(mut exts, "MBAP", "block_anim_particle", view.block_anim_particles.count, mut total)
+    vd_push_ext_count(mut exts, "MBTP", "block_tint_proc", view.block_tint_procs.count, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.potions, "MPOT", "potion", mut nss, mut defined, mut total)
+    vd_push_ext_count(mut exts, "MENX", "entity_ext", view.entity_exts.count, mut total)
+    vd_push_ext_count(mut exts, "MSPN", "spawn_placement", view.spawn_placements.count, mut total)
+    vd_push_ext_count(mut exts, "MZMB", "zombie", view.zombies.count, mut total)
+    vd_push_ext_count(mut exts, "MBX2", "block_ext2", view.block_ext2.count, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.poi_types, "MPOI", "poi_type", mut nss, mut defined, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.villager_profs, "MVPR", "villager_profession", mut nss, mut defined, mut total)
+    vd_push_ext_ids(mut exts, raw, view, view.vanilla_block_lights, "MVBL", "vanilla_block_light", mut nss, mut defined, mut total)
+
+    nss.sort()
+    .Ok(McntSummary {
+        total_bytes: view.total_bytes
+        defined_records: defined
+        total_records: total
+        namespaces: move nss
+        tables: move tables
+        extensions: move exts
+    })
+}
