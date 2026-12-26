@@ -44,6 +44,7 @@ import java.util.zip.CRC32;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.core.registries.BuiltInClientRegistries;
 import net.minecraft.client.core.registries.ClientRegistries;
+import net.minecraft.client.multiplayer.SessionSearchTrees;
 import net.minecraft.client.particle.ParticleProvider;
 import net.minecraft.client.particle.ParticleResources;
 import net.minecraft.core.BlockPos;
@@ -681,6 +682,50 @@ public final class Mc264RegistrySwapTest {
             boolean tabHasHookV2 = grappleTab.getDisplayItems().stream()
                 .map(ItemStack::getItem).anyMatch(it -> it == hookV2);
             check(tabHasHookV2, "existing grapple:tab includes newly appended grapple:hook_v2");
+
+            // Issue #1153: patched CreativeModeTabs + custom mod creative tab items sync into
+            // SessionSearchTrees, and missing searchTrees / failed rebuild clears CACHED_PARAMETERS.
+            boolean searchHasHookV2 = CreativeModeTabs.searchTab().getDisplayItems().stream()
+                .map(ItemStack::getItem).anyMatch(it -> it == hookV2);
+            check(searchHasHookV2, "i1153: searchTab includes custom-tab mod item grapple:hook_v2");
+            long ep1153 = MarrowCreativeReset.tabsResetEpoch();
+            boolean rebuiltNullTrees = CreativeModeTabs.tryRebuildTabContents(
+                FeatureFlags.DEFAULT_FLAGS, true, tabLookup);
+            check(rebuiltNullTrees, "i1153: rebuild true before null-searchTrees finish");
+            Mc264EmiMenu.finishCreativeTabRebuild(
+                null, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, rebuiltNullTrees, false, ep1153);
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "i1153: null searchTrees cleared patched CreativeModeTabs.CACHED_PARAMETERS");
+            Mc264EmiMenu.finishCreativeTabRebuild(
+                null, FeatureFlags.DEFAULT_FLAGS, false, tabLookup, false, true,
+                MarrowCreativeReset.tabsResetEpoch());
+            check(CreativeModeTabs.tryRebuildTabContents(FeatureFlags.DEFAULT_FLAGS, false, tabLookup),
+                "i1153: rebuildFailed cleared patched CreativeModeTabs.CACHED_PARAMETERS");
+            // Swap ENCHANTMENT for a frozen empty registry so ItemEnchantments.getTagOrEmpty does
+            // not dereference synthetic unbound VanillaRegistries tags (minecraft:tooltip_order).
+            net.minecraft.core.MappedRegistry<net.minecraft.world.item.enchantment.Enchantment> emptyEnch =
+                new net.minecraft.core.MappedRegistry<>(Registries.ENCHANTMENT, com.mojang.serialization.Lifecycle.stable());
+            emptyEnch.freeze();
+            HolderLookup.Provider searchLookup = HolderLookup.Provider.create(
+                java.util.stream.Stream.concat(
+                    tabLookup.listRegistries().filter(r -> !r.key().equals(Registries.ENCHANTMENT)),
+                    java.util.stream.Stream.of(emptyEnch)));
+            SessionSearchTrees modSearchTrees = new SessionSearchTrees();
+            long epMod = MarrowCreativeReset.tabsResetEpoch();
+            boolean rebuiltMod = CreativeModeTabs.tryRebuildTabContents(
+                FeatureFlags.DEFAULT_FLAGS, true, searchLookup);
+            Mc264EmiMenu.finishCreativeTabRebuild(
+                modSearchTrees, FeatureFlags.DEFAULT_FLAGS, false, searchLookup, rebuiltMod, false, epMod);
+            check(modSearchTrees.creativeNameSearch().search("hook_v2").stream()
+                    .anyMatch(st -> st.getItem() == hookV2),
+                "i1153: creativeNameSearch finds mod item grapple:hook_v2 by path");
+            check(modSearchTrees.creativeNameSearch().search("grapple:hook_v2").stream()
+                    .anyMatch(st -> st.getItem() == hookV2),
+                "i1153: creativeNameSearch finds mod item grapple:hook_v2 by id");
+            check(modSearchTrees.creativeNameSearch().search("stone").stream()
+                    .anyMatch(st -> st.getItem() == net.minecraft.world.item.Items.STONE),
+                "i1153: creativeNameSearch still finds vanilla stone with mod tabs loaded");
+            Mc264EmiMenu.reset();
 
             // 7. appendContent fail-closed on state_bits change.
             int blocksBeforeFail = BuiltInRegistries.BLOCK.size();

@@ -26,6 +26,8 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.AbstractRecipeBookScreen;
 import net.minecraft.client.gui.screens.recipebook.RecipeBookComponent;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.SessionSearchTrees;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -131,13 +133,61 @@ public final class Mc264EmiMenu {
         }
     }
 
+    private static final class SearchSyncKey {
+        final WeakReference<SessionSearchTrees> trees;
+        final FeatureFlagSet features;
+        final WeakReference<HolderLookup.Provider> holders;
+        final long resetEpoch;
+        final long overrideEpoch;
+        final boolean hasOp;
+
+        SearchSyncKey(
+            SessionSearchTrees trees,
+            FeatureFlagSet features,
+            HolderLookup.Provider holders,
+            long resetEpoch,
+            long overrideEpoch,
+            boolean hasOp
+        ) {
+            this.trees = new WeakReference<>(trees);
+            this.features = features;
+            this.holders = new WeakReference<>(holders);
+            this.resetEpoch = resetEpoch;
+            this.overrideEpoch = overrideEpoch;
+            this.hasOp = hasOp;
+        }
+
+        boolean matches(
+            SessionSearchTrees t,
+            FeatureFlagSet f,
+            HolderLookup.Provider h,
+            long rEpoch,
+            long oEpoch,
+            boolean op
+        ) {
+            return this.resetEpoch == rEpoch
+                && this.overrideEpoch == oEpoch
+                && this.hasOp == op
+                && this.trees.get() == t
+                && this.holders.get() == h
+                && Objects.equals(this.features, f);
+        }
+    }
+
     private static TabSnapshotCache cachedTabs;
+    private static SearchSyncKey lastSyncedSearch;
 
     private Mc264EmiMenu() {}
 
-    /** Clears cached creative-tab snapshots on disconnect, reload, or pack swap. */
+    /** Clears cached creative-tab snapshots and search-tree sync state on disconnect, reload, or pack swap. */
     static void reset() {
         cachedTabs = null;
+        lastSyncedSearch = null;
+    }
+
+    /** Clears the deduplication key so the next creative-tab rebuild refreshes {@link SessionSearchTrees}. */
+    static void invalidateSearchTreeSync() {
+        lastSyncedSearch = null;
     }
 
     /**
@@ -350,10 +400,108 @@ public final class Mc264EmiMenu {
             && Boolean.TRUE.equals(mc.options.operatorItemsTab().get());
     }
 
+    /** Returns the active connection's {@link SessionSearchTrees}, or {@code null} if unavailable. */
+    static SessionSearchTrees searchTreesOf(Minecraft mc) {
+        if (mc == null) {
+            return null;
+        }
+        ClientPacketListener conn = mc.getConnection();
+        return conn != null ? conn.searchTrees() : null;
+    }
+
+    /**
+     * Updates {@code searchTrees} (both tooltip/name and tag trees) from the current
+     * {@link CreativeModeTabs#searchTab()} display items, mirroring vanilla
+     * {@code CreativeModeInventoryScreen.tryRebuildTabContents}.
+     */
+    static boolean syncCreativeSearchTrees(SessionSearchTrees searchTrees, HolderLookup.Provider holders) {
+        if (searchTrees == null || holders == null) {
+            return false;
+        }
+        CreativeModeTab search = CreativeModeTabs.searchTab();
+        if (search == null) {
+            return false;
+        }
+        Collection<ItemStack> display = search.getDisplayItems();
+        List<ItemStack> items = display != null ? List.copyOf(display) : List.of();
+        searchTrees.updateCreativeTooltips(holders, items);
+        searchTrees.updateCreativeTags(items);
+        return true;
+    }
+
+    /**
+     * Completes a render-thread {@link CreativeModeTabs#tryRebuildTabContents} call that requested
+     * {@code hasPermissions = true}: restores {@code hasPermissions = false} when {@code !hasOp},
+     * and keeps the active connection's {@link SessionSearchTrees} aligned with
+     * {@code CreativeModeTabs.CACHED_PARAMETERS}.
+     *
+     * <p>Vanilla {@code CreativeModeInventoryScreen.tryRebuildTabContents} only updates
+     * {@link SessionSearchTrees} when {@code CreativeModeTabs.tryRebuildTabContents} returns
+     * {@code true}. Warming {@code CACHED_PARAMETERS} here without syncing {@code searchTrees}
+     * leaves both creative search trees at {@code SearchTree.empty()}. When no
+     * {@link SessionSearchTrees} is available yet or a rebuild or sync throws, this clears
+     * {@code CACHED_PARAMETERS} via {@link MarrowCreativeReset#resetTabsCache()} so the next
+     * creative inventory open rebuilds and populates the trees.
+     */
+    static void finishCreativeTabRebuild(
+        SessionSearchTrees searchTrees,
+        FeatureFlagSet features,
+        boolean hasOp,
+        HolderLookup.Provider holders,
+        boolean rebuilt,
+        boolean rebuildFailed,
+        long resetEpochBefore
+    ) {
+        if (rebuildFailed) {
+            // CreativeModeTabs.tryRebuildTabContents assigns CACHED_PARAMETERS before
+            // buildAllTabContents runs, so clear it after a failed rebuild.
+            lastSyncedSearch = null;
+            MarrowCreativeReset.resetTabsCache();
+            return;
+        }
+        if (rebuilt && !hasOp) {
+            try {
+                CreativeModeTabs.tryRebuildTabContents(features, false, holders);
+            } catch (RuntimeException ignored) {
+                lastSyncedSearch = null;
+                MarrowCreativeReset.resetTabsCache();
+                return;
+            }
+        }
+        // When !rebuilt && !hasOp, CACHED_PARAMETERS still holds hasPermissions = true. Leave it
+        // for CreativeModeInventoryScreen to rebuild with false instead of indexing operator-only
+        // items into a non-operator session's search tree.
+        if (!rebuilt && !hasOp) {
+            return;
+        }
+        long resetEpoch = MarrowCreativeReset.tabsResetEpoch();
+        long overrideEpoch = Mc264CreativeVariants.overrideEpoch();
+        boolean cacheStable = resetEpoch == resetEpochBefore;
+        SearchSyncKey prev = lastSyncedSearch;
+        if (cacheStable && searchTrees != null && prev != null
+            && prev.matches(searchTrees, features, holders, resetEpoch, overrideEpoch, hasOp)) {
+            return;
+        }
+        try {
+            if (syncCreativeSearchTrees(searchTrees, holders)) {
+                lastSyncedSearch = cacheStable
+                    ? new SearchSyncKey(searchTrees, features, holders, resetEpoch, overrideEpoch, hasOp)
+                    : null;
+            } else if (rebuilt) {
+                lastSyncedSearch = null;
+                MarrowCreativeReset.resetTabsCache();
+            }
+        } catch (RuntimeException ignored) {
+            lastSyncedSearch = null;
+            MarrowCreativeReset.resetTabsCache();
+        }
+    }
+
     /**
      * Builds the client {@code VCAT} snapshot after ensuring {@link CreativeModeTabs} contents are
-     * populated for the loaded {@code mc.level}, restoring the player's operator-tab setting when
-     * rebuilt. Returns {@code null} when components or tags are not yet bound so the caller retries.
+     * populated for the loaded {@code mc.level}, restoring the player's operator-tab setting and
+     * syncing {@link SessionSearchTrees} when rebuilt. Returns {@code null} when components or tags
+     * are not yet bound so the caller retries.
      */
     static Mc264VanillaCatalog.VcatBuild buildClientVcat(Minecraft mc) {
         if (mc == null || !mc.isSameThread() || mc.level == null) {
@@ -362,9 +510,16 @@ public final class Mc264EmiMenu {
         FeatureFlagSet features = mc.level.enabledFeatures();
         HolderLookup.Provider holders = mc.level.registryAccess();
         boolean hasOp = playerHasOperatorTab(mc);
+        long resetEpochBefore = MarrowCreativeReset.tabsResetEpoch();
         boolean rebuilt = false;
+        boolean rebuildFailed = false;
         try {
-            rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
+            try {
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
+            } catch (RuntimeException ex) {
+                rebuildFailed = true;
+                throw ex;
+            }
             return Mc264VanillaCatalog.buildVcatWithSnapshot();
         } catch (RuntimeException ex) {
             String msg = ex.getMessage();
@@ -373,13 +528,8 @@ public final class Mc264EmiMenu {
             }
             return Mc264VanillaCatalog.buildVcatWithSnapshot();
         } finally {
-            if (rebuilt && !hasOp) {
-                try {
-                    CreativeModeTabs.tryRebuildTabContents(features, false, holders);
-                } catch (RuntimeException ignored) {
-                    // Best-effort restore; next creative screen open rebuilds with playerHasOp.
-                }
-            }
+            finishCreativeTabRebuild(
+                searchTreesOf(mc), features, hasOp, holders, rebuilt, rebuildFailed, resetEpochBefore);
         }
     }
 
@@ -482,8 +632,14 @@ public final class Mc264EmiMenu {
             return hit;
         }
         boolean rebuilt = false;
+        boolean rebuildFailed = false;
         try {
-            rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
+            try {
+                rebuilt = CreativeModeTabs.tryRebuildTabContents(features, true, holders);
+            } catch (RuntimeException ex) {
+                rebuildFailed = true;
+                throw ex;
+            }
             List<SnapshotEntry> built = buildTabEntries(tabHash);
             if (built != null) {
                 cache.byTabHash.put(key, built);
@@ -492,13 +648,8 @@ public final class Mc264EmiMenu {
         } catch (RuntimeException ex) {
             return null;
         } finally {
-            if (rebuilt && !hasOp) {
-                try {
-                    CreativeModeTabs.tryRebuildTabContents(features, false, holders);
-                } catch (RuntimeException ignored) {
-                    // Best-effort restore; next creative screen open rebuilds with playerHasOp.
-                }
-            }
+            finishCreativeTabRebuild(
+                searchTreesOf(mc), features, hasOp, holders, rebuilt, rebuildFailed, resetEpoch);
         }
     }
 
