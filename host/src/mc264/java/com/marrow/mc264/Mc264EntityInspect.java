@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowArmadilloAccess;
 import com.marrow.bridge.MarrowMobEffectInstanceAccess;
 import com.marrow.bridge.MarrowTadpoleAccess;
 import com.marrow.bridge.MarrowVillagerAccess;
@@ -57,14 +58,19 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.OwnableEntity;
 import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.control.LookControl;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.animal.armadillo.Armadillo;
 import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.entity.animal.feline.Cat;
 import net.minecraft.world.entity.animal.frog.Tadpole;
+import net.minecraft.world.entity.animal.sniffer.Sniffer;
 import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.decoration.ArmorStand;
@@ -1241,6 +1247,102 @@ public final class Mc264EntityInspect {
             vAcc.marrow$getNumberOfRestocksToday(),
             vAcc.marrow$getLastRestockGameTime(),
             sl.getGameTime());
+    }
+
+    /**
+     * Strictly read-only, server-thread handler for {@link PlayerOpsCodec#SYNC_OP_ENTITY_DROP_TIMER}
+     * ({@code WorldRead.entity_drop_timer}). Never uses reflection, loads chunks, reads NBT, or
+     * mutates entity/brain state. Returns {@code -1} on malformed buffers, {@code 1} with
+     * {@code out[0] == 0} when absent/refused, or {@code 10} when present.
+     */
+    static int syncEntityDropTimer(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ENTITY_DROP_TIMER_REQ_BYTES
+            || in.length < PlayerOpsCodec.ENTITY_DROP_TIMER_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.ENTITY_DROP_TIMER_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null || adapter.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0
+            || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        return encodeEntityDropTimer(e, out, outCap);
+    }
+
+    /**
+     * Encodes the remaining drop or sniff cooldown timer for a live server-side {@link Chicken},
+     * {@link Armadillo}, or {@link Sniffer} into {@code out[0..outCap)}.
+     *
+     * <ul>
+     *   <li>{@link Chicken}: raw {@code Chicken.eggTime} widened to {@code long} (does not filter
+     *       babies, dead mobs, or {@code isChickenJockey()}).</li>
+     *   <li>{@link Armadillo}: raw {@code Armadillo.scuteTime} via zero-reflection
+     *       {@link MarrowArmadilloAccess}, widened to {@code long} (does not filter babies or
+     *       {@code shouldDropLoot}; returns absent if unpatched).</li>
+     *   <li>{@link Sniffer}: checks {@link Brain#hasMemoryValue} for
+     *       {@link MemoryModuleType#SNIFF_COOLDOWN} first (so unregistered or empty slots never
+     *       throw {@code IllegalStateException} or report a sentinel), then reads
+     *       {@link Brain#getTimeUntilExpiry} as a full {@code long}. Preserves a present {@code 0L}
+     *       separately from absent, and returns absent when {@code ttl == Long.MAX_VALUE}
+     *       ({@code MemorySlot.NEVER_EXPIRE}, i.e. {@code canExpire() == false}).</li>
+     * </ul>
+     *
+     * <p>Returns {@code 1} with {@code out[0] == 0} for null, removed, non-{@link ServerLevel},
+     * unsupported, unpatched, or absent/non-expiring entities, or {@code -1} on invalid buffer
+     * bounds.
+     */
+    static int encodeEntityDropTimer(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.ENTITY_DROP_TIMER_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e.level() instanceof ServerLevel)) {
+            out[0] = 0;
+            return 1;
+        }
+        if (e instanceof Chicken chicken) {
+            return PlayerOpsCodec.encodeEntityDropTimer(
+                out, 0, outCap, PlayerOpsCodec.ENTITY_DROP_TIMER_EGG, chicken.eggTime);
+        }
+        if (e instanceof Armadillo armadillo) {
+            if (!(armadillo instanceof MarrowArmadilloAccess acc)) {
+                out[0] = 0;
+                return 1;
+            }
+            return PlayerOpsCodec.encodeEntityDropTimer(
+                out, 0, outCap, PlayerOpsCodec.ENTITY_DROP_TIMER_SCUTE, acc.marrow$getScuteTime());
+        }
+        if (e instanceof Sniffer sniffer) {
+            Brain<Sniffer> brain = sniffer.getBrain();
+            if (brain == null || !brain.hasMemoryValue(MemoryModuleType.SNIFF_COOLDOWN)) {
+                out[0] = 0;
+                return 1;
+            }
+            long ttl = brain.getTimeUntilExpiry(MemoryModuleType.SNIFF_COOLDOWN);
+            if (ttl == Long.MAX_VALUE) {
+                out[0] = 0;
+                return 1;
+            }
+            return PlayerOpsCodec.encodeEntityDropTimer(
+                out, 0, outCap, PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, ttl);
+        }
+        out[0] = 0;
+        return 1;
     }
 
     private int syncEntityDetails(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {

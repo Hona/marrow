@@ -1396,3 +1396,154 @@ test "issue_1159_entity_effects_ex_codec_and_sim_host" {
         assert st.ei.effects.get_view(mob.bits) is .None
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_drop_timer_zero_alloc(
+    st: SimState,
+    eid: ai.EntityId,
+    timer: EntityDropTimer,
+    mut buf: [u8],
+) -> (bool, Option<EntityDropTimer>, Option<EntityDropTimer>) {
+    let ok: bool = encode_entity_drop_timer(mut buf, timer)
+    let dec: Option<EntityDropTimer> = decode_entity_drop_timer(buf)
+    let sim_t: Option<EntityDropTimer> = sim_entity_drop_timer_locked(st, eid)
+    (ok, dec, sim_t)
+}
+
+test "issue_1160_entity_drop_timer_codec_and_sim_host" {
+    assert OP_WR_ENTITY_DROP_TIMER == 0x07B8u32
+    assert ENTITY_DROP_TIMER_REQ_WIRE_BYTES == 8u64
+    assert ENTITY_DROP_TIMER_RESP_WIRE_BYTES == 10u64
+    assert ENTITY_DROP_TIMER_EGG == 1u8
+    assert ENTITY_DROP_TIMER_SCUTE == 2u8
+    assert ENTITY_DROP_TIMER_SNIFF == 3u8
+    assert !is_valid_entity_drop_timer_kind(0u8)
+    assert is_valid_entity_drop_timer_kind(1u8)
+    assert is_valid_entity_drop_timer_kind(2u8)
+    assert is_valid_entity_drop_timer_kind(3u8)
+    assert !is_valid_entity_drop_timer_kind(4u8)
+    assert !is_valid_entity_drop_timer_kind(255u8)
+
+    let buf: [u8; 10] = [0u8; 10]
+    let short_buf: [u8; 9] = [0u8; 9]
+    let long_buf: [u8; 11] = [0u8; 11]
+
+    // Round-trip all three kinds across 0, positive, negative, > i32.MAX, and i64 extremes.
+    let cases: [EntityDropTimer; 9] = [
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_EGG, ticks: 0i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_EGG, ticks: 6000i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_EGG, ticks: -12i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_SCUTE, ticks: 0i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_SCUTE, ticks: 11999i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_SCUTE, ticks: -2147483648i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: 0i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: 5_000_000_000i64 },
+        EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: std.i64.MAX - 1i64 },
+    ]
+    for c in cases {
+        assert !encode_entity_drop_timer(mut short_buf, c)
+        assert encode_entity_drop_timer(mut buf, c)
+        assert buf[0u64] == 1u8 && buf[1u64] == c.kind
+        assert wire.get_i64_le(buf, 2u64) == c.ticks
+        assert decode_entity_drop_timer(buf) == .Some(c)
+    }
+    let min_t: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: std.i64.MIN }
+    assert encode_entity_drop_timer(mut buf, min_t)
+    assert decode_entity_drop_timer(buf) == .Some(min_t)
+    let max_t: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: std.i64.MAX }
+    assert encode_entity_drop_timer(mut buf, max_t)
+    assert decode_entity_drop_timer(buf) == .Some(max_t)
+
+    // Invalid kinds rejected by encoder and decoder.
+    assert !encode_entity_drop_timer(mut buf, EntityDropTimer { kind: 0u8, ticks: 10i64 })
+    assert !encode_entity_drop_timer(mut buf, EntityDropTimer { kind: 4u8, ticks: 10i64 })
+    assert !encode_entity_drop_timer(mut buf, EntityDropTimer { kind: 255u8, ticks: 10i64 })
+
+    // Decoder rejects absent, wrong length, trailing byte, wrong present tag, and invalid kind.
+    assert decode_entity_drop_timer([]) is .None
+    assert decode_entity_drop_timer([0u8]) is .None
+    assert decode_entity_drop_timer([1u8]) is .None
+    assert decode_entity_drop_timer([2u8]) is .None
+    let egg: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_EGG, ticks: 420i64 }
+    assert encode_entity_drop_timer(mut buf, egg)
+    assert decode_entity_drop_timer(buf[0u64..9u64]) is .None
+    assert encode_entity_drop_timer(mut long_buf, egg)
+    assert decode_entity_drop_timer(long_buf) is .None
+    let bad: [u8; 10] = buf
+    bad[0u64] = 0u8
+    assert decode_entity_drop_timer(bad) is .None
+    bad[0u64] = 2u8
+    assert decode_entity_drop_timer(bad) is .None
+    bad[0u64] = 1u8
+    bad[1u64] = 0u8
+    assert decode_entity_drop_timer(bad) is .None
+    bad[1u64] = 4u8
+    assert decode_entity_drop_timer(bad) is .None
+
+    // SimHost parity: present 0 vs .None, > i32.MAX, invalid kind/handle ignored, clear, and entity_despawn.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 77u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 999u64 }
+    let chk: ai.EntityId = ai.ENTITY_NULL
+    let arm: ai.EntityId = ai.ENTITY_NULL
+    let snf: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        chk = WorldWrite.spawn_entity(1u32, 0i32, pos, 0.2f32, 0.7f32, 4.0f32)
+        arm = WorldWrite.spawn_entity(2u32, 0i32, pos, 0.35f32, 0.65f32, 12.0f32)
+        snf = WorldWrite.spawn_entity(3u32, 0i32, pos, 0.95f32, 1.75f32, 14.0f32)
+        assert WorldRead.entity_drop_timer(chk) is .None
+        assert WorldRead.entity_drop_timer(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_drop_timer(gen0) is .None
+        assert WorldRead.entity_drop_timer(unknown) is .None
+    }
+
+    sim_set_entity_drop_timer(s, ai.ENTITY_NULL, egg)
+    sim_set_entity_drop_timer(s, gen0, egg)
+    sim_set_entity_drop_timer(s, chk, EntityDropTimer { kind: 0u8, ticks: 5i64 })
+    sim_set_entity_drop_timer(s, chk, EntityDropTimer { kind: 4u8, ticks: 5i64 })
+    provide { SimHost(s) } {
+        assert WorldRead.entity_drop_timer(gen0) is .None
+        assert WorldRead.entity_drop_timer(chk) is .None
+    }
+
+    let egg0: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_EGG, ticks: 0i64 }
+    let scute: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_SCUTE, ticks: 7200i64 }
+    let sniff_big: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: 5_000_000_000i64 }
+    sim_set_entity_drop_timer(s, chk, egg0)
+    sim_set_entity_drop_timer(s, arm, scute)
+    sim_set_entity_drop_timer(s, snf, sniff_big)
+    // Invalid overwrite must not clobber the valid entry.
+    sim_set_entity_drop_timer(s, chk, EntityDropTimer { kind: 9u8, ticks: 123i64 })
+    provide { SimHost(s) } {
+        assert WorldRead.entity_drop_timer(chk) == .Some(egg0)
+        assert WorldRead.entity_drop_timer(arm) == .Some(scute)
+        assert WorldRead.entity_drop_timer(snf) == .Some(sniff_big)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let (zok, zdec, zsim) = ei_drop_timer_zero_alloc(st, snf, sniff_big, mut buf)
+        assert zok && zdec == .Some(sniff_big) && zsim == .Some(sniff_big)
+    })
+
+    // Present 0 for sniff cooldown stays distinct from cleared .None.
+    let sniff0: EntityDropTimer = EntityDropTimer { kind: ENTITY_DROP_TIMER_SNIFF, ticks: 0i64 }
+    sim_set_entity_drop_timer(s, snf, sniff0)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_drop_timer(snf) == .Some(sniff0)
+    }
+    sim_clear_entity_drop_timer(s, ai.ENTITY_NULL)
+    sim_clear_entity_drop_timer(s, gen0)
+    sim_clear_entity_drop_timer(s, snf)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_drop_timer(snf) is .None
+        assert WorldWrite.entity_despawn(chk)
+        assert WorldRead.entity_drop_timer(chk) is .None
+        assert WorldRead.entity_drop_timer(arm) == .Some(scute)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.ei.drop_timers.lookup(chk.bits) is .None
+        assert st.ei.drop_timers.lookup(snf.bits) is .None
+        assert st.ei.drop_timers.lookup(arm.bits) == .Some(scute)
+    })
+}

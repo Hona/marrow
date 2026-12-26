@@ -345,6 +345,35 @@ public final class Mc264PillarOPr4Test {
         Mc264EntityInspect.onLivingEffectUpdated(null, null, false);
         verifyEntityInspectEffectsExBytecode();
 
+        // #1160: SYNC_OP_ENTITY_DROP_TIMER (40, server-only).
+        checkEq(40, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, "SYNC_OP_ENTITY_DROP_TIMER");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER), "isPlayerSyncOp 40");
+        byte[] dtOut = new byte[PlayerOpsCodec.ENTITY_DROP_TIMER_RESP_BYTES];
+        PlayerOpsCodec.putLe64(vReq, 0, (1L << 32) | 42L);
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, null, 8, dtOut, 10), "drop_timer null in");
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, vReq, 7, dtOut, 10), "drop_timer short inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, vReq, 9, dtOut, 10), "drop_timer long inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, new byte[7], 8, dtOut, 10), "drop_timer short in");
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, vReq, 8, null, 10), "drop_timer null out");
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, vReq, 8, dtOut, 9), "drop_timer short outCap");
+        checkEq(-1, Mc264EntityInspect.syncEntityDropTimer(null, null, vReq, 8, new byte[9], 10), "drop_timer short out");
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(vReq, 0, badId);
+            checkEq(-1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, vReq, 8, dtOut, 10),
+                "drop_timer gated behind server-thread check for id=" + badId);
+            dtOut[0] = 9;
+            checkEq(1, Mc264EntityInspect.syncEntityDropTimer(null, null, vReq, 8, dtOut, 10),
+                "syncEntityDropTimer direct null srv absent len id=" + badId);
+            checkEq(0, dtOut[0], "syncEntityDropTimer direct null srv absent id=" + badId);
+        }
+        dtOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(null, dtOut, 10), "encodeEntityDropTimer null len");
+        checkEq(0, dtOut[0], "encodeEntityDropTimer null absent");
+        checkEq(-1, Mc264EntityInspect.encodeEntityDropTimer(null, null, 10), "encodeEntityDropTimer null out");
+        checkEq(-1, Mc264EntityInspect.encodeEntityDropTimer(null, dtOut, 9), "encodeEntityDropTimer short outCap");
+        checkEq(-1, Mc264EntityInspect.encodeEntityDropTimer(null, new byte[9], 10), "encodeEntityDropTimer short out");
+        verifyEntityInspectDropTimerBytecode();
+
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
             Mc264ExplosionAnimalOps.handleHostCall(null, 199, new byte[0], 0, out, 64), "unknown op 199");
 
@@ -611,6 +640,72 @@ public final class Mc264PillarOPr4Test {
             check(!usesClient, "AbstractVillagerOffersAccess has zero net.minecraft.client refs");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading AbstractVillagerOffersAccess.class", ex);
+        }
+    }
+
+    private static void verifyEntityInspectDropTimerBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present for drop timer check");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean readsEggTime = false;
+            boolean readsSniffCooldown = false;
+            boolean callsScuteTime = false;
+            boolean callsHasMemory = false;
+            boolean callsTimeUntilExpiry = false;
+            boolean callsBrainWrite = false;
+            boolean usesReflect = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce && ce.asInternalName().startsWith("java/lang/reflect/")) {
+                    usesReflect = true;
+                } else if (pe instanceof java.lang.classfile.constantpool.FieldRefEntry fr) {
+                    String owner = fr.owner().asInternalName();
+                    String name = fr.name().stringValue();
+                    if ("net/minecraft/world/entity/animal/chicken/Chicken".equals(owner) && "eggTime".equals(name)) {
+                        readsEggTime = true;
+                    } else if ("net/minecraft/world/entity/ai/memory/MemoryModuleType".equals(owner)
+                        && "SNIFF_COOLDOWN".equals(name)) {
+                        readsSniffCooldown = true;
+                    }
+                } else if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    if ("net/minecraft/world/entity/ai/Brain".equals(owner)) {
+                        if ("hasMemoryValue".equals(name)) {
+                            callsHasMemory = true;
+                        } else if ("getTimeUntilExpiry".equals(name)) {
+                            callsTimeUntilExpiry = true;
+                        } else if ("setMemory".equals(name) || "setMemoryWithExpiry".equals(name)
+                            || "eraseMemory".equals(name) || "tick".equals(name)) {
+                            callsBrainWrite = true;
+                        }
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.InterfaceMethodRefEntry imr) {
+                    if ("com/marrow/bridge/MarrowArmadilloAccess".equals(imr.owner().asInternalName())
+                        && "marrow$getScuteTime".equals(imr.name().stringValue())) {
+                        callsScuteTime = true;
+                    }
+                }
+            }
+            check(!usesReflect, "Mc264EntityInspect has zero java.lang.reflect refs");
+            check(readsEggTime, "Mc264EntityInspect reads Chicken.eggTime directly");
+            check(callsScuteTime, "Mc264EntityInspect reads MarrowArmadilloAccess.marrow$getScuteTime");
+            check(readsSniffCooldown, "Mc264EntityInspect references MemoryModuleType.SNIFF_COOLDOWN");
+            check(callsHasMemory, "Mc264EntityInspect guards SNIFF_COOLDOWN with Brain.hasMemoryValue");
+            check(callsTimeUntilExpiry, "Mc264EntityInspect reads Brain.getTimeUntilExpiry");
+            check(!callsBrainWrite, "Mc264EntityInspect never mutates or ticks Brain");
+            // Ensure encodeEntityDropTimer emits no L2I narrowing or PUTFIELD writes.
+            var enc = cm.methods().stream()
+                .filter(m -> "encodeEntityDropTimer".equals(m.methodName().stringValue()))
+                .findFirst().orElseThrow();
+            boolean narrowsOrWrites = enc.code().orElseThrow().elementStream().anyMatch(ce ->
+                (ce instanceof java.lang.classfile.Instruction ins
+                    && ins.opcode() == java.lang.classfile.Opcode.L2I)
+                || (ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                    && (fi.opcode() == java.lang.classfile.Opcode.PUTFIELD
+                        || fi.opcode() == java.lang.classfile.Opcode.PUTSTATIC)));
+            check(!narrowsOrWrites, "encodeEntityDropTimer never narrows long to int or writes fields");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
         }
     }
 

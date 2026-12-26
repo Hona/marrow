@@ -8648,6 +8648,15 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n != VILLAGER_RESTOCK_RESP_WIRE_BYTES { return .None }
         decode_villager_restock(resp)
     }
+    fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 10] = [0u8; 10]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_DROP_TIMER, req, mut resp) else { return .None }
+        if n != ENTITY_DROP_TIMER_RESP_WIRE_BYTES { return .None }
+        decode_entity_drop_timer(resp)
+    }
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
         let max_e: u64 = ENTITY_MAX_EFFECTS.to_u64()

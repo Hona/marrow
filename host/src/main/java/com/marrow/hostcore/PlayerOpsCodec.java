@@ -316,6 +316,26 @@ public final class PlayerOpsCodec {
     public static final int ENTITY_EFFECTS_EX_MAX_RESP_BYTES =
         4 + ServerEventCodec.ENTITY_MAX_EFFECTS * ServerEventCodec.ENTITY_EFFECT_EX_BYTES;
 
+    /**
+     * Server-only, read-only: read an already loaded {@code Chicken}'s {@code eggTime},
+     * {@code Armadillo}'s {@code scuteTime}, or {@code Sniffer}'s remaining
+     * {@code MemoryModuleType.SNIFF_COOLDOWN} expiry ticks without reflection, chunk loads, writes,
+     * or NBT. Request is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent, or
+     * 10 B when present ({@code present:u8, kind:u8, ticks:i64}).
+     */
+    public static final int SYNC_OP_ENTITY_DROP_TIMER = 40;
+
+    /** Exact request byte size of {@link #SYNC_OP_ENTITY_DROP_TIMER} ({@code entity_id:u64}). */
+    public static final int ENTITY_DROP_TIMER_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_ENTITY_DROP_TIMER} when present. */
+    public static final int ENTITY_DROP_TIMER_RESP_BYTES = 10;
+    /** {@link #SYNC_OP_ENTITY_DROP_TIMER} kind: {@code Chicken.eggTime}. */
+    public static final int ENTITY_DROP_TIMER_EGG = 1;
+    /** {@link #SYNC_OP_ENTITY_DROP_TIMER} kind: {@code Armadillo.scuteTime}. */
+    public static final int ENTITY_DROP_TIMER_SCUTE = 2;
+    /** {@link #SYNC_OP_ENTITY_DROP_TIMER} kind: {@code Sniffer} {@code SNIFF_COOLDOWN} remaining TTL. */
+    public static final int ENTITY_DROP_TIMER_SNIFF = 3;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */
@@ -832,6 +852,34 @@ public final class PlayerOpsCodec {
         putLe64(dst, off + 6, lastRestockGameTime);
         putLe64(dst, off + 14, gameTime);
         return VILLAGER_RESTOCK_RESP_BYTES;
+    }
+
+    /**
+     * Returns {@code true} when {@code kind} is a valid {@link #SYNC_OP_ENTITY_DROP_TIMER} timer
+     * kind ({@link #ENTITY_DROP_TIMER_EGG}, {@link #ENTITY_DROP_TIMER_SCUTE}, or
+     * {@link #ENTITY_DROP_TIMER_SNIFF}).
+     */
+    public static boolean isValidEntityDropTimerKind(int kind) {
+        return kind == ENTITY_DROP_TIMER_EGG
+            || kind == ENTITY_DROP_TIMER_SCUTE
+            || kind == ENTITY_DROP_TIMER_SNIFF;
+    }
+
+    /**
+     * Encodes a present 10-byte {@link #SYNC_OP_ENTITY_DROP_TIMER} response
+     * ({@code present:u8 = 1, kind:u8, ticks:i64} LE) into {@code dst[off..off+cap)} without
+     * narrowing or clamping {@code ticks}. Returns {@link #ENTITY_DROP_TIMER_RESP_BYTES}
+     * ({@code 10}), or {@code -1} on invalid bounds or an unknown {@code kind}.
+     */
+    public static int encodeEntityDropTimer(byte[] dst, int off, int cap, int kind, long ticks) {
+        if (dst == null || off < 0 || cap < ENTITY_DROP_TIMER_RESP_BYTES || off > dst.length - cap
+            || !isValidEntityDropTimerKind(kind)) {
+            return -1;
+        }
+        dst[off] = 1;
+        dst[off + 1] = (byte) kind;
+        putLe64(dst, off + 2, ticks);
+        return ENTITY_DROP_TIMER_RESP_BYTES;
     }
 
     private static byte[] utf8Bytes(String s) {

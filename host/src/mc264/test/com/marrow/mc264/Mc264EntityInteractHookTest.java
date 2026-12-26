@@ -264,6 +264,20 @@ public final class Mc264EntityInteractHookTest {
             }
         }
 
+        private static final class TestArmadillo extends Armadillo
+            implements com.marrow.bridge.MarrowArmadilloAccess {
+            int scuteTime;
+
+            TestArmadillo(Level level) {
+                super(EntityTypes.ARMADILLO, level);
+            }
+
+            @Override
+            public int marrow$getScuteTime() {
+                return this.scuteTime;
+            }
+        }
+
         private static final class SingleClassLoader extends ClassLoader {
             SingleClassLoader(ClassLoader parent) {
                 super(parent);
@@ -1921,6 +1935,227 @@ public final class Mc264EntityInteractHookTest {
                     Mc264EntityInspect.stampEffectUpdated(pMei, 123_456_789L);
                     checkEq(1L, mAcc.marrow$getAppliedNanos(), "patched stampEffectUpdated keeps appliedNanos");
                     checkEq(123_456_789L, mAcc.marrow$getUpdatedNanos(), "patched stampEffectUpdated sets updatedNanos");
+                }
+
+                // #1160: WorldRead.entity_drop_timer (40, server-only): Chicken.eggTime, Armadillo.scuteTime, Sniffer SNIFF_COOLDOWN.
+                {
+                    byte[] dtBuf = new byte[PlayerOpsCodec.ENTITY_DROP_TIMER_RESP_BYTES];
+                    byte[] dtIn = new byte[PlayerOpsCodec.ENTITY_DROP_TIMER_REQ_BYTES];
+
+                    var chk = new net.minecraft.world.entity.animal.chicken.Chicken(EntityTypes.CHICKEN, serverMob.level());
+                    chk.setId(501);
+                    setField(chk, Entity.class, "level", serverLevel);
+
+                    TestArmadillo arm = new TestArmadillo(serverMob.level());
+                    arm.setId(502);
+                    setField(arm, Entity.class, "level", serverLevel);
+
+                    Armadillo rawArm = new Armadillo(EntityTypes.ARMADILLO, serverMob.level());
+                    rawArm.setId(503);
+                    setField(rawArm, Entity.class, "level", serverLevel);
+
+                    Sniffer snf = new Sniffer(EntityTypes.SNIFFER, serverMob.level());
+                    snf.setId(504);
+                    setField(snf, Entity.class, "level", serverLevel);
+
+                    // Chicken: raw eggTime (positive, 0, negative, baby, chicken jockey, Integer.MAX_VALUE).
+                    chk.eggTime = 6_543;
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(chk, dtBuf, 10), "chicken eggTime len");
+                    checkEq(1, dtBuf[0] & 0xFF, "chicken present");
+                    checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_EGG, dtBuf[1] & 0xFF, "chicken kind EGG");
+                    checkEq(6_543L, PlayerOpsCodec.le64(dtBuf, 2), "chicken eggTime 6543");
+                    chk.eggTime = 0;
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(chk, dtBuf, 10), "chicken eggTime 0 present");
+                    checkEq(1, dtBuf[0] & 0xFF, "chicken 0 present tag");
+                    checkEq(0L, PlayerOpsCodec.le64(dtBuf, 2), "chicken eggTime 0 preserved");
+                    chk.eggTime = -7;
+                    chk.setAge(-1200);
+                    chk.setChickenJockey(true);
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(chk, dtBuf, 10), "chicken raw baby/jockey/neg");
+                    checkEq(-7L, PlayerOpsCodec.le64(dtBuf, 2), "chicken eggTime -7 unfiltered");
+                    chk.eggTime = 4_321;
+                    chk.setAge(0);
+                    chk.setChickenJockey(false);
+
+                    // Armadillo: raw scuteTime via MarrowArmadilloAccess; unpatched Armadillo fails closed.
+                    arm.scuteTime = 9_876;
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(arm, dtBuf, 10), "armadillo scuteTime len");
+                    checkEq(1, dtBuf[0] & 0xFF, "armadillo present");
+                    checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_SCUTE, dtBuf[1] & 0xFF, "armadillo kind SCUTE");
+                    checkEq(9_876L, PlayerOpsCodec.le64(dtBuf, 2), "armadillo scuteTime 9876");
+                    arm.scuteTime = 0;
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(arm, dtBuf, 10), "armadillo scuteTime 0 present");
+                    checkEq(0L, PlayerOpsCodec.le64(dtBuf, 2), "armadillo scuteTime 0 preserved");
+                    arm.scuteTime = -15;
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(arm, dtBuf, 10), "armadillo scuteTime neg present");
+                    checkEq(-15L, PlayerOpsCodec.le64(dtBuf, 2), "armadillo scuteTime -15 preserved");
+                    arm.scuteTime = 8_000;
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(rawArm, dtBuf, 10), "unpatched armadillo absent len");
+                    checkEq(0, dtBuf[0] & 0xFF, "unpatched armadillo absent");
+
+                    // Sniffer: missing, vanilla 9600L, present 0L, > Integer.MAX_VALUE, Long.MAX_VALUE - 1,
+                    // non-expiring (setMemory -> MemorySlot.NEVER_EXPIRE == Long.MAX_VALUE), erased, and unregistered/null brain.
+                    var sniffMem = net.minecraft.world.entity.ai.memory.MemoryModuleType.SNIFF_COOLDOWN;
+                    var unit = net.minecraft.util.Unit.INSTANCE;
+                    check(!snf.getBrain().hasMemoryValue(sniffMem), "fresh sniffer has no SNIFF_COOLDOWN");
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer missing memory absent len");
+                    checkEq(0, dtBuf[0] & 0xFF, "sniffer missing memory absent");
+
+                    snf.getBrain().setMemoryWithExpiry(sniffMem, unit, 9_600L);
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer 9600 len");
+                    checkEq(1, dtBuf[0] & 0xFF, "sniffer 9600 present");
+                    checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, dtBuf[1] & 0xFF, "sniffer kind SNIFF");
+                    checkEq(9_600L, PlayerOpsCodec.le64(dtBuf, 2), "sniffer ttl 9600");
+
+                    snf.getBrain().setMemoryWithExpiry(sniffMem, unit, 0L);
+                    check(snf.getBrain().hasMemoryValue(sniffMem), "sniffer ttl 0 still VALUE_PRESENT");
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer 0 present len");
+                    checkEq(1, dtBuf[0] & 0xFF, "sniffer 0 present tag");
+                    checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, dtBuf[1] & 0xFF, "sniffer 0 kind SNIFF");
+                    checkEq(0L, PlayerOpsCodec.le64(dtBuf, 2), "sniffer ttl 0 distinct from absent");
+
+                    long hugeTtl = 5_000_000_000L;
+                    snf.getBrain().setMemoryWithExpiry(sniffMem, unit, hugeTtl);
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer > i32.MAX len");
+                    checkEq(hugeTtl, PlayerOpsCodec.le64(dtBuf, 2), "sniffer ttl not narrowed to int");
+
+                    snf.getBrain().setMemoryWithExpiry(sniffMem, unit, Long.MAX_VALUE - 1L);
+                    checkEq(10, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer MAX-1 len");
+                    checkEq(Long.MAX_VALUE - 1L, PlayerOpsCodec.le64(dtBuf, 2), "sniffer ttl MAX-1 preserved");
+
+                    // Non-expiring memory (MemorySlot.NEVER_EXPIRE == Long.MAX_VALUE, canExpire() == false) -> absent.
+                    snf.getBrain().setMemory(sniffMem, unit);
+                    check(snf.getBrain().hasMemoryValue(sniffMem), "permanent SNIFF_COOLDOWN is present");
+                    checkEq(Long.MAX_VALUE, snf.getBrain().getTimeUntilExpiry(sniffMem), "permanent ttl is Long.MAX_VALUE");
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer non-expiring absent len");
+                    checkEq(0, dtBuf[0] & 0xFF, "sniffer non-expiring absent");
+
+                    snf.getBrain().eraseMemory(sniffMem);
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer erased absent len");
+                    checkEq(0, dtBuf[0] & 0xFF, "sniffer erased absent");
+
+                    // Brain without SNIFF_COOLDOWN registered must return absent without throwing IllegalStateException.
+                    var savedBrain = snf.getBrain();
+                    var emptyBrain = net.minecraft.world.entity.ai.Brain.<Sniffer>provider(java.util.List.of())
+                        .makeBrain(snf, net.minecraft.world.entity.ai.Brain.Packed.EMPTY);
+                    setField(snf, LivingEntity.class, "brain", emptyBrain);
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer unregistered mem absent");
+                    checkEq(0, dtBuf[0] & 0xFF, "sniffer unregistered mem tag 0");
+                    setField(snf, LivingEntity.class, "brain", null);
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(snf, dtBuf, 10), "sniffer null brain absent");
+                    checkEq(0, dtBuf[0] & 0xFF, "sniffer null brain tag 0");
+                    setField(snf, LivingEntity.class, "brain", savedBrain);
+                    snf.getBrain().setMemoryWithExpiry(sniffMem, unit, 1_234L);
+
+                    // Unsupported entity types and non-ServerLevel entities return absent.
+                    for (Entity other : new Entity[] { calf, itemEnt }) {
+                        dtBuf[0] = 9;
+                        checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(other, dtBuf, 10),
+                            "unsupported drop timer absent: " + other.getClass().getSimpleName());
+                        checkEq(0, dtBuf[0] & 0xFF, "unsupported drop timer tag 0");
+                    }
+                    var cliChk = new net.minecraft.world.entity.animal.chicken.Chicken(EntityTypes.CHICKEN, serverMob.level());
+                    cliChk.eggTime = 100;
+                    dtBuf[0] = 9;
+                    checkEq(1, Mc264EntityInspect.encodeEntityDropTimer(cliChk, dtBuf, 10), "non-ServerLevel chicken absent");
+                    checkEq(0, dtBuf[0] & 0xFF, "non-ServerLevel chicken tag 0");
+
+                    // End-to-end Mc264PlayerOps.handleSyncCall: live IDs, transient alias, misses, stopping/stopped, off-thread, removed.
+                    serverLevel.entitiesById.put(501, chk);
+                    serverLevel.entitiesById.put(502, arm);
+                    serverLevel.entitiesById.put(504, snf);
+                    Mc264PlayerOps dtOps = new Mc264PlayerOps(rt);
+                    try {
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        PlayerOpsCodec.putLe64(dtIn, 0, Mc264Adapter.liveEntityId(501));
+                        checkEq(10, dtOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, dtIn, 8, dtBuf, 10),
+                            "handleSyncCall chicken len");
+                        checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_EGG, dtBuf[1] & 0xFF, "handleSyncCall chicken kind");
+                        checkEq(4_321L, PlayerOpsCodec.le64(dtBuf, 2), "handleSyncCall chicken ticks");
+
+                        PlayerOpsCodec.putLe64(dtIn, 0, Mc264Adapter.liveEntityId(502));
+                        checkEq(10, dtOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, dtIn, 8, dtBuf, 10),
+                            "handleSyncCall armadillo len");
+                        checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_SCUTE, dtBuf[1] & 0xFF, "handleSyncCall armadillo kind");
+                        checkEq(8_000L, PlayerOpsCodec.le64(dtBuf, 2), "handleSyncCall armadillo ticks");
+
+                        long snfAlias = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 504L;
+                        adapter.bindTransientEntity(fakeSrv, snfAlias, 504);
+                        PlayerOpsCodec.putLe64(dtIn, 0, snfAlias);
+                        checkEq(10, dtOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, dtIn, 8, dtBuf, 10),
+                            "handleSyncCall sniffer transient alias len");
+                        checkEq(PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, dtBuf[1] & 0xFF, "handleSyncCall sniffer kind");
+                        checkEq(1_234L, PlayerOpsCodec.le64(dtBuf, 2), "handleSyncCall sniffer ticks");
+
+                        for (long missId : new long[] { 0L, 501L, 1L << 32, (2L << 32) | 501L, Mc264Adapter.liveEntityId(9998) }) {
+                            PlayerOpsCodec.putLe64(dtIn, 0, missId);
+                            dtBuf[0] = 9;
+                            checkEq(1, Mc264EntityInspect.syncEntityDropTimer(fakeSrv, adapter, dtIn, 8, dtBuf, 10),
+                                "drop_timer miss id=" + missId);
+                            checkEq(0, dtBuf[0] & 0xFF, "drop_timer miss tag 0");
+                        }
+
+                        PlayerOpsCodec.putLe64(dtIn, 0, Mc264Adapter.liveEntityId(501));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(1, Mc264EntityInspect.syncEntityDropTimer(fakeSrv, adapter, dtIn, 8, dtBuf, 10), "stopping drop_timer absent");
+                        checkEq(0, dtBuf[0] & 0xFF, "stopping drop_timer tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(1, Mc264EntityInspect.syncEntityDropTimer(fakeSrv, adapter, dtIn, 8, dtBuf, 10), "stopped drop_timer absent");
+                        checkEq(0, dtBuf[0] & 0xFF, "stopped drop_timer tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1160"));
+                        checkEq(-1, dtOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, dtIn, 8, dtBuf, 10),
+                            "off-thread handleSyncCall drop_timer refused");
+                        dtBuf[0] = 9;
+                        checkEq(1, Mc264EntityInspect.syncEntityDropTimer(fakeSrv, adapter, dtIn, 8, dtBuf, 10),
+                            "off-thread syncEntityDropTimer absent");
+                        checkEq(0, dtBuf[0] & 0xFF, "off-thread syncEntityDropTimer tag 0");
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+
+                        // Removed entity returns absent (and stale transient alias returns absent).
+                        setField(snf, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        PlayerOpsCodec.putLe64(dtIn, 0, snfAlias);
+                        dtBuf[0] = 9;
+                        checkEq(1, Mc264EntityInspect.syncEntityDropTimer(fakeSrv, adapter, dtIn, 8, dtBuf, 10),
+                            "removed sniffer stale alias absent");
+                        checkEq(0, dtBuf[0] & 0xFF, "removed sniffer stale alias tag 0");
+                    } finally {
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(501);
+                        serverLevel.entitiesById.remove(502);
+                        serverLevel.entitiesById.remove(504);
+                    }
+
+                    // Real 26.4.1 Armadillo.class patched by Mc264Hooks executes marrow$getScuteTime() directly.
+                    ClassLoader baseCl = Armadillo.class.getClassLoader();
+                    var resolver = ClassFileHooker.resolverFor(baseCl);
+                    byte[] rawArmBytes;
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_ARMADILLO + ".class")) {
+                        check(in != null, "Armadillo.class present");
+                        rawArmBytes = in.readAllBytes();
+                    }
+                    byte[] patchedArmBytes = Mc264Hooks.patchClass(Mc264Hooks.CLS_ARMADILLO, rawArmBytes, true, resolver);
+                    check(patchedArmBytes != null, "Mc264Hooks patches real Armadillo");
+                    SingleClassLoader aLoader = new SingleClassLoader(baseCl);
+                    Class<?> pArmCls = aLoader.define("net.minecraft.world.entity.animal.armadillo.Armadillo", patchedArmBytes);
+                    Object pArm = alloc(pArmCls);
+                    check(pArm instanceof com.marrow.bridge.MarrowArmadilloAccess, "patched Armadillo implements MarrowArmadilloAccess");
+                    com.marrow.bridge.MarrowArmadilloAccess aAcc = (com.marrow.bridge.MarrowArmadilloAccess) pArm;
+                    checkEq(0, aAcc.marrow$getScuteTime(), "patched marrow$getScuteTime default 0");
+                    setField(pArm, pArmCls, "scuteTime", 7_654);
+                    checkEq(7_654, aAcc.marrow$getScuteTime(), "patched marrow$getScuteTime == 7654");
+                    setField(pArm, pArmCls, "scuteTime", -3);
+                    checkEq(-3, aAcc.marrow$getScuteTime(), "patched marrow$getScuteTime == -3");
                 }
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.
