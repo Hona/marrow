@@ -299,3 +299,154 @@ test "issue_860_block_entity_pos_codec_and_sim_host_block_entities" {
         }
     }
 }
+
+test "port_be_ops_container_flag_in_use_sim_host" {
+    let prior_mask: u32 = CONTAINER_FLAG_HAS_LOOT_TABLE
+        | CONTAINER_FLAG_LOCKED
+        | CONTAINER_FLAG_CAN_OPEN
+        | CONTAINER_FLAG_IS_DOUBLE
+        | CONTAINER_FLAG_IS_SIDED
+    assert prior_mask == 0x1Fu32
+    assert CONTAINER_FLAG_IN_USE == (1u32 << 5u32)
+    assert CONTAINER_FLAG_IN_USE == 32u32
+    assert (CONTAINER_FLAG_IN_USE & prior_mask) == 0u32
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+
+    // Single chest, initially idle, with an item in slot 0.
+    sim_set_container(s, 0i32, 1i32, 64i32, 0i32, 27u32, CONTAINER_FLAG_CAN_OPEN | CONTAINER_FLAG_IS_SIDED, "")
+    sim_set_container_slot(
+        s, 0i32, 1i32, 64i32, 0i32, 0u16,
+        StackHandle { key: resource.key_from_bits(iron), amount: 9i64, aux_val: 0u64 },
+        "Iron Ingot", 64i64, true, true,
+    )
+    // Direct flag passed to sim_set_container.
+    sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 5u32, CONTAINER_FLAG_CAN_OPEN | CONTAINER_FLAG_IN_USE, "")
+    // Double chest halves (10, 64, 0) and (11, 64, 0) sharing canon (10, 64, 0).
+    sim_set_container(s, 0i32, 10i32, 64i32, 0i32, 54u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_canon(s, 0i32, 10i32, 64i32, 0i32, 10i32, 64i32, 0i32)
+    sim_set_container(s, 0i32, 11i32, 64i32, 0i32, 54u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_canon(s, 0i32, 11i32, 64i32, 0i32, 10i32, 64i32, 0i32)
+    // Same coordinates in another dimension.
+    sim_set_container(s, -1i32, 10i32, 64i32, 0i32, 54u32, CONTAINER_FLAG_CAN_OPEN, "")
+    sim_set_container_canon(s, -1i32, 10i32, 64i32, 0i32, 10i32, 64i32, 0i32)
+    // Storage-port fallback entry.
+    sim_add_storage_port(s, 0i32, 20i32, 64i32, 0i32, 0x3Fu8, 0xFFu8, 9u64, 64i64)
+
+    // No-op on missing position.
+    sim_set_container_in_use(s, 0i32, 99i32, 64i32, 99i32, true)
+
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let c1: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (c1.flags & CONTAINER_FLAG_IN_USE) == 0u32
+        let c2: ContainerInfo = WorldRead.container_info(0i32, 2i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert c2.flags == (CONTAINER_FLAG_CAN_OPEN | CONTAINER_FLAG_IN_USE)
+        let sp0: ContainerInfo = WorldRead.container_info(0i32, 20i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (sp0.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+
+    // sim_set_container_in_use toggles bit 5 without wiping slots or other flags.
+    sim_set_container_in_use(s, 0i32, 1i32, 64i32, 0i32, true)
+    // Marking the second half of a double chest marks both halves in dim 0 only.
+    sim_set_container_in_use(s, 0i32, 11i32, 64i32, 0i32, true)
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let c1: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert c1.flags == (CONTAINER_FLAG_CAN_OPEN | CONTAINER_FLAG_IS_SIDED | CONTAINER_FLAG_IN_USE)
+        assert WorldRead.container_slot_get(0i32, 1i32, 64i32, 0i32, 0u16).amount == 9i64
+
+        let d0: ContainerInfo = WorldRead.container_info(0i32, 10i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        let d1: ContainerInfo = WorldRead.container_info(0i32, 11i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        let dn: ContainerInfo = WorldRead.container_info(-1i32, 10i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (d0.flags & CONTAINER_FLAG_IN_USE) != 0u32
+        assert (d1.flags & CONTAINER_FLAG_IN_USE) != 0u32
+        assert (dn.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+
+    sim_set_container_in_use(s, 0i32, 1i32, 64i32, 0i32, false)
+    sim_set_container_in_use(s, 0i32, 11i32, 64i32, 0i32, false)
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let c1: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert c1.flags == (CONTAINER_FLAG_CAN_OPEN | CONTAINER_FLAG_IS_SIDED)
+        assert WorldRead.container_slot_get(0i32, 1i32, 64i32, 0i32, 0u16).amount == 9i64
+        let d0: ContainerInfo = WorldRead.container_info(0i32, 10i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        let d1: ContainerInfo = WorldRead.container_info(0i32, 11i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (d0.flags & CONTAINER_FLAG_IN_USE) == 0u32
+        assert (d1.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+
+    // PlayerOpenMenu parity: live player in same dim opening either half of a double chest.
+    let _p1: ai.EntityId = sim_add_player(s, 1u32, 0i32, Vec3d { x: 10.0f64, y: 64.0f64, z: 1.0f64 })
+    let _p2: ai.EntityId = sim_add_player(s, 2u32, -1i32, Vec3d { x: 10.0f64, y: 64.0f64, z: 1.0f64 })
+    assert sim_set_player_open_menu(s, 1u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 3u16, is_vanilla_container: true, has_pos: true,
+        dim: 0i32, x: 11i32, y: 64i32, z: 0i32, session_gen: 1u32,
+    }))
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let d0: ContainerInfo = WorldRead.container_info(0i32, 10i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        let d1: ContainerInfo = WorldRead.container_info(0i32, 11i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        let c1: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (d0.flags & CONTAINER_FLAG_IN_USE) != 0u32
+        assert (d1.flags & CONTAINER_FLAG_IN_USE) != 0u32
+        assert (c1.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+
+    // Dead player does not keep the container marked in use.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert sim_player_set_health_locked(mut st, 1u32, 0.0f32)
+    })
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let d0: ContainerInfo = WorldRead.container_info(0i32, 10i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (d0.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+
+    // Revive, verify mod screen, portable menu (has_pos=false), and other-dim player do not match.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert sim_player_set_health_locked(mut st, 1u32, 20.0f32)
+    })
+    assert sim_set_player_open_menu(s, 1u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 42u64, screen_id: 1u16, is_vanilla_container: false, has_pos: true,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32, session_gen: 2u32,
+    }))
+    assert sim_set_player_open_menu(s, 2u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 4u16, is_vanilla_container: true, has_pos: true,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32, session_gen: 3u32,
+    }))
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let c1: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (c1.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+    assert sim_set_player_open_menu(s, 1u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 5u16, is_vanilla_container: true, has_pos: false,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32, session_gen: 4u32,
+    }))
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let c1: ContainerInfo = WorldRead.container_info(0i32, 1i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (c1.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+
+    // Storage-port fallback reflects open vanilla menu and clears when closed.
+    assert sim_set_player_open_menu(s, 1u32, .Some(PlayerOpenMenu {
+        owner_mod_hash: 0u64, screen_id: 6u16, is_vanilla_container: true, has_pos: true,
+        dim: 0i32, x: 20i32, y: 64i32, z: 0i32, session_gen: 5u32,
+    }))
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let sp1: ContainerInfo = WorldRead.container_info(0i32, 20i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (sp1.flags & CONTAINER_FLAG_IN_USE) != 0u32
+    }
+    assert sim_set_player_open_menu(s, 1u32, .None)
+    provide { SimHost(s) } {
+        let lt: [u8; 8] = [0u8; 8]
+        let sp2: ContainerInfo = WorldRead.container_info(0i32, 20i32, 64i32, 0i32, 0u32, mut lt) ?? container_info_empty()
+        assert (sp2.flags & CONTAINER_FLAG_IN_USE) == 0u32
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

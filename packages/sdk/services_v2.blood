@@ -3635,8 +3635,9 @@ pub shareable service WorldRead {
     /// Returns live vanilla container port metadata (slot count, sided, double-chest canonical pos, generation).
     /// Server-only; returns `.None` when unloaded, missing, a Marrow block, or an unopened loot container.
     fn port_info(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<PortInfo>
-    /// Inspects a loaded vanilla container (slot count, unopened loot table ID, silent lock check for `player_id`)
-    /// without calling `unpackLootTable` or sending lock notifications. Server-only.
+    /// Inspects a loaded vanilla container (slot count, unopened loot table ID, silent lock check for `player_id`,
+    /// and `CONTAINER_FLAG_*` bits including `CONTAINER_FLAG_IN_USE`) without calling `unpackLootTable` or sending
+    /// lock notifications. Server-only.
     fn container_info(dim: i32, x: i32, y: i32, z: i32, player_id: u32, mut loot_table_out: [u8]) -> Option<ContainerInfo>
     /// Reads unsided raw `Container` slot `slot` (including all `WorldlyContainer` and 54-slot double-chest slots),
     /// interning `meta_id` in `aux_val` low 32 bits. Returns empty for unopened loot containers. Server-only.

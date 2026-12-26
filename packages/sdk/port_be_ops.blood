@@ -25,6 +25,8 @@ pub const CONTAINER_FLAG_CAN_OPEN: u32 = 1u32 << 2u32
 pub const CONTAINER_FLAG_IS_DOUBLE: u32 = 1u32 << 3u32
 /// `ContainerInfo.flags`: container implements `WorldlyContainer` (per-face slot filtering).
 pub const CONTAINER_FLAG_IS_SIDED: u32 = 1u32 << 4u32
+/// `ContainerInfo.flags`: a live player in the same dimension has a menu open showing a slot of this container (or either half of a double chest).
+pub const CONTAINER_FLAG_IN_USE: u32 = 1u32 << 5u32
 
 /// `BlockEntityInfo.kind`: generic block entity (only `type_hash` and `type_id` text populated).
 pub const BE_KIND_OTHER: u32 = 0u32
@@ -673,6 +675,7 @@ pub fn SimPortBeState.new() -> SimPortBeState {
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn spbe_find_container(st: SimPortBeState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
     let i: u64 = 0u64
     while i < st.containers.len() {
@@ -796,6 +799,27 @@ pub fn sim_set_container_canon(
             st.port_be.containers[idx].canon_y = canon_y
             st.port_be.containers[idx].canon_z = canon_z
             st.port_be.containers[idx].flags = st.port_be.containers[idx].flags | CONTAINER_FLAG_IS_DOUBLE
+        }
+    })
+}
+
+/// Sets or clears `CONTAINER_FLAG_IN_USE` on a simulated container without modifying its slots.
+pub fn sim_set_container_in_use(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    in_use: bool,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+            let cur: u32 = st.port_be.containers[idx].flags
+            st.port_be.containers[idx].flags = if in_use {
+                cur | CONTAINER_FLAG_IN_USE
+            } else {
+                cur & (~CONTAINER_FLAG_IN_USE)
+            }
         }
     })
 }
@@ -1004,20 +1028,91 @@ pub fn sim_port_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, face
     })
 }
 
+@budget(max_heap_allocs: 0)
+priv fn spbe_container_in_use_locked(
+    st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    is_double: bool,
+    canon_x: i32,
+    canon_y: i32,
+    canon_z: i32,
+) -> bool {
+    if is_double {
+        let ci: u64 = 0u64
+        while ci < st.port_be.containers.len() {
+            let c_flags: u32 = st.port_be.containers[ci].flags
+            if st.port_be.containers[ci].dim == dim
+                && (c_flags & CONTAINER_FLAG_IS_DOUBLE) != 0u32
+                && (c_flags & CONTAINER_FLAG_IN_USE) != 0u32
+                && st.port_be.containers[ci].canon_x == canon_x
+                && st.port_be.containers[ci].canon_y == canon_y
+                && st.port_be.containers[ci].canon_z == canon_z
+            {
+                return true
+            }
+            ci += 1u64
+        }
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].dim == dim && st.players[pi].hp > 0.0f32 {
+            if st.players[pi].open_menu is .Some(m) {
+                if m.is_vanilla_container && m.has_pos && m.dim == dim {
+                    if m.x == x && m.y == y && m.z == z {
+                        return true
+                    }
+                    if is_double {
+                        if m.x == canon_x && m.y == canon_y && m.z == canon_z {
+                            return true
+                        }
+                        if spbe_find_container(st.port_be, dim, m.x, m.y, m.z) is .Some(midx) {
+                            if (st.port_be.containers[midx].flags & CONTAINER_FLAG_IS_DOUBLE) != 0u32
+                                && st.port_be.containers[midx].canon_x == canon_x
+                                && st.port_be.containers[midx].canon_y == canon_y
+                                && st.port_be.containers[midx].canon_z == canon_z
+                            {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pi += 1u64
+    }
+    false
+}
+
 /// Locked `SimHost` implementation of `WorldRead.container_info`.
 pub fn sim_container_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32, mut loot_out: [u8]) -> Option<ContainerInfo> {
     if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
         let lt_len: u64 = st.port_be.containers[idx].loot_table.len()
         let _c: u64 = spbe_copy_bytes(st.port_be.containers[idx].loot_table, mut loot_out)
+        let fl: u32 = st.port_be.containers[idx].flags
+        let is_double: bool = (fl & CONTAINER_FLAG_IS_DOUBLE) != 0u32
+        if (fl & CONTAINER_FLAG_IN_USE) == 0u32 && spbe_container_in_use_locked(
+            st, dim, x, y, z, is_double,
+            st.port_be.containers[idx].canon_x,
+            st.port_be.containers[idx].canon_y,
+            st.port_be.containers[idx].canon_z,
+        ) {
+            fl = fl | CONTAINER_FLAG_IN_USE
+        }
         return .Some(ContainerInfo {
             slot_count: st.port_be.containers[idx].slots.len().to_u32(),
-            flags: st.port_be.containers[idx].flags,
+            flags: fl,
             loot_table_len: lt_len.to_u32(),
         })
     }
     let .Some(pidx) = find_port_idx(st, dim, x, y, z, prim.FACE_NONE) else { return .None }
     let n: u64 = resource.Inventory.slot_count(st.storage_ports[pidx].inv)
     let fl: u32 = CONTAINER_FLAG_CAN_OPEN | (if st.storage_ports[pidx].face_mask != 0x3Fu8 { CONTAINER_FLAG_IS_SIDED } else { 0u32 })
+    if spbe_container_in_use_locked(st, dim, x, y, z, false, x, y, z) {
+        fl = fl | CONTAINER_FLAG_IN_USE
+    }
     .Some(ContainerInfo { slot_count: n.to_u32(), flags: fl, loot_table_len: 0u32 })
 }
 
