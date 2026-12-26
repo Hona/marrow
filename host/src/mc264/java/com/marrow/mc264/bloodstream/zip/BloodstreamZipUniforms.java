@@ -2,6 +2,7 @@ package com.marrow.mc264.bloodstream.zip;
 
 import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.Xxh64;
+import com.marrow.mc264.Mc264WeatherControl;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -756,7 +757,7 @@ public final class BloodstreamZipUniforms {
         }
 
         // Time & celestial angles (OptiFine/Iris: sunAngle 0=sunrise, 0.25=noon, 0.5=sunset, 0.75=midnight).
-        long clock = level.getDefaultClockTime();
+        long clock = Mc264WeatherControl.effectiveDayTime(level);
         this.worldTime = (int) Math.floorMod(clock, 24000L);
         this.worldDay = (int) Math.floorDiv(clock, 24000L);
         float celestialRad = sky != null ? sky.sunAngle : ((worldTime - 6000.0f) / 24000.0f) * TWO_PI;
@@ -769,8 +770,8 @@ public final class BloodstreamZipUniforms {
 
         // Weather & smoothing.
         float pt = lrs.worldPartialTicks;
-        this.rainStrength = clamp01(level.getRainLevel(pt));
-        this.thunderStrength = clamp01(level.getThunderLevel(pt));
+        this.rainStrength = clamp01(Mc264WeatherControl.onRenderRainLevel(level, pt));
+        this.thunderStrength = clamp01(Mc264WeatherControl.onRenderThunderLevel(level, pt));
         if (!historyReady || worldChanged) {
             this.wetness = this.rainStrength;
         } else {

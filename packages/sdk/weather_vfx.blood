@@ -1,6 +1,7 @@
 namespace marrow
 
-// Vanilla weather suppression (`Gpu.set_weather_suppress`), weather lean (`Gpu.set_weather_lean`), per-particle tint rules
+// Vanilla weather suppression (`Gpu.set_weather_suppress`), weather lean (`Gpu.set_weather_lean`),
+// render-only sky overrides (`Gpu.set_sky_override`), per-particle tint rules
 // (`Gpu.set_particle_tint_rule`), wind-coupled client particles (`Gpu.set_client_particle_wind`),
 // and the exact Minecraft 26.4.1 `MapColor` palette for `BlockMeta.map_color_id`.
 
@@ -73,6 +74,66 @@ pub struct SimWeatherLean {
     pub snow_z: f32
     /// Remaining unpaused client ticks before this entry expires.
     pub ttl_ticks: u32
+}
+
+// ---------------------------------------------------------------------------
+// `Gpu.set_sky_override`
+// ---------------------------------------------------------------------------
+
+/// Sentinel `day_time` for `Gpu.set_sky_override` leaving time of day un-overridden (`-1`).
+pub const SKY_OVERRIDE_TIME_INHERIT: i64 = -1i64
+/// Sentinel `rain` / `thunder` for `Gpu.set_sky_override` leaving that component un-overridden (`-1.0`).
+pub const SKY_OVERRIDE_WEATHER_INHERIT: f32 = -1.0f32
+/// Wrap period in ticks for non-negative `Gpu.set_sky_override` `day_time` (`8 * 24_000 = 192_000`, one full 8-phase lunar cycle).
+pub const SKY_OVERRIDE_DAY_TIME_PERIOD: i64 = 192_000i64
+/// Fixed wire byte length of an `OP_GPU_SET_SKY_OVERRIDE` request (`16` bytes: `i64` + two `f32` LE).
+pub const SKY_OVERRIDE_REQ_WIRE_BYTES: u64 = 16u64
+
+/// Returns `true` when both `Gpu.set_sky_override` weather components are finite (rejects `NaN` and `+-Inf`).
+@budget(max_heap_allocs: 0)
+pub fn sky_override_valid(rain: f32, thunder: f32) -> bool {
+    std.f32.is_finite(rain) && std.f32.is_finite(thunder)
+}
+
+/// Normalizes a `Gpu.set_sky_override` `day_time`: negative values become `SKY_OVERRIDE_TIME_INHERIT`
+/// (`-1`), and non-negative values wrap modulo `SKY_OVERRIDE_DAY_TIME_PERIOD` (`192_000`) so both
+/// time of day and the 8-phase vanilla moon cycle are preserved without overflow.
+@budget(max_heap_allocs: 0)
+pub fn sky_override_normalize_day_time(day_time: i64) -> i64 {
+    if day_time < 0i64 {
+        return SKY_OVERRIDE_TIME_INHERIT
+    }
+    day_time % SKY_OVERRIDE_DAY_TIME_PERIOD
+}
+
+/// Normalizes one finite `Gpu.set_sky_override` weather component: negative values become
+/// `SKY_OVERRIDE_WEATHER_INHERIT` (`-1.0`), values above `1.0` clamp to `1.0`, and `-0.0`
+/// normalizes to `+0.0`.
+@budget(max_heap_allocs: 0)
+pub fn sky_override_normalize_weather(v: f32) -> f32 {
+    if v < 0.0f32 {
+        return SKY_OVERRIDE_WEATHER_INHERIT
+    }
+    if v > 1.0f32 {
+        return 1.0f32
+    }
+    if v == 0.0f32 {
+        return 0.0f32
+    }
+    v
+}
+
+/// One simulated per-mod-slot render-only sky override stored in `SimClientVfxState`.
+@derive(Copy, Eq)
+pub struct SimSkyOverride {
+    /// Owning mod slot (`0..BMOD_MAX_MOD_SLOTS`).
+    pub slot: u32
+    /// Normalized `day_time` in `0..192_000`, or `SKY_OVERRIDE_TIME_INHERIT` (`-1`).
+    pub day_time: i64
+    /// Normalized rain level in `[0.0, 1.0]`, or `SKY_OVERRIDE_WEATHER_INHERIT` (`-1.0`).
+    pub rain: f32
+    /// Normalized thunder level in `[0.0, 1.0]`, or `SKY_OVERRIDE_WEATHER_INHERIT` (`-1.0`).
+    pub thunder: f32
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +601,114 @@ pub fn sim_clear_weather_lean_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>,
 pub fn sim_clear_weather_lean(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         sim_clear_weather_lean_locked(mut st)
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_recompute_sky_override_locked(mut st: SimState) {
+    let dt: i64 = SKY_OVERRIDE_TIME_INHERIT
+    let r: f32 = SKY_OVERRIDE_WEATHER_INHERIT
+    let th: f32 = SKY_OVERRIDE_WEATHER_INHERIT
+    let i: u64 = 0u64
+    while i < st.client_vfx.sky_overrides.len() {
+        let e: SimSkyOverride = st.client_vfx.sky_overrides[i]
+        if e.day_time >= 0i64 {
+            dt = e.day_time
+        }
+        if e.rain >= 0.0f32 {
+            r = e.rain
+        }
+        if e.thunder >= 0.0f32 {
+            th = e.thunder
+        }
+        i += 1u64
+    }
+    st.client_vfx.sky_override = (dt, r, th)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_remove_sky_override_slot_locked(mut st: SimState, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < st.client_vfx.sky_overrides.len() {
+        if st.client_vfx.sky_overrides[i].slot == slot {
+            let k: u64 = i
+            let last: u64 = st.client_vfx.sky_overrides.len() - 1u64
+            while k < last {
+                st.client_vfx.sky_overrides[k] = st.client_vfx.sky_overrides[k + 1u64]
+                k += 1u64
+            }
+            let _: Option<SimSkyOverride> = try { .Some(st.client_vfx.sky_overrides.pop()?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Applies `Gpu.set_sky_override` on a locked `SimState` (per-slot ownership, latest writer wins per component).
+pub fn sim_set_sky_override_locked(
+    mut st: SimState,
+    slot: u32,
+    day_time: i64,
+    rain: f32,
+    thunder: f32,
+) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !sky_override_valid(rain, thunder) {
+        return false
+    }
+    let ndt: i64 = sky_override_normalize_day_time(day_time)
+    let nr: f32 = sky_override_normalize_weather(rain)
+    let nth: f32 = sky_override_normalize_weather(thunder)
+    let removed: bool = sim_remove_sky_override_slot_locked(mut st, slot)
+    if ndt >= 0i64 || nr >= 0.0f32 || nth >= 0.0f32 {
+        st.client_vfx.sky_overrides.push(SimSkyOverride {
+            slot: slot,
+            day_time: ndt,
+            rain: nr,
+            thunder: nth,
+        })
+        sim_recompute_sky_override_locked(mut st)
+    } else if removed {
+        sim_recompute_sky_override_locked(mut st)
+    }
+    true
+}
+
+/// Removes one mod slot's simulated sky override and recomputes the composed `(day_time, rain, thunder)`.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_sky_override_slot_locked(mut st: SimState, slot: u32) {
+    if st.client_vfx.sky_overrides.is_empty() {
+        return
+    }
+    if sim_remove_sky_override_slot_locked(mut st, slot) {
+        sim_recompute_sky_override_locked(mut st)
+    }
+}
+
+/// Clears all simulated sky overrides on a locked `SimState`.
+pub fn sim_clear_sky_override_locked(mut st: SimState) {
+    st.client_vfx.sky_overrides.clear()
+    st.client_vfx.sky_override = (SKY_OVERRIDE_TIME_INHERIT, SKY_OVERRIDE_WEATHER_INHERIT, SKY_OVERRIDE_WEATHER_INHERIT)
+}
+
+/// Returns the composed `(day_time, rain, thunder)` render-only sky override on `SimHost` (`-1` / `-1.0` when unset).
+pub fn sim_sky_override(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> (i64, f32, f32) {
+    std.sync.Shared.with_mutex<SimState, (i64, f32, f32)>(s, |mut st: SimState| -> (i64, f32, f32) {
+        st.client_vfx.sky_override
+    })
+}
+
+/// Clears one mod slot's simulated sky override on `SimHost`.
+pub fn sim_clear_sky_override_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, slot: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_sky_override_slot_locked(mut st, slot)
+    })
+}
+
+/// Clears all simulated sky overrides on `SimHost`.
+pub fn sim_clear_sky_override(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_sky_override_locked(mut st)
     })
 }
 

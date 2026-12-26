@@ -4806,6 +4806,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_weather_lean_locked(mut st, slot, rain_x, rain_z, snow_x, snow_z)
         })
     }
+    fn set_sky_override(day_time: i64, rain: f32, thunder: f32) -> bool {
+        if !sky_override_valid(rain, thunder) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            if st.active_state_domain == STATE_DOMAIN_SERVER { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_sky_override_locked(mut st, slot, day_time, rain, thunder)
+        })
+    }
     fn set_particle_tint_rule(particle_hash: u64, mode: u8, rgb: u32, mix: f32) -> bool {
         if !particle_tint_rule_valid(particle_hash, mode, mix) { return false }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {

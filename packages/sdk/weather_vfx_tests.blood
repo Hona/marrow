@@ -303,3 +303,104 @@ test "issue_755_weather_lean_sim_host_clamp_sum_ttl_and_clear" {
     sim_clear_weather_lean(s)
     assert sim_weather_lean(s) == (0.0f32, 0.0f32, 0.0f32, 0.0f32)
 }
+
+test "issue_1069_sky_override_validation_composition_and_sim_host" {
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+
+    assert OP_GPU_SET_SKY_OVERRIDE == 0x065Cu32
+    assert SKY_OVERRIDE_REQ_WIRE_BYTES == 16u64
+    assert SKY_OVERRIDE_DAY_TIME_PERIOD == 192_000i64
+    assert sky_override_valid(-1.0f32, 0.5f32)
+    assert !sky_override_valid(nan, 0.0f32)
+    assert !sky_override_valid(0.0f32, nan)
+    assert !sky_override_valid(pinf, 0.0f32)
+    assert !sky_override_valid(ninf, 0.0f32)
+    assert !sky_override_valid(0.0f32, pinf)
+    assert !sky_override_valid(0.0f32, ninf)
+
+    assert sky_override_normalize_day_time(-1i64) == -1i64
+    assert sky_override_normalize_day_time(-9_223_372_036_854_775_807i64 - 1i64) == -1i64
+    assert sky_override_normalize_day_time(0i64) == 0i64
+    assert sky_override_normalize_day_time(6000i64) == 6000i64
+    assert sky_override_normalize_day_time(114_000i64) == 114_000i64
+    assert sky_override_normalize_day_time(192_000i64) == 0i64
+    assert sky_override_normalize_day_time(198_000i64) == 6000i64
+    assert sky_override_normalize_day_time(9_223_372_036_854_775_807i64) == (9_223_372_036_854_775_807i64 % 192_000i64)
+
+    assert sky_override_normalize_weather(-0.001f32) == -1.0f32
+    assert sky_override_normalize_weather(-0.0f32).to_bits() == 0u32
+    assert sky_override_normalize_weather(0.25f32) == 0.25f32
+    assert sky_override_normalize_weather(4.0f32) == 1.0f32
+
+    let s = sim_new()
+    defer sim_close(move s)
+    assert sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+
+    // Missing .Render and server domain are rejected.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+        st.active_mod_slot = 1u16
+    })
+    provide { SimHost(s) } {
+        assert !Gpu.set_sky_override(6000i64, 0.0f32, 0.0f32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_GPU
+        st.active_state_domain = STATE_DOMAIN_SERVER
+    })
+    provide { SimHost(s) } {
+        assert !Gpu.set_sky_override(6000i64, 0.0f32, 0.0f32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.active_state_domain = STATE_DOMAIN_CLIENT
+    })
+
+    // Per-slot normalization, rejection preserves state, and per-component latest-writer-wins.
+    provide { SimHost(s) } {
+        assert !Gpu.set_sky_override(6000i64, nan, 0.0f32)
+        assert !Gpu.set_sky_override(6000i64, 0.0f32, ninf)
+        assert Gpu.set_sky_override(198_000i64, 2.5f32, -3.0f32)
+        assert !Gpu.set_sky_override(12_000i64, pinf, 0.0f32)
+    }
+    assert sim_sky_override(s) == (6000i64, 1.0f32, -1.0f32)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+    provide { SimHost(s) } {
+        assert Gpu.set_sky_override(-1i64, 0.25f32, 0.75f32)
+    }
+    assert sim_sky_override(s) == (6000i64, 0.25f32, 0.75f32)
+
+    provide { SimHost(s) } {
+        assert Gpu.set_sky_override(18_000i64, -1.0f32, 0.5f32)
+    }
+    assert sim_sky_override(s) == (18_000i64, 1.0f32, 0.5f32)
+
+    // Clearing slot 2 restores slot 1; all-negative clears slot 1.
+    sim_clear_sky_override_slot(s, 2u32)
+    assert sim_sky_override(s) == (6000i64, 1.0f32, -1.0f32)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        assert Gpu.set_sky_override(-1i64, -0.0f32, -1.0f32)
+    }
+    let cur: (i64, f32, f32) = sim_sky_override(s)
+    assert cur.0 == -1i64 && cur.1.to_bits() == 0u32 && cur.2 == -1.0f32
+
+    provide { SimHost(s) } {
+        assert Gpu.set_sky_override(-1i64, -1.0f32, -1.0f32)
+    }
+    assert sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.client_vfx.sky_overrides.is_empty()
+        assert !sim_set_sky_override_locked(mut st, abi_vtable.BMOD_MAX_MOD_SLOTS, 6000i64, 0.0f32, 0.0f32)
+    })
+
+    // Full clear removes all slots.
+    provide { SimHost(s) } {
+        assert Gpu.set_sky_override(12_000i64, 0.5f32, 0.5f32)
+    }
+    sim_clear_sky_override(s)
+    assert sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+}

@@ -231,6 +231,10 @@ public final class Mc264Hooks {
     public static final String WEATHER_CTRL = "com/marrow/mc264/Mc264WeatherControl";
     public static final String CLS_WEATHER_EFFECT_RENDERER =
         "net/minecraft/client/renderer/WeatherEffectRenderer";
+    public static final String CLS_SKY_RENDERER =
+        "net/minecraft/client/renderer/SkyRenderer";
+    public static final String CLS_ATMOSPHERIC_FOG_ENV =
+        "net/minecraft/client/renderer/fog/environment/AtmosphericFogEnvironment";
     public static final String CLS_PARTICLE_ENGINE =
         "net/minecraft/client/particle/ParticleEngine";
     public static final String CLS_LEAVES_BLOCK = "net/minecraft/world/level/block/LeavesBlock";
@@ -3067,7 +3071,44 @@ public final class Mc264Hooks {
                 "(Ljava/nio/ByteBuffer;)V",
                 WEATHER_CTRL, "onWeatherUploadHead",
                 "(Ljava/nio/ByteBuffer;)V",
-                Arg.aload(1))
+                Arg.aload(1)),
+            // Per-mod-slot render-only rain/snow level override (Gpu.set_sky_override).
+            Hook.redirectInvoke(
+                "extractRenderState",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "getRainLevel", "(F)F"),
+                WEATHER_CTRL, "onRenderRainLevel",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;F)F")
+        )),
+        Map.entry(CLS_SKY_RENDERER, List.of(
+            // Per-mod-slot render-only rain brightness override (Gpu.set_sky_override).
+            Hook.redirectInvoke(
+                "extractRenderState",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/state/level/SkyRenderState;)V",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "getRainLevel", "(F)F"),
+                WEATHER_CTRL, "onRenderRainLevel",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;F)F")
+        )),
+        Map.entry(CLS_ATMOSPHERIC_FOG_ENV, List.of(
+            // Per-mod-slot render-only weather fog darkening & rain fog distance (Gpu.set_sky_override).
+            Hook.redirectInvoke(
+                "getBaseColor",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/client/Camera;IF)Lorg/joml/Vector3fc;",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "getRainLevel", "(F)F"),
+                WEATHER_CTRL, "onRenderRainLevel",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;F)F"),
+            Hook.redirectInvoke(
+                "getBaseColor",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/client/Camera;IF)Lorg/joml/Vector3fc;",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "getThunderLevel", "(F)F"),
+                WEATHER_CTRL, "onRenderThunderLevel",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;F)F"),
+            Hook.redirectInvoke(
+                "updateRainFogState",
+                "(Lnet/minecraft/client/Camera;Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/client/DeltaTracker;)V",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "getRainLevel", "(F)F"),
+                WEATHER_CTRL, "onRenderRainLevel",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;F)F")
         )),
         Map.entry(CLS_PARTICLE_ENGINE, List.of(
             // Per-mod-slot SingleQuadParticle tint rules & wind-coupled spawn tracking.
@@ -3081,6 +3122,11 @@ public final class Mc264Hooks {
         Map.entry(CLS_CLIENT_LEVEL, List.of(
             // Per-mod-slot vanilla weather splash/smoke particle and rain-sound suppression.
             Hook.headVeto("tickWeatherEffects", "()V", WEATHER_CTRL, "onTickWeatherEffectsHead", "()Z"),
+            Hook.redirectInvoke(
+                "tickWeatherEffects", "()V",
+                InvokeMatch.all(CLS_CLIENT_LEVEL, "getRainLevel", "(F)F"),
+                WEATHER_CTRL, "onRenderRainLevel",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;F)F"),
             Hook.redirectInvoke(
                 "tickWeatherEffects", "()V",
                 InvokeMatch.all(CLS_CLIENT_LEVEL, "addParticle",
@@ -3194,7 +3240,14 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/DeltaTracker;)V",
                 ADAPTER, "onCameraExtract",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
-                Arg.aload(1))
+                Arg.aload(1)),
+            // Per-mod-slot render-only sky/time/weather environment probe (Gpu.set_sky_override).
+            Hook.tailFilterReturn(
+                "attributeProbe",
+                "()Lnet/minecraft/world/attribute/EnvironmentAttributeProbe;",
+                WEATHER_CTRL, "onCameraAttributeProbe",
+                "(Lnet/minecraft/world/attribute/EnvironmentAttributeProbe;Lnet/minecraft/client/Camera;)Lnet/minecraft/world/attribute/EnvironmentAttributeProbe;",
+                Arg.THIS)
         )),
         Map.entry(CLS_FOG_RENDERER, List.of(
             Hook.head(

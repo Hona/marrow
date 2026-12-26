@@ -9573,13 +9573,18 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, false, false, false), "base client targets FenceGateBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 254,
-            "expected 254 base client target classes when agent=false, got "
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPAWNER_BLOCK_ENTITY, true), "server targets SpawnerBlockEntity");
+        check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", true),
+            "server does not target MinecartSpawner");
+        check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
+            "client does not target MinecartSpawner");
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 256,
+            "expected 256 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 255,
-            "expected 255 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 257,
+            "expected 257 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 256, "expected 256 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 258, "expected 258 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9885,6 +9890,8 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_FIRST_PERSON_HANDS_STATE,
             Mc264Hooks.CLS_LEAVES_BLOCK,
             Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER,
+            Mc264Hooks.CLS_SKY_RENDERER,
+            Mc264Hooks.CLS_ATMOSPHERIC_FOG_ENV,
             Mc264Hooks.CLS_PARTICLE_ENGINE,
             Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
@@ -10322,14 +10329,22 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 16,
-            "ClientLevel has 16 client hooks (incl. block-ack prediction, mimic particle, particle-filter, weather, and held-item tint prune hooks)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 17,
+            "ClientLevel has 17 client hooks (incl. block-ack prediction, mimic particle, particle-filter, weather, held-item tint prune, and sky-override hooks)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
             "dedicated server has 0 ClientLevel hooks");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER, false, false, false).size() == 4,
-            "WeatherEffectRenderer has 4 client hooks (extractRenderState head/tail, prepare head, uploadVertexBuffer head)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER, false, false, false).size() == 5,
+            "WeatherEffectRenderer has 5 client hooks (extractRenderState head/tail/rain, prepare head, uploadVertexBuffer head)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER, true, false, false).isEmpty(),
             "dedicated server has 0 WeatherEffectRenderer hooks");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SKY_RENDERER, false, false, false).size() == 1,
+            "SkyRenderer has 1 client hook (extractRenderState rain redirect)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SKY_RENDERER, true, false, false).isEmpty(),
+            "dedicated server has 0 SkyRenderer hooks");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ATMOSPHERIC_FOG_ENV, false, false, false).size() == 3,
+            "AtmosphericFogEnvironment has 3 client hooks (getBaseColor rain/thunder, updateRainFogState rain)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ATMOSPHERIC_FOG_ENV, true, false, false).isEmpty(),
+            "dedicated server has 0 AtmosphericFogEnvironment hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, true), "dedicated server skips ClientChunkCache");
         for (String method : List.of("updateViewRadius", "updateViewCenter")) {
@@ -10640,6 +10655,42 @@ public final class Mc264HooksTest {
                         check(cullInv.contains(Mc264Hooks.ADAPTER + ".onCameraCullFov")
                             && !cullInv.contains("java/lang/Math.max"),
                             "patched 26.4.1 Camera.createCullFrustum redirects Math.max -> onCameraCullFov: " + cullInv);
+                        Set<String> probeInv = methodInvokes(patched, "attributeProbe",
+                            "()Lnet/minecraft/world/attribute/EnvironmentAttributeProbe;");
+                        check(probeInv.contains(Mc264Hooks.WEATHER_CTRL + ".onCameraAttributeProbe"),
+                            "patched 26.4.1 Camera.attributeProbe filters via onCameraAttributeProbe: " + probeInv);
+                    }
+                    if (Mc264Hooks.CLS_SKY_RENDERER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "extractRenderState",
+                            "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/state/level/SkyRenderState;)V");
+                        check(inv.contains(Mc264Hooks.WEATHER_CTRL + ".onRenderRainLevel")
+                            && !inv.contains(Mc264Hooks.CLS_CLIENT_LEVEL + ".getRainLevel"),
+                            "patched 26.4.1 SkyRenderer.extractRenderState redirects getRainLevel -> onRenderRainLevel: " + inv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 SkyRenderer");
+                    }
+                    if (Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "extractRenderState",
+                            "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V");
+                        check(inv.contains(Mc264Hooks.WEATHER_CTRL + ".onRenderRainLevel")
+                            && !inv.contains(Mc264Hooks.CLS_CLIENT_LEVEL + ".getRainLevel"),
+                            "patched 26.4.1 WeatherEffectRenderer.extractRenderState redirects getRainLevel -> onRenderRainLevel: " + inv);
+                    }
+                    if (Mc264Hooks.CLS_ATMOSPHERIC_FOG_ENV.equals(internal)) {
+                        Set<String> baseInv = methodInvokes(patched, "getBaseColor",
+                            "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/client/Camera;IF)Lorg/joml/Vector3fc;");
+                        check(baseInv.contains(Mc264Hooks.WEATHER_CTRL + ".onRenderRainLevel")
+                            && baseInv.contains(Mc264Hooks.WEATHER_CTRL + ".onRenderThunderLevel")
+                            && !baseInv.contains(Mc264Hooks.CLS_CLIENT_LEVEL + ".getRainLevel")
+                            && !baseInv.contains(Mc264Hooks.CLS_CLIENT_LEVEL + ".getThunderLevel"),
+                            "patched 26.4.1 AtmosphericFogEnvironment.getBaseColor redirects rain/thunder: " + baseInv);
+                        Set<String> fogInv = methodInvokes(patched, "updateRainFogState",
+                            "(Lnet/minecraft/client/Camera;Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/client/DeltaTracker;)V");
+                        check(fogInv.contains(Mc264Hooks.WEATHER_CTRL + ".onRenderRainLevel")
+                            && !fogInv.contains(Mc264Hooks.CLS_CLIENT_LEVEL + ".getRainLevel"),
+                            "patched 26.4.1 AtmosphericFogEnvironment.updateRainFogState redirects getRainLevel: " + fogInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 AtmosphericFogEnvironment");
                     }
                     if (Mc264Hooks.CLS_GAME_RENDERER.equals(internal)) {
                         Set<String> handInv = methodInvokes(patched, "renderItemInHand",
@@ -11984,6 +12035,10 @@ public final class Mc264HooksTest {
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 Minecraft");
                     } else if (Mc264Hooks.CLS_CLIENT_LEVEL.equals(internal)) {
+                        Set<String> twInv = methodInvokes(patched, "tickWeatherEffects", "()V");
+                        check(twInv.contains(Mc264Hooks.WEATHER_CTRL + ".onRenderRainLevel")
+                            && !twInv.contains(Mc264Hooks.CLS_CLIENT_LEVEL + ".getRainLevel"),
+                            "patched 26.4.1 ClientLevel.tickWeatherEffects redirects getRainLevel -> onRenderRainLevel: " + twInv);
                         check(methodInvokes(patched, "getBlockStatePredictionHandler",
                                 "()Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")
                                 .contains(Mc264Hooks.ADAPTER + ".onClientPredictionHandler"),

@@ -12,24 +12,46 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.BiomeColors;
+import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.LightmapRenderStateExtractor;
 import net.minecraft.client.renderer.state.level.WeatherRenderState;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.ARGB;
 import net.minecraft.util.Mth;
+import net.minecraft.world.attribute.EnvironmentAttribute;
+import net.minecraft.world.attribute.EnvironmentAttributeProbe;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
+import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.attribute.SpatialAttributeInterpolator;
+import net.minecraft.world.attribute.WeatherAttributes;
+import net.minecraft.world.clock.ClockInstance;
+import net.minecraft.world.clock.ClockManager;
+import net.minecraft.world.clock.WorldClock;
+import net.minecraft.world.clock.WorldClocks;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.timeline.Timeline;
+import org.joml.Vector3f;
+import org.joml.Vector3fc;
 
 /**
  * Client-only Minecraft {@code 26.4.1} handler for per-mod-slot vanilla weather suppression
  * ({@code Gpu.set_weather_suppress}), additive rain/snow column lean ({@code Gpu.set_weather_lean}),
+ * render-only time-of-day and weather overrides ({@code Gpu.set_sky_override}),
  * {@link SingleQuadParticle} creation tint rules
  * ({@code Gpu.set_particle_tint_rule}), and per-tick wind acceleration on
  * {@code PARTICLE_FLAG_WIND_COUPLED} particles ({@code Gpu.set_client_particle_wind}).
@@ -237,6 +259,175 @@ public final class Mc264WeatherControl {
     private static int particleStride;
     private static int particlePosOffset;
 
+    // ---- Render-only sky/time/weather override (Gpu.set_sky_override) ----
+
+    record SkyOverride(int slot, long dayTime, float rain, float thunder) {}
+
+    private static final ArrayList<SkyOverride> SKY_OVERRIDES = new ArrayList<>();
+    private static volatile boolean skyOverrideActive;
+    private static volatile long skyDayTime = ClientVfxCodec.SKY_OVERRIDE_TIME_INHERIT;
+    private static volatile float skyRain = ClientVfxCodec.SKY_OVERRIDE_WEATHER_INHERIT;
+    private static volatile float skyThunder = ClientVfxCodec.SKY_OVERRIDE_WEATHER_INHERIT;
+    private static volatile long skyOverrideEpoch;
+    private static volatile boolean skyLightmapDirty;
+    private static volatile OverrideAttributeProbe overrideProbe;
+
+    // Lazily resolved so <clinit> never touches ClientLevel/GameRenderer on compile-only test CPs.
+    private static volatile boolean skyHandlesResolved;
+    private static VarHandle vhSkyFlashTime;
+    private static VarHandle vhGrLightmapExtractor;
+    private static VarHandle vhLmNeedsUpdate;
+
+    private static final ClockInstance OVERRIDE_CLOCK_INSTANCE = new ClockInstance() {
+        @Override
+        public long totalTicks() {
+            long dt = skyDayTime;
+            return dt >= 0L ? dt : 0L;
+        }
+
+        @Override
+        public float partialTick() {
+            return 0.0f;
+        }
+
+        @Override
+        public float rate() {
+            return 0.0f;
+        }
+
+        @Override
+        public boolean isPaused() {
+            return true;
+        }
+    };
+
+    static final class OverrideAttributeProbe extends EnvironmentAttributeProbe {
+        private static final class Entry<V> {
+            V last;
+            V cur;
+
+            Entry(V initial) {
+                this.last = initial;
+                this.cur = initial;
+            }
+
+            boolean tick() {
+                if (this.cur == null) {
+                    return true;
+                }
+                this.last = this.cur;
+                this.cur = null;
+                return false;
+            }
+        }
+
+        private final IdentityHashMap<EnvironmentAttribute<?>, Entry<?>> values = new IdentityHashMap<>();
+        private final SpatialAttributeInterpolator biomeInterpolator = new SpatialAttributeInterpolator();
+        private WeakReference<ClientLevel> levelRef;
+        private EnvironmentAttributeSystem env;
+        private Vec3 position;
+        private EnvironmentAttributeProbe vanilla;
+        private long lastEpoch = -1L;
+
+        void sync(ClientLevel level, Vec3 pos, EnvironmentAttributeProbe vanillaProbe, long epoch) {
+            this.vanilla = vanillaProbe;
+            ClientLevel curLevel = this.levelRef != null ? this.levelRef.get() : null;
+            if (curLevel != level || this.env == null) {
+                this.levelRef = new WeakReference<>(level);
+                this.env = buildRenderEnvironment(level);
+                this.values.clear();
+                this.position = pos;
+                this.biomeInterpolator.sampleBiomes(level, pos);
+                this.lastEpoch = epoch;
+            } else if (this.lastEpoch != epoch) {
+                this.env.invalidateTickCache();
+                this.values.clear();
+                this.position = pos;
+                this.biomeInterpolator.sampleBiomes(level, pos);
+                this.lastEpoch = epoch;
+            }
+        }
+
+        void bindForTest(EnvironmentAttributeSystem testEnv, Vec3 pos, EnvironmentAttributeProbe vanillaProbe, long epoch) {
+            this.vanilla = vanillaProbe;
+            if (this.env != testEnv) {
+                this.levelRef = null;
+                this.env = testEnv;
+                this.values.clear();
+                this.biomeInterpolator.clear();
+                this.position = pos;
+                this.lastEpoch = epoch;
+            } else if (this.lastEpoch != epoch) {
+                this.env.invalidateTickCache();
+                this.values.clear();
+                this.position = pos;
+                this.lastEpoch = epoch;
+            }
+        }
+
+        void stepForTest(Vec3 pos) {
+            if (this.env == null) {
+                return;
+            }
+            this.env.invalidateTickCache();
+            this.position = pos;
+            this.values.values().removeIf(Entry::tick);
+        }
+
+        void onTick(ClientLevel level, Vec3 pos) {
+            if (this.env == null || this.levelRef == null || this.levelRef.get() != level) {
+                return;
+            }
+            this.env.invalidateTickCache();
+            this.position = pos;
+            this.values.values().removeIf(Entry::tick);
+            this.biomeInterpolator.sampleBiomes(level, pos);
+        }
+
+        @Override
+        public void reset() {
+            this.levelRef = null;
+            this.env = null;
+            this.position = null;
+            this.vanilla = null;
+            this.lastEpoch = -1L;
+            this.biomeInterpolator.clear();
+            this.values.clear();
+        }
+
+        @Override
+        public void tick(Level level, Vec3 pos) {
+            if (level instanceof ClientLevel cl && pos != null) {
+                onTick(cl, pos);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <V> V getValue(EnvironmentAttribute<V> attr, float partialTick) {
+            if (attr == EnvironmentAttributes.BACKGROUND_MUSIC
+                || attr == EnvironmentAttributes.MUSIC_VOLUME
+                || this.env == null
+                || this.position == null) {
+                return this.vanilla != null ? this.vanilla.getValue(attr, partialTick) : attr.defaultValue();
+            }
+            Entry<V> e = (Entry<V>) this.values.get(attr);
+            if (e == null) {
+                V v = this.env.getValue(attr, this.position, this.biomeInterpolator);
+                e = new Entry<>(v);
+                this.values.put(attr, e);
+                return v;
+            }
+            if (e.cur == null) {
+                e.cur = this.env.getValue(attr, this.position, this.biomeInterpolator);
+            }
+            if (e.last == e.cur) {
+                return e.cur;
+            }
+            return attr.type().partialTickLerp().apply(partialTick, e.last, e.cur);
+        }
+    }
+
     // Client-thread-only bracket around ClientLevel.addParticle when PARTICLE_FLAG_WIND_COUPLED is set.
     private static int pendingWindSlot = -1;
     private static float pendingWindScale = 1.0f;
@@ -302,7 +493,7 @@ public final class Mc264WeatherControl {
         pendingWindScale = 1.0f;
     }
 
-    /** Drops transient tracked particles, world-space wind fields, and weather lean on world/dimension swap while preserving suppression/tint rules. */
+    /** Drops transient tracked particles, world-space wind fields, weather lean, and cached render probe on world/dimension swap while preserving suppression, sky-override, and tint rules. */
     static void onWorldSwap() {
         pendingWindSlot = -1;
         pendingWindScale = 1.0f;
@@ -312,10 +503,14 @@ public final class Mc264WeatherControl {
             WIND_FIELD_BY_SLOT.clear();
             hasAnyWindField = false;
             clearWeatherLeanLocked();
+            overrideProbe = null;
+            if (skyOverrideActive) {
+                skyLightmapDirty = true;
+            }
         }
     }
 
-    /** Thread-safely clears all weather, tint, wind, and tracked-particle state for one mod slot. */
+    /** Thread-safely clears all weather, sky-override, tint, wind, and tracked-particle state for one mod slot. */
     static void clearSlot(int slot) {
         Integer key = Integer.valueOf(slot);
         synchronized (LOCK) {
@@ -324,6 +519,9 @@ public final class Mc264WeatherControl {
             }
             if (LEAN_BY_SLOT.remove(key) != null) {
                 recomputeWeatherLeanLocked();
+            }
+            if (removeSkyOverrideLocked(slot)) {
+                recomputeSkyOverrideLocked();
             }
             if (removeTintRulesLocked(slot, 0L)) {
                 rebuildTintSnapshotLocked();
@@ -354,15 +552,21 @@ public final class Mc264WeatherControl {
             TRACKED_BY_SLOT.clear();
             hasAnyTracked = false;
             clearWeatherLeanLocked();
+            clearSkyOverrideLocked();
         }
     }
 
-    /** Applies per-slot wind acceleration and 2D wind fields to tracked particles, prunes expired state, and ticks weather lean TTLs. */
+    /** Applies per-slot wind acceleration and 2D wind fields to tracked particles, prunes expired state, ticks weather lean TTLs, and advances the render-only sky probe. */
     static void onClientTick() {
-        if (!hasAnyTracked && !hasAnyWindField && !hasAnyLeanEntry) {
+        boolean dirtyLm = skyLightmapDirty;
+        boolean skyOn = skyOverrideActive;
+        if (!hasAnyTracked && !hasAnyWindField && !hasAnyLeanEntry && !skyOn && !dirtyLm) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
+        if (dirtyLm) {
+            flushSkyLightmapDirty(mc);
+        }
         if (mc != null && mc.isPaused()) {
             return;
         }
@@ -371,6 +575,15 @@ public final class Mc264WeatherControl {
         }
         if (hasAnyLeanEntry) {
             stepWeatherLeanTick();
+        }
+        if (skyOn && mc != null && mc.level != null && mc.gameRenderer != null) {
+            OverrideAttributeProbe p = overrideProbe;
+            if (p != null) {
+                Camera cam = mc.gameRenderer.mainCamera();
+                if (cam != null && cam.entity() != null) {
+                    p.onTick(mc.level, cam.position());
+                }
+            }
         }
     }
 
@@ -1057,7 +1270,320 @@ public final class Mc264WeatherControl {
         }
     }
 
+    // ---- Gpu.set_sky_override (428) ----
+
+    /** Returns {@code true} when any mod slot currently holds a render-only sky override. */
+    public static boolean isSkyOverrideActive() {
+        return skyOverrideActive;
+    }
+
+    /** Returns {@code true} when the composed render-only {@code day_time} override is active. */
+    public static boolean hasSkyDayTimeOverride() {
+        return skyDayTime >= 0L;
+    }
+
+    static long skyOverrideDayTime() {
+        return skyDayTime;
+    }
+
+    static float skyOverrideRain() {
+        return skyRain;
+    }
+
+    static float skyOverrideThunder() {
+        return skyThunder;
+    }
+
+    static long skyOverrideEpoch() {
+        return skyOverrideEpoch;
+    }
+
+    static boolean hasCachedSkyProbe() {
+        return overrideProbe != null;
+    }
+
+    static void seedCachedSkyProbeForTest(OverrideAttributeProbe probe) {
+        overrideProbe = probe;
+    }
+
+    /** Clears all per-mod-slot render-only sky overrides and drops the cached render probe (pack swap). */
+    static void clearSkyOverride() {
+        clearSkyOverride(null);
+    }
+
+    /** Clears all per-mod-slot render-only sky overrides, drops the cached probe, and marks the lightmap dirty. */
+    static void clearSkyOverride(Minecraft mc) {
+        synchronized (LOCK) {
+            clearSkyOverrideLocked();
+        }
+        if (skyLightmapDirty && mc != null) {
+            flushSkyLightmapDirty(mc);
+        }
+    }
+
+    private static void clearSkyOverrideLocked() {
+        SKY_OVERRIDES.clear();
+        overrideProbe = null;
+        recomputeSkyOverrideLocked();
+    }
+
+    private static boolean removeSkyOverrideLocked(int slot) {
+        for (int i = SKY_OVERRIDES.size() - 1; i >= 0; i--) {
+            if (SKY_OVERRIDES.get(i).slot == slot) {
+                SKY_OVERRIDES.remove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void recomputeSkyOverrideLocked() {
+        long dt = ClientVfxCodec.SKY_OVERRIDE_TIME_INHERIT;
+        float r = ClientVfxCodec.SKY_OVERRIDE_WEATHER_INHERIT;
+        float th = ClientVfxCodec.SKY_OVERRIDE_WEATHER_INHERIT;
+        for (int i = 0, n = SKY_OVERRIDES.size(); i < n; i++) {
+            SkyOverride e = SKY_OVERRIDES.get(i);
+            if (e.dayTime >= 0L) {
+                dt = e.dayTime;
+            }
+            if (e.rain >= 0.0f) {
+                r = e.rain;
+            }
+            if (e.thunder >= 0.0f) {
+                th = e.thunder;
+            }
+        }
+        boolean active = dt >= 0L || r >= 0.0f || th >= 0.0f;
+        boolean changed = dt != skyDayTime
+            || Float.floatToRawIntBits(r) != Float.floatToRawIntBits(skyRain)
+            || Float.floatToRawIntBits(th) != Float.floatToRawIntBits(skyThunder)
+            || active != skyOverrideActive;
+        if (changed) {
+            skyDayTime = dt;
+            skyRain = r;
+            skyThunder = th;
+            skyOverrideActive = active;
+            skyOverrideEpoch++;
+            skyLightmapDirty = true;
+            if (!active) {
+                overrideProbe = null;
+            }
+        }
+    }
+
+    static int syncSetSkyOverride(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != ClientVfxCodec.SET_SKY_OVERRIDE_SYNC_BYTES || out == null || outCap < 1) {
+            return -1;
+        }
+        if (mc != null && !mc.isSameThread()) {
+            out[0] = 0;
+            return 1;
+        }
+        int slot = PlayerOpsCodec.le32(in, 0);
+        long dayTime = PlayerOpsCodec.le64(in, 4);
+        float rain = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 12));
+        float thunder = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 16));
+        boolean ok = setSkyOverride(slot, dayTime, rain, thunder);
+        if (ok && skyLightmapDirty && mc != null) {
+            flushSkyLightmapDirty(mc);
+        }
+        out[0] = ok ? (byte) 1 : (byte) 0;
+        return 1;
+    }
+
+    static boolean setSkyOverride(int slot, long dayTime, float rain, float thunder) {
+        if (slot < 0 || slot >= MAX_MOD_SLOTS || !ClientVfxCodec.isValidSkyOverride(rain, thunder)) {
+            return false;
+        }
+        long ndt = ClientVfxCodec.normalizeSkyDayTime(dayTime);
+        float nr = ClientVfxCodec.normalizeSkyWeather(rain);
+        float nth = ClientVfxCodec.normalizeSkyWeather(thunder);
+        boolean any = ndt >= 0L || nr >= 0.0f || nth >= 0.0f;
+        synchronized (LOCK) {
+            boolean removed = removeSkyOverrideLocked(slot);
+            if (any) {
+                SKY_OVERRIDES.add(new SkyOverride(slot, ndt, nr, nth));
+                recomputeSkyOverrideLocked();
+            } else if (removed) {
+                recomputeSkyOverrideLocked();
+            }
+        }
+        return true;
+    }
+
+    static float resolveRainLevel(float vanilla, boolean canHaveWeather) {
+        float ov = skyRain;
+        return (ov >= 0.0f && canHaveWeather) ? ov : vanilla;
+    }
+
+    static float resolveThunderLevel(float vanilla, boolean canHaveWeather) {
+        float ov = skyThunder;
+        return (ov >= 0.0f && canHaveWeather) ? ov : vanilla;
+    }
+
+    /** Returns the composed render-only {@code day_time} when active, else {@code level.getDefaultClockTime()}. */
+    public static long effectiveDayTime(ClientLevel level) {
+        long ov = skyDayTime;
+        if (ov >= 0L) {
+            return ov;
+        }
+        return level != null ? level.getDefaultClockTime() : 0L;
+    }
+
+    static ClockManager wrapClockManager(ClockManager base, Holder<WorldClock> defaultClock) {
+        return clock -> {
+            if (skyDayTime >= 0L
+                && (defaultClock == null || defaultClock.equals(clock)
+                    || (clock != null && clock.is(WorldClocks.OVERWORLD)))) {
+                return OVERRIDE_CLOCK_INSTANCE;
+            }
+            return base.getInstance(clock);
+        };
+    }
+
+    private static EnvironmentAttributeSystem buildRenderEnvironment(ClientLevel level) {
+        EnvironmentAttributeSystem.Builder builder = EnvironmentAttributeSystem.builder();
+        builder.addStaticLayers(level);
+        Holder<WorldClock> defaultClock = level.dimensionType().defaultClock().orElse(null);
+        ClockManager renderClocks = wrapClockManager(level.clockManager(), defaultClock);
+        for (Holder<Timeline> timeline : level.dimensionType().timelines()) {
+            builder.addTimelineLayer(timeline, renderClocks);
+        }
+        if (level.canHaveWeather()) {
+            WeatherAttributes.addBuiltinLayers(builder, new WeatherAttributes.WeatherAccess() {
+                @Override
+                public float rainLevel() {
+                    return onRenderRainLevel(level, 1.0f);
+                }
+
+                @Override
+                public float thunderLevel() {
+                    return onRenderThunderLevel(level, 1.0f);
+                }
+            });
+        }
+        Vector3fc flashColor = new Vector3f(0.8f, 0.8f, 1.0f);
+        builder.addTimeBasedLayer(EnvironmentAttributes.SKY_COLOR, (color, tickId) ->
+            isSkyFlashing(level) ? ARGB.srgbLerp(0.22f, color, flashColor) : color);
+        builder.addTimeBasedLayer(EnvironmentAttributes.SKY_LIGHT_FACTOR, (factor, tickId) ->
+            isSkyFlashing(level) ? 1.0f : factor);
+        return builder.build();
+    }
+
+    private static void resolveSkyHandles() {
+        if (skyHandlesResolved) {
+            return;
+        }
+        VarHandle sf = null;
+        VarHandle gr = null;
+        VarHandle lm = null;
+        MethodHandles.Lookup self = MethodHandles.lookup();
+        try {
+            sf = MethodHandles.privateLookupIn(ClientLevel.class, self)
+                .findVarHandle(ClientLevel.class, "skyFlashTime", int.class);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            sf = null;
+        }
+        try {
+            gr = MethodHandles.privateLookupIn(GameRenderer.class, self)
+                .findVarHandle(GameRenderer.class, "lightmapRenderStateExtractor", LightmapRenderStateExtractor.class);
+            lm = MethodHandles.privateLookupIn(LightmapRenderStateExtractor.class, self)
+                .findVarHandle(LightmapRenderStateExtractor.class, "needsUpdate", boolean.class);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            gr = null;
+            lm = null;
+        }
+        vhSkyFlashTime = sf;
+        vhGrLightmapExtractor = gr;
+        vhLmNeedsUpdate = lm;
+        skyHandlesResolved = true;
+    }
+
+    private static boolean isSkyFlashing(ClientLevel level) {
+        if (skyThunder == 0.0f) {
+            return false;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.options != null && Boolean.TRUE.equals(mc.options.hideLightningFlash().get())) {
+            return false;
+        }
+        resolveSkyHandles();
+        VarHandle vh = vhSkyFlashTime;
+        return vh != null && (int) vh.get(level) > 0;
+    }
+
+    private static void flushSkyLightmapDirty(Minecraft mc) {
+        if (mc == null || mc.gameRenderer == null) {
+            skyLightmapDirty = false;
+            return;
+        }
+        if (!mc.isSameThread()) {
+            return;
+        }
+        skyLightmapDirty = false;
+        resolveSkyHandles();
+        VarHandle gr = vhGrLightmapExtractor;
+        VarHandle lm = vhLmNeedsUpdate;
+        if (gr == null || lm == null) {
+            return;
+        }
+        Object ext = gr.get(mc.gameRenderer);
+        if (ext != null) {
+            lm.set(ext, true);
+        }
+    }
+
     // ---- Bytecode hooks (CLIENT_HOOKS only) ----
+
+    /**
+     * Redirect for {@code ClientLevel.getRainLevel(float)} in render-only paths
+     * ({@code SkyRenderer}, {@code WeatherEffectRenderer}, {@code AtmosphericFogEnvironment},
+     * and {@code ClientLevel.tickWeatherEffects}). Single volatile read when unset.
+     */
+    public static float onRenderRainLevel(ClientLevel level, float partialTick) {
+        float ov = skyRain;
+        if (ov >= 0.0f && (level == null || level.canHaveWeather())) {
+            return ov;
+        }
+        return level != null ? level.getRainLevel(partialTick) : 0.0f;
+    }
+
+    /**
+     * Redirect for {@code ClientLevel.getThunderLevel(float)} in render-only paths
+     * ({@code AtmosphericFogEnvironment.getBaseColor}). Single volatile read when unset.
+     */
+    public static float onRenderThunderLevel(ClientLevel level, float partialTick) {
+        float ov = skyThunder;
+        if (ov >= 0.0f && (level == null || level.canHaveWeather())) {
+            return ov;
+        }
+        return level != null ? level.getThunderLevel(partialTick) : 0.0f;
+    }
+
+    /**
+     * Tail return filter on {@code Camera.attributeProbe()}: returns a render-only
+     * {@link EnvironmentAttributeProbe} backed by a separate {@link EnvironmentAttributeSystem}
+     * while a {@code Gpu.set_sky_override} is active, leaving {@code ClientLevel}'s own
+     * {@link EnvironmentAttributeSystem}, clocks, and simulation ticks untouched.
+     */
+    public static EnvironmentAttributeProbe onCameraAttributeProbe(
+        EnvironmentAttributeProbe vanilla, Camera camera
+    ) {
+        if (!skyOverrideActive || camera == null || camera.entity() == null) {
+            return vanilla;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null || !mc.isSameThread()) {
+            return vanilla;
+        }
+        OverrideAttributeProbe p = overrideProbe;
+        if (p == null) {
+            p = new OverrideAttributeProbe();
+            overrideProbe = p;
+        }
+        p.sync(mc.level, camera.position(), vanilla, skyOverrideEpoch);
+        return p;
+    }
 
     /**
      * Head veto on {@code WeatherEffectRenderer.extractRenderState}: resets and skips extraction

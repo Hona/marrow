@@ -5333,6 +5333,16 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         wire.put_u32_le(mut req, 12u64, snow_z.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_WEATHER_LEAN, req)
     }
+    fn set_sky_override(day_time: i64, rain: f32, thunder: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !sky_override_valid(rain, thunder) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i64_le(mut req, 0u64, day_time)
+        wire.put_u32_le(mut req, 8u64, rain.to_bits())
+        wire.put_u32_le(mut req, 12u64, thunder.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_SKY_OVERRIDE, req)
+    }
     fn set_particle_tint_rule(particle_hash: u64, mode: u8, rgb: u32, mix: f32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !particle_tint_rule_valid(particle_hash, mode, mix) {
             return false

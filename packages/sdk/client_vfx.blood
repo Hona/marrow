@@ -859,6 +859,10 @@ pub struct SimClientVfxState {
     pub weather_lean_by_slot: Map<u32, SimWeatherLean>
     /// Clamped summed `(rain_x, rain_z, snow_x, snow_z)` weather lean across active mod slots.
     pub weather_lean: (f32, f32, f32, f32)
+    /// Active per-mod-slot render-only sky overrides in insertion/update order (latest writer wins per component).
+    pub sky_overrides: Vec<SimSkyOverride>
+    /// Composed `(day_time, rain, thunder)` render-only sky override (`-1` / `-1.0` when un-overridden).
+    pub sky_override: (i64, f32, f32)
     /// Active per-mod-slot particle tint rules in insertion/update order.
     pub tint_rules: Vec<SimParticleTintRule>
     /// Active per-mod-slot client particle wind acceleration vectors `(ax, ay, az)`.
@@ -893,6 +897,8 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         weather_suppress_mask: 0u32,
         weather_lean_by_slot: Map.new<u32, SimWeatherLean>(),
         weather_lean: (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        sky_overrides: Vec.new<SimSkyOverride>(),
+        sky_override: (SKY_OVERRIDE_TIME_INHERIT, SKY_OVERRIDE_WEATHER_INHERIT, SKY_OVERRIDE_WEATHER_INHERIT),
         tint_rules: Vec.new<SimParticleTintRule>(),
         wind_by_slot: Map.new<u32, (f32, f32, f32)>(),
         wind_field_by_slot: Map.new<u32, SimParticleWindField>(),

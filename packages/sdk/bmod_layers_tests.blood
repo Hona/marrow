@@ -453,6 +453,7 @@ priv fn mock_dispatch(
 
         0x0659u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x065Au32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x065Cu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
 
         0x065Bu32 => {
             if (in_bytes.len() % 8u64) != 0u64 || in_bytes.len() > ENTITY_HIDDEN_MAX_PER_SLOT * 8u64 {
@@ -1174,6 +1175,13 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert !Gpu.held_item_tint_set(player_entity(9u32), 2u8, 0x00FF_00FFu32)
             assert Gpu.player_arm_draw(true, [0.3f32, -0.4f32, -0.6f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32])
             assert decode_player_arm_req(mock_last_req(s).view_of()).is_some()
+            assert !Gpu.set_sky_override(6000i64, std.f32.from_bits(0x7FC0_0000u32), 0.0f32)
+            assert Gpu.set_sky_override(6000i64, 0.5f32, -1.0f32)
+            let sky_req: Vec<u8> = mock_last_req(s)
+            assert sky_req.len() == 16u64
+            assert wire.get_i64_le(sky_req.view_of(), 0u64) == 6000i64
+            assert wire.get_u32_le(sky_req.view_of(), 8u64) == 0.5f32.to_bits()
+            assert wire.get_u32_le(sky_req.view_of(), 12u64) == (-1.0f32).to_bits()
 
             // 7: WorldRead (15)
             assert WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 17u32
@@ -1280,9 +1288,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 147 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 148 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 147u64 {
+        if st.calls.len() != 148u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1438,6 +1446,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Gpu.camera_pose() == camera_pose_empty()
                         assert Gpu.mesh_register(1u64) == 0u32
                         assert Gpu.dropped_instances() == 0u32
+                        assert !Gpu.set_sky_override(6000i64, 0.0f32, 0.0f32)
                         assert !Gpu.held_item_tint_set(player_entity(9u32), HAND_OFF, 0x00FF_00FFu32)
                         assert !Gpu.player_arm_draw(true, [0.0f32, 0.0f32, -0.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32])
                         assert !Gpu.tex_destroy(1u32)

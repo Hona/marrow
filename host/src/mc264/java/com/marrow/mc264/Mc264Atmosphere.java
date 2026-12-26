@@ -269,8 +269,9 @@ public final class Mc264Atmosphere {
             int cloudCol = lrs != null ? lrs.cloudColor : 0;
             float dayTime01 = 0f;
             if (mc.level != null) {
-                long ticks = Math.floorMod(mc.level.getDefaultClockTime(), 24000L);
-                float wpt = (lrs != null && Float.isFinite(lrs.worldPartialTicks)) ? lrs.worldPartialTicks : 0f;
+                long ticks = Math.floorMod(Mc264WeatherControl.effectiveDayTime(mc.level), 24000L);
+                float wpt = (!Mc264WeatherControl.hasSkyDayTimeOverride()
+                    && lrs != null && Float.isFinite(lrs.worldPartialTicks)) ? lrs.worldPartialTicks : 0f;
                 dayTime01 = ((ticks + wpt) % 24000.0f) / 24000.0f;
                 if (dayTime01 < 0f) dayTime01 += 1f;
             }
