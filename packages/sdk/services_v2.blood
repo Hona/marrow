@@ -712,7 +712,8 @@ pub shareable service Core {
     fn log(level: LogLevel, msg: str)
     /// Returns metadata for loaded mod `slot`, or a zeroed disabled `ModInfo` if out of range.
     fn mod_meta(slot: u32) -> ModInfo
-    /// Returns the deterministic host or world PRNG seed.
+    /// Returns the seed of the world: the overworld's level seed on a live server or in singleplayer, and
+    /// `prim.CANONICAL_SEED` before a world has loaded or on a client of a remote server, which never learns the seed.
     fn rng_seed() -> u64
     /// Reads a read-only string config entry for `key`, returning `default_val` if unset.
     fn cfg_get_str(key: str, default_val: str) -> str
@@ -3040,6 +3041,8 @@ pub shareable service WorldRead {
     /// when `max_dist <= 0.0`, `dir` is zero, or any input is non-finite.
     fn raycast(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit>
     /// Returns `(block_light, sky_light)` (each `0..=15`) at `(x, y, z)` in `dim`.
+    ///
+    /// On a live host an unloaded position answers `(0, 0)`, the same as full darkness, so ask `is_loaded` first.
     fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8)
     /// Returns `true` when no non-air block sits directly above `(x, y, z)` in `dim`.
     fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool
@@ -3055,6 +3058,10 @@ pub shareable service WorldRead {
     /// to distinguish an unloaded chunk from entry `0`.
     fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32
     /// Returns the redstone signal power (`0..=15`) at `(x, y, z)` in `dim`.
+    ///
+    /// On a live host the first call for a position returns `0` and starts watching it. Later calls return the
+    /// power sampled at the start of a server tick, so ask again on a later tick before acting on a `0`. The latest
+    /// 4,096 positions are watched. `redstone_signal` answers at once, for the power one block emits.
     fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8
     /// Writes up to `out.len()` live entity IDs in `dim` overlapping `[min_p, max_p]` and returns count written.
     /// In live sessions without entity mirroring, this returns `0` and emits a one-time
@@ -3558,6 +3565,8 @@ pub shareable service WorldRead {
     /// Returns the loaded chunk's `Heightmap.Types` Y coordinate at `(dim, x, z)` for `kind`
     /// (`HEIGHTMAP_{WORLD_SURFACE,OCEAN_FLOOR,MOTION_BLOCKING,MOTION_BLOCKING_NO_LEAVES}`), or `.None`
     /// when unloaded or invalid. Works on both client and server hooks.
+    ///
+    /// This is the first free Y above the top matching block: grass at `y = 63` under open sky answers `64`.
     fn heightmap_y(dim: i32, kind: u8, x: i32, z: i32) -> Option<i32>
     /// Returns biome precipitation, temperature, `sea_level`, zoomed `biome_hash`, and tint colors at
     /// `(dim, x, y, z)` (blended via `BiomeColors.getAverage*Color` on client hooks, unblended on server),
@@ -5041,6 +5050,9 @@ pub shareable service WorldWrite {
     /// in dimension `dim` (bounded by `WORLD_MAX_FORCED_CHUNKS` = `4096`).
     /// Returns `true` when accepted, or `false` when the capacity limit is reached, unimplemented,
     /// or denied by capability checks.
+    ///
+    /// The world saves forced chunks like `/forceload` does: they stay loaded after a restart, and without the mod,
+    /// until something releases them. Use `chunk_ticket` for chunks that are needed for a while only.
     fn chunk_force(_dim: i32, _cx: i32, _cz: i32, _force: bool) -> bool
     /// Requests a temporary, non-blocking, non-persistent background chunk loading ticket centered
     /// at `(cx, cz)` in dimension `dim` covering the `(2 * radius + 1)` square of `FULL` chunks
