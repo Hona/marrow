@@ -19,6 +19,13 @@ pub const BLOCK_SOUND_MAX: u8 = 137u8
 /// `STRIDE_BLOCK` (`48`) and existing `BlockDef` struct literals unchanged. Defaults to `.Stone` (`0`).
 /// Attach with `BlockDef.sound` + `ContentPackBuilder.add_block_spec`,
 /// `ContentPackBuilder.add_block_with_sound`, or `ContentPackBuilder.set_block_sound`.
+///
+/// On wood-like (`TOOL_AXE` without `TOOL_PICKAXE`, and without `MBLX_BLOCK_SET_IRON`)
+/// `BlockBase.Door`, `Trapdoor`, `Button`, and `PressurePlate` blocks, and on
+/// `BlockBase.FenceGate`, `.CherryWood` selects cherry, `.BambooWood` and `.Bamboo` select
+/// bamboo, and `.NetherWood` selects crimson (same sounds as warped) open, close, and click
+/// sounds. All other values keep the default wood interaction sounds, while non-default
+/// `BlockSound` values still control break, place, and step sounds.
 @derive(Copy, Eq)
 pub enum BlockSound {
     /// Vanilla `BlockSoundSets.STONE` (default, wire ID `0`).

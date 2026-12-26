@@ -153,13 +153,16 @@ public final class MarrowBlockBases {
         };
     }
 
-    /** Picks a vanilla {@link BlockSetType} from the block's tool mask and minimum tool tier. */
+    /**
+     * Picks a vanilla {@link BlockSetType} from the block's extras, tool mask, sound set, and
+     * minimum tool tier.
+     */
     static BlockSetType blockSetTypeFor(McntDefs.BlockDef bd) {
         if (bd.extras() != null && bd.extras().hasFlag(McntDefs.MBLX_BLOCK_SET_IRON)) {
             return BlockSetType.IRON;
         }
         if (bd.isWoodLike()) {
-            return BlockSetType.DEFAULT_WOOD;
+            return woodTypeFor(bd).setType();
         }
         int kind = bd.base().kind();
         if ((kind == McntDefs.BLOCK_BASE_DOOR || kind == McntDefs.BLOCK_BASE_TRAPDOOR)
@@ -170,9 +173,22 @@ public final class MarrowBlockBases {
         return BlockSetType.STONE;
     }
 
-    /** Picks a vanilla {@link WoodType} for {@link FenceGateBlock}. */
+    /**
+     * Picks a vanilla {@link WoodType} from the block's {@code BlockSound} for
+     * {@link FenceGateBlock} and wood-like {@link BlockSetType} blocks.
+     *
+     * <p>In Minecraft {@code 26.4.1}, {@code CRIMSON} and {@code WARPED} share identical
+     * {@code NETHER_WOOD_*} sound events and {@link BlockSetType} flags, while all other wood
+     * species (including {@code PALE_OAK} and {@code POPLAR}) share {@code DEFAULT_WOOD} and
+     * {@code OAK} sounds.
+     */
     static WoodType woodTypeFor(McntDefs.BlockDef bd) {
-        return WoodType.OAK;
+        return switch (bd.sound()) {
+            case McntDefs.BLOCK_SOUND_CHERRY_WOOD -> WoodType.CHERRY;
+            case McntDefs.BLOCK_SOUND_BAMBOO_WOOD, McntDefs.BLOCK_SOUND_BAMBOO -> WoodType.BAMBOO;
+            case McntDefs.BLOCK_SOUND_NETHER_WOOD -> WoodType.CRIMSON;
+            default -> WoodType.OAK;
+        };
     }
 
     /**
@@ -297,7 +313,7 @@ public final class MarrowBlockBases {
                 new MarrowTrapDoorBlock(defId, blockSetTypeFor(bd), props, runtime, soundOverride);
             case McntDefs.BLOCK_BASE_BUTTON -> {
                 BlockSetType setType = blockSetTypeFor(bd);
-                int ticks = setType == BlockSetType.DEFAULT_WOOD ? 30 : 20;
+                int ticks = setType.canButtonBeActivatedByArrows() ? 30 : 20;
                 yield new MarrowButtonBlock(defId, setType, ticks, props, runtime, soundOverride);
             }
             case McntDefs.BLOCK_BASE_PRESSURE_PLATE ->
