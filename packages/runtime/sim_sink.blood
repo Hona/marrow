@@ -1318,7 +1318,7 @@ priv fn rt_host_sync_ctx_take(bh: u64) -> HostSyncCtx {
 /// Paired with `rt_host_sync_op_is_mutating` and checked by `SyncOpRegistryTest`.
 @budget(max_heap_allocs: 0)
 priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
-    // 1..49: PlayerOpsCodec (26 read-only)
+    // 1..49: PlayerOpsCodec (28 read-only)
     op == SYNC_OP_ENDER_CHEST_SLOTS
         || op == SYNC_OP_XP_ORB_GET
         || op == SYNC_OP_ENTITY_DATA_GET
@@ -1345,6 +1345,8 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == SYNC_OP_ZOMBIE_VILLAGER_CONVERTING
         || op == SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS
         || op == SYNC_OP_ENTITY_POSE_INFO
+        || op == SYNC_OP_COPPER_GOLEM_WEATHER_STATE
+        || op == SYNC_OP_COPPER_GOLEM_IS_WAXED
         // 100..199: HostCallCodec (12 read-only)
         || op == HC_BLOCK_PLACEMENT_STATE
         || op == HC_BLOCK_TOOL_CHECK
@@ -1370,6 +1372,7 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_CONTAINER_NAME
         || op == HC_CAMPFIRE_INFO
         || op == HC_BLOCK_DESTROY_INFO
+        || op == HC_SIGN_IS_WAXED
         || op == HC_MATCH_CRAFTING
         || op == HC_REDSTONE_WIRE_PROBE_BOX
         || op == HC_REDSTONE_WIRE_PROBE_BATCH

@@ -8033,6 +8033,8 @@ priv fn svc_dispatch_world_read(
         || op == marrow.OP_WR_ZOMBIE_VILLAGER_CONVERTING
         || op == marrow.OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS
         || op == marrow.OP_WR_ENTITY_POSE_INFO
+        || op == marrow.OP_WR_COPPER_GOLEM_WEATHER_STATE
+        || op == marrow.OP_WR_COPPER_GOLEM_IS_WAXED
         || op == marrow.OP_WR_BLOCK_STATE_WITH
     {
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
@@ -8053,6 +8055,7 @@ priv fn svc_dispatch_world_read(
         || op == marrow.OP_WR_BLOCK_ENTITIES
         || op == marrow.OP_WR_CONTAINER_NAME
         || op == marrow.OP_WR_CAMPFIRE_INFO
+        || op == marrow.OP_WR_SIGN_IS_WAXED
     {
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_MATCH_CRAFTING {

@@ -17101,7 +17101,18 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-767.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x2A818E0A460684B2L, 0L, 5141, "0.3.14"),
             HostAbi.MC_26_4_1, true).ok(), "i1173: prior 767-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 152, "i1173: at least 152 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-768.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x8A009F490CAE75BEL, 0L, 5141, "0.3.14"),
+            HostAbi.MC_26_4_1, true).ok(), "i1171: prior 768-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 153, "i1171: at least 153 compatible ABI v4 hashes");
+        checkEq(45, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, "i1171: SYNC_OP_COPPER_GOLEM_WEATHER_STATE == 45");
+        checkEq(46, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, "i1171: SYNC_OP_COPPER_GOLEM_IS_WAXED == 46");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE), "i1171: 45 in playerOps range");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED), "i1171: 46 in playerOps range");
+        checkEq(8, PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_REQ_BYTES, "i1171: cg weather req == 8");
+        checkEq(2, PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_RESP_BYTES, "i1171: cg weather resp == 2");
+        checkEq(8, PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_REQ_BYTES, "i1171: cg waxed req == 8");
+        checkEq(2, PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_RESP_BYTES, "i1171: cg waxed resp == 2");
         checkEq(179, HostCallCodec.HC_BLOCK_DESTROY_INFO, "i1173: HC_BLOCK_DESTROY_INFO == 179");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_BLOCK_DESTROY_INFO), "i1173: HC_BLOCK_DESTROY_INFO in range");
         checkEq(20, HostCallCodec.BLOCK_DESTROY_INFO_REQ_WIRE_BYTES, "i1173: req == 20");
@@ -17180,6 +17191,10 @@ public final class HostCoreRuntimeTest {
         checkEq(16, HostCallCodec.CAMPFIRE_INFO_REQ_WIRE_BYTES, "i1152: CAMPFIRE_INFO_REQ_WIRE_BYTES == 16");
         checkEq(32, HostCallCodec.CAMPFIRE_SLOT_WIRE_BYTES, "i1152: CAMPFIRE_SLOT_WIRE_BYTES == 32");
         checkEq(129, HostCallCodec.CAMPFIRE_INFO_RESP_WIRE_BYTES, "i1152: CAMPFIRE_INFO_RESP_WIRE_BYTES == 129");
+        checkEq(180, HostCallCodec.HC_SIGN_IS_WAXED, "i1171: HC_SIGN_IS_WAXED == 180");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_SIGN_IS_WAXED), "i1171: HC_SIGN_IS_WAXED in range");
+        checkEq(16, HostCallCodec.SIGN_IS_WAXED_REQ_WIRE_BYTES, "i1171: SIGN_IS_WAXED_REQ_WIRE_BYTES == 16");
+        checkEq(2, HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES, "i1171: SIGN_IS_WAXED_RESP_WIRE_BYTES == 2");
         checkEq(611, ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DROP_HELD, "i1061: SYNC_OP_LOCAL_PLAYER_DROP_HELD == 611");
         checkEq(1, ClientMediaCodec.DROP_HELD_REQ_BYTES, "i1061: DROP_HELD_REQ_BYTES == 1");
         check(ClientMediaCodec.isClientSyncOp(611) && !ClientMediaCodec.isCommonSyncOp(611), "i1061: client-only 611");

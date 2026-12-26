@@ -81,6 +81,10 @@ pub const CAMPFIRE_INFO_REQ_WIRE_BYTES: u64 = 16u64
 pub const CAMPFIRE_SLOT_WIRE_BYTES: u64 = 32u64
 /// Fixed little-endian wire size of a present `OP_WR_CAMPFIRE_INFO` reply (`1` B tag + `4 * 32` B slots).
 pub const CAMPFIRE_INFO_RESP_WIRE_BYTES: u64 = 129u64
+/// Fixed little-endian request size for `OP_WR_SIGN_IS_WAXED` (`dim, x, y, z: i32`).
+pub const SIGN_IS_WAXED_REQ_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian wire size of a present `OP_WR_SIGN_IS_WAXED` reply (`present: u8 = 1`, `waxed: u8 = 0 | 1`).
+pub const SIGN_IS_WAXED_RESP_WIRE_BYTES: u64 = 2u64
 /// Fixed wire size of a `BlockEntityInfo` payload (excluding 8-byte presence prefix).
 pub const BLOCK_ENTITY_INFO_WIRE_BYTES: u64 = 64u64
 /// Fixed wire size of a `BlockEntityInfo` reply header (8-byte prefix + 64-byte payload).
@@ -311,6 +315,34 @@ pub fn decode_campfire_info_resp(src: [u8]) -> Option<CampfireInfo> {
         i += 1u64
     }
     .Some(CampfireInfo { slots })
+}
+
+/// Encodes an `OP_WR_SIGN_IS_WAXED` response into `out` (`0` = `1` B for `.None`, `1, 0 | 1` = `2` B for `.Some`).
+/// Returns `0` when `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_sign_is_waxed_resp(waxed: Option<bool>, mut out: [u8]) -> u64 {
+    let .Some(w) = waxed else {
+        if out.len() < 1u64 { return 0u64 }
+        out[0u64] = 0u8
+        return 1u64
+    }
+    if out.len() < SIGN_IS_WAXED_RESP_WIRE_BYTES { return 0u64 }
+    out[0u64] = 1u8
+    out[1u64] = if w { 1u8 } else { 0u8 }
+    SIGN_IS_WAXED_RESP_WIRE_BYTES
+}
+
+/// Decodes an `OP_WR_SIGN_IS_WAXED` response (`0` for `.None`, exact `2` B `1, 0 | 1` for `.Some`).
+/// Returns `.None` when absent, wrong length, `present != 1`, or `waxed` is not `0` or `1`.
+@budget(max_heap_allocs: 0)
+pub fn decode_sign_is_waxed_resp(src: [u8]) -> Option<bool> {
+    if src.len() != SIGN_IS_WAXED_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let b: u8 = src[1u64]
+    if b == 0u8 { return .Some(false) }
+    if b == 1u8 { return .Some(true) }
+    .None
 }
 
 /// Snapshot of one slot exposed by a `PortBus` endpoint (`WorldRead.port_slots_query` / `port_io_reply`).
@@ -734,6 +766,21 @@ pub struct SimCampfireEntry {
     pub info: CampfireInfo
 }
 
+/// One simulated `SignBlockEntity.isWaxed()` entry at `(dim, x, y, z)`.
+@derive(Copy, Eq)
+pub struct SimSignWaxedEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Simulated wax state returned by `WorldRead.sign_is_waxed`.
+    pub waxed: bool
+}
+
 /// One simulated sided redstone signal record at `(dim, x, y, z)`.
 @derive(Copy, Eq)
 pub struct SimRedstoneSidedEntry {
@@ -790,6 +837,8 @@ pub struct SimPortBeState {
     pub block_entities: Vec<SimBlockEntityEntry>
     /// Simulated normal and soul campfire snapshots.
     pub campfires: Vec<SimCampfireEntry>
+    /// Simulated standing, wall, and hanging sign wax states.
+    pub sign_waxed: Vec<SimSignWaxedEntry>
     /// Simulated beacon active levels (`0..=4`).
     pub beacons: Vec<SimPosI32Entry>
     /// Simulated sided weak/strong redstone signals (emitted and read).
@@ -808,6 +857,7 @@ pub fn SimPortBeState.new() -> SimPortBeState {
         containers: Vec.new<SimContainerEntry>(),
         block_entities: Vec.new<SimBlockEntityEntry>(),
         campfires: Vec.new<SimCampfireEntry>(),
+        sign_waxed: Vec.new<SimSignWaxedEntry>(),
         beacons: Vec.new<SimPosI32Entry>(),
         redstone_sided: Vec.new<SimRedstoneSidedEntry>(),
         dynamic_ports: Vec.new<SimDynamicPortEntry>(),
@@ -1132,6 +1182,63 @@ pub fn sim_clear_campfire_info(
     })
 }
 
+@budget(max_heap_allocs: 0)
+priv fn spbe_find_sign_waxed(st: SimPortBeState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.sign_waxed.len() {
+        let e: SimSignWaxedEntry = st.sign_waxed[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets or replaces the simulated `SignBlockEntity.isWaxed()` state returned by
+/// `WorldRead.sign_is_waxed` at `(dim, x, y, z)` (standing, wall, or hanging sign).
+pub fn sim_set_sign_waxed(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    waxed: bool,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_sign_waxed(st.port_be, dim, x, y, z) is .Some(idx) {
+            st.port_be.sign_waxed[idx].waxed = waxed
+            return
+        }
+        st.port_be.sign_waxed.push(SimSignWaxedEntry { dim, x, y, z, waxed })
+    })
+}
+
+/// Removes any simulated sign wax state at `(dim, x, y, z)`.
+pub fn sim_clear_sign_waxed(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_sign_waxed(st.port_be, dim, x, y, z) is .None {
+            return
+        }
+        let kept: Vec<SimSignWaxedEntry> = Vec.with_capacity<SimSignWaxedEntry>(st.port_be.sign_waxed.len() - 1u64)
+        let i: u64 = 0u64
+        while i < st.port_be.sign_waxed.len() {
+            let e: SimSignWaxedEntry = st.port_be.sign_waxed[i]
+            if !(e.dim == dim && e.x == x && e.y == y && e.z == z) {
+                kept.push(e)
+            }
+            i += 1u64
+        }
+        st.port_be.sign_waxed = move kept
+    })
+}
+
 /// Sets the simulated active beacon level at `(dim, x, y, z)` (`-1` removes, else clamped `0..=4`).
 pub fn sim_set_beacon_level(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
@@ -1440,6 +1547,15 @@ pub fn sim_container_slot_name_locked(st: SimState, dim: i32, x: i32, y: i32, z:
 pub fn sim_campfire_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<CampfireInfo> {
     if spbe_find_campfire(st.port_be, dim, x, y, z) is .Some(idx) {
         return .Some(spbe_normalize_campfire_info(st.port_be.campfires[idx].info))
+    }
+    .None
+}
+
+/// Locked `SimHost` implementation of `WorldRead.sign_is_waxed`.
+@budget(max_heap_allocs: 0)
+pub fn sim_sign_is_waxed_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<bool> {
+    if spbe_find_sign_waxed(st.port_be, dim, x, y, z) is .Some(idx) {
+        return .Some(st.port_be.sign_waxed[idx].waxed)
     }
     .None
 }

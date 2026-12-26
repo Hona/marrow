@@ -49,6 +49,7 @@ import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
 import net.minecraft.world.level.block.entity.CampfireBlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SkullBlockEntity;
 import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -71,6 +72,7 @@ final class Mc264PortBeOps {
             case HostCallCodec.HC_CONTAINER_INFO -> hcContainerInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_NAME -> hcContainerName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CAMPFIRE_INFO -> hcCampfireInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_SIGN_IS_WAXED -> hcSignIsWaxed(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_GET -> hcContainerSlotGet(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_NAME -> hcContainerSlotName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_ENTITY_INFO -> hcBlockEntityInfo(ad, in, inLen, out, outCap);
@@ -651,6 +653,89 @@ final class Mc264PortBeOps {
         }
         CampfireBlockEntity campfire = resolveCampfire(sl, new BlockPos(x, y, z));
         return encodeCampfireInfo(ad, campfire, out, outCap);
+    }
+
+    /**
+     * Resolves a loaded, non-removed {@link SignBlockEntity} (including
+     * {@code HangingSignBlockEntity}) on either a server or client {@link Level} without loading
+     * chunks, creating missing block entities, reading NBT or sign text, or mutating state.
+     */
+    static SignBlockEntity resolveSign(Level lvl, BlockPos pos) {
+        if (lvl == null || pos == null || !lvl.isInWorldBounds(pos)) {
+            return null;
+        }
+        LevelChunk chunk = lvl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            return null;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (state == null || state.isAir() || !state.hasBlockEntity()) {
+            return null;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof SignBlockEntity sign) || sign.isRemoved()) {
+            return null;
+        }
+        return sign;
+    }
+
+    /**
+     * Encodes {@link SignBlockEntity#isWaxed()} into {@code out[0..outCap)}: {@code 0} (1 B) when
+     * null, removed, or not a {@link SignBlockEntity}; otherwise {@code 1, 0|1} (2 B). Never reads
+     * sign text, serializes NBT, uses reflection, or mutates state.
+     */
+    static int encodeSignIsWaxed(BlockEntity be, byte[] out, int outCap) {
+        if (out == null || outCap < HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (!(be instanceof SignBlockEntity sign) || sign.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        out[0] = 1;
+        out[1] = (byte) (sign.isWaxed() ? 1 : 0);
+        return HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32 (16 B)
+    // out: 0:u8 (1 B, absent) | 1:u8, waxed:u8 (0|1) (2 B)
+    private static int hcSignIsWaxed(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || out == null || inLen != HostCallCodec.SIGN_IS_WAXED_REQ_WIRE_BYTES || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (outCap < HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (ad == null) {
+            out[0] = 0;
+            return 1;
+        }
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        Level lvl;
+        MinecraftServer srv = ad.server();
+        if (srv != null && srv.isSameThread()) {
+            if (ad.isServerStoppingOrStopped()) {
+                out[0] = 0;
+                return 1;
+            }
+            lvl = ad.levelForDim(dim);
+        } else {
+            HostCoreRuntime rt = ad.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            lvl = Mc264BiomeClimate.clientLevelOnClientThread(dim);
+        }
+        if (lvl == null) {
+            out[0] = 0;
+            return 1;
+        }
+        SignBlockEntity sign = resolveSign(lvl, new BlockPos(x, y, z));
+        return encodeSignIsWaxed(sign, out, outCap);
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)

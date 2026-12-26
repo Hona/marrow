@@ -337,6 +337,7 @@ public final class Mc264WorldOpsTest {
         testContainerInUsePure();
         testContainerNamePure();
         testCampfireInfoPure();
+        testSignIsWaxedPure();
         testChunkTicketsPure();
         testPlayerItemCooldownPure();
         testBlockDestroyInfoPure();
@@ -348,6 +349,7 @@ public final class Mc264WorldOpsTest {
             PlayerItemCooldownBootstrapChecks.run();
             CampfireInfoBootstrapChecks.run();
             BlockDestroyInfoBootstrapChecks.run();
+            SignIsWaxedBootstrapChecks.run();
         }
 
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
@@ -2645,6 +2647,13 @@ public final class Mc264WorldOpsTest {
             public void updateNeighbourForOutputSignal(net.minecraft.core.BlockPos pos, Block block) {
                 // No-op in stub level for cooldownTick's setChanged.
             }
+            @Override
+            public void sendBlockUpdated(
+                net.minecraft.core.BlockPos pos, BlockState oldState, BlockState newState, int flags
+            ) {
+                // No-op in stub level for SignBlockEntity.setWaxed.
+            }
+
 
             @Override
             public net.minecraft.world.level.chunk.LevelChunk getChunkAt(net.minecraft.core.BlockPos pos) {
@@ -2973,6 +2982,318 @@ public final class Mc264WorldOpsTest {
             } finally {
                 rt.shutdown();
                 try {
+                    java.nio.file.Files.deleteIfExists(tmpDir);
+                } catch (java.io.IOException ignored) {
+                    // Best-effort temp directory cleanup.
+                }
+            }
+        }
+    }
+
+    private static void testSignIsWaxedPure() {
+        final int op = com.marrow.hostcore.HostCallCodec.HC_SIGN_IS_WAXED;
+        final int respBytes = com.marrow.hostcore.HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES;
+        checkEq(180, op, "HC_SIGN_IS_WAXED == 180");
+        check(com.marrow.hostcore.HostCallCodec.isHostCallOp(op), "HC_SIGN_IS_WAXED in HostCallCodec range");
+        checkEq(16, com.marrow.hostcore.HostCallCodec.SIGN_IS_WAXED_REQ_WIRE_BYTES, "SW req wire bytes == 16");
+        checkEq(2, respBytes, "SW resp wire bytes == 2");
+
+        byte[] req = campfireReq(0, 1, 64, 2);
+        byte[] out = new byte[respBytes];
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, null, 16, out, out.length), "SW null in");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, null, out.length), "SW null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, req, 15, out, out.length), "SW short inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[17], 17, out, out.length), "SW long inLen");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_BAD_ARG,
+            Mc264PortBeOps.handleHostCall(null, op, new byte[8], 16, out, out.length), "SW short in backing");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, out, 0), "SW outCap == 0");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, out, 1), "SW outCap == 1");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.handleHostCall(null, op, req, 16, new byte[1], 2), "SW short out backing");
+        out[0] = 9;
+        checkEq(1, Mc264PortBeOps.handleHostCall(null, op, req, 16, out, out.length), "SW null adapter len");
+        checkEq(0, out[0], "SW null adapter absent");
+
+        check(Mc264PortBeOps.resolveSign(null, null) == null, "SW resolve null level");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeSignIsWaxed(null, null, 2), "SW encode null out");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeSignIsWaxed(null, out, 1), "SW encode outCap 1");
+        checkEq(com.marrow.hostcore.HostCallCodec.HC_ERR_TOO_SMALL,
+            Mc264PortBeOps.encodeSignIsWaxed(null, new byte[1], 2), "SW encode short out backing");
+        out[0] = 7;
+        checkEq(1, Mc264PortBeOps.encodeSignIsWaxed(null, out, 2), "SW encode null be len");
+        checkEq(0, out[0], "SW encode null be absent");
+
+        // Bytecode audit: resolveSign, encodeSignIsWaxed, and hcSignIsWaxed stay non-blocking,
+        // NBT-free, sign-text-free, mutation-free, reflection-free, and dedicated-server safe.
+        try (java.io.InputStream is = Mc264PortBeOps.class.getResourceAsStream("Mc264PortBeOps.class")) {
+            check(is != null, "SW Mc264PortBeOps.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            boolean sawGetChunkNow = false;
+            boolean sawIsWaxed = false;
+            boolean sawClientLevel = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof java.lang.classfile.constantpool.Utf8Entry ue) {
+                    check(!ue.stringValue().contains("net/minecraft/client/"),
+                        "SW Mc264PortBeOps has zero net/minecraft/client/ refs");
+                }
+            }
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                String mn = mm.methodName().stringValue();
+                if (!"resolveSign".equals(mn) && !"encodeSignIsWaxed".equals(mn) && !"hcSignIsWaxed".equals(mn)) {
+                    continue;
+                }
+                for (java.lang.classfile.CodeElement ce : mm.code().orElseThrow()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String owner = ii.owner().asInternalName();
+                        String name = ii.name().stringValue();
+                        check(!owner.startsWith("java/lang/reflect/"), "SW no reflection in " + mn + ": " + owner);
+                        check(!"getChunk".equals(name) && !"getChunkAt".equals(name) && !"hasChunk".equals(name),
+                            "SW no blocking chunk load or hasChunk in " + mn + ": " + name);
+                        check(!name.startsWith("saveCustom") && !name.startsWith("saveWith")
+                                && !"getUpdateTag".equals(name) && !"getUpdatePacket".equals(name),
+                            "SW no NBT serialization in " + mn + ": " + name);
+                        check(!"getText".equals(name) && !"setText".equals(name)
+                                && !"updateText".equals(name) && !"setWaxed".equals(name),
+                            "SW no sign text read or mutation in " + mn + ": " + name);
+                        if ("getChunkNow".equals(name)) sawGetChunkNow = true;
+                        if ("net/minecraft/world/level/block/entity/SignBlockEntity".equals(owner)
+                            && "isWaxed".equals(name) && "()Z".equals(ii.type().stringValue())) {
+                            sawIsWaxed = true;
+                        }
+                        if ("com/marrow/mc264/Mc264BiomeClimate".equals(owner)
+                            && "clientLevelOnClientThread".equals(name)) {
+                            sawClientLevel = true;
+                        }
+                    }
+                }
+            }
+            check(sawGetChunkNow, "SW resolveSign uses getChunkNow");
+            check(sawIsWaxed, "SW encodeSignIsWaxed invokes SignBlockEntity.isWaxed()Z");
+            check(sawClientLevel, "SW hcSignIsWaxed uses Mc264BiomeClimate.clientLevelOnClientThread");
+        } catch (java.io.IOException e) {
+            throw new AssertionError("[Mc264WorldOpsTest] SW bytecode audit failed", e);
+        }
+    }
+
+    private static final class SignIsWaxedBootstrapChecks {
+        private SignIsWaxedBootstrapChecks() {}
+
+        static void run() {
+            try {
+                runChecked();
+            } catch (Exception e) {
+                throw new AssertionError("[Mc264WorldOpsTest] SignIsWaxedBootstrapChecks failed", e);
+            }
+        }
+
+        private static void runChecked() throws Exception {
+            final int op = com.marrow.hostcore.HostCallCodec.HC_SIGN_IS_WAXED;
+            final int respBytes = com.marrow.hostcore.HostCallCodec.SIGN_IS_WAXED_RESP_WIRE_BYTES;
+            Object unsafe = ContainerInUseBootstrapChecks.getUnsafe();
+
+            CampfireInfoBootstrapChecks.StubChunk chunk00 =
+                ContainerInUseBootstrapChecks.alloc(unsafe, CampfireInfoBootstrapChecks.StubChunk.class);
+            chunk00.states = new HashMap<>();
+            chunk00.bes = new HashMap<>();
+            CampfireInfoBootstrapChecks.StubChunk chunkNeg =
+                ContainerInUseBootstrapChecks.alloc(unsafe, CampfireInfoBootstrapChecks.StubChunk.class);
+            chunkNeg.states = new HashMap<>();
+            chunkNeg.bes = new HashMap<>();
+            CampfireInfoBootstrapChecks.StubChunk emptyChunk =
+                ContainerInUseBootstrapChecks.alloc(unsafe, CampfireInfoBootstrapChecks.StubChunk.class);
+            emptyChunk.states = new HashMap<>();
+            emptyChunk.bes = new HashMap<>();
+            emptyChunk.empty = true;
+
+            CampfireInfoBootstrapChecks.StubChunkCache cache =
+                ContainerInUseBootstrapChecks.alloc(unsafe, CampfireInfoBootstrapChecks.StubChunkCache.class);
+            cache.loaded = new HashMap<>();
+            cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(0, 0), chunk00);
+            cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(-1, -1), chunkNeg);
+            cache.loaded.put(net.minecraft.world.level.ChunkPos.pack(2, 0), emptyChunk);
+
+            CampfireInfoBootstrapChecks.StubLevel overworld =
+                ContainerInUseBootstrapChecks.alloc(unsafe, CampfireInfoBootstrapChecks.StubLevel.class);
+            overworld.cache = cache;
+            overworld.dimKey = net.minecraft.world.level.Level.OVERWORLD;
+
+            // Standing (unwaxed), wall (waxed), hanging (unwaxed), and wall hanging (waxed, negative chunk).
+            net.minecraft.core.BlockPos standPos = new net.minecraft.core.BlockPos(1, 64, 1);
+            net.minecraft.core.BlockPos wallPos = new net.minecraft.core.BlockPos(2, 64, 1);
+            net.minecraft.core.BlockPos hangPos = new net.minecraft.core.BlockPos(3, 64, 1);
+            net.minecraft.core.BlockPos wallHangPos = new net.minecraft.core.BlockPos(-2, 64, -3);
+            net.minecraft.core.BlockPos stonePos = new net.minecraft.core.BlockPos(4, 64, 1);
+            net.minecraft.core.BlockPos chestPos = new net.minecraft.core.BlockPos(5, 64, 1);
+            net.minecraft.core.BlockPos remPos = new net.minecraft.core.BlockPos(6, 64, 1);
+
+            var standSign = new net.minecraft.world.level.block.entity.SignBlockEntity(
+                standPos, Blocks.OAK_SIGN.defaultBlockState());
+            standSign.setLevel(overworld);
+            var wallSign = new net.minecraft.world.level.block.entity.SignBlockEntity(
+                wallPos, Blocks.OAK_WALL_SIGN.defaultBlockState());
+            wallSign.setLevel(overworld);
+            check(wallSign.setWaxed(true), "SW wallSign setWaxed(true)");
+            var hangSign = new net.minecraft.world.level.block.entity.HangingSignBlockEntity(
+                hangPos, Blocks.OAK_HANGING_SIGN.defaultBlockState());
+            hangSign.setLevel(overworld);
+            var wallHangSign = new net.minecraft.world.level.block.entity.HangingSignBlockEntity(
+                wallHangPos, Blocks.OAK_WALL_HANGING_SIGN.defaultBlockState());
+            wallHangSign.setLevel(overworld);
+            check(wallHangSign.setWaxed(true), "SW wallHangSign setWaxed(true)");
+            var chest = new net.minecraft.world.level.block.entity.ChestBlockEntity(
+                chestPos, Blocks.CHEST.defaultBlockState());
+            var remSign = new net.minecraft.world.level.block.entity.SignBlockEntity(
+                remPos, Blocks.OAK_SIGN.defaultBlockState());
+            remSign.setRemoved();
+
+            // Verify SignBlockEntity.getUpdateTag carries is_waxed for client sync (including hanging signs).
+            var regAccess = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+            check(!standSign.getUpdateTag(regAccess).getBooleanOr("is_waxed", true), "SW updateTag unwaxed false");
+            check(wallSign.getUpdateTag(regAccess).getBooleanOr("is_waxed", false), "SW updateTag waxed true");
+            check(wallHangSign.getUpdateTag(regAccess).getBooleanOr("is_waxed", false), "SW hanging updateTag waxed true");
+
+            chunk00.states.put(standPos, Blocks.OAK_SIGN.defaultBlockState());
+            chunk00.bes.put(standPos, standSign);
+            chunk00.states.put(wallPos, Blocks.OAK_WALL_SIGN.defaultBlockState());
+            chunk00.bes.put(wallPos, wallSign);
+            chunk00.states.put(hangPos, Blocks.OAK_HANGING_SIGN.defaultBlockState());
+            chunk00.bes.put(hangPos, hangSign);
+            chunk00.states.put(stonePos, Blocks.STONE.defaultBlockState());
+            chunk00.states.put(chestPos, Blocks.CHEST.defaultBlockState());
+            chunk00.bes.put(chestPos, chest);
+            chunk00.states.put(remPos, Blocks.OAK_SIGN.defaultBlockState());
+            chunk00.bes.put(remPos, remSign);
+            chunkNeg.states.put(wallHangPos, Blocks.OAK_WALL_HANGING_SIGN.defaultBlockState());
+            chunkNeg.bes.put(wallHangPos, wallHangSign);
+
+            java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("marrow-wops-sw-");
+            HostCoreRuntime dedRt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                tmpDir, HostAbi.MC_26_4_1, true, false, true);
+            java.nio.file.Path cliTmp = java.nio.file.Files.createTempDirectory("marrow-wops-sw-cli-");
+            HostCoreRuntime cliRt = new HostCoreRuntime(
+                new StubCraftBackend(com.marrow.hostcore.NativeBackend.create()),
+                cliTmp, HostAbi.MC_26_4_1, true, false, false);
+            java.lang.reflect.Field clF = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+            clF.setAccessible(true);
+            Object savedCl = clF.get(null);
+            try {
+                Mc264Adapter dedAd = new Mc264Adapter(dedRt);
+                byte[] out = new byte[respBytes];
+
+                // Null server on dedicated host -> absent.
+                checkEq(1, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 1, 64, 1), 16, out, respBytes), "SW null srv len");
+                checkEq(0, out[0], "SW null srv absent");
+
+                CampfireInfoBootstrapChecks.StubServer srv =
+                    ContainerInUseBootstrapChecks.alloc(unsafe, CampfireInfoBootstrapChecks.StubServer.class);
+                srv.regAccess = regAccess;
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, overworld));
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", Thread.currentThread());
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "server", srv);
+
+                int changedBefore = overworld.blockEntityChangedCalls;
+                checkEq(2, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 1, 64, 1), 16, out, respBytes), "SW stand len");
+                checkEq(1, out[0] & 0xFF, "SW stand present");
+                checkEq(0, out[1] & 0xFF, "SW stand unwaxed");
+
+                checkEq(2, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 2, 64, 1), 16, out, respBytes), "SW wall len");
+                checkEq(1, out[0] & 0xFF, "SW wall present");
+                checkEq(1, out[1] & 0xFF, "SW wall waxed");
+
+                checkEq(2, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 3, 64, 1), 16, out, respBytes), "SW hang len");
+                checkEq(1, out[0] & 0xFF, "SW hang present");
+                checkEq(0, out[1] & 0xFF, "SW hang unwaxed");
+
+                checkEq(2, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, -2, 64, -3), 16, out, respBytes), "SW wallHang len");
+                checkEq(1, out[0] & 0xFF, "SW wallHang present");
+                checkEq(1, out[1] & 0xFF, "SW wallHang waxed");
+                checkEq(changedBefore, overworld.blockEntityChangedCalls, "SW read never marks BE changed");
+
+                int[][] absentCoords = {
+                    { 0, 0, 64, 0 },           // air
+                    { 0, 4, 64, 1 },           // stone
+                    { 0, 5, 64, 1 },           // chest
+                    { 0, 6, 64, 1 },           // removed sign
+                    { 0, 32, 64, 0 },          // empty chunk (2, 0)
+                    { 0, 160, 64, 160 },       // unloaded chunk (10, 10)
+                    { 0, 1, -65, 1 },          // below minY
+                    { 0, 1, 320, 1 },          // at/above maxY
+                    { 0, 30_000_001, 64, 1 },  // out-of-bounds X
+                    { 0, 1, 64, -30_000_001 }, // out-of-bounds Z
+                    { -1, 1, 64, 1 },          // unregistered nether
+                    { 999, 1, 64, 1 },         // unknown dim
+                };
+                for (int[] c : absentCoords) {
+                    out[0] = 1;
+                    checkEq(1, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(c[0], c[1], c[2], c[3]), 16, out, respBytes),
+                        "SW absent len (" + c[0] + "," + c[1] + "," + c[2] + "," + c[3] + ")");
+                    checkEq(0, out[0], "SW absent tag");
+                }
+
+                // Stopping and stopped server -> absent.
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopping", true);
+                checkEq(1, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 2, 64, 1), 16, out, respBytes), "SW stopping len");
+                checkEq(0, out[0], "SW stopping absent");
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopping", false);
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopped", true);
+                checkEq(1, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 2, 64, 1), 16, out, respBytes), "SW stopped len");
+                checkEq(0, out[0], "SW stopped absent");
+                ContainerInUseBootstrapChecks.setField(dedAd, Mc264Adapter.class, "serverStopped", false);
+
+                // Client-thread lookup via Mc264BiomeClimate.ClientLookup.
+                boolean[] onCli = { true };
+                int[] cliHits = { 0 };
+                Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                    @Override public boolean isClientThread() { return onCli[0]; }
+                    @Override public net.minecraft.world.level.Level clientLevelForDim(int dim) {
+                        cliHits[0]++;
+                        return dim == 0 ? overworld : null;
+                    }
+                    @Override public net.minecraft.world.entity.Entity clientEntityById(int mcId) { return null; }
+                    @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                    @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                });
+                ContainerInUseBootstrapChecks.setField(srv, net.minecraft.server.MinecraftServer.class,
+                    "serverThread", new Thread("marrow-sw-other-thread"));
+                checkEq(1, Mc264BlockOps.handleHostCall(dedAd, op, campfireReq(0, 2, 64, 1), 16, out, respBytes), "SW ded off-thread len");
+                checkEq(0, out[0], "SW ded off-thread absent");
+                checkEq(0, cliHits[0], "SW ded never calls clientLookup");
+
+                Mc264Adapter cliAd = new Mc264Adapter(cliRt);
+                checkEq(2, Mc264BlockOps.handleHostCall(cliAd, op, campfireReq(0, 2, 64, 1), 16, out, respBytes), "SW client waxed len");
+                checkEq(1, out[0] & 0xFF, "SW client waxed present");
+                checkEq(1, out[1] & 0xFF, "SW client waxed true");
+                checkEq(2, Mc264BlockOps.handleHostCall(cliAd, op, campfireReq(0, 3, 64, 1), 16, out, respBytes), "SW client hang unwaxed len");
+                checkEq(0, out[1] & 0xFF, "SW client hang unwaxed false");
+                checkEq(2, Mc264BlockOps.handleHostCall(cliAd, op, campfireReq(0, -2, 64, -3), 16, out, respBytes), "SW client wallHang waxed len");
+                checkEq(1, out[1] & 0xFF, "SW client wallHang waxed true");
+                checkEq(1, Mc264BlockOps.handleHostCall(cliAd, op, campfireReq(-1, 2, 64, 1), 16, out, respBytes), "SW client wrong dim len");
+                checkEq(0, out[0], "SW client wrong dim absent");
+                checkEq(1, Mc264BlockOps.handleHostCall(cliAd, op, campfireReq(0, 160, 64, 160), 16, out, respBytes), "SW client unloaded len");
+                checkEq(0, out[0], "SW client unloaded absent");
+
+                onCli[0] = false;
+                int hitsBefore = cliHits[0];
+                checkEq(1, Mc264BlockOps.handleHostCall(cliAd, op, campfireReq(0, 2, 64, 1), 16, out, respBytes), "SW off-client-thread len");
+                checkEq(0, out[0], "SW off-client-thread absent");
+                checkEq(hitsBefore, cliHits[0], "SW off-client-thread skips clientLevelForDim");
+            } finally {
+                clF.set(null, savedCl);
+                cliRt.shutdown();
+                dedRt.shutdown();
+                try {
+                    java.nio.file.Files.deleteIfExists(cliTmp);
                     java.nio.file.Files.deleteIfExists(tmpDir);
                 } catch (java.io.IOException ignored) {
                     // Best-effort temp directory cleanup.

@@ -4104,6 +4104,20 @@ pub shareable service WorldRead {
     /// `Fox.isSitting()`). Returns `.None` for null/invalid/unknown/removed/unloaded handles,
     /// off-thread calls, or stopping/stopped servers.
     fn entity_pose_info(entity: ai.EntityId) -> Option<EntityPoseInfo>
+    /// Returns the synced oxidation stage (`CopperGolem.getWeatherState()`) for a loaded
+    /// `CopperGolem` on both server and client hooks as one of `COPPER_WEATHER_UNAFFECTED` (`0`),
+    /// `COPPER_WEATHER_EXPOSED` (`1`), `COPPER_WEATHER_WEATHERED` (`2`), or
+    /// `COPPER_WEATHER_OXIDIZED` (`3`), without loading chunks, reading NBT, or mutating state.
+    /// Returns `.None` for non-`CopperGolem` entities, null/invalid/unknown/removed/unloaded
+    /// handles, off-thread calls, or stopping/stopped servers.
+    fn copper_golem_weather_state(entity: ai.EntityId) -> Option<u8>
+    /// Returns the server-only wax flag (`CopperGolem.isWaxed()`, i.e.
+    /// `nextWeatheringTick == IGNORE_WEATHERING_TICK`) for an already loaded `CopperGolem`.
+    /// Returns `.Some(false)` when unwaxed and `.Some(true)` when waxed; never exposes the
+    /// weathering schedule, loads chunks, reads NBT, or mutates state. Returns `.None` for
+    /// non-`CopperGolem`, null/invalid/unknown/removed/unloaded entities, client hooks, remote
+    /// sessions, off-thread calls, or stopping/stopped servers.
+    fn copper_golem_is_waxed(entity: ai.EntityId) -> Option<bool>
     /// Returns the server-only remaining drop or cooldown timer for an already loaded `Chicken`
     /// (`ENTITY_DROP_TIMER_EGG`, raw `Chicken.eggTime`), `Armadillo` (`ENTITY_DROP_TIMER_SCUTE`,
     /// raw `Armadillo.scuteTime`), or `Sniffer` (`ENTITY_DROP_TIMER_SNIFF`, remaining
@@ -4307,6 +4321,12 @@ pub shareable service WorldRead {
     /// clamped to `>= 0`. Server-only; returns `.None` when unloaded, out of bounds, invalid dimension, not a
     /// campfire, on a client hook, in a remote session, off-thread, or while the server is stopping or stopped.
     fn campfire_info(dim: i32, x: i32, y: i32, z: i32) -> Option<CampfireInfo>
+    /// Returns the synced wax flag (`SignBlockEntity.isWaxed()`) for a loaded standing, wall, or
+    /// hanging sign (`HangingSignBlockEntity`) at `(dim, x, y, z)` on both server and client hooks
+    /// without loading chunks, reading NBT or sign text, or mutating state. Returns `.Some(false)`
+    /// for unwaxed signs, `.Some(true)` for waxed signs, and `.None` when unloaded, out of bounds,
+    /// invalid dimension, not a sign, removed, off-thread, or while the server is stopping or stopped.
+    fn sign_is_waxed(dim: i32, x: i32, y: i32, z: i32) -> Option<bool>
     /// Returns `-1` if `(dim, x, y, z)` is not a loaded `BeaconBlockEntity`, `0` when its beam is blocked/empty,
     /// or the active pyramid level `0..=4`.
     fn beacon_level(dim: i32, x: i32, y: i32, z: i32) -> i32

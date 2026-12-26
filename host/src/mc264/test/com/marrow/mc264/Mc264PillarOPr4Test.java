@@ -361,6 +361,49 @@ public final class Mc264PillarOPr4Test {
         checkEq(-1, Mc264EntityInspect.encodeEntityPoseInfo(null, epiOut, 5), "encodeEntityPoseInfo short outCap");
         checkEq(-1, Mc264EntityInspect.encodeEntityPoseInfo(null, null, 6), "encodeEntityPoseInfo null out");
         verifyEntityInspectPoseInfoBytecode();
+        // #1171: SYNC_OP_COPPER_GOLEM_WEATHER_STATE (45, common) and SYNC_OP_COPPER_GOLEM_IS_WAXED (46, server-only).
+        checkEq(45, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, "SYNC_OP_COPPER_GOLEM_WEATHER_STATE");
+        checkEq(46, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, "SYNC_OP_COPPER_GOLEM_IS_WAXED");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE), "isPlayerSyncOp 45");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED), "isPlayerSyncOp 46");
+        byte[] cgwOut = new byte[PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_RESP_BYTES];
+        byte[] cgxOut = new byte[PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_RESP_BYTES];
+        PlayerOpsCodec.putLe64(vReq, 0, (1L << 32) | 44L);
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, null, 8, cgwOut, 2), "cg_ws null in");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, vReq, 7, cgwOut, 2), "cg_ws short inLen");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, vReq, 9, cgwOut, 2), "cg_ws long inLen");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, new byte[7], 8, cgwOut, 2), "cg_ws short in");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, vReq, 8, null, 2), "cg_ws null out");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, vReq, 8, cgwOut, 1), "cg_ws short outCap");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemWeatherState(null, null, vReq, 8, new byte[1], 2), "cg_ws short out");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, null, 8, cgxOut, 2), "cg_wax null in");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, vReq, 7, cgxOut, 2), "cg_wax short inLen");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, vReq, 9, cgxOut, 2), "cg_wax long inLen");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, new byte[7], 8, cgxOut, 2), "cg_wax short in");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, vReq, 8, null, 2), "cg_wax null out");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, vReq, 8, cgxOut, 1), "cg_wax short outCap");
+        checkEq(-1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, vReq, 8, new byte[1], 2), "cg_wax short out");
+        for (long badId : new long[] { 0L, 44L, 1L << 32, (2L << 32) | 44L, (0x8000_0000L << 32) | 44L, (1L << 32) | 44L }) {
+            PlayerOpsCodec.putLe64(vReq, 0, badId);
+            cgwOut[0] = 9;
+            checkEq(1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_WEATHER_STATE, vReq, 8, cgwOut, 2),
+                "cg_ws routed before server-thread check for id=" + badId);
+            checkEq(0, cgwOut[0], "cg_ws absent for null srv/adapter id=" + badId);
+            checkEq(-1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_COPPER_GOLEM_IS_WAXED, vReq, 8, cgxOut, 2),
+                "cg_wax gated behind server-thread check for id=" + badId);
+            cgxOut[0] = 9;
+            checkEq(1, Mc264EntityInspect.syncCopperGolemIsWaxed(null, null, vReq, 8, cgxOut, 2),
+                "syncCopperGolemIsWaxed direct null srv absent len id=" + badId);
+            checkEq(0, cgxOut[0], "syncCopperGolemIsWaxed direct null srv absent id=" + badId);
+        }
+        cgwOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeCopperGolemWeatherState(null, cgwOut, 2), "encodeCopperGolemWeatherState null len");
+        checkEq(0, cgwOut[0], "encodeCopperGolemWeatherState null absent");
+        cgxOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeCopperGolemIsWaxed(null, cgxOut, 2), "encodeCopperGolemIsWaxed null len");
+        checkEq(0, cgxOut[0], "encodeCopperGolemIsWaxed null absent");
+        verifyEntityInspectCopperGolemBytecode();
+
 
         // #1159: SYNC_OP_ENTITY_EFFECTS_EX (39, server-only) + monotonic timing helpers.
         checkEq(39, PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX, "SYNC_OP_ENTITY_EFFECTS_EX");
@@ -757,6 +800,72 @@ public final class Mc264PillarOPr4Test {
             check(readsRolling, "encodeEntityPoseInfo checks ArmadilloState.ROLLING");
         } catch (java.io.IOException ex) {
             throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+    }
+
+    private static void verifyEntityInspectCopperGolemBytecode() {
+        final String cgInternal = "net/minecraft/world/entity/animal/golem/CopperGolem";
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present for copper golem check");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean callsGetWeather = false;
+            boolean callsIsWaxed = false;
+            boolean callsForbidden = false;
+            boolean refsSchedule = false;
+            boolean refsClient = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    if (cgInternal.equals(owner) && "getWeatherState".equals(name)
+                        && "()Lnet/minecraft/world/level/block/WeatheringCopper$WeatherState;".equals(mr.type().stringValue())) {
+                        callsGetWeather = true;
+                    } else if (cgInternal.equals(owner) && "isWaxed".equals(name)
+                        && "()Z".equals(mr.type().stringValue())) {
+                        callsIsWaxed = true;
+                    } else if (cgInternal.equals(owner) && ("setWeatherState".equals(name)
+                        || "setWaxed".equals(name) || "updateWeathering".equals(name)
+                        || "turnToStatue".equals(name))) {
+                        callsForbidden = true;
+                    }
+                } else if (pe instanceof java.lang.classfile.constantpool.Utf8Entry ue) {
+                    String s = ue.stringValue();
+                    if (s.contains("nextWeatheringTick") || s.contains("next_weather_age")) {
+                        refsSchedule = true;
+                    }
+                    if (s.contains("net/minecraft/client/")) {
+                        refsClient = true;
+                    }
+                }
+            }
+            check(callsGetWeather, "Mc264EntityInspect invokes CopperGolem.getWeatherState()");
+            check(callsIsWaxed, "Mc264EntityInspect invokes CopperGolem.isWaxed()Z");
+            check(!callsForbidden, "Mc264EntityInspect never mutates CopperGolem state");
+            check(!refsSchedule, "Mc264EntityInspect never references nextWeatheringTick or next_weather_age");
+            check(!refsClient, "Mc264EntityInspect never references net/minecraft/client/");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
+        // Confirm vanilla 26.4.1 CopperGolem.isWaxed() is public and checks nextWeatheringTick == -2L (IGNORE_WEATHERING_TICK).
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/" + cgInternal + ".class")) {
+            check(in != null, "CopperGolem.class present");
+            ClassModel cg = ClassFile.of().parse(in.readAllBytes());
+            var isWaxed = cg.methods().stream()
+                .filter(m -> "isWaxed".equals(m.methodName().stringValue()) && "()Z".equals(m.methodType().stringValue()))
+                .findFirst().orElse(null);
+            check(isWaxed != null && isWaxed.flags().has(java.lang.reflect.AccessFlag.PUBLIC),
+                "CopperGolem.isWaxed()Z is public in 26.4.1");
+            boolean readsNextTick = isWaxed.code().orElseThrow().elementStream().anyMatch(ce ->
+                ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                    && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                    && "nextWeatheringTick".equals(fi.name().stringValue())
+                    && "J".equals(fi.type().stringValue()));
+            boolean loadsMinusTwo = isWaxed.code().orElseThrow().elementStream().anyMatch(ce ->
+                ce instanceof java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction lci
+                    && Long.valueOf(-2L).equals(lci.constantValue()));
+            check(readsNextTick && loadsMinusTwo, "CopperGolem.isWaxed() compares nextWeatheringTick to -2L");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading CopperGolem.class", ex);
         }
     }
 

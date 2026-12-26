@@ -76,6 +76,7 @@ import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.entity.animal.feline.Cat;
 import net.minecraft.world.entity.animal.fox.Fox;
 import net.minecraft.world.entity.animal.frog.Tadpole;
+import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.animal.panda.Panda;
 import net.minecraft.world.entity.animal.sniffer.Sniffer;
 import net.minecraft.world.entity.animal.wolf.Wolf;
@@ -99,6 +100,7 @@ import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.block.BeehiveBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.sounds.BlockSoundSet;
@@ -1599,6 +1601,138 @@ public final class Mc264EntityInspect {
         }
         return PlayerOpsCodec.encodeEntityPoseInfo(out, 0, outCap, poseId, flags);
     }
+    /**
+     * Handles {@link PlayerOpsCodec#SYNC_OP_COPPER_GOLEM_WEATHER_STATE}
+     * ({@code WorldRead.copper_golem_weather_state}) on either the server thread or the client
+     * thread (never loading client classes on a dedicated server). Returns {@code -1} on malformed
+     * buffers, {@code 1} with {@code out[0] == 0} when absent/invalid/removed/non-{@link CopperGolem}/off-thread,
+     * or {@code 2} ({@code 1, 0..=3}) when present.
+     */
+    static int syncCopperGolemWeatherState(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_REQ_BYTES
+            || in.length < PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e;
+        if (srv != null && srv.isSameThread()) {
+            if (adapter == null || adapter.isServerStoppingOrStopped()
+                || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                out[0] = 0;
+                return 1;
+            }
+            e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        } else {
+            if (gen != 1L || adapter == null) {
+                out[0] = 0;
+                return 1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            e = Mc264BiomeClimate.clientEntityOnClientThread(lowId);
+        }
+        return encodeCopperGolemWeatherState(e, out, outCap);
+    }
+
+    /**
+     * Encodes synced {@link CopperGolem#getWeatherState()} into {@code out[0..outCap)}. Returns
+     * {@code 1} with {@code out[0] == 0} for null, removed, or non-{@link CopperGolem} entities,
+     * or {@code -1} on invalid output bounds.
+     */
+    static int encodeCopperGolemWeatherState(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.COPPER_GOLEM_WEATHER_STATE_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof CopperGolem golem)) {
+            out[0] = 0;
+            return 1;
+        }
+        WeatheringCopper.WeatherState ws = golem.getWeatherState();
+        if (ws == null) {
+            out[0] = 0;
+            return 1;
+        }
+        int code = switch (ws) {
+            case UNAFFECTED -> PlayerOpsCodec.COPPER_WEATHER_UNAFFECTED;
+            case EXPOSED -> PlayerOpsCodec.COPPER_WEATHER_EXPOSED;
+            case WEATHERED -> PlayerOpsCodec.COPPER_WEATHER_WEATHERED;
+            case OXIDIZED -> PlayerOpsCodec.COPPER_WEATHER_OXIDIZED;
+        };
+        return PlayerOpsCodec.encodeCopperGolemWeatherState(out, 0, outCap, code);
+    }
+
+    /**
+     * Strictly read-only, server-thread handler for
+     * {@link PlayerOpsCodec#SYNC_OP_COPPER_GOLEM_IS_WAXED}
+     * ({@code WorldRead.copper_golem_is_waxed}). Calls {@link CopperGolem#isWaxed()} directly
+     * (which in Minecraft 26.4.1 evaluates {@code nextWeatheringTick == IGNORE_WEATHERING_TICK})
+     * and never loads chunks, reads NBT, exposes the weathering schedule, or mutates state.
+     */
+    static int syncCopperGolemIsWaxed(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_REQ_BYTES
+            || in.length < PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null || adapter.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0
+            || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        return encodeCopperGolemIsWaxed(e, out, outCap);
+    }
+
+    /**
+     * Encodes {@link CopperGolem#isWaxed()} for a live server-side {@link CopperGolem}. Returns
+     * {@code 1} with {@code out[0] == 0} for null, removed, non-{@link CopperGolem}, or
+     * non-{@link ServerLevel} entities, or {@code -1} on invalid output bounds.
+     */
+    static int encodeCopperGolemIsWaxed(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.COPPER_GOLEM_IS_WAXED_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof CopperGolem golem)
+            || !(golem.level() instanceof ServerLevel)) {
+            out[0] = 0;
+            return 1;
+        }
+        return PlayerOpsCodec.encodeCopperGolemIsWaxed(out, 0, outCap, golem.isWaxed());
+    }
+
 
     /**
      * Strictly read-only, server-thread handler for {@link PlayerOpsCodec#SYNC_OP_ENTITY_DROP_TIMER}

@@ -2941,3 +2941,230 @@ test "issue_1172_entity_pose_info_runtime_dispatch" {
         }
     }
 }
+
+priv shareable extern service Ei1171SyncMockSym {
+    @c_symbol("mrt_ei_1171_sync_mock")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `SYNC_OP_COPPER_GOLEM_WEATHER_STATE` and
+/// `SYNC_OP_COPPER_GOLEM_IS_WAXED`.
+@c_fn("mrt_ei_1171_sync_mock")
+priv fn mrt_ei_1171_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC } {
+        if in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 || out_cap < 2i32 {
+            return -2i32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req)
+        let id_lo: u32 = wire.get_u32_le(req, 0u64)
+        let resp: [u8; 2] = [0u8; 2]
+        if op == SYNC_OP_COPPER_GOLEM_WEATHER_STATE.to_i32() {
+            if id_lo >= 1u32 && id_lo <= 4u32 {
+                let stage: u8 = (id_lo - 1u32).to_u8()
+                let _ = marrow.encode_copper_golem_weather_state(mut resp, stage)
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 2i32
+            }
+            if id_lo == 5u32 {
+                resp[0u64] = 1u8
+                resp[1u64] = 4u8
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 2i32
+            }
+            if id_lo == 6u32 {
+                resp[0u64] = 1u8
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+                return 1i32
+            }
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+            return 1i32
+        }
+        if op == SYNC_OP_COPPER_GOLEM_IS_WAXED.to_i32() {
+            if id_lo == 1u32 || id_lo == 2u32 {
+                let _ = marrow.encode_copper_golem_is_waxed(mut resp, id_lo == 1u32)
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 2i32
+            }
+            if id_lo == 5u32 {
+                resp[0u64] = 1u8
+                resp[1u64] = 2u8
+                sys.SysC.msys_mem_write(out_addr, resp)
+                return 2i32
+            }
+            if id_lo == 6u32 {
+                resp[0u64] = 1u8
+                sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+                return 1i32
+            }
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+            return 1i32
+        }
+        -2i32
+    }
+}
+
+test "issue_1171_copper_golem_runtime_dispatch" {
+    assert SYNC_OP_COPPER_GOLEM_WEATHER_STATE == 45u32
+    assert SYNC_OP_COPPER_GOLEM_IS_WAXED == 46u32
+    assert rt_host_sync_op_is_read_only(SYNC_OP_COPPER_GOLEM_WEATHER_STATE)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_COPPER_GOLEM_WEATHER_STATE)
+    assert rt_host_sync_op_is_read_only(SYNC_OP_COPPER_GOLEM_IS_WAXED)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_COPPER_GOLEM_IS_WAXED)
+
+    provide { sys.SysC, RtC, Ei1171SyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 29u32
+        let slot_nocap: u32 = 30u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        // Sim-mode RuntimeWorld.entity_despawn clears copper_golem_state.
+        let sim_cg: ai.EntityId = ai.ENTITY_NULL
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            sim_cg = ai.EntityWorld.spawn(mut b_sl[0u64].sim.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.25f32, 0.98f32, 12.0f32)
+            b_sl[0u64].sim.ei.copper_golem_state.insert(
+                sim_cg.bits,
+                marrow.SimCopperGolemState { weather_state: marrow.COPPER_WEATHER_EXPOSED, waxed: true },
+            )
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.copper_golem_weather_state(sim_cg) == .Some(marrow.COPPER_WEATHER_EXPOSED)
+            assert marrow.WorldRead.copper_golem_is_waxed(sim_cg) == .Some(true)
+        }
+        provide { RuntimeWorld(bh) } {
+            assert RtWorld.entity_despawn(sim_cg)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.copper_golem_weather_state(sim_cg) is .None
+            assert marrow.WorldRead.copper_golem_is_waxed(sim_cg) is .None
+        }
+
+        let cg1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+        let cg2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        let cg3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 3u64 }
+        let cg4: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 4u64 }
+        let bad5: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 5u64 }
+        let bad6: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 6u64 }
+        let miss: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9u64 }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, cg1.bits)
+        let out1: [u8; 1] = [0u8; 1]
+        let out2: [u8; 2] = [0u8; 2]
+
+        // Capability, argument-length, and output-capacity checks.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_COPPER_GOLEM_WEATHER_STATE, req, mut out2) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, req, mut out2) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_WEATHER_STATE, [0u8; 7], mut out2) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_WEATHER_STATE, [0u8; 9], mut out2) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_WEATHER_STATE, req, mut out1) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, [0u8; 7], mut out2) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, [0u8; 9], mut out2) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, req, mut out1) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Live world with unbound host_sync_call_fn returns absent (1 B, tag 0).
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = 0u64
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_WEATHER_STATE, req, mut out2) == 1i32
+        assert out2[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, req, mut out2) == 1i32
+        assert out2[0u64] == 0u8
+
+        // Bind mock sync call on live server hook.
+        let mock_fn: u64 = std.ffi.CFn.raw(Ei1171SyncMockSym.entry())
+        assert mock_fn != 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.copper_golem_weather_state(cg1) == .Some(marrow.COPPER_WEATHER_UNAFFECTED)
+                assert marrow.WorldRead.copper_golem_weather_state(cg2) == .Some(marrow.COPPER_WEATHER_EXPOSED)
+                assert marrow.WorldRead.copper_golem_weather_state(cg3) == .Some(marrow.COPPER_WEATHER_WEATHERED)
+                assert marrow.WorldRead.copper_golem_weather_state(cg4) == .Some(marrow.COPPER_WEATHER_OXIDIZED)
+                assert marrow.WorldRead.copper_golem_weather_state(bad5) is .None
+                assert marrow.WorldRead.copper_golem_weather_state(bad6) is .None
+                assert marrow.WorldRead.copper_golem_weather_state(miss) is .None
+                assert marrow.WorldRead.copper_golem_weather_state(ai.ENTITY_NULL) is .None
+                assert marrow.WorldRead.copper_golem_weather_state(ai.EntityId { bits: 1u64 }) is .None
+
+                assert marrow.WorldRead.copper_golem_is_waxed(cg1) == .Some(true)
+                assert marrow.WorldRead.copper_golem_is_waxed(cg2) == .Some(false)
+                assert marrow.WorldRead.copper_golem_is_waxed(bad5) is .None
+                assert marrow.WorldRead.copper_golem_is_waxed(bad6) is .None
+                assert marrow.WorldRead.copper_golem_is_waxed(miss) is .None
+                assert marrow.WorldRead.copper_golem_is_waxed(ai.ENTITY_NULL) is .None
+                assert marrow.WorldRead.copper_golem_is_waxed(ai.EntityId { bits: 1u64 }) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.copper_golem_weather_state(cg3) == .Some(marrow.COPPER_WEATHER_WEATHERED)
+            assert marrow.WorldRead.copper_golem_is_waxed(cg1) == .Some(true)
+            assert marrow.WorldRead.copper_golem_is_waxed(cg2) == .Some(false)
+        }
+
+        // Live client hook: weather_state stays allowed; is_waxed returns SVC_ERR_DENIED / .None.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, req, mut out2) == abi_vtable.SVC_ERR_DENIED
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.copper_golem_weather_state(cg4) == .Some(marrow.COPPER_WEATHER_OXIDIZED)
+                assert marrow.WorldRead.copper_golem_is_waxed(cg1) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.copper_golem_weather_state(cg4) == .Some(marrow.COPPER_WEATHER_OXIDIZED)
+            assert marrow.WorldRead.copper_golem_is_waxed(cg1) is .None
+        }
+
+        // Remote session: is_waxed is denied even when is_server_hook is true; weather_state stays allowed.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_COPPER_GOLEM_IS_WAXED, req, mut out2) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.copper_golem_weather_state(cg2) == .Some(marrow.COPPER_WEATHER_EXPOSED)
+            assert marrow.WorldRead.copper_golem_is_waxed(cg1) is .None
+        }
+    }
+}

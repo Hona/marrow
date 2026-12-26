@@ -6501,6 +6501,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_pose_info_locked(st, entity)
         })
     }
+    fn copper_golem_weather_state(entity: ai.EntityId) -> Option<u8> {
+        std.sync.Shared.with_mutex<SimState, Option<u8>>(s, |mut st: SimState| -> Option<u8> {
+            sim_copper_golem_weather_state_locked(st, entity)
+        })
+    }
+    fn copper_golem_is_waxed(entity: ai.EntityId) -> Option<bool> {
+        std.sync.Shared.with_mutex<SimState, Option<bool>>(s, |mut st: SimState| -> Option<bool> {
+            sim_copper_golem_is_waxed_locked(st, entity)
+        })
+    }
     fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer> {
         std.sync.Shared.with_mutex<SimState, Option<EntityDropTimer>>(s, |mut st: SimState| -> Option<EntityDropTimer> {
             sim_entity_drop_timer_locked(st, entity)
@@ -7310,6 +7320,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn campfire_info(dim: i32, x: i32, y: i32, z: i32) -> Option<CampfireInfo> {
         std.sync.Shared.with_mutex<SimState, Option<CampfireInfo>>(s, |mut st: SimState| -> Option<CampfireInfo> {
             sim_campfire_info_locked(st, dim, x, y, z)
+        })
+    }
+    fn sign_is_waxed(dim: i32, x: i32, y: i32, z: i32) -> Option<bool> {
+        std.sync.Shared.with_mutex<SimState, Option<bool>>(s, |mut st: SimState| -> Option<bool> {
+            sim_sign_is_waxed_locked(st, dim, x, y, z)
         })
     }
     fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle {
@@ -10117,6 +10132,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let _ = st.ei.villager_restock.remove(resolved.bits)
                 let _ = st.ei.zombie_villager_conversion.remove(resolved.bits)
                 let _ = st.ei.pose_info.remove(resolved.bits)
+                let _ = st.ei.copper_golem_state.remove(resolved.bits)
                 let _ = st.ei.effects.remove(resolved.bits)
                 let _ = st.ei.effects_ex.remove(resolved.bits)
                 let _ = st.ei.drop_timers.remove(resolved.bits)

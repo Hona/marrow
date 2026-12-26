@@ -2060,6 +2060,21 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 10i32
         }
+        if op_u == SYNC_OP_COPPER_GOLEM_WEATHER_STATE && out_cap >= 2i32 {
+            let r: [u8; 2] = [1u8, marrow.COPPER_WEATHER_OXIDIZED]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 2i32
+        }
+        if op_u == SYNC_OP_COPPER_GOLEM_IS_WAXED && out_cap >= 2i32 {
+            let r: [u8; 2] = [1u8, 0u8]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 2i32
+        }
+        if op_u == HC_SIGN_IS_WAXED && out_cap >= 2i32 {
+            let r: [u8; 2] = [1u8, 1u8]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 2i32
+        }
         if op_u == SYNC_OP_ENTITY_EFFECTS_EX && out_cap >= 44i32 {
             let r: [u8; 44] = [0u8; 44]
             wire.put_u32_le(mut r, 0u64, 1u32)
@@ -2310,7 +2325,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 97] = [
+        let read_ops: [u32; 100] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2337,6 +2352,8 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_ZOMBIE_VILLAGER_CONVERTING,
             SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS,
             SYNC_OP_ENTITY_POSE_INFO,
+            SYNC_OP_COPPER_GOLEM_WEATHER_STATE,
+            SYNC_OP_COPPER_GOLEM_IS_WAXED,
             HC_BLOCK_PLACEMENT_STATE,
             HC_BLOCK_TOOL_CHECK,
             HC_PORT_INFO,
@@ -2402,6 +2419,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_CONTAINER_NAME,
             HC_CAMPFIRE_INFO,
             HC_BLOCK_DESTROY_INFO,
+            HC_SIGN_IS_WAXED,
             SYNC_OP_CLIPBOARD_GET,
             SYNC_OP_CHAT_INPUT_GET,
             SYNC_OP_SAMPLE_GEN_COLUMNS,
@@ -2966,8 +2984,11 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert marrow.WorldRead.zombie_villager_conversion_ticks(eid) == .Some(3600i32)
                 assert marrow.WorldRead.entity_pose_info(eid) == .Some(marrow.EntityPoseInfo { pose_id: marrow.ENTITY_POSE_SITTING, flags: marrow.ENTITY_POSTURE_SITTING })
                 assert marrow.WorldRead.block_destroy_info(77u32, 0i32, 1i32, 64i32, 2i32) == .Some(marrow.block_destroy_info_new(87u32, 0.25f32, false))
+                assert marrow.WorldRead.copper_golem_weather_state(eid) == .Some(marrow.COPPER_WEATHER_OXIDIZED)
+                assert marrow.WorldRead.copper_golem_is_waxed(eid) == .Some(false)
+                assert marrow.WorldRead.sign_is_waxed(0i32, 1i32, 64i32, 2i32) == .Some(true)
             }
-            assert tlt_spy_read(spy_mem).0 == 29u64
+            assert tlt_spy_read(spy_mem).0 == 32u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

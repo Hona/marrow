@@ -398,6 +398,40 @@ public final class PlayerOpsCodec {
     public static final int ENTITY_POSTURE_PLAYING_DEAD = 1 << 2;
     /** {@link #SYNC_OP_ENTITY_POSE_INFO} flag bit 3: synced {@code Armadillo.getState() == ArmadilloState.ROLLING}. */
     public static final int ENTITY_POSTURE_ROLLING = 1 << 3;
+    /**
+     * Common (server and client thread), read-only: read synced {@code CopperGolem.getWeatherState()}
+     * ({@code DATA_WEATHER_STATE}) without loading chunks, reading NBT, or mutating state. Request
+     * is 8 B ({@code entity_id:u64}); response is 1 B ({@code 0}) when absent, or 2 B
+     * ({@code present:u8=1, state:u8=0..=3}) when present.
+     */
+    public static final int SYNC_OP_COPPER_GOLEM_WEATHER_STATE = 45;
+
+    /** Exact request byte size of {@link #SYNC_OP_COPPER_GOLEM_WEATHER_STATE} ({@code entity_id:u64}). */
+    public static final int COPPER_GOLEM_WEATHER_STATE_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_COPPER_GOLEM_WEATHER_STATE} when present. */
+    public static final int COPPER_GOLEM_WEATHER_STATE_RESP_BYTES = 2;
+    /** {@code WeatheringCopper.WeatherState.UNAFFECTED} wire code. */
+    public static final int COPPER_WEATHER_UNAFFECTED = 0;
+    /** {@code WeatheringCopper.WeatherState.EXPOSED} wire code. */
+    public static final int COPPER_WEATHER_EXPOSED = 1;
+    /** {@code WeatheringCopper.WeatherState.WEATHERED} wire code. */
+    public static final int COPPER_WEATHER_WEATHERED = 2;
+    /** {@code WeatheringCopper.WeatherState.OXIDIZED} wire code. */
+    public static final int COPPER_WEATHER_OXIDIZED = 3;
+
+    /**
+     * Server-only, read-only: read {@code CopperGolem.isWaxed()}
+     * ({@code nextWeatheringTick == IGNORE_WEATHERING_TICK}) without loading chunks, reading NBT,
+     * exposing {@code nextWeatheringTick}, or mutating state. Request is 8 B ({@code entity_id:u64});
+     * response is 1 B ({@code 0}) when absent, or 2 B ({@code present:u8=1, waxed:u8=0|1}) when present.
+     */
+    public static final int SYNC_OP_COPPER_GOLEM_IS_WAXED = 46;
+
+    /** Exact request byte size of {@link #SYNC_OP_COPPER_GOLEM_IS_WAXED} ({@code entity_id:u64}). */
+    public static final int COPPER_GOLEM_IS_WAXED_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_COPPER_GOLEM_IS_WAXED} when present. */
+    public static final int COPPER_GOLEM_IS_WAXED_RESP_BYTES = 2;
+
 
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
@@ -990,6 +1024,36 @@ public final class PlayerOpsCodec {
         putLe32(dst, off + 2, flags);
         return ENTITY_POSE_INFO_RESP_BYTES;
     }
+    /**
+     * Encodes a present 2-byte {@link #SYNC_OP_COPPER_GOLEM_WEATHER_STATE} response into
+     * {@code dst[off..off+cap)}. Returns {@link #COPPER_GOLEM_WEATHER_STATE_RESP_BYTES} ({@code 2}),
+     * or {@code -1} on invalid bounds or when {@code state} is outside {@code 0..=3}.
+     */
+    public static int encodeCopperGolemWeatherState(byte[] dst, int off, int cap, int state) {
+        if (dst == null || off < 0 || cap < COPPER_GOLEM_WEATHER_STATE_RESP_BYTES
+            || off > dst.length - cap
+            || state < COPPER_WEATHER_UNAFFECTED || state > COPPER_WEATHER_OXIDIZED) {
+            return -1;
+        }
+        dst[off] = 1;
+        dst[off + 1] = (byte) state;
+        return COPPER_GOLEM_WEATHER_STATE_RESP_BYTES;
+    }
+
+    /**
+     * Encodes a present 2-byte {@link #SYNC_OP_COPPER_GOLEM_IS_WAXED} response into
+     * {@code dst[off..off+cap)}. Returns {@link #COPPER_GOLEM_IS_WAXED_RESP_BYTES} ({@code 2}),
+     * or {@code -1} on invalid bounds.
+     */
+    public static int encodeCopperGolemIsWaxed(byte[] dst, int off, int cap, boolean waxed) {
+        if (dst == null || off < 0 || cap < COPPER_GOLEM_IS_WAXED_RESP_BYTES || off > dst.length - cap) {
+            return -1;
+        }
+        dst[off] = 1;
+        dst[off + 1] = (byte) (waxed ? 1 : 0);
+        return COPPER_GOLEM_IS_WAXED_RESP_BYTES;
+    }
+
 
     private static byte[] utf8Bytes(String s) {
         return (s == null || s.isEmpty()) ? new byte[0] : s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
