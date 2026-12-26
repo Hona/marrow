@@ -2254,6 +2254,8 @@ pub struct SimState {
     pub screen_meta: SimScreenMetaState
     /// Simulated UTF-8 caret byte offsets for `Ui.text_edit_cursor` / `text_edit_set_cursor`.
     pub text_edit_cursors: Map<str, u32>
+    /// Simulated `(scroll_x, scroll_y)` offsets (in `Rect` units) for `Ui.text_edit_scroll`.
+    pub text_edit_scrolls: Map<str, (f32, f32)>
     /// Simulated per-field inline syntax-highlight spans staged via `Ui.text_edit_set_spans`.
     pub text_edit_spans: Map<str, Vec<TextStyleSpan>>
     /// Simulated per-dimension `WorldInfo` snapshots read by `WorldRead.world_info`.
@@ -2972,6 +2974,7 @@ pub fn SimState.new() -> SimState {
         keybinds: SimKeybindsState.new()
         screen_meta: sim_screen_meta_state_new()
         text_edit_cursors: Map.new<str, u32>()
+        text_edit_scrolls: Map.new<str, (f32, f32)>()
         text_edit_spans: Map.new<str, Vec<TextStyleSpan>>()
         world_info: Vec.new<SimWorldInfoEntry>()
         world_identity: world_identity_empty()

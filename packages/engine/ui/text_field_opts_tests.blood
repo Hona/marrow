@@ -568,3 +568,268 @@ test "text_field_multiline_limits_and_read_only" {
     let r6: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, ro_opts)
     assert !r6.focused && r6.cancelled
 }
+
+priv fn tfo_find_quads_rgba(ctx: UiContext, rgba: u32) -> Vec<marrow.Rect> {
+    let want: u32 = pack_rgba_le(rgba)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let out: Vec<marrow.Rect> = Vec.new<marrow.Rect>()
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        let fl: u8 = raw[base + 31u64]
+        if (fl & (FLAG_GLYPH | FLAG_BORDER)) == 0u8 && wire.get_u32_le(raw, base + 24u64) == want {
+            out.push(marrow.Rect {
+                x: wire.get_f32_le(raw, base)
+                y: wire.get_f32_le(raw, base + 4u64)
+                w: wire.get_f32_le(raw, base + 8u64)
+                h: wire.get_f32_le(raw, base + 12u64)
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn tfo_min_glyph_x_with_rgba(ctx: UiContext, rgba: u32) -> f32 {
+    let want: u32 = pack_rgba_le(rgba)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let best: f32 = 1_000_000.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        if (raw[base + 31u64] & FLAG_GLYPH) != 0u8 && wire.get_u32_le(raw, base + 24u64) == want {
+            let x: f32 = wire.get_f32_le(raw, base)
+            if x < best {
+                best = x
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tfo_max_line_width_zero_alloc(ctx: UiContext, s: str, lines: [TfVisualLine]) -> f32 {
+    let empty: [marrow.TextStyleSpan; 0] = []
+    tf_max_line_width_px(ctx, s, lines, 1.0f32, empty)
+}
+
+test "text_field_multiline_no_wrap_nav_scroll_wheel_and_drag" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    // Unknown field and configured-but-undrawn field both report (0.0, 0.0).
+    assert text_field_scroll(ctx, "unknown") == (0.0f32, 0.0f32)
+
+    let w4: f32 = measure_text_ctx(ctx, "0123", 1.0f32)
+    let w1: f32 = measure_text_ctx(ctx, "0", 1.0f32)
+    let w10: f32 = measure_text_ctx(ctx, "0123456789", 1.0f32)
+    // avail_w = w4 (4 tabular digits), avail_h = 27 (3 lines of 9 px).
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: w4 + 8.0f32, h: 33.0f32 }
+    let nw: u8 = marrow.EDIT_FLAG_MULTILINE | marrow.EDIT_FLAG_NO_WRAP
+    let script: str = "0123456789\n9\n0123456789\nL3\nL4"
+    text_field_configure(mut ctx, "code", 256u32, 0u32, true)
+    text_field_set_text(mut ctx, "code", script)
+    assert text_field_scroll(ctx, "code") == (0.0f32, 0.0f32)
+
+    // Verify tf_wrap_lines with wrap_w = 0 splits only on '\n' and tf_max_line_width_px is zero-alloc.
+    let empty_spans: [marrow.TextStyleSpan; 0] = []
+    let lines: Vec<TfVisualLine> = Vec.new<TfVisualLine>()
+    tf_wrap_lines(ctx, script, 0.0f32, 1.0f32, empty_spans, mut lines)
+    assert lines.len() == 5u64
+    assert lines[0u64].start == 0u64 && lines[0u64].end == 10u64 && lines[0u64].hard_break
+    assert tfo_max_line_width_zero_alloc(ctx, script, lines.view_of()) == w10
+
+    // Unfocused: starts at (0, 0), draws both vertical and horizontal scrollbar thumbs without overlap,
+    // and keeps line 0 on a single row (line 1 at y=22, line 2 at y=31).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _e0: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert text_field_scroll(ctx, "code") == (0.0f32, 0.0f32)
+    assemble_layers(mut ctx)
+    tfo_assert_sharp_integer_quads(ctx)
+    let thumbs: Vec<marrow.Rect> = tfo_find_quads_rgba(ctx, TEXT_FIELD_SCROLLBAR_SHADOW)
+    assert thumbs.len() == 2u64
+    assert tfo_count_quads_rgba(ctx, TEXT_FIELD_SCROLLBAR_FACE, true) == 2u64
+    // Vertical thumb is at right gutter (w=2), horizontal thumb at bottom gutter (h=2), disjoint corner.
+    let vt: marrow.Rect = thumbs[0u64]
+    let ht: marrow.Rect = thumbs[1u64]
+    assert vt.w == 2.0f32 && vt.x == r.x + r.w - 3.0f32 && vt.y + vt.h <= r.y + r.h - 3.0f32
+    assert ht.h == 2.0f32 && ht.y == r.y + r.h - 3.0f32 && ht.x + ht.w <= r.x + r.w - 3.0f32
+
+    // Focus at cursor 0, then press End: jumps to end of logical line 0 (byte 10) and scrolls horizontally.
+    let expected_max_sx: f32 = w10 - (w4 - 1.0f32)
+    text_field_set_cursor(mut ctx, "code", 0u64)
+    ctx.focused_id = "code"
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_END)
+    let e_end: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert e_end.cursor == 10u64
+    assert text_field_scroll(ctx, "code") == (expected_max_sx, 0.0f32)
+    assemble_layers(mut ctx)
+    let tok: theme.ThemeTokens = ctx.active_tokens
+    let ink: u32 = if theme_is_dark(tok) { tok.text_primary } else { TEXT_FIELD_DEFAULT_INK }
+    // Glyphs shift left by scroll_x and caret is visible.
+    assert tfo_min_glyph_x_with_rgba(ctx, ink) == 14.0f32 - expected_max_sx
+    assert tfo_count_quads_rgba(ctx, ink, true) == 1u64
+
+    // Down to short line 1 ("9", bytes 11..12) pulls scroll_x left; Down again to line 2 restores sticky col 10.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let e_d1: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert e_d1.cursor == 12u64
+    assert text_field_scroll(ctx, "code") == (w1, 0.0f32)
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let e_d2: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert e_d2.cursor == 23u64
+    assert text_field_scroll(ctx, "code") == (expected_max_sx, 0.0f32)
+
+    // Home returns to start of logical line 2 (byte 13) and resets scroll_x to 0.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_HOME)
+    let e_hm: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert e_hm.cursor == 13u64
+    assert text_field_scroll(ctx, "code") == (0.0f32, 0.0f32)
+
+    // Shift+wheel down (-1) scrolls right by 12 px, consumes scroll_y, leaves scroll_y_px == 0, hides caret.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, -1.0f32)
+    set_shift_down(mut ctx, true)
+    let _sw1: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert text_field_scroll(ctx, "code") == (12.0f32, 0.0f32)
+    assert ctx.scroll_y == 0.0f32
+    assemble_layers(mut ctx)
+    assert tfo_count_quads_rgba(ctx, ink, true) == 0u64 // caret at x=0 scrolled off-screen
+
+    // Idle frame keeps horizontal wheel scroll.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    let _sw2: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert text_field_scroll(ctx, "code") == (12.0f32, 0.0f32)
+
+    // Horizontal wheel ctx.scroll_x (-1) scrolls right another 12 px and consumes ctx.scroll_x.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, -1.0f32, false, false)
+    let _hx1: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert text_field_scroll(ctx, "code") == (24.0f32, 0.0f32)
+    assert ctx.scroll_x == 0.0f32
+
+    // Click on line 0 while scrolled horizontally by 24 px hits byte matching rel_x = 24.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 14.0f32, 15.0f32, true, true, 0.0f32)
+    let e_clk: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    let want_col: u64 = tf_offset_for_x(ctx, script, 0u64, 10u64, 24.0f32, 1.0f32, empty_spans)
+    assert want_col > 0u64 && e_clk.cursor == want_col
+
+    // Drag past the right edge of the field auto-scrolls right and extends selection.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, r.x + r.w + 1.0f32, 15.0f32, true, false, 0.0f32)
+    let e_drg: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert e_drg.cursor > want_col && e_drg.selection.0 == want_col && e_drg.selection.1 == e_drg.cursor
+    assert text_field_scroll(ctx, "code").0 > 24.0f32
+
+    // Release and drag-check done; scroll_x back to 0 via Shift+wheel up, then confirm unconsumed at 0.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 10.0f32)
+    set_shift_down(mut ctx, true)
+    let _sw3: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert text_field_scroll(ctx, "code").0 == 0.0f32
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 1.0f32)
+    set_shift_down(mut ctx, true)
+    set_input_ext(mut ctx, 1.0f32, false, false)
+    let _sw4: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assert ctx.scroll_y == 1.0f32 && ctx.scroll_x == 1.0f32
+
+    // Inline span offset and selection quad stay shifted and clipped to inner when scrolled.
+    text_field_set_cursor(mut ctx, "code", 10u64)
+    text_field_set_spans(mut ctx, "code", [
+        marrow.TextStyleSpan { start: 0u32, end: 10u32, rgba: 0x55FF_55FFu32, flags: marrow.TEXT_SPAN_FLAG_UNDERLINE },
+    ])
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _esp: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, nw)
+    assemble_layers(mut ctx)
+    assert tfo_min_glyph_x_with_rgba(ctx, 0x55FF_55FFu32) == 14.0f32 - expected_max_sx
+
+    // Toggling NO_WRAP off resets scroll_x to 0.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ew: TextFieldEvent = draw_text_field_flags(mut ctx, "code", r, "", 256u32, false, marrow.EDIT_FLAG_MULTILINE)
+    assert text_field_scroll(ctx, "code").0 == 0.0f32
+}
+
+test "text_field_no_wrap_edge_cases_placeholder_units_and_single_line" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    let w4: f32 = measure_text_ctx(ctx, "0123", 1.0f32)
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: w4 + 8.0f32, h: 33.0f32 }
+    let nw: u8 = marrow.EDIT_FLAG_MULTILINE | marrow.EDIT_FLAG_NO_WRAP
+
+    // Exact-fit line does not scroll or show a horizontal scrollbar.
+    text_field_configure(mut ctx, "fit", 64u32, 0u32, true)
+    text_field_set_text(mut ctx, "fit", "0123")
+    text_field_set_cursor(mut ctx, "fit", 4u64)
+    ctx.focused_id = "fit"
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ef: TextFieldEvent = draw_text_field_flags(mut ctx, "fit", r, "", 64u32, false, nw)
+    assert text_field_scroll(ctx, "fit") == (0.0f32, 0.0f32)
+    assemble_layers(mut ctx)
+    assert tfo_count_quads_rgba(ctx, TEXT_FIELD_SCROLLBAR_SHADOW, true) == 0u64
+
+    // Unwrapped placeholder keeps a long single line on 1 row (no soft wrap).
+    ctx.focused_id = ""
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _eph: TextFieldEvent = draw_text_field_flags(mut ctx, "ph_nw", r, "long placeholder text", 64u32, false, nw)
+    assemble_layers(mut ctx)
+    assert tfo_distinct_glyph_ys_with_rgba(ctx, TEXT_FIELD_PLACEHOLDER_INK).len() == 1u64
+
+    // Borderless NO_WRAP omits scrollbars and auto-scrolls on a 1 px drag past the right edge.
+    let rb: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: w4, h: 27.0f32 }
+    text_field_configure(mut ctx, "nb_nw", 64u32, 0u32, true)
+    text_field_set_text(mut ctx, "nb_nw", "0123456789")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 10.0f32, 12.0f32, true, true, 0.0f32)
+    let _ = draw_text_field_flags(mut ctx, "nb_nw", rb, "", 64u32, false, nw | marrow.EDIT_FLAG_BORDERLESS)
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, rb.x + rb.w + 1.0f32, 12.0f32, true, false, 0.0f32)
+    let eb: TextFieldEvent = draw_text_field_flags(mut ctx, "nb_nw", rb, "", 64u32, false, nw | marrow.EDIT_FLAG_BORDERLESS)
+    assert eb.cursor > 4u64 && text_field_scroll(ctx, "nb_nw").0 > 0.0f32
+    assemble_layers(mut ctx)
+    assert tfo_count_quads_rgba(ctx, TEXT_FIELD_SCROLLBAR_SHADOW, true) == 0u64
+
+    // Read-only NO_WRAP allows Shift+wheel horizontal scroll and blocks edits.
+    text_field_configure(mut ctx, "ro_nw", 64u32, 0u32, true)
+    text_field_set_text(mut ctx, "ro_nw", "0123456789\nabc")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, -1.0f32)
+    set_shift_down(mut ctx, true)
+    let ero: TextFieldEvent = draw_text_field_flags(mut ctx, "ro_nw", r, "", 64u32, false, nw | marrow.EDIT_FLAG_READ_ONLY)
+    assert !ero.changed && text_field_scroll(ctx, "ro_nw") == (12.0f32, 0.0f32)
+
+    // NO_WRAP without MULTILINE is ignored cleanly (single-line flattens '\n', Enter submits, scroll_x tracked).
+    text_field_set_clipboard(mut ctx, "0123\n456789")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_V)
+    let esl: TextFieldEvent = draw_text_field_flags(mut ctx, "sl_nw", r, "", 64u32, false, marrow.EDIT_FLAG_NO_WRAP)
+    assert esl.text == "0123 456789" && !esl.submitted
+    let (sl_sx, sl_sy): (f32, f32) = text_field_scroll(ctx, "sl_nw")
+    assert sl_sx > 0.0f32 && sl_sy == 0.0f32
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let esl2: TextFieldEvent = draw_text_field_flags(mut ctx, "sl_nw", r, "", 64u32, false, marrow.EDIT_FLAG_NO_WRAP)
+    assert esl2.submitted && !esl2.focused
+
+    // Coordinate units: begin_frame_logical at gui_scale = 3.0 reports logical Rect units (9 px/line, 12 px/h-notch).
+    let ctx_log: UiContext = UiContext.new()
+    ctx_log.use_unicode_atlas = false
+    text_field_configure(mut ctx_log, "u", 64u32, 0u32, true)
+    text_field_set_text(mut ctx_log, "u", "0123456789\nL1\nL2\nL3\nL4")
+    begin_frame_logical(mut ctx_log, 640i32, 360i32, 3.0f32, 20.0f32, 20.0f32, false, false, -1.0f32)
+    set_input_ext(mut ctx_log, -1.0f32, false, false)
+    let _ = draw_text_field_flags(mut ctx_log, "u", r, "", 64u32, false, nw)
+    assert text_field_scroll(ctx_log, "u") == (12.0f32, 9.0f32)
+
+    // Non-logical begin_frame at gui_scale = 2.0 reports Rect units matching the 2x-scaled widget (18 px/line, 24 px/h-notch).
+    let ctx_px: UiContext = UiContext.new()
+    ctx_px.use_unicode_atlas = false
+    let r2: marrow.Rect = marrow.Rect { x: 20.0f32, y: 20.0f32, w: w4 * 2.0f32 + 16.0f32, h: 66.0f32 }
+    text_field_configure(mut ctx_px, "u", 64u32, 0u32, true)
+    text_field_set_text(mut ctx_px, "u", "0123456789\nL1\nL2\nL3\nL4")
+    begin_frame(mut ctx_px, 640i32, 360i32, 2.0f32, 40.0f32, 40.0f32, false, false, -1.0f32)
+    set_input_ext(mut ctx_px, -1.0f32, false, false)
+    let _ = draw_text_field_flags(mut ctx_px, "u", r2, "", 64u32, false, nw)
+    assert text_field_scroll(ctx_px, "u") == (24.0f32, 18.0f32)
+}

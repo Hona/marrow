@@ -17024,7 +17024,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-741.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x97E7035BE7E0B5EAL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1072: prior 741-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 130, "i1072: at least 130 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-742.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x5A5C144F78B1B70AL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1103: prior 742-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 131, "i1103: at least 131 compatible ABI v4 hashes");
         checkEq(424, ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS, "i1072: SYNC_OP_CLIENT_ENTITY_EVENTS == 424");
         check(ClientVfxCodec.isClientSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 is client sync op");
         check(!ClientVfxCodec.isCommonSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 not common sync op");

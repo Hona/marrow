@@ -39,6 +39,10 @@ priv const TEXT_FIELD_DEFAULT_INK: u32 = 0xE0E0E0FFu32
 priv const TEXT_FIELD_PLACEHOLDER_INK: u32 = 0x707070FFu32
 // Vanilla Minecraft Font.lineHeight (7 px cap + 1 px shadow + 1 px row gap).
 priv const TEXT_FIELD_MULTILINE_LINE_H: f32 = 9.0f32
+// Horizontal wheel step in logical pixels per notch (two standard 6 px glyphs).
+priv const TEXT_FIELD_HSCROLL_STEP: f32 = 12.0f32
+// Minimum horizontal drag-past-edge nudge in logical pixels for NO_WRAP auto-scroll.
+priv const TEXT_FIELD_HDRAG_NUDGE: f32 = 6.0f32
 priv const TEXT_FIELD_SCROLLBAR_SHADOW: u32 = 0x808080FFu32
 priv const TEXT_FIELD_SCROLLBAR_FACE: u32 = 0xC0C0C0FFu32
 priv const TEXT_FIELD_MAX_SCROLL_PX: f32 = 1_000_000_000.0f32
@@ -444,6 +448,30 @@ pub fn text_field_configure(mut ctx: UiContext, id: str, max_chars: u32, max_byt
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let byte_cap: u32 = tf_resolve_max_bytes(max_chars, max_bytes)
     let _idx: u64 = tf_ensure_entry_mode(mut ctx.text_fields, full_id, max_chars, byte_cap, !multiline)
+}
+
+/// Returns the current `(scroll_x, scroll_y)` offset of pooled field `id`
+/// (qualified with `ctx.owner_mod`) in the same coordinate units as the `Rect`
+/// passed to `draw_text_field*` (logical GUI pixels under `begin_frame_logical`,
+/// independent of `gui_scale`), or `(0.0, 0.0)` when absent or before first draw.
+/// Both values are finite and `>= 0.0`.
+pub fn text_field_scroll(ctx: UiContext, id: str) -> (f32, f32) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    match tf_map_get(ctx.text_fields.index, full_id) {
+        .Some(idx) => {
+            if idx < ctx.text_fields.entries.len() {
+                let sx: i32 = ctx.text_fields.entries[idx].controller.scroll_x_px
+                let sy: i32 = ctx.text_fields.entries[idx].scroll_y_px
+                (
+                    if sx > 0i32 { sx.to_f32() } else { 0.0f32 },
+                    if sy > 0i32 { sy.to_f32() } else { 0.0f32 },
+                )
+            } else {
+                (0.0f32, 0.0f32)
+            }
+        },
+        .None => (0.0f32, 0.0f32),
+    }
 }
 
 /// Returns the current vertical scroll offset in pixels of pooled field `id`
@@ -996,6 +1024,26 @@ priv fn tf_wrap_lines(
     } else {
         0.0f32
     }
+    if limit_w == 0.0f32 {
+        let ls: u64 = 0u64
+        let j: u64 = 0u64
+        while j < n {
+            let b: u8 = raw[j]
+            if b == '\n' || b == '\r' {
+                out.push(TfVisualLine { start: ls, end: j, hard_break: true })
+                if b == '\r' && j + 1u64 < n && raw[j + 1u64] == '\n' {
+                    j += 2u64
+                } else {
+                    j += 1u64
+                }
+                ls = j
+            } else {
+                j += 1u64
+            }
+        }
+        out.push(TfVisualLine { start: ls, end: n, hard_break: true })
+        return
+    }
     let has_bold: bool = spans.len() > 0u64 && tf_has_bold_span(spans)
     let row_start: u64 = 0u64
     let row_w: f32 = 0.0f32
@@ -1125,11 +1173,37 @@ priv fn tf_offset_for_x(
     hi
 }
 
+priv fn tf_max_line_width_px(
+    ctx: UiContext,
+    s: str,
+    lines: [TfVisualLine],
+    scale: f32,
+    spans: [marrow.TextStyleSpan],
+) -> f32 {
+    if s.len() == 0u64 || lines.len() == 0u64 || !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return 0.0f32
+    }
+    let max_w: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: TfVisualLine = lines[i]
+        if ln.end > ln.start {
+            let w: f32 = tf_measure_range_styled_px(ctx, s, ln.start, ln.end, scale, spans)
+            if w > max_w {
+                max_w = w
+            }
+        }
+        i += 1u64
+    }
+    max_w
+}
+
 priv fn tf_hit_test_multiline(
     ctx: UiContext,
     s: str,
     lines: [TfVisualLine],
     geom: TfMultilineGeom,
+    scroll_x_f: f32,
     scroll_y_f: f32,
     mx: f32,
     my: f32,
@@ -1156,7 +1230,8 @@ priv fn tf_hit_test_multiline(
         }
     }
     let ln: TfVisualLine = lines[row_idx]
-    let off: u64 = tf_offset_for_x(ctx, s, ln.start, ln.end, mx - geom.tx_base, scale, spans)
+    let rel_x: f32 = mx - geom.tx_base + scroll_x_f
+    let off: u64 = tf_offset_for_x(ctx, s, ln.start, ln.end, rel_x, scale, spans)
     let eol: bool = !ln.hard_break && off == ln.end
     (off, eol)
 }
@@ -1255,6 +1330,7 @@ priv fn tf_render_multiline(
     geom: TfMultilineGeom,
     s: f32,
     borderless: bool,
+    no_wrap: bool,
     focused: bool,
     hovered: bool,
     read_only: bool,
@@ -1267,30 +1343,82 @@ priv fn tf_render_multiline(
     wrap_eol: bool,
     sel_lo: u64,
     sel_hi: u64,
+    scroll_x_px: i32,
     scroll_y_px: i32,
     text_col: u32,
     sel_col: u32,
     spans: [marrow.TextStyleSpan],
-) -> i32 {
+) -> (i32, i32) {
     let inner: marrow.Rect = geom.inner
     let content_h: f32 = lines.len().to_f32() * geom.line_h
     let max_scroll_y: f32 = max_f32(content_h - geom.avail_h, 0.0f32)
     let init_sy: f32 = if scroll_y_px > 0i32 { scroll_y_px.to_f32() } else { 0.0f32 }
     let scroll_y_f: f32 = math.clamp_f32(init_sy, 0.0f32, max_scroll_y)
 
-    if hovered && ctx.scroll_y != 0.0f32 && max_scroll_y > 0.0f32 {
-        ctx.capture_mouse = true
-        let wst: layout.ScrollState = layout.ScrollState.new(content_h, geom.avail_h, geom.line_h)
-        wst.offset_y = scroll_y_f
-        layout.ScrollState.wheel(mut wst, ctx.scroll_y)
-        let next_sy: f32 = math.clamp_f32(snap_px(wst.offset_y), 0.0f32, max_scroll_y)
-        if next_sy != scroll_y_f {
-            scroll_y_f = next_sy
-            ctx.scroll_y = 0.0f32
+    let caret_budget: f32 = max_f32(geom.avail_w - s, 0.0f32)
+    let content_w: f32 = if no_wrap && geom.avail_w > 0.0f32 {
+        tf_max_line_width_px(ctx, cur_text, lines, s, spans)
+    } else {
+        0.0f32
+    }
+    let max_scroll_x: f32 = if no_wrap && geom.avail_w > 0.0f32 && content_w > geom.avail_w {
+        max_f32(content_w - caret_budget, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let init_sx: f32 = if no_wrap && scroll_x_px > 0i32 { scroll_x_px.to_f32() } else { 0.0f32 }
+    let scroll_x_f: f32 = math.clamp_f32(init_sx, 0.0f32, max_scroll_x)
+    let h_step: f32 = TEXT_FIELD_HSCROLL_STEP * s
+
+    if hovered {
+        if no_wrap && ctx.scroll_x != 0.0f32 && max_scroll_x > 0.0f32 {
+            ctx.capture_mouse = true
+            let hst: layout.ScrollState = layout.ScrollState.new(content_w, caret_budget, h_step)
+            hst.offset_y = scroll_x_f
+            layout.ScrollState.wheel(mut hst, ctx.scroll_x)
+            let next_sx: f32 = math.clamp_f32(snap_px(hst.offset_y), 0.0f32, max_scroll_x)
+            if next_sx != scroll_x_f {
+                scroll_x_f = next_sx
+                ctx.scroll_x = 0.0f32
+            }
+        }
+        if ctx.scroll_y != 0.0f32 {
+            if no_wrap && ctx.shift_down {
+                if max_scroll_x > 0.0f32 {
+                    ctx.capture_mouse = true
+                    let hst: layout.ScrollState = layout.ScrollState.new(content_w, caret_budget, h_step)
+                    hst.offset_y = scroll_x_f
+                    layout.ScrollState.wheel(mut hst, ctx.scroll_y)
+                    let next_sx: f32 = math.clamp_f32(snap_px(hst.offset_y), 0.0f32, max_scroll_x)
+                    if next_sx != scroll_x_f {
+                        scroll_x_f = next_sx
+                        ctx.scroll_y = 0.0f32
+                    }
+                }
+            } else if max_scroll_y > 0.0f32 {
+                ctx.capture_mouse = true
+                let wst: layout.ScrollState = layout.ScrollState.new(content_h, geom.avail_h, geom.line_h)
+                wst.offset_y = scroll_y_f
+                layout.ScrollState.wheel(mut wst, ctx.scroll_y)
+                let next_sy: f32 = math.clamp_f32(snap_px(wst.offset_y), 0.0f32, max_scroll_y)
+                if next_sy != scroll_y_f {
+                    scroll_y_f = next_sy
+                    ctx.scroll_y = 0.0f32
+                }
+            }
         }
     }
 
     let caret_line: u64 = tf_line_for_offset(lines, cursor, wrap_eol)
+    let caret_w: f32 = if (no_wrap && reveal_caret) || (caret_on && !read_only && geom.avail_w >= s) {
+        if caret_line < lines.len() {
+            tf_measure_range_styled_px(ctx, cur_text, lines[caret_line].start, cursor, s, spans)
+        } else {
+            0.0f32
+        }
+    } else {
+        0.0f32
+    }
     if reveal_caret {
         let caret_top: f32 = caret_line.to_f32() * geom.line_h
         if geom.avail_h <= geom.line_h || caret_top < scroll_y_f {
@@ -1299,21 +1427,42 @@ priv fn tf_render_multiline(
             scroll_y_f = caret_top + geom.line_h - geom.avail_h
         }
         scroll_y_f = math.clamp_f32(snap_px(scroll_y_f), 0.0f32, max_scroll_y)
+        if no_wrap {
+            if caret_w < scroll_x_f {
+                scroll_x_f = caret_w
+            } else if caret_w - scroll_x_f > caret_budget {
+                scroll_x_f = caret_w - caret_budget
+            }
+            scroll_x_f = math.clamp_f32(snap_px(scroll_x_f), 0.0f32, max_scroll_x)
+        }
     } else {
         scroll_y_f = math.clamp_f32(snap_px(scroll_y_f), 0.0f32, max_scroll_y)
+        scroll_x_f = if no_wrap { math.clamp_f32(snap_px(scroll_x_f), 0.0f32, max_scroll_x) } else { 0.0f32 }
     }
 
-    let track_h: f32 = max_f32(sr.h - s * 2.0f32, 0.0f32)
-    let show_scrollbar: bool = !borderless
+    let raw_v_track_h: f32 = max_f32(sr.h - s * 2.0f32, 0.0f32)
+    let raw_h_track_w: f32 = max_f32(sr.w - s * 2.0f32, 0.0f32)
+    let want_v: bool = !borderless
         && max_scroll_y > 0.0f32
         && content_h > 0.0f32
         && sr.w >= 16.0f32 * s
-        && track_h >= 4.0f32 * s
-    let right_limit: f32 = if show_scrollbar {
+        && raw_v_track_h >= 4.0f32 * s
+    let want_h: bool = no_wrap
+        && !borderless
+        && max_scroll_x > 0.0f32
+        && content_w > 0.0f32
+        && sr.h >= 16.0f32 * s
+        && raw_h_track_w >= 4.0f32 * s
+    let v_track_h: f32 = if want_h { max_f32(raw_v_track_h - 2.0f32 * s, 0.0f32) } else { raw_v_track_h }
+    let h_track_w: f32 = if want_v { max_f32(raw_h_track_w - 2.0f32 * s, 0.0f32) } else { raw_h_track_w }
+    let show_v_scrollbar: bool = want_v && v_track_h >= 4.0f32 * s
+    let show_h_scrollbar: bool = want_h && h_track_w >= 4.0f32 * s
+    let right_limit: f32 = if show_v_scrollbar {
         min_f32(inner.x + inner.w, sr.x + sr.w - 3.0f32 * s)
     } else {
         inner.x + inner.w
     }
+    let draw_x: f32 = snap_px(geom.tx_base - scroll_x_f)
 
     let _: u8 = push_clip(mut ctx, inner)
     let inner_bottom: f32 = inner.y + inner.h
@@ -1332,9 +1481,9 @@ priv fn tf_render_multiline(
                 let nl_sel: bool = ln.hard_break && si + 1u64 < lines.len() && sel_lo <= ln.end && sel_hi > ln.end
                 if r_lo < r_hi || nl_sel {
                     let lo_off: u64 = if r_lo <= ln.end { r_lo } else { ln.end }
-                    let raw_x0: f32 = snap_px(geom.tx_base + tf_measure_range_styled_px(ctx, cur_text, ln.start, lo_off, s, spans))
+                    let raw_x0: f32 = snap_px(draw_x + tf_measure_range_styled_px(ctx, cur_text, ln.start, lo_off, s, spans))
                     let raw_x1: f32 = if r_lo < r_hi {
-                        snap_px(geom.tx_base + tf_measure_range_styled_px(ctx, cur_text, ln.start, r_hi, s, spans))
+                        snap_px(draw_x + tf_measure_range_styled_px(ctx, cur_text, ln.start, r_hi, s, spans))
                     } else {
                         raw_x0
                     }
@@ -1368,10 +1517,10 @@ priv fn tf_render_multiline(
                 let ln: TfVisualLine = lines[li]
                 if ln.end > ln.start {
                     if spans.len() > 0u64 {
-                        tf_draw_styled_spans_range(mut ctx, cur_text, ln.start, ln.end, geom.tx_base, ly, s, text_col, spans)
+                        tf_draw_styled_spans_range(mut ctx, cur_text, ln.start, ln.end, draw_x, ly, s, text_col, spans)
                     } else {
                         let seg: str = cur_text[ln.start..ln.end].clone()
-                        draw_text_shadow(mut ctx, seg, geom.tx_base, ly, s, text_col)
+                        draw_text_shadow(mut ctx, seg, draw_x, ly, s, text_col)
                     }
                 }
             }
@@ -1380,7 +1529,8 @@ priv fn tf_render_multiline(
     } else if placeholder.len() > 0u64 && !focused && geom.avail_w > 0.0f32 {
         let empty_spans: [marrow.TextStyleSpan; 0] = []
         let ph_lines: Vec<TfVisualLine> = Vec.new<TfVisualLine>()
-        tf_wrap_lines(ctx, placeholder, geom.avail_w, s, empty_spans, mut ph_lines)
+        let ph_wrap_w: f32 = if no_wrap { 0.0f32 } else { geom.avail_w }
+        tf_wrap_lines(ctx, placeholder, ph_wrap_w, s, empty_spans, mut ph_lines)
         let pi: u64 = 0u64
         while pi < ph_lines.len() {
             let ly: f32 = snap_px(geom.ty_base + pi.to_f32() * geom.line_h)
@@ -1391,7 +1541,7 @@ priv fn tf_render_multiline(
                 let pln: TfVisualLine = ph_lines[pi]
                 if pln.end > pln.start {
                     let seg: str = placeholder[pln.start..pln.end].clone()
-                    draw_text_shadow(mut ctx, seg, geom.tx_base, ly, s, TEXT_FIELD_PLACEHOLDER_INK)
+                    draw_text_shadow(mut ctx, seg, draw_x, ly, s, TEXT_FIELD_PLACEHOLDER_INK)
                 }
             }
             pi += 1u64
@@ -1399,12 +1549,12 @@ priv fn tf_render_multiline(
     }
 
     if caret_on && !read_only && geom.avail_w >= s && caret_line < lines.len() {
-        let cln: TfVisualLine = lines[caret_line]
         let cly: f32 = snap_px(geom.ty_base + caret_line.to_f32() * geom.line_h - scroll_y_f)
-        if cly + geom.line_h > inner.y && cly < inner_bottom {
-            let caret_w: f32 = tf_measure_range_styled_px(ctx, cur_text, cln.start, cursor, s, spans)
+        let caret_rel_x: f32 = caret_w - scroll_x_f
+        let caret_x_vis: bool = !no_wrap || (caret_rel_x >= 0.0f32 && caret_rel_x <= geom.avail_w)
+        if caret_x_vis && cly + geom.line_h > inner.y && cly < inner_bottom {
             let max_cx: f32 = max_f32(right_limit - s, inner.x)
-            let caret_x: f32 = math.clamp_f32(snap_px(geom.tx_base + caret_w), inner.x, max_cx)
+            let caret_x: f32 = math.clamp_f32(snap_px(draw_x + caret_w), inner.x, max_cx)
             if cursor == cur_text.len() {
                 let uw: f32 = min_f32(5.0f32 * s, max_f32(right_limit - caret_x, s))
                 let uy: f32 = snap_px(cly + FONT_CAP_H * s)
@@ -1432,13 +1582,13 @@ priv fn tf_render_multiline(
     }
     pop_clip(mut ctx)
 
-    if show_scrollbar {
+    if show_v_scrollbar {
         let track_x: f32 = snap_px(sr.x + sr.w - 3.0f32 * s)
         let track_y: f32 = snap_px(sr.y + s)
-        let min_thumb: f32 = min_f32(6.0f32 * s, track_h)
-        let raw_thumb: f32 = snap_px(track_h * (geom.avail_h / content_h))
-        let thumb_h: f32 = math.clamp_f32(raw_thumb, min_thumb, track_h)
-        let travel: f32 = max_f32(track_h - thumb_h, 0.0f32)
+        let min_thumb: f32 = min_f32(6.0f32 * s, v_track_h)
+        let raw_thumb: f32 = snap_px(v_track_h * (geom.avail_h / content_h))
+        let thumb_h: f32 = math.clamp_f32(raw_thumb, min_thumb, v_track_h)
+        let travel: f32 = max_f32(v_track_h - thumb_h, 0.0f32)
         let frac: f32 = math.clamp01(scroll_y_f / max_scroll_y)
         let thumb_y: f32 = snap_px(track_y + travel * frac)
         rect_fill(
@@ -1456,7 +1606,31 @@ priv fn tf_render_multiline(
         )
     }
 
-    tf_clamp_scroll_i32(scroll_y_f)
+    if show_h_scrollbar {
+        let h_track_x: f32 = snap_px(sr.x + s)
+        let h_track_y: f32 = snap_px(sr.y + sr.h - 3.0f32 * s)
+        let min_thumb_w: f32 = min_f32(6.0f32 * s, h_track_w)
+        let raw_thumb_w: f32 = snap_px(h_track_w * (geom.avail_w / content_w))
+        let thumb_w: f32 = math.clamp_f32(raw_thumb_w, min_thumb_w, h_track_w)
+        let h_travel: f32 = max_f32(h_track_w - thumb_w, 0.0f32)
+        let h_frac: f32 = math.clamp01(scroll_x_f / max_scroll_x)
+        let thumb_x: f32 = snap_px(h_track_x + h_travel * h_frac)
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: thumb_x, y: h_track_y, w: thumb_w, h: 2.0f32 * s },
+            TEXT_FIELD_SCROLLBAR_SHADOW,
+            0u8,
+        )
+        let face_w: f32 = max_f32(thumb_w - s, s)
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: thumb_x, y: h_track_y, w: face_w, h: s },
+            TEXT_FIELD_SCROLLBAR_FACE,
+            0u8,
+        )
+    }
+
+    (tf_clamp_scroll_i32(scroll_x_f), tf_clamp_scroll_i32(scroll_y_f))
 }
 
 /// Draws and updates a persistent single-line Minecraft `EditBox` text field keyed by
@@ -1548,7 +1722,7 @@ pub fn text_field_select_all(mut ctx: UiContext, id: str) {
 
 /// Variant of `draw_text_field` accepting the full `marrow.EDIT_FLAG_*` option bitmask
 /// (`BORDERLESS`, `SELECT_ALL_ON_FOCUS`, `READ_ONLY`, `NO_HISTORY`, `KEEP_FOCUS_ON_SUBMIT`,
-/// `MULTILINE`).
+/// `MULTILINE`, `NO_WRAP`).
 pub fn draw_text_field_flags(
     mut ctx: UiContext,
     id: str,
@@ -1592,6 +1766,7 @@ priv fn draw_text_field_impl(
     let no_history: bool = (opts & marrow.EDIT_FLAG_NO_HISTORY) != 0u8
     let keep_focus_on_submit: bool = (opts & marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT) != 0u8
     let multiline: bool = (opts & marrow.EDIT_FLAG_MULTILINE) != 0u8
+    let no_wrap: bool = multiline && (opts & marrow.EDIT_FLAG_NO_WRAP) != 0u8
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let has_id: bool = full_id.len() > 0u64
@@ -1658,8 +1833,14 @@ priv fn draw_text_field_impl(
         mut ctx.text_fields.entries[idx].spans,
         Vec.new<marrow.TextStyleSpan>(),
     )
+    if no_wrap {
+        ctx.text_fields.entries[idx].wrap_eol = false
+    } else if multiline {
+        ctx.text_fields.entries[idx].controller.scroll_x_px = 0i32
+    }
     let s: f32 = ui_scale(ctx)
     let ml_geom: TfMultilineGeom = tf_multiline_geom(sr, s, borderless)
+    let ml_wrap_w: f32 = if no_wrap { 0.0f32 } else { ml_geom.avail_w }
     let ml_lines: Vec<TfVisualLine> = Vec.new<TfVisualLine>()
     let ml_lines_valid: bool = false
     let reveal_caret: bool = ctx.text_fields.entries[idx].pending_reveal
@@ -1704,15 +1885,20 @@ priv fn draw_text_field_impl(
             }
         } else if pointer_clicked && !(gained_focus && select_all_on_focus) && ml_geom.inner.w > 0.0f32 && ml_geom.inner.h > 0.0f32 {
             let hit_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
-            tf_wrap_lines(ctx, hit_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+            tf_wrap_lines(ctx, hit_txt, ml_wrap_w, s, frame_spans.view_of(), mut ml_lines)
             ml_lines_valid = true
+            let sx_cur: f32 = if no_wrap && ctx.text_fields.entries[idx].controller.scroll_x_px > 0i32 {
+                ctx.text_fields.entries[idx].controller.scroll_x_px.to_f32()
+            } else {
+                0.0f32
+            }
             let sy_cur: f32 = if ctx.text_fields.entries[idx].scroll_y_px > 0i32 {
                 ctx.text_fields.entries[idx].scroll_y_px.to_f32()
             } else {
                 0.0f32
             }
             let (hit_off, hit_eol): (u64, bool) = tf_hit_test_multiline(
-                ctx, hit_txt, ml_lines.view_of(), ml_geom, sy_cur, ctx.mouse_x, ctx.mouse_y, s, frame_spans.view_of(),
+                ctx, hit_txt, ml_lines.view_of(), ml_geom, sx_cur, sy_cur, ctx.mouse_x, ctx.mouse_y, s, frame_spans.view_of(),
             )
             ctx.text_fields.entries[idx].controller.cursor = hit_off
             if !ctx.shift_down {
@@ -1732,15 +1918,27 @@ priv fn draw_text_field_impl(
             if ctx.mouse_down && ctx.focused_id == full_id && !ctx.mouse_clicked && ml_geom.inner.w > 0.0f32 && ml_geom.inner.h > 0.0f32 {
                 ctx.capture_mouse = true
                 let hit_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
-                tf_wrap_lines(ctx, hit_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+                tf_wrap_lines(ctx, hit_txt, ml_wrap_w, s, frame_spans.view_of(), mut ml_lines)
                 ml_lines_valid = true
+                let sx_cur: f32 = if no_wrap && ctx.text_fields.entries[idx].controller.scroll_x_px > 0i32 {
+                    ctx.text_fields.entries[idx].controller.scroll_x_px.to_f32()
+                } else {
+                    0.0f32
+                }
                 let sy_cur: f32 = if ctx.text_fields.entries[idx].scroll_y_px > 0i32 {
                     ctx.text_fields.entries[idx].scroll_y_px.to_f32()
                 } else {
                     0.0f32
                 }
+                let drag_mx: f32 = if no_wrap && ctx.mouse_x < ml_geom.inner.x {
+                    min_f32(ctx.mouse_x, ml_geom.tx_base - TEXT_FIELD_HDRAG_NUDGE * s)
+                } else if no_wrap && ctx.mouse_x >= ml_geom.inner.x + ml_geom.inner.w {
+                    max_f32(ctx.mouse_x, ml_geom.tx_base + ml_geom.avail_w + TEXT_FIELD_HDRAG_NUDGE * s)
+                } else {
+                    ctx.mouse_x
+                }
                 let (hit_off, hit_eol): (u64, bool) = tf_hit_test_multiline(
-                    ctx, hit_txt, ml_lines.view_of(), ml_geom, sy_cur, ctx.mouse_x, ctx.mouse_y, s, frame_spans.view_of(),
+                    ctx, hit_txt, ml_lines.view_of(), ml_geom, sx_cur, sy_cur, drag_mx, ctx.mouse_y, s, frame_spans.view_of(),
                 )
                 let prev_c: u64 = ctx.text_fields.entries[idx].controller.cursor
                 let prev_eol: bool = ctx.text_fields.entries[idx].wrap_eol
@@ -1928,7 +2126,7 @@ priv fn draw_text_field_impl(
                 reveal_caret = true
                 let nav_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
                 if !ml_lines_valid {
-                    tf_wrap_lines(ctx, nav_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+                    tf_wrap_lines(ctx, nav_txt, ml_wrap_w, s, frame_spans.view_of(), mut ml_lines)
                     ml_lines_valid = true
                 }
                 let shift: bool = (mods & input.MOD_SHIFT) != 0u8
@@ -1955,7 +2153,7 @@ priv fn draw_text_field_impl(
                 reveal_caret = true
                 let nav_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
                 if !ml_lines_valid {
-                    tf_wrap_lines(ctx, nav_txt, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+                    tf_wrap_lines(ctx, nav_txt, ml_wrap_w, s, frame_spans.view_of(), mut ml_lines)
                     ml_lines_valid = true
                 }
                 let shift: bool = (mods & input.MOD_SHIFT) != 0u8
@@ -2183,17 +2381,18 @@ priv fn draw_text_field_impl(
     let inner: marrow.Rect = ml_geom.inner
     if inner.w > 0.0f32 && inner.h > 0.0f32 && multiline {
         if !ml_lines_valid {
-            tf_wrap_lines(ctx, cur_text, ml_geom.avail_w, s, frame_spans.view_of(), mut ml_lines)
+            tf_wrap_lines(ctx, cur_text, ml_wrap_w, s, frame_spans.view_of(), mut ml_lines)
         }
         let sel_col: u32 = (tok.border_focus & 0xFFFF_FF00u32) | 0x66u32
         let cur_sy: i32 = ctx.text_fields.entries[idx].scroll_y_px
         let cur_eol: bool = ctx.text_fields.entries[idx].wrap_eol
-        let next_sy: i32 = tf_render_multiline(
+        let (next_sx, next_sy): (i32, i32) = tf_render_multiline(
             mut ctx,
             sr,
             ml_geom,
             s,
             borderless,
+            no_wrap,
             focused,
             hovered,
             read_only,
@@ -2206,13 +2405,14 @@ priv fn draw_text_field_impl(
             cur_eol,
             sel_lo,
             sel_hi,
+            scroll_x_px,
             cur_sy,
             text_col,
             sel_col,
             frame_spans.view_of(),
         )
+        ctx.text_fields.entries[idx].controller.scroll_x_px = next_sx
         ctx.text_fields.entries[idx].scroll_y_px = next_sy
-        ctx.text_fields.entries[idx].controller.scroll_x_px = 0i32
     } else if inner.w > 0.0f32 && inner.h > 0.0f32 {
         let _: u8 = push_clip(mut ctx, inner)
         let pad_x: f32 = if borderless { 0.0f32 } else { s * 2.0f32 }
