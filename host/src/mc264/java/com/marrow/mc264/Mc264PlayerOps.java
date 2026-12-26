@@ -1396,6 +1396,9 @@ public final class Mc264PlayerOps {
         if (op == PlayerOpsCodec.SYNC_OP_PLAYER_TEAM) {
             return Mc264Teams.handleSyncCall(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT) {
+            return Mc264EntityInspect.syncEntityEyeHeight(srv, adapter, in, inLen, out, outCap);
+        }
         if (srv == null || !srv.isSameThread()) {
             return -1;
         }

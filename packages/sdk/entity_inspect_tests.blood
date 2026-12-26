@@ -457,3 +457,127 @@ test "dust_particle_extra_packing_and_sim_host" {
     assert cli_out[0u64].flags == PARTICLE_FLAG_TINT
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ei_eye_height_zero_alloc(st: SimState, eid: ai.EntityId, raw: [u8]) -> (Option<f32>, Option<f32>) {
+    (sim_entity_eye_height_locked(st, eid), decode_entity_eye_height(raw))
+}
+
+test "issue_1031_entity_eye_height_codec_and_sim_host" {
+    let nan32: f32 = f32.from_bits(0x7FC0_0000u32)
+    let pinf32: f32 = f32.from_bits(0x7F80_0000u32)
+    let ninf32: f32 = f32.from_bits(0xFF80_0000u32)
+    let neg_zero: f32 = f32.from_bits(0x8000_0000u32)
+
+    // sanitize_entity_eye_height and decode_entity_eye_height edge cases.
+    assert sanitize_entity_eye_height(1.74f32) == .Some(1.74f32)
+    assert sanitize_entity_eye_height(0.0f32) == .Some(0.0f32)
+    let .Some(nz) = sanitize_entity_eye_height(neg_zero) else { assert false; return }
+    assert nz.to_bits() == 0u32
+    assert sanitize_entity_eye_height(-0.001f32) is .None
+    assert sanitize_entity_eye_height(-1.0f32) is .None
+    assert sanitize_entity_eye_height(nan32) is .None
+    assert sanitize_entity_eye_height(pinf32) is .None
+    assert sanitize_entity_eye_height(ninf32) is .None
+
+    let buf: [u8; 5] = [0u8; 5]
+    buf[0u64] = 1u8
+    wire.put_u32_le(mut buf, 1u64, (1.74f32).to_bits())
+    assert decode_entity_eye_height(buf) == .Some(1.74f32)
+    assert decode_entity_eye_height(buf[0u64..0u64]) is .None
+    assert decode_entity_eye_height(buf[0u64..4u64]) is .None
+    buf[0u64] = 0u8
+    assert decode_entity_eye_height(buf) is .None
+    buf[0u64] = 2u8
+    assert decode_entity_eye_height(buf) is .None
+    buf[0u64] = 1u8
+    wire.put_u32_le(mut buf, 1u64, neg_zero.to_bits())
+    let .Some(dnz) = decode_entity_eye_height(buf) else { assert false; return }
+    assert dnz.to_bits() == 0u32
+    wire.put_u32_le(mut buf, 1u64, (-0.5f32).to_bits())
+    assert decode_entity_eye_height(buf) is .None
+    wire.put_u32_le(mut buf, 1u64, nan32.to_bits())
+    assert decode_entity_eye_height(buf) is .None
+    wire.put_u32_le(mut buf, 1u64, pinf32.to_bits())
+    assert decode_entity_eye_height(buf) is .None
+    wire.put_u32_le(mut buf, 1u64, ninf32.to_bits())
+    assert decode_entity_eye_height(buf) is .None
+
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let p_back: ai.EntityId = sim_add_player(s, 7u32, 0i32, pos)
+    let p_live: ai.EntityId = player_entity(7u32)
+    let bare: ai.EntityId = ai.EntityId { bits: (9u64 << 32u64) | 77u64 }
+    let unknown: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 999u64 }
+    let gen0: ai.EntityId = ai.EntityId { bits: 42u64 }
+
+    let mob: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        mob = WorldWrite.spawn_entity(1u32, 0i32, pos, 0.3f32, 2.0f32, 20.0f32)
+        assert !ai.EntityId.is_null(mob)
+        let .Some(info) = WorldRead.entity_get(mob) else { assert false; return }
+        let expected_default: f32 = (info.bb_max.y - info.bb_min.y).to_f32() * DEFAULT_ENTITY_EYE_HEIGHT_FACTOR
+        assert WorldRead.entity_eye_height(mob) == .Some(expected_default)
+        assert WorldRead.entity_eye_height(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_eye_height(gen0) is .None
+        assert WorldRead.entity_eye_height(unknown) is .None
+        assert WorldRead.entity_eye_height(bare) is .None
+
+        // Player entity mirrors player_eye_height by default.
+        assert WorldRead.entity_eye_height(p_back) == .Some(DEFAULT_PLAYER_EYE_HEIGHT)
+        assert WorldRead.entity_eye_height(p_live) == .Some(DEFAULT_PLAYER_EYE_HEIGHT)
+    }
+
+    // Explicit overrides, baby/zero/-0.0, clearing, and invalid values.
+    sim_set_entity_eye_height(s, ai.ENTITY_NULL, .Some(1.0f32))
+    sim_set_entity_eye_height(s, gen0, .Some(1.0f32))
+    sim_set_entity_eye_height(s, mob, .Some(1.74f32))
+    sim_set_entity_eye_height(s, bare, .Some(0.93f32))
+    sim_set_player_eye_height(s, 7u32, .Some(1.27f32))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_eye_height(mob) == .Some(1.74f32)
+        assert WorldRead.entity_eye_height(bare) == .Some(0.93f32)
+        assert WorldRead.entity_eye_height(p_back) == .Some(1.27f32)
+        assert WorldRead.entity_eye_height(p_live) == .Some(1.27f32)
+        assert WorldRead.entity_eye_height(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_eye_height(gen0) is .None
+    }
+
+    // Explicit override on player via live handle resolves to backing handle; -0.0 folds to +0.0.
+    sim_set_entity_eye_height(s, p_live, .Some(0.4f32))
+    sim_set_entity_eye_height(s, bare, .Some(neg_zero))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_eye_height(p_back) == .Some(0.4f32)
+        let .Some(bz) = WorldRead.entity_eye_height(bare) else { assert false; return }
+        assert bz.to_bits() == 0u32
+    }
+
+    // Non-finite/negative clears override; clearing player override returns to player_eye_height.
+    sim_set_entity_eye_height(s, bare, .Some(-0.25f32))
+    sim_set_entity_eye_height(s, p_back, .None)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_eye_height(bare) is .None
+        assert WorldRead.entity_eye_height(p_live) == .Some(1.27f32)
+    }
+
+    // Direct map mutation with NaN/negative still returns .None, and lookup is zero-alloc.
+    wire.put_u32_le(mut buf, 1u64, (1.5f32).to_bits())
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert ei_eye_height_zero_alloc(st, mob, buf) == (.Some(1.74f32), .Some(1.5f32))
+        st.ei.eye_heights.insert(bare.bits, nan32)
+        assert sim_entity_eye_height_locked(st, bare) is .None
+        st.ei.eye_heights.insert(bare.bits, -2.0f32)
+        assert sim_entity_eye_height_locked(st, bare) is .None
+        assert st.ei.eye_heights.lookup(0u64) is .None
+    })
+
+    // Despawning clears the override and makes entity_eye_height return .None.
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_despawn(mob)
+        assert WorldRead.entity_eye_height(mob) is .None
+        assert WorldWrite.entity_despawn(p_back)
+        assert WorldRead.entity_eye_height(p_back) is .None
+        assert WorldRead.entity_eye_height(p_live) is .None
+    }
+}

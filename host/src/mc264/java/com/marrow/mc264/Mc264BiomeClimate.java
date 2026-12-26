@@ -142,6 +142,15 @@ public final class Mc264BiomeClimate {
         clientLookup = lookup;
     }
 
+    /** Returns the client-level entity with {@code mcId} only when called on the client thread. */
+    static Entity clientEntityOnClientThread(int mcId) {
+        ClientLookup cl = clientLookup;
+        if (cl == null || !cl.isClientThread()) {
+            return null;
+        }
+        return cl.clientEntityById(mcId);
+    }
+
     /** Clears both bounded client event rings while keeping sequence numbers strictly monotonic. */
     static void clearRings() {
         synchronized (DMG_LOCK) {

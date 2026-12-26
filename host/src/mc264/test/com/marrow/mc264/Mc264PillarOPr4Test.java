@@ -132,6 +132,34 @@ public final class Mc264PillarOPr4Test {
         check(!Mc264ExplosionAnimalOps.applyEntitySetAge(null, 0), "applyEntitySetAge null entity false");
         verifyExplosionAnimalOpsBytecode();
 
+        // #1031: SYNC_OP_ENTITY_EYE_HEIGHT (34): 8 B (entity_bits:u64) -> 1 B (0) or 5 B (1, f32 LE).
+        checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "SYNC_OP_ENTITY_EYE_HEIGHT");
+        checkEq(8, PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES, "ENTITY_EYE_HEIGHT_REQ_BYTES");
+        checkEq(5, PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES, "ENTITY_EYE_HEIGHT_RESP_BYTES");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT), "isPlayerSyncOp 34");
+        byte[] eyeReq = new byte[8];
+        PlayerOpsCodec.putLe64(eyeReq, 0, (1L << 32) | 42L);
+        byte[] eyeOut = new byte[5];
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, null, 8, eyeOut, 5), "eye_height null in");
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, eyeReq, 7, eyeOut, 5), "eye_height short inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, new byte[9], 9, eyeOut, 5), "eye_height long inLen");
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, new byte[4], 8, eyeOut, 5), "eye_height short in array");
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, eyeReq, 8, null, 5), "eye_height null out");
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, eyeReq, 8, eyeOut, 4), "eye_height short outCap");
+        checkEq(-1, Mc264EntityInspect.syncEntityEyeHeight(null, null, eyeReq, 8, new byte[4], 5), "eye_height short out array");
+        Mc264PlayerOps pOps = new Mc264PlayerOps(null);
+        for (long badId : new long[] { 0L, 42L, 1L << 32, (2L << 32) | 42L, (0x8000_0000L << 32) | 42L, (1L << 32) | 42L }) {
+            PlayerOpsCodec.putLe64(eyeReq, 0, badId);
+            eyeOut[0] = 9;
+            checkEq(1, pOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, eyeReq, 8, eyeOut, 5),
+                "eye_height routed before server-thread check for id=" + badId);
+            checkEq(0, eyeOut[0], "eye_height absent for null srv/adapter id=" + badId);
+        }
+        eyeOut[0] = 9;
+        checkEq(1, Mc264EntityInspect.encodeEntityEyeHeight(null, eyeOut), "encodeEntityEyeHeight null len");
+        checkEq(0, eyeOut[0], "encodeEntityEyeHeight null absent");
+        verifyEntityInspectEyeHeightBytecode();
+
         checkEq(HostCallCodec.HC_ERR_UNKNOWN_OP,
             Mc264ExplosionAnimalOps.handleHostCall(null, 199, new byte[0], 0, out, 64), "unknown op 199");
 
@@ -211,6 +239,37 @@ public final class Mc264PillarOPr4Test {
         }
 
         System.out.println("[Mc264PillarOPr4Test] PASS (" + checks + " checks)");
+    }
+
+    private static void verifyEntityInspectEyeHeightBytecode() {
+        try (InputStream in = Mc264PillarOPr4Test.class.getResourceAsStream("/com/marrow/mc264/Mc264EntityInspect.class")) {
+            check(in != null, "Mc264EntityInspect.class present");
+            ClassModel cm = ClassFile.of().parse(in.readAllBytes());
+            boolean usesClient = false;
+            boolean callsGetEyeHeight = false;
+            boolean callsIsRemoved = false;
+            for (var pe : cm.constantPool()) {
+                if (pe instanceof ClassEntry ce) {
+                    if (ce.asInternalName().startsWith("net/minecraft/client/")) {
+                        usesClient = true;
+                    }
+                } else if (pe instanceof MethodRefEntry mr) {
+                    String owner = mr.owner().asInternalName();
+                    String name = mr.name().stringValue();
+                    String desc = mr.type().stringValue();
+                    if ("net/minecraft/world/entity/Entity".equals(owner) && "getEyeHeight".equals(name) && "()F".equals(desc)) {
+                        callsGetEyeHeight = true;
+                    } else if ("net/minecraft/world/entity/Entity".equals(owner) && "isRemoved".equals(name) && "()Z".equals(desc)) {
+                        callsIsRemoved = true;
+                    }
+                }
+            }
+            check(!usesClient, "Mc264EntityInspect has zero net.minecraft.client refs");
+            check(callsGetEyeHeight, "Mc264EntityInspect invokes Entity.getEyeHeight()F directly");
+            check(callsIsRemoved, "Mc264EntityInspect invokes Entity.isRemoved()Z directly");
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("failed reading Mc264EntityInspect.class", ex);
+        }
     }
 
     private static void verifyExplosionAnimalOpsBytecode() {

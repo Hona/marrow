@@ -6324,6 +6324,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_details_locked(st, entity)
         })
     }
+    fn entity_eye_height(entity: ai.EntityId) -> Option<f32> {
+        std.sync.Shared.with_mutex<SimState, Option<f32>>(s, |mut st: SimState| -> Option<f32> {
+            sim_entity_eye_height_locked(st, entity)
+        })
+    }
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
         let (cnt, buf): (u32, [EntityEffect; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [EntityEffect; 64])>(
             s,
@@ -9809,6 +9814,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if ok {
                 sim_remove_ride_links_for_locked(mut st, resolved)
                 sim_remove_entity_extras_locked(mut st, resolved)
+                let _ = st.ei.eye_heights.remove(resolved.bits)
             }
             ok
         })

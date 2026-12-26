@@ -34,6 +34,8 @@ pub const SYNC_OP_ENTITY_STOP_NAV: u32 = 17u32
 pub const SYNC_OP_ENTITY_LOOK_AT: u32 = 18u32
 /// Synchronous host upcall opcode: set or clear `NeutralMob` persistent anger.
 pub const SYNC_OP_ENTITY_SET_ANGER: u32 = 19u32
+/// Synchronous host upcall opcode: read `Entity.getEyeHeight()` (server and client).
+pub const SYNC_OP_ENTITY_EYE_HEIGHT: u32 = 34u32
 
 /// Runtime implementation of `Ui.display_item_activation` (client-only).
 pub fn rtu_display_item_activation(mut b: HostBridge, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
@@ -83,6 +85,22 @@ pub fn rtw_entity_details(b: HostBridge, entity: ai.EntityId) -> Option<marrow.E
         return marrow.decode_entity_details(resp[1u64..rc.to_u64()])
     }
     marrow.sim_entity_details_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.entity_eye_height` (server and client hooks).
+@budget(max_heap_allocs: 0)
+pub fn rtw_entity_eye_height(b: HostBridge, entity: ai.EntityId) -> Option<f32> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_EYE_HEIGHT, req, mut resp)
+        if rc != 5i32 { return .None }
+        return marrow.decode_entity_eye_height(resp)
+    }
+    marrow.sim_entity_eye_height_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.entity_effects`.
@@ -564,6 +582,15 @@ priv fn svc_wr_entity_inspect(
             }
         }
         svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
+    } else if op == marrow.OP_WR_ENTITY_EYE_HEIGHT {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<f32> = rtw_entity_eye_height(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        rtp_reply_opt_f32(out_ptr, out_cap, v)
     } else if op == marrow.OP_WR_ENTITY_EFFECTS {
         if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }

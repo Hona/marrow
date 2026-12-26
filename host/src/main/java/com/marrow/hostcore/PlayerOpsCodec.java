@@ -219,6 +219,18 @@ public final class PlayerOpsCodec {
     /** Exact response byte size of {@link #SYNC_OP_PLAYER_SET_GAME_MODE} ({@code ok:u8}). */
     public static final int PLAYER_SET_GAME_MODE_RESP_BYTES = 1;
 
+    /**
+     * Read-only query for {@code Entity.getEyeHeight()} on the server or client thread.
+     * Request is 8 B ({@code entity_id: u64}); response is 1 B ({@code 0}) when absent or 5 B
+     * ({@code 1}, {@code eye_height: f32} LE) when present.
+     */
+    public static final int SYNC_OP_ENTITY_EYE_HEIGHT = 34;
+
+    /** Exact request byte size of {@link #SYNC_OP_ENTITY_EYE_HEIGHT} ({@code entity_id: u64}). */
+    public static final int ENTITY_EYE_HEIGHT_REQ_BYTES = 8;
+    /** Exact response byte size of {@link #SYNC_OP_ENTITY_EYE_HEIGHT} when present ({@code present: u8, eye_height: f32}). */
+    public static final int ENTITY_EYE_HEIGHT_RESP_BYTES = 5;
+
     /** Fixed header byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} request ({@code dim:i32, snbtLen:u32, x/y/z:f64, typeHash:u64}). */
     public static final int SYNC_SPAWN_ENTITY_NBT_HDR_BYTES = 40;
     /** Exact response byte size of a {@link #SYNC_OP_SPAWN_ENTITY_NBT} call (live {@code EntityId} bits or {@code 0}). */

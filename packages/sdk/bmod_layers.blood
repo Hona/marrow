@@ -8368,6 +8368,15 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let end: u64 = if n > 105u64 { 105u64 } else { n }
         decode_entity_details(resp[1u64..end])
     }
+    fn entity_eye_height(entity: ai.EntityId) -> Option<f32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_EYE_HEIGHT, req, mut resp) else { return .None }
+        if n < ENTITY_EYE_HEIGHT_RESP_WIRE_BYTES { return .None }
+        decode_entity_eye_height(resp)
+    }
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
         let max_e: u64 = ENTITY_MAX_EFFECTS.to_u64()
