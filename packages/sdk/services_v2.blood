@@ -4071,6 +4071,18 @@ pub shareable service WorldRead {
     /// entities (including `ZombieVillager` and `WanderingTrader`), null/invalid/unknown/removed
     /// entities, client hooks, remote sessions, off-thread calls, or stopping/stopped servers.
     fn villager_restock(entity: ai.EntityId) -> Option<VillagerRestock>
+    /// Returns the synced curing flag (`ZombieVillager.isConverting()`) for a loaded
+    /// `ZombieVillager` on both server and client hooks without loading chunks, reading NBT, or
+    /// mutating state. Returns `.None` for non-`ZombieVillager` entities, null/invalid/unknown/
+    /// removed/unloaded handles, off-thread calls, or stopping/stopped servers.
+    fn zombie_villager_converting(entity: ai.EntityId) -> Option<bool>
+    /// Returns the server-only, strictly positive remaining conversion countdown in ticks
+    /// (`ZombieVillager.villagerConversionTime`) for an already loaded `ZombieVillager` while
+    /// `isConverting()` is `true`. Never loads chunks, reads NBT, exposes cure-initiator identity,
+    /// or mutates state. Returns `.None` when not converting, when remaining ticks are `<= 0`, or
+    /// for non-`ZombieVillager`, null/invalid/unknown/removed/unloaded/unpatched entities, client
+    /// hooks, remote sessions, off-thread calls, or stopping/stopped servers.
+    fn zombie_villager_conversion_ticks(entity: ai.EntityId) -> Option<i32>
     /// Returns the server-only remaining drop or cooldown timer for an already loaded `Chicken`
     /// (`ENTITY_DROP_TIMER_EGG`, raw `Chicken.eggTime`), `Armadillo` (`ENTITY_DROP_TIMER_SCUTE`,
     /// raw `Armadillo.scuteTime`), or `Sniffer` (`ENTITY_DROP_TIMER_SNIFF`, remaining

@@ -4,6 +4,7 @@ import com.marrow.bridge.MarrowArmadilloAccess;
 import com.marrow.bridge.MarrowMobEffectInstanceAccess;
 import com.marrow.bridge.MarrowTadpoleAccess;
 import com.marrow.bridge.MarrowVillagerAccess;
+import com.marrow.bridge.MarrowZombieVillagerAccess;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
@@ -78,6 +79,7 @@ import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.zombie.ZombieVillager;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerData;
 import net.minecraft.world.entity.npc.villager.VillagerDataHolder;
@@ -1346,6 +1348,142 @@ public final class Mc264EntityInspect {
             vAcc.marrow$getNumberOfRestocksToday(),
             vAcc.marrow$getLastRestockGameTime(),
             sl.getGameTime());
+    }
+
+    /**
+     * Handles {@link PlayerOpsCodec#SYNC_OP_ZOMBIE_VILLAGER_CONVERTING}
+     * ({@code WorldRead.zombie_villager_converting}) on either the server thread or the client
+     * thread (never loading client classes on a dedicated server). Returns {@code -1} on malformed
+     * buffers, {@code 1} with {@code out[0] == 0} when absent/invalid/removed/non-{@link ZombieVillager}/off-thread,
+     * or {@code 2} ({@code 1, 0|1}) when present.
+     */
+    static int syncZombieVillagerConverting(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_REQ_BYTES
+            || in.length < PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e;
+        if (srv != null && srv.isSameThread()) {
+            if (adapter == null || adapter.isServerStoppingOrStopped()
+                || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+                out[0] = 0;
+                return 1;
+            }
+            e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        } else {
+            if (gen != 1L || adapter == null) {
+                out[0] = 0;
+                return 1;
+            }
+            HostCoreRuntime rt = adapter.hostRuntime();
+            if (rt == null || rt.isDedicatedServer()) {
+                out[0] = 0;
+                return 1;
+            }
+            e = Mc264BiomeClimate.clientEntityOnClientThread(lowId);
+        }
+        return encodeZombieVillagerConverting(e, out, outCap);
+    }
+
+    /**
+     * Encodes synced {@link ZombieVillager#isConverting()} into {@code out[0..outCap)}. Returns
+     * {@code 1} with {@code out[0] == 0} for null, removed, or non-{@link ZombieVillager} entities,
+     * or {@code -1} on invalid output bounds.
+     */
+    static int encodeZombieVillagerConverting(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof ZombieVillager zv)) {
+            out[0] = 0;
+            return 1;
+        }
+        return PlayerOpsCodec.encodeZombieVillagerConverting(out, 0, outCap, zv.isConverting());
+    }
+
+    /**
+     * Strictly read-only, server-thread handler for
+     * {@link PlayerOpsCodec#SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS}
+     * ({@code WorldRead.zombie_villager_conversion_ticks}). Never loads chunks, reads NBT, exposes
+     * {@code conversionStarter}, or mutates state. Returns {@code -1} on malformed buffers,
+     * {@code 1} with {@code out[0] == 0} when absent/refused/not converting/{@code <= 0}, or
+     * {@code 5} ({@code 1, ticks:i32} LE) when present.
+     */
+    static int syncZombieVillagerConversionTicks(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_BYTES
+            || in.length < PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_BYTES
+            || out == null || outCap < PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES
+            || out.length < outCap) {
+            return -1;
+        }
+        if (srv == null || !srv.isSameThread() || adapter == null || adapter.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long gen = rawId >>> 32;
+        int lowId = (int) rawId;
+        if (rawId == 0L || gen == 0L || lowId == 0
+            || (gen != 1L && gen != EntityAliasCodec.TRANSIENT_ENTITY_GEN)) {
+            out[0] = 0;
+            return 1;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, lowId);
+        return encodeZombieVillagerConversionTicks(e, out, outCap);
+    }
+
+    /**
+     * Encodes positive remaining {@code ZombieVillager.villagerConversionTime} for a live
+     * server-side converting {@link ZombieVillager} using zero-reflection
+     * {@link MarrowZombieVillagerAccess}. Returns {@code 1} with {@code out[0] == 0} for null,
+     * removed, non-{@link ZombieVillager}, non-{@link ServerLevel}, non-converting, unpatched, or
+     * {@code ticks <= 0} entities.
+     */
+    static int encodeZombieVillagerConversionTicks(Entity e, byte[] out, int outCap) {
+        if (out == null || outCap < PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES || out.length < outCap) {
+            return -1;
+        }
+        if (e == null || e.isRemoved() || !(e instanceof ZombieVillager zv)) {
+            out[0] = 0;
+            return 1;
+        }
+        if (!(zv.level() instanceof ServerLevel) || !zv.isConverting()) {
+            out[0] = 0;
+            return 1;
+        }
+        if (!(zv instanceof MarrowZombieVillagerAccess acc)) {
+            out[0] = 0;
+            return 1;
+        }
+        int ticks = acc.marrow$getVillagerConversionTime();
+        if (ticks <= 0) {
+            out[0] = 0;
+            return 1;
+        }
+        return PlayerOpsCodec.encodeZombieVillagerConversionTicks(out, 0, outCap, ticks);
     }
 
     /**

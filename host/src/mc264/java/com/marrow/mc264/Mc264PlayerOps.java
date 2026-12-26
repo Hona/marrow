@@ -1998,6 +1998,9 @@ public final class Mc264PlayerOps {
         if (op == PlayerOpsCodec.SYNC_OP_VILLAGER_INFO) {
             return Mc264EntityInspect.syncVillagerInfo(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING) {
+            return Mc264EntityInspect.syncZombieVillagerConverting(srv, adapter, in, inLen, out, outCap);
+        }
         if (op == PlayerOpsCodec.SYNC_OP_PLAYER_ITEM_COOLDOWN) {
             return Mc264WorldOps.syncPlayerItemCooldown(srv, adapter, in, inLen, out, outCap);
         }
@@ -2019,6 +2022,8 @@ public final class Mc264PlayerOps {
                 syncPlayerRespawn(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_VILLAGER_RESTOCK ->
                 Mc264EntityInspect.syncVillagerRestock(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS ->
+                Mc264EntityInspect.syncZombieVillagerConversionTicks(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX ->
                 Mc264EntityInspect.syncEntityEffectsEx(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER ->

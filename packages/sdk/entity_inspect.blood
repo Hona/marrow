@@ -1210,6 +1210,8 @@ pub struct SimEntityInspectState {
     pub villager_info: Map<u64, VillagerInfo>
     /// Simulated `VillagerRestock` snapshots keyed by `EntityId.bits`.
     pub villager_restock: Map<u64, VillagerRestock>
+    /// Simulated `ZombieVillager` curing state keyed by `EntityId.bits`.
+    pub zombie_villager_conversion: Map<u64, SimZombieVillagerConversion>
     /// Simulated `EntityDropTimer` snapshots keyed by `EntityId.bits`.
     pub drop_timers: Map<u64, EntityDropTimer>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
@@ -1268,6 +1270,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         block_states: Map.new<u64, u32>(),
         villager_info: Map.new<u64, VillagerInfo>(),
         villager_restock: Map.new<u64, VillagerRestock>(),
+        zombie_villager_conversion: Map.new<u64, SimZombieVillagerConversion>(),
         drop_timers: Map.new<u64, EntityDropTimer>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
         effects_ex: Map.new<u64, Vec<EntityEffectEx>>(),
@@ -2041,6 +2044,137 @@ pub fn sim_clear_entity_drop_timer(
         let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
         if ai.EntityId.is_null(resolved) { return }
         let _ = st.ei.drop_timers.remove(resolved.bits)
+    })
+}
+
+/// Wire byte length of an `OP_WR_ZOMBIE_VILLAGER_CONVERTING` request (`entity: u64` LE).
+pub const ZOMBIE_VILLAGER_CONVERTING_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_ZOMBIE_VILLAGER_CONVERTING` response
+/// (`present: u8`, `converting: u8`).
+pub const ZOMBIE_VILLAGER_CONVERTING_RESP_WIRE_BYTES: u64 = 2u64
+/// Wire byte length of an `OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS` request (`entity: u64` LE).
+pub const ZOMBIE_VILLAGER_CONVERSION_TICKS_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS` response
+/// (`present: u8`, `ticks: i32` LE, strictly positive).
+pub const ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES: u64 = 5u64
+
+/// Simulated `ZombieVillager` curing fixture stored in `SimEntityInspectState`.
+@derive(Copy, Eq)
+pub struct SimZombieVillagerConversion {
+    /// Synced `ZombieVillager.isConverting()` flag returned by `WorldRead.zombie_villager_converting`.
+    pub converting: bool
+    /// Remaining `ZombieVillager.villagerConversionTime` ticks (returned by
+    /// `WorldRead.zombie_villager_conversion_ticks` only when `converting && ticks > 0`).
+    pub ticks: i32
+}
+
+/// Encodes a present 2-byte `OP_WR_ZOMBIE_VILLAGER_CONVERTING` response (`1`, `0 | 1`) into `out`.
+/// Returns `false` when `out.len() < ZOMBIE_VILLAGER_CONVERTING_RESP_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_zombie_villager_converting(mut out: [u8], converting: bool) -> bool {
+    if out.len() < ZOMBIE_VILLAGER_CONVERTING_RESP_WIRE_BYTES {
+        return false
+    }
+    out[0u64] = 1u8
+    out[1u64] = if converting { 1u8 } else { 0u8 }
+    true
+}
+
+/// Decodes a 2-byte `OP_WR_ZOMBIE_VILLAGER_CONVERTING` response. Returns `.None` when absent,
+/// wrong length, `present != 1`, or `converting` is not `0` or `1`.
+@budget(max_heap_allocs: 0)
+pub fn decode_zombie_villager_converting(src: [u8]) -> Option<bool> {
+    if src.len() != ZOMBIE_VILLAGER_CONVERTING_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let b: u8 = src[1u64]
+    if b == 0u8 { return .Some(false) }
+    if b == 1u8 { return .Some(true) }
+    .None
+}
+
+/// Encodes a present 5-byte `OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS` response (`1`, `ticks: i32` LE)
+/// into `out`. Returns `false` when `out.len() < ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES`
+/// or `ticks <= 0`.
+@budget(max_heap_allocs: 0)
+pub fn encode_zombie_villager_conversion_ticks(mut out: [u8], ticks: i32) -> bool {
+    if out.len() < ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES || ticks <= 0i32 {
+        return false
+    }
+    out[0u64] = 1u8
+    wire.put_i32_le(mut out, 1u64, ticks)
+    true
+}
+
+/// Decodes a 5-byte `OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS` response. Returns `.None` when absent,
+/// wrong length, `present != 1`, or `ticks <= 0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_zombie_villager_conversion_ticks(src: [u8]) -> Option<i32> {
+    if src.len() != ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let ticks: i32 = wire.get_i32_le(src, 1u64)
+    if ticks <= 0i32 {
+        return .None
+    }
+    .Some(ticks)
+}
+
+/// Reads simulated `ZombieVillager.isConverting()` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_zombie_villager_converting_locked(st: SimState, entity: ai.EntityId) -> Option<bool> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    match st.ei.zombie_villager_conversion.lookup(resolved.bits) {
+        .Some(v) => .Some(v.converting),
+        .None => .None,
+    }
+}
+
+/// Reads simulated positive `ZombieVillager.villagerConversionTime` for `entity` from a locked
+/// `SimState`. Returns `.Some(ticks)` only when `converting && ticks > 0`.
+@budget(max_heap_allocs: 0)
+pub fn sim_zombie_villager_conversion_ticks_locked(st: SimState, entity: ai.EntityId) -> Option<i32> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    match st.ei.zombie_villager_conversion.lookup(resolved.bits) {
+        .Some(v) => if v.converting && v.ticks > 0i32 { .Some(v.ticks) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Sets the simulated `ZombieVillager` curing state returned by
+/// `WorldRead.zombie_villager_converting` and `WorldRead.zombie_villager_conversion_ticks` for
+/// `entity`. `zombie_villager_conversion_ticks` returns `.Some(ticks)` only when `converting` is
+/// `true` and `ticks > 0`. Ignores null/unresolvable handles. Cleared automatically on
+/// `WorldWrite.entity_despawn`.
+pub fn sim_set_zombie_villager_conversion(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    converting: bool,
+    ticks: i32,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    let entry: SimZombieVillagerConversion = SimZombieVillagerConversion { converting, ticks }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.zombie_villager_conversion.insert(resolved.bits, entry)
+    })
+}
+
+/// Removes the simulated `ZombieVillager` curing state for `entity`.
+pub fn sim_clear_zombie_villager_conversion(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.ei.zombie_villager_conversion.remove(resolved.bits)
     })
 }
 

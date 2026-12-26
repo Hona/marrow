@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 162, "expected 162 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 163, "expected 163 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9578,13 +9578,13 @@ public final class Mc264HooksTest {
             "server does not target MinecartSpawner");
         check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
             "client does not target MinecartSpawner");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 263,
-            "expected 263 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 264,
+            "expected 264 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 264,
-            "expected 264 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 265,
+            "expected 265 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 265, "expected 265 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 266, "expected 266 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9815,6 +9815,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TADPOLE, false, false, false), "base client targets Tadpole");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ARMADILLO, true), "server targets Armadillo");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ARMADILLO, false, false, false), "base client targets Armadillo");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ZOMBIE_VILLAGER, true), "server targets ZombieVillager");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ZOMBIE_VILLAGER, false, false, false), "base client targets ZombieVillager");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY, true), "server targets CampfireBlockEntity");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CAMPFIRE_BLOCK_ENTITY, false, false, false), "base client targets CampfireBlockEntity");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_VILLAGER, true), "server targets AbstractVillager");
@@ -11518,6 +11520,39 @@ public final class Mc264HooksTest {
                             .toList();
                         check(meiErrs.isEmpty(),
                             "dedicated-server patched 26.4.1 MobEffectInstance adds zero ClassFile.verify errors: " + meiErrs);
+                    } else if (Mc264Hooks.CLS_ZOMBIE_VILLAGER.equals(internal)) {
+                        ClassModel zvModel = ClassFile.of().parse(patched);
+                        check(zvModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_ZOMBIE_VILLAGER_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 ZombieVillager implements MarrowZombieVillagerAccess");
+                        check(zvModel.methods().stream()
+                                .anyMatch(mm -> "marrow$getVillagerConversionTime".equals(mm.methodName().stringValue())
+                                    && "()I".equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                            && Mc264Hooks.CLS_ZOMBIE_VILLAGER.equals(fi.owner().asInternalName())
+                                            && "villagerConversionTime".equals(fi.name().stringValue())
+                                            && "I".equals(fi.type().stringValue()))),
+                            "patched 26.4.1 ZombieVillager exposes marrow$getVillagerConversionTime()I via GETFIELD");
+                        check(zvModel.methods().stream()
+                                .filter(mm -> mm.methodName().stringValue().startsWith("marrow$"))
+                                .noneMatch(mm -> mm.code().isPresent()
+                                    && mm.code().get().elementStream().anyMatch(ce ->
+                                        ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                            && "conversionStarter".equals(fi.name().stringValue()))),
+                            "patched 26.4.1 ZombieVillager never exposes conversionStarter");
+                        check(methodInvokes(patched, "marrow$getVillagerConversionTime", "()I").isEmpty(),
+                            "patched 26.4.1 ZombieVillager.marrow$getVillagerConversionTime invokes no methods");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "MarrowZombieVillagerAccess accessor injection is idempotent");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && ClassFile.of().parse(srvPatched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.IFACE_ZOMBIE_VILLAGER_ACCESS.equals(ie.asInternalName())),
+                            "dedicated-server 26.4.1 ZombieVillager implements MarrowZombieVillagerAccess");
+                        check(ClassFileHooker.verify(srvPatched, resolver).isEmpty(),
+                            "dedicated-server patched 26.4.1 ZombieVillager passes ClassFile.verify");
                     } else if (Mc264Hooks.CLS_ARMADILLO.equals(internal)) {
                         ClassModel armModel = ClassFile.of().parse(patched);
                         check(armModel.interfaces().stream()

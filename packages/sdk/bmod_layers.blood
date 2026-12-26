@@ -8657,6 +8657,24 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n != VILLAGER_RESTOCK_RESP_WIRE_BYTES { return .None }
         decode_villager_restock(resp)
     }
+    fn zombie_villager_converting(entity: ai.EntityId) -> Option<bool> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 2] = [0u8; 2]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ZOMBIE_VILLAGER_CONVERTING, req, mut resp) else { return .None }
+        if n != ZOMBIE_VILLAGER_CONVERTING_RESP_WIRE_BYTES { return .None }
+        decode_zombie_villager_converting(resp)
+    }
+    fn zombie_villager_conversion_ticks(entity: ai.EntityId) -> Option<i32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ZOMBIE_VILLAGER_CONVERSION_TICKS, req, mut resp) else { return .None }
+        if n != ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_WIRE_BYTES { return .None }
+        decode_zombie_villager_conversion_ticks(resp)
+    }
     fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
         let req: [u8; 8] = [0u8; 8]

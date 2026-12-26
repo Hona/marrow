@@ -96,6 +96,7 @@ public final class Mc264Hooks {
     public static final String IFACE_ARMADILLO_ACCESS = "com/marrow/bridge/MarrowArmadilloAccess";
     public static final String IFACE_CAMPFIRE_ACCESS = "com/marrow/bridge/MarrowCampfireAccess";
     public static final String IFACE_VILLAGER_ACCESS = "com/marrow/bridge/MarrowVillagerAccess";
+    public static final String IFACE_ZOMBIE_VILLAGER_ACCESS = "com/marrow/bridge/MarrowZombieVillagerAccess";
     public static final String IFACE_MOB_EFFECT_INSTANCE_ACCESS = "com/marrow/bridge/MarrowMobEffectInstanceAccess";
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
@@ -388,6 +389,7 @@ public final class Mc264Hooks {
     public static final String CLS_ABSTRACT_HORSE = "net/minecraft/world/entity/animal/equine/AbstractHorse";
     public static final String CLS_TADPOLE = "net/minecraft/world/entity/animal/frog/Tadpole";
     public static final String CLS_ARMADILLO = "net/minecraft/world/entity/animal/armadillo/Armadillo";
+    public static final String CLS_ZOMBIE_VILLAGER = "net/minecraft/world/entity/monster/zombie/ZombieVillager";
     public static final String CLS_CAMPFIRE_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/CampfireBlockEntity";
     public static final String CLS_PALETTED_CONTAINER = "net/minecraft/world/level/chunk/PalettedContainer";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
@@ -4563,6 +4565,7 @@ public final class Mc264Hooks {
         srv.add(CLS_ABSTRACT_VILLAGER);
         srv.add(CLS_TADPOLE);
         srv.add(CLS_ARMADILLO);
+        srv.add(CLS_ZOMBIE_VILLAGER);
         srv.add(CLS_CAMPFIRE_BLOCK_ENTITY);
         srv.add(CLS_MOB_EFFECT_INSTANCE);
         srv.add(CLS_ITEM_DISPLAY);
@@ -4841,6 +4844,15 @@ public final class Mc264Hooks {
                 ABSTRACT_VILLAGER_OFFERS_ACCESS,
                 List.of(new ClassFileHooker.FieldAccessor(
                     "offers", "Lnet/minecraft/world/item/trading/MerchantOffers;", "marrow$getRawOffers", null)),
+                resolver
+            );
+        }
+        if (CLS_ZOMBIE_VILLAGER.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                IFACE_ZOMBIE_VILLAGER_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "villagerConversionTime", "I", "marrow$getVillagerConversionTime", null)),
                 resolver
             );
         }

@@ -318,6 +318,8 @@ public final class SyncOpRegistryTest {
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX), "entity_effects_ex routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER), "entity_drop_timer routed to playerOps");
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_BLOCK_STATE), "entity_block_state routed to playerOps");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING), "zombie_villager_converting routed to playerOps");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS), "zombie_villager_conversion_ticks routed to playerOps");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details not shadowed");
         check(!PublishedSlotTable.isContainerSyncOp(PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS), "block_sounds not shadowed");
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CONTAINER_NAME), "container_name routed to hostCall");
@@ -432,6 +434,8 @@ public final class SyncOpRegistryTest {
         check(readOnlyOps.contains("SYNC_OP_ENTITY_EFFECTS_EX"), "entity_effects_ex must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ENTITY_DROP_TIMER"), "entity_drop_timer must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ENTITY_BLOCK_STATE"), "entity_block_state must stay read-only");
+        check(readOnlyOps.contains("SYNC_OP_ZOMBIE_VILLAGER_CONVERTING"), "zombie_villager_converting must stay read-only");
+        check(readOnlyOps.contains("SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS"), "zombie_villager_conversion_ticks must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ENTITY_AGE_TICKS"), "entity_age_ticks must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_ATTR_BASE_VALUE"), "attr_base_value must stay read-only");
         check(WearablesCodec.isAttrSyncOp(WearablesCodec.SYNC_OP_ATTR_BASE_VALUE), "attr_base_value routed to attr sync ops");

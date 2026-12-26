@@ -189,6 +189,21 @@ public final class Mc264EntityInteractHookTest {
             }
         }
 
+        private static final class TestZombieVillager
+            extends net.minecraft.world.entity.monster.zombie.ZombieVillager
+            implements com.marrow.bridge.MarrowZombieVillagerAccess {
+            int conversionTicks;
+
+            TestZombieVillager(Level level) {
+                super(EntityTypes.ZOMBIE_VILLAGER, level);
+            }
+
+            @Override
+            public int marrow$getVillagerConversionTime() {
+                return this.conversionTicks;
+            }
+        }
+
         private static final class TestVillager extends Villager
             implements com.marrow.bridge.MarrowVillagerAccess, AbstractVillagerOffersAccess {
             int restocksToday;
@@ -2612,6 +2627,244 @@ public final class Mc264EntityInteractHookTest {
                     setBsM.invoke(pBd, airState);
                     checkEq(airState, bdAcc.marrow$getBlockState(),
                         "i1162: patched BlockDisplay.marrow$getBlockState returns air");
+                }
+
+                // #1168: WorldRead.zombie_villager_converting (42, common) and zombie_villager_conversion_ticks (43, server-only).
+                {
+                    byte[] zvcBuf = new byte[PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERTING_RESP_BYTES];
+                    byte[] zvtBuf = new byte[PlayerOpsCodec.ZOMBIE_VILLAGER_CONVERSION_TICKS_RESP_BYTES];
+                    byte[] viCheck = new byte[PlayerOpsCodec.VILLAGER_INFO_MAX_RESP_BYTES];
+                    byte[] zIn = new byte[8];
+
+                    Field convIdField = net.minecraft.world.entity.monster.zombie.ZombieVillager.class
+                        .getDeclaredField("DATA_CONVERTING_ID");
+                    convIdField.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    net.minecraft.network.syncher.EntityDataAccessor<Boolean> dataConverting =
+                        (net.minecraft.network.syncher.EntityDataAccessor<Boolean>) convIdField.get(null);
+                    Field starterField = net.minecraft.world.entity.monster.zombie.ZombieVillager.class
+                        .getDeclaredField("conversionStarter");
+                    starterField.setAccessible(true);
+
+                    TestZombieVillager tzv = new TestZombieVillager(serverMob.level());
+                    tzv.setId(501);
+                    setField(tzv, Entity.class, "level", serverLevel);
+                    java.util.UUID sentinelStarter = java.util.UUID.fromString("12345678-1234-5678-1234-567812345678");
+                    starterField.set(tzv, sentinelStarter);
+
+                    // Initially not converting -> .Some(false), ticks -> .None (even if stale positive ticks exist).
+                    check(!tzv.isConverting(), "fresh ZombieVillager not converting");
+                    checkEq(2, Mc264EntityInspect.encodeZombieVillagerConverting(tzv, zvcBuf, 2), "zv not converting len");
+                    checkEq(1, zvcBuf[0] & 0xFF, "zv not converting present");
+                    checkEq(0, zvcBuf[1] & 0xFF, "zv not converting false");
+                    checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(tzv, zvtBuf, 5), "zv idle ticks absent len");
+                    checkEq(0, zvtBuf[0] & 0xFF, "zv idle ticks absent");
+                    tzv.conversionTicks = 3600;
+                    checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(tzv, zvtBuf, 5), "zv stale ticks absent len");
+                    checkEq(0, zvtBuf[0] & 0xFF, "zv stale ticks absent when !isConverting");
+
+                    // Converting via real synced DATA_CONVERTING_ID: 0 and negative ticks stay absent; positive ticks returned.
+                    tzv.getEntityData().set(dataConverting, Boolean.TRUE);
+                    check(tzv.isConverting(), "ZombieVillager isConverting true");
+                    checkEq(2, Mc264EntityInspect.encodeZombieVillagerConverting(tzv, zvcBuf, 2), "zv converting len");
+                    checkEq(1, zvcBuf[0] & 0xFF, "zv converting present");
+                    checkEq(1, zvcBuf[1] & 0xFF, "zv converting true");
+                    // v0.3.14 VillagerInfo wire flags stay unchanged while converting (only bit 0 allowed).
+                    int viLen = Mc264EntityInspect.encodeVillagerInfo(tzv, viCheck, viCheck.length);
+                    check(viLen >= 29 && viCheck[0] == 1, "converting zv still has villager_info");
+                    checkEq(0, PlayerOpsCodec.le32(viCheck, 21) & ~PlayerOpsCodec.VILLAGER_FLAG_HAS_WORK_SOUND,
+                        "villager_info flags add zero new bits while converting");
+
+                    for (int nonPos : new int[] { 0, -1, -100, Integer.MIN_VALUE }) {
+                        tzv.conversionTicks = nonPos;
+                        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(tzv, zvtBuf, 5),
+                            "zv non-positive ticks absent: " + nonPos);
+                        checkEq(0, zvtBuf[0] & 0xFF, "zv non-positive ticks tag 0: " + nonPos);
+                    }
+                    for (int posTicks : new int[] { 1, 3600, 6000, Integer.MAX_VALUE }) {
+                        tzv.conversionTicks = posTicks;
+                        checkEq(5, Mc264EntityInspect.encodeZombieVillagerConversionTicks(tzv, zvtBuf, 5),
+                            "zv positive ticks len: " + posTicks);
+                        checkEq(1, zvtBuf[0] & 0xFF, "zv positive ticks present: " + posTicks);
+                        checkEq(posTicks, PlayerOpsCodec.le32(zvtBuf, 1), "zv positive ticks value: " + posTicks);
+                    }
+                    tzv.conversionTicks = 4200;
+                    checkEq(sentinelStarter, starterField.get(tzv), "conversionStarter untouched and unexposed");
+
+                    // Unpatched ZombieVillager: converting still works (public isConverting), ticks fails closed to absent.
+                    var rawZv = new net.minecraft.world.entity.monster.zombie.ZombieVillager(
+                        EntityTypes.ZOMBIE_VILLAGER, serverMob.level());
+                    rawZv.setId(502);
+                    setField(rawZv, Entity.class, "level", serverLevel);
+                    rawZv.getEntityData().set(dataConverting, Boolean.TRUE);
+                    rawZv.setVillagerConversionTime(3600);
+                    checkEq(2, Mc264EntityInspect.encodeZombieVillagerConverting(rawZv, zvcBuf, 2), "raw zv conv len");
+                    checkEq(1, zvcBuf[1] & 0xFF, "raw zv conv true");
+                    checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(rawZv, zvtBuf, 5), "raw zv ticks absent len");
+                    checkEq(0, zvtBuf[0] & 0xFF, "raw zv ticks absent");
+
+                    // Wrong entity types: Villager, Zombie, WanderingTrader, Cow, ItemEntity -> absent for both.
+                    Villager plainVil = new Villager(EntityTypes.VILLAGER, serverMob.level());
+                    setField(plainVil, Entity.class, "level", serverLevel);
+                    Zombie plainZombie = new Zombie(EntityTypes.ZOMBIE, serverMob.level());
+                    setField(plainZombie, Entity.class, "level", serverLevel);
+                    var plainWt = new net.minecraft.world.entity.npc.wanderingtrader.WanderingTrader(
+                        EntityTypes.WANDERING_TRADER, serverMob.level());
+                    setField(plainWt, Entity.class, "level", serverLevel);
+                    for (Entity wrong : new Entity[] { plainVil, plainZombie, plainWt, calf, itemEnt }) {
+                        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConverting(wrong, zvcBuf, 2),
+                            "wrong type zv_conv absent: " + wrong.getClass().getSimpleName());
+                        checkEq(0, zvcBuf[0] & 0xFF, "wrong type zv_conv tag 0");
+                        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(wrong, zvtBuf, 5),
+                            "wrong type zv_ticks absent: " + wrong.getClass().getSimpleName());
+                        checkEq(0, zvtBuf[0] & 0xFF, "wrong type zv_ticks tag 0");
+                    }
+
+                    // Server-thread live, transient alias, invalid IDs, stopping/stopped, and client-thread routing.
+                    serverLevel.entitiesById.put(501, tzv);
+                    Mc264PlayerOps srvOps = new Mc264PlayerOps(rt);
+                    try {
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        PlayerOpsCodec.putLe64(zIn, 0, Mc264Adapter.liveEntityId(501));
+                        checkEq(2, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, zIn, 8, zvcBuf, 2),
+                            "srv zv_conv live hit");
+                        checkEq(1, zvcBuf[1] & 0xFF, "srv zv_conv live true");
+                        checkEq(5, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, zIn, 8, zvtBuf, 5),
+                            "srv zv_ticks live hit");
+                        checkEq(4200, PlayerOpsCodec.le32(zvtBuf, 1), "srv zv_ticks live 4200");
+
+                        long zAlias = (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 501L;
+                        adapter.bindTransientEntity(fakeSrv, zAlias, 501);
+                        PlayerOpsCodec.putLe64(zIn, 0, zAlias);
+                        checkEq(2, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, zIn, 8, zvcBuf, 2),
+                            "srv zv_conv transient hit");
+                        checkEq(5, srvOps.handleSyncCall(fakeSrv, adapter, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, zIn, 8, zvtBuf, 5),
+                            "srv zv_ticks transient hit");
+
+                        for (long missId : new long[] { 0L, 501L, 1L << 32, (2L << 32) | 501L, Mc264Adapter.liveEntityId(9998) }) {
+                            PlayerOpsCodec.putLe64(zIn, 0, missId);
+                            checkEq(1, Mc264EntityInspect.syncZombieVillagerConverting(fakeSrv, adapter, zIn, 8, zvcBuf, 2),
+                                "srv zv_conv miss id=" + missId);
+                            checkEq(0, zvcBuf[0] & 0xFF, "srv zv_conv miss tag 0");
+                            checkEq(1, Mc264EntityInspect.syncZombieVillagerConversionTicks(fakeSrv, adapter, zIn, 8, zvtBuf, 5),
+                                "srv zv_ticks miss id=" + missId);
+                            checkEq(0, zvtBuf[0] & 0xFF, "srv zv_ticks miss tag 0");
+                        }
+
+                        PlayerOpsCodec.putLe64(zIn, 0, Mc264Adapter.liveEntityId(501));
+                        setField(adapter, Mc264Adapter.class, "serverStopping", true);
+                        checkEq(1, Mc264EntityInspect.syncZombieVillagerConverting(fakeSrv, adapter, zIn, 8, zvcBuf, 2), "stopping zv_conv absent");
+                        checkEq(0, zvcBuf[0] & 0xFF, "stopping zv_conv tag 0");
+                        checkEq(1, Mc264EntityInspect.syncZombieVillagerConversionTicks(fakeSrv, adapter, zIn, 8, zvtBuf, 5), "stopping zv_ticks absent");
+                        checkEq(0, zvtBuf[0] & 0xFF, "stopping zv_ticks tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", true);
+                        checkEq(1, Mc264EntityInspect.syncZombieVillagerConverting(fakeSrv, adapter, zIn, 8, zvcBuf, 2), "stopped zv_conv absent");
+                        checkEq(1, Mc264EntityInspect.syncZombieVillagerConversionTicks(fakeSrv, adapter, zIn, 8, zvtBuf, 5), "stopped zv_ticks absent");
+                        checkEq(0, zvtBuf[0] & 0xFF, "stopped zv_ticks tag 0");
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+
+                        // Client-thread lookup via Mc264BiomeClimate.ClientLookup.
+                        Field clF = Mc264BiomeClimate.class.getDeclaredField("clientLookup");
+                        clF.setAccessible(true);
+                        Object savedCl = clF.get(null);
+                        boolean[] onCli = { true };
+                        int[] cliHits = { 0 };
+                        TestZombieVillager cliZv = new TestZombieVillager(serverMob.level());
+                        cliZv.setId(601);
+                        cliZv.conversionTicks = 2500;
+                        cliZv.getEntityData().set(dataConverting, Boolean.TRUE);
+                        Mc264BiomeClimate.setClientLookup(new Mc264BiomeClimate.ClientLookup() {
+                            @Override public boolean isClientThread() { return onCli[0]; }
+                            @Override public Level clientLevelForDim(int dim) { return null; }
+                            @Override public Entity clientEntityById(int mcId) {
+                                cliHits[0]++;
+                                return mcId == 601 ? cliZv : null;
+                            }
+                            @Override public int[] sampleBlendedBiomeColors(int dim, net.minecraft.core.BlockPos pos) { return null; }
+                            @Override public boolean isNearLocalPlayer(int dim, int x, int y, int z, double maxDistSq) { return false; }
+                        });
+                        Path zCliTmp = Files.createDirectories(tmp.resolve("client-zv-1168"));
+                        HostCoreRuntime zCliRt = new HostCoreRuntime(mod, zCliTmp, HostAbi.MC_26_4_1, true, false, false);
+                        try {
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", new Thread("other-srv-1168"));
+                            PlayerOpsCodec.putLe64(zIn, 0, Mc264Adapter.liveEntityId(601));
+                            checkEq(1, Mc264EntityInspect.syncZombieVillagerConverting(fakeSrv, adapter, zIn, 8, zvcBuf, 2),
+                                "ded off-thread zv_conv absent");
+                            checkEq(0, zvcBuf[0] & 0xFF, "ded off-thread zv_conv tag 0");
+                            checkEq(0, cliHits[0], "ded never calls clientLookup for zv_conv");
+                            checkEq(1, Mc264EntityInspect.syncZombieVillagerConversionTicks(fakeSrv, adapter, zIn, 8, zvtBuf, 5),
+                                "off-thread zv_ticks absent");
+                            checkEq(0, zvtBuf[0] & 0xFF, "off-thread zv_ticks tag 0");
+
+                            Mc264Adapter zCliAd = alloc(Mc264Adapter.class);
+                            setField(zCliAd, Mc264Adapter.class, "runtime", zCliRt);
+                            Mc264PlayerOps zCliOps = new Mc264PlayerOps(zCliRt);
+                            checkEq(2, zCliOps.handleSyncCall(null, zCliAd, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, zIn, 8, zvcBuf, 2),
+                                "client-thread zv_conv true hit");
+                            checkEq(1, zvcBuf[1] & 0xFF, "client-thread zv_conv true");
+                            checkEq(-1, zCliOps.handleSyncCall(null, zCliAd, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERSION_TICKS, zIn, 8, zvtBuf, 5),
+                                "client-thread zv_ticks refused");
+                            checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(cliZv, zvtBuf, 5),
+                                "non-ServerLevel zv_ticks absent");
+                            checkEq(0, zvtBuf[0] & 0xFF, "non-ServerLevel zv_ticks tag 0");
+
+                            cliZv.getEntityData().set(dataConverting, Boolean.FALSE);
+                            checkEq(2, zCliOps.handleSyncCall(fakeSrv, zCliAd, PlayerOpsCodec.SYNC_OP_ZOMBIE_VILLAGER_CONVERTING, zIn, 8, zvcBuf, 2),
+                                "client-thread zv_conv false hit");
+                            checkEq(0, zvcBuf[1] & 0xFF, "client-thread zv_conv false");
+
+                            PlayerOpsCodec.putLe64(zIn, 0, (EntityAliasCodec.TRANSIENT_ENTITY_GEN << 32) | 601L);
+                            checkEq(1, Mc264EntityInspect.syncZombieVillagerConverting(null, zCliAd, zIn, 8, zvcBuf, 2),
+                                "client transient gen zv_conv absent");
+                            onCli[0] = false;
+                            PlayerOpsCodec.putLe64(zIn, 0, Mc264Adapter.liveEntityId(601));
+                            checkEq(1, Mc264EntityInspect.syncZombieVillagerConverting(null, zCliAd, zIn, 8, zvcBuf, 2),
+                                "off-client-thread zv_conv absent");
+                            checkEq(0, zvcBuf[0] & 0xFF, "off-client-thread zv_conv tag 0");
+                        } finally {
+                            zCliRt.shutdown();
+                            clF.set(null, savedCl);
+                            setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        }
+
+                        // Removed ZombieVillager returns absent for both ops.
+                        setField(tzv, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
+                        check(tzv.isRemoved(), "zv marked removed");
+                        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConverting(tzv, zvcBuf, 2), "removed zv_conv absent");
+                        checkEq(0, zvcBuf[0] & 0xFF, "removed zv_conv tag 0");
+                        checkEq(1, Mc264EntityInspect.encodeZombieVillagerConversionTicks(tzv, zvtBuf, 5), "removed zv_ticks absent");
+                        checkEq(0, zvtBuf[0] & 0xFF, "removed zv_ticks tag 0");
+                    } finally {
+                        setField(adapter, Mc264Adapter.class, "serverStopping", false);
+                        setField(adapter, Mc264Adapter.class, "serverStopped", false);
+                        setField(fakeSrv, MinecraftServer.class, "serverThread", Thread.currentThread());
+                        serverLevel.entitiesById.remove(501);
+                    }
+
+                    // Real 26.4.1 ZombieVillager.class patched by Mc264Hooks executes marrow$getVillagerConversionTime() directly.
+                    ClassLoader baseCl = net.minecraft.world.entity.monster.zombie.ZombieVillager.class.getClassLoader();
+                    byte[] rawZvBytes;
+                    try (java.io.InputStream in = baseCl.getResourceAsStream(Mc264Hooks.CLS_ZOMBIE_VILLAGER + ".class")) {
+                        check(in != null, "ZombieVillager.class present");
+                        rawZvBytes = in.readAllBytes();
+                    }
+                    byte[] patchedZvBytes = Mc264Hooks.patchClass(
+                        Mc264Hooks.CLS_ZOMBIE_VILLAGER, rawZvBytes, true, ClassFileHooker.resolverFor(baseCl));
+                    check(patchedZvBytes != null, "Mc264Hooks patches real ZombieVillager.class");
+                    SingleClassLoader zvLoader = new SingleClassLoader(baseCl);
+                    Class<?> pZvCls = zvLoader.define(
+                        "net.minecraft.world.entity.monster.zombie.ZombieVillager", patchedZvBytes);
+                    Object pZv = alloc(pZvCls);
+                    check(pZv instanceof com.marrow.bridge.MarrowZombieVillagerAccess,
+                        "patched ZombieVillager implements MarrowZombieVillagerAccess");
+                    com.marrow.bridge.MarrowZombieVillagerAccess zvAcc =
+                        (com.marrow.bridge.MarrowZombieVillagerAccess) pZv;
+                    checkEq(0, zvAcc.marrow$getVillagerConversionTime(), "patched ZombieVillager default 0");
+                    setField(pZv, pZvCls, "villagerConversionTime", 5432);
+                    checkEq(5432, zvAcc.marrow$getVillagerConversionTime(), "patched ZombieVillager 5432");
+                    setField(pZv, pZvCls, "villagerConversionTime", -1);
+                    checkEq(-1, zvAcc.marrow$getVillagerConversionTime(), "patched ZombieVillager -1");
                 }
 
                 // #1049: WorldWrite.entity_play_ambient_sound calls Mob.playAmbientSound() on live server mobs.
