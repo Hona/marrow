@@ -4424,6 +4424,8 @@ priv fn sync_frame_keys(mut core: RuntimeCore) {
     }
     core.prev_mouse_buttons = mbtns
     core.key_mods = core.frame.bytes[wire.HF_KEY_MODS_MASK] & 0x0Fu8
+    let frame_scroll_x: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_SCROLL_DX)
+    core.scroll_x = add_scroll_finite(core.scroll_x, frame_scroll_x)
     let frame_scroll: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_SCROLL_DY)
     core.scroll_y = add_scroll_finite(core.scroll_y, frame_scroll)
 }
@@ -10868,6 +10870,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].hud_popover_slots = [0u64; 16]
     core_sl56[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
     rt_reset_focused_capture_state(mut core_sl56[0u64])
+    core_sl56[0u64].scroll_x = 0.0f32
     core_sl56[0u64].scroll_y = 0.0f32
     core_sl56[0u64].client_tick = 0u64
     core_sl56[0u64].bot_driving = false
@@ -12487,6 +12490,7 @@ priv fn rt_dispatch_hud_pre(
     let mclicked: bool = core.mouse_clicked
     let mrclicked: bool = core.mouse_right_clicked
     let mmclicked: bool = core.mouse_middle_clicked
+    let sx: f32 = core.scroll_x
     let sy: f32 = core.scroll_y
     core.mouse_clicked = false
     core.mouse_right_clicked = false
@@ -12646,7 +12650,7 @@ priv fn rt_dispatch_hud_pre(
     ui.set_middle_down(mut ctx_begin_sl68[0u64], mmdown)
     ui.set_middle_click(mut ctx_begin_sl68[0u64], mmclicked)
     ui.set_shift_down(mut ctx_begin_sl68[0u64], shift_down)
-    ui.set_input_ext(mut ctx_begin_sl68[0u64], 0.0f32, ctrl_down, alt_down)
+    ui.set_input_ext(mut ctx_begin_sl68[0u64], sx, ctrl_down, alt_down)
     ui.set_external_text_focused(mut ctx_begin_sl68[0u64], ext_text_focused)
     ui.set_slot_action_map(mut ctx_begin_sl68[0u64], true)
     if ctx_begin_sl68[0u64].publish_screen_slots && !builtin_open_before {
@@ -13174,6 +13178,7 @@ priv fn rt_dispatch_post_core(
         core.typed_keys.clear()
         core.typed_keys_repeat_mask = 0u64
         core.typed_slot_actions.clear()
+        core.scroll_x = 0.0f32
         core.scroll_y = 0.0f32
     }
 

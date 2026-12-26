@@ -4016,6 +4016,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let clamped: u32 = prim.utf8_clamp_boundary(nv_raw, cur_off.to_u64()).to_u32()
                 let _ = st.text_edit_cursors.insert(id.clone(), clamped)
             }
+            let no_wrap: bool = multiline && (opts & EDIT_FLAG_NO_WRAP) != 0u8
+            if st.text_edit_scrolls.lookup(id) is .Some((raw_sx, raw_sy)) {
+                let sx: f32 = if (!multiline || no_wrap) && std.f32.is_finite(raw_sx) && raw_sx > 0.0f32 { raw_sx } else { 0.0f32 }
+                let sy: f32 = if multiline && std.f32.is_finite(raw_sy) && raw_sy > 0.0f32 { raw_sy } else { 0.0f32 }
+                let _ = st.text_edit_scrolls.insert(id.clone(), (sx, sy))
+            }
             st.tree.push(UiNode {
                 id: id.clone()
                 role: UiRole.Input
@@ -9018,6 +9024,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         })
     }
+    fn text_edit_scroll(id: str) -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return (0.0f32, 0.0f32) }
+            match st.text_edit_scrolls.lookup(id) {
+                .Some((sx, sy)) => (
+                    if std.f32.is_finite(sx) && sx > 0.0f32 { sx } else { 0.0f32 },
+                    if std.f32.is_finite(sy) && sy > 0.0f32 { sy } else { 0.0f32 },
+                ),
+                .None => (0.0f32, 0.0f32),
+            }
+        })
+    }
     fn text_edit_set_cursor(id: str, byte_offset: u32) {
         let key: str = id.clone()
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -13309,6 +13327,17 @@ pub fn sim_set_block_acks(s: std.sync.Shared<std.sync.Mutex<SimState>>, sent: u3
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.block_acks_sent = sent
         st.block_acks_confirmed = confirmed
+    })
+}
+
+/// Sets the simulated `(scroll_x, scroll_y)` offset (in `Rect` units) returned by
+/// `Ui.text_edit_scroll(id)`. Non-finite or negative values clamp to `0.0`.
+pub fn sim_set_text_edit_scroll(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str, scroll_x: f32, scroll_y: f32) {
+    let key: str = id.clone()
+    let sx: f32 = if std.f32.is_finite(scroll_x) && scroll_x > 0.0f32 { scroll_x } else { 0.0f32 }
+    let sy: f32 = if std.f32.is_finite(scroll_y) && scroll_y > 0.0f32 { scroll_y } else { 0.0f32 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _ = st.text_edit_scrolls.insert(key.clone(), (sx, sy))
     })
 }
 

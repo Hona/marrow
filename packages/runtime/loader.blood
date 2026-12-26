@@ -6442,6 +6442,14 @@ priv fn svc_dispatch_ui_bytes_aux(
         let cur: u64 = ui.text_field_cursor(ctx, id)
         let cur_u32: u32 = if cur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cur.to_u32() }
         svc_reply_u32(out_ptr, out_cap, cur_u32)
+    } else if op == marrow.OP_UI_TEXT_EDIT_SCROLL {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let (sx, sy): (f32, f32) = ui.text_field_scroll(ctx, id)
+        svc_reply_f32_pair(out_ptr, out_cap, sx, sy)
     } else if op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
         let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -9643,7 +9651,7 @@ priv fn svc_dispatch_decoded(
         if op == marrow.OP_UI_DISPLAY_ITEM_ACTIVATION {
             return svc_ui_display_item_activation(bh, in_bytes, out_ptr, out_cap)
         }
-        if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX || op == marrow.OP_UI_ITEM_EX || op == marrow.OP_UI_TEXT_EDIT_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_SPANS) && bh != 0u64 {
+        if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX || op == marrow.OP_UI_ITEM_EX || op == marrow.OP_UI_TEXT_EDIT_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SCROLL || op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_SPANS) && bh != 0u64 {
             let b_chk_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_chk_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_chk_bx)
             let is_srv: bool = b_chk_sl[0u64].is_server_hook

@@ -84,6 +84,13 @@ pub const EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT: u8 = 1u8 << 4u8
 /// to the start/end of the buffer). Combined with `EDIT_FLAG_READ_ONLY`, edits
 /// and submission are disabled while scrolling, navigation, selection, and copy work.
 pub const EDIT_FLAG_MULTILINE: u8 = 1u8 << 5u8
+/// `Ui.text_edit` flag disabling soft line wrapping when combined with
+/// `EDIT_FLAG_MULTILINE`: lines break only at `\n`, and the field scrolls
+/// horizontally to keep the caret visible (with `Shift`+wheel, horizontal
+/// wheel, and drag auto-scroll, plus a horizontal scrollbar thumb when a
+/// bordered field overflows). `Up`/`Down` and `Home`/`End` move across whole
+/// logical lines. Ignored when `EDIT_FLAG_MULTILINE` is not set.
+pub const EDIT_FLAG_NO_WRAP: u8 = 1u8 << 6u8
 
 /// `Ui.slot_ex` flag selecting the dark recessed slot frame style.
 pub const SLOT_FLAG_DARK: u8 = 1u8 << 0u8
@@ -1264,8 +1271,9 @@ pub shareable service Ui {
     fn nine_slice(sprite_id: u32, r: Rect, scale: f32, tile_center: bool, tint: u32)
     /// Draws a tiled sprite `sprite_id` inside `r` filled to `fill_px` with optional scrolling.
     fn tiled_sprite(sprite_id: u32, r: Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32)
-    /// Runs an editable text field (single-line by default, or wrapped multi-line with
-    /// `EDIT_FLAG_MULTILINE`) with `EDIT_FLAG_*` options and returns its state.
+    /// Runs an editable text field (single-line by default, or multi-line with
+    /// `EDIT_FLAG_MULTILINE`, optionally unwrapped with `EDIT_FLAG_NO_WRAP`) with
+    /// `EDIT_FLAG_*` options and returns its state.
     fn text_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: Rect, opts: u8) -> InputResult
     /// Performs layer-aware hit-testing, focus tracking, and `UiNode` emission.
     fn sense(id: str, role: UiRole, label: str, r: Rect) -> Interaction
@@ -1660,6 +1668,17 @@ pub shareable service Ui {
     /// Returns the current UTF-8-aligned caret byte offset of pooled `Ui.text_edit` field `id`,
     /// or `0` when `id` has not been created yet. Denied on `.Server` hooks.
     fn text_edit_cursor(id: str) -> u32
+    /// Returns the current `(scroll_x, scroll_y)` offset of pooled `Ui.text_edit` field `id`
+    /// (scoped to the calling mod, matching `text_edit_cursor`) in the same coordinate units
+    /// as the `Rect` passed to `Ui.text_edit` (Minecraft logical GUI pixels, independent of
+    /// `gui_scale`, matching `Ui.viewport` and `Ui.scroll_offset`). Both values are finite and
+    /// `>= 0.0`. Single-line fields report `(scroll_x, 0.0)`, wrapped multi-line fields report
+    /// `(0.0, scroll_y)`, and `EDIT_FLAG_MULTILINE | EDIT_FLAG_NO_WRAP` fields report both axes.
+    /// In multi-line mode, rows are spaced `9.0` logical pixels apart starting `3.0` px below
+    /// `r.y` when bordered (for `r.h >= 15.0`) or at `r.y` with `EDIT_FLAG_BORDERLESS`, so row
+    /// `i` draws at `top + i * 9.0 - scroll_y`. Returns `(0.0, 0.0)` for an unknown field or
+    /// before its first draw. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn text_edit_scroll(id: str) -> (f32, f32)
     /// Moves the caret (and clears any selection) of pooled `Ui.text_edit` field `id` to the nearest
     /// valid UTF-8 boundary at or before `byte_offset`. Applies immediately and is preserved if the
     /// next `Ui.text_edit` call in the same frame replaces the field text. Denied on `.Server` hooks.

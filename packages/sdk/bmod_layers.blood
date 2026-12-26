@@ -3789,6 +3789,23 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let req: Vec<u8> = w.into_vec()
         bmod_call_u32(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT_CURSOR, req.view_of())
     }
+    fn text_edit_scroll(id: str) -> (f32, f32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return (0.0f32, 0.0f32)
+        }
+        let id_b: [u8] = id
+        if id_b.len() > 0xFFFF_FFFFu64 {
+            return (0.0f32, 0.0f32)
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(4u64 + id_b.len())
+        w.push_u32_le(id_b.len().to_u32())
+        w.push_bytes(id_b)
+        let req: Vec<u8> = w.into_vec()
+        let (sx, sy): (f32, f32) = bmod_call_f32_pair(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT_SCROLL, req.view_of())
+        let cx: f32 = if std.f32.is_finite(sx) && sx > 0.0f32 { sx } else { 0.0f32 }
+        let cy: f32 = if std.f32.is_finite(sy) && sy > 0.0f32 { sy } else { 0.0f32 }
+        (cx, cy)
+    }
     fn text_edit_set_cursor(id: str, byte_offset: u32) {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return

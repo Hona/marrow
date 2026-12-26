@@ -1451,6 +1451,138 @@ test "ui_vtable_text_edit_multiline_round_trip" {
     }
 }
 
+test "ui_vtable_text_edit_no_wrap_and_scroll_round_trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        assert wire.ABI_SCHEMA_HASH == 0x8548_9C13_272F_9C82u64
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
+        }
+        let slot_a: u32 = BUILTIN_MOD_COUNT
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+
+        let nb: HostBridge = HostBridge.new()
+        while nb.mod_ids.len() <= slot_b.to_u64() {
+            nb.mod_ids.push("")
+        }
+        nb.mod_ids[slot_a.to_u64()] = "alpha"
+        nb.mod_ids[slot_b.to_u64()] = "beta"
+        nb.active_mod_id = "mod:alpha"
+        nb.active_mod_slot = slot_a
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        nu.use_unicode_atlas = false
+        let w4: f32 = ui.measure_text_ctx(nu, "0123", 1.0f32)
+        let w10: f32 = ui.measure_text_ctx(nu, "0123456789", 1.0f32)
+        // Use begin_frame_logical with gui_scale = 3.0 to verify Rect-unit (logical px) output.
+        ui.begin_frame_logical(mut nu, 640i32, 360i32, 3.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move nu)
+
+        let vctx_a: marrow.VtableCallCtx = lt_mock_vctx(slot_a, abi_vtable.SVC_ALL_MASK)
+        let vctx_b: marrow.VtableCallCtx = lt_mock_vctx(slot_b, abi_vtable.SVC_ALL_MASK)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: w4 + 8.0f32, h: 33.0f32 }
+        let nw: u8 = marrow.EDIT_FLAG_MULTILINE | marrow.EDIT_FLAG_NO_WRAP
+        let script: str = "L0\nL1\nL2\nL3\n0123456789"
+
+        // 1. Unknown field and before first draw return (0.0, 0.0); moving cursor to EOF scrolls both axes.
+        let (sc_before, sc_after): ((f32, f32), (f32, f32)) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx_a) } {
+                let b0: (f32, f32) = marrow.Ui.text_edit_scroll("code")
+                marrow.Ui.text_edit_set_cursor("code", script.len().to_u32())
+                let b1: (f32, f32) = marrow.Ui.text_edit_scroll("code")
+                assert b1 == (0.0f32, 0.0f32)
+                let _res: marrow.InputResult = marrow.Ui.text_edit("code", script, "", 256u32, r, nw)
+                (b0, marrow.Ui.text_edit_scroll("code"))
+            }
+        }
+        assert sc_before == (0.0f32, 0.0f32)
+        // 5 lines * 9 - 27 = 18 logical px vertically; w10 - (w4 - 1) horizontally (independent of gui_scale=3).
+        assert sc_after == (w10 - (w4 - 1.0f32), 18.0f32)
+
+        // 2. Owner-mod scoping: slot_b cannot observe slot_a's "code" field scroll.
+        let sc_other: (f32, f32) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx_b) } {
+                marrow.Ui.text_edit_scroll("code")
+            }
+        }
+        assert sc_other == (0.0f32, 0.0f32)
+
+        // 3. Single-line field reports (scroll_x, 0.0); NO_WRAP without MULTILINE stays single-line.
+        let uc2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut uc2, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move uc2)
+        let (sl_res, sl_sc): (marrow.InputResult, (f32, f32)) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx_a) } {
+                let ir: marrow.InputResult = marrow.Ui.text_edit("sl", "0123\n456789", "", 64u32, r, marrow.EDIT_FLAG_NO_WRAP)
+                (ir, marrow.Ui.text_edit_scroll("sl"))
+            }
+        }
+        assert sl_res.value == "0123 456789"
+        assert sl_sc.0 > 0.0f32 && sl_sc.1 == 0.0f32
+
+        // 4. Wrapped multi-line reports (0.0, scroll_y).
+        let wr_sc: (f32, f32) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx_a) } {
+                let _ir: marrow.InputResult = marrow.Ui.text_edit("code", script, "", 256u32, r, marrow.EDIT_FLAG_MULTILINE)
+                marrow.Ui.text_edit_scroll("code")
+            }
+        }
+        assert wr_sc.0 == 0.0f32 && wr_sc.1 == 18.0f32
+
+        // 5. Wire validation: empty payload, trailing byte, and out_cap < 8 fail closed.
+        let req_code: [u8; 8] = [4u8, 0u8, 0u8, 0u8, 'c', 'o', 'd', 'e']
+        sys.SysC.msys_mem_write(in_s, req_code)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_UI_TEXT_EDIT_SCROLL, 0u64, 0u32, out_s, 8u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_UI_TEXT_EDIT_SCROLL, in_s, 9u32, out_s, 8u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_UI_TEXT_EDIT_SCROLL, in_s, 8u32, out_s, 7u32, uh, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_UI_TEXT_EDIT_SCROLL, in_s, 8u32, 0u64, 8u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 6. Server hook is denied with SVC_ERR_DENIED and BmodUiLayer returns (0.0, 0.0).
+        let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_srv.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_srv)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot_a, marrow.OP_UI_TEXT_EDIT_SCROLL, in_s, 8u32, out_s, 8u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        let sc_srv: (f32, f32) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx_a) } {
+                marrow.Ui.text_edit_scroll("code")
+            }
+        }
+        assert sc_srv == (0.0f32, 0.0f32)
+
+        // 7. EV_SCROLL.a accumulates into RuntimeCore.scroll_x and ignores NaN.
+        let core: RuntimeCore = RuntimeCore.new()
+        let dx_buf: [u8; 4] = [0u8; 4]
+        wire.put_f32_le(mut dx_buf, 0u64, -2.5f32)
+        apply_client_event(mut core, wire.EventRecord {
+            kind: wire.EV_SCROLL, mods: 0u16,
+            a: wire.get_i32_le(dx_buf, 0u64), b: 0i32, c: 0u32,
+        }, true)
+        assert core.scroll_x == -2.5f32
+        apply_client_event(mut core, wire.EventRecord {
+            kind: wire.EV_SCROLL, mods: 0u16,
+            a: 0x7FC0_0000i32, b: 0i32, c: 0u32,
+        }, true)
+        assert core.scroll_x == -2.5f32
+    }
+}
+
 test "ui_vtable_sense_ex_tab_focus_toggle_checked_and_repeat_mask" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
         ensure_slots()

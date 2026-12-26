@@ -1833,6 +1833,8 @@ pub struct RuntimeCore {
     pub typed_slot_actions: Vec<RtSlotActionInput>
     /// Raw client input events drained during the current `HOOK_INPUT` dispatch (capped at `MAX_RAW_INPUT_EVENTS`).
     pub pending_raw_events: Vec<marrow.RawInputEvent>
+    /// Accumulated horizontal scroll delta for the current frame.
+    pub scroll_x: f32
     /// Accumulated vertical scroll delta for the current frame.
     pub scroll_y: f32
     /// Pending pack index set via `marrow_set_config("pack", ...)` before init (`-1` none).
@@ -3432,6 +3434,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         typed_keys_repeat_mask: 0u64,
         typed_slot_actions: Vec.with_capacity<RtSlotActionInput>(ui.MAX_SLOT_ACTION_QUEUE),
         pending_raw_events: Vec.new<marrow.RawInputEvent>(),
+        scroll_x: 0.0f32,
         scroll_y: 0.0f32,
         init_pack: -1i32,
         init_knobs: Vec.new<(str, f32)>(),
@@ -4742,6 +4745,16 @@ priv fn apply_client_event_ex(
             }
         }
     } else if ev.kind == wire.EV_SCROLL {
+        let dx: f32 = if scroll_is_f32_bits {
+            let tmp_x: [u8; 4] = [0u8; 4]
+            wire.put_i32_le(mut tmp_x, 0u64, ev.a)
+            wire.get_f32_le(tmp_x, 0u64)
+        } else {
+            ev.a.to_f32()
+        }
+        if std.f32.is_finite(dx) && dx != 0.0f32 {
+            core.scroll_x = add_scroll_f32_clamped(core.scroll_x, dx)
+        }
         let dy: f32 = if scroll_is_f32_bits {
             let tmp: [u8; 4] = [0u8; 4]
             wire.put_i32_le(mut tmp, 0u64, ev.b)
