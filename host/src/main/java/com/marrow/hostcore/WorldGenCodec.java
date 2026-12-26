@@ -32,6 +32,8 @@ public final class WorldGenCodec {
     public static final int SYNC_OP_SET_BIOME = 707;
     /** Set one plain-text line on a placed {@code SignBlockEntity} (mutating, server-only). */
     public static final int SYNC_OP_SET_SIGN_TEXT = 708;
+    /** Non-blocking query for loaded structure starts whose box (or piece) contains {@code (dim, x, y, z)} (read-only, server-only). */
+    public static final int SYNC_OP_STRUCTURES_AT = 709;
 
     /** Returns {@code true} when {@code op} belongs to {@link WorldGenCodec}. */
     public static boolean isWorldGenSyncOp(int op) {
@@ -74,6 +76,18 @@ public final class WorldGenCodec {
     // --- chunk_structure_refs ---
     public static final int CHUNK_STRUCTURE_REFS_MAX = 256;
     public static final int CHUNK_STRUCTURE_REFS_REQ_BYTES = 16;
+
+    // --- structures_at ---
+    /** Maximum {@code StructureAt} entries returned by one {@link #SYNC_OP_STRUCTURES_AT} call ({@code 4 + 64 * 32 = 2052 B <= 4096 B} scratch). */
+    public static final int STRUCTURES_AT_MAX = 64;
+    /** Fixed request length for {@link #SYNC_OP_STRUCTURES_AT} ({@code dim:i32, x:i32, y:i32, z:i32, flags:u32, max_out:u32}). */
+    public static final int STRUCTURES_AT_REQ_BYTES = 24;
+    /** Byte stride of one encoded {@code StructureAt} entry ({@code id_hash:u64, min_x..max_z:i32[6]}). */
+    public static final int STRUCTURE_AT_BYTES = 32;
+    /** {@link #SYNC_OP_STRUCTURES_AT} flag bit 0: require at least one {@code StructurePiece} box to contain {@code (x, y, z)}. */
+    public static final int STRUCTURES_AT_FLAG_PIECES = 1 << 0;
+    /** Bitmask of all valid {@link #SYNC_OP_STRUCTURES_AT} request flags. */
+    public static final int STRUCTURES_AT_FLAGS_MASK = STRUCTURES_AT_FLAG_PIECES;
 
     // --- set_spawner_entity (CMD_PLAYER_OP sub-op 31 and SYNC_OP_SET_SPAWNER_ENTITY) ---
     public static final int SPAWNER_ENTITY_ID_MAX_BYTES = 256;

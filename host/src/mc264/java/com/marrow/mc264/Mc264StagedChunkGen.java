@@ -8,6 +8,7 @@ import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.WorldGenCodec;
 import com.marrow.hostcore.Xxh64;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.lang.ref.WeakReference;
@@ -18,6 +19,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,6 +34,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.WorldGenRegion;
@@ -57,7 +60,10 @@ import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructurePiece;
+import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.storage.loot.LootTable;
 
 /**
@@ -237,6 +243,7 @@ public final class Mc264StagedChunkGen {
             case WorldGenCodec.SYNC_OP_SET_SPAWNER_ENTITY -> Mc264SpawnerOps.syncSetSpawnerEntity(ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_BIOME -> syncSetBiome(srv, ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_SIGN_TEXT -> Mc264SignOps.syncSetSignText(srv, ad, in, inLen, out, outCap);
+            case WorldGenCodec.SYNC_OP_STRUCTURES_AT -> syncStructuresAt(srv, ad, in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -567,6 +574,262 @@ public final class Mc264StagedChunkGen {
         }
         PlayerOpsCodec.putLe32(out, 0, written);
         return 4 + written * 8;
+    }
+
+    private record StructureHit(
+        long idHash,
+        int minX,
+        int minY,
+        int minZ,
+        int maxX,
+        int maxY,
+        int maxZ
+    ) {
+        int compareTo(long oHash, int oMinX, int oMinY, int oMinZ, int oMaxX, int oMaxY, int oMaxZ) {
+            int c = Long.compareUnsigned(idHash, oHash);
+            if (c != 0) return c;
+            c = Integer.compare(minX, oMinX);
+            if (c != 0) return c;
+            c = Integer.compare(minY, oMinY);
+            if (c != 0) return c;
+            c = Integer.compare(minZ, oMinZ);
+            if (c != 0) return c;
+            c = Integer.compare(maxX, oMaxX);
+            if (c != 0) return c;
+            c = Integer.compare(maxY, oMaxY);
+            if (c != 0) return c;
+            return Integer.compare(maxZ, oMaxZ);
+        }
+    }
+
+    /**
+     * Resolves a referenced {@link StructureStart} chunk without blocking, adding tickets, or
+     * scheduling chunk generation. Returns {@code null} when the chunk is not already present at
+     * {@link ChunkStatus#STRUCTURE_STARTS} or later.
+     */
+    static ChunkAccess resolveStructureStartChunk(Mc264Adapter ad, ServerLevel lvl, int cx, int cz) {
+        if (lvl == null || cx == Integer.MIN_VALUE || cz == Integer.MIN_VALUE || !ChunkPos.isValid(cx, cz)) {
+            return null;
+        }
+        ActiveStage st = ACTIVE_STAGE.get();
+        if (st != null) {
+            if (st.level != lvl) return null;
+            ChunkPos cp = st.center.getPos();
+            ChunkAccess ca = null;
+            if (cp.x() == cx && cp.z() == cz) {
+                ca = st.center;
+            } else if (st.region != null && st.region.hasChunk(cx, cz)) {
+                ca = st.region.getChunk(cx, cz);
+            }
+            if (ca == null) return null;
+            ChunkStatus status = ca.getPersistedStatus();
+            return (status != null && status.isOrAfter(ChunkStatus.STRUCTURE_STARTS)) ? ca : null;
+        }
+        MinecraftServer srv = lvl.getServer();
+        if (srv == null || !srv.isSameThread()) return null;
+        if (ad != null) {
+            LevelChunk target = ad.activeChunkGenTarget();
+            if (target != null && !target.isEmpty() && target.getLevel() == lvl) {
+                ChunkPos tp = target.getPos();
+                if (tp.x() == cx && tp.z() == cz) return target;
+            }
+        }
+        ServerChunkCache cs = lvl.getChunkSource();
+        if (cs == null) return null;
+        LevelChunk loaded = cs.getChunkNow(cx, cz);
+        if (loaded != null && !loaded.isEmpty()) return loaded;
+        if (cs.chunkMap != null) {
+            ChunkHolder holder = cs.chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(cx, cz));
+            if (holder != null) {
+                ChunkAccess partial = holder.getChunkIfPresent(ChunkStatus.STRUCTURE_STARTS);
+                if (partial instanceof LevelChunk lc && lc.isEmpty()) return null;
+                return partial;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Mirrors {@link StructureManager#structureHasPieceAt(int, int, int, StructureStart)} without
+     * requiring a {@link StructureManager} instance or allocating a {@link BlockPos}.
+     */
+    static boolean structureHasPieceAt(List<StructurePiece> pieces, int x, int y, int z) {
+        if (pieces == null || pieces.isEmpty()) return false;
+        for (int i = 0, n = pieces.size(); i < n; i++) {
+            StructurePiece piece = pieces.get(i);
+            if (piece == null) continue;
+            BoundingBox pbb = piece.getBoundingBox();
+            if (pbb != null && pbb.isInside(x, y, z)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Inserts a candidate hit into the sorted, deduplicated top-{@code maxOut} slice {@code hits[0..len)}.
+     * Returns the updated length.
+     */
+    private static int insertSortedStructureHit(
+        StructureHit[] hits,
+        int len,
+        int maxOut,
+        long idHash,
+        BoundingBox bb
+    ) {
+        int minX = bb.minX();
+        int minY = bb.minY();
+        int minZ = bb.minZ();
+        int maxX = bb.maxX();
+        int maxY = bb.maxY();
+        int maxZ = bb.maxZ();
+        int lo = 0;
+        int hi = len;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            int cmp = hits[mid].compareTo(idHash, minX, minY, minZ, maxX, maxY, maxZ);
+            if (cmp == 0) return len;
+            if (cmp < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo >= maxOut) return len;
+        int newLen = Math.min(len + 1, maxOut);
+        if (newLen - 1 > lo) {
+            System.arraycopy(hits, lo, hits, lo + 1, newLen - 1 - lo);
+        }
+        hits[lo] = new StructureHit(idHash, minX, minY, minZ, maxX, maxY, maxZ);
+        return newLen;
+    }
+
+    /**
+     * Handles {@link WorldGenCodec#SYNC_OP_STRUCTURES_AT} ({@code WorldRead.structures_at}).
+     * Server-only, read-only, and strictly non-blocking: never calls
+     * {@link StructureManager#fillStartsForStructure} or {@code getChunk(..., STRUCTURE_STARTS)}.
+     */
+    private static int syncStructuresAt(
+        MinecraftServer srv,
+        Mc264Adapter ad,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != WorldGenCodec.STRUCTURES_AT_REQ_BYTES || in.length < inLen
+            || out == null || outCap < 4 || out.length < 4) {
+            return -1;
+        }
+        int dim = PlayerOpsCodec.le32(in, 0);
+        int x = PlayerOpsCodec.le32(in, 4);
+        int y = PlayerOpsCodec.le32(in, 8);
+        int z = PlayerOpsCodec.le32(in, 12);
+        int flags = PlayerOpsCodec.le32(in, 16);
+        long reqMax = Integer.toUnsignedLong(PlayerOpsCodec.le32(in, 20));
+        if ((flags & ~WorldGenCodec.STRUCTURES_AT_FLAGS_MASK) != 0) {
+            return -1;
+        }
+        PlayerOpsCodec.putLe32(out, 0, 0);
+        if (ad == null || ad.isServerStoppingOrStopped()) {
+            return 4;
+        }
+        ActiveStage st = ACTIVE_STAGE.get();
+        if (st == null && (srv == null || !srv.isSameThread())) {
+            return 4;
+        }
+        int effOutCap = Math.min(outCap, out.length);
+        int fit = (effOutCap - 4) / WorldGenCodec.STRUCTURE_AT_BYTES;
+        int maxOut = (int) Math.min(Math.min(reqMax, WorldGenCodec.STRUCTURES_AT_MAX), fit);
+        if (maxOut == 0) {
+            return 4;
+        }
+        int cx = SectionPos.blockToSectionCoord(x);
+        int cz = SectionPos.blockToSectionCoord(z);
+        if (!ChunkPos.isValid(cx, cz)) {
+            return 4;
+        }
+        ServerLevel lvl = resolveLevel(ad, dim);
+        if (lvl == null) {
+            return 4;
+        }
+        if (st != null) {
+            if (st.level != lvl) return 4;
+        } else {
+            MinecraftServer lvlSrv = lvl.getServer();
+            if (lvlSrv == null || !lvlSrv.isSameThread() || lvl.getChunkSource() == null) {
+                return 4;
+            }
+        }
+        ChunkAccess chunk = resolveReadableChunk(ad, lvl, cx, cz);
+        if (chunk == null) {
+            return 4;
+        }
+        ChunkStatus qStatus = chunk.getPersistedStatus();
+        if (qStatus == null || !qStatus.isOrAfter(ChunkStatus.STRUCTURE_REFERENCES)) {
+            return 4;
+        }
+        Map<Structure, LongSet> refs = chunk.getAllReferences();
+        if (refs == null || refs.isEmpty()) {
+            return 4;
+        }
+        RegistryAccess ra = lvl.registryAccess();
+        Registry<Structure> reg = ra != null ? ra.lookup(Registries.STRUCTURE).orElse(null) : null;
+        if (reg == null) {
+            return 4;
+        }
+        boolean piecesOnly = (flags & WorldGenCodec.STRUCTURES_AT_FLAG_PIECES) != 0;
+        StructureHit[] hits = null;
+        int hitCount = 0;
+        for (Map.Entry<Structure, LongSet> e : refs.entrySet()) {
+            Structure structure = e.getKey();
+            LongSet set = e.getValue();
+            if (structure == null || set == null || set.isEmpty()) continue;
+            Identifier id = reg.getKey(structure);
+            if (id == null) continue;
+            boolean hashed = false;
+            long idHash = 0L;
+            LongIterator it = set.iterator();
+            while (it.hasNext()) {
+                long packed = it.nextLong();
+                int scx = ChunkPos.getX(packed);
+                int scz = ChunkPos.getZ(packed);
+                ChunkAccess startChunk = (scx == cx && scz == cz)
+                    ? chunk
+                    : resolveStructureStartChunk(ad, lvl, scx, scz);
+                if (startChunk == null) continue;
+                StructureStart start = startChunk.getStartForStructure(structure);
+                if (start == null) continue;
+                List<StructurePiece> startPieces = start.getPieces();
+                if (startPieces == null || startPieces.isEmpty()) continue;
+                if (piecesOnly && !structureHasPieceAt(startPieces, x, y, z)) continue;
+                BoundingBox bb = start.getBoundingBox();
+                if (bb == null) continue;
+                if (!piecesOnly && !bb.isInside(x, y, z)) continue;
+                if (!hashed) {
+                    idHash = Xxh64.hash(id.toString());
+                    hashed = true;
+                }
+                if (hits == null) {
+                    hits = new StructureHit[maxOut];
+                }
+                hitCount = insertSortedStructureHit(hits, hitCount, maxOut, idHash, bb);
+            }
+        }
+        if (hitCount == 0) {
+            return 4;
+        }
+        for (int i = 0; i < hitCount; i++) {
+            StructureHit h = hits[i];
+            int at = 4 + i * WorldGenCodec.STRUCTURE_AT_BYTES;
+            PlayerOpsCodec.putLe64(out, at, h.idHash());
+            PlayerOpsCodec.putLe32(out, at + 8, h.minX());
+            PlayerOpsCodec.putLe32(out, at + 12, h.minY());
+            PlayerOpsCodec.putLe32(out, at + 16, h.minZ());
+            PlayerOpsCodec.putLe32(out, at + 20, h.maxX());
+            PlayerOpsCodec.putLe32(out, at + 24, h.maxY());
+            PlayerOpsCodec.putLe32(out, at + 28, h.maxZ());
+        }
+        PlayerOpsCodec.putLe32(out, 0, hitCount);
+        return 4 + hitCount * WorldGenCodec.STRUCTURE_AT_BYTES;
     }
 
     private static int syncReadStagedBlocks(byte[] in, int inLen, byte[] out, int outCap) {

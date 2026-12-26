@@ -628,6 +628,42 @@ priv fn mock_dispatch(
                 mock_finish(lm, n)
             }
         },
+        0x07B1u32 => {
+            if in_bytes.len() != STRUCTURES_AT_REQ_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+            let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+            let flags: u32 = wire.get_u32_le(in_bytes, 16u64)
+            let max_out: u32 = wire.get_u32_le(in_bytes, 20u64)
+            if (flags & (~STRUCTURES_AT_FLAGS_MASK)) != 0u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+            if dim == 1i32 {
+                wire.put_u32_le(mut out, 0u64, 2u32)
+                return mock_finish(lm, 36u64)
+            }
+            if dim == 2i32 {
+                wire.put_u32_le(mut out, 0u64, 65u32)
+                return mock_finish(lm, 4u64)
+            }
+            if dim == 3i32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            if dim == 4i32 || max_out == 0u32 {
+                wire.put_u32_le(mut out, 0u64, 0u32)
+                return mock_finish(lm, 4u64)
+            }
+            if dim == 5i32 {
+                return mock_finish(lm, 2u64)
+            }
+            let n: u32 = if max_out >= 2u32 { 2u32 } else { 1u32 }
+            wire.put_u32_le(mut out, 0u64, n)
+            let _ = encode_structure_at(mut out, 4u64, StructureAt {
+                id_hash: 0x1111u64, min_x: -10i32, min_y: 60i32, min_z: -5i32, max_x: 10i32, max_y: 70i32, max_z: 5i32,
+            })
+            if n == 2u32 {
+                let _ = encode_structure_at(mut out, 36u64, StructureAt {
+                    id_hash: 0x9000_0000_0000_0002u64, min_x: 0i32, min_y: 40i32, min_z: 0i32, max_x: 32i32, max_y: 80i32, max_z: 32i32,
+                })
+            }
+            mock_finish(lm, 4u64 + n.to_u64() * STRUCTURE_AT_BYTES)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -6405,6 +6441,65 @@ test "issue_1062_bmod_entity_panic_wire_and_gates" {
         }
         provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
             assert !WorldWrite.entity_panic(cow, attacker, 100i32)
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1097_bmod_structures_at_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            let out: [StructureAt; 4] = [structure_at_empty(); 4]
+            assert WorldRead.structures_at(0i32, -3i32, 64i32, 2i32, true, mut out) == 2u32
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_STRUCTURES_AT)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == STRUCTURES_AT_REQ_BYTES
+            let rv: [u8] = req.view_of()
+            assert wire.get_i32_le(rv, 0u64) == 0i32
+            assert wire.get_i32_le(rv, 4u64) == -3i32
+            assert wire.get_i32_le(rv, 8u64) == 64i32
+            assert wire.get_i32_le(rv, 12u64) == 2i32
+            assert wire.get_u32_le(rv, 16u64) == STRUCTURES_AT_FLAG_PIECES
+            assert wire.get_u32_le(rv, 20u64) == 4u32
+            assert out[0u64].id_hash == 0x1111u64 && out[0u64].min_x == -10i32 && out[0u64].max_z == 5i32
+            assert out[1u64].id_hash == 0x9000_0000_0000_0002u64 && out[1u64].max_x == 32i32
+
+            // Slices larger than STRUCTURES_AT_MAX clamp max_out to 64; pieces=false clears flag.
+            let big: [StructureAt; 80] = [structure_at_empty(); 80]
+            assert WorldRead.structures_at(0i32, 1i32, 64i32, 1i32, false, mut big) == 2u32
+            let req2: Vec<u8> = mock_last_req(s)
+            assert wire.get_u32_le(req2.view_of(), 16u64) == 0u32
+            assert wire.get_u32_le(req2.view_of(), 20u64) == 64u32
+
+            // Truncated, oversized, denied, empty, and short responses all return 0.
+            assert WorldRead.structures_at(1i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+            assert WorldRead.structures_at(2i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+            assert WorldRead.structures_at(3i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+            assert WorldRead.structures_at(4i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+            assert WorldRead.structures_at(5i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+
+            // Empty output slice skips the vtable call.
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.structures_at(0i32, 0i32, 64i32, 0i32, false, mut out[0u64..0u64]) == 0u32
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        let out: [StructureAt; 2] = [structure_at_empty(); 2]
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.structures_at(0i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.structures_at(0i32, 0i32, 64i32, 0i32, false, mut out) == 0u32
         }
         assert mock_call_count(s) == before_no
     }

@@ -7703,6 +7703,18 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if rc < 4i32 { return 0u32 }
         decode_chunk_structure_refs_resp(resp[0u64..rc.to_u64()], mut out_hashes)
     }
+    fn structures_at(dim: i32, x: i32, y: i32, z: i32, pieces: bool, mut out: [StructureAt]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        let mo: u64 = if out.len() < STRUCTURES_AT_MAX { out.len() } else { STRUCTURES_AT_MAX }
+        if mo == 0u64 { return 0u32 }
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_structures_at_req(mut req, dim, x, y, z, pieces, mo.to_u32()) { return 0u32 }
+        let resp: [u8; 2052] = [0u8; 2052]
+        let cap: u64 = 4u64 + mo * STRUCTURE_AT_BYTES
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_STRUCTURES_AT, req, mut resp[0u64..cap])
+        if rc < 4i32 || rc.to_u64() > cap { return 0u32 }
+        decode_structures_at_resp(resp[0u64..rc.to_u64()], mut out)
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || potion_hash == 0u64 { return .None }
         let req: [u8; 8] = [0u8; 8]

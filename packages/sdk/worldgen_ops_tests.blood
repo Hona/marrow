@@ -50,6 +50,45 @@ priv fn wg_codecs_zero_alloc_check() -> bool {
     if decode_chunk_structure_refs_resp(rbuf, mut rout) != 2u32 { return false }
     if rout[0u64] != 0x11u64 || rout[1u64] != 0x22u64 { return false }
 
+    // structures_at req/resp (24 B req, 4 + count * 32 B resp).
+    let sareq: [u8; 24] = [0u8; 24]
+    if !encode_structures_at_req(mut sareq, -1i32, -12i32, 64i32, 305i32, true, 16u32) { return false }
+    if wire.get_i32_le(sareq, 0u64) != -1i32 || wire.get_i32_le(sareq, 4u64) != -12i32 { return false }
+    if wire.get_i32_le(sareq, 8u64) != 64i32 || wire.get_i32_le(sareq, 12u64) != 305i32 { return false }
+    if wire.get_u32_le(sareq, 16u64) != STRUCTURES_AT_FLAG_PIECES || wire.get_u32_le(sareq, 20u64) != 16u32 { return false }
+    if !encode_structures_at_req(mut sareq, 0i32, 1i32, 2i32, 3i32, false, 4u32) { return false }
+    if wire.get_u32_le(sareq, 16u64) != 0u32 { return false }
+    let short_sa: [u8; 23] = [0u8; 23]
+    if encode_structures_at_req(mut short_sa, 0i32, 0i32, 0i32, 0i32, false, 1u32) { return false }
+
+    let sa0: StructureAt = StructureAt {
+        id_hash: 0x0123_4567_89AB_CDEFu64,
+        min_x: -16i32, min_y: -64i32, min_z: 0i32,
+        max_x: 15i32, max_y: 319i32, max_z: 31i32,
+    }
+    let sa1: StructureAt = StructureAt {
+        id_hash: 0xFEDC_BA98_7654_3210u64,
+        min_x: 100i32, min_y: 50i32, min_z: -200i32,
+        max_x: 120i32, max_y: 80i32, max_z: -180i32,
+    }
+    let saresp: [u8; 68] = [0u8; 68]
+    wire.put_u32_le(mut saresp, 0u64, 2u32)
+    if !encode_structure_at(mut saresp, 4u64, sa0) { return false }
+    if !encode_structure_at(mut saresp, 36u64, sa1) { return false }
+    if encode_structure_at(mut saresp, 37u64, sa1) { return false }
+    if encode_structure_at(mut saresp, std.u64.MAX, sa1) { return false }
+    let saout: [StructureAt; 2] = [structure_at_empty(); 2]
+    if decode_structures_at_resp(saresp, mut saout) != 2u32 { return false }
+    if saout[0u64] != sa0 || saout[1u64] != sa1 { return false }
+    // Truncated output slice returns only out.len().
+    let saout1: [StructureAt; 1] = [structure_at_empty(); 1]
+    if decode_structures_at_resp(saresp, mut saout1) != 1u32 || saout1[0u64] != sa0 { return false }
+    // Truncated payload, short header, and count > STRUCTURES_AT_MAX fail closed.
+    if decode_structures_at_resp(saresp[0u64..67u64], mut saout) != 0u32 { return false }
+    if decode_structures_at_resp(saresp[0u64..3u64], mut saout) != 0u32 { return false }
+    wire.put_u32_le(mut saresp, 0u64, 65u32)
+    if decode_structures_at_resp(saresp, mut saout) != 0u32 { return false }
+
     // set_world_spawn req.
     let wbuf: [u8; 24] = [0u8; 24]
     if !encode_set_world_spawn_req(mut wbuf, 0i32, 8i32, 70i32, -8i32, 90.0f32, -10.0f32) { return false }
@@ -432,5 +471,101 @@ test "issue_1026_set_sign_text_codec_and_simhost_parity" {
     })
     provide { SimHost(s) } {
         assert !WorldWrite.set_sign_text(0i32, 2i32, 64i32, 3i32, true, 0u32, "Denied")
+    }
+}
+
+test "worldgen_ops_structures_at_simhost_parity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let hi_h: u64 = 0x8000_0000_0000_0001u64
+    let lo_h: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+    let village: StructureAt = StructureAt {
+        id_hash: hi_h,
+        min_x: 0i32, min_y: 60i32, min_z: 0i32,
+        max_x: 10i32, max_y: 65i32, max_z: 3i32,
+    }
+    let v_pieces: [SimStructureBox; 2] = [
+        SimStructureBox { min_x: 0i32, min_y: 60i32, min_z: 0i32, max_x: 3i32, max_y: 65i32, max_z: 3i32 },
+        SimStructureBox { min_x: 8i32, min_y: 60i32, min_z: 0i32, max_x: 10i32, max_y: 65i32, max_z: 3i32 },
+    ]
+    let lo_b: StructureAt = StructureAt {
+        id_hash: lo_h,
+        min_x: 2i32, min_y: 50i32, min_z: 0i32,
+        max_x: 20i32, max_y: 70i32, max_z: 10i32,
+    }
+    let lo_a: StructureAt = StructureAt {
+        id_hash: lo_h,
+        min_x: -2i32, min_y: 50i32, min_z: 0i32,
+        max_x: 20i32, max_y: 70i32, max_z: 10i32,
+    }
+    let lo_a_max: StructureAt = StructureAt {
+        id_hash: lo_h,
+        min_x: -2i32, min_y: 50i32, min_z: 0i32,
+        max_x: 21i32, max_y: 70i32, max_z: 10i32,
+    }
+    let lo_piece: [SimStructureBox; 1] = [
+        SimStructureBox { min_x: 2i32, min_y: 50i32, min_z: 0i32, max_x: 20i32, max_y: 70i32, max_z: 10i32 },
+    ]
+
+    // Insert out of order plus an exact duplicate.
+    sim_add_structure_start(s, 0i32, village, v_pieces)
+    sim_add_structure_start(s, 0i32, lo_b, lo_piece)
+    sim_add_structure_start(s, 0i32, lo_a_max, [])
+    sim_add_structure_start(s, 0i32, lo_a, [])
+    sim_add_structure_start(s, 0i32, lo_a, [])
+
+    provide { SimHost(s) } {
+        let out: [StructureAt; 8] = [structure_at_empty(); 8]
+        // Gap (5, 62, 1): pieces=false returns all 4 unique entries sorted by unsigned id_hash, then min/max coords.
+        assert WorldRead.structures_at(0i32, 5i32, 62i32, 1i32, false, mut out) == 4u32
+        assert out[0u64] == lo_a
+        assert out[1u64] == lo_a_max
+        assert out[2u64] == lo_b
+        assert out[3u64] == village
+
+        // Gap (5, 62, 1): pieces=true excludes village (in gap) and empty-piece starts, keeping lo_b.
+        assert WorldRead.structures_at(0i32, 5i32, 62i32, 1i32, true, mut out) == 1u32
+        assert out[0u64] == lo_b
+
+        // Inclusive corner (0, 60, 0) with pieces=true hits village piece 0.
+        assert WorldRead.structures_at(0i32, 0i32, 60i32, 0i32, true, mut out) == 1u32
+        assert out[0u64] == village
+
+        // Truncated output keeps lexicographically smallest prefix; empty slice returns 0.
+        let small: [StructureAt; 2] = [structure_at_empty(); 2]
+        assert WorldRead.structures_at(0i32, 5i32, 62i32, 1i32, false, mut small) == 2u32
+        assert small[0u64] == lo_a && small[1u64] == lo_a_max
+        assert WorldRead.structures_at(0i32, 5i32, 62i32, 1i32, false, mut out[0u64..0u64]) == 0u32
+
+        // Outside all boxes and wrong dimension return 0.
+        assert WorldRead.structures_at(0i32, 22i32, 62i32, 1i32, false, mut out) == 0u32
+        assert WorldRead.structures_at(-1i32, 5i32, 62i32, 1i32, false, mut out) == 0u32
+    }
+
+    // Cap at STRUCTURES_AT_MAX (64) returning the smallest 64 of 70 inserted in reverse order.
+    sim_clear_structure_starts(s)
+    let k: u64 = 0u64
+    while k < 70u64 {
+        let h: u64 = 70u64 - k
+        sim_add_structure_start(s, 0i32, StructureAt {
+            id_hash: h, min_x: -5i32, min_y: 0i32, min_z: -5i32, max_x: 5i32, max_y: 10i32, max_z: 5i32,
+        }, [])
+        k += 1u64
+    }
+    provide { SimHost(s) } {
+        let big: [StructureAt; 80] = [structure_at_empty(); 80]
+        assert WorldRead.structures_at(0i32, -1i32, 5i32, -1i32, false, mut big) == 64u32
+        assert big[0u64].id_hash == 1u64
+        assert big[63u64].id_hash == 64u64
+    }
+
+    // Missing SVC_BIT_WORLD_READ fails closed.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_READ)
+    })
+    provide { SimHost(s) } {
+        let out: [StructureAt; 4] = [structure_at_empty(); 4]
+        assert WorldRead.structures_at(0i32, 0i32, 5i32, 0i32, false, mut out) == 0u32
     }
 }
