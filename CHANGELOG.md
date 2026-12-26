@@ -2,6 +2,71 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-26 v0.3.12
+
+### Highlights
+
+- **Upgraded to Blood `0.0.23`**: Marrow now builds, checks, and ships releases with Blood `0.0.23` (`"blood": "0.0.23"` in `release.json`), bringing Blood `0.0.23`'s codegen and hardening fixes with zero changes to `.bmod` ABI v4. Mod authors building from source should upgrade to Blood `>= 0.0.23` (players running prebuilt releases do not need Blood). ([#1002](https://github.com/MarrowMC/marrow/pull/1002))
+- **SDK v3 Grows from 725 to 730 Opcodes (Zero Breaking `.bmod` ABI Changes)**: `ABI_SCHEMA_HASH` stays `0x85489C13272F9C82` (`EXT_HOOK_COUNT = 18`), and `SDK_SCHEMA_HASH = 0x4318E46E5D79D369` keeps all `117` prior additive ABI v4 hashes compatible (`118` total, including `v0.3.11`). You can now preload chunks in the background with `WorldWrite.chunk_ticket`, change per-block biomes with `WorldWrite.set_biome`, set mob ages with `WorldWrite.entity_set_age`, and read server command results asynchronously with `Admin.exec_cmd_req` and `Admin.exec_cmd_take`. ([#1007](https://github.com/MarrowMC/marrow/pull/1007), [#1011](https://github.com/MarrowMC/marrow/pull/1011), [#1022](https://github.com/MarrowMC/marrow/pull/1022), [#1023](https://github.com/MarrowMC/marrow/pull/1023))
+- **9.0x Faster Chunk Section Mirroring**: You now get much lower server and client chunk-copy overhead when using `WorldRead` mods on Minecraft `26.4.1`, because Marrow reads and encodes `PalettedContainer` palettes and packed bit storage in bulk instead of querying 4,096 blocks one by one. In `#1008`'s benchmark on real `26.4.1` `LevelChunkSection`s, a 24-section overworld column dropped from `691.80 us` to `76.97 us` median (`9.0x`, and `353.1x` on solid single-block sections) with `0.00 B/op` allocation and byte-identical `ChunkIngestRing` records. ([#1008](https://github.com/MarrowMC/marrow/pull/1008))
+- **Declarative Keybinds Under `--no-export-content`**: You can now declare native Minecraft Controls keybinds statically under `keybinds: [...]` in `marrow.blood` and get real `MCNT` `TBL_KEYBIND` entries during `marrow fuse --compile --no-export-content`. Community registry builds keep their security boundary because no mod content exporter runs and no other `MCNT` tables are emitted from the manifest. ([#1010](https://github.com/MarrowMC/marrow/pull/1010))
+- **World Items Behind Water and Glass, Plus View Bobbing Alignment**: You can now set `WORLD_ITEM_FLAG_ENTITY_PHASE` on `Gpu.world_item_draw` instances queued from `on_frame_begin` so in-world items stay visible under water and behind stained glass. Mod meshes, lines, beams, particles, decals, and world post passes also now stay locked to their blocks during View Bobbing and hurt tilt. ([#1018](https://github.com/MarrowMC/marrow/pull/1018), [#1019](https://github.com/MarrowMC/marrow/pull/1019))
+
+### Breaking changes
+
+- **Blood `0.0.23` required for source builds**: `marrow doctor` now requires Blood `>= 0.0.23` (rejecting `0.0.22`), and `release.json` pins `"blood": "0.0.23"`. Blood `0.0.23` moves default workspace stores to `<cache>/v1/ws/<key>/f36/` (set `BLOOD_CACHE_DIR` outside the checkout, `chmod 700` on POSIX, and clean up temporary caches when removing worktrees), raises `OLDEST_CHECKOUT_PIN` to `0.0.23` (raise older manifest pins or set `BLOOD_TOOLCHAIN=local` for trusted checkouts), and enforces scoped dot-calls (list sibling packages in `deps`, since `test_deps` remains rejected by Marrow's sandbox and registry checks). Existing compiled ABI v4 `.bmod`/`.clot` binaries keep loading unchanged, and players running prebuilt releases do not need Blood. ([#1002](https://github.com/MarrowMC/marrow/pull/1002))
+- **`WorldWrite.place_block_as` now enforces Adventure and Spectator mode**: Spectators can no longer place blocks through `WorldWrite.place_block_as`, and Adventure players now get `false` unless they hold a stack of `item_hash` (in either hand) whose `can_place_on` matches at least one of the six adjacent blocks. `SimHost` refuses both Adventure and Spectator players without modeling `can_place_on`; mods that intentionally place blocks without player permission checks can still pass `player_id = 0`. ([#1000](https://github.com/MarrowMC/marrow/pull/1000))
+
+### SDK
+
+#### Improvements
+
+- Add server-only `Admin.exec_cmd_req(text) -> u64` (`OP_ADMIN_EXEC_CMD_REQ = 0x0405`) and `Admin.exec_cmd_take(id) -> CmdResult` (`OP_ADMIN_EXEC_CMD_TAKE = 0x0406`, `.Host`) returning `CmdResult { status, value, successes }` with `CMD_RESULT_*` (`0..=6`) in FIFO order alongside `Admin.exec_cmd` without blocking the server thread. Thanks [@Jirhonet](https://github.com/Jirhonet) for [#1020](https://github.com/MarrowMC/marrow/issues/1020) and the API design in [#1021](https://github.com/MarrowMC/marrow/pull/1021). ([#1023](https://github.com/MarrowMC/marrow/pull/1023))
+- Add server-only `WorldWrite.chunk_ticket(dim, cx, cz, radius, ticks) -> bool` (`OP_WW_CHUNK_TICKET = 0x08A8`, `.WorldWrite`) to preload `FULL` chunks in the background for a bounded duration (`radius` `0..=4`, `ticks` `1..=1200` to acquire or extend, `0` to release early, capped at `64` per slot and `256` global) without altering `chunk_force` or saved worlds. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#1006](https://github.com/MarrowMC/marrow/issues/1006). ([#1022](https://github.com/MarrowMC/marrow/pull/1022))
+- Add server-only `WorldWrite.set_biome(dim, x, y, z, biome_hash) -> bool` (`OP_WW_SET_BIOME = 0x08A7`, `.WorldWrite`) with `SimHost` parity to update a single block's biome on Minecraft `26.4.1` (matching `/fillbiome`), failing closed on unknown biomes or unloaded chunks and coalescing dirty chunk resends to the end of the server tick. Thanks [@dab-ac](https://github.com/dab-ac) for [#997](https://github.com/MarrowMC/marrow/issues/997). ([#1011](https://github.com/MarrowMC/marrow/pull/1011))
+- Add server-only `WorldWrite.entity_set_age(entity, age) -> bool` (`OP_WW_ENTITY_SET_AGE = 0x08A6`, `.WorldWrite`) with `SimHost` parity to set an `AgeableMob`'s growing or breeding age on the same signed tick scale as `EntityDetails.age`. Thanks [@dab-ac](https://github.com/dab-ac) for [#996](https://github.com/MarrowMC/marrow/issues/996). ([#1007](https://github.com/MarrowMC/marrow/pull/1007))
+- Add `CLIENT_BLK_EV_PLACE_LOCAL` (`4`) to `WorldRead.client_block_events` (same 32-byte record layout) so client mods receive one event per locally placed item in the same frame as client prediction, reading back the placed state (including merged slabs and waterlogging). Thanks [@Jirhonet](https://github.com/Jirhonet) for [#1014](https://github.com/MarrowMC/marrow/issues/1014) and the PR. ([#1016](https://github.com/MarrowMC/marrow/pull/1016))
+- Add `content.BLK_AXIS_FROM_LOOK` (`1 << 23` on `BlockDef.flags`) so `STATE_AXIS` blocks can orient along the player's nearest looking direction instead of the clicked face on both client prediction and server. Thanks [@Jirhonet](https://github.com/Jirhonet) for [#1015](https://github.com/MarrowMC/marrow/issues/1015) and the PR. ([#1017](https://github.com/MarrowMC/marrow/pull/1017))
+- Report vanilla crafting outputs (and mod-registered vanilla-class items such as boats and signs) via `EV_FLAG_ITEM_CRAFTED` on `HOOK_ITEM_ACTION`, and decode the crafted output count into `EventContext.block_state_id` with the new `marrow.event_crafted_count(ev)` helper (`WorldWrite.item_crafted_set_meta` remains limited to Marrow item subclasses and returns `false` for vanilla items). Thanks [@dab-ac](https://github.com/dab-ac) for [#999](https://github.com/MarrowMC/marrow/issues/999). ([#1009](https://github.com/MarrowMC/marrow/pull/1009))
+- Add `MBLB` `BLOCK_BASE_FALLING` (`19`), `BlockBase.falling()`, and `BlockBase.falling_colored(dust_color_rgb)` backed by vanilla `26.4.1` `ColoredFallingBlock` (encoding the optional 24-bit RGB dust color inline in the existing 16-byte `MBLB` v1 record). Thanks [@dab-ac](https://github.com/dab-ac) for [#994](https://github.com/MarrowMC/marrow/issues/994). ([#1004](https://github.com/MarrowMC/marrow/pull/1004))
+- Add opt-in `content.MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS` (`1 << 21`) so reusable crafting items return `copyWithCount(1)` with their data components preserved across vanilla shaped, shapeless, and transmute recipes, the Crafter, client `ResultSlot` prediction, `WorldRead.match_crafting`, and `marrow:custom_crafting` recipes without explicit per-slot remainders. Thanks [@dab-ac](https://github.com/dab-ac) for [#995](https://github.com/MarrowMC/marrow/issues/995). ([#1003](https://github.com/MarrowMC/marrow/pull/1003))
+
+### Host
+
+#### Improvements
+
+- Copy and encode Minecraft `26.4.1` chunk sections in bulk via a zero-reflection `PalettedContainer` snapshot accessor, direct `SimpleBitStorage` `long[]` remapping, an `O(1)` `SingleValuePalette` fast path, `GlobalPalette` bulk unpacking, and fast-path biome copies. In `#1008`'s 7-round benchmark on real `26.4.1` `LevelChunkSection`s, `overworld_column_24` dropped from `691.80 us` to `76.97 us` median (`9.0x`) and `single_stone` dropped from `31.49 us` to `0.09 us` (`353.1x`), with `0.00 B/op` allocation and byte-identical `ChunkIngestRing` records. Thanks [@G9Pedro](https://github.com/G9Pedro) for [#992](https://github.com/MarrowMC/marrow/issues/992). ([#1008](https://github.com/MarrowMC/marrow/pull/1008))
+
+#### Bug fixes
+
+- Check `Abilities.mayBuild` in `WorldWrite.place_block_as` (and `SimHost`), blocking Spectators and requiring a held `item_hash` stack with `can_place_on` matching an adjacent block for Adventure players (`player_id = 0` still skips player permission checks). Thanks [@GeneraalMartin](https://github.com/GeneraalMartin). ([#1000](https://github.com/MarrowMC/marrow/pull/1000))
+- Raise the live `MRC2` recipe graph cap from `2.5 MiB` to `16 MiB` (`32 MiB` hex, readable in full through `Core.cfg_get_str`, while keeping `MTAG`, `VCAT`, and font caps at `2.5 MiB`), and latch permanent refusals so the host warns once instead of rebuilding `VCAT` and `MRC2` on every server tick until `/reload` or restart (transient re-entrant, unbound-backend, and mid-dispatch calls still retry). Thanks [@dab-ac](https://github.com/dab-ac) for [#998](https://github.com/MarrowMC/marrow/issues/998). ([#1005](https://github.com/MarrowMC/marrow/pull/1005))
+
+### Renderer
+
+#### Improvements
+
+- Add opt-in `WORLD_ITEM_FLAG_ENTITY_PHASE` (`1 << 7`) on `WorldItemInstance.flags` for `Gpu.world_item_draw` so items queued from `on_frame_begin` submit right after vanilla entities and remain visible under water and behind stained glass (cannot combine with `WORLD_ITEM_FLAG_FLAT_LIGHT`; items queued late from `on_world_render_instanced` draw as before and log `WORLD_ITEM_ENTITY_PHASE_LATE` once). Thanks [@Jirhonet](https://github.com/Jirhonet) for [#1013](https://github.com/MarrowMC/marrow/issues/1013) and the PR. ([#1019](https://github.com/MarrowMC/marrow/pull/1019))
+
+#### Bug fixes
+
+- Feed vanilla's world-frame projection and view rotation matrices into `beginWorldPostFrame` and `writeFrameUbo` so mod meshes, lines, beams, particles, decals, and world post passes stay anchored to blocks during View Bobbing, hurt tilt, portal and nausea warp, `Gpu.set_fov` zoom, and `CameraOffset` rotation. Thanks [@Jirhonet](https://github.com/Jirhonet) for [#1012](https://github.com/MarrowMC/marrow/issues/1012) and the PR. ([#1018](https://github.com/MarrowMC/marrow/pull/1018))
+
+### CLI & Installers
+
+#### Improvements
+
+- Upgrade the pinned Blood toolchain from `0.0.22` to `0.0.23` across CI, release workflows, `release.json`, `install.ps1`, and `marrow doctor` (now requiring `>= 0.0.23`), pass `--no-color` on remaining `blood` subprocess calls, check `.toolchain/blood/bin/blood` before `.toolchain/blood/blood` on Unix, and configure `BLOOD_CACHE_DIR` outside the checkout (`chmod 700` on POSIX) with `BLOOD_TOOLCHAIN=local` and `BLOOD_TOOLCHAIN_AUTO=0` in workflows. ([#1002](https://github.com/MarrowMC/marrow/pull/1002))
+- Add optional declarative `keybinds: [Keybind { id, category, default_key, key_type, mods, context }]` in `marrow.blood` (validated fail-closed with zero heap allocations, up to `256` per mod and `4,096` per fused pack, rejecting reserved `minecraft`/`marrow` namespaces and `key.<ns>.<path>` collisions) so `marrow fuse --compile --no-export-content` emits `MCNT` `TBL_KEYBIND` entries without executing mod content exporters. Thanks [@dillyyss](https://github.com/dillyyss) for [#1001](https://github.com/MarrowMC/marrow/issues/1001). ([#1010](https://github.com/MarrowMC/marrow/pull/1010))
+
+### Site & Docs
+
+#### Improvements
+
+- Update `marrowmc.com` docs, `marrowArchive.ts`, and specs for Blood `0.0.23` (including `BLOOD_CACHE_DIR` and `<cache>/v1/ws/<key>/f36/`), declarative `keybinds` in `marrow.blood`, and the new `v0.3.12` SDK v3 opcodes, while keeping historical `releases[]` entries pinned to their original Blood versions. ([#1002](https://github.com/MarrowMC/marrow/pull/1002), [#1010](https://github.com/MarrowMC/marrow/pull/1010), [#1023](https://github.com/MarrowMC/marrow/pull/1023))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.11...v0.3.12
+
 ## 2026-12-26 v0.3.11
 
 ### Highlights
