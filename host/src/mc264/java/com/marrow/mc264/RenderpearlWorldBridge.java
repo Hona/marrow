@@ -286,6 +286,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_WORLD_TEXT = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_WORLD_TEXT;
     /** {@code CMD_MRHI_RESOURCE} sub-op: {@code Ui.entity} 3D entity preview ({@code 72} B). */
     public static final int RES_UI_ENTITY = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_UI_ENTITY;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: {@code Gpu.player_arm_draw} first-person arm ({@code 48} B). */
+    public static final int RES_PLAYER_ARM = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_PLAYER_ARM;
     /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame additive entity pose offsets. */
     public static final int RES_ENTITY_POSE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_ENTITY_POSE;
     /** {@code CMD_MRHI_RESOURCE} sub-op: set or clear full {@code BlockState} mimic ({@code 32} B). */
@@ -502,7 +504,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         this.cameraSink = sink;
     }
 
-    /** Installs the immediate sink for {@link #RES_WORLD_ITEMS}, {@link #RES_WORLD_TEXT}, and {@link #RES_UI_ENTITY}. */
+    /** Installs the immediate sink for {@link #RES_WORLD_ITEMS}, {@link #RES_WORLD_TEXT}, {@link #RES_UI_ENTITY}, and {@link #RES_PLAYER_ARM}. */
     public void setWorldRenderSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.worldRenderSink = sink;
     }
@@ -1228,7 +1230,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 markArenaConsumed(record);
                 return;
             }
-            if (subAtmo == RES_WORLD_ITEMS || subAtmo == RES_WORLD_TEXT || subAtmo == RES_UI_ENTITY) {
+            if (subAtmo == RES_WORLD_ITEMS || subAtmo == RES_WORLD_TEXT
+                || subAtmo == RES_UI_ENTITY || subAtmo == RES_PLAYER_ARM) {
                 java.util.function.Consumer<ByteBuffer> sink = this.worldRenderSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);

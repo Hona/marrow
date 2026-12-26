@@ -1935,6 +1935,8 @@ pub struct SimState {
     pub world_text_draws: Vec<SimWorldTextDraw>
     /// Recorded `Ui.entity` 3D preview calls (cleared by `sim_advance_frame`).
     pub ui_entity_draws: Vec<SimUiEntityDraw>
+    /// Recorded `Gpu.player_arm_draw` calls (cleared by `sim_advance_frame`).
+    pub player_arm_draws: Vec<SimPlayerArmDraw>
     /// Active `Gpu.set_block_mimic` overrides mapped from position to `(owner_slot, mimic_state_id)`.
     pub block_mimics: Map<BlockMimicKey, (u32, u32)>
     /// Active `Gpu.set_block_materials` overrides mapped from position to `SimBlockMaterials`.
@@ -2812,6 +2814,7 @@ pub fn SimState.new() -> SimState {
         world_item_draws: Vec.new<WorldItemInstance>()
         world_text_draws: Vec.new<SimWorldTextDraw>()
         ui_entity_draws: Vec.new<SimUiEntityDraw>()
+        player_arm_draws: Vec.new<SimPlayerArmDraw>()
         block_mimics: Map.new<BlockMimicKey, (u32, u32)>()
         block_materials: Map.new<BlockMimicKey, SimBlockMaterials>()
         terrain_subdiv: sim_terrain_subdiv_new()
@@ -5738,6 +5741,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.world_item_draws.clear()
         st.world_text_draws.clear()
         st.ui_entity_draws.clear()
+        st.player_arm_draws.clear()
         st.dirty_chunks.clear()
         st.sprite_draws.clear()
         st.hud_phase_draws.clear()

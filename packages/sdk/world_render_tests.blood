@@ -237,3 +237,127 @@ test "BmodGpuLayer.world_text_draw_outlined encodes trailing normalized outlines
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wr_t_arm_rt(main_hand: bool, pos: [f32; 3], quat: [f32; 4], scale: [f32; 3]) -> Option<SimPlayerArmDraw> {
+    let buf: [u8; 44] = [0u8; 44]
+    if !encode_player_arm_req(mut buf, main_hand, pos, quat, scale) { return .None }
+    decode_player_arm_req(buf)
+}
+
+priv layer WrArmMockInvoker(): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU || op != OP_GPU_PLAYER_ARM_DRAW {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some(cmd) = decode_player_arm_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if cmd.main_hand || cmd.pos[2u64] != -0.75f32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        out[0u64] = 1u8
+        1i32
+    }
+}
+
+test "player_arm_draw codec, validation, BmodGpuLayer, and SimHost parity" {
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let pos: [f32; 3] = [0.35f32, -0.45f32, -0.75f32]
+    let q: [f32; 4] = quat_from_euler_deg(20.0f32, -30.0f32, 10.0f32)
+    let sc: [f32; 3] = [1.0f32, 1.0f32, -1.0f32]
+
+    assert wr_t_arm_rt(true, pos, q, sc) == .Some(SimPlayerArmDraw { main_hand: true, pos: pos, quat: q, scale: sc })
+    assert wr_t_arm_rt(false, pos, q, [0.5f32, 2.0f32, 64.0f32]) == .Some(SimPlayerArmDraw { main_hand: false, pos: pos, quat: q, scale: [0.5f32, 2.0f32, 64.0f32] })
+
+    assert !player_arm_args_valid([nan, 0.0f32, 0.0f32], q, sc)
+    assert !player_arm_args_valid([0.0f32, inf, 0.0f32], q, sc)
+    assert !player_arm_args_valid(pos, [0.0f32, 0.0f32, 0.0f32, 0.0f32], sc)
+    assert !player_arm_args_valid(pos, [1.0e-6f32, 0.0f32, 0.0f32, 0.0f32], sc)
+    assert !player_arm_args_valid(pos, [0.0f32, nan, 0.0f32, 1.0f32], sc)
+    assert !player_arm_args_valid(pos, q, [1.0f32, 0.0f32, 1.0f32])
+    assert !player_arm_args_valid(pos, q, [64.5f32, 1.0f32, 1.0f32])
+    assert !player_arm_args_valid(pos, q, [1.0f32, 1.0f32, -inf])
+
+    let raw: [u8; 44] = [0u8; 44]
+    assert encode_player_arm_req(mut raw, true, pos, q, sc)
+    wire.put_u32_le(mut raw, 0u64, 2u32)
+    assert decode_player_arm_req(raw).is_none()
+    assert decode_player_arm_req(raw[0u64..43u64]).is_none()
+
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    provide { marrow.VtableInvoker = WrArmMockInvoker() } {
+        provide { marrow.Gpu = BmodGpuLayer(granted) } {
+            assert Gpu.player_arm_draw(false, pos, q, [1.0f32, 1.0f32, 1.0f32])
+            assert !Gpu.player_arm_draw(false, [nan, 0.0f32, -0.75f32], q, [1.0f32, 1.0f32, 1.0f32])
+            assert !Gpu.player_arm_draw(false, pos, [0.0f32, 0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+        }
+        provide { marrow.Gpu = BmodGpuLayer(denied) } {
+            assert !Gpu.player_arm_draw(false, pos, q, [1.0f32, 1.0f32, 1.0f32])
+        }
+    }
+
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+    provide { SimHost(sh) } {
+        assert Gpu.set_hand_hidden(true)
+        assert Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+        assert Gpu.player_arm_draw(false, [-0.35f32, -0.45f32, -0.75f32], q, [1.0f32, 1.0f32, 1.0f32])
+        assert !Gpu.player_arm_draw(true, pos, q, [0.0f32, 1.0f32, 1.0f32])
+        let k: u32 = 2u32
+        while k < PLAYER_ARM_MAX_PER_FRAME {
+            assert Gpu.player_arm_draw((k & 1u32) == 0u32, pos, q, [1.0f32, 1.0f32, 1.0f32])
+            k += 1u32
+        }
+        assert !Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.player_arm_draws.len() == PLAYER_ARM_MAX_PER_FRAME.to_u64()
+        assert st.player_arm_draws[0u64].main_hand
+        assert !st.player_arm_draws[1u64].main_hand
+    })
+    sim_advance_frame(sh)
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.player_arm_draws.is_empty()
+        st.camera_state.camera_type = CAMERA_TYPE_THIRD_PERSON_BACK
+    })
+    provide { SimHost(sh) } {
+        assert !Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.camera_state.camera_type = CAMERA_TYPE_FIRST_PERSON
+        st.camera_state.flags = CAMERA_FLAG_INITIALIZED
+    })
+    provide { SimHost(sh) } {
+        assert !Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.camera_state.flags = CAMERA_FLAG_INITIALIZED | CAMERA_FLAG_IN_WORLD | CAMERA_FLAG_PANORAMIC
+    })
+    provide { SimHost(sh) } {
+        assert !Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.camera_state.flags = CAMERA_FLAG_INITIALIZED | CAMERA_FLAG_IN_WORLD
+        st.detached_camera.flags = CAM_DETACH_ACTIVE
+    })
+    provide { SimHost(sh) } {
+        assert !Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.detached_camera.flags = CAM_DETACH_ACTIVE | CAM_DETACH_HAND_FOLLOW_CAMERA
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.detached_camera.flags = 0u32
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+    })
+    provide { SimHost(sh) } {
+        assert !Gpu.player_arm_draw(true, pos, q, [1.0f32, 1.0f32, 1.0f32])
+    }
+}

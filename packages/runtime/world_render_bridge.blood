@@ -15,10 +15,14 @@ pub const MRHI_RES_WORLD_TEXT: u32 = 27u32
 pub const MRHI_WORLD_TEXT_HDR_FLAG_OUTLINES: u32 = 1u32
 /// `CMD_MRHI_RESOURCE` sub-op: single `Ui.entity` 3D preview record (`72 B`).
 pub const MRHI_RES_UI_ENTITY: u32 = 28u32
+/// `CMD_MRHI_RESOURCE` sub-op: single `Gpu.player_arm_draw` first-person arm record (`48 B`).
+pub const MRHI_RES_PLAYER_ARM: u32 = 38u32
 /// Exact header byte size of `MRHI_RES_WORLD_ITEMS` and `MRHI_RES_WORLD_TEXT`.
 pub const MRHI_RES_WORLD_HDR_BYTES: u64 = 16u64
 /// Exact byte size of one `MRHI_RES_UI_ENTITY` payload.
 pub const MRHI_RES_UI_ENTITY_BYTES: u64 = 72u64
+/// Exact byte size of one `MRHI_RES_PLAYER_ARM` payload (`4 B` subop + `44 B` request).
+pub const MRHI_RES_PLAYER_ARM_BYTES: u64 = 48u64
 
 priv const WR_INLINE_MAX_ITEMS: u64 = 512u64 // 16 + 512 * 72 = 36,880 B <= CMD_MAX_PAYLOAD_BYTES
 
@@ -35,19 +39,21 @@ pub struct WorldRenderBudget {
     pub texts: u32
     /// `Ui.entity` count emitted so far in `frame_idx`.
     pub ui_entities: u32
+    /// `Gpu.player_arm_draw` count emitted so far in `frame_idx`.
+    pub player_arms: u32
 }
 
 /// Creates a zeroed `WorldRenderBudget`.
 @budget(max_heap_allocs: 0)
 pub fn rt_world_render_budget_new() -> WorldRenderBudget {
-    WorldRenderBudget { frame_idx: 0u64, items: 0u32, hand_items: 0u32, texts: 0u32, ui_entities: 0u32 }
+    WorldRenderBudget { frame_idx: 0u64, items: 0u32, hand_items: 0u32, texts: 0u32, ui_entities: 0u32, player_arms: 0u32 }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn wr_sync_frame(mut b: HostBridge) {
     let fi: u64 = b.frame_index
     if b.lod.wr_budget.frame_idx != fi {
-        b.lod.wr_budget = WorldRenderBudget { frame_idx: fi, items: 0u32, hand_items: 0u32, texts: 0u32, ui_entities: 0u32 }
+        b.lod.wr_budget = WorldRenderBudget { frame_idx: fi, items: 0u32, hand_items: 0u32, texts: 0u32, ui_entities: 0u32, player_arms: 0u32 }
     }
 }
 
@@ -283,7 +289,50 @@ pub fn rt_mrhi_encode_ui_entity(
     true
 }
 
-/// Dispatches `OP_GPU_WORLD_ITEM_DRAW`, `OP_GPU_WORLD_TEXT_DRAW`, and `OP_GPU_WORLD_TEXT_DRAW_OUTLINED`.
+/// Encodes a 48-byte `MRHI_RES_PLAYER_ARM` (`38`) payload into `out[0..48]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_player_arm(mut out: [u8], cmd: marrow.SimPlayerArmDraw) -> bool {
+    if out.len() < MRHI_RES_PLAYER_ARM_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_PLAYER_ARM)
+    marrow.encode_player_arm_req(mut out[4u64..MRHI_RES_PLAYER_ARM_BYTES], cmd.main_hand, cmd.pos, cmd.quat, cmd.scale)
+}
+
+/// Emits one validated `Gpu.player_arm_draw` command onto `clientCmd` within `PLAYER_ARM_MAX_PER_FRAME`.
+pub fn rt_emit_player_arm(mut b: HostBridge, cmd: marrow.SimPlayerArmDraw) -> bool needs { sys.SysC } {
+    if !marrow.player_arm_args_valid(cmd.pos, cmd.quat, cmd.scale) {
+        return false
+    }
+    let det_flags: u32 = b.lod.cam.active_detached.flags
+    if b.lod.cam.has_snapshot {
+        if !marrow.player_arm_camera_allowed(b.lod.cam.snapshot, det_flags) {
+            return false
+        }
+    } else if (det_flags & marrow.CAM_DETACH_ACTIVE) != 0u32
+        && (det_flags & marrow.CAM_DETACH_HAND_FOLLOW_CAMERA) == 0u32
+    {
+        return false
+    }
+    wr_sync_frame(mut b)
+    if b.lod.wr_budget.player_arms >= marrow.PLAYER_ARM_MAX_PER_FRAME {
+        return false
+    }
+    let rec: [u8; 48] = [0u8; 48]
+    if !rt_mrhi_encode_player_arm(mut rec, cmd) {
+        return false
+    }
+    if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+        if mrhi_has_client_ring(b) {
+            mrhi_record_drop(mut b, "RES_PLAYER_ARM", MRHI_RES_PLAYER_ARM_BYTES)
+        }
+        return false
+    }
+    b.lod.wr_budget.player_arms += 1u32
+    true
+}
+
+/// Dispatches `OP_GPU_WORLD_ITEM_DRAW`, `OP_GPU_WORLD_TEXT_DRAW`, `OP_GPU_WORLD_TEXT_DRAW_OUTLINED`, and `OP_GPU_PLAYER_ARM_DRAW`.
 pub fn rt_svc_dispatch_gpu_world_render(
     bh: u64,
     op: u32,
@@ -335,6 +384,13 @@ pub fn rt_svc_dispatch_gpu_world_render(
             in_bytes[pool_end..in_bytes.len()],
         )
         svc_reply_u32(out_ptr, out_cap, n)
+    } else if op == marrow.OP_GPU_PLAYER_ARM_DRAW {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some(cmd) = marrow.decode_player_arm_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = rt_emit_player_arm(mut b_sl[0u64], cmd)
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

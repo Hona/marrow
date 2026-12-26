@@ -31,6 +31,8 @@ test "world_render_bridge validates, bounds, clips, and enforces caps and client
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_TEXT_DRAW_OUTLINED, p_in, 8u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
 
@@ -227,5 +229,117 @@ test "world_render_bridge validates, bounds, clips, and enforces caps and client
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 76u32, p_out, 4u32, uh, bh) == 4i32
         sys.SysC.msys_mem_copy(p_out, mut r4)
         assert wire.get_u32_le(r4, 0u64) == 1u32
+        let _ = dual_ring_cmd_pop(cc, mut out)
+
+        // OP_GPU_PLAYER_ARM_DRAW: validates framing/args, enforces camera/detached/ring/server gates
+        // and 16/frame cap, and emits 48 B MRHI_RES_PLAYER_ARM (38).
+        let areq: [u8; 44] = [0u8; 44]
+        assert marrow.encode_player_arm_req(
+            mut areq, true,
+            [0.3f32, -0.4f32, -0.6f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [1.0f32, 1.25f32, 0.75f32],
+        )
+        sys.SysC.msys_mem_write(p_in, areq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 0u32, uh, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 40u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_areq: [u8; 44] = areq
+        wire.put_u32_le(mut bad_areq, 0u64, 3u32)
+        sys.SysC.msys_mem_write(p_in, bad_areq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut bad_areq, 0u64, 1u32)
+        wire.put_f32_le(mut bad_areq, 28u64, 0.0f32) // zero quat
+        sys.SysC.msys_mem_write(p_in, bad_areq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        sys.SysC.msys_mem_write(p_in, areq)
+        {
+            let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_srv.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move b_srv)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Camera state & detached camera gates.
+        {
+            let b_cam: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_cam.host_flags = 0u32
+            b_cam.lod.cam.has_snapshot = true
+            b_cam.lod.cam.snapshot = marrow.camera_state_default_sim()
+            b_cam.lod.cam.snapshot.camera_type = marrow.CAMERA_TYPE_THIRD_PERSON_FRONT
+            rt_slot_put<HostBridge>(bh, move b_cam)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+
+        {
+            let b_cam2: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_cam2.lod.cam.snapshot.camera_type = marrow.CAMERA_TYPE_FIRST_PERSON
+            b_cam2.lod.cam.snapshot.flags = marrow.CAMERA_FLAG_INITIALIZED // not in-world
+            rt_slot_put<HostBridge>(bh, move b_cam2)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+
+        {
+            let b_cam3: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_cam3.lod.cam.snapshot.flags = marrow.CAMERA_FLAG_INITIALIZED | marrow.CAMERA_FLAG_IN_WORLD
+            b_cam3.lod.cam.active_detached.flags = marrow.CAM_DETACH_ACTIVE
+            rt_slot_put<HostBridge>(bh, move b_cam3)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+
+        {
+            let b_cam4: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_cam4.lod.cam.active_detached.flags = marrow.CAM_DETACH_ACTIVE | marrow.CAM_DETACH_HAND_FOLLOW_CAMERA
+            b_cam4.lod.cam.active_hand_hidden = true
+            rt_slot_put<HostBridge>(bh, move b_cam4)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 1u8
+        let .Some((op_a, _, len_a)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_a == wire.CMD_MRHI_RESOURCE && len_a == 48u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_PLAYER_ARM
+        assert wire.get_u32_le(out, 4u64) == marrow.PLAYER_ARM_FLAG_MAIN_HAND
+        assert wire.get_f32_le(out, 8u64) == 0.3f32 && wire.get_f32_le(out, 16u64) == -0.6f32
+        assert wire.get_f32_le(out, 32u64) == 1.0f32 && wire.get_f32_le(out, 40u64) == 1.25f32
+
+        // Fill remaining 15 slots, 17th returns false; advancing frame_index resets cap.
+        let ak: u32 = 1u32
+        while ak < marrow.PLAYER_ARM_MAX_PER_FRAME {
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+            sys.SysC.msys_mem_copy(p_out, mut r1)
+            assert r1[0u64] == 1u8
+            let _ = dual_ring_cmd_pop(cc, mut out)
+            ak += 1u32
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+
+        // Detached/unbound client ring returns false cleanly.
+        {
+            let b_nr: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_nr.frame_index = 4u64
+            b_nr.ring_routes.client_cmd = 0u64
+            rt_slot_put<HostBridge>(bh, move b_nr)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 0u8
+
+        {
+            let b_ok: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_ok.ring_routes.client_cmd = cc
+            rt_slot_put<HostBridge>(bh, move b_ok)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_PLAYER_ARM_DRAW, p_in, 44u32, p_out, 1u32, uh, bh) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut r1)
+        assert r1[0u64] == 1u8
     }
 }

@@ -150,6 +150,15 @@ pub const UI_ENTITY_MAX_ID_BYTES: u64 = 128u64
 /// Fixed little-endian header size of an `OP_UI_ENTITY` vtable request (before `id` bytes).
 pub const UI_ENTITY_REQ_FIXED_BYTES: u64 = 48u64
 
+/// Maximum `Gpu.player_arm_draw` calls accepted across all mods per frame.
+pub const PLAYER_ARM_MAX_PER_FRAME: u32 = 16u32
+/// Exact little-endian byte size of an `OP_GPU_PLAYER_ARM_DRAW` vtable request (`44` bytes).
+pub const PLAYER_ARM_REQ_BYTES: u64 = 44u64
+/// `OP_GPU_PLAYER_ARM_DRAW` / `MRHI_RES_PLAYER_ARM` flags bit 0: draw the main-hand arm (`0` = off-hand).
+pub const PLAYER_ARM_FLAG_MAIN_HAND: u32 = 1u32 << 0u32
+/// Bitmask of all recognized `OP_GPU_PLAYER_ARM_DRAW` flag bits.
+pub const PLAYER_ARM_FLAG_VALID_MASK: u32 = PLAYER_ARM_FLAG_MAIN_HAND
+
 priv const WR_DEG_TO_RAD_HALF: f64 = 0.008726646259971648f64
 priv const WR_MAX_SCALE: f32 = 64.0f32
 
@@ -245,6 +254,19 @@ pub struct SimUiEntityDraw {
     pub yaw_deg: f32
     /// Vertical tilt in degrees.
     pub pitch_deg: f32
+}
+
+/// Recorded `Gpu.player_arm_draw` call stored in `SimState.player_arm_draws`.
+@derive(Copy, Eq)
+pub struct SimPlayerArmDraw {
+    /// `true` for the local player's main-hand arm, `false` for the off-hand arm.
+    pub main_hand: bool
+    /// Camera-space position `[x, y, z]` (`+X` right, `+Y` up, `-Z` forward).
+    pub pos: [f32; 3]
+    /// Camera-space orientation quaternion `[x, y, z, w]` (normalized by the host).
+    pub quat: [f32; 4]
+    /// Per-axis scale `[sx, sy, sz]`.
+    pub scale: [f32; 3]
 }
 
 /// Builds a unit quaternion `[qx, qy, qz, qw]` from intrinsic `Y * X * Z` Euler angles in degrees.
@@ -654,4 +676,102 @@ pub fn decode_ui_entity_req(src: [u8]) -> Option<(ai.EntityId, u64, Rect, f32, f
         return .None
     }
     .Some((ent, th, r, sc, yaw, pitch))
+}
+
+/// Returns `true` when `Gpu.player_arm_draw` transform arguments are finite, `quat` is non-zero,
+/// and each `scale` component is non-zero with magnitude at most `64.0`.
+@budget(max_heap_allocs: 0)
+pub fn player_arm_args_valid(pos: [f32; 3], quat: [f32; 4], scale: [f32; 3]) -> bool {
+    if !std.f32.is_finite(pos[0u64]) || !std.f32.is_finite(pos[1u64]) || !std.f32.is_finite(pos[2u64]) {
+        return false
+    }
+    if !wr_quat_valid(quat) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let s: f32 = scale[i]
+        if !std.f32.is_finite(s) || s == 0.0f32 || std.f32.abs(s) > WR_MAX_SCALE {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `cam` and `detached_flags` allow queueing a first-person `Gpu.player_arm_draw`.
+@budget(max_heap_allocs: 0)
+pub fn player_arm_camera_allowed(cam: CameraState, detached_flags: u32) -> bool {
+    if (detached_flags & CAM_DETACH_ACTIVE) != 0u32
+        && (detached_flags & CAM_DETACH_HAND_FOLLOW_CAMERA) == 0u32
+    {
+        return false
+    }
+    if (cam.flags & CAMERA_FLAG_IN_WORLD) == 0u8 || (cam.flags & CAMERA_FLAG_PANORAMIC) != 0u8 {
+        return false
+    }
+    cam.camera_type == CAMERA_TYPE_FIRST_PERSON
+}
+
+/// Encodes a 44-byte `OP_GPU_PLAYER_ARM_DRAW` request into `out[0..44]` in little-endian layout.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_arm_req(
+    mut out: [u8],
+    main_hand: bool,
+    pos: [f32; 3],
+    quat: [f32; 4],
+    scale: [f32; 3],
+) -> bool {
+    if out.len() < PLAYER_ARM_REQ_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, if main_hand { PLAYER_ARM_FLAG_MAIN_HAND } else { 0u32 })
+    wire.put_f32_le(mut out, 4u64, pos[0u64])
+    wire.put_f32_le(mut out, 8u64, pos[1u64])
+    wire.put_f32_le(mut out, 12u64, pos[2u64])
+    wire.put_f32_le(mut out, 16u64, quat[0u64])
+    wire.put_f32_le(mut out, 20u64, quat[1u64])
+    wire.put_f32_le(mut out, 24u64, quat[2u64])
+    wire.put_f32_le(mut out, 28u64, quat[3u64])
+    wire.put_f32_le(mut out, 32u64, scale[0u64])
+    wire.put_f32_le(mut out, 36u64, scale[1u64])
+    wire.put_f32_le(mut out, 40u64, scale[2u64])
+    true
+}
+
+/// Decodes and validates a 44-byte `OP_GPU_PLAYER_ARM_DRAW` request.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_arm_req(src: [u8]) -> Option<SimPlayerArmDraw> {
+    if src.len() != PLAYER_ARM_REQ_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 0u64)
+    if (flags & (~PLAYER_ARM_FLAG_VALID_MASK)) != 0u32 {
+        return .None
+    }
+    let pos: [f32; 3] = [
+        wire.get_f32_le(src, 4u64),
+        wire.get_f32_le(src, 8u64),
+        wire.get_f32_le(src, 12u64),
+    ]
+    let quat: [f32; 4] = [
+        wire.get_f32_le(src, 16u64),
+        wire.get_f32_le(src, 20u64),
+        wire.get_f32_le(src, 24u64),
+        wire.get_f32_le(src, 28u64),
+    ]
+    let scale: [f32; 3] = [
+        wire.get_f32_le(src, 32u64),
+        wire.get_f32_le(src, 36u64),
+        wire.get_f32_le(src, 40u64),
+    ]
+    if !player_arm_args_valid(pos, quat, scale) {
+        return .None
+    }
+    .Some(SimPlayerArmDraw {
+        main_hand: (flags & PLAYER_ARM_FLAG_MAIN_HAND) != 0u32,
+        pos: pos,
+        quat: quat,
+        scale: scale,
+    })
 }

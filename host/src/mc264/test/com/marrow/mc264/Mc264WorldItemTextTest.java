@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.WorldRenderCodec;
+import com.marrow.hostcore.WorldRenderCodec.PlayerArm;
 import com.marrow.hostcore.WorldRenderCodec.UiEntity;
 import com.marrow.hostcore.WorldRenderCodec.WorldItem;
 import com.marrow.hostcore.WorldRenderCodec.WorldText;
@@ -10,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import net.minecraft.client.renderer.entity.state.BoatRenderState;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.ItemDisplayContext;
 
 /** Unit tests for {@link WorldRenderCodec} and {@link Mc264WorldItemText}. */
@@ -227,10 +229,69 @@ public final class Mc264WorldItemTextTest {
                 "flushCameraSpace clears camera items without dropping off-hand items");
             bridge.enqueueResourceCommand(cb.array().clone());
             check(wit.pendingCameraItemCount() == 2, "SPACE_CAMERA re-queued");
+            // PlayerArm decode, validation, non-zero buffer position, sink routing, and 16/frame cap.
+            check(WorldRenderCodec.MRHI_RES_PLAYER_ARM == 38, "MRHI_RES_PLAYER_ARM == 38");
+            check(WorldRenderCodec.PLAYER_ARM_BYTES == 48, "PLAYER_ARM_BYTES == 48");
+            int aLead = 5;
+            ByteBuffer ab = ByteBuffer.allocate(aLead + 48).order(ByteOrder.LITTLE_ENDIAN);
+            ab.putInt(aLead, WorldRenderCodec.MRHI_RES_PLAYER_ARM);
+            ab.putInt(aLead + 4, WorldRenderCodec.PLAYER_ARM_FLAG_MAIN_HAND);
+            ab.putFloat(aLead + 8, 0.3f); ab.putFloat(aLead + 12, -0.4f); ab.putFloat(aLead + 16, -0.6f);
+            ab.putFloat(aLead + 20, 0f); ab.putFloat(aLead + 24, 0f); ab.putFloat(aLead + 28, 0f); ab.putFloat(aLead + 32, 1f);
+            ab.putFloat(aLead + 36, 1f); ab.putFloat(aLead + 40, -1f); ab.putFloat(aLead + 44, 64f);
+            ab.position(aLead);
+            PlayerArm pa = WorldRenderCodec.decodePlayerArm(ab);
+            check(pa != null && pa.mainHand() && pa.z() == -0.6f && pa.sy() == -1f && pa.sz() == 64f,
+                "decodePlayerArm main hand at non-zero offset");
+            ab.putInt(aLead + 4, 0);
+            PlayerArm paOff = WorldRenderCodec.decodePlayerArm(ab);
+            check(paOff != null && !paOff.mainHand(), "decodePlayerArm off hand");
+            ab.putInt(aLead + 4, 2);
+            check(WorldRenderCodec.decodePlayerArm(ab) == null, "decodePlayerArm rejects unknown flag");
+            ab.putInt(aLead + 4, 1);
+            ab.putFloat(aLead + 8, Float.NaN);
+            check(WorldRenderCodec.decodePlayerArm(ab) == null, "decodePlayerArm rejects NaN pos");
+            ab.putFloat(aLead + 8, 0.3f);
+            ab.putFloat(aLead + 32, 0f);
+            check(WorldRenderCodec.decodePlayerArm(ab) == null, "decodePlayerArm rejects zero quat");
+            ab.putFloat(aLead + 32, 1f);
+            ab.putFloat(aLead + 36, 0f);
+            check(WorldRenderCodec.decodePlayerArm(ab) == null, "decodePlayerArm rejects zero scale");
+            ab.putFloat(aLead + 36, 64.5f);
+            check(WorldRenderCodec.decodePlayerArm(ab) == null, "decodePlayerArm rejects oversized scale");
+            ab.putFloat(aLead + 36, 1f);
+            ab.limit(aLead + 47);
+            check(WorldRenderCodec.decodePlayerArm(ab) == null, "decodePlayerArm rejects truncated packet");
+            ab.limit(aLead + 48);
+
+            byte[] aPkt = new byte[48];
+            ab.duplicate().get(aPkt);
+            for (int i = 0; i < 20; i++) {
+                bridge.enqueueResourceCommand(aPkt.clone());
+            }
+            check(wit.pendingPlayerArmCount() == WorldRenderCodec.MAX_PLAYER_ARMS_PER_FRAME,
+                "player_arm_draw routed via sink and capped at 16/frame");
+            wit.flushCameraSpace(null, null, null, null, null);
+            check(wit.pendingPlayerArmCount() == 0, "flushCameraSpace clears player arms");
+            bridge.enqueueResourceCommand(aPkt.clone());
+            check(wit.pendingPlayerArmCount() == 1, "player_arm_draw re-queued");
+
             wit.endFrame();
             check(!wit.hasPendingUiEntities() && wit.pendingUiEntityCount() == 0, "endFrame clears Ui.entity");
             check(wit.pendingWorldTextCount() == 0, "endFrame clears world text");
             check(wit.pendingCameraItemCount() == 0 && wit.pendingHandItemCount() == 0, "endFrame clears camera items");
+            check(wit.pendingPlayerArmCount() == 0, "endFrame clears player arms");
+        }
+
+        try {
+            check(Mc264WorldItemText.resolvePlayerArm(HumanoidArm.RIGHT, true) == HumanoidArm.RIGHT, "right-handed main");
+            check(Mc264WorldItemText.resolvePlayerArm(HumanoidArm.RIGHT, false) == HumanoidArm.LEFT, "right-handed off");
+            check(Mc264WorldItemText.resolvePlayerArm(HumanoidArm.LEFT, true) == HumanoidArm.LEFT, "left-handed main");
+            check(Mc264WorldItemText.resolvePlayerArm(HumanoidArm.LEFT, false) == HumanoidArm.RIGHT, "left-handed off");
+            check(Mc264WorldItemText.resolvePlayerArm(null, true) == HumanoidArm.RIGHT, "null mainArm defaults RIGHT");
+            check(Mc264WorldItemText.resolvePlayerArm(null, false) == HumanoidArm.LEFT, "null mainArm off defaults LEFT");
+        } catch (NoClassDefFoundError skip) {
+            System.out.println("[Mc264WorldItemTextTest] SKIP HumanoidArm enum check on compile-only CP: " + skip.getMessage());
         }
 
         // Camera-space pass visibility predicate (note: Gpu.set_hand_hidden is intentionally excluded).
