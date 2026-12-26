@@ -2007,7 +2007,7 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 5i32
         }
-        if (op_u == SYNC_OP_CLIENT_DAMAGE_EVENTS || op_u == SYNC_OP_CLIENT_BLOCK_EVENTS || op_u == SYNC_OP_CLIENT_ENTITY_EVENTS) && out_cap >= 4i32 {
+        if (op_u == SYNC_OP_CLIENT_DAMAGE_EVENTS || op_u == SYNC_OP_CLIENT_BLOCK_EVENTS || op_u == SYNC_OP_CLIENT_ENTITY_EVENTS || op_u == SYNC_OP_CLIENT_SOUND_EVENTS) && out_cap >= 4i32 {
             let r: [u8; 4] = [0u8; 4]
             sys.SysC.msys_mem_write(out_addr, r)
             return 4i32
@@ -2131,7 +2131,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 81] = [
+        let read_ops: [u32; 82] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2184,6 +2184,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CLIENT_DAMAGE_EVENTS,
             SYNC_OP_CLIENT_BLOCK_EVENTS,
             SYNC_OP_CLIENT_ENTITY_EVENTS,
+            SYNC_OP_CLIENT_SOUND_EVENTS,
             SYNC_OP_HEIGHTMAP_Y,
             SYNC_OP_BIOME_CLIMATE_AT,
             SYNC_OP_ENTITY_VISUAL_META,
@@ -2714,6 +2715,8 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert rtw_client_damage_events(b_sl[0u64], 0u64, mut dmg_out) == 0u32
                 let ent_out: [marrow.ClientEntityEvent; 1] = [marrow.client_entity_event_empty()]
                 assert rtw_client_entity_events(b_sl[0u64], 0u64, mut ent_out) == 0u32
+                let snd_out: [marrow.ClientSoundEvent; 1] = [marrow.client_sound_event_empty()]
+                assert rtw_client_sound_events(b_sl[0u64], 0u64, mut snd_out) == 0u32
                 // Switch back to server hook for server-side read-only bridges.
                 b_sl[0u64].is_server_hook = true
                 assert rtw_block_tool_check(mut b_sl[0u64], 77u32, 0u32, 1u32) == 0x0Fu32
@@ -2749,7 +2752,7 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert marrow.WorldRead.entity_attr_value(eid, 1u64) == .Some(20.0f64)
                 assert marrow.WorldRead.entity_equip_mask(eid) == .Some(0x3Fu8)
             }
-            assert tlt_spy_read(spy_mem).0 == 18u64
+            assert tlt_spy_read(spy_mem).0 == 19u64
             assert rt_sim_sink_stats().suppressed == sup_before_reads
 
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

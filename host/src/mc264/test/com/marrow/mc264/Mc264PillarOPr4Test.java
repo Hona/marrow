@@ -53,7 +53,7 @@ public final class Mc264PillarOPr4Test {
         check(HostCallCodec.isHostCallOp(HostCallCodec.HC_ENTITY_PLAY_AMBIENT_SOUND), "isHostCallOp 174");
         checkEq(423, ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES, "SYNC_OP_SET_ENTITY_GLOW_OVERRIDES");
         check(ClientVfxCodec.isClientSyncOp(423), "isClientSyncOp 423");
-        check(!ClientVfxCodec.isClientSyncOp(425), "!isClientSyncOp 425");
+        check(!ClientVfxCodec.isClientSyncOp(426), "!isClientSyncOp 426");
         checkEq(256, ClientVfxCodec.ENTITY_GLOW_MAX_PER_SLOT, "ENTITY_GLOW_MAX_PER_SLOT");
 
         checkEq(16, HostCoreRuntime.EXT_HOOK_ID_EXPLOSION_DETONATE, "EXT_HOOK_ID_EXPLOSION_DETONATE");

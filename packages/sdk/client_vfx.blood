@@ -687,6 +687,91 @@ pub fn decode_client_entity_event(src: [u8]) -> Option<ClientEntityEvent> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// `WorldRead.client_sound_events` (bounded 256-entry cursor ring)
+// ---------------------------------------------------------------------------
+
+/// Capacity of the host's bounded `ClientSoundEvent` ring.
+pub const CLIENT_SND_RING_CAP: u64 = 256u64
+/// Maximum `ClientSoundEvent` entries returned in one `WorldRead.client_sound_events` call.
+pub const CLIENT_SND_POLL_MAX: u64 = 64u64
+/// Fixed little-endian wire size of one `ClientSoundEvent` (`56` bytes).
+pub const CLIENT_SND_EVENT_WIRE_BYTES: u64 = 56u64
+
+/// Server-sent sound event from `ClientboundSoundPacket` or `ClientboundSoundEntityPacket`,
+/// read via `WorldRead.client_sound_events`.
+@derive(Copy)
+pub struct ClientSoundEvent {
+    /// Strictly monotonic sequence number (pass the last seen `seq` as `after_seq`).
+    pub seq: u64
+    /// Canonical `xxh64("ns:path", 0)` of the `SoundEvent` registry key or direct location.
+    pub sound_hash: u64
+    /// `SOUND_SOURCE_*` category ordinal (`0..=10`, matching vanilla `SoundSource.ordinal()`).
+    pub category: u8
+    /// World-space sound position (resolved from the entity for `ClientboundSoundEntityPacket`).
+    pub pos: Vec3d
+    /// Finite packet volume.
+    pub volume: f32
+    /// Finite packet pitch.
+    pub pitch: f32
+}
+
+/// Returns a zeroed `ClientSoundEvent`.
+@budget(max_heap_allocs: 0)
+pub fn client_sound_event_empty() -> ClientSoundEvent {
+    ClientSoundEvent {
+        seq: 0u64,
+        sound_hash: 0u64,
+        category: 0u8,
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        volume: 0.0f32,
+        pitch: 0.0f32,
+    }
+}
+
+/// Encodes `e` into `dst[0..56]` in little-endian order (sanitizing non-finite floats to `0.0`);
+/// returns `false` if `dst.len() < 56`.
+@budget(max_heap_allocs: 0)
+pub fn encode_client_sound_event(e: ClientSoundEvent, mut dst: [u8]) -> bool {
+    if dst.len() < CLIENT_SND_EVENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, e.seq)
+    wire.put_u64_le(mut dst, 8u64, e.sound_hash)
+    wire.put_u64_le(mut dst, 16u64, cv_safe_f64(e.pos.x).to_bits())
+    wire.put_u64_le(mut dst, 24u64, cv_safe_f64(e.pos.y).to_bits())
+    wire.put_u64_le(mut dst, 32u64, cv_safe_f64(e.pos.z).to_bits())
+    wire.put_u32_le(mut dst, 40u64, cv_safe_f32(e.volume).to_bits())
+    wire.put_u32_le(mut dst, 44u64, cv_safe_f32(e.pitch).to_bits())
+    dst[48u64] = e.category
+    dst[49u64] = 0u8
+    dst[50u64] = 0u8
+    dst[51u64] = 0u8
+    wire.put_u32_le(mut dst, 52u64, 0u32)
+    true
+}
+
+/// Decodes one 56-byte `ClientSoundEvent` from `src[0..56]` (sanitizing non-finite floats to `0.0`),
+/// or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_client_sound_event(src: [u8]) -> Option<ClientSoundEvent> {
+    if src.len() < CLIENT_SND_EVENT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ClientSoundEvent {
+        seq: wire.get_u64_le(src, 0u64),
+        sound_hash: wire.get_u64_le(src, 8u64),
+        category: src[48u64],
+        pos: Vec3d {
+            x: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 16u64))),
+            y: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 24u64))),
+            z: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 32u64))),
+        },
+        volume: cv_safe_f32(f32.from_bits(wire.get_u32_le(src, 40u64))),
+        pitch: cv_safe_f32(f32.from_bits(wire.get_u32_le(src, 44u64))),
+    })
+}
+
 @budget(max_heap_allocs: 0)
 priv fn cv_safe_f32(v: f32) -> f32 {
     if std.f32.is_finite(v) { v } else { 0.0f32 }
@@ -758,6 +843,10 @@ pub struct SimClientVfxState {
     pub entity_events: Vec<ClientEntityEvent>
     /// Next sequence number assigned by `sim_push_client_entity_event`.
     pub next_ent_seq: u64
+    /// Bounded simulated `ClientSoundEvent` ring (up to 256 entries).
+    pub sound_events: Vec<ClientSoundEvent>
+    /// Next sequence number assigned by `sim_push_client_sound_event`.
+    pub next_snd_seq: u64
     /// Next sequence number assigned by `sim_push_intercepted_particle`.
     pub next_intercept_seq: u64
     /// Per-mod-slot `WEATHER_SUPPRESS_*` bitmasks.
@@ -794,6 +883,8 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         next_blk_seq: 1u64,
         entity_events: Vec.new<ClientEntityEvent>(),
         next_ent_seq: 1u64,
+        sound_events: Vec.new<ClientSoundEvent>(),
+        next_snd_seq: 1u64,
         next_intercept_seq: 1u64,
         weather_suppress_by_slot: Map.new<u32, u32>(),
         weather_suppress_mask: 0u32,
@@ -951,6 +1042,29 @@ pub fn sim_push_client_entity_event(s: std.sync.Shared<std.sync.Mutex<SimState>>
             let _ = try { let _d = st.client_vfx.entity_events.remove(0u64)?; true } catch { std.NotFound { .. } => false }
         }
         st.client_vfx.entity_events.push(rec)
+        seq
+    })
+}
+
+/// Appends a simulated `ClientSoundEvent` (assigning a monotonic `seq` and sanitizing non-finite
+/// floats to `0.0`) and returns its `seq`.
+pub fn sim_push_client_sound_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: ClientSoundEvent) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let rec: ClientSoundEvent = ev
+        let seq: u64 = st.client_vfx.next_snd_seq
+        st.client_vfx.next_snd_seq = seq + 1u64
+        rec.seq = seq
+        rec.pos = Vec3d {
+            x: cv_safe_f64(rec.pos.x),
+            y: cv_safe_f64(rec.pos.y),
+            z: cv_safe_f64(rec.pos.z),
+        }
+        rec.volume = cv_safe_f32(rec.volume)
+        rec.pitch = cv_safe_f32(rec.pitch)
+        if st.client_vfx.sound_events.len() >= CLIENT_SND_RING_CAP {
+            let _ = try { let _d = st.client_vfx.sound_events.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+        }
+        st.client_vfx.sound_events.push(rec)
         seq
     })
 }
@@ -1126,6 +1240,23 @@ pub fn sim_client_entity_events_locked(st: SimState, after_seq: u64, max_n: u64)
     while i < st.client_vfx.entity_events.len() && out.len() < cap {
         if st.client_vfx.entity_events[i].seq > after_seq {
             out.push(st.client_vfx.entity_events[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Locked `SimState` implementation of `WorldRead.client_sound_events`.
+pub fn sim_client_sound_events_locked(st: SimState, after_seq: u64, max_n: u64) -> Vec<ClientSoundEvent> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || max_n == 0u64 {
+        return Vec.new<ClientSoundEvent>()
+    }
+    let cap: u64 = if max_n < CLIENT_SND_POLL_MAX { max_n } else { CLIENT_SND_POLL_MAX }
+    let out: Vec<ClientSoundEvent> = Vec.new<ClientSoundEvent>()
+    let i: u64 = 0u64
+    while i < st.client_vfx.sound_events.len() && out.len() < cap {
+        if st.client_vfx.sound_events[i].seq > after_seq {
+            out.push(st.client_vfx.sound_events[i])
         }
         i += 1u64
     }

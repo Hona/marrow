@@ -6712,6 +6712,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
         items.len().to_u32()
     }
+    fn client_sound_events(after_seq: u64, mut out: [ClientSoundEvent]) -> u32 {
+        let cap: u64 = out.len()
+        let items: Vec<ClientSoundEvent> = std.sync.Shared.with_mutex<SimState, Vec<ClientSoundEvent>>(
+            s,
+            |mut st: SimState| -> Vec<ClientSoundEvent> {
+                sim_client_sound_events_locked(st, after_seq, cap)
+            },
+        )
+        let i: u64 = 0u64
+        while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
+        items.len().to_u32()
+    }
     fn redstone_wire_event(mut prefetch_out: [u8]) -> Option<RedstoneWireEvent> {
         let cap: u64 = prefetch_out.len()
         let (ev, pf): (Option<RedstoneWireEvent>, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (Option<RedstoneWireEvent>, Vec<u8>)>(

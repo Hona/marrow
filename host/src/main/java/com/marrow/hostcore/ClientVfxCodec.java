@@ -74,6 +74,8 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_SET_ENTITY_GLOW_OVERRIDES = 423;
     /** Read bounded client-side {@code ClientboundEntityEventPacket} events with {@code seq > afterSeq}. */
     public static final int SYNC_OP_CLIENT_ENTITY_EVENTS = 424;
+    /** Read bounded server-sent client sound events with {@code seq > afterSeq}. */
+    public static final int SYNC_OP_CLIENT_SOUND_EVENTS = 425;
     /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_GLOW_OVERRIDES}. */
     public static final int ENTITY_GLOW_MAX_PER_SLOT = 256;
 
@@ -103,7 +105,7 @@ public final class ClientVfxCodec {
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_CLIENT_ENTITY_EVENTS);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_CLIENT_SOUND_EVENTS);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -266,6 +268,12 @@ public final class ClientVfxCodec {
     public static final int CLIENT_ENT_EVENT_BYTES = 24;
     /** Client ticks a demand-activated client event ring stays armed after its most recent read. */
     public static final int CLIENT_EVENT_RING_ARM_TICKS = 200;
+
+    // ---- WorldRead.client_sound_events ----
+
+    public static final int CLIENT_SND_RING_CAP = 256;
+    public static final int CLIENT_SND_POLL_MAX = 64;
+    public static final int CLIENT_SND_EVENT_BYTES = 56;
 
     /** Returns {@code true} when {@code flags} contains only valid, non-conflicting client-particle bits. */
     public static boolean isValidClientParticleFlags(int flags) {
@@ -507,5 +515,35 @@ public final class ClientVfxCodec {
         dst[off + 18] = 0;
         dst[off + 19] = 0;
         PlayerOpsCodec.putLe32(dst, off + 20, 0);
+    }
+
+    /**
+     * Encodes a 56-byte {@code ClientSoundEvent} record into {@code dst[off..off+56]},
+     * sanitizing any non-finite coordinate, volume, or pitch to {@code 0.0}.
+     */
+    public static void encodeClientSoundEvent(
+        byte[] dst,
+        int off,
+        long seq,
+        long soundHash,
+        int category,
+        double x,
+        double y,
+        double z,
+        float volume,
+        float pitch
+    ) {
+        PlayerOpsCodec.putLe64(dst, off, seq);
+        PlayerOpsCodec.putLe64(dst, off + 8, soundHash);
+        PlayerOpsCodec.putLe64(dst, off + 16, Double.doubleToRawLongBits(Double.isFinite(x) ? x : 0.0));
+        PlayerOpsCodec.putLe64(dst, off + 24, Double.doubleToRawLongBits(Double.isFinite(y) ? y : 0.0));
+        PlayerOpsCodec.putLe64(dst, off + 32, Double.doubleToRawLongBits(Double.isFinite(z) ? z : 0.0));
+        PlayerOpsCodec.putLe32(dst, off + 40, Float.floatToRawIntBits(Float.isFinite(volume) ? volume : 0.0f));
+        PlayerOpsCodec.putLe32(dst, off + 44, Float.floatToRawIntBits(Float.isFinite(pitch) ? pitch : 0.0f));
+        dst[off + 48] = (byte) (category & 0xFF);
+        dst[off + 49] = 0;
+        dst[off + 50] = 0;
+        dst[off + 51] = 0;
+        PlayerOpsCodec.putLe32(dst, off + 52, 0);
     }
 }

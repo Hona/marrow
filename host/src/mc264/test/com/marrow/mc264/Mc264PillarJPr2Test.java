@@ -309,6 +309,79 @@ public final class Mc264PillarJPr2Test {
             "i1072: null adapter rejected");
         Mc264ClientParticles.reset();
 
+        // 9. Issue #1078: bounded demand-activated ClientSoundEvent (256) ring, TTL, finite guards, and SoundSource parity.
+        net.minecraft.sounds.SoundSource[] soundSources = net.minecraft.sounds.SoundSource.values();
+        checkEq(com.marrow.hostcore.HudPhaseCodec.SOUND_SOURCE_COUNT, soundSources.length,
+            "i1078: SoundSource count matches HudPhaseCodec.SOUND_SOURCE_COUNT");
+        checkEq(0, net.minecraft.sounds.SoundSource.MASTER.ordinal(), "i1078: MASTER == 0");
+        checkEq(4, net.minecraft.sounds.SoundSource.BLOCKS.ordinal(), "i1078: BLOCKS == 4");
+        checkEq(7, net.minecraft.sounds.SoundSource.PLAYERS.ordinal(), "i1078: PLAYERS == 7");
+        checkEq(10, net.minecraft.sounds.SoundSource.UI.ordinal(), "i1078: UI == 10");
+        Mc264ClientParticles.reset();
+        check(!Mc264BiomeClimate.isSoundEventsArmed(), "i1078: unarmed after reset");
+        Mc264ClientParticles.onClientSoundEvent(null, null);
+        Mc264ClientParticles.onClientSoundEntityEvent(null, null);
+        checkEq(0L, Mc264ClientParticles.hashSoundHolder(null), "i1078: null holder hashes to 0");
+        check(!Mc264ClientParticles.recordClientSound(null, null, 0, 0, 0, 1f, 1f), "i1078: null source rejected");
+        check(!Mc264ClientParticles.recordClientSound(null, net.minecraft.sounds.SoundSource.PLAYERS, 0, 0, 0, 1f, 1f), "i1078: null holder rejected");
+        check(!Mc264ClientParticles.recordClientSound(null, net.minecraft.sounds.SoundSource.PLAYERS, Double.NaN, 0, 0, 1f, 1f), "i1078: NaN x rejected");
+        check(!Mc264ClientParticles.recordClientSound(null, net.minecraft.sounds.SoundSource.PLAYERS, 0, Double.POSITIVE_INFINITY, 0, 1f, 1f), "i1078: Inf y rejected");
+        check(!Mc264ClientParticles.recordClientSound(null, net.minecraft.sounds.SoundSource.PLAYERS, 0, 0, Double.NEGATIVE_INFINITY, 1f, 1f), "i1078: -Inf z rejected");
+        check(!Mc264ClientParticles.recordClientSound(null, net.minecraft.sounds.SoundSource.PLAYERS, 0, 0, 0, Float.NaN, 1f), "i1078: NaN volume rejected");
+        check(!Mc264ClientParticles.recordClientSound(null, net.minecraft.sounds.SoundSource.PLAYERS, 0, 0, 0, 1f, Float.POSITIVE_INFINITY), "i1078: Inf pitch rejected");
+        checkEq(-1, Mc264BiomeClimate.readSoundEvents(0L, 4, null, 0), "i1078: null out rejected");
+        checkEq(-1, Mc264BiomeClimate.readSoundEvents(0L, 4, new byte[3], 3), "i1078: short out rejected");
+        check(!Mc264BiomeClimate.isSoundEventsArmed(), "i1078: invalid read does not arm");
+        byte[] sndOut = new byte[4 + 4 * ClientVfxCodec.CLIENT_SND_EVENT_BYTES];
+        checkEq(4, Mc264BiomeClimate.readSoundEvents(0L, 4, sndOut, sndOut.length), "i1078: empty read returns 4 B");
+        checkEq(0, PlayerOpsCodec.le32(sndOut, 0), "i1078: empty read count 0");
+        check(Mc264BiomeClimate.isSoundEventsArmed(), "i1078: read arms sound event ring");
+        check(!Mc264BiomeClimate.isEntityEventsArmed(), "i1078: sound read does not arm entity ring");
+        for (int i = 0; i < ClientVfxCodec.CLIENT_EVENT_RING_ARM_TICKS - 1; i++) {
+            Mc264ClientParticles.onClientTick();
+        }
+        check(Mc264BiomeClimate.isSoundEventsArmed(), "i1078: still armed on tick TTL-1");
+        Mc264ClientParticles.onClientTick();
+        check(!Mc264BiomeClimate.isSoundEventsArmed(), "i1078: disarms after TTL ticks without read");
+        long shieldH = Xxh64.hash("minecraft:item.shield.break");
+        long chestH = Xxh64.hash("minecraft:block.chest.open");
+        long s1 = Mc264BiomeClimate.pushSoundEvent(shieldH, 7, 1.5, 64.0, -2.5, 0.8f, 1.0f);
+        long s2 = Mc264BiomeClimate.pushSoundEvent(chestH, 4, 10.0, 65.5, 20.25, 0.5f, 1.1f);
+        checkEq(4 + ClientVfxCodec.CLIENT_SND_EVENT_BYTES,
+            Mc264BiomeClimate.readSoundEvents(s1, 4, sndOut, sndOut.length), "i1078: cursor read bytes");
+        checkEq(1, PlayerOpsCodec.le32(sndOut, 0), "i1078: cursor read count 1");
+        checkEq(s2, PlayerOpsCodec.le64(sndOut, 4), "i1078: seq == s2");
+        checkEq(chestH, PlayerOpsCodec.le64(sndOut, 12), "i1078: sound_hash == chestH");
+        checkEq(Double.doubleToRawLongBits(10.0), PlayerOpsCodec.le64(sndOut, 20), "i1078: x preserved");
+        checkEq(Double.doubleToRawLongBits(65.5), PlayerOpsCodec.le64(sndOut, 28), "i1078: y preserved");
+        checkEq(Double.doubleToRawLongBits(20.25), PlayerOpsCodec.le64(sndOut, 36), "i1078: z preserved");
+        checkEq(Float.floatToRawIntBits(0.5f), PlayerOpsCodec.le32(sndOut, 44), "i1078: volume preserved");
+        checkEq(Float.floatToRawIntBits(1.1f), PlayerOpsCodec.le32(sndOut, 48), "i1078: pitch preserved");
+        checkEq(4, sndOut[52] & 0xFF, "i1078: category preserved");
+        long lastSnd = s2;
+        for (int i = 0; i < 270; i++) {
+            lastSnd = Mc264BiomeClimate.pushSoundEvent(shieldH, 7, i, 64.0, 0.0, 1.0f, 1.0f);
+        }
+        Mc264BiomeClimate.readSoundEvents(0L, 2, sndOut, sndOut.length);
+        checkEq(2, PlayerOpsCodec.le32(sndOut, 0), "i1078: wrap read 2");
+        checkEq(lastSnd - ClientVfxCodec.CLIENT_SND_RING_CAP + 1L, PlayerOpsCodec.le64(sndOut, 4), "i1078: ring capped at 256");
+        byte[] sndBig = new byte[4 + 80 * ClientVfxCodec.CLIENT_SND_EVENT_BYTES];
+        Mc264BiomeClimate.readSoundEvents(0L, 80, sndBig, sndBig.length);
+        checkEq(ClientVfxCodec.CLIENT_SND_POLL_MAX, PlayerOpsCodec.le32(sndBig, 0), "i1078: poll capped at 64");
+        Mc264ClientParticles.onWorldSwap();
+        check(Mc264BiomeClimate.isSoundEventsArmed(), "i1078: world swap keeps ring armed");
+        Mc264BiomeClimate.readSoundEvents(0L, 4, sndOut, sndOut.length);
+        checkEq(0, PlayerOpsCodec.le32(sndOut, 0), "i1078: world swap clears ring");
+        long sAfter = Mc264BiomeClimate.pushSoundEvent(shieldH, 7, 0.0, 64.0, 0.0, 1.0f, 1.0f);
+        check(sAfter > lastSnd, "i1078: seq monotonic across world swap");
+        Mc264ClientParticles.reset();
+        check(!Mc264BiomeClimate.isSoundEventsArmed(), "i1078: reset disarms ring");
+        Mc264BiomeClimate.readSoundEvents(0L, 4, sndOut, sndOut.length);
+        checkEq(0, PlayerOpsCodec.le32(sndOut, 0), "i1078: reset clears ring");
+        checkEq(-1, Mc264ClientParticles.handleSyncCall(null, ClientVfxCodec.SYNC_OP_CLIENT_SOUND_EVENTS, new byte[12], 12, sndOut, sndOut.length),
+            "i1078: null adapter rejected");
+        Mc264ClientParticles.reset();
+
         boolean booted = false;
         if (hasBootstrapDeps()) {
             BootstrapChecks.run();
@@ -774,6 +847,35 @@ public final class Mc264PillarJPr2Test {
         static void run() {
             net.minecraft.SharedConstants.tryDetectVersion();
             net.minecraft.server.Bootstrap.bootStrap();
+            // Issue #1078: real SoundEvent Holder hashing (direct + registered) and finite-check rejection.
+            net.minecraft.resources.Identifier shieldId =
+                net.minecraft.resources.Identifier.withDefaultNamespace("item.shield.break");
+            net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent> directShield =
+                net.minecraft.core.Holder.direct(
+                    net.minecraft.sounds.SoundEvent.createVariableRangeEvent(shieldId));
+            long expectedShield = Xxh64.hash("minecraft:item.shield.break");
+            checkEq(expectedShield, Mc264ClientParticles.hashSoundHolder(directShield),
+                "i1078: direct SoundEvent holder hashes to xxh64(minecraft:item.shield.break)");
+            java.util.Optional<net.minecraft.core.Holder.Reference<net.minecraft.sounds.SoundEvent>> regShield =
+                net.minecraft.core.registries.BuiltInRegistries.SOUND_EVENT.get(shieldId);
+            check(regShield.isPresent(), "i1078: registered item.shield.break present");
+            checkEq(expectedShield, Mc264ClientParticles.hashSoundHolder(regShield.get()),
+                "i1078: registered SoundEvent holder hashes to xxh64(minecraft:item.shield.break)");
+            Mc264ClientParticles.reset();
+            check(!Mc264ClientParticles.recordClientSound(directShield, net.minecraft.sounds.SoundSource.PLAYERS, Double.NaN, 64.0, 0.0, 1f, 1f),
+                "i1078: non-null holder with NaN x dropped");
+            check(!Mc264ClientParticles.recordClientSound(directShield, net.minecraft.sounds.SoundSource.PLAYERS, 0.0, 64.0, 0.0, Float.NEGATIVE_INFINITY, 1f),
+                "i1078: non-null holder with -Inf volume dropped");
+            check(!Mc264ClientParticles.recordClientSound(directShield, net.minecraft.sounds.SoundSource.PLAYERS, 0.0, 64.0, 0.0, 1f, Float.NaN),
+                "i1078: non-null holder with NaN pitch dropped");
+            check(Mc264ClientParticles.recordClientSound(regShield.get(), net.minecraft.sounds.SoundSource.PLAYERS, 2.5, 64.0, -3.5, 0.8f, 1.0f),
+                "i1078: valid registered SoundEvent recorded");
+            byte[] bsOut = new byte[4 + 2 * ClientVfxCodec.CLIENT_SND_EVENT_BYTES];
+            Mc264BiomeClimate.readSoundEvents(0L, 2, bsOut, bsOut.length);
+            checkEq(1, PlayerOpsCodec.le32(bsOut, 0), "i1078: only valid sound recorded");
+            checkEq(expectedShield, PlayerOpsCodec.le64(bsOut, 12), "i1078: recorded hash matches");
+            checkEq(7, bsOut[52] & 0xFF, "i1078: recorded category PLAYERS (7)");
+            Mc264ClientParticles.reset();
             var worldLookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
             var reloadable = net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
             for (var p : net.minecraft.core.registries.BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {

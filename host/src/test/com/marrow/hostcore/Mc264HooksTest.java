@@ -9951,6 +9951,20 @@ public final class Mc264HooksTest {
                 && hook.targetOwner().equals(Mc264Hooks.CLIENT_PARTICLES)
                 && hook.targetName().equals("onClientEntityEvent")),
             "client hooks ClientPacketListener.handleEntityEvent after ensureRunningOnSameThread");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("handleSoundEvent")
+                && hook.methodDesc().equals("(Lnet/minecraft/network/protocol/game/ClientboundSoundPacket;)V")
+                && hook.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && hook.targetOwner().equals(Mc264Hooks.CLIENT_PARTICLES)
+                && hook.targetName().equals("onClientSoundEvent")),
+            "client hooks ClientPacketListener.handleSoundEvent after ensureRunningOnSameThread");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("handleSoundEntityEvent")
+                && hook.methodDesc().equals("(Lnet/minecraft/network/protocol/game/ClientboundSoundEntityPacket;)V")
+                && hook.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && hook.targetOwner().equals(Mc264Hooks.CLIENT_PARTICLES)
+                && hook.targetName().equals("onClientSoundEntityEvent")),
+            "client hooks ClientPacketListener.handleSoundEntityEvent after ensureRunningOnSameThread");
         testHudAndBlockChangeMirrors();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, false), "client targets LevelRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, true), "dedicated server skips LevelRenderer");
@@ -11572,6 +11586,8 @@ public final class Mc264HooksTest {
                         }
                         for (String[] spec : new String[][] {
                             { "handleEntityEvent", "(Lnet/minecraft/network/protocol/game/ClientboundEntityEventPacket;)V", "onClientEntityEvent" },
+                            { "handleSoundEvent", "(Lnet/minecraft/network/protocol/game/ClientboundSoundPacket;)V", "onClientSoundEvent" },
+                            { "handleSoundEntityEvent", "(Lnet/minecraft/network/protocol/game/ClientboundSoundEntityPacket;)V", "onClientSoundEntityEvent" },
                         }) {
                             java.util.List<String> order = new java.util.ArrayList<>();
                             for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
