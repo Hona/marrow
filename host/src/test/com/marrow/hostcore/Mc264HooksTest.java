@@ -10133,6 +10133,30 @@ public final class Mc264HooksTest {
                             "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V");
                         check(handInv.contains(Mc264Hooks.ADAPTER + ".shouldHideFirstPersonHand"),
                             "patched 26.4.1 GameRenderer.renderItemInHand vetoes via shouldHideFirstPersonHand: " + handInv);
+                        String hud3dDesc = "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V";
+                        Set<String> hud3dInv = methodInvokes(patched, "render3dHud", hud3dDesc);
+                        check(hud3dInv.contains(Mc264Hooks.ADAPTER + ".onAfterRenderItemInHand"),
+                            "patched 26.4.1 GameRenderer.render3dHud invokes onAfterRenderItemInHand: " + hud3dInv);
+                        List<String> hud3dSeq = new ArrayList<>();
+                        for (var mm : ClassFile.of().parse(patched).methods()) {
+                            if ("render3dHud".equals(mm.methodName().stringValue())
+                                && hud3dDesc.equals(mm.methodType().stringValue())) {
+                                mm.code().ifPresent(code -> {
+                                    for (var el : code) {
+                                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                                            String mn = ii.name().stringValue();
+                                            if ("renderItemInHand".equals(mn)
+                                                || "onAfterRenderItemInHand".equals(mn)
+                                                || ("submit".equals(mn) && "net/minecraft/client/renderer/ScreenEffectRenderer".equals(ii.owner().asInternalName()))) {
+                                                hud3dSeq.add(mn);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        check(List.of("renderItemInHand", "onAfterRenderItemInHand", "submit").equals(hud3dSeq),
+                            "patched 26.4.1 GameRenderer.render3dHud hook order: " + hud3dSeq);
                         Set<String> extInv = methodInvokes(patched, "extract",
                             "(Lnet/minecraft/client/DeltaTracker;Z)V");
                         check(extInv.contains(Mc264Hooks.ENTITY_CARRIER_CLIENT + ".onBeforeExtract"),
@@ -11867,6 +11891,8 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static onCameraCullFov(FF)F");
             check(adapterExported.contains("shouldHideFirstPersonHand()Z"),
                 "Mc264Adapter exports public static shouldHideFirstPersonHand()Z");
+            check(adapterExported.contains("onAfterRenderItemInHand(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"),
+                "Mc264Adapter exports public static onAfterRenderItemInHand");
             check(adapterExported.contains("shouldSuppressBlockOutline()Z"),
                 "Mc264Adapter exports public static shouldSuppressBlockOutline()Z");
             check(adapterExported.contains("onFirstPersonItemSubmit(Lnet/minecraft/world/InteractionHand;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V"),

@@ -45,8 +45,10 @@ import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import net.minecraft.client.renderer.item.ItemModelResolver;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
+import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.PlayerRenderState;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.model.ModelManager;
 import net.minecraft.core.BlockPos;
@@ -62,6 +64,7 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -100,6 +103,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private final ArrayList<WorldItem> worldItems = new ArrayList<>();
     private final ArrayList<WorldItem> mainHandItems = new ArrayList<>();
     private final ArrayList<WorldItem> offHandItems = new ArrayList<>();
+    private final ArrayList<WorldItem> cameraItems = new ArrayList<>();
     private final ArrayList<WorldText> worldTexts = new ArrayList<>();
     private final ArrayList<UiEntity> uiEntities = new ArrayList<>();
 
@@ -190,6 +194,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private int indexedBlockCount = -1;
     private PoseStack poseStack;
     private final Quaternionf quatScratch = new Quaternionf();
+    private final Matrix4f invViewRotScratch = new Matrix4f();
     private BlockPos.MutableBlockPos posScratch;
     private ProjectionMatrixBuffer worldProjBuf;
 
@@ -235,9 +240,14 @@ public final class Mc264WorldItemText implements AutoCloseable {
         return worldItems.size();
     }
 
-    /** Returns the queued first-person hand sub-item count (for tests). */
+    /** Returns the queued first-person hand and camera-space item count (for tests). */
     public int pendingHandItemCount() {
-        return mainHandItems.size() + offHandItems.size();
+        return mainHandItems.size() + offHandItems.size() + cameraItems.size();
+    }
+
+    /** Returns the queued {@code WORLD_ITEM_SPACE_CAMERA} item count (for tests). */
+    public int pendingCameraItemCount() {
+        return cameraItems.size();
     }
 
     /** Returns the queued world-space text count (for tests). */
@@ -265,7 +275,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         }
         int sub = bb.duplicate().order(ByteOrder.LITTLE_ENDIAN).getInt(bb.position());
         if (sub == WorldRenderCodec.MRHI_RES_WORLD_ITEMS) {
-            return WorldRenderCodec.decodeWorldItems(bb, worldItems, mainHandItems, offHandItems) >= 0;
+            return WorldRenderCodec.decodeWorldItems(bb, worldItems, mainHandItems, offHandItems, cameraItems) >= 0;
         }
         if (sub == WorldRenderCodec.MRHI_RES_WORLD_TEXT) {
             return WorldRenderCodec.decodeWorldTexts(bb, worldTexts) >= 0;
@@ -495,10 +505,19 @@ public final class Mc264WorldItemText implements AutoCloseable {
     /** Which lighting an item was submitted for, or {@code NONE} when it has nothing to draw. */
     private enum Lit { NONE, LEVEL, FLAT, GUI_3D }
 
-    /** Submits one item to {@code levelTarget}, or to {@link #flatNodes} / {@link #gui3dNodes} when it is flat lit. */
+    /** Submits one world-space item to {@code levelTarget}, or to {@link #flatNodes} / {@link #gui3dNodes} when flat lit. */
     private Lit submitWorldItem(
         WorldItem wi, Minecraft mc, ItemModelResolver imr, ClientLevel level,
         CameraRenderState camera, SubmitNodeCollector levelTarget
+    ) {
+        return submitItem(wi, mc, imr, level, camera, levelTarget, false, null);
+    }
+
+    /** Submits one world-space or camera-space item to {@code levelTarget}, or to flat-lit node storages. */
+    private Lit submitItem(
+        WorldItem wi, Minecraft mc, ItemModelResolver imr, ClientLevel level,
+        CameraRenderState camera, SubmitNodeCollector levelTarget,
+        boolean cameraSpace, Matrix4f invViewRot
     ) {
         Vec3 camPos = camera.pos;
         boolean isBlock = (wi.flags() & WorldRenderCodec.ITEM_FLAG_BLOCK_STATE) != 0;
@@ -516,13 +535,15 @@ public final class Mc264WorldItemText implements AutoCloseable {
             if (stack.isEmpty()) return Lit.NONE;
             state = nextItemState();
             int seed = (int) (wi.itemHash() ^ (wi.itemHash() >>> 32)) ^ wi.metaId();
-            imr.updateForTopItem(state, stack, mapDisplayContext(wi.displayCtx()), level, null, seed);
+            imr.updateForTopItem(
+                state, stack, mapDisplayContext(wi.displayCtx()), level,
+                cameraSpace ? mc.player : null, seed);
             if (state.isEmpty()) return Lit.NONE;
         }
 
-        double dx = wi.x() - camPos.x;
-        double dy = wi.y() - camPos.y;
-        double dz = wi.z() - camPos.z;
+        double dx = cameraSpace ? wi.x() : wi.x() - camPos.x;
+        double dy = cameraSpace ? wi.y() : wi.y() - camPos.y;
+        double dz = cameraSpace ? wi.z() : wi.z() - camPos.z;
         if ((wi.flags() & WorldRenderCodec.ITEM_FLAG_DEPTH_BIAS) != 0) {
             double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
             if (dist > 0.05) {
@@ -532,8 +553,11 @@ public final class Mc264WorldItemText implements AutoCloseable {
                 dz *= pull;
             }
         }
+        double lx = cameraSpace ? camPos.x : wi.x();
+        double ly = cameraSpace ? camPos.y : wi.y();
+        double lz = cameraSpace ? camPos.z : wi.z();
         int light = resolvePackedLight(
-            level, posScratch, wi.x(), wi.y(), wi.z(),
+            level, posScratch, lx, ly, lz,
             wi.blockLight(), wi.skyLight(),
             (wi.flags() & WorldRenderCodec.ITEM_FLAG_FULLBRIGHT) != 0,
             (wi.flags() & WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT) != 0,
@@ -553,9 +577,16 @@ public final class Mc264WorldItemText implements AutoCloseable {
         boolean viewSpaceLight = lit != Lit.LEVEL;
         poseStack.pushPose();
         try {
-            // Bake viewRotationMatrix into poseStack for flat-lit items (with identity ModelView)
-            // so ITEMS_FLAT/LEVEL light normals uniformly on all 4 cardinal block facings.
-            if (viewSpaceLight && camera.viewRotationMatrix != null) {
+            if (cameraSpace) {
+                // Match GameRenderer.renderItemInHand: cancel ModelView's viewRotationMatrix for
+                // camera-local placement while keeping normals world-oriented for LEVEL lighting.
+                // Flat-lit items run with identity ModelView, so they stay directly in camera space.
+                if (!viewSpaceLight && invViewRot != null) {
+                    poseStack.mulPose(invViewRot);
+                }
+            } else if (viewSpaceLight && camera.viewRotationMatrix != null) {
+                // Bake viewRotationMatrix into poseStack for flat-lit items (with identity ModelView)
+                // so ITEMS_FLAT/LEVEL light normals uniformly on all 4 cardinal block facings.
                 poseStack.mulPose(camera.viewRotationMatrix);
             }
             poseStack.translate(dx, dy, dz);
@@ -820,6 +851,133 @@ public final class Mc264WorldItemText implements AutoCloseable {
     }
 
     /**
+     * Returns {@code true} when the camera-space first-person hand pass should draw. Matches
+     * {@code GameRenderer.renderItemInHand} (and {@link RenderpearlFrameAccel#maybeClear3dHudDepth})
+     * plus detached-camera and capture hand suppression, while deliberately ignoring
+     * {@code Gpu.set_hand_hidden(true)} so mods can replace the vanilla hand cleanly.
+     */
+    static boolean shouldRenderCameraSpacePass(
+        boolean panoramic, boolean hasPlayer, boolean firstPerson, boolean sleeping,
+        boolean hudHidden, boolean spectator, boolean detachedHideHand, boolean captureHideHand
+    ) {
+        return !panoramic && hasPlayer && firstPerson && !sleeping && !hudHidden && !spectator
+            && !detachedHideHand && !captureHideHand;
+    }
+
+    /**
+     * Renders queued {@link WorldRenderCodec#SPACE_CAMERA} items right after
+     * {@code GameRenderer.renderItemInHand} inside {@code render3dHud}, using the already-bound
+     * unscaled {@code hudFov} projection and cleared 3D HUD {@code depthView} with no vanilla hand
+     * swing, bob, hurt tilt, or equip offset. Still draws when {@code Gpu.set_hand_hidden(true)}
+     * is active.
+     */
+    public void flushCameraSpace(
+        Minecraft mc, HostCoreRuntime runtime,
+        CameraRenderState camera, PlayerRenderState player, GpuTextureView depthView
+    ) {
+        if (cameraItems.isEmpty()) {
+            return;
+        }
+        try {
+            if (mc == null || mc.level == null || mc.gameRenderer == null
+                || camera == null || camera.pos == null || player == null || depthView == null) {
+                return;
+            }
+            GameRenderState grs = mc.gameRenderer.gameRenderState();
+            if (grs == null || grs.optionsRenderState == null
+                || grs.optionsRenderState.cameraType == null || grs.guiRenderState == null) {
+                return;
+            }
+            boolean sleeping = camera.entityRenderState != null && camera.entityRenderState.isSleeping;
+            boolean spectator = mc.gameMode != null && mc.gameMode.getPlayerMode() == GameType.SPECTATOR;
+            if (!shouldRenderCameraSpacePass(
+                camera.isPanoramicMode, player.hasPlayer,
+                grs.optionsRenderState.cameraType.isFirstPerson(),
+                sleeping, grs.guiRenderState.isHudHidden, spectator,
+                Mc264DetachedCamera.shouldHideHand(), Mc264FrameReadback.shouldHideHand())) {
+                return;
+            }
+            GpuDevice device = RenderSystem.tryGetDevice();
+            RenderTarget rt = mc.gameRenderer.mainRenderTarget();
+            FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
+            ItemModelResolver imr = mc.getItemModelResolver();
+            if (device == null || rt == null || frd == null || imr == null) return;
+            GpuTextureView color = rt.getColorTextureView();
+            if (color == null) return;
+
+            boolean hasViewRot = camera.viewRotationMatrix != null
+                && Math.abs(camera.viewRotationMatrix.determinant()) > 1.0e-6f;
+            Matrix4f invViewRot = hasViewRot ? camera.viewRotationMatrix.invert(invViewRotScratch) : null;
+
+            ClientLevel level = mc.level;
+            ensureNodes();
+            levelNodes.setUseImprovedTransparency(false);
+            flatNodes.setUseImprovedTransparency(false);
+            gui3dNodes.setUseImprovedTransparency(false);
+            itemStateCursor = 0;
+            blockStateCursor = 0;
+
+            int levelCount = 0;
+            int flatCount = 0;
+            int gui3dCount = 0;
+            for (int i = 0, n = cameraItems.size(); i < n; i++) {
+                switch (submitItem(cameraItems.get(i), mc, imr, level, camera, levelNodes, true, invViewRot)) {
+                    case LEVEL -> levelCount++;
+                    case FLAT -> flatCount++;
+                    case GUI_3D -> gui3dCount++;
+                    case NONE -> { }
+                }
+            }
+            if (levelCount == 0 && flatCount == 0 && gui3dCount == 0) {
+                return;
+            }
+
+            Matrix4fStack mv = RenderSystem.getModelViewStack();
+            mv.pushMatrix();
+            boolean changedLighting = false;
+            try {
+                CommandEncoder encoder = device.createCommandEncoder();
+                if (flatCount > 0) {
+                    changedLighting = true;
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.ITEMS_FLAT);
+                    executeNodes(encoder, frd, flatNodes, color, depthView, "marrow_camera_items_flat");
+                }
+                if (gui3dCount > 0) {
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+                    changedLighting = false;
+                    executeNodes(encoder, frd, gui3dNodes, color, depthView, "marrow_camera_items_3d");
+                }
+                if (changedLighting) {
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+                    changedLighting = false;
+                }
+                if (levelCount > 0) {
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+                    if (hasViewRot) {
+                        mv.mul(camera.viewRotationMatrix);
+                    }
+                    executeNodes(encoder, frd, levelNodes, color, depthView, "marrow_camera_hand");
+                }
+            } finally {
+                if (changedLighting) {
+                    mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+                }
+                mv.popMatrix();
+            }
+        } catch (RuntimeException ex) {
+            // Drop potentially half-populated node storages so a failed frame cannot leak into the next.
+            levelNodes = null;
+            flatNodes = null;
+            gui3dNodes = null;
+            warnWorldFail(runtime, ex);
+        } finally {
+            cameraItems.clear();
+            itemStateCursor = 0;
+            blockStateCursor = 0;
+        }
+    }
+
+    /**
      * Submits queued first-person held-item sub-items (for example cooking food in a held skillet)
      * directly inside {@code FirstPersonHandsAndItemsRenderer.submitArmWithItem}'s {@link PoseStack}.
      */
@@ -1041,6 +1199,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         worldItems.clear();
         mainHandItems.clear();
         offHandItems.clear();
+        cameraItems.clear();
         worldTexts.clear();
         uiEntities.clear();
         clearPendingWorldEntities();

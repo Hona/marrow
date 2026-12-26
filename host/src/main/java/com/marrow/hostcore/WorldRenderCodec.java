@@ -44,6 +44,7 @@ public final class WorldRenderCodec {
     public static final int SPACE_WORLD = 0;
     public static final int SPACE_FIRST_PERSON_MAIN_HAND = 1;
     public static final int SPACE_FIRST_PERSON_OFF_HAND = 2;
+    public static final int SPACE_CAMERA = 3;
 
     public static final int ITEM_FLAG_FULLBRIGHT = 1;
     public static final int ITEM_FLAG_FLAT_LIGHT = 1 << 1;
@@ -123,14 +124,15 @@ public final class WorldRenderCodec {
 
     /**
      * Decodes an {@link #MRHI_RES_WORLD_ITEMS} packet into {@code worldOut}, {@code mainHandOut},
-     * and {@code offHandOut}, honoring per-frame caps. Returns the number of appended items, or
-     * {@code -1} on malformed framing.
+     * {@code offHandOut}, and {@code cameraOut}, honoring per-frame caps. Returns the number of
+     * appended items, or {@code -1} on malformed framing.
      */
     public static int decodeWorldItems(
         ByteBuffer src,
         List<WorldItem> worldOut,
         List<WorldItem> mainHandOut,
-        List<WorldItem> offHandOut
+        List<WorldItem> offHandOut,
+        List<WorldItem> cameraOut
     ) {
         if (src == null) return -1;
         ByteBuffer bb = src.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -143,7 +145,8 @@ public final class WorldRenderCodec {
 
         int added = 0;
         for (int i = 0; i < count; i++) {
-            int totalNow = worldOut.size() + mainHandOut.size() + offHandOut.size();
+            int handNow = mainHandOut.size() + offHandOut.size() + cameraOut.size();
+            int totalNow = worldOut.size() + handNow;
             if (totalNow >= MAX_WORLD_ITEMS_PER_FRAME) break;
             int o = base + HEADER_BYTES + i * WORLD_ITEM_BYTES;
             long itemHash = bb.getLong(o);
@@ -165,9 +168,10 @@ public final class WorldRenderCodec {
             int flags = bb.getShort(o + 68) & 0xFFFF;
             boolean isBlockById = (flags & ITEM_FLAG_BLOCK_STATE) != 0 && metaId != 0;
             if ((itemHash == 0L && !isBlockById) || metaId == -1 || dctx > ITEM_DISPLAY_MAX
-                || space > SPACE_FIRST_PERSON_OFF_HAND
+                || space > SPACE_CAMERA
                 || (flags & ~ITEM_FLAG_VALID_MASK) != 0
                 || (flags & ITEM_FLAGS_EXCLUSIVE) == ITEM_FLAGS_EXCLUSIVE
+                || (space == SPACE_CAMERA && (flags & ITEM_FLAG_ENTITY_PHASE) != 0)
                 || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
                 || !quatValid(qx, qy, qz, qw)
                 || !scaleValid(sx) || !scaleValid(sy) || !scaleValid(sz)) {
@@ -178,8 +182,14 @@ public final class WorldRenderCodec {
             if (space == SPACE_WORLD) {
                 worldOut.add(item);
                 added++;
-            } else if (mainHandOut.size() + offHandOut.size() < MAX_HAND_ITEMS_PER_FRAME) {
-                (space == SPACE_FIRST_PERSON_MAIN_HAND ? mainHandOut : offHandOut).add(item);
+            } else if (handNow < MAX_HAND_ITEMS_PER_FRAME) {
+                if (space == SPACE_FIRST_PERSON_MAIN_HAND) {
+                    mainHandOut.add(item);
+                } else if (space == SPACE_FIRST_PERSON_OFF_HAND) {
+                    offHandOut.add(item);
+                } else {
+                    cameraOut.add(item);
+                }
                 added++;
             }
         }

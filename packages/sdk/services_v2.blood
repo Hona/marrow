@@ -2638,8 +2638,9 @@ pub shareable service Gpu {
     /// activates and restores it when all overrides clear or on mod disable, reload, unload,
     /// quarantine, disconnect, or shutdown. Returns `false` for invalid modes (`> 2`) or denial.
     fn set_smooth_camera_override(mode: u8) -> bool
-    /// Requests hiding the first-person hands and held items while preserving screen effects
-    /// (fire, water, in-wall), the 2D HUD, and third-person rendering.
+    /// Requests hiding the vanilla first-person hands and held items while preserving
+    /// `WORLD_ITEM_SPACE_CAMERA` draws, screen effects (fire, water, in-wall), the 2D HUD, and
+    /// third-person rendering.
     ///
     /// OR-composed across active mods and auto-cleared on mod disable, reload, unload, quarantine,
     /// disconnect, or shutdown.
@@ -2649,14 +2650,17 @@ pub shareable service Gpu {
     /// OR-composed across active mods and auto-cleared on mod disable, reload, unload, quarantine,
     /// disconnect, or shutdown.
     fn set_block_outline_hidden(hidden: bool) -> bool
-    /// Queues in-world (or first-person held-item attached) 3D `ItemStack` instances for the current
-    /// frame, rendered through Minecraft's `ItemModelResolver` and `FeatureRenderDispatcher` with full
-    /// 2D sprite and 3D block support, `meta_id` tints/glint, depth testing, and world lighting.
+    /// Queues in-world, first-person held-item attached, or camera-space 3D `ItemStack` instances
+    /// for the current frame, rendered through Minecraft's `ItemModelResolver` and
+    /// `FeatureRenderDispatcher` with full 2D sprite and 3D block support, `meta_id` tints/glint,
+    /// depth testing, and world lighting.
     ///
-    /// Call from `on_world_render_instanced`, or from `on_frame_begin` with
-    /// `WORLD_ITEM_FLAG_ENTITY_PHASE` for items that must show through water and stained glass.
-    /// Returns the number of valid instances accepted within
-    /// `WORLD_ITEM_MAX_PER_FRAME` (`4096`; `64` for `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND`).
+    /// Call from `on_world_render_instanced` or `on_frame_begin` (use `on_frame_begin` with
+    /// `WORLD_ITEM_FLAG_ENTITY_PHASE` for world-space items that must show through water and stained
+    /// glass). `WORLD_ITEM_SPACE_CAMERA` draws in the first-person hand pass with the unscaled
+    /// `hud_fov_deg` projection and cleared hand depth, even while `Gpu.set_hand_hidden(true)` is
+    /// active. Returns the number of valid instances accepted within `WORLD_ITEM_MAX_PER_FRAME`
+    /// (`4096`; `64` shared across `WORLD_ITEM_SPACE_FIRST_PERSON_*_HAND` and `WORLD_ITEM_SPACE_CAMERA`).
     fn world_item_draw(instances: [WorldItemInstance]) -> u32
     /// Queues crisp in-world 3D text commands backed by Minecraft's real `Font` (including Unicode,
     /// left/center/right alignment, optional drop shadow, `POLYGON_OFFSET`, `SEE_THROUGH`, billboard,

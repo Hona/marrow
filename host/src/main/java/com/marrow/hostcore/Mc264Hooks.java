@@ -3062,6 +3062,19 @@ public final class Mc264Hooks {
                 "renderItemInHand",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V",
                 ADAPTER, "shouldHideFirstPersonHand", "()Z"),
+            // Fire right after renderItemInHand in render3dHud, while the unscaled hudFov projection is
+            // bound and the 3D HUD depth buffer is cleared, even when shouldHideFirstPersonHand vetoes
+            // vanilla hands. Local 1 is camera, local 2 is player, local 7 is the 3D HUD depth view.
+            Hook.afterInvoke(
+                "render3dHud",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V",
+                InvokeMatch.first(
+                    CLS_GAME_RENDERER,
+                    "renderItemInHand",
+                    "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"),
+                ADAPTER, "onAfterRenderItemInHand",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V",
+                Arg.aload(1), Arg.aload(2), Arg.aload(7)),
             Hook.redirectInvoke(
                 "renderLevel", "()V",
                 InvokeMatch.first(

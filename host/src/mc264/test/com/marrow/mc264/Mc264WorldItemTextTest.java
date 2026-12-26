@@ -62,8 +62,10 @@ public final class Mc264WorldItemTextTest {
         ArrayList<WorldItem> w = new ArrayList<>();
         ArrayList<WorldItem> mh = new ArrayList<>();
         ArrayList<WorldItem> oh = new ArrayList<>();
-        int n = WorldRenderCodec.decodeWorldItems(ib, w, mh, oh);
-        check(n == 2 && w.size() == 1 && mh.size() == 1 && oh.isEmpty(), "decodeWorldItems splits spaces and skips invalid");
+        ArrayList<WorldItem> cam = new ArrayList<>();
+        int n = WorldRenderCodec.decodeWorldItems(ib, w, mh, oh, cam);
+        check(n == 2 && w.size() == 1 && mh.size() == 1 && oh.isEmpty() && cam.isEmpty(),
+            "decodeWorldItems splits spaces and skips invalid");
         check(w.get(0).metaId() == 7 && w.get(0).blockLight() == 13, "world item meta & light");
 
         // ENTITY_PHASE is known, and refused together with the lighting it cannot have.
@@ -73,12 +75,48 @@ public final class Mc264WorldItemTextTest {
             WorldRenderCodec.ITEM_FLAG_ENTITY_PHASE | WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT);
         w.clear();
         mh.clear();
-        check(WorldRenderCodec.decodeWorldItems(ib, w, mh, oh) == 2 && w.size() == 1 && w.get(0).itemHash() == 0xCCCCL,
+        check(WorldRenderCodec.decodeWorldItems(ib, w, mh, oh, cam) == 2 && w.size() == 1 && w.get(0).itemHash() == 0xCCCCL,
             "decodeWorldItems accepts ENTITY_PHASE and skips ENTITY_PHASE | FLAT_LIGHT");
+
+        // SPACE_CAMERA (3): accepted with FLAT_LIGHT/AUTO_LIGHT/BLOCK_STATE, rejected with ENTITY_PHASE; space=4 rejected.
+        check(WorldRenderCodec.SPACE_CAMERA == 3, "SPACE_CAMERA == 3");
+        ByteBuffer cb = ByteBuffer.allocate(16 + 5 * 72).order(ByteOrder.LITTLE_ENDIAN);
+        cb.putInt(0, WorldRenderCodec.MRHI_RES_WORLD_ITEMS);
+        cb.putInt(4, 5);
+        putItem(cb, 16, 0xD001L, 0, 4, WorldRenderCodec.SPACE_CAMERA,
+            WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT | WorldRenderCodec.ITEM_FLAG_FLAT_LIGHT);
+        putItem(cb, 16 + 72, 0L, 19, 0, WorldRenderCodec.SPACE_CAMERA,
+            WorldRenderCodec.ITEM_FLAG_BLOCK_STATE | WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT);
+        putItem(cb, 16 + 2 * 72, 0xD002L, 0, 4, WorldRenderCodec.SPACE_CAMERA,
+            WorldRenderCodec.ITEM_FLAG_ENTITY_PHASE | WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT);
+        putItem(cb, 16 + 3 * 72, 0xD003L, 0, 4, 4, 0);
+        putItem(cb, 16 + 4 * 72, 0xD004L, 0, 3, WorldRenderCodec.SPACE_FIRST_PERSON_OFF_HAND,
+            WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT);
+        w.clear(); mh.clear(); oh.clear(); cam.clear();
+        check(WorldRenderCodec.decodeWorldItems(cb, w, mh, oh, cam) == 3
+                && cam.size() == 2 && oh.size() == 1 && mh.isEmpty() && w.isEmpty(),
+            "decodeWorldItems routes SPACE_CAMERA and rejects ENTITY_PHASE / space=4");
+        check(cam.get(0).itemHash() == 0xD001L && cam.get(1).metaId() == 19, "camera items preserved");
+
+        // Shared 64-item hand-space cap across MAIN_HAND, OFF_HAND, and CAMERA; WORLD still fits.
+        int capN = 70;
+        ByteBuffer capBuf = ByteBuffer.allocate(16 + (capN + 1) * 72).order(ByteOrder.LITTLE_ENDIAN);
+        capBuf.putInt(0, WorldRenderCodec.MRHI_RES_WORLD_ITEMS);
+        capBuf.putInt(4, capN + 1);
+        for (int i = 0; i < capN; i++) {
+            int sp = i < 20 ? WorldRenderCodec.SPACE_FIRST_PERSON_MAIN_HAND
+                : (i < 40 ? WorldRenderCodec.SPACE_FIRST_PERSON_OFF_HAND : WorldRenderCodec.SPACE_CAMERA);
+            putItem(capBuf, 16 + i * 72, 0xE000L + i, 0, 4, sp, WorldRenderCodec.ITEM_FLAG_AUTO_LIGHT);
+        }
+        putItem(capBuf, 16 + capN * 72, 0xF000L, 0, 8, WorldRenderCodec.SPACE_WORLD, 0);
+        w.clear(); mh.clear(); oh.clear(); cam.clear();
+        check(WorldRenderCodec.decodeWorldItems(capBuf, w, mh, oh, cam) == WorldRenderCodec.MAX_HAND_ITEMS_PER_FRAME + 1
+                && mh.size() == 20 && oh.size() == 20 && cam.size() == 24 && w.size() == 1,
+            "SPACE_CAMERA shares 64-item hand-space cap without blocking SPACE_WORLD");
 
         // Reject malformed length.
         ib.putInt(4, 4);
-        check(WorldRenderCodec.decodeWorldItems(ib, w, mh, oh) == -1, "reject bad item count framing");
+        check(WorldRenderCodec.decodeWorldItems(ib, w, mh, oh, cam) == -1, "reject bad item count framing");
 
         // World text decode + UTF-8 + transparent skip.
         byte[] pool = "12.5K".getBytes(StandardCharsets.UTF_8);
@@ -180,10 +218,40 @@ public final class Mc264WorldItemTextTest {
             check(wit.pendingWorldText(0).outlineArgb() == 0xFFF0EBCC, "queued outlineArgb 0");
             check(wit.pendingWorldText(1).outlineArgb() == 0x80112233, "queued outlineArgb 1");
             check(wit.pendingWorldText(2).outlineArgb() == 0, "queued outlineArgb 2 normalized");
+            bridge.enqueueResourceCommand(cb.array().clone());
+            check(wit.pendingCameraItemCount() == 2 && wit.pendingHandItemCount() == 3,
+                "SPACE_CAMERA routed via sink and counted in pendingHandItemCount");
+            // flushCameraSpace clears queued camera items cleanly when mc is null.
+            wit.flushCameraSpace(null, null, null, null, null);
+            check(wit.pendingCameraItemCount() == 0 && wit.pendingHandItemCount() == 1,
+                "flushCameraSpace clears camera items without dropping off-hand items");
+            bridge.enqueueResourceCommand(cb.array().clone());
+            check(wit.pendingCameraItemCount() == 2, "SPACE_CAMERA re-queued");
             wit.endFrame();
             check(!wit.hasPendingUiEntities() && wit.pendingUiEntityCount() == 0, "endFrame clears Ui.entity");
             check(wit.pendingWorldTextCount() == 0, "endFrame clears world text");
+            check(wit.pendingCameraItemCount() == 0 && wit.pendingHandItemCount() == 0, "endFrame clears camera items");
         }
+
+        // Camera-space pass visibility predicate (note: Gpu.set_hand_hidden is intentionally excluded).
+        check(Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, true, false, false, false, false, false),
+            "camera-space pass renders in normal first person");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(true, true, true, false, false, false, false, false),
+            "camera-space pass skipped in panoramic mode");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, false, true, false, false, false, false, false),
+            "camera-space pass skipped without player");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, false, false, false, false, false, false),
+            "camera-space pass skipped in third person");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, true, true, false, false, false, false),
+            "camera-space pass skipped while sleeping");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, true, false, true, false, false, false),
+            "camera-space pass skipped when HUD hidden");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, true, false, false, true, false, false),
+            "camera-space pass skipped in spectator");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, true, false, false, false, true, false),
+            "camera-space pass skipped when detached camera hides hand");
+        check(!Mc264WorldItemText.shouldRenderCameraSpacePass(false, true, true, false, false, false, false, true),
+            "camera-space pass skipped when frame capture hides hand");
     }
 
     private static void testHelpersAndBoatState() {

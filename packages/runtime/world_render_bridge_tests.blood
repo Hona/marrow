@@ -176,5 +176,56 @@ test "world_render_bridge validates, bounds, clips, and enforces caps and client
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_UI_ENTITY, p_in, 48u32, p_out, 1u32, uh, bh) == 1i32
         sys.SysC.msys_mem_copy(p_out, mut r1)
         assert r1[0u64] == 1u8
+        let _ = dual_ring_cmd_pop(cc, mut out)
+
+        // WORLD_ITEM_SPACE_CAMERA: accepts valid camera item, rejects ENTITY_PHASE and space=4,
+        // and shares the 64/frame hand-space cap with FIRST_PERSON_*_HAND.
+        let creq: [u8; 220] = [0u8; 220] // 4 + 3 * 72
+        wire.put_u32_le(mut creq, 0u64, 3u32)
+        let c_ok: marrow.WorldItemInstance = marrow.WorldItemInstance.at(0x5555u64, 0.0f64, -0.2f64, -0.5f64)
+        c_ok.space = marrow.WORLD_ITEM_SPACE_CAMERA
+        let c_ep: marrow.WorldItemInstance = c_ok
+        c_ep.flags = marrow.WORLD_ITEM_FLAG_ENTITY_PHASE
+        let c_bad: marrow.WorldItemInstance = c_ok
+        c_bad.space = 4u8
+        assert marrow.encode_world_item(mut creq, 4u64, c_ok)
+        assert marrow.encode_world_item(mut creq, 76u64, c_ep)
+        assert marrow.encode_world_item(mut creq, 148u64, c_bad)
+        sys.SysC.msys_mem_write(p_in, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 220u32, p_out, 4u32, uh, bh) == 4i32
+        sys.SysC.msys_mem_copy(p_out, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 1u32
+        let .Some((op_c, _, len_c)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op_c == wire.CMD_MRHI_RESOURCE && len_c == 88u32
+        assert out[16u64 + 13u64] == marrow.WORLD_ITEM_SPACE_CAMERA
+
+        let sreq: [u8; 76] = [0u8; 76]
+        wire.put_u32_le(mut sreq, 0u64, 1u32)
+        let h_idx: u32 = 1u32
+        while h_idx < marrow.WORLD_ITEM_MAX_HAND_PER_FRAME {
+            let hi: marrow.WorldItemInstance = c_ok
+            hi.space = if (h_idx & 1u32) == 0u32 { marrow.WORLD_ITEM_SPACE_CAMERA } else { marrow.WORLD_ITEM_SPACE_FIRST_PERSON_OFF_HAND }
+            assert marrow.encode_world_item(mut sreq, 4u64, hi)
+            sys.SysC.msys_mem_write(p_in, sreq)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 76u32, p_out, 4u32, uh, bh) == 4i32
+            sys.SysC.msys_mem_copy(p_out, mut r4)
+            assert wire.get_u32_le(r4, 0u64) == 1u32
+            let _ = dual_ring_cmd_pop(cc, mut out)
+            h_idx += 1u32
+        }
+        assert marrow.encode_world_item(mut sreq, 4u64, c_ok)
+        sys.SysC.msys_mem_write(p_in, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 76u32, p_out, 4u32, uh, bh) == 4i32
+        sys.SysC.msys_mem_copy(p_out, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 0u32
+
+        {
+            let bc3: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc3.frame_index = 3u64
+            rt_slot_put<HostBridge>(bh, move bc3)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_GPU_WORLD_ITEM_DRAW, p_in, 76u32, p_out, 4u32, uh, bh) == 4i32
+        sys.SysC.msys_mem_copy(p_out, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 1u32
     }
 }

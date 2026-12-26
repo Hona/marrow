@@ -29,7 +29,7 @@ pub struct WorldRenderBudget {
     pub frame_idx: u64
     /// `WorldItemInstance` count emitted so far in `frame_idx`.
     pub items: u32
-    /// First-person held-item sub-item count emitted so far in `frame_idx`.
+    /// First-person hand-space and camera-space item count emitted so far in `frame_idx`.
     pub hand_items: u32
     /// `WorldTextCmd` count emitted so far in `frame_idx`.
     pub texts: u32
