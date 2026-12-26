@@ -7143,6 +7143,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         res
     }
+    fn container_name(dim: i32, x: i32, y: i32, z: i32) -> Option<str> {
+        std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            sim_container_name_locked(st, dim, x, y, z)
+        })
+    }
     fn container_slot_get(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> StackHandle {
         std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
             sim_container_slot_get_locked(st, dim, x, y, z, slot)

@@ -69,6 +69,10 @@ pub const PORT_IO_MAX_SLOTS: u64 = 64u64
 pub const PORT_INFO_WIRE_BYTES: u64 = 24u64
 /// Fixed wire size of a `ContainerInfo` header (including 1-byte presence tag + 3-byte pad).
 pub const CONTAINER_INFO_HDR_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian request size for `OP_WR_CONTAINER_NAME` (`dim, x, y, z: i32`).
+pub const CONTAINER_NAME_REQ_WIRE_BYTES: u64 = 16u64
+/// Maximum retained plain UTF-8 bytes returned by `WorldRead.container_name` (`512`).
+pub const CONTAINER_NAME_MAX_BYTES: u64 = 512u64
 /// Fixed wire size of a `BlockEntityInfo` payload (excluding 8-byte presence prefix).
 pub const BLOCK_ENTITY_INFO_WIRE_BYTES: u64 = 64u64
 /// Fixed wire size of a `BlockEntityInfo` reply header (8-byte prefix + 64-byte payload).
@@ -568,6 +572,8 @@ pub struct SimContainerEntry {
     pub flags: u32
     /// Unopened loot table identifier (empty when none).
     pub loot_table: str
+    /// Optional plain-text custom name (capped at `CONTAINER_NAME_MAX_BYTES`).
+    pub custom_name: Option<str>
     /// Canonical X coordinate (for double chests).
     pub canon_x: i32
     /// Canonical Y coordinate.
@@ -770,6 +776,7 @@ pub fn sim_set_container(
             dim, x, y, z,
             flags: eff_flags,
             loot_table: lt.clone(),
+            custom_name: .None,
             canon_x: x, canon_y: y, canon_z: z,
             generation: 1u64,
             slots: move slots,
@@ -819,6 +826,53 @@ pub fn sim_set_container_in_use(
                 cur | CONTAINER_FLAG_IN_USE
             } else {
                 cur & (~CONTAINER_FLAG_IN_USE)
+            }
+        }
+    })
+}
+
+priv fn spbe_clamp_container_name(text: str) -> str {
+    let raw: [u8] = text
+    if raw.len() <= CONTAINER_NAME_MAX_BYTES {
+        return text.clone()
+    }
+    let n: u64 = utf8_truncate_len(raw, CONTAINER_NAME_MAX_BYTES)
+    try { std.text.from_utf8_slice(raw[0u64..n])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Decodes an `OP_WR_CONTAINER_NAME` response (`0` for `.None`, `1` + `u32_le(len)` + UTF-8 for `.Some`).
+/// Returns `.None` when absent, malformed, longer than `CONTAINER_NAME_MAX_BYTES`, or invalid UTF-8.
+pub fn decode_container_name_resp(src: [u8]) -> Option<str> {
+    if src.len() < 1u64 { return .None }
+    let tag: u8 = src[0u64]
+    if tag == 0u8 { return .None }
+    if tag != 1u8 || src.len() < 5u64 { return .None }
+    let slen: u64 = wire.get_u32_le(src, 1u64).to_u64()
+    if slen > CONTAINER_NAME_MAX_BYTES || 5u64 + slen > src.len() { return .None }
+    try { .Some(std.text.from_utf8_slice(src[5u64..(5u64 + slen)])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Sets or clears the plain-text custom name on a simulated container without modifying its slots.
+/// Names longer than `CONTAINER_NAME_MAX_BYTES` are truncated on a UTF-8 code-point boundary.
+pub fn sim_set_container_name(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    name: Option<str>,
+) {
+    let has_name: bool = name.is_some()
+    let clamped: str = match name {
+        .Some(text) => spbe_clamp_container_name(text),
+        .None => "",
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if spbe_find_container(st.port_be, dim, x, y, z) is .Some(idx) {
+            st.port_be.containers[idx].custom_name = if has_name {
+                .Some(clamped.clone())
+            } else {
+                .None
             }
         }
     })
@@ -1114,6 +1168,49 @@ pub fn sim_container_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32,
         fl = fl | CONTAINER_FLAG_IN_USE
     }
     .Some(ContainerInfo { slot_count: n.to_u32(), flags: fl, loot_table_len: 0u32 })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.container_name`.
+/// For simulated double chests (`CONTAINER_FLAG_IS_DOUBLE`), checks the half at
+/// `(canon_x, canon_y, canon_z)` first and then the paired half sharing that canonical
+/// position in `dim`, returning `.None` when neither half has a custom name.
+pub fn sim_container_name_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<str> {
+    let .Some(idx) = spbe_find_container(st.port_be, dim, x, y, z) else { return .None }
+    if (st.port_be.containers[idx].flags & CONTAINER_FLAG_IS_DOUBLE) != 0u32 {
+        let cx: i32 = st.port_be.containers[idx].canon_x
+        let cy: i32 = st.port_be.containers[idx].canon_y
+        let cz: i32 = st.port_be.containers[idx].canon_z
+        if spbe_find_container(st.port_be, dim, cx, cy, cz) is .Some(cidx) {
+            if (st.port_be.containers[cidx].flags & CONTAINER_FLAG_IS_DOUBLE) != 0u32
+                && st.port_be.containers[cidx].canon_x == cx
+                && st.port_be.containers[cidx].canon_y == cy
+                && st.port_be.containers[cidx].canon_z == cz
+            {
+                if st.port_be.containers[cidx].custom_name is .Some(n) {
+                    return .Some(spbe_clamp_container_name(n))
+                }
+            }
+        }
+        let i: u64 = 0u64
+        while i < st.port_be.containers.len() {
+            if st.port_be.containers[i].dim == dim
+                && (st.port_be.containers[i].flags & CONTAINER_FLAG_IS_DOUBLE) != 0u32
+                && st.port_be.containers[i].canon_x == cx
+                && st.port_be.containers[i].canon_y == cy
+                && st.port_be.containers[i].canon_z == cz
+            {
+                if st.port_be.containers[i].custom_name is .Some(n) {
+                    return .Some(spbe_clamp_container_name(n))
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if st.port_be.containers[idx].custom_name is .Some(n) {
+        return .Some(spbe_clamp_container_name(n))
+    }
+    .None
 }
 
 /// Locked `SimHost` implementation of `WorldRead.container_slot_get`.

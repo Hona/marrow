@@ -4,6 +4,7 @@ import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.Xxh64;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -22,6 +24,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
+import net.minecraft.world.Nameable;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.WorldlyContainerHolder;
@@ -35,6 +38,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.DoubleBlockCombiner;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BeaconBlockEntity;
@@ -63,6 +67,7 @@ final class Mc264PortBeOps {
         return switch (op) {
             case HostCallCodec.HC_PORT_INFO -> hcPortInfo(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_INFO -> hcContainerInfo(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_CONTAINER_NAME -> hcContainerName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_GET -> hcContainerSlotGet(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_CONTAINER_SLOT_NAME -> hcContainerSlotName(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_ENTITY_INFO -> hcBlockEntityInfo(ad, in, inLen, out, outCap);
@@ -389,6 +394,146 @@ final class Mc264PortBeOps {
             }
         }
         return target instanceof CompoundContainer targetCompound && targetCompound.contains(slotContainer);
+    }
+
+    /**
+     * Matches vanilla {@code ChestBlock.MENU_PROVIDER_COMBINER} title selection for double chests
+     * ({@code first} then {@code second}), returning {@code null} instead of the default
+     * {@code container.chestDouble} translation when neither half has a custom name.
+     */
+    static final DoubleBlockCombiner.Combiner<ChestBlockEntity, Component> CHEST_CUSTOM_NAME_COMBINER =
+        new DoubleBlockCombiner.Combiner<>() {
+            @Override
+            public Component acceptDouble(ChestBlockEntity first, ChestBlockEntity second) {
+                if (first != null && !first.isRemoved() && first.hasCustomName() && first.getCustomName() != null) {
+                    return first.getDisplayName();
+                }
+                if (second != null && !second.isRemoved() && second.hasCustomName() && second.getCustomName() != null) {
+                    return second.getDisplayName();
+                }
+                return null;
+            }
+
+            @Override
+            public Component acceptSingle(ChestBlockEntity single) {
+                return singleContainerCustomName(single);
+            }
+
+            @Override
+            public Component acceptNone() {
+                return null;
+            }
+        };
+
+    /**
+     * Returns the custom name component of a single non-removed {@link Container} block entity
+     * that implements {@link Nameable}, or {@code null} when unnamed or not a container.
+     * Never reads items, unpacks loot tables, or serializes NBT.
+     */
+    static Component singleContainerCustomName(BlockEntity be) {
+        if (!(be instanceof Container) || !(be instanceof Nameable nameable) || be.isRemoved()) {
+            return null;
+        }
+        if (!nameable.hasCustomName()) {
+            return null;
+        }
+        return nameable.getCustomName();
+    }
+
+    /**
+     * Resolves the custom name component of a loaded vanilla (non-Marrow) block container without
+     * force-loading neighbor chunks, reading items, unpacking loot tables, or serializing NBT.
+     */
+    static Component resolveContainerCustomName(ServerLevel sl, BlockPos pos) {
+        if (sl == null || pos == null || !sl.isInWorldBounds(pos)) {
+            return null;
+        }
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            return null;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (state == null || state.isAir() || !state.hasBlockEntity()) {
+            return null;
+        }
+        Block block = state.getBlock();
+        if (block instanceof MarrowBlockBases.MarrowBlockRef) {
+            return null;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof Container) || be.isRemoved()) {
+            return null;
+        }
+        if (be instanceof ChestBlockEntity && block instanceof ChestBlock chestBlock) {
+            BlockPos partnerPos = Mc264Adapter.connectedChestPartner(pos, state);
+            if (partnerPos != null && sl.isInWorldBounds(partnerPos)) {
+                LevelChunk partnerChunk = sl.getChunkSource().getChunkNow(
+                    partnerPos.getX() >> 4, partnerPos.getZ() >> 4
+                );
+                if (partnerChunk != null && !partnerChunk.isEmpty()) {
+                    BlockEntity partnerBe = partnerChunk.getBlockEntity(
+                        partnerPos, LevelChunk.EntityCreationType.CHECK
+                    );
+                    if (partnerBe instanceof ChestBlockEntity && !partnerBe.isRemoved()) {
+                        return chestBlock.combine(state, sl, pos, true).apply(CHEST_CUSTOM_NAME_COMBINER);
+                    }
+                }
+            }
+        }
+        return singleContainerCustomName(be);
+    }
+
+    /**
+     * Encodes an optional container custom name using {@code encode_opt_str_resp} framing:
+     * {@code 0} (1 B) when {@code name == null}, or {@code 1} + {@code len:u32_le} + plain UTF-8
+     * (capped at {@link HostCallCodec#CONTAINER_NAME_MAX_BYTES} on a code-point boundary).
+     */
+    static int encodeContainerName(Component name, byte[] out, int outCap) {
+        if (out == null || outCap < 1 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (name == null) {
+            out[0] = 0;
+            return 1;
+        }
+        String plain = Mc264ItemDetails.componentPlain(name, HostCallCodec.CONTAINER_NAME_MAX_BYTES);
+        byte[] utf8 = ItemDetailsCodec.encodeBoundedUtf8(plain, HostCallCodec.CONTAINER_NAME_MAX_BYTES);
+        int need = 5 + utf8.length;
+        if (outCap < need) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        out[0] = 1;
+        HostCallCodec.putLe32(out, 1, utf8.length);
+        if (utf8.length > 0) {
+            System.arraycopy(utf8, 0, out, 5, utf8.length);
+        }
+        return need;
+    }
+
+    // in: dim:i32, x:i32, y:i32, z:i32 (16 B)
+    // out: 0:u8 (1 B, absent) | 1:u8, len:u32_le, utf8[len] (5 + len B, len <= 512)
+    private static int hcContainerName(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || out == null || inLen != HostCallCodec.CONTAINER_NAME_REQ_WIRE_BYTES || in.length < inLen) {
+            return HostCallCodec.HC_ERR_BAD_ARG;
+        }
+        if (outCap < 1 || out.length < outCap) {
+            return HostCallCodec.HC_ERR_TOO_SMALL;
+        }
+        if (ad == null || ad.isServerStoppingOrStopped()) {
+            out[0] = 0;
+            return 1;
+        }
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        ServerLevel sl = serverLevelOnThread(ad, dim);
+        if (sl == null) {
+            out[0] = 0;
+            return 1;
+        }
+        Component name = resolveContainerCustomName(sl, new BlockPos(x, y, z));
+        return encodeContainerName(name, out, outCap);
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32, slot:u16 (18 B)

@@ -574,6 +574,33 @@ priv fn mock_dispatch(
             wire.put_u32_le(mut out, 1u64, bits)
             mock_finish(lm, 5u64)
         },
+        0x07ACu32 => {
+            if in_bytes.len() != CONTAINER_NAME_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+            let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+            if x == 1i32 {
+                let enc: Vec<u8> = encode_opt_str_resp(.Some("Ores"))
+                mock_write_vec(lm, enc.view_of(), mut out)
+            } else if x == 2i32 {
+                let enc: Vec<u8> = encode_opt_str_resp(.Some(""))
+                mock_write_vec(lm, enc.view_of(), mut out)
+            } else if x == 4i32 {
+                out[0u64] = 9u8
+                mock_finish(lm, 1u64)
+            } else if x == 5i32 {
+                out[0u64] = 1u8
+                wire.put_u32_le(mut out, 1u64, 10u32)
+                out[5u64] = 0x41u8
+                mock_finish(lm, 6u64)
+            } else if x == 6i32 {
+                out[0u64] = 1u8
+                wire.put_u32_le(mut out, 1u64, 1u32)
+                out[5u64] = 0xFFu8
+                mock_finish(lm, 6u64)
+            } else {
+                let enc: Vec<u8> = encode_opt_str_resp(.None)
+                mock_write_vec(lm, enc.view_of(), mut out)
+            }
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -5870,6 +5897,45 @@ test "issue_1049_bmod_entity_play_ambient_sound_wire_and_gates" {
         }
         provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
             assert !WorldWrite.entity_play_ambient_sound(cow)
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1038_bmod_container_name_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.container_name(-1i32, 1i32, 64i32, -7i32) == .Some("Ores")
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == CONTAINER_NAME_REQ_WIRE_BYTES
+            assert wire.get_i32_le(req.view_of(), 0u64) == -1i32
+            assert wire.get_i32_le(req.view_of(), 4u64) == 1i32
+            assert wire.get_i32_le(req.view_of(), 8u64) == 64i32
+            assert wire.get_i32_le(req.view_of(), 12u64) == -7i32
+
+            assert WorldRead.container_name(0i32, 2i32, 64i32, 0i32) == .Some("")
+            assert WorldRead.container_name(0i32, 3i32, 64i32, 0i32) is .None
+            // Malformed tag, truncated payload, and invalid UTF-8 fail closed to .None.
+            assert WorldRead.container_name(0i32, 4i32, 64i32, 0i32) is .None
+            assert WorldRead.container_name(0i32, 5i32, 64i32, 0i32) is .None
+            assert WorldRead.container_name(0i32, 6i32, 64i32, 0i32) is .None
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.container_name(0i32, 1i32, 64i32, 0i32) is .None
         }
         assert mock_call_count(s) == before_no
     }
