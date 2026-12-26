@@ -375,3 +375,161 @@ test "issue_1064_sim_player_use_block" {
 
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn po_respawn_codec_zero_alloc(r: PlayerRespawn) -> bool {
+    let raw: [u8; 25] = [0u8; 25]
+    if !encode_player_respawn(r, mut raw) {
+        return false
+    }
+    if decode_player_respawn(raw) != .Some(r) {
+        return false
+    }
+    let resp: [u8; 26] = [0u8; 26]
+    let n: u64 = encode_player_respawn_resp(.Some(r), mut resp)
+    if n != PLAYER_RESPAWN_RESP_BYTES {
+        return false
+    }
+    if decode_player_respawn_resp(resp[0u64..n]) != .Some(.Some(r)) {
+        return false
+    }
+    let n0: u64 = encode_player_respawn_resp(.None, mut resp)
+    n0 == 1u64 && decode_player_respawn_resp(resp[0u64..n0]) == .Some(.None)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn po_respawn_read_zero_alloc(player_id: u32) -> Option<PlayerRespawn> needs { WorldRead } {
+    WorldRead.player_respawn(player_id)
+}
+
+test "issue_1080_sim_player_respawn_and_codecs" {
+    assert PLAYER_RESPAWN_WIRE_BYTES == 25u64
+    assert PLAYER_RESPAWN_RESP_BYTES == 26u64
+
+    let bed: PlayerRespawn = PlayerRespawn {
+        dim: 0i32,
+        x: 10i32,
+        y: 64i32,
+        z: 10i32,
+        yaw: 90.0f32,
+        pitch: 0.0f32,
+        forced: false,
+    }
+    let anchor: PlayerRespawn = PlayerRespawn {
+        dim: -1i32,
+        x: -128i32,
+        y: 32i32,
+        z: 4096i32,
+        yaw: -179.5f32,
+        pitch: -45.25f32,
+        forced: true,
+    }
+    let custom: PlayerRespawn = PlayerRespawn {
+        dim: 0x4000_002Ai32,
+        x: -29_999_984i32,
+        y: -64i32,
+        z: 29_999_984i32,
+        yaw: 180.0f32,
+        pitch: 90.0f32,
+        forced: true,
+    }
+    assert po_respawn_codec_zero_alloc(bed)
+    assert po_respawn_codec_zero_alloc(anchor)
+    assert po_respawn_codec_zero_alloc(custom)
+
+    // Length and tag validation.
+    let short_raw: [u8; 24] = [0u8; 24]
+    assert !encode_player_respawn(bed, mut short_raw)
+    assert decode_player_respawn(short_raw) is .None
+    let long_raw: [u8; 26] = [0u8; 26]
+    assert decode_player_respawn(long_raw) is .None
+    let empty: [u8; 0] = []
+    assert encode_player_respawn_resp(.None, mut empty) == 0u64
+    assert decode_player_respawn_resp(empty) is .None
+    let short_resp: [u8; 25] = [0u8; 25]
+    assert encode_player_respawn_resp(.Some(bed), mut short_resp) == 0u64
+    let bad_none: [u8; 2] = [0u8, 0u8]
+    assert decode_player_respawn_resp(bad_none) is .None
+    let bad_tag: [u8; 26] = [0u8; 26]
+    assert encode_player_respawn_resp(.Some(bed), mut bad_tag) == 26u64
+    bad_tag[0u64] = 2u8
+    assert decode_player_respawn_resp(bad_tag) is .None
+    bad_tag[0u64] = 1u8
+    assert decode_player_respawn_resp(bad_tag[0u64..25u64]) is .None
+
+    // Invalid forced byte and non-finite yaw/pitch fail closed.
+    let raw: [u8; 25] = [0u8; 25]
+    assert encode_player_respawn(bed, mut raw)
+    raw[24u64] = 2u8
+    assert decode_player_respawn(raw) is .None
+    raw[24u64] = 255u8
+    assert decode_player_respawn(raw) is .None
+    raw[24u64] = 0u8
+    for bad_bits in [0x7FC0_0000u32, 0x7F80_0000u32, 0xFF80_0000u32] {
+        let bad_f: f32 = f32.from_bits(bad_bits)
+        let by: PlayerRespawn = PlayerRespawn { dim: 0i32, x: 1i32, y: 2i32, z: 3i32, yaw: bad_f, pitch: 0.0f32, forced: false }
+        let bp: PlayerRespawn = PlayerRespawn { dim: 0i32, x: 1i32, y: 2i32, z: 3i32, yaw: 0.0f32, pitch: bad_f, forced: false }
+        let tmp: [u8; 26] = [0u8; 26]
+        assert !encode_player_respawn(by, mut tmp)
+        assert !encode_player_respawn(bp, mut tmp)
+        assert encode_player_respawn_resp(.Some(by), mut tmp) == 0u64
+        assert encode_player_respawn_resp(.Some(bp), mut tmp) == 0u64
+        wire.put_u32_le(mut raw, 16u64, bad_bits)
+        wire.put_u32_le(mut raw, 20u64, 0u32)
+        assert decode_player_respawn(raw) is .None
+        wire.put_u32_le(mut raw, 16u64, 0u32)
+        wire.put_u32_le(mut raw, 20u64, bad_bits)
+        assert decode_player_respawn(raw) is .None
+    }
+
+    // SimHost parity: default None, set, overwrite, ignore non-finite, clear, cap gating.
+    let s = sim_new()
+    let pid: u32 = 7u32
+    let _ = sim_add_player(s, pid, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { SimHost(s) } {
+        assert po_respawn_read_zero_alloc(pid) is .None
+        assert po_respawn_read_zero_alloc(999u32) is .None
+    }
+    sim_set_player_respawn(s, pid, bed)
+    sim_set_player_respawn(s, LOCAL_PLAYER_ID, anchor)
+    // Non-finite yaw/pitch is ignored and leaves the existing respawn untouched.
+    sim_set_player_respawn(s, pid, PlayerRespawn {
+        dim: 1i32, x: 0i32, y: 0i32, z: 0i32,
+        yaw: f32.from_bits(0x7FC0_0000u32), pitch: 0.0f32, forced: true,
+    })
+    provide { SimHost(s) } {
+        assert po_respawn_read_zero_alloc(pid) == .Some(bed)
+        assert po_respawn_read_zero_alloc(LOCAL_PLAYER_ID) == .Some(anchor)
+        assert po_respawn_read_zero_alloc(999u32) is .None
+    }
+    sim_set_player_respawn(s, pid, custom)
+    provide { SimHost(s) } {
+        assert po_respawn_read_zero_alloc(pid) == .Some(custom)
+    }
+
+    // Gated on SVC_BIT_WORLD_READ (does not require SVC_BIT_WORLD_WRITE).
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_WORLD_READ
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.player_respawn(pid) == .Some(custom)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_READ)
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.player_respawn(pid) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+
+    sim_clear_player_respawn(s, pid)
+    sim_clear_player_respawn(s, 999u32)
+    provide { SimHost(s) } {
+        assert WorldRead.player_respawn(pid) is .None
+        assert WorldRead.player_respawn(LOCAL_PLAYER_ID) == .Some(anchor)
+    }
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

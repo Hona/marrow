@@ -6701,6 +6701,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_ender_chest_slots(mut b_sl[0u64], player_id, mut out)
     }
+    fn player_respawn(player_id: u32) -> Option<marrow.PlayerRespawn> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_respawn(mut b_sl[0u64], player_id)
+    }
     fn component_read(meta_id: u32, component_hash: u64, mut out: [u8]) -> i64 {
         rtw_component_read(h, meta_id, 0u32, component_hash, mut out)
     }

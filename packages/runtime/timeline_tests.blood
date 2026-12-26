@@ -1947,6 +1947,35 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
         if op_u == SYNC_OP_PLAYER_TEAM || op_u == SYNC_OP_PLAYER_OPEN_MENU || op_u == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT {
             return 0i32
         }
+        if op_u == SYNC_OP_PLAYER_RESPAWN {
+            if in_addr != 0u64 && in_len == 4i32 && out_cap >= 25i32 {
+                let req: [u8; 4] = [0u8; 4]
+                sys.SysC.msys_mem_copy(in_addr, mut req)
+                let mc_id: u32 = wire.get_u32_le(req, 0u64)
+                if mc_id == 7u32 {
+                    let r: [u8; 25] = [0u8; 25]
+                    wire.put_i32_le(mut r, 0u64, -1i32)
+                    wire.put_i32_le(mut r, 4u64, 10i32)
+                    wire.put_i32_le(mut r, 8u64, 64i32)
+                    wire.put_i32_le(mut r, 12u64, -32i32)
+                    wire.put_u32_le(mut r, 16u64, (-135.5f32).to_bits())
+                    wire.put_u32_le(mut r, 20u64, (12.25f32).to_bits())
+                    r[24u64] = 1u8
+                    sys.SysC.msys_mem_write(out_addr, r)
+                    return 25i32
+                }
+                if mc_id == 0xBADu32 {
+                    let r: [u8; 25] = [0u8; 25]
+                    r[24u64] = 2u8
+                    sys.SysC.msys_mem_write(out_addr, r)
+                    return 25i32
+                }
+                if mc_id == 0xBAEu32 {
+                    return 12i32
+                }
+            }
+            return 0i32
+        }
         if op_u == SYNC_OP_ATTR_VALUE && out_cap >= 9i32 {
             let r: [u8; 9] = [0u8; 9]
             r[0u64] = 1u8
@@ -2131,7 +2160,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 82] = [
+        let read_ops: [u32; 83] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2149,6 +2178,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_PLAYER_TEAM,
             SYNC_OP_PLAYER_OPEN_MENU,
             SYNC_OP_ENTITY_EYE_HEIGHT,
+            SYNC_OP_PLAYER_RESPAWN,
             HC_BLOCK_PLACEMENT_STATE,
             HC_BLOCK_TOOL_CHECK,
             HC_PORT_INFO,

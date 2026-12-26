@@ -7963,7 +7963,9 @@ priv fn svc_dispatch_world_read(
         svc_wr_loaded_chunks(bh, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_SAVED_REGIONS_REQ && op <= marrow.OP_WR_TERRAIN_PREVIEW_INFO {
         svc_wr_world_query(bh, jh, mod_slot, op, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WR_PLAYER_EXHAUSTION && op <= marrow.OP_WR_PLAYER_ENDER_CHEST_SLOTS {
+    } else if (op >= marrow.OP_WR_PLAYER_EXHAUSTION && op <= marrow.OP_WR_PLAYER_ENDER_CHEST_SLOTS)
+        || op == marrow.OP_WR_PLAYER_RESPAWN
+    {
         svc_wr_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_COMPONENT_READ && op <= marrow.OP_WR_ITEM_TEXT_FOR {
         svc_wr_item_comp(bh, op, in_bytes, out_ptr, out_cap)

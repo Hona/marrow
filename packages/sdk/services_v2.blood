@@ -3699,6 +3699,16 @@ pub shareable service WorldRead {
     /// (lazily interning `meta_id` for non-empty component patches) and returns `27`, or `0` when
     /// absent or called on a live client hook.
     fn player_ender_chest_slots(player_id: u32, mut out: [ContainerSlot]) -> u32
+    /// Returns `player_id`'s stored respawn block configuration (`ServerPlayer.getRespawnConfig()`),
+    /// or `.None` when the player has none, is unknown, removed, or synthetic, when the stored
+    /// dimension is unknown or unmapped on the server, or when called on a client hook, a remote
+    /// session, off the server thread, or while the server is stopping or stopped.
+    ///
+    /// Server-only; gated on `.WorldRead`. On live hosts, calling from a client hook or remote
+    /// session fails with `SVC_ERR_DENIED` at the vtable (and returns `.None` through the SDK).
+    /// Never loads chunks: this returns the stored bed, respawn anchor, or `/spawnpoint` block
+    /// config, not the chunk-loading stand-up position from `findRespawnPositionAndUseSpawnBlock`.
+    fn player_respawn(player_id: u32) -> Option<PlayerRespawn>
     /// Reads canonical `MCP1` bytes for `meta_id` (when `component_hash == 0`) or the raw payload of
     /// a single present component entry matching `component_hash = xxh64("ns:path", 0)`.
     ///

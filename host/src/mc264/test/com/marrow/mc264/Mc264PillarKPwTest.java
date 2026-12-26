@@ -531,6 +531,167 @@ public final class Mc264PillarKPwTest {
             "26.4.1 WorldBorder.isWithinBounds(BlockPos)Z present");
     }
 
+    private static void testPlayerRespawn() {
+        check(PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN == 36, "SYNC_OP_PLAYER_RESPAWN == 36");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN), "respawn in player sync op range");
+
+        byte[] req = new byte[PlayerOpsCodec.PLAYER_RESPAWN_REQ_BYTES];
+        PlayerOpsCodec.putLe32(req, 0, 42);
+        byte[] out = new byte[PlayerOpsCodec.PLAYER_RESPAWN_RESP_BYTES];
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, null, 4, out, 25) == -1, "respawn null in rejected");
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, req, 3, out, 25) == -1, "respawn short inLen rejected");
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, new byte[5], 5, out, 25) == -1, "respawn long inLen rejected");
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, new byte[3], 4, out, 25) == -1, "respawn short backing in rejected");
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, req, 4, null, 25) == -1, "respawn null out rejected");
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, req, 4, out, 24) == -1, "respawn short outCap rejected");
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, req, 4, new byte[24], 25) == -1, "respawn short backing out rejected");
+
+        out[0] = 0x77;
+        check(Mc264PlayerOps.syncPlayerRespawn(null, null, req, 4, out, 25) == 0, "respawn null server returns 0");
+        check(out[0] == 0x77, "respawn null server leaves out untouched");
+
+        Mc264PlayerOps ops = new Mc264PlayerOps(null);
+        check(ops.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_PLAYER_RESPAWN, req, 4, out, 25) == -1,
+            "handleSyncCall rejects null server for respawn");
+
+        check(Mc264PlayerOps.encodePlayerRespawnConfig(null, out, 25) == 0, "null RespawnConfig returns 0");
+        check(Mc264PlayerOps.encodePlayerRespawnConfig(null, null, 25) == 0, "null RespawnConfig and out returns 0");
+
+        // Level.<clinit> touches ExtraCodecs (StringEscapeUtils) and BuiltInRegistries (requires Bootstrap + slf4j).
+        if (Mc264PillarKPwTest.class.getClassLoader().getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null
+            && Mc264PillarKPwTest.class.getClassLoader().getResource("org/slf4j/LoggerFactory.class") != null) {
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+            // Direct encoding against real Minecraft 26.4.1 RespawnConfig / RespawnData / Level keys.
+            net.minecraft.world.level.storage.LevelData.RespawnData rdNether =
+                net.minecraft.world.level.storage.LevelData.RespawnData.of(
+                    net.minecraft.world.level.Level.NETHER,
+                    new net.minecraft.core.BlockPos(10, 64, -20),
+                    90.5f,
+                    -15.25f
+                );
+            net.minecraft.server.level.ServerPlayer.RespawnConfig cfgNether =
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(rdNether, true);
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(cfgNether, out, 25) == 25, "encode nether respawn");
+            check(PlayerOpsCodec.le32(out, 0) == -1, "nether dim == -1");
+            check(PlayerOpsCodec.le32(out, 4) == 10, "respawn x == 10");
+            check(PlayerOpsCodec.le32(out, 8) == 64, "respawn y == 64");
+            check(PlayerOpsCodec.le32(out, 12) == -20, "respawn z == -20");
+            check(Float.intBitsToFloat(PlayerOpsCodec.le32(out, 16)) == 90.5f, "respawn yaw == 90.5");
+            check(Float.intBitsToFloat(PlayerOpsCodec.le32(out, 20)) == -15.25f, "respawn pitch == -15.25");
+            check(out[24] == 1, "respawn forced == 1");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(cfgNether, out, 24) == 0, "encode short outCap returns 0");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(cfgNether, out, 64) == 25, "encode clamps outCap to out.length");
+
+            net.minecraft.world.level.storage.LevelData.RespawnData rdOw =
+                net.minecraft.world.level.storage.LevelData.RespawnData.of(
+                    net.minecraft.world.level.Level.OVERWORLD,
+                    new net.minecraft.core.BlockPos(-5, 70, 12),
+                    0.0f,
+                    0.0f
+                );
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(rdOw, false), out, 25) == 25,
+                "encode overworld respawn");
+            check(PlayerOpsCodec.le32(out, 0) == 0, "overworld dim == 0");
+            check(out[24] == 0, "respawn forced == 0");
+
+            net.minecraft.world.level.storage.LevelData.RespawnData rdEnd =
+                net.minecraft.world.level.storage.LevelData.RespawnData.of(
+                    net.minecraft.world.level.Level.END,
+                    new net.minecraft.core.BlockPos(0, 50, 0),
+                    180.0f,
+                    45.0f
+                );
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(rdEnd, true), out, 25) == 25,
+                "encode end respawn");
+            check(PlayerOpsCodec.le32(out, 0) == 1, "end dim == 1");
+
+            // Null nested fields and non-finite angles return 0 (no silent Overworld fallback).
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(null, false), out, 25) == 0,
+                "null respawnData returns 0");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(
+                    new net.minecraft.world.level.storage.LevelData.RespawnData(null, 0f, 0f), false), out, 25) == 0,
+                "null globalPos returns 0");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(
+                    new net.minecraft.world.level.storage.LevelData.RespawnData(
+                        new net.minecraft.core.GlobalPos(null, new net.minecraft.core.BlockPos(1, 2, 3)), 0f, 0f),
+                    false), out, 25) == 0,
+                "null dimension returns 0");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(
+                    new net.minecraft.world.level.storage.LevelData.RespawnData(
+                        new net.minecraft.core.GlobalPos(net.minecraft.world.level.Level.OVERWORLD, null), 0f, 0f),
+                    false), out, 25) == 0,
+                "null pos returns 0");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(
+                    new net.minecraft.world.level.storage.LevelData.RespawnData(
+                        net.minecraft.core.GlobalPos.of(net.minecraft.world.level.Level.OVERWORLD,
+                            new net.minecraft.core.BlockPos(1, 2, 3)), Float.NaN, 0f),
+                    false), out, 25) == 0,
+                "NaN yaw returns 0");
+            check(Mc264PlayerOps.encodePlayerRespawnConfig(
+                new net.minecraft.server.level.ServerPlayer.RespawnConfig(
+                    new net.minecraft.world.level.storage.LevelData.RespawnData(
+                        net.minecraft.core.GlobalPos.of(net.minecraft.world.level.Level.OVERWORLD,
+                            new net.minecraft.core.BlockPos(1, 2, 3)), 0f, Float.POSITIVE_INFINITY),
+                    false), out, 25) == 0,
+                "Inf pitch returns 0");
+        }
+
+        // Bytecode contract against Mc264PlayerOps and real Minecraft 26.4.1 classes (no chunk loading).
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "handleSyncCall",
+            "isSameThread", "syncPlayerRespawn"),
+            "handleSyncCall routes SYNC_OP_PLAYER_RESPAWN on server thread");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "syncPlayerRespawn",
+            "isSameThread", "isServerStoppingOrStopped", "getPlayerList", "findPlayerByMcId",
+            "isRemoved", "isSyntheticPlayer", "getRespawnConfig", "respawnData", "globalPos",
+            "dimension", "identifier", "getLevel", "encodePlayerRespawnConfig"),
+            "syncPlayerRespawn enforces thread/stop/player/dimension guards");
+        check(methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "encodePlayerRespawnConfig",
+            "respawnData", "globalPos", "dimension", "identifier", "pos", "yaw", "pitch",
+            "isFinite", "dimensionId", "forced", "encodePlayerRespawn"),
+            "encodePlayerRespawnConfig reads all RespawnConfig fields");
+        for (String forbidden : new String[] {
+            "findRespawnPositionAndUseSpawnBlock", "findRespawnAndUseSpawnBlock",
+            "getChunk", "getChunkNow", "getBlockState"
+        }) {
+            check(!methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "syncPlayerRespawn", forbidden),
+                "syncPlayerRespawn must not call " + forbidden);
+            check(!methodReferences("com/marrow/mc264/Mc264PlayerOps.class", "encodePlayerRespawnConfig", forbidden),
+                "encodePlayerRespawnConfig must not call " + forbidden);
+        }
+        check(hasMethod("net/minecraft/server/level/ServerPlayer.class", "getRespawnConfig",
+            "()Lnet/minecraft/server/level/ServerPlayer$RespawnConfig;"),
+            "26.4.1 ServerPlayer.getRespawnConfig present");
+        check(hasMethod("net/minecraft/server/level/ServerPlayer$RespawnConfig.class", "respawnData",
+            "()Lnet/minecraft/world/level/storage/LevelData$RespawnData;"),
+            "26.4.1 RespawnConfig.respawnData present");
+        check(hasMethod("net/minecraft/server/level/ServerPlayer$RespawnConfig.class", "forced", "()Z"),
+            "26.4.1 RespawnConfig.forced present");
+        check(hasMethod("net/minecraft/world/level/storage/LevelData$RespawnData.class", "globalPos",
+            "()Lnet/minecraft/core/GlobalPos;"),
+            "26.4.1 RespawnData.globalPos present");
+        check(hasMethod("net/minecraft/world/level/storage/LevelData$RespawnData.class", "dimension",
+            "()Lnet/minecraft/resources/ResourceKey;"),
+            "26.4.1 RespawnData.dimension present");
+        check(hasMethod("net/minecraft/world/level/storage/LevelData$RespawnData.class", "pos",
+            "()Lnet/minecraft/core/BlockPos;"),
+            "26.4.1 RespawnData.pos present");
+        check(hasMethod("net/minecraft/world/level/storage/LevelData$RespawnData.class", "yaw", "()F"),
+            "26.4.1 RespawnData.yaw present");
+        check(hasMethod("net/minecraft/world/level/storage/LevelData$RespawnData.class", "pitch", "()F"),
+            "26.4.1 RespawnData.pitch present");
+        check(hasMethod("net/minecraft/server/MinecraftServer.class", "getLevel",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;"),
+            "26.4.1 MinecraftServer.getLevel present");
+    }
+
     private static boolean hasMethod(String resource, String methodName, String descriptor) {
         try (java.io.InputStream in = Mc264PillarKPwTest.class.getClassLoader().getResourceAsStream(resource)) {
             if (in == null) {
@@ -921,6 +1082,7 @@ public final class Mc264PillarKPwTest {
         testPlayerOpenMenuTracker();
         testPlayerSetGameMode();
         testPlayerUseBlock();
+        testPlayerRespawn();
         testClientJsonMessages();
         boolean ranBoot = false;
         if (hasClientJsonBootstrapDeps()) {
