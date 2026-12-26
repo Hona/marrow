@@ -3487,6 +3487,32 @@ pub shareable service Gpu {
     /// change, shutdown, and when the target entity is removed from the client level. Client-only
     /// (requires `.Render`; denied with `SVC_ERR_DENIED` on server hooks and dedicated servers).
     fn held_item_tint_set(entity: ai.EntityId, hand: u8, rgba: u32) -> bool
+    /// Sets or clears a render-only override for the time of day and weather drawn on this client.
+    ///
+    /// Does not change server state, game rules, `WorldRead.world_info`, `ClientLevel` clocks,
+    /// `ClientLevel.getRainLevel`/`getThunderLevel`, or client simulation ticks. Only client
+    /// rendering reads it: sky color, sun and moon angles, moon phase, stars, sunrise/sunset glow,
+    /// cloud color, lightmap, atmospheric fog, rain/snow columns, rain splash/smoke particles and
+    /// local rain sound, and Bloodstream/atmosphere shader uniforms.
+    ///
+    /// Pass a negative value (`SKY_OVERRIDE_TIME_INHERIT` / `SKY_OVERRIDE_WEATHER_INHERIT`) to
+    /// leave that component un-overridden; passing all three negative clears this mod's override.
+    /// Non-negative `day_time` wraps modulo `SKY_OVERRIDE_DAY_TIME_PERIOD` (`192_000` ticks,
+    /// eight `24_000`-tick days) so both time of day and the 8-phase vanilla moon cycle stay
+    /// intact. Rejects `NaN` and `+-Inf` for `rain` or `thunder` (returns `false` and keeps
+    /// any prior override); finite values above `1.0` clamp to `1.0`, and `-0.0` normalizes to
+    /// `0.0`. Weather overrides apply only in dimensions where `canHaveWeather()` is true, and
+    /// `thunder == 0.0` also hides lightning sky flashes.
+    ///
+    /// Composes across active mod slots per component with latest writer wins (matching
+    /// `set_fog_override`); clearing or unloading a mod restores earlier slots' values.
+    /// `set_weather_suppress` remains independent and still hides rain/snow columns, splash
+    /// particles, or rain sound even when `rain > 0.0` is overridden here (while keeping the
+    /// overridden sky, fog, and lightmap). Persists across dimension swaps, and clears
+    /// automatically on mod disable, reload, unload, quarantine, pack swap, disconnect, and
+    /// shutdown. Client-only; returns `false` on server, audio, job, and dedicated-server calls
+    /// or without `.Render`.
+    fn set_sky_override(day_time: i64, rain: f32, thunder: f32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

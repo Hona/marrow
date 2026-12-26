@@ -46,6 +46,8 @@ pub const SYNC_OP_CLIENT_ENTITY_EVENTS: u32 = 424u32
 pub const SYNC_OP_CLIENT_SOUND_EVENTS: u32 = 425u32
 /// Host sync opcode: query `ItemEntity.getAge()` in ticks (common: client and server).
 pub const SYNC_OP_ENTITY_AGE_TICKS: u32 = 426u32
+/// Host sync opcode: set or clear one mod slot's render-only time-of-day and weather override.
+pub const SYNC_OP_SET_SKY_OVERRIDE: u32 = 428u32
 
 priv const CVFX_SLOT_WORDS: u64 = 16u64
 priv const CVFX_MAX_SLOTS: u32 = 1024u32
@@ -55,7 +57,7 @@ priv const CVFX_MAX_SLOTS: u32 = 1024u32
 pub struct ClientVfxBridgeState {
     /// 1024-bit mask of mod slots with an active client particle filter.
     pub active_filters: [u64; 16]
-    /// 1024-bit mask of mod slots with active weather suppression, weather lean, particle tint rules, or wind-coupled particles.
+    /// 1024-bit mask of mod slots with active weather suppression, weather lean, sky override, particle tint rules, or wind-coupled particles.
     pub active_weather: [u64; 16]
     /// 1024-bit mask of mod slots awaiting `SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT`.
     /// 1024-bit mask of mod slots that have created at least one retained block scene.
@@ -91,6 +93,7 @@ pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
         return
     }
     marrow.sim_clear_weather_lean_slot_locked(mut b.sim, slot)
+    marrow.sim_clear_sky_override_slot_locked(mut b.sim, slot)
     let w: u64 = (slot / 64u32).to_u64()
     let bit: u64 = 1u64 << (slot % 64u32).to_u64()
     if ((b.client_vfx.active_filters[w] | b.client_vfx.active_weather[w] | b.client_vfx.active_scenes[w] | b.client_vfx.active_block_tints[w] | b.client_vfx.active_entity_glow[w] | b.client_vfx.active_entity_hidden[w]) & bit) != 0u64 {
@@ -142,6 +145,7 @@ pub fn rt_is_gpu_client_vfx_op(op: u32) -> bool {
         || (op >= marrow.OP_GPU_SET_WEATHER_SUPPRESS && op <= marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND)
         || op == marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD
         || op == marrow.OP_GPU_SET_WEATHER_LEAN
+        || op == marrow.OP_GPU_SET_SKY_OVERRIDE
 }
 
 @budget(max_heap_allocs: 0)
@@ -824,6 +828,41 @@ priv fn rt_dispatch_gpu_client_vfx(
             return svc_reply_bool(out_ptr, out_cap, ok)
         }
         let ok: bool = marrow.sim_set_weather_lean_locked(mut b_sl[0u64].sim, mod_slot, rx, rz, sx, sz)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_SKY_OVERRIDE {
+        if in_bytes.len() != marrow.SKY_OVERRIDE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let day_time: i64 = wire.get_i64_le(in_bytes, 0u64)
+        let rain: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
+        let thunder: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
+        if !marrow.sky_override_valid(rain, thunder) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if !rt_host_sync_mut_allowed(b_sl[0u64]) {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            // Flush any queued slot clear from an earlier reload before applying the new override.
+            rt_client_vfx_flush_pending(mut b_sl[0u64])
+            let req: [u8; 20] = [0u8; 20]
+            wire.put_u32_le(mut req, 0u64, mod_slot)
+            rtx_copy_bytes(in_bytes, mut req, 4u64)
+            let resp: [u8; 1] = [0u8; 1]
+            let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_SKY_OVERRIDE, req, mut resp)
+            let ok: bool = rc == 1i32 && resp[0u64] == 1u8
+            if ok && (day_time >= 0i64 || rain >= 0.0f32 || thunder >= 0.0f32) {
+                cvfx_mark_weather_active(mut b_sl[0u64].client_vfx, mod_slot)
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_bool(out_ptr, out_cap, ok)
+        }
+        let ok: bool = marrow.sim_set_sky_override_locked(mut b_sl[0u64].sim, mod_slot, day_time, rain, thunder)
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_bool(out_ptr, out_cap, ok)
     }

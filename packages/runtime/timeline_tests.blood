@@ -2289,7 +2289,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_READ_STAGED_BLOCKS,
             SYNC_OP_STRUCTURES_AT,
         ]
-        let mut_ops: [u32; 140] = [
+        let mut_ops: [u32; 141] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2359,6 +2359,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_WORLD_ENTITY_DRAW,
             SYNC_OP_SET_ENTITY_GLOW_OVERRIDES,
             SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES,
+            SYNC_OP_SET_SKY_OVERRIDE,
             HC_BLOCK_ENTITY_NBT_SET,
             HC_ROLL_BLOCK_LOOT,
             HC_ITEM_SET_ENCHANT_FILTER,

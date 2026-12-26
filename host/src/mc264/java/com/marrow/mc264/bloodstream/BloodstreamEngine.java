@@ -4,6 +4,7 @@ import com.marrow.hostcore.BloodstreamStatePacket;
 import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.mc264.MarrowBlock;
+import com.marrow.mc264.Mc264WeatherControl;
 import com.marrow.mc264.RenderpearlWorldBridge;
 import com.marrow.mc264.TerrainShaderHooks;
 import com.marrow.mc264.bloodstream.zip.BloodstreamZipRunner;
@@ -895,8 +896,9 @@ public final class BloodstreamEngine implements AutoCloseable {
         } else {
             sunAngle = Float.isFinite(sky.sunAngle) ? sky.sunAngle : 0.0f;
             moonAngle = Float.isFinite(sky.moonAngle) ? sky.moonAngle : (sunAngle + (float) Math.PI);
-            long ticks = Math.floorMod(level.getDefaultClockTime(), 24000L);
-            dayTime01 = ((ticks + lrs.worldPartialTicks) % 24000.0f) / 24000.0f;
+            long ticks = Math.floorMod(Mc264WeatherControl.effectiveDayTime(level), 24000L);
+            float wpt = Mc264WeatherControl.hasSkyDayTimeOverride() ? 0.0f : lrs.worldPartialTicks;
+            dayTime01 = ((ticks + wpt) % 24000.0f) / 24000.0f;
         }
         float sunX = -(float) Math.sin(sunAngle);
         float sunY0 = (float) Math.cos(sunAngle);
@@ -932,10 +934,12 @@ public final class BloodstreamEngine implements AutoCloseable {
 
         // Weather & environment.
         float pt = lrs.worldPartialTicks;
-        float rain = st.weatherOverride() >= 0.0f ? st.weatherOverride() : clamp01(level.getRainLevel(pt));
+        float rain = st.weatherOverride() >= 0.0f
+            ? st.weatherOverride()
+            : clamp01(Mc264WeatherControl.onRenderRainLevel(level, pt));
         float thunder = st.weatherOverride() >= 0.0f
             ? clamp01((st.weatherOverride() - 0.65f) / 0.35f)
-            : clamp01(level.getThunderLevel(pt));
+            : clamp01(Mc264WeatherControl.onRenderThunderLevel(level, pt));
         float wetTarget = st.wetnessOverride() >= 0.0f ? clamp01(st.wetnessOverride()) : rain;
         if (st.wetnessOverride() >= 0.0f || st.weatherOverride() >= 0.0f || !historyReady || worldChanged) {
             wetnessSmooth = wetTarget;

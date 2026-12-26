@@ -22,7 +22,19 @@ import net.minecraft.client.particle.ParticleRenderType;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.WeatherEffectRenderer;
 import net.minecraft.client.renderer.state.level.WeatherRenderState;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderOwner;
+import net.minecraft.world.attribute.EnvironmentAttributeProbe;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
+import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.attribute.WeatherAttributes;
+import net.minecraft.world.clock.ClockInstance;
+import net.minecraft.world.clock.ClockManager;
+import net.minecraft.world.clock.WorldClock;
+import net.minecraft.world.clock.WorldClocks;
 import net.minecraft.world.level.material.MapColor;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.timeline.Timeline;
 
 /**
  * Unit tests for Pillar K PR 3: weather suppression, particle tint rules, wind-coupled client
@@ -397,7 +409,7 @@ public final class Mc264PillarKPrTest {
         checkEq(419, ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, "SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD");
         check(ClientVfxCodec.isClientSyncOp(419), "isClientSyncOp 419");
         check(!ClientVfxCodec.isCommonSyncOp(419), "!isCommonSyncOp 419");
-        check(!ClientVfxCodec.isClientSyncOp(426), "!isClientSyncOp 426");
+        check(!ClientVfxCodec.isClientSyncOp(429), "!isClientSyncOp 429");
         checkEq(32, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_DIM, "wf max dim");
         checkEq(64, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_CELL, "wf max cell");
         checkEq(10, ClientVfxCodec.PARTICLE_WIND_FIELD_TTL_TICKS, "wf ttl");
@@ -709,7 +721,7 @@ public final class Mc264PillarKPrTest {
         checkEq(420, ClientVfxCodec.SYNC_OP_SET_WEATHER_LEAN, "SYNC_OP_SET_WEATHER_LEAN");
         check(ClientVfxCodec.isClientSyncOp(420), "isClientSyncOp 420");
         check(!ClientVfxCodec.isCommonSyncOp(420), "!isCommonSyncOp 420");
-        check(!ClientVfxCodec.isClientSyncOp(426), "!isClientSyncOp 426");
+        check(!ClientVfxCodec.isClientSyncOp(429), "!isClientSyncOp 429");
         checkNear(0.75f, ClientVfxCodec.WEATHER_LEAN_MAX, 0.0f, "WEATHER_LEAN_MAX");
         checkEq(10, ClientVfxCodec.WEATHER_LEAN_TTL_TICKS, "WEATHER_LEAN_TTL_TICKS");
         checkEq(20, ClientVfxCodec.SET_WEATHER_LEAN_SYNC_BYTES, "SET_WEATHER_LEAN_SYNC_BYTES");
@@ -897,10 +909,214 @@ public final class Mc264PillarKPrTest {
         checkNear(0.0f, Mc264WeatherControl.weatherLeanCurrent()[0], 0.0f, "reset snaps cur to 0");
     }
 
+    private static void testSkyOverride() {
+        Mc264ClientParticles.reset();
+        check(!Mc264WeatherControl.isSkyOverrideActive(), "sky starts inactive");
+        check(!Mc264WeatherControl.hasSkyDayTimeOverride(), "sky day_time starts inactive");
+        checkEq(-1L, Mc264WeatherControl.skyOverrideDayTime(), "sky day_time starts -1");
+        checkNear(-1.0f, Mc264WeatherControl.skyOverrideRain(), 0.0f, "sky rain starts -1");
+        checkNear(-1.0f, Mc264WeatherControl.skyOverrideThunder(), 0.0f, "sky thunder starts -1");
+
+        // Codec constants and normalization.
+        checkEq(428, ClientVfxCodec.SYNC_OP_SET_SKY_OVERRIDE, "SYNC_OP_SET_SKY_OVERRIDE");
+        check(ClientVfxCodec.isClientSyncOp(428), "isClientSyncOp 428");
+        check(!ClientVfxCodec.isCommonSyncOp(428), "!isCommonSyncOp 428");
+        check(!ClientVfxCodec.isClientSyncOp(429), "!isClientSyncOp 429");
+        checkEq(-1L, ClientVfxCodec.SKY_OVERRIDE_TIME_INHERIT, "SKY_OVERRIDE_TIME_INHERIT");
+        checkNear(-1.0f, ClientVfxCodec.SKY_OVERRIDE_WEATHER_INHERIT, 0.0f, "SKY_OVERRIDE_WEATHER_INHERIT");
+        checkEq(192_000L, ClientVfxCodec.SKY_OVERRIDE_DAY_TIME_PERIOD, "SKY_OVERRIDE_DAY_TIME_PERIOD");
+        checkEq(20, ClientVfxCodec.SET_SKY_OVERRIDE_SYNC_BYTES, "SET_SKY_OVERRIDE_SYNC_BYTES");
+        check(ClientVfxCodec.isValidSkyOverride(-1.0f, 0.5f), "finite sky valid");
+        check(!ClientVfxCodec.isValidSkyOverride(Float.NaN, 0.0f), "NaN rain rejected");
+        check(!ClientVfxCodec.isValidSkyOverride(0.0f, Float.NaN), "NaN thunder rejected");
+        check(!ClientVfxCodec.isValidSkyOverride(Float.POSITIVE_INFINITY, 0.0f), "+Inf rain rejected");
+        check(!ClientVfxCodec.isValidSkyOverride(Float.NEGATIVE_INFINITY, 0.0f), "-Inf rain rejected");
+        check(!ClientVfxCodec.isValidSkyOverride(0.0f, Float.POSITIVE_INFINITY), "+Inf thunder rejected");
+        check(!ClientVfxCodec.isValidSkyOverride(0.0f, Float.NEGATIVE_INFINITY), "-Inf thunder rejected");
+        checkEq(-1L, ClientVfxCodec.normalizeSkyDayTime(-1L), "day_time -1 -> -1");
+        checkEq(-1L, ClientVfxCodec.normalizeSkyDayTime(Long.MIN_VALUE), "day_time MIN -> -1");
+        checkEq(0L, ClientVfxCodec.normalizeSkyDayTime(0L), "day_time 0 -> 0");
+        checkEq(6000L, ClientVfxCodec.normalizeSkyDayTime(6000L), "day_time 6000");
+        checkEq(114_000L, ClientVfxCodec.normalizeSkyDayTime(114_000L), "day_time preserves moon phase");
+        checkEq(0L, ClientVfxCodec.normalizeSkyDayTime(192_000L), "day_time wraps 192000 -> 0");
+        checkEq(Long.MAX_VALUE % 192_000L, ClientVfxCodec.normalizeSkyDayTime(Long.MAX_VALUE), "day_time wraps MAX");
+        checkNear(-1.0f, ClientVfxCodec.normalizeSkyWeather(-0.001f), 0.0f, "neg weather -> -1");
+        checkNear(-1.0f, ClientVfxCodec.normalizeSkyWeather(-999.0f), 0.0f, "large neg weather -> -1");
+        checkEq(0, Float.floatToRawIntBits(ClientVfxCodec.normalizeSkyWeather(-0.0f)), "-0.0 normalized to +0.0");
+        checkNear(0.5f, ClientVfxCodec.normalizeSkyWeather(0.5f), 0.0f, "0.5 kept");
+        checkNear(1.0f, ClientVfxCodec.normalizeSkyWeather(3.5f), 0.0f, ">1 clamped to 1");
+
+        // Sync-call framing and validation.
+        byte[] req = new byte[24];
+        byte[] out = new byte[1];
+        checkEq(-1, Mc264WeatherControl.syncSetSkyOverride(null, null, 20, out, 1), "null in -> -1");
+        checkEq(-1, Mc264WeatherControl.syncSetSkyOverride(null, req, 19, out, 1), "short in -> -1");
+        checkEq(-1, Mc264WeatherControl.syncSetSkyOverride(null, req, 21, out, 1), "long in -> -1");
+        checkEq(-1, Mc264WeatherControl.syncSetSkyOverride(null, req, 20, out, 0), "small out -> -1");
+        ByteBuffer bb = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 1024).putLong(4, 6000L).putFloat(12, 0.0f).putFloat(16, 0.0f);
+        checkEq(1, Mc264WeatherControl.syncSetSkyOverride(null, req, 20, out, 1), "bad slot rc");
+        checkEq(0, out[0], "bad slot rejected");
+        bb.putInt(0, -1);
+        checkEq(1, Mc264WeatherControl.syncSetSkyOverride(null, req, 20, out, 1), "neg slot rc");
+        checkEq(0, out[0], "neg slot rejected");
+        bb.putInt(0, 1).putLong(4, 6000L).putFloat(12, Float.NaN).putFloat(16, 0.0f);
+        checkEq(1, Mc264WeatherControl.syncSetSkyOverride(null, req, 20, out, 1), "NaN rc");
+        checkEq(0, out[0], "NaN rejected");
+        bb.putFloat(12, -1.0f).putFloat(16, Float.NEGATIVE_INFINITY);
+        checkEq(1, Mc264WeatherControl.syncSetSkyOverride(null, req, 20, out, 1), "-Inf rc");
+        checkEq(0, out[0], "-Inf rejected");
+        check(!Mc264WeatherControl.isSkyOverrideActive(), "rejected calls stay inactive");
+
+        // Valid sync call on slot 1 (day_time wrapped, rain clamped, thunder inherited).
+        long ep0 = Mc264WeatherControl.skyOverrideEpoch();
+        bb.putInt(0, 1).putLong(4, 198_000L).putFloat(12, 2.5f).putFloat(16, -5.0f);
+        checkEq(1, Mc264WeatherControl.syncSetSkyOverride(null, req, 20, out, 1), "slot 1 rc");
+        checkEq(1, out[0], "slot 1 ok");
+        check(Mc264WeatherControl.isSkyOverrideActive(), "active after slot 1");
+        check(Mc264WeatherControl.hasSkyDayTimeOverride(), "day_time active");
+        checkEq(6000L, Mc264WeatherControl.skyOverrideDayTime(), "198000 wrapped to 6000");
+        checkNear(1.0f, Mc264WeatherControl.skyOverrideRain(), 0.0f, "2.5 clamped to 1.0");
+        checkNear(-1.0f, Mc264WeatherControl.skyOverrideThunder(), 0.0f, "thunder inherited");
+        long ep1 = Mc264WeatherControl.skyOverrideEpoch();
+        check(ep1 > ep0, "epoch bumped on change");
+
+        // Idempotent refresh does not bump epoch; invalid call preserves existing entry.
+        check(Mc264WeatherControl.setSkyOverride(1, 6000L, 1.0f, -1.0f), "idempotent refresh ok");
+        checkEq(ep1, Mc264WeatherControl.skyOverrideEpoch(), "idempotent refresh keeps epoch");
+        check(!Mc264WeatherControl.setSkyOverride(1, 12000L, Float.NaN, 0.0f), "NaN rejected with active");
+        checkEq(6000L, Mc264WeatherControl.skyOverrideDayTime(), "rejected call keeps 6000");
+
+        // Per-component latest-writer-wins composition across slots.
+        check(Mc264WeatherControl.setSkyOverride(2, -1L, 0.25f, 0.75f), "slot 2 ok");
+        checkEq(6000L, Mc264WeatherControl.skyOverrideDayTime(), "slot 1 time preserved");
+        checkNear(0.25f, Mc264WeatherControl.skyOverrideRain(), 0.0f, "slot 2 rain wins");
+        checkNear(0.75f, Mc264WeatherControl.skyOverrideThunder(), 0.0f, "slot 2 thunder wins");
+
+        // Render-level resolution respects canHaveWeather and null-level guards.
+        checkNear(0.25f, Mc264WeatherControl.resolveRainLevel(0.9f, true), 0.0f, "rain resolved when weather ok");
+        checkNear(0.9f, Mc264WeatherControl.resolveRainLevel(0.9f, false), 0.0f, "rain unchanged when !canHaveWeather");
+        checkNear(0.75f, Mc264WeatherControl.resolveThunderLevel(0.1f, true), 0.0f, "thunder resolved when weather ok");
+        checkNear(0.1f, Mc264WeatherControl.resolveThunderLevel(0.1f, false), 0.0f, "thunder unchanged when !canHaveWeather");
+        checkNear(0.25f, Mc264WeatherControl.onRenderRainLevel(null, 1.0f), 0.0f, "onRenderRainLevel null level");
+        checkNear(0.75f, Mc264WeatherControl.onRenderThunderLevel(null, 1.0f), 0.0f, "onRenderThunderLevel null level");
+        checkEq(6000L, Mc264WeatherControl.effectiveDayTime(null), "effectiveDayTime null level");
+
+        // Interaction with set_weather_suppress: suppress still hides rain/snow columns & ticks.
+        check(Mc264WeatherControl.setWeatherSuppress(3, ClientVfxCodec.WEATHER_SUPPRESS_VALID_MASK), "suppress all");
+        WeatherRenderState wrs = new WeatherRenderState();
+        wrs.intensity = 1.0f;
+        check(Mc264WeatherControl.onWeatherExtractHead(wrs), "suppress vetoes even with sky rain override");
+        check(Mc264WeatherControl.onTickWeatherEffectsHead(), "suppress vetoes weather tick even with sky rain override");
+        checkNear(0.25f, Mc264WeatherControl.skyOverrideRain(), 0.0f, "sky rain override unaffected by suppress");
+        check(Mc264WeatherControl.setWeatherSuppress(3, 0), "clear suppress");
+
+        // Slot 2 overrides time too, then clearing slot 2 restores slot 1.
+        check(Mc264WeatherControl.setSkyOverride(2, 18_000L, -1.0f, 0.5f), "slot 2 replaces own entry");
+        checkEq(18_000L, Mc264WeatherControl.skyOverrideDayTime(), "slot 2 time wins");
+        checkNear(1.0f, Mc264WeatherControl.skyOverrideRain(), 0.0f, "slot 1 rain restored when slot 2 inherits");
+        checkNear(0.5f, Mc264WeatherControl.skyOverrideThunder(), 0.0f, "slot 2 thunder 0.5");
+        Mc264ClientParticles.clearSlot(2);
+        checkEq(6000L, Mc264WeatherControl.skyOverrideDayTime(), "clearSlot restores slot 1 time");
+        checkNear(1.0f, Mc264WeatherControl.skyOverrideRain(), 0.0f, "clearSlot keeps slot 1 rain");
+        checkNear(-1.0f, Mc264WeatherControl.skyOverrideThunder(), 0.0f, "clearSlot releases thunder");
+
+        // All-negative clears own slot; -0.0f sets explicit clear 0.0f.
+        check(Mc264WeatherControl.setSkyOverride(1, -1L, -0.0f, -1.0f), "slot 1 -0.0 rain");
+        check(Mc264WeatherControl.isSkyOverrideActive(), "-0.0 rain counts as active 0.0");
+        checkEq(0, Float.floatToRawIntBits(Mc264WeatherControl.skyOverrideRain()), "rain is +0.0");
+        check(Mc264WeatherControl.setSkyOverride(1, -1L, -1.0f, -1.0f), "all-neg clears slot 1");
+        check(!Mc264WeatherControl.isSkyOverrideActive(), "inactive after all-neg clear");
+        checkNear(0.4f, Mc264WeatherControl.resolveRainLevel(0.4f, true), 0.0f, "vanilla rain when inactive");
+        checkNear(0.3f, Mc264WeatherControl.resolveThunderLevel(0.3f, true), 0.0f, "vanilla thunder when inactive");
+
+        // wrapClockManager delegates when day_time is unset and overrides matching/default clock when set.
+        final long[] baseTicks = { 12_345L };
+        ClockInstance baseInst = new ClockInstance() {
+            @Override public long totalTicks() { return baseTicks[0]; }
+            @Override public float partialTick() { return 0.5f; }
+            @Override public float rate() { return 1.0f; }
+            @Override public boolean isPaused() { return false; }
+        };
+        ClockManager wrappedNullDef = Mc264WeatherControl.wrapClockManager(c -> baseInst, null);
+        checkEq(12_345L, wrappedNullDef.getInstance(null).totalTicks(), "clock delegates when unset");
+        check(Mc264WeatherControl.setSkyOverride(5, 6000L, 1.0f, 1.0f), "slot 5 set");
+        ClockInstance ovInst = wrappedNullDef.getInstance(null);
+        checkEq(6000L, ovInst.totalTicks(), "default clock overridden to 6000");
+        check(ovInst.isPaused() && ovInst.rate() == 0.0f && ovInst.partialTick() == 0.0f, "override clock paused");
+        checkEq(12_345L, baseInst.totalTicks(), "base clock untouched");
+
+        // onWorldSwap drops cached probe while keeping overrides; clearSkyOverride and reset clear all.
+        Mc264WeatherControl.OverrideAttributeProbe probe = new Mc264WeatherControl.OverrideAttributeProbe();
+        Mc264WeatherControl.seedCachedSkyProbeForTest(probe);
+        check(Mc264WeatherControl.hasCachedSkyProbe(), "probe seeded");
+        Mc264WeatherControl.onWorldSwap();
+        check(!Mc264WeatherControl.hasCachedSkyProbe(), "world swap drops cached probe");
+        check(Mc264WeatherControl.isSkyOverrideActive(), "world swap keeps sky override");
+        checkEq(6000L, Mc264WeatherControl.skyOverrideDayTime(), "world swap keeps day_time");
+
+        // Real 26.4.1 EnvironmentAttributeSystem + WeatherAttributes + Timeline + OverrideAttributeProbe.
+        if (hasRuntimeDeps()) {
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+            HolderOwner<WorldClock> owner = new HolderOwner<>() {};
+            Holder<WorldClock> defClock = Holder.Reference.createStandAlone(owner, WorldClocks.OVERWORLD);
+            Holder<WorldClock> otherClock = Holder.Reference.createStandAlone(owner, WorldClocks.THE_END);
+            ClockManager wrapped = Mc264WeatherControl.wrapClockManager(c -> baseInst, defClock);
+            checkEq(6000L, wrapped.getInstance(defClock).totalTicks(), "overworld clock overridden");
+            checkEq(12_345L, wrapped.getInstance(otherClock).totalTicks(), "unrelated clock delegates");
+            Timeline tl = Timeline.builder(defClock)
+                .setPeriodTicks(24_000)
+                .addTrack(EnvironmentAttributes.SUN_ANGLE, b -> b.addKeyframe(0, 0.0f).addKeyframe(6000, 90.0f).addKeyframe(18000, 270.0f))
+                .build();
+            EnvironmentAttributeSystem.Builder eb = EnvironmentAttributeSystem.builder();
+            eb.addTimelineLayer(Holder.direct(tl), wrapped);
+            WeatherAttributes.addBuiltinLayers(eb, new WeatherAttributes.WeatherAccess() {
+                @Override public float rainLevel() { return Mc264WeatherControl.resolveRainLevel(0.0f, true); }
+                @Override public float thunderLevel() { return Mc264WeatherControl.resolveThunderLevel(0.0f, true); }
+            });
+            EnvironmentAttributeSystem env = eb.build();
+            EnvironmentAttributeProbe vanillaProbe = new EnvironmentAttributeProbe();
+            Mc264WeatherControl.OverrideAttributeProbe p = new Mc264WeatherControl.OverrideAttributeProbe();
+            p.bindForTest(env, Vec3.ZERO, vanillaProbe, Mc264WeatherControl.skyOverrideEpoch());
+            checkNear(90.0f, p.getValue(EnvironmentAttributes.SUN_ANGLE, 0.5f), 0.01f, "probe samples noon sun angle");
+            float thunderSkyFactor = p.getValue(EnvironmentAttributes.SKY_LIGHT_FACTOR, 0.5f);
+            // Switching to midnight + clear snaps immediately on next epoch without 1-tick stale lerp.
+            check(Mc264WeatherControl.setSkyOverride(5, 18_000L, 0.0f, 0.0f), "slot 5 midnight clear");
+            p.bindForTest(env, Vec3.ZERO, vanillaProbe, Mc264WeatherControl.skyOverrideEpoch());
+            checkNear(270.0f, p.getValue(EnvironmentAttributes.SUN_ANGLE, 0.0f), 0.01f, "probe snaps to midnight at pt=0");
+            float clearSkyFactor = p.getValue(EnvironmentAttributes.SKY_LIGHT_FACTOR, 0.5f);
+            check(clearSkyFactor > thunderSkyFactor, "clear sky light factor brighter than thunder");
+            // Music attribute delegates to vanilla probe.
+            check(p.getValue(EnvironmentAttributes.MUSIC_VOLUME, 0.0f)
+                .equals(vanillaProbe.getValue(EnvironmentAttributes.MUSIC_VOLUME, 0.0f)), "music delegates to vanilla");
+            // Inheriting day_time interpolates across ticks from the base clock.
+            baseTicks[0] = 0L;
+            check(Mc264WeatherControl.setSkyOverride(5, -1L, 0.5f, 0.0f), "slot 5 inherit time");
+            p.bindForTest(env, Vec3.ZERO, vanillaProbe, Mc264WeatherControl.skyOverrideEpoch());
+            checkNear(0.0f, p.getValue(EnvironmentAttributes.SUN_ANGLE, 0.0f), 0.01f, "inherit time tick 0");
+            // Step a small delta (200 ticks = 3 deg) so ANGLE_DEGREES partialTickLerp interpolates instead of snapping.
+            baseTicks[0] = 200L;
+            p.stepForTest(Vec3.ZERO);
+            checkNear(1.5f, p.getValue(EnvironmentAttributes.SUN_ANGLE, 0.5f), 0.01f, "inherit time lerps pt=0.5");
+        }
+
+        // Pack-swap clear (clearSkyOverride) and disconnect clear (reset).
+        Mc264WeatherControl.seedCachedSkyProbeForTest(probe);
+        Mc264WeatherControl.clearSkyOverride();
+        check(!Mc264WeatherControl.isSkyOverrideActive(), "clearSkyOverride clears active");
+        check(!Mc264WeatherControl.hasCachedSkyProbe(), "clearSkyOverride drops probe");
+        check(Mc264WeatherControl.setSkyOverride(6, 12_000L, 0.5f, 0.5f), "slot 6 set");
+        Mc264ClientParticles.reset();
+        check(!Mc264WeatherControl.isSkyOverrideActive(), "reset clears sky override");
+        checkEq(-1L, Mc264WeatherControl.skyOverrideDayTime(), "reset restores -1 day_time");
+    }
+
     public static void main(String[] args) throws Exception {
         testCodecAndWindScale();
         testWeatherSuppressAndSlotIsolation();
         testWeatherLean();
+        testSkyOverride();
         testTintRules();
         testWindTracking();
         testWindField();
@@ -917,6 +1133,7 @@ public final class Mc264PillarKPrTest {
             Class.forName("org.slf4j.LoggerFactory");
             Class.forName("org.apache.commons.lang3.StringEscapeUtils");
             Class.forName("io.netty.handler.codec.DecoderException");
+            Class.forName("com.mojang.util.UndashedUuid");
             return true;
         } catch (Throwable t) {
             return false;

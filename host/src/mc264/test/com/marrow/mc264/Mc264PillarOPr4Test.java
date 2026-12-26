@@ -61,8 +61,8 @@ public final class Mc264PillarOPr4Test {
         checkEq(427, ClientVfxCodec.SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES, "SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES");
         check(ClientVfxCodec.isClientSyncOp(427), "isClientSyncOp 427");
         check(!ClientVfxCodec.isCommonSyncOp(427), "!isCommonSyncOp 427");
-        check(!ClientVfxCodec.isClientSyncOp(428), "!isClientSyncOp 428");
-        check(!ClientVfxCodec.isCommonSyncOp(428), "!isCommonSyncOp 428");
+        check(!ClientVfxCodec.isClientSyncOp(429), "!isClientSyncOp 429");
+        check(!ClientVfxCodec.isCommonSyncOp(429), "!isCommonSyncOp 429");
         checkEq(256, ClientVfxCodec.ENTITY_GLOW_MAX_PER_SLOT, "ENTITY_GLOW_MAX_PER_SLOT");
         checkEq(256, ClientVfxCodec.ENTITY_HIDDEN_MAX_PER_SLOT, "ENTITY_HIDDEN_MAX_PER_SLOT");
 

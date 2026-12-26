@@ -80,6 +80,8 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_ENTITY_AGE_TICKS = 426;
     /** Replace or clear one mod slot's client-side hidden entity override set ({@code Gpu.set_entity_hidden_overrides}). */
     public static final int SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES = 427;
+    /** Set or clear one mod slot's render-only time-of-day and weather override ({@code Gpu.set_sky_override}). */
+    public static final int SYNC_OP_SET_SKY_OVERRIDE = 428;
     /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_GLOW_OVERRIDES}. */
     public static final int ENTITY_GLOW_MAX_PER_SLOT = 256;
     /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES}. */
@@ -112,7 +114,7 @@ public final class ClientVfxCodec {
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
             || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_CLIENT_SOUND_EVENTS)
-            || op == SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES;
+            || (op >= SYNC_OP_SET_ENTITY_HIDDEN_OVERRIDES && op <= SYNC_OP_SET_SKY_OVERRIDE);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -151,6 +153,17 @@ public final class ClientVfxCodec {
     public static final float WEATHER_LEAN_MAX = 0.75f;
     public static final int WEATHER_LEAN_TTL_TICKS = 10;
     public static final int SET_WEATHER_LEAN_SYNC_BYTES = 20;
+
+    // ---- Gpu.set_sky_override (428) ----
+
+    /** Sentinel {@code day_time} value meaning leave time of day un-overridden. */
+    public static final long SKY_OVERRIDE_TIME_INHERIT = -1L;
+    /** Sentinel {@code rain}/{@code thunder} value meaning leave that component un-overridden. */
+    public static final float SKY_OVERRIDE_WEATHER_INHERIT = -1.0f;
+    /** Wrap period for non-negative {@code day_time} ticks ({@code 8 * 24_000}, one full 8-phase lunar cycle). */
+    public static final long SKY_OVERRIDE_DAY_TIME_PERIOD = 192_000L;
+    /** Fixed sync-call payload length: {@code slot: u32, day_time: i64, rain: f32, thunder: f32}. */
+    public static final int SET_SKY_OVERRIDE_SYNC_BYTES = 20;
 
     // ---- Gpu.set_particle_tint_rule (408) ----
 
@@ -313,6 +326,35 @@ public final class ClientVfxCodec {
     public static float clampWeatherLean(float v) {
         float c = Math.clamp(v, -WEATHER_LEAN_MAX, WEATHER_LEAN_MAX);
         return c == 0.0f ? 0.0f : c;
+    }
+
+    /** Returns {@code true} when both {@code Gpu.set_sky_override} weather components are finite. */
+    public static boolean isValidSkyOverride(float rain, float thunder) {
+        return Float.isFinite(rain) && Float.isFinite(thunder);
+    }
+
+    /**
+     * Normalizes a {@code Gpu.set_sky_override} {@code day_time}: negative values become
+     * {@link #SKY_OVERRIDE_TIME_INHERIT} ({@code -1L}), and non-negative values wrap modulo
+     * {@link #SKY_OVERRIDE_DAY_TIME_PERIOD} ({@code 192_000L}) to preserve time of day and moon phase.
+     */
+    public static long normalizeSkyDayTime(long dayTime) {
+        return dayTime < 0L ? SKY_OVERRIDE_TIME_INHERIT : (dayTime % SKY_OVERRIDE_DAY_TIME_PERIOD);
+    }
+
+    /**
+     * Normalizes one finite {@code Gpu.set_sky_override} weather component: negative values become
+     * {@link #SKY_OVERRIDE_WEATHER_INHERIT} ({@code -1.0f}), values above {@code 1.0f} clamp to
+     * {@code 1.0f}, and {@code -0.0f} normalizes to {@code +0.0f}.
+     */
+    public static float normalizeSkyWeather(float v) {
+        if (v < 0.0f) {
+            return SKY_OVERRIDE_WEATHER_INHERIT;
+        }
+        if (v > 1.0f) {
+            return 1.0f;
+        }
+        return v == 0.0f ? 0.0f : v;
     }
 
     /** Returns {@code true} when {@code (ax, ay, az, flags)} is a valid particle wind request. */
