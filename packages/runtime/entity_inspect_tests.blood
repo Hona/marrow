@@ -667,3 +667,165 @@ test "issue_1031_entity_eye_height_runtime_dispatch_and_sides" {
         }
     }
 }
+
+priv shareable extern service EiDetailsSyncMockSym {
+    @c_symbol("mrt_ei_details_sync_mock")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `SYNC_OP_ENTITY_DETAILS`.
+/// - low 32 bits `1`: v2 (105 B) leashed cow (`ED_FLAG_LEASHED`).
+/// - low 32 bits `2`: v1 (73 B) sitting wolf (`ED_FLAG_SITTING`).
+/// - low 32 bits `3`: v2 (105 B) leashed and sitting wolf (both bits).
+/// - low 32 bits `4`: truncated 40 B reply (must fail closed).
+/// - anything else: absent (`1` byte `0`).
+@c_fn("mrt_ei_details_sync_mock")
+priv fn mrt_ei_details_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC } {
+        if op != SYNC_OP_ENTITY_DETAILS.to_i32() || in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 || out_cap < 73i32 {
+            return -2i32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req)
+        let id_lo: u32 = wire.get_u32_le(req, 0u64)
+        let resp: [u8; 105] = [0u8; 105]
+        let d: marrow.EntityDetails = marrow.entity_details_empty()
+        d.health = 10.0f32
+        d.max_health = 20.0f32
+        if id_lo == 1u32 && out_cap >= 105i32 {
+            d.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB | marrow.ED_FLAG_IS_ANIMAL | marrow.ED_FLAG_LEASHED
+            d.type_hash = 0xC0u64
+            resp[0u64] = 1u8
+            let _ = marrow.encode_entity_details(d, mut resp[1u64..105u64])
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 105i32
+        }
+        if id_lo == 2u32 {
+            d.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB | marrow.ED_FLAG_TAMABLE | marrow.ED_FLAG_TAMED | marrow.ED_FLAG_SITTING
+            resp[0u64] = 1u8
+            let _ = marrow.encode_entity_details(d, mut resp[1u64..73u64])
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..73u64])
+            return 73i32
+        }
+        if id_lo == 3u32 && out_cap >= 105i32 {
+            d.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB | marrow.ED_FLAG_TAMABLE | marrow.ED_FLAG_TAMED | marrow.ED_FLAG_LEASHED | marrow.ED_FLAG_SITTING
+            d.type_hash = 0xD0u64
+            resp[0u64] = 1u8
+            let _ = marrow.encode_entity_details(d, mut resp[1u64..105u64])
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 105i32
+        }
+        if id_lo == 4u32 {
+            resp[0u64] = 1u8
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..40u64])
+            return 40i32
+        }
+        sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+        1i32
+    }
+}
+
+test "issue_1063_entity_details_leashed_and_sitting_vtable_and_live_sync" {
+    assert rt_host_sync_op_is_read_only(SYNC_OP_ENTITY_DETAILS)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_ENTITY_DETAILS)
+    provide { sys.SysC, RtC, EiDetailsSyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let cow: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+        let wolf: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        let both: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 3u64 }
+        let trunc: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 4u64 }
+        let missing: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9u64 }
+        let ls: u32 = marrow.ED_FLAG_LEASHED | marrow.ED_FLAG_SITTING
+
+        let sd: marrow.EntityDetails = marrow.entity_details_empty()
+        sd.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB | marrow.ED_FLAG_TAMABLE | marrow.ED_FLAG_TAMED | ls
+        sd.health = 16.0f32
+        sd.max_health = 40.0f32
+        b0.sim.ei.details.insert(both.bits, sd)
+
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 27u32
+        let slot_nocap: u32 = 28u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        let req_both: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req_both, 0u64, both.bits)
+        let out72: [u8; 72] = [0u8; 72]
+        let out73: [u8; 73] = [0u8; 73]
+        let out105: [u8; 105] = [0u8; 105]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_ENTITY_DETAILS, req_both, mut out105) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DETAILS, [0u8; 4], mut out105) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DETAILS, req_both, mut out72) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Offline sim bridge preserves both bits in both v1 (73 B) and v2 (105 B) vtable replies.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DETAILS, req_both, mut out73) == 73i32
+        assert out73[0u64] == 1u8 && (wire.get_u32_le(out73, 1u64) & ls) == ls
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DETAILS, req_both, mut out105) == 105i32
+        assert out105[0u64] == 1u8 && (wire.get_u32_le(out105, 1u64) & ls) == ls
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let .Some(gd) = marrow.WorldRead.entity_details(both) else { assert false; return }
+                assert (gd.flags & ls) == ls && gd.health == 16.0f32
+            }
+        }
+
+        // Live-world server hook forwards ED_FLAG_LEASHED and ED_FLAG_SITTING across v1 and v2 replies.
+        let mock_fn: u64 = std.ffi.CFn.raw(EiDetailsSyncMockSym.entry())
+        assert mock_fn != 0u64
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                let .Some(dc) = marrow.WorldRead.entity_details(cow) else { assert false; return }
+                assert (dc.flags & ls) == marrow.ED_FLAG_LEASHED && dc.type_hash == 0xC0u64
+                let .Some(dw) = marrow.WorldRead.entity_details(wolf) else { assert false; return }
+                assert (dw.flags & ls) == marrow.ED_FLAG_SITTING && dw.type_hash == 0u64
+                let .Some(db) = marrow.WorldRead.entity_details(both) else { assert false; return }
+                assert (db.flags & ls) == ls && db.type_hash == 0xD0u64
+                assert marrow.WorldRead.entity_details(trunc) is .None
+                assert marrow.WorldRead.entity_details(missing) is .None
+                assert marrow.WorldRead.entity_details(ai.ENTITY_NULL) is .None
+            }
+        }
+
+        // Live-world client hook fails closed (SVC_ERR_DENIED on raw vtable, .None via layer and helper).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            assert rtw_entity_details(b_sl[0u64], both) is .None
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DETAILS, req_both, mut out105) == abi_vtable.SVC_ERR_DENIED
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_details(both) is .None
+            }
+        }
+    }
+}

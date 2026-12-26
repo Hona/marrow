@@ -581,3 +581,97 @@ test "issue_1031_entity_eye_height_codec_and_sim_host" {
         assert WorldRead.entity_eye_height(p_live) is .None
     }
 }
+
+test "issue_1063_ed_flag_leashed_and_sitting_codec_and_sim_host" {
+    assert ENTITY_DETAILS_WIRE_BYTES == 72u64
+    assert ENTITY_DETAILS_V2_WIRE_BYTES == 104u64
+    assert ED_FLAG_LEASHED == (1u32 << 23u32)
+    assert ED_FLAG_SITTING == (1u32 << 24u32)
+
+    let prior: u32 =
+        ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_TAMABLE | ED_FLAG_TAMED
+        | ED_FLAG_AGEABLE | ED_FLAG_BABY | ED_FLAG_HAS_OWNER | ED_FLAG_HAS_HORSE_STATS
+        | ED_FLAG_IS_ITEM_FRAME | ED_FLAG_HAS_COLLAR | ED_FLAG_IS_PLAYER | ED_FLAG_SPECTATOR
+        | ED_FLAG_PICKUP_DELAY | ED_FLAG_IS_PASSENGER | ED_FLAG_PISTON_IGNORE | ED_FLAG_USING_ITEM
+        | ED_FLAG_IN_WATER_OR_RAIN | ED_FLAG_SHEARABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_IS_MINECART
+        | ED_FLAG_NO_AI | ED_FLAG_NO_GRAVITY | ED_FLAG_SILENT
+    assert prior == ((1u32 << 23u32) - 1u32)
+    assert (ED_FLAG_LEASHED & prior) == 0u32
+    assert (ED_FLAG_SITTING & prior) == 0u32
+    assert (ED_FLAG_LEASHED & ED_FLAG_SITTING) == 0u32
+
+    // Exact little-endian wire layout and v1 (72 B) / v2 (104 B) round-trip.
+    let cases: [u32; 4] = [
+        ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_IS_ANIMAL,
+        ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_IS_ANIMAL | ED_FLAG_LEASHED,
+        ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_TAMABLE | ED_FLAG_TAMED | ED_FLAG_SITTING,
+        prior | ED_FLAG_LEASHED | ED_FLAG_SITTING,
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let d: EntityDetails = entity_details_empty()
+        d.flags = cases[i]
+        d.health = 10.0f32
+        d.max_health = 20.0f32
+        d.type_hash = 0x1234_5678_9ABC_DEF0u64
+        d.pos = Vec3d { x: 1.5f64, y: 64.0f64, z: -2.5f64 }
+        let b72: [u8; 72] = [0u8; 72]
+        assert encode_entity_details(d, mut b72)
+        assert (b72[2u64] & 0x80u8) == (if (cases[i] & ED_FLAG_LEASHED) != 0u32 { 0x80u8 } else { 0u8 })
+        assert (b72[3u64] & 0x01u8) == (if (cases[i] & ED_FLAG_SITTING) != 0u32 { 0x01u8 } else { 0u8 })
+        let .Some(g1) = decode_entity_details(b72) else { assert false; return }
+        assert g1.flags == cases[i] && g1.health == 10.0f32 && g1.type_hash == 0u64
+
+        let b104: [u8; 104] = [0u8; 104]
+        assert encode_entity_details(d, mut b104)
+        let .Some(g2) = decode_entity_details(b104) else { assert false; return }
+        assert g2.flags == cases[i] && g2.type_hash == d.type_hash && g2.pos.z == -2.5f64
+        i += 1u64
+    }
+
+    // SimHost parity: free vs leashed cow, standing vs sitting/leashed wolf, and preservation across mutations.
+    let s = sim_new()
+    let free_cow: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 201u64 }
+    let tied_cow: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 202u64 }
+    let sit_wolf: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 203u64 }
+
+    let fc: EntityDetails = entity_details_empty()
+    fc.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL
+    fc.health = 10.0f32
+    fc.max_health = 10.0f32
+    sim_set_entity_details(s, free_cow, .Some(fc))
+
+    let tc: EntityDetails = fc
+    tc.flags = fc.flags | ED_FLAG_LEASHED
+    sim_set_entity_details(s, tied_cow, .Some(tc))
+
+    let sw: EntityDetails = entity_details_empty()
+    sw.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_AGEABLE | ED_FLAG_IS_ANIMAL | ED_FLAG_TAMABLE | ED_FLAG_TAMED | ED_FLAG_LEASHED | ED_FLAG_SITTING
+    sw.health = 12.0f32
+    sw.max_health = 40.0f32
+    sim_set_entity_details(s, sit_wolf, .Some(sw))
+
+    provide { SimHost(s) } {
+        let .Some(gfc) = WorldRead.entity_details(free_cow) else { assert false; return }
+        assert (gfc.flags & (ED_FLAG_LEASHED | ED_FLAG_SITTING)) == 0u32
+
+        let .Some(gtc) = WorldRead.entity_details(tied_cow) else { assert false; return }
+        assert (gtc.flags & ED_FLAG_LEASHED) != 0u32
+        assert (gtc.flags & ED_FLAG_SITTING) == 0u32
+
+        let .Some(gsw) = WorldRead.entity_details(sit_wolf) else { assert false; return }
+        assert (gsw.flags & ED_FLAG_LEASHED) != 0u32
+        assert (gsw.flags & ED_FLAG_SITTING) != 0u32
+
+        // Mutations that rewrite EntityDetails keep ED_FLAG_LEASHED and ED_FLAG_SITTING intact.
+        assert WorldWrite.entity_heal(sit_wolf, 8.0f32)
+        assert WorldWrite.entity_set_age(sit_wolf, -1200i32)
+        assert WorldWrite.entity_set_size(sit_wolf, 2i32, false)
+        let .Some(after) = WorldRead.entity_details(sit_wolf) else { assert false; return }
+        assert after.health == 20.0f32 && after.age == -1200i32 && after.cube_size == 2u8
+        assert (after.flags & ED_FLAG_BABY) != 0u32
+        assert (after.flags & ED_FLAG_LEASHED) != 0u32
+        assert (after.flags & ED_FLAG_SITTING) != 0u32
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

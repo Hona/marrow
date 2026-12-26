@@ -202,6 +202,46 @@ public final class EntityInspectTest {
         PlayerOpsCodec.putLe64(dex, 64, 0L);
         check(!PlayerOpsCodec.isValidDropItemExPayload(dex, 0, 88), "payload zero key rejected");
 
+        // 9. EntityDetails record sizes and ED_FLAG_* bits 0..24 (#1063).
+        check(ServerEventCodec.ENTITY_DETAILS_BYTES == 72, "EntityDetails v1 72 B");
+        check(ServerEventCodec.ENTITY_DETAILS_V2_BYTES == 104, "EntityDetails v2 104 B");
+        check(ServerEventCodec.ED_FLAG_LEASHED == (1 << 23), "ED_FLAG_LEASHED bit 23");
+        check(ServerEventCodec.ED_FLAG_SITTING == (1 << 24), "ED_FLAG_SITTING bit 24");
+        int[] edFlags = {
+            ServerEventCodec.ED_FLAG_LIVING,
+            ServerEventCodec.ED_FLAG_MOB,
+            ServerEventCodec.ED_FLAG_TAMABLE,
+            ServerEventCodec.ED_FLAG_TAMED,
+            ServerEventCodec.ED_FLAG_AGEABLE,
+            ServerEventCodec.ED_FLAG_BABY,
+            ServerEventCodec.ED_FLAG_HAS_OWNER,
+            ServerEventCodec.ED_FLAG_HAS_HORSE_STATS,
+            ServerEventCodec.ED_FLAG_IS_ITEM_FRAME,
+            ServerEventCodec.ED_FLAG_HAS_COLLAR,
+            ServerEventCodec.ED_FLAG_IS_PLAYER,
+            ServerEventCodec.ED_FLAG_SPECTATOR,
+            ServerEventCodec.ED_FLAG_PICKUP_DELAY,
+            ServerEventCodec.ED_FLAG_IS_PASSENGER,
+            ServerEventCodec.ED_FLAG_PISTON_IGNORE,
+            ServerEventCodec.ED_FLAG_USING_ITEM,
+            ServerEventCodec.ED_FLAG_IN_WATER_OR_RAIN,
+            ServerEventCodec.ED_FLAG_SHEARABLE,
+            ServerEventCodec.ED_FLAG_IS_ANIMAL,
+            ServerEventCodec.ED_FLAG_IS_MINECART,
+            ServerEventCodec.ED_FLAG_NO_AI,
+            ServerEventCodec.ED_FLAG_NO_GRAVITY,
+            ServerEventCodec.ED_FLAG_SILENT,
+            ServerEventCodec.ED_FLAG_LEASHED,
+            ServerEventCodec.ED_FLAG_SITTING,
+        };
+        int seen = 0;
+        for (int i = 0; i < edFlags.length; i++) {
+            check(edFlags[i] == (1 << i), "ED_FLAG bit " + i);
+            check((seen & edFlags[i]) == 0, "ED_FLAG disjoint bit " + i);
+            seen |= edFlags[i];
+        }
+        check(seen == ((1 << 25) - 1), "ED_FLAG contiguous 0..24");
+
         System.out.println("EntityInspectTest: OK");
     }
 }

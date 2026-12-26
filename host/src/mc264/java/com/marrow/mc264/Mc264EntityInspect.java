@@ -43,6 +43,7 @@ import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Avatar;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.Leashable;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Mob;
@@ -1030,6 +1031,17 @@ public final class Mc264EntityInspect {
             out[0] = 0;
             return 1;
         }
+        return encodeEntityDetails(e, out, outCap);
+    }
+
+    /**
+     * Encodes a server-side {@code EntityDetails} reply ({@code 1 + 72} B v1 or {@code 1 + 104} B v2)
+     * for a non-null {@link Entity}. Package-private for direct {@code mc264} unit tests.
+     */
+    static int encodeEntityDetails(Entity e, byte[] out, int outCap) {
+        if (outCap < 1 + ServerEventCodec.ENTITY_DETAILS_BYTES) {
+            return -1;
+        }
         int flags = 0;
         float health = 0.0f;
         float maxHealth = 0.0f;
@@ -1076,6 +1088,9 @@ public final class Mc264EntityInspect {
         if (e instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart) {
             flags |= ServerEventCodec.ED_FLAG_IS_MINECART;
         }
+        if (e instanceof Leashable leashable && leashable.isLeashed()) {
+            flags |= ServerEventCodec.ED_FLAG_LEASHED;
+        }
         if (e instanceof LivingEntity le) {
             if (le.isUsingItem() && le.getUseItemRemainingTicks() > 0) {
                 flags |= ServerEventCodec.ED_FLAG_USING_ITEM;
@@ -1110,7 +1125,14 @@ public final class Mc264EntityInspect {
             flags |= ServerEventCodec.ED_FLAG_AGEABLE;
             age = am.getAge();
         }
-        if (e instanceof TamableAnimal || e instanceof AbstractHorse) {
+        if (e instanceof TamableAnimal ta) {
+            flags |= ServerEventCodec.ED_FLAG_TAMABLE;
+            // Server-only upcall: orderedToSit is the authoritative saved Sitting state
+            // (not synced to clients, unlike isInSittingPose()).
+            if (ta.isOrderedToSit()) {
+                flags |= ServerEventCodec.ED_FLAG_SITTING;
+            }
+        } else if (e instanceof AbstractHorse) {
             flags |= ServerEventCodec.ED_FLAG_TAMABLE;
         }
         if (isEntityTamed(e)) {
