@@ -3896,12 +3896,17 @@ public final class HostCoreRuntimeTest {
             checkEq(2, st.getInt(HudPhaseCodec.MHB1_SEQ_OFF), "hp: MHB1 even seq");
 
             // Simulate native writing MHC1 (including an unknown bit and oversized inset).
-            st.putInt(HudPhaseCodec.MHC1_SUPPRESS_OFF, HudPhaseCodec.SUPPRESS_BOSSBAR | (1 << 20));
+            int perBarBits = HudPhaseCodec.SUPPRESS_HEALTH | HudPhaseCodec.SUPPRESS_ARMOR
+                | HudPhaseCodec.SUPPRESS_FOOD | HudPhaseCodec.SUPPRESS_AIR
+                | HudPhaseCodec.SUPPRESS_VEHICLE_HEALTH | HudPhaseCodec.SUPPRESS_XP
+                | HudPhaseCodec.SUPPRESS_ATTACK_INDICATOR;
+            st.putInt(HudPhaseCodec.MHC1_SUPPRESS_OFF,
+                HudPhaseCodec.SUPPRESS_BOSSBAR | perBarBits | (1 << 16) | (1 << 20));
             st.putInt(HudPhaseCodec.MHC1_INSET_BOSSBAR_OFF, 36);
             st.putInt(HudPhaseCodec.MHC1_INSET_EFFECTS_OFF, 9999);
             st.putInt(HudPhaseCodec.MHC1_INSET_SUBTITLES_OFF, -5);
             st.putInt(HudPhaseCodec.MHC1_OFF, HudPhaseCodec.MHC1_MAGIC);
-            checkEq(HudPhaseCodec.SUPPRESS_BOSSBAR, rt.hudSuppressMask(), "hp: suppress masked");
+            checkEq(HudPhaseCodec.SUPPRESS_BOSSBAR | perBarBits, rt.hudSuppressMask(), "hp: suppress masked");
             checkEq(36, rt.hudInsetPx(HudPhaseCodec.INSET_BOSSBAR_TOP), "hp: inset bossbar");
             checkEq(2048, rt.hudInsetPx(HudPhaseCodec.INSET_EFFECTS_TOP), "hp: inset clamped");
             checkEq(0, rt.hudInsetPx(HudPhaseCodec.INSET_SUBTITLES_BOTTOM), "hp: inset neg clamped");

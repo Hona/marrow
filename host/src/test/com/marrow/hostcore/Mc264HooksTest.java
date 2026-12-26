@@ -6065,6 +6065,385 @@ public final class Mc264HooksTest {
         check(overForcedQ.evictedColumns() == evAfterCloser, "no extra evictions after closer forced column settles");
     }
 
+    private static boolean hasHudHook(
+        List<ClassFileHooker.Hook> hooks,
+        String methodName,
+        ClassFileHooker.Point point,
+        String targetName
+    ) {
+        return hooks.stream().anyMatch(h ->
+            h.methodName().equals(methodName)
+                && h.point() == point
+                && h.targetOwner().equals(Mc264Hooks.HUD_PHASES)
+                && h.targetName().equals(targetName));
+    }
+
+    private static void testHudPerBarSuppressHooks() throws Exception {
+        List<ClassFileHooker.Hook> hudHooks = Mc264Hooks.hooksFor(Mc264Hooks.CLS_HUD, false, false, false);
+        check(hasHudHook(hudHooks, "extractArmor", ClassFileHooker.Point.HEAD_VETO, "onArmorHead"),
+            "Hud.extractArmor HEAD_VETO onArmorHead");
+        check(hasHudHook(hudHooks, "extractArmor", ClassFileHooker.Point.TAIL, "onArmorTail"),
+            "Hud.extractArmor TAIL onArmorTail");
+        check(hasHudHook(hudHooks, "extractHearts", ClassFileHooker.Point.HEAD_VETO, "onHeartsHead"),
+            "Hud.extractHearts HEAD_VETO onHeartsHead");
+        check(hasHudHook(hudHooks, "extractHearts", ClassFileHooker.Point.TAIL, "onHeartsTail"),
+            "Hud.extractHearts TAIL onHeartsTail");
+        check(hasHudHook(hudHooks, "extractFood", ClassFileHooker.Point.HEAD_VETO, "onFoodHead"),
+            "Hud.extractFood HEAD_VETO onFoodHead");
+        check(hasHudHook(hudHooks, "extractFood", ClassFileHooker.Point.TAIL, "onFoodTail"),
+            "Hud.extractFood TAIL onFoodTail");
+        check(hasHudHook(hudHooks, "extractAirBubbles", ClassFileHooker.Point.HEAD_VETO, "onAirHead"),
+            "Hud.extractAirBubbles HEAD_VETO onAirHead");
+        check(hasHudHook(hudHooks, "extractAirBubbles", ClassFileHooker.Point.TAIL, "onAirTail"),
+            "Hud.extractAirBubbles TAIL onAirTail");
+        check(hasHudHook(hudHooks, "extractVehicleHealth", ClassFileHooker.Point.HEAD_VETO, "shouldSuppressVehicleHealth"),
+            "Hud.extractVehicleHealth HEAD_VETO shouldSuppressVehicleHealth");
+        check(hasHudHook(hudHooks, "extractHotbarAndDecorations", ClassFileHooker.Point.HEAD_VETO, "shouldSuppressHotbar"),
+            "Hud.extractHotbarAndDecorations keeps shouldSuppressHotbar");
+        check(hasHudHook(hudHooks, "extractHotbarAndDecorations", ClassFileHooker.Point.TAIL, "onHotbarDecorationsTail"),
+            "Hud.extractHotbarAndDecorations keeps onHotbarDecorationsTail");
+        check(hasHudHook(hudHooks, "extractHotbarAndDecorations", ClassFileHooker.Point.REDIRECT_INVOKE,
+                "extractContextualBarBackground"),
+            "Hud.extractHotbarAndDecorations redirects ContextualBar.extractBackground");
+        check(hasHudHook(hudHooks, "extractHotbarAndDecorations", ClassFileHooker.Point.REDIRECT_INVOKE,
+                "extractExperienceLevel"),
+            "Hud.extractHotbarAndDecorations redirects ContextualBar.extractExperienceLevel");
+        check(hasHudHook(hudHooks, "extractHotbarAndDecorations", ClassFileHooker.Point.REDIRECT_INVOKE,
+                "extractContextualBarRenderState"),
+            "Hud.extractHotbarAndDecorations redirects ContextualBar.extractRenderState");
+        check(hasHudHook(hudHooks, "extractCrosshair", ClassFileHooker.Point.HEAD_VETO, "shouldSuppressCrosshair"),
+            "Hud.extractCrosshair keeps shouldSuppressCrosshair");
+        check(hasHudHook(hudHooks, "extractCrosshair", ClassFileHooker.Point.REDIRECT_INVOKE, "getHudAttackIndicator"),
+            "Hud.extractCrosshair redirects attackIndicator OptionInstance.get");
+        check(hasHudHook(hudHooks, "extractItemHotbar", ClassFileHooker.Point.HEAD, "onHotbarHead"),
+            "Hud.extractItemHotbar keeps onHotbarHead");
+        check(hasHudHook(hudHooks, "extractItemHotbar", ClassFileHooker.Point.TAIL, "onHotbarTail"),
+            "Hud.extractItemHotbar keeps onHotbarTail");
+        check(hasHudHook(hudHooks, "extractItemHotbar", ClassFileHooker.Point.REDIRECT_INVOKE, "getHudAttackIndicator"),
+            "Hud.extractItemHotbar redirects attackIndicator OptionInstance.get");
+        check(!Mc264Hooks.isTargetClass("net/minecraft/client/gui/contextualbar/JumpableVehicleBar", false),
+            "JumpableVehicleBar is not hooked");
+        check(!Mc264Hooks.isTargetClass("net/minecraft/client/gui/contextualbar/LocatorBar", false),
+            "LocatorBar is not hooked");
+
+        // Runtime execution check: apply the real per-bar hooks to a synthetic Hud and confirm
+        // suppressed bars skip the vanilla body while firing PRE and POST exactly once (no double TAIL).
+        ClassFile cf = ClassFile.of();
+        ClassDesc cdHud = ClassDesc.ofInternalName(Mc264Hooks.CLS_HUD);
+        ClassDesc cdGfx = ClassDesc.ofInternalName("net/minecraft/client/gui/GuiGraphicsExtractor");
+        ClassDesc cdPlayer = ClassDesc.ofInternalName("net/minecraft/world/entity/player/Player");
+        ClassDesc cdPhases = ClassDesc.ofInternalName(Mc264Hooks.HUD_PHASES);
+        ClassDesc cdList = ClassDesc.of("java.util.List");
+        ClassDesc cdArrayList = ClassDesc.of("java.util.ArrayList");
+        MethodTypeDesc mtdVoid = MethodTypeDesc.ofDescriptor("()V");
+        MethodTypeDesc mtdAdd = MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Z");
+        MethodTypeDesc mtdRec = MethodTypeDesc.ofDescriptor("(Ljava/lang/String;)V");
+
+        String dArmor = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V";
+        String dHearts = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V";
+        String dFood = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V";
+        String dAir = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V";
+        String dVeh = Mc264Hooks.DESC_TOAST_EXTRACT;
+
+        String dArmorHead = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)Z";
+        String dHeartsHead = "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)Z";
+        String dHeartsTail = "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V";
+        String dFoodHead = "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)Z";
+        String dFoodTail = "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V";
+        String dAirHead = "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)Z";
+        String dAirTail = "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V";
+
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        Map<String, byte[]> map = new HashMap<>();
+        map.put("net.minecraft.client.gui.GuiGraphicsExtractor",
+            cf.build(cdGfx, cb -> cb.withFlags(pub)));
+        map.put("net.minecraft.world.entity.player.Player",
+            cf.build(cdPlayer, cb -> cb.withFlags(pub)));
+
+        byte[] phasesBytes = cf.build(cdPhases, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("suppress", ConstantDescs.CD_boolean, pubStatic);
+            cb.withField("log", cdList, pubStatic);
+            cb.withMethodBody("<clinit>", mtdVoid, ClassFile.ACC_STATIC, code -> code
+                .new_(cdArrayList).dup().invokespecial(cdArrayList, "<init>", mtdVoid)
+                .putstatic(cdPhases, "log", cdList)
+                .return_());
+            cb.withMethodBody("rec", mtdRec, pubStatic, code -> code
+                .getstatic(cdPhases, "log", cdList)
+                .aload(0)
+                .invokeinterface(cdList, "add", mtdAdd)
+                .pop()
+                .return_());
+            String[][] heads = {
+                { "onArmorHead", dArmorHead },
+                { "onHeartsHead", dHeartsHead },
+                { "onFoodHead", dFoodHead },
+                { "onAirHead", dAirHead },
+            };
+            for (String[] h : heads) {
+                cb.withMethodBody(h[0], MethodTypeDesc.ofDescriptor(h[1]), pubStatic, code -> {
+                    var cont = code.newLabel();
+                    code.loadConstant("pre").invokestatic(cdPhases, "rec", mtdRec)
+                        .getstatic(cdPhases, "suppress", ConstantDescs.CD_boolean)
+                        .ifeq(cont)
+                        .loadConstant("post").invokestatic(cdPhases, "rec", mtdRec)
+                        .iconst_1().ireturn()
+                        .labelBinding(cont)
+                        .iconst_0().ireturn();
+                });
+            }
+            String[][] tails = {
+                { "onArmorTail", dArmor },
+                { "onHeartsTail", dHeartsTail },
+                { "onFoodTail", dFoodTail },
+                { "onAirTail", dAirTail },
+            };
+            for (String[] t : tails) {
+                cb.withMethodBody(t[0], MethodTypeDesc.ofDescriptor(t[1]), pubStatic, code -> code
+                    .loadConstant("post").invokestatic(cdPhases, "rec", mtdRec).return_());
+            }
+            cb.withMethodBody("shouldSuppressVehicleHealth", MethodTypeDesc.ofDescriptor("()Z"), pubStatic,
+                code -> code.getstatic(cdPhases, "suppress", ConstantDescs.CD_boolean).ireturn());
+        });
+        map.put("com.marrow.mc264.Mc264HudPhases", phasesBytes);
+
+        byte[] rawHud = cf.build(cdHud, cb -> {
+            cb.withFlags(pub);
+            cb.withMethodBody("<init>", mtdVoid, pub, code -> code
+                .aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", mtdVoid).return_());
+            cb.withMethodBody("extractArmor", MethodTypeDesc.ofDescriptor(dArmor), pubStatic, code -> code
+                .loadConstant("body").invokestatic(cdPhases, "rec", mtdRec).return_());
+            cb.withMethodBody("extractHearts", MethodTypeDesc.ofDescriptor(dHearts), pub, code -> code
+                .loadConstant("body").invokestatic(cdPhases, "rec", mtdRec).return_());
+            cb.withMethodBody("extractFood", MethodTypeDesc.ofDescriptor(dFood), pub, code -> code
+                .loadConstant("body").invokestatic(cdPhases, "rec", mtdRec).return_());
+            cb.withMethodBody("extractAirBubbles", MethodTypeDesc.ofDescriptor(dAir), pub, code -> code
+                .loadConstant("body").invokestatic(cdPhases, "rec", mtdRec).return_());
+            cb.withMethodBody("extractVehicleHealth", MethodTypeDesc.ofDescriptor(dVeh), pub, code -> code
+                .loadConstant("body").invokestatic(cdPhases, "rec", mtdRec).return_());
+        });
+        map.put("net.minecraft.client.gui.Hud", rawHud);
+
+        Set<String> barMethods = Set.of(
+            "extractArmor", "extractHearts", "extractFood", "extractAirBubbles", "extractVehicleHealth");
+        List<ClassFileHooker.Hook> barHooks = hudHooks.stream()
+            .filter(h -> barMethods.contains(h.methodName()))
+            .toList();
+        ClassHierarchyResolver resolver = resolverForByteMap(map);
+        byte[] patchedHud = ClassFileHooker.apply(rawHud, barHooks, List.of(), resolver);
+        check(patchedHud != null && patchedHud.length > 0, "synthetic Hud patched with per-bar hooks");
+        List<VerifyError> errs = ClassFileHooker.verify(patchedHud, resolver);
+        check(errs.isEmpty(), "synthetic patched Hud verifies: " + errs);
+        map.put("net.minecraft.client.gui.Hud", patchedHud);
+
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        Class<?> hudCls = cl.loadClass("net.minecraft.client.gui.Hud");
+        Class<?> gfxCls = cl.loadClass("net.minecraft.client.gui.GuiGraphicsExtractor");
+        Class<?> playerCls = cl.loadClass("net.minecraft.world.entity.player.Player");
+        Class<?> phasesCls = cl.loadClass("com.marrow.mc264.Mc264HudPhases");
+        java.lang.reflect.Field supField = phasesCls.getField("suppress");
+        List<?> log = (List<?>) phasesCls.getField("log").get(null);
+        Object hud = hudCls.getDeclaredConstructor().newInstance();
+
+        Method mArmor = hudCls.getMethod("extractArmor", gfxCls, playerCls, int.class, int.class, int.class, int.class);
+        Method mHearts = hudCls.getMethod("extractHearts", gfxCls, playerCls, int.class, int.class, int.class,
+            int.class, float.class, int.class, int.class, int.class, boolean.class);
+        Method mFood = hudCls.getMethod("extractFood", gfxCls, playerCls, int.class, int.class);
+        Method mAir = hudCls.getMethod("extractAirBubbles", gfxCls, playerCls, int.class, int.class, int.class);
+        Method mVeh = hudCls.getMethod("extractVehicleHealth", gfxCls);
+
+        for (boolean sup : new boolean[] { false, true }) {
+            supField.setBoolean(null, sup);
+            List<String> wantPhased = sup ? List.of("pre", "post") : List.of("pre", "body", "post");
+            log.clear();
+            mArmor.invoke(null, null, null, 100, 1, 10, 50);
+            check(wantPhased.equals(log), "extractArmor suppress=" + sup + " got " + log);
+            log.clear();
+            mHearts.invoke(hud, null, null, 50, 100, 10, -1, 20.0f, 20, 20, 0, false);
+            check(wantPhased.equals(log), "extractHearts suppress=" + sup + " got " + log);
+            log.clear();
+            mFood.invoke(hud, null, null, 100, 200);
+            check(wantPhased.equals(log), "extractFood suppress=" + sup + " got " + log);
+            log.clear();
+            mAir.invoke(hud, null, null, 0, 90, 200);
+            check(wantPhased.equals(log), "extractAirBubbles suppress=" + sup + " got " + log);
+            log.clear();
+            mVeh.invoke(hud, (Object) null);
+            List<String> wantVeh = sup ? List.of() : List.of("body");
+            check(wantVeh.equals(log), "extractVehicleHealth suppress=" + sup + " got " + log);
+        }
+    }
+
+    private static void verifySingleAttackIndicatorOptionGet(byte[] rawHud, String methodName) {
+        ClassModel cm = ClassFile.of().parse(rawHud);
+        int optGets = 0;
+        boolean followsAttackIndicator = false;
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (!methodName.equals(mm.methodName().stringValue())
+                || !Mc264Hooks.DESC_TOAST_EXTRACT.equals(mm.methodType().stringValue())
+                || mm.code().isEmpty()) {
+                continue;
+            }
+            String prevInvoke = "";
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                    String ref = ii.owner().asInternalName() + "." + ii.name().stringValue()
+                        + ii.type().stringValue();
+                    if ((Mc264Hooks.CLS_OPTION_INSTANCE + ".get()Ljava/lang/Object;").equals(ref)) {
+                        optGets++;
+                        followsAttackIndicator =
+                            "net/minecraft/client/Options.attackIndicator()Lnet/minecraft/client/OptionInstance;"
+                                .equals(prevInvoke);
+                    }
+                    prevInvoke = ref;
+                }
+            }
+        }
+        check(optGets == 1 && followsAttackIndicator,
+            "raw 26.4.1 Hud." + methodName + " has exactly 1 OptionInstance.get immediately after Options.attackIndicator"
+                + " (count=" + optGets + ", follows=" + followsAttackIndicator + ")");
+    }
+
+    private static void verifyPatchedRealHud(byte[] raw, byte[] patched) {
+        String dExt = Mc264Hooks.DESC_TOAST_EXTRACT;
+        String hp = Mc264Hooks.HUD_PHASES;
+        String cb = Mc264Hooks.CLS_CONTEXTUAL_BAR;
+        String optGet = Mc264Hooks.CLS_OPTION_INSTANCE + ".get";
+
+        // Guard that OptionInstance.get redirect targets only Options.attackIndicator().get().
+        verifySingleAttackIndicatorOptionGet(raw, "extractCrosshair");
+        verifySingleAttackIndicatorOptionGet(raw, "extractItemHotbar");
+
+        Set<String> crossInv = methodInvokes(patched, "extractCrosshair", dExt);
+        check(crossInv.contains(hp + ".shouldSuppressCrosshair"),
+            "patched 26.4.1 Hud.extractCrosshair keeps shouldSuppressCrosshair");
+        check(crossInv.contains(hp + ".getHudAttackIndicator") && !crossInv.contains(optGet),
+            "patched 26.4.1 Hud.extractCrosshair redirects OptionInstance.get to getHudAttackIndicator");
+        check(invokesBefore(patched, "extractCrosshair", dExt,
+                "net/minecraft/client/gui/GuiGraphicsExtractor.blitSprite", hp + ".getHudAttackIndicator"),
+            "patched 26.4.1 Hud.extractCrosshair draws crosshair sprite before attack indicator check");
+
+        Set<String> hotbarInv = methodInvokes(patched, "extractItemHotbar", dExt);
+        check(hotbarInv.contains(hp + ".onHotbarHead") && hotbarInv.contains(hp + ".onHotbarTail"),
+            "patched 26.4.1 Hud.extractItemHotbar keeps onHotbarHead and onHotbarTail");
+        check(hotbarInv.contains(hp + ".getHudAttackIndicator") && !hotbarInv.contains(optGet),
+            "patched 26.4.1 Hud.extractItemHotbar redirects OptionInstance.get to getHudAttackIndicator");
+
+        Set<String> decInv = methodInvokes(patched, "extractHotbarAndDecorations", dExt);
+        check(decInv.contains(hp + ".shouldSuppressHotbar") && decInv.contains(hp + ".onHotbarDecorationsTail"),
+            "patched 26.4.1 Hud.extractHotbarAndDecorations keeps shouldSuppressHotbar and tail");
+        check(decInv.contains(hp + ".extractContextualBarBackground") && !decInv.contains(cb + ".extractBackground"),
+            "patched 26.4.1 Hud.extractHotbarAndDecorations redirects ContextualBar.extractBackground");
+        check(decInv.contains(hp + ".extractExperienceLevel") && !decInv.contains(cb + ".extractExperienceLevel"),
+            "patched 26.4.1 Hud.extractHotbarAndDecorations redirects ContextualBar.extractExperienceLevel");
+        check(decInv.contains(hp + ".extractContextualBarRenderState") && !decInv.contains(cb + ".extractRenderState"),
+            "patched 26.4.1 Hud.extractHotbarAndDecorations redirects ContextualBar.extractRenderState");
+
+        check(invokesBefore(patched, "extractVehicleHealth", dExt,
+                hp + ".shouldSuppressVehicleHealth", Mc264Hooks.CLS_HUD + ".getPlayerVehicleWithHealth"),
+            "patched 26.4.1 Hud.extractVehicleHealth checks shouldSuppressVehicleHealth at HEAD");
+
+        String dArmor = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V";
+        String dHearts = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V";
+        String dFood = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V";
+        String dAir = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V";
+        check(invokesBefore(patched, "extractArmor", dArmor, hp + ".onArmorHead",
+                "net/minecraft/world/entity/player/Player.getArmorValue")
+                && methodInvokes(patched, "extractArmor", dArmor).contains(hp + ".onArmorTail"),
+            "patched 26.4.1 Hud.extractArmor runs onArmorHead before body and keeps onArmorTail");
+        check(invokesBefore(patched, "extractHearts", dHearts, hp + ".onHeartsHead",
+                "net/minecraft/client/gui/Hud$HeartType.forPlayer")
+                && methodInvokes(patched, "extractHearts", dHearts).contains(hp + ".onHeartsTail"),
+            "patched 26.4.1 Hud.extractHearts runs onHeartsHead before body and keeps onHeartsTail");
+        check(invokesBefore(patched, "extractFood", dFood, hp + ".onFoodHead",
+                "net/minecraft/world/entity/player/Player.getFoodData")
+                && methodInvokes(patched, "extractFood", dFood).contains(hp + ".onFoodTail"),
+            "patched 26.4.1 Hud.extractFood runs onFoodHead before body and keeps onFoodTail");
+        check(invokesBefore(patched, "extractAirBubbles", dAir, hp + ".onAirHead",
+                "net/minecraft/world/entity/player/Player.getMaxAirSupply")
+                && methodInvokes(patched, "extractAirBubbles", dAir).contains(hp + ".onAirTail"),
+            "patched 26.4.1 Hud.extractAirBubbles runs onAirHead before body and keeps onAirTail");
+
+        // extractPlayerHealth must keep calling all 4 bars and decrementing yLine by 10 after extractFood
+        // so suppressing health or food never shifts armor or air-bubble Y offsets.
+        boolean sawFood = false;
+        boolean sawYDec = false;
+        boolean sawAirAfterDec = false;
+        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patched).methods()) {
+            if ("extractPlayerHealth".equals(mm.methodName().stringValue())
+                && dExt.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && Mc264Hooks.CLS_HUD.equals(ii.owner().asInternalName())) {
+                        String mn = ii.name().stringValue();
+                        if ("extractFood".equals(mn)) {
+                            sawFood = true;
+                        } else if ("extractAirBubbles".equals(mn) && sawYDec) {
+                            sawAirAfterDec = true;
+                        }
+                    } else if (sawFood && !sawYDec
+                        && ce instanceof java.lang.classfile.instruction.IncrementInstruction inc
+                        && inc.constant() == -10) {
+                        sawYDec = true;
+                    }
+                }
+            }
+        }
+        check(sawFood && sawYDec && sawAirAfterDec,
+            "patched 26.4.1 Hud.extractPlayerHealth preserves yLine -= 10 between extractFood and extractAirBubbles");
+    }
+
+    private static void verifyMc264HudPhasesClass(Path hudPhasesClass) throws Exception {
+        check(Files.isRegularFile(hudPhasesClass), "compiled Mc264HudPhases.class exists");
+        byte[] bytes = Files.readAllBytes(hudPhasesClass);
+        String hp = Mc264Hooks.HUD_PHASES;
+        String[][] barHeads = {
+            { "onArmorHead",
+              "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)Z",
+              "onArmor", "shouldSuppressArmor", "onArmorTail" },
+            { "onHeartsHead",
+              "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)Z",
+              "onHearts", "shouldSuppressHealth", "onHeartsTail" },
+            { "onFoodHead",
+              "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)Z",
+              "onFood", "shouldSuppressFood", "onFoodTail" },
+            { "onAirHead",
+              "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)Z",
+              "onAirPre", "shouldSuppressAir", "onAirTail" },
+        };
+        for (String[] spec : barHeads) {
+            check(invokesBefore(bytes, spec[0], spec[1], hp + "." + spec[2], hp + "." + spec[3]),
+                "Mc264HudPhases." + spec[0] + " runs " + spec[2] + " before " + spec[3]);
+            check(invokesBefore(bytes, spec[0], spec[1], hp + "." + spec[3], hp + "." + spec[4]),
+                "Mc264HudPhases." + spec[0] + " runs " + spec[4] + " after " + spec[3]);
+        }
+        String dCb = "(Lnet/minecraft/client/gui/contextualbar/ContextualBar;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V";
+        check(invokesBefore(bytes, "extractContextualBarBackground", dCb,
+                hp + ".shouldSuppressContextualBar", Mc264Hooks.CLS_CONTEXTUAL_BAR + ".extractBackground"),
+            "extractContextualBarBackground checks shouldSuppressContextualBar before delegating");
+        check(invokesBefore(bytes, "extractContextualBarRenderState", dCb,
+                hp + ".shouldSuppressContextualBar", Mc264Hooks.CLS_CONTEXTUAL_BAR + ".extractRenderState"),
+            "extractContextualBarRenderState checks shouldSuppressContextualBar before delegating");
+        check(invokesBefore(bytes, "extractExperienceLevel",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/gui/Font;I)V",
+                hp + ".shouldSuppressXp", Mc264Hooks.CLS_CONTEXTUAL_BAR + ".extractExperienceLevel"),
+            "extractExperienceLevel checks shouldSuppressXp before delegating");
+        // publishBars must still read the real configured attackIndicator option (not the HUD redirect).
+        boolean sawPublishBars = false;
+        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(bytes).methods()) {
+            if ("publishBars".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                sawPublishBars = true;
+                Set<String> inv = methodInvokes(bytes, "publishBars", mm.methodType().stringValue());
+                check(inv.contains(Mc264Hooks.CLS_OPTION_INSTANCE + ".get")
+                        && !inv.contains(hp + ".getHudAttackIndicator"),
+                    "Mc264HudPhases.publishBars reads real OptionInstance.get for Ui.hud_bars");
+            }
+        }
+        check(sawPublishBars, "Mc264HudPhases.publishBars found");
+    }
+
     private static void testHudAndBlockChangeMirrors() throws Exception {
         check("marrow.hud_mirror_ring".equals(HostCoreRuntime.CFG_HUD_MIRROR_RING), "hud mirror config key");
         check(HostCoreRuntime.HUD_MIRROR_RING_CAPACITY == 128L * 1024L, "hud mirror ring capacity is 128 KiB");
@@ -9409,6 +9788,7 @@ public final class Mc264HooksTest {
         }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_HUD, false), "client targets Hud");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_HUD, true), "dedicated server skips Hud");
+        testHudPerBarSuppressHooks();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_COMPONENT, false), "client targets ChatComponent");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_COMPONENT, true), "dedicated server skips ChatComponent");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_LISTENER, false), "client targets ChatListener");
@@ -11617,6 +11997,10 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "extractDeferredElements", "()V")
                                 .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onBeforeExtractDeferredElements"),
                             "patched 26.4.1 GuiGraphicsExtractor.extractDeferredElements hooked");
+                    } else if (Mc264Hooks.CLS_HUD.equals(internal)) {
+                        verifyPatchedRealHud(raw, patched);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 Hud");
                     } else if (Mc264Hooks.CLS_GUI_RENDER_STATE.equals(internal)) {
                         check(methodInvokes(patched, "addItem",
                                 "(Lnet/minecraft/client/renderer/state/gui/GuiItemRenderState;)V")
@@ -12079,6 +12463,7 @@ public final class Mc264HooksTest {
             check(wiredCheckpoints.equals(hookCheckpoints),
                 "Mc264Adapter startup checkpoints call verifyMc264Hooks: " + wiredCheckpoints);
             check(helperCallsBoot, "Mc264Adapter.verifyMc264Hooks delegates to Boot.requireMc264HooksHealthy");
+            verifyMc264HudPhasesClass(adapterClass.resolveSibling("Mc264HudPhases.class"));
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
             testTerrainMaterialClassifierClass(adapterClass.resolveSibling("TerrainMaterialClassifier.class"));
             testTerrainStrandSubdividerClass(adapterClass.resolveSibling("TerrainStrandSubdivider.class"));

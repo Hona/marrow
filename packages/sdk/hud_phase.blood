@@ -587,8 +587,22 @@ pub const HUD_SUPPRESS_HOTBAR: u32 = 1u32 << 6u32
 pub const HUD_SUPPRESS_ALL_VANILLA: u32 = 1u32 << 7u32
 /// `Ui.set_hud_suppress` bit: suppress vanilla inventory status-effect cards (`EffectsInInventory.extractRenderState`).
 pub const HUD_SUPPRESS_INVENTORY_EFFECTS: u32 = 1u32 << 8u32
+/// `Ui.set_hud_suppress` bit: suppress vanilla player hearts (`Hud.extractHearts`). Still fires `HUD_PHASE_PRE_HEALTH` and `HUD_PHASE_POST_HEALTH`, and keeps vanilla armor Y offsets unchanged.
+pub const HUD_SUPPRESS_HEALTH: u32 = 1u32 << 9u32
+/// `Ui.set_hud_suppress` bit: suppress the vanilla armor bar (`Hud.extractArmor`). Still fires `HUD_PHASE_PRE_ARMOR` and `HUD_PHASE_POST_ARMOR`.
+pub const HUD_SUPPRESS_ARMOR: u32 = 1u32 << 10u32
+/// `Ui.set_hud_suppress` bit: suppress the vanilla food bar (`Hud.extractFood`). Still fires `HUD_PHASE_PRE_FOOD` and `HUD_PHASE_POST_FOOD`, and keeps vanilla air-bubble Y offsets unchanged.
+pub const HUD_SUPPRESS_FOOD: u32 = 1u32 << 11u32
+/// `Ui.set_hud_suppress` bit: suppress the vanilla air-bubble bar (`Hud.extractAirBubbles`, including its bubble-pop HUD sound). Still fires `HUD_PHASE_PRE_AIR` and `HUD_PHASE_POST_AIR`.
+pub const HUD_SUPPRESS_AIR: u32 = 1u32 << 12u32
+/// `Ui.set_hud_suppress` bit: suppress vanilla mount and vehicle hearts (`Hud.extractVehicleHealth`) while keeping food and air-bubble layout offsets unchanged.
+pub const HUD_SUPPRESS_VEHICLE_HEALTH: u32 = 1u32 << 13u32
+/// `Ui.set_hud_suppress` bit: suppress the vanilla XP bar (`ExperienceBar`) and XP level number (`ContextualBar.extractExperienceLevel`) while keeping `JumpableVehicleBar` and `LocatorBar` visible.
+pub const HUD_SUPPRESS_XP: u32 = 1u32 << 14u32
+/// `Ui.set_hud_suppress` bit: suppress both the crosshair-style and hotbar-style vanilla attack indicator without hiding the crosshair or hotbar, and without changing `Ui.hud_bars().attack_indicator`.
+pub const HUD_SUPPRESS_ATTACK_INDICATOR: u32 = 1u32 << 15u32
 /// Bitmask of all supported `Ui.set_hud_suppress` bits.
-pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA | HUD_SUPPRESS_INVENTORY_EFFECTS
+pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA | HUD_SUPPRESS_INVENTORY_EFFECTS | HUD_SUPPRESS_HEALTH | HUD_SUPPRESS_ARMOR | HUD_SUPPRESS_FOOD | HUD_SUPPRESS_AIR | HUD_SUPPRESS_VEHICLE_HEALTH | HUD_SUPPRESS_XP | HUD_SUPPRESS_ATTACK_INDICATOR
 
 /// `Ui.set_hud_inset` target: shift vanilla `BossHealthOverlay` downward by `+offset_px`.
 pub const HUD_INSET_BOSSBAR_TOP: u8 = 0u8
