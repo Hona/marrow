@@ -5511,6 +5511,13 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_TINT_LAYER_BATCH, buf.view_of(), mut out)
         if rc < 4i32 { 0u32 } else { wire.get_u32_le(out, 0u64) }
     }
+    fn dropped_instances() -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u32
+        }
+        let empty: [u8; 0] = []
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_DROPPED_INSTANCES, empty)
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]

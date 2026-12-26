@@ -1911,6 +1911,8 @@ pub struct SimState {
     pub mesh_hashes: Vec<u64>
     /// Recorded instanced mesh draw batches (cleared by `sim_advance_frame`).
     pub mesh_draws: Vec<MeshDrawCall>
+    /// Simulated per-mod-slot last-frame dropped mesh instance counts returned by `Gpu.dropped_instances`.
+    pub dropped_instances: Map<u32, u32>
     /// Recorded 3D beam/wireframe draw batches (cleared by `sim_advance_frame`).
     pub beam_draws: Vec<BeamDrawCall>
     /// Recorded `Gpu.world_item_draw` instances (cleared by `sim_advance_frame`).
@@ -2788,6 +2790,7 @@ pub fn SimState.new() -> SimState {
         textures: Vec.new<SimTexture>()
         mesh_hashes: Vec.new<u64>()
         mesh_draws: Vec.new<MeshDrawCall>()
+        dropped_instances: Map.new<u32, u32>()
         beam_draws: Vec.new<BeamDrawCall>()
         world_item_draws: Vec.new<WorldItemInstance>()
         world_text_draws: Vec.new<SimWorldTextDraw>()
@@ -4191,6 +4194,23 @@ pub fn sim_set_key(s: std.sync.Shared<std.sync.Mutex<SimState>>, code: u32, down
 pub fn sim_set_window_focused(s: std.sync.Shared<std.sync.Mutex<SimState>>, focused: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.window_focused = focused
+    })
+}
+
+/// Sets the simulated last-frame dropped instance count returned by `Gpu.dropped_instances()`
+/// for the current `active_mod_slot` on `SimHost` (`0` clears; persists until overwritten).
+/// Ignored when `active_mod_slot >= abi_vtable.BMOD_MAX_MOD_SLOTS`.
+pub fn sim_set_dropped_instances(s: std.sync.Shared<std.sync.Mutex<SimState>>, count: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let slot: u32 = st.active_mod_slot.to_u32()
+        if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS {
+            return
+        }
+        if count == 0u32 {
+            let _ = st.dropped_instances.remove(slot)
+        } else {
+            let _ = st.dropped_instances.insert(slot, count)
+        }
     })
 }
 

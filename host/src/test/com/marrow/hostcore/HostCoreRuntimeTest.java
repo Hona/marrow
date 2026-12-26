@@ -16743,7 +16743,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op, 725-op (v0.3.11), 726-op, 727-op, and 728-op ABI v4 snapshots stay compatible alongside the new 730-op hash.
+        // Prior 724-op through 731-op ABI v4 snapshots stay compatible alongside the new 732-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -16762,7 +16762,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-0312.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x4318E46E5D79D369L, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1025: prior 730-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 119, "i1025: at least 119 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-731.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x6C7BB546975F9E1AL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1028: prior 731-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 120, "i1028: at least 120 compatible ABI v4 hashes");
 
         // #1006: HostCallCodec.HC_CHUNK_TICKET and overflow-safe argument bounds.
         checkEq(173, HostCallCodec.HC_CHUNK_TICKET, "i1006: HC_CHUNK_TICKET == 173");

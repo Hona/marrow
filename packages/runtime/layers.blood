@@ -952,7 +952,7 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
             copied.push(instances[i])
             i += 1u64
         }
-        b_sl38[0u64].sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id, instances: move copied })
+        rt_gpu_queue_mesh_draw(mut b_sl38[0u64], MESH_DRAW_OWNER_NONE, mesh_id, move copied)
     }
     fn line_draw(segments: [marrow.BeamSegment], additive: bool) {
         if segments.len() == 0u64 {

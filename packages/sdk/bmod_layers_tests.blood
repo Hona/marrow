@@ -437,6 +437,7 @@ priv fn mock_dispatch(
         0x060Eu32 => { let _ = encode_u32_resp(mut out, 101u32); mock_finish(lm, 4u64) },
         0x060Fu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0619u32 => abi_vtable.SVC_ERR_OK,
+        0x0657u32 => { let _ = encode_u32_resp(mut out, 37u32); mock_finish(lm, 4u64) },
 
         // 7: WorldRead
         0x0701u32 => { let _ = encode_u32_resp(mut out, 17u32); mock_finish(lm, 4u64) },
@@ -926,7 +927,7 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             Ui.set_focus(0x1234u64)
             assert decode_u64_resp(mock_last_req(s).view_of()) == .Some(0x1234u64)
 
-            // 6: Gpu (16)
+            // 6: Gpu (17)
             assert Gpu.mesh_register(0xBEEFu64) == 99u32
             Gpu.mesh_draw_instanced(99u32, mi_arr)
             assert decode_mesh_draw_req(mock_last_req(s).view_of()).is_some()
@@ -963,6 +964,8 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             Gpu.light_draw([Light.orb([1.0, 2.0, 3.0], 0.25f32, [1.0f32, 0.5f32, 0.25f32])])
             let lit: Vec<Light> = Vec.new<Light>()
             assert queue_light_batch(mut lit, mock_last_req(s).view_of()) && lit.len() == 1u64
+            assert Gpu.dropped_instances() == 37u32
+            assert mock_last_req(s).len() == 0u64
 
             // 7: WorldRead (15)
             assert WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 17u32
@@ -1069,9 +1072,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 143 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 144 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 143u64 {
+        if st.calls.len() != 144u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1224,6 +1227,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                     6u32 => {
                         assert Gpu.camera_pose() == camera_pose_empty()
                         assert Gpu.mesh_register(1u64) == 0u32
+                        assert Gpu.dropped_instances() == 0u32
                         assert !Gpu.tex_destroy(1u32)
                         let v32: [u8; 32] = [0u8; 32]
                         let idx3: [u32; 3] = [0u32, 0u32, 0u32]
