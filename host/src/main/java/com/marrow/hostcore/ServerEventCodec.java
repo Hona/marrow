@@ -23,11 +23,15 @@ public final class ServerEventCodec {
     public static final int KIND_LIVING_DEATH = 2;
     /** {@code MSE1} payload kind: {@code EntityInteractEvent} ({@code 72 B}). */
     public static final int KIND_ENTITY_INTERACT = 3;
-    /** {@code MSE1} payload kind: {@code EntitySpawnEvent} ({@code 48 B}). */
+    /** {@code MSE1} payload kind: {@code EntitySpawnEvent} ({@code 48 B}, or {@code 60 B} with spawner block source). */
     public static final int KIND_ENTITY_SPAWN = 4;
 
     /** Exact wire size of one {@code EntitySpawnEvent} payload ({@code 48 B}). */
     public static final int ENTITY_SPAWN_EVENT_BYTES = 48;
+    /** Exact wire size of the optional trailing spawner block position ({@code src_x, src_y, src_z: i32 LE}, {@code 12 B}). */
+    public static final int ENTITY_SPAWN_SOURCE_BYTES = 12;
+    /** Exact {@code MSE1} payload size of an {@code EntitySpawnEvent} plus trailing spawner block position ({@code 60 B}). */
+    public static final int ENTITY_SPAWN_EVENT_WITH_SOURCE_BYTES = ENTITY_SPAWN_EVENT_BYTES + ENTITY_SPAWN_SOURCE_BYTES;
     /** {@code EntitySpawnEvent.kind}: standard spawn check. */
     public static final int SPAWN_KIND_CHECK = 0;
     /** {@code EntitySpawnEvent.kind}: insomnia phantom spawn check. */
@@ -104,6 +108,43 @@ public final class ServerEventCodec {
         PlayerOpsCodec.putLe64(dst, off + 32, Double.doubleToRawLongBits(Double.isFinite(y) ? y : 0.0));
         PlayerOpsCodec.putLe64(dst, off + 40, Double.doubleToRawLongBits(Double.isFinite(z) ? z : 0.0));
         return ENTITY_SPAWN_EVENT_BYTES;
+    }
+
+    /**
+     * Encodes a 48-byte {@code EntitySpawnEvent} followed by a 12-byte little-endian spawner block
+     * position ({@code srcX, srcY, srcZ}) into {@code dst} at {@code off}, returning {@code 60} (or
+     * {@code 0} when arguments are invalid or {@code dst} is too small). Keeps the 48-byte
+     * {@code EntitySpawnEvent} prefix unchanged.
+     */
+    public static int encodeEntitySpawnEventWithSource(
+        byte[] dst,
+        int off,
+        int kind,
+        int reason,
+        int category,
+        int flags,
+        int dim,
+        int playerId,
+        int padWord,
+        long entityTypeHash,
+        double x,
+        double y,
+        double z,
+        int srcX,
+        int srcY,
+        int srcZ
+    ) {
+        if (dst == null || off < 0 || dst.length - off < ENTITY_SPAWN_EVENT_WITH_SOURCE_BYTES) {
+            return 0;
+        }
+        if (encodeEntitySpawnEvent(
+            dst, off, kind, reason, category, flags, dim, playerId, padWord, entityTypeHash, x, y, z) == 0) {
+            return 0;
+        }
+        PlayerOpsCodec.putLe32(dst, off + ENTITY_SPAWN_EVENT_BYTES, srcX);
+        PlayerOpsCodec.putLe32(dst, off + ENTITY_SPAWN_EVENT_BYTES + 4, srcY);
+        PlayerOpsCodec.putLe32(dst, off + ENTITY_SPAWN_EVENT_BYTES + 8, srcZ);
+        return ENTITY_SPAWN_EVENT_WITH_SOURCE_BYTES;
     }
 
     /** Exact wire size of one {@code LivingDeathEvent} payload ({@code 88 B}). */

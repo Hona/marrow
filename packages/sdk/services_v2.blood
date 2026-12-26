@@ -3709,6 +3709,12 @@ pub shareable service WorldRead {
     fn block_sounds(state: u32) -> Option<BlockSounds>
     /// Returns the active `EntitySpawnEvent` during `HOOK_ENTITY_SPAWN`, or `.None` outside `HOOK_ENTITY_SPAWN`. Server-only; cancelling via `Core.cancel_event()` requires `.WorldWrite`.
     fn entity_spawn_event() -> Option<EntitySpawnEvent>
+    /// Returns the `(x, y, z)` block position of the monster spawner or trial spawner block that
+    /// triggered the active `HOOK_ENTITY_SPAWN` (`SPAWN_KIND_CHECK` or `SPAWN_KIND_FINALIZE`), or
+    /// `.None` outside `HOOK_ENTITY_SPAWN`, for non-spawner spawns, for spawner minecarts, and on
+    /// client hooks (denied with `SVC_ERR_DENIED` on the vtable from live client hooks, matching
+    /// `entity_spawn_event`). Server-only.
+    fn entity_spawn_source() -> Option<(i32, i32, i32)>
     /// Returns `ServerMenuInfo` for `player_id`'s matching `containerMenu`/`inventoryMenu` (pass `container_id = -1` for the currently active `containerMenu`). Server-only.
     fn player_menu_info(player_id: u32, container_id: i32) -> Option<ServerMenuInfo>
     /// Copies up to `min(out.len(), MENU_TEXT_MAX_BYTES)` UTF-8 bytes of `SERVER_MENU_TEXT_*` class/superclass metadata for `player_id`'s menu (`-1` = active `containerMenu`) and returns the clamped total byte length. Server-only.

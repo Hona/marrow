@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 737u32
+        assert total_ops == 738u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -1039,7 +1039,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BIOME_MOBS_AT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_FIREWORKS_INFO) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_EYE_HEIGHT) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x07ABu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_SPAWN_SOURCE) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x07ACu32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)

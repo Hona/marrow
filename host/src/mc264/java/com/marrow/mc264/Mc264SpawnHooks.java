@@ -25,6 +25,7 @@ import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.entity.SpawnGroupData;
 import net.minecraft.world.entity.SpawnPlacements;
 import net.minecraft.world.entity.monster.PatrollingMonster;
+import net.minecraft.world.level.BaseSpawner;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.LevelReader;
@@ -41,7 +42,7 @@ import net.minecraft.world.phys.Vec3;
  * <p>Every spawn hook checks vanilla rules first and gates on a single
  * {@code (activeHooksMask & HOOK_ENTITY_SPAWN) != 0L} test before reading or hashing anything.
  * {@link EntityType} hashes are cached in a flat {@code long[]} indexed by raw registry ID.
- * Chunk-generation spawns on {@code Worker-Main-*} threads use a per-thread 48-byte scratch buffer
+ * Chunk-generation spawns on {@code Worker-Main-*} threads use a per-thread 60-byte scratch buffer
  * and serialize through {@link HostCoreRuntime#dispatchServerEvent}.
  */
 public final class Mc264SpawnHooks {
@@ -52,8 +53,10 @@ public final class Mc264SpawnHooks {
     public static final int ENT_CAT_FLAG_FIRE_IMMUNE = 1 << 7;
 
     private static final ThreadLocal<byte[]> SCRATCH =
-        ThreadLocal.withInitial(() -> new byte[ServerEventCodec.ENTITY_SPAWN_EVENT_BYTES]);
+        ThreadLocal.withInitial(() -> new byte[ServerEventCodec.ENTITY_SPAWN_EVENT_WITH_SOURCE_BYTES]);
     private static final ThreadLocal<Mob> ACTIVE_FINALIZING_MOB = new ThreadLocal<>();
+    private static final ThreadLocal<BaseSpawner> ACTIVE_BLOCK_SPAWNER = new ThreadLocal<>();
+    private static final ThreadLocal<BlockPos> ACTIVE_BLOCK_SPAWNER_POS = new ThreadLocal<>();
     private static volatile long[] cachedTypeHashes = new long[0];
 
     private Mc264SpawnHooks() {}
@@ -184,27 +187,107 @@ public final class Mc264SpawnHooks {
     }
 
     /**
+     * Redirect target for {@code BaseSpawner.serverTick} inside {@code SpawnerBlockEntity.serverTick}.
+     * Vanilla {@code BaseSpawner} has no owner getter, so scoping strictly at the block-entity tick
+     * excludes {@code MinecartSpawner} (even at the same {@link BlockPos} or nested inside a block
+     * spawner tick) and preserves the position if a mod removes the spawner block mid-tick.
+     */
+    public static void onSpawnerBlockEntityServerTick(BaseSpawner spawner, ServerLevel level, BlockPos pos) {
+        if (spawner == null) {
+            return;
+        }
+        HostCoreRuntime rt = Mc264Adapter.activeRuntime();
+        if (rt == null || (rt.activeHooksMask() & HostAbi.HOOK_ENTITY_SPAWN) == 0L) {
+            spawner.serverTick(level, pos);
+            return;
+        }
+        runWithBlockSpawner(spawner, level, pos);
+    }
+
+    /** Runs {@code spawner.serverTick(level, pos)} with {@code (spawner, pos)} saved and restored on a stack. */
+    static void runWithBlockSpawner(BaseSpawner spawner, ServerLevel level, BlockPos pos) {
+        if (spawner == null) {
+            return;
+        }
+        BaseSpawner prevSpawner = ACTIVE_BLOCK_SPAWNER.get();
+        BlockPos prevPos = ACTIVE_BLOCK_SPAWNER_POS.get();
+        ACTIVE_BLOCK_SPAWNER.set(spawner);
+        if (pos != null) {
+            ACTIVE_BLOCK_SPAWNER_POS.set(pos.immutable());
+        } else {
+            ACTIVE_BLOCK_SPAWNER_POS.remove();
+        }
+        try {
+            spawner.serverTick(level, pos);
+        } finally {
+            if (prevSpawner != null) {
+                ACTIVE_BLOCK_SPAWNER.set(prevSpawner);
+            } else {
+                ACTIVE_BLOCK_SPAWNER.remove();
+            }
+            if (prevPos != null) {
+                ACTIVE_BLOCK_SPAWNER_POS.set(prevPos);
+            } else {
+                ACTIVE_BLOCK_SPAWNER_POS.remove();
+            }
+        }
+    }
+
+    /**
+     * Returns the active {@code SpawnerBlockEntity} block position when {@code spawner} is the
+     * innermost block-entity {@link BaseSpawner} currently ticking on this thread, or {@code null}
+     * for {@code MinecartSpawner} and calls outside {@code SpawnerBlockEntity.serverTick}.
+     */
+    static BlockPos resolveBaseSpawnerSource(BaseSpawner spawner, BlockPos spawnerPos) {
+        if (spawner == null || spawnerPos == null || ACTIVE_BLOCK_SPAWNER.get() != spawner) {
+            return null;
+        }
+        return ACTIVE_BLOCK_SPAWNER_POS.get();
+    }
+
+    /**
      * Redirect target for {@code Mob.checkSpawnObstruction} in {@code BaseSpawner.serverTick}.
      * Covers both default-rule and {@code customSpawnRules} spawners before {@code finalizeSpawn}.
      */
-    public static boolean onBaseSpawnerCheckObstruction(Mob mob, LevelReader level) {
+    public static boolean onBaseSpawnerCheckObstruction(
+        Mob mob,
+        LevelReader level,
+        BaseSpawner spawner,
+        BlockPos spawnerPos
+    ) {
         if (mob == null || !mob.checkSpawnObstruction(level)) {
             return false;
         }
         if (!(level instanceof ServerLevel sl)) {
             return true;
         }
-        return !isVetoed(ServerEventCodec.SPAWN_KIND_CHECK, EntitySpawnReason.SPAWNER, mob.getType(),
-            0, sl, 0, mob.getX(), mob.getY(), mob.getZ());
+        HostCoreRuntime rt = Mc264Adapter.activeRuntime();
+        if (rt == null || (rt.activeHooksMask() & HostAbi.HOOK_ENTITY_SPAWN) == 0L) {
+            return true;
+        }
+        return !isVetoed(rt, ServerEventCodec.SPAWN_KIND_CHECK, EntitySpawnReason.SPAWNER, mob.getType(),
+            0, sl, 0, mob.getX(), mob.getY(), mob.getZ(), resolveBaseSpawnerSource(spawner, spawnerPos));
     }
 
-    /** Redirect target for {@code SpawnPlacements.checkSpawnRules} in {@code Zombie.hurtServer} and {@code TrialSpawner.spawnMob}. */
+    /** Redirect target for {@code SpawnPlacements.checkSpawnRules} in {@code Zombie.hurtServer}. */
     public static <T extends Entity> boolean onSpawnPlacementsCheck(
         EntityType<T> type,
         ServerLevelAccessor level,
         EntitySpawnReason reason,
         BlockPos pos,
         RandomSource random
+    ) {
+        return onTrialSpawnerCheckRules(type, level, reason, pos, random, null);
+    }
+
+    /** Redirect target for {@code SpawnPlacements.checkSpawnRules} in {@code TrialSpawner.spawnMob}. */
+    public static <T extends Entity> boolean onTrialSpawnerCheckRules(
+        EntityType<T> type,
+        ServerLevelAccessor level,
+        EntitySpawnReason reason,
+        BlockPos pos,
+        RandomSource random,
+        BlockPos spawnerPos
     ) {
         if (!SpawnPlacements.checkSpawnRules(type, level, reason, pos, random)) {
             return false;
@@ -214,7 +297,7 @@ public final class Mc264SpawnHooks {
             return true;
         }
         return !isVetoed(ServerEventCodec.SPAWN_KIND_CHECK, reason, type, 0,
-            sl, 0, pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5);
+            sl, 0, pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, spawnerPos);
     }
 
     /** Head-veto target for {@code EntityType.spawn(ServerLevel, PostSpawnProcessor, BlockPos, EntitySpawnReason, boolean, boolean)}. */
@@ -304,6 +387,44 @@ public final class Mc264SpawnHooks {
         EntitySpawnReason reason,
         SpawnGroupData groupData
     ) {
+        return finalizeSpawnAndDispatch(mob, level, difficulty, reason, groupData, null, null, false);
+    }
+
+    /** Redirect target for {@code Mob.finalizeSpawn} in {@code BaseSpawner.serverTick}. */
+    public static SpawnGroupData onBaseSpawnerFinalizeSpawn(
+        Mob mob,
+        ServerLevelAccessor level,
+        DifficultyInstance difficulty,
+        EntitySpawnReason reason,
+        SpawnGroupData groupData,
+        BaseSpawner spawner,
+        BlockPos spawnerPos
+    ) {
+        return finalizeSpawnAndDispatch(mob, level, difficulty, reason, groupData, spawner, spawnerPos, true);
+    }
+
+    /** Redirect target for {@code Mob.finalizeSpawn} in {@code TrialSpawner.spawnMob}. */
+    public static SpawnGroupData onTrialSpawnerFinalizeSpawn(
+        Mob mob,
+        ServerLevelAccessor level,
+        DifficultyInstance difficulty,
+        EntitySpawnReason reason,
+        SpawnGroupData groupData,
+        BlockPos spawnerPos
+    ) {
+        return finalizeSpawnAndDispatch(mob, level, difficulty, reason, groupData, null, spawnerPos, false);
+    }
+
+    private static SpawnGroupData finalizeSpawnAndDispatch(
+        Mob mob,
+        ServerLevelAccessor level,
+        DifficultyInstance difficulty,
+        EntitySpawnReason reason,
+        SpawnGroupData groupData,
+        BaseSpawner spawner,
+        BlockPos spawnerPos,
+        boolean fromBaseSpawner
+    ) {
         SpawnGroupData res = mob.finalizeSpawn(level, difficulty, reason, groupData);
         HostCoreRuntime rt = Mc264Adapter.activeRuntime();
         if (rt == null || (rt.activeHooksMask() & HostAbi.HOOK_ENTITY_SPAWN) == 0L) {
@@ -335,10 +456,11 @@ public final class Mc264SpawnHooks {
         double x = mob.getX();
         double y = mob.getY();
         double z = mob.getZ();
+        BlockPos sourcePos = fromBaseSpawner ? resolveBaseSpawnerSource(spawner, spawnerPos) : spawnerPos;
         byte[] buf = SCRATCH.get();
-        int len = ServerEventCodec.encodeEntitySpawnEvent(
-            buf, 0, ServerEventCodec.SPAWN_KIND_FINALIZE, reasonOrd, catOrd, flags,
-            dim, mob.getId(), Float.floatToRawIntBits(mult), entityTypeHash(type), x, y, z);
+        int len = encodeSpawnPayload(
+            buf, ServerEventCodec.SPAWN_KIND_FINALIZE, reasonOrd, catOrd, flags,
+            dim, mob.getId(), Float.floatToRawIntBits(mult), entityTypeHash(type), x, y, z, sourcePos);
         if (len == 0) {
             return res;
         }
@@ -371,6 +493,31 @@ public final class Mc264SpawnHooks {
         return null;
     }
 
+    /** Encodes a 48-byte {@code EntitySpawnEvent}, or 60 bytes when {@code sourcePos} is non-null. */
+    static int encodeSpawnPayload(
+        byte[] buf,
+        int kind,
+        int reasonOrd,
+        int catOrd,
+        int flags,
+        int dim,
+        int playerId,
+        int padWord,
+        long typeHash,
+        double x,
+        double y,
+        double z,
+        BlockPos sourcePos
+    ) {
+        if (sourcePos != null) {
+            return ServerEventCodec.encodeEntitySpawnEventWithSource(
+                buf, 0, kind, reasonOrd, catOrd, flags, dim, playerId, padWord, typeHash, x, y, z,
+                sourcePos.getX(), sourcePos.getY(), sourcePos.getZ());
+        }
+        return ServerEventCodec.encodeEntitySpawnEvent(
+            buf, 0, kind, reasonOrd, catOrd, flags, dim, playerId, padWord, typeHash, x, y, z);
+    }
+
     private static boolean isVetoed(
         int kind,
         EntitySpawnReason reason,
@@ -382,10 +529,41 @@ public final class Mc264SpawnHooks {
         double y,
         double z
     ) {
+        return isVetoed(kind, reason, type, extraFlags, level, playerId, x, y, z, null);
+    }
+
+    private static boolean isVetoed(
+        int kind,
+        EntitySpawnReason reason,
+        EntityType<?> type,
+        int extraFlags,
+        ServerLevel level,
+        int playerId,
+        double x,
+        double y,
+        double z,
+        BlockPos sourcePos
+    ) {
         HostCoreRuntime rt = Mc264Adapter.activeRuntime();
         if (rt == null || (rt.activeHooksMask() & HostAbi.HOOK_ENTITY_SPAWN) == 0L) {
             return false;
         }
+        return isVetoed(rt, kind, reason, type, extraFlags, level, playerId, x, y, z, sourcePos);
+    }
+
+    private static boolean isVetoed(
+        HostCoreRuntime rt,
+        int kind,
+        EntitySpawnReason reason,
+        EntityType<?> type,
+        int extraFlags,
+        ServerLevel level,
+        int playerId,
+        double x,
+        double y,
+        double z,
+        BlockPos sourcePos
+    ) {
         MobCategory cat = type != null ? type.getCategory() : MobCategory.MISC;
         int flags = extraFlags;
         if (cat != null && cat.isFriendly()) {
@@ -399,8 +577,8 @@ public final class Mc264SpawnHooks {
         int catOrd = cat != null ? cat.ordinal() : MobCategory.MISC.ordinal();
         long typeHash = entityTypeHash(type);
         byte[] buf = SCRATCH.get();
-        int len = ServerEventCodec.encodeEntitySpawnEvent(
-            buf, 0, kind, reasonOrd, catOrd, flags, dim, playerId, typeHash, x, y, z);
+        int len = encodeSpawnPayload(
+            buf, kind, reasonOrd, catOrd, flags, dim, playerId, 0, typeHash, x, y, z, sourcePos);
         if (len == 0) {
             return false;
         }

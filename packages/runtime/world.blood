@@ -6750,6 +6750,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_spawn_event(b_sl[0u64])
     }
+    fn entity_spawn_source() -> Option<(i32, i32, i32)> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_spawn_source(b_sl[0u64])
+    }
     fn player_menu_info(player_id: u32, container_id: i32) -> Option<marrow.ServerMenuInfo> {
         rtw_player_menu_info(h, player_id, container_id)
     }

@@ -485,3 +485,177 @@ test "issue_961 Data.fluid_texture and Data.fluid_flags codec, SimHost, and Bmod
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn es1054_src_is(got: Option<(i32, i32, i32)>, x: i32, y: i32, z: i32) -> bool {
+    if got is .Some(v) {
+        v.0 == x && v.1 == y && v.2 == z
+    } else {
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn es1054_roundtrip_zero_alloc(x: i32, y: i32, z: i32) -> bool {
+    let buf: [u8; 12] = [0u8; 12]
+    if !encode_entity_spawn_source((x, y, z), mut buf) {
+        return false
+    }
+    es1054_src_is(decode_entity_spawn_source(buf), x, y, z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn es1054_call_zero_alloc() -> Option<(i32, i32, i32)> needs { WorldRead } {
+    WorldRead.entity_spawn_source()
+}
+
+priv layer Es1054MockInvoker(mode: u8): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_WORLD_READ || op != OP_WR_ENTITY_SPAWN_SOURCE {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if in_bytes.len() != 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_buf.len() < 13u64 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if mode == 0u8 {
+            out_buf[0u64] = 1u8
+            let _ = encode_entity_spawn_source((-30000000i32, -64i32, 29999999i32), mut out_buf[1u64..13u64])
+            return 13i32
+        }
+        if mode == 1u8 {
+            out_buf[0u64] = 0u8
+            return 1i32
+        }
+        if mode == 2u8 {
+            // Truncated payload claiming present.
+            out_buf[0u64] = 1u8
+            return 12i32
+        }
+        if mode == 3u8 {
+            // Invalid tag byte.
+            out_buf[0u64] = 2u8
+            return 13i32
+        }
+        abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "issue_1054 entity_spawn_source codec, SimHost parity, and BmodWorldReadLayer wire" {
+    let i32_min: i32 = -2147483647i32 - 1i32
+    let i32_max: i32 = 2147483647i32
+    assert ENTITY_SPAWN_EVENT_WIRE_BYTES == 48u64
+    assert ENTITY_SPAWN_SOURCE_WIRE_BYTES == 12u64
+    assert ENTITY_SPAWN_EVENT_WITH_SOURCE_WIRE_BYTES == 60u64
+    assert OP_WR_ENTITY_SPAWN_SOURCE == 0x07ABu32
+    assert es1054_roundtrip_zero_alloc(0i32, 0i32, 0i32)
+    assert es1054_roundtrip_zero_alloc(10i32, 64i32, -20i32)
+    assert es1054_roundtrip_zero_alloc(i32_min, -64i32, i32_max)
+    let short: [u8; 11] = [0u8; 11]
+    assert !encode_entity_spawn_source((1i32, 2i32, 3i32), mut short)
+    assert decode_entity_spawn_source(short) is .None
+
+    // SimHost parity: outside hook, source without active event, two nearby spawners, trial spawner, minecart, clear.
+    let s = sim_new()
+    defer sim_close(move s)
+    let zh: u64 = channel_hash("minecraft:zombie")
+    let sp_ev: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_CHECK
+        reason: SPAWN_REASON_SPAWNER
+        category: MOB_CAT_MONSTER
+        flags: 0u8
+        dim: 0i32
+        player_id: 0u32
+        pad: 0u32
+        entity_type_hash: zh
+        x: 12.5f64
+        y: 64.0f64
+        z: 20.5f64
+    }
+    provide { SimHost(s) } {
+        assert WorldRead.entity_spawn_source() is .None
+    }
+    sim_set_entity_spawn_source(s, .Some((10i32, 64i32, 20i32)))
+    provide { SimHost(s) } {
+        assert WorldRead.entity_spawn_source() is .None
+    }
+    sim_set_entity_spawn_event(s, .Some(sp_ev))
+    provide { SimHost(s) } {
+        // Setting a new event clears any prior source (also models a spawner minecart).
+        assert WorldRead.entity_spawn_source() is .None
+    }
+    sim_set_entity_spawn_source(s, .Some((10i32, 64i32, 20i32)))
+    provide { SimHost(s) } {
+        assert es1054_src_is(WorldRead.entity_spawn_source(), 10i32, 64i32, 20i32)
+    }
+    // Second spawner 4 blocks away, same mob coordinate.
+    sim_set_entity_spawn_event(s, .Some(sp_ev))
+    sim_set_entity_spawn_source(s, .Some((14i32, 64i32, 20i32)))
+    provide { SimHost(s) } {
+        assert es1054_src_is(WorldRead.entity_spawn_source(), 14i32, 64i32, 20i32)
+    }
+    // Trial spawner finalize.
+    let tr_ev: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_FINALIZE
+        reason: SPAWN_REASON_TRIAL_SPAWNER
+        category: MOB_CAT_MONSTER
+        flags: 0u8
+        dim: 0i32
+        player_id: 9u32
+        pad: 0u32
+        entity_type_hash: zh
+        x: -10.5f64
+        y: 18.0f64
+        z: 45.5f64
+    }
+    sim_set_entity_spawn_event(s, .Some(tr_ev))
+    sim_set_entity_spawn_source(s, .Some((-12i32, 18i32, 44i32)))
+    provide { SimHost(s) } {
+        assert es1054_src_is(WorldRead.entity_spawn_source(), -12i32, 18i32, 44i32)
+    }
+    sim_set_entity_spawn_event(s, .None)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_spawn_source() is .None
+    }
+
+    // BmodWorldReadLayer wire decoding, zero-alloc, and capability/vtable gates.
+    let ctx_ok: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 1u64,
+        host_ctx: 1u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_BIT_WORLD_READ,
+    }
+    let ctx_no: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 1u64,
+        host_ctx: 1u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    let ctx_unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { Es1054MockInvoker(0u8) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_ok) } {
+            assert es1054_src_is(es1054_call_zero_alloc(), -30000000i32, -64i32, 29999999i32)
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert es1054_call_zero_alloc() is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_unbound) } {
+            assert es1054_call_zero_alloc() is .None
+        }
+    }
+    for mode in [1u8, 2u8, 3u8, 4u8] {
+        provide { Es1054MockInvoker(mode) } {
+            provide { marrow.WorldRead = BmodWorldReadLayer(ctx_ok) } {
+                assert es1054_call_zero_alloc() is .None
+            }
+        }
+    }
+}

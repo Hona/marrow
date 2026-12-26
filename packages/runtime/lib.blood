@@ -3118,28 +3118,62 @@ priv fn rt_set_bridge_xp_orb_event(ev: Option<marrow.XpOrbEvent>) needs { RtC } 
     rt_box_put<HostBridge>(bh, move b_bx)
 }
 
-priv fn rt_decode_entity_spawn_event() -> Option<marrow.EntitySpawnEvent> needs { sys.SysC, RtC } {
+priv fn rt_decode_entity_spawn_mailbox() -> (Option<marrow.EntitySpawnEvent>, Option<(i32, i32, i32)>) needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
-    if bh == 0u64 { return .None }
+    if bh == 0u64 { return (.None, .None) }
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     let addr: u64 = b_sl[0u64].server_event_mailbox_addr
     let cap: u64 = b_sl[0u64].server_event_mailbox_len
     rt_box_put<HostBridge>(bh, move b_bx)
-    if addr == 0u64 || cap < SERVER_EVENT_MAILBOX_HEADER_BYTES + marrow.ENTITY_SPAWN_EVENT_WIRE_BYTES { return .None }
+    if addr == 0u64 || cap < SERVER_EVENT_MAILBOX_HEADER_BYTES + marrow.ENTITY_SPAWN_EVENT_WIRE_BYTES {
+        return (.None, .None)
+    }
     let buf: [u8; 64] = [0u8; 64]
     sys.SysC.msys_mem_copy(addr, mut buf)
-    if wire.get_u32_le(buf, 0u64) != MSE1_MAGIC || wire.get_u32_le(buf, 4u64) != MSE1_KIND_ENTITY_SPAWN || wire.get_u32_le(buf, 8u64).to_u64() != marrow.ENTITY_SPAWN_EVENT_WIRE_BYTES { return .None }
-    marrow.decode_entity_spawn_event(buf[16u64..64u64])
+    if wire.get_u32_le(buf, 0u64) != MSE1_MAGIC || wire.get_u32_le(buf, 4u64) != MSE1_KIND_ENTITY_SPAWN {
+        return (.None, .None)
+    }
+    let plen: u64 = wire.get_u32_le(buf, 8u64).to_u64()
+    if plen != marrow.ENTITY_SPAWN_EVENT_WIRE_BYTES && plen != marrow.ENTITY_SPAWN_EVENT_WITH_SOURCE_WIRE_BYTES {
+        return (.None, .None)
+    }
+    if plen == marrow.ENTITY_SPAWN_EVENT_WITH_SOURCE_WIRE_BYTES
+        && cap < SERVER_EVENT_MAILBOX_HEADER_BYTES + marrow.ENTITY_SPAWN_EVENT_WITH_SOURCE_WIRE_BYTES
+    {
+        return (.None, .None)
+    }
+    let .Some(ev) = marrow.decode_entity_spawn_event(buf[16u64..64u64]) else {
+        return (.None, .None)
+    }
+    if plen == marrow.ENTITY_SPAWN_EVENT_WITH_SOURCE_WIRE_BYTES {
+        let sbuf: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(addr + 64u64, mut sbuf)
+        return (.Some(ev), marrow.decode_entity_spawn_source(sbuf))
+    }
+    (.Some(ev), .None)
 }
 
-priv fn rt_set_bridge_entity_spawn_event(ev: Option<marrow.EntitySpawnEvent>) needs { RtC } {
+priv fn rt_decode_entity_spawn_event() -> Option<marrow.EntitySpawnEvent> needs { sys.SysC, RtC } {
+    rt_decode_entity_spawn_mailbox().0
+}
+
+priv fn rt_set_bridge_entity_spawn_state(
+    ev: Option<marrow.EntitySpawnEvent>,
+    src: Option<(i32, i32, i32)>,
+) needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 { return }
+    let has_ev: bool = ev.is_some()
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     b_sl[0u64].current_entity_spawn_event = ev
+    b_sl[0u64].current_entity_spawn_source = if has_ev { src } else { .None }
     rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_set_bridge_entity_spawn_event(ev: Option<marrow.EntitySpawnEvent>) needs { RtC } {
+    rt_set_bridge_entity_spawn_state(ev, .None)
 }
 
 priv fn rt_decode_living_death_event() -> Option<marrow.LivingDeathEvent> needs { sys.SysC, RtC } {
@@ -11451,6 +11485,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].screen_mouse_mailbox_len = 0u64
     b_sl62[0u64].current_xp_orb_event = .None
     b_sl62[0u64].current_entity_spawn_event = .None
+    b_sl62[0u64].current_entity_spawn_source = .None
     b_sl62[0u64].current_living_death_event = .None
     b_sl62[0u64].current_entity_interact_event = .None
     b_sl62[0u64].server_event_mailbox_addr = 0u64
@@ -13399,7 +13434,8 @@ priv fn rt_dispatch_boxed(
                     rt_set_bridge_xp_orb_event(rt_decode_xp_orb_event())
                 }
                 if is_entity_spawn {
-                    rt_set_bridge_entity_spawn_event(rt_decode_entity_spawn_event())
+                    let (sev, ssrc): (Option<marrow.EntitySpawnEvent>, Option<(i32, i32, i32)>) = rt_decode_entity_spawn_mailbox()
+                    rt_set_bridge_entity_spawn_state(sev, ssrc)
                 }
                 if is_living_death {
                     rt_set_bridge_living_death_event(rt_decode_living_death_event())
@@ -14857,12 +14893,16 @@ priv fn rt_apply_server_event_region(val: str) -> bool needs { RtC } {
             b_sl[0u64].server_event_mailbox_len = 0u64
             b_sl[0u64].current_xp_orb_event = .None
             b_sl[0u64].current_entity_spawn_event = .None
+            b_sl[0u64].current_entity_spawn_source = .None
             b_sl[0u64].parked_ctx[0u64].current_xp_orb_event = .None
             b_sl[0u64].parked_ctx[0u64].current_entity_spawn_event = .None
+            b_sl[0u64].parked_ctx[0u64].current_entity_spawn_source = .None
             b_sl[0u64].parked_ctx[1u64].current_xp_orb_event = .None
             b_sl[0u64].parked_ctx[1u64].current_entity_spawn_event = .None
+            b_sl[0u64].parked_ctx[1u64].current_entity_spawn_source = .None
             b_sl[0u64].parked_ctx[2u64].current_xp_orb_event = .None
             b_sl[0u64].parked_ctx[2u64].current_entity_spawn_event = .None
+            b_sl[0u64].parked_ctx[2u64].current_entity_spawn_source = .None
             b_sl[0u64].current_living_death_event = .None
             b_sl[0u64].current_entity_interact_event = .None
             b_sl[0u64].parked_ctx[0u64].current_living_death_event = .None

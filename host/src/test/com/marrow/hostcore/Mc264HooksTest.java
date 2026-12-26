@@ -9563,7 +9563,7 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 154, "expected 154 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 155, "expected 155 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DOOR_BLOCK, true), "server targets DoorBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TRAP_DOOR_BLOCK, true), "server targets TrapDoorBlock");
@@ -9573,13 +9573,18 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, false, false, false), "base client targets FenceGateBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 247,
-            "expected 247 base client target classes when agent=false, got "
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPAWNER_BLOCK_ENTITY, true), "server targets SpawnerBlockEntity");
+        check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", true),
+            "server does not target MinecartSpawner");
+        check(!Mc264Hooks.isTargetClass("net/minecraft/world/entity/vehicle/minecart/MinecartSpawner", false),
+            "client does not target MinecartSpawner");
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 248,
+            "expected 248 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 248,
-            "expected 248 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 249,
+            "expected 249 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 249, "expected 249 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 250, "expected 250 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -10891,6 +10896,27 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "getColorOr", "(I)I")
                                 .contains(Mc264Hooks.ITEM_DISPLAY + ".filterPotionColor"),
                             "patched 26.4.1 PotionContents.getColorOr calls Mc264ItemDisplay.filterPotionColor");
+                    } else if (Mc264Hooks.CLS_SPAWNER_BLOCK_ENTITY.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "serverTick",
+                            "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/SpawnerBlockEntity;)V");
+                        check(inv.contains(Mc264Hooks.SPAWN_HOOKS + ".onSpawnerBlockEntityServerTick"),
+                            "patched 26.4.1 SpawnerBlockEntity.serverTick calls onSpawnerBlockEntityServerTick");
+                        check(!inv.contains(Mc264Hooks.CLS_BASE_SPAWNER + ".serverTick"),
+                            "patched 26.4.1 SpawnerBlockEntity.serverTick redirects BaseSpawner.serverTick");
+                    } else if (Mc264Hooks.CLS_BASE_SPAWNER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "serverTick",
+                            "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V");
+                        check(inv.contains(Mc264Hooks.SPAWN_HOOKS + ".onBaseSpawnerCheckObstruction"),
+                            "patched 26.4.1 BaseSpawner.serverTick calls onBaseSpawnerCheckObstruction");
+                        check(inv.contains(Mc264Hooks.SPAWN_HOOKS + ".onBaseSpawnerFinalizeSpawn"),
+                            "patched 26.4.1 BaseSpawner.serverTick calls onBaseSpawnerFinalizeSpawn");
+                    } else if (Mc264Hooks.CLS_TRIAL_SPAWNER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "spawnMob",
+                            "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Ljava/util/Optional;");
+                        check(inv.contains(Mc264Hooks.SPAWN_HOOKS + ".onTrialSpawnerCheckRules"),
+                            "patched 26.4.1 TrialSpawner.spawnMob calls onTrialSpawnerCheckRules");
+                        check(inv.contains(Mc264Hooks.SPAWN_HOOKS + ".onTrialSpawnerFinalizeSpawn"),
+                            "patched 26.4.1 TrialSpawner.spawnMob calls onTrialSpawnerFinalizeSpawn");
                     } else if (Mc264Hooks.CLS_VILLAGE_SIEGE.equals(internal)) {
                         check(methodInvokes(patched, "tryToSetupSiege", "(Lnet/minecraft/server/level/ServerLevel;)Z")
                                 .contains(Mc264Hooks.SPAWN_HOOKS + ".filterVillageSiegePos"),

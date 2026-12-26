@@ -4520,6 +4520,65 @@ public final class HostCoreRuntimeTest {
             "mse1: negative rc clamped to 0");
         srv.shutdown();
         check(srv.serverEventRegionForTest() == null, "mse1: cleared on shutdown");
+
+        // #1054: 60-byte KIND_ENTITY_SPAWN MSE1 payload carries trailing spawner BlockPos and zeroes it in finally.
+        {
+            MockBackend sbe = new MockBackend();
+            sbe.hooksMask = HostAbi.HOOK_ENTITY_SPAWN;
+            HostCoreRuntime ssrv = new HostCoreRuntime(sbe, tmp.resolve("spawn-src-srv"), HostAbi.MC_26_4_1, true, false, true);
+            check(ssrv.init(0L), "i1054: srv init");
+            byte[] sp60 = new byte[ServerEventCodec.ENTITY_SPAWN_EVENT_WITH_SOURCE_BYTES];
+            int slen = ServerEventCodec.encodeEntitySpawnEventWithSource(
+                sp60, 0, ServerEventCodec.SPAWN_KIND_CHECK, 2, 0, 0, 0, 0, 0,
+                Xxh64.hash("minecraft:zombie"), 12.5, 64.0, -8.5, -30_000_000, -64, 29_999_999);
+            checkEq(60, slen, "i1054: encoded 60 B");
+            final int[] seenSrc = new int[5];
+            sbe.onDispatch = () -> {
+                OffHeapRegion mb = ssrv.serverEventRegionForTest();
+                seenSrc[0] = mb.getInt(4L);
+                seenSrc[1] = mb.getInt(8L);
+                seenSrc[2] = mb.getInt(64L);
+                seenSrc[3] = mb.getInt(68L);
+                seenSrc[4] = mb.getInt(72L);
+            };
+            ssrv.dispatchServerEvent(HostAbi.HOOK_ENTITY_SPAWN, ServerEventCodec.KIND_ENTITY_SPAWN, sp60, slen, 0, 12, 64, -9);
+            checkEq(ServerEventCodec.KIND_ENTITY_SPAWN, seenSrc[0], "i1054: kind");
+            checkEq(60, seenSrc[1], "i1054: len 60");
+            checkEq(-30_000_000, seenSrc[2], "i1054: src x");
+            checkEq(-64, seenSrc[3], "i1054: src y");
+            checkEq(29_999_999, seenSrc[4], "i1054: src z");
+            OffHeapRegion afterMb = ssrv.serverEventRegionForTest();
+            checkEq(0, afterMb.getInt(0L), "i1054: magic cleared");
+            checkEq(0, afterMb.getInt(64L), "i1054: src x zeroed");
+            checkEq(0, afterMb.getInt(68L), "i1054: src y zeroed");
+            checkEq(0, afterMb.getInt(72L), "i1054: src z zeroed");
+
+            // Exception during dispatch still zeroes the trailing 12-byte source.
+            sbe.dispatchThrow = new IllegalStateException("spawn-boom");
+            try {
+                ssrv.dispatchServerEvent(HostAbi.HOOK_ENTITY_SPAWN, ServerEventCodec.KIND_ENTITY_SPAWN, sp60, slen, 0, 12, 64, -9);
+            } catch (IllegalStateException expected) {
+                // Expected.
+            } finally {
+                sbe.dispatchThrow = null;
+            }
+            checkEq(0, afterMb.getInt(0L), "i1054: magic cleared after throw");
+            checkEq(0, afterMb.getInt(64L), "i1054: src x zeroed after throw");
+            checkEq(0, afterMb.getInt(68L), "i1054: src y zeroed after throw");
+            checkEq(0, afterMb.getInt(72L), "i1054: src z zeroed after throw");
+
+            // Subsequent 48-byte non-spawner dispatch reports len 48 and zeroed trailing bytes.
+            int slen48 = ServerEventCodec.encodeEntitySpawnEvent(
+                sp60, 0, ServerEventCodec.SPAWN_KIND_CHECK, 0, 0, 0, 0, 0,
+                Xxh64.hash("minecraft:zombie"), 1.5, 64.0, 2.5);
+            checkEq(48, slen48, "i1054: encoded 48 B");
+            ssrv.dispatchServerEvent(HostAbi.HOOK_ENTITY_SPAWN, ServerEventCodec.KIND_ENTITY_SPAWN, sp60, slen48, 0, 1, 64, 2);
+            checkEq(48, seenSrc[1], "i1054: len 48");
+            checkEq(0, seenSrc[2], "i1054: no stale src x");
+            checkEq(0, seenSrc[3], "i1054: no stale src y");
+            checkEq(0, seenSrc[4], "i1054: no stale src z");
+            ssrv.shutdown();
+        }
     }
 
     private static void testIssue336ClientCommandHookAndIsolation(Path tmp) throws Exception {
@@ -16950,7 +17009,10 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-736.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x38029D24082437AAL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1049: prior 736-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 125, "i1049: at least 125 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-737.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x672B3086B650BF7EL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1054: prior 737-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 126, "i1054: at least 126 compatible ABI v4 hashes");
         checkEq(34, PlayerOpsCodec.SYNC_OP_ENTITY_EYE_HEIGHT, "i1031: SYNC_OP_ENTITY_EYE_HEIGHT == 34");
         checkEq(8, PlayerOpsCodec.ENTITY_EYE_HEIGHT_REQ_BYTES, "i1031: ENTITY_EYE_HEIGHT_REQ_BYTES == 8");
         checkEq(5, PlayerOpsCodec.ENTITY_EYE_HEIGHT_RESP_BYTES, "i1031: ENTITY_EYE_HEIGHT_RESP_BYTES == 5");

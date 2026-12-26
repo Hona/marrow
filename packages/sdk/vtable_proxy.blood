@@ -6526,6 +6526,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, Option<EntitySpawnEvent>>(s, |mut st: SimState| -> Option<EntitySpawnEvent> { st.spawn.current_event })
     }
 
+    fn entity_spawn_source() -> Option<(i32, i32, i32)> {
+        std.sync.Shared.with_mutex<SimState, Option<(i32, i32, i32)>>(s, |mut st: SimState| -> Option<(i32, i32, i32)> {
+            sim_entity_spawn_source_locked(st)
+        })
+    }
+
     fn player_menu_info(player_id: u32, container_id: i32) -> Option<ServerMenuInfo> {
         std.sync.Shared.with_mutex<SimState, Option<ServerMenuInfo>>(s, |mut st: SimState| -> Option<ServerMenuInfo> {
             if sim_find_server_menu(st.menu_ex, player_id, container_id, true) is .Some(mi) {
