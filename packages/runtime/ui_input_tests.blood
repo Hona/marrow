@@ -1297,6 +1297,160 @@ test "ui_vtable_measure_text_flags_and_borderless_text_edit" {
     }
 }
 
+test "ui_vtable_text_edit_multiline_round_trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        assert wire.ABI_SCHEMA_HASH == 0x8548_9C13_272F_9C82u64
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
+        }
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let nb: HostBridge = HostBridge.new()
+        nb.active_mod_id = "mod:probe"
+        nb.active_mod_slot = slot
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        nu.use_unicode_atlas = false
+        ui.begin_frame(mut nu, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move nu)
+
+        let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 140.0f32, h: 48.0f32 }
+        let ml: u8 = marrow.EDIT_FLAG_MULTILINE
+
+        // 1. Initial multi-line value keeps '\n' on first OP_UI_TEXT_EDIT creation.
+        let r1: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.set_focus(prim.id_hash_full("note"))
+                marrow.Ui.text_edit("note", "first\nsecond", "Write...", 128u32, r, ml)
+            }
+        }
+        assert r1.value == "first\nsecond" && !r1.changed && !r1.submitted && r1.focused
+
+        // 2. Enter inserts '\n' without submitting; Ctrl+V normalizes CRLF and CR.
+        let u2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u2, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input(mut u2, marrow.KEY_ENTER)
+        rt_slot_put<ui.UiContext>(uh, move u2)
+        let r2: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.text_edit("note", r1.value, "", 128u32, r, ml)
+            }
+        }
+        assert r2.value == "first\nsecond\n" && r2.changed && !r2.submitted && r2.focused
+
+        let u3: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u3, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.text_field_set_clipboard(mut u3, "x\r\ny\rz")
+        ui.set_input_ext(mut u3, 0.0f32, true, false)
+        ui.push_key_input(mut u3, marrow.KEY_V)
+        rt_slot_put<ui.UiContext>(uh, move u3)
+        let r3: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.text_edit("note", r2.value, "", 128u32, r, ml)
+            }
+        }
+        assert r3.value == "first\nsecond\nx\ny\nz" && r3.changed && !r3.submitted
+
+        // 3. Up moves cursor to the previous line through OP_UI_TEXT_EDIT_CURSOR.
+        let u4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u4, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input(mut u4, marrow.KEY_UP)
+        rt_slot_put<ui.UiContext>(uh, move u4)
+        let cur_after_up: u32 = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let _r4: marrow.InputResult = marrow.Ui.text_edit("note", r3.value, "", 128u32, r, ml)
+                marrow.Ui.text_edit_cursor("note")
+            }
+        }
+        assert cur_after_up == 16u32 // end of "y" in "first\nsecond\nx\ny\nz"
+
+        // 4. Ctrl+Enter submits and respects KEEP_FOCUS_ON_SUBMIT.
+        let u5: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u5, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_input_ext(mut u5, 0.0f32, true, false)
+        ui.push_key_input(mut u5, marrow.KEY_ENTER)
+        rt_slot_put<ui.UiContext>(uh, move u5)
+        let r5: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.text_edit("note", r3.value, "", 128u32, r, ml | marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT)
+            }
+        }
+        assert r5.submitted && r5.focused && !r5.changed
+
+        let u6: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u6, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_input_ext(mut u6, 0.0f32, true, false)
+        ui.push_key_input(mut u6, marrow.KEY_ENTER)
+        rt_slot_put<ui.UiContext>(uh, move u6)
+        let r6: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.text_edit("note", r3.value, "", 128u32, r, ml)
+            }
+        }
+        assert r6.submitted && !r6.focused
+
+        // 5. max_bytes blocks mid-buffer Enter without chopping trailing multi-byte UTF-8.
+        let u7: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u7, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input(mut u7, marrow.KEY_ENTER)
+        ui.push_key_input(mut u7, marrow.KEY_ENTER)
+        rt_slot_put<ui.UiContext>(uh, move u7)
+        let r7: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.set_focus(prim.id_hash_full("cap"))
+                marrow.Ui.text_edit_set_cursor("cap", 0u32)
+                marrow.Ui.text_edit("cap", "a\u{2603}", "", 5u32, r, ml)
+            }
+        }
+        assert r7.value == "\na\u{2603}" && r7.changed
+
+        // 6. Read-only multiline preserves '\n' and rejects Ctrl+Enter submit.
+        let uc8: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut uc8, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_input_ext(mut uc8, 0.0f32, true, false)
+        ui.push_key_input(mut uc8, marrow.KEY_ENTER)
+        rt_slot_put<ui.UiContext>(uh, move uc8)
+        let r8: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.set_focus(prim.id_hash_full("ro"))
+                marrow.Ui.text_edit("ro", "keep\nlines", "", 64u32, r, ml | marrow.EDIT_FLAG_READ_ONLY)
+            }
+        }
+        assert r8.value == "keep\nlines" && !r8.changed && !r8.submitted && r8.focused
+
+        // 7. Single-line regression through OP_UI_TEXT_EDIT flattens '\n' and ignores Ctrl+Enter.
+        let u9: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame(mut u9, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_input_ext(mut u9, 0.0f32, true, false)
+        ui.push_key_input(mut u9, marrow.KEY_ENTER)
+        rt_slot_put<ui.UiContext>(uh, move u9)
+        let r9: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                marrow.Ui.set_focus(prim.id_hash_full("sl"))
+                marrow.Ui.text_edit("sl", "a\nb", "", 64u32, r, 0u8)
+            }
+        }
+        assert r9.value == "a b" && r9.changed && !r9.submitted && r9.focused
+    }
+}
+
 test "ui_vtable_sense_ex_tab_focus_toggle_checked_and_repeat_mask" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
         ensure_slots()

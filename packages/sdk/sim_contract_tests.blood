@@ -121,6 +121,42 @@ test "submitting a field lasts one frame" {
     }
 }
 
+test "EDIT_FLAG_MULTILINE uses bit 5 without collisions and normalizes line breaks in SimHost" {
+    let prior: u8 = EDIT_FLAG_BORDERLESS
+        | EDIT_FLAG_SELECT_ALL_ON_FOCUS
+        | EDIT_FLAG_READ_ONLY
+        | EDIT_FLAG_NO_HISTORY
+        | EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT
+    assert EDIT_FLAG_MULTILINE == (1u8 << 5u8)
+    assert EDIT_FLAG_MULTILINE == 32u8
+    assert (EDIT_FLAG_MULTILINE & prior) == 0u8
+
+    let s = sim_new()
+    defer sim_close(move s)
+    let r: Rect = rect(0.0f32, 0.0f32, 120.0f32, 48.0f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.input_values.insert("note", "one\r\ntwo\rthree\n\u{2603}")
+        st.input_values.insert("ro", "nope\r\n")
+        let _: bool = st.submitted_inputs.insert("ro")
+        let _: bool = st.clicks.insert("note")
+        let _: bool = st.submitted_inputs.insert("note")
+    })
+    provide { SimHost(s) } {
+        // "one\ntwo\nthree\n" is 14 bytes; max_bytes=16 cannot fit 3-byte snowman so it stays 14 bytes.
+        let r1: InputResult = Ui.text_edit("note", "", "Write...", 16u32, r, EDIT_FLAG_MULTILINE | EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT)
+        assert r1.value == "one\ntwo\nthree\n"
+        assert r1.changed && r1.submitted && r1.focused
+
+        // Read-only multiline preserves caller text and never submits.
+        let ro: InputResult = Ui.text_edit("ro", "a\nb", "", 32u32, r, EDIT_FLAG_MULTILINE | EDIT_FLAG_READ_ONLY)
+        assert ro.value == "a\nb" && !ro.changed && !ro.submitted
+
+        // Caller-supplied CRLF normalizes to LF in editable multiline mode.
+        let r2: InputResult = Ui.text_edit("note2", "x\r\ny", "", 32u32, r, EDIT_FLAG_MULTILINE)
+        assert r2.value == "x\ny" && r2.changed
+    }
+}
+
 test "slot clicks follow the vanilla gestures" {
     let s = sim_new()
     defer sim_close(move s)

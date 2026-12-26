@@ -14,7 +14,7 @@ pub enum TextEditAction {
     None,
     /// Key modified the text buffer (delete, backspace, newline insertion, undo, or redo).
     Changed,
-    /// User pressed Enter in single-line mode to submit the field value.
+    /// User pressed `Enter` in single-line mode (or `Ctrl+Enter` in multi-line mode) to submit the field value.
     Submit,
     /// User pressed Escape to cancel editing.
     Cancel,
@@ -372,6 +372,59 @@ priv fn te_line_end(b: [u8], pos: u64) -> u64 {
     i
 }
 
+/// Advances up to `col` UTF-8 codepoints starting at `start`, stopping at or before `end`.
+priv fn te_advance_chars_in_range(b: [u8], start: u64, end: u64, col: u64) -> u64 {
+    let pos: u64 = start
+    let seen: u64 = 0u64
+    while pos < end && seen < col {
+        let next: u64 = te_utf8_next(b, pos)
+        if next > end || next <= pos {
+            break
+        }
+        pos = next
+        seen += 1u64
+    }
+    pos
+}
+
+/// Moves the caret vertically by one logical `'\n'`-delimited line in multi-line mode,
+/// keeping the 0-based UTF-8 codepoint column clamped to the target line length.
+priv fn te_move_vertical(mut t: TextEditController, up: bool, select: bool) {
+    let cur: u64 = te_clamp_boundary(t.buf, t.cursor)
+    let anc: u64 = te_clamp_boundary(t.buf, t.anchor)
+    let ref_pos: u64 = if !select && cur != anc {
+        if up {
+            if cur <= anc { cur } else { anc }
+        } else {
+            if cur >= anc { cur } else { anc }
+        }
+    } else {
+        cur
+    }
+    let ls: u64 = te_line_start(t.buf, ref_pos)
+    let col: u64 = te_char_count(t.buf[ls..ref_pos])
+    let target: u64 = if up {
+        if ls == 0u64 {
+            0u64
+        } else {
+            let prev_end: u64 = ls - 1u64
+            let prev_start: u64 = te_line_start(t.buf, prev_end)
+            te_advance_chars_in_range(t.buf, prev_start, prev_end, col)
+        }
+    } else {
+        let le: u64 = te_line_end(t.buf, ref_pos)
+        if le >= t.buf.len() {
+            t.buf.len()
+        } else {
+            let next_start: u64 = le + 1u64
+            let next_end: u64 = te_line_end(t.buf, next_start)
+            te_advance_chars_in_range(t.buf, next_start, next_end, col)
+        }
+    }
+    t.cursor = target
+    t.anchor = if select { anc } else { target }
+}
+
 /// Replaces `t.buf[lo..hi]` with `insert` (recording an undo snapshot and clearing redo).
 /// Caller must ensure `lo <= hi <= t.buf.len()` on UTF-8 boundaries and `insert` is valid UTF-8.
 priv fn te_replace_range(mut t: TextEditController, lo: u64, hi: u64, insert: [u8]) {
@@ -676,8 +729,10 @@ pub fn TextEditController.redo(mut t: TextEditController) -> bool {
 
 /// Processes a key-press event `(key, mods)` using GLFW key codes and `MOD_*` masks.
 /// Handles `Left`, `Right`, `Home`, `End` (with `Shift` extending selection and `Ctrl` jumping
-/// words), `Backspace`, `Delete` (with `Ctrl` deleting words), `Ctrl+A`, `Ctrl+C`, `Ctrl+X`,
-/// `Ctrl+V`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z`, `Enter`, and `Escape`.
+/// words or buffer ends), `Up`/`Down` across logical lines when `!t.single_line`, `Backspace`,
+/// `Delete` (with `Ctrl` deleting words), `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`,
+/// `Ctrl+Y`, `Ctrl+Shift+Z`, `Enter` (submits when `single_line`, inserts `'\n'` otherwise,
+/// with `Ctrl+Enter` submitting in multi-line mode), and `Escape`.
 /// Events with `MOD_ALT` or `MOD_SUPER` held are ignored.
 pub fn TextEditController.on_key(mut t: TextEditController, key: u32, mods: u8) -> TextEditAction {
     let m: u8 = mods & MOD_MASK
@@ -694,11 +749,17 @@ pub fn TextEditController.on_key(mut t: TextEditController, key: u32, mods: u8) 
         return TextEditAction.None
     }
     if key == KEY_ENTER || key == KEY_KP_ENTER {
-        if ctrl || shift {
-            return TextEditAction.None
-        }
         if t.single_line {
+            if ctrl || shift {
+                return TextEditAction.None
+            }
             return TextEditAction.Submit
+        }
+        if ctrl {
+            if !shift {
+                return TextEditAction.Submit
+            }
+            return TextEditAction.None
         }
         if TextEditController.on_char(mut t, 0x0Au32) {
             return TextEditAction.Changed
@@ -711,6 +772,10 @@ pub fn TextEditController.on_key(mut t: TextEditController, key: u32, mods: u8) 
     }
     if key == KEY_RIGHT {
         te_move_right(mut t, shift, ctrl)
+        return TextEditAction.None
+    }
+    if !t.single_line && !ctrl && (key == KEY_UP || key == KEY_DOWN) {
+        te_move_vertical(mut t, key == KEY_UP, shift)
         return TextEditAction.None
     }
     if key == KEY_HOME {
